@@ -74,7 +74,7 @@ fn cached(st: &State, height: BlockHeight) -> CompactBlock {
     let mut result = None;
     st.cache()
         .with_blocks::<_, SqliteClientError>(Some(height), Some(1), |block| {
-            result = Some(block);
+            result = Some(block.clone());
             Ok(())
         })
         .unwrap();

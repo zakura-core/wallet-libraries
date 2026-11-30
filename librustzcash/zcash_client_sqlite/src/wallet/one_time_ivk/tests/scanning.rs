@@ -223,7 +223,7 @@ impl<B: BlockSource, F: Fn()> BlockSource for DuringScan<'_, B, F> {
         callback: C,
     ) -> Result<(), error::Error<E, Self::Error>>
     where
-        C: FnMut(CompactBlock) -> Result<(), error::Error<E, Self::Error>>,
+        C: FnMut(&CompactBlock) -> Result<(), error::Error<E, Self::Error>>,
     {
         if self.reads.replace(self.reads.get() + 1) == self.at {
             (self.run)();

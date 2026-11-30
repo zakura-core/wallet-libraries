@@ -7158,7 +7158,7 @@ where
     let mut blocks = vec![];
     source
         .with_blocks::<_, Infallible>(Some(from_height), Some(limit), |block| {
-            blocks.push(block);
+            blocks.push(block.clone());
             Ok(())
         })
         .unwrap();
@@ -7180,10 +7180,10 @@ impl BlockSource for ReplacedAfterFirstRead {
         &self,
         from_height: Option<BlockHeight>,
         limit: Option<usize>,
-        mut with_block: F,
+        with_block: F,
     ) -> Result<(), chain::error::Error<WalletErrT, Infallible>>
     where
-        F: FnMut(CompactBlock) -> Result<(), chain::error::Error<WalletErrT, Infallible>>,
+        F: FnMut(&CompactBlock) -> Result<(), chain::error::Error<WalletErrT, Infallible>>,
     {
         let blocks = if self.reads.get() == 0 {
             &self.first
@@ -7195,7 +7195,7 @@ impl BlockSource for ReplacedAfterFirstRead {
             .iter()
             .filter(|block| from_height.is_none_or(|height| block.height() >= height))
             .take(limit.unwrap_or(usize::MAX))
-            .try_for_each(|block| with_block(block.clone()))
+            .try_for_each(with_block)
     }
 }
 

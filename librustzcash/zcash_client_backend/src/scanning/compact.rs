@@ -163,7 +163,7 @@ where
     }
 
     #[tracing::instrument(skip_all, fields(height = block.height))]
-    pub(crate) fn add_block<P>(&mut self, params: &P, block: CompactBlock) -> Result<(), ScanError>
+    pub(crate) fn add_block<P>(&mut self, params: &P, block: &CompactBlock) -> Result<(), ScanError>
     where
         P: consensus::Parameters + Send + 'static,
         IvkTag: Copy + Send + 'static,
@@ -172,7 +172,7 @@ where
         let block_height = block.height();
         let zip212_enforcement = zip212_enforcement(params, block_height);
 
-        for tx in block.vtx.into_iter() {
+        for tx in block.vtx.iter() {
             let txid = tx.txid();
 
             self.sapling.add_outputs(
@@ -241,7 +241,7 @@ where
 #[tracing::instrument(skip_all, fields(height = block.height))]
 pub(crate) fn scan_block_with_runners<P, AccountId, IvkTag, TS, TO, TI>(
     params: &P,
-    block: CompactBlock,
+    block: &CompactBlock,
     scanning_keys: &ScanningKeys<AccountId, IvkTag>,
     nullifiers: &Nullifiers<AccountId>,
     prior_block_metadata: Option<&BlockMetadata>,
@@ -283,7 +283,7 @@ where
         None
     }
 
-    if let Some(scan_error) = check_hash_continuity(&block, prior_block_metadata) {
+    if let Some(scan_error) = check_hash_continuity(block, prior_block_metadata) {
         return Err(scan_error);
     }
 
@@ -293,7 +293,7 @@ where
     let cur_hash = block.hash();
     let zip212_enforcement = zip212_enforcement(params, cur_height);
 
-    let mut pos_tracker = PositionTracker::for_compact_block(params, &block, prior_block_metadata)?;
+    let mut pos_tracker = PositionTracker::for_compact_block(params, block, prior_block_metadata)?;
 
     let mut wtxs: Vec<WalletTx<AccountId>> = vec![];
 
@@ -310,7 +310,7 @@ where
     #[cfg(feature = "orchard")]
     let mut ironwood_note_commitments: Vec<(MerkleHashOrchard, Retention<BlockHeight>)> = vec![];
 
-    for tx in block.vtx.into_iter() {
+    for tx in block.vtx.iter() {
         let txid = tx.txid();
         let tx_index =
             TxIndex::try_from(tx.index).expect("Cannot fit more than 2^16 transactions in a block");
@@ -404,10 +404,10 @@ where
         // Explicit non-Ironwood fields require LWD. Empty transparent lists are
         // only provisional: PIR shape flags may reveal an omitted bundle.
         // The compact source must include every shielded pool, not filter to Ironwood.
-        let ironwood_pir_eligible = is_ironwood_pir_candidate(&tx);
+        let ironwood_pir_eligible = is_ironwood_pir_candidate(tx);
         let (sapling_outputs, mut sapling_nc) = find_received(
             cur_height,
-            pos_tracker.compact_tx_contains_last_sapling_outputs_in_block(&tx),
+            pos_tracker.compact_tx_contains_last_sapling_outputs_in_block(tx),
             txid,
             |output_idx| pos_tracker.sapling_note_position(output_idx),
             &scanning_keys.sapling,
@@ -447,7 +447,7 @@ where
         #[cfg(feature = "orchard")]
         let (orchard_outputs, mut orchard_nc) = find_received(
             cur_height,
-            pos_tracker.compact_tx_contains_last_orchard_actions_in_block(&tx),
+            pos_tracker.compact_tx_contains_last_orchard_actions_in_block(tx),
             txid,
             |output_idx| pos_tracker.orchard_note_position(output_idx),
             &scanning_keys.orchard,
@@ -485,7 +485,7 @@ where
         #[cfg(feature = "orchard")]
         let (ironwood_outputs, mut ironwood_nc) = find_received(
             cur_height,
-            pos_tracker.compact_tx_contains_last_ironwood_actions_in_block(&tx),
+            pos_tracker.compact_tx_contains_last_ironwood_actions_in_block(tx),
             txid,
             |output_idx| pos_tracker.ironwood_note_position(output_idx),
             &scanning_keys.ironwood,
@@ -611,10 +611,11 @@ where
             wtxs.push(wallet_tx);
         }
 
-        pos_tracker.increment_over_compact_tx(&tx);
+        pos_tracker.increment_over_compact_tx(tx);
     }
 
-    pos_tracker.check_end_of_compact_block_consistency(cur_height, block.chain_metadata)?;
+    pos_tracker
+        .check_end_of_compact_block_consistency(cur_height, block.chain_metadata.as_ref())?;
 
     Ok(ScannedBlock::from_parts(
         cur_height,
@@ -814,7 +815,7 @@ impl PositionTracker {
     fn check_end_of_compact_block_consistency(
         &self,
         at_height: BlockHeight,
-        chain_metadata: Option<ChainMetadata>,
+        chain_metadata: Option<&ChainMetadata>,
     ) -> Result<(), ScanError> {
         // It is a programming error to construct `PositionTracker` from a `CompactBlock`
         // and then not call `PositionTracker::increment_over_tx` on every transaction
@@ -933,9 +934,7 @@ mod tests {
 
             let mut batch_runners = if scan_multithreaded {
                 let mut runners = BatchRunners::<_, (), (), ()>::for_keys(10, &scanning_keys);
-                runners
-                    .add_block(&Network::TestNetwork, cb.clone())
-                    .unwrap();
+                runners.add_block(&Network::TestNetwork, &cb).unwrap();
                 runners.flush();
 
                 Some(runners)
@@ -945,7 +944,7 @@ mod tests {
 
             let scanned_block = scan_block_with_runners(
                 &network,
-                cb,
+                &cb,
                 &scanning_keys,
                 &Nullifiers::empty(),
                 Some(&BlockMetadata::from_parts(
@@ -1092,12 +1091,12 @@ mod tests {
             });
 
             let mut runners = BatchRunners::<_, (), (), ()>::for_keys(10, &scanning_keys);
-            runners.add_block(&network, cb.clone()).unwrap();
+            runners.add_block(&network, &cb).unwrap();
             runners.flush();
 
             let scanned_block = scan_block_with_runners(
                 &network,
-                cb,
+                &cb,
                 &scanning_keys,
                 &Nullifiers::empty(),
                 Some(&BlockMetadata::from_parts(
@@ -1168,7 +1167,7 @@ mod tests {
         // Single-threaded scan (no batch runners); the spend-side nullifier check runs first.
         let result = scan_block_with_runners::<_, _, _, (), (), ()>(
             &network,
-            cb,
+            &cb,
             &scanning_keys,
             &Nullifiers::empty(),
             Some(&BlockMetadata::from_parts(
@@ -1217,9 +1216,7 @@ mod tests {
 
             let mut batch_runners = if scan_multithreaded {
                 let mut runners = BatchRunners::<_, (), (), ()>::for_keys(10, &scanning_keys);
-                runners
-                    .add_block(&Network::TestNetwork, cb.clone())
-                    .unwrap();
+                runners.add_block(&Network::TestNetwork, &cb).unwrap();
                 runners.flush();
 
                 Some(runners)
@@ -1229,7 +1226,7 @@ mod tests {
 
             let scanned_block = scan_block_with_runners(
                 &network,
-                cb,
+                &cb,
                 &scanning_keys,
                 &Nullifiers::empty(),
                 None,

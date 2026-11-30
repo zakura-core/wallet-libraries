@@ -800,7 +800,7 @@ where
 {
     compact::scan_block_with_runners::<_, _, _, (), (), ()>(
         params,
-        block,
+        &block,
         scanning_keys,
         nullifiers,
         prior_block_metadata,

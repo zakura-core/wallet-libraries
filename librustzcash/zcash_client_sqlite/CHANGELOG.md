@@ -8,6 +8,8 @@ and this library adheres to Rust's notion of
 ## [Unreleased]
 
 ### Changed
+- Updated `BlockDb` and `FsBlockDb` `BlockSource::with_blocks` implementations
+  to pass `&CompactBlock` by reference, matching `zcash_client_backend`.
 - The `shardtree` dependency is now the `zcashlabs-shardtree` package, at
   `0.7.2`. `shardtree::error::ShardTreeError` appears in this crate's public
   API, so a consumer must take its `shardtree` dependency from the same
