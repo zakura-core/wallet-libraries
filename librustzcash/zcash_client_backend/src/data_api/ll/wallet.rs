@@ -10,8 +10,14 @@ use rayon::{
 };
 use tracing::{debug, info, trace, warn};
 
-use incrementalmerkletree::{Hashable, Marking, Position, Retention, frontier::Frontier};
-use shardtree::{LocatedPrunableTree, ShardTree, error::ShardTreeError, store::ShardStore};
+use incrementalmerkletree::{
+    Address, Hashable, Level, Marking, Position, Retention, frontier::Frontier,
+};
+use shardtree::{
+    LocatedPrunableTree, ShardTree,
+    error::{InsertionError, ShardTreeError},
+    store::ShardStore,
+};
 use transparent::{address::TransparentAddress, bundle::OutPoint};
 use zcash_keys::{address::Receiver, encoding::AddressCodec as _};
 use zcash_primitives::transaction::Transaction;
@@ -772,14 +778,40 @@ where
             StoredRootShards::default()
         };
 
-        // Create subtrees from the note commitments in parallel.
-        const CHUNK_SIZE: usize = 1024;
-        let sapling_subtrees = build_subtrees_except::<_, SAPLING_SHARD_HEIGHT>(
-            sapling_start,
-            &mut sapling_commitments,
-            CHUNK_SIZE,
-            &sapling_stored.left_out,
-        );
+        // Create subtrees from the note commitments in parallel using an adaptive per-pool
+        // chunk size, then merge chunks per half-shard (`SHARD_HEIGHT - 1`) in memory so
+        // Rayon hashing parallelism does not multiply serial `ShardTree::insert_tree` calls.
+        let needs_parallel_chunks = sapling_commitments.len() > 64 || {
+            #[cfg(feature = "orchard")]
+            {
+                orchard_commitments.len() > 64 || ironwood_commitments.len() > 64
+            }
+            #[cfg(not(feature = "orchard"))]
+            {
+                false
+            }
+        };
+        let threads = if needs_parallel_chunks {
+            rayon::current_num_threads()
+        } else {
+            1
+        };
+        let sapling_chunk = subtree_chunk_size(sapling_commitments.len(), threads);
+        #[cfg(feature = "orchard")]
+        let orchard_chunk = subtree_chunk_size(orchard_commitments.len(), threads);
+        #[cfg(feature = "orchard")]
+        let ironwood_chunk = subtree_chunk_size(ironwood_commitments.len(), threads);
+        let sapling_subtrees =
+            merge_subtrees_by_half_shard::<_, SAPLING_SHARD_HEIGHT>(build_subtrees_except::<
+                _,
+                SAPLING_SHARD_HEIGHT,
+            >(
+                sapling_start,
+                &mut sapling_commitments,
+                sapling_chunk,
+                &sapling_stored.left_out,
+            ))
+            .map_err(|e| PutBlocksError::ShardTree(ShardTreeError::Insert(e)))?;
         count_stored_root_mismatches::<_, SAPLING_SHARD_HEIGHT>(
             &sapling_subtrees,
             &sapling_stored.audited,
@@ -787,12 +819,17 @@ where
         );
 
         #[cfg(feature = "orchard")]
-        let orchard_subtrees = build_subtrees_except::<_, ORCHARD_SHARD_HEIGHT>(
-            orchard_start,
-            &mut orchard_commitments,
-            CHUNK_SIZE,
-            &orchard_stored.left_out,
-        );
+        let orchard_subtrees =
+            merge_subtrees_by_half_shard::<_, ORCHARD_SHARD_HEIGHT>(build_subtrees_except::<
+                _,
+                ORCHARD_SHARD_HEIGHT,
+            >(
+                orchard_start,
+                &mut orchard_commitments,
+                orchard_chunk,
+                &orchard_stored.left_out,
+            ))
+            .map_err(|e| PutBlocksError::ShardTree(ShardTreeError::Insert(e)))?;
         #[cfg(feature = "orchard")]
         count_stored_root_mismatches::<_, ORCHARD_SHARD_HEIGHT>(
             &orchard_subtrees,
@@ -803,12 +840,17 @@ where
         // The Ironwood note commitment tree is Orchard-shaped and so uses the Orchard shard
         // height, but is a distinct pool with its own tree.
         #[cfg(feature = "orchard")]
-        let ironwood_subtrees = build_subtrees_except::<_, ORCHARD_SHARD_HEIGHT>(
-            ironwood_start,
-            &mut ironwood_commitments,
-            CHUNK_SIZE,
-            &ironwood_stored.left_out,
-        );
+        let ironwood_subtrees =
+            merge_subtrees_by_half_shard::<_, ORCHARD_SHARD_HEIGHT>(build_subtrees_except::<
+                _,
+                ORCHARD_SHARD_HEIGHT,
+            >(
+                ironwood_start,
+                &mut ironwood_commitments,
+                ironwood_chunk,
+                &ironwood_stored.left_out,
+            ))
+            .map_err(|e| PutBlocksError::ShardTree(ShardTreeError::Insert(e)))?;
         #[cfg(feature = "orchard")]
         count_stored_root_mismatches::<_, ORCHARD_SHARD_HEIGHT>(
             &ironwood_subtrees,
@@ -1654,6 +1696,107 @@ where
         })
         .map(|res| (res.subtree, res.checkpoints))
         .collect()
+}
+
+/// Computes the Rayon chunk size for parallel note-commitment subtree hashing.
+///
+/// Targets roughly one chunk per worker clamped to `[64, 1024]`, keeping small pools parallel
+/// across cores without paying excess chunk-boundary merge cost on tiny batches.
+pub(crate) fn subtree_chunk_size(len: usize, threads: usize) -> usize {
+    len.div_ceil(threads.max(1)).clamp(64, 1024)
+}
+
+/// Merges parallel-hashed chunk subtrees in memory so each touched half-shard (`SHARD_HEIGHT - 1`)
+/// is inserted into `ShardTree` at most once.
+///
+/// Grouping at `SHARD_HEIGHT - 1` rather than `SHARD_HEIGHT` ensures merged trees never land on
+/// the exact shard-root address, preserving stored subtree roots as annotations during audits.
+pub(crate) fn merge_subtrees_by_half_shard<H, const SHARD_HEIGHT: u8>(
+    subtrees: Vec<(LocatedPrunableTree<H>, BTreeMap<BlockHeight, Position>)>,
+) -> Result<Vec<(LocatedPrunableTree<H>, BTreeMap<BlockHeight, Position>)>, InsertionError>
+where
+    H: Clone + PartialEq + Hashable,
+{
+    assert!(SHARD_HEIGHT >= 1, "SHARD_HEIGHT must be at least 1");
+    let shard_level = Level::from(SHARD_HEIGHT);
+    let half_level = Level::from(SHARD_HEIGHT - 1);
+    let half_shift = SHARD_HEIGHT - 1;
+
+    // Keyed by `position_range_start >> half_shift` (ascending position order).
+    // A shard-level `Leaf` covers both halves of shard `s` and is stored at `2 * s`.
+    let mut entries: BTreeMap<u64, (LocatedPrunableTree<H>, BTreeMap<BlockHeight, Position>)> =
+        BTreeMap::new();
+
+    for (subtree, checkpoints) in subtrees {
+        if subtree.root().is_empty() {
+            continue;
+        }
+
+        // Decompose to shard level first so shard-level `Leaf` nodes are preserved as-is
+        // (`decompose_to_level(half_level)` returns `vec![]` for a `Leaf` above `half_level`).
+        let shard_pieces = if subtree.root_addr().level() >= shard_level && subtree.root().is_leaf()
+        {
+            vec![subtree]
+        } else {
+            subtree.decompose_to_level(shard_level)
+        };
+
+        for shard_piece in shard_pieces {
+            if shard_piece.root().is_empty() {
+                continue;
+            }
+            if shard_piece.root_addr().level() >= shard_level && shard_piece.root().is_leaf() {
+                let key = u64::from(shard_piece.root_addr().position_range_start()) >> half_shift;
+                if entries.contains_key(&key) || entries.contains_key(&(key | 1)) {
+                    return Err(InsertionError::Conflict(shard_piece.root_addr()));
+                }
+                entries.insert(key, (shard_piece, BTreeMap::new()));
+            } else {
+                for piece in shard_piece.decompose_to_level(half_level) {
+                    if piece.root().is_empty() {
+                        continue;
+                    }
+                    let key = u64::from(piece.root_addr().position_range_start()) >> half_shift;
+                    if let Some((existing, _)) = entries.get(&(key & !1))
+                        && existing.root_addr().level() >= shard_level
+                    {
+                        return Err(InsertionError::Conflict(piece.root_addr()));
+                    }
+                    let half_addr = Address::from_parts(half_level, key);
+                    if let Some((existing, _)) = entries.get_mut(&key) {
+                        *existing = existing.insert_subtree(piece, false)?.0;
+                    } else if piece.root_addr() == half_addr {
+                        entries.insert(key, (piece, BTreeMap::new()));
+                    } else {
+                        let tree = LocatedPrunableTree::empty(half_addr)
+                            .insert_subtree(piece, false)?
+                            .0;
+                        entries.insert(key, (tree, BTreeMap::new()));
+                    }
+                }
+            }
+        }
+
+        // Co-locate each checkpoint with the entry covering its leaf position so pruning in
+        // `ShardTree::insert_tree` can never delete a checkpoint before its leaf arrives.
+        for (height, pos) in checkpoints {
+            let half_key = u64::from(pos) >> half_shift;
+            if let Some((_, entry_cps)) = entries.get_mut(&half_key) {
+                entry_cps.insert(height, pos);
+            } else if let Some((tree, entry_cps)) = entries.get_mut(&(half_key & !1))
+                && tree.root_addr().position_range().contains(&pos)
+            {
+                entry_cps.insert(height, pos);
+            } else {
+                return Err(InsertionError::OutOfRange(
+                    pos,
+                    Address::from_parts(half_level, half_key).position_range(),
+                ));
+            }
+        }
+    }
+
+    Ok(entries.into_values().collect())
 }
 
 /// Produces an overall set of checkpoints from a list of subtrees.
