@@ -7,6 +7,18 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- `WalletDb::conn`, returning an unrestricted low-level `&rusqlite::Connection`
+  escape hatch (bypassing `ExtensionTransaction`'s SQLite authorizer) for
+  trusted callers that need to execute SQL on the active wallet connection or
+  transaction. Callers must not issue transaction-control statements, mutate
+  connection `PRAGMA`s, or perform unguarded wallet-table mutations.
+- `WalletDb::transactionally_for_bulk_scan`, running one or more `put_blocks`
+  calls inside a single SQLite transaction with deferred bulk nullifier pruning
+  and executing best-effort post-commit maintenance (`nullifier_map` truncate
+  and incremental vacuum) once after commit.
+
 ### Changed
 - The `shardtree` dependency is now the `zcashlabs-shardtree` package, at
   `0.7.2`. `shardtree::error::ShardTreeError` appears in this crate's public

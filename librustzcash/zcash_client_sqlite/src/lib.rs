@@ -335,6 +335,7 @@ pub struct WalletDb<C, P, CL, R> {
     #[cfg(feature = "transparent-inputs")]
     gap_limits: GapLimits,
     defer_bulk_nullifier_prune: bool,
+    bulk_put_blocks_called: bool,
 }
 
 /// Explicit disclosure modes for every lane supported by a wallet handle.
@@ -572,6 +573,7 @@ impl<P, CL, R> WalletDb<rusqlite::Connection, P, CL, R> {
                 #[cfg(feature = "transparent-inputs")]
                 gap_limits: GapLimits::default(),
                 defer_bulk_nullifier_prune: false,
+                bulk_put_blocks_called: false,
             })
         })
     }
@@ -749,6 +751,28 @@ impl<C: Borrow<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
         self.conn.borrow().is_autocommit()
     }
 
+    /// Returns an unrestricted, low-level shared reference to the underlying SQLite connection.
+    ///
+    /// Unlike [`ExtensionTransaction`], this escape hatch bypasses the SQLite authorizer and is
+    /// intended only for trusted callers that need to execute SQL directly on the active wallet
+    /// connection or transaction (for example, seeding `tx_retrieval_queue` inside a
+    /// [`Self::transactionally_for_bulk_scan`] callback).
+    ///
+    /// Callers using this connection MUST NOT:
+    /// - Perform transaction control (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, or
+    ///   [`rusqlite::Connection::unchecked_transaction`]). Issuing `COMMIT` or `ROLLBACK` inside a
+    ///   [`Self::transactionally`], [`Self::transactionally_with_extension`],
+    ///   [`Self::transactionally_for_bulk_scan`], or [`Self::with_immediate_read_transaction`]
+    ///   callback violates `WalletDb` transaction invariants.
+    /// - Mutate connection invariants or session `PRAGMA`s (such as `foreign_keys`, `cache_size`,
+    ///   or `journal_mode`).
+    /// - Perform unguarded mutations of wallet-owned tables (including any writes inside a
+    ///   [`Self::with_immediate_read_transaction`] callback, which expects a read-only wallet
+    ///   handle and rolls back on exit).
+    pub fn conn(&self) -> &rusqlite::Connection {
+        self.conn.borrow()
+    }
+
     /// Constructs a new wrapper around the given connection.
     ///
     /// This is provided for use cases such as connection pooling, where `conn` may be an
@@ -794,6 +818,7 @@ impl<C: Borrow<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             #[cfg(feature = "transparent-inputs")]
             gap_limits: GapLimits::default(),
             defer_bulk_nullifier_prune: false,
+            bulk_put_blocks_called: false,
         }
     }
 }
@@ -853,6 +878,7 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
                 #[cfg(feature = "transparent-inputs")]
                 gap_limits: self.gap_limits,
                 defer_bulk_nullifier_prune: false,
+                bulk_put_blocks_called: false,
             };
             f(&wdb)
         };
@@ -899,6 +925,7 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             #[cfg(feature = "transparent-inputs")]
             gap_limits: self.gap_limits,
             defer_bulk_nullifier_prune: false,
+            bulk_put_blocks_called: false,
         };
         let result = f(&mut wdb)?;
         tx.commit()?;
@@ -971,6 +998,7 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             #[cfg(feature = "transparent-inputs")]
             gap_limits: self.gap_limits,
             defer_bulk_nullifier_prune: false,
+            bulk_put_blocks_called: false,
         };
         // Both handles hold shared references to the same transaction, so aliasing is fine.
         let ext = ExtensionTransaction { conn: &tx };
@@ -3017,6 +3045,112 @@ where
     }
 }
 
+impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// Runs one or more [`WalletWrite::put_blocks`] calls inside a single SQLite transaction with
+    /// deferred bulk nullifier pruning (`defer_bulk_nullifier_prune = true`), then runs
+    /// best-effort post-commit maintenance once after commit.
+    ///
+    /// Inside the callback, large post-restore `nullifier_map` pruning backlogs (> 10,000 stale
+    /// rows) are deferred out of the scan transaction. Once the transaction commits, post-commit
+    /// maintenance runs once:
+    /// - Reclaims any deferred `nullifier_map` backlog via SQLite's O(pages) `OP_Clear` truncate
+    ///   (`bulk_prune_nullifier_map_truncate`).
+    /// - Runs `PRAGMA incremental_vacuum` (and a bounded `PRAGMA wal_checkpoint(TRUNCATE)`) if
+    ///   `put_blocks` left a large freelist on an `auto_vacuum = INCREMENTAL` database.
+    ///
+    /// # Transaction, error, and unwind semantics
+    ///
+    /// - **Nested transactions:** Fails with a [`rusqlite::Error`] before invoking `f` if the
+    ///   connection is already inside an active SQL transaction.
+    /// - **Rollback on error or panic:** If `f` returns `Err`, if committing the transaction
+    ///   returns `Err`, or if `f` panics and unwinds, the SQLite transaction rolls back and
+    ///   post-commit maintenance is skipped.
+    /// - **Best-effort maintenance:** Post-commit maintenance runs only if `f` called
+    ///   [`WalletWrite::put_blocks`] at least once; callbacks that do not call `put_blocks` skip
+    ///   maintenance. Maintenance errors are logged and do not fail already-committed scan work.
+    ///   Existing SQLite durability `PRAGMA`s are preserved.
+    pub fn transactionally_for_bulk_scan<F, A, E: From<rusqlite::Error>>(
+        &mut self,
+        f: F,
+    ) -> Result<A, E>
+    where
+        F: FnOnce(&mut WalletDb<SqlTransaction<'_>, &P, &CL, &mut R>) -> Result<A, E>,
+    {
+        let mut ran_put_blocks = false;
+        let result = self.transactionally(|wdb| {
+            wdb.defer_bulk_nullifier_prune = true;
+            wdb.bulk_put_blocks_called = false;
+            let res = f(wdb);
+            ran_put_blocks = wdb.bulk_put_blocks_called;
+            res
+        })?;
+        if ran_put_blocks {
+            self.run_post_put_blocks_maintenance();
+        }
+        Ok(result)
+    }
+
+    fn run_post_put_blocks_maintenance(&mut self) {
+        // 1. If `prune_nullifier_map` deferred a large post-restore backlog (> 10k rows),
+        //    reclaim it outside the scan transaction via SQLite's O(pages) `OP_Clear` truncate.
+        // 2. If `put_blocks` left > 4 MiB of dead freelist pages on an `auto_vacuum = INCREMENTAL`
+        //    database, drain `PRAGMA incremental_vacuum` rows to return freed pages to the OS.
+        let conn = self.conn.borrow_mut();
+        if let Err(err) =
+            wallet::bulk_prune_nullifier_map_truncate(conn, &self.params, PRUNING_DEPTH)
+        {
+            tracing::warn!(
+                ?err,
+                "Post-commit nullifier bulk prune failed; will retry on next put_blocks"
+            );
+        }
+        let freelist_pages: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap_or(0);
+        if freelist_pages > 1024 {
+            let auto_vacuum: i64 = conn
+                .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+                .unwrap_or(0);
+            if auto_vacuum == 2 {
+                if let Ok(mut stmt) = conn.prepare("PRAGMA incremental_vacuum") {
+                    if let Ok(mut rows) = stmt.query([]) {
+                        while let Ok(Some(_)) = rows.next() {}
+                    }
+                }
+                // Temporarily cap `busy_timeout` to 100 ms around `wal_checkpoint(TRUNCATE)`
+                // so reclaiming WAL space never blocks a concurrent reader holding a snapshot.
+                struct RestoreBusyTimeout<'a> {
+                    conn: &'a mut rusqlite::Connection,
+                    prev_timeout_ms: Option<u64>,
+                }
+
+                impl Drop for RestoreBusyTimeout<'_> {
+                    fn drop(&mut self) {
+                        if let Some(ms) = self.prev_timeout_ms {
+                            let _ = self.conn.busy_timeout(std::time::Duration::from_millis(ms));
+                        }
+                    }
+                }
+
+                let prev_timeout_ms: Option<u64> = conn
+                    .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+                    .ok()
+                    .and_then(|ms| u64::try_from(ms).ok())
+                    .filter(|&ms| ms > 100);
+                if prev_timeout_ms.is_some() {
+                    let _ = conn.busy_timeout(std::time::Duration::from_millis(100));
+                }
+                let guard = RestoreBusyTimeout {
+                    conn,
+                    prev_timeout_ms,
+                };
+                let _ = guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                drop(guard);
+            }
+        }
+    }
+}
+
 impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
     for WalletDb<C, P, CL, R>
 {
@@ -3144,68 +3278,7 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
         from_state: &ChainState,
         blocks: Vec<ScannedBlock<<Self as WalletRead>::AccountId>>,
     ) -> Result<(), <Self as WalletRead>::Error> {
-        self.transactionally(|wdb| {
-            wdb.defer_bulk_nullifier_prune = true;
-            wdb.put_blocks(from_state, blocks)
-        })?;
-        // 1. If `prune_nullifier_map` deferred a large post-restore backlog (> 10k rows),
-        //    reclaim it outside the scan transaction via SQLite's O(pages) `OP_Clear` truncate.
-        // 2. If `put_blocks` left > 4 MiB of dead freelist pages on an `auto_vacuum = INCREMENTAL`
-        //    database, drain `PRAGMA incremental_vacuum` rows to return freed pages to the OS.
-        let conn = self.conn.borrow_mut();
-        if let Err(err) =
-            wallet::bulk_prune_nullifier_map_truncate(conn, &self.params, PRUNING_DEPTH)
-        {
-            tracing::warn!(
-                ?err,
-                "Post-commit nullifier bulk prune failed; will retry on next put_blocks"
-            );
-        }
-        let freelist_pages: i64 = conn
-            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
-            .unwrap_or(0);
-        if freelist_pages > 1024 {
-            let auto_vacuum: i64 = conn
-                .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
-                .unwrap_or(0);
-            if auto_vacuum == 2 {
-                if let Ok(mut stmt) = conn.prepare("PRAGMA incremental_vacuum") {
-                    if let Ok(mut rows) = stmt.query([]) {
-                        while let Ok(Some(_)) = rows.next() {}
-                    }
-                }
-                // Temporarily cap `busy_timeout` to 100 ms around `wal_checkpoint(TRUNCATE)`
-                // so reclaiming WAL space never blocks a concurrent reader holding a snapshot.
-                struct RestoreBusyTimeout<'a> {
-                    conn: &'a mut rusqlite::Connection,
-                    prev_timeout_ms: Option<u64>,
-                }
-
-                impl Drop for RestoreBusyTimeout<'_> {
-                    fn drop(&mut self) {
-                        if let Some(ms) = self.prev_timeout_ms {
-                            let _ = self.conn.busy_timeout(std::time::Duration::from_millis(ms));
-                        }
-                    }
-                }
-
-                let prev_timeout_ms: Option<u64> = conn
-                    .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
-                    .ok()
-                    .and_then(|ms| u64::try_from(ms).ok())
-                    .filter(|&ms| ms > 100);
-                if prev_timeout_ms.is_some() {
-                    let _ = conn.busy_timeout(std::time::Duration::from_millis(100));
-                }
-                let guard = RestoreBusyTimeout {
-                    conn,
-                    prev_timeout_ms,
-                };
-                let _ = guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-                drop(guard);
-            }
-        }
-        Ok(())
+        self.transactionally_for_bulk_scan(|wdb| wdb.put_blocks(from_state, blocks))
     }
 
     fn put_received_transparent_utxo(
@@ -3749,7 +3822,9 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         from_state: &ChainState,
         blocks: Vec<ScannedBlock<<Self as WalletRead>::AccountId>>,
     ) -> Result<(), <Self as WalletRead>::Error> {
-        self.store_scanned_blocks(from_state, blocks)
+        self.store_scanned_blocks(from_state, blocks)?;
+        self.bulk_put_blocks_called = true;
+        Ok(())
     }
 
     fn put_received_transparent_utxo(
@@ -7133,5 +7208,561 @@ mod tests {
             )
             .unwrap();
         account_rowid
+    }
+}
+
+#[cfg(test)]
+mod bulk_scan_tx_helper_tests {
+    use zcash_client_backend::{
+        data_api::{
+            BlockMetadata, ScannedBlock, WalletRead, WalletWrite,
+            chain::{BlockSource, ChainState},
+            testing::{TestBuilder, TestState},
+        },
+        proto::compact_formats::CompactBlock,
+        scanning::{Nullifiers, ScanningKeys, scan_block},
+    };
+    use zcash_primitives::block::BlockHash;
+    use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork};
+
+    use crate::{
+        AccountUuid, PRUNING_DEPTH,
+        error::SqliteClientError,
+        testing::{
+            BlockCache,
+            db::{TestDb, TestDbFactory},
+        },
+        wallet,
+    };
+
+    fn scan_empty_cached_range(
+        st: &TestState<BlockCache, TestDb, LocalNetwork>,
+        from_height: BlockHeight,
+        count: usize,
+    ) -> (ChainState, Vec<ScannedBlock<AccountUuid>>) {
+        let mut compact_blocks: Vec<CompactBlock> = Vec::with_capacity(count);
+        st.cache()
+            .with_blocks::<_, SqliteClientError>(Some(from_height), Some(count), |block| {
+                compact_blocks.push(block);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(compact_blocks.len(), count);
+
+        let prev_hash = BlockHash::from_slice(&compact_blocks[0].prev_hash);
+        let from_state = ChainState::empty(from_height - 1, prev_hash);
+        let mut prior_meta = BlockMetadata::from_parts(
+            from_height - 1,
+            prev_hash,
+            Some(0),
+            #[cfg(feature = "orchard")]
+            Some(0),
+            #[cfg(feature = "orchard")]
+            Some(0),
+        );
+        let scanning_keys =
+            ScanningKeys::from_account_ufvks(st.wallet().get_unified_full_viewing_keys().unwrap());
+
+        let mut scanned_blocks = Vec::with_capacity(count);
+        for block in compact_blocks {
+            let scanned = scan_block(
+                st.network(),
+                block,
+                &scanning_keys,
+                &Nullifiers::empty(),
+                Some(&prior_meta),
+            )
+            .unwrap();
+            prior_meta = scanned.to_block_metadata();
+            scanned_blocks.push(scanned);
+        }
+
+        (from_state, scanned_blocks)
+    }
+
+    fn seed_nullifier_backlog(
+        conn: &mut rusqlite::Connection,
+        stale_height: u32,
+        stale_count: u32,
+        keep_height: u32,
+        keep_count: u32,
+    ) {
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let tx = conn.transaction().unwrap();
+        {
+            let mut ins_txl = tx
+                .prepare(
+                    "INSERT INTO tx_locator_map (block_height, tx_index, txid)
+                     VALUES (?1, ?2, ?3)",
+                )
+                .unwrap();
+            let mut ins_nf = tx
+                .prepare(
+                    "INSERT INTO nullifier_map (spend_pool, nf, block_height, tx_index)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .unwrap();
+            for idx in 0..stale_count {
+                let mut bytes = [0u8; 32];
+                bytes[..4].copy_from_slice(&idx.to_le_bytes());
+                bytes[4] = 5;
+                ins_txl
+                    .execute(rusqlite::params![stale_height, idx, &bytes[..]])
+                    .unwrap();
+                ins_nf
+                    .execute(rusqlite::params![2_i64, &bytes[..], stale_height, idx])
+                    .unwrap();
+            }
+            for idx in 0..keep_count {
+                let mut bytes = [0u8; 32];
+                bytes[..4].copy_from_slice(&idx.to_le_bytes());
+                bytes[4] = 6;
+                ins_txl
+                    .execute(rusqlite::params![keep_height, idx, &bytes[..]])
+                    .unwrap();
+                ins_nf
+                    .execute(rusqlite::params![2_i64, &bytes[..], keep_height, idx])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn wallet_db_conn_and_bulk_scan_tx_share_single_transaction() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+        assert!(st.wallet().db().conn().is_autocommit());
+        let inside_autocommit: bool = st
+            .wallet_mut()
+            .db_mut()
+            .transactionally_for_bulk_scan(|wdb| -> Result<bool, rusqlite::Error> {
+                Ok(wdb.conn().is_autocommit())
+            })
+            .unwrap();
+        assert!(
+            !inside_autocommit,
+            "callback must run inside an active transaction"
+        );
+        assert!(st.wallet().db().conn().is_autocommit());
+    }
+
+    #[test]
+    fn transactionally_for_bulk_scan_commits_multiple_put_blocks_atomically() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+
+        let activation = st.sapling_activation_height();
+        for _ in 0..4 {
+            st.generate_empty_block();
+        }
+
+        let (from_state_1, batch_1) = scan_empty_cached_range(&st, activation, 2);
+        let (from_state_2, batch_2) = scan_empty_cached_range(&st, activation + 2, 2);
+
+        st.wallet_mut()
+            .db_mut()
+            .transactionally_for_bulk_scan(|wdb| -> Result<(), SqliteClientError> {
+                assert!(!wdb.conn().is_autocommit());
+                wdb.put_blocks(&from_state_1, batch_1)?;
+                wdb.put_blocks(&from_state_2, batch_2)?;
+                let in_tx_blocks: i64 =
+                    wdb.conn()
+                        .query_row("SELECT count(*) FROM blocks", [], |row| row.get(0))?;
+                assert_eq!(in_tx_blocks, 4);
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(st.wallet().db().conn().is_autocommit());
+        assert_eq!(
+            st.wallet()
+                .block_fully_scanned()
+                .unwrap()
+                .map(|m| m.block_height()),
+            Some(activation + 3),
+        );
+        let heights: Vec<u32> = {
+            let mut stmt = st
+                .wallet()
+                .db()
+                .conn()
+                .prepare("SELECT height FROM blocks ORDER BY height")
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            heights,
+            vec![
+                u32::from(activation),
+                u32::from(activation + 1),
+                u32::from(activation + 2),
+                u32::from(activation + 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn transactionally_for_bulk_scan_rolls_back_and_skips_maintenance_on_err() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+
+        let activation = st.sapling_activation_height();
+        let total_blocks = (PRUNING_DEPTH + 5) as usize;
+        let mut tip = activation;
+        for _ in 0..total_blocks {
+            let (h, _) = st.generate_empty_block();
+            tip = h;
+        }
+
+        // Advance `block_fully_scanned` to `tip - 2` first so that seeded stale rows below
+        // `(tip - 2) - PRUNING_DEPTH` are already eligible for post-commit bulk prune if
+        // maintenance were mistakenly invoked after rollback.
+        st.scan_cached_blocks(activation, total_blocks - 2);
+        let base_scanned = tip - 2;
+        assert_eq!(
+            st.wallet()
+                .block_fully_scanned()
+                .unwrap()
+                .map(|m| m.block_height()),
+            Some(base_scanned),
+        );
+
+        let cutoff = base_scanned.saturating_sub(PRUNING_DEPTH);
+        let stale_height = u32::from(cutoff) - 1;
+        let keep_height = u32::from(cutoff);
+        let stale_count = (wallet::BULK_NULLIFIER_PRUNE_THRESHOLD as u32) + 10;
+        let keep_count = 20_u32;
+        seed_nullifier_backlog(
+            st.wallet_mut().conn_mut(),
+            stale_height,
+            stale_count,
+            keep_height,
+            keep_count,
+        );
+
+        let (from_state, batch) = scan_empty_cached_range(&st, tip - 1, 1);
+
+        let res: Result<(), SqliteClientError> = st
+            .wallet_mut()
+            .db_mut()
+            .transactionally_for_bulk_scan(|wdb| {
+                wdb.put_blocks(&from_state, batch)?;
+                assert_eq!(
+                    wdb.block_fully_scanned()?.map(|m| m.block_height()),
+                    Some(tip - 1),
+                );
+                Err(SqliteClientError::from(rusqlite::Error::InvalidQuery))
+            });
+        assert!(res.is_err());
+
+        assert!(st.wallet().db().conn().is_autocommit());
+        assert_eq!(
+            st.wallet()
+                .block_fully_scanned()
+                .unwrap()
+                .map(|m| m.block_height()),
+            Some(base_scanned),
+        );
+        let rolled_back_block_count: i64 = st
+            .wallet()
+            .db()
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM blocks WHERE height = ?1",
+                [u32::from(tip - 1)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rolled_back_block_count, 0);
+
+        let stale_remaining: i64 = st
+            .wallet()
+            .db()
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM nullifier_map WHERE block_height < ?1",
+                [u32::from(cutoff)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let total_remaining: i64 = st
+            .wallet()
+            .db()
+            .conn()
+            .query_row("SELECT count(*) FROM nullifier_map", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stale_remaining, i64::from(stale_count));
+        assert_eq!(total_remaining, i64::from(stale_count + keep_count));
+    }
+
+    #[test]
+    fn transactionally_for_bulk_scan_rolls_back_and_skips_maintenance_on_panic() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+
+        let activation = st.sapling_activation_height();
+        let total_blocks = (PRUNING_DEPTH + 5) as usize;
+        let mut tip = activation;
+        for _ in 0..total_blocks {
+            let (h, _) = st.generate_empty_block();
+            tip = h;
+        }
+
+        st.scan_cached_blocks(activation, total_blocks - 2);
+        let base_scanned = tip - 2;
+        assert_eq!(
+            st.wallet()
+                .block_fully_scanned()
+                .unwrap()
+                .map(|m| m.block_height()),
+            Some(base_scanned),
+        );
+
+        let cutoff = base_scanned.saturating_sub(PRUNING_DEPTH);
+        let stale_height = u32::from(cutoff) - 1;
+        let keep_height = u32::from(cutoff);
+        let stale_count = (wallet::BULK_NULLIFIER_PRUNE_THRESHOLD as u32) + 10;
+        let keep_count = 20_u32;
+        seed_nullifier_backlog(
+            st.wallet_mut().conn_mut(),
+            stale_height,
+            stale_count,
+            keep_height,
+            keep_count,
+        );
+
+        let (from_state, batch) = scan_empty_cached_range(&st, tip - 1, 1);
+
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<(), SqliteClientError> = st
+                .wallet_mut()
+                .db_mut()
+                .transactionally_for_bulk_scan(|wdb| {
+                    wdb.put_blocks(&from_state, batch)?;
+                    assert_eq!(
+                        wdb.block_fully_scanned()?.map(|m| m.block_height()),
+                        Some(tip - 1),
+                    );
+                    panic!("simulated panic during bulk scan");
+                });
+        }));
+        assert!(unwind.is_err());
+
+        assert!(st.wallet().db().conn().is_autocommit());
+        assert_eq!(
+            st.wallet()
+                .block_fully_scanned()
+                .unwrap()
+                .map(|m| m.block_height()),
+            Some(base_scanned),
+        );
+        let rolled_back_block_count: i64 = st
+            .wallet()
+            .db()
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM blocks WHERE height = ?1",
+                [u32::from(tip - 1)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rolled_back_block_count, 0);
+
+        let stale_remaining: i64 = st
+            .wallet()
+            .db()
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM nullifier_map WHERE block_height < ?1",
+                [u32::from(cutoff)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let total_remaining: i64 = st
+            .wallet()
+            .db()
+            .conn()
+            .query_row("SELECT count(*) FROM nullifier_map", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stale_remaining, i64::from(stale_count));
+        assert_eq!(total_remaining, i64::from(stale_count + keep_count));
+    }
+
+    #[test]
+    fn transactionally_for_bulk_scan_errors_before_callback_when_tx_active() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+
+        st.wallet().db().conn().execute_batch("BEGIN").unwrap();
+        assert!(!st.wallet().db().conn().is_autocommit());
+
+        let mut callback_ran = false;
+        let res: Result<(), rusqlite::Error> =
+            st.wallet_mut().db_mut().transactionally_for_bulk_scan(|_| {
+                callback_ran = true;
+                Ok(())
+            });
+        assert!(res.is_err());
+        assert!(
+            !callback_ran,
+            "callback must not execute when a transaction is already active"
+        );
+
+        st.wallet().db().conn().execute_batch("ROLLBACK").unwrap();
+        assert!(st.wallet().db().conn().is_autocommit());
+    }
+
+    #[test]
+    fn transactionally_for_bulk_scan_runs_deferred_bulk_prune_post_commit() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+
+        let activation = st.sapling_activation_height();
+        let total_blocks = (PRUNING_DEPTH + 5) as usize;
+        let mut tip = activation;
+        for _ in 0..total_blocks {
+            let (h, _) = st.generate_empty_block();
+            tip = h;
+        }
+
+        // Scan everything after the first two blocks, leaving a 2-block historic gap.
+        st.scan_cached_blocks(activation + 2, total_blocks - 2);
+        assert!(st.wallet().block_fully_scanned().unwrap().is_none());
+
+        let cutoff = tip.saturating_sub(PRUNING_DEPTH);
+        let stale_height = u32::from(cutoff) - 1;
+        let keep_height = u32::from(cutoff);
+        let stale_count = (wallet::BULK_NULLIFIER_PRUNE_THRESHOLD as u32) + 10;
+        let keep_count = 20_u32;
+        seed_nullifier_backlog(
+            st.wallet_mut().conn_mut(),
+            stale_height,
+            stale_count,
+            keep_height,
+            keep_count,
+        );
+
+        let (from_state_1, batch_1) = scan_empty_cached_range(&st, activation, 1);
+        let (from_state_2, batch_2) = scan_empty_cached_range(&st, activation + 1, 1);
+
+        st.wallet_mut()
+            .db_mut()
+            .transactionally_for_bulk_scan(|wdb| -> Result<(), SqliteClientError> {
+                wdb.put_blocks(&from_state_1, batch_1)?;
+                wdb.put_blocks(&from_state_2, batch_2)?;
+                // Verify pruning was deferred out of the scan transaction.
+                let stale_in_tx: i64 = wdb.conn().query_row(
+                    "SELECT count(*) FROM nullifier_map WHERE block_height < ?1",
+                    [u32::from(cutoff)],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(stale_in_tx, i64::from(stale_count));
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(st.wallet().db().conn().is_autocommit());
+        assert_eq!(
+            st.wallet()
+                .block_fully_scanned()
+                .unwrap()
+                .map(|m| m.block_height()),
+            Some(tip),
+        );
+
+        let conn = st.wallet().db().conn();
+        let stale_remaining: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM nullifier_map WHERE block_height < ?1",
+                [u32::from(cutoff)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let total_remaining: i64 = conn
+            .query_row("SELECT count(*) FROM nullifier_map", [], |row| row.get(0))
+            .unwrap();
+        let fk_enabled: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stale_remaining, 0);
+        assert_eq!(total_remaining, i64::from(keep_count));
+        assert_eq!(fk_enabled, 1);
+    }
+
+    #[test]
+    fn transactionally_for_bulk_scan_skips_maintenance_when_put_blocks_not_called() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+
+        let activation = st.sapling_activation_height();
+        let total_blocks = (PRUNING_DEPTH + 5) as usize;
+        let mut tip = activation;
+        for _ in 0..total_blocks {
+            let (h, _) = st.generate_empty_block();
+            tip = h;
+        }
+        st.scan_cached_blocks(activation, total_blocks);
+        assert_eq!(
+            st.wallet()
+                .block_fully_scanned()
+                .unwrap()
+                .map(|m| m.block_height()),
+            Some(tip),
+        );
+
+        let cutoff = tip.saturating_sub(PRUNING_DEPTH);
+        let stale_height = u32::from(cutoff) - 1;
+        let keep_height = u32::from(cutoff);
+        let stale_count = (wallet::BULK_NULLIFIER_PRUNE_THRESHOLD as u32) + 10;
+        let keep_count = 20_u32;
+        seed_nullifier_backlog(
+            st.wallet_mut().conn_mut(),
+            stale_height,
+            stale_count,
+            keep_height,
+            keep_count,
+        );
+
+        // Callback commits without calling `put_blocks`: post-commit maintenance must not run.
+        st.wallet_mut()
+            .db_mut()
+            .transactionally_for_bulk_scan(|wdb| -> Result<(), SqliteClientError> {
+                let _: i64 = wdb.conn().query_row("SELECT 1", [], |row| row.get(0))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let stale_remaining: i64 = st
+            .wallet()
+            .db()
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM nullifier_map WHERE block_height < ?1",
+                [u32::from(cutoff)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale_remaining, i64::from(stale_count));
     }
 }
