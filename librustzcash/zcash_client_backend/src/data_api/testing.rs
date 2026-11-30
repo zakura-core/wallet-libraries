@@ -1852,7 +1852,7 @@ impl<Cache, DbT: WalletRead + Reset> TestState<Cache, DbT, LocalNetwork> {
     //    pub fn reset_latest_cached_block(&mut self) {
     //        self.cache
     //            .block_source()
-    //            .with_blocks::<_, Infallible>(None, None, |block: CompactBlock| {
+    //            .with_blocks::<_, Infallible>(None, None, |block: &CompactBlock| {
     //                let chain_metadata = block.chain_metadata.unwrap();
     //                self.latest_cached_block = Some(CachedBlock::at(
     //                    BlockHash::from_slice(block.hash.as_slice()),

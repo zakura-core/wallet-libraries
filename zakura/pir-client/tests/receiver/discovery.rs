@@ -152,7 +152,7 @@ fn cached(
     let mut block = None;
     st.cache()
         .with_blocks::<_, ()>(Some(height), Some(1), |cb| {
-            block = Some(cb);
+            block = Some(cb.clone());
             Ok(())
         })
         .unwrap();

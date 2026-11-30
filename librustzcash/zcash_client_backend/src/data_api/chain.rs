@@ -235,7 +235,7 @@ pub trait BlockSource {
         with_block: F,
     ) -> Result<(), error::Error<WalletErrT, Self::Error>>
     where
-        F: FnMut(CompactBlock) -> Result<(), error::Error<WalletErrT, Self::Error>>;
+        F: FnMut(&CompactBlock) -> Result<(), error::Error<WalletErrT, Self::Error>>;
 }
 
 /// `BlockCache` is a trait that extends `BlockSource` and defines methods for managing
@@ -267,7 +267,7 @@ pub trait BlockSource {
 /// #            _with_block: F,
 /// #        ) -> Result<(), error::Error<WalletErrT, Self::Error>>
 /// #        where
-/// #            F: FnMut(CompactBlock) -> Result<(), error::Error<WalletErrT, Self::Error>>,
+/// #            F: FnMut(&CompactBlock) -> Result<(), error::Error<WalletErrT, Self::Error>>,
 /// #        {
 /// #            Ok(())
 /// #        }
@@ -721,7 +721,7 @@ where
         Some(from_height),
         Some(limit),
         |block| {
-            blocks.push(DecryptedBlock::new(params, &block));
+            blocks.push(DecryptedBlock::new(params, block));
             runners.add_block(params, block).map_err(|e| e.into())
         },
     )?;
@@ -978,9 +978,9 @@ where
     let read = block_source.with_blocks::<_, StaleDecryption>(
         Some(from_height),
         Some(limit),
-        |block: CompactBlock| {
+        |block: &CompactBlock| {
             if decrypted_blocks.is_some_and(|decrypted| {
-                decrypted.get(scanned_blocks.len()) != Some(&DecryptedBlock::new(params, &block))
+                decrypted.get(scanned_blocks.len()) != Some(&DecryptedBlock::new(params, block))
             }) {
                 return Err(Error::Wallet(StaleDecryption));
             }
@@ -1047,7 +1047,7 @@ pub mod testing {
             _with_row: F,
         ) -> Result<(), Error<DbErrT, Infallible>>
         where
-            F: FnMut(CompactBlock) -> Result<(), Error<DbErrT, Infallible>>,
+            F: FnMut(&CompactBlock) -> Result<(), Error<DbErrT, Infallible>>,
         {
             Ok(())
         }

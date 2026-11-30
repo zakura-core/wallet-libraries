@@ -35,7 +35,7 @@ pub(crate) fn blockdb_with_blocks<F, DbErrT>(
     mut with_row: F,
 ) -> Result<(), Error<DbErrT, SqliteClientError>>
 where
-    F: FnMut(CompactBlock) -> Result<(), Error<DbErrT, SqliteClientError>>,
+    F: FnMut(&CompactBlock) -> Result<(), Error<DbErrT, SqliteClientError>>,
 {
     fn to_chain_error<D, E: Into<SqliteClientError>>(err: E) -> Error<D, SqliteClientError> {
         Error::BlockSource(err.into())
@@ -84,7 +84,7 @@ where
             ))));
         }
 
-        with_row(block)?;
+        with_row(&block)?;
     }
 
     if !from_height_found {
@@ -244,7 +244,7 @@ pub(crate) fn fsblockdb_with_blocks<F, DbErrT>(
     mut with_block: F,
 ) -> Result<(), Error<DbErrT, FsBlockDbError>>
 where
-    F: FnMut(CompactBlock) -> Result<(), Error<DbErrT, FsBlockDbError>>,
+    F: FnMut(&CompactBlock) -> Result<(), Error<DbErrT, FsBlockDbError>>,
 {
     fn to_chain_error<D, E: Into<FsBlockDbError>>(err: E) -> Error<D, FsBlockDbError> {
         Error::BlockSource(err.into())
@@ -312,7 +312,7 @@ where
             ))));
         }
 
-        with_block(block)?;
+        with_block(&block)?;
     }
 
     if !from_height_found {

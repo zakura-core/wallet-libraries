@@ -106,7 +106,7 @@ fn owned_ironwood_spend_captures_every_action_for_outgoing_recovery() {
 
     let scanned = scan_block_with_runners::<_, _, _, (), (), ()>(
         &network,
-        block,
+        &block,
         &scanning_keys,
         &nullifiers,
         Some(&BlockMetadata::from_parts(
@@ -159,7 +159,7 @@ fn owned_ironwood_spend_captures_every_action_for_outgoing_recovery() {
     });
     let mixed_scanned = scan_block_with_runners::<_, _, _, (), (), ()>(
         &network,
-        mixed_block,
+        &mixed_block,
         &scanning_keys,
         &nullifiers,
         Some(&BlockMetadata::from_parts(
@@ -262,7 +262,7 @@ fn wallet_owned_ironwood_outputs_are_not_outgoing_candidates() {
 
     let scanned = scan_block_with_runners::<_, _, _, (), (), ()>(
         &network,
-        block,
+        &block,
         &scanning_keys,
         &Nullifiers::new(vec![], vec![], vec![(account, owned_nf)]),
         Some(&BlockMetadata::from_parts(

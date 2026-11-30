@@ -87,7 +87,7 @@ impl BlockSource for Blocks {
         mut with_block: F,
     ) -> Result<(), ChainError<WalletErrT, Self::Error>>
     where
-        F: FnMut(CompactBlock) -> Result<(), ChainError<WalletErrT, Self::Error>>,
+        F: FnMut(&CompactBlock) -> Result<(), ChainError<WalletErrT, Self::Error>>,
     {
         let from = from_height.map_or(0, u32::from);
         let blocks: Vec<CompactBlock> = self
@@ -98,7 +98,7 @@ impl BlockSource for Blocks {
             .take(limit.unwrap_or(usize::MAX))
             .map(|(_, block)| block.clone())
             .collect();
-        for block in blocks {
+        for block in &blocks {
             with_block(block)?;
         }
         Ok(())

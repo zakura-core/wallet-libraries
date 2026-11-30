@@ -8,6 +8,15 @@ and this library adheres to Rust's notion of
 ## [Unreleased]
 
 ### Changed
+- `data_api::chain::BlockSource::with_blocks` now passes `&CompactBlock` by
+  reference (`FnMut(&CompactBlock)`) instead of moving `CompactBlock` by value.
+  - **Implementers:** update the callback bound to `FnMut(&CompactBlock)` and
+    pass `&block`.
+  - **Callers:** closures that retain or move the block (for example into a
+    `Vec<CompactBlock>` or `scanning::scan_block`) must now call `block.clone()`.
+    A closure bound to a local variable before being passed to `with_blocks` may
+    need an explicit `|block: &CompactBlock|` annotation to satisfy the
+    higher-ranked trait bound.
 - The `shardtree` dependency is now the `zcashlabs-shardtree` package, at
   `0.7.2`. `shardtree::error::ShardTreeError` appears in this crate's public
   API, so a consumer must take its `shardtree` dependency from the same
