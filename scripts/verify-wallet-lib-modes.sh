@@ -94,6 +94,17 @@ check_mode lrz "^(zakura|zcashlabs)-" \
 check_mode zakura "$forbidden" \
   "a crates.io original entered the Zakura build:"
 
+check_mode zakura-core "$forbidden" \
+  "a crates.io original entered the Zakura core build:"
+
+# zakura-core leaves out the lightwalletd gRPC client.
+if cargo tree --manifest-path "$repo_root/Cargo.toml" \
+  --package "$facade" --no-default-features --features zakura-core \
+  --edges normal,build --prefix none --locked | grep -Eq "^tonic v"; then
+  echo "tonic entered the zakura-core build" >&2
+  exit 1
+fi
+
 # `cargo tree` reports the active build graph, but Cargo #10801 can retain
 # disabled weak dependencies in a downstream lockfile and metadata. Exercise
 # the facade from outside this workspace in the two real consumer shapes.
