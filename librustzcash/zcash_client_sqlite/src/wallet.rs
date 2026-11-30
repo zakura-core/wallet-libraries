@@ -6313,9 +6313,11 @@ pub(crate) fn query_nullifier_map<N: AsRef<[u8]>>(
 pub(crate) const BULK_NULLIFIER_PRUNE_THRESHOLD: i64 = 10_000;
 
 /// Returns `true` when `nullifier_map` has more than [`BULK_NULLIFIER_PRUNE_THRESHOLD`]
-/// stale rows (`block_height < cutoff`) and at most [`BULK_NULLIFIER_PRUNE_THRESHOLD`]
-/// surviving rows (`block_height >= cutoff`), keeping the in-memory copy-and-reinsert
-/// bounded while letting SQLite's `OP_Clear` truncate reclaim large stale backlogs.
+/// stale rows (`block_height < cutoff`), at most [`BULK_NULLIFIER_PRUNE_THRESHOLD`]
+/// surviving `nullifier_map` rows (`block_height >= cutoff`), and at most
+/// [`BULK_NULLIFIER_PRUNE_THRESHOLD`] surviving `tx_locator_map` rows
+/// (`block_height >= cutoff`), keeping both in-memory copy-and-reinsert buffers bounded
+/// while letting SQLite's `OP_Clear` truncate reclaim large stale backlogs.
 fn should_bulk_truncate_nullifier_map(
     conn: &rusqlite::Connection,
     cutoff: u32,
@@ -6355,7 +6357,26 @@ fn should_bulk_truncate_nullifier_map(
             ],
             |row| row.get(0),
         )?;
-    Ok(keep_probe <= BULK_NULLIFIER_PRUNE_THRESHOLD)
+    if keep_probe > BULK_NULLIFIER_PRUNE_THRESHOLD {
+        return Ok(false);
+    }
+
+    let keep_txl_probe: i64 = conn
+        .prepare_cached(
+            "SELECT count(*) FROM (
+                SELECT 1 FROM tx_locator_map
+                WHERE block_height >= :block_height
+                LIMIT :limit
+            )",
+        )?
+        .query_row(
+            named_params![
+                ":block_height": cutoff,
+                ":limit": probe_limit,
+            ],
+            |row| row.get(0),
+        )?;
+    Ok(keep_txl_probe <= BULK_NULLIFIER_PRUNE_THRESHOLD)
 }
 
 pub(crate) fn prune_nullifier_map(
@@ -9676,6 +9697,67 @@ mod tests {
             .query_row("SELECT count(*) FROM nullifier_map", [], |row| row.get(0))
             .unwrap();
         assert_eq!(remaining_after_inline, i64::from(many_keep_count));
+
+        // When surviving `tx_locator_map` rows exceed `BULK_NULLIFIER_PRUNE_THRESHOLD` even
+        // with zero surviving `nullifier_map` rows (e.g. transactions with empty nullifier
+        // lists above cutoff), copy-and-truncate must also be skipped so `keep_txl` stays
+        // bounded, and `prune_nullifier_map(..., defer_bulk = true)` must delete inline.
+        conn.execute("DELETE FROM nullifier_map", []).unwrap();
+        conn.execute("DELETE FROM tx_locator_map", []).unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            {
+                let mut ins_txl = tx
+                    .prepare(
+                        "INSERT INTO tx_locator_map (block_height, tx_index, txid)
+                         VALUES (?1, ?2, ?3)",
+                    )
+                    .unwrap();
+                let mut ins_nf = tx
+                    .prepare(
+                        "INSERT INTO nullifier_map (spend_pool, nf, block_height, tx_index)
+                         VALUES (?1, ?2, ?3, ?4)",
+                    )
+                    .unwrap();
+                for idx in 0..many_stale_count {
+                    let mut bytes = [0u8; 32];
+                    bytes[..4].copy_from_slice(&idx.to_le_bytes());
+                    bytes[4] = 5;
+                    ins_txl
+                        .execute(rusqlite::params![stale_height, idx, &bytes[..]])
+                        .unwrap();
+                    ins_nf
+                        .execute(rusqlite::params![2_i64, &bytes[..], stale_height, idx])
+                        .unwrap();
+                }
+                for idx in 0..many_keep_count {
+                    let mut bytes = [0u8; 32];
+                    bytes[..4].copy_from_slice(&idx.to_le_bytes());
+                    bytes[4] = 6;
+                    ins_txl
+                        .execute(rusqlite::params![keep_height, idx, &bytes[..]])
+                        .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        assert!(
+            !super::bulk_prune_nullifier_map_truncate(conn, &params, pruning_depth).unwrap(),
+            "bulk truncate must skip copy-and-reinsert when surviving tx_locator_map rows exceed threshold"
+        );
+        {
+            let tx = conn.transaction().unwrap();
+            super::prune_nullifier_map(&tx, cutoff, true).unwrap();
+            tx.commit().unwrap();
+        }
+        let remaining_nf_after_txl_cap: i64 = conn
+            .query_row("SELECT count(*) FROM nullifier_map", [], |row| row.get(0))
+            .unwrap();
+        let remaining_txl_after_txl_cap: i64 = conn
+            .query_row("SELECT count(*) FROM tx_locator_map", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining_nf_after_txl_cap, 0);
+        assert_eq!(remaining_txl_after_txl_cap, i64::from(many_keep_count));
     }
 
     #[test]
