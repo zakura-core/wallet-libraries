@@ -781,10 +781,11 @@ where
         // Create subtrees from the note commitments in parallel using an adaptive per-pool
         // chunk size, then merge chunks per half-shard (`SHARD_HEIGHT - 1`) in memory so
         // Rayon hashing parallelism does not multiply serial `ShardTree::insert_tree` calls.
-        let needs_parallel_chunks = sapling_commitments.len() > 64 || {
+        let needs_parallel_chunks = sapling_commitments.len() >= MIN_PARALLEL_COMMITMENTS || {
             #[cfg(feature = "orchard")]
             {
-                orchard_commitments.len() > 64 || ironwood_commitments.len() > 64
+                orchard_commitments.len() >= MIN_PARALLEL_COMMITMENTS
+                    || ironwood_commitments.len() >= MIN_PARALLEL_COMMITMENTS
             }
             #[cfg(not(feature = "orchard"))]
             {
@@ -1681,6 +1682,13 @@ pub fn build_subtrees<H, const SHARD_HEIGHT: u8>(
 where
     H: Clone + PartialEq + Hashable + Send + Sync,
 {
+    if commitments.len() > chunk_size {
+        // Warm any one-time lazy hash-domain / empty-root tables (e.g. Orchard's
+        // spin-locked `OnceTable`) on the calling thread before Rayon workers enter
+        // `LocatedTree::from_iter` concurrently, avoiding a cold-start spin stampede.
+        let _ = H::empty_root(Level::from(1));
+    }
+
     commitments
         .par_chunks_mut(chunk_size)
         .enumerate()
@@ -1698,12 +1706,23 @@ where
         .collect()
 }
 
+/// Minimum commitment count before splitting subtree hashing across Rayon workers.
+///
+/// Below this threshold (~10–15 ms of hashing on one core), waking the Rayon pool
+/// costs more in thread-pool wakeup, post-barrier spin, and heterogeneous-core
+/// scheduling migration than parallelizing saves.
+const MIN_PARALLEL_COMMITMENTS: usize = 512;
+
 /// Computes the Rayon chunk size for parallel note-commitment subtree hashing.
 ///
-/// Targets roughly one chunk per worker clamped to `[64, 1024]`, keeping small pools parallel
-/// across cores without paying excess chunk-boundary merge cost on tiny batches.
+/// Keeps small batches (`< MIN_PARALLEL_COMMITMENTS`) inline as a single chunk on
+/// the calling thread; above that threshold targets roughly one chunk per worker
+/// clamped to `[128, 1024]`.
 pub(crate) fn subtree_chunk_size(len: usize, threads: usize) -> usize {
-    len.div_ceil(threads.max(1)).clamp(64, 1024)
+    if len < MIN_PARALLEL_COMMITMENTS {
+        return len.max(1);
+    }
+    len.div_ceil(threads.max(1)).clamp(128, 1024)
 }
 
 /// Merges parallel-hashed chunk subtrees in memory so each touched half-shard (`SHARD_HEIGHT - 1`)

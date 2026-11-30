@@ -488,13 +488,18 @@ fn an_empty_pool_prunes_checkpoints_added_for_other_pools() {
 
 #[test]
 fn subtree_chunk_size_scales_and_clamps() {
-    assert_eq!(subtree_chunk_size(0, 8), 64);
-    assert_eq!(subtree_chunk_size(1, 8), 64);
+    // Small batches below `MIN_PARALLEL_COMMITMENTS` (512) stay single-chunk inline.
+    assert_eq!(subtree_chunk_size(0, 8), 1);
+    assert_eq!(subtree_chunk_size(1, 8), 1);
     assert_eq!(subtree_chunk_size(64, 8), 64);
-    assert_eq!(subtree_chunk_size(65, 8), 64);
-    assert_eq!(subtree_chunk_size(512, 8), 64);
-    assert_eq!(subtree_chunk_size(513, 8), 65);
-    assert_eq!(subtree_chunk_size(1000, 8), 125);
+    assert_eq!(subtree_chunk_size(400, 8), 400);
+    assert_eq!(subtree_chunk_size(511, 8), 511);
+
+    // At or above 512 commitments, target ~1 chunk per worker clamped to [128, 1024].
+    assert_eq!(subtree_chunk_size(512, 8), 128);
+    assert_eq!(subtree_chunk_size(1000, 8), 128);
+    assert_eq!(subtree_chunk_size(1025, 8), 129);
+    assert_eq!(subtree_chunk_size(4000, 8), 500);
     assert_eq!(subtree_chunk_size(1000, 1), 1000);
     assert_eq!(subtree_chunk_size(1000, 0), 1000);
     assert_eq!(subtree_chunk_size(10_000, 8), 1024);
