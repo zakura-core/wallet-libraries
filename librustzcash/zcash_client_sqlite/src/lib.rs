@@ -335,6 +335,7 @@ pub struct WalletDb<C, P, CL, R> {
     #[cfg(feature = "transparent-inputs")]
     gap_limits: GapLimits,
     defer_bulk_nullifier_prune: bool,
+    pending_wal_truncate: bool,
 }
 
 /// Explicit disclosure modes for every lane supported by a wallet handle.
@@ -572,6 +573,7 @@ impl<P, CL, R> WalletDb<rusqlite::Connection, P, CL, R> {
                 #[cfg(feature = "transparent-inputs")]
                 gap_limits: GapLimits::default(),
                 defer_bulk_nullifier_prune: false,
+                pending_wal_truncate: false,
             })
         })
     }
@@ -794,6 +796,7 @@ impl<C: Borrow<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             #[cfg(feature = "transparent-inputs")]
             gap_limits: GapLimits::default(),
             defer_bulk_nullifier_prune: false,
+            pending_wal_truncate: false,
         }
     }
 }
@@ -853,6 +856,7 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
                 #[cfg(feature = "transparent-inputs")]
                 gap_limits: self.gap_limits,
                 defer_bulk_nullifier_prune: false,
+                pending_wal_truncate: false,
             };
             f(&wdb)
         };
@@ -899,6 +903,7 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             #[cfg(feature = "transparent-inputs")]
             gap_limits: self.gap_limits,
             defer_bulk_nullifier_prune: false,
+            pending_wal_truncate: false,
         };
         let result = f(&mut wdb)?;
         tx.commit()?;
@@ -971,6 +976,7 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             #[cfg(feature = "transparent-inputs")]
             gap_limits: self.gap_limits,
             defer_bulk_nullifier_prune: false,
+            pending_wal_truncate: false,
         };
         // Both handles hold shared references to the same transaction, so aliasing is fine.
         let ext = ExtensionTransaction { conn: &tx };
@@ -3017,6 +3023,164 @@ where
     }
 }
 
+/// Runs `PRAGMA wal_checkpoint(TRUNCATE)` and returns `Ok(true)` if the checkpoint completed
+/// without being blocked (`busy == 0`), or `Ok(false)` if a concurrent connection blocked it.
+fn checkpoint_wal_truncate(conn: &rusqlite::Connection) -> Result<bool, rusqlite::Error> {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .map(|busy| busy == 0)
+}
+
+struct RestoreBusyTimeout<'a> {
+    conn: &'a mut rusqlite::Connection,
+    prev_timeout_ms: Option<u64>,
+}
+
+impl Drop for RestoreBusyTimeout<'_> {
+    fn drop(&mut self) {
+        if let Some(ms) = self.prev_timeout_ms {
+            let _ = self.conn.busy_timeout(std::time::Duration::from_millis(ms));
+        }
+    }
+}
+
+fn cap_busy_timeout_100ms(conn: &mut rusqlite::Connection) -> RestoreBusyTimeout<'_> {
+    let prev_timeout_ms: Option<u64> = conn
+        .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+        .ok()
+        .and_then(|ms| u64::try_from(ms).ok())
+        .filter(|&ms| ms > 100);
+    if prev_timeout_ms.is_some() {
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(100));
+    }
+    RestoreBusyTimeout {
+        conn,
+        prev_timeout_ms,
+    }
+}
+
+/// Runs `PRAGMA wal_checkpoint(TRUNCATE)` under a bounded 100 ms `busy_timeout` cap.
+/// Returns `true` if the checkpoint completed (`busy == 0`), or `false` if blocked/failed.
+fn try_wal_checkpoint_truncate_bounded(conn: &mut rusqlite::Connection) -> bool {
+    let guard = cap_busy_timeout_100ms(conn);
+    match checkpoint_wal_truncate(guard.conn) {
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::debug!("Deferred WAL checkpoint still blocked by concurrent reader");
+            false
+        }
+        Err(err) => {
+            tracing::warn!(?err, "Deferred WAL checkpoint failed");
+            false
+        }
+    }
+}
+
+/// Reclaims SQLite freelist pages in bounded 2,000-page (~8 MiB at 4 KiB pages) chunks,
+/// checkpointing and truncating the WAL before each chunk (and once after the final chunk)
+/// to bound `-wal` growth when reclaiming a large post-restore `nullifier_map`.
+///
+/// Stops immediately if `PRAGMA wal_checkpoint(TRUNCATE)` reports `busy != 0` or errors,
+/// leaving remaining freelist pages for a subsequent `put_blocks` call rather than piling
+/// uncheckpointable vacuum chunks onto `-wal`.
+///
+/// Returns `true` if a final WAL truncation after vacuuming was blocked or failed and should
+/// be retried on a subsequent `put_blocks` even if `freelist_count` has fallen at or below
+/// `1024`.
+fn drain_freelist_chunked(conn: &mut rusqlite::Connection, initial_freelist_pages: i64) -> bool {
+    let guard = cap_busy_timeout_100ms(conn);
+    let mut remaining = initial_freelist_pages;
+    let mut needs_final_checkpoint = false;
+    while remaining > 0 {
+        needs_final_checkpoint = false;
+        match checkpoint_wal_truncate(guard.conn) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(
+                    remaining_freelist_pages = remaining,
+                    "WAL checkpoint blocked by concurrent reader; deferring incremental vacuum"
+                );
+                break;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    remaining_freelist_pages = remaining,
+                    "WAL checkpoint failed; deferring incremental vacuum"
+                );
+                break;
+            }
+        }
+
+        let vac_res = guard
+            .conn
+            .prepare("PRAGMA incremental_vacuum(2000)")
+            .and_then(|mut stmt| {
+                let mut rows = stmt.query([])?;
+                while rows.next()?.is_some() {}
+                Ok(())
+            });
+        if let Err(err) = vac_res {
+            tracing::warn!(
+                ?err,
+                remaining_freelist_pages = remaining,
+                "Incremental vacuum chunk failed; stopping freelist drain"
+            );
+            break;
+        }
+        needs_final_checkpoint = true;
+
+        let next_remaining: i64 = match guard
+            .conn
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+        {
+            Ok(count) => count,
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    remaining_freelist_pages = remaining,
+                    "Failed to query freelist_count after incremental vacuum; stopping drain"
+                );
+                break;
+            }
+        };
+        if next_remaining >= remaining {
+            tracing::debug!(
+                remaining_freelist_pages = remaining,
+                next_remaining_freelist_pages = next_remaining,
+                "Incremental vacuum made no freelist progress; stopping drain"
+            );
+            break;
+        }
+        remaining = next_remaining;
+    }
+
+    let mut wal_truncate_pending = false;
+    if needs_final_checkpoint {
+        match checkpoint_wal_truncate(guard.conn) {
+            Ok(true) => {}
+            Ok(false) => {
+                wal_truncate_pending = true;
+                tracing::debug!(
+                    remaining_freelist_pages = remaining,
+                    "Final WAL checkpoint blocked by concurrent reader after incremental vacuum"
+                );
+            }
+            Err(err) => {
+                wal_truncate_pending = true;
+                tracing::warn!(
+                    ?err,
+                    remaining_freelist_pages = remaining,
+                    "Final WAL checkpoint failed after incremental vacuum"
+                );
+            }
+        }
+    }
+    drop(guard);
+    wal_truncate_pending
+}
+
 impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
     for WalletDb<C, P, CL, R>
 {
@@ -3169,41 +3333,10 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
                 .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
                 .unwrap_or(0);
             if auto_vacuum == 2 {
-                if let Ok(mut stmt) = conn.prepare("PRAGMA incremental_vacuum") {
-                    if let Ok(mut rows) = stmt.query([]) {
-                        while let Ok(Some(_)) = rows.next() {}
-                    }
-                }
-                // Temporarily cap `busy_timeout` to 100 ms around `wal_checkpoint(TRUNCATE)`
-                // so reclaiming WAL space never blocks a concurrent reader holding a snapshot.
-                struct RestoreBusyTimeout<'a> {
-                    conn: &'a mut rusqlite::Connection,
-                    prev_timeout_ms: Option<u64>,
-                }
-
-                impl Drop for RestoreBusyTimeout<'_> {
-                    fn drop(&mut self) {
-                        if let Some(ms) = self.prev_timeout_ms {
-                            let _ = self.conn.busy_timeout(std::time::Duration::from_millis(ms));
-                        }
-                    }
-                }
-
-                let prev_timeout_ms: Option<u64> = conn
-                    .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
-                    .ok()
-                    .and_then(|ms| u64::try_from(ms).ok())
-                    .filter(|&ms| ms > 100);
-                if prev_timeout_ms.is_some() {
-                    let _ = conn.busy_timeout(std::time::Duration::from_millis(100));
-                }
-                let guard = RestoreBusyTimeout {
-                    conn,
-                    prev_timeout_ms,
-                };
-                let _ = guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-                drop(guard);
+                self.pending_wal_truncate = drain_freelist_chunked(conn, freelist_pages);
             }
+        } else if self.pending_wal_truncate && try_wal_checkpoint_truncate_bounded(conn) {
+            self.pending_wal_truncate = false;
         }
         Ok(())
     }
@@ -7133,5 +7266,236 @@ mod tests {
             )
             .unwrap();
         account_rowid
+    }
+}
+
+#[cfg(test)]
+mod chunked_vacuum_tests {
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use super::{checkpoint_wal_truncate, drain_freelist_chunked};
+
+    fn wal_file_len(db_path: &Path) -> u64 {
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        std::fs::metadata(wal_os).map(|m| m.len()).unwrap_or(0)
+    }
+
+    fn setup_populated_freelist_db(
+        db_path: &Path,
+        rows: i64,
+        busy_timeout_ms: u64,
+    ) -> (rusqlite::Connection, i64) {
+        let mut conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.busy_timeout(Duration::from_millis(busy_timeout_ms))
+            .unwrap();
+        conn.execute_batch(
+            "PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA journal_mode = WAL;
+             CREATE TABLE blob_pad (id INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            let payload = vec![0x5au8; 3800];
+            for i in 0..rows {
+                tx.execute(
+                    "INSERT INTO blob_pad (id, data) VALUES (?1, ?2)",
+                    (i, &payload),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        // Flush and truncate the initial bulk-insert WAL before deleting so `-wal`
+        // reflects only the post-delete / vacuum traffic.
+        assert!(checkpoint_wal_truncate(&conn).unwrap());
+        conn.execute("DELETE FROM blob_pad", []).unwrap();
+        let before: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        (conn, before)
+    }
+
+    #[test]
+    fn drain_freelist_chunked_reclaims_large_freelist_and_restores_busy_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("chunked_vac.sqlite");
+        let (mut conn, before) = setup_populated_freelist_db(&db_path, 5000, 5000);
+        assert!(before > 4000, "expected >4000 freelist pages, got {before}");
+        let db_size_before = std::fs::metadata(&db_path).unwrap().len();
+
+        drain_freelist_chunked(&mut conn, before);
+
+        let after: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after, 0, "expected freelist to drain to 0, got {after}");
+        assert_eq!(
+            wal_file_len(&db_path),
+            0,
+            "expected -wal to be truncated to 0 bytes after drain"
+        );
+        let db_size_after = std::fs::metadata(&db_path).unwrap().len();
+        assert!(
+            db_size_after < db_size_before / 2,
+            "expected db file to shrink significantly (before={db_size_before}, after={db_size_after})"
+        );
+
+        let timeout_ms: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout_ms, 5000);
+    }
+
+    #[test]
+    fn drain_freelist_chunked_stops_promptly_when_reader_blocks_checkpoint_and_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("chunked_vac_blocked.sqlite");
+        let (mut conn, before) = setup_populated_freelist_db(&db_path, 5000, 5000);
+        assert!(before > 4000, "expected >4000 freelist pages, got {before}");
+        let wal_before = wal_file_len(&db_path);
+        assert!(
+            wal_before < 4 * 1024 * 1024,
+            "expected pre-drain -wal < 4 MiB, got {wal_before}"
+        );
+
+        // Hold an active WAL read snapshot on a second connection so
+        // `PRAGMA wal_checkpoint(TRUNCATE)` reports `busy != 0`.
+        let reader = rusqlite::Connection::open(&db_path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM blob_pad;")
+            .unwrap();
+
+        let started = Instant::now();
+        drain_freelist_chunked(&mut conn, before);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected blocked drain to stop promptly, took {elapsed:?}"
+        );
+
+        let after_blocked: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            after_blocked > 1024,
+            "expected blocked drain to leave freelist > 1024 for retry, got {after_blocked}"
+        );
+        assert_eq!(
+            after_blocked, before,
+            "expected zero vacuum chunks to run while checkpoint is blocked"
+        );
+        let wal_blocked = wal_file_len(&db_path);
+        assert!(
+            wal_blocked < 4 * 1024 * 1024,
+            "expected -wal to remain small (< 4 MiB) while blocked, got {wal_blocked}"
+        );
+        assert_eq!(
+            wal_blocked, wal_before,
+            "expected no extra vacuum frames piled onto -wal while blocked"
+        );
+
+        let timeout_ms: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout_ms, 5000);
+
+        // Release the reader snapshot and verify the next drain finishes cleanly.
+        reader.execute_batch("COMMIT;").unwrap();
+        drop(reader);
+
+        drain_freelist_chunked(&mut conn, after_blocked);
+
+        let after_resumed: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            after_resumed, 0,
+            "expected freelist to drain to 0 once reader releases, got {after_resumed}"
+        );
+        assert_eq!(
+            wal_file_len(&db_path),
+            0,
+            "expected -wal to be truncated to 0 bytes after resumed drain"
+        );
+
+        let timeout_ms: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout_ms, 5000);
+    }
+
+    #[test]
+    fn drain_freelist_chunked_preserves_short_busy_timeouts() {
+        for initial_ms in [0u64, 50, 100] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join(format!("chunked_vac_{initial_ms}.sqlite"));
+            let (mut conn, before) = setup_populated_freelist_db(&db_path, 200, initial_ms);
+            assert!(before > 0);
+
+            drain_freelist_chunked(&mut conn, before);
+
+            let after: i64 = conn
+                .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(after, 0);
+
+            let timeout_ms: i64 = conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                timeout_ms, initial_ms as i64,
+                "expected busy_timeout {initial_ms}ms to be preserved unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_wal_truncate_retries_independently_of_freelist_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("deferred_wal_truncate.sqlite");
+        let (mut conn, before) = setup_populated_freelist_db(&db_path, 200, 5000);
+        assert!(before > 0);
+
+        // Drain the freelist to 0 (no reader blocking).
+        assert!(!drain_freelist_chunked(&mut conn, before));
+        assert_eq!(wal_file_len(&db_path), 0);
+
+        // Create WAL content while freelist_count is 0 and hold a reader snapshot so
+        // `try_wal_checkpoint_truncate_bounded` reports `false` (still pending).
+        conn.execute(
+            "INSERT INTO blob_pad (data) VALUES (?1)",
+            [vec![0x7au8; 8192]],
+        )
+        .unwrap();
+        assert!(wal_file_len(&db_path) > 0);
+
+        let reader = rusqlite::Connection::open(&db_path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM blob_pad;")
+            .unwrap();
+        assert!(
+            !super::try_wal_checkpoint_truncate_bounded(&mut conn),
+            "expected blocked deferred WAL truncate to stay pending"
+        );
+        let timeout_ms: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout_ms, 5000);
+
+        // Once the reader releases its snapshot, retrying truncates -wal to 0 even with freelist == 0.
+        reader.execute_batch("COMMIT;").unwrap();
+        drop(reader);
+        assert!(
+            super::try_wal_checkpoint_truncate_bounded(&mut conn),
+            "expected deferred WAL truncate to succeed once reader releases"
+        );
+        assert_eq!(wal_file_len(&db_path), 0);
+        let timeout_ms: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout_ms, 5000);
     }
 }
