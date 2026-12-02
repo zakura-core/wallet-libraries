@@ -2,13 +2,14 @@
 
 use rusqlite::{self, OptionalExtension, named_params};
 use std::{
-    collections::BTreeSet,
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     error, fmt,
     io::{self, Cursor},
     marker::PhantomData,
     num::NonZeroU32,
     ops::Range,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use incrementalmerkletree::{Address, Hashable, Level, Position, Retention};
@@ -66,6 +67,18 @@ pub enum Error {
         /// The index range of subtree roots already present in the database.
         existing_range: Range<u64>,
     },
+    /// Raised when a cached commitment-tree scope is entered while another cached scope is
+    /// already active for the same database connection and table prefix.
+    OverlappingBatchScope {
+        /// The commitment-tree table prefix (e.g. `"sapling"`, `"orchard"`, `"ironwood"`).
+        table_prefix: &'static str,
+    },
+    /// Raised when attempting to flush a batch cache after a previous flush failed and may
+    /// have left partial state in the active SQLite transaction.
+    BatchCachePoisoned {
+        /// The commitment-tree table prefix (e.g. `"sapling"`, `"orchard"`, `"ironwood"`).
+        table_prefix: &'static str,
+    },
 }
 
 impl fmt::Display for Error {
@@ -93,6 +106,18 @@ impl fmt::Display for Error {
                     "Attempted to write subtree roots with indices {attempted_insertion_range:?} which is discontinuous with existing subtree range {existing_range:?}",
                 )
             }
+            Error::OverlappingBatchScope { table_prefix } => {
+                write!(
+                    f,
+                    "Attempted to open an overlapping cached commitment-tree scope for `{table_prefix}` on the same transaction"
+                )
+            }
+            Error::BatchCachePoisoned { table_prefix } => {
+                write!(
+                    f,
+                    "Commitment-tree batch cache for `{table_prefix}` is poisoned after a previous flush error; roll back the transaction"
+                )
+            }
         }
     }
 }
@@ -104,14 +129,664 @@ impl error::Error for Error {
             Error::Query(e) => Some(e),
             Error::CheckpointConflict { .. } => None,
             Error::SubtreeDiscontinuity { .. } => None,
+            Error::OverlappingBatchScope { .. } => None,
+            Error::BatchCachePoisoned { .. } => None,
         }
     }
+}
+
+thread_local! {
+    static ACTIVE_CACHED_SCOPES: RefCell<HashSet<(usize, &'static str)>> =
+        RefCell::new(HashSet::new());
+}
+
+/// RAII guard preventing overlapping cached commitment-tree scopes on the same
+/// `(rusqlite::Connection, table_prefix)` pair.
+///
+/// Because [`crate::SqlTransaction`] holds only a shared `&rusqlite::Transaction`, two
+/// `WalletDb<SqlTransaction>` handles backed by the same transaction could otherwise
+/// enter `with_*_tree_mut` simultaneously with independent write-back caches, causing
+/// stale reads and lost updates when the scopes flush. Entering an overlapping scope
+/// for the same connection and pool prefix is therefore rejected with
+/// [`Error::OverlappingBatchScope`].
+pub(crate) struct ActiveScopeGuard {
+    key: (usize, &'static str),
+    _not_send: PhantomData<*const ()>,
+}
+
+impl ActiveScopeGuard {
+    pub(crate) fn enter(
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+    ) -> Result<Self, Error> {
+        let key = (conn as *const rusqlite::Connection as usize, table_prefix);
+        let inserted = ACTIVE_CACHED_SCOPES.with(|scopes| scopes.borrow_mut().insert(key));
+        if !inserted {
+            return Err(Error::OverlappingBatchScope { table_prefix });
+        }
+        Ok(Self {
+            key,
+            _not_send: PhantomData,
+        })
+    }
+}
+
+impl Drop for ActiveScopeGuard {
+    fn drop(&mut self) {
+        ACTIVE_CACHED_SCOPES.with(|scopes| {
+            scopes.borrow_mut().remove(&self.key);
+        });
+    }
+}
+
+struct CheckpointCache {
+    map: BTreeMap<BlockHeight, Checkpoint>,
+    persisted: BTreeSet<BlockHeight>,
+    dirty: BTreeSet<BlockHeight>,
+}
+
+struct RetainedCache {
+    current: BTreeSet<BlockHeight>,
+    persisted: BTreeSet<BlockHeight>,
+}
+
+struct BatchCacheState<H> {
+    shards: BTreeMap<Address, Option<LocatedPrunableTree<H>>>,
+    dirty_shards: BTreeSet<Address>,
+    dirty_shard_order: VecDeque<Address>,
+    cap: Option<PrunableTree<H>>,
+    cap_dirty: bool,
+    checkpoints: Option<CheckpointCache>,
+    retained: Option<RetainedCache>,
+    poisoned: bool,
+}
+
+impl<H> Default for BatchCacheState<H> {
+    fn default() -> Self {
+        Self {
+            shards: BTreeMap::new(),
+            dirty_shards: BTreeSet::new(),
+            dirty_shard_order: VecDeque::new(),
+            cap: None,
+            cap_dirty: false,
+            checkpoints: None,
+            retained: None,
+            poisoned: false,
+        }
+    }
+}
+
+/// Write-back cache attached to a transaction-scoped [`SqliteShardStore`].
+///
+/// Storing `clone_located` / `clone_tree` as function pointers avoids adding an `H: Clone` bound
+/// to the public [`ShardStore`] impl while preserving `Send` / `Sync` on [`SqliteShardStore`].
+pub(crate) struct BatchCache<H> {
+    state: Arc<Mutex<BatchCacheState<H>>>,
+    clone_located: fn(&LocatedPrunableTree<H>) -> LocatedPrunableTree<H>,
+    clone_tree: fn(&PrunableTree<H>) -> PrunableTree<H>,
+}
+
+impl<H> Clone for BatchCache<H> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            clone_located: self.clone_located,
+            clone_tree: self.clone_tree,
+        }
+    }
+}
+
+impl<H: Clone> BatchCache<H> {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(BatchCacheState::default())),
+            clone_located: Clone::clone,
+            clone_tree: Clone::clone,
+        }
+    }
+}
+
+impl<H> BatchCache<H> {
+    fn lock_state(&self) -> MutexGuard<'_, BatchCacheState<H>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn ensure_checkpoints(
+        &self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+    ) -> Result<(), Error> {
+        if self.lock_state().checkpoints.is_none() {
+            let loaded = load_all_checkpoints(conn, table_prefix)?;
+            self.lock_state().checkpoints = Some(loaded);
+        }
+        Ok(())
+    }
+
+    fn ensure_retained(
+        &self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+    ) -> Result<(), Error> {
+        if self.lock_state().retained.is_none() {
+            let loaded = retained_checkpoints(conn, table_prefix)?;
+            self.lock_state().retained = Some(RetainedCache {
+                persisted: loaded.clone(),
+                current: loaded,
+            });
+        }
+        Ok(())
+    }
+
+    fn get_shard(
+        &self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+        shard_root: Address,
+    ) -> Result<Option<LocatedPrunableTree<H>>, Error>
+    where
+        H: HashSer,
+    {
+        if let Some(cached) = self.lock_state().shards.get(&shard_root) {
+            return Ok(cached.as_ref().map(self.clone_located));
+        }
+        let loaded = get_shard(conn, table_prefix, shard_root)?;
+        self.lock_state()
+            .shards
+            .insert(shard_root, loaded.as_ref().map(self.clone_located));
+        Ok(loaded)
+    }
+
+    fn last_shard(
+        &self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+        shard_root_level: Level,
+    ) -> Result<Option<LocatedPrunableTree<H>>, Error>
+    where
+        H: HashSer,
+    {
+        let db_max: Option<u64> = conn
+            .prepare_cached(&format!(
+                "SELECT MAX(shard_index) FROM {table_prefix}_tree_shards"
+            ))
+            .map_err(Error::Query)?
+            .query_row([], |row| row.get(0))
+            .map_err(Error::Query)?;
+        let (max_idx, dirty_hit) = {
+            let state = self.lock_state();
+            let cache_max = state
+                .shards
+                .iter()
+                .filter_map(|(addr, v)| v.as_ref().map(|_| addr.index()))
+                .max();
+            let max_idx = match (db_max, cache_max) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let dirty_hit = max_idx.and_then(|idx| {
+                let addr = Address::from_parts(shard_root_level, idx);
+                state
+                    .dirty_shards
+                    .contains(&addr)
+                    .then(|| {
+                        state
+                            .shards
+                            .get(&addr)
+                            .and_then(|v| v.as_ref().map(self.clone_located))
+                    })
+                    .flatten()
+            });
+            (max_idx, dirty_hit)
+        };
+        if let Some(tree) = dirty_hit {
+            return Ok(Some(tree));
+        }
+        // Uncached `last_shard` reads only `shard_data` (without applying `root_hash`
+        // annotation). When the tip shard was not written via `put_shard` in this scope,
+        // read it directly without polluting `get_shard`'s cache entry.
+        match max_idx {
+            Some(_) => last_shard(conn, table_prefix, shard_root_level),
+            None => Ok(None),
+        }
+    }
+
+    fn put_shard(&mut self, subtree: LocatedPrunableTree<H>) -> Result<(), Error> {
+        let mut state = self.lock_state();
+        let addr = subtree.root_addr();
+        state.shards.insert(addr, Some(subtree));
+        if state.dirty_shards.insert(addr) {
+            state.dirty_shard_order.push_back(addr);
+        }
+        Ok(())
+    }
+
+    fn get_shard_roots(
+        &self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+        shard_root_level: Level,
+    ) -> Result<Vec<Address>, Error> {
+        let mut indices: BTreeSet<u64> = get_shard_roots(conn, table_prefix, shard_root_level)?
+            .into_iter()
+            .map(|a| a.index())
+            .collect();
+        for (addr, v) in self.lock_state().shards.iter() {
+            if v.is_some() {
+                indices.insert(addr.index());
+            }
+        }
+        Ok(indices
+            .into_iter()
+            .map(|idx| Address::from_parts(shard_root_level, idx))
+            .collect())
+    }
+
+    fn truncate_shards(
+        &mut self,
+        conn: &rusqlite::Transaction<'_>,
+        table_prefix: &'static str,
+        shard_index: u64,
+    ) -> Result<(), Error>
+    where
+        H: HashSer,
+    {
+        self.flush(conn, table_prefix)?;
+        truncate_shards(conn, table_prefix, shard_index)?;
+        let mut state = self.lock_state();
+        state.shards.retain(|addr, _| addr.index() < shard_index);
+        state.dirty_shards.retain(|addr| addr.index() < shard_index);
+        state
+            .dirty_shard_order
+            .retain(|addr| addr.index() < shard_index);
+        Ok(())
+    }
+
+    fn get_cap(
+        &self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+    ) -> Result<PrunableTree<H>, Error>
+    where
+        H: HashSer,
+    {
+        if let Some(cap) = self.lock_state().cap.as_ref() {
+            return Ok((self.clone_tree)(cap));
+        }
+        let loaded = get_cap(conn, table_prefix)?;
+        self.lock_state().cap = Some((self.clone_tree)(&loaded));
+        Ok(loaded)
+    }
+
+    fn put_cap(&mut self, cap: PrunableTree<H>) -> Result<(), Error> {
+        let mut state = self.lock_state();
+        state.cap = Some(cap);
+        state.cap_dirty = true;
+        Ok(())
+    }
+
+    fn min_checkpoint_id(
+        &self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+    ) -> Result<Option<BlockHeight>, Error> {
+        self.ensure_checkpoints(conn, table_prefix)?;
+        Ok(self
+            .lock_state()
+            .checkpoints
+            .as_ref()
+            .and_then(|cp| cp.map.keys().next().copied()))
+    }
+
+    fn max_checkpoint_id(
+        &self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+    ) -> Result<Option<BlockHeight>, Error> {
+        self.ensure_checkpoints(conn, table_prefix)?;
+        Ok(self
+            .lock_state()
+            .checkpoints
+            .as_ref()
+            .and_then(|cp| cp.map.keys().next_back().copied()))
+    }
+
+    fn add_checkpoint(
+        &mut self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+        checkpoint_id: BlockHeight,
+        checkpoint: Checkpoint,
+    ) -> Result<(), Error> {
+        self.ensure_checkpoints(conn, table_prefix)?;
+        let mut state = self.lock_state();
+        let cp = state.checkpoints.as_mut().unwrap();
+        if let Some(existing) = cp.map.get(&checkpoint_id) {
+            if existing.tree_state() != checkpoint.tree_state() {
+                return Err(Error::CheckpointConflict {
+                    checkpoint_id,
+                    checkpoint,
+                    extant_tree_state: existing.tree_state(),
+                    extant_marks_removed: None,
+                });
+            } else if existing.marks_removed() != checkpoint.marks_removed() {
+                return Err(Error::CheckpointConflict {
+                    checkpoint_id,
+                    checkpoint,
+                    extant_tree_state: existing.tree_state(),
+                    extant_marks_removed: Some(existing.marks_removed().clone()),
+                });
+            }
+            return Ok(());
+        }
+        cp.map.insert(checkpoint_id, checkpoint);
+        cp.dirty.insert(checkpoint_id);
+        Ok(())
+    }
+
+    fn checkpoint_count(
+        &self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+    ) -> Result<usize, Error> {
+        self.ensure_checkpoints(conn, table_prefix)?;
+        Ok(self
+            .lock_state()
+            .checkpoints
+            .as_ref()
+            .map_or(0, |cp| cp.map.len()))
+    }
+
+    fn get_checkpoint_at_depth(
+        &self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+        checkpoint_depth: usize,
+    ) -> Result<Option<(BlockHeight, Checkpoint)>, Error> {
+        self.ensure_checkpoints(conn, table_prefix)?;
+        Ok(self.lock_state().checkpoints.as_ref().and_then(|cp| {
+            cp.map
+                .iter()
+                .rev()
+                .nth(checkpoint_depth)
+                .map(|(k, v)| (*k, v.clone()))
+        }))
+    }
+
+    fn get_checkpoint(
+        &self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+        checkpoint_id: &BlockHeight,
+    ) -> Result<Option<Checkpoint>, Error> {
+        self.ensure_checkpoints(conn, table_prefix)?;
+        Ok(self
+            .lock_state()
+            .checkpoints
+            .as_ref()
+            .and_then(|cp| cp.map.get(checkpoint_id).cloned()))
+    }
+
+    fn for_each_checkpoint<F>(
+        &self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+        limit: usize,
+        mut callback: F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(&BlockHeight, &Checkpoint) -> Result<(), Error>,
+    {
+        self.ensure_checkpoints(conn, table_prefix)?;
+        let mut items: Vec<(BlockHeight, Checkpoint)> = self
+            .lock_state()
+            .checkpoints
+            .as_ref()
+            .map(|cp| cp.map.iter().map(|(k, v)| (*k, v.clone())).collect())
+            .unwrap_or_default();
+        items.sort_by_key(|(id, c)| (c.position(), *id));
+        for (id, c) in items.into_iter().take(limit) {
+            callback(&id, &c)?;
+        }
+        Ok(())
+    }
+
+    fn update_checkpoint_with<F>(
+        &mut self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+        checkpoint_id: &BlockHeight,
+        update: F,
+    ) -> Result<bool, Error>
+    where
+        F: Fn(&mut Checkpoint) -> Result<(), Error>,
+    {
+        self.ensure_checkpoints(conn, table_prefix)?;
+        let Some(mut updated) = self
+            .lock_state()
+            .checkpoints
+            .as_ref()
+            .and_then(|cp| cp.map.get(checkpoint_id).cloned())
+        else {
+            return Ok(false);
+        };
+        update(&mut updated)?;
+        let mut state = self.lock_state();
+        let cp = state.checkpoints.as_mut().unwrap();
+        cp.map.insert(*checkpoint_id, updated);
+        cp.dirty.insert(*checkpoint_id);
+        Ok(true)
+    }
+
+    fn remove_checkpoint(
+        &mut self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+        checkpoint_id: &BlockHeight,
+    ) -> Result<(), Error> {
+        self.ensure_checkpoints(conn, table_prefix)?;
+        let mut state = self.lock_state();
+        let cp = state.checkpoints.as_mut().unwrap();
+        cp.map.remove(checkpoint_id);
+        cp.dirty.remove(checkpoint_id);
+        Ok(())
+    }
+
+    fn add_retained_checkpoint(
+        &mut self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+        checkpoint_id: BlockHeight,
+    ) -> Result<(), Error> {
+        self.ensure_retained(conn, table_prefix)?;
+        self.lock_state()
+            .retained
+            .as_mut()
+            .unwrap()
+            .current
+            .insert(checkpoint_id);
+        Ok(())
+    }
+
+    fn remove_retained_checkpoint(
+        &mut self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+        checkpoint_id: &BlockHeight,
+    ) -> Result<(), Error> {
+        self.ensure_retained(conn, table_prefix)?;
+        self.lock_state()
+            .retained
+            .as_mut()
+            .unwrap()
+            .current
+            .remove(checkpoint_id);
+        Ok(())
+    }
+
+    fn retained_checkpoints(
+        &self,
+        conn: &rusqlite::Connection,
+        table_prefix: &'static str,
+    ) -> Result<BTreeSet<BlockHeight>, Error> {
+        self.ensure_retained(conn, table_prefix)?;
+        Ok(self.lock_state().retained.as_ref().unwrap().current.clone())
+    }
+
+    fn truncate_checkpoints_retaining(
+        &mut self,
+        conn: &rusqlite::Transaction<'_>,
+        table_prefix: &'static str,
+        checkpoint_id: &BlockHeight,
+    ) -> Result<(), Error>
+    where
+        H: HashSer,
+    {
+        self.flush(conn, table_prefix)?;
+        truncate_checkpoints_retaining(conn, table_prefix, *checkpoint_id)?;
+        self.lock_state().checkpoints = None;
+        Ok(())
+    }
+
+    pub(crate) fn flush(
+        &self,
+        conn: &rusqlite::Transaction<'_>,
+        table_prefix: &'static str,
+    ) -> Result<(), Error>
+    where
+        H: HashSer,
+    {
+        let mut state = self.lock_state();
+        if state.poisoned {
+            return Err(Error::BatchCachePoisoned { table_prefix });
+        }
+
+        let flush_res = (|| -> Result<(), Error> {
+            // Flush dirty shards in exact first-dirtied insertion order so backward shard
+            // insertions satisfy continuity checks. Remove each entry only after its write succeeds.
+            while let Some(&addr) = state.dirty_shard_order.front() {
+                if let Some(Some(tree)) = state.shards.get(&addr) {
+                    put_shard(conn, table_prefix, (self.clone_located)(tree))?;
+                }
+                state.dirty_shard_order.pop_front();
+                state.dirty_shards.remove(&addr);
+            }
+
+            if state.cap_dirty {
+                if let Some(cap) = state.cap.as_ref() {
+                    put_cap(conn, table_prefix, (self.clone_tree)(cap))?;
+                }
+                state.cap_dirty = false;
+            }
+
+            if let Some(cp) = state.checkpoints.as_mut() {
+                let to_delete: Vec<_> = cp
+                    .persisted
+                    .iter()
+                    .copied()
+                    .filter(|id| !cp.map.contains_key(id))
+                    .collect();
+                for id in to_delete {
+                    remove_checkpoint(conn, table_prefix, id)?;
+                    cp.persisted.remove(&id);
+                }
+
+                let dirty_ids: Vec<_> = cp.dirty.iter().copied().collect();
+                for id in dirty_ids {
+                    if let Some(chk) = cp.map.get(&id).cloned() {
+                        if cp.persisted.contains(&id) {
+                            remove_checkpoint(conn, table_prefix, id)?;
+                            cp.persisted.remove(&id);
+                        }
+                        add_checkpoint(conn, table_prefix, id, chk)?;
+                        cp.persisted.insert(id);
+                    }
+                    cp.dirty.remove(&id);
+                }
+            }
+
+            if let Some(ret) = state.retained.as_mut() {
+                let to_remove: Vec<_> = ret.persisted.difference(&ret.current).copied().collect();
+                for id in to_remove {
+                    remove_retained_checkpoint(conn, table_prefix, id)?;
+                    ret.persisted.remove(&id);
+                }
+
+                let to_add: Vec<_> = ret.current.difference(&ret.persisted).copied().collect();
+                for id in to_add {
+                    add_retained_checkpoint(conn, table_prefix, id)?;
+                    ret.persisted.insert(id);
+                }
+            }
+
+            Ok(())
+        })();
+
+        if flush_res.is_err() {
+            state.poisoned = true;
+        }
+        flush_res
+    }
+}
+
+fn load_all_checkpoints(
+    conn: &rusqlite::Connection,
+    table_prefix: &'static str,
+) -> Result<CheckpointCache, Error> {
+    let mut map = BTreeMap::new();
+    let mut persisted = BTreeSet::new();
+
+    let mut marks_by_id: BTreeMap<BlockHeight, BTreeSet<Position>> = BTreeMap::new();
+    {
+        let mut stmt_marks = conn
+            .prepare_cached(&format!(
+                "SELECT checkpoint_id, mark_removed_position
+                 FROM {table_prefix}_tree_checkpoint_marks_removed"
+            ))
+            .map_err(Error::Query)?;
+        let mut rows = stmt_marks.query([]).map_err(Error::Query)?;
+        while let Some(row) = rows.next().map_err(Error::Query)? {
+            let cid = BlockHeight::from(row.get::<_, u32>(0).map_err(Error::Query)?);
+            let pos = Position::from(row.get::<_, u64>(1).map_err(Error::Query)?);
+            marks_by_id.entry(cid).or_default().insert(pos);
+        }
+    }
+
+    {
+        let mut stmt_cps = conn
+            .prepare_cached(&format!(
+                "SELECT checkpoint_id, position
+                 FROM {table_prefix}_tree_checkpoints
+                 ORDER BY checkpoint_id"
+            ))
+            .map_err(Error::Query)?;
+        let mut rows = stmt_cps.query([]).map_err(Error::Query)?;
+        while let Some(row) = rows.next().map_err(Error::Query)? {
+            let cid = BlockHeight::from(row.get::<_, u32>(0).map_err(Error::Query)?);
+            let tree_state = row
+                .get::<_, Option<u64>>(1)
+                .map_err(Error::Query)?
+                .map_or(TreeState::Empty, |p| {
+                    TreeState::AtPosition(Position::from(p))
+                });
+            let marks = marks_by_id.remove(&cid).unwrap_or_default();
+            map.insert(cid, Checkpoint::from_parts(tree_state, marks));
+            persisted.insert(cid);
+        }
+    }
+
+    Ok(CheckpointCache {
+        map,
+        persisted,
+        dirty: BTreeSet::new(),
+    })
 }
 
 /// An implementation of [`ShardStore`] backed by an SQLite database.
 pub struct SqliteShardStore<C, H, const SHARD_HEIGHT: u8> {
     pub(crate) conn: C,
     table_prefix: &'static str,
+    cache: Option<BatchCache<H>>,
     _hash_type: PhantomData<H>,
 }
 
@@ -125,8 +800,48 @@ impl<C, H, const SHARD_HEIGHT: u8> SqliteShardStore<C, H, SHARD_HEIGHT> {
         Ok(SqliteShardStore {
             conn,
             table_prefix,
+            cache: None,
             _hash_type: PhantomData,
         })
+    }
+}
+
+impl<'conn, 'a: 'conn, H, const SHARD_HEIGHT: u8>
+    SqliteShardStore<&'a rusqlite::Transaction<'conn>, H, SHARD_HEIGHT>
+{
+    pub(crate) fn attach_batch_cache(&mut self, cache: BatchCache<H>) {
+        self.cache = Some(cache);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_batch_cache(&mut self)
+    where
+        H: Clone,
+    {
+        self.attach_batch_cache(BatchCache::<H>::new());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_batch_cache(&mut self) -> Result<(), Error>
+    where
+        H: HashSer,
+    {
+        if let Some(cache) = self.cache.as_mut() {
+            cache.flush(self.conn, self.table_prefix)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_dirty_shard_count(&self) -> usize {
+        self.cache
+            .as_ref()
+            .map_or(0, |c| c.lock_state().dirty_shards.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_is_poisoned(&self) -> bool {
+        self.cache.as_ref().is_some_and(|c| c.lock_state().poisoned)
     }
 }
 
@@ -141,38 +856,65 @@ impl<'conn, 'a: 'conn, H: HashSer, const SHARD_HEIGHT: u8> ShardStore
         &self,
         shard_root: Address,
     ) -> Result<Option<LocatedPrunableTree<Self::H>>, Self::Error> {
+        if let Some(cache) = &self.cache {
+            return cache.get_shard(self.conn, self.table_prefix, shard_root);
+        }
         get_shard(self.conn, self.table_prefix, shard_root)
     }
 
     fn last_shard(&self) -> Result<Option<LocatedPrunableTree<Self::H>>, Self::Error> {
+        if let Some(cache) = &self.cache {
+            return cache.last_shard(self.conn, self.table_prefix, Self::SHARD_ROOT_LEVEL);
+        }
         last_shard(self.conn, self.table_prefix, Self::SHARD_ROOT_LEVEL)
     }
 
     fn put_shard(&mut self, subtree: LocatedPrunableTree<Self::H>) -> Result<(), Self::Error> {
+        if let Some(cache) = &mut self.cache {
+            return cache.put_shard(subtree);
+        }
         put_shard(self.conn, self.table_prefix, subtree)
     }
 
     fn get_shard_roots(&self) -> Result<Vec<Address>, Self::Error> {
+        if let Some(cache) = &self.cache {
+            return cache.get_shard_roots(self.conn, self.table_prefix, Self::SHARD_ROOT_LEVEL);
+        }
         get_shard_roots(self.conn, self.table_prefix, Self::SHARD_ROOT_LEVEL)
     }
 
     fn truncate_shards(&mut self, shard_index: u64) -> Result<(), Self::Error> {
+        if let Some(cache) = &mut self.cache {
+            return cache.truncate_shards(self.conn, self.table_prefix, shard_index);
+        }
         truncate_shards(self.conn, self.table_prefix, shard_index)
     }
 
     fn get_cap(&self) -> Result<PrunableTree<Self::H>, Self::Error> {
+        if let Some(cache) = &self.cache {
+            return cache.get_cap(self.conn, self.table_prefix);
+        }
         get_cap(self.conn, self.table_prefix)
     }
 
     fn put_cap(&mut self, cap: PrunableTree<Self::H>) -> Result<(), Self::Error> {
+        if let Some(cache) = &mut self.cache {
+            return cache.put_cap(cap);
+        }
         put_cap(self.conn, self.table_prefix, cap)
     }
 
     fn min_checkpoint_id(&self) -> Result<Option<Self::CheckpointId>, Self::Error> {
+        if let Some(cache) = &self.cache {
+            return cache.min_checkpoint_id(self.conn, self.table_prefix);
+        }
         min_checkpoint_id(self.conn, self.table_prefix)
     }
 
     fn max_checkpoint_id(&self) -> Result<Option<Self::CheckpointId>, Self::Error> {
+        if let Some(cache) = &self.cache {
+            return cache.max_checkpoint_id(self.conn, self.table_prefix);
+        }
         max_checkpoint_id(self.conn, self.table_prefix)
     }
 
@@ -181,10 +923,16 @@ impl<'conn, 'a: 'conn, H: HashSer, const SHARD_HEIGHT: u8> ShardStore
         checkpoint_id: Self::CheckpointId,
         checkpoint: Checkpoint,
     ) -> Result<(), Self::Error> {
+        if let Some(cache) = &mut self.cache {
+            return cache.add_checkpoint(self.conn, self.table_prefix, checkpoint_id, checkpoint);
+        }
         add_checkpoint(self.conn, self.table_prefix, checkpoint_id, checkpoint)
     }
 
     fn checkpoint_count(&self) -> Result<usize, Self::Error> {
+        if let Some(cache) = &self.cache {
+            return cache.checkpoint_count(self.conn, self.table_prefix);
+        }
         checkpoint_count(self.conn, self.table_prefix)
     }
 
@@ -192,6 +940,9 @@ impl<'conn, 'a: 'conn, H: HashSer, const SHARD_HEIGHT: u8> ShardStore
         &self,
         checkpoint_depth: usize,
     ) -> Result<Option<(Self::CheckpointId, Checkpoint)>, Self::Error> {
+        if let Some(cache) = &self.cache {
+            return cache.get_checkpoint_at_depth(self.conn, self.table_prefix, checkpoint_depth);
+        }
         get_checkpoint_at_depth(self.conn, self.table_prefix, checkpoint_depth)
             .map_err(Error::Query)
     }
@@ -200,6 +951,9 @@ impl<'conn, 'a: 'conn, H: HashSer, const SHARD_HEIGHT: u8> ShardStore
         &self,
         checkpoint_id: &Self::CheckpointId,
     ) -> Result<Option<Checkpoint>, Self::Error> {
+        if let Some(cache) = &self.cache {
+            return cache.get_checkpoint(self.conn, self.table_prefix, checkpoint_id);
+        }
         get_checkpoint(self.conn, self.table_prefix, *checkpoint_id)
     }
 
@@ -207,6 +961,9 @@ impl<'conn, 'a: 'conn, H: HashSer, const SHARD_HEIGHT: u8> ShardStore
     where
         F: FnMut(&Self::CheckpointId, &Checkpoint) -> Result<(), Self::Error>,
     {
+        if let Some(cache) = &self.cache {
+            return cache.for_each_checkpoint(self.conn, self.table_prefix, limit, callback);
+        }
         with_checkpoints(self.conn, self.table_prefix, limit, callback)
     }
 
@@ -214,6 +971,9 @@ impl<'conn, 'a: 'conn, H: HashSer, const SHARD_HEIGHT: u8> ShardStore
     where
         F: FnMut(&Self::CheckpointId, &Checkpoint) -> Result<(), Self::Error>,
     {
+        if let Some(cache) = &self.cache {
+            return cache.for_each_checkpoint(self.conn, self.table_prefix, limit, callback);
+        }
         with_checkpoints(self.conn, self.table_prefix, limit, callback)
     }
 
@@ -225,10 +985,21 @@ impl<'conn, 'a: 'conn, H: HashSer, const SHARD_HEIGHT: u8> ShardStore
     where
         F: Fn(&mut Checkpoint) -> Result<(), Self::Error>,
     {
+        if let Some(cache) = &mut self.cache {
+            return cache.update_checkpoint_with(
+                self.conn,
+                self.table_prefix,
+                checkpoint_id,
+                update,
+            );
+        }
         update_checkpoint_with(self.conn, self.table_prefix, *checkpoint_id, update)
     }
 
     fn remove_checkpoint(&mut self, checkpoint_id: &Self::CheckpointId) -> Result<(), Self::Error> {
+        if let Some(cache) = &mut self.cache {
+            return cache.remove_checkpoint(self.conn, self.table_prefix, checkpoint_id);
+        }
         remove_checkpoint(self.conn, self.table_prefix, *checkpoint_id)
     }
 
@@ -236,6 +1007,9 @@ impl<'conn, 'a: 'conn, H: HashSer, const SHARD_HEIGHT: u8> ShardStore
         &mut self,
         checkpoint_id: Self::CheckpointId,
     ) -> Result<(), Self::Error> {
+        if let Some(cache) = &mut self.cache {
+            return cache.add_retained_checkpoint(self.conn, self.table_prefix, checkpoint_id);
+        }
         add_retained_checkpoint(self.conn, self.table_prefix, checkpoint_id)
     }
 
@@ -243,10 +1017,16 @@ impl<'conn, 'a: 'conn, H: HashSer, const SHARD_HEIGHT: u8> ShardStore
         &mut self,
         checkpoint_id: &Self::CheckpointId,
     ) -> Result<(), Self::Error> {
+        if let Some(cache) = &mut self.cache {
+            return cache.remove_retained_checkpoint(self.conn, self.table_prefix, checkpoint_id);
+        }
         remove_retained_checkpoint(self.conn, self.table_prefix, *checkpoint_id)
     }
 
     fn retained_checkpoints(&self) -> Result<BTreeSet<Self::CheckpointId>, Self::Error> {
+        if let Some(cache) = &self.cache {
+            return cache.retained_checkpoints(self.conn, self.table_prefix);
+        }
         retained_checkpoints(self.conn, self.table_prefix)
     }
 
@@ -254,6 +1034,13 @@ impl<'conn, 'a: 'conn, H: HashSer, const SHARD_HEIGHT: u8> ShardStore
         &mut self,
         checkpoint_id: &Self::CheckpointId,
     ) -> Result<(), Self::Error> {
+        if let Some(cache) = &mut self.cache {
+            return cache.truncate_checkpoints_retaining(
+                self.conn,
+                self.table_prefix,
+                checkpoint_id,
+            );
+        }
         truncate_checkpoints_retaining(self.conn, self.table_prefix, *checkpoint_id)
     }
 }
@@ -1216,6 +2003,8 @@ pub(crate) fn put_shard_roots<
         // nothing to do
         return Ok(());
     }
+
+    let _scope = ActiveScopeGuard::enter(conn, table_prefix).map_err(ShardTreeError::Storage)?;
 
     // We treat the cap as a tree with `DEPTH - SHARD_HEIGHT` levels, so that we can make a
     // batch insertion of root data using `Position::from(start_index)` as the starting position
@@ -2248,5 +3037,822 @@ mod nu7_anchor_tests {
             .unwrap(),
             Some(BlockHeight::from_u32(99))
         );
+    }
+}
+
+#[cfg(test)]
+mod batch_cache_differential_tests {
+    use super::*;
+    use crate::{
+        SAPLING_TABLES_PREFIX, SqlTransaction, WalletDb,
+        testing::db::{test_clock, test_rng},
+        wallet::init::WalletMigrator,
+    };
+    use incrementalmerkletree::{
+        Hashable, Level, Marking, Position, Retention, frontier::Frontier,
+    };
+    use incrementalmerkletree_testing::{
+        check_append, check_checkpoint_rewind, check_remove_mark, check_rewind_remove_mark,
+        check_root_hashes, check_witness_consistency, check_witnesses,
+    };
+    use shardtree::{ShardTree, store::ShardStore};
+    use tempfile::NamedTempFile;
+    use zcash_client_backend::data_api::{
+        SAPLING_SHARD_HEIGHT, WalletCommitmentTrees, chain::CommitmentTreeRoot,
+    };
+    use zcash_protocol::consensus::{BlockHeight, Network};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct TestHash(u64);
+
+    impl Hashable for TestHash {
+        fn empty_leaf() -> Self {
+            TestHash(0)
+        }
+        fn combine(level: Level, a: &Self, b: &Self) -> Self {
+            TestHash(
+                a.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ b.0.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                    ^ u64::from(u8::from(level)),
+            )
+        }
+    }
+
+    impl HashSer for TestHash {
+        fn read<R: io::Read>(mut r: R) -> io::Result<Self> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            Ok(TestHash(u64::from_le_bytes(b)))
+        }
+        fn write<W: io::Write>(&self, mut w: W) -> io::Result<()> {
+            w.write_all(&self.0.to_le_bytes())
+        }
+    }
+
+    fn new_migrated_conn() -> (NamedTempFile, rusqlite::Connection) {
+        let f = NamedTempFile::new().unwrap();
+        let mut db =
+            WalletDb::for_path(f.path(), Network::TestNetwork, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        (f, db.conn)
+    }
+
+    fn make_shard(idx: u64, val: u64) -> LocatedPrunableTree<TestHash> {
+        LocatedTree::empty(Address::from_parts(Level::from(3), idx))
+            .batch_insert::<(), _>(
+                Position::from(idx * 8),
+                [(TestHash(val), Retention::Marked)].into_iter(),
+            )
+            .unwrap()
+            .unwrap()
+            .subtree
+    }
+
+    fn in_tx_store<H: HashSer + Clone, const N: u8, R>(
+        conn: &mut rusqlite::Connection,
+        use_cache: bool,
+        f: impl for<'a> FnOnce(&mut SqliteShardStore<&'a rusqlite::Transaction<'a>, H, N>) -> R,
+    ) -> R {
+        let tx = conn.transaction().unwrap();
+        let cache = use_cache.then(BatchCache::new);
+        let out = {
+            let mut store =
+                SqliteShardStore::<_, H, N>::from_connection(&tx, SAPLING_TABLES_PREFIX).unwrap();
+            if let Some(c) = cache.as_ref() {
+                store.attach_batch_cache(c.clone());
+            }
+            f(&mut store)
+        };
+        if let Some(c) = cache {
+            c.flush(&tx, SAPLING_TABLES_PREFIX).unwrap();
+        }
+        tx.commit().unwrap();
+        out
+    }
+
+    fn dump_tables(conn: &rusqlite::Connection, prefix: &str) -> String {
+        let queries = [
+            format!(
+                "SELECT shard_index, subtree_end_height, hex(root_hash), hex(shard_data), contains_marked FROM {prefix}_tree_shards ORDER BY shard_index"
+            ),
+            format!("SELECT cap_id, hex(cap_data) FROM {prefix}_tree_cap ORDER BY cap_id"),
+            format!(
+                "SELECT checkpoint_id, position FROM {prefix}_tree_checkpoints ORDER BY checkpoint_id"
+            ),
+            format!(
+                "SELECT checkpoint_id, mark_removed_position FROM {prefix}_tree_checkpoint_marks_removed ORDER BY checkpoint_id, mark_removed_position"
+            ),
+            format!(
+                "SELECT checkpoint_id FROM {prefix}_tree_retained_checkpoints ORDER BY checkpoint_id"
+            ),
+        ];
+        let mut out = String::new();
+        for q in queries {
+            out.push_str(&q);
+            out.push('\n');
+            let mut stmt = conn.prepare(&q).unwrap();
+            let cols = stmt.column_count();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                for c in 0..cols {
+                    let v: rusqlite::types::Value = r.get(c).unwrap();
+                    out.push_str(&format!("{v:?}|"));
+                }
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    fn count_marks_removed_rows(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sapling_tree_checkpoint_marks_removed",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Owning adapter that drives `BatchCache<H>` through `incrementalmerkletree_testing::check_*`.
+    struct CachedOwnedShardStore<H, const N: u8> {
+        _f: NamedTempFile,
+        conn: rusqlite::Connection,
+        cache: BatchCache<H>,
+    }
+
+    impl<H: HashSer + Clone, const N: u8> ShardStore for CachedOwnedShardStore<H, N> {
+        type H = H;
+        type CheckpointId = BlockHeight;
+        type Error = Error;
+
+        fn get_shard(&self, r: Address) -> Result<Option<LocatedPrunableTree<H>>, Error> {
+            self.cache.get_shard(&self.conn, SAPLING_TABLES_PREFIX, r)
+        }
+        fn last_shard(&self) -> Result<Option<LocatedPrunableTree<H>>, Error> {
+            self.cache
+                .last_shard(&self.conn, SAPLING_TABLES_PREFIX, Level::new(N))
+        }
+        fn put_shard(&mut self, s: LocatedPrunableTree<H>) -> Result<(), Error> {
+            self.cache.put_shard(s)
+        }
+        fn get_shard_roots(&self) -> Result<Vec<Address>, Error> {
+            self.cache
+                .get_shard_roots(&self.conn, SAPLING_TABLES_PREFIX, Level::new(N))
+        }
+        fn truncate_shards(&mut self, i: u64) -> Result<(), Error> {
+            let tx = self.conn.transaction().map_err(Error::Query)?;
+            self.cache.truncate_shards(&tx, SAPLING_TABLES_PREFIX, i)?;
+            tx.commit().map_err(Error::Query)
+        }
+        fn get_cap(&self) -> Result<PrunableTree<H>, Error> {
+            self.cache.get_cap(&self.conn, SAPLING_TABLES_PREFIX)
+        }
+        fn put_cap(&mut self, c: PrunableTree<H>) -> Result<(), Error> {
+            self.cache.put_cap(c)
+        }
+        fn min_checkpoint_id(&self) -> Result<Option<BlockHeight>, Error> {
+            self.cache
+                .min_checkpoint_id(&self.conn, SAPLING_TABLES_PREFIX)
+        }
+        fn max_checkpoint_id(&self) -> Result<Option<BlockHeight>, Error> {
+            self.cache
+                .max_checkpoint_id(&self.conn, SAPLING_TABLES_PREFIX)
+        }
+        fn add_checkpoint(&mut self, id: BlockHeight, cp: Checkpoint) -> Result<(), Error> {
+            self.cache
+                .add_checkpoint(&self.conn, SAPLING_TABLES_PREFIX, id, cp)
+        }
+        fn checkpoint_count(&self) -> Result<usize, Error> {
+            self.cache
+                .checkpoint_count(&self.conn, SAPLING_TABLES_PREFIX)
+        }
+        fn get_checkpoint_at_depth(
+            &self,
+            d: usize,
+        ) -> Result<Option<(BlockHeight, Checkpoint)>, Error> {
+            self.cache
+                .get_checkpoint_at_depth(&self.conn, SAPLING_TABLES_PREFIX, d)
+        }
+        fn get_checkpoint(&self, id: &BlockHeight) -> Result<Option<Checkpoint>, Error> {
+            self.cache
+                .get_checkpoint(&self.conn, SAPLING_TABLES_PREFIX, id)
+        }
+        fn with_checkpoints<F>(&mut self, limit: usize, cb: F) -> Result<(), Error>
+        where
+            F: FnMut(&BlockHeight, &Checkpoint) -> Result<(), Error>,
+        {
+            self.cache
+                .for_each_checkpoint(&self.conn, SAPLING_TABLES_PREFIX, limit, cb)
+        }
+        fn for_each_checkpoint<F>(&self, limit: usize, cb: F) -> Result<(), Error>
+        where
+            F: FnMut(&BlockHeight, &Checkpoint) -> Result<(), Error>,
+        {
+            self.cache
+                .for_each_checkpoint(&self.conn, SAPLING_TABLES_PREFIX, limit, cb)
+        }
+        fn update_checkpoint_with<F>(&mut self, id: &BlockHeight, u: F) -> Result<bool, Error>
+        where
+            F: Fn(&mut Checkpoint) -> Result<(), Error>,
+        {
+            self.cache
+                .update_checkpoint_with(&self.conn, SAPLING_TABLES_PREFIX, id, u)
+        }
+        fn remove_checkpoint(&mut self, id: &BlockHeight) -> Result<(), Error> {
+            self.cache
+                .remove_checkpoint(&self.conn, SAPLING_TABLES_PREFIX, id)
+        }
+        fn add_retained_checkpoint(&mut self, id: BlockHeight) -> Result<(), Error> {
+            self.cache
+                .add_retained_checkpoint(&self.conn, SAPLING_TABLES_PREFIX, id)
+        }
+        fn remove_retained_checkpoint(&mut self, id: &BlockHeight) -> Result<(), Error> {
+            self.cache
+                .remove_retained_checkpoint(&self.conn, SAPLING_TABLES_PREFIX, id)
+        }
+        fn retained_checkpoints(&self) -> Result<BTreeSet<BlockHeight>, Error> {
+            self.cache
+                .retained_checkpoints(&self.conn, SAPLING_TABLES_PREFIX)
+        }
+        fn truncate_checkpoints_retaining(&mut self, id: &BlockHeight) -> Result<(), Error> {
+            let tx = self.conn.transaction().map_err(Error::Query)?;
+            self.cache
+                .truncate_checkpoints_retaining(&tx, SAPLING_TABLES_PREFIX, id)?;
+            tx.commit().map_err(Error::Query)
+        }
+    }
+
+    fn new_cached_tree(m: usize) -> ShardTree<CachedOwnedShardStore<String, 3>, 4, 3> {
+        let (_f, conn) = new_migrated_conn();
+        ShardTree::new(
+            CachedOwnedShardStore {
+                _f,
+                conn,
+                cache: BatchCache::new(),
+            },
+            m,
+        )
+    }
+
+    #[test]
+    fn sqlite_shard_store_connection_is_send_and_preserves_non_clone_bound() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        fn assert_tx_shard_store<'a, H: HashSer, const N: u8>()
+        where
+            SqliteShardStore<&'a rusqlite::Transaction<'a>, H, N>: ShardStore,
+        {
+        }
+
+        assert_send::<SqliteShardStore<rusqlite::Connection, sapling::Node, SAPLING_SHARD_HEIGHT>>(
+        );
+        assert_sync::<SqliteShardStore<(), sapling::Node, SAPLING_SHARD_HEIGHT>>();
+        #[cfg(feature = "orchard")]
+        assert_send::<
+            SqliteShardStore<
+                rusqlite::Connection,
+                ::orchard::tree::MerkleHashOrchard,
+                ORCHARD_SHARD_HEIGHT,
+            >,
+        >();
+
+        struct NonCloneHash(u8);
+        impl HashSer for NonCloneHash {
+            fn read<R: io::Read>(mut r: R) -> io::Result<Self> {
+                let mut b = [0u8; 1];
+                r.read_exact(&mut b)?;
+                Ok(Self(b[0]))
+            }
+            fn write<W: io::Write>(&self, mut w: W) -> io::Result<()> {
+                w.write_all(&[self.0])
+            }
+        }
+        assert_tx_shard_store::<NonCloneHash, 3>();
+    }
+
+    #[test]
+    fn cached_generic_shardtree_suites() {
+        check_append(new_cached_tree);
+        check_root_hashes(new_cached_tree);
+        check_witnesses(new_cached_tree);
+        check_witness_consistency(new_cached_tree);
+        check_checkpoint_rewind(new_cached_tree);
+        check_remove_mark(new_cached_tree);
+        check_rewind_remove_mark(new_cached_tree);
+    }
+
+    #[test]
+    fn cached_put_shard_roots_and_witness() {
+        let (_f1, mut c_uncached) = new_migrated_conn();
+        let (_f2, mut c_cached) = new_migrated_conn();
+
+        let run = |conn: &mut rusqlite::Connection, use_cache: bool| {
+            let tx = conn.transaction().unwrap();
+            let roots: Vec<_> = (0u32..4)
+                .map(|i| {
+                    CommitmentTreeRoot::from_parts(
+                        BlockHeight::from((i + 1) * 3),
+                        if i == 3 {
+                            "abcdefgh".into()
+                        } else {
+                            i.to_string()
+                        },
+                    )
+                })
+                .collect();
+            super::put_shard_roots::<_, 6, 3>(&tx, SAPLING_TABLES_PREFIX, 0, &roots).unwrap();
+            let mut store =
+                SqliteShardStore::<_, String, 3>::from_connection(&tx, SAPLING_TABLES_PREFIX)
+                    .unwrap();
+            if use_cache {
+                store.enable_batch_cache();
+            }
+            let mut tree = ShardTree::<_, 6, 3>::new(store, 10);
+            let h3 = BlockHeight::from(3);
+            tree.batch_insert(
+                Position::from(24),
+                ('a'..='h').map(|c| {
+                    (
+                        c.to_string(),
+                        match c {
+                            'c' => Retention::Marked,
+                            'h' => Retention::Checkpoint {
+                                id: h3,
+                                marking: Marking::None,
+                            },
+                            _ => Retention::Ephemeral,
+                        },
+                    )
+                }),
+            )
+            .unwrap();
+            let elems = tree
+                .witness_at_checkpoint_id(Position::from(26), &h3)
+                .unwrap()
+                .unwrap()
+                .path_elems()
+                .to_vec();
+            tree.store_mut().flush_batch_cache().unwrap();
+            drop(tree);
+            tx.commit().unwrap();
+            elems
+        };
+
+        let w_u = run(&mut c_uncached, false);
+        let w_c = run(&mut c_cached, true);
+        assert_eq!(w_c, w_u);
+        assert_eq!(
+            w_c,
+            vec![
+                "d",
+                "ab",
+                "efgh",
+                "2",
+                "01",
+                "________________________________"
+            ]
+        );
+        assert_eq!(
+            dump_tables(&c_cached, SAPLING_TABLES_PREFIX),
+            dump_tables(&c_uncached, SAPLING_TABLES_PREFIX),
+        );
+    }
+
+    #[test]
+    fn batch_cache_matches_uncached_across_writes_reorg_and_multi_scope() {
+        let (_f1, mut c_uncached) = new_migrated_conn();
+        let (_f2, mut c_cached) = new_migrated_conn();
+
+        let run = |conn: &mut rusqlite::Connection, use_cache: bool| {
+            let mut leaves = BTreeMap::new();
+            let mut next_pos = 0u64;
+
+            in_tx_store::<TestHash, 3, _>(conn, use_cache, |store| {
+                let mut tree: ShardTree<_, 8, 3> = ShardTree::new(store, 10);
+                for h in 1u32..=25 {
+                    for j in 0u64..3 {
+                        let val = TestHash((u64::from(h) << 8) | j);
+                        let ret = if j == 2 {
+                            Retention::Checkpoint {
+                                id: BlockHeight::from_u32(h),
+                                marking: if h % 4 == 0 {
+                                    Marking::Marked
+                                } else {
+                                    Marking::None
+                                },
+                            }
+                        } else if j == 0 && h % 3 == 0 {
+                            Retention::Marked
+                        } else {
+                            Retention::Ephemeral
+                        };
+                        tree.append(val, ret).unwrap();
+                        leaves.insert(Position::from(next_pos), val);
+                        next_pos += 1;
+                    }
+                    if h == 10 || h == 18 {
+                        tree.store_mut()
+                            .add_retained_checkpoint(BlockHeight::from_u32(h))
+                            .unwrap();
+                    }
+                }
+                assert!(
+                    tree.remove_mark(Position::from(6), Some(&BlockHeight::from_u32(25)))
+                        .unwrap()
+                );
+            });
+            assert!(count_marks_removed_rows(conn) > 0);
+
+            // Scope 2: reload, rewind to h=18, append replacement chain, remove another mark.
+            let res = in_tx_store::<TestHash, 3, _>(conn, use_cache, |store| {
+                let mut tree: ShardTree<_, 8, 3> = ShardTree::new(store, 10);
+                assert!(!tree.store().get_shard_roots().unwrap().is_empty());
+                assert!(tree.store().last_shard().unwrap().is_some());
+                assert!(tree.store().checkpoint_count().unwrap() > 0);
+                assert!(tree.store().get_checkpoint_at_depth(2).unwrap().is_some());
+                assert_eq!(
+                    tree.store().retained_checkpoints().unwrap(),
+                    BTreeSet::from([BlockHeight::from_u32(10), BlockHeight::from_u32(18)])
+                );
+                assert!(
+                    tree.truncate_to_checkpoint(&BlockHeight::from_u32(18))
+                        .unwrap()
+                );
+                next_pos = 54;
+                leaves.retain(|p, _| u64::from(*p) < next_pos);
+                tree.store_mut()
+                    .remove_retained_checkpoint(&BlockHeight::from_u32(10))
+                    .unwrap();
+                for h in 19u32..=22 {
+                    let val = TestHash(0xdead_0000 + u64::from(h));
+                    tree.append(
+                        val,
+                        Retention::Checkpoint {
+                            id: BlockHeight::from_u32(h),
+                            marking: Marking::Marked,
+                        },
+                    )
+                    .unwrap();
+                    leaves.insert(Position::from(next_pos), val);
+                    next_pos += 1;
+                }
+                assert!(
+                    tree.remove_mark(Position::from(15), Some(&BlockHeight::from_u32(22)))
+                        .unwrap()
+                );
+                let root = tree.root_at_checkpoint_depth(Some(0)).unwrap().unwrap();
+                let witnesses: Vec<_> = [11u64, 23, 57]
+                    .into_iter()
+                    .map(|p| {
+                        let pos = Position::from(p);
+                        let w = tree.witness_at_checkpoint_depth(pos, 0).unwrap().unwrap();
+                        assert_eq!(w.root(leaves[&pos]), root);
+                        (pos, w.path_elems().to_vec())
+                    })
+                    .collect();
+                (root, witnesses)
+            });
+            assert!(count_marks_removed_rows(conn) > 0);
+            res
+        };
+
+        assert_eq!(run(&mut c_cached, true), run(&mut c_uncached, false));
+        assert_eq!(
+            dump_tables(&c_cached, SAPLING_TABLES_PREFIX),
+            dump_tables(&c_uncached, SAPLING_TABLES_PREFIX),
+        );
+    }
+
+    #[test]
+    fn batch_cache_insert_frontier_and_insert_tree_matches_uncached() {
+        let (_f1, mut c_uncached) = new_migrated_conn();
+        let (_f2, mut c_cached) = new_migrated_conn();
+
+        let mut frontier: Frontier<TestHash, 8> = Frontier::empty();
+        for i in 0u64..5 {
+            frontier.append(TestHash(100 + i));
+        }
+        let build = |start: u64, end: u64, base: u32| {
+            let items: Vec<_> = (start..end)
+                .map(|p| {
+                    let ret = if p % 3 == 2 {
+                        Retention::Checkpoint {
+                            id: BlockHeight::from_u32(base + p as u32),
+                            marking: if p == 5 || p == 17 || p % 6 == 2 {
+                                Marking::Marked
+                            } else {
+                                Marking::None
+                            },
+                        }
+                    } else if p % 4 == 1 {
+                        Retention::Marked
+                    } else {
+                        Retention::Ephemeral
+                    };
+                    (TestHash(100 + p), ret)
+                })
+                .collect();
+            LocatedTree::from_iter(
+                Position::from(start)..Position::from(end),
+                Level::from(3),
+                items.into_iter(),
+            )
+            .unwrap()
+        };
+
+        let run = |conn: &mut rusqlite::Connection, use_cache: bool| {
+            let s1 = build(5, 17, 100);
+            let s2 = build(17, 26, 200);
+            in_tx_store::<TestHash, 3, _>(conn, use_cache, |store| {
+                let mut tree: ShardTree<_, 8, 3> = ShardTree::new(store, 10);
+                tree.insert_frontier(
+                    frontier.clone(),
+                    Retention::Checkpoint {
+                        id: BlockHeight::from_u32(99),
+                        marking: Marking::Reference,
+                    },
+                )
+                .unwrap();
+                tree.insert_tree(s1.subtree, s1.checkpoints).unwrap();
+            });
+            in_tx_store::<TestHash, 3, _>(conn, use_cache, |store| {
+                let mut tree: ShardTree<_, 8, 3> = ShardTree::new(store, 10);
+                tree.insert_tree(s2.subtree, s2.checkpoints).unwrap();
+                let root = tree.root_at_checkpoint_depth(Some(0)).unwrap().unwrap();
+                let ws: Vec<_> = [5u64, 8, 17, 20]
+                    .into_iter()
+                    .map(|p| {
+                        let w = tree
+                            .witness_at_checkpoint_depth(Position::from(p), 0)
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(w.root(TestHash(100 + p)), root);
+                        (p, w.path_elems().to_vec())
+                    })
+                    .collect();
+                (root, ws)
+            })
+        };
+
+        assert_eq!(run(&mut c_cached, true), run(&mut c_uncached, false));
+        assert_eq!(
+            dump_tables(&c_cached, SAPLING_TABLES_PREFIX),
+            dump_tables(&c_uncached, SAPLING_TABLES_PREFIX),
+        );
+    }
+
+    #[test]
+    fn batch_cache_last_shard_matches_uncached_on_partial_shard_with_root_hash() {
+        let (_f1, mut c_uncached) = new_migrated_conn();
+        let (_f2, mut c_cached) = new_migrated_conn();
+
+        for conn in [&mut c_uncached, &mut c_cached] {
+            let tx = conn.transaction().unwrap();
+            {
+                let store =
+                    SqliteShardStore::<_, TestHash, 3>::from_connection(&tx, SAPLING_TABLES_PREFIX)
+                        .unwrap();
+                let mut tree: ShardTree<_, 6, 3> = ShardTree::new(store, 10);
+                tree.append(TestHash(1), Retention::Marked).unwrap();
+                tree.append(TestHash(2), Retention::Ephemeral).unwrap();
+            }
+            let root = CommitmentTreeRoot::from_parts(BlockHeight::from_u32(50), TestHash(0x9999));
+            super::put_shard_roots::<_, 6, 3>(&tx, SAPLING_TABLES_PREFIX, 0, &[root]).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let inspect = |conn: &mut rusqlite::Connection, use_cache: bool| {
+            in_tx_store::<TestHash, 3, _>(conn, use_cache, |store| {
+                let addr0 = Address::from_parts(Level::from(3), 0);
+                let got = store.get_shard(addr0).unwrap().unwrap();
+                assert!(got.root().annotation().and_then(|a| a.as_ref()).is_some());
+                let last_before = store.last_shard().unwrap().unwrap();
+                assert!(
+                    last_before
+                        .root()
+                        .annotation()
+                        .and_then(|a| a.as_ref())
+                        .is_none()
+                );
+                assert_eq!(store.get_shard(addr0).unwrap().unwrap(), got);
+
+                let updated = last_before
+                    .batch_insert::<(), _>(
+                        Position::from(2),
+                        [(TestHash(3), Retention::Ephemeral)].into_iter(),
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .subtree;
+                store.put_shard(updated.clone()).unwrap();
+                let last_after = store.last_shard().unwrap().unwrap();
+                assert_eq!(last_after, updated);
+                (got, last_before, last_after)
+            })
+        };
+
+        assert_eq!(
+            inspect(&mut c_cached, true),
+            inspect(&mut c_uncached, false)
+        );
+        assert_eq!(
+            dump_tables(&c_cached, SAPLING_TABLES_PREFIX),
+            dump_tables(&c_uncached, SAPLING_TABLES_PREFIX),
+        );
+    }
+
+    #[test]
+    fn batch_cache_preserves_backward_put_shard_insertion_order() {
+        let (_f1, mut c_uncached) = new_migrated_conn();
+        let (_f2, mut c_cached) = new_migrated_conn();
+
+        for (conn, use_cache) in [(&mut c_uncached, false), (&mut c_cached, true)] {
+            {
+                let tx = conn.transaction().unwrap();
+                put_shard(&tx, SAPLING_TABLES_PREFIX, make_shard(10, 1000)).unwrap();
+                tx.commit().unwrap();
+            }
+            in_tx_store::<TestHash, 3, _>(conn, use_cache, |store| {
+                store.put_shard(make_shard(9, 900)).unwrap();
+                store.put_shard(make_shard(8, 800)).unwrap();
+                store.put_shard(make_shard(9, 901)).unwrap();
+            });
+        }
+        assert_eq!(
+            dump_tables(&c_cached, SAPLING_TABLES_PREFIX),
+            dump_tables(&c_uncached, SAPLING_TABLES_PREFIX),
+        );
+    }
+
+    #[test]
+    fn batch_cache_update_checkpoint_with_err_does_not_mutate_cache() {
+        let (_f, mut conn) = new_migrated_conn();
+        in_tx_store::<TestHash, 3, _>(&mut conn, true, |store| {
+            let h5 = BlockHeight::from_u32(5);
+            store
+                .add_checkpoint(h5, Checkpoint::at_position(Position::from(10)))
+                .unwrap();
+            let err = store
+                .update_checkpoint_with(&h5, |cp| {
+                    *cp = Checkpoint::from_parts(
+                        TreeState::AtPosition(Position::from(999)),
+                        BTreeSet::from([Position::from(1)]),
+                    );
+                    Err(Error::Query(rusqlite::Error::InvalidQuery))
+                })
+                .unwrap_err();
+            assert!(matches!(err, Error::Query(rusqlite::Error::InvalidQuery)));
+            let cp = store.get_checkpoint(&h5).unwrap().unwrap();
+            assert_eq!(cp.tree_state(), TreeState::AtPosition(Position::from(10)));
+            assert!(cp.marks_removed().is_empty());
+        });
+        assert_eq!(count_marks_removed_rows(&conn), 0);
+    }
+
+    #[test]
+    fn batch_cache_failed_flush_preserves_dirty_entries_and_poisons() {
+        let (_f, mut conn) = new_migrated_conn();
+        {
+            let tx = conn.transaction().unwrap();
+            put_shard(&tx, SAPLING_TABLES_PREFIX, make_shard(0, 10)).unwrap();
+            tx.commit().unwrap();
+        }
+        let tx = conn.transaction().unwrap();
+        let mut store =
+            SqliteShardStore::<_, TestHash, 3>::from_connection(&tx, SAPLING_TABLES_PREFIX)
+                .unwrap();
+        store.enable_batch_cache();
+        store.put_shard(make_shard(1, 11)).unwrap();
+        store.put_shard(make_shard(5, 55)).unwrap();
+        store.put_shard(make_shard(6, 66)).unwrap();
+        assert_eq!(store.cache_dirty_shard_count(), 3);
+
+        assert!(matches!(
+            store.flush_batch_cache().unwrap_err(),
+            Error::SubtreeDiscontinuity { .. }
+        ));
+        assert_eq!(store.cache_dirty_shard_count(), 2);
+        assert!(store.cache_is_poisoned());
+        assert!(matches!(
+            store.flush_batch_cache().unwrap_err(),
+            Error::BatchCachePoisoned {
+                table_prefix: SAPLING_TABLES_PREFIX
+            }
+        ));
+    }
+
+    #[test]
+    fn batch_cache_rejects_overlapping_scopes_on_same_transaction_and_pool() {
+        let (_f, mut conn) = new_migrated_conn();
+        let tx = conn.transaction().unwrap();
+        let mut db1 = WalletDb::from_connection(
+            SqlTransaction::new(&tx),
+            Network::TestNetwork,
+            test_clock(),
+            test_rng(),
+        );
+        let mut db2 = WalletDb::from_connection(
+            SqlTransaction::new(&tx),
+            Network::TestNetwork,
+            test_clock(),
+            test_rng(),
+        );
+
+        db1.with_sapling_tree_mut::<_, _, ShardTreeError<Error>>(|_| {
+            let overlap = db2.with_sapling_tree_mut::<_, _, ShardTreeError<Error>>(|_| Ok(()));
+            assert!(matches!(
+                overlap,
+                Err(ShardTreeError::Storage(Error::OverlappingBatchScope {
+                    table_prefix: SAPLING_TABLES_PREFIX
+                }))
+            ));
+            #[cfg(feature = "orchard")]
+            db2.with_orchard_tree_mut::<_, _, ShardTreeError<Error>>(|_| Ok(()))
+                .expect("disjoint pool scope must be allowed");
+            Ok(())
+        })
+        .unwrap();
+
+        db2.with_sapling_tree_mut::<_, _, ShardTreeError<Error>>(|_| Ok(()))
+            .expect("guard released on Ok");
+        let err_res = db1.with_sapling_tree_mut::<_, (), ShardTreeError<Error>>(|_| {
+            Err(ShardTreeError::Storage(Error::Query(
+                rusqlite::Error::InvalidQuery,
+            )))
+        });
+        assert!(err_res.is_err());
+        db2.with_sapling_tree_mut::<_, _, ShardTreeError<Error>>(|_| Ok(()))
+            .expect("guard released on Err");
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn wallet_db_sql_transaction_with_sapling_tree_mut_flushes_and_matches_uncached() {
+        let (_f1, conn_u) = new_migrated_conn();
+        let mut db_uncached =
+            WalletDb::from_connection(conn_u, Network::TestNetwork, test_clock(), test_rng());
+        let (_f2, mut conn_c) = new_migrated_conn();
+        let nodes: Vec<_> = (0u8..10)
+            .map(|i| {
+                let mut b = [0u8; 32];
+                b[0] = i + 1;
+                sapling::Node::from_bytes(b).unwrap()
+            })
+            .collect();
+
+        fn populate<'a>(
+            tree: &mut crate::SaplingCommitmentTree<&'a rusqlite::Transaction<'a>>,
+            nodes: &[sapling::Node],
+        ) -> Result<sapling::Node, ShardTreeError<Error>> {
+            for (i, node) in nodes.iter().enumerate() {
+                let ret = if i == 2 {
+                    Retention::Marked
+                } else if i % 3 == 2 {
+                    Retention::Checkpoint {
+                        id: BlockHeight::from_u32(100 + i as u32),
+                        marking: Marking::Marked,
+                    }
+                } else {
+                    Retention::Ephemeral
+                };
+                tree.append(*node, ret)?;
+            }
+            assert!(tree.remove_mark(Position::from(2), Some(&BlockHeight::from_u32(108)))?);
+            Ok(tree.root_at_checkpoint_depth(Some(0))?.unwrap())
+        }
+
+        let root_u = db_uncached
+            .with_sapling_tree_mut(|t| populate(t, &nodes))
+            .unwrap();
+        let root_c = {
+            let tx = conn_c.transaction().unwrap();
+            let mut tx_db = WalletDb::from_connection(
+                SqlTransaction::new(&tx),
+                Network::TestNetwork,
+                test_clock(),
+                test_rng(),
+            );
+            let r = tx_db
+                .with_sapling_tree_mut(|t| populate(t, &nodes))
+                .unwrap();
+            tx.commit().unwrap();
+            r
+        };
+
+        assert_eq!(root_c, root_u);
+        assert_eq!(
+            dump_tables(&conn_c, SAPLING_TABLES_PREFIX),
+            dump_tables(&db_uncached.conn, SAPLING_TABLES_PREFIX),
+        );
+        let mut db_cached =
+            WalletDb::from_connection(conn_c, Network::TestNetwork, test_clock(), test_rng());
+        let reloaded = db_cached
+            .with_sapling_tree_mut::<_, _, ShardTreeError<Error>>(|t| {
+                Ok(t.witness_at_checkpoint_depth(Position::from(5), 0)?
+                    .unwrap()
+                    .root(nodes[5]))
+            })
+            .unwrap();
+        assert_eq!(reloaded, root_c);
     }
 }
