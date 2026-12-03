@@ -98,6 +98,14 @@ lrz = [
 
 ## Complete Zakura capability set required by zcash_voting. This is the default.
 zakura = [
+    "zakura-core",
+    "zcash-client-backend/lightwalletd-tonic",
+    "zcash-client-backend/lightwalletd-tonic-tls-webpki-roots",
+]
+
+## The Zakura backend without the lightwalletd gRPC client (tonic), for consumers
+## that supply their own network transport, such as WebAssembly builds.
+zakura-core = [
     "dep:zcash-client-backend",
     "dep:zcash-client-sqlite",
     "dep:zcash-keys",
@@ -125,8 +133,6 @@ zakura = [
     "dep:zakura-sapling-crypto-pin",
     "dep:zakura-sinsemilla-pin",
     "zcash-client-backend/orchard",
-    "zcash-client-backend/lightwalletd-tonic",
-    "zcash-client-backend/lightwalletd-tonic-tls-webpki-roots",
     "zcash-client-sqlite/orchard",
     "zcash-keys/orchard",
     "orchard/circuit",

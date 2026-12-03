@@ -23,7 +23,10 @@
 //! zakura-wallet-lib = { version = "0.1", default-features = false, features = ["lrz"] }
 //! ```
 //!
-//! `zakura` and `lrz` select the backend.
+//! `zakura` and `lrz` select the backend. `zakura-core` is the Zakura backend
+//! without the lightwalletd gRPC client, for consumers that supply their own
+//! network transport (for example WebAssembly builds); `zakura` is `zakura-core`
+//! plus that client.
 //!
 //! The two are mutually exclusive. Cargo features are additive, so that cannot
 //! be stated in the manifest and is enforced below instead: a graph that
@@ -38,13 +41,13 @@
 
 #![no_std]
 
-#[cfg(all(feature = "lrz", feature = "zakura"))]
+#[cfg(all(feature = "lrz", feature = "zakura-core"))]
 compile_error!(
     "`lrz` and `zakura` are mutually exclusive: pass `default-features = false` \
      when selecting `lrz`"
 );
 
-#[cfg(not(any(feature = "lrz", feature = "zakura")))]
+#[cfg(not(any(feature = "lrz", feature = "zakura-core")))]
 compile_error!("select a backend: enable either the `lrz` or the `zakura` feature");
 
 // The upstream family is declared under renamed keys, so it is reached by
@@ -64,7 +67,7 @@ mod backend {
 // itself what it always did, which is what lets the vendored sources stay
 // untouched — and it shows up here as `zcash_client_backend` resolving to
 // `zakura-client-backend`.
-#[cfg(feature = "zakura")]
+#[cfg(feature = "zakura-core")]
 mod backend {
     pub use ::orchard;
     pub use ::pczt;
@@ -74,13 +77,13 @@ mod backend {
     pub use ::zcash_primitives as primitives;
 }
 
-#[cfg(any(feature = "lrz", feature = "zakura"))]
+#[cfg(any(feature = "lrz", feature = "zakura-core"))]
 pub use backend::*;
 
 /// Which family this build selected. Useful in logs and in a consumer's own
 /// tests, where asserting the expected backend is cheaper than reading a
 /// dependency tree.
-pub const BACKEND: &str = if cfg!(feature = "zakura") {
+pub const BACKEND: &str = if cfg!(feature = "zakura-core") {
     "zakura"
 } else {
     "lrz"
