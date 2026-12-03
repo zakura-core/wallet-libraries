@@ -322,17 +322,19 @@ async fn http_failures_do_not_start_another_attempt() {
     }
 }
 
-/// The caller's TLS config, not the default, opens HTTPS, including on an isolated retry.
+/// The caller's TLS config, not the default, opens HTTPS, including on an isolated retry,
+/// and offers only HTTP/1.1.
 #[tokio::test]
 async fn supplied_tls_config_opens_https_after_isolated_retry() {
-    const ALPN_MARKER: &[u8] = b"caller-supplied-config";
+    // An ALPN extension listing only `http/1.1`. The default config sends no ALPN.
+    const HTTP1_ONLY_ALPN: &[u8] = b"\x00\x10\x00\x0b\x00\x09\x08http/1.1";
     let (_directory, client) = client();
     let mut config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(RootCertStore::empty())
         .with_no_client_auth();
-    config.alpn_protocols = vec![ALPN_MARKER.to_vec()];
+    config.alpn_protocols = vec![b"h2".to_vec()];
     let client = client.with_tls_config(Arc::new(config));
     let (stream, mut server) = tokio::io::duplex(4096);
     let script = script([selected_failure("first open"), ScriptedAttempt::Tls(stream)]);
@@ -347,8 +349,8 @@ async fn supplied_tls_config_opens_https_after_isolated_retry() {
     let (result, hello) = tokio::join!(post(&client, Arc::clone(&script)), client_hello);
     assert!(
         hello
-            .windows(ALPN_MARKER.len())
-            .any(|bytes| bytes == ALPN_MARKER)
+            .windows(HTTP1_ONLY_ALPN.len())
+            .any(|bytes| bytes == HTTP1_ONLY_ALPN)
     );
     assert!(matches!(result, Err(Error::Http(HttpError::Tls(_)))));
     let script = script.lock().unwrap();

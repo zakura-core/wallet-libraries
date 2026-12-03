@@ -6,7 +6,7 @@
 use std::{fmt, io, path::Path, sync::Arc, time::Duration};
 
 use arti_client::{TorClient, config::TorClientConfigBuilder};
-use tokio_rustls::rustls::ClientConfig;
+use tokio_rustls::rustls::{ClientConfig, client::Resumption};
 use tor_rtcompat::PreferredRuntime;
 use tracing::debug;
 
@@ -219,15 +219,25 @@ impl Client {
     ///
     /// This covers [`Self::http_get`], [`Self::http_post`] and the helpers built on
     /// them, including on retries. gRPC connections to `lightwalletd` keep their own
-    /// TLS settings. Requests use HTTP/1.1, so a `config` that sets ALPN protocols must
-    /// offer `http/1.1`.
+    /// TLS settings.
+    ///
+    /// The handle uses a copy of `config` that offers only `http/1.1` over ALPN, since
+    /// requests use HTTP/1.1. The copy never resumes sessions or sends early data, so
+    /// session tickets can't link isolated circuits.
+    ///
+    /// The config only protects `https` URLs. `http` requests stay cleartext from the
+    /// Tor exit, so callers sending sensitive data must refuse `http` URLs.
     ///
     /// Without a supplied config, each HTTPS request builds one that trusts the webpki
     /// roots and uses rustls's process-default crypto provider. This doesn't isolate
     /// the handle's circuits from other clones; see [`Self::isolated_client`].
     #[must_use]
     pub fn with_tls_config(mut self, config: Arc<ClientConfig>) -> Self {
-        self.tls_config = Some(config);
+        let mut config = ClientConfig::clone(&config);
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.resumption = Resumption::disabled();
+        config.enable_early_data = false;
+        self.tls_config = Some(Arc::new(config));
         self
     }
 
