@@ -1,4 +1,4 @@
-//! The two PCZTs of a TEX transfer are stored in one call: the second spends the first's
+//! The PCZTs of a TEX transfer's two steps are stored in one call: the second spends the first's
 //! ephemeral output, which no ledger commit has covered.
 
 use nonempty::NonEmpty;
@@ -9,7 +9,7 @@ use pczt::{
 use transparent::keys::TransparentKeyScope;
 use zcash_client_backend::{
     data_api::wallet::{
-        extract_and_store_transaction_from_pczt, extract_and_store_transactions_from_pczts,
+        extract_and_store_proposal_steps_from_pczts, extract_and_store_transaction_from_pczt,
     },
     proposal::{Proposal, Step},
     wallet::WalletTransparentOutput,
@@ -215,7 +215,7 @@ fn both_steps_are_stored_in_one_call() {
     let pczts = tex_pczts(&mut st, account, taddr, 0);
     let (spend_vk, output_vk) = verifying_keys();
     let params = *st.network();
-    let txids = extract_and_store_transactions_from_pczts::<_, crate::ReceivedNoteId>(
+    let txids = extract_and_store_proposal_steps_from_pczts::<_, crate::ReceivedNoteId>(
         st.wallet_mut(),
         &params,
         pczts,
@@ -256,7 +256,7 @@ fn steps_out_of_dependency_order_store_nothing() {
     // Out of dependency order, the payment's input has no earlier transaction to chain from.
     let reversed = NonEmpty::from((pczts.tail[0].clone(), vec![pczts.head]));
     assert!(matches!(
-        extract_and_store_transactions_from_pczts::<_, crate::ReceivedNoteId>(
+        extract_and_store_proposal_steps_from_pczts::<_, crate::ReceivedNoteId>(
             st.wallet_mut(),
             &params,
             reversed,
@@ -285,7 +285,7 @@ fn steps_targeting_different_heights_store_nothing() {
         )
     };
     assert!(matches!(
-        extract_and_store_transactions_from_pczts::<_, crate::ReceivedNoteId>(
+        extract_and_store_proposal_steps_from_pczts::<_, crate::ReceivedNoteId>(
             st.wallet_mut(),
             &params,
             pczts,

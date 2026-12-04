@@ -3426,7 +3426,7 @@ where
     DbT: WalletWrite + WalletCommitmentTrees,
     <DbT as WalletRead>::AccountId: serde::de::DeserializeOwned,
 {
-    extract_and_store_transactions_from_pczts(
+    extract_and_store_proposal_steps_from_pczts(
         wallet_db,
         params,
         NonEmpty::singleton(pczt),
@@ -3437,14 +3437,20 @@ where
     .map(|txids| txids.head)
 }
 
-/// Finalizes the given PCZTs, and persists their transactions to the wallet database as
-/// transactions to be sent, in one [`WalletWrite::store_transactions_to_be_sent`] call.
+/// Finalizes the PCZTs of the steps of one proposal, and persists their transactions to the
+/// wallet database as transactions to be sent, in one
+/// [`WalletWrite::store_transactions_to_be_sent`] call.
 ///
-/// Use this for transactions that depend on each other, such as the two steps of a ZIP 320
-/// transfer to a TEX address: a transparent input created by an earlier transaction of the
-/// same call is accepted as chained, which storing them one at a time cannot establish under
-/// a private transparent ledger mode. `pczts` must be in dependency order, and must share a
-/// target height and a funding account, as the steps of one proposal do.
+/// This is the PCZT counterpart of what [`create_proposed_transactions`] does for a multi-step
+/// proposal, such as a ZIP 320 transfer to a TEX address. [`create_pczt_from_proposal`] takes one
+/// step, so a wallet that signs externally holds one PCZT per step. A later step spends a
+/// transparent output of an earlier one, and under a private transparent ledger mode that input
+/// is accepted only as chained from an earlier transaction of the same store call; stored one at
+/// a time, the later step is refused.
+///
+/// `pczts` must be the steps in dependency order. They must share a target height and a
+/// funding account, as the steps of one proposal do; it is not a way to store unrelated
+/// transactions together.
 ///
 /// Every PCZT is checked and extracted before anything is stored, and the store is atomic:
 /// on an error no transaction of the call is stored. The transactions share one creation
@@ -3453,7 +3459,7 @@ where
 /// See [`extract_and_store_transaction_from_pczt`] for the requirements on each PCZT, the
 /// verifying keys, and the stored effects.
 #[cfg(feature = "pczt")]
-pub fn extract_and_store_transactions_from_pczts<DbT, N>(
+pub fn extract_and_store_proposal_steps_from_pczts<DbT, N>(
     wallet_db: &mut DbT,
     params: &impl consensus::Parameters,
     pczts: NonEmpty<pczt::Pczt>,
@@ -3491,7 +3497,8 @@ where
             || other.from_account != outgoing.head.from_account
     }) {
         return Err(PcztError::Invalid(
-            "PCZTs stored together must share a target height and a funding account".into(),
+            "the PCZTs of a proposal's steps must share a target height and a funding account"
+                .into(),
         )
         .into());
     }
