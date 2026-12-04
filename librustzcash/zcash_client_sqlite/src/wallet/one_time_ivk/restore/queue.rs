@@ -12,7 +12,10 @@ use zcash_client_backend::data_api::{
 };
 use zcash_primitives::{block::BlockHash, transaction::TxId};
 use zcash_protocol::{
-    consensus::{BlockHeight, NetworkUpgrade, Parameters, SECONDS_PER_BLOCK},
+    consensus::{
+        BlockHeight, NU7_1_TARGET_SPACING, NU7_POW_TARGET_SPACING_RATIO, NetworkUpgrade,
+        Parameters, SECONDS_PER_BLOCK,
+    },
     zip318::BlockSpacing,
 };
 
@@ -759,21 +762,41 @@ pub(in crate::wallet::one_time_ivk) const MEMO_REFUND_WINDOW: u32 =
     90 * 24 * 60 * 60 / SECONDS_PER_BLOCK;
 
 /// SQL over key alias `k`: the height [`MEMO_REFUND_WINDOW`] of chain time after the key's
-/// funding height on a chain with `spacing`, counting each height at its own target
-/// spacing, as `BlockSpacing::advance` does.
-pub(in crate::wallet::one_time_ivk) fn watch_end_sql(spacing: BlockSpacing) -> String {
-    let window = MEMO_REFUND_WINDOW;
-    match spacing.nu7_activation().map(u32::from) {
-        None => format!("(k.funding_height + {window})"),
-        Some(nu7) => {
-            let ratio = spacing.blocks_per_reference_block(nu7.into());
-            format!(
-                "(CASE WHEN k.funding_height >= {nu7} THEN k.funding_height + {window} * {ratio}
-                  WHEN k.funding_height + {window} <= {nu7} THEN k.funding_height + {window}
-                  ELSE {nu7} + ({window} - ({nu7} - k.funding_height)) * {ratio} END)"
-            )
-        }
-    }
+/// funding height on the chain `params`, counting each height at its own target spacing, as
+/// `BlockSpacing::advance` does. The spacing is 75 seconds before NU7, 25 seconds from NU7
+/// and 20 seconds from NU7.1.
+pub(in crate::wallet::one_time_ivk) fn watch_end_sql<P: Parameters>(params: &P) -> String {
+    let window = u64::from(MEMO_REFUND_WINDOW);
+    let Some(nu7) = BlockSpacing::for_network(params).nu7_activation() else {
+        return format!("(k.funding_height + {window})");
+    };
+    // An era that never starts begins one past the last height, as in `BlockSpacing`.
+    let nu7 = u64::from(u32::from(nu7));
+    let nu7_1 = params
+        .activation_height(NetworkUpgrade::Nu7_1)
+        .map_or(u64::from(u32::MAX) + 1, |h| u64::from(u32::from(h)))
+        .max(nu7);
+    let s0 = u64::from(SECONDS_PER_BLOCK);
+    let s1 = s0 / u64::from(NU7_POW_TARGET_SPACING_RATIO);
+    let s2 = u64::from(NU7_1_TARGET_SPACING);
+    // Chain time in seconds at the end of the window, and at the start of each later era.
+    let end = format!(
+        "({s0} * min(k.funding_height, {nu7}) \
+         + {s1} * max(0, min(k.funding_height, {nu7_1}) - {nu7}) \
+         + {s2} * max(0, k.funding_height - {nu7_1}) + {})",
+        window * s0
+    );
+    let t1 = s0 * nu7;
+    let t2 = t1 + s1 * (nu7_1 - nu7);
+    // The first height whose chain time reaches `end`.
+    format!(
+        "(CASE WHEN {end} <= {t1} THEN ({end} + {}) / {s0}
+              WHEN {end} <= {t2} THEN {nu7} + ({end} - {t1} + {}) / {s1}
+              ELSE {nu7_1} + ({end} - {t2} + {}) / {s2} END)",
+        s0 - 1,
+        s1 - 1,
+        s2 - 1,
+    )
 }
 
 /// SQL over key alias `k`: a refund key out of automatic monitoring. Either every local
@@ -789,7 +812,7 @@ fn refund_retired<P: Parameters>(params: &P) -> String {
     let aged = format!(
         "COALESCE((SELECT r.filter_height FROM ironwood_one_time_recovery r
             WHERE r.account_id = k.account_id) >= {}, 0)",
-        watch_end_sql(BlockSpacing::for_network(params))
+        watch_end_sql(params)
     );
     format!(
         "(k.purpose = 0
