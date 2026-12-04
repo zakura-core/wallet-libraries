@@ -519,6 +519,11 @@ fn the_memo_refund_window_spans_90_days_of_chain_time() {
             nu7_1 - days(45) + 1,
             nu7_1,
             nu7_1 + 7,
+            // `advance` saturates at the last height.
+            u32::MAX - days(90) - 1,
+            u32::MAX - days(90),
+            u32::MAX - 1,
+            u32::MAX,
         ] {
             let advanced = spacing.advance(funding.into(), MEMO_REFUND_WINDOW);
             assert_eq!(end(network, funding), u32::from(advanced), "{funding}");
