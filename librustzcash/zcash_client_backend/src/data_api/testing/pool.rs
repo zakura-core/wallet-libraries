@@ -4440,6 +4440,7 @@ pub fn anchor_checkpoints_retained_across_deep_scan<
         nu6_2: Some(activation),
         nu6_3: Some(activation),
         nu7: nu7_activation,
+        nu7_1: None,
         ..TestBuilder::<(), ()>::DEFAULT_NETWORK
     };
 
@@ -4586,6 +4587,7 @@ pub fn ordinary_canonical_crossing_is_unpadded_with_rolling_expiry<Dsf: DataStor
         nu6_2: Some(activation),
         nu6_3: Some(activation),
         nu7: nu7_activation,
+        nu7_1: None,
         ..TestBuilder::<(), ()>::DEFAULT_NETWORK
     };
 
