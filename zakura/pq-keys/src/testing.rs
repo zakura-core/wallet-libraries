@@ -13,8 +13,8 @@ use crate::policy::{
     PqKeyPolicy, PqProfile, PqPublicKeyRecord, PqScheme, network_code,
 };
 use crate::signer::{
-    PqSignRequest, PqSignature, PqSigner, PqSignerCapabilities, PqSignerError, check_sign_requests,
-    keygen_origins,
+    PqSignRequest, PqSignature, PqSigner, PqSignerCapabilities, PqSignerError, SeedPqSigner,
+    check_sign_requests, keygen_origins,
 };
 
 /// One recorded [`PqSigner::keygen_public`] call.
@@ -45,7 +45,7 @@ impl FakePqSigner {
             schemes: vec![PqScheme::Bonsai],
             profiles: vec![PqProfile::Regular, PqProfile::HighVolume],
             derivation_versions: vec![DERIVATION_VERSION_1],
-            max_keygen_batch: None,
+            max_keygen_batch: Some(SeedPqSigner::MAX_KEYGEN_BATCH),
             max_sign_batch: None,
         })
     }
@@ -153,11 +153,11 @@ fn fill(personal: &[u8; 16], input: &[u8], out: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
-    use core::num::NonZeroUsize;
+    use core::num::{NonZeroU32, NonZeroUsize};
 
     use super::*;
     use crate::derivation::tests::{origin, test_seed};
-    use crate::signer::SeedPqSigner;
+    use crate::pool::PqPoolState;
 
     fn range(start: u32, end: u32) -> Range<PqKeyIndex> {
         PqKeyIndex::new(start).unwrap()..PqKeyIndex::new(end).unwrap()
@@ -261,5 +261,38 @@ mod tests {
         );
         assert_eq!(fake.keygen_calls().len(), 1);
         assert_eq!(fake.sign_requests().len(), 2);
+    }
+
+    /// Recovery derives a replenish range longer than the signer's batch limit in
+    /// successive batches, and records each batch as it arrives.
+    #[test]
+    fn recovery_requests_successive_batches() {
+        let max = NonZeroUsize::new(2).unwrap();
+        let mut fake = FakePqSigner::with_capabilities(PqSignerCapabilities {
+            max_keygen_batch: Some(max),
+            ..FakePqSigner::new(NetworkType::Test).capabilities()
+        });
+        let window = NonZeroU32::new(5).unwrap();
+        let mut pool = PqPoolState::default();
+        let mut keys = vec![];
+        while let Some(request) = pool.replenish_request(window) {
+            let end = request
+                .start
+                .saturating_add(max.get() as u32)
+                .min(request.end);
+            let batch = request.start..end;
+            keys.extend(
+                fake.keygen_public(AccountId::ZERO, policy(), batch.clone())
+                    .unwrap(),
+            );
+            pool.record_provisioned(batch, window).unwrap();
+        }
+        let batches: Vec<_> = fake
+            .keygen_calls()
+            .iter()
+            .map(|c| c.indices.clone())
+            .collect();
+        assert_eq!(batches, [range(0, 2), range(2, 4), range(4, 5)]);
+        assert_eq!(keys.len(), 5);
     }
 }

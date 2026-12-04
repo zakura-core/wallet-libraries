@@ -118,6 +118,9 @@ pub trait PqSigner {
     fn capabilities(&self) -> PqSignerCapabilities;
 
     /// Returns the public keys of `indices` under `account` and `policy`, in index order.
+    /// A range longer than [`PqSignerCapabilities::max_keygen_batch`] fails with
+    /// [`PqSignerError::BatchTooLarge`], so a caller derives a longer range in successive
+    /// batches.
     fn keygen_public(
         &mut self,
         account: AccountId,
@@ -129,7 +132,8 @@ pub trait PqSigner {
     fn sign(&mut self, requests: &[PqSignRequest]) -> Result<Vec<PqSignature>, Self::Error>;
 }
 
-/// Checks a keygen call against `capabilities` and returns its origins.
+/// Checks a keygen call against `capabilities`, including the batch limit, before it
+/// allocates anything, and returns its origins.
 pub(crate) fn keygen_origins(
     capabilities: &PqSignerCapabilities,
     account: AccountId,
@@ -199,6 +203,11 @@ pub struct SeedPqSigner<'a> {
 }
 
 impl<'a> SeedPqSigner<'a> {
+    /// The most public keys one [`PqSigner::keygen_public`] call derives: 1,000, which is
+    /// 100 times [`PROVISIONAL_DEFAULT_WINDOW`](crate::PROVISIONAL_DEFAULT_WINDOW). The
+    /// limit bounds what a call allocates before it derives the first key.
+    pub const MAX_KEYGEN_BATCH: NonZeroUsize = NonZeroUsize::new(1000).expect("nonzero");
+
     /// A signer for the keys of `seed` on `network`.
     pub fn new(seed: &'a SecretVec<u8>, network: NetworkType) -> Self {
         Self { seed, network }
@@ -222,7 +231,7 @@ impl PqSigner for SeedPqSigner<'_> {
             schemes: vec![PqScheme::Bonsai],
             profiles: vec![PqProfile::Regular, PqProfile::HighVolume],
             derivation_versions: vec![DERIVATION_VERSION_1],
-            max_keygen_batch: None,
+            max_keygen_batch: Some(Self::MAX_KEYGEN_BATCH),
             max_sign_batch: None,
         }
     }
@@ -270,7 +279,7 @@ mod tests {
 
     use super::*;
     use crate::derivation::tests::{origin, test_seed};
-    use crate::policy::{PQ_PUBLIC_KEY_BYTES, PQ_SIGNATURE_BYTES};
+    use crate::policy::{PQ_PUBLIC_KEY_BYTES, PQ_SIGNATURE_BYTES, PROVISIONAL_DEFAULT_WINDOW};
 
     const W: u32 = 5;
 
@@ -435,6 +444,28 @@ mod tests {
         assert_eq!(
             signer.keygen_public(account(0), policy(), reversed),
             Err(PqSignerError::InvalidRange)
+        );
+    }
+
+    /// The software signer refuses a range longer than its advertised batch before it
+    /// allocates. The full index range would otherwise collect 2^31 − 1 origins.
+    #[test]
+    fn keygen_refuses_oversized_batch() {
+        let seed = test_seed(5);
+        let mut signer = SeedPqSigner::new(&seed, NetworkType::Main);
+        let max = SeedPqSigner::MAX_KEYGEN_BATCH;
+        assert_eq!(signer.capabilities().max_keygen_batch, Some(max));
+        assert!(max.get() >= PROVISIONAL_DEFAULT_WINDOW.get() as usize);
+        let limit = max.get() as u32;
+        assert_eq!(
+            signer.keygen_public(account(0), policy(), range(0, limit + 1)),
+            Err(PqSignerError::BatchTooLarge(max.get() + 1))
+        );
+        assert_eq!(
+            signer.keygen_public(account(0), policy(), PqKeyIndex::ZERO..PqKeyIndex::MAX),
+            Err(PqSignerError::BatchTooLarge(
+                PqKeyIndex::MAX.index() as usize
+            ))
         );
     }
 
