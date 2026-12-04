@@ -676,3 +676,67 @@ fn a_rewound_spend_keeps_its_output_out_until_recovery_settles_it() {
         refused(RefusalReason::CompetingSpend)
     );
 }
+
+/// Stores `transactions` as one batch of transactions to be sent from `account`.
+fn store_batch(
+    st: &mut State,
+    account: AccountUuid,
+    transactions: &[&Transaction],
+) -> Result<(), SqliteClientError> {
+    use zcash_client_backend::data_api::{SentTransaction, WalletWrite as _};
+    let target = next_target(st);
+    let sent: Vec<_> = transactions
+        .iter()
+        .map(|tx| {
+            SentTransaction::new(
+                tx,
+                time::OffsetDateTime::UNIX_EPOCH,
+                target,
+                account,
+                &[],
+                Zatoshis::const_from_u64(10_000),
+                &[],
+            )
+        })
+        .collect();
+    st.wallet_mut().store_transactions_to_be_sent(&sent)
+}
+
+#[test]
+fn a_chained_input_must_name_an_output_the_earlier_transaction_has() {
+    let (mut st, account, _, unspent) = eligible_wallet();
+    let funding = spending(&[&unspent.outpoint]);
+    // `spending` gives its transaction one output; index 5 is not one of them.
+    let missing = OutPoint::new(*funding.txid().as_ref(), 5);
+    let payment = spending(&[&missing]);
+    assert!(matches!(
+        store_batch(&mut st, account, &[&funding, &payment]),
+        Err(SqliteClientError::TransparentAuthorityUnavailable(
+            AuthorityRefusal::Refused(RefusalReason::ChainedOutputMissing)
+        ))
+    ));
+    assert!(
+        st.wallet()
+            .get_transaction(funding.txid())
+            .unwrap()
+            .is_none()
+    );
+
+    let present = OutPoint::new(*funding.txid().as_ref(), 0);
+    store_batch(&mut st, account, &[&funding, &spending(&[&present])]).unwrap();
+}
+
+#[test]
+fn two_transactions_of_a_batch_cannot_spend_the_same_output() {
+    let (mut st, account, _, unspent) = eligible_wallet();
+    let first = spending(&[&unspent.outpoint]);
+    let other = OutPoint::new([9; 32], 0);
+    let second = spending(&[&unspent.outpoint, &other]);
+    assert!(matches!(
+        store_batch(&mut st, account, &[&first, &second]),
+        Err(SqliteClientError::TransparentAuthorityUnavailable(
+            AuthorityRefusal::Refused(RefusalReason::CompetingSpend)
+        ))
+    ));
+    assert!(st.wallet().get_transaction(first.txid()).unwrap().is_none());
+}
