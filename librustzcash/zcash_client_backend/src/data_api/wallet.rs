@@ -3449,8 +3449,10 @@ where
 /// a time, the later step is refused.
 ///
 /// `pczts` must be the steps in dependency order. They must share a target height and a
-/// funding account, as the steps of one proposal do; it is not a way to store unrelated
-/// transactions together.
+/// funding account, as the steps of one proposal do, and a later step must not expire before
+/// an earlier one; it is not a way to store unrelated transactions together. A prefix of the
+/// steps is accepted, so that a wallet can record the steps it has broadcast when a later one
+/// was not sent.
 ///
 /// Every PCZT is checked and extracted before anything is stored, and the store is atomic:
 /// on an error no transaction of the call is stored. The transactions share one creation
@@ -3499,6 +3501,26 @@ where
         return Err(PcztError::Invalid(
             "the PCZTs of a proposal's steps must share a target height and a funding account"
                 .into(),
+        )
+        .into());
+    }
+    // A later step spends what an earlier one creates. If it could expire first, the earlier
+    // step may still be mined and leave its output for the transfer unspent.
+    let lasts_through = |outgoing: &OutgoingPczt<_>| {
+        let expiry = outgoing.transaction.expiry_height();
+        if expiry == consensus::H0 {
+            BlockHeight::from_u32(u32::MAX)
+        } else {
+            expiry
+        }
+    };
+    if outgoing
+        .iter()
+        .zip(outgoing.iter().skip(1))
+        .any(|(earlier, later)| lasts_through(later) < lasts_through(earlier))
+    {
+        return Err(PcztError::Invalid(
+            "a later step of a proposal must not expire before an earlier one".into(),
         )
         .into());
     }

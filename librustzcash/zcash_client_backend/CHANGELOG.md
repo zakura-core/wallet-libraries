@@ -15,7 +15,8 @@ and this library adheres to Rust's notion of
   signs the two steps of a ZIP 320 transfer externally can now store them under
   a private transparent ledger mode; stored one at a time with
   `extract_and_store_transaction_from_pczt`, the second step is refused there.
-  The PCZTs must share a target height and a funding account.
+  The PCZTs must share a target height and a funding account, and a later
+  step must not expire before an earlier one.
 
 ### Changed
 - `data_api::chain::BlockSource::with_blocks` now passes `&CompactBlock` by

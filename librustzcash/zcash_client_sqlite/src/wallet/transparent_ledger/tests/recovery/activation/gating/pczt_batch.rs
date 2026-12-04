@@ -69,12 +69,14 @@ fn authorize(
 
 /// The authorized PCZTs of a TEX transfer from the wallet's ledger output: the funding step,
 /// then the payment that spends its ephemeral output. The payment targets `payment_delay`
-/// blocks after the funding step.
+/// blocks after the funding step, and each step expires `expiries` blocks after the funding
+/// step's target, or by the wallet's default when `None`.
 fn tex_pczts(
     st: &mut State,
     account: AccountUuid,
     funded_by: TransparentAddress,
     payment_delay: u32,
+    expiries: [Option<u32>; 2],
 ) -> NonEmpty<Pczt> {
     let change_strategy =
         single_output_change_strategy(StandardFeeRule::Zip317, None, ShieldedPool::Sapling)
@@ -96,6 +98,9 @@ fn tex_pczts(
         .unwrap();
     assert_eq!(proposal.steps().len(), 2);
 
+    let expiry = |blocks: Option<u32>| {
+        blocks.map(|blocks| BlockHeight::from(proposal.min_target_height()) + blocks)
+    };
     let funding = st
         .create_pczt_from_proposal::<Infallible, _, Infallible>(
             account,
@@ -105,7 +110,7 @@ fn tex_pczts(
                 proposal.steps().first().clone(),
                 proposal.min_target_height(),
             ),
-            None,
+            expiry(expiries[0]),
         )
         .unwrap();
     let effects = funding.clone().into_effects().unwrap();
@@ -168,7 +173,7 @@ fn tex_pczts(
                 payment_step,
                 TargetHeight::from(proposal.min_target_height() + payment_delay),
             ),
-            None,
+            expiry(expiries[1]),
         )
         .unwrap();
 
@@ -188,7 +193,7 @@ fn verifying_keys() -> (
 #[test]
 fn the_payment_step_stored_on_its_own_is_refused() {
     let (mut st, account, taddr, _) = eligible_wallet();
-    let pczts = tex_pczts(&mut st, account, taddr, 0);
+    let pczts = tex_pczts(&mut st, account, taddr, 0, [None, None]);
     let (spend_vk, output_vk) = verifying_keys();
     let params = *st.network();
     let mut store = |pczt: Pczt| {
@@ -212,7 +217,7 @@ fn the_payment_step_stored_on_its_own_is_refused() {
 #[test]
 fn both_steps_are_stored_in_one_call() {
     let (mut st, account, taddr, unspent) = eligible_wallet();
-    let pczts = tex_pczts(&mut st, account, taddr, 0);
+    let pczts = tex_pczts(&mut st, account, taddr, 0, [None, None]);
     let (spend_vk, output_vk) = verifying_keys();
     let params = *st.network();
     let txids = extract_and_store_proposal_steps_from_pczts::<_, crate::ReceivedNoteId>(
@@ -242,7 +247,7 @@ fn both_steps_are_stored_in_one_call() {
 #[test]
 fn steps_out_of_dependency_order_store_nothing() {
     let (mut st, account, taddr, _) = eligible_wallet();
-    let pczts = tex_pczts(&mut st, account, taddr, 0);
+    let pczts = tex_pczts(&mut st, account, taddr, 0, [None, None]);
     let (spend_vk, output_vk) = verifying_keys();
     let params = *st.network();
     let funding_txid = {
@@ -273,7 +278,7 @@ fn steps_out_of_dependency_order_store_nothing() {
 #[test]
 fn steps_targeting_different_heights_store_nothing() {
     let (mut st, account, taddr, _) = eligible_wallet();
-    let pczts = tex_pczts(&mut st, account, taddr, 1);
+    let pczts = tex_pczts(&mut st, account, taddr, 1, [None, None]);
     let (spend_vk, output_vk) = verifying_keys();
     let params = *st.network();
     let funding_txid = {
@@ -295,4 +300,48 @@ fn steps_targeting_different_heights_store_nothing() {
         Err(zcash_client_backend::data_api::error::Error::Pczt(_))
     ));
     assert!(st.wallet().get_transaction(funding_txid).unwrap().is_none());
+}
+
+#[test]
+fn a_payment_expiring_before_its_funding_step_stores_nothing() {
+    let (mut st, account, taddr, _) = eligible_wallet();
+    let pczts = tex_pczts(&mut st, account, taddr, 0, [Some(20), Some(10)]);
+    let (spend_vk, output_vk) = verifying_keys();
+    let params = *st.network();
+    let funding_txid = {
+        let effects = pczts.head.clone().into_effects().unwrap();
+        to_txid(
+            effects.version(),
+            effects.consensus_branch_id(),
+            &effects.digest(TxIdDigester),
+        )
+    };
+    assert!(matches!(
+        extract_and_store_proposal_steps_from_pczts::<_, crate::ReceivedNoteId>(
+            st.wallet_mut(),
+            &params,
+            pczts,
+            Some((&spend_vk, &output_vk)),
+            None,
+        ),
+        Err(zcash_client_backend::data_api::error::Error::Pczt(_))
+    ));
+    assert!(st.wallet().get_transaction(funding_txid).unwrap().is_none());
+}
+
+#[test]
+fn a_payment_outliving_its_funding_step_is_stored() {
+    let (mut st, account, taddr, _) = eligible_wallet();
+    let pczts = tex_pczts(&mut st, account, taddr, 0, [Some(10), Some(20)]);
+    let (spend_vk, output_vk) = verifying_keys();
+    let params = *st.network();
+    let txids = extract_and_store_proposal_steps_from_pczts::<_, crate::ReceivedNoteId>(
+        st.wallet_mut(),
+        &params,
+        pczts,
+        Some((&spend_vk, &output_vk)),
+        None,
+    )
+    .unwrap();
+    assert_eq!(txids.len(), 2);
 }
