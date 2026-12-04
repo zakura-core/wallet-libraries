@@ -3443,7 +3443,8 @@ where
 /// Use this for transactions that depend on each other, such as the two steps of a ZIP 320
 /// transfer to a TEX address: a transparent input created by an earlier transaction of the
 /// same call is accepted as chained, which storing them one at a time cannot establish under
-/// a private transparent ledger mode. `pczts` must be in dependency order.
+/// a private transparent ledger mode. `pczts` must be in dependency order, and must share a
+/// target height and a funding account, as the steps of one proposal do.
 ///
 /// Every PCZT is checked and extracted before anything is stored, and the store is atomic:
 /// on an error no transaction of the call is stored. The transactions share one creation
@@ -3483,6 +3484,17 @@ where
             orchard_vk,
         )
     })?;
+    // The transparent authority is read at each transaction's target height, and an input is
+    // chained only within one account's transfer.
+    if outgoing.iter().any(|other| {
+        other.target_height != outgoing.head.target_height
+            || other.from_account != outgoing.head.from_account
+    }) {
+        return Err(PcztError::Invalid(
+            "PCZTs stored together must share a target height and a funding account".into(),
+        )
+        .into());
+    }
 
     let created = time::OffsetDateTime::now_utc();
     let transactions = outgoing

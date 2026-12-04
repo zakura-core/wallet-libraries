@@ -22,10 +22,11 @@ use super::*;
 fn single_step<FeeRuleT: Clone>(
     source: &Proposal<FeeRuleT, crate::ReceivedNoteId>,
     step: Step<crate::ReceivedNoteId>,
+    target: TargetHeight,
 ) -> Proposal<FeeRuleT, crate::ReceivedNoteId> {
     Proposal::multi_step(
         source.fee_rule().clone(),
-        source.min_target_height(),
+        target,
         source.confirmations_policy(),
         NonEmpty::singleton(step),
     )
@@ -67,11 +68,13 @@ fn authorize(
 }
 
 /// The authorized PCZTs of a TEX transfer from the wallet's ledger output: the funding step,
-/// then the payment that spends its ephemeral output.
+/// then the payment that spends its ephemeral output. The payment targets `payment_delay`
+/// blocks after the funding step.
 fn tex_pczts(
     st: &mut State,
     account: AccountUuid,
     funded_by: TransparentAddress,
+    payment_delay: u32,
 ) -> NonEmpty<Pczt> {
     let change_strategy =
         single_output_change_strategy(StandardFeeRule::Zip317, None, ShieldedPool::Sapling)
@@ -97,7 +100,11 @@ fn tex_pczts(
         .create_pczt_from_proposal::<Infallible, _, Infallible>(
             account,
             OvkPolicy::Sender,
-            &single_step(&proposal, proposal.steps().first().clone()),
+            &single_step(
+                &proposal,
+                proposal.steps().first().clone(),
+                proposal.min_target_height(),
+            ),
             None,
         )
         .unwrap();
@@ -156,7 +163,11 @@ fn tex_pczts(
         .create_pczt_from_proposal::<Infallible, _, Infallible>(
             account,
             OvkPolicy::Sender,
-            &single_step(&proposal, payment_step),
+            &single_step(
+                &proposal,
+                payment_step,
+                TargetHeight::from(proposal.min_target_height() + payment_delay),
+            ),
             None,
         )
         .unwrap();
@@ -177,7 +188,7 @@ fn verifying_keys() -> (
 #[test]
 fn the_payment_step_stored_on_its_own_is_refused() {
     let (mut st, account, taddr, _) = eligible_wallet();
-    let pczts = tex_pczts(&mut st, account, taddr);
+    let pczts = tex_pczts(&mut st, account, taddr, 0);
     let (spend_vk, output_vk) = verifying_keys();
     let params = *st.network();
     let mut store = |pczt: Pczt| {
@@ -201,7 +212,7 @@ fn the_payment_step_stored_on_its_own_is_refused() {
 #[test]
 fn both_steps_are_stored_in_one_call() {
     let (mut st, account, taddr, unspent) = eligible_wallet();
-    let pczts = tex_pczts(&mut st, account, taddr);
+    let pczts = tex_pczts(&mut st, account, taddr, 0);
     let (spend_vk, output_vk) = verifying_keys();
     let params = *st.network();
     let txids = extract_and_store_transactions_from_pczts::<_, crate::ReceivedNoteId>(
@@ -231,7 +242,7 @@ fn both_steps_are_stored_in_one_call() {
 #[test]
 fn steps_out_of_dependency_order_store_nothing() {
     let (mut st, account, taddr, _) = eligible_wallet();
-    let pczts = tex_pczts(&mut st, account, taddr);
+    let pczts = tex_pczts(&mut st, account, taddr, 0);
     let (spend_vk, output_vk) = verifying_keys();
     let params = *st.network();
     let funding_txid = {
@@ -255,6 +266,33 @@ fn steps_out_of_dependency_order_store_nothing() {
         Err(zcash_client_backend::data_api::error::Error::DataSource(
             SqliteClientError::TransparentAuthorityUnavailable(_)
         ))
+    ));
+    assert!(st.wallet().get_transaction(funding_txid).unwrap().is_none());
+}
+
+#[test]
+fn steps_targeting_different_heights_store_nothing() {
+    let (mut st, account, taddr, _) = eligible_wallet();
+    let pczts = tex_pczts(&mut st, account, taddr, 1);
+    let (spend_vk, output_vk) = verifying_keys();
+    let params = *st.network();
+    let funding_txid = {
+        let effects = pczts.head.clone().into_effects().unwrap();
+        to_txid(
+            effects.version(),
+            effects.consensus_branch_id(),
+            &effects.digest(TxIdDigester),
+        )
+    };
+    assert!(matches!(
+        extract_and_store_transactions_from_pczts::<_, crate::ReceivedNoteId>(
+            st.wallet_mut(),
+            &params,
+            pczts,
+            Some((&spend_vk, &output_vk)),
+            None,
+        ),
+        Err(zcash_client_backend::data_api::error::Error::Pczt(_))
     ));
     assert!(st.wallet().get_transaction(funding_txid).unwrap().is_none());
 }
