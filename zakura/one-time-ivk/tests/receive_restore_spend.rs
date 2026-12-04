@@ -66,7 +66,7 @@ fn receive_restore_and_spend_both_purposes_with_ordinary_change() {
         let positions: Vec<_> = (0..4)
             .map(|i| metadata.output_action_index(i).unwrap())
             .collect();
-        let sighash = bundle.commitment(TxVersion::V6).unwrap().into();
+        let sighash: [u8; 32] = bundle.commitment(TxVersion::V6).unwrap().into();
         let bundle = bundle
             .create_proof(&pk, &mut rng)
             .unwrap()
