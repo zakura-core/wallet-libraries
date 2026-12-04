@@ -477,29 +477,57 @@ fn the_memo_refund_window_spans_90_days_of_chain_time() {
     use zcash_protocol::zip318::BlockSpacing;
     assert_eq!(MEMO_REFUND_WINDOW, days(90));
     let conn = Connection::open_in_memory().unwrap();
-    let end = |spacing: BlockSpacing, funding: u32| -> u32 {
+    let end = |network: &LocalNetwork, funding: u32| -> u32 {
         value(
             &conn,
             &format!(
                 "SELECT {} FROM (SELECT ?1 AS funding_height) k",
-                watch_end_sql(spacing)
+                watch_end_sql(network)
             ),
             [funding],
         )
     };
     let nu7 = 1_000_000;
-    let spacings = [
-        BlockSpacing::UNIFORM,
-        BlockSpacing::with_nu7_activation(BlockHeight::from(nu7)),
+    let nu7_1 = nu7 + 3 * days(30);
+    let at = |h: u32| Some(BlockHeight::from(h));
+    let base = TestBuilder::<(), ()>::DEFAULT_NETWORK;
+    let networks = [
+        base,
+        LocalNetwork {
+            nu7: at(nu7),
+            ..base
+        },
+        LocalNetwork {
+            nu7: at(nu7),
+            nu7_1: at(nu7_1),
+            ..base
+        },
+        LocalNetwork {
+            nu7_1: at(nu7),
+            ..base
+        },
     ];
-    for spacing in spacings {
-        for funding in [0, nu7 - days(90) - 1, nu7 - days(45), nu7, nu7 + 7] {
+    for network in &networks {
+        let spacing = BlockSpacing::for_network(network);
+        for funding in [
+            0,
+            nu7 - days(90) - 1,
+            nu7 - days(45),
+            nu7,
+            nu7 + 7,
+            nu7_1 - days(45),
+            nu7_1 - days(45) + 1,
+            nu7_1,
+            nu7_1 + 7,
+        ] {
             let advanced = spacing.advance(funding.into(), MEMO_REFUND_WINDOW);
-            assert_eq!(end(spacing, funding), u32::from(advanced), "{funding}");
+            assert_eq!(end(network, funding), u32::from(advanced), "{funding}");
         }
     }
     // After NU7, 90 days spans three times as many 25-second blocks.
-    assert_eq!(end(spacings[1], nu7) - nu7, 3 * days(90));
+    assert_eq!(end(&networks[1], nu7) - nu7, 3 * days(90));
+    // After NU7.1, 90 days spans 3.75 times as many 20-second blocks.
+    assert_eq!(end(&networks[2], nu7_1) - nu7_1, 15 * days(90) / 4);
 }
 
 /// A memo-only refund key ages out of monitoring once the account's marker passes 90 days
