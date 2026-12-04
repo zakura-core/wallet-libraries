@@ -47,12 +47,11 @@ use {
 };
 
 #[cfg(any(feature = "io-finalizer", feature = "signer"))]
-use zcash_primitives::transaction::sighash_v6::v6_signature_hash;
-#[cfg(any(feature = "io-finalizer", feature = "signer"))]
 use {
     blake2b_simd::Hash as Blake2bHash,
     zcash_primitives::transaction::{
-        TxDigests, sighash::SignableInput, sighash_v5::v5_signature_hash,
+        TxDigests,
+        sighash::{SignableInput, signature_hash},
     },
 };
 
@@ -555,6 +554,8 @@ impl Pczt {
                     return Err(ExtractError::IronwoodNotSupported.into());
                 }
             }
+            // The version match above admits only v5 and v6.
+            TxVersion::V7 => unreachable!("PCZT only supports v5 and v6 transaction data"),
             // The v6 transaction format does not exist prior to NU6.3 (the first
             // upgrade under which the Orchard protocol is at revision V3).
             TxVersion::V6 => {
@@ -634,7 +635,7 @@ impl Pczt {
                 t.extract_effects()
                     .map_err(ExtractError::TransparentExtract)
             },
-            |s| s.extract_effects().map_err(ExtractError::SaplingExtract),
+            extract_sapling_effects,
             |o| o.extract_effects().map_err(ExtractError::OrchardExtract),
             |i| i.extract_effects().map_err(ExtractError::IronwoodExtract),
         )
@@ -663,8 +664,50 @@ pub struct EffectsOnly;
 #[cfg(any(feature = "io-finalizer", feature = "signer"))]
 impl Authorization for EffectsOnly {
     type TransparentAuth = ::transparent::bundle::EffectsOnly;
-    type SaplingAuth = ::sapling::bundle::EffectsOnly;
+    type SaplingAuth = SaplingEffectsOnly;
     type OrchardAuth = ::orchard::bundle::EffectsOnly;
+}
+
+/// The Sapling authorization of [`EffectsOnly`] transaction data.
+///
+/// Common's `signature_hash` requires Groth16 proof bytes because the v4 digest
+/// hashes them. The v5 and v6 digests, the only ones a PCZT signs, never read
+/// them, so this authorization carries zeroed placeholders.
+#[cfg(any(feature = "io-finalizer", feature = "signer"))]
+#[derive(Debug)]
+pub struct SaplingEffectsOnly;
+
+#[cfg(any(feature = "io-finalizer", feature = "signer"))]
+impl ::sapling::bundle::Authorization for SaplingEffectsOnly {
+    type SpendProof = ::sapling::bundle::GrothProofBytes;
+    type OutputProof = ::sapling::bundle::GrothProofBytes;
+    type AuthSig = ();
+}
+
+/// Extracts the Sapling effects of a PCZT as [`SaplingEffectsOnly`] data.
+#[cfg(any(feature = "io-finalizer", feature = "signer"))]
+pub(crate) fn extract_sapling_effects(
+    bundle: &::sapling::pczt::Bundle,
+) -> Result<
+    Option<::sapling::Bundle<SaplingEffectsOnly, zcash_protocol::value::ZatBalance>>,
+    ExtractError,
+> {
+    const NO_PROOF: ::sapling::bundle::GrothProofBytes =
+        [0; zcash_primitives::transaction::components::GROTH_PROOF_SIZE];
+    bundle
+        .extract_effects()
+        .map(|bundle| {
+            bundle.map(|bundle| {
+                bundle.map_authorization(
+                    (),
+                    |_, ()| NO_PROOF,
+                    |_, ()| NO_PROOF,
+                    |_, ()| (),
+                    |_, _| SaplingEffectsOnly,
+                )
+            })
+        })
+        .map_err(ExtractError::SaplingExtract)
 }
 
 /// Helper to produce the correct sighash for a PCZT.
@@ -674,14 +717,15 @@ pub(crate) fn sighash(
     signable_input: &SignableInput,
     txid_parts: &TxDigests<Blake2bHash>,
 ) -> [u8; 32] {
-    match tx_data.version() {
-        TxVersion::V5 => v5_signature_hash(tx_data, signable_input, txid_parts),
-        TxVersion::V6 => v6_signature_hash(tx_data, signable_input, txid_parts),
-        _ => unreachable!("PCZT only supports v5 and v6 transaction data"),
-    }
-    .as_ref()
-    .try_into()
-    .expect("correct length")
+    assert!(
+        matches!(tx_data.version(), TxVersion::V5 | TxVersion::V6),
+        "PCZT only supports v5 and v6 transaction data"
+    );
+    // Before v7, `signature_hash` rejects only `SignableInput::V7Shielded`, which
+    // PCZT roles never construct.
+    signature_hash(tx_data, signable_input, txid_parts)
+        .map(|hash| *hash.as_ref())
+        .expect("v5 and v6 signature hashes are infallible for PCZT inputs")
 }
 
 /// Errors that can occur while parsing PCZT bundles and extracting transaction data.
