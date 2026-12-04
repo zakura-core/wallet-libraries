@@ -1482,6 +1482,8 @@ mod qualification;
 mod gating {
     mod coinbase;
     mod forget;
+    #[cfg(feature = "pczt-tests")]
+    mod pczt_batch;
     mod refusal;
     mod withdrawal;
 

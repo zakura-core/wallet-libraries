@@ -3426,33 +3426,110 @@ where
     DbT: WalletWrite + WalletCommitmentTrees,
     <DbT as WalletRead>::AccountId: serde::de::DeserializeOwned,
 {
+    extract_and_store_transactions_from_pczts(
+        wallet_db,
+        params,
+        NonEmpty::singleton(pczt),
+        sapling_vk,
+        #[cfg(feature = "orchard")]
+        orchard_vk,
+    )
+    .map(|txids| txids.head)
+}
+
+/// Finalizes the given PCZTs, and persists their transactions to the wallet database as
+/// transactions to be sent, in one [`WalletWrite::store_transactions_to_be_sent`] call.
+///
+/// Use this for transactions that depend on each other, such as the two steps of a ZIP 320
+/// transfer to a TEX address: a transparent input created by an earlier transaction of the
+/// same call is accepted as chained, which storing them one at a time cannot establish under
+/// a private transparent ledger mode. `pczts` must be in dependency order.
+///
+/// Every PCZT is checked and extracted before anything is stored, and the store is atomic:
+/// on an error no transaction of the call is stored. The transactions share one creation
+/// time. Returns their transaction IDs in the order given.
+///
+/// See [`extract_and_store_transaction_from_pczt`] for the requirements on each PCZT, the
+/// verifying keys, and the stored effects.
+#[cfg(feature = "pczt")]
+pub fn extract_and_store_transactions_from_pczts<DbT, N>(
+    wallet_db: &mut DbT,
+    params: &impl consensus::Parameters,
+    pczts: NonEmpty<pczt::Pczt>,
+    sapling_vk: Option<(
+        &sapling::circuit::SpendVerifyingKey,
+        &sapling::circuit::OutputVerifyingKey,
+    )>,
+    #[cfg(feature = "orchard")] orchard_vk: Option<&orchard::circuit::VerifyingKey>,
+) -> Result<NonEmpty<TxId>, ExtractErrT<DbT, N>>
+where
+    DbT: WalletWrite + WalletCommitmentTrees,
+    <DbT as WalletRead>::AccountId: serde::de::DeserializeOwned,
+{
     let target = wallet_db
         .chain_height()
         .map_err(Error::DataSource)?
         .ok_or(Error::ScanRequired)?
         + 1;
-    validate_pczt_for_target(params, target, &pczt)?;
-    finalize_and_store_outgoing_pczt(
-        wallet_db,
-        pczt,
-        sapling_vk,
-        #[cfg(feature = "orchard")]
-        orchard_vk,
-    )
+    for pczt in &pczts {
+        validate_pczt_for_target(params, target, pczt)?;
+    }
+    let outgoing = pczts.try_map(|pczt| {
+        extract_outgoing_pczt::<DbT, N>(
+            wallet_db,
+            pczt,
+            sapling_vk,
+            #[cfg(feature = "orchard")]
+            orchard_vk,
+        )
+    })?;
+
+    let created = time::OffsetDateTime::now_utc();
+    let transactions = outgoing
+        .iter()
+        .map(|outgoing| {
+            SentTransaction::new(
+                &outgoing.transaction,
+                created,
+                outgoing.target_height,
+                outgoing.from_account,
+                &outgoing.outputs,
+                outgoing.fee_amount,
+                #[cfg(feature = "transparent-inputs")]
+                &outgoing.utxos_spent,
+            )
+        })
+        .collect::<Vec<_>>();
+    wallet_db
+        .store_transactions_to_be_sent(&transactions)
+        .map_err(Error::DataSource)?;
+
+    Ok(outgoing.map(|outgoing| outgoing.transaction.txid()))
 }
 
-/// Finalizes, extracts and stores a PCZT already accepted for sending; see
-/// [`extract_and_store_transaction_from_pczt`] for the stored effects.
+/// A transaction extracted from a PCZT, with what the wallet backend stores about it.
 #[cfg(feature = "pczt")]
-fn finalize_and_store_outgoing_pczt<DbT, N>(
-    wallet_db: &mut DbT,
+struct OutgoingPczt<AccountId> {
+    transaction: Transaction,
+    target_height: TargetHeight,
+    from_account: AccountId,
+    outputs: Vec<SentTransactionOutput<AccountId>>,
+    fee_amount: Zatoshis,
+    #[cfg(feature = "transparent-inputs")]
+    utxos_spent: Vec<OutPoint>,
+}
+
+/// Finalizes and extracts a PCZT already accepted for sending, without storing it.
+#[cfg(feature = "pczt")]
+fn extract_outgoing_pczt<DbT, N>(
+    wallet_db: &DbT,
     pczt: pczt::Pczt,
     sapling_vk: Option<(
         &sapling::circuit::SpendVerifyingKey,
         &sapling::circuit::OutputVerifyingKey,
     )>,
     #[cfg(feature = "orchard")] orchard_vk: Option<&orchard::circuit::VerifyingKey>,
-) -> Result<TxId, ExtractErrT<DbT, N>>
+) -> Result<OutgoingPczt<<DbT as WalletRead>::AccountId>, ExtractErrT<DbT, N>>
 where
     DbT: WalletWrite + WalletCommitmentTrees,
     <DbT as WalletRead>::AccountId: serde::de::DeserializeOwned,
@@ -3923,27 +4000,16 @@ where
         // transaction from the same PCZT.
         .expect("input map was constructed correctly");
 
-    // We don't need the spent UTXOs to be in transaction order.
-    let utxos_spent = utxos_map.into_keys().collect::<Vec<_>>();
-
-    let created = time::OffsetDateTime::now_utc();
-
-    let transactions = vec![SentTransaction::new(
-        &transaction,
-        created,
-        proposal_info.target_height,
-        proposal_info.from_account,
-        &outputs,
+    Ok(OutgoingPczt {
+        transaction,
+        target_height: proposal_info.target_height,
+        from_account: proposal_info.from_account,
+        outputs,
         fee_amount,
+        // We don't need the spent UTXOs to be in transaction order.
         #[cfg(feature = "transparent-inputs")]
-        &utxos_spent,
-    )];
-
-    wallet_db
-        .store_transactions_to_be_sent(&transactions)
-        .map_err(Error::DataSource)?;
-
-    Ok(txid)
+        utxos_spent: utxos_map.into_keys().collect(),
+    })
 }
 
 /// Constructs a transaction that consumes available transparent UTXOs belonging to the specified

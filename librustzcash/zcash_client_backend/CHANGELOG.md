@@ -7,6 +7,15 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+- `data_api::wallet::extract_and_store_transactions_from_pczts`, which stores
+  the transactions of several PCZTs in one
+  `WalletWrite::store_transactions_to_be_sent` call. A transparent input
+  created by an earlier transaction of the call is accepted as chained, so the
+  two steps of a ZIP 320 transfer signed externally can be stored under a
+  private transparent ledger mode. Stored one at a time with
+  `extract_and_store_transaction_from_pczt`, the second step is refused there.
+
 ### Changed
 - `data_api::chain::BlockSource::with_blocks` now passes `&CompactBlock` by
   reference (`FnMut(&CompactBlock)`) instead of moving `CompactBlock` by value.
