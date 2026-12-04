@@ -7,6 +7,15 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Fixed
+- `WalletWrite::store_transactions_to_be_sent` under a private transparent
+  ledger mode accepted a transparent input as chained whenever an earlier
+  transaction of the batch had the input's txid. It now also requires that
+  transaction to have the output (`RefusalReason::ChainedOutputMissing`), and
+  refuses a batch in which two transactions spend the same output
+  (`RefusalReason::CompetingSpend`), as `check_transparent_transaction_inputs`
+  already did before broadcast.
+
 ### Changed
 - Updated `BlockDb` and `FsBlockDb` `BlockSource::with_blocks` implementations
   to pass `&CompactBlock` by reference, matching `zcash_client_backend`.
