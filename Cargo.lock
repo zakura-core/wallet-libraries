@@ -4880,6 +4880,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "zakura-pq-keys"
+version = "0.0.1"
+dependencies = [
+ "blake2b_simd",
+ "proptest",
+ "secrecy",
+ "zakura-protocol",
+ "zeroize",
+ "zip32 0.2.1",
+ "zpq-sha2-160 0.1.0",
+]
+
+[[package]]
 name = "zakura-primitives"
 version = "7.0.0-alpha.1"
 source = "git+https://github.com/zakura-core/common.git?rev=3f34b0f4e1640725802baa5a70d78620dd4ba228#3f34b0f4e1640725802baa5a70d78620dd4ba228"
@@ -5956,7 +5969,7 @@ dependencies = [
  "zakura-zcash-script",
  "zcash_spec",
  "zip32 0.2.1",
- "zpq-sha2-160",
+ "zpq-sha2-160 0.2.0",
 ]
 
 [[package]]
@@ -6487,6 +6500,16 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zpq-sha2-160"
+version = "0.1.0"
+source = "git+https://github.com/valargroup/bonsai.git?rev=b8e24e25e22a3353007d755ca36e3f3e7f217eb6#b8e24e25e22a3353007d755ca36e3f3e7f217eb6"
+dependencies = [
+ "hmac 0.12.1",
+ "sha2 0.10.9",
+ "zeroize",
+]
 
 [[package]]
 name = "zpq-sha2-160"

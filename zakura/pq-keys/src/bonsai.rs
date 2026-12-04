@@ -1,0 +1,69 @@
+//! Bonsai behind FIPS 205-shaped functions: `keygen_internal(sk_seed, sk_prf, pk_seed)`,
+//! `sign(sk, message, ctx)` and `verify(pk, message, sig, ctx)`.
+//!
+//! Replace the Bonsai calls here once Dev's FIPS 205 API pass on Bonsai lands (pqt-lib
+//! missing info M4). The context layout matches Common's `zcash_transparent::pq::bonsai`
+//! at common#770.
+
+use zpq_sha2_160::params::N;
+
+use crate::derivation::PQ_KEY_MATERIAL_BYTES;
+use crate::policy::{PQ_PUBLIC_KEY_BYTES, PQ_SIGNATURE_BYTES, PqProfile};
+
+/// A Bonsai signing key. No `Debug`, no `Clone`, no secret export. The dependency zeroizes
+/// its secret seeds on drop.
+pub(crate) struct SigningKey(zpq_sha2_160::SigningKey);
+
+/// A context longer than 255 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ContextTooLong;
+
+/// Builds a key from the three 20-byte inputs `sk_seed ‖ sk_prf ‖ pk_seed`.
+pub(crate) fn keygen_internal(
+    profile: PqProfile,
+    material: &[u8; PQ_KEY_MATERIAL_BYTES],
+) -> SigningKey {
+    let part = |i: usize| -> [u8; N] {
+        material[i * N..(i + 1) * N]
+            .try_into()
+            .expect("material holds three nodes")
+    };
+    // `from_seeds` zeroizes its copies of the two secret inputs.
+    SigningKey(zpq_sha2_160::SigningKey::from_seeds(
+        profile.bonsai_mode(),
+        part(0),
+        part(1),
+        part(2),
+    ))
+}
+
+impl SigningKey {
+    pub(crate) fn public_key(&self) -> [u8; PQ_PUBLIC_KEY_BYTES] {
+        self.0.public_key()
+    }
+}
+
+/// Signs `ctx_len ‖ ctx ‖ message`: the FIPS 205 pure layout without its leading domain
+/// byte, as Common's Bonsai wrapper does.
+pub(crate) fn sign(
+    sk: &SigningKey,
+    message: &[u8],
+    ctx: &[u8],
+) -> Result<[u8; PQ_SIGNATURE_BYTES], ContextTooLong> {
+    Ok(sk.0.sign(&context_message(message, ctx)?))
+}
+
+/// Returns whether `sig` signs `message` under `ctx` and `pk`.
+#[cfg(any(test, feature = "test-dependencies"))]
+pub(crate) fn verify(pk: &[u8], message: &[u8], sig: &[u8], ctx: &[u8]) -> bool {
+    context_message(message, ctx).is_ok_and(|m| zpq_sha2_160::verify(pk, &m, sig))
+}
+
+fn context_message(message: &[u8], ctx: &[u8]) -> Result<Vec<u8>, ContextTooLong> {
+    let length = u8::try_from(ctx.len()).map_err(|_| ContextTooLong)?;
+    let mut bytes = Vec::with_capacity(1 + ctx.len() + message.len());
+    bytes.push(length);
+    bytes.extend_from_slice(ctx);
+    bytes.extend_from_slice(message);
+    Ok(bytes)
+}
