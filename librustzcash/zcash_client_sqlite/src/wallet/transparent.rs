@@ -3582,6 +3582,7 @@ mod tests {
         use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade, Parameters};
         let network = zcash_protocol::local_consensus::LocalNetwork {
             nu7: Some(BlockHeight::from_u32(100_200)),
+            nu7_1: None,
             ..TestBuilder::DEFAULT_NETWORK
         };
         let activation = network.activation_height(NetworkUpgrade::Nu7).unwrap();

@@ -1725,7 +1725,7 @@ mod tests {
         (db_file, wdb)
     }
 
-    /// A regtest network that activates every upgrade at height 1, as a typical
+    /// A regtest network that activates every upgrade through NU7 at height 1, as a typical
     /// `regtest` node does.
     fn regtest_local_network() -> LocalNetwork {
         let one = Some(BlockHeight::from_u32(1));
@@ -1741,6 +1741,7 @@ mod tests {
             nu6_2: one,
             nu6_3: one,
             nu7: one,
+            nu7_1: None,
         }
     }
 
