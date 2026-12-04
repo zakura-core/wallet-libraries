@@ -7,6 +7,17 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+
+- Use the Common 6.0.0-rc.1 dependency family. Consumers sharing Common types must
+  update their dependencies to the compatible 6.x family.
+- `Creator::new` gives an NU7.1 PCZT the v6 transaction format, as it does for
+  NU7. PCZTs cannot represent the v7 format yet.
+- `Creator::build_from_parts` returns `None` for a v7 transaction.
+- `EffectsOnly::SaplingAuth` is the new `SaplingEffectsOnly`, which carries
+  zeroed Groth16 proof placeholders. Common's `sighash::signature_hash`
+  requires proof bytes, and the v5 and v6 signature digests never read them.
+
 ## [0.1.0-rc9.1] - 2026-11-10
 
 ### Changed
