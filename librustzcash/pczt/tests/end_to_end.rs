@@ -42,9 +42,7 @@ use zcash_primitives::transaction::{
     TxVersion,
     builder::{BuildConfig, Builder, BundlePadding, DeferredPcztBuilder, PcztResult},
     fees::zip317,
-    sighash::SignableInput,
-    sighash_v5::v5_signature_hash,
-    sighash_v6::v6_signature_hash,
+    sighash::{SignableInput, signature_hash},
     txid::TxIdDigester,
 };
 use zcash_proofs::prover::LocalTxProver;
@@ -279,11 +277,10 @@ fn transparent_to_ironwood() {
     let txin = bundle.vin.first().unwrap();
     // Preserve the effects-only prevout context while selecting the transaction's
     // signature digest, including the empty Ironwood commitment in v6.
-    let signature_hash = match tx_effects.version() {
-        TxVersion::V5 => v5_signature_hash,
-        TxVersion::V6 => v6_signature_hash,
-        _ => unreachable!("this fixture builds only v5 or v6 transactions"),
-    };
+    assert!(
+        matches!(tx_effects.version(), TxVersion::V5 | TxVersion::V6),
+        "this fixture builds only v5 or v6 transactions"
+    );
     let sighasher = |script_code: &script::Code, hash_type: &zcash_script::signature::HashType| {
         Some(
             signature_hash(
@@ -320,8 +317,7 @@ fn transparent_to_ironwood() {
                 ),
                 &tx_digests,
             )
-            .as_ref()
-            .try_into()
+            .map(|hash| *hash.as_ref())
             .unwrap(),
         )
     };
@@ -467,11 +463,10 @@ fn transparent_p2sh_multisig_to_ironwood() {
     let txin = bundle.vin.first().unwrap();
     // Preserve the effects-only prevout context while selecting the transaction's
     // signature digest, including the empty Ironwood commitment in v6.
-    let signature_hash = match tx_effects.version() {
-        TxVersion::V5 => v5_signature_hash,
-        TxVersion::V6 => v6_signature_hash,
-        _ => unreachable!("this fixture builds only v5 or v6 transactions"),
-    };
+    assert!(
+        matches!(tx_effects.version(), TxVersion::V5 | TxVersion::V6),
+        "this fixture builds only v5 or v6 transactions"
+    );
     let sighasher = |script_code: &script::Code, hash_type: &zcash_script::signature::HashType| {
         Some(
             signature_hash(
@@ -508,8 +503,7 @@ fn transparent_p2sh_multisig_to_ironwood() {
                 ),
                 &tx_digests,
             )
-            .as_ref()
-            .try_into()
+            .map(|hash| *hash.as_ref())
             .unwrap(),
         )
     };
@@ -1550,6 +1544,7 @@ fn pre_nu6_3_test_network() -> zcash_protocol::local_consensus::LocalNetwork {
         nu6_2: Some(BlockHeight::from_u32(9)),
         nu6_3: None,
         nu7: None,
+        nu7_1: None,
     }
 }
 
@@ -1567,6 +1562,7 @@ fn nu6_3_test_network() -> zcash_protocol::local_consensus::LocalNetwork {
         nu6_2: Some(BlockHeight::from_u32(9)),
         nu6_3: Some(BlockHeight::from_u32(10)),
         nu7: None,
+        nu7_1: None,
     }
 }
 

@@ -8,6 +8,8 @@ and this library adheres to Rust's notion of
 ## [Unreleased]
 
 ### Changed
+- Use the Common 6.0.0-rc.1 dependency family. Consumers sharing Common types must
+  update their dependencies to the compatible 6.x family.
 - `data_api::chain::BlockSource::with_blocks` now passes `&CompactBlock` by
   reference (`FnMut(&CompactBlock)`) instead of moving `CompactBlock` by value.
   - **Implementers:** update the callback bound to `FnMut(&CompactBlock)` and

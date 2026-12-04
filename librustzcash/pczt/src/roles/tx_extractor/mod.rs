@@ -99,7 +99,10 @@ impl<'a> TransactionExtractor<'a> {
 
         // The commitment being signed is shared across all shielded inputs.
         let txid_parts = tx_data.digest(TxIdDigester);
-        let shielded_sighash = signature_hash(&tx_data, &SignableInput::Shielded, &txid_parts);
+        // PCZTs carry only v5 and v6 transactions, for which `signature_hash` rejects
+        // only `SignableInput::V7Shielded`.
+        let shielded_sighash = signature_hash(&tx_data, &SignableInput::Shielded, &txid_parts)
+            .expect("the v5 and v6 shielded signature hash is infallible");
 
         // Create the binding signatures.
         let tx_data = tx_data.try_map_bundles(

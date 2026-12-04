@@ -119,7 +119,8 @@ impl Creator {
             | BranchId::Nu6_1
             | BranchId::Nu6_2 => (V5_TX_VERSION, V5_VERSION_GROUP_ID),
             BranchId::Nu6_3 => (V6_TX_VERSION, V6_VERSION_GROUP_ID),
-            BranchId::Nu7 => (V6_TX_VERSION, V6_VERSION_GROUP_ID),
+            // PCZTs cannot represent the v7 format yet, so NU7.1 keeps v6.
+            BranchId::Nu7 | BranchId::Nu7_1 => (V6_TX_VERSION, V6_VERSION_GROUP_ID),
         };
 
         Ok(Self {
@@ -294,6 +295,7 @@ impl Creator {
             zcash_primitives::transaction::TxVersion::V4 => Some(V4_TX_VERSION),
             zcash_primitives::transaction::TxVersion::V5 => Some(V5_TX_VERSION),
             zcash_primitives::transaction::TxVersion::V6 => Some(V6_TX_VERSION),
+            zcash_primitives::transaction::TxVersion::V7 => None,
         }?;
 
         // Spends and outputs not modifiable.

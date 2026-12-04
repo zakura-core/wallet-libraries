@@ -369,7 +369,9 @@ fn shielded_sighash(tx: &Transaction) -> [u8; 32] {
         |o| o,
     );
     let parts = data.digest(TxIdDigester);
-    *signature_hash(&data, &SignableInput::Shielded, &parts).as_ref()
+    *signature_hash(&data, &SignableInput::Shielded, &parts)
+        .expect("the shielded signature hash of a v5 or v6 transaction")
+        .as_ref()
 }
 
 /// The verifying key for `version`, built once per run, since building one takes
