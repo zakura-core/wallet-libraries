@@ -87,7 +87,7 @@ mod tests {
         for n in 0..4 {
             assert_eq!(
                 original.issue(window),
-                PqIssue::Fresh(PqKeyIndex::new(n).unwrap())
+                Ok(PqIssue::Fresh(PqKeyIndex::new(n).unwrap()))
             );
         }
         let paid = original_keys[3].public_key;
