@@ -233,7 +233,7 @@ pub(crate) mod tests {
     }
 
     /// Only one scheme and one version exist, so test the version and scheme bytes through
-    /// the tag: changing either byte changes the material.
+    /// the tag: changing any tag byte changes all three Bonsai inputs.
     #[test]
     fn version_and_scheme_bytes_change_material() {
         let base = origin(NetworkType::Main, 0, 0);
@@ -245,10 +245,19 @@ pub(crate) mod tests {
                 .expose_secret()
         };
         assert_eq!(at(&tag), derive(&base));
+        let unchanged = at(&tag);
         for position in 0..tag.len() {
             let mut changed = tag;
             changed[position] ^= 0x80;
-            assert_ne!(at(&changed), at(&tag), "tag byte {position}");
+            let changed = at(&changed);
+            for part in 0..3 {
+                let bytes = part * 20..(part + 1) * 20;
+                assert_ne!(
+                    changed[bytes.clone()],
+                    unchanged[bytes],
+                    "tag byte {position}, part {part}"
+                );
+            }
         }
     }
 
