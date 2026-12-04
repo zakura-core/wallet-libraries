@@ -7,6 +7,11 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+
+- Use the Common 6.0.0-rc.1 dependency family. Consumers sharing Common types must
+  update their dependencies to the compatible 6.x family.
+
 ## [0.1.0-rc9.8] - 2026-11-11
 
 ### Fixed

@@ -8,6 +8,11 @@ and this library adheres to Rust's notion of
 ## [Unreleased]
 
 ### Changed
+- Use the Common 6.0.0-rc.1 dependency family. Consumers sharing Common types must
+  update their dependencies to the compatible 6.x family.
+- A refund key with no local operation leaves automatic monitoring 90 days of
+  chain time after its funding height also on a chain that activates NU7.1,
+  counting NU7.1's 20-second blocks. No public network schedules NU7.1.
 - Updated `BlockDb` and `FsBlockDb` `BlockSource::with_blocks` implementations
   to pass `&CompactBlock` by reference, matching `zcash_client_backend`.
 - The `shardtree` dependency is now the `zcashlabs-shardtree` package, at
