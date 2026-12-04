@@ -91,10 +91,11 @@ mod tests {
             );
         }
         let paid = original_keys[3].public_key;
-        original.record_received(PqKeyIndex::new(3).unwrap());
+        original.record_settled(PqKeyIndex::new(3).unwrap());
         provision(&mut original, &mut original_keys);
 
-        // Restore: discovery matches the paid key against the watched public keys.
+        // Restore: discovery matches the paid key against the watched public keys. The
+        // payment settled before the restore, as every payment that moved the window did.
         let mut restored = PqPoolState::default();
         let mut restored_keys = vec![];
         provision(&mut restored, &mut restored_keys);
@@ -102,7 +103,7 @@ mod tests {
             .iter()
             .find(|r| r.public_key == paid)
             .expect("payment inside the window");
-        restored.record_received(found.origin.index);
+        restored.record_settled(found.origin.index);
         provision(&mut restored, &mut restored_keys);
 
         assert_eq!(restored, original);
