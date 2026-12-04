@@ -764,11 +764,12 @@ pub(in crate::wallet::one_time_ivk) const MEMO_REFUND_WINDOW: u32 =
 /// SQL over key alias `k`: the height [`MEMO_REFUND_WINDOW`] of chain time after the key's
 /// funding height on the chain `params`, counting each height at its own target spacing, as
 /// `BlockSpacing::advance` does. The spacing is 75 seconds before NU7, 25 seconds from NU7
-/// and 20 seconds from NU7.1.
+/// and 20 seconds from NU7.1. Like `advance`, the result saturates at `u32::MAX`.
 pub(in crate::wallet::one_time_ivk) fn watch_end_sql<P: Parameters>(params: &P) -> String {
     let window = u64::from(MEMO_REFUND_WINDOW);
+    let max = u32::MAX;
     let Some(nu7) = BlockSpacing::for_network(params).nu7_activation() else {
-        return format!("(k.funding_height + {window})");
+        return format!("min(k.funding_height + {window}, {max})");
     };
     // An era that never starts begins one past the last height, as in `BlockSpacing`.
     let nu7 = u64::from(u32::from(nu7));
@@ -790,9 +791,9 @@ pub(in crate::wallet::one_time_ivk) fn watch_end_sql<P: Parameters>(params: &P) 
     let t2 = t1 + s1 * (nu7_1 - nu7);
     // The first height whose chain time reaches `end`.
     format!(
-        "(CASE WHEN {end} <= {t1} THEN ({end} + {}) / {s0}
+        "min(CASE WHEN {end} <= {t1} THEN ({end} + {}) / {s0}
               WHEN {end} <= {t2} THEN {nu7} + ({end} - {t1} + {}) / {s1}
-              ELSE {nu7_1} + ({end} - {t2} + {}) / {s2} END)",
+              ELSE {nu7_1} + ({end} - {t2} + {}) / {s2} END, {max})",
         s0 - 1,
         s1 - 1,
         s2 - 1,
