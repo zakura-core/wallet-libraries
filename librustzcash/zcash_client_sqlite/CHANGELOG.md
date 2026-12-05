@@ -8,11 +8,11 @@ and this library adheres to Rust's notion of
 ## [Unreleased]
 
 ### Added
-- `wallet::bonsai`, behind the unpublished `bonsai-regtest` feature: stores a
+- `wallet::bonsai`, available at NU8 activation: stores a
   wallet's Bonsai (post-quantum transparent) keys and the coins they receive on
-  activated Regtest chains, hands out receive addresses from the provisioned
+  NU8-active networks, hands out receive addresses from the provisioned
   window, and finds payments to them. A payment settles, and moves the
-  account's window, after 1,000 descendants put it beyond the Regtest reorganization limit.
+  account's window, after 1,000 descendants put it beyond the node reorganization limit.
 - Four `bonsai_*` tables, created by one new migration for every wallet.
 - Addresses with a post-quantum transparent receiver are flagged as such.
 

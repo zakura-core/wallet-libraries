@@ -35,11 +35,10 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         &mut self,
         client: &mut CompactTxStreamerClient<Channel>,
         account: AccountUuid,
-        pq_activation: Option<BlockHeight>,
     ) -> Result<BonsaiSync, Status> {
         let wallet_error = |e: SqliteClientError| Status::failed_precondition(e.to_string());
         let conn = self.conn.borrow_mut();
-        let (_, target) = active_target(conn, &self.params, pq_activation).map_err(wallet_error)?;
+        let target = active_target(conn, &self.params).map_err(wallet_error)?;
         let id = wallet::get_account_ref(conn, account)
             .map_err(wallet_error)?
             .0;
@@ -52,7 +51,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             .map_err(db_error)?;
         let hd = zip32::AccountId::try_from(hd)
             .map_err(|_| Status::data_loss("invalid account derivation index"))?;
-        zcash_client_backend::bonsai::history::check_regtest_index(client).await?;
+        zcash_client_backend::bonsai::history::check_index(client, self.params.network_type())
+            .await?;
         let tip = client.get_latest_block(ChainSpec {}).await?.into_inner();
         if tip.hash.len() != 32 || tip.height.checked_add(1) != Some(u64::from(u32::from(target))) {
             return Err(Status::unavailable(
@@ -74,7 +74,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     PqKeyIndex::ZERO..PqPoolState::new().discovery_end(),
                 ));
             }
-            let pool = load_pool(conn, id).map_err(wallet_error)?;
+            let pool = load_pool(conn, id, self.params.network_type()).map_err(wallet_error)?;
             let key: Option<(u32,[u8;40])> = conn.query_row("SELECT key_index,public_key FROM bonsai_keys WHERE account_id=?1 AND (scanned_hash IS NOT ?2 OR scanned_height IS NOT ?3) ORDER BY key_index LIMIT 1",
                 params![id,&tip.hash,tip.height], |r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
             let Some((idx, public_key)) = key else {
@@ -96,13 +96,13 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let key = PqPublicKeyRecord {
                 public_key,
                 origin: PqKeyOrigin {
-                    network: NetworkType::Regtest,
+                    network: self.params.network_type(),
                     account: hd,
                     policy,
                     index,
                 },
             };
-            let receiver = BonsaiReceiver::from_provisioned_key(&key, pq_activation, target)
+            let receiver = BonsaiReceiver::from_provisioned_key(&self.params, &key, target)
                 .map_err(|_| Status::data_loss("invalid provisioned key"))?;
             let history = receiver_history(client, &receiver, BlockHeight::from(birthday)).await?;
             if history.tip != tip {
@@ -111,7 +111,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             self.transactionally(|db| -> Result<_,SqliteClientError> {
                 let conn=db.conn.0;
                 if wallet::chain_tip_height(conn)? != Some(target - 1) {return Err(invalid("wallet tip changed during discovery"));}
-                let mut pool = load_pool(conn,id)?;
+                let mut pool = load_pool(conn,id,db.params.network_type())?;
                 conn.execute("DELETE FROM bonsai_receipts WHERE account_id=?1 AND key_index=?2",params![id,idx])?;
                 conn.execute("DELETE FROM bonsai_transactions WHERE account_id=?1 AND key_index=?2",params![id,idx])?;
                 for (txid,(height,tx)) in &history.transactions {
