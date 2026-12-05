@@ -7,10 +7,10 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-alpha.1] - 2026-12-05
+
 ### Changed
-- Use the Common 7.0.0-alpha.1 dependency family, taken from Common's main branch
-  at commit `3f34b0f` until it is published. Consumers sharing Common types must
-  take the same revision. Common 7 renames NU7.1 to NU8 and moves unified
+- Use the published Common 7.0.0-alpha.2 dependency family. Common 7 renames NU7.1 to NU8 and moves unified
   addresses and viewing keys to ZIP 316 Revision 2.
 - A refund key with no local operation leaves automatic monitoring 90 days of
   chain time after its funding height also on a chain that activates NU8,

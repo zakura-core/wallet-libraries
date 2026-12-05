@@ -65,38 +65,38 @@ allow_prerelease = true
 [[crate]]
 path = "pczt"
 package = "zakura-pczt"
-version = "0.1.0-rc9.1"
+version = "0.2.0-alpha.1"
 
 [[crate]]
 path = "zcash_client_backend"
 package = "zakura-client-backend"
-version = "0.1.0-rc9.8"
+version = "0.2.0-alpha.1"
 
 [[crate]]
 path = "zcash_client_sqlite"
 package = "zakura-client-sqlite"
-version = "0.1.0-rc9.8"
+version = "0.2.0-alpha.1"
 
 # Minimum compatible Common release; Cargo.lock records the tested versions.
 # The upstream dependency key is kept, so crate sources continue to say
 # `orchard::` and `zcash_primitives::` while resolving to the forks.
 [rewire]
-bellman = { package = "zakura-bellman", version = "7.0.0-alpha.1" }
-bls12_381 = { package = "zakura-bls12-381", version = "7.0.0-alpha.1" }
-jubjub = { package = "zakura-jubjub", version = "7.0.0-alpha.1" }
-zcash_address = { package = "zakura-address", version = "7.0.0-alpha.1" }
-zcash_protocol = { package = "zakura-protocol", version = "7.0.0-alpha.1" }
-transparent = { package = "zakura-transparent", version = "7.0.0-alpha.1" }
-zcash_script = { package = "zakura-zcash-script", version = "0.0.4-alpha.1" }
-zip321 = { package = "zakura-zip321", version = "7.0.0-alpha.1" }
-zcash_note_encryption = { package = "zakura-note-encryption", version = "7.0.0-alpha.1" }
-zcash_primitives = { package = "zakura-primitives", version = "7.0.0-alpha.1" }
-zcash_keys = { package = "zakura-keys", version = "7.0.0-alpha.1" }
-zcash_proofs = { package = "zakura-proofs", version = "7.0.0-alpha.1" }
-orchard = { features = ["backend-halo2"], package = "zakura-orchard", version = "7.0.0-alpha.1" }
-sapling = { package = "zakura-sapling-crypto", version = "7.0.0-alpha.1" }
-redjubjub = { package = "zakura-redjubjub", version = "7.0.0-alpha.1" }
-pasta_curves = { package = "zakura-pasta-curves", version = "7.0.0-alpha.1" }
+bellman = { package = "zakura-bellman", version = "7.0.0-alpha.2" }
+bls12_381 = { package = "zakura-bls12-381", version = "7.0.0-alpha.2" }
+jubjub = { package = "zakura-jubjub", version = "7.0.0-alpha.2" }
+zcash_address = { package = "zakura-address", version = "7.0.0-alpha.2" }
+zcash_protocol = { package = "zakura-protocol", version = "7.0.0-alpha.2" }
+transparent = { package = "zakura-transparent", version = "7.0.0-alpha.2" }
+zcash_script = { package = "zakura-zcash-script", version = "0.0.4-alpha.2" }
+zip321 = { package = "zakura-zip321", version = "7.0.0-alpha.2" }
+zcash_note_encryption = { package = "zakura-note-encryption", version = "7.0.0-alpha.2" }
+zcash_primitives = { package = "zakura-primitives", version = "7.0.0-alpha.2" }
+zcash_keys = { package = "zakura-keys", version = "7.0.0-alpha.2" }
+zcash_proofs = { package = "zakura-proofs", version = "7.0.0-alpha.2" }
+orchard = { features = ["backend-halo2"], package = "zakura-orchard", version = "7.0.0-alpha.2" }
+sapling = { package = "zakura-sapling-crypto", version = "7.0.0-alpha.2" }
+redjubjub = { package = "zakura-redjubjub", version = "7.0.0-alpha.2" }
+pasta_curves = { package = "zakura-pasta-curves", version = "7.0.0-alpha.2" }
 shardtree = { package = "zcashlabs-shardtree", version = "0.7.2" }
 # Scan workers use sync and async channels, not Flume's selector.
 flume = { version = "0.11", default-features = false, features = ["async"] }
@@ -227,44 +227,4 @@ forbidden = [
   "bls12_381",
   "jubjub",
   "pairing",
-]
-
-# Common is taken from its main branch at one commit until Common 7 is published.
-# The generator turns this table into a `[patch.crates-io]` entry per package.
-[common_git]
-git = "https://github.com/zakura-core/common.git"
-rev = "3f34b0f4e1640725802baa5a70d78620dd4ba228"
-packages = [
-    "zakura-address",
-    "zakura-bellman",
-    "zakura-bento",
-    "zakura-bento-core",
-    "zakura-bento-macros",
-    "zakura-bls12-381",
-    "zakura-equihash",
-    "zakura-halo2-gadgets",
-    "zakura-halo2-poseidon",
-    "zakura-halo2-proofs",
-    "zakura-jubjub",
-    "zakura-keys",
-    "zakura-note-encryption",
-    "zakura-orchard",
-    "zakura-orchard-legacy",
-    "zakura-pairing",
-    "zakura-pasta-curves",
-    "zakura-primitives",
-    "zakura-proofs",
-    "zakura-protocol",
-    "zakura-reddsa",
-    "zakura-redjubjub",
-    "zakura-sapling-crypto",
-    "zakura-sensei",
-    "zakura-sensei-artifacts",
-    "zakura-sensei-macros",
-    "zakura-sensei-shared",
-    "zakura-sinsemilla",
-    "zakura-transparent",
-    "zakura-udon",
-    "zakura-zcash-script",
-    "zakura-zip321",
 ]
