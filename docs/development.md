@@ -14,7 +14,8 @@ python3 scripts/dev.py doctor --config transparent
 python3 scripts/dev.py test --config transparent -p zakura-client-sqlite transparent_ledger
 python3 scripts/dev.py check --config orchard -p zakura-client-backend
 python3 scripts/dev.py lint --config transparent -p zakura-client-sqlite
-python3 scripts/dev.py verify --only zakura-graph
+python3 scripts/dev.py verify --only dependency-boundary
+python3 scripts/dev.py verify --only wallet-lib-modes
 python3 scripts/dev.py verify
 ```
 
@@ -63,11 +64,6 @@ The `dependency-boundary` check rejects node and wallet-pir packages in this
 repository's declarations, resolved graphs, lockfiles and fresh wallet consumers.
 The release tooling applies the same policy before packaging. Lightweight CI
 and the local push self-check share `.github/preflight.json`.
-
-While `[common_git]` in `manifests/sources.toml` takes Common from git, CI does
-not run `dependency-boundary`, `wallet-lib-modes`, `dependency-graph` or the
-published wallet upgrade check: each builds a fresh consumer that resolves
-Common from crates.io, where Common 7 is not published yet.
 
 The Python configuration table is authoritative. `-p` replaces the package
 selection; features still come from the selected configuration. Test-name
@@ -156,7 +152,7 @@ lockfile. Ordinary wallet builds do not compile the protobuf compiler. Run
 Ordinary `test-dependencies` expose mock provers without embedding Sapling
 parameters. Enable `proving-tests` for real proving fixtures; the `proving` and
 `pczt` configurations retain that coverage. This feature is only for tests.
-`scripts/dependency_graph.py` checks fresh external
+`python3 scripts/dev.py verify --only dependency-graph` checks fresh external
 consumers, including fixture availability and the engine's transport-free graph.
 It also compares endpoint normalization with the previous URL parser in an
 external consumer. This keeps the independent oracle and its URL/ICU stack out

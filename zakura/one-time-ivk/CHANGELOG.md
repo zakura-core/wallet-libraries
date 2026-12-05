@@ -2,11 +2,11 @@
 
 ## [Unreleased]
 
+## [0.2.0-alpha.1] - 2026-12-05
+
 ### Changed
 
-- Use the Common 7.0.0-alpha.1 dependency family, taken from Common's main branch
-  at commit `3f34b0f` until it is published. Consumers sharing Common types must
-  take the same revision. Common 7 renames NU7.1 to NU8 and moves unified
+- Use the published Common 7.0.0-alpha.2 dependency family. Common 7 renames NU7.1 to NU8 and moves unified
   addresses and viewing keys to ZIP 316 Revision 2.
 
 ## [0.0.1-rc5] - 2026-11-10
