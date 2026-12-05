@@ -4427,6 +4427,7 @@ dependencies = [
  "zakura-pasta-curves",
  "zakura-pczt",
  "zakura-pir-protocol",
+ "zakura-pq-keys",
  "zakura-primitives",
  "zakura-proofs",
  "zakura-protocol",

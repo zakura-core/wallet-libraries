@@ -356,6 +356,9 @@ pub enum GreedyInputSelectorError {
     Balance(BalanceError),
     /// A unified address did not contain a supported receiver.
     UnsupportedAddress(Box<UnifiedAddress>),
+    /// The selected receiver requires a transparent-only Bonsai proposal.
+    #[cfg(feature = "bonsai-regtest")]
+    BonsaiPaymentRequired,
     /// Support for transparent-source-only (TEX) addresses requires the transparent-inputs feature.
     UnsupportedTexAddress,
 }
@@ -371,6 +374,10 @@ impl fmt::Display for GreedyInputSelectorError {
                 // we can't encode the UA to its string representation because we
                 // don't have network parameters here
                 write!(f, "Unified address contains no supported receivers.")
+            }
+            #[cfg(feature = "bonsai-regtest")]
+            GreedyInputSelectorError::BonsaiPaymentRequired => {
+                write!(f, "This receiver requires a Bonsai transparent payment.")
             }
             GreedyInputSelectorError::UnsupportedTexAddress => {
                 write!(
@@ -1017,6 +1024,12 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                         continue;
                     }
 
+                    #[cfg(feature = "bonsai-regtest")]
+                    if params.network_type() == consensus::NetworkType::Regtest
+                        && addr.has_pq_transparent()
+                    {
+                        return Err(GreedyInputSelectorError::BonsaiPaymentRequired.into());
+                    }
                     if let Some(addr) = addr.transparent() {
                         payment_pools.insert(*idx, PoolType::TRANSPARENT);
                         transparent_outputs.push(TxOut::new(payment_amount, addr.script().into()));
@@ -2084,6 +2097,13 @@ where
     let pays_transparent_directly = match &recipient_address {
         Address::Transparent(_) => true,
         Address::Unified(addr) => {
+            #[cfg(feature = "bonsai-regtest")]
+            if params.network_type() == consensus::NetworkType::Regtest
+                && addr.has_pq_transparent()
+                && !(addr.has_sapling() || addr.has_orchard())
+            {
+                return Err(GreedyInputSelectorError::BonsaiPaymentRequired.into());
+            }
             addr.has_transparent() && !(addr.has_sapling() || addr.has_orchard())
         }
         _ => false,
