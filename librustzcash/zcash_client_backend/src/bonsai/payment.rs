@@ -11,6 +11,7 @@ use transparent::{
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317::FeeRule,
+    pq::pczt::KeyOrigin,
     v7::PqTxOut,
 };
 use zcash_protocol::{
@@ -31,6 +32,7 @@ pub enum SelectedCoin {
         outpoint: OutPoint,
         coin: PqTxOut,
         public_key: [u8; 40],
+        origin: KeyOrigin,
     },
 }
 impl SelectedCoin {
@@ -52,6 +54,25 @@ impl SelectedCoin {
 pub enum Destination {
     Legacy(TransparentAddress),
     Bonsai(BonsaiReceiver),
+}
+
+/// Wallet-owned change. A signer must rederive the supplied Bonsai origin and verify
+/// the output commitment before displaying it as change.
+pub enum Change {
+    Legacy(TransparentAddress),
+    Bonsai {
+        receiver: BonsaiReceiver,
+        origin: KeyOrigin,
+    },
+}
+
+impl Change {
+    fn destination(&self) -> Destination {
+        match self {
+            Self::Legacy(address) => Destination::Legacy(*address),
+            Self::Bonsai { receiver, .. } => Destination::Bonsai(*receiver),
+        }
+    }
 }
 
 /// The requested payment amount. Send-max uses all selected coins after their exact fee.
@@ -76,6 +97,7 @@ pub enum PaymentError {
     InvalidAmount,
     InvalidInput,
     InvalidOutput,
+    ChangeUnavailable,
     UnsupportedAddressExpiry,
     InsufficientFunds,
     BonsaiChangeRequired,
@@ -151,7 +173,7 @@ pub fn propose<P: Parameters + Clone>(
     inputs: &[SelectedCoin],
     recipient: &Destination,
     amount: PaymentAmount,
-    change: Option<&Destination>,
+    change: Option<&Change>,
     rule: &FeeRule,
 ) -> Result<QuotedPayment, PaymentError> {
     if !params.is_nu_active(NetworkUpgrade::Nu8, target) {
@@ -168,7 +190,7 @@ pub fn propose<P: Parameters + Clone>(
         .map(SelectedCoin::value)
         .sum::<Option<Zatoshis>>()
         .ok_or(PaymentError::InvalidAmount)?;
-    let build = |value, remainder: Option<(&Destination, Zatoshis)>| {
+    let build = |value, remainder: Option<(&Change, Zatoshis)>| {
         let mut b = Builder::new(
             params.clone(),
             target,
@@ -193,6 +215,7 @@ pub fn propose<P: Parameters + Clone>(
                     outpoint,
                     coin,
                     public_key,
+                    ..
                 } => b
                     .add_transparent_pq_input_external::<Infallible>(
                         public_key,
@@ -204,7 +227,7 @@ pub fn propose<P: Parameters + Clone>(
         }
         recipient.add(&mut b, value)?;
         if let Some((to, amt)) = remainder {
-            to.add(&mut b, amt)?;
+            to.destination().add(&mut b, amt)?;
         }
         Ok::<_, PaymentError>(b)
     };
@@ -223,11 +246,11 @@ pub fn propose<P: Parameters + Clone>(
     let (fee, remainder) = if value == max {
         (base_fee, None)
     } else {
-        let to = change.ok_or(PaymentError::InvalidOutput)?;
+        let to = change.ok_or(PaymentError::ChangeUnavailable)?;
         if inputs
             .iter()
             .any(|c| matches!(c, SelectedCoin::Bonsai { .. }))
-            && !matches!(to, Destination::Bonsai(_))
+            && !matches!(to, Change::Bonsai { .. })
         {
             return Err(PaymentError::BonsaiChangeRequired);
         }
@@ -240,10 +263,38 @@ pub fn propose<P: Parameters + Clone>(
             .ok_or(PaymentError::InsufficientFunds)?;
         (fee, Some((to, remainder)))
     };
-    let parts = build(value, remainder)?
+    let mut parts = build(value, remainder)?
         .build_for_pczt(rand::rng(), rule)
         .map_err(|_| PaymentError::Build)?
         .pczt_parts;
+    if let Some(section) = parts.pq_transparent.as_mut() {
+        // Common retains the order of PQ inputs within the transparent bundle.
+        let mut built = section.inputs_mut().iter_mut();
+        for coin in inputs {
+            if let SelectedCoin::Bonsai {
+                outpoint, origin, ..
+            } = coin
+            {
+                let input = built.next().ok_or(PaymentError::InvalidInput)?;
+                if input.prevout_txid() != outpoint.txid() || input.prevout_index() != outpoint.n()
+                {
+                    return Err(PaymentError::InvalidInput);
+                }
+                input.set_key_origin(origin.clone());
+            }
+        }
+        if let Some((Change::Bonsai { receiver, origin }, _)) = remainder {
+            // Change is added after the recipient, including when both are Bonsai outputs.
+            let output = section
+                .outputs_mut()
+                .last_mut()
+                .ok_or(PaymentError::InvalidOutput)?;
+            if output.txout().commitment() != receiver.commitment() {
+                return Err(PaymentError::InvalidOutput);
+            }
+            output.set_key_origin(origin.clone());
+        }
+    }
     let pczt = Pczt::from_parts(parts, pq_activation, target).map_err(PaymentError::Envelope)?;
     if pczt.fee().map_err(PaymentError::Envelope)? != fee {
         return Err(PaymentError::InvalidAmount);
@@ -254,4 +305,61 @@ pub fn propose<P: Parameters + Clone>(
         fee,
         pczt,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zcash_protocol::local_consensus::LocalNetwork;
+
+    #[test]
+    fn exported_proposal_identifies_the_input_and_only_the_change_output() {
+        let first = Some(1.into());
+        let net = LocalNetwork {
+            overwinter: first,
+            sapling: first,
+            blossom: first,
+            heartwood: first,
+            canopy: first,
+            nu5: first,
+            nu6: first,
+            nu6_1: first,
+            nu6_2: first,
+            nu6_3: first,
+            nu7: first,
+            nu8: first,
+        };
+        let public_key = [7; 40];
+        let commitment =
+            transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap();
+        let value = Zatoshis::const_from_u64(4_000_000);
+        let origin = |index| KeyOrigin::new([1; 32], 2, index, 0, 1);
+        let coin = SelectedCoin::Bonsai {
+            outpoint: OutPoint::new([1; 32], 0),
+            coin: PqTxOut::new(value, ParameterSet::Bonsai, commitment),
+            public_key,
+            origin: origin(3),
+        };
+        let receiver = BonsaiReceiver::from_commitment([9; 32]);
+        let change = Change::Bonsai {
+            receiver,
+            origin: origin(4),
+        };
+        let quote = propose(
+            &net,
+            first,
+            2.into(),
+            &[coin],
+            &Destination::Bonsai(receiver),
+            PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+            Some(&change),
+            &FeeRule::standard(),
+        )
+        .unwrap();
+        let parsed = Pczt::parse(&quote.pczt.serialize(), &net, first, 2.into()).unwrap();
+        let section = parsed.pq_transparent();
+        assert_eq!(section.inputs()[0].key_origin(), Some(&origin(3)));
+        assert_eq!(section.outputs()[0].key_origin(), None);
+        assert_eq!(section.outputs()[1].key_origin(), Some(&origin(4)));
+    }
 }

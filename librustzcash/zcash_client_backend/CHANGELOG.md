@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- Bonsai signing requests carry the derivation origins of wallet inputs and fresh change.
+
 ### Added
 - `bonsai`, behind the unpublished `bonsai-regtest` feature: single-key Bonsai
   (post-quantum transparent) receivers on activated Regtest chains. It turns a
