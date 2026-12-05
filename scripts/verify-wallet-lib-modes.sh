@@ -120,7 +120,7 @@ for name, dependency in dependencies.items():
     consumer = probe_root / name
     (consumer / "src").mkdir(parents=True)
     (consumer / "Cargo.toml").write_text(
-        workspace_patch_table() + f"""\
+        (workspace_patch_table() if name != "lrz" else "") + f"""\
 [package]
 name = "{name}-wallet-lib-probe"
 version = "0.0.0"
@@ -142,7 +142,6 @@ done
 
 python3 - "$probe_root" "$manifest" <<'PY'
 import json
-import re
 import sys
 import tomllib
 from pathlib import Path
@@ -161,13 +160,8 @@ for consumer in ("lrz", "zakura", "zakura-default"):
     resolved_names = {
         packages_by_id[node["id"]] for node in metadata["resolve"]["nodes"]
     }
-    lock_names = set(
-        re.findall(
-            r'^name = "([^"]+)"$',
-            (root / "Cargo.lock").read_text(),
-            re.MULTILINE,
-        )
-    )
+    with (root / "Cargo.lock").open("rb") as lock_file:
+        lock_names = {package["name"] for package in tomllib.load(lock_file)["package"]}
 
     if consumer == "lrz":
         allowed = {"zakura-wallet-lib"}

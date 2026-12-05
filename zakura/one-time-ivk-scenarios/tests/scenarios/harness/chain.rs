@@ -354,20 +354,23 @@ fn shielded_sighash(tx: &Transaction) -> [u8; 32] {
     let data = Transaction::read(&raw[..], tx.consensus_branch_id())
         .expect("the transaction parses")
         .into_data();
-    let data: TransactionData<ShieldedOnly> = data.map_bundles(
-        |t| {
-            t.map(|b| {
-                assert!(b.vin.is_empty(), "no transparent inputs");
-                transparent::bundle::Bundle {
-                    vin: Vec::new(),
-                    vout: b.vout,
-                    authorization: NoInputs,
-                }
-            })
-        },
-        |s| s,
-        |o| o,
-    );
+    let data: TransactionData<ShieldedOnly> = data
+        .try_map_v5_v6_bundles(
+            |t| {
+                Ok(t.map(|b| {
+                    assert!(b.vin.is_empty(), "no transparent inputs");
+                    transparent::bundle::Bundle {
+                        vin: Vec::new(),
+                        vout: b.vout,
+                        authorization: NoInputs,
+                    }
+                }))
+            },
+            Ok,
+            Ok,
+            "expected a v5 or v6 test transaction",
+        )
+        .unwrap();
     let parts = data.digest(TxIdDigester);
     *signature_hash(&data, &SignableInput::Shielded, &parts)
         .expect("the shielded signature hash of a v5 or v6 transaction")
