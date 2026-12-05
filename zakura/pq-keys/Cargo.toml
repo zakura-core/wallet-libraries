@@ -8,8 +8,7 @@ license.workspace = true
 repository.workspace = true
 categories.workspace = true
 keywords = ["zcash", "wallet", "post-quantum"]
-# Prototype: the key derivation is provisional and Bonsai is a git dependency,
-# so this crate is not published and is not a supported API yet.
+# Key derivation remains provisional.
 publish = false
 
 [features]
@@ -21,8 +20,7 @@ secrecy.workspace = true
 zcash_protocol.workspace = true
 zeroize.workspace = true
 zip32.workspace = true
-# Bonsai (ZPQ-SHA2-160) at the revision Common's `pq` feature pins.
-zpq-sha2-160 = { version = "0.1.0", git = "https://github.com/valargroup/bonsai.git", rev = "b8e24e25e22a3353007d755ca36e3f3e7f217eb6", default-features = false, features = ["std"] }
+zpq-sha2-160 = { version = "0.2.0", default-features = false, features = ["sign", "std"] }
 
 # test-dependencies
 blake2b_simd = { workspace = true, optional = true }
