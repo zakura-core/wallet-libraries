@@ -107,6 +107,7 @@ fn load_pool(
 fn checked_discovery(
     conn: &Connection,
     id: i64,
+    network: NetworkType,
     target: BlockHeight,
     tip: &zcash_client_backend::proto::service::BlockId,
 ) -> Result<PqPoolState, SqliteClientError> {
@@ -116,7 +117,7 @@ fn checked_discovery(
     if wallet::get_block_hash(conn, target - 1)?.is_some_and(|h| h.0.as_slice() != tip.hash) {
         return Err(invalid("wallet and index disagree on the current block"));
     }
-    let pool = load_pool(conn, id)?;
+    let pool = load_pool(conn, id, network)?;
     let stale: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM bonsai_keys WHERE account_id=?1
            AND (scanned_hash IS NOT ?2 OR scanned_height IS NOT ?3))",
@@ -662,7 +663,6 @@ mod tests {
         let (reservation, quote) = db
             .propose_bonsai_spend(
                 account,
-                active,
                 &tip,
                 vec![],
                 &Destination::Legacy(transparent::address::TransparentAddress::PublicKeyHash(
@@ -688,7 +688,6 @@ mod tests {
         let (_, pair) = db
             .propose_bonsai_spend(
                 account,
-                active,
                 &tip,
                 vec![],
                 &recipient,

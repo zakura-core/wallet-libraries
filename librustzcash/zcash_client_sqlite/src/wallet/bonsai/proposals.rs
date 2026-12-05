@@ -10,7 +10,7 @@ use tonic::transport::Channel;
 use transparent::address::{Script, TransparentAddress};
 use uuid::Uuid;
 use zcash_client_backend::{
-    bonsai::history::check_regtest_index,
+    bonsai::history::check_index,
     proto::service::{
         BlockId, ChainSpec, GetAddressUtxosArg, TxFilter,
         compact_tx_streamer_client::CompactTxStreamerClient,
@@ -29,14 +29,14 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     pub fn reserve_bonsai_payment(
         &mut self,
         account: AccountUuid,
-        activation: Option<BlockHeight>,
+
         proposal: &Pczt,
     ) -> Result<Uuid, SqliteClientError> {
         let encoded = proposal.serialize();
         self.transactionally(|db| {
             let conn = db.conn.0;
-            let (_, target) = active_target(conn, db.params, activation)?;
-            let checked = Pczt::parse(&encoded, db.params, activation, target)
+            let target = active_target(conn, db.params)?;
+            let checked = Pczt::parse(&encoded, db.params, target)
                 .map_err(|_| invalid("inactive or invalid Bonsai proposal"))?;
             let account = wallet::get_account_ref(conn, account)?.0;
             reserve(conn, account, target, &checked, &encoded)
@@ -48,17 +48,17 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     pub fn store_signed_bonsai_payment(
         &mut self,
         id: Uuid,
-        activation: Option<BlockHeight>,
+
         signed_envelope: &[u8],
         funding: &[Transaction],
     ) -> Result<(), SqliteClientError> {
         self.transactionally(|db| {
             let conn = db.conn.0;
-            let (_, target) = active_target(conn, db.params, activation)?;
+            let target = active_target(conn, db.params)?;
             let saved: Vec<u8> = conn.query_row(
                 "SELECT envelope FROM bonsai_proposals WHERE id=?1", [id], |row| row.get(0)
             )?;
-            let decode = |bytes: &[u8]| Pczt::parse(bytes, db.params, activation, target)
+            let decode = |bytes: &[u8]| Pczt::parse(bytes, db.params, target)
                 .map_err(|_| invalid("inactive or invalid Bonsai signing envelope"));
             let tx = decode(&saved)?.combine(decode(signed_envelope)?)
                 .and_then(Pczt::finalize)
@@ -81,16 +81,18 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     pub async fn bonsai_payment_for_broadcast(
         &mut self,
         id: Uuid,
-        activation: Option<BlockHeight>,
+
         client: &mut CompactTxStreamerClient<Channel>,
     ) -> Result<Vec<u8>, SqliteClientError> {
-        check_regtest_index(client).await.map_err(invalid)?;
+        check_index(client, self.params.network_type())
+            .await
+            .map_err(invalid)?;
         let tip = client
             .get_latest_block(ChainSpec {})
             .await
             .map_err(invalid)?
             .into_inner();
-        let (proposal, raw) = self.broadcast_candidate(id, activation, &tip)?;
+        let (proposal, raw) = self.broadcast_candidate(id, &tip)?;
         if !proposal.transparent().inputs().is_empty() {
             verify_legacy_funding(&self.params, client, &tip, &proposal, &raw).await?;
         }
@@ -104,26 +106,26 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             return Err(invalid("indexed block changed before broadcast"));
         }
         // Another wallet handle may have updated the account while the RPCs were in flight.
-        let (_, current) = self.broadcast_candidate(id, activation, &tip)?;
+        let (_, current) = self.broadcast_candidate(id, &tip)?;
         Ok(current)
     }
 
     fn broadcast_candidate(
         &mut self,
         id: Uuid,
-        activation: Option<BlockHeight>,
+
         tip: &BlockId,
     ) -> Result<(Pczt, Vec<u8>), SqliteClientError> {
         self.transactionally(|db| {
             let conn = db.conn.0;
-            let (_, target) = active_target(conn, db.params, activation)?;
+            let target = active_target(conn, db.params)?;
             let (account, encoded, raw): (i64, Vec<u8>, Vec<u8>) = conn.query_row(
                 "SELECT account_id,envelope,signed_tx FROM bonsai_proposals
                  WHERE id=?1 AND signed_tx IS NOT NULL AND (expiry_height=0 OR expiry_height>=?2)",
                 params![id, u32::from(target)], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
             )?;
-            checked_discovery(conn, account, target, tip)?;
-            let proposal = Pczt::parse(&encoded, db.params, activation, target)
+            checked_discovery(conn, account, db.params.network_type(), target, tip)?;
+            let proposal = Pczt::parse(&encoded, db.params, target)
                 .map_err(|_| invalid("invalid saved Bonsai proposal"))?;
             let txid = Transaction::read(raw.as_slice(), BranchId::Nu8)?.txid();
             let mut check = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM bonsai_receipts
@@ -152,7 +154,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 }
 
 /// Legacy funding can come from outside the account. Check its outpoints directly on
-/// the same Regtest index used for discovery, including the authorized value and script.
+/// the same network index used for discovery, including the authorized value and script.
 async fn verify_legacy_funding<P: Parameters>(
     params: &P,
     client: &mut CompactTxStreamerClient<Channel>,

@@ -27,7 +27,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
     pub fn propose_bonsai_spend(
         &mut self,
         account: AccountUuid,
-        activation: Option<BlockHeight>,
+
         indexed_tip: &BlockId,
         mut legacy_inputs: Vec<SelectedCoin>,
         recipient: &Destination,
@@ -42,13 +42,12 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
         }
         self.transactionally(|db| {
             let conn = db.conn.0;
-            let (_, target) = active_target(conn, db.params, activation)?;
+            let target = active_target(conn, db.params)?;
             let id = wallet::get_account_ref(conn, account)?.0;
             select_and_reserve(
                 conn,
                 db.params,
                 id,
-                activation,
                 target,
                 indexed_tip,
                 &mut legacy_inputs,
@@ -65,7 +64,7 @@ fn select_and_reserve<P: Parameters + Clone>(
     conn: &Connection,
     params: &P,
     id: i64,
-    activation: Option<BlockHeight>,
+
     target: BlockHeight,
     indexed_tip: &BlockId,
     inputs: &mut Vec<SelectedCoin>,
@@ -73,7 +72,7 @@ fn select_and_reserve<P: Parameters + Clone>(
     amount: PaymentAmount,
     rule: &FeeRule,
 ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
-    let mut pool = checked_discovery(conn, id, target, indexed_tip)?;
+    let mut pool = checked_discovery(conn, id, params.network_type(), target, indexed_tip)?;
     let (fingerprint, account): ([u8; 32], u32) = conn.query_row(
         "SELECT hd_seed_fingerprint, hd_account_index FROM accounts WHERE id = ?1",
         [id],
@@ -114,7 +113,7 @@ fn select_and_reserve<P: Parameters + Clone>(
                 |row| row.get(0),
             )?;
             Some(Change::Bonsai {
-                receiver: BonsaiReceiver::from_commitment(commitment),
+                receiver: BonsaiReceiver::from_commitment(params.network_type(), commitment),
                 origin: origin(index.index()),
             })
         }
@@ -125,7 +124,6 @@ fn select_and_reserve<P: Parameters + Clone>(
     let quote = |inputs: &[SelectedCoin]| {
         payment::propose(
             params,
-            activation,
             target,
             inputs,
             recipient,

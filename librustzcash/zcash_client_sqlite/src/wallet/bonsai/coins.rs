@@ -18,7 +18,7 @@ pub struct SpendableBonsaiCoin {
     pub key: PqPublicKeyRecord,
 }
 
-impl<C: Borrow<Connection>, P, CL, R> WalletDb<C, P, CL, R> {
+impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Returns confirmed, mature, unreserved receipts in descending value order.
     pub fn spendable_bonsai_coins(
         &self,
@@ -26,16 +26,22 @@ impl<C: Borrow<Connection>, P, CL, R> WalletDb<C, P, CL, R> {
         height: BlockHeight,
     ) -> Result<Vec<SpendableBonsaiCoin>, SqliteClientError> {
         let conn = self.conn.borrow();
+        check_activation(&self.params, height)
+            .map_err(|_| invalid("NU8 is inactive at the requested height"))?;
         let mut query=conn.prepare_cached("SELECT r.txid,r.output_index,r.value_zat,k.public_key,k.commitment,k.key_index,t.raw,p.window_size,r.mined_height,a.hd_account_index
             FROM bonsai_receipts r JOIN accounts a ON a.id=r.account_id
             JOIN bonsai_keys k ON (k.account_id,k.key_index)=(r.account_id,r.key_index)
             JOIN bonsai_key_pools p ON p.account_id=a.id
             JOIN bonsai_transactions t ON (t.account_id,t.key_index,t.txid)=(r.account_id,r.key_index,r.txid)
-            WHERE a.uuid=?1 AND r.spent_by IS NULL AND r.mined_height<?2
+            WHERE a.uuid=?1 AND p.network=?3 AND r.spent_by IS NULL AND r.mined_height<?2
             AND NOT EXISTS (SELECT 1 FROM bonsai_reserved_inputs i JOIN bonsai_proposals p ON p.id=i.proposal_id
               WHERE (i.txid,i.output_index)=(r.txid,r.output_index) AND (p.expiry_height=0 OR p.expiry_height>=?2))
             ORDER BY r.value_zat DESC,r.txid,r.output_index")?;
-        let mut rows = query.query(params![account.expose_uuid(), u32::from(height)])?;
+        let mut rows = query.query(params![
+            account.expose_uuid(),
+            u32::from(height),
+            network_id(self.params.network_type())
+        ])?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
             let txid: [u8; 32] = row.get(0)?;
@@ -69,7 +75,7 @@ impl<C: Borrow<Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             let key = PqPublicKeyRecord {
                 public_key,
                 origin: PqKeyOrigin {
-                    network: NetworkType::Regtest,
+                    network: self.params.network_type(),
                     account: zip32::AccountId::try_from(hd)
                         .map_err(|_| invalid("Invalid account index"))?,
                     policy: PqKeyPolicy::first_slice(),
