@@ -195,4 +195,5 @@ transparent addresses, is not built for PQ addresses.
   payment.
 - High-volume (custody) profile keys. The first slice uses the regular profile only.
 - Scripts other than the single-key script, such as thresholds.
-- The wire protocol between Vizor and Keystone beyond the PCZT itself.
+- Hardware wallets: how Ledger and Keystone provision keys and sign. See
+  [the hardware signer plan](pq-transparent-hardware-signers.md).
