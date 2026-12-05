@@ -32,6 +32,47 @@ def consumer_graph(directory, dependency, features, *, default_features=True):
     return sorted({line.split(" (")[0].removesuffix(" (*)") for line in result.splitlines()})
 
 
+def check_pczt_features(directory):
+    """Compile real consumers without the workspace's Halo2 and proving dev-dependencies."""
+    pczt = ROOT / "librustzcash/pczt"
+    orchard = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["dependencies"]["orchard"]
+    (directory / "src").mkdir(parents=True)
+    manifest = directory / "Cargo.toml"
+    manifest.write_text(
+        '[package]\nname = "pczt-consumer"\nversion = "0.0.0"\nedition = "2024"\n'
+        '[workspace]\nresolver = "2"\n[dependencies]\n'
+        f'pczt = {{ package = "zakura-pczt", path = {json.dumps(str(pczt))}, default-features = false }}\n'
+        f'orchard = {{ package = "zakura-orchard", version = {json.dumps(orchard["version"])}, '
+        'default-features = false, optional = true, features = ["backend-sensei"] }\n'
+    )
+    for features, symbol, expected_orchard in (
+        ([], "Pczt", set()),
+        (["pczt/prover", "pczt/sapling"], "roles::prover::Prover", set()),
+        (["orchard"], "Pczt", {"backend-sensei"}),
+        (["orchard", "pczt/v3"], "v3::Pczt", {"backend-sensei"}),
+        (["pczt/default", "pczt/prover", "pczt/sapling"], "v3::Pczt", {"backend-halo2"}),
+        (["pczt/orchard", "pczt/prover"], "roles::prover::Prover",
+         {"backend-halo2", "circuit", "prover", "verifier"}),
+    ):
+        args = ["--manifest-path", str(manifest)]
+        if features:
+            args.extend(["--features", ",".join(features)])
+        (directory / "src/lib.rs").write_text(f"pub use pczt::{symbol};\n")
+        tree = subprocess.check_output(
+            ["cargo", "tree", *args, "-e", "normal,build", "--prefix", "none", "--format", "{p}|{f}"],
+            text=True,
+        )
+        orchard_features = set()
+        for line in tree.splitlines():
+            if line.startswith("zakura-orchard "):
+                orchard_features.update(line.partition("|")[2].removesuffix(" (*)").split(","))
+        checked_features = {"backend-halo2", "backend-sensei", "circuit", "prover", "verifier"}
+        if orchard_features & checked_features != expected_orchard or bool(orchard_features) != bool(expected_orchard):
+            raise RuntimeError(f"PCZT {features}: unexpected Orchard features {sorted(orchard_features)}")
+        subprocess.run(["cargo", "check", "--quiet", "--locked", *args], check=True)
+        print(f"PCZT consumer {features}: passed", flush=True)
+
+
 def check_role_api(directory, product, role):
     """Compile a selected product, then reject APIs belonging to another product or role."""
     source = directory / "src/lib.rs"
@@ -290,6 +331,7 @@ def main():
                         check_role_api(Path(temporary) / name, product, role)
             receipt[name] = graph
             print(f"{name}: {len(graph) - 1} dependency packages; boundary passed", flush=True)
+        check_pczt_features(Path(temporary) / "pczt-features")
         check_previous_endpoint(Path(temporary) / "previous-endpoint-counterpart")
         check_previous_provider(Path(temporary) / "previous-provider-counterpart")
         check_bitcoin_oracles(Path(temporary) / "bitcoin-filter-counterpart")
