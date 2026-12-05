@@ -6,7 +6,7 @@ use crate::{
 };
 use pczt::v3::Pczt;
 
-use secrecy::SecretVec;
+use secrecy::{ExposeSecret, SecretVec};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, process::Command, time::Duration};
 use tonic::transport::{Channel, Endpoint};
@@ -211,6 +211,14 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             IssuedReceiver::Fresh(receiver.address())
         );
     }
+    let BonsaiSync::Complete(initial_balance) = db
+        .sync_bonsai_account(&mut client, account, ACTIVE)
+        .await
+        .unwrap()
+    else {
+        panic!("all ten keys were provisioned")
+    };
+    assert_eq!(initial_balance.value, Zatoshis::ZERO);
     let marginal = node.rpc("getstandardfee", json!([]))["standard_fee"]
         .as_u64()
         .unwrap();
@@ -255,7 +263,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             _ => None,
         };
         use zcash_client_backend::bonsai::payment::{
-            self, Destination, PaymentAmount, SelectedCoin,
+            self, Change, Destination, PaymentAmount, SelectedCoin,
         };
         let mut inputs = vec![];
         if let Some((tx, i)) = legacy_input {
@@ -274,12 +282,31 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
         .unwrap()
         .expect("single Bonsai receiver");
         let p2pkh = Destination::Legacy(legacy);
-        let (to, change_to, paid) = if step == 0 {
-            (&pq, &p2pkh, 4_000_000)
+        let (to, paid) = if step == 0 {
+            (&pq, 4_000_000)
         } else {
-            (&p2pkh, &pq, 100_000)
+            (&p2pkh, 100_000)
         };
         let (id, quote) = if step == 0 {
+            // A wallet with no Bonsai receipts can fund a Bonsai payment from legacy coins.
+            let (legacy_only, max) = db
+                .propose_bonsai_spend(
+                    account,
+                    ACTIVE,
+                    &initial_balance.tip,
+                    vec![SelectedCoin::Legacy {
+                        public_key: pk,
+                        outpoint: OutPoint::new(*coinbase.txid().as_ref(), coin_index as u32),
+                        coin: miner_coin.clone(),
+                    }],
+                    to,
+                    PaymentAmount::Max,
+                    &rule,
+                )
+                .unwrap();
+            assert!(max.pczt.pq_transparent().inputs().is_empty());
+            assert_eq!(max.change_value, Zatoshis::ZERO);
+            assert!(db.cancel_bonsai_payment(legacy_only).unwrap());
             let quote = payment::propose(
                 &network(),
                 ACTIVE,
@@ -287,7 +314,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
                 &inputs,
                 to,
                 PaymentAmount::Exact(amount(paid)),
-                Some(change_to),
+                Some(&Change::Legacy(legacy)),
                 &rule,
             )
             .unwrap();
@@ -408,20 +435,59 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
         if legacy_input.is_some() {
             signed.sign_legacy(0, &legacy_key, funding).unwrap();
         }
-        if step > 0 && device.is_none() {
-            signed
-                .sign_bonsai(funding, |request| {
-                    assert_eq!(request.public_key(), keys[step].public_key);
-                    let signatures = signer.sign(&[PqSignRequest {
-                        origin: keys[step].origin,
-                        message: request.digest().to_vec(),
-                        ctx: request.signing_context().into(),
-                    }])?;
-                    Ok::<_, zakura_pq_keys::PqSignerError>(Some(
-                        signatures.into_iter().next().unwrap().0,
-                    ))
+        if step > 0 {
+            let fingerprint =
+                zip32::fingerprint::SeedFingerprint::from_seed(seed.expose_secret()).unwrap();
+            let derive =
+                |signer: &mut SeedPqSigner<'_>,
+                 wire: &zcash_primitives::transaction::pq::pczt::KeyOrigin| {
+                    assert_eq!(wire.seed_fingerprint(), &fingerprint.to_bytes());
+                    assert_eq!(wire.profile(), policy.profile.code());
+                    assert_eq!(wire.derivation_version(), policy.derivation_version);
+                    let index = PqKeyIndex::new(wire.key_index()).unwrap();
+                    signer
+                        .keygen_public(
+                            zip32::AccountId::try_from(wire.account()).unwrap(),
+                            policy,
+                            index..index.saturating_add(1),
+                        )
+                        .unwrap()[0]
+                };
+            let output = &signed.pq_transparent().outputs()[0];
+            let change = derive(
+                &mut signer,
+                output.key_origin().expect("exported change origin"),
+            );
+            let change_receiver =
+                BonsaiReceiver::from_provisioned_key(&change, ACTIVE, target).unwrap();
+            assert_eq!(change_receiver.commitment(), output.txout().commitment());
+            let owned: Vec<_> = signed
+                .pq_transparent()
+                .inputs()
+                .iter()
+                .map(|input| {
+                    derive(
+                        &mut signer,
+                        input.key_origin().expect("exported input origin"),
+                    )
                 })
-                .unwrap();
+                .collect();
+            if device.is_none() {
+                signed
+                    .sign_bonsai(funding, |request| {
+                        let key = owned[request.pq_input()];
+                        assert_eq!(request.public_key(), key.public_key);
+                        let signatures = signer.sign(&[PqSignRequest {
+                            origin: key.origin,
+                            message: request.digest().to_vec(),
+                            ctx: request.signing_context().into(),
+                        }])?;
+                        Ok::<_, zakura_pq_keys::PqSignerError>(Some(
+                            signatures.into_iter().next().unwrap().0,
+                        ))
+                    })
+                    .unwrap();
+            }
         }
         assert!(
             db.store_signed_bonsai_payment(id, ACTIVE, &envelope, funding)
@@ -435,19 +501,56 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
         db.store_signed_bonsai_payment(id, ACTIVE, &signed_bytes, funding)
             .unwrap();
         assert!(!db.cancel_bonsai_payment(id).unwrap());
-        let tip = node.height().into();
-        let retry = db.bonsai_payment_for_broadcast(id, ACTIVE, tip).unwrap();
+        let retry = db
+            .bonsai_payment_for_broadcast(id, ACTIVE, &mut client)
+            .await
+            .unwrap();
         drop(db);
         db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng()).unwrap();
+        let tip = client
+            .get_latest_block(ChainSpec {})
+            .await
+            .unwrap()
+            .into_inner();
+        db.conn
+            .execute(
+                "UPDATE bonsai_keys SET scanned_hash=zeroblob(32) WHERE key_index=0",
+                [],
+            )
+            .unwrap();
         assert!(
-            db.bonsai_payment_for_broadcast(id, ACTIVE, (node.height() + 1).into())
+            db.bonsai_payment_for_broadcast(id, ACTIVE, &mut client)
+                .await
                 .is_err()
         );
+        db.sync_bonsai_account(&mut client, account, ACTIVE)
+            .await
+            .unwrap();
+        if step > 0 {
+            let input = &quote.pczt.pq_transparent().inputs()[0];
+            let outpoint = params![input.prevout_txid().as_ref(), input.prevout_index()];
+            assert_eq!(db.conn.execute("UPDATE bonsai_receipts SET spent_by=zeroblob(32) WHERE txid=?1 AND output_index=?2", outpoint).unwrap(),1);
+            assert!(
+                db.bonsai_payment_for_broadcast(id, ACTIVE, &mut client)
+                    .await
+                    .is_err()
+            );
+            db.conn
+                .execute(
+                    "UPDATE bonsai_receipts SET spent_by=NULL WHERE txid=?1 AND output_index=?2",
+                    outpoint,
+                )
+                .unwrap();
+        }
         assert!(
-            db.bonsai_payment_for_broadcast(id, Some((node.height() + 2).into()), tip)
+            db.bonsai_payment_for_broadcast(id, Some((tip.height as u32 + 2).into()), &mut client)
+                .await
                 .is_err()
         );
-        let recovered = db.bonsai_payment_for_broadcast(id, ACTIVE, tip).unwrap();
+        let recovered = db
+            .bonsai_payment_for_broadcast(id, ACTIVE, &mut client)
+            .await
+            .unwrap();
         assert_eq!(retry, recovered);
         let tx = decode()
             .combine(signed)
@@ -467,6 +570,12 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             panic!("already provisioned")
         };
         assert_eq!(balance.value, amount(change));
+        assert_eq!(
+            db.bonsai_payment_for_broadcast(id, ACTIVE, &mut client)
+                .await
+                .unwrap(),
+            retry
+        );
         transactions.push(tx);
     }
     assert!(miner_coin.value().into_u64() > 1_000_000);
