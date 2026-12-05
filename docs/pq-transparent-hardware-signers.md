@@ -94,7 +94,7 @@ payments split, as long shielding does today.
 
 | Part | Repository | Work |
 | --- | --- | --- |
-| Device app | A Valargroup fork of `LedgerHQ/app-zcash`, offered upstream (see the first decision) | Key setup with the tag, the streamed review, signing, the seed fingerprint; refuses Mainnet while the derivation is provisional |
+| Device app | Our fork, valargroup/app-zcash, offered upstream to `LedgerHQ/app-zcash` (decision 1) | Key setup with the tag, the streamed review, signing, the seed fingerprint; refuses Mainnet while the derivation is provisional |
 | Signer data in the wallet | wallet-libraries | Store each Ledger key's leaves, sibling nodes and tag beside its public key; accept public keys provisioned outside the software signer |
 | Transport and screens | Vizor | Pairing, provisioning progress, the command plan for signing over USB and Bluetooth; drop the "Ledger Bonsai signing is unavailable" refusal |
 | Proof | wallet-libraries and Vizor | Fund, spend and restore a Ledger account on a live Regtest, like the software signer's test |
@@ -120,11 +120,16 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
    computes each whole key on the device as it signs, so it needs neither the stored
    leaves nor the tag; time that against the Ledger approach before settling it.
 
+## Decided
+
+| # | Decision | Why |
+| --- | --- | --- |
+| 1 | Bonsai goes into Ledger's Zcash app. We build it in our fork, [valargroup/app-zcash](https://github.com/valargroup/app-zcash), sideload the fork for Regtest testing, and open a pull request to `LedgerHQ/app-zcash` (its `develop` branch), talking to Ledger before we send it. | Both are Rust, so the research signer's code can move in, and users keep one Zcash app. Testing never waits on Ledger, since the fork builds and sideloads on its own; merging and Mainnet do. Measure the fork's peak memory use early, since the signer needs most of an app's RAM. |
+
 ## Decisions to make
 
 | # | Question | Recommendation | Why |
 | --- | --- | --- | --- |
-| 1 | Add Bonsai to Ledger's Zcash app, or ship a separate PQ app? | Add it to Ledger's app: build in a Valargroup fork of `LedgerHQ/app-zcash`, sideload the fork for Regtest testing, and open pull requests to its `develop` branch. Talk to Ledger before the first one | Both are Rust, so the research signer's code can move in, and users keep one Zcash app. Testing never waits on Ledger, since the fork builds and sideloads on its own. Merging does: an outside pull request there has waited since September without a review. The risk is memory: the signer needs most of an app's RAM, so measure the fork's peak use before committing to it |
 | 2 | Add the seed-derived tag to the device protocol? | Yes | Without it every key in a payment costs an extra 11 s setup, and checking the change output costs another |
 | 3 | Signing batch limit per payment on Ledger | 8 inputs | About two minutes of signing, well inside Vizor's five-minute operation limit |
 | 4 | Which Ledger devices first? | Nano S Plus and Flex | They are the only two measured. Stax is unmeasured, and Nano X has an older chip and unexplained Bluetooth pauses in Vizor today |
