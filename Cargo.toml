@@ -29,6 +29,7 @@ members = [
     "zakura/transaction-wire",
     "zakura/service-config",
     "zakura/pir-config",
+    "zakura/pq-keys",
 ]
 
 resolver = "2"
