@@ -100,9 +100,9 @@ pub struct PqKeyPolicy {
     pub profile: PqProfile,
     /// The derivation version. [`DERIVATION_VERSION_1`] only.
     pub derivation_version: u8,
-    /// The window W. The pool never issues an index at or beyond
-    /// `highest_used + 1 + W`, and recovery watches exactly that far. The window does not
-    /// enter the key derivation.
+    /// The window W shared by issuance and recovery. It starts at zero or just after
+    /// the highest settled index. A restore must use at least the largest W used for
+    /// issuance. The window does not enter the key derivation.
     pub window: NonZeroU32,
 }
 
