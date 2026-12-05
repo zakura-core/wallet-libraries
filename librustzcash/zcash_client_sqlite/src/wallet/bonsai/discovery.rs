@@ -35,7 +35,6 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         &mut self,
         client: &mut CompactTxStreamerClient<Channel>,
         account: AccountUuid,
-        window: NonZeroU32,
         pq_activation: Option<BlockHeight>,
     ) -> Result<BonsaiSync, Status> {
         let wallet_error = |e: SqliteClientError| Status::failed_precondition(e.to_string());
@@ -60,7 +59,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 "wallet and address index are at different tips",
             ));
         }
-        let policy = PqKeyPolicy::first_slice(window);
+        let policy = PqKeyPolicy::first_slice();
         loop {
             let conn = self.conn.borrow_mut();
             let pool_exists: bool = conn
@@ -72,15 +71,10 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 .map_err(db_error)?;
             if !pool_exists {
                 return Ok(BonsaiSync::Provision(
-                    PqKeyIndex::ZERO..PqPoolState::new(window).discovery_end(),
+                    PqKeyIndex::ZERO..PqPoolState::new().discovery_end(),
                 ));
             }
-            let (pool, saved_window) = load_pool(conn, id).map_err(wallet_error)?;
-            if saved_window != window {
-                return Err(Status::failed_precondition(
-                    "Bonsai recovery window changed",
-                ));
-            }
+            let pool = load_pool(conn, id).map_err(wallet_error)?;
             let key: Option<(u32,[u8;40])> = conn.query_row("SELECT key_index,public_key FROM bonsai_keys WHERE account_id=?1 AND (scanned_hash IS NOT ?2 OR scanned_height IS NOT ?3) ORDER BY key_index LIMIT 1",
                 params![id,&tip.hash,tip.height], |r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
             let Some((idx, public_key)) = key else {
@@ -117,7 +111,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             self.transactionally(|db| -> Result<_,SqliteClientError> {
                 let conn=db.conn.0;
                 if wallet::chain_tip_height(conn)? != Some(target - 1) {return Err(invalid("wallet tip changed during discovery"));}
-                let (mut pool,_) = load_pool(conn,id)?;
+                let mut pool = load_pool(conn,id)?;
                 conn.execute("DELETE FROM bonsai_receipts WHERE account_id=?1 AND key_index=?2",params![id,idx])?;
                 conn.execute("DELETE FROM bonsai_transactions WHERE account_id=?1 AND key_index=?2",params![id,idx])?;
                 for (txid,(height,tx)) in &history.transactions {

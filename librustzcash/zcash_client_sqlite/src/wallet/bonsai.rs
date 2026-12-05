@@ -1,9 +1,11 @@
 //! Atomic provisioning and offline issuance of single-key Regtest Bonsai receivers.
 
-use std::{borrow::BorrowMut, num::NonZeroU32};
+use std::borrow::BorrowMut;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use zakura_pq_keys::{PqIssue, PqKeyIndex, PqKeyPolicy, PqPoolState, PqPublicKeyRecord};
+use zakura_pq_keys::{
+    PQ_KEY_WINDOW, PqIssue, PqKeyIndex, PqKeyPolicy, PqPoolState, PqPublicKeyRecord,
+};
 use zcash_client_backend::bonsai::{BonsaiReceiver, check_activation};
 use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parameters};
 
@@ -33,10 +35,7 @@ fn invalid(message: impl ToString) -> SqliteClientError {
     SqliteClientError::CorruptedData(message.to_string())
 }
 
-fn load_pool(
-    conn: &Connection,
-    account: i64,
-) -> Result<(PqPoolState, NonZeroU32), SqliteClientError> {
+fn load_pool(conn: &Connection, account: i64) -> Result<PqPoolState, SqliteClientError> {
     let (used, settled, issued, provisioned, window): (Option<u32>, Option<u32>, u32, u32, u32) =
         conn.query_row(
             "SELECT highest_used, highest_settled, issued_end, provisioned_end, window_size
@@ -44,23 +43,23 @@ fn load_pool(
             [account],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
-    let window = NonZeroU32::new(window).ok_or_else(|| invalid("empty Bonsai discovery window"))?;
-    Ok((
-        PqPoolState {
-            window,
-            highest_used: used
-                .map(PqKeyIndex::try_from)
-                .transpose()
-                .map_err(invalid)?,
-            highest_settled: settled
-                .map(PqKeyIndex::try_from)
-                .transpose()
-                .map_err(invalid)?,
-            issued_end: issued.try_into().map_err(invalid)?,
-            provisioned_end: provisioned.try_into().map_err(invalid)?,
-        },
-        window,
-    ))
+    if window != PQ_KEY_WINDOW {
+        return Err(invalid(
+            "stored Bonsai window does not match the ten-key policy",
+        ));
+    }
+    PqPoolState::from_parts(
+        used.map(PqKeyIndex::try_from)
+            .transpose()
+            .map_err(invalid)?,
+        settled
+            .map(PqKeyIndex::try_from)
+            .transpose()
+            .map_err(invalid)?,
+        issued.try_into().map_err(invalid)?,
+        provisioned.try_into().map_err(invalid)?,
+    )
+    .map_err(invalid)
 }
 
 /// The key indices from `from` up that the chain, as last discovered, shows as paid.
@@ -78,6 +77,23 @@ fn paid_indices(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// Read receipts and allocate against that view inside the caller's transaction.
+fn issue_from_history(
+    conn: &Connection,
+    id: i64,
+    pool: &mut PqPoolState,
+) -> Result<Result<PqIssue, zakura_pq_keys::PqPoolError>, SqliteClientError> {
+    let start = pool
+        .highest_settled()
+        .map_or(PqKeyIndex::ZERO, |i| i.saturating_add(1));
+    let paid = paid_indices(conn, id, start)?;
+    // Another copy of this account may have received at a later index.
+    if let Some(&last) = paid.last() {
+        pool.record_received(last.try_into().map_err(invalid)?);
+    }
+    Ok(pool.issue(|index| paid.contains(&index.index())))
+}
+
 fn store_pool(
     conn: &Connection,
     account: i64,
@@ -88,10 +104,10 @@ fn store_pool(
         issued_end = ?4, provisioned_end = ?5 WHERE account_id = ?1",
         params![
             account,
-            state.highest_used.map(u32::from),
-            state.highest_settled.map(u32::from),
-            state.issued_end.index(),
-            state.provisioned_end.index()
+            state.highest_used().map(u32::from),
+            state.highest_settled().map(u32::from),
+            state.issued_end().index(),
+            state.provisioned_end().index()
         ],
     )?;
     Ok(())
@@ -148,7 +164,6 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         &self,
         account: AccountUuid,
         pq_activation: Option<BlockHeight>,
-        window: NonZeroU32,
     ) -> Result<Option<std::ops::Range<PqKeyIndex>>, SqliteClientError> {
         let conn = self.conn.borrow();
         active_target(conn, &self.params, pq_activation)?;
@@ -159,13 +174,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             |row| row.get(0),
         )?;
         let pool = if exists {
-            let (pool, stored_window) = load_pool(conn, id)?;
-            if window != stored_window {
-                return Err(invalid("Bonsai discovery window changed"));
-            }
-            pool
+            load_pool(conn, id)?
         } else {
-            PqPoolState::new(window)
+            PqPoolState::new()
         };
         Ok(pool.replenish_request())
     }
@@ -186,13 +197,12 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let hd: Option<u32> = conn.query_row("SELECT hd_account_index FROM accounts WHERE id = ?1", [id], |r| r.get(0))?;
             let first = keys.first().ok_or_else(|| invalid("empty signer key batch"))?.origin;
             if Some(u32::from(first.account)) != hd || first.network != NetworkType::Regtest
-                || first.policy != PqKeyPolicy::first_slice(first.policy.window) {
+                || first.policy != PqKeyPolicy::first_slice() {
                 return Err(invalid("Bonsai signer returned a different account, network or key policy"));
             }
             conn.execute("INSERT INTO bonsai_key_pools (account_id, network, scheme, profile, derivation_version, window_size)
-                VALUES (?1, 2, 1, 0, 1, ?2) ON CONFLICT(account_id) DO NOTHING", params![id, first.policy.window.get()])?;
-            let (mut pool, window) = load_pool(conn, id)?;
-            if window != first.policy.window { return Err(invalid("Bonsai window size changed")); }
+                VALUES (?1, 2, 1, 0, 1, ?2) ON CONFLICT(account_id) DO NOTHING", params![id, PQ_KEY_WINDOW])?;
+            let mut pool = load_pool(conn, id)?;
             let end = u32::try_from(keys.len()).ok().and_then(|count| first.index.index().checked_add(count))
                 .and_then(PqKeyIndex::new).ok_or_else(|| invalid("Bonsai key index overflow"))?;
             pool.record_provisioned(first.index..end).map_err(invalid)?;
@@ -233,12 +243,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             {
                 return Ok(IssuedReceiver::RefillRequired);
             }
-            let (mut pool, _) = load_pool(conn, id)?;
-            let window_start = pool
-                .highest_settled
-                .map_or(PqKeyIndex::ZERO, |h| h.saturating_add(1));
-            let paid = paid_indices(conn, id, window_start)?;
-            let issue = match pool.issue(|index| paid.contains(&index.index())) {
+            let mut pool = load_pool(conn, id)?;
+            let issue = match issue_from_history(conn, id, &mut pool)? {
                 Ok(issue) => issue,
                 Err(zakura_pq_keys::PqPoolError::AwaitingSettlement) => {
                     return Ok(IssuedReceiver::AwaitingSettlement);
@@ -314,10 +320,10 @@ mod tests {
             .unwrap();
         db.update_chain_tip(10.into()).unwrap();
         let mut signer = SeedPqSigner::new(&seed, NetworkType::Regtest);
-        let policy = PqKeyPolicy::first_slice(3.try_into().unwrap());
+        let policy = PqKeyPolicy::first_slice();
         let index = |n| PqKeyIndex::new(n).unwrap();
         let batch = signer
-            .keygen_public(zip32::AccountId::ZERO, policy, index(0)..index(3))
+            .keygen_public(zip32::AccountId::ZERO, policy, index(0)..index(10))
             .unwrap();
         assert!(db.provision_bonsai_keys(account, active, &batch).is_err());
         db.update_chain_tip(11.into()).unwrap();
@@ -326,9 +332,8 @@ mod tests {
             IssuedReceiver::RefillRequired
         );
         assert_eq!(
-            db.bonsai_refill_range(account, active, policy.window)
-                .unwrap(),
-            Some(index(0)..index(3))
+            db.bonsai_refill_range(account, active).unwrap(),
+            Some(index(0)..index(10))
         );
         db.provision_bonsai_keys(account, active, &batch[..1])
             .unwrap();
@@ -353,17 +358,15 @@ mod tests {
         db.provision_bonsai_keys(account, active, &batch).unwrap();
         db.provision_bonsai_keys(account, active, &batch).unwrap();
         assert!(db.issue_bonsai_receiver(account, None).is_err());
+        for index in 1..10 {
+            assert_eq!(
+                db.issue_bonsai_receiver(account, active).unwrap(),
+                IssuedReceiver::Fresh(addr(index))
+            );
+        }
         assert_eq!(
             db.issue_bonsai_receiver(account, active).unwrap(),
-            IssuedReceiver::Fresh(addr(1))
-        );
-        assert_eq!(
-            db.issue_bonsai_receiver(account, active).unwrap(),
-            IssuedReceiver::Fresh(addr(2))
-        );
-        assert_eq!(
-            db.issue_bonsai_receiver(account, active).unwrap(),
-            IssuedReceiver::Reused(addr(2))
+            IssuedReceiver::Reused(addr(9))
         );
     }
 }
