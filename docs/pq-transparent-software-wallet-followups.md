@@ -70,10 +70,13 @@ PQ address, since that takes value out of Orchard.
 
 ### Common
 
-Let the PCZT builder produce version 7 transactions with Sapling, Orchard and Ironwood
-bundles beside the PQ parts, and define the signature digests their signatures commit to
-in a version 7 transaction. This lands in Common first; wallet-libraries works against
-the pull request's head and repins when it merges.
+Common needs an update before the wallet work starts. Its PCZT builder must produce
+version 7 transactions with Sapling, Orchard and Ironwood bundles beside the PQ parts,
+and Common must define the digest each shielded signature commits to in a version 7
+transaction, including whether it covers the PQ inputs and outputs. A hardware wallet
+and the builder must compute the same digest, and anything the digest leaves out could
+be changed after signing. This lands in Common first; wallet-libraries works against the
+pull request's head and repins when it merges.
 
 ### PCZT version 3
 
@@ -138,20 +141,8 @@ Regtest.
 | 2 | Carry shielded bundles in the PCZT version 3, built by Common's PCZT builder. | The software wallet and hardware wallets sign through one path, and reservations keep working on the stored request. |
 | 3 | Look PQ outputs up in the same PIR tables as legacy scripts, with their own tag domain. | One set of filters and pages to publish, and the key fits the existing size limit. |
 | 4 | The live Regtest test gets a local launch script, not a CI job. | It needs a node and an indexer; run it by hand before merging the stack and the steps above. |
-
-## Decisions to make
-
-| # | Question | Recommendation | Why |
-| --- | --- | --- | --- |
-| 5 | Where does change go when a payment spends shielded notes? | Ironwood whenever the payment touches a shielded pool; a fresh Bonsai key only when it spends Bonsai coins alone | Change kept shielded stays private, and it saves a PQ key from the window |
-| 6 | The default receive address (architecture decision 5, PQ plus Orchard) | Keep it open until zcash/zips#1518 says whether Ironwood may sit beside a PQ receiver | A transparent sender can no longer pay the Orchard half, so the fallback only helps senders with Orchard funds |
-
-## Open questions
-
-- **Ironwood beside PQ.** zcash/zips#1518 allows only Orchard beside a PQ receiver.
-  Ask whether Ironwood may take its place.
-- **Version 7 shielded signature digests.** Confirm with Common which digest a shielded
-  signature in a version 7 transaction commits to, before the PCZT carries it.
+| 5 | Change goes to Ironwood whenever a payment spends shielded notes, including payments that also spend Bonsai coins; it goes to a fresh Bonsai key only when a payment spends Bonsai coins alone. | Shielded change stays private and does not use a key from the window. Change from a mixed payment is then authorized by Ironwood's elliptic-curve signatures rather than Bonsai; that is accepted. |
+| 6 | The default receive address is PQ plus Ironwood (architecture decision 5). | Ironwood has no receiver of its own: it uses the Orchard-protocol receiver, which a sender pays into Ironwood since NU6.3. zcash/zips#1518 and Common already allow that receiver beside a PQ receiver, so no specification change is needed. |
 
 ## What this plan does not build
 
