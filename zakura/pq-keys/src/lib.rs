@@ -32,8 +32,8 @@ pub use derivation::{
     PqKeyMaterial, derive_pq_key_material,
 };
 pub use policy::{
-    DERIVATION_VERSION_1, InvalidPqKeyIndex, PQ_PUBLIC_KEY_BYTES, PQ_SIGNATURE_BYTES,
-    PROVISIONAL_DEFAULT_WINDOW, PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqProfile, PqPublicKeyRecord,
+    DERIVATION_VERSION_1, InvalidPqKeyIndex, PQ_KEY_WINDOW, PQ_PUBLIC_KEY_BYTES,
+    PQ_SIGNATURE_BYTES, PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqProfile, PqPublicKeyRecord,
     PqScheme,
 };
 pub use pool::{PqIssue, PqPoolError, PqPoolState};
@@ -51,7 +51,6 @@ pub fn verify(pk: &[u8], message: &[u8], sig: &[u8], ctx: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use core::num::NonZeroU32;
 
     use secrecy::SecretVec;
     use zcash_protocol::consensus::NetworkType;
@@ -63,14 +62,13 @@ mod tests {
     /// a wallet restored from the seed alone finds 3 and derives the same next keys.
     #[test]
     fn restore_finds_payment_beyond_first_issued_index() {
-        let window = NonZeroU32::new(4).unwrap();
-        let policy = PqKeyPolicy::first_slice(window);
+        let policy = PqKeyPolicy::first_slice();
         let account = AccountId::ZERO;
         let seed = SecretVec::new(vec![42; 32]);
         let network = NetworkType::Test;
 
         let mut signer = SeedPqSigner::new(&seed, network);
-        let mut original = PqPoolState::new(window);
+        let mut original = PqPoolState::new();
         let mut original_keys = vec![];
         let mut provision = |pool: &mut PqPoolState, keys: &mut Vec<PqPublicKeyRecord>| {
             while let Some(range) = pool.replenish_request() {
@@ -95,7 +93,7 @@ mod tests {
 
         // Restore: discovery matches the paid key against the watched public keys. The
         // payment settled before the restore, as every payment that moved the window did.
-        let mut restored = PqPoolState::new(window);
+        let mut restored = PqPoolState::new();
         let mut restored_keys = vec![];
         provision(&mut restored, &mut restored_keys);
         let found = restored_keys
@@ -107,6 +105,6 @@ mod tests {
 
         assert_eq!(restored, original);
         assert_eq!(restored_keys, original_keys);
-        assert_eq!(restored_keys.len(), 8);
+        assert_eq!(restored_keys.len(), 14);
     }
 }

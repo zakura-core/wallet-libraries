@@ -29,7 +29,7 @@ so the address is a function of the key alone. Bonsai public keys cannot be comp
 from any public data, unlike extended public keys for ECDSA, so the signer (the software
 seed signer or a hardware device) hands the wallet a batch of public keys before the
 wallet can show or watch those addresses. The wallet hands out addresses only inside a
-fixed window of W keys past the last settled payment, and a restored wallet watches the
+fixed window of 10 keys past the last settled payment, and a restored wallet watches the
 same window, so a restore from the seed finds every payment. Receiving and change share
 the sequence. Spending builds a signing request that names each coin's key by its
 origin, so the signer re-derives the key and signs without the wallet holding any
@@ -119,13 +119,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 3. **Only settled payments move the window.** A payment that is later reorganized away
    must not have moved the window, or a restore from the new chain would stop short of
    addresses the wallet already showed.
-4. **W is fixed by the key policy.** For live keys the app never changes W, so a restore
-   from the seed with the policy's W always covers every address shown. W is not derived
-   from the seed, so a wallet that used a larger W can only be restored with that W;
-   widening is for development only.
-   When reopening a saved account, pass its stored window, highest used and settled
-   indices, and issued and provisioned ends to `PqPoolState::from_parts`. The pool
-   checks those values together. Save the state before showing a receiver.
+4. **The policy fixes W at 10.** New accounts and seed restores both start with indices 0–9. When reopening a saved account, pass its highest used and settled indices and its issued and provisioned ends to `PqPoolState::from_parts`. Save the state before showing a receiver.
 5. **W does not change any key.** zips#27 keeps the window out of the derivation path.
 6. **Mainnet is refused until the derivation is final.** The software signer refuses
    Mainnet while the context string and ZIP number are provisional, because changing
@@ -142,7 +136,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 | --- | --- | --- | --- |
 | 1 | **A payment settles at 100 blocks.** This is a wallet constant, not the node's reorganization limit. | At 1,000 blocks (about 21 hours) a paid address holds its window slot for most of a day. A reorganization deeper than 100 blocks breaks far more than the window. | Done: `BONSAI_SETTLEMENT_DEPTH` in `zcash_client_sqlite/src/wallet/bonsai.rs`. |
 | 2 | **Receiving and change share one key sequence.** No separate change range. | Matches zips#27 (one sequence per profile, no change level), and restore needs no second scan. With 100-block settlement, about W payments with change inside 100 blocks fill the window, which is acceptable for now. Revisit before Testnet users. | Done: change takes a fresh index from the shared pool, and there is no separate change range or table. |
-| 3 | **W is fixed per key policy for live keys.** The app never widens it. | The seed does not record W, so a fixed W is the only way a seed restore with defaults always works. | Partly: W is stored per account and only grows; the app-level refusal to widen is not built. The default W = 10 is provisional. |
+| 3 | **This key policy uses a window of 10.** | Seed recovery always scans the same distance ahead. | Issuance and recovery use the same constant. |
 | 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |
 | 5 | **The default receive address is PQ plus Orchard** once the account has Orchard keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. zcash/zips#1518 allows exactly this pair and nothing else beside the PQ receiver. | Not yet: the wallet issues PQ-only addresses (`UnifiedAddress::from_pq_transparent_receiver` in `bonsai.rs`), on Regtest only. |
 

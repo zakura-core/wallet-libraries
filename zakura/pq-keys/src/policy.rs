@@ -1,7 +1,5 @@
 //! Public key-selection types: scheme, profile, policy, index and origin.
 
-use core::num::NonZeroU32;
-
 use zcash_protocol::consensus::NetworkType;
 use zip32::AccountId;
 
@@ -14,9 +12,8 @@ pub const PQ_SIGNATURE_BYTES: usize = zpq_sha2_160::SIGNATURE_BYTES;
 /// The only derivation version this crate implements.
 pub const DERIVATION_VERSION_1: u8 = 1;
 
-/// PROVISIONAL default window W. The value is undecided:
-/// each extra key costs about 20 s of setup on a Nano S Plus.
-pub const PROVISIONAL_DEFAULT_WINDOW: NonZeroU32 = NonZeroU32::new(10).expect("nonzero");
+/// Number of public keys watched ahead of the last settled payment for this key policy.
+pub const PQ_KEY_WINDOW: u32 = 10;
 
 /// The hash-based signature scheme of a PQ key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -100,20 +97,15 @@ pub struct PqKeyPolicy {
     pub profile: PqProfile,
     /// The derivation version. [`DERIVATION_VERSION_1`] only.
     pub derivation_version: u8,
-    /// The window W shared by issuance and recovery. It starts at zero or just after
-    /// the highest settled index. A restore must use at least the largest W used for
-    /// issuance. The window does not enter the key derivation.
-    pub window: NonZeroU32,
 }
 
 impl PqKeyPolicy {
     /// The first-slice policy: Bonsai, regular profile, derivation version 1.
-    pub const fn first_slice(window: NonZeroU32) -> Self {
+    pub const fn first_slice() -> Self {
         Self {
             scheme: PqScheme::Bonsai,
             profile: PqProfile::Regular,
             derivation_version: DERIVATION_VERSION_1,
-            window,
         }
     }
 }

@@ -217,7 +217,7 @@ pub struct SeedPqSigner<'a> {
 
 impl<'a> SeedPqSigner<'a> {
     /// The most public keys one [`PqSigner::keygen_public`] call derives: 1,000, which is
-    /// 100 times [`PROVISIONAL_DEFAULT_WINDOW`](crate::PROVISIONAL_DEFAULT_WINDOW). The
+    /// 100 times [`PQ_KEY_WINDOW`](crate::PQ_KEY_WINDOW). The
     /// limit bounds what a call allocates before it derives the first key.
     pub const MAX_KEYGEN_BATCH: NonZeroUsize = NonZeroUsize::new(1000).expect("nonzero");
 
@@ -307,16 +307,15 @@ impl PqSigner for SeedPqSigner<'_> {
 
 #[cfg(test)]
 mod tests {
-    use core::num::NonZeroU32;
 
     use super::*;
     use crate::derivation::tests::{origin, test_seed};
-    use crate::policy::{PQ_PUBLIC_KEY_BYTES, PQ_SIGNATURE_BYTES, PROVISIONAL_DEFAULT_WINDOW};
+    use crate::policy::{PQ_KEY_WINDOW, PQ_PUBLIC_KEY_BYTES, PQ_SIGNATURE_BYTES};
 
-    const W: u32 = 5;
+    const W: u32 = PQ_KEY_WINDOW;
 
     fn policy() -> PqKeyPolicy {
-        PqKeyPolicy::first_slice(NonZeroU32::new(W).unwrap())
+        PqKeyPolicy::first_slice()
     }
 
     fn range(start: u32, end: u32) -> Range<PqKeyIndex> {
@@ -522,7 +521,7 @@ mod tests {
         let mut signer = SeedPqSigner::new(&seed, NetworkType::Test);
         let max = SeedPqSigner::MAX_KEYGEN_BATCH;
         assert_eq!(signer.capabilities().max_keygen_batch, Some(max));
-        assert!(max.get() >= PROVISIONAL_DEFAULT_WINDOW.get() as usize);
+        assert!(max.get() >= PQ_KEY_WINDOW as usize);
         let limit = max.get() as u32;
         assert_eq!(
             signer.keygen_public(account(0), policy(), range(0, limit + 1)),
