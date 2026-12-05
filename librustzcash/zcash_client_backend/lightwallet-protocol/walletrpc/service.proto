@@ -116,6 +116,11 @@ message LightdInfo {
     string upgradeName = 16;            // name of next pending network upgrade, empty if none scheduled
     uint64 upgradeHeight = 17;          // height of next pending upgrade, zero if none is scheduled
     string lightwalletProtocolVersion = 18; // version of https://github.com/zcash/lightwallet-protocol served by this server
+    // ztreamer / Bonsai extension, not yet in upstream lightwallet-protocol.
+    // True when this server's transparent address RPCs accept Revision 2 `tu`
+    // Unified Addresses holding a single post-quantum transparent receiver and
+    // populate `GetAddressUtxosReply.pq`.
+    bool pqTransparentSupport = 19;
 }
 
 // TransparentAddressBlockFilter restricts the results of the GRPC methods that
@@ -202,8 +207,24 @@ message SubtreeRoot {
     uint64 completingBlockHeight = 4;       // The height of the block that completed this subtree in the main chain.
 }
 
+// Output metadata for a v7 post-quantum transparent output, which has no
+// legacy `scriptPubKey`.
+message PqOutputData {
+    // One-byte output format (`0` for format 0: SHA-256 commitment).
+    uint32 format = 1;
+    // One-byte signature scheme within `format` (`1` for Bonsai / ZPQ-SHA2-160).
+    uint32 scheme = 2;
+    // Commitment to the spending script body (32-byte SHA-256 hash for format 0).
+    bytes commitment = 3;
+}
+
 // Results are sorted by height, which makes it easy to issue another
 // request that picks up from where the previous left off.
+// When `LightdInfo.pqTransparentSupport` is true, `addresses` may contain
+// ZIP 316 Revision 2 `tu` Unified Addresses holding a single post-quantum
+// transparent receiver alongside legacy t-addresses. Replies encode each PQ
+// lock as the canonical lowercase, metadata-free single-receiver `tu` string
+// for the served network.
 message GetAddressUtxosArg {
     repeated string addresses = 1;
     uint64 startHeight = 2;
@@ -212,10 +233,16 @@ message GetAddressUtxosArg {
 message GetAddressUtxosReply {
     string address = 6;
     bytes txid = 1;
+    // Output index in the shared transparent outpoint space: legacy outputs
+    // occupy `0..n-1` and PQ outputs follow at `n + j`.
     int32 index = 2;
+    // Populated with the legacy `scriptPubKey` for P2PKH/P2SH outputs; empty
+    // for post-quantum transparent outputs (where `pq` is set instead).
     bytes script = 3;
     int64 valueZat = 4;
     uint64 height = 5;
+    // Present iff this UTXO is a v7 post-quantum transparent output.
+    PqOutputData pq = 7;
 }
 message GetAddressUtxosReplyList {
     repeated GetAddressUtxosReply addressUtxos = 1;

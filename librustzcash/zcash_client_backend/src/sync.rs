@@ -570,6 +570,10 @@ where
             .into_inner()
             .map_err(Error::Server)
             .and_then(|reply| async move {
+                // This request contains only legacy receivers. A PQ coin has no locking script.
+                if reply.pq.is_some() {
+                    return Err(Error::MisbehavingServer);
+                }
                 WalletTransparentOutput::from_parts(
                     OutPoint::new(
                         reply.txid[..]
