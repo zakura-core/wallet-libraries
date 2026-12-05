@@ -1,4 +1,4 @@
-//! Unpublished post-quantum (PQ) transparent keys for Zcash wallets: the layer that does not
+//! Post-quantum (PQ) transparent keys for Zcash wallets: the layer that does not
 //! depend on how a PQ output or spend is encoded.
 //!
 //! - [`PqKeyPolicy`], [`PqKeyOrigin`] and [`PqPublicKeyRecord`] name keys with public data.

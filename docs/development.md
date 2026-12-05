@@ -52,7 +52,7 @@ python3 scripts/dev.py verify
 | `transaction-wire` | Unpublished borrowed transaction wire reader, with the typed decoders as dev-only differential oracles |
 | `service-config` | Transport-free static/dynamic service config resolution: hash pins, mirrors and pluggable attestation |
 | `pir-config` | Wallet PIR config profile (schema, normalized server identity, explicit server selection) and its `wallet-pir-config` CLI |
-| `pq-keys` | Unpublished post-quantum transparent keys: provisional seed derivation, signer interface with a fake signer, and the key pool |
+| `pq-keys` | Post-quantum transparent keys: provisional seed derivation, signer interface with a fake signer, and the key pool |
 | `one-time-ivk-scenarios` | PIR-only wallet scenarios with an independent chain oracle (see its README). CI runs it nightly, not on PRs |
 
 `default` builds the backend and SQLite crates without Orchard or transparent
@@ -256,6 +256,11 @@ crates.io until the placeholder is published. Trusted Publishing can only be
 configured after that initial publication. The `verify` workflow's successful
 token exchange alone does not prove that either new crate grants permission to
 publish; confirm both crates' publisher settings before dispatching `publish`.
+
+The release also selects `zakura-pq-keys` before `zakura-pczt`. For its first
+release through this workflow, an owner must first register the name on crates.io
+and configure the same Trusted Publisher. A failed upload stops the packages that
+follow it in release order.
 
 Choose **publish** for an actual release. It repeats verification for the dispatch
 commit, requires environment approval, then acquires its temporary credential.
