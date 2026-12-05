@@ -1105,3 +1105,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod regtest;

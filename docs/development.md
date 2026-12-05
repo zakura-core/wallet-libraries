@@ -53,7 +53,7 @@ python3 scripts/dev.py verify
 | `service-config` | Transport-free static/dynamic service config resolution: hash pins, mirrors and pluggable attestation |
 | `pir-config` | Wallet PIR config profile (schema, normalized server identity, explicit server selection) and its `wallet-pir-config` CLI |
 | `pq-keys` | Post-quantum transparent keys: provisional seed derivation, signer interface with a fake signer, and the key pool |
-| `pq-transparent-regtest` | NU8-gated single-key PQ transparent payments in ordinary builds: the v3 PCZT format, backend receivers and payments, and SQLite storage |
+| `pq-transparent-regtest` | NU8-gated single-key PQ transparent payments in ordinary builds: the v3 PCZT format, backend receivers and payments, and SQLite storage. The funded test requires a disposable node and indexer. |
 | `one-time-ivk-scenarios` | PIR-only wallet scenarios with an independent chain oracle (see its README). CI runs it nightly, not on PRs |
 
 `default` builds the backend and SQLite crates without Orchard or transparent
