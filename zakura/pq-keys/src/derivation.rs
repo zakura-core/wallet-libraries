@@ -3,7 +3,8 @@
 use secrecy::{ExposeSecret, SecretVec};
 use zcash_protocol::consensus::NetworkConstants;
 use zeroize::{Zeroize, Zeroizing};
-use zip32::{
+use zip32::registered::DerivationError as Zip32Error;
+use zip32_kdf::{
     ChildIndex,
     registered::{self, PathElement},
 };
@@ -42,7 +43,7 @@ impl core::fmt::Debug for PqKeyMaterial {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DerivationError {
     /// ZIP 32 rejected an input; for a seed, it must hold 32 to 252 bytes.
-    Zip32(registered::DerivationError),
+    Zip32(Zip32Error),
     /// This crate does not implement the requested derivation version.
     UnsupportedDerivationVersion(u8),
 }
@@ -70,8 +71,8 @@ impl std::error::Error for DerivationError {}
 /// derived here are for tests and prototypes only. Do not issue live receivers to them,
 /// because a later change to any of these values makes them unrecoverable from the seed.
 ///
-/// The construction uses ZIP 32 registered key derivation (zip32 0.2,
-/// `registered::cryptovalue_from_subpath`):
+/// The construction uses ZIP 32 registered key derivation with intermediate key
+/// zeroization (`registered::cryptovalue_from_subpath`):
 ///
 /// ```text
 /// m_ctx / zip_number' / coin_type' / account' / index'[tag]
@@ -138,7 +139,13 @@ fn derive_at(
         PROVISIONAL_ZIP_NUMBER,
         &path,
     )
-    .map_err(DerivationError::Zip32)?;
+    .map_err(|err| {
+        DerivationError::Zip32(match err {
+            registered::DerivationError::SeedInvalid => Zip32Error::SeedInvalid,
+            registered::DerivationError::ContextStringInvalid => Zip32Error::ContextStringInvalid,
+            registered::DerivationError::SubpathEmpty => Zip32Error::SubpathEmpty,
+        })
+    })?;
     let mut material = Zeroizing::new([0; PQ_KEY_MATERIAL_BYTES]);
     material.copy_from_slice(&cryptovalue[..PQ_KEY_MATERIAL_BYTES]);
     cryptovalue.zeroize();
@@ -178,6 +185,22 @@ pub(crate) mod tests {
     fn deterministic() {
         let o = origin(NetworkType::Main, 3, 9);
         assert_eq!(derive(&o), derive(&o));
+    }
+
+    #[test]
+    fn provisional_regtest_derivation_vector() {
+        // Public fixture: seed bytes 0..31, Regtest, regular profile, account 3, index 9.
+        // The BLAKE2b-256 fingerprint covers all three Bonsai inputs and was computed
+        // independently with Python's hashlib using the path documented above.
+        let material =
+            derive_pq_key_material(&test_seed(0), &origin(NetworkType::Regtest, 3, 9)).unwrap();
+        let fingerprint = blake2b_simd::Params::new()
+            .hash_length(32)
+            .hash(material.expose_secret());
+        assert_eq!(
+            fingerprint.to_hex().as_str(),
+            "5fbc0e14b43622b5d62584358219d5396aab05d261d23b8a97016f2ee9940162"
+        );
     }
 
     #[test]
@@ -274,9 +297,7 @@ pub(crate) mod tests {
         let mut o = origin(NetworkType::Main, 0, 0);
         assert_eq!(
             derive_pq_key_material(&SecretVec::new(vec![0; 31]), &o).map(|_| ()),
-            Err(DerivationError::Zip32(
-                registered::DerivationError::SeedInvalid
-            ))
+            Err(DerivationError::Zip32(Zip32Error::SeedInvalid))
         );
         o.policy.derivation_version = 2;
         assert_eq!(
