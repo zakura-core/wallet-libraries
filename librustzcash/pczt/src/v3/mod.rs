@@ -35,6 +35,7 @@ pub enum Error {
     WrongNetwork,
     Inactive,
     InvalidVersion,
+    InvalidExpiryHeight,
     UnsupportedLockTime,
     InvalidEncoding,
     UnsupportedBundle,
@@ -45,6 +46,13 @@ pub enum Error {
     EffectsMismatch,
     InvalidSignature,
     Unfinalized,
+}
+
+/// Failure preparing the proposal or signing its Bonsai inputs.
+#[derive(Debug)]
+pub enum BonsaiSigningError<E> {
+    Proposal(Error),
+    Signing(section::SignerError<E>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -172,6 +180,10 @@ impl Pczt {
         }
         if self.global.fallback_lock_time.unwrap_or(0) != 0 {
             return Err(Error::UnsupportedLockTime);
+        }
+        // ZIP 203 caps the expiry height of non-coinbase transactions.
+        if self.global.expiry_height > 499_999_999 {
+            return Err(Error::InvalidExpiryHeight);
         }
         if self.global.expiry_height != 0 && self.global.expiry_height < u32::from(target) {
             return Err(Error::Inactive);

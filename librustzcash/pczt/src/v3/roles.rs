@@ -1,6 +1,6 @@
 //! Compute signing digests and extract against the original funding transactions.
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 use transparent::{
     address::{Script, TransparentAddress},
     bundle::{self, MapAuth, TxOut},
@@ -14,7 +14,7 @@ use zcash_primitives::transaction::{
 };
 use zcash_protocol::{consensus::BranchId, value::ZatBalance};
 
-use super::{Error, Pczt, legacy, legacy_wire};
+use super::{BonsaiSigningError, Error, Pczt, legacy, legacy_wire};
 
 struct Effects;
 impl Authorization for Effects {
@@ -62,14 +62,10 @@ impl Pczt {
     /// Resolves every claimed coin by transaction ID and consensus outpoint index.
     /// The same funding transaction may supply both kinds of input.
     pub fn verify_spent_coins(&self, funding: &[Transaction]) -> Result<(), Error> {
-        let lookup = |id| {
-            funding
-                .iter()
-                .find(|tx| tx.txid() == id)
-                .ok_or(Error::EffectsMismatch)
-        };
+        let by_txid: BTreeMap<_, _> = funding.iter().map(|tx| (tx.txid(), tx)).collect();
+        let lookup = |id| by_txid.get(id).copied().ok_or(Error::EffectsMismatch);
         for input in self.legacy.inputs() {
-            let coin = lookup(*input.prevout_txid())?
+            let coin = lookup(input.prevout_txid())?
                 .transparent_bundle()
                 .and_then(|b| b.vout.get(*input.prevout_index() as usize))
                 .ok_or(Error::EffectsMismatch)?;
@@ -80,7 +76,7 @@ impl Pczt {
             }
         }
         for input in self.pq.inputs() {
-            let tx = lookup(*input.prevout_txid())?;
+            let tx = lookup(input.prevout_txid())?;
             let index = (input.prevout_index() as usize)
                 .checked_sub(tx.transparent_bundle().map_or(0, |b| b.vout.len()))
                 .ok_or(Error::EffectsMismatch)?;
@@ -98,42 +94,57 @@ impl Pczt {
         key: &secp256k1::SecretKey,
         funding: &[Transaction],
     ) -> Result<(), Error> {
+        self.sign_legacy_batch([(index, key)], funding)
+    }
+
+    /// Signs the selected P2PKH inputs with one funding check and one set of signature
+    /// hashes. Signatures added before an invalid index or key remain in the proposal.
+    pub fn sign_legacy_batch<'a>(
+        &mut self,
+        inputs: impl IntoIterator<Item = (usize, &'a secp256k1::SecretKey)>,
+        funding: &[Transaction],
+    ) -> Result<(), Error> {
         self.verify_spent_coins(funding)?;
         let tx = self.effects()?;
         let hashes = V7SignatureHashes::new(&tx).map_err(|_| Error::EffectsMismatch)?;
-        let input = self
-            .legacy
-            .inputs_mut()
-            .get_mut(index)
-            .ok_or(Error::InvalidLegacy)?;
-        let pk = secp256k1::PublicKey::from_secret_key(key);
-        if Script::from(input.script_pubkey())
-            != Script::from(&TransparentAddress::from_pubkey(&pk).script())
-        {
-            return Err(Error::InvalidLegacy);
+        for (index, key) in inputs {
+            let input = self
+                .legacy
+                .inputs_mut()
+                .get_mut(index)
+                .ok_or(Error::InvalidLegacy)?;
+            let pk = secp256k1::PublicKey::from_secret_key(key);
+            if Script::from(input.script_pubkey())
+                != Script::from(&TransparentAddress::from_pubkey(&pk).script())
+            {
+                return Err(Error::InvalidLegacy);
+            }
+            let digest = input
+                .with_signable_input(index, |i| {
+                    hashes.signature_hash(&SignableInput::Transparent(i))
+                })
+                .map_err(|_| Error::EffectsMismatch)?;
+            input
+                .sign(index, |_| *digest.as_ref(), key)
+                .map_err(|_| Error::InvalidSignature)?;
         }
-        let digest = input
-            .with_signable_input(index, |i| {
-                hashes.signature_hash(&SignableInput::Transparent(i))
-            })
-            .map_err(|_| Error::EffectsMismatch)?;
-        input
-            .sign(index, |_| *digest.as_ref(), key)
-            .map_err(|_| Error::InvalidSignature)
+        Ok(())
     }
 
     /// Delivers Common's recomputed, network-bound requests to the signer. A signer may
     /// leave inputs for another signer. The caller reviews outputs and change first.
+    /// Signatures accepted before a signer error remain available for a retry.
     pub fn sign_bonsai<E>(
         &mut self,
         funding: &[Transaction],
         sign: impl FnMut(&PqSigningRequest) -> Result<Option<Vec<u8>>, E>,
-    ) -> Result<(), Error> {
-        self.verify_spent_coins(funding)?;
-        let effects = self.effects()?;
+    ) -> Result<(), BonsaiSigningError<E>> {
+        self.verify_spent_coins(funding)
+            .map_err(BonsaiSigningError::Proposal)?;
+        let effects = self.effects().map_err(BonsaiSigningError::Proposal)?;
         self.pq
             .sign(&effects, self.network, sign)
-            .map_err(|_| Error::InvalidSignature)
+            .map_err(BonsaiSigningError::Signing)
     }
 
     /// Finishes outstanding inputs and preserves scripts returned by a signer.
