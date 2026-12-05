@@ -2865,7 +2865,7 @@ fn raw_view_ownership_requires_an_actual_input() {
         .unwrap()
         .usk()
         .to_unified_full_viewing_key()
-        .transparent()
+        .p2pkh()
         .unwrap()
         .derive_address_pubkey(scope, index)
         .unwrap();

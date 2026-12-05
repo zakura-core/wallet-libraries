@@ -316,7 +316,10 @@ mod tests {
             .conn
             .execute(
                 "INSERT INTO accounts (account, ufvk) VALUES (0, ?)",
-                params![ufvk.encode(&network)],
+                params![
+                    ufvk.encode_revision(&network, zcash_address::unified::Revision::R0)
+                        .unwrap()
+                ],
             )
             .unwrap();
 
@@ -445,7 +448,7 @@ mod tests {
             ))
             .expect("A valid default address exists for the UFVK");
         let taddr = ufvk
-            .transparent()
+            .p2pkh()
             .and_then(|k| {
                 k.derive_external_ivk()
                     .ok()
@@ -455,7 +458,7 @@ mod tests {
 
         db_data.conn.execute(
             "INSERT INTO accounts (account, ufvk, address, transparent_address) VALUES (0, ?, ?, ?)",
-            params![ufvk.encode(&network), ua.encode(&network), &taddr]
+            params![ufvk.encode_revision(&network, zcash_address::unified::Revision::R0).unwrap(), ua.encode(&network), &taddr]
         ).unwrap();
         db_data
             .conn

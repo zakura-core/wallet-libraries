@@ -348,7 +348,12 @@ mod tests {
             .conn
             .execute(
                 "INSERT INTO accounts (account, ufvk, birthday_height) VALUES (0, ?, ?)",
-                params![ufvk0.encode(&db_data.params), u32::from(height)],
+                params![
+                    ufvk0
+                        .encode_revision(&db_data.params, zcash_address::unified::Revision::R0)
+                        .map_err(|e| WalletMigrationError::CorruptedData(e.to_string()))?,
+                    u32::from(height)
+                ],
             )
             .unwrap();
         let sapling_dfvk = ufvk0.sapling().unwrap();

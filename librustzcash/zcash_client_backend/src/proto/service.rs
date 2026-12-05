@@ -144,6 +144,12 @@ pub struct LightdInfo {
     /// version of <https://github.com/zcash/lightwallet-protocol> served by this server
     #[prost(string, tag = "18")]
     pub lightwallet_protocol_version: ::prost::alloc::string::String,
+    /// ztreamer / Bonsai extension, not yet in upstream lightwallet-protocol.
+    /// True when this server's transparent address RPCs accept Revision 2 `tu`
+    /// Unified Addresses holding a single post-quantum transparent receiver and
+    /// populate `GetAddressUtxosReply.pq`.
+    #[prost(bool, tag = "19")]
+    pub pq_transparent_support: bool,
 }
 /// TransparentAddressBlockFilter restricts the results of the GRPC methods that
 /// use it to the transactions that involve the given address and were mined in
@@ -261,8 +267,27 @@ pub struct SubtreeRoot {
     #[prost(uint64, tag = "4")]
     pub completing_block_height: u64,
 }
+/// Output metadata for a v7 post-quantum transparent output, which has no
+/// legacy `scriptPubKey`.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PqOutputData {
+    /// One-byte output format (`0` for format 0: SHA-256 commitment).
+    #[prost(uint32, tag = "1")]
+    pub format: u32,
+    /// One-byte signature scheme within `format` (`1` for Bonsai / ZPQ-SHA2-160).
+    #[prost(uint32, tag = "2")]
+    pub scheme: u32,
+    /// Commitment to the spending script body (32-byte SHA-256 hash for format 0).
+    #[prost(bytes = "vec", tag = "3")]
+    pub commitment: ::prost::alloc::vec::Vec<u8>,
+}
 /// Results are sorted by height, which makes it easy to issue another
 /// request that picks up from where the previous left off.
+/// When `LightdInfo.pqTransparentSupport` is true, `addresses` may contain
+/// ZIP 316 Revision 2 `tu` Unified Addresses holding a single post-quantum
+/// transparent receiver alongside legacy t-addresses. Replies encode each PQ
+/// lock as the canonical lowercase, metadata-free single-receiver `tu` string
+/// for the served network.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetAddressUtxosArg {
     #[prost(string, repeated, tag = "1")]
@@ -279,14 +304,21 @@ pub struct GetAddressUtxosReply {
     pub address: ::prost::alloc::string::String,
     #[prost(bytes = "vec", tag = "1")]
     pub txid: ::prost::alloc::vec::Vec<u8>,
+    /// Output index in the shared transparent outpoint space: legacy outputs
+    /// occupy `0..n-1` and PQ outputs follow at `n + j`.
     #[prost(int32, tag = "2")]
     pub index: i32,
+    /// Populated with the legacy `scriptPubKey` for P2PKH/P2SH outputs; empty
+    /// for post-quantum transparent outputs (where `pq` is set instead).
     #[prost(bytes = "vec", tag = "3")]
     pub script: ::prost::alloc::vec::Vec<u8>,
     #[prost(int64, tag = "4")]
     pub value_zat: i64,
     #[prost(uint64, tag = "5")]
     pub height: u64,
+    /// Present iff this UTXO is a v7 post-quantum transparent output.
+    #[prost(message, optional, tag = "7")]
+    pub pq: ::core::option::Option<PqOutputData>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetAddressUtxosReplyList {

@@ -250,3 +250,37 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(zcash_unstable, values("nu7"))',
   'cfg(live_network_tests)',
 ] }
+
+[patch.crates-io]
+zakura-address = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-bellman = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-bento = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-bento-core = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-bento-macros = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-bls12-381 = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-equihash = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-halo2-gadgets = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-halo2-poseidon = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-halo2-proofs = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-jubjub = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-keys = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-note-encryption = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-orchard = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-orchard-legacy = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-pairing = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-pasta-curves = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-primitives = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-proofs = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-protocol = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-reddsa = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-redjubjub = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-sapling-crypto = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-sensei = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-sensei-artifacts = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-sensei-macros = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-sensei-shared = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-sinsemilla = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-transparent = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-udon = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-zcash-script = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }
+zakura-zip321 = { git = "https://github.com/zakura-core/common.git", rev = "9cf06b6cbed212b1a1806732e718992ad522658e" }

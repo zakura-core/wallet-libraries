@@ -6309,7 +6309,7 @@ mod tests {
         // the existing IVK items are not a subset of the new (smaller) FVK's items.
         #[cfg(feature = "transparent-inputs")]
         {
-            assert!(ufvk.transparent().is_some());
+            assert!(ufvk.p2pkh().is_some());
             let subset_ufvk = UnifiedFullViewingKey::new(
                 None,
                 ufvk.sapling().cloned(),
@@ -6335,7 +6335,7 @@ mod tests {
             assert!(ufvk.orchard().is_some());
             let subset_ufvk = UnifiedFullViewingKey::new(
                 #[cfg(feature = "transparent-inputs")]
-                ufvk.transparent().cloned(),
+                ufvk.p2pkh().cloned(),
                 ufvk.sapling().cloned(),
                 None,
             )
@@ -6493,6 +6493,10 @@ mod tests {
             full_uivk.sapling().clone(),
             #[cfg(feature = "orchard")]
             None,
+            vec![],
+            None,
+            None,
+            vec![],
         );
 
         // Import the sapling-only IVK as an IVK-only account.
@@ -6605,6 +6609,10 @@ mod tests {
             None,
             full_uivk.sapling().clone(),
             None, // no Orchard
+            vec![],
+            None,
+            None,
+            vec![],
         );
 
         // Import the sapling-only IVK.
@@ -6807,7 +6815,7 @@ mod tests {
         // Asserts that looking up the exact same UA returns the owning account
         let result = state
             .wallet()
-            .find_account_for_address(state.network(), &Address::Unified(ua));
+            .find_account_for_address(state.network(), &Address::from(ua));
 
         assert_eq!(result.unwrap(), Some(account.id()));
     }
@@ -6852,7 +6860,7 @@ mod tests {
         if let Some(pa) = ua.sapling() {
             let result = state
                 .wallet()
-                .find_account_for_address(state.network(), &Address::Sapling(*pa));
+                .find_account_for_address(state.network(), &Address::from(*pa));
             assert_eq!(result.unwrap(), Some(account.id()));
         }
     }
@@ -6925,9 +6933,15 @@ mod tests {
             .orchard()
             .cloned()
             .expect("orchard receiver must be present");
-        let address = Address::Unified(
-            UnifiedAddress::from_receivers(Some(o_external), None, Some(transparent_address))
-                .expect("orchard+transparent UA must be valid"),
+        let address = Address::from(
+            UnifiedAddress::from_receivers(
+                Some(o_external),
+                None,
+                Some(transparent_address),
+                None,
+                None,
+            )
+            .expect("orchard+transparent UA must be valid"),
         );
 
         // Asserts that the unique possible account is found anyways, based on the transparent address,
@@ -6967,16 +6981,16 @@ mod tests {
             .cloned()
             .expect("UA must have sapling receiver");
 
-        let address = Address::Unified(
+        let address = Address::from(
             {
                 #[cfg(feature = "orchard")]
                 {
-                    UnifiedAddress::from_receivers(None, Some(sapling_receiver), None)
+                    UnifiedAddress::from_receivers(None, Some(sapling_receiver), None, None, None)
                 }
 
                 #[cfg(not(feature = "orchard"))]
                 {
-                    UnifiedAddress::from_receivers(Some(sapling_receiver), None)
+                    UnifiedAddress::from_receivers(Some(sapling_receiver), None, None, None)
                 }
             }
             .expect("sapling-only UA must be valid"),
@@ -7020,8 +7034,8 @@ mod tests {
             .cloned()
             .expect("UA must have orchard receiver");
 
-        let address = Address::Unified(
-            UnifiedAddress::from_receivers(Some(orchard_receiver), None, None)
+        let address = Address::from(
+            UnifiedAddress::from_receivers(Some(orchard_receiver), None, None, None, None)
                 .expect("orchard-only UA must be valid"),
         );
 
@@ -7071,10 +7085,12 @@ mod tests {
         let sapling_receiver_1 = ua1.sapling().cloned().unwrap();
         let orchard_receiver_2 = ua2.orchard().cloned().unwrap();
 
-        let invalid_address = Address::Unified(
+        let invalid_address = Address::from(
             UnifiedAddress::from_receivers(
                 Some(orchard_receiver_2),
                 Some(sapling_receiver_1),
+                None,
+                None,
                 None,
             )
             .expect("sapling+orchard UA must be valid"),

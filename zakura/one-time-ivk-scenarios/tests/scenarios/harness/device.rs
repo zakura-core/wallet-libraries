@@ -436,7 +436,7 @@ impl Device {
     /// Builds a real spend with the wallet's retained one-time-note ownership keys.
     pub fn send_to(&mut self, to: orchard::Address, value: u64, ovk: OvkPolicy) -> Transaction {
         let to = Address::Unified(
-            zcash_keys::address::UnifiedAddress::from_receivers(Some(to), None, None)
+            zcash_keys::address::UnifiedAddress::from_receivers(Some(to), None, None, None, None)
                 .expect("a unified address"),
         )
         .to_zcash_address(&network());

@@ -228,3 +228,42 @@ forbidden = [
   "jubjub",
   "pairing",
 ]
+
+# Regtest integration of Common’s receiver and external signing branches.
+[common_regtest]
+git = "https://github.com/zakura-core/common.git"
+rev = "9cf06b6cbed212b1a1806732e718992ad522658e"
+packages = [
+    "zakura-address",
+    "zakura-bellman",
+    "zakura-bento",
+    "zakura-bento-core",
+    "zakura-bento-macros",
+    "zakura-bls12-381",
+    "zakura-equihash",
+    "zakura-halo2-gadgets",
+    "zakura-halo2-poseidon",
+    "zakura-halo2-proofs",
+    "zakura-jubjub",
+    "zakura-keys",
+    "zakura-note-encryption",
+    "zakura-orchard",
+    "zakura-orchard-legacy",
+    "zakura-pairing",
+    "zakura-pasta-curves",
+    "zakura-primitives",
+    "zakura-proofs",
+    "zakura-protocol",
+    "zakura-reddsa",
+    "zakura-redjubjub",
+    "zakura-sapling-crypto",
+    "zakura-sensei",
+    "zakura-sensei-artifacts",
+    "zakura-sensei-macros",
+    "zakura-sensei-shared",
+    "zakura-sinsemilla",
+    "zakura-transparent",
+    "zakura-udon",
+    "zakura-zcash-script",
+    "zakura-zip321",
+]

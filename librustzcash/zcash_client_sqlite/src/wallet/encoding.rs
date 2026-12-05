@@ -231,6 +231,8 @@ bitflags! {
         const SAPLING = 0b00000100;
         /// The associated address can receive Orchard outputs.
         const ORCHARD = 0b00001000;
+        /// The address can receive Bonsai transparent outputs.
+        const PQ_TRANSPARENT = 0b00010000;
     }
 }
 
@@ -278,6 +280,9 @@ impl From<&UnifiedAddress> for ReceiverFlags {
             }
             _ => {}
         }
+        if value.has_pq_transparent() {
+            flags |= ReceiverFlags::PQ_TRANSPARENT;
+        }
         if value.has_sapling() {
             flags |= ReceiverFlags::SAPLING;
         }
@@ -298,7 +303,7 @@ impl From<&Address> for ReceiverFlags {
                 PublicKeyHash(_) => ReceiverFlags::P2PKH,
                 ScriptHash(_) => ReceiverFlags::P2SH,
             },
-            Address::Unified(ua) => ReceiverFlags::from(ua),
+            Address::Unified(ua) => ReceiverFlags::from(ua.as_ref()),
             Address::Tex(_) => ReceiverFlags::P2PKH,
         }
     }
@@ -325,6 +330,7 @@ impl TryFromAddress for ReceiverFlags {
                 Receiver::Sapling(_) => result |= ReceiverFlags::SAPLING,
                 Receiver::P2pkh(_) => result |= ReceiverFlags::P2PKH,
                 Receiver::P2sh(_) => result |= ReceiverFlags::P2SH,
+                Receiver::PqTransparent { .. } => result |= ReceiverFlags::PQ_TRANSPARENT,
                 Receiver::Unknown { .. } => {}
             }
         }

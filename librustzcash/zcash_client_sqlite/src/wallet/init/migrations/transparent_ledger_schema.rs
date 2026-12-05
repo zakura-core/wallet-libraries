@@ -167,8 +167,11 @@ mod tests {
                     .unwrap();
             let ufvk = usk.to_unified_full_viewing_key();
             (
-                ufvk.encode(&network),
-                ufvk.to_unified_incoming_viewing_key().encode(&network),
+                ufvk.encode_revision(&network, zcash_address::unified::Revision::R0)
+                    .unwrap(),
+                ufvk.to_unified_incoming_viewing_key()
+                    .encode_revision(&network, zcash_address::unified::Revision::R0)
+                    .unwrap(),
             )
         };
         let (derived_ufvk, derived_uivk) = ufvk(0xab);

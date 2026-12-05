@@ -1435,8 +1435,7 @@ fn a_constructed_payment_to_an_own_shielded_address_is_incomplete_until_scanned(
         .to_diversifiable_full_viewing_key()
         .default_address()
         .1;
-    let txid =
-        pay_address_from_sapling(&mut st, zcash_keys::address::Address::Sapling(own), 50_000);
+    let txid = pay_address_from_sapling(&mut st, zcash_keys::address::Address::from(own), 50_000);
 
     // Local construction defers the receipt until scanning finds it, so the Sapling receipts are
     // not yet all known.
