@@ -17,7 +17,7 @@ use zcash_protocol::{
     value::ZatBalance,
 };
 
-use super::{Error, Pczt};
+use super::{Error, Pczt, legacy, legacy_wire};
 
 struct Effects;
 impl Authorization for Effects {
@@ -139,11 +139,10 @@ impl Pczt {
             .map_err(|_| Error::InvalidSignature)
     }
 
-    /// Finishes both input lists. On error the caller can retry from the saved envelope.
+    /// Finishes outstanding inputs and preserves scripts returned by a signer.
+    /// Extraction verifies every final script against its funding transaction.
     pub fn finalize(mut self) -> Result<Self, Error> {
-        self.legacy
-            .finalize_spends()
-            .map_err(|_| Error::Unfinalized)?;
+        self.legacy = finalize_legacy(self.legacy)?;
         self.pq.finalize_spends().map_err(|_| Error::Unfinalized)?;
         Ok(self)
     }
@@ -205,6 +204,54 @@ impl Pczt {
         }
         Ok(tx)
     }
+}
+
+/// Common's legacy finalizer requires a partial signature for every input it sees.
+fn finalize_legacy(mut bundle: legacy::Bundle) -> Result<legacy::Bundle, Error> {
+    if bundle
+        .inputs()
+        .iter()
+        .all(|input| input.script_sig().is_none())
+    {
+        bundle.finalize_spends().map_err(|_| Error::Unfinalized)?;
+        return Ok(bundle);
+    }
+
+    let mut wire = legacy_wire::Bundle::serialize_from(bundle);
+    let mut pending = legacy_wire::EMPTY_BUNDLE;
+    let slots: Vec<_> = wire
+        .inputs
+        .drain(..)
+        .map(|mut input| {
+            if input.script_sig.is_none() {
+                pending.inputs.push(input);
+                return None;
+            }
+            // Combining a device reply with the original proposal can restore signing
+            // metadata. Discard it just as Common does for the inputs it finalizes.
+            input.partial_signatures.clear();
+            input.bip32_derivation.clear();
+            input.ripemd160_preimages.clear();
+            input.sha256_preimages.clear();
+            input.hash160_preimages.clear();
+            input.hash256_preimages.clear();
+            Some(input)
+        })
+        .collect();
+
+    let mut pending = pending.into_parsed().map_err(|_| Error::InvalidLegacy)?;
+    pending.finalize_spends().map_err(|_| Error::Unfinalized)?;
+    let mut finalized = legacy_wire::Bundle::serialize_from(pending)
+        .inputs
+        .into_iter();
+    for slot in slots {
+        wire.inputs.push(slot.unwrap_or_else(|| {
+            finalized
+                .next()
+                .expect("one finalized input per empty slot")
+        }));
+    }
+    wire.into_parsed().map_err(|_| Error::InvalidLegacy)
 }
 
 /// This milestone signs P2PKH inputs with a compressed public key and SIGHASH_ALL.

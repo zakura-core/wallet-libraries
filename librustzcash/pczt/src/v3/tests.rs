@@ -47,7 +47,7 @@ fn builder() -> Builder<LocalNetwork, ()> {
     )
 }
 
-fn seed_coin(legacy: &TransparentAddress) -> Transaction {
+fn seed_coin(legacy: &TransparentAddress, values: &[u64]) -> Transaction {
     TransactionData::<Authorized>::from_parts(
         TxVersion::V5,
         BranchId::Nu5,
@@ -55,10 +55,12 @@ fn seed_coin(legacy: &TransparentAddress) -> Transaction {
         0.into(),
         Some(bundle::Bundle {
             vin: vec![],
-            vout: vec![TxOut::new(
-                Zatoshis::const_from_u64(4_000_000),
-                legacy.script().into(),
-            )],
+            vout: values
+                .iter()
+                .map(|&value| {
+                    TxOut::new(Zatoshis::from_u64(value).unwrap(), legacy.script().into())
+                })
+                .collect(),
             authorization: bundle::Authorized,
         }),
         None,
@@ -83,7 +85,7 @@ fn mixed_spend_round_trips_signs_combines_and_checks_spent_coins() {
     let secp_key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
     let pk = secp256k1::PublicKey::from_secret_key(&secp_key);
     let legacy = TransparentAddress::from_pubkey(&pk);
-    let seed = seed_coin(&legacy);
+    let seed = seed_coin(&legacy, &[4_000_000]);
     let amount = |n| Zatoshis::from_u64(n).unwrap();
     let pq_key = bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &[2; bonsai::SEED_BYTES]);
     let lock = single_key::commitment(ParameterSet::Bonsai, &pq_key.public_key()).unwrap();
@@ -174,6 +176,16 @@ fn mixed_spend_round_trips_signs_combines_and_checks_spent_coins() {
             ))
         })
         .unwrap();
+    // A device can return a completed legacy script while the Bonsai signer
+    // returns a partial signature for the same payment.
+    let parse = |bytes: &[u8]| Pczt::parse(bytes, &network(), Some(12.into()), 12.into()).unwrap();
+    let mut device = parse(&legacy_half.serialize());
+    device.legacy.finalize_spends().unwrap();
+    let combined = parse(&device.serialize())
+        .combine(parse(&pq_half.serialize()))
+        .unwrap();
+    let device_tx = combined.finalize().unwrap().extract(&funding).unwrap();
+
     let signed = legacy_half
         .combine(pq_half)
         .unwrap()
@@ -184,6 +196,7 @@ fn mixed_spend_round_trips_signs_combines_and_checks_spent_coins() {
         .unwrap()
         .extract(&funding)
         .unwrap();
+    assert_eq!(device_tx.txid(), tx.txid());
     assert_eq!(tx.transparent_bundle().unwrap().vin.len(), 1);
     assert_eq!(tx.pq_parts().unwrap().inputs().len(), 1);
     assert_eq!(tx.pq_parts().unwrap().outputs()[0].commitment(), &[3; 32]);
@@ -191,4 +204,75 @@ fn mixed_spend_round_trips_signs_combines_and_checks_spent_coins() {
         tx.transparent_bundle().unwrap().vout[0].value(),
         amount(100_000)
     );
+}
+
+fn two_input_payment() -> (PcztParts<LocalNetwork>, Transaction, secp256k1::SecretKey) {
+    let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+    let pk = secp256k1::PublicKey::from_secret_key(&key);
+    let funding = seed_coin(&TransparentAddress::from_pubkey(&pk), &[100_000, 200_000]);
+    let coins = &funding.transparent_bundle().unwrap().vout;
+    let payment = |output_value| {
+        let mut builder = builder();
+        for (index, coin) in coins.iter().enumerate() {
+            builder
+                .add_transparent_p2pkh_input(
+                    pk,
+                    OutPoint::new(*funding.txid().as_ref(), index as u32),
+                    coin.clone(),
+                )
+                .unwrap();
+        }
+        builder
+            .add_transparent_pq_output::<Infallible>(ParameterSet::Bonsai, &[3; 32], output_value)
+            .unwrap();
+        builder
+    };
+    let rule = zip317::FeeRule::standard();
+    let fee = payment(Zatoshis::const_from_u64(1)).get_fee(&rule).unwrap();
+    let output = (Zatoshis::const_from_u64(300_000) - fee).unwrap();
+    let parts = payment(output)
+        .build_for_pczt(ChaCha20Rng::seed_from_u64(3), &rule)
+        .unwrap()
+        .pczt_parts;
+    (parts, funding, key)
+}
+
+#[test]
+fn preserves_device_script_and_finishes_the_other_legacy_input() {
+    let (parts, funding, key) = two_input_payment();
+    let mut request = Pczt::from_parts(parts, Some(12.into()), 12.into()).unwrap();
+    let funding = [funding];
+    request.sign_legacy(0, &key, &funding).unwrap();
+    request.sign_legacy(1, &key, &funding).unwrap();
+
+    let mut partial = legacy_wire::Bundle::serialize_ref(&request.legacy);
+    request.legacy.finalize_spends().unwrap();
+    let completed = legacy_wire::Bundle::serialize_ref(&request.legacy);
+    partial.inputs[1] = completed.inputs[1].clone();
+    // A subsequent combine can restore partial metadata for an already finished input.
+    partial.inputs[1].partial_signatures = partial.inputs[0].partial_signatures.clone();
+    request.legacy = partial.into_parsed().unwrap();
+    let mut missing =
+        Pczt::parse(&request.serialize(), &network(), Some(12.into()), 12.into()).unwrap();
+    let mut unsigned = legacy_wire::Bundle::serialize_ref(&missing.legacy);
+    unsigned.inputs[0].partial_signatures.clear();
+    missing.legacy = unsigned.into_parsed().unwrap();
+    assert!(matches!(missing.finalize(), Err(Error::Unfinalized)));
+
+    let finished = request.finalize().unwrap();
+    assert_eq!(
+        legacy_wire::Bundle::serialize_ref(&finished.legacy),
+        completed
+    );
+    let finished = finished.finalize().unwrap();
+    finished.extract(&funding).unwrap();
+
+    let mut wrong_script = legacy_wire::Bundle::serialize_ref(&finished.legacy);
+    wrong_script.inputs[1].script_sig = wrong_script.inputs[0].script_sig.clone();
+    let mut finished = finished;
+    finished.legacy = wrong_script.into_parsed().unwrap();
+    assert!(matches!(
+        finished.finalize().unwrap().extract(&funding),
+        Err(Error::InvalidSignature)
+    ));
 }
