@@ -63,7 +63,7 @@ impl BonsaiReceiver {
         target: BlockHeight,
     ) -> Result<Self, BonsaiError> {
         check_activation(key.origin.network, activation, target)?;
-        if key.origin.policy != PqKeyPolicy::first_slice(key.origin.policy.window) {
+        if key.origin.policy != PqKeyPolicy::first_slice() {
             return Err(BonsaiError::KeyPolicy);
         }
         let commitment = single_key::commitment(ParameterSet::Bonsai, &key.public_key)
@@ -143,7 +143,7 @@ mod tests {
             let fields: Vec<_> = row.split_whitespace().collect();
             let account = AccountId::try_from(fields[0].parse::<u32>().unwrap()).unwrap();
             let index = fields[1].parse::<u32>().unwrap();
-            let policy = PqKeyPolicy::first_slice(4.try_into().unwrap());
+            let policy = PqKeyPolicy::first_slice();
             let batch = signer
                 .keygen_public(
                     account,
@@ -167,7 +167,7 @@ mod tests {
             origin: PqKeyOrigin {
                 network: NetworkType::Regtest,
                 account: AccountId::ZERO,
-                policy: PqKeyPolicy::first_slice(10.try_into().unwrap()),
+                policy: PqKeyPolicy::first_slice(),
                 index: PqKeyIndex::new(0).unwrap(),
             },
             public_key: hex::decode(
