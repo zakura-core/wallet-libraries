@@ -1,0 +1,198 @@
+# Post-quantum transparent wallet architecture
+
+This document defines how a wallet built on wallet-libraries receives, finds, spends and
+restores post-quantum (PQ) transparent funds. It covers the layer the three draft ZIPs
+leave to the wallet, records the decisions taken for that layer, and says which of them
+the code already follows.
+
+## Where the specifications stop
+
+Three draft ZIPs cover the protocol. The protocol draft lives upstream in zcash/zips#1518;
+the Bonsai and key derivation drafts are in valargroup/zips. Each one explicitly leaves
+the wallet out.
+
+| Draft | Defines | Leaves to the wallet |
+| --- | --- | --- |
+| Bonsai (zips#25) | The hash-based signature scheme: key generation, signing, verifying, two key profiles | Everything above one key |
+| Post-Quantum Transparent Protocol (zcash/zips#1518; earlier valargroup/zips#26) | The 42-byte PQ output, the script it commits to, spending rules, fees, the Unified Address receiver (typecode `0x04`), and a list of receivers inside a Unified Incoming Viewing Key | Key derivation, generating addresses ahead of time, scanning on restore, the wallet-to-signer protocol, full viewing keys |
+| PQ key derivation (zips#27) | How one key is derived from the seed, account, index, scheme, profile and network | How many keys to prepare, which index to hand out, how to find payments |
+
+The specifications answer "what is a valid PQ payment" and "which key sits at index
+*n*". This document answers "which address does the wallet show next", "how does a
+restored wallet find its money" and "who signs".
+
+## The model in one paragraph
+
+Each account owns one numbered sequence of Bonsai keys. Key *n* gives exactly one
+address: the address commits to a fixed script that checks one signature from that key,
+so the address is a function of the key alone. Bonsai public keys cannot be computed
+from any public data, unlike extended public keys for ECDSA, so the signer (the software
+seed signer or a hardware device) hands the wallet a batch of public keys before the
+wallet can show or watch those addresses. The wallet hands out addresses only inside a
+fixed window of W keys past the last settled payment, and a restored wallet watches the
+same window, so a restore from the seed finds every payment. Receiving and change share
+the sequence. Spending builds a signing request that names each coin's key by its
+origin, so the signer re-derives the key and signs without the wallet holding any
+secret.
+
+## Parts and what each owns
+
+```mermaid
+flowchart LR
+  subgraph Signer["Signer (seed or hardware)"]
+    S1["derive key n from seed<br/>(zips#27)"]
+    S2["sign a spend"]
+  end
+  subgraph Keys["Key layer: zakura-pq-keys"]
+    P["key pool: window W,<br/>which index to hand out"]
+  end
+  subgraph Store["Wallet store: zcash_client_sqlite"]
+    T1["public keys + commitments"]
+    T2["payments received, coins,<br/>reserved coins, signing requests"]
+  end
+  subgraph Sync["Discovery: zcash_client_backend"]
+    D["per-address history<br/>from the indexer"]
+  end
+  subgraph Pay["Payment builder: zcash_client_backend + pczt"]
+    B["quote, fee, change,<br/>signing request (PCZT v3)"]
+  end
+  Common["Common: output encoding,<br/>addresses, signature digest<br/>(zcash/zips#1518)"]
+
+  S1 -- "public keys, in batches" --> T1
+  P -- "next index" --> T1
+  D -- "payments to watched addresses" --> T2
+  T2 -- "settled payments move the window" --> P
+  T2 -- "chosen coins" --> B
+  B -- "signing request with key origins" --> S2
+  S2 -- "signatures" --> B
+  B --> Common
+  D --> Common
+```
+
+| Part | Code | Owns |
+| --- | --- | --- |
+| Signer | `zakura/pq-keys/src/signer.rs` (`PqSigner`, `SeedPqSigner`); Keystone firmware for hardware | The seed and every secret. Returns public keys for a range of indices, and signatures for a list of requests. Keeps no state, including no signature count. |
+| Key layer | `zakura/pq-keys` (`derive_pq_key_material`, `PqKeyPolicy`, `PqPoolState`) | The derivation path, the key policy (scheme, profile, derivation version, window), and the rule for which index to hand out next. No I/O. |
+| Wallet store | `librustzcash/zcash_client_sqlite/src/wallet/bonsai*` | Public keys and their commitments, the pool state per account, payments seen on chain, spendable coins, coins reserved by an unsigned payment, and saved signing requests. |
+| Discovery | `librustzcash/zcash_client_backend/src/bonsai/history.rs` | Asking the indexer (lightwalletd or ztreamer with PQ support) for the full history of each watched address, and checking it is consistent at one block. |
+| Payment builder | `librustzcash/zcash_client_backend/src/bonsai/payment.rs`, `librustzcash/pczt/src/v3` | The fee quote, change, and the signing request (a PCZT version 3 with a PQ section) that a software or hardware signer can sign. |
+| Common | zakura-core/common at the `[common_git]` pin | The output and address encodings, the signature digest and signing context, the transaction builder. This is zcash/zips#1518 territory. |
+
+## Key lifecycle
+
+1. **Provision.** The wallet asks the signer for public keys of the next indices it may
+   need (`replenish_request`). The signer derives each key from the seed (zips#27) and
+   returns only the 40-byte public key. The wallet stores the key and its commitment,
+   the SHA-256 hash of the single-key script `0x28 ‖ pk ‖ 0xba` (zcash/zips#1518, "Single-key
+   body"). This is the expensive step: about 512 Bonsai leaves per regular key, and about
+   20 seconds per key on a Nano S Plus.
+2. **Issue.** When the user asks to receive, the pool hands out the next unused index
+   inside the window. When the window is full, it hands out again the newest issued
+   address that has not been paid on the current chain. If every address in the window is
+   paid but not yet settled, issuing waits for settlement.
+3. **Receive.** Discovery finds a payment to a watched address and records it.
+4. **Settle.** A payment is settled once it is 100 blocks deep. The window then moves
+   past it. Only settled payments move the window.
+5. **Spend.** The wallet selects coins, reserves them, takes the next fresh index of the
+   same sequence for change, builds the signing request and sends it to the signer. Each
+   input names its key by origin (seed fingerprint, account, key index, profile,
+   derivation version), so the signer re-derives that key, signs, and drops it.
+6. **Restore.** A wallet restored from the seed provisions the first W keys, watches them,
+   and moves its window as it finds settled payments, provisioning more as it goes.
+   Change is found the same way, since it uses the same sequence. The restored wallet
+   ends with the same pool state and the same keys as the original
+   (`restore_finds_payment_beyond_first_issued_index` in `zakura/pq-keys/src/lib.rs`).
+
+## Rules the wallet keeps
+
+Breaking any one of these loses funds on restore or makes a coin unspendable.
+
+1. **One key, one script, one address.** A wallet-derived address always commits to the
+   single-key script of its key (zcash/zips#1518 makes this a MUST). The wallet never commits to
+   a script it does not store separately.
+2. **The window is the restore guarantee.** The wallet never hands out an index at or
+   beyond `(highest settled index + 1) + W`. A restore watches exactly that range, so any
+   address the wallet ever showed is inside what a restore scans.
+3. **Only settled payments move the window.** A payment that is later reorganized away
+   must not have moved the window, or a restore from the new chain would stop short of
+   addresses the wallet already showed.
+4. **W is fixed by the key policy.** For live keys the app never changes W, so a restore
+   from the seed with the policy's W always covers every address shown. W is not derived
+   from the seed, so a wallet that used a larger W can only be restored with that W;
+   widening is for development only.
+5. **W does not change any key.** zips#27 keeps the window out of the derivation path.
+6. **Mainnet is refused until the derivation is final.** The software signer refuses
+   Mainnet while the context string and ZIP number are provisional, because changing
+   either changes every key.
+7. **Funds never drop to ECDSA.** Change from any payment that spends a PQ coin goes to a
+   fresh PQ address of the same account.
+8. **A coin is in at most one unsigned payment.** Selecting coins reserves them in the
+   same database transaction that saves the signing request, so a second payment cannot
+   pick them while a hardware signer is still working.
+
+## Decisions
+
+| # | Decision | Why | In the code today |
+| --- | --- | --- | --- |
+| 1 | **A payment settles at 100 blocks.** This is a wallet constant, not the node's reorganization limit. | At 1,000 blocks (about 21 hours) a paid address holds its window slot for most of a day. A reorganization deeper than 100 blocks breaks far more than the window. | Done: `BONSAI_SETTLEMENT_DEPTH` in `zcash_client_sqlite/src/wallet/bonsai.rs`. |
+| 2 | **Receiving and change share one key sequence.** No separate change range. | Matches zips#27 (one sequence per profile, no change level), and restore needs no second scan. With 100-block settlement, about W payments with change inside 100 blocks fill the window, which is acceptable for now. Revisit before Testnet users. | Done: change takes a fresh index from the shared pool, and there is no separate change range or table. |
+| 3 | **W is fixed per key policy for live keys.** The app never widens it. | The seed does not record W, so a fixed W is the only way a seed restore with defaults always works. | Partly: W is stored per account and only grows; the app-level refusal to widen is not built. The default W = 10 is provisional. |
+| 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |
+| 5 | **The default receive address is PQ plus Orchard** once the account has Orchard keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. zcash/zips#1518 allows exactly this pair and nothing else beside the PQ receiver. | Not yet: the wallet issues PQ-only addresses (`UnifiedAddress::from_pq_transparent_receiver` in `bonsai.rs`), on Regtest only. |
+
+## Address shape
+
+A receive address carries the account's next PQ receiver and, when the account has
+Orchard keys, an Orchard receiver. Senders that support both pay Orchard first, since a
+shielded payment is private. No other receiver may appear beside the PQ receiver
+(zcash/zips#1518), so a sender that cannot pay PQ never falls back to an ECDSA address.
+
+The PQ key index and the Orchard diversifier index are independent (zips#27). Reusing an
+unpaid PQ receiver, as the pool does when the window is full, may pair it with a new
+Orchard diversifier.
+
+## Watch-only wallets
+
+zcash/zips#1518 lets a Revision 2 Unified Incoming Viewing Key carry a list of PQ receivers.
+There is no extended public key for Bonsai, so the list is the receivers themselves, and
+the holder of the seed re-exports a longer list as it provisions more keys. The list is
+append-only: entry *j* never changes once exported.
+
+The wallet exports entries in key-index order: entry *j* is the receiver of key *j*.
+Since keys are only ever appended, this satisfies the append-only rule. A watch-only
+wallet sees every payment to every exported receiver, change included, since change uses
+the same sequence.
+
+To raise on zcash/zips#1518: the draft maps Unified Address index *j* to list entry *j*, while
+zips#27 makes the key index independent of the address index. A watch-only wallet that
+derives addresses therefore pairs key *j* with Orchard diversifier *j*, which need not
+match the address the full wallet showed for key *j*. Payment detection is unaffected;
+only the addresses it would show differ.
+
+Not built yet: Common reads typecode `0x04` in a viewing key as unknown, and the wallet
+has no export.
+
+## Discovery and privacy
+
+Discovery asks the indexer for the history of each watched address. The indexer
+therefore learns every address the wallet watches, the whole window included, and can
+link them as one wallet. This is the same exposure as legacy transparent addresses today.
+A private-retrieval path, like the one wallet-libraries already has for legacy
+transparent addresses, is not built for PQ addresses.
+
+## Where the code and the specifications differ
+
+| Topic | Specification | Code today | What has to happen |
+| --- | --- | --- | --- |
+| Receiver bytes | 33 bytes: scheme byte, then the 32-byte commitment (zcash/zips#1518) | 32 bytes, scheme implied by the typecode (Common pin) | Repin when Common 812 (draft, the 33-byte form) merges. Regtest addresses issued today stop parsing then. |
+| Derivation context | `Zcash PQ transparent keys` and an assigned ZIP number (zips#27) | `Zakura PQ transparent keys PROVISIONAL` and placeholder number `0xFFFF` | Switch once the number is assigned. Every key changes, so prototype receivers are lost unless restored with the old parameters. |
+| Viewing key list | Defined (zcash/zips#1518) | Not built: Common keeps PQ receivers out of viewing keys while Common 794 is parked, and the wallet has no export | Build the export described above once Common parses the item. |
+| Bonsai version | 0.2.0 (`zpq-sha2-160`) | 0.2.0 in wallet-libraries; Keystone firmware was built against 0.1.0 | Move the firmware to 0.2.0, or the device derives different public keys. |
+
+## Not covered here
+
+- Shielding PQ funds into Orchard, and mixing PQ coins with shielded inputs in one
+  payment.
+- High-volume (custody) profile keys. The first slice uses the regular profile only.
+- Scripts other than the single-key script, such as thresholds.
+- The wire protocol between Vizor and Keystone beyond the PCZT itself.
