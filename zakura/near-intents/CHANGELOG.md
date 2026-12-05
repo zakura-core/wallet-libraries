@@ -4,8 +4,10 @@
 
 ### Changed
 
-- Use the Common 6.0.0-rc.1 dependency family. Consumers sharing Common types must
-  update their dependencies to the compatible 6.x family.
+- Use the Common 7.0.0-alpha.1 dependency family, taken from Common's main branch
+  at commit `3f34b0f` until it is published. Consumers sharing Common types must
+  take the same revision. Common 7 renames NU7.1 to NU8 and moves unified
+  addresses and viewing keys to ZIP 316 Revision 2.
 
 ## [0.0.1-rc6] - 2026-11-10
 
