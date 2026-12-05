@@ -11,9 +11,13 @@ use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parame
 
 use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
 
-/// Blocks after which a received payment is settled and moves the account's window. A
-/// wallet constant, well inside the node's reorganization limit.
-pub const BONSAI_SETTLEMENT_DEPTH: u64 = 100;
+/// Number of descendants needed to put a receipt beyond Zakura's non-finalized chain.
+/// Matches `zakura_chain::parameters::constants::MAX_BLOCK_REORG_HEIGHT` on Regtest.
+pub const BONSAI_SETTLEMENT_DEPTH: u64 = 1_000;
+
+fn receipt_is_final(tip: u64, mined: BlockHeight) -> bool {
+    tip.saturating_sub(u64::from(u32::from(mined))) >= BONSAI_SETTLEMENT_DEPTH
+}
 
 mod discovery;
 pub use discovery::{BonsaiBalance, BonsaiSync};
@@ -289,6 +293,15 @@ mod tests {
     use zcash_client_backend::data_api::{AccountBirthday, WalletWrite, chain::ChainState};
     use zcash_primitives::block::BlockHash;
     use zcash_protocol::local_consensus::LocalNetwork;
+
+    #[test]
+    fn only_finalized_receipts_extend_seed_discovery() {
+        let mined = BlockHeight::from_u32(12);
+        for descendants in [0, 100, 101, 999] {
+            assert!(!receipt_is_final(12 + descendants, mined));
+        }
+        assert!(receipt_is_final(1012, mined));
+    }
 
     #[test]
     fn restarted_wallet_issues_provisioned_bonsai_keys_and_rolls_back_a_bad_refill() {

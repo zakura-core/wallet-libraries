@@ -12,7 +12,7 @@ and this library adheres to Rust's notion of
   wallet's Bonsai (post-quantum transparent) keys and the coins they receive on
   activated Regtest chains, hands out receive addresses from the provisioned
   window, and finds payments to them. A payment settles, and moves the
-  account's window, 100 blocks after it is mined.
+  account's window, after 1,000 descendants put it beyond the Regtest reorganization limit.
 - Four `bonsai_*` tables, created by one new migration for every wallet.
 - Addresses with a post-quantum transparent receiver are flagged as such.
 
