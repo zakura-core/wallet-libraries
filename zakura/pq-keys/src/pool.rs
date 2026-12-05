@@ -21,8 +21,8 @@
 //! of unpaid indices.
 //!
 //! Once every index in the window is issued, the pool hands out again the newest locally
-//! stored receiver that the chain does not show as paid. The caller answers that from what it sees
-//! on the chain now, so an index whose payment left the chain before it settled is offered
+//! stored receiver that the chain does not show as paid. The caller supplies its current
+//! view of payments, so an index whose payment left the chain before it settled is offered
 //! again. Without that, the wallet could hand out no receiver, and so receive no payment
 //! that would move the window.
 //!
@@ -42,8 +42,8 @@ use crate::policy::PqKeyIndex;
 pub enum PqIssue {
     /// An index never issued before.
     Fresh(PqKeyIndex),
-    /// The window holds no unissued index, so the pool returns an issued index again: the
-    /// newest locally stored one the chain does not show as paid. The wallet should warn about reuse.
+    /// The window holds no unissued index. This is the newest locally stored receiver
+    /// the chain does not show as paid. The wallet should warn about reuse.
     Reused(PqKeyIndex),
     /// More local public keys are needed to issue a fresh or reused receiver. Derive
     /// [`PqPoolState::replenish_request`] and retry.
@@ -136,7 +136,7 @@ pub struct PqPoolState {
     highest_used: Option<PqKeyIndex>,
     /// The highest index whose payment has settled. Only this moves the window.
     highest_settled: Option<PqKeyIndex>,
-    /// Every index below this one has been issued or has received a payment.
+    /// Every index below this one is treated as issued, including gaps before a receipt.
     issued_end: PqKeyIndex,
     /// Every index below this one has a stored public key.
     provisioned_end: PqKeyIndex,
@@ -184,6 +184,14 @@ impl PqPoolState {
     }
 
     /// The largest discovery window this account has used.
+    ///
+    /// ```compile_fail,E0616
+    /// use core::num::NonZeroU32;
+    /// use zakura_pq_keys::PqPoolState;
+    ///
+    /// let mut pool = PqPoolState::new(NonZeroU32::new(5).unwrap());
+    /// pool.window = NonZeroU32::new(2).unwrap();
+    /// ```
     pub fn window(&self) -> NonZeroU32 {
         self.window
     }
@@ -280,7 +288,7 @@ impl PqPoolState {
             Ok(PqIssue::Fresh(index))
         } else if self.issued_end >= end {
             let start = self.window_start();
-            let mut index = self.provisioned_end.min(end);
+            let mut index = self.provisioned_end;
             while index > start {
                 index = PqKeyIndex::new(index.index() - 1).expect("below MAX");
                 if !is_paid(index) {
@@ -641,8 +649,10 @@ mod tests {
         assert_eq!(pool, before);
         paid.remove(&last);
         assert_eq!(pool.issue(paid_in(&paid)), Ok(PqIssue::Reused(last)));
+        // A later payment to the last index settles, leaving no reusable indices.
+        paid.insert(last);
         pool.record_settled(last);
-        assert_eq!(pool.issue(none_paid), Err(PqPoolError::Exhausted));
+        assert_eq!(pool.issue(paid_in(&paid)), Err(PqPoolError::Exhausted));
     }
 
     #[derive(Clone, Debug)]
@@ -777,6 +787,13 @@ mod tests {
                 prop_assert!(pool.provisioned_end >= before.provisioned_end);
                 prop_assert!(pool.issued_end <= pool.discovery_end());
                 prop_assert!(pool.provisioned_end <= pool.discovery_end());
+                prop_assert_eq!(
+                    PqPoolState::from_parts(
+                        pool.window(), pool.highest_used(), pool.highest_settled(),
+                        pool.issued_end(), pool.provisioned_end(),
+                    ),
+                    Ok(pool)
+                );
             }
         }
 

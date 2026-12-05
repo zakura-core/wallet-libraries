@@ -87,9 +87,12 @@ flowchart LR
    body"). This is the expensive step: about 512 Bonsai leaves per regular key, and about
    20 seconds per key on a Nano S Plus.
 2. **Issue.** When the user asks to receive, the pool hands out the next unused index
-   inside the window. When the window is full, it hands out again the newest issued
-   address that has not been paid on the current chain. If every address in the window is
-   paid but not yet settled, issuing waits for settlement.
+   inside the window. Use one consistent view of current payments while issuing.
+   If the next fresh index already has a payment, record the receipt and retry.
+   When the window is full, the pool reuses the newest locally stored receiver without
+   a current payment. If more keys are needed, provision them and retry. If every
+   receiver is paid, retry after settlement or after an unsettled payment disappears.
+   At the index limit a dropped payment can still free a receiver for reuse.
 3. **Receive.** Discovery finds a payment to a watched address and records it.
 4. **Settle.** A payment is settled once it is 100 blocks deep. The window then moves
    past it. Only settled payments move the window.
@@ -120,6 +123,9 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
    from the seed with the policy's W always covers every address shown. W is not derived
    from the seed, so a wallet that used a larger W can only be restored with that W;
    widening is for development only.
+   When reopening a saved account, pass its stored window, highest used and settled
+   indices, and issued and provisioned ends to `PqPoolState::from_parts`. The pool
+   checks those values together. Save the state before showing a receiver.
 5. **W does not change any key.** zips#27 keeps the window out of the derivation path.
 6. **Mainnet is refused until the derivation is final.** The software signer refuses
    Mainnet while the context string and ZIP number are provisional, because changing
