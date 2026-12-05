@@ -5,9 +5,7 @@ use tonic::{Status, transport::Channel};
 use zakura_pq_keys::PqKeyOrigin;
 use zcash_client_backend::{
     bonsai::history::receiver_history,
-    proto::service::{
-        BlockId, ChainSpec, Empty, compact_tx_streamer_client::CompactTxStreamerClient,
-    },
+    proto::service::{BlockId, ChainSpec, compact_tx_streamer_client::CompactTxStreamerClient},
 };
 use zcash_protocol::{consensus::BlockHeight, value::Zatoshis};
 
@@ -55,12 +53,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             .map_err(db_error)?;
         let hd = zip32::AccountId::try_from(hd)
             .map_err(|_| Status::data_loss("invalid account derivation index"))?;
-        let info = client.get_lightd_info(Empty {}).await?.into_inner();
-        if info.chain_name != "regtest" || !info.pq_transparent_support {
-            return Err(Status::failed_precondition(
-                "Regtest Bonsai indexing is unavailable",
-            ));
-        }
+        zcash_client_backend::bonsai::history::check_regtest_index(client).await?;
         let tip = client.get_latest_block(ChainSpec {}).await?.into_inner();
         if tip.hash.len() != 32 || tip.height.checked_add(1) != Some(u64::from(u32::from(target))) {
             return Err(Status::unavailable(
@@ -136,6 +129,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     let height = history.transactions.get(point.txid()).ok_or_else(|| invalid("missing indexed funding transaction"))?.0;
                     conn.execute("INSERT INTO bonsai_receipts(txid,output_index,account_id,key_index,value_zat,mined_height,spent_by) VALUES (?1,?2,?3,?4,?5,?6,?7)",
                         params![point.hash(),point.n(),id,idx,coin.value().into_u64(),u32::from(height),history.spent.get(point).map(|v|v.as_ref())])?;
+                    // Internal change is discovered through its funding outpoint. It must
+                    // never advance the independent external receive window.
+                    if idx >= super::BONSAI_CHANGE_START { continue; }
                     pool.record_received(index);
                     // The pinned node accepts reorganizations up to 1,000 blocks deep.
                     if tip.height.saturating_sub(u64::from(u32::from(height))) >= 1000 { pool.record_settled(index); }

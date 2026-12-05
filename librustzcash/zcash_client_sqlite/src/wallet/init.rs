@@ -1003,6 +1003,7 @@ mod tests {
             db::TABLE_BLOCKS,
             db::TABLE_BONSAI_KEY_POOLS,
             db::TABLE_BONSAI_KEYS,
+            db::TABLE_BONSAI_CHANGE_ORIGINS,
             db::TABLE_BONSAI_PROPOSALS,
             db::TABLE_BONSAI_RECEIPTS,
             db::TABLE_BONSAI_RESERVED_INPUTS,

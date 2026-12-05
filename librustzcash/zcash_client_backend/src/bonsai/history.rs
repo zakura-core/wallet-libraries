@@ -27,6 +27,40 @@ pub struct IndexedHistory {
     pub spent: BTreeMap<OutPoint, TxId>,
 }
 
+/// Verifies that the service can answer Bonsai lookups on Regtest. Older
+/// lightwalletd versions report "test" for both test networks. Block one's
+/// parent distinguishes their genesis blocks before we send any wallet address.
+pub async fn check_regtest_index(
+    client: &mut CompactTxStreamerClient<Channel>,
+) -> Result<(), Status> {
+    let info = client.get_lightd_info(Empty {}).await?.into_inner();
+    if info.pq_transparent_support {
+        match info.chain_name.as_str() {
+            "regtest" => return Ok(()),
+            "test" => {
+                let block = client
+                    .get_block(BlockId {
+                        height: 1,
+                        hash: vec![],
+                    })
+                    .await?
+                    .into_inner();
+                const REGTEST_GENESIS_WIRE: [u8; 32] = [
+                    39, 227, 1, 52, 214, 32, 233, 254, 97, 247, 25, 147, 131, 32, 186, 182, 62,
+                    126, 114, 201, 27, 94, 35, 2, 86, 118, 249, 14, 216, 17, 159, 2,
+                ];
+                if block.height == 1 && block.prev_hash == REGTEST_GENESIS_WIRE {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(Status::failed_precondition(
+        "Regtest Bonsai indexing is unavailable",
+    ))
+}
+
 /// Reads the complete range from the account birthday at a fixed tip. The address service
 /// learns the receiver. A capability failure, changed tip, missing transaction or inconsistent
 /// UTXO listing returns an error before the caller can commit a checkpoint.
@@ -35,12 +69,7 @@ pub async fn receiver_history(
     receiver: &BonsaiReceiver,
     birthday: BlockHeight,
 ) -> Result<IndexedHistory, Status> {
-    let info = client.get_lightd_info(Empty {}).await?.into_inner();
-    if info.chain_name != "regtest" || !info.pq_transparent_support {
-        return Err(Status::failed_precondition(
-            "Regtest Bonsai address indexing is unavailable",
-        ));
-    }
+    check_regtest_index(client).await?;
     let tip = client.get_latest_block(ChainSpec {}).await?.into_inner();
     let start = u64::from(u32::from(birthday));
     if tip.hash.len() != 32 || tip.height == 0 || start > tip.height {

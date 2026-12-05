@@ -2321,3 +2321,13 @@ pub(super) const TABLE_BONSAI_RESERVED_INPUTS: &str = "CREATE TABLE bonsai_reser
     proposal_id BLOB NOT NULL REFERENCES bonsai_proposals(id) ON DELETE CASCADE,
     PRIMARY KEY(txid, output_index)
 )";
+
+#[cfg(test)]
+pub(super) const TABLE_BONSAI_CHANGE_ORIGINS: &str = "CREATE TABLE bonsai_change_origins (
+    account_id INTEGER NOT NULL,
+    key_index INTEGER NOT NULL CHECK(key_index >= 1073741824),
+    funding_txid BLOB NOT NULL CHECK(length(funding_txid) = 32),
+    funding_output INTEGER NOT NULL CHECK(funding_output BETWEEN 0 AND 4294967295),
+    PRIMARY KEY (account_id, key_index),
+    FOREIGN KEY (account_id, key_index) REFERENCES bonsai_keys(account_id, key_index) ON DELETE CASCADE
+)";

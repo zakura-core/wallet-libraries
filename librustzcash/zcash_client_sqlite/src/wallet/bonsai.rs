@@ -9,6 +9,11 @@ use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parame
 
 use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
 
+/// Regular-profile derivation indices from this point on are reserved for internal change.
+pub const BONSAI_CHANGE_START: u32 = 1 << 30;
+
+mod coins;
+pub use coins::SpendableBonsaiCoin;
 mod discovery;
 mod proposals;
 mod selection;
@@ -97,6 +102,31 @@ fn active_target<P: Parameters>(
     Ok((activation, target))
 }
 
+impl<C: std::borrow::Borrow<Connection>, P, CL, R> WalletDb<C, P, CL, R> {
+    /// Whether this account has provisioned public keys to discover.
+    pub fn has_bonsai_keys(&self, account: AccountUuid) -> Result<bool, SqliteClientError> {
+        let conn = self.conn.borrow();
+        let id = wallet::get_account_ref(conn, account)?.0;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bonsai_keys WHERE account_id=?1)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Value of indexed Bonsai receipts whose outpoints have no observed spend.
+    pub fn bonsai_unspent_value(&self, account: AccountUuid) -> Result<u64, SqliteClientError> {
+        let conn = self.conn.borrow();
+        let id = wallet::get_account_ref(conn, account)?.0;
+        Ok(conn.query_row(
+            "SELECT COALESCE(SUM(value_zat), 0) FROM bonsai_receipts
+             WHERE account_id = ?1 AND spent_by IS NULL",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+}
+
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Returns the unprovisioned part of this account's recoverable key window.
     /// A signer can derive the requested range without holding a database lock.
@@ -151,6 +181,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             if window != first.policy.window { return Err(invalid("Bonsai window size changed")); }
             let end = u32::try_from(keys.len()).ok().and_then(|count| first.index.index().checked_add(count))
                 .and_then(PqKeyIndex::new).ok_or_else(|| invalid("Bonsai key index overflow"))?;
+            if end.index() > BONSAI_CHANGE_START { return Err(invalid("external Bonsai index exhausted")); }
             pool.record_provisioned(first.index..end, window).map_err(invalid)?;
             for (key, index) in keys.iter().zip(first.index.index()..end.index()) {
                 if key.origin != (zakura_pq_keys::PqKeyOrigin { index: PqKeyIndex::new(index).expect("validated range"), ..first }) {
