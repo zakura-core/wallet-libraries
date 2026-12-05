@@ -1,12 +1,12 @@
-//! Regtest PCZT v3 carries an immutable transparent-only v7 payment.
-//! The network is explicit because Regtest and Testnet share a coin type.
+//! PCZT v3 carries an immutable transparent-only v7 payment.
+//! The wire network distinguishes Testnet and Regtest, which share a coin type.
 
 use alloc::{collections::BTreeSet, vec::Vec};
 use serde::{Deserialize, Serialize};
 use transparent::pczt as legacy;
 use zcash_primitives::transaction::{TxVersion, builder::PcztParts, pq::pczt as section};
 use zcash_protocol::{
-    consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade, Parameters},
+    consensus::{BlockHeight, BranchId, NetworkConstants, NetworkType, NetworkUpgrade, Parameters},
     constants::{V7_TX_VERSION, V7_VERSION_GROUP_ID},
     value::Zatoshis,
 };
@@ -21,9 +21,15 @@ use crate::{
 };
 
 const VERSION: u32 = 3;
-const REGTEST: u8 = 2;
+fn wire_network(network: NetworkType) -> u8 {
+    match network {
+        NetworkType::Main => 0,
+        NetworkType::Test => 1,
+        NetworkType::Regtest => 2,
+    }
+}
 
-/// An error creating or exchanging a fixed Regtest payment.
+/// An error creating or exchanging a fixed NU8 payment.
 #[derive(Debug)]
 pub enum Error {
     WrongNetwork,
@@ -52,6 +58,7 @@ struct Wire {
 /// A proposal ready for transparent signing. The wallet independently resolves its coins
 /// and reviews destinations before authorizing or broadcasting it.
 pub struct Pczt {
+    network: NetworkType,
     global: Global,
     legacy: legacy::Bundle,
     pq: section::Bundle,
@@ -62,10 +69,9 @@ impl Pczt {
     /// This Regtest format requires a zero transaction locktime.
     pub fn from_parts<P: Parameters>(
         parts: PcztParts<P>,
-        pq_activation: Option<BlockHeight>,
         target: BlockHeight,
     ) -> Result<Self, Error> {
-        check_network(&parts.params, pq_activation, target)?;
+        check_activation(&parts.params, target)?;
         if parts.version != TxVersion::V7 || parts.consensus_branch_id != BranchId::Nu8 {
             return Err(Error::InvalidVersion);
         }
@@ -78,7 +84,7 @@ impl Pczt {
             consensus_branch_id: parts.consensus_branch_id.into(),
             fallback_lock_time: Some(parts.lock_time),
             expiry_height: parts.expiry_height.into(),
-            coin_type: 1,
+            coin_type: parts.params.coin_type(),
             tx_modifiable: 0,
             proprietary: Default::default(),
         };
@@ -89,6 +95,7 @@ impl Pczt {
                 .map_err(|_| Error::InvalidLegacy)?,
         };
         let proposal = Self {
+            network: parts.params.network_type(),
             global,
             legacy,
             pq: parts.pq_transparent.ok_or(Error::UnsupportedBundle)?,
@@ -97,15 +104,14 @@ impl Pczt {
         Ok(proposal)
     }
 
-    /// Decodes the Regtest envelope for the configured chain and proposed mining height.
+    /// Decodes the signing envelope for the configured chain and proposed mining height.
     /// The fallback locktime must be zero or absent.
     pub fn parse<P: Parameters>(
         bytes: &[u8],
         params: &P,
-        pq_activation: Option<BlockHeight>,
         target: BlockHeight,
     ) -> Result<Self, Error> {
-        check_network(params, pq_activation, target)?;
+        check_activation(params, target)?;
         let (version, body) =
             parse_header(bytes, MAGIC_BYTES).map_err(|_| Error::InvalidEncoding)?;
         if version != VERSION {
@@ -116,10 +122,13 @@ impl Pczt {
         if !rest.is_empty() {
             return Err(Error::InvalidEncoding);
         }
-        if wire.network != REGTEST || wire.global.coin_type != 1 {
+        if wire.network != wire_network(params.network_type())
+            || wire.global.coin_type != params.coin_type()
+        {
             return Err(Error::WrongNetwork);
         }
         let result = Self {
+            network: params.network_type(),
             global: wire.global,
             legacy: wire
                 .transparent
@@ -145,7 +154,7 @@ impl Pczt {
         }
         let wire = Borrowed {
             global: &self.global,
-            network: REGTEST,
+            network: wire_network(self.network),
             transparent: legacy_wire::Bundle::serialize_ref(&self.legacy),
             pq_transparent: pq::Bundle::from(&self.pq),
         };
@@ -235,8 +244,9 @@ impl Pczt {
 
     /// Combines authorizations for the same fixed global fields and coin lists.
     pub fn combine(self, other: Self) -> Result<Self, Error> {
-        if postcard::to_allocvec(&self.global).map_err(|_| Error::InvalidEncoding)?
-            != postcard::to_allocvec(&other.global).map_err(|_| Error::InvalidEncoding)?
+        if self.network != other.network
+            || postcard::to_allocvec(&self.global).map_err(|_| Error::InvalidEncoding)?
+                != postcard::to_allocvec(&other.global).map_err(|_| Error::InvalidEncoding)?
         {
             return Err(Error::EffectsMismatch);
         }
@@ -262,6 +272,7 @@ impl Pczt {
             .map_err(|_| Error::InvalidLegacy)?;
         let pq = self.pq.merge(other.pq).ok_or(Error::EffectsMismatch)?;
         Ok(Self {
+            network: self.network,
             global: self.global,
             legacy,
             pq,
@@ -269,18 +280,10 @@ impl Pczt {
     }
 }
 
-fn check_network<P: Parameters>(
-    params: &P,
-    pq_activation: Option<BlockHeight>,
-    target: BlockHeight,
-) -> Result<(), Error> {
-    if params.network_type() != NetworkType::Regtest {
-        return Err(Error::WrongNetwork);
+fn check_activation<P: Parameters>(params: &P, target: BlockHeight) -> Result<(), Error> {
+    if params.is_nu_active(NetworkUpgrade::Nu8, target) {
+        Ok(())
+    } else {
+        Err(Error::Inactive)
     }
-    if !params.is_nu_active(NetworkUpgrade::Nu8, target)
-        || !pq_activation.is_some_and(|height| height <= target)
-    {
-        return Err(Error::Inactive);
-    }
-    Ok(())
 }

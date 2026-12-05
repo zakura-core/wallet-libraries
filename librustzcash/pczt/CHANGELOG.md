@@ -9,9 +9,9 @@ and this library adheres to Rust's notion of
 
 ### Added
 
-- `v3`, behind the unpublished `bonsai-regtest` feature: a PCZT format for
+- `v3`, available at NU8 activation: a PCZT format for
   transparent-only v7 transactions with Bonsai (post-quantum) inputs and outputs,
-  exchanged with Regtest signers. Its roles create, sign, combine and extract
+  bound to the configured network when signing. Its roles create, sign, combine and extract
   such a transaction, preserving scripts already finalized by a device. The
   format requires zero transaction locktime and may change without notice.
 

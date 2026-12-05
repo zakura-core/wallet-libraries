@@ -57,8 +57,7 @@ use {
 
 pub mod roles;
 
-/// Transparent-only v7 transactions exchanged with Regtest signers.
-#[cfg(feature = "bonsai-regtest")]
+/// Transparent-only v7 transactions exchanged with signers after NU8 activation.
 pub mod v3;
 
 pub mod common;

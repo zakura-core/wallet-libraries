@@ -17,7 +17,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 zcash_proofs = { workspace = true, optional = true }
 zcash_note_encryption = { workspace = true, optional = true }
-zcash_primitives = { workspace = true, optional = true }
+zcash_primitives = { workspace = true, features = ["pczt", "transparent-inputs"] }
 zcash_protocol = { workspace = true, default-features = false }
 
 blake2b_simd = { workspace = true, optional = true }
@@ -30,9 +30,9 @@ serde.workspace = true
 
 # Payment protocols
 # - Transparent
-secp256k1 = { workspace = true, optional = true }
-transparent = { workspace = true, optional = true }
-zcash_script = { workspace = true, optional = true }
+secp256k1.workspace = true
+transparent = { workspace = true, features = ["transparent-inputs"] }
+zcash_script.workspace = true
 
 # - Sapling
 ff = { workspace = true, optional = true }
@@ -69,7 +69,6 @@ zcash_protocol = { workspace = true, features = ["local-consensus"] }
 zip32.workspace = true
 
 [features]
-bonsai-regtest = ["zcp-builder"]
 default = ["std"]
 std = []
 ## Enables functionality that requires Orchard protocol types.
@@ -89,15 +88,10 @@ sapling = [
 ]
 
 ## Enables functionality that requires Zcash transparent protocol types.
-transparent = [
-  "dep:secp256k1",
-  "dep:transparent",
-  "dep:zcash_script",
-  "transparent/transparent-inputs"
-]
+transparent = []
 
 ## Enables building a PCZT from the output of `zcash_primitives`'s `Builder::build_for_pczt`.
-zcp-builder = ["dep:zcash_primitives", "zcash_primitives/pczt", "orchard", "sapling", "transparent"]
+zcp-builder = ["zcash_primitives/pczt", "orchard", "sapling", "transparent"]
 
 #! ### PCZT roles behind feature flags
 #!
@@ -109,7 +103,6 @@ io-finalizer = [
     "dep:blake2b_simd",
     "dep:rand_core",
     "dep:rand",
-    "dep:zcash_primitives",
     "orchard",
     "sapling",
     "transparent",
@@ -129,7 +122,6 @@ signer = [
     "dep:blake2b_simd",
     "dep:rand_core",
     "dep:rand",
-    "dep:zcash_primitives",
     "orchard",
     "sapling",
     "transparent",
@@ -143,7 +135,6 @@ tx-extractor = [
     "dep:blake2b_simd",
     "dep:rand_core",
     "dep:rand",
-    "dep:zcash_primitives",
     "orchard",
     "orchard/circuit",
     "sapling",

@@ -12,18 +12,15 @@ use zcash_primitives::transaction::{
     sighash::{SignableInput, V7SignatureHashes},
     v7::{PqTxOut, V7Fields},
 };
-use zcash_protocol::{
-    consensus::{BranchId, NetworkType},
-    value::ZatBalance,
-};
+use zcash_protocol::{consensus::BranchId, value::ZatBalance};
 
 use super::{Error, Pczt, legacy, legacy_wire};
 
 struct Effects;
 impl Authorization for Effects {
     type TransparentAuth = bundle::EffectsOnly;
-    type SaplingAuth = sapling::bundle::Authorized;
-    type OrchardAuth = orchard::bundle::Authorized;
+    type SaplingAuth = <Authorized as Authorization>::SaplingAuth;
+    type OrchardAuth = <Authorized as Authorization>::OrchardAuth;
 }
 
 struct Bind;
@@ -135,7 +132,7 @@ impl Pczt {
         self.verify_spent_coins(funding)?;
         let effects = self.effects()?;
         self.pq
-            .sign(&effects, NetworkType::Regtest, sign)
+            .sign(&effects, self.network, sign)
             .map_err(|_| Error::InvalidSignature)
     }
 
@@ -181,7 +178,7 @@ impl Pczt {
                 .map_err(|_| Error::InvalidSignature)?;
             for index in 0..pq_coins.len() {
                 prepared
-                    .verify(&tx, NetworkType::Regtest, index)
+                    .verify(&tx, self.network, index)
                     .map_err(|_| Error::InvalidSignature)?;
             }
         }
