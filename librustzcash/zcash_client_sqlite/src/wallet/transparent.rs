@@ -383,7 +383,7 @@ pub(crate) fn uivk_legacy_transparent_address<P: consensus::Parameters>(
     params: &P,
     uivk_str: &str,
 ) -> Result<Option<(TransparentAddress, NonHardenedChildIndex)>, SqliteClientError> {
-    let (network, uivk) = Uivk::decode(uivk_str)
+    let (network, _, uivk) = Uivk::decode(uivk_str)
         .map_err(|e| SqliteClientError::CorruptedData(format!("Unable to parse UIVK: {e}")))?;
 
     if params.network_type() != network {
@@ -3582,7 +3582,7 @@ mod tests {
         use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade, Parameters};
         let network = zcash_protocol::local_consensus::LocalNetwork {
             nu7: Some(BlockHeight::from_u32(100_200)),
-            nu7_1: None,
+            nu8: None,
             ..TestBuilder::DEFAULT_NETWORK
         };
         let activation = network.activation_height(NetworkUpgrade::Nu7).unwrap();

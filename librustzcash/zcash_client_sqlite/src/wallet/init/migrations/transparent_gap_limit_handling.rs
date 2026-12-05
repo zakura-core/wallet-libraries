@@ -244,7 +244,7 @@ impl<P: consensus::Parameters, C: Clock, R: Rng> RusqliteMigration for Migration
                     let transparent_external = diversifier_index
                         .and_then(|di| NonHardenedChildIndex::try_from(di).ok())
                         .and_then(|idx| {
-                            uivk.transparent()
+                            uivk.p2pkh()
                                 .as_ref()
                                 .and_then(|external_ivk| external_ivk.derive_address(idx).ok())
                                 .map(|t_addr| (idx, t_addr.encode(&self.params)))

@@ -488,7 +488,7 @@ fn the_memo_refund_window_spans_90_days_of_chain_time() {
         )
     };
     let nu7 = 1_000_000;
-    let nu7_1 = nu7 + 3 * days(30);
+    let nu8 = nu7 + 3 * days(30);
     let at = |h: u32| Some(BlockHeight::from(h));
     let base = TestBuilder::<(), ()>::DEFAULT_NETWORK;
     let networks = [
@@ -499,11 +499,11 @@ fn the_memo_refund_window_spans_90_days_of_chain_time() {
         },
         LocalNetwork {
             nu7: at(nu7),
-            nu7_1: at(nu7_1),
+            nu8: at(nu8),
             ..base
         },
         LocalNetwork {
-            nu7_1: at(nu7),
+            nu8: at(nu7),
             ..base
         },
     ];
@@ -515,10 +515,10 @@ fn the_memo_refund_window_spans_90_days_of_chain_time() {
             nu7 - days(45),
             nu7,
             nu7 + 7,
-            nu7_1 - days(45),
-            nu7_1 - days(45) + 1,
-            nu7_1,
-            nu7_1 + 7,
+            nu8 - days(45),
+            nu8 - days(45) + 1,
+            nu8,
+            nu8 + 7,
             // `advance` saturates at the last height.
             u32::MAX - days(90) - 1,
             u32::MAX - days(90),
@@ -531,8 +531,8 @@ fn the_memo_refund_window_spans_90_days_of_chain_time() {
     }
     // After NU7, 90 days spans three times as many 25-second blocks.
     assert_eq!(end(&networks[1], nu7) - nu7, 3 * days(90));
-    // After NU7.1, 90 days spans 3.75 times as many 20-second blocks.
-    assert_eq!(end(&networks[2], nu7_1) - nu7_1, 15 * days(90) / 4);
+    // After NU8, 90 days spans 3.75 times as many 20-second blocks.
+    assert_eq!(end(&networks[2], nu8) - nu8, 15 * days(90) / 4);
 }
 
 /// A memo-only refund key ages out of monitoring once the account's marker passes 90 days

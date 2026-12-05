@@ -115,7 +115,7 @@ impl PreLedgerWallet {
 
     fn external(&self, account: AccountUuid) -> TransparentAddress {
         self.keys[&account]
-            .transparent()
+            .p2pkh()
             .unwrap()
             .derive_external_ivk()
             .unwrap()

@@ -224,8 +224,13 @@ mod tests {
                     )
                     .unwrap();
                     let ufvk = usk.to_unified_full_viewing_key();
-                    let ufvk_str = ufvk.encode(&network);
-                    let uivk_str = ufvk.to_unified_incoming_viewing_key().encode(&network);
+                    let ufvk_str = ufvk
+                        .encode_revision(&network, zcash_address::unified::Revision::R0)
+                        .unwrap();
+                    let uivk_str = ufvk
+                        .to_unified_incoming_viewing_key()
+                        .encode_revision(&network, zcash_address::unified::Revision::R0)
+                        .unwrap();
                     db_data
                         .conn
                         .execute(

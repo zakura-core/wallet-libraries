@@ -149,12 +149,12 @@ impl TxVersion {
         match self {
             TxVersion::V5 => match branch {
                 Sprout | Overwinter | Sapling | Blossom | Heartwood | Canopy => false,
-                Nu5 | Nu6 | Nu6_1 | Nu6_2 | Nu6_3 | Nu7 | Nu7_1 => true,
+                Nu5 | Nu6 | Nu6_1 | Nu6_2 | Nu6_3 | Nu7 | Nu8 => true,
             },
             TxVersion::V6 => match branch {
                 Sprout | Overwinter | Sapling | Blossom | Heartwood | Canopy | Nu5 | Nu6
                 | Nu6_1 | Nu6_2 => false,
-                Nu6_3 | Nu7 | Nu7_1 => true,
+                Nu6_3 | Nu7 | Nu8 => true,
             },
             // Earlier versions carry no branch ID.
             _ => true,

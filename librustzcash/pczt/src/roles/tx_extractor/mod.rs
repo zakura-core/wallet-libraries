@@ -121,6 +121,11 @@ impl<'a> TransactionExtractor<'a> {
                 })
                 .transpose()
             },
+            // PCZTs carry only v5 and v6 transactions, which have no PQ parts.
+            |pq| match pq {
+                None => Ok(None),
+                Some(_) => unreachable!("PCZT only supports v5 and v6 transaction data"),
+            },
         )?;
 
         let tx = tx_data.freeze().expect("txid construction can't fail here");
