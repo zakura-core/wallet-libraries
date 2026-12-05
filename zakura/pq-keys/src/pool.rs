@@ -20,8 +20,8 @@
 //! finds every payment the original wallet could have received, including one after a gap
 //! of unpaid indices.
 //!
-//! Once every index in the window is issued, the pool hands out again the newest issued
-//! index that the chain does not show as paid. The caller answers that from what it sees
+//! Once every index in the window is issued, the pool hands out again the newest locally
+//! stored receiver that the chain does not show as paid. The caller answers that from what it sees
 //! on the chain now, so an index whose payment left the chain before it settled is offered
 //! again. Without that, the wallet could hand out no receiver, and so receive no payment
 //! that would move the window.
@@ -43,9 +43,9 @@ pub enum PqIssue {
     /// An index never issued before.
     Fresh(PqKeyIndex),
     /// The window holds no unissued index, so the pool returns an issued index again: the
-    /// newest one the chain does not show as paid. The wallet should warn about reuse.
+    /// newest locally stored one the chain does not show as paid. The wallet should warn about reuse.
     Reused(PqKeyIndex),
-    /// The window has room, but the next public key is not derived yet. Derive
+    /// More local public keys are needed to issue a fresh or reused receiver. Derive
     /// [`PqPoolState::replenish_request`] and retry.
     Empty,
 }
@@ -74,12 +74,12 @@ pub enum PqPoolError {
     },
     /// The range start exceeds its end.
     InvalidRange,
-    /// The pool issues no index until a payment settles: every index in the window is
-    /// issued, and the chain shows a payment to each one, none of them settled yet. The
-    /// window moves when [`PqPoolState::record_settled`] records a payment.
+    /// Every index in the window is issued and currently paid. Retry when a payment
+    /// settles and moves the window, or when an unsettled payment drops from the chain.
     AwaitingSettlement,
     /// No unpaid index remains to issue. The window has reached [`PqKeyIndex::MAX`], and
-    /// every index in it is issued and paid. The account issues no further receiver.
+    /// all remaining indices are currently paid. Retry if an unsettled payment drops.
+    /// Once the last issuable index settles, the window is permanently empty.
     Exhausted,
 }
 
@@ -111,7 +111,7 @@ impl core::fmt::Display for PqPoolError {
             ),
             Self::InvalidRange => write!(f, "index range start exceeds its end"),
             Self::AwaitingSettlement => {
-                write!(f, "no unpaid PQ key index remains until a payment settles")
+                write!(f, "every PQ key index in the window is currently paid")
             }
             Self::Exhausted => write!(f, "no unpaid PQ key index remains to issue"),
         }
@@ -261,7 +261,9 @@ impl PqPoolState {
     /// `is_paid` says whether the chain, as the wallet sees it now, holds a payment to an
     /// index. Use a consistent payment view through issuance. If the next fresh index
     /// is already paid, record the receipt and retry. For reuse the pool checks issued
-    /// indices newest first. When the window is full and every issued index in it is paid, it returns
+    /// indices with stored public keys newest first. If none is available and keys are
+    /// missing from the window, it returns [`PqIssue::Empty`] for provisioning. When
+    /// the window is full and every issued index in it is paid, it returns
     /// [`PqPoolError::AwaitingSettlement`], or [`PqPoolError::Exhausted`] once the window
     /// has reached [`PqKeyIndex::MAX`], and leaves the state unchanged.
     pub fn issue(
@@ -278,14 +280,16 @@ impl PqPoolState {
             Ok(PqIssue::Fresh(index))
         } else if self.issued_end >= end {
             let start = self.window_start();
-            let mut index = end;
+            let mut index = self.provisioned_end.min(end);
             while index > start {
                 index = PqKeyIndex::new(index.index() - 1).expect("below MAX");
                 if !is_paid(index) {
                     return Ok(PqIssue::Reused(index));
                 }
             }
-            if end == PqKeyIndex::MAX {
+            if start < end && self.provisioned_end < end {
+                Ok(PqIssue::Empty)
+            } else if end == PqKeyIndex::MAX {
                 Err(PqPoolError::Exhausted)
             } else {
                 Err(PqPoolError::AwaitingSettlement)
@@ -537,6 +541,21 @@ mod tests {
         assert_eq!(pool.issue(paid_in(&paid)), Ok(PqIssue::Reused(i(0))));
     }
 
+    #[test]
+    fn reuse_after_external_receipt_needs_a_stored_public_key() {
+        let mut pool = PqPoolState::new(w(3));
+        pool.record_received(i(2));
+        let mut paid = BTreeSet::from([i(2)]);
+        assert_eq!(pool.issue(paid_in(&paid)), Ok(PqIssue::Empty));
+        pool.record_provisioned(i(0)..i(1)).unwrap();
+        assert_eq!(pool.issue(paid_in(&paid)), Ok(PqIssue::Reused(i(0))));
+        paid.insert(i(0));
+        assert_eq!(pool.issue(paid_in(&paid)), Ok(PqIssue::Empty));
+        assert_eq!(pool.replenish_request(), Some(i(1)..i(3)));
+        replenish(&mut pool);
+        assert_eq!(pool.issue(paid_in(&paid)), Ok(PqIssue::Reused(i(1))));
+    }
+
     /// Every issued index was paid, then the payment to the last left the chain before it
     /// settled. The pool hands that index out again instead of stalling: the wallet needs
     /// a receiver to get the payment that would move the window.
@@ -599,7 +618,7 @@ mod tests {
     }
 
     /// The last issuable index is 2^31 − 2. Once every index up to it is paid, the pool
-    /// returns [`PqPoolError::Exhausted`] instead of reusing one, and stays exhausted.
+    /// returns [`PqPoolError::Exhausted`] until an unsettled payment drops.
     #[test]
     fn exhausted_after_last_issuable_index_is_paid() {
         let last = i(PqKeyIndex::MAX.index() - 1);
@@ -620,6 +639,10 @@ mod tests {
         assert_eq!(pool.issue(paid_in(&paid)), Err(PqPoolError::Exhausted));
         assert_eq!(pool.issue(paid_in(&paid)), Err(PqPoolError::Exhausted));
         assert_eq!(pool, before);
+        paid.remove(&last);
+        assert_eq!(pool.issue(paid_in(&paid)), Ok(PqIssue::Reused(last)));
+        pool.record_settled(last);
+        assert_eq!(pool.issue(none_paid), Err(PqPoolError::Exhausted));
     }
 
     #[derive(Clone, Debug)]
@@ -705,6 +728,7 @@ mod tests {
                             prop_assert_eq!(pool, before);
                             prop_assert!(!paid.contains(&n));
                             prop_assert!(n < before.issued_end);
+                            prop_assert!(n < before.provisioned_end);
                             prop_assert!(n < before.discovery_end());
                         }
                         Ok(PqIssue::Empty) => {
