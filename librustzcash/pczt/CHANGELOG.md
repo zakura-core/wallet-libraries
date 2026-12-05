@@ -7,6 +7,17 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- `v3`, available at NU8 activation: a PCZT format for
+  transparent-only v7 transactions with Bonsai (post-quantum) inputs and outputs,
+  bound to the configured network when signing. Its roles create, sign, combine and extract
+  such a transaction, preserving scripts already finalized by a device. The
+  format requires zero transaction locktime and may change without notice.
+  Default builds include v3 with Halo2. Serialization-only consumers can disable
+  default features. To use v3 with Sensei, disable defaults, enable `v3`, and
+  select `backend-sensei` on the application's Common dependency.
+
 ## [0.2.0-alpha.1] - 2026-12-05
 
 ### Changed

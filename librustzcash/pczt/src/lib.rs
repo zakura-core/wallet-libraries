@@ -57,6 +57,10 @@ use {
 
 pub mod roles;
 
+/// Transparent-only v7 transactions exchanged with signers after NU8 activation.
+#[cfg(feature = "v3")]
+pub mod v3;
+
 pub mod common;
 pub mod orchard;
 pub mod sapling;

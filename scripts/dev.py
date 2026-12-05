@@ -55,6 +55,8 @@ CONFIGS = {
     "pir-config": (["-p", "zakura-pir-config"], []),
     # Encoding-independent PQ key derivation, signer interface and pool.
     "pq-keys": (["-p", "zakura-pq-keys"], ["test-dependencies"]),
+    # Bonsai wallet coverage, including the live Regtest fixture.
+    "bonsai-regtest": (["-p", "zakura-pczt"], []),
     # Role lanes cover formats and server-only helpers independently.
     "pir-protocol": (["-p", "zakura-pir-protocol"], ["enhance", "status", "transparent-inputs", "receiver-crypto", "native", "http-endpoint"]),
     "pir-server": (["-p", "zakura-pir-server-core", "-p", "zakura-pir-publisher", "-p", "zakura-pir-query-server"], ["enhance", "status", "transparent", "receiver", "receiver-crypto"]),
