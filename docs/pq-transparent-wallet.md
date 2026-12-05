@@ -174,7 +174,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 | 2 | **Receiving and change share one key sequence.** No separate change range. | Matches zips#27 (one sequence per profile, no change level), and restore needs no second scan. With 1,000-block settlement, ten payments with change before a receipt settles fill the window, which is acceptable for now. Revisit before Testnet users. | Done: change takes a fresh index from the shared pool, and there is no separate change range or table. |
 | 3 | **This key policy uses a window of 10.** | Seed recovery always scans the same distance ahead. | Issuance and recovery use the same constant. |
 | 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |
-| 5 | **The default receive address is PQ plus Orchard** once the account has Orchard keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. zcash/zips#1518 allows exactly this pair and nothing else beside the PQ receiver. | Not yet: the wallet issues PQ-only addresses (`UnifiedAddress::from_pq_transparent_receiver` in `pq_transparent.rs`), after NU8 activation. |
+| 5 | **The default receive address is PQ plus Orchard** once the account has Orchard keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. zcash/zips#1518 allows exactly this pair and nothing else beside the PQ receiver. | Not yet: the wallet issues PQ-only addresses (`UnifiedAddress::from_pq_transparent_receiver` in `pq_transparent.rs`), after NU8 activation. Under review: Orchard takes no deposits since NU6.3 (see [the follow-up plan](pq-transparent-software-wallet-followups.md)). |
 
 ## Address shape
 
@@ -215,6 +215,7 @@ therefore learns every address the wallet watches, the whole window included, an
 link them as one wallet. This is the same exposure as legacy transparent addresses today.
 A private-retrieval path, like the one wallet-libraries already has for legacy
 transparent addresses, is not built for PQ addresses.
+[The follow-up plan](pq-transparent-software-wallet-followups.md) adds one.
 
 ## Where the code and the specifications differ
 
@@ -227,8 +228,9 @@ transparent addresses, is not built for PQ addresses.
 
 ## Not covered here
 
-- Shielding PQ funds into Orchard, and mixing PQ coins with shielded inputs in one
-  payment.
+- Shielding PQ funds (into Ironwood, since Orchard takes no deposits), unshielding to
+  PQ addresses, and mixing PQ coins with shielded inputs in one payment. See
+  [the software wallet follow-up plan](pq-transparent-software-wallet-followups.md).
 - High-volume (custody) profile keys. The first slice uses the regular profile only.
 - Scripts other than the single-key script, such as thresholds.
 - Hardware wallets: how Ledger and Keystone provision keys and sign. See
