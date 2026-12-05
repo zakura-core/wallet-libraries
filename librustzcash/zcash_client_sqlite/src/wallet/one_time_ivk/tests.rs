@@ -514,7 +514,7 @@ pub(crate) fn scan_and_recover(st: &mut State, from: BlockHeight, count: usize) 
 /// `receiver` as a unified address.
 pub(super) fn unified(receiver: orchard::Address) -> zcash_keys::address::Address {
     use zcash_keys::address::{Address, UnifiedAddress};
-    Address::Unified(UnifiedAddress::from_receivers(Some(receiver), None, None).unwrap())
+    Address::from(UnifiedAddress::from_receivers(Some(receiver), None, None, None, None).unwrap())
 }
 
 /// A receiver no test wallet holds.

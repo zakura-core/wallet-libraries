@@ -200,7 +200,11 @@ mod tests {
             .conn
             .execute(
                 "INSERT INTO accounts (account, ufvk) VALUES (0, ?)",
-                params![ufvk0.encode(&db_data.params)],
+                params![
+                    ufvk0
+                        .encode_revision(&db_data.params, zcash_address::unified::Revision::R0)
+                        .unwrap()
+                ],
             )
             .unwrap();
 

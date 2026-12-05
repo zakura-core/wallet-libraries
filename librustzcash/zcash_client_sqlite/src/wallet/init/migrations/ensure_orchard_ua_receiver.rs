@@ -142,7 +142,7 @@ mod tests {
                 "INSERT INTO accounts (account, ufvk) VALUES (:account_id, :ufvk)",
                 named_params![
                     ":account_id": account_id,
-                    ":ufvk": ufvk.encode(&db_data.params)
+                    ":ufvk": ufvk.encode_revision(&db_data.params, zcash_address::unified::Revision::R0).unwrap()
                 ],
             )
             .unwrap();

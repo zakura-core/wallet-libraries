@@ -367,6 +367,10 @@ fn shielded_sighash(tx: &Transaction) -> [u8; 32] {
         },
         |s| s,
         |o| o,
+        |pq| {
+            assert!(pq.is_none(), "expected a v5 or v6 test transaction");
+            None
+        },
     );
     let parts = data.digest(TxIdDigester);
     *signature_hash(&data, &SignableInput::Shielded, &parts)

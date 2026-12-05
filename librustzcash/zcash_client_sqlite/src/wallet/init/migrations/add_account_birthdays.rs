@@ -107,7 +107,10 @@ mod tests {
 
         let usk =
             UnifiedSpendingKey::from_seed(&network, &seed_bytes[..], AccountId::ZERO).unwrap();
-        let ufvk_str = usk.to_unified_full_viewing_key().encode(&network);
+        let ufvk_str = usk
+            .to_unified_full_viewing_key()
+            .encode_revision(&network, zcash_address::unified::Revision::R0)
+            .unwrap();
 
         db_data
             .conn

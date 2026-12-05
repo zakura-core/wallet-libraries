@@ -73,7 +73,7 @@ impl<P: consensus::Parameters> RusqliteMigration for Migration<P> {
 
             let ufvk_str: String = row.get(1)?;
             let ufvk = UnifiedFullViewingKey::decode(&self.params, &ufvk_str)
-                .map_err(WalletMigrationError::CorruptedData)?;
+                .map_err(|e| WalletMigrationError::CorruptedData(e.to_string()))?;
 
             // Verify that the address column contains the expected value.
             let address: String = row.get(2)?;
@@ -92,11 +92,11 @@ impl<P: consensus::Parameters> RusqliteMigration for Migration<P> {
             let (expected_address, idx) = ufvk.default_address(
                 UnifiedAddressRequest::unsafe_custom(Omit, Require, UA_TRANSPARENT),
             )?;
-            if decoded_address != expected_address {
+            if *decoded_address != expected_address {
                 return Err(WalletMigrationError::CorruptedData(format!(
                     "Decoded UA {} does not match the UFVK's default address {} at {:?}.",
                     address,
-                    Address::Unified(expected_address).encode(&self.params),
+                    Address::from(expected_address).encode(&self.params),
                     idx,
                 )));
             }
@@ -129,7 +129,7 @@ impl<P: consensus::Parameters> RusqliteMigration for Migration<P> {
                 #[cfg(feature = "transparent-inputs")]
                 {
                     let expected_address = ufvk
-                        .transparent()
+                        .p2pkh()
                         .and_then(|k| k.derive_external_ivk().ok().map(|k| k.default_address().0));
                     if Some(decoded_transparent_address) != expected_address {
                         return Err(WalletMigrationError::CorruptedData(format!(
@@ -155,7 +155,7 @@ impl<P: consensus::Parameters> RusqliteMigration for Migration<P> {
                  VALUES (:account, :ufvk)",
                 named_params![
                     ":account": u32::from(account),
-                    ":ufvk": ufvk.encode(&self.params),
+                    ":ufvk": ufvk.encode_revision(&self.params, zcash_address::unified::Revision::R0).map_err(|e| WalletMigrationError::CorruptedData(e.to_string()))?,
                 ],
             )?;
 

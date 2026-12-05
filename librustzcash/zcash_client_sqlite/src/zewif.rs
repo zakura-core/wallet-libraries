@@ -1456,7 +1456,7 @@ where
                     UnifiedFullViewingKey::decode(params, ufvk.encoding()).map_err(|message| {
                         ZewifImportError::UfvkDecoding {
                             account_name: account.name().to_owned(),
-                            message,
+                            message: message.to_string(),
                         }
                     })?;
                 let purpose = account_purpose(
@@ -1610,7 +1610,7 @@ fn verify_hd_derivation<P: Parameters, S>(
     let recorded = UnifiedFullViewingKey::decode(params, ufvk.encoding()).map_err(|message| {
         ZewifImportError::UfvkDecoding {
             account_name: account_name.to_owned(),
-            message,
+            message: message.to_string(),
         }
     })?;
     let derived = UnifiedSpendingKey::from_seed(params, seed.expose_secret(), account_index)
@@ -1741,7 +1741,7 @@ mod tests {
             nu6_2: one,
             nu6_3: one,
             nu7: one,
-            nu7_1: None,
+            nu8: None,
         }
     }
 
@@ -1928,7 +1928,7 @@ mod tests {
         let ts = test_seed(0);
 
         let mut account = ::zewif::Account::new(::zewif::AccountViewingKey::Ufvk(
-            ::zewif::UnifiedFullViewingKey::new(ts.ufvk.encode(&TEST_NETWORK)),
+            ::zewif::UnifiedFullViewingKey::new(ts.ufvk.encode(&TEST_NETWORK).unwrap()),
         ));
         account.set_name("viewing");
         account.set_birthday_height(::zewif::BlockHeight::from(2_600_000));
@@ -1983,7 +1983,7 @@ mod tests {
         store.add_seed(seed_entry(&ts));
 
         let mut account = ::zewif::Account::new(::zewif::AccountViewingKey::Ufvk(
-            ::zewif::UnifiedFullViewingKey::new(ts.ufvk.encode(&TEST_NETWORK)),
+            ::zewif::UnifiedFullViewingKey::new(ts.ufvk.encode(&TEST_NETWORK).unwrap()),
         ));
         account.set_name("derived");
         account.set_birthday_height(::zewif::BlockHeight::from(2_600_000));
@@ -2333,7 +2333,7 @@ mod tests {
         account_index: u32,
     ) -> ::zewif::Account {
         let mut account = ::zewif::Account::new(::zewif::AccountViewingKey::Ufvk(
-            ::zewif::UnifiedFullViewingKey::new(ts.ufvk.encode(&TEST_NETWORK)),
+            ::zewif::UnifiedFullViewingKey::new(ts.ufvk.encode(&TEST_NETWORK).unwrap()),
         ));
         account.set_name("hd");
         account.set_birthday_height(::zewif::BlockHeight::from(2_600_000));
@@ -2408,12 +2408,12 @@ mod tests {
         // imported as spending rather than view-only.
         let mut store = ::zewif::SecretStore::new();
         store.add_unified_key(::zewif::UnifiedKeyEntry::new(
-            ::zewif::UnifiedFullViewingKey::new(ts.ufvk.encode(&TEST_NETWORK)),
+            ::zewif::UnifiedFullViewingKey::new(ts.ufvk.encode(&TEST_NETWORK).unwrap()),
             ::zewif::UnifiedSpendingKey::new("usk1testspendingkey"),
         ));
 
         let mut account = ::zewif::Account::new(::zewif::AccountViewingKey::Ufvk(
-            ::zewif::UnifiedFullViewingKey::new(ts.ufvk.encode(&TEST_NETWORK)),
+            ::zewif::UnifiedFullViewingKey::new(ts.ufvk.encode(&TEST_NETWORK).unwrap()),
         ));
         account.set_name("spending");
         account.set_birthday_height(::zewif::BlockHeight::from(2_600_000));
@@ -2717,7 +2717,7 @@ mod tests {
         // aborts the import; the whole import must roll back, leaving nothing
         // committed.
         let mut account = ::zewif::Account::new(::zewif::AccountViewingKey::Ufvk(
-            ::zewif::UnifiedFullViewingKey::new(ts.ufvk.encode(&TEST_NETWORK)),
+            ::zewif::UnifiedFullViewingKey::new(ts.ufvk.encode(&TEST_NETWORK).unwrap()),
         ));
         account.set_name("viewing");
         account.set_birthday_height(::zewif::BlockHeight::from(2_600_000));

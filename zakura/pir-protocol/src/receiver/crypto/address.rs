@@ -56,9 +56,13 @@ impl Receiver {
 
     /// A unified address for `network` holding only this receiver.
     pub fn to_unified_address(&self, network: Network) -> String {
-        let address =
-            unified::Address::try_from_items(vec![unified::Receiver::Orchard(*self.as_bytes())])
-                .expect("one shielded receiver is a valid unified address");
+        let address = unified::Address::try_from_items(
+            unified::Revision::R0,
+            vec![unified::Uitem::Data(unified::Receiver::Orchard(
+                *self.as_bytes(),
+            ))],
+        )
+        .expect("one shielded receiver is a valid unified address");
         ZcashAddress::from_unified(network.into(), address).encode()
     }
 }

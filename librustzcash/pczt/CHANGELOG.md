@@ -11,7 +11,7 @@ and this library adheres to Rust's notion of
 
 - Use the Common 6.0.0-rc.1 dependency family. Consumers sharing Common types must
   update their dependencies to the compatible 6.x family.
-- `Creator::new` gives an NU7.1 PCZT the v6 transaction format, as it does for
+- `Creator::new` gives an NU8 PCZT the v6 transaction format, as it does for
   NU7. PCZTs cannot represent the v7 format yet.
 - `Creator::build_from_parts` returns `None` for a v7 transaction.
 - `EffectsOnly::SaplingAuth` is the new `SaplingEffectsOnly`, which carries

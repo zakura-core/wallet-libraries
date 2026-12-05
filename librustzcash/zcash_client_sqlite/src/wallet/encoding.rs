@@ -298,7 +298,7 @@ impl From<&Address> for ReceiverFlags {
                 PublicKeyHash(_) => ReceiverFlags::P2PKH,
                 ScriptHash(_) => ReceiverFlags::P2SH,
             },
-            Address::Unified(ua) => ReceiverFlags::from(ua),
+            Address::Unified(ua) => ReceiverFlags::from(ua.as_ref()),
             Address::Tex(_) => ReceiverFlags::P2PKH,
         }
     }
@@ -325,6 +325,8 @@ impl TryFromAddress for ReceiverFlags {
                 Receiver::Sapling(_) => result |= ReceiverFlags::SAPLING,
                 Receiver::P2pkh(_) => result |= ReceiverFlags::P2PKH,
                 Receiver::P2sh(_) => result |= ReceiverFlags::P2SH,
+                // The wallet does not track post-quantum receivers yet.
+                Receiver::PqTransparent { .. } => {}
                 Receiver::Unknown { .. } => {}
             }
         }

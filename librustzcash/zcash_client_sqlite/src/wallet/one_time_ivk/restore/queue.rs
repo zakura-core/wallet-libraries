@@ -13,8 +13,8 @@ use zcash_client_backend::data_api::{
 use zcash_primitives::{block::BlockHash, transaction::TxId};
 use zcash_protocol::{
     consensus::{
-        BlockHeight, NU7_1_TARGET_SPACING, NU7_POW_TARGET_SPACING_RATIO, NetworkUpgrade,
-        Parameters, SECONDS_PER_BLOCK,
+        BlockHeight, NU7_POW_TARGET_SPACING_RATIO, NU8_TARGET_SPACING, NetworkUpgrade, Parameters,
+        SECONDS_PER_BLOCK,
     },
     zip318::BlockSpacing,
 };
@@ -764,7 +764,7 @@ pub(in crate::wallet::one_time_ivk) const MEMO_REFUND_WINDOW: u32 =
 /// SQL over key alias `k`: the height [`MEMO_REFUND_WINDOW`] of chain time after the key's
 /// funding height on the chain `params`, counting each height at its own target spacing, as
 /// `BlockSpacing::advance` does. The spacing is 75 seconds before NU7, 25 seconds from NU7
-/// and 20 seconds from NU7.1. Like `advance`, the result saturates at `u32::MAX`.
+/// and 20 seconds from NU8. Like `advance`, the result saturates at `u32::MAX`.
 pub(in crate::wallet::one_time_ivk) fn watch_end_sql<P: Parameters>(params: &P) -> String {
     let window = u64::from(MEMO_REFUND_WINDOW);
     let max = u32::MAX;
@@ -773,27 +773,27 @@ pub(in crate::wallet::one_time_ivk) fn watch_end_sql<P: Parameters>(params: &P) 
     };
     // An era that never starts begins one past the last height, as in `BlockSpacing`.
     let nu7 = u64::from(u32::from(nu7));
-    let nu7_1 = params
-        .activation_height(NetworkUpgrade::Nu7_1)
+    let nu8 = params
+        .activation_height(NetworkUpgrade::Nu8)
         .map_or(u64::from(u32::MAX) + 1, |h| u64::from(u32::from(h)))
         .max(nu7);
     let s0 = u64::from(SECONDS_PER_BLOCK);
     let s1 = s0 / u64::from(NU7_POW_TARGET_SPACING_RATIO);
-    let s2 = u64::from(NU7_1_TARGET_SPACING);
+    let s2 = u64::from(NU8_TARGET_SPACING);
     // Chain time in seconds at the end of the window, and at the start of each later era.
     let end = format!(
         "({s0} * min(k.funding_height, {nu7}) \
-         + {s1} * max(0, min(k.funding_height, {nu7_1}) - {nu7}) \
-         + {s2} * max(0, k.funding_height - {nu7_1}) + {})",
+         + {s1} * max(0, min(k.funding_height, {nu8}) - {nu7}) \
+         + {s2} * max(0, k.funding_height - {nu8}) + {})",
         window * s0
     );
     let t1 = s0 * nu7;
-    let t2 = t1 + s1 * (nu7_1 - nu7);
+    let t2 = t1 + s1 * (nu8 - nu7);
     // The first height whose chain time reaches `end`.
     format!(
         "min(CASE WHEN {end} <= {t1} THEN ({end} + {}) / {s0}
               WHEN {end} <= {t2} THEN {nu7} + ({end} - {t1} + {}) / {s1}
-              ELSE {nu7_1} + ({end} - {t2} + {}) / {s2} END, {max})",
+              ELSE {nu8} + ({end} - {t2} + {}) / {s2} END, {max})",
         s0 - 1,
         s1 - 1,
         s2 - 1,
