@@ -28,10 +28,18 @@ class ReleaseCiTests(unittest.TestCase):
             with self.subTest(runs=runs), \
                  patch.object(ci.subprocess, "check_output", return_value=json.dumps({"workflow_runs": runs})):
                 with self.assertRaises(ValueError):
-                    ci.require_verified_ci(ci.REPOSITORY, SHA)
+                    ci.require_verified_ci(ci.REPOSITORY, SHA, wait_seconds=0)
         with patch.object(ci.subprocess, "check_output", return_value=json.dumps({"workflow_runs": [self.workflow_run()]})) as api:
             ci.require_verified_ci(ci.REPOSITORY, SHA)
             self.assertIn("actions/workflows/verify.yml", api.call_args.args[0][-1])
+
+    def test_waits_for_the_main_push_run_to_appear_and_finish(self):
+        runs = [[], [self.workflow_run(status="queued", conclusion=None)],
+                [self.workflow_run(status="in_progress", conclusion=None)], [self.workflow_run()]]
+        responses = [json.dumps({"workflow_runs": step}) for step in runs]
+        with patch.object(ci.subprocess, "check_output", side_effect=responses), patch.object(ci.time, "sleep") as sleep:
+            ci.require_verified_ci(ci.REPOSITORY, SHA)
+        self.assertEqual(sleep.call_count, 3)
 
     def test_a_failed_new_attempt_does_not_reuse_an_old_success(self):
         runs = [self.workflow_run(), self.workflow_run(run_attempt=2, conclusion="failure")]
