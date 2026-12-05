@@ -1,11 +1,11 @@
 //! Select indexed wallet coins and commit their reservations and fresh change together.
-use super::{active_target, invalid, load_pool, proposals, store_pool};
+use super::{active_target, invalid, issue_from_history, load_pool, proposals, store_pool};
 use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
 use rusqlite::{Connection, params};
 use std::borrow::BorrowMut;
 use transparent::{bundle::OutPoint, pq::ParameterSet};
 use uuid::Uuid;
-use zakura_pq_keys::PqIssue;
+use zakura_pq_keys::{PqIssue, PqPoolError};
 use zcash_client_backend::{
     bonsai::{
         BonsaiReceiver,
@@ -75,7 +75,7 @@ fn select_and_reserve<P: Parameters + Clone>(
     {
         return Err(invalid("Bonsai discovery must reach the current tip"));
     }
-    let (mut pool, _) = load_pool(conn, id)?;
+    let mut pool = load_pool(conn, id)?;
     let stale: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM bonsai_keys
                 WHERE account_id=?1 AND (scanned_hash IS NOT ?2 OR scanned_height IS NOT ?3))",
@@ -101,17 +101,20 @@ fn select_and_reserve<P: Parameters + Clone>(
         ))
     })?;
     // Change takes only a fresh index, so no issued index is offered again here.
-    let change = if let Ok(PqIssue::Fresh(index)) = pool.issue(|_| true) {
-        let commitment = conn.query_row(
-            "SELECT commitment FROM bonsai_keys WHERE account_id=?1 AND key_index=?2",
-            params![id, index.index()],
-            |row| row.get(0),
-        )?;
-        Some(Destination::Bonsai(BonsaiReceiver::from_commitment(
-            commitment,
-        )))
-    } else {
-        None
+    let change = match issue_from_history(conn, id, &mut pool)? {
+        Ok(PqIssue::Fresh(index)) => {
+            let commitment = conn.query_row(
+                "SELECT commitment FROM bonsai_keys WHERE account_id=?1 AND key_index=?2",
+                params![id, index.index()],
+                |row| row.get(0),
+            )?;
+            Some(Destination::Bonsai(BonsaiReceiver::from_commitment(
+                commitment,
+            )))
+        }
+        Ok(PqIssue::Empty | PqIssue::Reused(_))
+        | Err(PqPoolError::AwaitingSettlement | PqPoolError::Exhausted) => None,
+        Err(error) => return Err(invalid(error)),
     };
     let quote = |inputs: &[SelectedCoin]| {
         payment::propose(

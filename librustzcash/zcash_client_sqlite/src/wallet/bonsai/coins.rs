@@ -46,6 +46,11 @@ impl<C: Borrow<Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             let index_key: u32 = row.get(5)?;
             let raw: Vec<u8> = row.get(6)?;
             let window: u32 = row.get(7)?;
+            if window != PQ_KEY_WINDOW {
+                return Err(invalid(
+                    "stored Bonsai window does not match the ten-key policy",
+                ));
+            }
             let mined: u32 = row.get(8)?;
             let hd: u32 = row.get(9)?;
             let mut bytes = raw.as_slice();
@@ -67,9 +72,7 @@ impl<C: Borrow<Connection>, P, CL, R> WalletDb<C, P, CL, R> {
                     network: NetworkType::Regtest,
                     account: zip32::AccountId::try_from(hd)
                         .map_err(|_| invalid("Invalid account index"))?,
-                    policy: PqKeyPolicy::first_slice(
-                        NonZeroU32::new(window).ok_or_else(|| invalid("Invalid key window"))?,
-                    ),
+                    policy: PqKeyPolicy::first_slice(),
                     index: PqKeyIndex::new(index_key)
                         .ok_or_else(|| invalid("Invalid key index"))?,
                 },
