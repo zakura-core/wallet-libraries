@@ -29,6 +29,7 @@ ORDER = (
     "zakura/pir-query-server",
     "zakura/one-time-ivk",
     "zakura/near-intents",
+    "zakura/pq-keys",
     "librustzcash/pczt",
     "librustzcash/zcash_client_backend",
     "librustzcash/zcash_client_sqlite",

@@ -154,7 +154,6 @@ fn derive_at(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use core::num::NonZeroU32;
 
     use zcash_protocol::consensus::NetworkType;
     use zip32::AccountId;
@@ -170,7 +169,7 @@ pub(crate) mod tests {
         PqKeyOrigin {
             network,
             account: AccountId::try_from(account).unwrap(),
-            policy: PqKeyPolicy::first_slice(NonZeroU32::new(5).unwrap()),
+            policy: PqKeyPolicy::first_slice(),
             index: PqKeyIndex::new(index).unwrap(),
         }
     }
@@ -282,14 +281,6 @@ pub(crate) mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn window_does_not_change_material() {
-        let a = origin(NetworkType::Main, 0, 0);
-        let mut b = a;
-        b.policy.window = NonZeroU32::new(1000).unwrap();
-        assert_eq!(derive(&a), derive(&b));
     }
 
     #[test]

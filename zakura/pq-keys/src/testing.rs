@@ -154,7 +154,7 @@ fn fill(personal: &[u8; 16], input: &[u8], out: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
-    use core::num::{NonZeroU32, NonZeroUsize};
+    use core::num::NonZeroUsize;
 
     use super::*;
     use crate::derivation::tests::{origin, test_seed};
@@ -273,10 +273,9 @@ mod tests {
             max_keygen_batch: Some(max),
             ..FakePqSigner::new(NetworkType::Test).capabilities()
         });
-        let window = NonZeroU32::new(5).unwrap();
-        let mut pool = PqPoolState::default();
+        let mut pool = PqPoolState::new();
         let mut keys = vec![];
-        while let Some(request) = pool.replenish_request(window) {
+        while let Some(request) = pool.replenish_request() {
             let end = request
                 .start
                 .saturating_add(max.get() as u32)
@@ -286,14 +285,23 @@ mod tests {
                 fake.keygen_public(AccountId::ZERO, policy(), batch.clone())
                     .unwrap(),
             );
-            pool.record_provisioned(batch, window).unwrap();
+            pool.record_provisioned(batch).unwrap();
         }
         let batches: Vec<_> = fake
             .keygen_calls()
             .iter()
             .map(|c| c.indices.clone())
             .collect();
-        assert_eq!(batches, [range(0, 2), range(2, 4), range(4, 5)]);
-        assert_eq!(keys.len(), 5);
+        assert_eq!(
+            batches,
+            [
+                range(0, 2),
+                range(2, 4),
+                range(4, 6),
+                range(6, 8),
+                range(8, 10)
+            ]
+        );
+        assert_eq!(keys.len(), 10);
     }
 }
