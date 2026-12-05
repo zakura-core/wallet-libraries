@@ -147,8 +147,8 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
 
 ## What this plan does not build
 
-- Mainnet support. Devices refuse Mainnet until the zips#27 derivation is final, as the
-  software signer does.
+- Mainnet support. Devices refuse Mainnet until the zips#27 derivation is final. The
+  wallet software follows the configured NU8 activation height.
 - High-volume (custody) keys on a device, thresholds, or mixing PQ coins with shielded
   inputs.
 - A signature counter on the device (decision 4 of the architecture).
