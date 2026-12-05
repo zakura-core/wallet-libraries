@@ -7,6 +7,15 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+- `wallet::bonsai`, behind the unpublished `bonsai-regtest` feature: stores a
+  wallet's Bonsai (post-quantum transparent) keys and the coins they receive on
+  activated Regtest chains, hands out receive addresses from the provisioned
+  window, and finds payments to them. A payment settles, and moves the
+  account's window, 100 blocks after it is mined.
+- Four `bonsai_*` tables, created by one new migration for every wallet.
+- Addresses with a post-quantum transparent receiver are flagged as such.
+
 ### Fixed
 - Reading back an unmined v5, v6 or v7 transaction no longer rebuilds it from its
   parts. A v7 (ZIP 248) transaction panicked there, and a v6 transaction lost its

@@ -247,6 +247,10 @@ mod tests {
         // journal for a wallet that has scanned nothing since. Discovery replaced the empty
         // restore sweep and retention tables, unless an interrupted upgrade stopped before it.
         for table in [
+            "bonsai_key_pools",
+            "bonsai_keys",
+            "bonsai_receipts",
+            "bonsai_transactions",
             "ironwood_journal_coverage",
             "ironwood_nullifier_scan_blocks",
             "ironwood_one_time_disputed_receipts",
