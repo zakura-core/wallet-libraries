@@ -186,6 +186,8 @@ use {
     zcash_script::{descriptor::sh, script::Evaluable},
 };
 
+#[cfg(feature = "bonsai-regtest")]
+pub mod bonsai;
 pub mod commitment_tree;
 pub(crate) mod common;
 mod db;
