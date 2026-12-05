@@ -186,6 +186,11 @@ def main(argv: list[str]) -> int:
         if key in versions:
             fields["version"] = f'"{versions[key]}"'
 
+        # An external consumer does not inherit a dependency workspace's patch table.
+        # Preserve the publishable requirement and use the selected implementation in git builds.
+        common = manifest.get("common_regtest", {})
+        if fields.get("package", f'"{key}"').strip('"') in common.get("packages", []):
+            fields.update(git=f'"{common["git"]}"', rev=f'"{common["rev"]}"')
         return f"{key} = {render(fields)}"
 
     heading = "[workspace.dependencies]"

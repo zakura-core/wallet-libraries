@@ -351,7 +351,7 @@ mod tests {
                 params![
                     ufvk0
                         .encode_revision(&db_data.params, zcash_address::unified::Revision::R0)
-                        .map_err(|e| WalletMigrationError::CorruptedData(e.to_string()))?,
+                        .expect("historical account supports Revision 0"),
                     u32::from(height)
                 ],
             )
