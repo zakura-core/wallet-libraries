@@ -2261,7 +2261,7 @@ pub(super) const TABLE_IRONWOOD_ONE_TIME_RECOVERY: &str = "CREATE TABLE ironwood
 
 pub(super) const TABLE_BONSAI_KEY_POOLS: &str = "CREATE TABLE bonsai_key_pools (
     account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-    network INTEGER NOT NULL CHECK(network = 2),
+    network INTEGER NOT NULL CHECK(network IN (0, 1, 2)),
     scheme INTEGER NOT NULL CHECK(scheme = 1),
     profile INTEGER NOT NULL CHECK(profile = 0),
     derivation_version INTEGER NOT NULL CHECK(derivation_version = 1),
