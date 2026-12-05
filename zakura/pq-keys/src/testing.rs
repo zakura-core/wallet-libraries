@@ -274,9 +274,9 @@ mod tests {
             ..FakePqSigner::new(NetworkType::Test).capabilities()
         });
         let window = NonZeroU32::new(5).unwrap();
-        let mut pool = PqPoolState::default();
+        let mut pool = PqPoolState::new(window);
         let mut keys = vec![];
-        while let Some(request) = pool.replenish_request(window) {
+        while let Some(request) = pool.replenish_request() {
             let end = request
                 .start
                 .saturating_add(max.get() as u32)
@@ -286,7 +286,7 @@ mod tests {
                 fake.keygen_public(AccountId::ZERO, policy(), batch.clone())
                     .unwrap(),
             );
-            pool.record_provisioned(batch, window).unwrap();
+            pool.record_provisioned(batch).unwrap();
         }
         let batches: Vec<_> = fake
             .keygen_calls()

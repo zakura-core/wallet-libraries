@@ -1,6 +1,6 @@
 [package]
 name = "zakura-pq-keys"
-description = "Unpublished post-quantum transparent keys: seed derivation, signer interface and key pool (encoding-independent prototype)"
+description = "Post-quantum transparent keys with a provisional derivation: seed derivation, signer interface and key pool (encoding-independent prototype)"
 version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true
@@ -8,8 +8,6 @@ license.workspace = true
 repository.workspace = true
 categories.workspace = true
 keywords = ["zcash", "wallet", "post-quantum"]
-# Key derivation remains provisional.
-publish = false
 
 [features]
 ## Exposes `testing::FakePqSigner` and the `verify` helper for downstream tests.

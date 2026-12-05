@@ -2,8 +2,9 @@
 //! keys to derive next.
 //!
 //! One window W governs both issuing and recovery. The pool never issues an index at or
-//! beyond `discovery_end(W) = (highest_settled + 1, or 0) + W`, and recovery watches every
-//! index below `discovery_end(W)`.
+//! beyond `discovery_end = (highest_settled + 1, or 0) + W`, and recovery watches every
+//! index below `discovery_end`. The pool stores W, and W only grows: a smaller W would move
+//! the discovery end down, so a recovery would stop watching indices already issued.
 //!
 //! Only a settled payment moves the window. A payment is settled once it is deeper than
 //! any reorganization the node accepts (Zakura's `MAX_BLOCK_REORG_HEIGHT`), so the chain
@@ -19,18 +20,17 @@
 //! finds every payment the original wallet could have received, including one after a gap
 //! of unpaid indices.
 //!
+//! Once every index in the window is issued, the pool hands out again the newest issued
+//! index that the chain does not show as paid. The caller answers that from what it sees
+//! on the chain now, so an index whose payment left the chain before it settled is offered
+//! again. Without that, the wallet could hand out no receiver, and so receive no payment
+//! that would move the window.
+//!
+//! A restore from the seed alone does not know W: it must start with a W at least as large
+//! as the largest the account used.
+//!
 //! [`PqPoolState`] is a pure state machine. The wallet backend persists it, and must persist
 //! it before it shows an issued receiver.
-//!
-//! **PROVISIONAL**, with two known limits to fix before a wallet issues receivers from it:
-//!
-//! - The pool does not store W, and every call takes it. A caller must pass the same W
-//!   every time, and a restore must use the largest W the account ever used: a smaller W
-//!   moves the discovery end down, so a restore stops watching indices already issued.
-//! - If every index in the window is issued and the last one receives a payment that later
-//!   leaves the chain before it settles, [`PqPoolState::issue`] returns
-//!   [`PqPoolError::AwaitingSettlement`] until some other payment settles, although the
-//!   earlier issued indices are still unpaid.
 
 use core::num::NonZeroU32;
 use core::ops::Range;
@@ -42,8 +42,8 @@ use crate::policy::PqKeyIndex;
 pub enum PqIssue {
     /// An index never issued before.
     Fresh(PqKeyIndex),
-    /// The window holds no unissued index, so the pool returns the last issued index
-    /// again. That index has received no payment. The wallet should warn about reuse.
+    /// The window holds no unissued index, so the pool returns an issued index again: the
+    /// newest one the chain does not show as paid. The wallet should warn about reuse.
     Reused(PqKeyIndex),
     /// The window has room, but the next public key is not derived yet. Derive
     /// [`PqPoolState::replenish_request`] and retry.
@@ -69,14 +69,12 @@ pub enum PqPoolError {
     },
     /// The range start exceeds its end.
     InvalidRange,
-    /// The pool issues no index until a payment settles. Every index in the window is
-    /// issued, and the last issued index has received a payment that has not settled.
-    /// Earlier issued indices may still be unpaid: the pool offers only the last one again.
-    /// The window moves when [`PqPoolState::record_settled`] records a payment.
+    /// The pool issues no index until a payment settles: every index in the window is
+    /// issued, and the chain shows a payment to each one, none of them settled yet. The
+    /// window moves when [`PqPoolState::record_settled`] records a payment.
     AwaitingSettlement,
-    /// No unpaid index remains to issue. The window has reached [`PqKeyIndex::MAX`], every
-    /// index in it is issued, and the last issued index has received a payment. The state
-    /// is terminal: the account issues no further receiver.
+    /// No unpaid index remains to issue. The window has reached [`PqKeyIndex::MAX`], and
+    /// every index in it is issued and paid. The account issues no further receiver.
     Exhausted,
 }
 
@@ -109,17 +107,18 @@ impl core::fmt::Display for PqPoolError {
 
 impl std::error::Error for PqPoolError {}
 
-/// The pool state of one account. `Default` is a new or restored account.
+/// The pool state of one account. [`PqPoolState::new`] is a new or restored account.
 ///
-/// Invariants, for a fixed window W: `issued_end <= discovery_end(W)`,
-/// `provisioned_end <= discovery_end(W)` and `highest_settled <= highest_used`. No field
-/// ever decreases. Indices saturate at [`PqKeyIndex::MAX`], which is therefore never
-/// issued. The pool never issues an index that has received a payment.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Invariants: `issued_end <= discovery_end()`, `provisioned_end <= discovery_end()` and
+/// `highest_settled <= highest_used`. No field ever decreases. Indices saturate at
+/// [`PqKeyIndex::MAX`], which is therefore never issued. The pool never issues an index
+/// the chain shows as paid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PqPoolState {
+    /// The window W: the largest the account has used.
+    pub window: NonZeroU32,
     /// The highest index that has received a payment, settled or not. A reorganization
-    /// that removes an unsettled payment does not lower it, so the pool never issues that
-    /// index again.
+    /// that removes an unsettled payment does not lower it.
     pub highest_used: Option<PqKeyIndex>,
     /// The highest index whose payment has settled. Only this moves the window.
     pub highest_settled: Option<PqKeyIndex>,
@@ -130,28 +129,45 @@ pub struct PqPoolState {
 }
 
 impl PqPoolState {
-    /// The end of the window: `(highest_settled + 1, or 0) + w`. Recovery watches every
-    /// index below it, and the pool issues no index at or beyond it.
-    pub fn discovery_end(&self, w: NonZeroU32) -> PqKeyIndex {
+    /// The state of a new account, or of one restored from the seed, with window `window`.
+    pub fn new(window: NonZeroU32) -> Self {
+        Self {
+            window,
+            highest_used: None,
+            highest_settled: None,
+            issued_end: PqKeyIndex::ZERO,
+            provisioned_end: PqKeyIndex::ZERO,
+        }
+    }
+
+    /// Raises the window to `window` if that is larger. A smaller window is ignored, since
+    /// it would stop recovery from watching indices already issued.
+    pub fn widen_window(&mut self, window: NonZeroU32) {
+        self.window = self.window.max(window);
+    }
+
+    /// The first index of the window: one past the highest settled index, or 0.
+    fn window_start(&self) -> PqKeyIndex {
         self.highest_settled
             .map_or(PqKeyIndex::ZERO, |h| h.saturating_add(1))
-            .saturating_add(w.get())
+    }
+
+    /// The end of the window: `(highest_settled + 1, or 0) + W`. Recovery watches every
+    /// index below it, and the pool issues no index at or beyond it.
+    pub fn discovery_end(&self) -> PqKeyIndex {
+        self.window_start().saturating_add(self.window.get())
     }
 
     /// The public keys to derive next, or `None` if every index in the window has one.
-    pub fn replenish_request(&self, w: NonZeroU32) -> Option<Range<PqKeyIndex>> {
-        let end = self.discovery_end(w);
+    pub fn replenish_request(&self) -> Option<Range<PqKeyIndex>> {
+        let end = self.discovery_end();
         (self.provisioned_end < end).then_some(self.provisioned_end..end)
     }
 
     /// Records that public keys for `indices` are stored. Idempotent: a range that
     /// overlaps or repeats stored keys is accepted. Rejects a gap and a range past the
     /// window.
-    pub fn record_provisioned(
-        &mut self,
-        indices: Range<PqKeyIndex>,
-        w: NonZeroU32,
-    ) -> Result<(), PqPoolError> {
+    pub fn record_provisioned(&mut self, indices: Range<PqKeyIndex>) -> Result<(), PqPoolError> {
         if indices.start > indices.end {
             return Err(PqPoolError::InvalidRange);
         }
@@ -161,7 +177,7 @@ impl PqPoolState {
                 start: indices.start,
             });
         }
-        let discovery_end = self.discovery_end(w);
+        let discovery_end = self.discovery_end();
         if indices.end > discovery_end {
             return Err(PqPoolError::BeyondWindow {
                 end: indices.end,
@@ -172,24 +188,33 @@ impl PqPoolState {
         Ok(())
     }
 
-    /// Picks the index for the next receiver. See [`PqIssue`]. Never returns an index that
-    /// has received a payment. When the window is full and its last issued index is paid,
-    /// it returns [`PqPoolError::AwaitingSettlement`], or [`PqPoolError::Exhausted`] once
-    /// the window has reached [`PqKeyIndex::MAX`], and leaves the state unchanged.
-    pub fn issue(&mut self, w: NonZeroU32) -> Result<PqIssue, PqPoolError> {
-        let end = self.discovery_end(w);
+    /// Picks the index for the next receiver. See [`PqIssue`].
+    ///
+    /// `is_paid` says whether the chain, as the wallet sees it now, holds a payment to an
+    /// index. The pool asks only about issued indices in the window, newest first, at most
+    /// W of them. When the window is full and every issued index in it is paid, it returns
+    /// [`PqPoolError::AwaitingSettlement`], or [`PqPoolError::Exhausted`] once the window
+    /// has reached [`PqKeyIndex::MAX`], and leaves the state unchanged.
+    pub fn issue(
+        &mut self,
+        mut is_paid: impl FnMut(PqKeyIndex) -> bool,
+    ) -> Result<PqIssue, PqPoolError> {
+        let end = self.discovery_end();
         if self.issued_end < end && self.issued_end < self.provisioned_end {
             let index = self.issued_end;
             self.issued_end = index.saturating_add(1);
             Ok(PqIssue::Fresh(index))
         } else if self.issued_end >= end {
-            // issued_end >= end >= 1, so this does not underflow.
-            let last = PqKeyIndex::new(self.issued_end.index() - 1).expect("below MAX");
-            // `last` is unpaid unless a payment reached it: an unsettled one inside the
-            // window, or any payment at saturation.
-            if Some(last) > self.highest_used {
-                Ok(PqIssue::Reused(last))
-            } else if end == PqKeyIndex::MAX {
+            let start = self.window_start();
+            let mut index = end;
+            while index > start {
+                index = PqKeyIndex::new(index.index() - 1).expect("below MAX");
+                // An index above `highest_used` has never been paid.
+                if Some(index) > self.highest_used || !is_paid(index) {
+                    return Ok(PqIssue::Reused(index));
+                }
+            }
+            if end == PqKeyIndex::MAX {
                 Err(PqPoolError::Exhausted)
             } else {
                 Err(PqPoolError::AwaitingSettlement)
@@ -199,10 +224,10 @@ impl PqPoolState {
         }
     }
 
-    /// Records a payment to `index` that has not settled. The pool never issues `index`
-    /// again, but the window does not move. Never moves `highest_used` or `issued_end`
-    /// down. A payment to an index this wallet never issued (another copy of the seed
-    /// issued it) also marks every index up to it as issued.
+    /// Records a payment to `index` that has not settled. The window does not move. Never
+    /// moves `highest_used` or `issued_end` down. A payment to an index this wallet never
+    /// issued (another copy of the seed issued it) also marks every index up to it as
+    /// issued.
     pub fn record_received(&mut self, index: PqKeyIndex) {
         self.highest_used = Some(self.highest_used.map_or(index, |h| h.max(index)));
         self.issued_end = self.issued_end.max(index.saturating_add(1));
@@ -219,6 +244,8 @@ impl PqPoolState {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use proptest::prelude::*;
 
     use super::*;
@@ -231,74 +258,100 @@ mod tests {
         PqKeyIndex::new(n).unwrap()
     }
 
+    /// The chain shows no payment to any index.
+    fn none_paid(_: PqKeyIndex) -> bool {
+        false
+    }
+
+    /// The chain shows a payment to each index in `paid`.
+    fn paid_in(paid: &BTreeSet<PqKeyIndex>) -> impl FnMut(PqKeyIndex) -> bool + '_ {
+        |n| paid.contains(&n)
+    }
+
     /// Provisions whatever the pool asks for.
-    fn replenish(pool: &mut PqPoolState, window: NonZeroU32) {
-        if let Some(range) = pool.replenish_request(window) {
-            pool.record_provisioned(range, window).unwrap();
+    fn replenish(pool: &mut PqPoolState) {
+        if let Some(range) = pool.replenish_request() {
+            pool.record_provisioned(range).unwrap();
         }
     }
 
     #[test]
     fn new_pool_is_empty_until_provisioned() {
-        let mut pool = PqPoolState::default();
-        assert_eq!(pool.discovery_end(w(3)), i(3));
-        assert_eq!(pool.issue(w(3)), Ok(PqIssue::Empty));
-        assert_eq!(pool.replenish_request(w(3)), Some(i(0)..i(3)));
-        replenish(&mut pool, w(3));
-        assert_eq!(pool.replenish_request(w(3)), None);
-        assert_eq!(pool.issue(w(3)), Ok(PqIssue::Fresh(i(0))));
+        let mut pool = PqPoolState::new(w(3));
+        assert_eq!(pool.discovery_end(), i(3));
+        assert_eq!(pool.issue(none_paid), Ok(PqIssue::Empty));
+        assert_eq!(pool.replenish_request(), Some(i(0)..i(3)));
+        replenish(&mut pool);
+        assert_eq!(pool.replenish_request(), None);
+        assert_eq!(pool.issue(none_paid), Ok(PqIssue::Fresh(i(0))));
     }
 
     #[test]
     fn issues_window_then_reuses_last() {
-        let mut pool = PqPoolState::default();
-        replenish(&mut pool, w(3));
+        let mut pool = PqPoolState::new(w(3));
+        replenish(&mut pool);
         for n in 0..3 {
-            assert_eq!(pool.issue(w(3)), Ok(PqIssue::Fresh(i(n))));
+            assert_eq!(pool.issue(none_paid), Ok(PqIssue::Fresh(i(n))));
         }
-        assert_eq!(pool.issue(w(3)), Ok(PqIssue::Reused(i(2))));
-        assert_eq!(pool.issue(w(3)), Ok(PqIssue::Reused(i(2))));
+        assert_eq!(pool.issue(none_paid), Ok(PqIssue::Reused(i(2))));
+        assert_eq!(pool.issue(none_paid), Ok(PqIssue::Reused(i(2))));
         // A settled payment to index 0 opens one more slot.
         pool.record_settled(i(0));
-        assert_eq!(pool.issue(w(3)), Ok(PqIssue::Empty));
-        replenish(&mut pool, w(3));
-        assert_eq!(pool.issue(w(3)), Ok(PqIssue::Fresh(i(3))));
+        assert_eq!(pool.issue(none_paid), Ok(PqIssue::Empty));
+        replenish(&mut pool);
+        assert_eq!(pool.issue(none_paid), Ok(PqIssue::Fresh(i(3))));
+    }
+
+    /// The window is stored and only grows, so a smaller window cannot stop recovery
+    /// from watching indices already issued.
+    #[test]
+    fn window_only_grows() {
+        let mut pool = PqPoolState::new(w(5));
+        replenish(&mut pool);
+        for n in 0..5 {
+            assert_eq!(pool.issue(none_paid), Ok(PqIssue::Fresh(i(n))));
+        }
+        pool.widen_window(w(2));
+        assert_eq!(pool.window, w(5));
+        assert_eq!(pool.discovery_end(), i(5));
+        pool.widen_window(w(7));
+        assert_eq!(pool.discovery_end(), i(7));
+        assert_eq!(pool.replenish_request(), Some(i(5)..i(7)));
     }
 
     /// W = 5: indices 0 and 4 paid, 1–3 unpaid. Discovery covers 4, and the window extends
     /// to 9 once the wallet records the payment.
     #[test]
     fn gap_inside_window() {
-        let window = w(5);
-        let mut original = PqPoolState::default();
-        replenish(&mut original, window);
+        let mut original = PqPoolState::new(w(5));
+        replenish(&mut original);
         for n in 0..5 {
-            assert_eq!(original.issue(window), Ok(PqIssue::Fresh(i(n))));
+            assert_eq!(original.issue(none_paid), Ok(PqIssue::Fresh(i(n))));
         }
         original.record_settled(i(0));
         original.record_settled(i(4));
 
         // Restore: a new pool watches 0..5, which includes 4 despite the gap.
-        let mut restored = PqPoolState::default();
-        assert_eq!(restored.replenish_request(window), Some(i(0)..i(5)));
-        replenish(&mut restored, window);
+        let mut restored = PqPoolState::new(w(5));
+        assert_eq!(restored.replenish_request(), Some(i(0)..i(5)));
+        replenish(&mut restored);
         restored.record_settled(i(4));
         restored.record_settled(i(0));
-        assert_eq!(restored.discovery_end(window), i(10));
-        assert_eq!(restored.replenish_request(window), Some(i(5)..i(10)));
-        replenish(&mut restored, window);
-        replenish(&mut original, window);
+        assert_eq!(restored.discovery_end(), i(10));
+        assert_eq!(restored.replenish_request(), Some(i(5)..i(10)));
+        replenish(&mut restored);
+        replenish(&mut original);
         assert_eq!(restored, original);
         // Neither issues 1–3 again, and both issue up to 9 and no further.
         for n in 5..10 {
-            assert_eq!(restored.issue(window), Ok(PqIssue::Fresh(i(n))));
+            assert_eq!(restored.issue(none_paid), Ok(PqIssue::Fresh(i(n))));
         }
-        assert_eq!(restored.issue(window), Ok(PqIssue::Reused(i(9))));
+        assert_eq!(restored.issue(none_paid), Ok(PqIssue::Reused(i(9))));
     }
 
     #[test]
     fn record_received_never_moves_down() {
-        let mut pool = PqPoolState::default();
+        let mut pool = PqPoolState::new(w(3));
         pool.record_received(i(7));
         pool.record_received(i(2));
         assert_eq!(pool.highest_used, Some(i(7)));
@@ -315,55 +368,89 @@ mod tests {
     /// and 1 would miss it.
     #[test]
     fn unsettled_payment_does_not_move_the_window() {
-        let window = w(2);
-        let mut pool = PqPoolState::default();
-        replenish(&mut pool, window);
-        assert_eq!(pool.issue(window), Ok(PqIssue::Fresh(i(0))));
-        assert_eq!(pool.issue(window), Ok(PqIssue::Fresh(i(1))));
+        let mut pool = PqPoolState::new(w(2));
+        replenish(&mut pool);
+        assert_eq!(pool.issue(none_paid), Ok(PqIssue::Fresh(i(0))));
+        assert_eq!(pool.issue(none_paid), Ok(PqIssue::Fresh(i(1))));
+        pool.record_received(i(0));
         pool.record_received(i(1));
-        assert_eq!(pool.discovery_end(window), i(2));
-        assert_eq!(pool.replenish_request(window), None);
+        let paid = BTreeSet::from([i(0), i(1)]);
+        assert_eq!(pool.discovery_end(), i(2));
+        assert_eq!(pool.replenish_request(), None);
         let before = pool;
-        assert_eq!(pool.issue(window), Err(PqPoolError::AwaitingSettlement));
+        assert_eq!(
+            pool.issue(paid_in(&paid)),
+            Err(PqPoolError::AwaitingSettlement)
+        );
         assert_eq!(pool, before);
 
-        // A restore after the payment vanished watches every index the wallet issued.
-        assert!(pool.issued_end <= PqPoolState::default().discovery_end(window));
+        // A restore after the payments vanished watches every index the wallet issued.
+        assert!(pool.issued_end <= PqPoolState::new(w(2)).discovery_end());
 
-        // Once the payment settles, the window moves.
+        // Once a payment settles, the window moves.
         pool.record_settled(i(1));
-        assert_eq!(pool.discovery_end(window), i(4));
-        replenish(&mut pool, window);
-        assert_eq!(pool.issue(window), Ok(PqIssue::Fresh(i(2))));
-        assert_eq!(pool.issue(window), Ok(PqIssue::Fresh(i(3))));
+        assert_eq!(pool.discovery_end(), i(4));
+        replenish(&mut pool);
+        assert_eq!(pool.issue(paid_in(&paid)), Ok(PqIssue::Fresh(i(2))));
+        assert_eq!(pool.issue(paid_in(&paid)), Ok(PqIssue::Fresh(i(3))));
     }
 
-    /// An unsettled payment to an index below the last issued one leaves the last unpaid,
-    /// so the pool reuses it.
+    /// A payment to the last issued index leaves earlier ones unpaid, so the pool hands out
+    /// the newest unpaid one instead of waiting for a settlement.
     #[test]
-    fn unsettled_payment_below_last_reuses_last() {
-        let window = w(3);
-        let mut pool = PqPoolState::default();
-        replenish(&mut pool, window);
+    fn paid_last_reuses_newest_unpaid() {
+        let mut pool = PqPoolState::new(w(3));
+        replenish(&mut pool);
         for n in 0..3 {
-            assert_eq!(pool.issue(window), Ok(PqIssue::Fresh(i(n))));
+            assert_eq!(pool.issue(none_paid), Ok(PqIssue::Fresh(i(n))));
+        }
+        pool.record_received(i(2));
+        let paid = BTreeSet::from([i(2)]);
+        assert_eq!(pool.issue(paid_in(&paid)), Ok(PqIssue::Reused(i(1))));
+        // An unsettled payment below the last leaves the last unpaid.
+        let mut pool = PqPoolState::new(w(3));
+        replenish(&mut pool);
+        for n in 0..3 {
+            assert_eq!(pool.issue(none_paid), Ok(PqIssue::Fresh(i(n))));
         }
         pool.record_received(i(1));
-        assert_eq!(pool.issue(window), Ok(PqIssue::Reused(i(2))));
+        let paid = BTreeSet::from([i(1)]);
+        assert_eq!(pool.issue(paid_in(&paid)), Ok(PqIssue::Reused(i(2))));
+    }
+
+    /// Every issued index was paid, then the payment to the last left the chain before it
+    /// settled. The pool hands that index out again instead of stalling: the wallet needs
+    /// a receiver to get the payment that would move the window.
+    #[test]
+    fn dropped_payment_to_last_index_is_offered_again() {
+        let mut pool = PqPoolState::new(w(2));
+        replenish(&mut pool);
+        for n in 0..2 {
+            assert_eq!(pool.issue(none_paid), Ok(PqIssue::Fresh(i(n))));
+        }
+        pool.record_received(i(0));
+        pool.record_received(i(1));
+        let mut paid = BTreeSet::from([i(0), i(1)]);
+        assert_eq!(
+            pool.issue(paid_in(&paid)),
+            Err(PqPoolError::AwaitingSettlement)
+        );
+        paid.remove(&i(1));
+        assert_eq!(pool.issue(paid_in(&paid)), Ok(PqIssue::Reused(i(1))));
     }
 
     #[test]
     fn record_provisioned_rejects_gaps_and_overreach() {
-        let mut pool = PqPoolState::default();
+        let mut pool = PqPoolState::new(w(3));
         assert_eq!(
-            pool.record_provisioned(i(1)..i(2), w(3)),
+            pool.record_provisioned(i(1)..i(2)),
             Err(PqPoolError::Gap {
                 provisioned_end: i(0),
                 start: i(1)
             })
         );
         assert_eq!(
-            pool.record_provisioned(i(0)..i(4), w(3)),
+            pool.record_provisioned(i(0)..i(4)),
             Err(PqPoolError::BeyondWindow {
                 end: i(4),
                 discovery_end: i(3)
@@ -372,46 +459,47 @@ mod tests {
         #[allow(clippy::reversed_empty_ranges)]
         let reversed = i(2)..i(1);
         assert_eq!(
-            pool.record_provisioned(reversed, w(3)),
+            pool.record_provisioned(reversed),
             Err(PqPoolError::InvalidRange)
         );
-        pool.record_provisioned(i(0)..i(2), w(3)).unwrap();
+        pool.record_provisioned(i(0)..i(2)).unwrap();
         // Idempotent and overlapping ranges are accepted and never shrink the end.
-        pool.record_provisioned(i(0)..i(2), w(3)).unwrap();
-        pool.record_provisioned(i(0)..i(1), w(3)).unwrap();
-        pool.record_provisioned(i(1)..i(3), w(3)).unwrap();
+        pool.record_provisioned(i(0)..i(2)).unwrap();
+        pool.record_provisioned(i(0)..i(1)).unwrap();
+        pool.record_provisioned(i(1)..i(3)).unwrap();
         assert_eq!(pool.provisioned_end, i(3));
     }
 
     /// A payment to [`PqKeyIndex::MAX`] leaves no unpaid index above the highest paid one.
     #[test]
     fn saturates_at_max_index() {
-        let mut pool = PqPoolState::default();
+        let mut pool = PqPoolState::new(w(5));
         pool.record_settled(PqKeyIndex::MAX);
-        assert_eq!(pool.discovery_end(w(5)), PqKeyIndex::MAX);
-        assert_eq!(pool.issue(w(5)), Err(PqPoolError::Exhausted));
+        assert_eq!(pool.discovery_end(), PqKeyIndex::MAX);
+        assert_eq!(pool.issue(none_paid), Err(PqPoolError::Exhausted));
     }
 
-    /// The last issuable index is 2^31 − 2. Once it is paid, the pool returns
-    /// [`PqPoolError::Exhausted`] instead of reusing it, and stays exhausted.
+    /// The last issuable index is 2^31 − 2. Once every index up to it is paid, the pool
+    /// returns [`PqPoolError::Exhausted`] instead of reusing one, and stays exhausted.
     #[test]
     fn exhausted_after_last_issuable_index_is_paid() {
-        let window = w(5);
         let last = i(PqKeyIndex::MAX.index() - 1);
-        let mut pool = PqPoolState::default();
+        let mut pool = PqPoolState::new(w(5));
         pool.record_settled(i(PqKeyIndex::MAX.index() - 3));
-        assert_eq!(pool.discovery_end(window), PqKeyIndex::MAX);
-        replenish(&mut pool, window);
-        assert_eq!(
-            pool.issue(window),
-            Ok(PqIssue::Fresh(i(PqKeyIndex::MAX.index() - 2)))
-        );
-        assert_eq!(pool.issue(window), Ok(PqIssue::Fresh(last)));
-        assert_eq!(pool.issue(window), Ok(PqIssue::Reused(last)));
+        assert_eq!(pool.discovery_end(), PqKeyIndex::MAX);
+        replenish(&mut pool);
+        let before_last = i(PqKeyIndex::MAX.index() - 2);
+        assert_eq!(pool.issue(none_paid), Ok(PqIssue::Fresh(before_last)));
+        assert_eq!(pool.issue(none_paid), Ok(PqIssue::Fresh(last)));
+        assert_eq!(pool.issue(none_paid), Ok(PqIssue::Reused(last)));
         pool.record_received(last);
+        let mut paid = BTreeSet::from([last]);
+        assert_eq!(pool.issue(paid_in(&paid)), Ok(PqIssue::Reused(before_last)));
+        pool.record_received(before_last);
+        paid.insert(before_last);
         let before = pool;
-        assert_eq!(pool.issue(window), Err(PqPoolError::Exhausted));
-        assert_eq!(pool.issue(window), Err(PqPoolError::Exhausted));
+        assert_eq!(pool.issue(paid_in(&paid)), Err(PqPoolError::Exhausted));
+        assert_eq!(pool.issue(paid_in(&paid)), Err(PqPoolError::Exhausted));
         assert_eq!(pool, before);
     }
 
@@ -421,6 +509,8 @@ mod tests {
         Replenish,
         Received(u32),
         Settled(u32),
+        /// An unsettled payment to the `n`-th paid index (modulo the count) leaves the chain.
+        Dropped(u32),
     }
 
     fn op() -> impl Strategy<Value = Op> {
@@ -429,6 +519,7 @@ mod tests {
             Just(Op::Replenish),
             (0u32..40).prop_map(Op::Received),
             (0u32..40).prop_map(Op::Settled),
+            (0u32..40).prop_map(Op::Dropped),
         ]
     }
 
@@ -470,56 +561,70 @@ mod tests {
             first in first_payment(),
             ops in proptest::collection::vec(op(), 0..60),
         ) {
-            let window = w(window);
-            let mut pool = PqPoolState::default();
+            let mut pool = PqPoolState::new(w(window));
+            // What the chain shows as paid now, and which of those have settled.
+            let mut paid = BTreeSet::new();
+            let mut settled = BTreeSet::new();
             if let Some(n) = first {
                 pool.record_settled(i(n));
+                paid.insert(i(n));
+                settled.insert(i(n));
             }
             // `Received` offsets count from the first payment.
             let base = first.unwrap_or(0);
             for op in ops {
                 let before = pool;
                 match op {
-                    Op::Issue => match pool.issue(window) {
+                    Op::Issue => match pool.issue(paid_in(&paid)) {
                         Ok(PqIssue::Fresh(n)) => {
                             prop_assert_eq!(n, before.issued_end);
                             prop_assert!(n < before.provisioned_end);
-                            prop_assert!(n < before.discovery_end(window));
+                            prop_assert!(n < before.discovery_end());
                             prop_assert!(Some(n) > before.highest_used);
                         }
                         Ok(PqIssue::Reused(n)) => {
                             prop_assert_eq!(pool, before);
-                            prop_assert!(Some(n) > before.highest_used);
+                            prop_assert!(!paid.contains(&n));
+                            prop_assert!(n < before.issued_end);
+                            prop_assert!(n < before.discovery_end());
                         }
                         Ok(PqIssue::Empty) => {
                             prop_assert_eq!(pool, before);
-                            prop_assert!(pool.replenish_request(window).is_some());
+                            prop_assert!(pool.replenish_request().is_some());
                         }
-                        Err(PqPoolError::Exhausted) => {
+                        Err(e @ (PqPoolError::Exhausted | PqPoolError::AwaitingSettlement)) => {
                             prop_assert_eq!(pool, before);
-                            prop_assert_eq!(before.discovery_end(window), PqKeyIndex::MAX);
-                            prop_assert_eq!(before.issued_end, PqKeyIndex::MAX);
-                            let last = i(PqKeyIndex::MAX.index() - 1);
-                            prop_assert!(before.highest_used >= Some(last));
-                        }
-                        Err(PqPoolError::AwaitingSettlement) => {
-                            prop_assert_eq!(pool, before);
-                            prop_assert!(before.discovery_end(window) < PqKeyIndex::MAX);
-                            prop_assert!(before.issued_end >= before.discovery_end(window));
-                            let last = i(before.issued_end.index() - 1);
-                            prop_assert!(before.highest_used >= Some(last));
+                            prop_assert!(before.issued_end >= before.discovery_end());
+                            prop_assert_eq!(
+                                e == PqPoolError::Exhausted,
+                                before.discovery_end() == PqKeyIndex::MAX
+                            );
+                            // Every index in the window is paid.
+                            let start = before.highest_settled.map_or(0, |h| h.index() + 1);
+                            for n in start..before.discovery_end().index() {
+                                prop_assert!(paid.contains(&i(n)));
+                            }
                         }
                         Err(e) => prop_assert!(false, "unexpected {e:?}"),
                     },
-                    Op::Replenish => replenish(&mut pool, window),
+                    Op::Replenish => replenish(&mut pool),
                     Op::Received(n) => {
                         // Discovery only reports indices it watches.
-                        let n = (base + n).min(before.discovery_end(window).index() - 1);
-                        pool.record_received(i(n));
+                        let n = i((base + n).min(before.discovery_end().index() - 1));
+                        pool.record_received(n);
+                        paid.insert(n);
                     }
                     Op::Settled(n) => {
-                        let n = (base + n).min(before.discovery_end(window).index() - 1);
-                        pool.record_settled(i(n));
+                        let n = i((base + n).min(before.discovery_end().index() - 1));
+                        pool.record_settled(n);
+                        paid.insert(n);
+                        settled.insert(n);
+                    }
+                    Op::Dropped(k) => {
+                        let unsettled: Vec<_> = paid.difference(&settled).copied().collect();
+                        if !unsettled.is_empty() {
+                            paid.remove(&unsettled[k as usize % unsettled.len()]);
+                        }
                     }
                 }
                 prop_assert!(pool.highest_used >= before.highest_used);
@@ -527,32 +632,35 @@ mod tests {
                 prop_assert!(pool.highest_settled <= pool.highest_used);
                 prop_assert!(pool.issued_end >= before.issued_end);
                 prop_assert!(pool.provisioned_end >= before.provisioned_end);
-                prop_assert!(pool.issued_end <= pool.discovery_end(window));
-                prop_assert!(pool.provisioned_end <= pool.discovery_end(window));
+                prop_assert!(pool.issued_end <= pool.discovery_end());
+                prop_assert!(pool.provisioned_end <= pool.discovery_end());
             }
         }
 
         /// Payments that never settle, and leave the chain, cannot push the original
         /// wallet past what a restore watches. The restore records what the surviving chain
-        /// holds, settled or not, and must watch every index the original issued.
+        /// holds, settled or not, and must watch every index the original issued, reused
+        /// ones included.
         #[test]
         fn restore_watches_every_issued_index(
             window in 1u32..6,
             ops in proptest::collection::vec(chain_op(), 0..80),
         ) {
-            let window = w(window);
-            let mut original = PqPoolState::default();
+            let mut original = PqPoolState::new(w(window));
             let mut issued: Vec<PqKeyIndex> = Vec::new();
             let mut unsettled: Vec<PqKeyIndex> = Vec::new();
             let mut settled: Vec<PqKeyIndex> = Vec::new();
             for op in ops {
                 match op {
                     ChainOp::Issue => {
-                        if let Ok(PqIssue::Fresh(n)) = original.issue(window) {
-                            issued.push(n);
+                        let paid: BTreeSet<_> =
+                            unsettled.iter().chain(&settled).copied().collect();
+                        match original.issue(paid_in(&paid)) {
+                            Ok(PqIssue::Fresh(n) | PqIssue::Reused(n)) => issued.push(n),
+                            Ok(PqIssue::Empty) | Err(_) => {}
                         }
                     }
-                    ChainOp::Replenish => replenish(&mut original, window),
+                    ChainOp::Replenish => replenish(&mut original),
                     ChainOp::Pay(k) => {
                         if !issued.is_empty() {
                             let n = issued[k as usize % issued.len()];
@@ -576,9 +684,9 @@ mod tests {
             }
 
             // Restore: repeat discovery until it finds nothing new below the window.
-            let mut restored = PqPoolState::default();
+            let mut restored = PqPoolState::new(w(window));
             loop {
-                let end = restored.discovery_end(window);
+                let end = restored.discovery_end();
                 let before = restored;
                 for &n in settled.iter().filter(|&&n| n < end) {
                     restored.record_settled(n);
@@ -591,7 +699,7 @@ mod tests {
                 }
             }
             for n in issued {
-                prop_assert!(n < restored.discovery_end(window));
+                prop_assert!(n < restored.discovery_end());
             }
         }
     }

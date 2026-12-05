@@ -70,22 +70,22 @@ mod tests {
         let network = NetworkType::Test;
 
         let mut signer = SeedPqSigner::new(&seed, network);
-        let mut original = PqPoolState::default();
+        let mut original = PqPoolState::new(window);
         let mut original_keys = vec![];
         let mut provision = |pool: &mut PqPoolState, keys: &mut Vec<PqPublicKeyRecord>| {
-            while let Some(range) = pool.replenish_request(window) {
+            while let Some(range) = pool.replenish_request() {
                 keys.extend(
                     signer
                         .keygen_public(account, policy, range.clone())
                         .unwrap(),
                 );
-                pool.record_provisioned(range, window).unwrap();
+                pool.record_provisioned(range).unwrap();
             }
         };
         provision(&mut original, &mut original_keys);
         for n in 0..4 {
             assert_eq!(
-                original.issue(window),
+                original.issue(|_| false),
                 Ok(PqIssue::Fresh(PqKeyIndex::new(n).unwrap()))
             );
         }
@@ -95,7 +95,7 @@ mod tests {
 
         // Restore: discovery matches the paid key against the watched public keys. The
         // payment settled before the restore, as every payment that moved the window did.
-        let mut restored = PqPoolState::default();
+        let mut restored = PqPoolState::new(window);
         let mut restored_keys = vec![];
         provision(&mut restored, &mut restored_keys);
         let found = restored_keys
