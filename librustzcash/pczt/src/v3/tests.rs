@@ -188,6 +188,18 @@ fn check_mixed_spend(params: ScheduledNetwork) {
     let funding = [funded];
     assert!(legacy_half.sign_legacy(0, &secp_key, &[seed]).is_err());
     legacy_half.sign_legacy(0, &secp_key, &funding).unwrap();
+    assert!(matches!(
+        pq_half.sign_bonsai(&funding, |_| Err("device disconnected")),
+        Err(BonsaiSigningError::Signing(section::SignerError::Signer(
+            "device disconnected"
+        )))
+    ));
+    assert!(matches!(
+        pq_half.sign_bonsai(&funding, |_| Ok::<_, Infallible>(Some(vec![]))),
+        Err(BonsaiSigningError::Signing(
+            section::SignerError::Signature(_)
+        ))
+    ));
     pq_half
         .sign_bonsai(&funding, |request| -> Result<_, Infallible> {
             Ok(Some(
@@ -263,8 +275,9 @@ fn preserves_device_script_and_finishes_the_other_legacy_input() {
     let (parts, funding, key) = two_input_payment();
     let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
     let funding = [funding];
-    request.sign_legacy(0, &key, &funding).unwrap();
-    request.sign_legacy(1, &key, &funding).unwrap();
+    request
+        .sign_legacy_batch([(1, &key), (0, &key)], &funding)
+        .unwrap();
 
     let mut partial = legacy_wire::Bundle::serialize_ref(&request.legacy);
     request.legacy.finalize_spends().unwrap();
@@ -325,4 +338,26 @@ fn wire_lock_time_must_be_absent_or_zero() {
             assert!(matches!(result, Err(Error::UnsupportedLockTime)));
         }
     }
+}
+
+#[test]
+fn expiry_height_respects_the_non_coinbase_limit() {
+    let (mut parts, _, _) = two_input_payment();
+    parts.expiry_height = 499_999_999.into();
+    let bytes = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
+    Pczt::parse(&bytes, &network(), 12.into()).unwrap();
+
+    let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    wire.global.expiry_height = 500_000_000;
+    let bytes = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+    assert!(matches!(
+        Pczt::parse(&bytes, &network(), 12.into()),
+        Err(Error::InvalidExpiryHeight)
+    ));
+    let (mut parts, _, _) = two_input_payment();
+    parts.expiry_height = 500_000_000.into();
+    assert!(matches!(
+        Pczt::from_parts(parts, 12.into()),
+        Err(Error::InvalidExpiryHeight)
+    ));
 }
