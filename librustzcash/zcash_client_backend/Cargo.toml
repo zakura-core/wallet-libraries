@@ -167,7 +167,7 @@ test = true
 
 [features]
 ## Enables experimental single-key Bonsai payments on activated Regtest chains.
-bonsai-regtest = ["dep:zakura-pq-keys", "transparent-inputs", "zcash_primitives/pq", "transparent/pq"]
+bonsai-regtest = ["dep:pczt", "pczt?/bonsai-regtest","lightwalletd-tonic-transport", "dep:zakura-pq-keys", "transparent-inputs", "zcash_primitives/pq", "transparent/pq"]
 default = ["time/default"]
 
 ## Enables the `tonic` gRPC client bindings for connecting to a `lightwalletd` server.

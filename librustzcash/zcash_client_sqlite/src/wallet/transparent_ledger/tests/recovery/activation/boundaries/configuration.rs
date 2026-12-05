@@ -2,9 +2,9 @@ use super::*;
 
 #[test]
 fn combined_handle_modes_preserve_durable_policy_and_stale_commit_checks() {
-    use zcash_client_backend::data_api::{
-        enhance_pir::EnhancementMode, status::TransactionStatusMode,
-    };
+    #[cfg(feature = "orchard")]
+    use zcash_client_backend::data_api::enhance_pir::EnhancementMode;
+    use zcash_client_backend::data_api::status::TransactionStatusMode;
     let (mut st, account) = recovery_wallet();
     set_policy(&mut st, Public);
     let captured = commit(&watch(&st, account));
@@ -12,6 +12,7 @@ fn combined_handle_modes_preserve_durable_policy_and_stale_commit_checks() {
     db.set_handle_modes(crate::WalletHandleModes {
         status: TransactionStatusMode::Private,
         transparent_ledger: PrivateRequired,
+        #[cfg(feature = "orchard")]
         enhancement: EnhancementMode::PrivateIronwood,
     });
     // Configuring a handle alone does not persist a policy transition.
@@ -26,6 +27,7 @@ fn combined_handle_modes_preserve_durable_policy_and_stale_commit_checks() {
         .set_handle_modes(crate::WalletHandleModes {
             status: TransactionStatusMode::Public,
             transparent_ledger: Public,
+            #[cfg(feature = "orchard")]
             enhancement: EnhancementMode::Standard,
         });
     // The weaker handle operates under the durable policy, which reading never lowers.

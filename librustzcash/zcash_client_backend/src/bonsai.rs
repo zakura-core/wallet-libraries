@@ -1,5 +1,10 @@
 //! Single-key Bonsai receivers and verified indexed coins on an activated Regtest chain.
 
+/// Receiver history from the configured address index.
+pub mod history;
+/// Transparent-only Regtest payment proposals.
+pub mod payment;
+
 use transparent::{
     bundle::OutPoint,
     pq::{ParameterSet, single_key},
@@ -122,6 +127,35 @@ mod tests {
     use zip32::AccountId;
 
     #[test]
+    fn keystone_and_software_restore_the_same_receivers() {
+        use zakura_pq_keys::{PqSigner, SeedPqSigner};
+        let seed = secrecy::SecretVec::new((0..32).collect());
+        let mut signer = SeedPqSigner::new(&seed, NetworkType::Regtest);
+        for row in include_str!("bonsai/recovery_vectors.txt")
+            .lines()
+            .filter(|row| !row.starts_with('#'))
+        {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            let account = AccountId::try_from(fields[0].parse::<u32>().unwrap()).unwrap();
+            let index = fields[1].parse::<u32>().unwrap();
+            let policy = PqKeyPolicy::first_slice(4.try_into().unwrap());
+            let batch = signer
+                .keygen_public(
+                    account,
+                    policy,
+                    PqKeyIndex::new(index).unwrap()..PqKeyIndex::new(index + 1).unwrap(),
+                )
+                .unwrap();
+            let key = &batch[0];
+            let height = BlockHeight::from_u32(104);
+            let receiver = BonsaiReceiver::from_provisioned_key(key, Some(height), height).unwrap();
+            assert_eq!(hex::encode(key.public_key), fields[2]);
+            assert_eq!(hex::encode(receiver.commitment()), fields[3]);
+            assert_eq!(receiver.address(), fields[4]);
+        }
+    }
+
+    #[test]
     fn published_single_key_recovers_its_commitment_and_address() {
         let height = BlockHeight::from_u32(10);
         let key = PqPublicKeyRecord {
@@ -142,6 +176,17 @@ mod tests {
         assert_eq!(
             hex::encode(receiver.commitment()),
             "28e3c0184c4c19c99ba71f135629cc9be25f4ecd0dc8429265e1c6e6cb70012e"
+        );
+        let coin = PqTxOut::new(
+            Zatoshis::const_from_u64(10_000_000_000),
+            ParameterSet::Bonsai,
+            *receiver.commitment(),
+        );
+        let mut encoded = vec![];
+        coin.write(&mut encoded).unwrap();
+        assert_eq!(
+            hex::encode(encoded),
+            "00e40b5402000000000128e3c0184c4c19c99ba71f135629cc9be25f4ecd0dc8429265e1c6e6cb70012e"
         );
         assert!(receiver.address().starts_with("turegtest1"));
         assert_eq!(

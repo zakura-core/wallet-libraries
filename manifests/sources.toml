@@ -232,7 +232,7 @@ forbidden = [
 # Regtest integration of Common’s receiver and external signing branches.
 [common_regtest]
 git = "https://github.com/zakura-core/common.git"
-rev = "9cf06b6cbed212b1a1806732e718992ad522658e"
+rev = "b1904be7e9933d69cbb2a5744f5190d16bbb7fe7"
 packages = [
     "zakura-address",
     "zakura-bellman",
