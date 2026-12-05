@@ -55,6 +55,7 @@ pub enum Destination {
 }
 
 /// The requested payment amount. Send-max uses all selected coins after their exact fee.
+#[derive(Clone, Copy)]
 pub enum PaymentAmount {
     Exact(Zatoshis),
     Max,

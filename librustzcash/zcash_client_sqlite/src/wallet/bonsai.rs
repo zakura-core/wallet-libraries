@@ -11,6 +11,7 @@ use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
 
 mod discovery;
 mod proposals;
+mod selection;
 pub use discovery::{BonsaiBalance, BonsaiSync};
 
 /// The result of requesting a receive address from the provisioned window.

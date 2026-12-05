@@ -51,6 +51,11 @@ pub fn check_activation(
 }
 
 impl BonsaiReceiver {
+    /// Constructs a receiver from the single-key commitment stored in an address or output.
+    pub fn from_commitment(commitment: [u8; 32]) -> Self {
+        Self { commitment }
+    }
+
     /// Computes the receiver from the standard body of the signer's public key.
     pub fn from_provisioned_key(
         key: &PqPublicKeyRecord,

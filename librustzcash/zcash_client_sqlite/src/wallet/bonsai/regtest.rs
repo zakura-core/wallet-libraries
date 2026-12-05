@@ -199,7 +199,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
         .iter()
         .map(|key| BonsaiReceiver::from_provisioned_key(key, ACTIVE, (start + 1).into()).unwrap())
         .collect();
-    for receiver in &receivers {
+    for receiver in &receivers[..2] {
         assert_eq!(
             db.issue_bonsai_receiver(account, ACTIVE).unwrap(),
             IssuedReceiver::Fresh(receiver.address())
@@ -248,7 +248,6 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             2 => Some((&transactions[0], 0)),
             _ => None,
         };
-        let pq_input = step.checked_sub(1).map(|previous| &transactions[previous]);
         use zcash_client_backend::bonsai::payment::{
             self, Destination, PaymentAmount, SelectedCoin,
         };
@@ -258,13 +257,6 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
                 public_key: pk,
                 outpoint: OutPoint::new(*tx.txid().as_ref(), i as u32),
                 coin: tx.transparent_bundle().unwrap().vout[i].clone(),
-            });
-        }
-        if let Some(tx) = pq_input {
-            inputs.push(SelectedCoin::Bonsai {
-                public_key: keys[step].public_key,
-                outpoint: OutPoint::new(*tx.txid().as_ref(), 1),
-                coin: tx.pq_parts().unwrap().outputs()[0],
             });
         }
         let pq = Destination::from_payment_address(
@@ -281,17 +273,86 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
         } else {
             (&p2pkh, &pq, 100_000)
         };
-        let quote = payment::propose(
-            &network(),
-            ACTIVE,
-            target,
-            &inputs,
-            to,
-            PaymentAmount::Exact(amount(paid)),
-            Some(change_to),
-            &rule,
-        )
-        .unwrap();
+        let (id, quote) = if step == 0 {
+            let quote = payment::propose(
+                &network(),
+                ACTIVE,
+                target,
+                &inputs,
+                to,
+                PaymentAmount::Exact(amount(paid)),
+                Some(change_to),
+                &rule,
+            )
+            .unwrap();
+            let cancelled = db
+                .reserve_bonsai_payment(account, ACTIVE, &quote.pczt)
+                .unwrap();
+            assert!(db.cancel_bonsai_payment(cancelled).unwrap());
+            (
+                db.reserve_bonsai_payment(account, ACTIVE, &quote.pczt)
+                    .unwrap(),
+                quote,
+            )
+        } else {
+            let tip = client
+                .get_latest_block(ChainSpec {})
+                .await
+                .unwrap()
+                .into_inner();
+            if step == 1 {
+                let mut other_chain = tip.clone();
+                other_chain.hash[0] ^= 1;
+                assert!(
+                    db.propose_bonsai_spend(
+                        account,
+                        ACTIVE,
+                        &other_chain,
+                        vec![],
+                        to,
+                        PaymentAmount::Max,
+                        &rule
+                    )
+                    .is_err()
+                );
+                let (max_id, max) = db
+                    .propose_bonsai_spend(
+                        account,
+                        ACTIVE,
+                        &tip,
+                        vec![],
+                        to,
+                        PaymentAmount::Max,
+                        &rule,
+                    )
+                    .unwrap();
+                assert_eq!(max.recipient_value, amount(4_000_000 - 53 * marginal));
+                assert_eq!(max.change_value, Zatoshis::ZERO);
+                assert!(
+                    db.propose_bonsai_spend(
+                        account,
+                        ACTIVE,
+                        &tip,
+                        vec![],
+                        to,
+                        PaymentAmount::Max,
+                        &rule
+                    )
+                    .is_err()
+                );
+                assert!(db.cancel_bonsai_payment(max_id).unwrap());
+            }
+            db.propose_bonsai_spend(
+                account,
+                ACTIVE,
+                &tip,
+                inputs,
+                to,
+                PaymentAmount::Exact(amount(paid)),
+                &rule,
+            )
+            .unwrap()
+        };
         let fee = quote.fee;
         if step == 1 {
             assert_eq!(fee.into_u64(), 53 * marginal);
@@ -302,17 +363,10 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             quote.change_value
         }
         .into_u64();
-        let cancelled = db
-            .reserve_bonsai_payment(account, ACTIVE, &quote.pczt)
-            .unwrap();
         assert!(
             db.reserve_bonsai_payment(account, ACTIVE, &quote.pczt)
                 .is_err()
         );
-        assert!(db.cancel_bonsai_payment(cancelled).unwrap());
-        let id = db
-            .reserve_bonsai_payment(account, ACTIVE, &quote.pczt)
-            .unwrap();
         let envelope = quote.pczt.serialize();
         let decode = || Pczt::parse(&envelope, &network(), ACTIVE, target).unwrap();
         let mut signed = decode();
@@ -348,7 +402,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
         if legacy_input.is_some() {
             signed.sign_legacy(0, &legacy_key, funding).unwrap();
         }
-        if pq_input.is_some() && device.is_none() {
+        if step > 0 && device.is_none() {
             signed
                 .sign_bonsai(funding, |request| {
                     assert_eq!(request.public_key(), keys[step].public_key);

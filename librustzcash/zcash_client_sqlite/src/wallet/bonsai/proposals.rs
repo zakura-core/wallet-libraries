@@ -26,22 +26,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let checked = Pczt::parse(&encoded, db.params, activation, target)
                 .map_err(|_| invalid("inactive or invalid Bonsai proposal"))?;
             let account = wallet::get_account_ref(conn, account)?.0;
-            release_expired(conn, target)?;
-            let id = Uuid::new_v4();
-            conn.execute(
-                "INSERT INTO bonsai_proposals (id,account_id,expiry_height,envelope) VALUES (?1,?2,?3,?4)",
-                params![id, account, u32::from(checked.expiry_height()), encoded],
-            )?;
-            let mut reserve = conn.prepare_cached(
-                "INSERT INTO bonsai_reserved_inputs (txid,output_index,proposal_id) VALUES (?1,?2,?3)"
-            )?;
-            for input in checked.transparent().inputs() {
-                reserve.execute(params![input.prevout_txid().as_ref(), input.prevout_index(), id])?;
-            }
-            for input in checked.pq_transparent().inputs() {
-                reserve.execute(params![input.prevout_txid().as_ref(), input.prevout_index(), id])?;
-            }
-            Ok(id)
+            reserve(conn, account, target, &checked, &encoded)
         })
     }
 
@@ -115,7 +100,40 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     }
 }
 
-fn release_expired(conn: &Connection, target: BlockHeight) -> rusqlite::Result<()> {
+pub(super) fn reserve(
+    conn: &Connection,
+    account: i64,
+    target: BlockHeight,
+    checked: &Pczt,
+    encoded: &[u8],
+) -> Result<Uuid, SqliteClientError> {
+    release_expired(conn, target)?;
+    let id = Uuid::new_v4();
+    conn.execute(
+        "INSERT INTO bonsai_proposals (id,account_id,expiry_height,envelope) VALUES (?1,?2,?3,?4)",
+        params![id, account, u32::from(checked.expiry_height()), encoded],
+    )?;
+    let mut reserve = conn.prepare_cached(
+        "INSERT INTO bonsai_reserved_inputs (txid,output_index,proposal_id) VALUES (?1,?2,?3)",
+    )?;
+    for input in checked.transparent().inputs() {
+        reserve.execute(params![
+            input.prevout_txid().as_ref(),
+            input.prevout_index(),
+            id
+        ])?;
+    }
+    for input in checked.pq_transparent().inputs() {
+        reserve.execute(params![
+            input.prevout_txid().as_ref(),
+            input.prevout_index(),
+            id
+        ])?;
+    }
+    Ok(id)
+}
+
+pub(super) fn release_expired(conn: &Connection, target: BlockHeight) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM bonsai_proposals WHERE expiry_height != 0 AND expiry_height < ?1",
         [u32::from(target)],
