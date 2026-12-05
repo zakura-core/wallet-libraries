@@ -40,7 +40,7 @@ redjubjub = { workspace = true, optional = true }
 sapling = { workspace = true, optional = true }
 
 # - Orchard
-orchard = { workspace = true, optional = true }
+orchard.workspace = true
 pasta_curves = { workspace = true, optional = true }
 
 # Dependencies used internally:
@@ -74,7 +74,6 @@ std = []
 ## Enables functionality that requires Orchard protocol types.
 orchard = [
     "dep:ff",
-    "dep:orchard",
     "dep:pasta_curves",
     "dep:zcash_note_encryption",
 ]
@@ -112,7 +111,7 @@ io-finalizer = [
 prover = [
     "dep:rand_core",
     "dep:rand",
-    "orchard?/circuit",
+    "orchard/circuit",
     "sapling?/circuit",
     "sapling?/temporary-zcashd",
 ]

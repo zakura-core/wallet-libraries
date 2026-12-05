@@ -20,7 +20,7 @@ struct Effects;
 impl Authorization for Effects {
     type TransparentAuth = bundle::EffectsOnly;
     type SaplingAuth = <Authorized as Authorization>::SaplingAuth;
-    type OrchardAuth = <Authorized as Authorization>::OrchardAuth;
+    type OrchardAuth = orchard::bundle::Authorized;
 }
 
 struct Bind;
