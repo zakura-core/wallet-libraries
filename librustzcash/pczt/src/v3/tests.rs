@@ -233,7 +233,7 @@ fn two_input_payment() -> (PcztParts<LocalNetwork>, Transaction, secp256k1::Secr
     let funding = seed_coin(&TransparentAddress::from_pubkey(&pk), &[100_000, 200_000]);
     let coins = &funding.transparent_bundle().unwrap().vout;
     let payment = |output_value| {
-        let mut builder = builder_for(params);
+        let mut builder = builder();
         for (index, coin) in coins.iter().enumerate() {
             builder
                 .add_transparent_p2pkh_input(
