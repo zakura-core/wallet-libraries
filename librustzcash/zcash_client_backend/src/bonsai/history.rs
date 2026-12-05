@@ -10,7 +10,7 @@ use zcash_primitives::transaction::{
 };
 use zcash_protocol::{
     TxId,
-    consensus::{BlockHeight, BranchId, NetworkType},
+    consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade, Parameters},
 };
 
 use super::BonsaiReceiver;
@@ -75,15 +75,40 @@ pub async fn check_index(
 /// Reads the complete range from the account birthday at a fixed tip. The address service
 /// learns the receiver. A capability failure, changed tip, missing transaction or inconsistent
 /// UTXO listing returns an error before the caller can commit a checkpoint.
-pub async fn receiver_history(
+pub async fn receiver_history<P: Parameters>(
+    params: &P,
     client: &mut CompactTxStreamerClient<Channel>,
     receiver: &BonsaiReceiver,
     birthday: BlockHeight,
 ) -> Result<IndexedHistory, Status> {
+    let activation = params
+        .activation_height(NetworkUpgrade::Nu8)
+        .ok_or_else(|| Status::failed_precondition("NU8 has no activation height"))?;
+    if receiver.network != params.network_type() {
+        return Err(Status::invalid_argument(
+            "receiver belongs to another network",
+        ));
+    }
     check_index(client, receiver.network).await?;
     let tip = client.get_latest_block(ChainSpec {}).await?.into_inner();
-    let start = u64::from(u32::from(birthday));
-    if tip.hash.len() != 32 || tip.height == 0 || start > tip.height {
+    let height =
+        BlockHeight::try_from(tip.height).map_err(|_| Status::data_loss("invalid index height"))?;
+    if tip.hash.len() != 32 || tip.height == 0 || tip.height + 1 < u64::from(u32::from(activation))
+    {
+        return Err(Status::unavailable("index has not reached NU8"));
+    }
+    // At the block before activation a wallet can prepare its first NU8 payment.
+    // There are no mined NU8 receipts or spends at that tip.
+    if height < activation {
+        return Ok(IndexedHistory {
+            tip,
+            transactions: BTreeMap::new(),
+            received: BTreeMap::new(),
+            spent: BTreeMap::new(),
+        });
+    }
+    let start = u64::from(u32::from(birthday.max(activation)));
+    if start > tip.height {
         return Err(Status::unavailable(
             "index has not reached the wallet birthday",
         ));
