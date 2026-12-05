@@ -4887,8 +4887,17 @@ impl<P: consensus::Parameters, CL, R> WalletCommitmentTrees
             FnMut(&'a mut SaplingCommitmentTree<&'a rusqlite::Transaction<'a>>) -> Result<A, E>,
         E: From<ShardTreeError<commitment_tree::Error>>,
     {
-        let mut shardtree = sapling_tree(self.conn.0)?;
-        let result = callback(&mut shardtree)?;
+        let _scope = commitment_tree::ActiveScopeGuard::enter(self.conn.0, SAPLING_TABLES_PREFIX)
+            .map_err(ShardTreeError::Storage)?;
+        let cache = commitment_tree::BatchCache::new();
+        let result = {
+            let mut shardtree = sapling_tree(self.conn.0)?;
+            shardtree.store_mut().attach_batch_cache(cache.clone());
+            callback(&mut shardtree)?
+        };
+        cache
+            .flush(self.conn.0, SAPLING_TABLES_PREFIX)
+            .map_err(ShardTreeError::Storage)?;
 
         Ok(result)
     }
@@ -4924,8 +4933,17 @@ impl<P: consensus::Parameters, CL, R> WalletCommitmentTrees
             FnMut(&'a mut OrchardCommitmentTree<&'a rusqlite::Transaction<'a>>) -> Result<A, E>,
         E: From<ShardTreeError<Self::Error>>,
     {
-        let mut shardtree = orchard_tree(self.conn.0)?;
-        let result = callback(&mut shardtree)?;
+        let _scope = commitment_tree::ActiveScopeGuard::enter(self.conn.0, ORCHARD_TABLES_PREFIX)
+            .map_err(ShardTreeError::Storage)?;
+        let cache = commitment_tree::BatchCache::new();
+        let result = {
+            let mut shardtree = orchard_tree(self.conn.0)?;
+            shardtree.store_mut().attach_batch_cache(cache.clone());
+            callback(&mut shardtree)?
+        };
+        cache
+            .flush(self.conn.0, ORCHARD_TABLES_PREFIX)
+            .map_err(ShardTreeError::Storage)?;
 
         Ok(result)
     }
@@ -4983,8 +5001,17 @@ impl<P: consensus::Parameters, CL, R> WalletCommitmentTrees
             FnMut(&'a mut IronwoodCommitmentTree<&'a rusqlite::Transaction<'a>>) -> Result<A, E>,
         E: From<ShardTreeError<Self::Error>>,
     {
-        let mut shardtree = ironwood_tree(self.conn.0)?;
-        let result = callback(&mut shardtree)?;
+        let _scope = commitment_tree::ActiveScopeGuard::enter(self.conn.0, IRONWOOD_TABLES_PREFIX)
+            .map_err(ShardTreeError::Storage)?;
+        let cache = commitment_tree::BatchCache::new();
+        let result = {
+            let mut shardtree = ironwood_tree(self.conn.0)?;
+            shardtree.store_mut().attach_batch_cache(cache.clone());
+            callback(&mut shardtree)?
+        };
+        cache
+            .flush(self.conn.0, IRONWOOD_TABLES_PREFIX)
+            .map_err(ShardTreeError::Storage)?;
 
         Ok(Some(result))
     }
