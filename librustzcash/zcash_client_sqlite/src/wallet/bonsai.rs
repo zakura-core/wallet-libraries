@@ -97,6 +97,34 @@ fn active_target<P: Parameters>(
 }
 
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// Returns the unprovisioned part of this account's recoverable key window.
+    /// A signer can derive the requested range without holding a database lock.
+    pub fn bonsai_refill_range(
+        &self,
+        account: AccountUuid,
+        pq_activation: Option<BlockHeight>,
+        window: NonZeroU32,
+    ) -> Result<Option<std::ops::Range<PqKeyIndex>>, SqliteClientError> {
+        let conn = self.conn.borrow();
+        active_target(conn, &self.params, pq_activation)?;
+        let id = wallet::get_account_ref(conn, account)?.0;
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bonsai_key_pools WHERE account_id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        let pool = if exists {
+            let (pool, stored_window) = load_pool(conn, id)?;
+            if window != stored_window {
+                return Err(invalid("Bonsai discovery window changed"));
+            }
+            pool
+        } else {
+            PqPoolState::default()
+        };
+        Ok(pool.replenish_request(window))
+    }
+
     /// Saves one contiguous batch of public keys from the paired signer. A successful retry
     /// must supply the same keys and policy. A gap, a changed key or another account's key
     /// rolls the entire batch back.
@@ -247,6 +275,11 @@ mod tests {
         assert_eq!(
             db.issue_bonsai_receiver(account, active).unwrap(),
             IssuedReceiver::RefillRequired
+        );
+        assert_eq!(
+            db.bonsai_refill_range(account, active, policy.window)
+                .unwrap(),
+            Some(index(0)..index(3))
         );
         db.provision_bonsai_keys(account, active, &batch[..1])
             .unwrap();
