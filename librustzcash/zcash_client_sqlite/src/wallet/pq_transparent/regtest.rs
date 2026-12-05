@@ -197,7 +197,10 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
     assert_eq!(info.chain_name, "regtest");
     assert!(info.pq_transparent_support);
     let start = node.height();
-    assert!(start >= 104);
+    assert!(network().is_nu_active(
+        zcash_protocol::consensus::NetworkUpgrade::Nu8,
+        (start + 1).into(),
+    ));
     // Derive a different disposable account fixture on each repeat against this chain.
     let mut seed = vec![42; 32];
     seed[..4].copy_from_slice(&start.to_le_bytes());
