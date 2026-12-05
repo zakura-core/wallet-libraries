@@ -170,13 +170,12 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
     seed[..4].copy_from_slice(&start.to_le_bytes());
     let seed = SecretVec::new(seed);
     let mut signer = SeedPqSigner::new(&seed, NetworkType::Regtest);
-    let window = NonZeroU32::new(4).unwrap();
-    let policy = PqKeyPolicy::first_slice(window);
+    let policy = PqKeyPolicy::first_slice();
     let keys = signer
         .keygen_public(
             zip32::AccountId::ZERO,
             policy,
-            PqKeyIndex::ZERO..PqKeyIndex::new(4).unwrap(),
+            PqKeyIndex::ZERO..PqKeyIndex::new(PQ_KEY_WINDOW).unwrap(),
         )
         .unwrap();
     let birthday = AccountBirthday::from_parts(
@@ -454,7 +453,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
         node.mine(&mut client, &tx, recovered, target).await;
         db.update_chain_tip(target).unwrap();
         let BonsaiSync::Complete(balance) = db
-            .sync_bonsai_account(&mut client, account, window, ACTIVE)
+            .sync_bonsai_account(&mut client, account, ACTIVE)
             .await
             .unwrap()
         else {
@@ -503,7 +502,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
     let mut restored_signer = SeedPqSigner::new(&seed, NetworkType::Regtest);
     loop {
         match restored
-            .sync_bonsai_account(&mut client, account, window, ACTIVE)
+            .sync_bonsai_account(&mut client, account, ACTIVE)
             .await
             .unwrap()
         {
@@ -580,7 +579,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
     .await
     .expect("index must follow the disconnected block");
     let BonsaiSync::Complete(balance) = restored
-        .sync_bonsai_account(&mut client, account, window, ACTIVE)
+        .sync_bonsai_account(&mut client, account, ACTIVE)
         .await
         .unwrap()
     else {
