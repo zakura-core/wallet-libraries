@@ -75,6 +75,7 @@ pub enum PaymentError {
     InvalidAmount,
     InvalidInput,
     InvalidOutput,
+    UnsupportedAddressExpiry,
     InsufficientFunds,
     BonsaiChangeRequired,
     Build,
@@ -82,6 +83,48 @@ pub enum PaymentError {
 }
 
 impl Destination {
+    /// Selects the Bonsai receiver only after the supported shielded receivers have
+    /// been considered. The unified address is decoded for the configured network.
+    /// A plain transparent recipient can also be used for a spend from Bonsai funds.
+    pub fn from_payment_address<P: Parameters>(
+        params: &P,
+        pq_activation: Option<BlockHeight>,
+        target: BlockHeight,
+        encoded: &str,
+    ) -> Result<Option<Self>, PaymentError> {
+        use zcash_address::unified::PqScheme;
+        use zcash_keys::address::Address;
+        check_activation(params.network_type(), pq_activation, target)
+            .map_err(|_| PaymentError::Inactive)?;
+        match Address::decode(params, encoded).ok_or(PaymentError::InvalidOutput)? {
+            Address::Transparent(address) => Ok(Some(Self::Legacy(address))),
+            Address::Unified(address) => {
+                if address.has_orchard() || address.has_sapling() {
+                    return Ok(None);
+                }
+                if address.expiry_height().is_some() || address.expiry_time().is_some() {
+                    return Err(PaymentError::UnsupportedAddressExpiry);
+                }
+                if let Some((_, commitment)) = address
+                    .pq_transparent_receivers()
+                    .iter()
+                    .find(|(scheme, _)| *scheme == PqScheme::Bonsai)
+                {
+                    return Ok(Some(Self::Bonsai(BonsaiReceiver {
+                        commitment: *commitment,
+                    })));
+                }
+                address
+                    .transparent()
+                    .copied()
+                    .map(Self::Legacy)
+                    .map(Some)
+                    .ok_or(PaymentError::InvalidOutput)
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn add<P: Parameters + Clone>(
         &self,
         b: &mut Builder<P, ()>,

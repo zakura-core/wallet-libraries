@@ -267,7 +267,14 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
                 coin: tx.pq_parts().unwrap().outputs()[0],
             });
         }
-        let pq = Destination::Bonsai(receivers[step + 1]);
+        let pq = Destination::from_payment_address(
+            &network(),
+            ACTIVE,
+            target,
+            &receivers[step + 1].address(),
+        )
+        .unwrap()
+        .expect("single Bonsai receiver");
         let p2pkh = Destination::Legacy(legacy);
         let (to, change_to, paid) = if step == 0 {
             (&pq, &p2pkh, 4_000_000)
@@ -315,6 +322,18 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
         } else {
             transactions.as_slice()
         };
+        // Export the disposable PQ-only request and its mined funding transaction when
+        // refreshing the device interoperability fixture.
+        if step == 1
+            && let Some(dir) = std::env::var_os("BONSAI_REGTEST_VECTOR_DIR")
+        {
+            let dir = std::path::PathBuf::from(dir);
+            let mut raw = vec![];
+            funding[0].write(&mut raw).unwrap();
+            std::fs::write(dir.join("funding.bin"), raw).unwrap();
+            std::fs::write(dir.join("request.pczt"), &envelope).unwrap();
+            std::fs::write(dir.join("start-height.txt"), start.to_string()).unwrap();
+        }
         if legacy_input.is_some() {
             signed.sign_legacy(0, &legacy_key, funding).unwrap();
         }
