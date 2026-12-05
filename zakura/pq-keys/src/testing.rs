@@ -29,8 +29,9 @@ pub struct PqKeygenCall {
 }
 
 /// A [`PqSigner`] that returns placeholder bytes and records its calls. It applies the
-/// same request checks as the software signer and fails with the same errors. Rejected
-/// calls are recorded too.
+/// same request checks as the software signer and fails with the same errors, except that
+/// it accepts Mainnet: its placeholder keys come from no seed derivation. Rejected calls are
+/// recorded too.
 pub struct FakePqSigner {
     capabilities: PqSignerCapabilities,
     keygen_calls: Vec<PqKeygenCall>,
@@ -211,9 +212,9 @@ mod tests {
     #[test]
     fn rejects_like_the_seed_signer() {
         let seed = test_seed(1);
-        let mut real = SeedPqSigner::new(&seed, NetworkType::Main);
-        let mut fake = FakePqSigner::new(NetworkType::Main);
-        let mut v2 = origin(NetworkType::Main, 0, 0);
+        let mut real = SeedPqSigner::new(&seed, NetworkType::Test);
+        let mut fake = FakePqSigner::new(NetworkType::Test);
+        let mut v2 = origin(NetworkType::Test, 0, 0);
         v2.policy.derivation_version = 2;
         let bad = [
             PqSignRequest {
@@ -222,7 +223,7 @@ mod tests {
                 ctx: vec![],
             },
             PqSignRequest {
-                origin: origin(NetworkType::Main, 0, 0),
+                origin: origin(NetworkType::Test, 0, 0),
                 message: vec![],
                 ctx: vec![0; 256],
             },

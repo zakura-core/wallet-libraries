@@ -21,6 +21,16 @@
 //!
 //! [`PqPoolState`] is a pure state machine. The wallet backend persists it, and must persist
 //! it before it shows an issued receiver.
+//!
+//! **PROVISIONAL**, with two known limits to fix before a wallet issues receivers from it:
+//!
+//! - The pool does not store W, and every call takes it. A caller must pass the same W
+//!   every time, and a restore must use the largest W the account ever used: a smaller W
+//!   moves the discovery end down, so a restore stops watching indices already issued.
+//! - If every index in the window is issued and the last one receives a payment that later
+//!   leaves the chain before it settles, [`PqPoolState::issue`] returns
+//!   [`PqPoolError::AwaitingSettlement`] until some other payment settles, although the
+//!   earlier issued indices are still unpaid.
 
 use core::num::NonZeroU32;
 use core::ops::Range;
@@ -59,8 +69,9 @@ pub enum PqPoolError {
     },
     /// The range start exceeds its end.
     InvalidRange,
-    /// No unpaid index remains to issue until a payment settles. Every index in the window
-    /// is issued, and the last issued index has received a payment that has not settled.
+    /// The pool issues no index until a payment settles. Every index in the window is
+    /// issued, and the last issued index has received a payment that has not settled.
+    /// Earlier issued indices may still be unpaid: the pool offers only the last one again.
     /// The window moves when [`PqPoolState::record_settled`] records a payment.
     AwaitingSettlement,
     /// No unpaid index remains to issue. The window has reached [`PqKeyIndex::MAX`], every

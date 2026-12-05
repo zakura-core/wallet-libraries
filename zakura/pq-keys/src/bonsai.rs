@@ -1,8 +1,8 @@
 //! Bonsai behind FIPS 205-shaped functions: `keygen_internal(sk_seed, sk_prf, pk_seed)`,
 //! `sign(sk, message, ctx)` and `verify(pk, message, sig, ctx)`.
 //!
-//! Replace the Bonsai calls here once Dev's FIPS 205 API pass on Bonsai lands (pqt-lib
-//! missing info M4). The context layout matches Common's `zcash_transparent::pq::bonsai`
+//! Replace the Bonsai calls here once Bonsai offers FIPS 205-shaped functions itself. The
+//! context layout matches Common's `zcash_transparent::pq::bonsai`
 //! in the v7 transparent bundle.
 
 use zpq_sha2_160::params::N;

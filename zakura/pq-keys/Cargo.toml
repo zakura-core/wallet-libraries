@@ -1,6 +1,6 @@
 [package]
 name = "zakura-pq-keys"
-description = "Experimental post-quantum transparent keys: seed derivation, signer interface and key pool (encoding-independent prototype, unpublished)"
+description = "Unpublished post-quantum transparent keys: seed derivation, signer interface and key pool (encoding-independent prototype)"
 version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true

@@ -10,11 +10,11 @@ use zip32::{
 
 use crate::policy::{DERIVATION_VERSION_1, PqKeyOrigin, network_code};
 
-/// PROVISIONAL: the ZIP 32 registered context string. Undecided (Roman).
+/// PROVISIONAL: the ZIP 32 registered context string. Undecided.
 pub const PROVISIONAL_CONTEXT_STRING: &[u8] = b"Zakura PQ transparent keys PROVISIONAL";
 
 /// PROVISIONAL: the ZIP number in the registered derivation path. A placeholder that no
-/// ZIP uses; the real number is undecided (Roman).
+/// ZIP uses; the real number is undecided.
 pub const PROVISIONAL_ZIP_NUMBER: u16 = 0xFFFF;
 
 /// Bytes of key material per key: three 20-byte Bonsai key-generation inputs.
@@ -65,8 +65,8 @@ impl std::error::Error for DerivationError {}
 ///
 /// # PROVISIONAL
 ///
-/// The derivation path, the context string and the ZIP number are undecided. Roman owns
-/// the decision (pqt-lib missing info M3), and hardware firmware must match it. Keys
+/// The derivation path, the context string and the ZIP number are undecided, and hardware
+/// firmware must match them once they are decided. Keys
 /// derived here are for tests and prototypes only. Do not issue live receivers to them,
 /// because a later change to any of these values makes them unrecoverable from the seed.
 ///

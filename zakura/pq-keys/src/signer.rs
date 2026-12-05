@@ -80,6 +80,10 @@ pub enum PqSignerError {
     BatchTooLarge(usize),
     /// The index range is reversed.
     InvalidRange,
+    /// The software signer refuses Mainnet while the key derivation is PROVISIONAL, so no
+    /// live receiver can come from a key that a later derivation change would make
+    /// unrecoverable from the seed.
+    ProvisionalOnMainnet,
 }
 
 impl core::fmt::Display for PqSignerError {
@@ -93,6 +97,10 @@ impl core::fmt::Display for PqSignerError {
             Self::ContextTooLong(n) => write!(f, "context of {n} bytes exceeds 255"),
             Self::BatchTooLarge(n) => write!(f, "batch of {n} exceeds the signer limit"),
             Self::InvalidRange => write!(f, "index range start exceeds its end"),
+            Self::ProvisionalOnMainnet => write!(
+                f,
+                "the PQ key derivation is provisional, so the software signer refuses Mainnet"
+            ),
         }
     }
 }
@@ -195,6 +203,11 @@ pub(crate) fn check_sign_requests(
 /// The software signer. It derives each key from the seed when needed and drops it, which
 /// zeroizes its secrets, before deriving the next.
 ///
+/// **PROVISIONAL:** it derives keys with [`derive_pq_key_material`], whose path, context
+/// string and ZIP number are undecided. Until they are final, `keygen_public` and `sign`
+/// on Mainnet fail with [`PqSignerError::ProvisionalOnMainnet`]. Testnet and Regtest keys
+/// may become unrecoverable from the seed when the derivation changes.
+///
 /// Key setup dominates its cost: about 512 Bonsai leaves per regular key and 65,536 per
 /// high-volume key, for every `keygen_public` index and every distinct signing key.
 pub struct SeedPqSigner<'a> {
@@ -211,6 +224,14 @@ impl<'a> SeedPqSigner<'a> {
     /// A signer for the keys of `seed` on `network`.
     pub fn new(seed: &'a SecretVec<u8>, network: NetworkType) -> Self {
         Self { seed, network }
+    }
+
+    /// Refuses Mainnet while the derivation is provisional.
+    fn check_network(&self) -> Result<(), PqSignerError> {
+        match self.network {
+            NetworkType::Main => Err(PqSignerError::ProvisionalOnMainnet),
+            NetworkType::Test | NetworkType::Regtest => Ok(()),
+        }
     }
 
     fn key(&self, origin: &PqKeyOrigin) -> Result<bonsai::SigningKey, PqSignerError> {
@@ -242,6 +263,7 @@ impl PqSigner for SeedPqSigner<'_> {
         policy: PqKeyPolicy,
         indices: Range<PqKeyIndex>,
     ) -> Result<Vec<PqPublicKeyRecord>, PqSignerError> {
+        self.check_network()?;
         keygen_origins(&self.capabilities(), account, policy, indices)?
             .into_iter()
             .map(|origin| {
@@ -254,6 +276,7 @@ impl PqSigner for SeedPqSigner<'_> {
     }
 
     fn sign(&mut self, requests: &[PqSignRequest]) -> Result<Vec<PqSignature>, PqSignerError> {
+        self.check_network()?;
         check_sign_requests(&self.capabilities(), requests)?;
         let mut signatures = Vec::with_capacity(requests.len());
         // Consecutive requests for one key reuse it rather than rebuilding it.
@@ -324,7 +347,7 @@ mod tests {
     #[test]
     fn restore_gives_same_public_keys() {
         let seed = test_seed(9);
-        let mut original = SeedPqSigner::new(&seed, NetworkType::Main);
+        let mut original = SeedPqSigner::new(&seed, NetworkType::Test);
         let first = original
             .keygen_public(account(1), policy(), range(0, W))
             .unwrap();
@@ -333,7 +356,7 @@ mod tests {
             .unwrap();
 
         let restored_seed = SecretVec::new(seed_bytes(&seed));
-        let mut restored = SeedPqSigner::new(&restored_seed, NetworkType::Main);
+        let mut restored = SeedPqSigner::new(&restored_seed, NetworkType::Test);
         assert_eq!(
             restored
                 .keygen_public(account(1), policy(), range(0, W + 3))
@@ -343,7 +366,7 @@ mod tests {
         // The largest index derives too, though no `Range` can include it.
         let max = PqKeyOrigin {
             index: PqKeyIndex::MAX,
-            ..first_origin(NetworkType::Main)
+            ..first_origin(NetworkType::Test)
         };
         assert!(derive_pq_key_material(&restored_seed, &max).is_ok());
     }
@@ -404,21 +427,21 @@ mod tests {
     #[test]
     fn rejects_bad_requests_before_signing() {
         let seed = test_seed(5);
-        let mut signer = SeedPqSigner::new(&seed, NetworkType::Main);
+        let mut signer = SeedPqSigner::new(&seed, NetworkType::Test);
         let good = PqSignRequest {
-            origin: origin(NetworkType::Main, 0, 0),
+            origin: origin(NetworkType::Test, 0, 0),
             message: vec![1],
             ctx: vec![],
         };
         let wrong_network = PqSignRequest {
-            origin: origin(NetworkType::Test, 0, 0),
+            origin: origin(NetworkType::Regtest, 0, 0),
             ..good.clone()
         };
         assert_eq!(
             signer.sign(&[good.clone(), wrong_network]),
             Err(PqSignerError::NetworkMismatch {
-                signer: NetworkType::Main,
-                request: NetworkType::Test
+                signer: NetworkType::Test,
+                request: NetworkType::Regtest
             })
         );
         let long_ctx = PqSignRequest {
@@ -447,12 +470,33 @@ mod tests {
         );
     }
 
+    /// While the derivation is provisional, the software signer derives no Mainnet key: it
+    /// returns no public key and signs nothing there.
+    #[test]
+    fn refuses_mainnet_while_provisional() {
+        let seed = test_seed(5);
+        let mut signer = SeedPqSigner::new(&seed, NetworkType::Main);
+        assert_eq!(
+            signer.keygen_public(account(0), policy(), range(0, 1)),
+            Err(PqSignerError::ProvisionalOnMainnet)
+        );
+        let request = PqSignRequest {
+            origin: origin(NetworkType::Main, 0, 0),
+            message: vec![1],
+            ctx: vec![],
+        };
+        assert_eq!(
+            signer.sign(&[request]),
+            Err(PqSignerError::ProvisionalOnMainnet)
+        );
+    }
+
     /// The software signer refuses a range longer than its advertised batch before it
     /// allocates. The full index range would otherwise collect 2^31 − 1 origins.
     #[test]
     fn keygen_refuses_oversized_batch() {
         let seed = test_seed(5);
-        let mut signer = SeedPqSigner::new(&seed, NetworkType::Main);
+        let mut signer = SeedPqSigner::new(&seed, NetworkType::Test);
         let max = SeedPqSigner::MAX_KEYGEN_BATCH;
         assert_eq!(signer.capabilities().max_keygen_batch, Some(max));
         assert!(max.get() >= PROVISIONAL_DEFAULT_WINDOW.get() as usize);
