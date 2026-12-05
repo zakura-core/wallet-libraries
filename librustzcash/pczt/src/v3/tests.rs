@@ -276,3 +276,33 @@ fn preserves_device_script_and_finishes_the_other_legacy_input() {
         Err(Error::InvalidSignature)
     ));
 }
+
+#[test]
+fn nonzero_lock_time_is_refused_from_builder_parts() {
+    let (mut parts, _, _) = two_input_payment();
+    parts.lock_time = 1;
+    assert!(matches!(
+        Pczt::from_parts(parts, Some(12.into()), 12.into()),
+        Err(Error::UnsupportedLockTime)
+    ));
+}
+
+#[test]
+fn wire_lock_time_must_be_absent_or_zero() {
+    let (parts, _, _) = two_input_payment();
+    let request = Pczt::from_parts(parts, Some(12.into()), 12.into()).unwrap();
+    let bytes = request.serialize();
+    let body = &bytes[crate::VERSIONED_HEADER_LEN..];
+    let mut wire: Wire = postcard::from_bytes(body).unwrap();
+    wire.transparent.inputs[0].sequence = Some(0);
+    for lock_time in [None, Some(0), Some(1), Some(500_000_000), Some(u32::MAX)] {
+        wire.global.fallback_lock_time = lock_time;
+        let bytes = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+        let result = Pczt::parse(&bytes, &network(), Some(12.into()), 12.into());
+        if lock_time.unwrap_or(0) == 0 {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(Error::UnsupportedLockTime)));
+        }
+    }
+}

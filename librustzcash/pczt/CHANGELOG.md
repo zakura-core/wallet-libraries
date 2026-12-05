@@ -13,7 +13,7 @@ and this library adheres to Rust's notion of
   transparent-only v7 transactions with Bonsai (post-quantum) inputs and outputs,
   exchanged with Regtest signers. Its roles create, sign, combine and extract
   such a transaction, preserving scripts already finalized by a device. The
-  format is Regtest-only and may change without notice.
+  format requires zero transaction locktime and may change without notice.
 
 ## [0.2.0-alpha.1] - 2026-12-05
 

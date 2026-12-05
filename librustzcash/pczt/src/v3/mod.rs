@@ -29,6 +29,7 @@ pub enum Error {
     WrongNetwork,
     Inactive,
     InvalidVersion,
+    UnsupportedLockTime,
     InvalidEncoding,
     UnsupportedBundle,
     InvalidLegacy,
@@ -58,6 +59,7 @@ pub struct Pczt {
 
 impl Pczt {
     /// Creates a signing envelope from the builder's fixed choice of inputs and outputs.
+    /// This Regtest format requires a zero transaction locktime.
     pub fn from_parts<P: Parameters>(
         parts: PcztParts<P>,
         pq_activation: Option<BlockHeight>,
@@ -96,6 +98,7 @@ impl Pczt {
     }
 
     /// Decodes the Regtest envelope for the configured chain and proposed mining height.
+    /// The fallback locktime must be zero or absent.
     pub fn parse<P: Parameters>(
         bytes: &[u8],
         params: &P,
@@ -157,6 +160,9 @@ impl Pczt {
             || self.global.tx_modifiable != 0
         {
             return Err(Error::InvalidVersion);
+        }
+        if self.global.fallback_lock_time.unwrap_or(0) != 0 {
+            return Err(Error::UnsupportedLockTime);
         }
         if self.global.expiry_height != 0 && self.global.expiry_height < u32::from(target) {
             return Err(Error::Inactive);
