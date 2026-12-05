@@ -4524,6 +4524,7 @@ pub(crate) fn truncate_to_height_internal<P: consensus::Parameters>(
             #[cfg(feature = "transparent-inputs")]
             gap_limits: *gap_limits,
             defer_bulk_nullifier_prune: false,
+            pending_wal_truncate: false,
         };
         match plan_tree_truncation(
             conn,
