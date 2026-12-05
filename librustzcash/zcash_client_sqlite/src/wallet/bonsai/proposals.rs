@@ -2,12 +2,25 @@
 
 use pczt::v3::Pczt;
 use rusqlite::{Connection, params};
-use std::borrow::BorrowMut;
+use std::{
+    borrow::BorrowMut,
+    collections::{BTreeMap, BTreeSet},
+};
+use tonic::transport::Channel;
+use transparent::address::{Script, TransparentAddress};
 use uuid::Uuid;
+use zcash_client_backend::{
+    bonsai::history::check_regtest_index,
+    proto::service::{
+        BlockId, ChainSpec, GetAddressUtxosArg, TxFilter,
+        compact_tx_streamer_client::CompactTxStreamerClient,
+    },
+};
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::{BlockHeight, Parameters};
+use zcash_protocol::{TxId, consensus::BranchId};
 
-use super::{active_target, invalid};
+use super::{active_target, checked_discovery, invalid};
 use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
 
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
@@ -63,28 +76,66 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         })
     }
 
-    /// Returns the saved bytes for a first submission or retry. The caller supplies the
-    /// current node tip immediately before sending. Discovery must have reached that height.
-    pub fn bonsai_payment_for_broadcast(
+    /// Returns signed bytes after checking account discovery and funding against the same
+    /// indexed block. A mined copy of this payment also qualifies for an idempotent retry.
+    pub async fn bonsai_payment_for_broadcast(
         &mut self,
         id: Uuid,
         activation: Option<BlockHeight>,
-        live_tip: BlockHeight,
+        client: &mut CompactTxStreamerClient<Channel>,
     ) -> Result<Vec<u8>, SqliteClientError> {
+        check_regtest_index(client).await.map_err(invalid)?;
+        let tip = client
+            .get_latest_block(ChainSpec {})
+            .await
+            .map_err(invalid)?
+            .into_inner();
+        let (proposal, raw) = self.broadcast_candidate(id, activation, &tip)?;
+        if !proposal.transparent().inputs().is_empty() {
+            verify_legacy_funding(&self.params, client, &tip, &proposal, &raw).await?;
+        }
+        if client
+            .get_latest_block(ChainSpec {})
+            .await
+            .map_err(invalid)?
+            .into_inner()
+            != tip
+        {
+            return Err(invalid("indexed block changed before broadcast"));
+        }
+        // Another wallet handle may have updated the account while the RPCs were in flight.
+        let (_, current) = self.broadcast_candidate(id, activation, &tip)?;
+        Ok(current)
+    }
+
+    fn broadcast_candidate(
+        &mut self,
+        id: Uuid,
+        activation: Option<BlockHeight>,
+        tip: &BlockId,
+    ) -> Result<(Pczt, Vec<u8>), SqliteClientError> {
         self.transactionally(|db| {
             let conn = db.conn.0;
             let (_, target) = active_target(conn, db.params, activation)?;
-            if u32::from(live_tip).checked_add(1) != Some(u32::from(target)) {
-                return Err(invalid(
-                    "wallet and node tips differ before Bonsai broadcast",
-                ));
+            let (account, encoded, raw): (i64, Vec<u8>, Vec<u8>) = conn.query_row(
+                "SELECT account_id,envelope,signed_tx FROM bonsai_proposals
+                 WHERE id=?1 AND signed_tx IS NOT NULL AND (expiry_height=0 OR expiry_height>=?2)",
+                params![id, u32::from(target)], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            )?;
+            checked_discovery(conn, account, target, tip)?;
+            let proposal = Pczt::parse(&encoded, db.params, activation, target)
+                .map_err(|_| invalid("invalid saved Bonsai proposal"))?;
+            let txid = Transaction::read(raw.as_slice(), BranchId::Nu8)?.txid();
+            let mut check = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM bonsai_receipts
+                WHERE account_id=?1 AND txid=?2 AND output_index=?3 AND (spent_by IS NULL OR spent_by=?4))")?;
+            for input in proposal.pq_transparent().inputs() {
+                let available: bool = check.query_row(params![account,input.prevout_txid().as_ref(),
+                    input.prevout_index(),txid.as_ref()], |row| row.get(0))?;
+                if !available {
+                    return Err(invalid("Bonsai payment input is no longer available"));
+                }
             }
-            Ok(conn.query_row(
-                "SELECT signed_tx FROM bonsai_proposals WHERE id=?1 AND signed_tx IS NOT NULL
-                 AND (expiry_height=0 OR expiry_height>=?2)",
-                params![id, u32::from(target)],
-                |row| row.get(0),
-            )?)
+            Ok((proposal, raw))
         })
     }
 
@@ -98,6 +149,78 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             )? == 1)
         })
     }
+}
+
+/// Legacy funding can come from outside the account. Check its outpoints directly on
+/// the same Regtest index used for discovery, including the authorized value and script.
+async fn verify_legacy_funding<P: Parameters>(
+    params: &P,
+    client: &mut CompactTxStreamerClient<Channel>,
+    tip: &BlockId,
+    proposal: &Pczt,
+    raw: &[u8],
+) -> Result<(), SqliteClientError> {
+    let mut addresses = BTreeSet::new();
+    let mut missing = BTreeMap::new();
+    for input in proposal.transparent().inputs() {
+        let addr = TransparentAddress::from_script_pubkey(input.script_pubkey())
+            .ok_or_else(|| invalid("unsupported legacy funding script"))?;
+        addresses.insert(zcash_keys::encoding::encode_transparent_address_p(
+            params, &addr,
+        ));
+        missing.insert(
+            (*input.prevout_txid(), *input.prevout_index()),
+            (
+                input.value().into_u64(),
+                Script::from(input.script_pubkey()).0.0,
+            ),
+        );
+    }
+    let mut utxos = client
+        .get_address_utxos_stream(GetAddressUtxosArg {
+            addresses: addresses.into_iter().collect(),
+            start_height: 0,
+            max_entries: 0,
+        })
+        .await
+        .map_err(invalid)?
+        .into_inner();
+    while let Some(row) = utxos.message().await.map_err(invalid)? {
+        let (Ok(hash), Ok(index)) = (row.txid.try_into(), u32::try_from(row.index)) else {
+            return Err(invalid("invalid indexed outpoint"));
+        };
+        let key = (TxId::from_bytes(hash), index);
+        if let Some((value, script)) = missing.get(&key) {
+            if row.height > tip.height
+                || row.height == 0
+                || row.pq.is_some()
+                || u64::try_from(row.value_zat).ok() != Some(*value)
+                || *script != row.script
+            {
+                return Err(invalid("legacy funding differs from the authorized coin"));
+            }
+            missing.remove(&key);
+        }
+    }
+    if !missing.is_empty() {
+        let id = Transaction::read(raw, BranchId::Nu8)?.txid();
+        let mined = client
+            .get_transaction(TxFilter {
+                hash: id.as_ref().to_vec(),
+                ..Default::default()
+            })
+            .await
+            .map_err(invalid)?
+            .into_inner();
+        if !(1..=tip.height).contains(&mined.height)
+            || Transaction::read(mined.data.as_slice(), BranchId::Nu8)?.txid() != id
+        {
+            return Err(invalid(
+                "legacy funding is unavailable and this payment is not mined",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn reserve(

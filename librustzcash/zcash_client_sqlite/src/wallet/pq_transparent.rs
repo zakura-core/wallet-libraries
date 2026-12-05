@@ -103,6 +103,32 @@ fn load_pool(
     .map_err(invalid)
 }
 
+/// Verify all keys in the account's recoverable range have been checked at this exact block.
+fn checked_discovery(
+    conn: &Connection,
+    id: i64,
+    target: BlockHeight,
+    tip: &zcash_client_backend::proto::service::BlockId,
+) -> Result<PqPoolState, SqliteClientError> {
+    if tip.hash.len() != 32 || tip.height.checked_add(1) != Some(u64::from(u32::from(target))) {
+        return Err(invalid("Bonsai discovery must reach the current tip"));
+    }
+    if wallet::get_block_hash(conn, target - 1)?.is_some_and(|h| h.0.as_slice() != tip.hash) {
+        return Err(invalid("wallet and index disagree on the current block"));
+    }
+    let pool = load_pool(conn, id)?;
+    let stale: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bonsai_keys WHERE account_id=?1
+           AND (scanned_hash IS NOT ?2 OR scanned_height IS NOT ?3))",
+        params![id, &tip.hash, tip.height],
+        |row| row.get(0),
+    )?;
+    if stale || pool.replenish_request().is_some() {
+        return Err(invalid("Bonsai discovery is incomplete"));
+    }
+    Ok(pool)
+}
+
 /// The key indices from `from` up that the chain, as last discovered, shows as paid.
 /// Discovery replaces a key's receipts with what the chain holds, so a payment that left
 /// the chain is no longer listed.
