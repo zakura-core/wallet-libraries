@@ -104,11 +104,11 @@ impl Node {
         &self,
         client: &mut CompactTxStreamerClient<Channel>,
         tx: &Transaction,
+        data: Vec<u8>,
         target: BlockHeight,
     ) {
         assert_eq!(self.height() + 1, u32::from(target));
-        let mut data = vec![];
-        tx.write(&mut data).unwrap();
+
         let sent = client
             .send_transaction(RawTransaction { data, height: 0 })
             .await
@@ -295,6 +295,17 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             quote.change_value
         }
         .into_u64();
+        let cancelled = db
+            .reserve_bonsai_payment(account, ACTIVE, &quote.pczt)
+            .unwrap();
+        assert!(
+            db.reserve_bonsai_payment(account, ACTIVE, &quote.pczt)
+                .is_err()
+        );
+        assert!(db.cancel_bonsai_payment(cancelled).unwrap());
+        let id = db
+            .reserve_bonsai_payment(account, ACTIVE, &quote.pczt)
+            .unwrap();
         let envelope = quote.pczt.serialize();
         let decode = || Pczt::parse(&envelope, &network(), ACTIVE, target).unwrap();
         let mut signed = decode();
@@ -322,6 +333,32 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
                 })
                 .unwrap();
         }
+        assert!(
+            db.store_signed_bonsai_payment(id, ACTIVE, &envelope, funding)
+                .is_err()
+        );
+        let signed_bytes = signed.serialize();
+        assert!(
+            db.store_signed_bonsai_payment(id, ACTIVE, &signed_bytes, &[])
+                .is_err()
+        );
+        db.store_signed_bonsai_payment(id, ACTIVE, &signed_bytes, funding)
+            .unwrap();
+        assert!(!db.cancel_bonsai_payment(id).unwrap());
+        let tip = node.height().into();
+        let retry = db.bonsai_payment_for_broadcast(id, ACTIVE, tip).unwrap();
+        drop(db);
+        db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng()).unwrap();
+        assert!(
+            db.bonsai_payment_for_broadcast(id, ACTIVE, (node.height() + 1).into())
+                .is_err()
+        );
+        assert!(
+            db.bonsai_payment_for_broadcast(id, Some((node.height() + 2).into()), tip)
+                .is_err()
+        );
+        let recovered = db.bonsai_payment_for_broadcast(id, ACTIVE, tip).unwrap();
+        assert_eq!(retry, recovered);
         let tx = decode()
             .combine(signed)
             .unwrap()
@@ -330,7 +367,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             .extract(funding)
             .unwrap();
         eprintln!("pay {paid} fee {} Bonsai output {change}", fee.into_u64());
-        node.mine(&mut client, &tx, target).await;
+        node.mine(&mut client, &tx, recovered, target).await;
         db.update_chain_tip(target).unwrap();
         let BonsaiSync::Complete(balance) = db
             .sync_bonsai_account(&mut client, account, window, ACTIVE)

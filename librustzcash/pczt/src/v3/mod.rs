@@ -213,6 +213,11 @@ impl Pczt {
         (inputs - outputs).ok_or(Error::InvalidAmounts)
     }
 
+    /// The last height at which this proposal can be mined, or zero when unbounded.
+    pub fn expiry_height(&self) -> BlockHeight {
+        self.global.expiry_height.into()
+    }
+
     /// The legacy inputs and outputs, in transaction order, for device review.
     pub fn transparent(&self) -> &legacy::Bundle {
         &self.legacy
@@ -226,6 +231,17 @@ impl Pczt {
     pub fn combine(self, other: Self) -> Result<Self, Error> {
         if postcard::to_allocvec(&self.global).map_err(|_| Error::InvalidEncoding)?
             != postcard::to_allocvec(&other.global).map_err(|_| Error::InvalidEncoding)?
+        {
+            return Err(Error::EffectsMismatch);
+        }
+        // An omitted sequence is final. Adding a different sequence changes the signed
+        // payment even when the generic PCZT combiner can fill in that optional field.
+        if self
+            .legacy
+            .inputs()
+            .iter()
+            .zip(other.legacy.inputs())
+            .any(|(a, b)| a.sequence().unwrap_or(u32::MAX) != b.sequence().unwrap_or(u32::MAX))
         {
             return Err(Error::EffectsMismatch);
         }

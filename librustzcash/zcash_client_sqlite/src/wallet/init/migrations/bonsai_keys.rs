@@ -30,6 +30,8 @@ impl RusqliteMigration for Migration {
         tx.execute_batch(TABLE_BONSAI_KEYS)?;
         tx.execute_batch(TABLE_BONSAI_RECEIPTS)?;
         tx.execute_batch(TABLE_BONSAI_TRANSACTIONS)?;
+        tx.execute_batch(TABLE_BONSAI_PROPOSALS)?;
+        tx.execute_batch(TABLE_BONSAI_RESERVED_INPUTS)?;
         Ok(())
     }
     fn down(&self, _: &rusqlite::Transaction) -> Result<(), Self::Error> {
@@ -83,4 +85,19 @@ const TABLE_BONSAI_TRANSACTIONS: &str = "CREATE TABLE bonsai_transactions (
     raw BLOB NOT NULL,
     PRIMARY KEY(account_id, key_index, txid),
     FOREIGN KEY(account_id, key_index) REFERENCES bonsai_keys(account_id, key_index) ON DELETE CASCADE
+)";
+
+const TABLE_BONSAI_PROPOSALS: &str = "CREATE TABLE bonsai_proposals (
+    id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    expiry_height INTEGER NOT NULL CHECK(expiry_height BETWEEN 0 AND 4294967295),
+    envelope BLOB NOT NULL,
+    signed_tx BLOB
+)";
+
+const TABLE_BONSAI_RESERVED_INPUTS: &str = "CREATE TABLE bonsai_reserved_inputs (
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
+    output_index INTEGER NOT NULL CHECK(output_index BETWEEN 0 AND 4294967295),
+    proposal_id BLOB NOT NULL REFERENCES bonsai_proposals(id) ON DELETE CASCADE,
+    PRIMARY KEY(txid, output_index)
 )";

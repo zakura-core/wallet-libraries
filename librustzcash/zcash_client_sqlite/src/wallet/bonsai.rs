@@ -10,6 +10,7 @@ use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parame
 use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
 
 mod discovery;
+mod proposals;
 pub use discovery::{BonsaiBalance, BonsaiSync};
 
 /// The result of requesting a receive address from the provisioned window.

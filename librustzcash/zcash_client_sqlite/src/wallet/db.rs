@@ -2306,3 +2306,18 @@ pub(super) const TABLE_BONSAI_TRANSACTIONS: &str = "CREATE TABLE bonsai_transact
     PRIMARY KEY(account_id, key_index, txid),
     FOREIGN KEY(account_id, key_index) REFERENCES bonsai_keys(account_id, key_index) ON DELETE CASCADE
 )";
+
+pub(super) const TABLE_BONSAI_PROPOSALS: &str = "CREATE TABLE bonsai_proposals (
+    id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    expiry_height INTEGER NOT NULL CHECK(expiry_height BETWEEN 0 AND 4294967295),
+    envelope BLOB NOT NULL,
+    signed_tx BLOB
+)";
+
+pub(super) const TABLE_BONSAI_RESERVED_INPUTS: &str = "CREATE TABLE bonsai_reserved_inputs (
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
+    output_index INTEGER NOT NULL CHECK(output_index BETWEEN 0 AND 4294967295),
+    proposal_id BLOB NOT NULL REFERENCES bonsai_proposals(id) ON DELETE CASCADE,
+    PRIMARY KEY(txid, output_index)
+)";

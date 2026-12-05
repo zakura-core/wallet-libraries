@@ -249,7 +249,9 @@ mod tests {
         for table in [
             "bonsai_key_pools",
             "bonsai_keys",
+            "bonsai_proposals",
             "bonsai_receipts",
+            "bonsai_reserved_inputs",
             "bonsai_transactions",
             "ironwood_journal_coverage",
             "ironwood_nullifier_scan_blocks",
