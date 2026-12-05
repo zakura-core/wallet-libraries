@@ -14,6 +14,19 @@ ROOT = Path(__file__).resolve().parents[1]
 GITHUB_HOSTS = ("github.com", "www.github.com", "ssh.github.com")
 
 
+def workspace_patch_table():
+    """Use this checkout's tested dependency sources in scratch consumer workspaces."""
+    manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
+    patches = manifest.get("patch", {}).get("crates-io", {})
+    if not patches:
+        return ""
+    lines = ["[patch.crates-io]"]
+    for package, source in patches.items():
+        fields = ", ".join(f"{key} = {json.dumps(value)}" for key, value in source.items())
+        lines.append(f"{package} = {{ {fields} }}")
+    return "\n".join(lines) + "\n"
+
+
 def repository_path(value):
     """Normalize a GitHub repository identity without confusing neighboring hosts."""
     if not value:
@@ -131,7 +144,7 @@ def main():
             consumer = Path(temporary) / kind
             (consumer / "src").mkdir(parents=True)
             (consumer / "Cargo.toml").write_text(
-                f'[package]\nname = "{kind}-boundary-consumer"\nversion = "0.0.0"\nedition = "2024"\n'
+                workspace_patch_table() + f'[package]\nname = "{kind}-boundary-consumer"\nversion = "0.0.0"\nedition = "2024"\n'
                 f'[dependencies]\n{dependency}\n')
             source = ('fn main() { let _ = zakura_pir_protocol::receiver::crypto::RECORD_BYTES; }\n'
                       if kind == "wallet" else "fn main() {}\n")

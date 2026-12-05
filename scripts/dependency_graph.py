@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import tomllib
 
+from dependency_boundary import workspace_patch_table
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -19,7 +21,7 @@ def consumer_graph(directory, dependency, features, *, default_features=True):
     (directory / "src").mkdir(parents=True)
     (directory / "src/lib.rs").write_text("")
     (directory / "Cargo.toml").write_text(
-        f'[package]\nname = "{package}"\nversion = "0.0.0"\nedition = "2024"\n'
+        workspace_patch_table() + f'[package]\nname = "{package}"\nversion = "0.0.0"\nedition = "2024"\n'
         '[workspace]\nresolver = "2"\n[dependencies]\n'
         f'subject = {{ package = {json.dumps(subject)}, path = {json.dumps(str(ROOT / dependency))}, '
         f'features = {json.dumps(features)}, default-features = {json.dumps(default_features)} }}\n'
@@ -53,7 +55,7 @@ def check_previous_endpoint(directory):
     (directory / "src").mkdir(parents=True)
     protocol = ROOT / "zakura/pir-protocol"
     (directory / "Cargo.toml").write_text(
-        '[package]\nname = "previous-endpoint-counterpart"\nversion = "0.0.0"\nedition = "2024"\n'
+        workspace_patch_table() + '[package]\nname = "previous-endpoint-counterpart"\nversion = "0.0.0"\nedition = "2024"\n'
         '[workspace]\nresolver = "2"\n[dependencies]\n'
         f'candidate_protocol = {{ package = "zakura-pir-protocol", path = {json.dumps(str(protocol))}, features = ["http-endpoint"] }}\n'
         'url = "=2.5.8"\n'
@@ -74,7 +76,7 @@ def check_previous_provider(directory, *, emit_fixtures=False):
         'ipir-native-client = { git = "https://github.com/valargroup/ipir-sp", rev = "5ea080a3281a01c5459f585e0a1bbbde50ec2bd2", version = "=0.1.0-rc.1" }\n'
         'hex = "0.4"\nserde_json = "1"\nsha2 = "0.10"\n'
     )
-    (directory / "Cargo.toml").write_text(manifest)
+    (directory / "Cargo.toml").write_text(workspace_patch_table() + manifest)
     files = {
         "main.rs": "scripts/probes/previous_provider.rs",
         "reference_bits.rs": "zakura/pir-client/tests/support/reference_bits.rs",
@@ -112,7 +114,7 @@ def check_bitcoin_oracles(directory):
         ("receiver", "zakura/pir-protocol/tests/receiver/oracles/bitcoin.rs"),
     ):
         manifest += f'\n[[test]]\nname = "{name}"\npath = {json.dumps(str(ROOT / source))}\n'
-    (directory / "Cargo.toml").write_text(manifest)
+    (directory / "Cargo.toml").write_text(workspace_patch_table() + manifest)
     subprocess.run(["cargo", "test", "--quiet", "--manifest-path",
                     str(directory / "Cargo.toml")], check=True)
 
@@ -132,7 +134,7 @@ def check_previous_native(directory):
         dependencies.append(f'{alias} = {{ package = "zakura-pir-{role}", path = {json.dumps(str(path))}{features} }}')
     manifest = ('[package]\nname = "frozen-native-counterpart"\nversion = "0.0.0"\nedition = "2024"\n'
                 '[workspace]\n[profile.test]\nopt-level = 3\n[dependencies]\n')
-    (directory / "Cargo.toml").write_text(manifest + "\n".join(dependencies) + "\n")
+    (directory / "Cargo.toml").write_text(workspace_patch_table() + manifest + "\n".join(dependencies) + "\n")
     (directory / "src/main.rs").write_text((ROOT / "scripts/probes/frozen_pir.rs").read_text())
     subprocess.run(["cargo", "run", "--profile", "test", "--quiet", "--manifest-path",
                     str(directory / "Cargo.toml")], check=True)
