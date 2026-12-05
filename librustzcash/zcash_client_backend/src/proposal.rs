@@ -6,6 +6,7 @@ use std::{
 };
 
 use nonempty::NonEmpty;
+use zcash_keys::address::Address;
 use zcash_primitives::transaction::{TxId, TxVersion};
 use zcash_protocol::{
     PoolType, ShieldedPool,
@@ -77,6 +78,8 @@ pub enum ProposalError {
     /// There was a mismatch between the payments in the proposal's transaction request
     /// and the payment pool selection values.
     PaymentPoolsMismatch,
+    /// The indexed payment specifies an address expiry height or time that the wallet cannot enforce.
+    UnsupportedAddressExpiry(usize),
     /// The proposal tried to spend a change output. Mark the `ChangeValue` as ephemeral if this is intended.
     SpendsChange(StepOutput),
     /// The proposal results in an invalid payment request according to ZIP-321.
@@ -194,6 +197,10 @@ impl Display for ProposalError {
             ProposalError::PaymentPoolsMismatch => write!(
                 f,
                 "The chosen payment pools did not match the payments of the transaction request."
+            ),
+            ProposalError::UnsupportedAddressExpiry(index) => write!(
+                f,
+                "Payment {index} specifies an address expiry. Request a payment address without expiry."
             ),
             ProposalError::SpendsChange(r) => write!(
                 f,
@@ -381,7 +388,9 @@ impl<FeeRuleT, NoteRef> Proposal<FeeRuleT, NoteRef> {
     /// Constructs a validated [`Proposal`] having only a single step from its constituent parts.
     ///
     /// This operation validates the proposal for balance consistency and agreement between
-    /// the `is_shielding` flag and the structure of the proposal.
+    /// the `is_shielding` flag and the structure of the proposal. Each payment must have a
+    /// receiver the wallet can build in its assigned pool. Addresses with an expiry height
+    /// or time are rejected with [`ProposalError::UnsupportedAddressExpiry`].
     ///
     /// Parameters:
     /// * `transaction_request`: The ZIP 321 transaction request describing the payments to be
@@ -641,6 +650,28 @@ pub(crate) fn produces_shielded_bundle(
             .any(|change| matches!(change.output_pool(), PoolType::Shielded(_)))
 }
 
+/// Checks the receiver the wallet would use for this payment, including address-wide
+/// constraints that still apply after the builder extracts an individual receiver.
+pub(crate) fn validate_payment_recipient(
+    payment_index: usize,
+    address: &Address,
+    pool: PoolType,
+) -> Result<(), ProposalError> {
+    if let Address::Unified(ua) = address
+        && (ua.expiry_height().is_some() || ua.expiry_time().is_some())
+    {
+        return Err(ProposalError::UnsupportedAddressExpiry(payment_index));
+    }
+
+    // The wallet address API checks for a buildable receiver. The raw ZIP 316
+    // pool check also accepts PQ receivers for the legacy transparent builder.
+    if address.can_receive_as(pool) {
+        Ok(())
+    } else {
+        Err(ProposalError::PaymentPoolsMismatch)
+    }
+}
+
 impl<NoteRef> Step<NoteRef> {
     /// Constructs a validated [`Step`] from its constituent parts.
     ///
@@ -689,17 +720,12 @@ impl<NoteRef> Step<NoteRef> {
         }
         for (idx, pool) in &payment_pools {
             if let Some(payment) = transaction_request.payments().get(idx) {
-                // Ironwood notes are Orchard-shaped and delivered to the recipient's Orchard
-                // receiver, so an Ironwood-pool payment is valid whenever the recipient can
-                // receive Orchard.
-                let deliverable = payment.recipient_address().can_receive_as(*pool)
-                    || (*pool == PoolType::IRONWOOD
-                        && payment
-                            .recipient_address()
-                            .can_receive_as(PoolType::ORCHARD));
-                if !deliverable {
-                    return Err(ProposalError::PaymentPoolsMismatch);
-                }
+                let address = payment
+                    .recipient_address()
+                    .clone()
+                    .convert()
+                    .map_err(|_| ProposalError::PaymentPoolsMismatch)?;
+                validate_payment_recipient(*idx, &address, *pool)?;
                 if payment.amount().is_none() {
                     return Err(ProposalError::PaymentAmountMissing(*idx));
                 }

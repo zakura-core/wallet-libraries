@@ -56,7 +56,7 @@ use crate::{
     fees::{
         ChangeStrategy, DustOutputPolicy, StandardFeeRule, standard::SingleOutputChangeStrategy,
     },
-    proposal::{Proposal, ProposalError, Step, StepOutputIndex},
+    proposal::{Proposal, ProposalError, Step, StepOutputIndex, validate_payment_recipient},
     wallet::{Note, OvkPolicy, Recipient},
 };
 use sapling::{
@@ -2152,10 +2152,11 @@ where
                 Ok(())
             };
 
-        match recipient_address
+        let address = recipient_address
             .clone()
-            .convert_if_network(params.network_type())?
-        {
+            .convert_if_network(params.network_type())?;
+        validate_payment_recipient(payment_index, &address, *output_pool)?;
+        match address {
             Address::Unified(ua) => match output_pool {
                 #[cfg(not(feature = "orchard"))]
                 PoolType::Shielded(ShieldedPool::Orchard) => {
@@ -2166,22 +2167,24 @@ where
                     // Legacy Orchard payment (pre-NU6.3). Once Ironwood is active, input
                     // selection assigns Orchard-receiver payments the Ironwood output pool
                     // instead, so this arm always builds a plain Orchard output.
-                    let to = *ua.orchard().expect("The mapping between payment pool and receiver is checked in step construction");
+                    let to = *ua.orchard().ok_or(ProposalError::PaymentPoolsMismatch)?;
                     add_orchard_output(&mut builder, &mut orchard_output_meta, to)?;
                 }
                 PoolType::Shielded(ShieldedPool::Sapling) => {
-                    let to = *ua.sapling().expect("The mapping between payment pool and receiver is checked in step construction");
+                    let to = *ua.sapling().ok_or(ProposalError::PaymentPoolsMismatch)?;
                     add_sapling_output(&mut builder, &mut sapling_output_meta, to)?;
                 }
                 PoolType::Transparent => {
-                    let to = *ua.transparent().expect("The mapping between payment pool and receiver is checked in step construction");
+                    let to = *ua
+                        .transparent()
+                        .ok_or(ProposalError::PaymentPoolsMismatch)?;
                     add_transparent_output(&mut builder, &mut transparent_output_meta, to)?;
                 }
                 #[cfg(feature = "orchard")]
                 PoolType::Shielded(ShieldedPool::Ironwood) => {
                     // Ironwood payment (post-NU6.3): delivered to the recipient's Orchard
                     // receiver, but through the Ironwood bundle, a pool distinct from Orchard.
-                    let to = *ua.orchard().expect("The mapping between payment pool and receiver is checked in step construction");
+                    let to = *ua.orchard().ok_or(ProposalError::PaymentPoolsMismatch)?;
                     add_ironwood_output(&mut builder, &mut ironwood_output_meta, to)?;
                 }
                 #[cfg(not(feature = "orchard"))]
