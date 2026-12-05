@@ -2200,7 +2200,9 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
 
     /// Checks that every transparent input of `sent_tx` is admitted by the transparent
     /// authority at its target height. An input created by one of the `earlier` transactions of
-    /// the same batch is local chained evidence, such as the second step of a TEX transfer.
+    /// the same batch is local chained evidence, such as the second step of a TEX transfer: the
+    /// earlier transaction must have that output, and no other transaction of the batch may
+    /// spend an input this one spends.
     /// Refusals are classified as by [`Self::check_transparent_transaction_inputs`].
     fn check_transparent_inputs(
         &self,
@@ -2213,7 +2215,6 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
         if authority == wallet::transparent_ledger::InputAuthority::Public {
             return Ok(());
         }
-        let chained: HashSet<TxId> = earlier.iter().map(|t| t.tx().txid()).collect();
         let mut pending = vec![];
         for txin in sent_tx
             .tx()
@@ -2221,7 +2222,27 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
             .map_or(&[][..], |bundle| &bundle.vin[..])
         {
             let prevout = txin.prevout();
-            if chained.contains(prevout.txid()) {
+            // An output is spent once: another transaction of the batch must not spend it too.
+            if earlier.iter().any(|t| {
+                t.tx()
+                    .transparent_bundle()
+                    .is_some_and(|bundle| bundle.vin.iter().any(|i| i.prevout() == prevout))
+            }) {
+                return Err(wallet::transparent_ledger::refused(
+                    RefusalReason::CompetingSpend,
+                ));
+            }
+            // Chained evidence is the output itself, not only its transaction.
+            if let Some(parent) = earlier.iter().find(|t| t.tx().txid() == *prevout.txid()) {
+                if parent
+                    .tx()
+                    .transparent_bundle()
+                    .is_none_or(|bundle| bundle.vout.get(prevout.n() as usize).is_none())
+                {
+                    return Err(wallet::transparent_ledger::refused(
+                        RefusalReason::ChainedOutputMissing,
+                    ));
+                }
                 continue;
             }
             self.check_transparent_input(conn, &authority, prevout, target, None, &mut pending)?;

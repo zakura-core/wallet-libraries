@@ -3426,33 +3426,151 @@ where
     DbT: WalletWrite + WalletCommitmentTrees,
     <DbT as WalletRead>::AccountId: serde::de::DeserializeOwned,
 {
+    extract_and_store_proposal_steps_from_pczts(
+        wallet_db,
+        params,
+        NonEmpty::singleton(pczt),
+        sapling_vk,
+        #[cfg(feature = "orchard")]
+        orchard_vk,
+    )
+    .map(|txids| txids.head)
+}
+
+/// Finalizes the PCZTs of the steps of one proposal, and persists their transactions to the
+/// wallet database as transactions to be sent, in one
+/// [`WalletWrite::store_transactions_to_be_sent`] call.
+///
+/// This is the PCZT counterpart of what [`create_proposed_transactions`] does for a multi-step
+/// proposal, such as a ZIP 320 transfer to a TEX address. [`create_pczt_from_proposal`] takes one
+/// step, so a wallet that signs externally holds one PCZT per step. A later step spends a
+/// transparent output of an earlier one, and under a private transparent ledger mode that input
+/// is accepted only as chained from an earlier transaction of the same store call; stored one at
+/// a time, the later step is refused.
+///
+/// `pczts` must be the steps in dependency order. They must share a target height and a
+/// funding account, as the steps of one proposal do, and a later step must not expire before
+/// an earlier one; it is not a way to store unrelated transactions together. A prefix of the
+/// steps is accepted, so that a wallet can record the steps it has broadcast when a later one
+/// was not sent.
+///
+/// Every PCZT is checked and extracted before anything is stored, and the store is atomic:
+/// on an error no transaction of the call is stored. The transactions share one creation
+/// time. Returns their transaction IDs in the order given.
+///
+/// See [`extract_and_store_transaction_from_pczt`] for the requirements on each PCZT, the
+/// verifying keys, and the stored effects.
+#[cfg(feature = "pczt")]
+pub fn extract_and_store_proposal_steps_from_pczts<DbT, N>(
+    wallet_db: &mut DbT,
+    params: &impl consensus::Parameters,
+    pczts: NonEmpty<pczt::Pczt>,
+    sapling_vk: Option<(
+        &sapling::circuit::SpendVerifyingKey,
+        &sapling::circuit::OutputVerifyingKey,
+    )>,
+    #[cfg(feature = "orchard")] orchard_vk: Option<&orchard::circuit::VerifyingKey>,
+) -> Result<NonEmpty<TxId>, ExtractErrT<DbT, N>>
+where
+    DbT: WalletWrite + WalletCommitmentTrees,
+    <DbT as WalletRead>::AccountId: serde::de::DeserializeOwned,
+{
     let target = wallet_db
         .chain_height()
         .map_err(Error::DataSource)?
         .ok_or(Error::ScanRequired)?
         + 1;
-    validate_pczt_for_target(params, target, &pczt)?;
-    finalize_and_store_outgoing_pczt(
-        wallet_db,
-        pczt,
-        sapling_vk,
-        #[cfg(feature = "orchard")]
-        orchard_vk,
-    )
+    for pczt in &pczts {
+        validate_pczt_for_target(params, target, pczt)?;
+    }
+    let outgoing = pczts.try_map(|pczt| {
+        extract_outgoing_pczt::<DbT, N>(
+            wallet_db,
+            pczt,
+            sapling_vk,
+            #[cfg(feature = "orchard")]
+            orchard_vk,
+        )
+    })?;
+    // The transparent authority is read at each transaction's target height, and an input is
+    // chained only within one account's transfer.
+    if outgoing.iter().any(|other| {
+        other.target_height != outgoing.head.target_height
+            || other.from_account != outgoing.head.from_account
+    }) {
+        return Err(PcztError::Invalid(
+            "the PCZTs of a proposal's steps must share a target height and a funding account"
+                .into(),
+        )
+        .into());
+    }
+    // A later step spends what an earlier one creates. If it could expire first, the earlier
+    // step may still be mined and leave its output for the transfer unspent.
+    let lasts_through = |outgoing: &OutgoingPczt<_>| {
+        let expiry = outgoing.transaction.expiry_height();
+        if expiry == consensus::H0 {
+            BlockHeight::from_u32(u32::MAX)
+        } else {
+            expiry
+        }
+    };
+    if outgoing
+        .iter()
+        .zip(outgoing.iter().skip(1))
+        .any(|(earlier, later)| lasts_through(later) < lasts_through(earlier))
+    {
+        return Err(PcztError::Invalid(
+            "a later step of a proposal must not expire before an earlier one".into(),
+        )
+        .into());
+    }
+
+    let created = time::OffsetDateTime::now_utc();
+    let transactions = outgoing
+        .iter()
+        .map(|outgoing| {
+            SentTransaction::new(
+                &outgoing.transaction,
+                created,
+                outgoing.target_height,
+                outgoing.from_account,
+                &outgoing.outputs,
+                outgoing.fee_amount,
+                #[cfg(feature = "transparent-inputs")]
+                &outgoing.utxos_spent,
+            )
+        })
+        .collect::<Vec<_>>();
+    wallet_db
+        .store_transactions_to_be_sent(&transactions)
+        .map_err(Error::DataSource)?;
+
+    Ok(outgoing.map(|outgoing| outgoing.transaction.txid()))
 }
 
-/// Finalizes, extracts and stores a PCZT already accepted for sending; see
-/// [`extract_and_store_transaction_from_pczt`] for the stored effects.
+/// A transaction extracted from a PCZT, with what the wallet backend stores about it.
 #[cfg(feature = "pczt")]
-fn finalize_and_store_outgoing_pczt<DbT, N>(
-    wallet_db: &mut DbT,
+struct OutgoingPczt<AccountId> {
+    transaction: Transaction,
+    target_height: TargetHeight,
+    from_account: AccountId,
+    outputs: Vec<SentTransactionOutput<AccountId>>,
+    fee_amount: Zatoshis,
+    #[cfg(feature = "transparent-inputs")]
+    utxos_spent: Vec<OutPoint>,
+}
+
+/// Finalizes and extracts a PCZT already accepted for sending, without storing it.
+#[cfg(feature = "pczt")]
+fn extract_outgoing_pczt<DbT, N>(
+    wallet_db: &DbT,
     pczt: pczt::Pczt,
     sapling_vk: Option<(
         &sapling::circuit::SpendVerifyingKey,
         &sapling::circuit::OutputVerifyingKey,
     )>,
     #[cfg(feature = "orchard")] orchard_vk: Option<&orchard::circuit::VerifyingKey>,
-) -> Result<TxId, ExtractErrT<DbT, N>>
+) -> Result<OutgoingPczt<<DbT as WalletRead>::AccountId>, ExtractErrT<DbT, N>>
 where
     DbT: WalletWrite + WalletCommitmentTrees,
     <DbT as WalletRead>::AccountId: serde::de::DeserializeOwned,
@@ -3923,27 +4041,16 @@ where
         // transaction from the same PCZT.
         .expect("input map was constructed correctly");
 
-    // We don't need the spent UTXOs to be in transaction order.
-    let utxos_spent = utxos_map.into_keys().collect::<Vec<_>>();
-
-    let created = time::OffsetDateTime::now_utc();
-
-    let transactions = vec![SentTransaction::new(
-        &transaction,
-        created,
-        proposal_info.target_height,
-        proposal_info.from_account,
-        &outputs,
+    Ok(OutgoingPczt {
+        transaction,
+        target_height: proposal_info.target_height,
+        from_account: proposal_info.from_account,
+        outputs,
         fee_amount,
+        // We don't need the spent UTXOs to be in transaction order.
         #[cfg(feature = "transparent-inputs")]
-        &utxos_spent,
-    )];
-
-    wallet_db
-        .store_transactions_to_be_sent(&transactions)
-        .map_err(Error::DataSource)?;
-
-    Ok(txid)
+        utxos_spent: utxos_map.into_keys().collect(),
+    })
 }
 
 /// Constructs a transaction that consumes available transparent UTXOs belonging to the specified
