@@ -55,6 +55,9 @@ pub enum PqIssue {
 pub enum PqPoolError {
     /// The saved counters and window could not have been produced by this pool.
     InvalidState,
+    /// The current payment view already shows a receipt for the next fresh index.
+    /// Record that receipt with [`PqPoolState::record_received`] and retry.
+    UnrecordedPayment(PqKeyIndex),
     /// The range starts after the provisioned end, which would leave a gap.
     Gap {
         /// The current provisioned end.
@@ -84,6 +87,13 @@ impl core::fmt::Display for PqPoolError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidState => write!(f, "inconsistent saved PQ key pool state"),
+            Self::UnrecordedPayment(index) => {
+                write!(
+                    f,
+                    "record the payment at PQ key {} before issuing",
+                    index.index()
+                )
+            }
             Self::Gap {
                 provisioned_end,
                 start,
@@ -249,8 +259,9 @@ impl PqPoolState {
     /// Picks the index for the next receiver. See [`PqIssue`].
     ///
     /// `is_paid` says whether the chain, as the wallet sees it now, holds a payment to an
-    /// index. The pool asks only about issued indices in the window, newest first, at most
-    /// W of them. When the window is full and every issued index in it is paid, it returns
+    /// index. Use a consistent payment view through issuance. If the next fresh index
+    /// is already paid, record the receipt and retry. For reuse the pool checks issued
+    /// indices newest first. When the window is full and every issued index in it is paid, it returns
     /// [`PqPoolError::AwaitingSettlement`], or [`PqPoolError::Exhausted`] once the window
     /// has reached [`PqKeyIndex::MAX`], and leaves the state unchanged.
     pub fn issue(
@@ -260,6 +271,9 @@ impl PqPoolState {
         let end = self.discovery_end();
         if self.issued_end < end && self.issued_end < self.provisioned_end {
             let index = self.issued_end;
+            if is_paid(index) {
+                return Err(PqPoolError::UnrecordedPayment(index));
+            }
             self.issued_end = index.saturating_add(1);
             Ok(PqIssue::Fresh(index))
         } else if self.issued_end >= end {
@@ -267,8 +281,7 @@ impl PqPoolState {
             let mut index = end;
             while index > start {
                 index = PqKeyIndex::new(index.index() - 1).expect("below MAX");
-                // An index above `highest_used` has never been paid.
-                if Some(index) > self.highest_used || !is_paid(index) {
+                if !is_paid(index) {
                     return Ok(PqIssue::Reused(index));
                 }
             }
@@ -500,6 +513,28 @@ mod tests {
         pool.record_received(i(1));
         let paid = BTreeSet::from([i(1)]);
         assert_eq!(pool.issue(paid_in(&paid)), Ok(PqIssue::Reused(i(2))));
+    }
+
+    #[test]
+    fn payment_view_ahead_of_pool_prevents_fresh_and_reused_issuance() {
+        let mut pool = PqPoolState::new(w(2));
+        replenish(&mut pool);
+        let before = pool;
+        let mut paid = BTreeSet::from([i(0)]);
+        assert_eq!(
+            pool.issue(paid_in(&paid)),
+            Err(PqPoolError::UnrecordedPayment(i(0)))
+        );
+        assert_eq!(pool, before);
+        pool.record_received(i(0));
+        assert_eq!(pool.issue(paid_in(&paid)), Ok(PqIssue::Fresh(i(1))));
+        paid.insert(i(1));
+        assert_eq!(
+            pool.issue(paid_in(&paid)),
+            Err(PqPoolError::AwaitingSettlement)
+        );
+        paid.remove(&i(0));
+        assert_eq!(pool.issue(paid_in(&paid)), Ok(PqIssue::Reused(i(0))));
     }
 
     /// Every issued index was paid, then the payment to the last left the chain before it
