@@ -66,7 +66,6 @@ if ! git -C "$repo_root" merge --no-edit -X "subtree=$vendored_directory" \
   echo "upstream merge conflicts; resolve them, then run:" >&2
   echo "  python3 scripts/generate-workspace.py \"$repo_root\"" >&2
   echo "  ./scripts/verify-zakura-graph.sh" >&2
-  echo "  ./scripts/verify-wallet-lib-modes.sh" >&2
   # Distinct from other failures so CI can open a draft pull request.
   exit 2
 fi

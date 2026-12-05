@@ -61,7 +61,10 @@ CONFIGS = {
     "pir-integration": (["-p", "zakura-pir-protocol", "-p", "zakura-pir-server-core", "-p", "zakura-pir-publisher", "-p", "zakura-pir-query-server", "-p", "zakura-pir-client"], ["enhance", "status", "transparent", "transparent-inputs", "receiver-wallet", "receiver-crypto", "native", "http-endpoint", "sqlite", "testing", "engine-conformance", "reqwest", "lightwalletd", "cli"]),
 }
 
-VERIFY = ("dependency-boundary", "zakura-graph", "wallet-lib-modes", "vendor-ancestry", "dependency-graph")
+# dependency-boundary, wallet-lib-modes and dependency-graph resolve Common from crates.io
+# in fresh consumer projects, so they are off while `[common_git]` in manifests/sources.toml
+# takes Common from git. Add them back once Common 7 is published.
+VERIFY = ("zakura-graph", "vendor-ancestry")
 
 
 def capture(argv: list[str], **kwargs) -> str:
