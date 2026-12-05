@@ -1,8 +1,9 @@
-//! Single-key Bonsai receivers and verified indexed coins on an activated Regtest chain.
+//! Single-key Bonsai receivers and verified indexed coins after the configured NU8 activation.
 
 /// Receiver history from the configured address index.
+#[cfg(feature = "lightwalletd-tonic-transport")]
 pub mod history;
-/// Transparent-only Regtest payment proposals.
+/// Transparent-only NU8 payment proposals.
 pub mod payment;
 
 use transparent::{
@@ -14,7 +15,7 @@ use zcash_address::unified::{PqScheme, pq_lookup};
 use zcash_keys::address::UnifiedAddress;
 use zcash_primitives::transaction::{Transaction, v7::PqTxOut};
 use zcash_protocol::{
-    consensus::{BlockHeight, NetworkType},
+    consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parameters},
     value::Zatoshis,
 };
 
@@ -23,6 +24,7 @@ use crate::proto::service::GetAddressUtxosReply;
 /// An address issued from a public key provisioned by the account's signer.
 #[derive(Clone, Copy, Debug)]
 pub struct BonsaiReceiver {
+    network: NetworkType,
     commitment: [u8; 32],
 }
 
@@ -37,13 +39,9 @@ pub enum BonsaiError {
     InvalidCoin,
 }
 
-/// Checks the configured Regtest activation at the height where the payment can be mined.
-pub fn check_activation(
-    network: NetworkType,
-    activation: Option<BlockHeight>,
-    target: BlockHeight,
-) -> Result<(), BonsaiError> {
-    if network == NetworkType::Regtest && activation.is_some_and(|height| height <= target) {
+/// Requires NU8 to be active for the proposed mining height on this network.
+pub fn check_activation<P: Parameters>(params: &P, target: BlockHeight) -> Result<(), BonsaiError> {
+    if params.is_nu_active(NetworkUpgrade::Nu8, target) {
         Ok(())
     } else {
         Err(BonsaiError::Inactive)
@@ -52,29 +50,34 @@ pub fn check_activation(
 
 impl BonsaiReceiver {
     /// Constructs a receiver from the single-key commitment stored in an address or output.
-    pub fn from_commitment(commitment: [u8; 32]) -> Self {
-        Self { commitment }
+    pub fn from_commitment(network: NetworkType, commitment: [u8; 32]) -> Self {
+        Self {
+            network,
+            commitment,
+        }
     }
 
     /// Computes the receiver from the standard body of the signer's public key.
-    pub fn from_provisioned_key(
+    pub fn from_provisioned_key<P: Parameters>(
+        params: &P,
         key: &PqPublicKeyRecord,
-        activation: Option<BlockHeight>,
         target: BlockHeight,
     ) -> Result<Self, BonsaiError> {
-        check_activation(key.origin.network, activation, target)?;
-        if key.origin.policy != PqKeyPolicy::first_slice() {
+        check_activation(params, target)?;
+        if key.origin.network != params.network_type()
+            || key.origin.policy != PqKeyPolicy::first_slice()
+        {
             return Err(BonsaiError::KeyPolicy);
         }
         let commitment = single_key::commitment(ParameterSet::Bonsai, &key.public_key)
             .map_err(|_| BonsaiError::KeyPolicy)?;
-        Ok(Self { commitment })
+        Ok(Self::from_commitment(params.network_type(), commitment))
     }
 
     /// The single-receiver Revision 2 payment address for display or indexed lookup.
     pub fn address(&self) -> String {
         UnifiedAddress::from_pq_transparent_receiver(PqScheme::Bonsai, self.commitment, None, None)
-            .to_zcash_address(NetworkType::Regtest)
+            .to_zcash_address(self.network)
             .to_string()
     }
 
@@ -92,7 +95,7 @@ impl BonsaiReceiver {
     ) -> Result<(OutPoint, PqTxOut), BonsaiError> {
         let invalid = BonsaiError::InvalidCoin;
         let claimed = reply.pq.as_ref().ok_or(invalid)?;
-        let lookup = pq_lookup::parse(&reply.address, NetworkType::Regtest).map_err(|_| invalid)?;
+        let lookup = pq_lookup::parse(&reply.address, self.network).map_err(|_| invalid)?;
         if claimed.format != 0
             || claimed.scheme != 1
             || claimed.commitment != self.commitment
@@ -131,11 +134,31 @@ mod tests {
     use zakura_pq_keys::{PqKeyIndex, PqKeyOrigin};
     use zip32::AccountId;
 
+    #[derive(Clone, Copy)]
+    struct Chain(NetworkType, Option<BlockHeight>);
+    impl Parameters for Chain {
+        fn network_type(&self) -> NetworkType {
+            self.0
+        }
+        fn activation_height(&self, upgrade: NetworkUpgrade) -> Option<BlockHeight> {
+            if upgrade == NetworkUpgrade::Nu8 {
+                self.1
+            } else {
+                Some(1.into())
+            }
+        }
+    }
+
     #[test]
     fn keystone_and_software_restore_the_same_receivers() {
         use zakura_pq_keys::{PqSigner, SeedPqSigner};
         let seed = secrecy::SecretVec::new((0..32).collect());
-        let mut signer = SeedPqSigner::new(&seed, NetworkType::Regtest);
+        let mut signer = SeedPqSigner::new(
+            &seed,
+            &Chain(NetworkType::Regtest, Some(104.into())),
+            104.into(),
+        )
+        .unwrap();
         for row in include_str!("bonsai/recovery_vectors.txt")
             .lines()
             .filter(|row| !row.starts_with('#'))
@@ -153,7 +176,12 @@ mod tests {
                 .unwrap();
             let key = &batch[0];
             let height = BlockHeight::from_u32(104);
-            let receiver = BonsaiReceiver::from_provisioned_key(key, Some(height), height).unwrap();
+            let receiver = BonsaiReceiver::from_provisioned_key(
+                &Chain(NetworkType::Regtest, Some(height)),
+                key,
+                height,
+            )
+            .unwrap();
             assert_eq!(hex::encode(key.public_key), fields[2]);
             assert_eq!(hex::encode(receiver.commitment()), fields[3]);
             assert_eq!(receiver.address(), fields[4]);
@@ -177,7 +205,12 @@ mod tests {
             .try_into()
             .unwrap(),
         };
-        let receiver = BonsaiReceiver::from_provisioned_key(&key, Some(height), height).unwrap();
+        let receiver = BonsaiReceiver::from_provisioned_key(
+            &Chain(NetworkType::Regtest, Some(height)),
+            &key,
+            height,
+        )
+        .unwrap();
         assert_eq!(
             hex::encode(receiver.commitment()),
             "28e3c0184c4c19c99ba71f135629cc9be25f4ecd0dc8429265e1c6e6cb70012e"
@@ -200,17 +233,25 @@ mod tests {
                 .commitment(),
             receiver.commitment()
         );
-        assert_eq!(
-            check_activation(NetworkType::Main, Some(height), height),
-            Err(BonsaiError::Inactive)
-        );
-        assert_eq!(
-            check_activation(NetworkType::Regtest, None, height),
-            Err(BonsaiError::Inactive)
-        );
-        assert_eq!(
-            check_activation(NetworkType::Regtest, Some(height), BlockHeight::from_u32(9)),
-            Err(BonsaiError::Inactive)
-        );
+        for network in [NetworkType::Main, NetworkType::Test, NetworkType::Regtest] {
+            let params = Chain(network, Some(height));
+            let mut key = key;
+            key.origin.network = network;
+            assert_eq!(
+                check_activation(&Chain(network, None), height),
+                Err(BonsaiError::Inactive)
+            );
+            assert_eq!(
+                check_activation(&params, 9.into()),
+                Err(BonsaiError::Inactive)
+            );
+            let receiver = BonsaiReceiver::from_provisioned_key(&params, &key, height).unwrap();
+            assert_eq!(
+                pq_lookup::parse(&receiver.address(), network)
+                    .unwrap()
+                    .commitment(),
+                receiver.commitment()
+            );
+        }
     }
 }

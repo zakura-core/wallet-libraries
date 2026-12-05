@@ -10,15 +10,15 @@ and this library adheres to Rust's notion of
 - Bonsai signing requests carry the derivation origins of wallet inputs and fresh change.
 
 ### Added
-- `bonsai`, behind the unpublished `bonsai-regtest` feature: single-key Bonsai
+- `bonsai`, available on networks with active NU8: single-key Bonsai
   (post-quantum transparent) receivers on activated Regtest chains. It turns a
   signer's public keys into receivers, builds and checks payments to and from
   them as v3 PCZTs, and reads their history from a light wallet server.
 - The light wallet protocol carries post-quantum outputs: `LightdInfo` says
   whether the server supports them, and `GetAddressUtxosReply.pq` describes such
   an output. A reply to a legacy-only request that holds one is rejected.
-- With `bonsai-regtest`, the greedy input selector refuses to pay a Bonsai
-  receiver on Regtest with `GreedyInputSelectorError::BonsaiPaymentRequired`;
+- At NU8 activation, the greedy input selector refuses to pay a Bonsai
+  receiver on the configured network with `GreedyInputSelectorError::BonsaiPaymentRequired`;
   such payments go through `bonsai` instead.
 
 ## [0.2.0-alpha.1] - 2026-12-05

@@ -4,7 +4,7 @@ use core::num::NonZeroUsize;
 use core::ops::Range;
 
 use secrecy::SecretVec;
-use zcash_protocol::consensus::NetworkType;
+use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parameters};
 use zip32::AccountId;
 
 use crate::bonsai;
@@ -80,10 +80,8 @@ pub enum PqSignerError {
     BatchTooLarge(usize),
     /// The index range is reversed.
     InvalidRange,
-    /// The software signer refuses Mainnet while the key derivation is PROVISIONAL, so no
-    /// live receiver can come from a key that a later derivation change would make
-    /// unrecoverable from the seed.
-    ProvisionalOnMainnet,
+    /// NU8 is unscheduled or is above the wallet's target height.
+    Nu8Inactive,
 }
 
 impl core::fmt::Display for PqSignerError {
@@ -97,10 +95,7 @@ impl core::fmt::Display for PqSignerError {
             Self::ContextTooLong(n) => write!(f, "context of {n} bytes exceeds 255"),
             Self::BatchTooLarge(n) => write!(f, "batch of {n} exceeds the signer limit"),
             Self::InvalidRange => write!(f, "index range start exceeds its end"),
-            Self::ProvisionalOnMainnet => write!(
-                f,
-                "the PQ key derivation is provisional, so the software signer refuses Mainnet"
-            ),
+            Self::Nu8Inactive => f.write_str("NU8 is inactive at the target height"),
         }
     }
 }
@@ -204,11 +199,10 @@ pub(crate) fn check_sign_requests(
 /// zeroizes its secrets, before deriving the next.
 ///
 /// **PROVISIONAL:** it derives keys with [`derive_pq_key_material`], whose path, context
-/// string and ZIP number are undecided. Until they are final, `keygen_public` and `sign`
-/// on Mainnet fail with [`PqSignerError::ProvisionalOnMainnet`]. Testnet and Regtest keys
-/// may become unrecoverable from the seed when the derivation changes.
+/// string and ZIP number are undecided. A change to the derivation changes the
+/// addresses recovered from a seed. Construct the signer at the wallet's target height.
 ///
-/// Key setup dominates its cost: about 512 Bonsai leaves per regular key and 65,536 per
+////// Key setup dominates its cost: about 512 Bonsai leaves per regular key and 65,536 per
 /// high-volume key, for every `keygen_public` index and every distinct signing key.
 pub struct SeedPqSigner<'a> {
     seed: &'a SecretVec<u8>,
@@ -221,17 +215,19 @@ impl<'a> SeedPqSigner<'a> {
     /// limit bounds what a call allocates before it derives the first key.
     pub const MAX_KEYGEN_BATCH: NonZeroUsize = NonZeroUsize::new(1000).expect("nonzero");
 
-    /// A signer for the keys of `seed` on `network`.
-    pub fn new(seed: &'a SecretVec<u8>, network: NetworkType) -> Self {
-        Self { seed, network }
-    }
-
-    /// Refuses Mainnet while the derivation is provisional.
-    fn check_network(&self) -> Result<(), PqSignerError> {
-        match self.network {
-            NetworkType::Main => Err(PqSignerError::ProvisionalOnMainnet),
-            NetworkType::Test | NetworkType::Regtest => Ok(()),
+    /// Opens a signer for the wallet network when NU8 is active at the supplied height.
+    pub fn new<P: Parameters>(
+        seed: &'a SecretVec<u8>,
+        params: &P,
+        target: BlockHeight,
+    ) -> Result<Self, PqSignerError> {
+        if !params.is_nu_active(NetworkUpgrade::Nu8, target) {
+            return Err(PqSignerError::Nu8Inactive);
         }
+        Ok(Self {
+            seed,
+            network: params.network_type(),
+        })
     }
 
     fn key(&self, origin: &PqKeyOrigin) -> Result<bonsai::SigningKey, PqSignerError> {
@@ -247,20 +243,11 @@ impl PqSigner for SeedPqSigner<'_> {
     type Error = PqSignerError;
 
     fn capabilities(&self) -> PqSignerCapabilities {
-        let (schemes, profiles, derivation_versions) = if self.check_network().is_ok() {
-            (
-                vec![PqScheme::Bonsai],
-                vec![PqProfile::Regular, PqProfile::HighVolume],
-                vec![DERIVATION_VERSION_1],
-            )
-        } else {
-            (vec![], vec![], vec![])
-        };
         PqSignerCapabilities {
             network: self.network,
-            schemes,
-            profiles,
-            derivation_versions,
+            schemes: vec![PqScheme::Bonsai],
+            profiles: vec![PqProfile::Regular, PqProfile::HighVolume],
+            derivation_versions: vec![DERIVATION_VERSION_1],
             max_keygen_batch: Some(Self::MAX_KEYGEN_BATCH),
             max_sign_batch: None,
         }
@@ -272,7 +259,6 @@ impl PqSigner for SeedPqSigner<'_> {
         policy: PqKeyPolicy,
         indices: Range<PqKeyIndex>,
     ) -> Result<Vec<PqPublicKeyRecord>, PqSignerError> {
-        self.check_network()?;
         keygen_origins(&self.capabilities(), account, policy, indices)?
             .into_iter()
             .map(|origin| {
@@ -285,7 +271,6 @@ impl PqSigner for SeedPqSigner<'_> {
     }
 
     fn sign(&mut self, requests: &[PqSignRequest]) -> Result<Vec<PqSignature>, PqSignerError> {
-        self.check_network()?;
         check_sign_requests(&self.capabilities(), requests)?;
         let mut signatures = Vec::with_capacity(requests.len());
         // Consecutive requests for one key reuse it rather than rebuilding it.
@@ -329,7 +314,12 @@ mod tests {
     #[test]
     fn keygen_returns_records_in_order() {
         let seed = test_seed(3);
-        let mut signer = SeedPqSigner::new(&seed, NetworkType::Test);
+        let mut signer = SeedPqSigner::new(
+            &seed,
+            &crate::tests::Scheduled(NetworkType::Test),
+            10.into(),
+        )
+        .unwrap();
         let records = signer
             .keygen_public(account(0), policy(), range(2, 5))
             .unwrap();
@@ -355,7 +345,12 @@ mod tests {
     #[test]
     fn restore_gives_same_public_keys() {
         let seed = test_seed(9);
-        let mut original = SeedPqSigner::new(&seed, NetworkType::Test);
+        let mut original = SeedPqSigner::new(
+            &seed,
+            &crate::tests::Scheduled(NetworkType::Test),
+            10.into(),
+        )
+        .unwrap();
         let first = original
             .keygen_public(account(1), policy(), range(0, W))
             .unwrap();
@@ -364,7 +359,12 @@ mod tests {
             .unwrap();
 
         let restored_seed = SecretVec::new(seed_bytes(&seed));
-        let mut restored = SeedPqSigner::new(&restored_seed, NetworkType::Test);
+        let mut restored = SeedPqSigner::new(
+            &restored_seed,
+            &crate::tests::Scheduled(NetworkType::Test),
+            10.into(),
+        )
+        .unwrap();
         assert_eq!(
             restored
                 .keygen_public(account(1), policy(), range(0, W + 3))
@@ -391,7 +391,12 @@ mod tests {
     #[test]
     fn sign_verify_round_trip_regular() {
         let seed = test_seed(5);
-        let mut signer = SeedPqSigner::new(&seed, NetworkType::Regtest);
+        let mut signer = SeedPqSigner::new(
+            &seed,
+            &crate::tests::Scheduled(NetworkType::Regtest),
+            10.into(),
+        )
+        .unwrap();
         let record = signer
             .keygen_public(account(0), policy(), range(1, 2))
             .unwrap()
@@ -435,7 +440,12 @@ mod tests {
     #[test]
     fn rejects_bad_requests_before_signing() {
         let seed = test_seed(5);
-        let mut signer = SeedPqSigner::new(&seed, NetworkType::Test);
+        let mut signer = SeedPqSigner::new(
+            &seed,
+            &crate::tests::Scheduled(NetworkType::Test),
+            10.into(),
+        )
+        .unwrap();
         let good = PqSignRequest {
             origin: origin(NetworkType::Test, 0, 0),
             message: vec![1],
@@ -478,39 +488,21 @@ mod tests {
         );
     }
 
-    /// While the derivation is provisional, the software signer derives no Mainnet key: it
-    /// returns no public key and signs nothing there.
     #[test]
-    fn refuses_mainnet_while_provisional() {
+    fn signer_uses_each_networks_nu8_height() {
         let seed = test_seed(5);
-        let mut signer = SeedPqSigner::new(&seed, NetworkType::Main);
-        for profile in [PqProfile::Regular, PqProfile::HighVolume] {
-            let policy = PqKeyPolicy {
-                profile,
-                ..policy()
-            };
-            assert!(!signer.capabilities().supports(&policy));
-            for network in [NetworkType::Test, NetworkType::Regtest] {
-                assert!(
-                    SeedPqSigner::new(&seed, network)
-                        .capabilities()
-                        .supports(&policy)
-                );
-            }
+        for network in [NetworkType::Main, NetworkType::Test, NetworkType::Regtest] {
+            let params = crate::tests::Scheduled(network);
+            assert!(matches!(
+                SeedPqSigner::new(&seed, &params, 9.into()),
+                Err(PqSignerError::Nu8Inactive)
+            ));
+            let mut signer = SeedPqSigner::new(&seed, &params, 10.into()).unwrap();
+            let keys = signer
+                .keygen_public(account(0), policy(), range(0, 1))
+                .unwrap();
+            assert_eq!(keys[0].origin.network, network);
         }
-        assert_eq!(
-            signer.keygen_public(account(0), policy(), range(0, 1)),
-            Err(PqSignerError::ProvisionalOnMainnet)
-        );
-        let request = PqSignRequest {
-            origin: origin(NetworkType::Main, 0, 0),
-            message: vec![1],
-            ctx: vec![],
-        };
-        assert_eq!(
-            signer.sign(&[request]),
-            Err(PqSignerError::ProvisionalOnMainnet)
-        );
     }
 
     /// The software signer refuses a range longer than its advertised batch before it
@@ -518,7 +510,12 @@ mod tests {
     #[test]
     fn keygen_refuses_oversized_batch() {
         let seed = test_seed(5);
-        let mut signer = SeedPqSigner::new(&seed, NetworkType::Test);
+        let mut signer = SeedPqSigner::new(
+            &seed,
+            &crate::tests::Scheduled(NetworkType::Test),
+            10.into(),
+        )
+        .unwrap();
         let max = SeedPqSigner::MAX_KEYGEN_BATCH;
         assert_eq!(signer.capabilities().max_keygen_batch, Some(max));
         assert!(max.get() >= PQ_KEY_WINDOW as usize);
@@ -540,7 +537,12 @@ mod tests {
     #[test]
     fn sign_verify_round_trip_high_volume() {
         let seed = test_seed(5);
-        let mut signer = SeedPqSigner::new(&seed, NetworkType::Test);
+        let mut signer = SeedPqSigner::new(
+            &seed,
+            &crate::tests::Scheduled(NetworkType::Test),
+            10.into(),
+        )
+        .unwrap();
         let policy = PqKeyPolicy {
             profile: PqProfile::HighVolume,
             ..policy()

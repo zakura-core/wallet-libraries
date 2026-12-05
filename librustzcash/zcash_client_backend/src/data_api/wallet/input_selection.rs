@@ -357,7 +357,6 @@ pub enum GreedyInputSelectorError {
     /// A unified address did not contain a supported receiver.
     UnsupportedAddress(Box<UnifiedAddress>),
     /// The selected receiver requires a transparent-only Bonsai proposal.
-    #[cfg(feature = "bonsai-regtest")]
     BonsaiPaymentRequired,
     /// Support for transparent-source-only (TEX) addresses requires the transparent-inputs feature.
     UnsupportedTexAddress,
@@ -375,7 +374,6 @@ impl fmt::Display for GreedyInputSelectorError {
                 // don't have network parameters here
                 write!(f, "Unified address contains no supported receivers.")
             }
-            #[cfg(feature = "bonsai-regtest")]
             GreedyInputSelectorError::BonsaiPaymentRequired => {
                 write!(f, "This receiver requires a Bonsai transparent payment.")
             }
@@ -1024,8 +1022,7 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                         continue;
                     }
 
-                    #[cfg(feature = "bonsai-regtest")]
-                    if params.network_type() == consensus::NetworkType::Regtest
+                    if params.is_nu_active(consensus::NetworkUpgrade::Nu8, target_height.into())
                         && addr.has_pq_transparent()
                     {
                         return Err(GreedyInputSelectorError::BonsaiPaymentRequired.into());
@@ -2097,8 +2094,7 @@ where
     let pays_transparent_directly = match &recipient_address {
         Address::Transparent(_) => true,
         Address::Unified(addr) => {
-            #[cfg(feature = "bonsai-regtest")]
-            if params.network_type() == consensus::NetworkType::Regtest
+            if params.is_nu_active(consensus::NetworkUpgrade::Nu8, target_height.into())
                 && addr.has_pq_transparent()
                 && !(addr.has_sapling() || addr.has_orchard())
             {
