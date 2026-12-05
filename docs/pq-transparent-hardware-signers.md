@@ -19,8 +19,10 @@ payment the user has reviewed on its screen. Vizor will support Ledger and Keyst
 - **Vizor signs with Ledger's own Zcash app today.** That is `LedgerHQ/app-zcash`
   (versions 3.9.3 to 3.10.0), over USB on desktop and Bluetooth on macOS, iOS and
   Android. Vizor streams a cut-down PCZT to it in sections, one command per section, and
-  then asks for each signature. The app has no Bonsai support. Vizor's Bonsai branch
-  refuses Ledger accounts with "Ledger cannot derive this wallet's Bonsai addresses".
+  then asks for each signature. The app is public (Apache-2.0) and written in Rust on
+  Ledger's Rust SDK; outside contributions go to its `develop` branch as pull requests.
+  It has no Bonsai support. Vizor's Bonsai branch refuses Ledger accounts with "Ledger
+  cannot derive this wallet's Bonsai addresses".
 - **Keystone has a Regtest firmware branch.** It provisions Bonsai receivers from the
   seed and signs a payment after the user reviews it, but it was built on Bonsai 0.1.0
   and has been tested only through a host-side adapter, not over QR codes.
@@ -92,7 +94,7 @@ payments split, as long shielding does today.
 
 | Part | Repository | Work |
 | --- | --- | --- |
-| Device app | Ledger app (see the first decision) | Key setup with the tag, the streamed review, signing, the seed fingerprint; refuses Mainnet while the derivation is provisional |
+| Device app | A Valargroup fork of `LedgerHQ/app-zcash`, offered upstream (see the first decision) | Key setup with the tag, the streamed review, signing, the seed fingerprint; refuses Mainnet while the derivation is provisional |
 | Signer data in the wallet | wallet-libraries | Store each Ledger key's leaves, sibling nodes and tag beside its public key; accept public keys provisioned outside the software signer |
 | Transport and screens | Vizor | Pairing, provisioning progress, the command plan for signing over USB and Bluetooth; drop the "Ledger Bonsai signing is unavailable" refusal |
 | Proof | wallet-libraries and Vizor | Fund, spend and restore a Ledger account on a live Regtest, like the software signer's test |
@@ -102,9 +104,10 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
 ## Order of work
 
 1. **Device protocol.** Write the command list (pairing, provisioning, review, signing)
-   in the Ledger app's repository, starting from the research app's commands. Settle the
-   first decision before this step.
-2. **Ledger app on Regtest.** Build the app on Bonsai 0.2.0 and the zips#27 derivation,
+   in the fork of Ledger's Zcash app, starting from the research app's commands, and
+   share it with Ledger before building on it.
+2. **Ledger app on Regtest.** Build the fork with Ledger's developer Docker image on
+   Bonsai 0.2.0 and the zips#27 derivation,
    run it in the Speculos emulator in CI, and sideload it on a Nano S Plus and a Flex.
    Prove the keys match the software signer's vectors.
 3. **Wallet storage and provisioning.** Add the signer data in wallet-libraries and the
@@ -121,7 +124,7 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
 
 | # | Question | Recommendation | Why |
 | --- | --- | --- | --- |
-| 1 | Add Bonsai to Ledger's Zcash app, or ship a separate PQ app? | A separate Valargroup app for Regtest now, with the same commands Ledger's app would take; ask Ledger early about adding it to `app-zcash` for Mainnet | The research signer is Rust and uses most of an app's RAM, while `app-zcash` is C and Ledger's to merge. A separate app keeps Regtest work unblocked, and PQ payments don't mix with shielded inputs yet, so users don't need both in one transaction |
+| 1 | Add Bonsai to Ledger's Zcash app, or ship a separate PQ app? | Add it to Ledger's app: build in a Valargroup fork of `LedgerHQ/app-zcash`, sideload the fork for Regtest testing, and open pull requests to its `develop` branch. Talk to Ledger before the first one | Both are Rust, so the research signer's code can move in, and users keep one Zcash app. Testing never waits on Ledger, since the fork builds and sideloads on its own. Merging does: an outside pull request there has waited since September without a review. The risk is memory: the signer needs most of an app's RAM, so measure the fork's peak use before committing to it |
 | 2 | Add the seed-derived tag to the device protocol? | Yes | Without it every key in a payment costs an extra 11 s setup, and checking the change output costs another |
 | 3 | Signing batch limit per payment on Ledger | 8 inputs | About two minutes of signing, well inside Vizor's five-minute operation limit |
 | 4 | Which Ledger devices first? | Nano S Plus and Flex | They are the only two measured. Stax is unmeasured, and Nano X has an older chip and unexplained Bluetooth pauses in Vizor today |
@@ -134,7 +137,8 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
   ZIP 244 does for v5, the device does not need the funding transactions. The Keystone
   branch checks the full funding transactions; confirm which is needed.
 - **Ledger's review.** Users install apps Ledger has reviewed and signed; anything else
-  needs a developer sideload. Ledger's timeline decides when Mainnet support can ship.
+  needs a developer sideload (Nano S Plus, Stax and Flex allow it; Nano X does not).
+  Ledger decides when the pull requests merge and when Mainnet support can ship.
 
 ## What this plan does not build
 
