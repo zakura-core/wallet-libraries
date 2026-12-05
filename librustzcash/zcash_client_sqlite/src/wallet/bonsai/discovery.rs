@@ -124,7 +124,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     conn.execute("INSERT INTO bonsai_receipts(txid,output_index,account_id,key_index,value_zat,mined_height,spent_by) VALUES (?1,?2,?3,?4,?5,?6,?7)",
                         params![point.hash(),point.n(),id,idx,coin.value().into_u64(),u32::from(height),history.spent.get(point).map(|v|v.as_ref())])?;
                     pool.record_received(index);
-                    if tip.height.saturating_sub(u64::from(u32::from(height))) >= super::BONSAI_SETTLEMENT_DEPTH { pool.record_settled(index); }
+                    if super::receipt_is_final(tip.height, height) { pool.record_settled(index); }
                 }
                 store_pool(conn,id,pool)?;
                 conn.execute("UPDATE bonsai_keys SET scanned_hash=?3,scanned_height=?4 WHERE account_id=?1 AND key_index=?2", params![id,idx,&tip.hash,tip.height])?;

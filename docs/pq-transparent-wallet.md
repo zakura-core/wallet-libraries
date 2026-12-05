@@ -94,7 +94,7 @@ flowchart LR
    receiver is paid, retry after settlement or after an unsettled payment disappears.
    At the index limit a dropped payment can still free a receiver for reuse.
 3. **Receive.** Discovery finds a payment to a watched address and records it.
-4. **Settle.** A payment is settled once it is 100 blocks deep. The window then moves
+4. **Settle.** A payment is settled once it has 1,000 descendants. The window then moves
    past it. Only settled payments move the window.
 5. **Spend.** The wallet selects coins, reserves them, takes the next fresh index of the
    same sequence for change, builds the signing request and sends it to the signer. Each
@@ -134,8 +134,8 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 
 | # | Decision | Why | In the code today |
 | --- | --- | --- | --- |
-| 1 | **A payment settles at 100 blocks.** This is a wallet constant, not the node's reorganization limit. | At 1,000 blocks (about 21 hours) a paid address holds its window slot for most of a day. A reorganization deeper than 100 blocks breaks far more than the window. | Done: `PQ_TRANSPARENT_SETTLEMENT_DEPTH` in `zcash_client_sqlite/src/wallet/pq_transparent.rs`. |
-| 2 | **Receiving and change share one key sequence.** No separate change range. | Matches zips#27 (one sequence per profile, no change level), and restore needs no second scan. With 100-block settlement, about W payments with change inside 100 blocks fill the window, which is acceptable for now. Revisit before Testnet users. | Done: change takes a fresh index from the shared pool, and there is no separate change range or table. |
+| 1 | **A payment settles after 1,000 descendants on Regtest.** | A seed restore can rely on the receipt only after Zakura has finalized its block. | Discovery advances the issuance window at Zakura’s maximum reorganization depth. |
+| 2 | **Receiving and change share one key sequence.** No separate change range. | Matches zips#27 (one sequence per profile, no change level), and restore needs no second scan. With 1,000-block settlement, ten payments with change before a receipt settles fill the window, which is acceptable for now. Revisit before Testnet users. | Done: change takes a fresh index from the shared pool, and there is no separate change range or table. |
 | 3 | **This key policy uses a window of 10.** | Seed recovery always scans the same distance ahead. | Issuance and recovery use the same constant. |
 | 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |
 | 5 | **The default receive address is PQ plus Orchard** once the account has Orchard keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. zcash/zips#1518 allows exactly this pair and nothing else beside the PQ receiver. | Not yet: the wallet issues PQ-only addresses (`UnifiedAddress::from_pq_transparent_receiver` in `pq_transparent.rs`), on Regtest only. |
