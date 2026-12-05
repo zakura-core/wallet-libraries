@@ -19,7 +19,10 @@ test-dependencies = ["dep:blake2b_simd"]
 secrecy.workspace = true
 zcash_protocol.workspace = true
 zeroize.workspace = true
+# Keep the workspace account and error types in the public API. The registered
+# derivation implementation in 0.3 can wipe intermediate extended keys on drop.
 zip32.workspace = true
+zip32-kdf = { package = "zip32", version = "0.3", default-features = false, features = ["zeroize"] }
 zpq-sha2-160 = { version = "0.2.0", default-features = false, features = ["sign", "std"] }
 
 # test-dependencies

@@ -4889,6 +4889,7 @@ dependencies = [
  "zakura-protocol",
  "zeroize",
  "zip32 0.2.1",
+ "zip32 0.3.0",
  "zpq-sha2-160",
 ]
 
