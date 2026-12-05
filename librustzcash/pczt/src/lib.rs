@@ -57,6 +57,10 @@ use {
 
 pub mod roles;
 
+/// Transparent-only v7 transactions exchanged with Regtest signers.
+#[cfg(feature = "bonsai-regtest")]
+pub mod v3;
+
 pub mod common;
 pub mod orchard;
 pub mod sapling;

@@ -1,0 +1,236 @@
+//! Compute signing digests and extract against the original funding transactions.
+
+use alloc::vec::Vec;
+use transparent::{
+    address::{Script, TransparentAddress},
+    bundle::{self, MapAuth, TxOut},
+    pczt::Unbound,
+};
+use zcash_primitives::transaction::{
+    Authorization, Authorized, Transaction, TransactionData,
+    builder::PqSigningRequest,
+    sighash::{SignableInput, V7SignatureHashes},
+    v7::{PqTxOut, V7Fields},
+};
+use zcash_protocol::{
+    consensus::{BranchId, NetworkType},
+    value::ZatBalance,
+};
+
+use super::{Error, Pczt};
+
+struct Effects;
+impl Authorization for Effects {
+    type TransparentAuth = bundle::EffectsOnly;
+    type SaplingAuth = sapling::bundle::Authorized;
+    type OrchardAuth = orchard::bundle::Authorized;
+}
+
+struct Bind;
+impl MapAuth<Unbound, bundle::Authorized> for Bind {
+    fn map_script_sig(&self, sig: zcash_script::script::Sig) -> Script {
+        Script::from(&sig)
+    }
+    fn map_authorization(&self, _: Unbound) -> bundle::Authorized {
+        bundle::Authorized
+    }
+}
+
+impl Pczt {
+    fn fields(&self) -> Result<V7Fields, Error> {
+        let balance = ZatBalance::from(self.fee()?);
+        let mut fields = V7Fields::default();
+        fields.value_deltas.transparent = balance;
+        fields.value_deltas.fee = -balance;
+        Ok(fields)
+    }
+
+    fn effects(&self) -> Result<TransactionData<Effects>, Error> {
+        TransactionData::from_parts_v7_with_pq(
+            BranchId::Nu8,
+            self.global.fallback_lock_time.unwrap_or(0),
+            self.global.expiry_height.into(),
+            self.legacy
+                .extract_effects()
+                .map_err(|_| Error::InvalidLegacy)?,
+            None,
+            None,
+            None,
+            self.fields()?,
+            self.pq.extract_effects(),
+        )
+        .map_err(|_| Error::EffectsMismatch)
+    }
+
+    /// Resolves every claimed coin by transaction ID and consensus outpoint index.
+    /// The same funding transaction may supply both kinds of input.
+    pub fn verify_spent_coins(&self, funding: &[Transaction]) -> Result<(), Error> {
+        let lookup = |id| {
+            funding
+                .iter()
+                .find(|tx| tx.txid() == id)
+                .ok_or(Error::EffectsMismatch)
+        };
+        for input in self.legacy.inputs() {
+            let coin = lookup(*input.prevout_txid())?
+                .transparent_bundle()
+                .and_then(|b| b.vout.get(*input.prevout_index() as usize))
+                .ok_or(Error::EffectsMismatch)?;
+            if coin.value() != *input.value()
+                || coin.script_pubkey() != &Script::from(input.script_pubkey())
+            {
+                return Err(Error::EffectsMismatch);
+            }
+        }
+        for input in self.pq.inputs() {
+            let tx = lookup(*input.prevout_txid())?;
+            let index = (input.prevout_index() as usize)
+                .checked_sub(tx.transparent_bundle().map_or(0, |b| b.vout.len()))
+                .ok_or(Error::EffectsMismatch)?;
+            if tx.pq_parts().and_then(|b| b.outputs().get(index)) != Some(input.coin()) {
+                return Err(Error::EffectsMismatch);
+            }
+        }
+        Ok(())
+    }
+
+    /// Signs the selected legacy P2PKH input after resolving all input values and scripts.
+    pub fn sign_legacy(
+        &mut self,
+        index: usize,
+        key: &secp256k1::SecretKey,
+        funding: &[Transaction],
+    ) -> Result<(), Error> {
+        self.verify_spent_coins(funding)?;
+        let tx = self.effects()?;
+        let hashes = V7SignatureHashes::new(&tx).map_err(|_| Error::EffectsMismatch)?;
+        let input = self
+            .legacy
+            .inputs_mut()
+            .get_mut(index)
+            .ok_or(Error::InvalidLegacy)?;
+        let pk = secp256k1::PublicKey::from_secret_key(key);
+        if Script::from(input.script_pubkey())
+            != Script::from(&TransparentAddress::from_pubkey(&pk).script())
+        {
+            return Err(Error::InvalidLegacy);
+        }
+        let digest = input
+            .with_signable_input(index, |i| {
+                hashes.signature_hash(&SignableInput::Transparent(i))
+            })
+            .map_err(|_| Error::EffectsMismatch)?;
+        input
+            .sign(index, |_| *digest.as_ref(), key)
+            .map_err(|_| Error::InvalidSignature)
+    }
+
+    /// Delivers Common's recomputed, network-bound requests to the signer. A signer may
+    /// leave inputs for another signer. The caller reviews outputs and change first.
+    pub fn sign_bonsai<E>(
+        &mut self,
+        funding: &[Transaction],
+        sign: impl FnMut(&PqSigningRequest) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<(), Error> {
+        self.verify_spent_coins(funding)?;
+        let effects = self.effects()?;
+        self.pq
+            .sign(&effects, NetworkType::Regtest, sign)
+            .map_err(|_| Error::InvalidSignature)
+    }
+
+    /// Finishes both input lists. On error the caller can retry from the saved envelope.
+    pub fn finalize(mut self) -> Result<Self, Error> {
+        self.legacy
+            .finalize_spends()
+            .map_err(|_| Error::Unfinalized)?;
+        self.pq.finalize_spends().map_err(|_| Error::Unfinalized)?;
+        Ok(self)
+    }
+
+    /// Extracts the authorized payment and verifies the final scripts of every input
+    /// against its funding transaction, including scripts already finalized by a device.
+    pub fn extract(&self, funding: &[Transaction]) -> Result<Transaction, Error> {
+        self.verify_spent_coins(funding)?;
+        let tx = TransactionData::<Authorized>::from_parts_v7_with_pq(
+            BranchId::Nu8,
+            self.global.fallback_lock_time.unwrap_or(0),
+            self.global.expiry_height.into(),
+            self.legacy
+                .extract()
+                .map_err(|_| Error::Unfinalized)?
+                .map(|bundle| bundle.map_authorization(Bind)),
+            None,
+            None,
+            None,
+            self.fields()?,
+            self.pq.extract().map_err(|_| Error::Unfinalized)?,
+        )
+        .map_err(|_| Error::EffectsMismatch)?
+        .freeze()
+        .map_err(|_| Error::EffectsMismatch)?;
+        let legacy_coins: Vec<TxOut> = self
+            .legacy
+            .inputs()
+            .iter()
+            .map(|i| TxOut::new(*i.value(), Script::from(i.script_pubkey())))
+            .collect();
+        let pq_coins: Vec<PqTxOut> = self.pq.coins();
+        if !pq_coins.is_empty() {
+            let prepared = tx
+                .prepare_pq_inputs(&legacy_coins, &pq_coins)
+                .map_err(|_| Error::InvalidSignature)?;
+            for index in 0..pq_coins.len() {
+                prepared
+                    .verify(&tx, NetworkType::Regtest, index)
+                    .map_err(|_| Error::InvalidSignature)?;
+            }
+        }
+        let effects = self.effects()?;
+        let hashes = V7SignatureHashes::new(&effects).map_err(|_| Error::EffectsMismatch)?;
+        if let Some(bundle) = tx.transparent_bundle() {
+            for (index, input) in bundle.vin.iter().enumerate() {
+                let source = &self.legacy.inputs()[index];
+                let digest = source
+                    .with_signable_input(index, |i| {
+                        hashes.signature_hash(&SignableInput::Transparent(i))
+                    })
+                    .map_err(|_| Error::EffectsMismatch)?;
+                verify_p2pkh(
+                    input.script_sig().0.0.as_slice(),
+                    legacy_coins[index].script_pubkey(),
+                    *digest.as_ref(),
+                )?;
+            }
+        }
+        Ok(tx)
+    }
+}
+
+/// This milestone signs P2PKH inputs with a compressed public key and SIGHASH_ALL.
+fn verify_p2pkh(sig_script: &[u8], prev_script: &Script, digest: [u8; 32]) -> Result<(), Error> {
+    let (&len, rest) = sig_script.split_first().ok_or(Error::InvalidSignature)?;
+    if !(2..=73).contains(&len) {
+        return Err(Error::InvalidSignature);
+    }
+    let (sig, pk) = rest
+        .split_at_checked(usize::from(len))
+        .ok_or(Error::InvalidSignature)?;
+    let Some((&1, der)) = sig.split_last() else {
+        return Err(Error::InvalidSignature);
+    };
+    let Some((&33, key)) = pk.split_first() else {
+        return Err(Error::InvalidSignature);
+    };
+    if key.len() != 33 {
+        return Err(Error::InvalidSignature);
+    }
+    let key = secp256k1::PublicKey::from_slice(key).map_err(|_| Error::InvalidSignature)?;
+    if &Script::from(&TransparentAddress::from_pubkey(&key).script()) != prev_script {
+        return Err(Error::InvalidSignature);
+    }
+    let signature =
+        secp256k1::ecdsa::Signature::from_der(der).map_err(|_| Error::InvalidSignature)?;
+    secp256k1::ecdsa::verify(&signature, secp256k1::Message::from_digest(digest), &key)
+        .map_err(|_| Error::InvalidSignature)
+}

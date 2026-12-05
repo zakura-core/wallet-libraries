@@ -69,6 +69,7 @@ zcash_protocol = { workspace = true, features = ["local-consensus"] }
 zip32.workspace = true
 
 [features]
+bonsai-regtest = ["zcp-builder"]
 default = ["std"]
 std = []
 ## Enables functionality that requires Orchard protocol types.
