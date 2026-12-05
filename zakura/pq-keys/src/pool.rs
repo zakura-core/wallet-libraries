@@ -50,9 +50,11 @@ pub enum PqIssue {
     Empty,
 }
 
-/// A rejected [`PqPoolState::record_provisioned`] or [`PqPoolState::issue`] call.
+/// An error restoring, provisioning, or issuing from a key pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PqPoolError {
+    /// The saved counters and window could not have been produced by this pool.
+    InvalidState,
     /// The range starts after the provisioned end, which would leave a gap.
     Gap {
         /// The current provisioned end.
@@ -81,6 +83,7 @@ pub enum PqPoolError {
 impl core::fmt::Display for PqPoolError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::InvalidState => write!(f, "inconsistent saved PQ key pool state"),
             Self::Gap {
                 provisioned_end,
                 start,
@@ -109,23 +112,24 @@ impl std::error::Error for PqPoolError {}
 
 /// The pool state of one account. [`PqPoolState::new`] is a new or restored account.
 ///
-/// Invariants: `issued_end <= discovery_end()`, `provisioned_end <= discovery_end()` and
-/// `highest_settled <= highest_used`. No field ever decreases. Indices saturate at
+/// Provisioned keys and locally issued receivers stay below the discovery end. Observing
+/// a payment from another seed copy can advance the issued end beyond it.
+/// No field ever decreases. Indices saturate at
 /// [`PqKeyIndex::MAX`], which is therefore never issued. The pool never issues an index
 /// the chain shows as paid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PqPoolState {
     /// The window W: the largest the account has used.
-    pub window: NonZeroU32,
+    window: NonZeroU32,
     /// The highest index that has received a payment, settled or not. A reorganization
     /// that removes an unsettled payment does not lower it.
-    pub highest_used: Option<PqKeyIndex>,
+    highest_used: Option<PqKeyIndex>,
     /// The highest index whose payment has settled. Only this moves the window.
-    pub highest_settled: Option<PqKeyIndex>,
+    highest_settled: Option<PqKeyIndex>,
     /// Every index below this one has been issued or has received a payment.
-    pub issued_end: PqKeyIndex,
+    issued_end: PqKeyIndex,
     /// Every index below this one has a stored public key.
-    pub provisioned_end: PqKeyIndex,
+    provisioned_end: PqKeyIndex,
 }
 
 impl PqPoolState {
@@ -138,6 +142,60 @@ impl PqPoolState {
             issued_end: PqKeyIndex::ZERO,
             provisioned_end: PqKeyIndex::ZERO,
         }
+    }
+
+    /// Loads an account's saved state. Returns [`PqPoolError::InvalidState`] if the
+    /// payment history, issued range, or stored key range contradicts the other fields.
+    pub fn from_parts(
+        window: NonZeroU32,
+        highest_used: Option<PqKeyIndex>,
+        highest_settled: Option<PqKeyIndex>,
+        issued_end: PqKeyIndex,
+        provisioned_end: PqKeyIndex,
+    ) -> Result<Self, PqPoolError> {
+        let pool = Self {
+            window,
+            highest_used,
+            highest_settled,
+            issued_end,
+            provisioned_end,
+        };
+        // A receipt advances the issued end even if the local signer hasn't supplied
+        // those keys yet. Issuing locally can only advance it through stored keys.
+        let received_end = highest_used.map_or(PqKeyIndex::ZERO, |i| i.saturating_add(1));
+        if highest_settled > highest_used
+            || provisioned_end > pool.discovery_end()
+            || issued_end < received_end
+            || issued_end > provisioned_end.max(received_end)
+        {
+            return Err(PqPoolError::InvalidState);
+        }
+        Ok(pool)
+    }
+
+    /// The largest discovery window this account has used.
+    pub fn window(&self) -> NonZeroU32 {
+        self.window
+    }
+
+    /// The highest index ever observed in a payment, including dropped payments.
+    pub fn highest_used(&self) -> Option<PqKeyIndex> {
+        self.highest_used
+    }
+
+    /// The highest index observed in a settled payment.
+    pub fn highest_settled(&self) -> Option<PqKeyIndex> {
+        self.highest_settled
+    }
+
+    /// The exclusive end advanced by issuing receivers or observing payments.
+    pub fn issued_end(&self) -> PqKeyIndex {
+        self.issued_end
+    }
+
+    /// The exclusive end of the contiguous range of locally stored public keys.
+    pub fn provisioned_end(&self) -> PqKeyIndex {
+        self.provisioned_end
     }
 
     /// Raises the window to `window` if that is larger. A smaller window is ignored, since
@@ -312,11 +370,37 @@ mod tests {
             assert_eq!(pool.issue(none_paid), Ok(PqIssue::Fresh(i(n))));
         }
         pool.widen_window(w(2));
-        assert_eq!(pool.window, w(5));
+        assert_eq!(pool.window(), w(5));
         assert_eq!(pool.discovery_end(), i(5));
         pool.widen_window(w(7));
         assert_eq!(pool.discovery_end(), i(7));
         assert_eq!(pool.replenish_request(), Some(i(5)..i(7)));
+    }
+
+    #[test]
+    fn load_checks_saved_counters_and_preserves_receipts_ahead_of_provisioning() {
+        let mut pool = PqPoolState::new(w(3));
+        replenish(&mut pool);
+        pool.record_settled(i(1));
+        pool.record_received(i(7));
+        assert_eq!(
+            PqPoolState::from_parts(
+                pool.window(),
+                pool.highest_used(),
+                pool.highest_settled(),
+                pool.issued_end(),
+                pool.provisioned_end(),
+            ),
+            Ok(pool)
+        );
+        for saved in [
+            PqPoolState::from_parts(w(2), None, None, i(3), i(3)),
+            PqPoolState::from_parts(w(3), None, Some(i(0)), i(1), i(1)),
+            PqPoolState::from_parts(w(3), Some(i(2)), None, i(2), i(3)),
+            PqPoolState::from_parts(w(3), Some(i(0)), None, i(2), i(1)),
+        ] {
+            assert_eq!(saved, Err(PqPoolError::InvalidState));
+        }
     }
 
     /// W = 5: indices 0 and 4 paid, 1–3 unpaid. Discovery covers 4, and the window extends
