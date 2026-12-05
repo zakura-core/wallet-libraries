@@ -16,6 +16,7 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{
     TlsConnector,
+    client::TlsStream,
     rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
 };
 use tor_rtcompat::PreferredRuntime;
@@ -26,12 +27,14 @@ use super::{Client, Error, Timeouts};
 #[cfg(test)]
 mod retry_tests;
 
-// This task-local seam bypasses Tor/TLS opening only in explicitly scoped unit
-// tests. Successful scripts still send real HTTP over an in-memory stream.
+// This task-local seam bypasses Tor opening only in explicitly scoped unit tests.
+// Successful scripts still send real HTTP over an in-memory stream. `Http` skips
+// TLS, and `Tls` runs the real TLS handshake first.
 #[cfg(test)]
 enum ScriptedAttempt {
     Error(Error),
     Http(tokio::io::DuplexStream),
+    Tls(tokio::io::DuplexStream),
     Pending(std::sync::Arc<std::sync::atomic::AtomicBool>),
 }
 
@@ -254,6 +257,7 @@ impl Client {
             let response = one_http_request(
                 &active.inner,
                 &active.timeouts,
+                active.tls_config.as_ref(),
                 url.clone(),
                 &request,
                 body.clone(),
@@ -343,6 +347,7 @@ impl Client {
 async fn one_http_request<B>(
     tor_client: &TorClient<PreferredRuntime>,
     timeouts: &Timeouts,
+    tls_config: Option<&Arc<ClientConfig>>,
     url: Uri,
     request: impl FnOnce(Builder) -> Builder,
     body: B,
@@ -372,6 +377,10 @@ where
                 )
                 .await
             }
+            ScriptedAttempt::Tls(stream) => {
+                let stream = tls_connect(tls_config, host, stream).await?;
+                make_http_request(stream, url, request, body).await
+            }
             ScriptedAttempt::Pending(dropped) => {
                 struct PendingOpen(std::sync::Arc<std::sync::atomic::AtomicBool>);
                 impl Drop for PendingOpen {
@@ -393,23 +402,7 @@ where
     if is_https {
         let stream = with_timeout(timeouts.connect, TimeoutPhase::Connect, async {
             let stream = tor_client.connect((host.as_str(), port)).await?;
-
-            // On apple-darwin targets there's an issue with the native TLS implementation
-            // when used over Tor circuits. We use Rustls instead.
-            //
-            // https://gitlab.torproject.org/tpo/core/arti/-/issues/715
-            let root_store = RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            };
-            let config = ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-            let connector = TlsConnector::from(Arc::new(config));
-            let dnsname = ServerName::try_from(host).expect("Already checked");
-            Ok(connector
-                .connect(dnsname, stream)
-                .await
-                .map_err(HttpError::Tls)?)
+            tls_connect(tls_config, host, stream).await
         })
         .await?;
 
@@ -432,6 +425,34 @@ where
         )
         .await
     }
+}
+
+/// Completes a TLS handshake with `host` over `stream`, using the caller's `config`
+/// if there is one (see [`Client::with_tls_config`]).
+async fn tls_connect<S: AsyncRead + AsyncWrite + Unpin>(
+    config: Option<&Arc<ClientConfig>>,
+    host: String,
+    stream: S,
+) -> Result<TlsStream<S>, Error> {
+    // On apple-darwin targets there's an issue with the native TLS implementation
+    // when used over Tor circuits. We use Rustls instead.
+    //
+    // https://gitlab.torproject.org/tpo/core/arti/-/issues/715
+    let config = config.cloned().unwrap_or_else(|| {
+        let root_store = RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        )
+    });
+    let dnsname = ServerName::try_from(host).expect("Already checked");
+    Ok(TlsConnector::from(config)
+        .connect(dnsname, stream)
+        .await
+        .map_err(HttpError::Tls)?)
 }
 
 async fn make_http_request<B>(

@@ -7,6 +7,13 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+- `tor::Client::with_tls_config` sets the rustls `ClientConfig` its HTTPS
+  requests use over Tor, for example a hybrid-only TLS 1.3 config. The client
+  uses a copy that offers only `http/1.1` over ALPN, with session resumption
+  and early data off. Clients that don't supply one keep the existing default
+  config.
+
 ### Changed
 - Use the Common 7.0.0-alpha.1 dependency family, taken from Common's main branch
   at commit `3f34b0f` until it is published. Consumers sharing Common types must

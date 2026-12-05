@@ -1,7 +1,7 @@
 //! Offline tests of the existing SDK retry loop and actual HTTP dispatch.
 //!
 //! The script selects an IO sentinel with an explicit test filter; it does not
-//! fabricate an Arti DNS error or exercise real Tor/TLS opening. Arti's stable
+//! fabricate an Arti DNS error or exercise real Tor opening. Arti's stable
 //! API cannot construct that positive error without additional test features.
 
 use std::{
@@ -26,6 +26,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     task::JoinHandle,
 };
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::ring};
 use tor_rtcompat::PreferredRuntime;
 
 use super::{ATTEMPT_SCRIPT, AttemptScript, HttpError, Retry, ScriptedAttempt, TimeoutPhase};
@@ -81,6 +82,7 @@ fn client() -> (tempfile::TempDir, Client) {
         Client {
             inner,
             timeouts: Timeouts::default(),
+            tls_config: None,
         },
     )
 }
@@ -318,6 +320,42 @@ async fn http_failures_do_not_start_another_attempt() {
         assert_eq!(script.data_frames.load(Ordering::SeqCst), 0);
         assert_eq!(script.attempts.len(), 1);
     }
+}
+
+/// The caller's TLS config, not the default, opens HTTPS, including on an isolated retry,
+/// and offers only HTTP/1.1.
+#[tokio::test]
+async fn supplied_tls_config_opens_https_after_isolated_retry() {
+    // An ALPN extension listing only `http/1.1`. The default config sends no ALPN.
+    const HTTP1_ONLY_ALPN: &[u8] = b"\x00\x10\x00\x0b\x00\x09\x08http/1.1";
+    let (_directory, client) = client();
+    let mut config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let client = client.with_tls_config(Arc::new(config));
+    let (stream, mut server) = tokio::io::duplex(4096);
+    let script = script([selected_failure("first open"), ScriptedAttempt::Tls(stream)]);
+    // Reads the ClientHello record, then hangs up so the handshake fails.
+    let client_hello = async move {
+        let mut header = [0; 5];
+        server.read_exact(&mut header).await.unwrap();
+        let mut hello = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+        server.read_exact(&mut hello).await.unwrap();
+        hello
+    };
+    let (result, hello) = tokio::join!(post(&client, Arc::clone(&script)), client_hello);
+    assert!(
+        hello
+            .windows(HTTP1_ONLY_ALPN.len())
+            .any(|bytes| bytes == HTTP1_ONLY_ALPN)
+    );
+    assert!(matches!(result, Err(Error::Http(HttpError::Tls(_)))));
+    let script = script.lock().unwrap();
+    assert_eq!(script.clients.len(), 2);
+    assert_eq!(script.data_frames.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
