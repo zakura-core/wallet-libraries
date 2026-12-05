@@ -247,11 +247,20 @@ impl PqSigner for SeedPqSigner<'_> {
     type Error = PqSignerError;
 
     fn capabilities(&self) -> PqSignerCapabilities {
+        let (schemes, profiles, derivation_versions) = if self.check_network().is_ok() {
+            (
+                vec![PqScheme::Bonsai],
+                vec![PqProfile::Regular, PqProfile::HighVolume],
+                vec![DERIVATION_VERSION_1],
+            )
+        } else {
+            (vec![], vec![], vec![])
+        };
         PqSignerCapabilities {
             network: self.network,
-            schemes: vec![PqScheme::Bonsai],
-            profiles: vec![PqProfile::Regular, PqProfile::HighVolume],
-            derivation_versions: vec![DERIVATION_VERSION_1],
+            schemes,
+            profiles,
+            derivation_versions,
             max_keygen_batch: Some(Self::MAX_KEYGEN_BATCH),
             max_sign_batch: None,
         }
@@ -476,6 +485,20 @@ mod tests {
     fn refuses_mainnet_while_provisional() {
         let seed = test_seed(5);
         let mut signer = SeedPqSigner::new(&seed, NetworkType::Main);
+        for profile in [PqProfile::Regular, PqProfile::HighVolume] {
+            let policy = PqKeyPolicy {
+                profile,
+                ..policy()
+            };
+            assert!(!signer.capabilities().supports(&policy));
+            for network in [NetworkType::Test, NetworkType::Regtest] {
+                assert!(
+                    SeedPqSigner::new(&seed, network)
+                        .capabilities()
+                        .supports(&policy)
+                );
+            }
+        }
         assert_eq!(
             signer.keygen_public(account(0), policy(), range(0, 1)),
             Err(PqSignerError::ProvisionalOnMainnet)

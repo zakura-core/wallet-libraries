@@ -39,7 +39,7 @@ pub struct FakePqSigner {
 }
 
 impl FakePqSigner {
-    /// A fake signer on `network` with the software signer's capabilities.
+    /// A fake signer that supports both profiles on every network, including Mainnet.
     pub fn new(network: NetworkType) -> Self {
         Self::with_capabilities(PqSignerCapabilities {
             network,
