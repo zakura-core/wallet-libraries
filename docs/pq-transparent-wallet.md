@@ -174,18 +174,20 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 | 2 | **Receiving and change share one key sequence.** No separate change range. | Matches zips#27 (one sequence per profile, no change level), and restore needs no second scan. With 1,000-block settlement, ten payments with change before a receipt settles fill the window, which is acceptable for now. Revisit before Testnet users. | Done: change takes a fresh index from the shared pool, and there is no separate change range or table. |
 | 3 | **This key policy uses a window of 10.** | Seed recovery always scans the same distance ahead. | Issuance and recovery use the same constant. |
 | 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |
-| 5 | **The default receive address is PQ plus Orchard** once the account has Orchard keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. zcash/zips#1518 allows exactly this pair and nothing else beside the PQ receiver. | Not yet: the wallet issues PQ-only addresses (`UnifiedAddress::from_pq_transparent_receiver` in `pq_transparent.rs`), after NU8 activation. Under review: Orchard takes no deposits since NU6.3 (see [the follow-up plan](pq-transparent-software-wallet-followups.md)). |
+| 5 | **The default receive address is PQ plus Ironwood** once the account has Orchard-protocol keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. Ironwood has no receiver of its own: it uses the Orchard-protocol receiver (typecode `0x03`), and since NU6.3 a sender pays that receiver into Ironwood, because Orchard takes no deposits. zcash/zips#1518 and Common allow exactly this pair beside the PQ receiver. | Not yet: the wallet issues PQ-only addresses (`UnifiedAddress::from_pq_transparent_receiver` in `pq_transparent.rs`), after NU8 activation. |
 
 ## Address shape
 
 A receive address carries the account's next PQ receiver and, when the account has
-Orchard keys, an Orchard receiver. Senders that support both pay Orchard first, since a
-shielded payment is private. No other receiver may appear beside the PQ receiver
-(zcash/zips#1518), so a sender that cannot pay PQ never falls back to an ECDSA address.
+Orchard-protocol keys, an Orchard-protocol receiver. Since NU6.3 a sender pays that receiver
+into Ironwood, since Orchard takes no deposits. Senders that support both pay the shielded
+receiver first, since a shielded payment is private. No other receiver may appear beside
+the PQ receiver (zcash/zips#1518), so a sender that cannot pay PQ never falls back to an
+ECDSA address.
 
-The PQ key index and the Orchard diversifier index are independent (zips#27). Reusing an
-unpaid PQ receiver, as the pool does when the window is full, may pair it with a new
-Orchard diversifier.
+The PQ key index and the Orchard-protocol diversifier index are independent (zips#27).
+Reusing an unpaid PQ receiver, as the pool does when the window is full, may pair it with
+a new diversifier.
 
 ## Watch-only wallets
 
