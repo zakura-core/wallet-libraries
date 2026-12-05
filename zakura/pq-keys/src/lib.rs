@@ -9,9 +9,7 @@
 //! - [`PqPoolState`] decides which key index to issue and how far recovery watches, with one
 //!   window W for both.
 //!
-//! This crate holds no encoding code: no receiver bytes, commitments, script bodies, input
-//! building or fees. Those depend on the output encoding, which Common defines (ZIP 248
-//! bundle type 7 since common#770), and live there.
+//! Common defines the receiver encoding, commitments, scripts, transaction builder and fees.
 //!
 //! This is a prototype. Do not issue live receivers to keys derived by this crate: a change
 //! to the provisional derivation would make them unrecoverable from the seed.

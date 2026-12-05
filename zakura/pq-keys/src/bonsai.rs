@@ -3,7 +3,7 @@
 //!
 //! Replace the Bonsai calls here once Dev's FIPS 205 API pass on Bonsai lands (pqt-lib
 //! missing info M4). The context layout matches Common's `zcash_transparent::pq::bonsai`
-//! at common#770.
+//! in the v7 transparent bundle.
 
 use zpq_sha2_160::params::N;
 
@@ -66,4 +66,17 @@ fn context_message(message: &[u8], ctx: &[u8]) -> Result<Vec<u8>, ContextTooLong
     bytes.extend_from_slice(ctx);
     bytes.extend_from_slice(message);
     Ok(bytes)
+}
+
+#[test]
+fn regular_key_matches_common_bonsai_vector() {
+    // Common #802 takes these public fixtures from the Bonsai 0.2.0 known-answer test.
+    let key = keygen_internal(
+        PqProfile::Regular,
+        include_bytes!("test_vectors/bonsai_ledger.seed"),
+    );
+    assert_eq!(
+        &key.public_key(),
+        include_bytes!("test_vectors/bonsai_ledger.pk")
+    );
 }
