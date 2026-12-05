@@ -104,7 +104,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             };
             let receiver = BonsaiReceiver::from_provisioned_key(&self.params, &key, target)
                 .map_err(|_| Status::data_loss("invalid provisioned key"))?;
-            let history = receiver_history(client, &receiver, BlockHeight::from(birthday)).await?;
+            let history =
+                receiver_history(&self.params, client, &receiver, BlockHeight::from(birthday))
+                    .await?;
             if history.tip != tip {
                 return Err(Status::aborted("chain changed during address discovery"));
             }
