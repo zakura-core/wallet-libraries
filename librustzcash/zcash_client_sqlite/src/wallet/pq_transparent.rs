@@ -635,6 +635,48 @@ mod tests {
         };
         assert_eq!(balance.tip, replacement);
         assert_eq!(balance.value.into_u64(), 75);
+        // Both receipts are in an exhausted window. The larger one needs change;
+        // the smaller one alone pays this invoice and the exact single-input fee.
+        use zcash_client_backend::{
+            bonsai::payment::{Destination, PaymentAmount},
+            proto::service::BlockId,
+        };
+        use zcash_primitives::transaction::fees::zip317::FeeRule;
+        use zcash_protocol::value::Zatoshis;
+        let tip = BlockId {
+            height: 11,
+            hash: vec![7; 32],
+        };
+        db.conn
+            .execute(
+                "UPDATE bonsai_keys SET scanned_height=?1,scanned_hash=?2",
+                params![tip.height, &tip.hash],
+            )
+            .unwrap();
+        let account_id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+        for (index, value) in [(1u8, 4_000_000), (2, 2_000_000)] {
+            db.conn.execute("INSERT INTO bonsai_receipts
+                (txid,output_index,account_id,key_index,value_zat,mined_height) VALUES (?1,0,?2,?3,?4,11)",
+                params![[index;32],account_id,index,value]).unwrap();
+        }
+        let (_, quote) = db
+            .propose_bonsai_spend(
+                account,
+                active,
+                &tip,
+                vec![],
+                &Destination::Legacy(transparent::address::TransparentAddress::PublicKeyHash(
+                    [2; 20],
+                )),
+                PaymentAmount::Exact(Zatoshis::const_from_u64(2_000_000 - 53 * 5_000)),
+                &FeeRule::standard(),
+            )
+            .unwrap();
+        assert_eq!(quote.change_value, Zatoshis::ZERO);
+        let inputs = quote.pczt.pq_transparent().inputs();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].prevout_txid().as_ref(), &[2; 32]);
+
 
         // PQ discovery reached block 12 before the local block scanner ran.
         let rewind = |height| ChainState::empty(BlockHeight::from_u32(height), BlockHash([0; 32]));

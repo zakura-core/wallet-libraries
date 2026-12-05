@@ -163,7 +163,7 @@ async fn verify_legacy_funding<P: Parameters>(
     let mut addresses = BTreeSet::new();
     let mut missing = BTreeMap::new();
     for input in proposal.transparent().inputs() {
-        let addr = TransparentAddress::from_script_pubkey(input.script_pubkey())
+        let addr = TransparentAddress::from_script_from_chain(input.script_pubkey())
             .ok_or_else(|| invalid("unsupported legacy funding script"))?;
         addresses.insert(zcash_keys::encoding::encode_transparent_address_p(
             params, &addr,
