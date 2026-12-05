@@ -17,6 +17,8 @@ mod add_transparent_value_index;
 mod add_utxo_account;
 mod addresses_account_scope_child_index;
 mod addresses_table;
+mod bonsai_change;
+mod bonsai_keys;
 mod drop_zip318_pool_migration;
 mod ensure_default_transparent_address;
 mod ensure_orchard_ua_receiver;
@@ -145,6 +147,7 @@ pub mod ids {
         add_utxo_account::MIGRATION_ID as ADD_UTXO_ACCOUNT,
         addresses_account_scope_child_index::MIGRATION_ID as ADDRESSES_ACCOUNT_SCOPE_CHILD_INDEX,
         addresses_table::MIGRATION_ID as ADDRESSES_TABLE,
+        bonsai_change::MIGRATION_ID as BONSAI_CHANGE, bonsai_keys::MIGRATION_ID as BONSAI_KEYS,
         drop_zip318_pool_migration::MIGRATION_ID as DROP_ZIP318_POOL_MIGRATION,
         ensure_default_transparent_address::MIGRATION_ID as ENSURE_DEFAULT_TRANSPARENT_ADDRESS,
         ensure_orchard_ua_receiver::MIGRATION_ID as ENSURE_ORCHARD_UA_RECEIVER,
@@ -427,6 +430,8 @@ pub(super) fn all_migrations<
         Box::new(transparent_spend_map_prevout_index::Migration),
         Box::new(transactions_mined_height_index::Migration),
         Box::new(addresses_account_scope_child_index::Migration),
+        Box::new(bonsai_keys::Migration),
+        Box::new(bonsai_change::Migration),
         Box::new(orchard_ironwood_migration_tables::Migration),
         Box::new(tree_retained_checkpoints::Migration),
         Box::new(note_locking::Migration),
@@ -713,7 +718,7 @@ pub(crate) fn forget_txid_enhancement(conn: &rusqlite::Connection) {
 }
 
 /// Leaf migrations as of the current repository state.
-pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[addresses_account_scope_child_index::MIGRATION_ID];
+pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[bonsai_change::MIGRATION_ID];
 
 pub(super) fn verify_network_compatibility<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
@@ -739,7 +744,7 @@ pub(super) fn verify_network_compatibility<P: consensus::Parameters>(
         let mut rows = fvks_stmt.query([])?;
         while let Some(row) = rows.next()? {
             let ufvk_str = row.get::<_, String>(0)?;
-            let (network, _) = Ufvk::decode(&ufvk_str).map_err(|e| {
+            let (network, _, _) = Ufvk::decode(&ufvk_str).map_err(|e| {
                 WalletMigrationError::CorruptedData(format!("Unable to parse UFVK: {e}"))
             })?;
 
@@ -823,6 +828,8 @@ pub(crate) mod tests {
             ids::ADD_UTXO_ACCOUNT,
             ids::ADDRESSES_ACCOUNT_SCOPE_CHILD_INDEX,
             ids::ADDRESSES_TABLE,
+            ids::BONSAI_KEYS,
+            ids::BONSAI_CHANGE,
             ids::DROP_ZIP318_POOL_MIGRATION,
             ids::ENSURE_DEFAULT_TRANSPARENT_ADDRESS,
             ids::ENSURE_ORCHARD_UA_RECEIVER,

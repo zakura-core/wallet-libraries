@@ -203,8 +203,8 @@ mod tests {
                     ":has_spend_key": HAS_SPEND_KEY,
                     ":seed_fingerprint": &SEED_FINGERPRINT[..],
                     ":account_index": ZIP32_ACCOUNT_INDEX,
-                    ":ufvk": ufvk.encode(&NETWORK),
-                    ":uivk": ufvk.to_unified_incoming_viewing_key().encode(&NETWORK),
+                    ":ufvk": ufvk.encode_revision(&NETWORK, zcash_address::unified::Revision::R0).unwrap(),
+                    ":uivk": ufvk.to_unified_incoming_viewing_key().encode_revision(&NETWORK, zcash_address::unified::Revision::R0).unwrap(),
                     ":birthday_height": BIRTHDAY_HEIGHT,
                 ],
             )

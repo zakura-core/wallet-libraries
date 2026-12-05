@@ -167,8 +167,11 @@ mod tests {
                     .unwrap();
             let ufvk = usk.to_unified_full_viewing_key();
             (
-                ufvk.encode(&network),
-                ufvk.to_unified_incoming_viewing_key().encode(&network),
+                ufvk.encode_revision(&network, zcash_address::unified::Revision::R0)
+                    .unwrap(),
+                ufvk.to_unified_incoming_viewing_key()
+                    .encode_revision(&network, zcash_address::unified::Revision::R0)
+                    .unwrap(),
             )
         };
         let (derived_ufvk, derived_uivk) = ufvk(0xab);
@@ -244,6 +247,12 @@ mod tests {
         // journal for a wallet that has scanned nothing since. Discovery replaced the empty
         // restore sweep and retention tables, unless an interrupted upgrade stopped before it.
         for table in [
+            "bonsai_key_pools",
+            "bonsai_keys",
+            "bonsai_proposals",
+            "bonsai_receipts",
+            "bonsai_reserved_inputs",
+            "bonsai_transactions",
             "ironwood_journal_coverage",
             "ironwood_nullifier_scan_blocks",
             "ironwood_one_time_disputed_receipts",

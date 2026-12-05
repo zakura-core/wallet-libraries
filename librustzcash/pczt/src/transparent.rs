@@ -390,6 +390,10 @@ impl Bundle {
     }
 
     pub(crate) fn serialize_from(bundle: transparent::pczt::Bundle) -> Self {
+        Self::serialize_ref(&bundle)
+    }
+
+    pub(crate) fn serialize_ref(bundle: &transparent::pczt::Bundle) -> Self {
         let inputs = bundle
             .inputs()
             .iter()

@@ -28,6 +28,8 @@ import tomllib
 import io
 import uuid
 
+from dependency_boundary import workspace_patch_table
+
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "librustzcash/zcash_client_backend/tests/fixtures/ironwood-fee-expiry.hex"
 # The last revision before the unconditional migrations below.
@@ -138,6 +140,8 @@ def consumer(root, version):
         manifest += 'pczt = { package = "zakura-pczt", version = "=0.1.0-rc4", features = ["io-finalizer"] }\n'
     elif version in COMMON:
         manifest += f'pczt = {{ package = "zakura-pczt", version = "={COMMON[version][1]}", features = ["io-finalizer"] }}\n'
+    if version == "current":
+        manifest = workspace_patch_table() + manifest
     (dest / "Cargo.toml").write_text(manifest)
     # Retain the writer's locked common dependency versions instead of floating to a
     # newer minor release. Cargo adjusts only the legacy families absent from this lockfile.

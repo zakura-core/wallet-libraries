@@ -1578,6 +1578,7 @@ mod nu7_expiry_tests {
         let mut st = TestBuilder::new()
             .with_network(zcash_protocol::local_consensus::LocalNetwork {
                 nu7: Some(BlockHeight::from_u32(100_010)),
+                nu7_1: None,
                 ..TestBuilder::DEFAULT_NETWORK
             })
             .with_data_store_factory(TestDbFactory::default())

@@ -27,7 +27,7 @@ vendored_directory = "librustzcash"
 vendor_branch = "vendor/librustzcash"
 upstream_manifest = "librustzcash/upstream-workspace.toml"
 # `zakura/` members are added here as they are written.
-extra_members = ["zakura/pir-protocol", "zakura/pir-server-core", "zakura/pir-publisher", "zakura/pir-query-server", "zakura/pir-client", "zakura/filters", "wallet-lib", "zakura/one-time-ivk", "zakura/near-intents", "zakura/one-time-ivk-scenarios", "zakura/transaction-wire", "zakura/service-config", "zakura/pir-config"]
+extra_members = ["zakura/pir-protocol", "zakura/pir-server-core", "zakura/pir-publisher", "zakura/pir-query-server", "zakura/pir-client", "zakura/filters", "wallet-lib", "zakura/one-time-ivk", "zakura/near-intents", "zakura/one-time-ivk-scenarios", "zakura/transaction-wire", "zakura/service-config", "zakura/pir-config", "zakura/pq-keys"]
 # The backend selector. Named separately because the verification scripts have
 # to build it one backend at a time, unlike every other member.
 facade = "wallet-lib"
@@ -81,22 +81,22 @@ version = "0.1.0-rc9.8"
 # The upstream dependency key is kept, so crate sources continue to say
 # `orchard::` and `zcash_primitives::` while resolving to the forks.
 [rewire]
-bellman = { package = "zakura-bellman", version = "5.4.0" }
-bls12_381 = { package = "zakura-bls12-381", version = "5.4.0" }
-jubjub = { package = "zakura-jubjub", version = "5.4.0" }
-zcash_address = { package = "zakura-address", version = "5.4.0" }
-zcash_protocol = { package = "zakura-protocol", version = "5.4.0" }
-transparent = { package = "zakura-transparent", version = "5.4.0" }
-zcash_script = { package = "zakura-zcash-script", version = "0.0.1" }
-zip321 = { package = "zakura-zip321", version = "5.4.0" }
-zcash_note_encryption = { package = "zakura-note-encryption", version = "5.4.0" }
-zcash_primitives = { package = "zakura-primitives", version = "5.4.0" }
-zcash_keys = { package = "zakura-keys", version = "5.4.0" }
-zcash_proofs = { package = "zakura-proofs", version = "5.4.0" }
-orchard = { features = ["backend-halo2"], package = "zakura-orchard", version = "5.4.0" }
-sapling = { package = "zakura-sapling-crypto", version = "5.4.0" }
-redjubjub = { package = "zakura-redjubjub", version = "5.4.0" }
-pasta_curves = { package = "zakura-pasta-curves", version = "5.4.0" }
+bellman = { package = "zakura-bellman", version = "6.0.0-rc.1" }
+bls12_381 = { package = "zakura-bls12-381", version = "6.0.0-rc.1" }
+jubjub = { package = "zakura-jubjub", version = "6.0.0-rc.1" }
+zcash_address = { package = "zakura-address", version = "6.0.0-rc.1" }
+zcash_protocol = { package = "zakura-protocol", version = "6.0.0-rc.1" }
+transparent = { package = "zakura-transparent", version = "6.0.0-rc.1" }
+zcash_script = { package = "zakura-zcash-script", version = "0.0.3-rc.1" }
+zip321 = { package = "zakura-zip321", version = "6.0.0-rc.1" }
+zcash_note_encryption = { package = "zakura-note-encryption", version = "6.0.0-rc.1" }
+zcash_primitives = { package = "zakura-primitives", version = "6.0.0-rc.1" }
+zcash_keys = { package = "zakura-keys", version = "6.0.0-rc.1" }
+zcash_proofs = { package = "zakura-proofs", version = "6.0.0-rc.1" }
+orchard = { features = ["backend-halo2"], package = "zakura-orchard", version = "6.0.0-rc.1" }
+sapling = { package = "zakura-sapling-crypto", version = "6.0.0-rc.1" }
+redjubjub = { package = "zakura-redjubjub", version = "6.0.0-rc.1" }
+pasta_curves = { package = "zakura-pasta-curves", version = "6.0.0-rc.1" }
 shardtree = { package = "zcashlabs-shardtree", version = "0.7.2" }
 # Scan workers use sync and async channels, not Flume's selector.
 flume = { version = "0.11", default-features = false, features = ["async"] }
@@ -227,4 +227,43 @@ forbidden = [
   "bls12_381",
   "jubjub",
   "pairing",
+]
+
+# Regtest integration of Common’s receiver and external signing branches.
+[common_regtest]
+git = "https://github.com/zakura-core/common.git"
+rev = "b1904be7e9933d69cbb2a5744f5190d16bbb7fe7"
+packages = [
+    "zakura-address",
+    "zakura-bellman",
+    "zakura-bento",
+    "zakura-bento-core",
+    "zakura-bento-macros",
+    "zakura-bls12-381",
+    "zakura-equihash",
+    "zakura-halo2-gadgets",
+    "zakura-halo2-poseidon",
+    "zakura-halo2-proofs",
+    "zakura-jubjub",
+    "zakura-keys",
+    "zakura-note-encryption",
+    "zakura-orchard",
+    "zakura-orchard-legacy",
+    "zakura-pairing",
+    "zakura-pasta-curves",
+    "zakura-primitives",
+    "zakura-proofs",
+    "zakura-protocol",
+    "zakura-reddsa",
+    "zakura-redjubjub",
+    "zakura-sapling-crypto",
+    "zakura-sensei",
+    "zakura-sensei-artifacts",
+    "zakura-sensei-macros",
+    "zakura-sensei-shared",
+    "zakura-sinsemilla",
+    "zakura-transparent",
+    "zakura-udon",
+    "zakura-zcash-script",
+    "zakura-zip321",
 ]

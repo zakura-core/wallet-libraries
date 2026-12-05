@@ -324,7 +324,7 @@ fn derive(
     index: Option<NonHardenedChildIndex>,
 ) -> Option<TransparentAddress> {
     let probe = index.unwrap_or(NonHardenedChildIndex::ZERO);
-    let pubkey = account.ufvk().and_then(|ufvk| ufvk.transparent());
+    let pubkey = account.ufvk().and_then(|ufvk| ufvk.p2pkh());
     match scope {
         TransparentKeyScope::EXTERNAL => match pubkey {
             Some(pubkey) => pubkey
@@ -332,12 +332,7 @@ fn derive(
                 .ok()?
                 .derive_address(probe)
                 .ok(),
-            None => account
-                .uivk()
-                .transparent()
-                .as_ref()?
-                .derive_address(probe)
-                .ok(),
+            None => account.uivk().p2pkh().as_ref()?.derive_address(probe).ok(),
         },
         TransparentKeyScope::INTERNAL => pubkey?
             .derive_internal_ivk()

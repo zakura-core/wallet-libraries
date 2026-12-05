@@ -2284,7 +2284,7 @@ where
         .1;
     let payment_amount = Zatoshis::const_from_u64(50_000);
     let request = TransactionRequest::new(vec![Payment::without_memo(
-        Address::Sapling(recipient).to_zcash_address(&network),
+        Address::from(recipient).to_zcash_address(&network),
         payment_amount,
     )])
     .unwrap();
@@ -2401,7 +2401,7 @@ pub fn prefer_consolidation_accounts_for_selected_transparent_value<DSF>(
         .default_address()
         .1;
     let request = TransactionRequest::new(vec![Payment::without_memo(
-        Address::Sapling(recipient).to_zcash_address(st.network()),
+        Address::from(recipient).to_zcash_address(st.network()),
         Zatoshis::const_from_u64(1_000_000),
     )])
     .unwrap();

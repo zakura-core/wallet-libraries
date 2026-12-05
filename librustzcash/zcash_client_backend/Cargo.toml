@@ -25,6 +25,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+zakura-pq-keys = { path = "../../zakura/pq-keys", version = "=0.0.1", optional = true }
 zakura-pir-protocol = { path = "../../zakura/pir-protocol", version = "=0.0.1-rc7", features = ["enhance", "recovery"] }
 zakura-one-time-ivk = { version = "=0.0.1-rc5", path = "../../zakura/one-time-ivk", optional = true }
 zcash_address.workspace = true
@@ -165,6 +166,8 @@ name = "diversify-address"
 test = true
 
 [features]
+## Enables experimental single-key Bonsai payments on activated Regtest chains.
+bonsai-regtest = ["dep:pczt", "pczt?/bonsai-regtest","lightwalletd-tonic-transport", "dep:zakura-pq-keys", "transparent-inputs", "zcash_primitives/pq", "transparent/pq"]
 default = ["time/default"]
 
 ## Enables the `tonic` gRPC client bindings for connecting to a `lightwalletd` server.

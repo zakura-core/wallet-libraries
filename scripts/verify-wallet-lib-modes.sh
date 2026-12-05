@@ -97,9 +97,10 @@ check_mode zakura "$forbidden" \
 # `cargo tree` reports the active build graph, but Cargo #10801 can retain
 # disabled weak dependencies in a downstream lockfile and metadata. Exercise
 # the facade from outside this workspace in the two real consumer shapes.
-python3 <<'PY'
+PYTHONPATH="$repo_root/scripts" python3 <<'PY'
 import os
 from pathlib import Path
+from dependency_boundary import workspace_patch_table
 
 probe_root = Path(os.environ["WALLET_LIB_PROBE_ROOT"])
 wallet_lib = Path(os.environ["WALLET_LIB_REPO_ROOT"]) / "wallet-lib"
@@ -119,7 +120,7 @@ for name, dependency in dependencies.items():
     consumer = probe_root / name
     (consumer / "src").mkdir(parents=True)
     (consumer / "Cargo.toml").write_text(
-        f"""\
+        (workspace_patch_table() if name != "lrz" else "") + f"""\
 [package]
 name = "{name}-wallet-lib-probe"
 version = "0.0.0"
@@ -141,7 +142,6 @@ done
 
 python3 - "$probe_root" "$manifest" <<'PY'
 import json
-import re
 import sys
 import tomllib
 from pathlib import Path
@@ -160,13 +160,8 @@ for consumer in ("lrz", "zakura", "zakura-default"):
     resolved_names = {
         packages_by_id[node["id"]] for node in metadata["resolve"]["nodes"]
     }
-    lock_names = set(
-        re.findall(
-            r'^name = "([^"]+)"$',
-            (root / "Cargo.lock").read_text(),
-            re.MULTILINE,
-        )
-    )
+    with (root / "Cargo.lock").open("rb") as lock_file:
+        lock_names = {package["name"] for package in tomllib.load(lock_file)["package"]}
 
     if consumer == "lrz":
         allowed = {"zakura-wallet-lib"}

@@ -677,7 +677,7 @@ pub struct BlockDecryption<AccountId: Copy + Eq + std::hash::Hash + Send + Sync 
     blocks: Vec<DecryptedBlock>,
     /// The encoded viewing keys the decryption used, so that a scan after an account
     /// change decrypts again.
-    encoded_ufvks: HashMap<AccountId, String>,
+    encoded_ufvks: Option<HashMap<AccountId, String>>,
     scanning_keys: ScanningKeys<AccountId, (AccountId, Scope)>,
     runners: BatchRunners<(AccountId, Scope), (), (), ()>,
 }
@@ -782,6 +782,7 @@ where
         account_ufvks_for_range(&*data_db, from_height, limit).map_err(Error::Wallet)?;
     let scan_pass = if decryption.from_height == from_height
         && decryption.limit == limit
+        && decryption.encoded_ufvks.is_some()
         && decryption.encoded_ufvks == encode_ufvks(params, &current_ufvks)
     {
         let BlockDecryption {
@@ -825,10 +826,10 @@ where
 fn encode_ufvks<ParamsT: consensus::Parameters, AccountId: Copy + Eq + std::hash::Hash>(
     params: &ParamsT,
     account_ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
-) -> HashMap<AccountId, String> {
+) -> Option<HashMap<AccountId, String>> {
     account_ufvks
         .iter()
-        .map(|(account, ufvk)| (*account, ufvk.encode(params)))
+        .map(|(account, ufvk)| ufvk.encode(params).ok().map(|encoded| (*account, encoded)))
         .collect()
 }
 
@@ -1118,7 +1119,7 @@ mod tests {
             mut with_row: F,
         ) -> Result<(), Error<DbErrT, Infallible>>
         where
-            F: FnMut(CompactBlock) -> Result<(), Error<DbErrT, Infallible>>,
+            F: FnMut(&CompactBlock) -> Result<(), Error<DbErrT, Infallible>>,
         {
             let idx = self.calls.get();
             self.calls.set(idx + 1);
@@ -1135,7 +1136,7 @@ mod tests {
                 if limit.is_some_and(|l| count >= l) {
                     break;
                 }
-                with_row(block.clone())?;
+                with_row(block)?;
                 count += 1;
             }
             Ok(())

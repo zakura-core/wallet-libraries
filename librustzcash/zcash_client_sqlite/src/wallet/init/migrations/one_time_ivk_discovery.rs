@@ -250,8 +250,11 @@ mod tests {
                 "INSERT INTO accounts (id, uuid, account_kind, ufvk, uivk, birthday_height)
                  VALUES (1, zeroblob(16), 1, ?1, ?2, 1)",
                 [
-                    ufvk.encode(&network),
-                    ufvk.to_unified_incoming_viewing_key().encode(&network),
+                    ufvk.encode_revision(&network, zcash_address::unified::Revision::R0)
+                        .unwrap(),
+                    ufvk.to_unified_incoming_viewing_key()
+                        .encode_revision(&network, zcash_address::unified::Revision::R0)
+                        .unwrap(),
                 ],
             )
             .unwrap();

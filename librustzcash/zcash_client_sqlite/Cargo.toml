@@ -27,6 +27,8 @@ features = [
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+tonic = { workspace = true, optional = true, features = ["transport"] }
+zakura-pq-keys = { path = "../../zakura/pq-keys", version = "=0.0.1", optional = true }
 zcash_address.workspace = true
 zcash_client_backend = { workspace = true, features = ["unstable-serialization", "unstable-spanning-tree"] }
 zcash_keys = { workspace = true, features = ["sapling", "zip32-addresses"] }
@@ -95,6 +97,8 @@ zcash_note_encryption = { workspace = true, optional = true }
 tempfile = { version = "3.5.0", optional = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+serde_json.workspace = true
 regex.workspace = true
 assert_matches.workspace = true
 incrementalmerkletree = { workspace = true, features = ["test-dependencies"] }
@@ -119,6 +123,7 @@ zcash_address = { workspace = true, features = ["test-dependencies"] }
 zip321 = { workspace = true }
 
 [features]
+bonsai-regtest = ["dep:tonic", "pczt/bonsai-regtest", "dep:zakura-pq-keys", "transparent-inputs", "zcash_client_backend/bonsai-regtest"]
 default = ["multicore"]
 
 ## Enables multithreading support for creating proofs and building subtrees.

@@ -1001,6 +1001,13 @@ mod tests {
             db::TABLE_ACCOUNTS,
             db::TABLE_ADDRESSES,
             db::TABLE_BLOCKS,
+            db::TABLE_BONSAI_KEY_POOLS,
+            db::TABLE_BONSAI_KEYS,
+            db::TABLE_BONSAI_CHANGE_ORIGINS,
+            db::TABLE_BONSAI_PROPOSALS,
+            db::TABLE_BONSAI_RECEIPTS,
+            db::TABLE_BONSAI_RESERVED_INPUTS,
+            db::TABLE_BONSAI_TRANSACTIONS,
             db::TABLE_IRONWOOD_ENHANCE_DISCOVERY_QUEUE,
             db::TABLE_IRONWOOD_ENHANCE_METADATA_QUEUE,
             db::TABLE_IRONWOOD_ENHANCE_OUTGOING_ACCOUNTS,
@@ -1697,12 +1704,12 @@ mod tests {
                 [],
             )?;
 
-            let ufvk_str = ufvk.encode(&wdb.params);
+            let ufvk_str = ufvk.encode(&wdb.params).unwrap();
 
             // Unified addresses at the time of the addition of migrations did not contain an
             // Orchard component.
             let ua_request = UnifiedAddressRequest::unsafe_custom(Omit, Require, UA_TRANSPARENT);
-            let address_str = Address::Unified(
+            let address_str = Address::from(
                 ufvk.default_address(ua_request)
                     .expect("A valid default address exists for the UFVK")
                     .0,

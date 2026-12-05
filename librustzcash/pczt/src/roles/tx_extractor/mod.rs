@@ -99,10 +99,17 @@ impl<'a> TransactionExtractor<'a> {
 
         // The commitment being signed is shared across all shielded inputs.
         let txid_parts = tx_data.digest(TxIdDigester);
-        let shielded_sighash = signature_hash(&tx_data, &SignableInput::Shielded, &txid_parts);
+        // PCZTs carry only v5 and v6 transactions, for which `signature_hash` rejects
+        // only `SignableInput::V7Shielded`.
+        let shielded_sighash = signature_hash(&tx_data, &SignableInput::Shielded, &txid_parts)
+            .expect("the v5 and v6 shielded signature hash is infallible");
 
         // Create the binding signatures.
-        let tx_data = tx_data.try_map_bundles(
+        let unsupported = crate::ExtractError::UnsupportedTxVersion {
+            version: tx_data.version().header() & 0x7fff_ffff,
+            version_group_id: tx_data.version().version_group_id(),
+        };
+        let tx_data = tx_data.try_map_v5_v6_bundles(
             |t| Ok(t.map(|t| t.map_authorization(transparent::RemoveInputInfo))),
             |s| {
                 s.map(|s| {
@@ -118,6 +125,7 @@ impl<'a> TransactionExtractor<'a> {
                 })
                 .transpose()
             },
+            Error::Extract(unsupported),
         )?;
 
         let tx = tx_data.freeze().expect("txid construction can't fail here");

@@ -383,7 +383,7 @@ pub(crate) fn uivk_legacy_transparent_address<P: consensus::Parameters>(
     params: &P,
     uivk_str: &str,
 ) -> Result<Option<(TransparentAddress, NonHardenedChildIndex)>, SqliteClientError> {
-    let (network, uivk) = Uivk::decode(uivk_str)
+    let (network, _, uivk) = Uivk::decode(uivk_str)
         .map_err(|e| SqliteClientError::CorruptedData(format!("Unable to parse UIVK: {e}")))?;
 
     if params.network_type() != network {
@@ -1754,6 +1754,12 @@ fn spendable_transparent_outputs_query(
          JOIN accounts ON accounts.id = u.account_id
          JOIN addresses ON addresses.id = u.address_id
          WHERE {address_predicate_sql}
+         AND NOT EXISTS (
+             SELECT 1 FROM bonsai_reserved_inputs i
+             JOIN bonsai_proposals p ON p.id = i.proposal_id
+             WHERE i.txid = t.txid AND i.output_index = u.output_index
+               AND (p.expiry_height = 0 OR p.expiry_height >= :target_height)
+         )
          AND u.value_zat > :min_value
          AND ({}) -- the transaction is mined or unexpired with minconf 0
          AND u.id NOT IN ({}) -- and the output is unspent
@@ -3582,6 +3588,7 @@ mod tests {
         use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade, Parameters};
         let network = zcash_protocol::local_consensus::LocalNetwork {
             nu7: Some(BlockHeight::from_u32(100_200)),
+            nu7_1: None,
             ..TestBuilder::DEFAULT_NETWORK
         };
         let activation = network.activation_height(NetworkUpgrade::Nu7).unwrap();

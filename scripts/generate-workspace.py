@@ -194,6 +194,11 @@ def main(argv: list[str]) -> int:
     end = len(text) if end == -1 else end
     text = text[:start] + DEPENDENCY.sub(rewrite, text[start:end]) + text[end:]
 
+    if common := manifest.get("common_regtest"):
+        source = render({"git": f'"{common["git"]}"', "rev": f'"{common["rev"]}"'})
+        text += "\n[patch.crates-io]\n"
+        text += "".join(f"{name} = {source}\n" for name in common["packages"])
+
     (repo_root / "Cargo.toml").write_text(BANNER + "\n" + text)
     return 0
 
