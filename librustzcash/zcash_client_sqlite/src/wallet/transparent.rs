@@ -1754,6 +1754,12 @@ fn spendable_transparent_outputs_query(
          JOIN accounts ON accounts.id = u.account_id
          JOIN addresses ON addresses.id = u.address_id
          WHERE {address_predicate_sql}
+         AND NOT EXISTS (
+             SELECT 1 FROM bonsai_reserved_inputs i
+             JOIN bonsai_proposals p ON p.id = i.proposal_id
+             WHERE i.txid = t.txid AND i.output_index = u.output_index
+               AND (p.expiry_height = 0 OR p.expiry_height >= :target_height)
+         )
          AND u.value_zat > :min_value
          AND ({}) -- the transaction is mined or unexpired with minconf 0
          AND u.id NOT IN ({}) -- and the output is unspent

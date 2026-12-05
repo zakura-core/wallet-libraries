@@ -24,6 +24,10 @@ mod coverage;
 mod discovery;
 pub(super) use coverage::{invalidate_above, invalidate_birthday};
 pub use discovery::{PqTransparentBalance, PqTransparentBalanceStatus, PqTransparentSync};
+mod coins;
+pub use coins::SpendableBonsaiCoin;
+mod proposals;
+mod selection;
 
 /// The result of requesting a receive address from the provisioned window.
 #[derive(Debug, PartialEq, Eq)]

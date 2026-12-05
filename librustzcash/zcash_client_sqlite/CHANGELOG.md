@@ -22,6 +22,11 @@ and this library adheres to Rust's notion of
 - Key provisioning checks the seed identity returned by the signer session.
 - Balance reads return a complete block and amount, or `SyncRequired` when any receiver lacks coverage from the account birthday or activation.
 - Four `pq_transparent_*` tables, created by one new migration for every wallet.
+- The wallet selects confirmed coins for a payment, reserves them until the payment is signed, broadcast or
+  cancelled, and sends change to a fresh key of the same sequence as receiving.
+- Six `bonsai_*` tables, created by two new migrations for every wallet.
+  Ordinary transparent spends skip outputs reserved by an unexpired Bonsai
+  proposal.
 - Addresses with a post-quantum transparent receiver are flagged as such.
 
 ### Fixed
