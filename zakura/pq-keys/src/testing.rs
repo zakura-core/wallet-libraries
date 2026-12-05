@@ -212,7 +212,12 @@ mod tests {
     #[test]
     fn rejects_like_the_seed_signer() {
         let seed = test_seed(1);
-        let mut real = SeedPqSigner::new(&seed, NetworkType::Test);
+        let mut real = SeedPqSigner::new(
+            &seed,
+            &crate::tests::Scheduled(NetworkType::Test),
+            10.into(),
+        )
+        .unwrap();
         let mut fake = FakePqSigner::new(NetworkType::Test);
         let mut v2 = origin(NetworkType::Test, 0, 0);
         v2.policy.derivation_version = 2;

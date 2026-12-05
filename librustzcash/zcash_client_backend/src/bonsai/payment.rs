@@ -15,7 +15,7 @@ use zcash_primitives::transaction::{
     v7::PqTxOut,
 };
 use zcash_protocol::{
-    consensus::{BlockHeight, NetworkUpgrade, Parameters},
+    consensus::{BlockHeight, Parameters},
     value::Zatoshis,
 };
 
@@ -111,14 +111,13 @@ impl Destination {
     /// A plain transparent recipient can also be used for a spend from Bonsai funds.
     pub fn from_payment_address<P: Parameters>(
         params: &P,
-        pq_activation: Option<BlockHeight>,
+
         target: BlockHeight,
         encoded: &str,
     ) -> Result<Option<Self>, PaymentError> {
         use zcash_address::unified::PqScheme;
         use zcash_keys::address::Address;
-        check_activation(params.network_type(), pq_activation, target)
-            .map_err(|_| PaymentError::Inactive)?;
+        check_activation(params, target).map_err(|_| PaymentError::Inactive)?;
         match Address::decode(params, encoded).ok_or(PaymentError::InvalidOutput)? {
             Address::Transparent(address) => Ok(Some(Self::Legacy(address))),
             Address::Unified(address) => {
@@ -130,6 +129,7 @@ impl Destination {
                 }
                 if let Some((PqScheme::Bonsai, commitment)) = address.pq_transparent() {
                     return Ok(Some(Self::Bonsai(BonsaiReceiver {
+                        network: params.network_type(),
                         commitment: *commitment,
                     })));
                 }
@@ -168,7 +168,7 @@ impl Destination {
 /// final outputs. A Bonsai spend that needs change must supply its fresh wallet receiver.
 pub fn propose<P: Parameters + Clone>(
     params: &P,
-    pq_activation: Option<BlockHeight>,
+
     target: BlockHeight,
     inputs: &[SelectedCoin],
     recipient: &Destination,
@@ -176,11 +176,12 @@ pub fn propose<P: Parameters + Clone>(
     change: Option<&Change>,
     rule: &FeeRule,
 ) -> Result<QuotedPayment, PaymentError> {
-    if !params.is_nu_active(NetworkUpgrade::Nu8, target) {
-        return Err(PaymentError::Inactive);
+    check_activation(params, target).map_err(|_| PaymentError::Inactive)?;
+    if matches!(recipient, Destination::Bonsai(r) if r.network != params.network_type())
+        || matches!(change, Some(Change::Bonsai { receiver, .. }) if receiver.network != params.network_type())
+    {
+        return Err(PaymentError::InvalidOutput);
     }
-    check_activation(params.network_type(), pq_activation, target)
-        .map_err(|_| PaymentError::Inactive)?;
     let mut points = BTreeSet::new();
     if inputs.iter().any(|c| !points.insert(c.outpoint())) {
         return Err(PaymentError::DuplicateInput);
@@ -295,7 +296,7 @@ pub fn propose<P: Parameters + Clone>(
             output.set_key_origin(origin.clone());
         }
     }
-    let pczt = Pczt::from_parts(parts, pq_activation, target).map_err(PaymentError::Envelope)?;
+    let pczt = Pczt::from_parts(parts, target).map_err(PaymentError::Envelope)?;
     if pczt.fee().map_err(PaymentError::Envelope)? != fee {
         return Err(PaymentError::InvalidAmount);
     }
@@ -340,14 +341,13 @@ mod tests {
             public_key,
             origin: origin(3),
         };
-        let receiver = BonsaiReceiver::from_commitment([9; 32]);
+        let receiver = BonsaiReceiver::from_commitment(net.network_type(), [9; 32]);
         let change = Change::Bonsai {
             receiver,
             origin: origin(4),
         };
         let quote = propose(
             &net,
-            first,
             2.into(),
             &[coin],
             &Destination::Bonsai(receiver),
@@ -356,7 +356,7 @@ mod tests {
             &FeeRule::standard(),
         )
         .unwrap();
-        let parsed = Pczt::parse(&quote.pczt.serialize(), &net, first, 2.into()).unwrap();
+        let parsed = Pczt::parse(&quote.pczt.serialize(), &net, 2.into()).unwrap();
         let section = parsed.pq_transparent();
         assert_eq!(section.inputs()[0].key_origin(), Some(&origin(3)));
         assert_eq!(section.outputs()[0].key_origin(), None);

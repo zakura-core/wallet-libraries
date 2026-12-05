@@ -12,8 +12,7 @@
 //! Common defines the receiver encoding, commitments, scripts, transaction builder and fees.
 //!
 //! This is a prototype. Do not issue live receivers to keys derived by this crate: a change
-//! to the provisional derivation would make them unrecoverable from the seed. The software
-//! signer refuses Mainnet until the derivation is final.
+//! to the provisional derivation would make them unrecoverable from the seed. Wallet signing requires NU8 on the configured network.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -58,6 +57,20 @@ mod tests {
 
     use super::*;
 
+    #[derive(Clone)]
+    pub(crate) struct Scheduled(pub NetworkType);
+    impl zcash_protocol::consensus::Parameters for Scheduled {
+        fn network_type(&self) -> NetworkType {
+            self.0
+        }
+        fn activation_height(
+            &self,
+            _: zcash_protocol::consensus::NetworkUpgrade,
+        ) -> Option<zcash_protocol::consensus::BlockHeight> {
+            Some(10.into())
+        }
+    }
+
     /// End to end with the real signer: the original wallet issues 0–3 and receives at 3;
     /// a wallet restored from the seed alone finds 3 and derives the same next keys.
     #[test]
@@ -67,7 +80,8 @@ mod tests {
         let seed = SecretVec::new(vec![42; 32]);
         let network = NetworkType::Test;
 
-        let mut signer = SeedPqSigner::new(&seed, network);
+        let mut signer =
+            SeedPqSigner::new(&seed, &crate::tests::Scheduled(network), 10.into()).unwrap();
         let mut original = PqPoolState::new();
         let mut original_keys = vec![];
         let mut provision = |pool: &mut PqPoolState, keys: &mut Vec<PqPublicKeyRecord>| {

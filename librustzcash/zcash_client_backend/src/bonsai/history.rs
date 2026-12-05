@@ -10,7 +10,7 @@ use zcash_primitives::transaction::{
 };
 use zcash_protocol::{
     TxId,
-    consensus::{BlockHeight, BranchId},
+    consensus::{BlockHeight, BranchId, NetworkType},
 };
 
 use super::BonsaiReceiver;
@@ -27,17 +27,32 @@ pub struct IndexedHistory {
     pub spent: BTreeMap<OutPoint, TxId>,
 }
 
-/// Verifies that the service can answer Bonsai lookups on Regtest. Older
-/// lightwalletd versions report "test" for both test networks. Block one's
-/// parent distinguishes their genesis blocks before we send any wallet address.
-pub async fn check_regtest_index(
+/// Checks the configured index before disclosing a receiver. Older servers call
+/// both test chains "test", so distinguish them by the parent of block one.
+pub async fn check_index(
     client: &mut CompactTxStreamerClient<Channel>,
+    network: NetworkType,
 ) -> Result<(), Status> {
     let info = client.get_lightd_info(Empty {}).await?.into_inner();
     if info.pq_transparent_support {
-        match info.chain_name.as_str() {
-            "regtest" => return Ok(()),
-            "test" => {
+        match (network, info.chain_name.as_str()) {
+            (NetworkType::Main, "main" | "mainnet") | (NetworkType::Regtest, "regtest") => {
+                return Ok(());
+            }
+            (NetworkType::Test | NetworkType::Regtest, "test" | "testnet") => {
+                const REGTEST: [u8; 32] = [
+                    39, 227, 1, 52, 214, 32, 233, 254, 97, 247, 25, 147, 131, 32, 186, 182, 62,
+                    126, 114, 201, 27, 94, 35, 2, 86, 118, 249, 14, 216, 17, 159, 2,
+                ];
+                const TESTNET: [u8; 32] = [
+                    56, 44, 74, 51, 38, 97, 199, 237, 6, 113, 243, 42, 52, 215, 36, 97, 159, 8,
+                    108, 97, 135, 59, 206, 124, 153, 133, 157, 217, 146, 10, 166, 5,
+                ];
+                let genesis = if network == NetworkType::Test {
+                    TESTNET
+                } else {
+                    REGTEST
+                };
                 let block = client
                     .get_block(BlockId {
                         height: 1,
@@ -45,11 +60,7 @@ pub async fn check_regtest_index(
                     })
                     .await?
                     .into_inner();
-                const REGTEST_GENESIS_WIRE: [u8; 32] = [
-                    39, 227, 1, 52, 214, 32, 233, 254, 97, 247, 25, 147, 131, 32, 186, 182, 62,
-                    126, 114, 201, 27, 94, 35, 2, 86, 118, 249, 14, 216, 17, 159, 2,
-                ];
-                if block.height == 1 && block.prev_hash == REGTEST_GENESIS_WIRE {
+                if block.height == 1 && block.prev_hash == genesis {
                     return Ok(());
                 }
             }
@@ -57,7 +68,7 @@ pub async fn check_regtest_index(
         }
     }
     Err(Status::failed_precondition(
-        "Regtest Bonsai indexing is unavailable",
+        "Bonsai indexing unavailable for the configured network",
     ))
 }
 
@@ -69,7 +80,7 @@ pub async fn receiver_history(
     receiver: &BonsaiReceiver,
     birthday: BlockHeight,
 ) -> Result<IndexedHistory, Status> {
-    check_regtest_index(client).await?;
+    check_index(client, receiver.network).await?;
     let tip = client.get_latest_block(ChainSpec {}).await?.into_inner();
     let start = u64::from(u32::from(birthday));
     if tip.hash.len() != 32 || tip.height == 0 || start > tip.height {
