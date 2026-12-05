@@ -1118,7 +1118,7 @@ mod tests {
             mut with_row: F,
         ) -> Result<(), Error<DbErrT, Infallible>>
         where
-            F: FnMut(CompactBlock) -> Result<(), Error<DbErrT, Infallible>>,
+            F: FnMut(&CompactBlock) -> Result<(), Error<DbErrT, Infallible>>,
         {
             let idx = self.calls.get();
             self.calls.set(idx + 1);
@@ -1135,7 +1135,7 @@ mod tests {
                 if limit.is_some_and(|l| count >= l) {
                     break;
                 }
-                with_row(block.clone())?;
+                with_row(block)?;
                 count += 1;
             }
             Ok(())
