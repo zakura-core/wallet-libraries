@@ -149,7 +149,14 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
     let node = Node(port("BONSAI_REGTEST_RPC_PORT"));
     assert_eq!(node.rpc("getblockhash", json!([0])), GENESIS);
     let info = node.rpc("getblockchaininfo", json!([]));
-    assert_eq!(info["upgrades"]["fffffffe"]["activationheight"], 103);
+    let nu8 = format!(
+        "{:08x}",
+        u32::from(zcash_protocol::consensus::BranchId::Nu8)
+    );
+    assert_eq!(
+        info["upgrades"][&nu8]["activationheight"], 103,
+        "the disposable node must activate the wallet's NU8 branch at height 103"
+    );
     let channel = Endpoint::new(format!(
         "http://127.0.0.1:{}",
         port("BONSAI_REGTEST_GRPC_PORT")
