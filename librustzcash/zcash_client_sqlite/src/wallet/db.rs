@@ -2265,7 +2265,7 @@ pub(super) const TABLE_BONSAI_KEY_POOLS: &str = "CREATE TABLE bonsai_key_pools (
     scheme INTEGER NOT NULL CHECK(scheme = 1),
     profile INTEGER NOT NULL CHECK(profile = 0),
     derivation_version INTEGER NOT NULL CHECK(derivation_version = 1),
-    window_size INTEGER NOT NULL CHECK(window_size BETWEEN 1 AND 4294967295),
+    window_size INTEGER NOT NULL CHECK(window_size = 10),
     highest_used INTEGER CHECK(highest_used BETWEEN 0 AND 2147483646),
     highest_settled INTEGER CHECK(highest_settled BETWEEN 0 AND 2147483646),
     issued_end INTEGER NOT NULL DEFAULT 0 CHECK(issued_end BETWEEN 0 AND 2147483647),
