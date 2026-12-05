@@ -322,22 +322,33 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
         } else {
             transactions.as_slice()
         };
-        // Export the disposable PQ-only request and its mined funding transaction when
-        // refreshing the device interoperability fixture.
-        if step == 1
-            && let Some(dir) = std::env::var_os("BONSAI_REGTEST_VECTOR_DIR")
-        {
-            let dir = std::path::PathBuf::from(dir);
+        // The firmware host adapter only accepts the public disposable test seed.
+        let device = std::env::var_os("BONSAI_REGTEST_KEYSTONE_TEST_SIGNER").filter(|_| step == 1);
+        let scratch = tempfile::tempdir().unwrap();
+        let export = std::env::var_os("BONSAI_REGTEST_VECTOR_DIR").map(std::path::PathBuf::from);
+        if step == 1 && (device.is_some() || export.is_some()) {
+            let dir = export.as_deref().unwrap_or(scratch.path());
             let mut raw = vec![];
             funding[0].write(&mut raw).unwrap();
             std::fs::write(dir.join("funding.bin"), raw).unwrap();
             std::fs::write(dir.join("request.pczt"), &envelope).unwrap();
             std::fs::write(dir.join("start-height.txt"), start.to_string()).unwrap();
+            if let Some(adapter) = device.as_ref() {
+                assert!(Command::new(adapter).arg(dir).status().unwrap().success());
+                signed = Pczt::parse(
+                    &std::fs::read(dir.join("signed.pczt")).unwrap(),
+                    &network(),
+                    ACTIVE,
+                    target,
+                )
+                .unwrap();
+                eprintln!("received Keystone host signature for the Regtest spend");
+            }
         }
         if legacy_input.is_some() {
             signed.sign_legacy(0, &legacy_key, funding).unwrap();
         }
-        if pq_input.is_some() {
+        if pq_input.is_some() && device.is_none() {
             signed
                 .sign_bonsai(funding, |request| {
                     assert_eq!(request.public_key(), keys[step].public_key);
@@ -463,7 +474,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             }
         }
     }
-    for wallet in [db, restored] {
+    for wallet in [&db, &restored] {
         let mut query = wallet
             .conn
             .prepare("SELECT txid, output_index, value_zat, spent_by FROM bonsai_receipts")
@@ -486,4 +497,51 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             3
         );
     }
+    // A reorganized wallet must recover the previously spent change at the new tip.
+    let last_height = node.height();
+    let last_hash = node.rpc("getblockhash", json!([last_height]));
+    node.rpc("invalidateblock", json!([last_hash]));
+    assert_eq!(node.height(), last_height - 1);
+    let previous_height = last_height - 1;
+    let previous_block = node.block(previous_height);
+    restored
+        .truncate_to_chain_state(ChainState::empty(
+            previous_height.into(),
+            previous_block.header().hash(),
+        ))
+        .unwrap();
+    restored.update_chain_tip((last_height - 1).into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while client
+            .get_latest_block(ChainSpec {})
+            .await
+            .unwrap()
+            .into_inner()
+            .height
+            != u64::from(last_height - 1)
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("index must follow the disconnected block");
+    let BonsaiSync::Complete(balance) = restored
+        .sync_bonsai_account(&mut client, account, window, ACTIVE)
+        .await
+        .unwrap()
+    else {
+        panic!("the recovery window is already provisioned");
+    };
+    assert_eq!(balance.value.into_u64(), 3_847_000);
+    let disconnected: u32 = restored
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM bonsai_transactions WHERE txid=?1",
+            [transactions[2].txid().as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(disconnected, 0);
+    node.rpc("reconsiderblock", json!([last_hash]));
+    assert_eq!(node.height(), last_height);
 }
