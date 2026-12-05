@@ -6,28 +6,39 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import urllib.request
 
 
 REPOSITORY = "zakura-core/wallet-libraries"
 
 
-def require_verified_ci(repository, commit):
+def require_verified_ci(repository, commit, wait_seconds=3600):
     if repository != REPOSITORY or not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("Release CI requires this repository and a full commit SHA.")
     endpoint = (f"repos/{repository}/actions/workflows/verify.yml/runs"
                 f"?head_sha={commit}&branch=main&event=push&per_page=100")
-    data = json.loads(subprocess.check_output(["gh", "api", endpoint], text=True))
-    runs = [run for run in data["workflow_runs"]
-            if run["head_sha"] == commit and run["head_branch"] == "main"
-            and run["event"] == "push"]
-    if not runs:
-        raise ValueError(f"Verify wallet libraries has no main push run for {commit}.")
-    latest = max(runs, key=lambda run: (run["run_number"], run["run_attempt"]))
-    if latest["status"] != "completed" or latest["conclusion"] != "success":
-        raise ValueError("Verify wallet libraries must finish successfully for this commit: "
-                         + latest["html_url"])
-    print("Required verification passed: " + latest["html_url"])
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        data = json.loads(subprocess.check_output(["gh", "api", endpoint], text=True))
+        runs = [run for run in data["workflow_runs"]
+                if run["head_sha"] == commit and run["head_branch"] == "main"
+                and run["event"] == "push"]
+        status = f"no main push run for {commit}"
+        if runs:
+            latest = max(runs, key=lambda run: (run["run_number"], run["run_attempt"]))
+            status = f"{latest['status']} ({latest['html_url']})"
+            if latest["status"] == "completed":
+                if latest["conclusion"] != "success":
+                    raise ValueError(f"Required verification ended with {latest['conclusion']}: {latest['html_url']}")
+                print("Required verification passed: " + latest["html_url"])
+                return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError(f"Timed out waiting for wallet verification: {status}")
+        print(f"Waiting for wallet verification: {status}", flush=True)
+        time.sleep(min(30, remaining))
+
 
 
 def summarize(receipt):
