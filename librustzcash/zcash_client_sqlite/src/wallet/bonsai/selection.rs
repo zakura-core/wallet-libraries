@@ -150,6 +150,9 @@ fn select_and_reserve<P: Parameters + Clone>(
     } else {
         None
     };
+    let legacy_count = inputs.len();
+    let try_combinations = change.is_none() && matches!(amount, PaymentAmount::Exact(_));
+    let mut candidates = Vec::new();
     for row in rows {
         if best.is_some() && matches!(amount, PaymentAmount::Exact(_)) {
             break;
@@ -157,12 +160,16 @@ fn select_and_reserve<P: Parameters + Clone>(
         let (txid, n, value, key, commitment, key_index) = row?;
         let value = Zatoshis::from_nonnegative_i64(value)
             .map_err(|_| invalid("invalid indexed coin value"))?;
-        inputs.push(SelectedCoin::Bonsai {
+        let coin = SelectedCoin::Bonsai {
             outpoint: OutPoint::new(txid, n),
             public_key: key,
             coin: PqTxOut::new(value, ParameterSet::Bonsai, commitment),
             origin: origin(key_index),
-        });
+        };
+        if try_combinations {
+            candidates.push(coin.clone());
+        }
+        inputs.push(coin);
         match quote(inputs) {
             Ok(next) => {
                 if best
@@ -181,6 +188,10 @@ fn select_and_reserve<P: Parameters + Clone>(
             Err(error) => return Err(invalid(format!("Bonsai payment: {error:?}"))),
         }
     }
+    if best.is_none() && needs_change && try_combinations {
+        inputs.truncate(legacy_count);
+        best = exact_combinations(inputs, &candidates, quote)?;
+    }
     let quote = best.ok_or_else(|| {
         invalid(if needs_change {
             "fresh Bonsai change key unavailable"
@@ -193,4 +204,43 @@ fn select_and_reserve<P: Parameters + Clone>(
     }
     let proposal = proposals::reserve(conn, id, target, &quote.pczt, &quote.pczt.serialize())?;
     Ok((proposal, quote))
+}
+
+/// The largest-first pass covers individual receipts. If it cannot make an exact
+/// payment, try smaller groups first. Cap the search before excessive work inside
+/// the reservation transaction and distinguish that outcome from insufficient funds.
+fn exact_combinations(
+    inputs: &mut Vec<SelectedCoin>,
+    candidates: &[SelectedCoin],
+    quote: impl Fn(&[SelectedCoin]) -> Result<QuotedPayment, PaymentError>,
+) -> Result<Option<QuotedPayment>, SqliteClientError> {
+    let legacy_count = inputs.len();
+    let mut remaining = 4096;
+    for count in 2..=candidates.len() {
+        let mut positions: Vec<_> = (0..count).collect();
+        loop {
+            if remaining == 0 {
+                return Err(invalid(
+                    "exact Bonsai coin selection reached its search limit",
+                ));
+            }
+            remaining -= 1;
+            inputs.truncate(legacy_count);
+            inputs.extend(positions.iter().map(|&index| candidates[index].clone()));
+            match quote(inputs) {
+                Ok(payment) => return Ok(Some(payment)),
+                Err(PaymentError::InsufficientFunds | PaymentError::ChangeUnavailable) => {}
+                Err(error) => return Err(invalid(format!("Bonsai payment: {error:?}"))),
+            }
+            // Advance to the next combination of this length in lexicographic order.
+            let Some(i) = (0..count).rfind(|&i| positions[i] < candidates.len() - count + i) else {
+                break;
+            };
+            positions[i] += 1;
+            for j in i + 1..count {
+                positions[j] = positions[j - 1] + 1;
+            }
+        }
+    }
+    Ok(None)
 }

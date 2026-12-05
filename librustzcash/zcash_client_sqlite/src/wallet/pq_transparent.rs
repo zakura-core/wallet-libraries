@@ -659,7 +659,7 @@ mod tests {
                 (txid,output_index,account_id,key_index,value_zat,mined_height) VALUES (?1,0,?2,?3,?4,11)",
                 params![[index;32],account_id,index,value]).unwrap();
         }
-        let (_, quote) = db
+        let (reservation, quote) = db
             .propose_bonsai_spend(
                 account,
                 active,
@@ -676,6 +676,36 @@ mod tests {
         let inputs = quote.pczt.pq_transparent().inputs();
         assert_eq!(inputs.len(), 1);
         assert_eq!(inputs[0].prevout_txid().as_ref(), &[2; 32]);
+        assert!(db.cancel_bonsai_payment(reservation).unwrap());
+        // The largest receipt now falls short, but adding either smaller receipt
+        // would overshoot. The two smaller ones together pay the exact invoice.
+        db.conn.execute("INSERT INTO bonsai_receipts (txid,output_index,account_id,key_index,value_zat,mined_height)
+            VALUES (?1,0,?2,3,3000000,11)", params![[3u8;32],account_id]).unwrap();
+        let recipient = Destination::Legacy(
+            transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
+        );
+        let rule = FeeRule::standard();
+        let (_, pair) = db
+            .propose_bonsai_spend(
+                account,
+                active,
+                &tip,
+                vec![],
+                &recipient,
+                PaymentAmount::Exact(Zatoshis::const_from_u64(5_000_000 - 106 * 5_000)),
+                &rule,
+            )
+            .unwrap();
+        let picked: Vec<_> = pair
+            .pczt
+            .pq_transparent()
+            .inputs()
+            .iter()
+            .map(|i| *i.prevout_txid().as_ref())
+            .collect();
+        assert_eq!(picked, vec![[3; 32], [2; 32]]);
+        assert_eq!(pair.change_value, Zatoshis::ZERO);
+
 
 
         // PQ discovery reached block 12 before the local block scanner ran.
