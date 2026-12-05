@@ -1,4 +1,4 @@
-//! Experimental post-quantum (PQ) transparent keys for Zcash wallets: the layer that does not
+//! Unpublished post-quantum (PQ) transparent keys for Zcash wallets: the layer that does not
 //! depend on how a PQ output or spend is encoded.
 //!
 //! - [`PqKeyPolicy`], [`PqKeyOrigin`] and [`PqPublicKeyRecord`] name keys with public data.
@@ -12,7 +12,8 @@
 //! Common defines the receiver encoding, commitments, scripts, transaction builder and fees.
 //!
 //! This is a prototype. Do not issue live receivers to keys derived by this crate: a change
-//! to the provisional derivation would make them unrecoverable from the seed.
+//! to the provisional derivation would make them unrecoverable from the seed. The software
+//! signer refuses Mainnet until the derivation is final.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

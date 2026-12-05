@@ -14,7 +14,7 @@ pub const PQ_SIGNATURE_BYTES: usize = zpq_sha2_160::SIGNATURE_BYTES;
 /// The only derivation version this crate implements.
 pub const DERIVATION_VERSION_1: u8 = 1;
 
-/// PROVISIONAL default window W. The value is undecided (pqt-lib missing info M6):
+/// PROVISIONAL default window W. The value is undecided:
 /// each extra key costs about 20 s of setup on a Nano S Plus.
 pub const PROVISIONAL_DEFAULT_WINDOW: NonZeroU32 = NonZeroU32::new(10).expect("nonzero");
 
