@@ -2488,6 +2488,96 @@ pub(crate) mod tests {
             );
         }
 
+        #[test]
+        fn payment_recipient_constraints_survive_proposal_restoration() {
+            use zcash_address::unified::PqScheme;
+            use zcash_client_backend::{data_api::error::Error, proposal::ProposalError};
+            use zcash_keys::address::UnifiedAddress;
+            use zcash_protocol::consensus::Parameters;
+
+            let network = ironwood_active_network();
+            let mut st = TestBuilder::new()
+                .with_network(network)
+                .with_data_store_factory(TestDbFactory::default())
+                .with_block_cache(BlockCache::new())
+                .with_account_from_sapling_activation(BlockHash([0; 32]))
+                .build();
+            let account_id = st.test_account().unwrap().id();
+            let (height, _, _) = st.generate_next_block(
+                &OrchardPoolTester::test_account_fvk(&st),
+                AddressType::DefaultExternal,
+                Zatoshis::const_from_u64(100_000),
+            );
+            st.scan_cached_blocks(height, 1);
+            let (height, _) = st.generate_empty_block();
+            st.scan_cached_blocks(height, 1);
+
+            let fvk = FullViewingKey::from(&OrchardPoolTester::sk(&[0xf5; 32]));
+            let receiver = fvk.address_at(0u32, Scope::External);
+            let address = |height, time| {
+                UnifiedAddress::from_receivers(Some(receiver), None, None, height, time).unwrap()
+            };
+            let request = |recipient: UnifiedAddress| {
+                TransactionRequest::new(vec![Payment::without_memo(
+                    recipient.to_zcash_address(network.network_type()),
+                    Zatoshis::const_from_u64(50_000),
+                )])
+                .unwrap()
+            };
+            let propose = |st: &mut zcash_client_backend::data_api::testing::TestState<
+                _,
+                _,
+                LocalNetwork,
+            >,
+                           recipient| {
+                st.propose_transfer(
+                    account_id,
+                    &GreedyInputSelector::new(),
+                    &orchard_change_strategy(),
+                    request(recipient),
+                    ConfirmationsPolicy::MIN,
+                )
+            };
+
+            let valid = propose(&mut st, address(None, None)).unwrap();
+            let saved = proposal::Proposal::from_standard_proposal(&valid);
+            saved
+                .try_into_standard_proposal(&network, st.wallet())
+                .unwrap();
+
+            for recipient in [address(Some(height), None), address(None, Some(u64::MAX))] {
+                assert!(matches!(
+                    propose(&mut st, recipient.clone()),
+                    Err(Error::Proposal(ProposalError::UnsupportedAddressExpiry(0)))
+                ));
+                let mut expiring = saved.clone();
+                expiring.steps[0].transaction_request = request(recipient).to_uri();
+                assert!(matches!(
+                    expiring.try_into_standard_proposal(&network, st.wallet()),
+                    Err(ProposalDecodingError::ProposalInvalid(
+                        ProposalError::UnsupportedAddressExpiry(0)
+                    ))
+                ));
+            }
+
+            let mut pq = saved;
+            let recipient = UnifiedAddress::from_pq_transparent_receiver(
+                PqScheme::Bonsai,
+                [0x2a; 32],
+                None,
+                None,
+            );
+            pq.steps[0].transaction_request = request(recipient).to_uri();
+            pq.steps[0].payment_output_pools[0].value_pool =
+                proposal::ValuePool::Transparent as i32;
+            assert!(matches!(
+                pq.try_into_standard_proposal(&network, st.wallet()),
+                Err(ProposalDecodingError::ProposalInvalid(
+                    ProposalError::PaymentPoolsMismatch
+                ))
+            ));
+        }
+
         /// Once Ironwood is active, a payment may not be directed to the Orchard pool: input
         /// selection routes Orchard-receiver payments to the Ironwood pool. A proposal that
         /// nonetheless directs a payment to the Orchard pool can only arise from a programming

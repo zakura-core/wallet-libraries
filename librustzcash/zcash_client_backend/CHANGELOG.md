@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Fixed
+- Payment proposals now reject unified addresses with an expiry height or time.
+  Senders can request an address without expiry until the wallet supports these constraints.
+- Restoring a proposal that selects a post-quantum receiver for a legacy transparent
+  output now returns a payment-pool mismatch instead of panicking during construction.
+
 ### Changed
 - Use the Common 7.0.0-alpha.1 dependency family, taken from Common's main branch
   at commit `3f34b0f` until it is published. Consumers sharing Common types must
