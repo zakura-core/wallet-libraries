@@ -40,7 +40,7 @@ fn spends_ironwood_notes(proposal: &Pczt) -> Result<bool, SqliteClientError> {
         .spends_ironwood_notes()
         .map_err(|_| invalid("invalid Ironwood bundle"))?;
     if spends && !cfg!(feature = "orchard") {
-        return Err(invalid("Ironwood spending requires the orchard feature"));
+        return Err(PqTransparentWalletError::IronwoodUnsupported.into());
     }
     Ok(spends)
 }
@@ -234,10 +234,12 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     ///
     /// The wallet counts a payment as signed only once
     /// [`Self::store_signed_pq_transparent_payment`] has stored the signer's reply. Cancel a
-    /// payment only if its signing request was never signed or the signed reply was discarded:
-    /// a reply kept outside the wallet stays valid until the payment's expiry height, and if it
-    /// were broadcast it would spend coins and pay a change key that cancelling made available
-    /// to other payments and receive addresses.
+    /// payment only if its signing request was never signed or the signed reply was discarded,
+    /// and never broadcast a reply the wallet has not stored. A reply kept outside the wallet
+    /// can be mined until the payment's expiry height, and after a chain rewind even once the
+    /// wallet has seen the tip pass that height. Broadcast, it would spend coins and pay a
+    /// change key that cancelling, or the draft's expiry, made available to other payments and
+    /// receive addresses.
     pub fn cancel_pq_transparent_payment(&mut self, id: Uuid) -> Result<bool, SqliteClientError> {
         self.transactionally(|db| {
             let cancelled = wallet::transparent_reservations::cancel_unsigned(db.conn.0, id)?;
@@ -444,11 +446,14 @@ pub(super) fn reserve<P: Parameters>(
     Ok(id)
 }
 
+/// What the owner of every lock held for a saved payment starts with.
+pub(in crate::wallet) const LOCK_OWNER_PREFIX: &[u8; 16] = b"pq payment\0\0\0\0\0\0";
+
 /// The owner of the note locks that the payment with this id holds. It is derived from
 /// the id so that cancelling the payment releases exactly its notes.
 pub(in crate::wallet) fn lock_owner(id: Uuid) -> zcash_client_backend::wallet::LockOwner {
     let mut bytes = [0; 32];
-    bytes[..16].copy_from_slice(b"pq payment\0\0\0\0\0\0");
+    bytes[..16].copy_from_slice(LOCK_OWNER_PREFIX);
     bytes[16..].copy_from_slice(id.as_bytes());
     zcash_client_backend::wallet::LockOwner::new(bytes)
 }

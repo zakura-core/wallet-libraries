@@ -139,7 +139,7 @@ fn deleting_an_account_keeps_another_accounts_coin_held_for_its_signed_payment()
         (id, wallet::get_account_ref(&db.conn, id).unwrap().0)
     };
     let (payer, payer_row) = create("payer", 42);
-    let (_, owner_row) = create("owner", 43);
+    let (owner, owner_row) = create("owner", 43);
 
     // Both coins belong to `owner`; `payer` saved one payment spending each.
     let (signed_coin, draft_coin) = ([4u8; 32], [5u8; 32]);
@@ -176,6 +176,12 @@ fn deleting_an_account_keeps_another_accounts_coin_held_for_its_signed_payment()
         .unwrap();
 
     db.delete_account(payer).unwrap();
+    // Clearing the owner's locks does not release a hold that a signed payment left.
+    assert_eq!(
+        zcash_client_backend::data_api::OutputLockStore::clear_locked_outputs(&mut db, owner)
+            .unwrap(),
+        0
+    );
 
     let conn = &db.conn;
     let saved: u32 = conn

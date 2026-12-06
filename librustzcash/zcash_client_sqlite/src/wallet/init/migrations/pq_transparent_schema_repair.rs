@@ -13,10 +13,11 @@
 //! The published release deleted an account by letting the database delete its PQ transparent
 //! rows along with it. A connection that did not enforce foreign keys deleted only the account,
 //! so its key pool, keys, coins, stored transactions and saved payments stayed behind: those
-//! payments kept coins and Ironwood notes held, and importing the same seed again failed because
-//! its keys were already stored. Whatever shape the tables had, this deletes every PQ transparent
-//! row of an account that no longer exists, after releasing what its saved payments held. Rows of
-//! the remaining accounts are not touched.
+//! payments kept coins and Ironwood notes held, and the same seed's keys could not be stored
+//! again. Whatever shape the tables had, this deletes every PQ transparent row of an account
+//! that no longer exists, after releasing what its saved payments held. Rows of the remaining
+//! accounts are not touched. Rows that such a deletion left in other tables, the account's
+//! addresses for one, are not this migration's to repair and still block importing the seed.
 //!
 //! The published release also created a key pool for every new account with offline issuance
 //! allowed, even for a seed that may already have received payments elsewhere. Later builds
@@ -175,6 +176,10 @@ fn release_payment_note_locks(conn: &Connection, held_by: HeldBy) -> rusqlite::R
 /// reservations of its saved payments, the payments, its coins, the transactions stored for its
 /// keys, its keys and its key pool. A transaction that also pays a remaining account stays,
 /// since that account stored its own copy.
+///
+/// Account deletion keeps a signed payment's hold on another account's legacy coin as an
+/// ordinary lock. This does not: saved payments exist only in databases that unpublished
+/// builds wrote, and a hold lost here ends at worst in a conflicting spend.
 fn delete_rows_of_deleted_accounts(conn: &Connection) -> rusqlite::Result<()> {
     release_payment_note_locks(conn, HeldBy::PaymentsOfDeletedAccounts)?;
     conn.execute_batch(DELETE_ROWS_OF_DELETED_ACCOUNTS)
@@ -1110,6 +1115,72 @@ mod tests {
         assert!(initial_scan_required(&db.conn, waiting));
         assert!(initial_scan_required(&db.conn, stale_height));
         assert!(initial_scan_required(&db.conn, stale_hash));
+    }
+
+    #[test]
+    fn discovery_must_cover_the_whole_window_where_it_is_now() {
+        let file = NamedTempFile::new().unwrap();
+        let (mut db, accounts) =
+            wallet_at(&file, &[pq_transparent_payments::MIGRATION_ID], &[1, 2, 3]);
+        let [moved, moved_and_searched, short] = accounts[..] else {
+            unreachable!()
+        };
+        // A settled payment at key 4 moved the window to keys 5 to 14.
+        let move_window = |account: i64| {
+            db.conn
+                .execute(
+                    "UPDATE pq_transparent_key_pools
+                     SET highest_used = 4, highest_settled = 4, provisioned_end = 15
+                     WHERE account_id = ?1",
+                    [account],
+                )
+                .unwrap();
+        };
+        let add_searched_key = |account: i64, key: u32| {
+            db.conn
+                .execute(
+                    "INSERT INTO pq_transparent_keys (account_id, key_index, public_key,
+                         commitment, scanned_start, scanned_height, scanned_hash)
+                     VALUES (?1, ?2, ?3, ?4, 12, 20, ?5)",
+                    params![
+                        account,
+                        key,
+                        [1u8; 40],
+                        [account as u8 * 16 + key as u8; 32],
+                        [7u8; 32]
+                    ],
+                )
+                .unwrap();
+        };
+        // Only the first ten keys were searched, so the last five of the window were not.
+        add_pool_with_coverage(&db.conn, moved, 12, &[]);
+        move_window(moved);
+        // Every key up to the end of the moved window was searched.
+        add_pool_with_coverage(&db.conn, moved_and_searched, 12, &[]);
+        move_window(moved_and_searched);
+        for key in 10..15 {
+            add_searched_key(moved_and_searched, key);
+        }
+        // Every stored key was searched, but only five of the window's ten are stored.
+        add_pool_with_coverage(&db.conn, short, 12, &[]);
+        db.conn
+            .execute(
+                "DELETE FROM pq_transparent_keys WHERE account_id = ?1 AND key_index >= 5",
+                [short],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE pq_transparent_key_pools SET provisioned_end = 5 WHERE account_id = ?1",
+                [short],
+            )
+            .unwrap();
+
+        repair(&mut db);
+
+        assert!(initial_scan_required(&db.conn, moved));
+        assert!(!initial_scan_required(&db.conn, moved_and_searched));
+        assert!(initial_scan_required(&db.conn, short));
     }
 
     #[test]

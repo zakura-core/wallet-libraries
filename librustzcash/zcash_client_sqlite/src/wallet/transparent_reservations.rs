@@ -92,8 +92,8 @@ fn delete_payments(
 ///
 /// A saved payment belongs to one account, so none can outlive it. A signed one may still be
 /// mined, though, and the caller may have funded it with a legacy coin of another account.
-/// That coin stays in the wallet, so the hold on it is kept: see
-/// [`keep_other_accounts_coins_held`].
+/// That coin stays in the wallet, so the hold on it is kept where the wallet has stored the
+/// coin: see [`keep_other_accounts_coins_held`].
 pub(super) fn delete_account_payments(
     conn: &Connection,
     account_uuid: &[u8],
@@ -111,8 +111,12 @@ pub(super) fn delete_account_payments(
 /// the deleted payment, so no other flow releases it by owner. Call it before deleting the
 /// payments.
 ///
-/// An ordinary lock is weaker than a reservation in one way: `clear_locked_outputs` on the
-/// coin's account releases it.
+/// The lock is weaker than the reservation in two ways. It needs the coin's row, so a coin
+/// the wallet has not stored yet gets none and is selectable once it is stored. And storing
+/// a transaction that spends the coin is refused for a reserved coin but not for a locked
+/// one, so a transaction built from inputs the caller chose can still spend it.
+/// `clear_locked_outputs` leaves the lock in place, as it does a signed payment's
+/// reservation.
 fn keep_other_accounts_coins_held(conn: &Connection, account_uuid: &[u8]) -> rusqlite::Result<()> {
     let held = conn
         .prepare_cached(

@@ -473,7 +473,12 @@ mod tests {
         assert_eq!(wallet.db.truncate_to_height(15.into()).unwrap(), 15.into());
         wallet.discovered_at(15);
         assert_eq!(wallet.saved_payments(), 0);
-        assert!(wallet.store(id, &signed).is_err());
+        assert!(matches!(
+            wallet.store(id, &signed),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::UnknownPayment
+            ))
+        ));
     }
 
     #[test]

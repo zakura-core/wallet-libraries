@@ -362,6 +362,10 @@ pub enum PqTransparentWalletError {
     /// wallet builds from its own notes may spend them, and never together with
     /// transparent coins.
     SpendsShieldedNotes,
+    /// A saved PQ transparent payment spends Ironwood notes, which this build cannot handle
+    /// because it lacks the `orchard` feature. A build with that feature saved the payment
+    /// in the same wallet file.
+    IronwoodUnsupported,
     /// The signer's reply does not authorize the saved payment and its coins.
     UnauthorizedReply,
     /// The payment was already stored with different signed bytes.
@@ -431,6 +435,10 @@ impl fmt::Display for PqTransparentWalletError {
             Self::SpendsShieldedNotes => write!(
                 f,
                 "only a payment the wallet builds from its own notes may spend Ironwood notes"
+            ),
+            Self::IronwoodUnsupported => write!(
+                f,
+                "this build cannot handle a PQ transparent payment that spends Ironwood notes"
             ),
             Self::UnauthorizedReply => write!(
                 f,

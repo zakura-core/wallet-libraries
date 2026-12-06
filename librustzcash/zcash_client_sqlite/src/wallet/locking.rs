@@ -186,8 +186,11 @@ pub(crate) fn unlock_output(
 /// Unlocks every currently-locked output belonging to the given account, across all pools,
 /// regardless of lock expiry height, and cancels the account's unsigned saved PQ transparent
 /// payments, releasing the outputs and Ironwood notes they hold. Signed payments keep their
-/// outputs and notes held, since they may still be mined. Returns the number of locks cleared
-/// plus the number of outputs the cancelled payments held.
+/// outputs and notes held, since they may still be mined, and so does a transparent output
+/// that a deleted account's signed payment spends. An output of this account that another
+/// account's unsigned payment holds also stays held: cancel that payment, or clear the
+/// other account. Returns the number of locks cleared plus the number of outputs the
+/// cancelled payments held.
 ///
 /// This is the storage-layer implementation of [`OutputLockStore::clear_locked_outputs`], and is
 /// intended as a recovery mechanism for callers that have lost track of their in-flight proposals.
@@ -216,6 +219,23 @@ pub(crate) fn clear_locked_outputs(
             })
         })
         .collect::<Result<_, _>>()?;
+    // A transparent output is locked for a saved payment only when account deletion handed
+    // a signed payment's hold over to it. That payment may still be mined too.
+    let handed_over: Vec<Vec<u8>> = conn
+        .prepare(
+            "SELECT DISTINCT u.lock_owner FROM transparent_received_outputs u
+             JOIN accounts a ON a.id = u.account_id
+             WHERE a.uuid = :account_uuid AND u.lock_owner IS NOT NULL",
+        )?
+        .query_map(named_params![":account_uuid": account.0], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut signed: Vec<Value> = signed;
+    signed.extend(
+        handed_over
+            .into_iter()
+            .filter(|owner| owner.starts_with(super::pq_transparent::proposals::LOCK_OWNER_PREFIX))
+            .map(Value::Blob),
+    );
     let signed = Rc::new(signed);
     let mut rows_updated = 0;
     for table in [
