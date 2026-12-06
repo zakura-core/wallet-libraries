@@ -3184,12 +3184,16 @@ fn parse_tx<P: consensus::Parameters>(
             .map(|t| (height, t))
             .map_err(SqliteClientError::from)
     } else {
-        let tx_data = Transaction::read(tx_bytes, BranchId::Sprout)
-            .map_err(SqliteClientError::from)?
-            .into_data();
+        let tx = Transaction::read(tx_bytes, BranchId::Sprout).map_err(SqliteClientError::from)?;
 
-        let expiry_height = tx_data.expiry_height();
-        if expiry_height > BlockHeight::from(0) {
+        let expiry_height = tx.expiry_height();
+        if expiry_height > BlockHeight::from(0) && tx.version().has_orchard() {
+            // v5 and later transactions encode their consensus branch ID, so the parse
+            // above is already complete. Rebuilding them would drop the parts that
+            // `from_parts` does not take (the Ironwood bundle, and the v7 fields).
+            Ok((expiry_height, tx))
+        } else if expiry_height > BlockHeight::from(0) {
+            let tx_data = tx.into_data();
             TransactionData::from_parts(
                 tx_data.version(),
                 BranchId::for_height(params, expiry_height),
@@ -5545,9 +5549,9 @@ pub(crate) fn put_tx_data(
     let mut raw_tx = vec![];
     tx.write(&mut raw_tx)?;
 
-    let tx_index = tx
-        .transparent_bundle()
-        .and_then(|bundle| bundle.is_coinbase().then_some(0i64));
+    // A v7 coinbase transaction has a coinbase bundle and no transparent inputs, so this
+    // must not look at the transparent bundle.
+    let tx_index = tx.is_coinbase().then_some(0i64);
 
     let tx_params = named_params![
         ":txid": &txid.as_ref()[..],
@@ -9870,3 +9874,6 @@ mod request_lifecycle_tests;
 
 #[cfg(test)]
 mod rewind_floor_tests;
+
+#[cfg(test)]
+pub(crate) mod v7_tests;

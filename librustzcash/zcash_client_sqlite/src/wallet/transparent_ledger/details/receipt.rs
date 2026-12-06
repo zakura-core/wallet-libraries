@@ -216,8 +216,9 @@ fn source<P: consensus::Parameters>(
     source
 }
 
-/// The stored raw transaction's source: shielded without a transparent input, else the first
-/// input whose unlocking script ends with a compressed public key.
+/// The stored raw transaction's source: shielded without a transparent input (legacy or
+/// post-quantum) unless it is a coinbase, else the first legacy input whose unlocking script ends
+/// with a compressed public key.
 fn raw_source<P: consensus::Parameters>(params: &P, raw: Option<&[u8]>) -> ReceiptSource {
     let unknown = ReceiptSource {
         pool: SourcePool::Unknown,
@@ -229,15 +230,22 @@ fn raw_source<P: consensus::Parameters>(params: &P, raw: Option<&[u8]>) -> Recei
     let Ok(tx) = Transaction::read(raw, consensus::BranchId::Sapling) else {
         return unknown;
     };
-    let Some(bundle) = tx.transparent_bundle().filter(|b| !b.vin.is_empty()) else {
+    let legacy_vin = tx
+        .transparent_bundle()
+        .map_or(&[][..], |bundle| &bundle.vin[..]);
+    // A v7 coinbase has a coinbase bundle and no transparent input, and a v7 transaction may
+    // spend only post-quantum transparent inputs: both are transparent sources, read the same
+    // way as an earlier coinbase (whose null-prevout input names no address).
+    let pq_inputs = tx.pq_parts().is_some_and(|pq| !pq.inputs().is_empty());
+    if legacy_vin.is_empty() && !tx.is_coinbase() && !pq_inputs {
         return ReceiptSource {
             pool: SourcePool::Shielded,
             address: None,
         };
-    };
+    }
     ReceiptSource {
         pool: SourcePool::Transparent,
-        address: bundle.vin.iter().find_map(|input| {
+        address: legacy_vin.iter().find_map(|input| {
             let key = compressed_key(&input.script_sig().0.0)?;
             let address = TransparentAddress::PublicKeyHash(transparent::util::hash160::hash(key));
             Some(TransparentDisplayAddress {
@@ -299,7 +307,7 @@ mod tests {
         value::Zatoshis,
     };
 
-    use super::{attribution, compressed_key};
+    use super::{attribution, compressed_key, raw_source};
     use crate::wallet::transparent_ledger::history::ReceiptEvidence;
 
     const PAYEE: u8 = 1;
@@ -732,6 +740,21 @@ mod tests {
             assert!(!a.receive_completes);
             assert_eq!(a.recipient, Attribution::NotEstablished);
         }
+    }
+
+    #[test]
+    fn a_v7_coinbase_is_a_transparent_source() {
+        let tx = crate::wallet::v7_tests::v7_coinbase(100, 100);
+        let mut raw = vec![];
+        tx.write(&mut raw).unwrap();
+        // Like an earlier coinbase, whose one input names no address; not a shielded source.
+        assert_eq!(
+            raw_source(&Network::MainNetwork, Some(&raw)),
+            ReceiptSource {
+                pool: SourcePool::Transparent,
+                address: None,
+            }
+        );
     }
 
     #[test]

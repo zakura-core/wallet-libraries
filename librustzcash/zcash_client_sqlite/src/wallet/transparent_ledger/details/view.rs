@@ -404,7 +404,8 @@ fn view_from_raw<P: consensus::Parameters>(
     stored_fee: Option<u64>,
 ) -> Result<Option<TransparentDisplayView>, SqliteClientError> {
     let bundle = transaction.transparent_bundle();
-    let coinbase = bundle.is_some_and(|b| b.is_coinbase());
+    // Not the transparent bundle's own check: a v7 coinbase has no transparent input.
+    let coinbase = transaction.is_coinbase();
     let vin = match bundle {
         Some(b) if !coinbase => &b.vin[..],
         _ => &[],
