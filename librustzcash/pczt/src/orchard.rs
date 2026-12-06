@@ -7,13 +7,13 @@ use getset::Getters;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 // `NoteVersion` is re-exported, so it keeps its own statement.
-#[cfg(feature = "orchard")]
+#[cfg(any(feature = "orchard", feature = "v3"))]
 pub(crate) use orchard::note::NoteVersion;
 
-#[cfg(feature = "orchard")]
+#[cfg(any(feature = "orchard", feature = "v3"))]
 use {
     ::orchard::{
-        Address, Note, ValuePool,
+        Address, Note,
         bundle::BundleVersion,
         note::{ExtractedNoteCommitment, Nullifier, RandomSeed, Rho},
         note_encryption::{CompactAction, IronwoodDomain, OrchardDomain, OrchardNoteEncryption},
@@ -23,6 +23,10 @@ use {
         COMPACT_NOTE_SIZE, Domain, ENC_CIPHERTEXT_SIZE, EphemeralKeyBytes, ShieldedOutput,
         try_output_recovery_with_pkd_esk,
     },
+};
+#[cfg(feature = "orchard")]
+use {
+    orchard::ValuePool,
     zcash_protocol::consensus::{BranchId, OrchardProtocolRevision},
 };
 
@@ -31,7 +35,7 @@ use crate::{
     roles::combiner::{merge_map, merge_optional},
 };
 
-#[cfg(not(feature = "orchard"))]
+#[cfg(not(any(feature = "orchard", feature = "v3")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NoteVersion {
     V2,
@@ -193,9 +197,10 @@ impl fmt::Display for MemoPlaintextError {
 /// [`Parsed::reserialize`] can restore it after an operation that does not itself
 /// change the anchor, even though parsing may have substituted a placeholder for it
 /// (see [ZIP 374: Anchors and pre-authorization](https://zips.z.cash/zip-0374#anchors-and-pre-authorization)).
-#[cfg(feature = "orchard")]
+#[cfg(any(feature = "orchard", feature = "v3"))]
 pub(crate) struct Parsed {
     pub(crate) bundle: orchard::pczt::Bundle,
+    #[cfg(feature = "orchard")]
     pub(crate) wire_anchor: Option<[u8; 32]>,
 }
 
@@ -382,8 +387,8 @@ impl EncCiphertext {
     }
 }
 
-#[cfg(feature = "orchard")]
-fn recover_memo_plaintext_from_ciphertext_and_action(
+#[cfg(any(feature = "orchard", feature = "v3"))]
+pub(crate) fn recover_memo_plaintext_from_ciphertext_and_action(
     action: &Action,
     note_version: NoteVersion,
 ) -> Option<MemoPlaintext> {
@@ -1850,7 +1855,7 @@ pub(crate) fn orchard_bundle_version(global: &crate::common::Global) -> Option<B
 
 /// Errors that can occur while parsing a logical Orchard-protocol bundle (Orchard or
 /// Ironwood) into the form used by the `orchard` crate.
-#[cfg(feature = "orchard")]
+#[cfg(any(feature = "orchard", feature = "v3"))]
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ParseError {
@@ -1863,7 +1868,7 @@ pub enum ParseError {
     Bundle(orchard::pczt::ParseError),
 }
 
-#[cfg(feature = "orchard")]
+#[cfg(any(feature = "orchard", feature = "v3"))]
 impl From<orchard::pczt::ParseError> for ParseError {
     fn from(e: orchard::pczt::ParseError) -> Self {
         ParseError::Bundle(e)
@@ -1932,7 +1937,7 @@ pub(crate) fn verify_witnesses_root_to_anchor(
     Ok(())
 }
 
-#[cfg(feature = "orchard")]
+#[cfg(any(feature = "orchard", feature = "v3"))]
 impl Output {
     /// Recomputes `cmx`, if this output carries it as an omitted field.
     fn resolve_cmx(
@@ -2043,7 +2048,7 @@ impl Output {
     }
 }
 
-#[cfg(feature = "orchard")]
+#[cfg(any(feature = "orchard", feature = "v3"))]
 impl Action {
     /// Recomputes `cv_net`, if this action carries it as an omitted field.
     fn resolve_cv_net(&mut self) -> Result<(), orchard::pczt::ParseError> {
@@ -2073,7 +2078,7 @@ impl Action {
     }
 }
 
-#[cfg(feature = "orchard")]
+#[cfg(any(feature = "orchard", feature = "v3"))]
 impl Bundle {
     /// Resolves fields that are optionally redacted in the PCZT but implied by
     /// other known fields.
@@ -2113,6 +2118,7 @@ impl Bundle {
     /// pass, skipping each spend's `FullViewingKey` derivation. See
     /// [`Bundle::into_parsed_with_version_preverified_for_signing`] for the invariant
     /// callers must uphold.
+    #[cfg(feature = "orchard")]
     pub(crate) fn into_ironwood_parsed_preverified_for_signing(
         self,
         anchor_requirement: crate::common::AnchorRequirement,
@@ -2290,6 +2296,7 @@ impl Bundle {
 
         Ok(Parsed {
             bundle,
+            #[cfg(feature = "orchard")]
             wire_anchor,
         })
     }

@@ -24,7 +24,9 @@ and this library adheres to Rust's notion of
   signs the digest of its own position, which `Pczt::ironwood_sighash` gives a signer
   that holds the key elsewhere; a v3 request has no digest shared by all its shielded
   signatures.
-  Parsing an Ironwood bundle needs the `orchard` feature.
+  Both Halo2 and Sensei support Ironwood parsing with `v3` alone. Signer review
+  authenticates encrypted notes for nonzero outputs. Combining requests checks
+  reconstructed commitments before accepting signatures from another copy.
 
 ### Changed
 

@@ -57,7 +57,7 @@ use {
 
 pub mod roles;
 
-/// Transparent-only v7 transactions exchanged with signers after NU8 activation.
+/// NU8 v7 signing requests with post-quantum transparent coins and optional Ironwood notes.
 #[cfg(feature = "v3")]
 pub mod v3;
 
