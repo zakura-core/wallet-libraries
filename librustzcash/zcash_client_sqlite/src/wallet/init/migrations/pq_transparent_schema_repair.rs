@@ -1120,9 +1120,12 @@ mod tests {
     #[test]
     fn discovery_must_cover_the_whole_window_where_it_is_now() {
         let file = NamedTempFile::new().unwrap();
-        let (mut db, accounts) =
-            wallet_at(&file, &[pq_transparent_payments::MIGRATION_ID], &[1, 2, 3]);
-        let [moved, moved_and_searched, short] = accounts[..] else {
+        let (mut db, accounts) = wallet_at(
+            &file,
+            &[pq_transparent_payments::MIGRATION_ID],
+            &[1, 2, 3, 4],
+        );
+        let [moved, moved_and_searched, short, unprepared] = accounts[..] else {
             unreachable!()
         };
         // A settled payment at key 4 moved the window to keys 5 to 14.
@@ -1176,11 +1179,21 @@ mod tests {
             )
             .unwrap();
 
+        // Ten searched keys are stored, but the pool says only nine were prepared.
+        add_pool_with_coverage(&db.conn, unprepared, 12, &[]);
+        db.conn
+            .execute(
+                "UPDATE pq_transparent_key_pools SET provisioned_end = 9 WHERE account_id = ?1",
+                [unprepared],
+            )
+            .unwrap();
+
         repair(&mut db);
 
         assert!(initial_scan_required(&db.conn, moved));
         assert!(!initial_scan_required(&db.conn, moved_and_searched));
         assert!(initial_scan_required(&db.conn, short));
+        assert!(initial_scan_required(&db.conn, unprepared));
     }
 
     #[test]
