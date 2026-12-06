@@ -2313,7 +2313,7 @@ pub(super) const TABLE_PQ_TRANSPARENT_TRANSACTIONS: &str = "CREATE TABLE pq_tran
     FOREIGN KEY(account_id, key_index) REFERENCES pq_transparent_keys(account_id, key_index) ON DELETE CASCADE
 )";
 
-pub(super) const TABLE_BONSAI_PROPOSALS: &str = "CREATE TABLE bonsai_proposals (
+pub(super) const TABLE_PQ_TRANSPARENT_PROPOSALS: &str = "CREATE TABLE pq_transparent_proposals (
     id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
     account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     expiry_height INTEGER NOT NULL CHECK(expiry_height BETWEEN 0 AND 4294967295),
@@ -2321,9 +2321,10 @@ pub(super) const TABLE_BONSAI_PROPOSALS: &str = "CREATE TABLE bonsai_proposals (
     signed_tx BLOB
 )";
 
-pub(super) const TABLE_BONSAI_RESERVED_INPUTS: &str = "CREATE TABLE bonsai_reserved_inputs (
+pub(super) const TABLE_PQ_TRANSPARENT_RESERVED_INPUTS: &str =
+    "CREATE TABLE pq_transparent_reserved_inputs (
     txid BLOB NOT NULL CHECK(length(txid) = 32),
     output_index INTEGER NOT NULL CHECK(output_index BETWEEN 0 AND 4294967295),
-    proposal_id BLOB NOT NULL REFERENCES bonsai_proposals(id) ON DELETE CASCADE,
+    proposal_id BLOB NOT NULL REFERENCES pq_transparent_proposals(id) ON DELETE CASCADE,
     PRIMARY KEY(txid, output_index)
 )";

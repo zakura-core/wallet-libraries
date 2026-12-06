@@ -1,4 +1,4 @@
-//! Account-owned Bonsai coins available for building a transparent payment.
+//! Account-owned PQ transparent coins available for building a transparent payment.
 use super::*;
 use std::borrow::Borrow;
 use transparent::bundle::OutPoint;
@@ -7,7 +7,7 @@ use zcash_primitives::transaction::{Transaction, v7::PqTxOut};
 use zcash_protocol::consensus::{BranchId, COINBASE_MATURITY_BLOCKS};
 
 /// A verified funding output and the public key origin used to authorize its spend.
-pub struct SpendableBonsaiCoin {
+pub struct SpendablePqTransparentCoin {
     /// Consensus identity including the legacy output offset.
     pub outpoint: OutPoint,
     /// The output committed by the funding transaction.
@@ -20,21 +20,27 @@ pub struct SpendableBonsaiCoin {
 
 impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Returns confirmed, mature, unreserved receipts in descending value order.
-    pub fn spendable_bonsai_coins(
+    pub fn spendable_pq_transparent_coins(
         &self,
         account: AccountUuid,
         height: BlockHeight,
-    ) -> Result<Vec<SpendableBonsaiCoin>, SqliteClientError> {
-        let conn = self.conn.borrow();
+    ) -> Result<Vec<SpendablePqTransparentCoin>, SqliteClientError> {
+        let conn = self.conn.borrow().unchecked_transaction()?;
+        let id = wallet::get_account_ref(&conn, account)?.0;
+        if !coverage::complete_tip(&conn, &self.params, id)?
+            .is_some_and(|tip| tip.height.checked_add(1) == Some(u64::from(u32::from(height))))
+        {
+            return Err(invalid("PQ transparent discovery is incomplete"));
+        }
         check_activation(&self.params, height)
             .map_err(|_| invalid("NU8 is inactive at the requested height"))?;
         let mut query=conn.prepare_cached("SELECT r.txid,r.output_index,r.value_zat,k.public_key,k.commitment,k.key_index,t.raw,p.window_size,r.mined_height,a.hd_account_index
-            FROM bonsai_receipts r JOIN accounts a ON a.id=r.account_id
-            JOIN bonsai_keys k ON (k.account_id,k.key_index)=(r.account_id,r.key_index)
-            JOIN bonsai_key_pools p ON p.account_id=a.id
-            JOIN bonsai_transactions t ON (t.account_id,t.key_index,t.txid)=(r.account_id,r.key_index,r.txid)
+            FROM pq_transparent_receipts r JOIN accounts a ON a.id=r.account_id
+            JOIN pq_transparent_keys k ON (k.account_id,k.key_index)=(r.account_id,r.key_index)
+            JOIN pq_transparent_key_pools p ON p.account_id=a.id
+            JOIN pq_transparent_transactions t ON (t.account_id,t.key_index,t.txid)=(r.account_id,r.key_index,r.txid)
             WHERE a.uuid=?1 AND p.network=?3 AND r.spent_by IS NULL AND r.mined_height<?2
-            AND NOT EXISTS (SELECT 1 FROM bonsai_reserved_inputs i JOIN bonsai_proposals p ON p.id=i.proposal_id
+            AND NOT EXISTS (SELECT 1 FROM pq_transparent_reserved_inputs i JOIN pq_transparent_proposals p ON p.id=i.proposal_id
               WHERE (i.txid,i.output_index)=(r.txid,r.output_index) AND (p.expiry_height=0 OR p.expiry_height>=?2))
             ORDER BY r.value_zat DESC,r.txid,r.output_index")?;
         let mut rows = query.query(params![
@@ -54,7 +60,7 @@ impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let window: u32 = row.get(7)?;
             if window != PQ_KEY_WINDOW {
                 return Err(invalid(
-                    "stored Bonsai window does not match the ten-key policy",
+                    "stored PQ transparent window does not match the ten-key policy",
                 ));
             }
             let mined: u32 = row.get(8)?;
@@ -71,7 +77,7 @@ impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 .checked_sub(legacy)
                 .and_then(|j| funding.pq_parts()?.outputs().get(j))
                 .copied()
-                .ok_or_else(|| invalid("Missing Bonsai funding output"))?;
+                .ok_or_else(|| invalid("Missing PQ transparent funding output"))?;
             let key = PqPublicKeyRecord {
                 public_key,
                 origin: PqKeyOrigin {
@@ -83,23 +89,20 @@ impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                         .ok_or_else(|| invalid("Invalid key index"))?,
                 },
             };
-            let owned = transparent::pq::single_key::commitment(
-                transparent::pq::ParameterSet::Bonsai,
-                &key.public_key,
-            )
-            .map_err(|_| invalid("Invalid Bonsai key"))?;
+            let receiver = PqTransparentReceiver::from_provisioned_key(&self.params, &key, height)
+                .map_err(|_| invalid("Invalid PQ transparent key"))?;
             if !bytes.is_empty()
                 || funding.txid().as_ref() != &txid
                 || u64::from(output.value()) != value
                 || output.commitment() != &commitment
-                || *output.commitment() != owned
+                || output.commitment() != receiver.commitment()
                 || output.parameters() != transparent::pq::ParameterSet::Bonsai
             {
                 return Err(invalid(
-                    "Bonsai receipt does not match its funding transaction or signing key",
+                    "PQ transparent receipt does not match its funding transaction or signing key",
                 ));
             }
-            result.push(SpendableBonsaiCoin {
+            result.push(SpendablePqTransparentCoin {
                 outpoint: OutPoint::new(txid, index),
                 output,
                 funding,

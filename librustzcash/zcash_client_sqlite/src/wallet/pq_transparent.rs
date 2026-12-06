@@ -25,7 +25,7 @@ mod discovery;
 pub(super) use coverage::{invalidate_above, invalidate_birthday};
 pub use discovery::{PqTransparentBalance, PqTransparentBalanceStatus, PqTransparentSync};
 mod coins;
-pub use coins::SpendableBonsaiCoin;
+pub use coins::SpendablePqTransparentCoin;
 mod proposals;
 mod selection;
 
@@ -104,30 +104,19 @@ fn load_pool(
 }
 
 /// Verify all keys in the account's recoverable range have been checked at this exact block.
-fn checked_discovery(
+fn checked_discovery<P: Parameters>(
     conn: &Connection,
     id: i64,
-    network: NetworkType,
+    params: &P,
     target: BlockHeight,
     tip: &zcash_client_backend::proto::service::BlockId,
 ) -> Result<PqPoolState, SqliteClientError> {
-    if tip.hash.len() != 32 || tip.height.checked_add(1) != Some(u64::from(u32::from(target))) {
-        return Err(invalid("Bonsai discovery must reach the current tip"));
+    if tip.height.checked_add(1) != Some(u64::from(u32::from(target)))
+        || coverage::complete_tip(conn, params, id)?.as_ref() != Some(tip)
+    {
+        return Err(invalid("PQ transparent discovery is incomplete"));
     }
-    if wallet::get_block_hash(conn, target - 1)?.is_some_and(|h| h.0.as_slice() != tip.hash) {
-        return Err(invalid("wallet and index disagree on the current block"));
-    }
-    let pool = load_pool(conn, id, network)?;
-    let stale: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bonsai_keys WHERE account_id=?1
-           AND (scanned_hash IS NOT ?2 OR scanned_height IS NOT ?3))",
-        params![id, &tip.hash, tip.height],
-        |row| row.get(0),
-    )?;
-    if stale || pool.replenish_request().is_some() {
-        return Err(invalid("Bonsai discovery is incomplete"));
-    }
-    Ok(pool)
+    load_pool(conn, id, params.network_type())
 }
 
 /// The key indices from `from` up that the chain, as last discovered, shows as paid.
@@ -638,36 +627,31 @@ mod tests {
         assert_eq!(balance.value.into_u64(), 75);
         // Both receipts are in an exhausted window. The larger one needs change;
         // the smaller one alone pays this invoice and the exact single-input fee.
-        use zcash_client_backend::{
-            bonsai::payment::{Destination, PaymentAmount},
-            proto::service::BlockId,
-        };
+        use zcash_client_backend::pq_transparent::payment::{Destination, PaymentAmount};
         use zcash_primitives::transaction::fees::zip317::FeeRule;
         use zcash_protocol::value::Zatoshis;
-        let tip = BlockId {
-            height: 11,
-            hash: vec![7; 32],
-        };
+        let tip = replacement;
         db.conn
             .execute(
-                "UPDATE bonsai_keys SET scanned_height=?1,scanned_hash=?2",
-                params![tip.height, &tip.hash],
+                "DELETE FROM pq_transparent_receipts WHERE account_id=?1",
+                [id],
             )
             .unwrap();
         let account_id = wallet::get_account_ref(&db.conn, account).unwrap().0;
         for (index, value) in [(1u8, 4_000_000), (2, 2_000_000)] {
-            db.conn.execute("INSERT INTO bonsai_receipts
+            db.conn.execute("INSERT INTO pq_transparent_receipts
                 (txid,output_index,account_id,key_index,value_zat,mined_height) VALUES (?1,0,?2,?3,?4,11)",
                 params![[index;32],account_id,index,value]).unwrap();
         }
         let (reservation, quote) = db
-            .propose_bonsai_spend(
+            .propose_pq_transparent_spend(
                 account,
                 &tip,
                 vec![],
-                &Destination::Legacy(transparent::address::TransparentAddress::PublicKeyHash(
-                    [2; 20],
-                )),
+                &Destination::Legacy {
+                    network: network.network_type(),
+                    address: transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
+                },
                 PaymentAmount::Exact(Zatoshis::const_from_u64(2_000_000 - 53 * 5_000)),
                 &FeeRule::standard(),
             )
@@ -676,17 +660,18 @@ mod tests {
         let inputs = quote.pczt.pq_transparent().inputs();
         assert_eq!(inputs.len(), 1);
         assert_eq!(inputs[0].prevout_txid().as_ref(), &[2; 32]);
-        assert!(db.cancel_bonsai_payment(reservation).unwrap());
+        assert!(db.cancel_pq_transparent_payment(reservation).unwrap());
         // The largest receipt now falls short, but adding either smaller receipt
         // would overshoot. The two smaller ones together pay the exact invoice.
-        db.conn.execute("INSERT INTO bonsai_receipts (txid,output_index,account_id,key_index,value_zat,mined_height)
+        db.conn.execute("INSERT INTO pq_transparent_receipts (txid,output_index,account_id,key_index,value_zat,mined_height)
             VALUES (?1,0,?2,3,3000000,11)", params![[3u8;32],account_id]).unwrap();
-        let recipient = Destination::Legacy(
-            transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
-        );
+        let recipient = Destination::Legacy {
+            network: network.network_type(),
+            address: transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
+        };
         let rule = FeeRule::standard();
         let (_, pair) = db
-            .propose_bonsai_spend(
+            .propose_pq_transparent_spend(
                 account,
                 &tip,
                 vec![],

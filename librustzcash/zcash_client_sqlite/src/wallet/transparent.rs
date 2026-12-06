@@ -1755,8 +1755,8 @@ fn spendable_transparent_outputs_query(
          JOIN addresses ON addresses.id = u.address_id
          WHERE {address_predicate_sql}
          AND NOT EXISTS (
-             SELECT 1 FROM bonsai_reserved_inputs i
-             JOIN bonsai_proposals p ON p.id = i.proposal_id
+             SELECT 1 FROM pq_transparent_reserved_inputs i
+             JOIN pq_transparent_proposals p ON p.id = i.proposal_id
              WHERE i.txid = t.txid AND i.output_index = u.output_index
                AND (p.expiry_height = 0 OR p.expiry_height >= :target_height)
          )

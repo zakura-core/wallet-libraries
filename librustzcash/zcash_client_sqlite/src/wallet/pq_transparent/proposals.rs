@@ -1,4 +1,4 @@
-//! Durable Bonsai signing requests and their reserved consensus outpoints.
+//! Durable PQ transparent signing requests and their reserved consensus outpoints.
 
 use pczt::v3::Pczt;
 use rusqlite::{Connection, params};
@@ -10,7 +10,7 @@ use tonic::transport::Channel;
 use transparent::address::{Script, TransparentAddress};
 use uuid::Uuid;
 use zcash_client_backend::{
-    bonsai::history::check_index,
+    pq_transparent::history::check_index,
     proto::service::{
         BlockId, ChainSpec, GetAddressUtxosArg, TxFilter,
         compact_tx_streamer_client::CompactTxStreamerClient,
@@ -26,7 +26,7 @@ use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Records the reviewed payment and reserves all of its legacy and typed outpoints
     /// together. Conflicting requests roll back without reserving any inputs.
-    pub fn reserve_bonsai_payment(
+    pub fn reserve_pq_transparent_payment(
         &mut self,
         account: AccountUuid,
 
@@ -37,15 +37,18 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
             let checked = Pczt::parse(&encoded, db.params, target)
-                .map_err(|_| invalid("inactive or invalid Bonsai proposal"))?;
+                .map_err(|_| invalid("inactive or invalid PQ transparent proposal"))?;
             let account = wallet::get_account_ref(conn, account)?.0;
+            if super::coverage::complete_tip(conn, db.params, account)?.is_none() {
+                return Err(invalid("PQ transparent discovery is incomplete"));
+            }
             reserve(conn, account, target, &checked, &encoded)
         })
     }
 
     /// Compares the signer's reply with the saved proposal, resolves its inputs, verifies
     /// all authorizations, and commits the transaction before any broadcast.
-    pub fn store_signed_bonsai_payment(
+    pub fn store_signed_pq_transparent_payment(
         &mut self,
         id: Uuid,
 
@@ -56,18 +59,18 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
             let saved: Vec<u8> = conn.query_row(
-                "SELECT envelope FROM bonsai_proposals WHERE id=?1", [id], |row| row.get(0)
+                "SELECT envelope FROM pq_transparent_proposals WHERE id=?1", [id], |row| row.get(0)
             )?;
             let decode = |bytes: &[u8]| Pczt::parse(bytes, db.params, target)
-                .map_err(|_| invalid("inactive or invalid Bonsai signing envelope"));
+                .map_err(|_| invalid("inactive or invalid PQ transparent signing envelope"));
             let tx = decode(&saved)?.combine(decode(signed_envelope)?)
                 .and_then(Pczt::finalize)
                 .and_then(|signed| signed.extract(funding))
-                .map_err(|_| invalid("Bonsai reply did not authorize the saved payment and coins"))?;
+                .map_err(|_| invalid("PQ transparent reply did not authorize the saved payment and coins"))?;
             let mut raw = vec![];
             tx.write(&mut raw)?;
             if conn.execute(
-                "UPDATE bonsai_proposals SET signed_tx=?2 WHERE id=?1 AND (signed_tx IS NULL OR signed_tx=?2)",
+                "UPDATE pq_transparent_proposals SET signed_tx=?2 WHERE id=?1 AND (signed_tx IS NULL OR signed_tx=?2)",
                 params![id, raw],
             )? != 1 {
                 return Err(invalid("this payment already has different signed bytes"));
@@ -78,7 +81,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
     /// Returns signed bytes after checking account discovery and funding against the same
     /// indexed block. A mined copy of this payment also qualifies for an idempotent retry.
-    pub async fn bonsai_payment_for_broadcast(
+    pub async fn pq_transparent_payment_for_broadcast(
         &mut self,
         id: Uuid,
 
@@ -120,21 +123,21 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
             let (account, encoded, raw): (i64, Vec<u8>, Vec<u8>) = conn.query_row(
-                "SELECT account_id,envelope,signed_tx FROM bonsai_proposals
+                "SELECT account_id,envelope,signed_tx FROM pq_transparent_proposals
                  WHERE id=?1 AND signed_tx IS NOT NULL AND (expiry_height=0 OR expiry_height>=?2)",
                 params![id, u32::from(target)], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
             )?;
-            checked_discovery(conn, account, db.params.network_type(), target, tip)?;
+            checked_discovery(conn, account, db.params, target, tip)?;
             let proposal = Pczt::parse(&encoded, db.params, target)
-                .map_err(|_| invalid("invalid saved Bonsai proposal"))?;
+                .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
             let txid = Transaction::read(raw.as_slice(), BranchId::Nu8)?.txid();
-            let mut check = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM bonsai_receipts
+            let mut check = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM pq_transparent_receipts
                 WHERE account_id=?1 AND txid=?2 AND output_index=?3 AND (spent_by IS NULL OR spent_by=?4))")?;
             for input in proposal.pq_transparent().inputs() {
                 let available: bool = check.query_row(params![account,input.prevout_txid().as_ref(),
                     input.prevout_index(),txid.as_ref()], |row| row.get(0))?;
                 if !available {
-                    return Err(invalid("Bonsai payment input is no longer available"));
+                    return Err(invalid("PQ transparent payment input is no longer available"));
                 }
             }
             Ok((proposal, raw))
@@ -143,10 +146,10 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
     /// Releases an unsigned payment when review or device approval is cancelled.
     /// Signed payments retain their inputs through expiry, including after a timeout.
-    pub fn cancel_bonsai_payment(&mut self, id: Uuid) -> Result<bool, SqliteClientError> {
+    pub fn cancel_pq_transparent_payment(&mut self, id: Uuid) -> Result<bool, SqliteClientError> {
         self.transactionally(|db| {
             Ok(db.conn.0.execute(
-                "DELETE FROM bonsai_proposals WHERE id=?1 AND signed_tx IS NULL",
+                "DELETE FROM pq_transparent_proposals WHERE id=?1 AND signed_tx IS NULL",
                 [id],
             )? == 1)
         })
@@ -235,11 +238,11 @@ pub(super) fn reserve(
     release_expired(conn, target)?;
     let id = Uuid::new_v4();
     conn.execute(
-        "INSERT INTO bonsai_proposals (id,account_id,expiry_height,envelope) VALUES (?1,?2,?3,?4)",
+        "INSERT INTO pq_transparent_proposals (id,account_id,expiry_height,envelope) VALUES (?1,?2,?3,?4)",
         params![id, account, u32::from(checked.expiry_height()), encoded],
     )?;
     let mut reserve = conn.prepare_cached(
-        "INSERT INTO bonsai_reserved_inputs (txid,output_index,proposal_id) VALUES (?1,?2,?3)",
+        "INSERT INTO pq_transparent_reserved_inputs (txid,output_index,proposal_id) VALUES (?1,?2,?3)",
     )?;
     for input in checked.transparent().inputs() {
         reserve.execute(params![
@@ -260,7 +263,7 @@ pub(super) fn reserve(
 
 pub(super) fn release_expired(conn: &Connection, target: BlockHeight) -> rusqlite::Result<()> {
     conn.execute(
-        "DELETE FROM bonsai_proposals WHERE expiry_height != 0 AND expiry_height < ?1",
+        "DELETE FROM pq_transparent_proposals WHERE expiry_height != 0 AND expiry_height < ?1",
         [u32::from(target)],
     )?;
     Ok(())
