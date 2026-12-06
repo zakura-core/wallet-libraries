@@ -5,7 +5,7 @@ use tonic::{Status, transport::Channel};
 use zakura_pq_keys::PqKeyOrigin;
 use zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode;
 use zcash_client_backend::{
-    pq_transparent::history::receiver_history_with_dispatch_check,
+    pq_transparent::history::receiver_history_at,
     proto::service::{BlockId, ChainSpec, compact_tx_streamer_client::CompactTxStreamerClient},
 };
 use zcash_protocol::value::Zatoshis;
@@ -166,10 +166,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let conn = self.conn.borrow_mut();
             let key: Option<(u32,[u8;40])> = conn.query_row("SELECT key_index,public_key FROM pq_transparent_keys WHERE account_id=?1 AND (scanned_hash IS NOT ?2 OR scanned_height IS NOT ?3 OR scanned_start IS NOT ?4) ORDER BY key_index LIMIT 1",
                 params![id,&tip.hash,tip.height,u32::from(scan.start)], |r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
+            // Every key was read at `tip`, so the result stands for `tip` even if the chain has
+            // moved on since. Payments check the indexed tip again before broadcast.
             let Some((idx, public_key)) = key else {
-                if client.get_latest_block(ChainSpec {}).await?.into_inner() != tip {
-                    return Err(Status::aborted("chain changed during discovery"));
-                }
                 return self
                     .transactionally(|db| {
                         let conn = db.conn.0;
@@ -191,17 +190,15 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             };
             let receiver = PqTransparentReceiver::from_provisioned_key(&self.params, &key, target)
                 .map_err(|_| Status::data_loss("invalid provisioned key"))?;
-            let history = receiver_history_with_dispatch_check(
+            let history = receiver_history_at(
                 &self.params,
                 client,
                 &receiver.into(),
                 scan.start,
+                tip.clone(),
                 || check_public_dispatch(self.conn.borrow(), generation),
             )
             .await?;
-            if history.tip != tip {
-                return Err(Status::aborted("chain changed during address discovery"));
-            }
             self.transactionally(|db| -> Result<_,SqliteClientError> {
                 let conn=db.conn.0;
                 scan.verify(conn,db.params,id,&tip)?;
