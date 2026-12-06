@@ -27,8 +27,9 @@ use zcash_protocol::{PoolType, ShieldedPool, consensus::BlockHeight};
 use crate::{AccountUuid, TxRef, error::SqliteClientError, wallet::chain_tip_height};
 
 /// Returns the outputs of `account` that carry an active lock, and the transparent outputs
-/// a saved payment holds. A held output the wallet already records as spent (because the
-/// payment that held it was mined, say) is not listed: it is no longer the account's to lock.
+/// a saved payment holds. A transparent output the wallet already records as spent (because
+/// the payment that held it was mined, say) is not listed, whether a saved payment holds it
+/// or a lock was left on it: it is no longer the account's to lock.
 pub(crate) fn get_locked_outputs<P: zcash_protocol::consensus::Parameters>(
     conn: &rusqlite::Connection,
     params: &P,
@@ -43,8 +44,9 @@ pub(crate) fn get_locked_outputs<P: zcash_protocol::consensus::Parameters>(
     let available = super::transparent_reservations::legacy_unreserved_output(conn)?;
     // The unspent condition of the transparent balance (`transparent::spent_utxos_clause`),
     // which builds without transparent inputs too.
-    let held = format!(
-        "NOT ({available}) AND u.id NOT IN (
+    let held = format!("NOT ({available})");
+    let unspent = format!(
+        "u.id NOT IN (
              SELECT s.transparent_received_output_id FROM transparent_received_output_spends s
              JOIN transactions stx ON stx.id_tx = s.transaction_id
              WHERE {})",
@@ -60,10 +62,10 @@ pub(crate) fn get_locked_outputs<P: zcash_protocol::consensus::Parameters>(
         PoolType::TRANSPARENT,
     ] {
         let (table, index_col) = received_outputs_table(pool);
-        let held = if pool == PoolType::TRANSPARENT {
-            held.as_str()
+        let (held, unspent) = if pool == PoolType::TRANSPARENT {
+            (held.as_str(), unspent.as_str())
         } else {
-            "0"
+            ("0", "1")
         };
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT t.txid, u.{index_col}
@@ -71,6 +73,7 @@ pub(crate) fn get_locked_outputs<P: zcash_protocol::consensus::Parameters>(
              JOIN transactions t ON t.id_tx = u.transaction_id
              JOIN accounts a ON a.id = u.account_id
              WHERE (u.lock_expiry_height >= :target_height OR ({held}))
+             AND ({unspent})
              AND a.uuid = :account_uuid"
         ))?;
         let rows = stmt.query_map(

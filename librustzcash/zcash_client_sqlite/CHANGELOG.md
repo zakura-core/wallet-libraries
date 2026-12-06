@@ -69,7 +69,8 @@ and this library adheres to Rust's notion of
   published release left them behind when it deleted an account on a connection that did
   not enforce foreign keys, which kept coins and Ironwood notes held by those payments and
   stopped the same seed's keys from being stored again. The coins and Ironwood notes those
-  payments held are released. A wallet whose tables
+  payments held are released. A coin reservation whose saved payment is gone, which an
+  earlier build could leave behind, is deleted as well, so the coin can be spent again. A wallet whose tables
   have another shape, which only development builds from before publication created
   (including their `bonsai_*` tables), has its PQ transparent keys, coins and saved
   payments reset to empty tables; if only the saved payments differ (including saved

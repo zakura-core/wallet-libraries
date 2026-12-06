@@ -2292,7 +2292,7 @@ pub(super) const TABLE_PQ_TRANSPARENT_KEYS: &str = "CREATE TABLE pq_transparent_
 )";
 
 pub(super) const TABLE_PQ_TRANSPARENT_RECEIPTS: &str = r#"CREATE TABLE "pq_transparent_receipts" (
-    txid BLOB NOT NULL REFERENCES pq_transparent_transactions(txid),
+    txid BLOB NOT NULL CHECK(length(txid) = 32) REFERENCES pq_transparent_transactions(txid),
     output_index INTEGER NOT NULL CHECK(output_index BETWEEN 0 AND 4294967295),
     account_id INTEGER NOT NULL,
     key_index INTEGER NOT NULL,
