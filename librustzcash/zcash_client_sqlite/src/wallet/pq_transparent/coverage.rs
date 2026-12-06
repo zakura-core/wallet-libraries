@@ -8,6 +8,9 @@ pub(in crate::wallet) fn invalidate_above(
     conn: &Connection,
     rescan_floor: BlockHeight,
 ) -> Result<(), SqliteClientError> {
+    if !wallet::init::migrations::has_pq_transparent_keys_schema(conn)? {
+        return Ok(());
+    }
     conn.execute(
         "UPDATE pq_transparent_key_pools SET scan_generation=scan_generation+1, initial_scan_required=1,
         target_height=NULL,target_hash=NULL WHERE target_height>?1",
@@ -17,6 +20,28 @@ pub(in crate::wallet) fn invalidate_above(
         "UPDATE pq_transparent_keys SET scanned_start=NULL,scanned_height=NULL,scanned_hash=NULL
         WHERE scanned_height>?1",
         [u32::from(rescan_floor)],
+    )?;
+    Ok(())
+}
+
+/// Reopen the entire search when the account's birthday moves earlier.
+pub(in crate::wallet) fn invalidate_birthday(
+    conn: &Connection,
+    account: AccountUuid,
+) -> Result<(), SqliteClientError> {
+    if !wallet::init::migrations::has_pq_transparent_keys_schema(conn)? {
+        return Ok(());
+    }
+    let id = wallet::get_account_ref(conn, account)?.0;
+    conn.execute(
+        "UPDATE pq_transparent_key_pools SET scan_generation=scan_generation+1,
+         initial_scan_required=1, target_height=NULL, target_hash=NULL WHERE account_id=?1",
+        [id],
+    )?;
+    conn.execute(
+        "UPDATE pq_transparent_keys SET scanned_start=NULL, scanned_height=NULL, scanned_hash=NULL
+         WHERE account_id=?1",
+        [id],
     )?;
     Ok(())
 }

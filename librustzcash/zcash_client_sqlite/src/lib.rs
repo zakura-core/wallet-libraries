@@ -3558,13 +3558,15 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
             &self.gap_limits,
         )?;
 
-        // A recovery birthday also signals that this seed may have issued receivers before.
-        wallet::pq_transparent::initialize_key_pool(
-            self.conn.0,
-            account.internal_id(),
-            self.params.network_type(),
-            birthday.recover_until().is_some(),
-        )?;
+        // Accounts created before PQ tracking are recovered on their first provisioning.
+        if wallet::init::migrations::has_pq_transparent_keys_schema(self.conn.0)? {
+            wallet::pq_transparent::initialize_key_pool(
+                self.conn.0,
+                account.internal_id(),
+                self.params.network_type(),
+                birthday.recover_until().is_some(),
+            )?;
+        }
         Ok((account.id(), usk))
     }
 

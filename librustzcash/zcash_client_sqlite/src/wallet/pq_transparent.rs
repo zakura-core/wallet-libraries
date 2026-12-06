@@ -22,7 +22,7 @@ fn receipt_is_final(tip: u64, mined: BlockHeight) -> bool {
 
 mod coverage;
 mod discovery;
-pub(super) use coverage::invalidate_above;
+pub(super) use coverage::{invalidate_above, invalidate_birthday};
 pub use discovery::{PqTransparentBalance, PqTransparentBalanceStatus, PqTransparentSync};
 
 /// The result of requesting a receive address from the provisioned window.
@@ -548,6 +548,38 @@ mod tests {
             reader.pq_transparent_balance(account).unwrap(),
             PqTransparentBalanceStatus::SyncRequired
         ));
+        assert_eq!(
+            db.issue_pq_transparent_receiver(account).unwrap(),
+            IssuedReceiver::SyncRequired
+        );
+    }
+
+    #[test]
+    fn account_created_before_pq_tracking_requires_discovery_after_upgrade() {
+        use wallet::init::migrations::V_ZAKURA_0_1_0_RC5;
+
+        let network = network();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new()
+            .init_or_migrate_to(&mut db, V_ZAKURA_0_1_0_RC5)
+            .unwrap();
+
+        let seed = SecretVec::new(vec![42; 32]);
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let (account, _) = db
+            .create_account("Existing", &seed, &birthday, None)
+            .unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        db.update_chain_tip(12.into()).unwrap();
+        let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
+        db.provision_pq_transparent_keys(
+            account,
+            &mut signer,
+            PqKeyIndex::ZERO..PqKeyIndex::new(1).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
             IssuedReceiver::SyncRequired
