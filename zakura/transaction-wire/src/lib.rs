@@ -25,7 +25,8 @@
 //! validated by that node; one from anywhere else has not been.
 //!
 //! The transaction ID is computed from the parsed fields with SHA-256d for
-//! versions 1 to 4 and the ZIP 244 / ZIP 229 BLAKE2b tree for versions 5 and 6. Version 7 uses the ZIP 248 bundle commitment.
+//! versions 1 to 4 and the ZIP 244 / ZIP 229 BLAKE2b tree for versions 5 and 6.
+//! Version 7 uses the ZIP 248 bundle commitment.
 #![no_std]
 #![deny(missing_docs)]
 
@@ -149,7 +150,7 @@ impl TxVersion {
         self <= TxVersion::V4
     }
 
-    /// Mirrors `zakura_primitives::transaction::TxVersion::valid_in_branch` for v5/v6.
+    /// Mirrors `zakura_primitives::transaction::TxVersion::valid_in_branch` for versions carrying an embedded branch ID.
     fn valid_in_branch(self, branch: BranchId) -> bool {
         use BranchId::*;
         match self {
@@ -239,7 +240,7 @@ pub struct SproutBundle<'a> {
 pub struct SaplingSpend<'a> {
     /// The value commitment.
     pub cv: &'a [u8; 32],
-    /// The anchor: per spend in v4, shared by all spends in v5/v6.
+    /// The anchor: per spend in v4, shared by all spends from v5 onward.
     pub anchor: &'a [u8; 32],
     /// The nullifier.
     pub nullifier: &'a [u8; 32],
@@ -284,9 +285,9 @@ pub struct SaplingBundle<'a> {
 /// Which Orchard-protocol pool an action bundle belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActionPool {
-    /// The Orchard pool (v5 and v6).
+    /// The Orchard pool, introduced in v5.
     Orchard,
-    /// The Ironwood pool (v6 only).
+    /// The Ironwood pool, introduced in v6.
     Ironwood,
 }
 
@@ -528,7 +529,7 @@ impl<'a> TransactionView<'a> {
         self.version
     }
 
-    /// The consensus branch ID embedded in v5 and v6 transactions; `None` for v1 to v4.
+    /// The consensus branch ID carried by v5 and later transactions, or `None` for v1 to v4.
     pub fn branch_id(&self) -> Option<BranchId> {
         self.branch_id
     }
@@ -581,7 +582,7 @@ impl<'a> TransactionView<'a> {
         self.orchard.as_ref()
     }
 
-    /// The Ironwood bundle, if it has any actions (v6 only).
+    /// The Ironwood bundle, if it has any actions (v6 and later).
     pub fn ironwood(&self) -> Option<&ActionBundle<'a>> {
         self.ironwood.as_ref()
     }
