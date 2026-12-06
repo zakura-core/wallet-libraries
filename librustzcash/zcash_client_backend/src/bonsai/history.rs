@@ -34,6 +34,11 @@ pub async fn check_index(
     network: NetworkType,
 ) -> Result<(), Status> {
     let info = client.get_lightd_info(Empty {}).await?.into_inner();
+    if !info.bonsai_history_support {
+        return Err(Status::unimplemented(
+            "server does not support block-pinned Bonsai history",
+        ));
+    }
     if info.pq_transparent_support {
         match (network, info.chain_name.as_str()) {
             (NetworkType::Main, "main" | "mainnet") | (NetworkType::Regtest, "regtest") => {

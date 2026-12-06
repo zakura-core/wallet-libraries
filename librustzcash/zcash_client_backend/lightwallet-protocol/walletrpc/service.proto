@@ -121,6 +121,8 @@ message LightdInfo {
     // Unified Addresses holding a single post-quantum transparent receiver and
     // populate `GetAddressUtxosReply.pq`.
     bool pqTransparentSupport = 19;
+    // True when GetBonsaiHistory accepts a height and hash for a complete snapshot.
+    bool bonsaiHistorySupport = 20;
 }
 
 // TransparentAddressBlockFilter restricts the results of the GRPC methods that
