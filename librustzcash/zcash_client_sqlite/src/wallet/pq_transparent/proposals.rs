@@ -299,12 +299,29 @@ pub(super) fn reserve<P: Parameters>(
     checked: &Pczt,
     encoded: &[u8],
 ) -> Result<Uuid, SqliteClientError> {
+    let expiry = u32::from(checked.expiry_height());
+    if expiry == 0 {
+        return Err(invalid(
+            "a PQ transparent payment must expire, so its coins are not locked for good",
+        ));
+    }
+    // Only transparent coins are locked here, so a request that also spent Ironwood
+    // notes would leave those notes free for another payment. A payment never spends
+    // notes and transparent coins together, and unshielding locks notes itself.
+    if checked
+        .spends_ironwood_notes()
+        .map_err(|_| invalid("invalid Ironwood bundle in a PQ transparent proposal"))?
+    {
+        return Err(invalid(
+            "a PQ transparent payment spends transparent coins only, never Ironwood notes",
+        ));
+    }
     wallet::transparent_reservations::release_expired(conn, target)?;
     check_funding(conn, params, account, target, checked, None)?;
     let id = Uuid::new_v4();
     conn.execute(
         "INSERT INTO pq_transparent_proposals (id,account_id,expiry_height,envelope) VALUES (?1,?2,?3,?4)",
-        params![id, account, u32::from(checked.expiry_height()), encoded],
+        params![id, account, expiry, encoded],
     )?;
     let mut reserve = conn.prepare_cached(
         "INSERT INTO transparent_outpoint_reservations (txid, output_index, proposal_id)

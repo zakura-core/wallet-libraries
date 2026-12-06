@@ -25,6 +25,8 @@ and this library adheres to Rust's notion of
   that holds the key elsewhere; a v3 request has no digest shared by all its shielded
   signatures.
   Parsing an Ironwood bundle needs the `orchard` feature.
+- `Pczt::spends_ironwood_notes` tells whether a `v3` request spends an Ironwood note that
+  holds value, after checking each spend against its value commitment.
 
 ### Changed
 

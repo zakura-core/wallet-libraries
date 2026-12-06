@@ -425,6 +425,37 @@ fn split_signers_combine_their_halves() {
 }
 
 #[test]
+fn reports_whether_a_request_spends_ironwood_notes() {
+    let spends = |shape| {
+        let (_, parts) = payment(shape);
+        Pczt::from_parts(parts, 12.into())
+            .unwrap()
+            .spends_ironwood_notes()
+            .unwrap()
+    };
+    assert!(
+        !spends(SHIELDING),
+        "shielding spends only zero-value padding"
+    );
+    assert!(spends(UNSHIELDING));
+    assert!(spends(MIXED));
+
+    // A request that shows its funded spend as zero fails its value commitment.
+    let (_, parts) = payment(UNSHIELDING);
+    let request = Pczt::from_parts(parts, 12.into()).unwrap();
+    let mut hidden = Pczt::parse(&request.serialize(), &network(), 12.into()).unwrap();
+    for action in &mut hidden.ironwood.as_mut().unwrap().actions {
+        if action.spend.value == Some(IRONWOOD_NOTE) {
+            action.spend.value = Some(0);
+        }
+    }
+    assert!(matches!(
+        hidden.spends_ironwood_notes(),
+        Err(Error::InvalidIronwood)
+    ));
+}
+
+#[test]
 fn signers_review_ironwood_outputs_against_their_commitments() {
     let (_, parts) = payment(MIXED);
     let request = Pczt::from_parts(parts, 12.into()).unwrap();

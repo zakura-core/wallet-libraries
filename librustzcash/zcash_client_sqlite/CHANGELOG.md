@@ -33,6 +33,8 @@ and this library adheres to Rust's notion of
   pool, and reserves those coins like any other PQ transparent payment. One payment
   spends at most `wallet::pq_transparent::MAX_SHIELDED_COINS` coins, largest first, and
   leaves out coins that cost more in fee than they hold.
+  A PQ transparent payment that also spends Ironwood notes is refused, since only its
+  transparent coins are reserved.
 
 ### Fixed
 - PQ transparent payment reservations apply to unindexed legacy inputs and survive
