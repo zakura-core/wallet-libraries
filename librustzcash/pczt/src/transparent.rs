@@ -13,7 +13,7 @@ use crate::{
 use getset::Getters;
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "transparent")]
+#[cfg(any(feature = "transparent", feature = "v3-signer"))]
 use zcash_script::script::Evaluable;
 
 /// PCZT fields that are specific to producing the transaction's transparent bundle (if
@@ -320,7 +320,7 @@ impl Bundle {
     }
 }
 
-#[cfg(feature = "transparent")]
+#[cfg(any(feature = "transparent", feature = "v3-signer"))]
 impl Bundle {
     pub(crate) fn into_parsed(
         self,

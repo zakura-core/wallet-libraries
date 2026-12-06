@@ -18,11 +18,11 @@ use zcash_protocol::{
     value::{ZatBalance, Zatoshis},
 };
 
-#[cfg(all(test, feature = "prover"))]
+#[cfg(all(test, feature = "v3", feature = "prover"))]
 mod ironwood_tests;
 mod pq;
 mod roles;
-#[cfg(test)]
+#[cfg(all(test, feature = "v3"))]
 mod tests;
 
 use crate::{
@@ -67,6 +67,15 @@ pub enum Error {
 pub enum BonsaiSigningError<E> {
     Proposal(Error),
     Signing(section::SignerError<E>),
+}
+
+/// Failure preparing the proposal or signing legacy inputs with keys held elsewhere.
+/// [`Pczt::sign_legacy_external`] returns `Proposal(Error::InvalidLegacy)` when a key
+/// doesn't control its input.
+#[derive(Debug)]
+pub enum LegacySigningError<E> {
+    Proposal(Error),
+    Signer(E),
 }
 
 #[derive(Serialize, Deserialize)]

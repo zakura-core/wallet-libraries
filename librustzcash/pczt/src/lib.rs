@@ -58,7 +58,7 @@ use {
 pub mod roles;
 
 /// NU8 v7 signing requests with post-quantum transparent coins and optional Ironwood notes.
-#[cfg(feature = "v3")]
+#[cfg(feature = "v3-signer")]
 pub mod v3;
 
 pub mod common;

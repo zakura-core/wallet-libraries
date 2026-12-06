@@ -5,22 +5,31 @@
 //! signatures do not change, so the roles can run in any order a signer needs.
 
 use alloc::{collections::BTreeMap, vec::Vec};
-use orchard::{keys::SpendAuthorizingKey, primitives::redpallas};
+use orchard::primitives::redpallas;
+#[cfg(any(feature = "v3", feature = "prover"))]
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
-use transparent::{
-    address::{Script, TransparentAddress},
-    bundle::{self, MapAuth, TxOut},
-    pczt::Unbound,
-};
+use transparent::{address::Script, bundle, pczt::ExternalSignerError};
 use zcash_primitives::transaction::{
     Authorization, Authorized, Transaction, TransactionData,
     builder::PqSigningRequest,
     sighash::{SignableInput, V7ShieldedSighashes, V7SignatureHashes},
-    v7::{PqTxOut, ShieldedBundleType, V7Fields},
+    v7::{ShieldedBundleType, V7Fields},
 };
 use zcash_protocol::{consensus::BranchId, value::ZatBalance};
+#[cfg(feature = "v3")]
+use {
+    orchard::keys::SpendAuthorizingKey,
+    transparent::{
+        address::TransparentAddress,
+        bundle::{MapAuth, TxOut},
+        pczt::Unbound,
+    },
+    zcash_primitives::transaction::v7::PqTxOut,
+};
 
-use super::{BonsaiSigningError, Error, Pczt, ironwood_wire, legacy, legacy_wire};
+use super::{
+    BonsaiSigningError, Error, LegacySigningError, Pczt, ironwood_wire, legacy, legacy_wire,
+};
 
 /// The effects of a transaction: what every signature commits to, without proofs or
 /// signatures.
@@ -32,7 +41,9 @@ impl Authorization for Effects {
     type OrchardAuth = orchard::bundle::EffectsOnly;
 }
 
+#[cfg(feature = "v3")]
 struct Bind;
+#[cfg(feature = "v3")]
 impl MapAuth<Unbound, bundle::Authorized> for Bind {
     fn map_script_sig(&self, sig: zcash_script::script::Sig) -> Script {
         Script::from(&sig)
@@ -101,6 +112,7 @@ impl Pczt {
     /// Plays the IO Finalizer for the Ironwood bundle: derives the binding signing key and
     /// signs each dummy spend with its own action's digest. Does nothing without an
     /// Ironwood bundle. Run it before proving and before the transaction is extracted.
+    #[cfg(feature = "v3")]
     pub fn finalize_io(&mut self) -> Result<(), Error> {
         let Some(digests) = self.ironwood_digests()? else {
             return Ok(());
@@ -149,6 +161,7 @@ impl Pczt {
     /// action's digest, and returns how many it signed. Spends of other keys are left for
     /// another signer. The caller reviews the outputs and change first, the Ironwood ones
     /// through [`Pczt::ironwood_outputs`].
+    #[cfg(feature = "v3")]
     pub fn sign_ironwood(&mut self, ask: &SpendAuthorizingKey) -> Result<usize, Error> {
         let Some(digests) = self.ironwood_digests()? else {
             return Ok(0);
@@ -215,6 +228,7 @@ impl Pczt {
     }
 
     /// Signs the selected legacy P2PKH input after resolving all input values and scripts.
+    #[cfg(feature = "v3")]
     pub fn sign_legacy(
         &mut self,
         index: usize,
@@ -226,6 +240,7 @@ impl Pczt {
 
     /// Signs the selected P2PKH inputs with one funding check and one set of signature
     /// hashes. Signatures added before an invalid index or key remain in the proposal.
+    #[cfg(feature = "v3")]
     pub fn sign_legacy_batch<'a>(
         &mut self,
         inputs: impl IntoIterator<Item = (usize, &'a secp256k1::SecretKey)>,
@@ -254,6 +269,49 @@ impl Pczt {
             input
                 .sign(index, |_| *digest.as_ref(), key)
                 .map_err(|_| Error::InvalidSignature)?;
+        }
+        Ok(())
+    }
+
+    /// Signs the selected P2PKH inputs with keys held elsewhere, such as on a hardware
+    /// wallet, after one funding check and one set of signature hashes. Each input names
+    /// the compressed public key that must control its script. `sign` gets the input's
+    /// index and signature hash and returns a DER ECDSA signature, which this does not
+    /// verify: [`Pczt::extract`] does. The caller reviews the outputs and change first.
+    /// Signatures added before an error remain in the proposal.
+    pub fn sign_legacy_external<E>(
+        &mut self,
+        inputs: impl IntoIterator<Item = (usize, [u8; 33])>,
+        funding: &[Transaction],
+        mut sign: impl FnMut(usize, [u8; 32]) -> Result<Vec<u8>, E>,
+    ) -> Result<(), LegacySigningError<E>> {
+        let proposal = LegacySigningError::Proposal;
+        self.verify_spent_coins(funding).map_err(proposal)?;
+        let effects = self.effects().map_err(proposal)?;
+        let hashes =
+            V7SignatureHashes::new(&effects).map_err(|_| proposal(Error::EffectsMismatch))?;
+        for (index, pubkey) in inputs {
+            let input = self
+                .legacy
+                .inputs_mut()
+                .get_mut(index)
+                .ok_or(proposal(Error::InvalidLegacy))?;
+            let digest = input
+                .with_signable_input(index, |i| {
+                    hashes.signature_hash(&SignableInput::Transparent(i))
+                })
+                .map_err(|_| proposal(Error::EffectsMismatch))?;
+            input
+                .sign_p2pkh_external(
+                    index,
+                    pubkey,
+                    |_| *digest.as_ref(),
+                    |digest| sign(index, digest),
+                )
+                .map_err(|e| match e {
+                    ExternalSignerError::Signer(e) => LegacySigningError::Signer(e),
+                    _ => proposal(Error::InvalidLegacy),
+                })?;
         }
         Ok(())
     }
@@ -288,6 +346,7 @@ impl Pczt {
     /// The Ironwood bundle is bound after each spend authorization signature is checked
     /// against its own digest, and its binding signature is checked against the bundle's
     /// value commitments and value balance. Its proof is left to the caller's verifier.
+    #[cfg(feature = "v3")]
     pub fn extract(&self, funding: &[Transaction]) -> Result<Transaction, Error> {
         self.verify_spent_coins(funding)?;
         let ironwood = match (self.ironwood_parsed()?, self.ironwood_digests()?) {
@@ -414,6 +473,7 @@ fn finalize_legacy(mut bundle: legacy::Bundle) -> Result<legacy::Bundle, Error> 
 }
 
 /// This milestone signs P2PKH inputs with a compressed public key and SIGHASH_ALL.
+#[cfg(feature = "v3")]
 fn verify_p2pkh(sig_script: &[u8], prev_script: &Script, digest: [u8; 32]) -> Result<(), Error> {
     let (&len, rest) = sig_script.split_first().ok_or(Error::InvalidSignature)?;
     if !(2..=73).contains(&len) {
@@ -443,6 +503,7 @@ fn verify_p2pkh(sig_script: &[u8], prev_script: &Script, digest: [u8; 32]) -> Re
 
 /// Gives the Ironwood bundle's roles its per-signature digests, tagged with the Ironwood
 /// pool so that an Orchard bundle would refuse them.
+#[cfg(feature = "v3")]
 fn ironwood_signature_digests(
     digests: V7ShieldedSighashes,
 ) -> Result<orchard::bundle::SignatureDigests, Error> {
