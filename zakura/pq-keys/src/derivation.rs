@@ -2,7 +2,7 @@
 
 use secrecy::{ExposeSecret, SecretVec};
 use zcash_protocol::consensus::NetworkConstants;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use zip32::registered::DerivationError as Zip32Error;
 use zip32_kdf::{
     ChildIndex,
@@ -32,6 +32,9 @@ impl PqKeyMaterial {
         &self.0
     }
 }
+
+// The only field is `Zeroizing`, which wipes the bytes on drop.
+impl ZeroizeOnDrop for PqKeyMaterial {}
 
 impl core::fmt::Debug for PqKeyMaterial {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
