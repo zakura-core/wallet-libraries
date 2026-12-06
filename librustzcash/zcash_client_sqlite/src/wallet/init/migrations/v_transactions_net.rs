@@ -15,7 +15,7 @@ use crate::wallet::{init::WalletMigrationError, pool_code};
 /// received value.
 pub const MIGRATION_ID: Uuid = Uuid::from_u128(0x2aa4d24f_51aa_4a4c_8d9b_e5b8a762865f);
 
-const DEPENDENCIES: &[Uuid] = &[add_transaction_views::MIGRATION_ID];
+pub(super) const DEPENDENCIES: &[Uuid] = &[add_transaction_views::MIGRATION_ID];
 
 pub(crate) struct Migration;
 
@@ -210,7 +210,7 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use zcash_keys::keys::UnifiedSpendingKey;
-    use zcash_protocol::consensus::Network;
+    use zcash_protocol::{consensus::Network};
     use zip32::AccountId;
 
     use crate::{
@@ -242,11 +242,15 @@ mod tests {
             .conn
             .execute(
                 "INSERT INTO accounts (account, ufvk) VALUES (0, ?)",
+<<<<<<< HEAD
                 params![
                     ufvk0
                         .encode_revision(&db_data.params, zcash_address::unified::Revision::R0)
                         .unwrap()
                 ],
+=======
+                params![ufvk0.encode(&db_data.params).unwrap()],
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
             )
             .unwrap();
 
@@ -261,11 +265,15 @@ mod tests {
             .conn
             .execute(
                 "INSERT INTO accounts (account, ufvk) VALUES (1, ?)",
+<<<<<<< HEAD
                 params![
                     ufvk1
                         .encode_revision(&db_data.params, zcash_address::unified::Revision::R0)
                         .unwrap()
                 ],
+=======
+                params![ufvk1.encode(&db_data.params).unwrap()],
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
             )
             .unwrap();
 

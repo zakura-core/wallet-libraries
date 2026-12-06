@@ -1,6 +1,11 @@
 [package]
+<<<<<<< HEAD
 name = "zakura-pczt"
 version = "0.2.0-alpha.1"
+=======
+name = "pczt"
+version = "0.10.0"
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
 authors = ["Jack Grigg <jack@electriccoin.co>"]
 edition.workspace = true
 rust-version.workspace = true
@@ -48,6 +53,10 @@ pasta_curves = { workspace = true, optional = true }
 
 # Dependencies used internally:
 # (Breaking upgrades to these are usually backwards-compatible, but check MSRVs.)
+# - Secret management
+subtle.workspace = true
+zeroize.workspace = true
+
 # - Boilerplate
 getset.workspace = true
 
@@ -60,8 +69,17 @@ orchard = { workspace = true, features = ["zip32-addresses"] }
 sapling = { workspace = true, features = ["zip32-addresses"] }
 hex.workspace = true
 incrementalmerkletree.workspace = true
+<<<<<<< HEAD
 rand_chacha_10 = { package = "rand_chacha", version = "0.10" }
 secp256k1.workspace = true
+=======
+proptest.workspace = true
+rand = { workspace = true, features = ["sys_rng"] }
+rand_chacha.workspace = true
+ripemd.workspace = true
+secp256k1.workspace = true
+sha2.workspace = true
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
 shardtree.workspace = true
 zcash_primitives = { workspace = true, features = [
     "test-dependencies",
@@ -72,17 +90,25 @@ zcash_protocol = { workspace = true, features = ["local-consensus"] }
 zip32.workspace = true
 
 [features]
+<<<<<<< HEAD
 default = ["std", "v3", "zcash_primitives/backend-halo2"]
 ## Enables v7 signing of PQ transparent and Ironwood payments. With default features disabled, select an
 ## Orchard backend on the application's Common dependency (Halo2 or Sensei).
 v3 = ["transparent", "dep:orchard", "dep:zcash_note_encryption", "dep:rand", "dep:zcash_primitives"]
 std = []
+=======
+default = ["std", "orchard", "sapling"]
+std = ["document-features"]
+zip-233 = ["zcash_primitives/zip-233"]
+
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
 ## Enables functionality that requires Orchard protocol types.
 orchard = [
     "dep:ff",
     "dep:orchard",
     "orchard/backend-halo2",
     "dep:pasta_curves",
+    "orchard/zeroize",
     "dep:zcash_note_encryption",
 ]
 
@@ -92,6 +118,7 @@ sapling = [
     "dep:redjubjub",
     "dep:sapling",
     "dep:zcash_note_encryption",
+    "sapling/zeroize",
 ]
 
 ## Enables functionality that requires Zcash transparent protocol types.
@@ -114,7 +141,10 @@ zcp-builder = ["dep:zcash_primitives", "zcash_primitives/pczt", "orchard", "sapl
 io-finalizer = [
     "dep:blake2b_simd",
     "dep:rand_core",
+<<<<<<< HEAD
     "dep:rand",
+=======
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
     "dep:zcash_primitives",
     "orchard",
     "sapling",
@@ -124,7 +154,10 @@ io-finalizer = [
 ## Enables the Prover role.
 prover = [
     "dep:rand_core",
+<<<<<<< HEAD
     "dep:rand",
+=======
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
     "orchard?/circuit",
     "sapling?/circuit",
     "sapling?/temporary-zcashd",
@@ -134,7 +167,10 @@ prover = [
 signer = [
     "dep:blake2b_simd",
     "dep:rand_core",
+<<<<<<< HEAD
     "dep:rand",
+=======
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
     "dep:zcash_primitives",
     "orchard",
     "sapling",
@@ -148,7 +184,10 @@ spend-finalizer = ["transparent"]
 tx-extractor = [
     "dep:blake2b_simd",
     "dep:rand_core",
+<<<<<<< HEAD
     "dep:rand",
+=======
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
     "dep:zcash_primitives",
     "orchard",
     "orchard/circuit",
