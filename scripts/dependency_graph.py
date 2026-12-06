@@ -61,13 +61,16 @@ def check_pczt_features(directory):
         f'pczt = {{ package = "zakura-pczt", path = {json.dumps(str(pczt))}, default-features = false }}\n'
         f'orchard = {{ package = "zakura-orchard", version = {json.dumps(orchard["version"])}, '
         'default-features = false, optional = true, features = ["backend-sensei"] }\n'
+        + workspace_patches()
     )
     for features, symbol, expected_orchard in (
         ([], "Pczt", set()),
         (["pczt/prover", "pczt/sapling"], "roles::prover::Prover", set()),
         (["orchard"], "Pczt", {"backend-sensei"}),
         (["orchard", "pczt/v3"], "v3::Pczt", {"backend-sensei"}),
-        (["pczt/default", "pczt/prover", "pczt/sapling"], "v3::Pczt", {"backend-halo2"}),
+        # The v3 prover proves the request's Ironwood bundle, so it needs the circuit.
+        (["pczt/default", "pczt/prover", "pczt/sapling"], "v3::Pczt",
+         {"backend-halo2", "circuit", "prover", "verifier"}),
         (["pczt/orchard", "pczt/prover"], "roles::prover::Prover",
          {"backend-halo2", "circuit", "prover", "verifier"}),
     ):
