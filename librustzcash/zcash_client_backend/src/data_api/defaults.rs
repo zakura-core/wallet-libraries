@@ -9,6 +9,7 @@
 //! [`WalletRead`]: super::WalletRead
 //! [`WalletWrite`]: super::WalletWrite
 
+use zcash_address::unified::{self, Encoding, Revision, Uitem};
 use zcash_keys::address::{Address, UnifiedAddress};
 use zcash_protocol::consensus;
 
@@ -65,14 +66,10 @@ pub fn find_account_for_address<W: WalletRead, P: consensus::Parameters>(
     let shielded_ua: Option<&UnifiedAddress> = match address {
         Address::Unified(ua) => Some(ua),
         Address::Sapling(pa) => {
-            synthesized_ua = UnifiedAddress::from_receivers(
-                #[cfg(feature = "orchard")]
-                None,
-                Some(**pa),
-                None,
-                None,
-                None,
-            );
+            let receiver = Uitem::Data(unified::Receiver::Sapling(pa.to_bytes()));
+            synthesized_ua = unified::Address::try_from_items(Revision::R0, vec![receiver])
+                .ok()
+                .and_then(|ua| UnifiedAddress::try_from(ua).ok());
             synthesized_ua.as_ref()
         }
         Address::Transparent(_) | Address::Tex(_) => None,
