@@ -567,4 +567,27 @@ mod tests {
         let (_, next) = wallet.draft();
         assert_eq!(wallet.change_index(&next), 1);
     }
+
+    #[test]
+    fn an_unreadable_reply_is_refused_and_a_damaged_saved_request_is_reported_as_damage() {
+        use crate::error::PqTransparentWalletError;
+        let mut wallet = Wallet::with_coins(&[4_000_000]);
+        let (id, draft) = wallet.draft();
+        let signed = wallet.sign(&draft);
+        assert!(matches!(
+            wallet.store(id, &[0]),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::InvalidSigningRequest
+            ))
+        ));
+        wallet
+            .db
+            .conn
+            .execute("UPDATE pq_transparent_proposals SET envelope = X'00'", [])
+            .unwrap();
+        assert!(matches!(
+            wallet.store(id, &signed),
+            Err(SqliteClientError::CorruptedData(_))
+        ));
+    }
 }

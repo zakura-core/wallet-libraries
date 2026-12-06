@@ -243,8 +243,9 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
     // shielding on its own.
     assert!(matches!(
         db.propose_pq_transparent_shielding(account, &tip, &rule),
-        Err(SqliteClientError::CorruptedData(message))
-            if message == "no PQ transparent coins hold more than their fee to shield"
+        Err(SqliteClientError::PqTransparent(
+            crate::error::PqTransparentWalletError::NothingToShield
+        ))
     ));
 
     // The signer finalizes the Ironwood bundle, proves it, and signs every coin.

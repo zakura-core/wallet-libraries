@@ -31,10 +31,9 @@ impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         if !coverage::complete_tip(&conn, &self.params, id)?
             .is_some_and(|tip| tip.height.checked_add(1) == Some(u64::from(u32::from(height))))
         {
-            return Err(invalid("PQ transparent discovery is incomplete"));
+            return Err(PqTransparentWalletError::DiscoveryIncomplete.into());
         }
-        check_activation(&self.params, height)
-            .map_err(|_| invalid("NU8 is inactive at the requested height"))?;
+        check_activation(&self.params, height).map_err(|_| PqTransparentWalletError::Inactive)?;
         load_spendable_coins(&conn, &self.params, id, height)
     }
 }
