@@ -68,8 +68,8 @@ and this library adheres to Rust's notion of
   of accounts that no longer exist are deleted, whatever shape the tables had: the
   published release left them behind when it deleted an account on a connection that did
   not enforce foreign keys, which kept coins and Ironwood notes held by those payments and
-  made importing the same seed again fail. The coins and Ironwood notes those payments
-  held are released. A wallet whose tables
+  stopped the same seed's keys from being stored again. The coins and Ironwood notes those
+  payments held are released. A wallet whose tables
   have another shape, which only development builds from before publication created
   (including their `bonsai_*` tables), has its PQ transparent keys, coins and saved
   payments reset to empty tables; if only the saved payments differ (including saved
@@ -100,7 +100,11 @@ and this library adheres to Rust's notion of
   complete discovery coverage.
 - Refusals of PQ transparent operations are returned as `SqliteClientError::PqTransparent`
   instead of `SqliteClientError::CorruptedData`, which is now kept for stored data that
-  fails to decode or contradicts itself. An unknown saved payment is reported as
+  fails to decode or contradicts itself. A coin that another payment or transaction
+  already spends or holds is still refused as
+  `SqliteClientError::TransparentAuthorityUnavailable`, as for legacy coins. A build
+  without the `orchard` feature refuses a saved payment that spends Ironwood notes with
+  `PqTransparentWalletError::IronwoodUnsupported`. An unknown saved payment is reported as
   `PqTransparentWalletError::UnknownPayment` when storing its signed bytes or
   broadcasting it. A public index request refused by the wallet's transparent lookup
   policy is reported as `PqTransparentWalletError::PrivateRetrievalRequired` rather than
@@ -125,11 +129,15 @@ and this library adheres to Rust's notion of
   transactions and saved payments, and releases the coins and Ironwood notes those
   payments held, even on
   connections with foreign key enforcement disabled. Before, the rows could stay behind,
-  keeping coins held and making a later import of the same seed fail.
+  keeping coins held and stopping the same seed's keys from being stored again. On such a
+  connection the account's addresses still stay behind and still block importing the same
+  seed, which is not specific to PQ transparent.
 - Deleting an account keeps another account's legacy coin held when one of the deleted
   account's signed PQ transparent payments spends it. The hold becomes an ordinary output
-  lock that lasts until the payment's expiry height plus 1,000 blocks. Before, the coin
-  became selectable again while the signed payment could still be mined.
+  lock that lasts until the payment's expiry height plus 1,000 blocks, and that
+  `clear_locked_outputs` does not release. Before, the coin became selectable again while
+  the signed payment could still be mined. A coin the wallet has not stored yet gets no
+  lock, and the lock does not refuse a transaction a caller built to spend the coin.
 - Cancelling or expiring an unsigned PQ transparent payment gives its change key back.
   Before, ten cancelled payments could leave no fresh change key until one of those unused
   addresses was paid and that payment settled. One exception remains: a receive address

@@ -134,16 +134,24 @@ account deletion or the repair migration, also releases the Ironwood notes it lo
 
 One limit follows from what the wallet can know. A payment counts as signed only once the
 signer's reply is stored. An app must cancel a payment only if its request was never signed
-or the reply was discarded. A reply kept outside the wallet stays valid until the payment's
-expiry height, and cancelling has already made its coins and its change key available to
-other payments and addresses.
+or the reply was discarded, and must never broadcast a reply the wallet has not stored. A
+reply kept outside the wallet can be mined until the payment's expiry height, and after a
+chain rewind even once the wallet has seen the tip pass that height. Cancelling, or the
+draft's expiry, has by then made its coins and its change key available to other payments
+and addresses.
 
 Deleting an account deletes its saved payments, signed ones included. A signed payment may
 still be mined after that. If a caller funded it with a legacy coin of another account, that
-coin stays in the wallet, so its hold is kept as an ordinary output lock on the coin until
-the payment's expiry height plus 1,000 blocks, the same time the payment would have held it.
-`clear_locked_outputs` on the coin's account releases that lock, as it does any ordinary
-lock.
+coin stays in the wallet, so its hold is kept as an output lock on the coin until the
+payment's expiry height plus 1,000 blocks, the same time the payment would have held it.
+`clear_locked_outputs` does not release that lock. The lock is weaker than the payment's
+hold in two ways. It is set only on a coin the wallet has already stored, so a coin that
+is found later is selectable at once. And it stops the wallet from selecting the coin, but
+not from storing a transaction that a caller built to spend it.
+
+`clear_locked_outputs` cancels the unsigned saved payments of the account it is called for.
+A coin of that account that another account's unsigned payment holds stays listed as locked
+until that payment is cancelled or expires.
 
 Two saved payments never pay the same key of the account unless the key was already issued:
 a request that would share an unissued key with another saved payment is refused
