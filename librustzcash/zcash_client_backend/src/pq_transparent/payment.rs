@@ -139,6 +139,8 @@ impl Destination {
                     return Err(PaymentError::UnsupportedAddressExpiry);
                 }
                 if let Some((scheme, commitment)) = address.pq_transparent() {
+                    PqTransparentReceiver::parameters(scheme)
+                        .map_err(|_| PaymentError::InvalidOutput)?;
                     return Ok(Some(Self::PqTransparent(PqTransparentReceiver {
                         scheme,
                         network: params.network_type(),
@@ -177,7 +179,8 @@ impl Destination {
                 .map_err(|_| PaymentError::InvalidOutput),
             Self::PqTransparent(receiver) => b
                 .add_transparent_pq_output::<Infallible>(
-                    PqTransparentReceiver::parameters(receiver.scheme),
+                    PqTransparentReceiver::parameters(receiver.scheme)
+                        .map_err(|_| PaymentError::InvalidOutput)?,
                     receiver.commitment(),
                     value,
                 )
@@ -356,6 +359,21 @@ mod tests {
     }
 
     #[test]
+    fn unknown_receiver_scheme_cannot_authorize_a_payment() {
+        let net = activated_network();
+        let receiver = PqTransparentReceiver::from_commitment(
+            net.network_type(),
+            PqScheme::from_byte(200),
+            [3; 32],
+        );
+        assert!(matches!(
+            Destination::from_payment_address(&net, 1.into(), &receiver.address()),
+            Err(PaymentError::InvalidOutput)
+        ));
+        assert!(PqTransparentReceiver::parameters(receiver.scheme()).is_err());
+    }
+
+    #[test]
     fn mixed_address_uses_a_receiver_this_backend_can_pay() {
         use zcash_address::unified::{Address, Encoding, Receiver, Revision, Uitem};
 
@@ -368,10 +386,9 @@ mod tests {
             Revision::R2,
             vec![
                 Uitem::Data(Receiver::Orchard(orchard)),
-                Uitem::Data(Receiver::PqTransparent {
-                    scheme: PqScheme::Bonsai,
-                    commitment: [7; 32],
-                }),
+                Uitem::Data(Receiver::PqTransparent(
+                    zcash_address::unified::PqReceiver::new(PqScheme::Bonsai, [7; 32]),
+                )),
             ],
         )
         .unwrap()

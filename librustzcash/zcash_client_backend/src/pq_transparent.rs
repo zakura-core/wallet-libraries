@@ -34,8 +34,9 @@ impl From<PqTransparentReceiver> for history::PqReceiver {
     fn from(receiver: PqTransparentReceiver) -> Self {
         Self {
             network: receiver.network,
-            format: receiver.scheme.format(),
-            scheme: receiver.scheme.scheme(),
+            // The unified receiver carries a scheme and commitment for output format zero.
+            format: 0,
+            scheme: receiver.scheme.byte(),
             commitment: receiver.commitment,
         }
     }
@@ -95,7 +96,7 @@ impl PqTransparentReceiver {
             zakura_pq_keys::PqScheme::Bonsai => PqScheme::Bonsai,
             _ => return Err(PqTransparentError::KeyPolicy),
         };
-        let commitment = single_key::commitment(Self::parameters(scheme), &key.public_key)
+        let commitment = single_key::commitment(Self::parameters(scheme)?, &key.public_key)
             .map_err(|_| PqTransparentError::KeyPolicy)?;
         Ok(Self::from_commitment(
             params.network_type(),
@@ -104,9 +105,10 @@ impl PqTransparentReceiver {
         ))
     }
 
-    fn parameters(scheme: PqScheme) -> ParameterSet {
+    fn parameters(scheme: PqScheme) -> Result<ParameterSet, PqTransparentError> {
         match scheme {
-            PqScheme::Bonsai => ParameterSet::Bonsai,
+            PqScheme::Bonsai => Ok(ParameterSet::Bonsai),
+            PqScheme::Unknown(_) => Err(PqTransparentError::KeyPolicy),
         }
     }
 
@@ -137,8 +139,8 @@ impl PqTransparentReceiver {
         let invalid = PqTransparentError::InvalidCoin;
         let claimed = reply.pq.as_ref().ok_or(invalid)?;
         let lookup = pq_lookup::parse(&reply.address, self.network).map_err(|_| invalid)?;
-        if claimed.format != u32::from(self.scheme.format())
-            || claimed.scheme != u32::from(self.scheme.scheme())
+        if claimed.format != 0
+            || claimed.scheme != u32::from(self.scheme.byte())
             || claimed.commitment != self.commitment
             || lookup.scheme() != self.scheme
             || lookup.commitment() != &self.commitment
@@ -159,7 +161,7 @@ impl PqTransparentReceiver {
             .and_then(|bundle| bundle.outputs().get(position))
             .ok_or(invalid)?;
         let value = Zatoshis::from_nonnegative_i64(reply.value_zat).map_err(|_| invalid)?;
-        if coin.parameters() != Self::parameters(self.scheme)
+        if coin.parameters() != Self::parameters(self.scheme)?
             || coin.commitment() != &self.commitment
             || coin.value() != value
         {
