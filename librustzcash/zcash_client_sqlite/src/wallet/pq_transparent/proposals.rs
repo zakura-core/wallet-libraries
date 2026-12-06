@@ -163,10 +163,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Signed payments keep their inputs reserved until expiry is beyond the rewind window.
     pub fn cancel_pq_transparent_payment(&mut self, id: Uuid) -> Result<bool, SqliteClientError> {
         self.transactionally(|db| {
-            Ok(db.conn.0.execute(
-                "DELETE FROM pq_transparent_proposals WHERE id=?1 AND signed_tx IS NULL",
-                [id],
-            )? == 1)
+            Ok(wallet::transparent_reservations::cancel_unsigned(
+                db.conn.0, id,
+            )?)
         })
     }
 }
