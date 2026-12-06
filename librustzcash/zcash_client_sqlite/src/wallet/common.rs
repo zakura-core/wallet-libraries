@@ -150,6 +150,36 @@ pub(crate) fn tx_unexpired_condition_at(
     )
 }
 
+/// Checks both linked wallet spends and spends recorded before a receive was discovered.
+pub(crate) fn has_competing_transparent_spend(
+    nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,
+    conn: &rusqlite::Connection,
+    outpoint: &transparent::bundle::OutPoint,
+    target: TargetHeight,
+    retry_txid: Option<TxId>,
+) -> Result<bool, SqliteClientError> {
+    let retry_bytes = retry_txid.map(|id| *id.as_ref());
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(
+                SELECT 1 FROM transactions stx WHERE stx.id_tx IN (
+                    SELECT s.transaction_id FROM transparent_received_output_spends s
+                    JOIN transparent_received_outputs o ON o.id = s.transparent_received_output_id
+                    JOIN transactions parent ON parent.id_tx = o.transaction_id
+                    WHERE parent.txid = :prevout_txid AND o.output_index = :output_index
+                    UNION
+                    SELECT spending_transaction_id FROM transparent_spend_map
+                    WHERE prevout_txid = :prevout_txid AND prevout_output_index = :output_index
+                ) AND ({}) AND (:retry_txid IS NULL OR stx.txid != :retry_txid)
+            )",
+            tx_unexpired_condition_at(nu7_activation_height, "stx")
+        ),
+        named_params![":prevout_txid": outpoint.txid().as_ref(), ":output_index": outpoint.n(),
+            ":target_height": u32::from(target), ":retry_txid": retry_bytes],
+        |row| row.get(0),
+    )?)
+}
+
 // Generates a SQL expression that returns the identifiers of all spent notes in the wallet.
 ///
 /// # Usage requirements

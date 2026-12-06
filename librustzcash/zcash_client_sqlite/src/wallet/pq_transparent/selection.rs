@@ -1,9 +1,10 @@
 //! Select indexed wallet coins and commit their reservations and fresh change together.
-use super::{active_target, checked_discovery, invalid, issue_from_history, proposals, store_pool};
+use super::{
+    active_target, checked_discovery, coins, invalid, issue_from_history, proposals, store_pool,
+};
 use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
 use rusqlite::{Connection, params};
 use std::borrow::BorrowMut;
-use transparent::{bundle::OutPoint, pq::ParameterSet};
 use uuid::Uuid;
 use zakura_pq_keys::{PqIssue, PqKeyPolicy, PqPoolError};
 use zcash_client_backend::{
@@ -15,11 +16,8 @@ use zcash_client_backend::{
     },
     proto::service::BlockId,
 };
-use zcash_primitives::transaction::{fees::zip317::FeeRule, pq::pczt::KeyOrigin, v7::PqTxOut};
-use zcash_protocol::{
-    consensus::{BlockHeight, Parameters},
-    value::Zatoshis,
-};
+use zcash_primitives::transaction::{fees::zip317::FeeRule, pq::pczt::KeyOrigin};
+use zcash_protocol::consensus::{BlockHeight, Parameters};
 
 impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, R> {
     /// Selects confirmed PQ transparent receipts at the supplied indexed tip. Legacy coins chosen by the
@@ -89,21 +87,7 @@ fn select_and_reserve<P: Parameters + Clone>(
         )
     };
     proposals::release_expired(conn, target)?;
-    let mut coins = conn.prepare_cached("SELECT r.txid,r.output_index,r.value_zat,k.public_key,k.commitment,k.key_index
-                FROM pq_transparent_receipts r JOIN pq_transparent_keys k USING (account_id,key_index)
-                WHERE r.account_id=?1 AND r.spent_by IS NULL AND NOT EXISTS (
-                    SELECT 1 FROM pq_transparent_reserved_inputs i WHERE i.txid=r.txid AND i.output_index=r.output_index)
-                ORDER BY r.value_zat DESC,r.txid,r.output_index")?;
-    let rows = coins.query_map([id], |r| {
-        Ok((
-            r.get::<_, [u8; 32]>(0)?,
-            r.get::<_, u32>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, [u8; 40]>(3)?,
-            r.get::<_, [u8; 32]>(4)?,
-            r.get::<_, u32>(5)?,
-        ))
-    })?;
+    let coins = coins::load_spendable_coins(conn, params, id, target)?;
     // Change takes only a fresh index, so no issued index is offered again here.
     let change = match issue_from_history(conn, id, &mut pool)? {
         Ok(PqIssue::Fresh(index)) => {
@@ -155,18 +139,15 @@ fn select_and_reserve<P: Parameters + Clone>(
     let legacy_count = inputs.len();
     let try_combinations = change.is_none() && matches!(amount, PaymentAmount::Exact(_));
     let mut candidates = Vec::new();
-    for row in rows {
+    for spendable in coins {
         if best.is_some() && matches!(amount, PaymentAmount::Exact(_)) {
             break;
         }
-        let (txid, n, value, key, commitment, key_index) = row?;
-        let value = Zatoshis::from_nonnegative_i64(value)
-            .map_err(|_| invalid("invalid indexed coin value"))?;
         let coin = SelectedCoin::PqTransparent {
-            outpoint: OutPoint::new(txid, n),
-            public_key: key,
-            coin: PqTxOut::new(value, ParameterSet::Bonsai, commitment),
-            origin: origin(key_index),
+            outpoint: spendable.outpoint,
+            public_key: spendable.key.public_key,
+            coin: spendable.output,
+            origin: origin(spendable.key.origin.index.index()),
         };
         if try_combinations {
             candidates.push(coin.clone());
@@ -204,7 +185,14 @@ fn select_and_reserve<P: Parameters + Clone>(
     if quote.change_value.is_positive() {
         store_pool(conn, id, pool)?;
     }
-    let proposal = proposals::reserve(conn, id, target, &quote.pczt, &quote.pczt.serialize())?;
+    let proposal = proposals::reserve(
+        conn,
+        params,
+        id,
+        target,
+        &quote.pczt,
+        &quote.pczt.serialize(),
+    )?;
     Ok((proposal, quote))
 }
 

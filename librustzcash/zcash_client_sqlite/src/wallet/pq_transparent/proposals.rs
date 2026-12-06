@@ -1,13 +1,16 @@
 //! Durable PQ transparent signing requests and their reserved consensus outpoints.
 
 use pczt::v3::Pczt;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, named_params, params};
 use std::{
     borrow::BorrowMut,
     collections::{BTreeMap, BTreeSet},
 };
 use tonic::transport::Channel;
-use transparent::address::{Script, TransparentAddress};
+use transparent::{
+    address::{Script, TransparentAddress},
+    bundle::OutPoint,
+};
 use uuid::Uuid;
 use zcash_client_backend::{
     pq_transparent::history::check_index,
@@ -17,11 +20,17 @@ use zcash_client_backend::{
     },
 };
 use zcash_primitives::transaction::{Transaction, builder::default_tx_expiry_delta};
-use zcash_protocol::consensus::{BlockHeight, Parameters};
+use zcash_protocol::consensus::{
+    BlockHeight, COINBASE_MATURITY_BLOCKS, NetworkUpgrade, Parameters,
+};
 use zcash_protocol::{TxId, consensus::BranchId};
 
-use super::{active_target, checked_discovery, invalid};
-use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
+use super::{PQ_TRANSPARENT_SETTLEMENT_DEPTH, active_target, checked_discovery, coins, invalid};
+use crate::{
+    AccountUuid, WalletDb,
+    error::{RefusalReason, SqliteClientError},
+    wallet,
+};
 
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Records the reviewed payment and reserves all of its legacy and typed outpoints
@@ -43,7 +52,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             if super::coverage::complete_tip(conn, db.params, account)?.is_none() {
                 return Err(invalid("PQ transparent discovery is incomplete"));
             }
-            reserve(conn, account, target, &checked, &encoded)
+            reserve(conn, db.params, account, target, &checked, &encoded)
         })
     }
 
@@ -90,7 +99,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     ) -> Result<Vec<u8>, SqliteClientError> {
         // The funding check below sends the payment's legacy addresses and its txid to the
         // service, so it runs only where public discovery is allowed.
-        super::discovery::require_public_discovery(
+        let generation = super::discovery::require_public_discovery(
             self.conn.borrow(),
             self.transparent_ledger_mode,
         )
@@ -105,7 +114,11 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             .into_inner();
         let (proposal, raw) = self.broadcast_candidate(id, &tip)?;
         if !proposal.transparent().inputs().is_empty() {
-            verify_legacy_funding(&self.params, client, &tip, &proposal, &raw).await?;
+            verify_legacy_funding(&self.params, client, &tip, &proposal, &raw, || {
+                super::discovery::check_public_dispatch(self.conn.borrow(), generation)
+                    .map_err(invalid)
+            })
+            .await?;
         }
         if client
             .get_latest_block(ChainSpec {})
@@ -117,6 +130,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             return Err(invalid("indexed block changed before broadcast"));
         }
         // Another wallet handle may have updated the account while the RPCs were in flight.
+        super::discovery::check_public_dispatch(self.conn.borrow(), generation).map_err(invalid)?;
         let (_, current) = self.broadcast_candidate(id, &tip)?;
         Ok(current)
     }
@@ -133,27 +147,20 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let (account, encoded, raw): (i64, Vec<u8>, Vec<u8>) = conn.query_row(
                 "SELECT account_id,envelope,signed_tx FROM pq_transparent_proposals
                  WHERE id=?1 AND signed_tx IS NOT NULL AND (expiry_height=0 OR expiry_height>=?2)",
-                params![id, u32::from(target)], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+                params![id, u32::from(target)],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             checked_discovery(conn, account, db.params, target, tip)?;
             let proposal = Pczt::parse(&encoded, db.params, target)
                 .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
             let txid = Transaction::read(raw.as_slice(), BranchId::Nu8)?.txid();
-            let mut check = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM pq_transparent_receipts
-                WHERE account_id=?1 AND txid=?2 AND output_index=?3 AND (spent_by IS NULL OR spent_by=?4))")?;
-            for input in proposal.pq_transparent().inputs() {
-                let available: bool = check.query_row(params![account,input.prevout_txid().as_ref(),
-                    input.prevout_index(),txid.as_ref()], |row| row.get(0))?;
-                if !available {
-                    return Err(invalid("PQ transparent payment input is no longer available"));
-                }
-            }
+            check_funding(conn, db.params, account, target, &proposal, Some(txid))?;
             Ok((proposal, raw))
         })
     }
 
     /// Releases an unsigned payment when review or device approval is cancelled.
-    /// Signed payments retain their inputs through expiry, including after a timeout.
+    /// Signed payments keep their inputs reserved until expiry is beyond the rewind window.
     pub fn cancel_pq_transparent_payment(&mut self, id: Uuid) -> Result<bool, SqliteClientError> {
         self.transactionally(|db| {
             Ok(db.conn.0.execute(
@@ -172,6 +179,7 @@ async fn verify_legacy_funding<P: Parameters>(
     tip: &BlockId,
     proposal: &Pczt,
     raw: &[u8],
+    check_dispatch: impl Fn() -> Result<(), SqliteClientError>,
 ) -> Result<(), SqliteClientError> {
     let mut addresses = BTreeSet::new();
     let mut missing = BTreeMap::new();
@@ -189,6 +197,7 @@ async fn verify_legacy_funding<P: Parameters>(
             ),
         );
     }
+    check_dispatch()?;
     let mut utxos = client
         .get_address_utxos_stream(GetAddressUtxosArg {
             addresses: addresses.into_iter().collect(),
@@ -198,6 +207,7 @@ async fn verify_legacy_funding<P: Parameters>(
         .await
         .map_err(invalid)?
         .into_inner();
+    let mut recent_funding = BTreeMap::new();
     while let Some(row) = utxos.message().await.map_err(invalid)? {
         let (Ok(hash), Ok(index)) = (row.txid.try_into(), u32::try_from(row.index)) else {
             return Err(invalid("invalid indexed outpoint"));
@@ -212,11 +222,38 @@ async fn verify_legacy_funding<P: Parameters>(
             {
                 return Err(invalid("legacy funding differs from the authorized coin"));
             }
+            // The UTXO response has no coinbase bit. For recent outputs only, read
+            // the funding transaction to distinguish immature coinbase from ordinary funding.
+            if tip.height + 1 - row.height < u64::from(COINBASE_MATURITY_BLOCKS) {
+                recent_funding.insert(key.0, row.height);
+            }
             missing.remove(&key);
+        }
+    }
+    let target = BlockHeight::try_from(tip.height + 1).map_err(invalid)?;
+    for (txid, height) in recent_funding {
+        check_dispatch()?;
+        let found = client
+            .get_transaction(TxFilter {
+                hash: txid.as_ref().to_vec(),
+                ..Default::default()
+            })
+            .await
+            .map_err(invalid)?
+            .into_inner();
+        if found.height != height
+            || !coins::eligible_at(
+                &coins::read_funding(&found.data, txid.as_ref())?,
+                u32::try_from(height).map_err(invalid)?,
+                target,
+            )
+        {
+            return Err(invalid("legacy funding is not mature and confirmed"));
         }
     }
     if !missing.is_empty() {
         let id = Transaction::read(raw, BranchId::Nu8)?.txid();
+        check_dispatch()?;
         let mined = client
             .get_transaction(TxFilter {
                 hash: id.as_ref().to_vec(),
@@ -254,14 +291,16 @@ pub(super) fn check_reservation_expiry<P: Parameters>(
     Ok(())
 }
 
-pub(super) fn reserve(
+pub(super) fn reserve<P: Parameters>(
     conn: &Connection,
+    params: &P,
     account: i64,
     target: BlockHeight,
     checked: &Pczt,
     encoded: &[u8],
 ) -> Result<Uuid, SqliteClientError> {
     release_expired(conn, target)?;
+    check_funding(conn, params, account, target, checked, None)?;
     let id = Uuid::new_v4();
     conn.execute(
         "INSERT INTO pq_transparent_proposals (id,account_id,expiry_height,envelope) VALUES (?1,?2,?3,?4)",
@@ -287,10 +326,140 @@ pub(super) fn reserve(
     Ok(id)
 }
 
+/// A rewind can make a signed payment valid again, so keep its reservation until the expiry
+/// block is beyond the same rewind window used for PQ transparent receipt settlement.
+fn active_reservation() -> String {
+    format!("p.expiry_height = 0 OR p.expiry_height >= :target_height
+        OR (p.signed_tx IS NOT NULL AND p.expiry_height + {PQ_TRANSPARENT_SETTLEMENT_DEPTH} >= :target_height)")
+}
+
+/// SQL predicate for a spendable outpoint. Callers bind `:target_height`.
+pub(crate) fn unreserved_output(txid: &str, index: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM pq_transparent_reserved_inputs i
+        JOIN pq_transparent_proposals p ON p.id = i.proposal_id
+        WHERE (i.txid, i.output_index) = ({txid}, {index}) AND ({}))",
+        active_reservation()
+    )
+}
+
+pub(crate) fn output_is_unreserved(
+    conn: &Connection,
+    point: &OutPoint,
+    target: BlockHeight,
+) -> rusqlite::Result<bool> {
+    let sql = format!("SELECT {}", unreserved_output(":txid", ":output_index"));
+    conn.prepare_cached(&sql)?.query_row(
+        named_params![":txid": point.txid().as_ref(), ":output_index": point.n(),
+            ":target_height": u32::from(target)],
+        |row| row.get(0),
+    )
+}
+
+pub(crate) fn require_unreserved(
+    conn: &Connection,
+    point: &OutPoint,
+    target: BlockHeight,
+) -> Result<(), SqliteClientError> {
+    if !output_is_unreserved(conn, point, target)? {
+        return Err(wallet::transparent_ledger::refused(
+            RefusalReason::CompetingSpend,
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn release_expired(conn: &Connection, target: BlockHeight) -> rusqlite::Result<()> {
-    conn.execute(
-        "DELETE FROM pq_transparent_proposals WHERE expiry_height != 0 AND expiry_height < ?1",
-        [u32::from(target)],
-    )?;
+    conn.prepare_cached(&format!(
+        "DELETE FROM pq_transparent_proposals AS p WHERE NOT ({})",
+        active_reservation()
+    ))?
+    .execute(named_params![":target_height": u32::from(target)])?;
+    Ok(())
+}
+
+/// Checks wallet funding in the same snapshot as a reservation or broadcast decision.
+fn check_funding<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    account: i64,
+    target: BlockHeight,
+    proposal: &Pczt,
+    retry: Option<TxId>,
+) -> Result<(), SqliteClientError> {
+    for input in proposal.transparent().inputs() {
+        let outpoint = OutPoint::new(*input.prevout_txid().as_ref(), *input.prevout_index());
+        check_legacy_conflict(conn, params, &outpoint, target, retry)?;
+    }
+    for input in proposal.pq_transparent().inputs() {
+        check_pq_funding(
+            conn,
+            account,
+            input.prevout_txid(),
+            input.prevout_index(),
+            target,
+            retry,
+        )?;
+    }
+    Ok(())
+}
+
+pub(in crate::wallet) fn check_legacy_conflict<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    outpoint: &OutPoint,
+    target: BlockHeight,
+    retry: Option<TxId>,
+) -> Result<(), SqliteClientError> {
+    if wallet::common::has_competing_transparent_spend(
+        params.activation_height(NetworkUpgrade::Nu7),
+        conn,
+        outpoint,
+        target.into(),
+        retry,
+    )? {
+        return Err(wallet::transparent_ledger::refused(
+            RefusalReason::CompetingSpend,
+        ));
+    }
+    let locked: bool = conn.prepare_cached("SELECT EXISTS (
+        SELECT 1 FROM transparent_received_outputs u JOIN transactions t ON t.id_tx = u.transaction_id
+        WHERE t.txid=?1 AND u.output_index=?2 AND u.lock_expiry_height>=?3
+    )")?.query_row(params![outpoint.txid().as_ref(), outpoint.n(), u32::from(target)], |row| row.get(0))?;
+    if locked {
+        return Err(wallet::transparent_ledger::refused(
+            RefusalReason::CompetingSpend,
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_pq_funding(
+    conn: &Connection,
+    account: i64,
+    txid: &TxId,
+    index: u32,
+    target: BlockHeight,
+    retry: Option<TxId>,
+) -> Result<(), SqliteClientError> {
+    let mut query = conn.prepare_cached("SELECT t.raw, r.mined_height FROM pq_transparent_receipts r
+        JOIN pq_transparent_transactions t USING (account_id,key_index,txid)
+        WHERE r.account_id=?1 AND r.txid=?2 AND r.output_index=?3 AND (r.spent_by IS NULL OR r.spent_by=?4)")?;
+    let retry = retry.map(|txid| *txid.as_ref());
+    let funding: Option<(Vec<u8>, u32)> = query
+        .query_row(params![account, txid.as_ref(), index, retry], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?;
+    let Some((raw, mined)) = funding else {
+        return Err(invalid(
+            "PQ transparent payment input is no longer available",
+        ));
+    };
+    if !coins::eligible_at(&coins::read_funding(&raw, txid.as_ref())?, mined, target) {
+        return Err(invalid(
+            "PQ transparent payment input is not mature and confirmed",
+        ));
+    }
     Ok(())
 }

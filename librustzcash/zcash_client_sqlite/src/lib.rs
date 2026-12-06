@@ -2095,7 +2095,8 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
             .map_or(&[][..], |bundle| &bundle.vin[..])
         {
             let prevout = input.prevout();
-            if wallet::transparent::has_competing_transparent_spend(
+            wallet::pq_transparent::require_unreserved(conn, prevout, target.into())?;
+            if wallet::common::has_competing_transparent_spend(
                 zcash_protocol::consensus::Parameters::activation_height(
                     &self.params,
                     zcash_protocol::consensus::NetworkUpgrade::Nu7,

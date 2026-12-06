@@ -5,7 +5,7 @@ use tonic::{Status, transport::Channel};
 use zakura_pq_keys::PqKeyOrigin;
 use zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode;
 use zcash_client_backend::{
-    pq_transparent::history::receiver_history,
+    pq_transparent::history::receiver_history_with_dispatch_check,
     proto::service::{BlockId, ChainSpec, compact_tx_streamer_client::CompactTxStreamerClient},
 };
 use zcash_protocol::value::Zatoshis;
@@ -82,16 +82,23 @@ pub(super) fn finish_discovery<P: Parameters>(
 pub(super) fn require_public_discovery(
     conn: &Connection,
     configured: Option<TransparentLedgerMode>,
-) -> Result<(), Status> {
-    let mode = wallet::transparent_ledger::resolve_mode(conn, configured)
+) -> Result<u64, Status> {
+    let policy = wallet::transparent_ledger::applied_transparent_policy(conn, configured)
         .map_err(|e| Status::failed_precondition(e.to_string()))?;
-    if mode.retains_public_authority() {
-        Ok(())
+    if configured.is_some_and(TransparentLedgerMode::retains_public_authority)
+        && policy.mode.retains_public_authority()
+    {
+        Ok(policy.generation)
     } else {
         Err(Status::failed_precondition(
             "private retrieval is required, so PQ transparent addresses are not sent to lightwalletd",
         ))
     }
+}
+
+pub(super) fn check_public_dispatch(conn: &Connection, generation: u64) -> Result<(), Status> {
+    wallet::transparent_ledger::check_transparent_policy_generation(conn, generation)
+        .map_err(|e| Status::failed_precondition(e.to_string()))
 }
 
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
@@ -109,7 +116,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     ) -> Result<PqTransparentSync, Status> {
         let wallet_error = |e: SqliteClientError| Status::failed_precondition(e.to_string());
         let conn = self.conn.borrow_mut();
-        require_public_discovery(conn, self.transparent_ledger_mode)?;
+        let generation = require_public_discovery(conn, self.transparent_ledger_mode)?;
         let target = active_target(conn, &self.params).map_err(wallet_error)?;
         let id = wallet::get_account_ref(conn, account)
             .map_err(wallet_error)?
@@ -184,8 +191,14 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             };
             let receiver = PqTransparentReceiver::from_provisioned_key(&self.params, &key, target)
                 .map_err(|_| Status::data_loss("invalid provisioned key"))?;
-            let history =
-                receiver_history(&self.params, client, &receiver.into(), scan.start).await?;
+            let history = receiver_history_with_dispatch_check(
+                &self.params,
+                client,
+                &receiver.into(),
+                scan.start,
+                || check_public_dispatch(self.conn.borrow(), generation),
+            )
+            .await?;
             if history.tip != tip {
                 return Err(Status::aborted("chain changed during address discovery"));
             }

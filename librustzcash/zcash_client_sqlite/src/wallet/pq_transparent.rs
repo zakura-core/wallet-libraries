@@ -26,7 +26,10 @@ pub(super) use coverage::{invalidate_above, invalidate_birthday};
 pub use discovery::{PqTransparentBalance, PqTransparentBalanceStatus, PqTransparentSync};
 mod coins;
 pub use coins::SpendablePqTransparentCoin;
-mod proposals;
+pub(super) mod proposals;
+#[cfg(feature = "transparent-inputs")]
+pub(crate) use proposals::unreserved_output;
+pub(crate) use proposals::{output_is_unreserved, require_unreserved};
 mod selection;
 
 /// The result of requesting a receive address from the provisioned window.
@@ -475,6 +478,76 @@ mod tests {
     }
 
     #[test]
+    fn public_dispatch_checks_policy_again_after_another_handle_changes_it() {
+        use zcash_client_backend::data_api::transparent_ledger::{
+            TransparentLedgerMode::{PrivateRequired, Public},
+            TransparentLedgerWrite,
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let open = || {
+            WalletDb::for_path(file.path(), network(), test_clock(), test_rng())
+                .unwrap()
+                .with_transparent_ledger_mode(Public)
+        };
+        let mut reader = open();
+        WalletMigrator::new().init_or_migrate(&mut reader).unwrap();
+        let mut writer = open();
+        let generation = discovery::require_public_discovery(&reader.conn, Some(Public)).unwrap();
+        discovery::check_public_dispatch(&reader.conn, generation).unwrap();
+        writer.apply_transparent_policy(PrivateRequired).unwrap();
+        assert!(discovery::check_public_dispatch(&reader.conn, generation).is_err());
+        assert!(discovery::require_public_discovery(&reader.conn, Some(Public)).is_err());
+        writer.apply_transparent_policy(Public).unwrap();
+        assert!(discovery::check_public_dispatch(&reader.conn, generation).is_err());
+        let fresh = discovery::require_public_discovery(&reader.conn, Some(Public)).unwrap();
+        discovery::check_public_dispatch(&reader.conn, fresh).unwrap();
+    }
+
+    #[test]
+    fn signed_reservation_survives_expiry_until_it_is_beyond_the_rewind_window() {
+        use transparent::bundle::OutPoint;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let (account, _) = db
+            .create_account("Regtest", &SecretVec::new(vec![42; 32]), &birthday, None)
+            .unwrap();
+        let account = wallet::get_account_ref(&db.conn, account).unwrap().0;
+        let insert = |txid: [u8; 32], signed: Option<&[u8]>| {
+            let id = uuid::Uuid::new_v4();
+            db.conn.execute("INSERT INTO pq_transparent_proposals
+                (id, account_id, expiry_height, envelope, signed_tx) VALUES (?1, ?2, 20, X'00', ?3)",
+                params![id, account, signed]).unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO pq_transparent_reserved_inputs
+                (txid, output_index, proposal_id) VALUES (?1, 0, ?2)",
+                    params![txid, id],
+                )
+                .unwrap();
+            OutPoint::new(txid, 0)
+        };
+        let signed = insert([1; 32], Some(&[1]));
+        let unsigned = insert([2; 32], None);
+        let availability = |point, height| {
+            proposals::require_unreserved(&db.conn, point, BlockHeight::from_u32(height))
+        };
+        assert!(availability(&unsigned, 20).is_err());
+        proposals::release_expired(&db.conn, 21.into()).unwrap();
+        assert!(availability(&unsigned, 20).is_ok());
+        assert!(availability(&signed, 21).is_err());
+        // A later rewind can make the expired authorization valid again.
+        assert!(availability(&signed, 20).is_err());
+        proposals::release_expired(&db.conn, 1020.into()).unwrap();
+        assert!(availability(&signed, 1020).is_err());
+        proposals::release_expired(&db.conn, 1021.into()).unwrap();
+        assert!(availability(&signed, 1021).is_ok());
+        assert!(availability(&signed, 20).is_ok());
+    }
+
+    #[test]
     fn only_finalized_receipts_extend_seed_discovery() {
         let mined = BlockHeight::from_u32(12);
         for descendants in [0, 100, 101, 999] {
@@ -499,6 +572,84 @@ mod tests {
             nu7: first,
             nu8: Some(12.into()),
         }
+    }
+
+    /// Records an indexed PQ output with a decodable v7 funding transaction and its real outpoint.
+    fn index_payment(
+        conn: &Connection,
+        account: i64,
+        key_index: u32,
+        value: u64,
+        mined: BlockHeight,
+        coinbase: bool,
+    ) -> zcash_protocol::TxId {
+        use transparent::{
+            address::Script,
+            bundle::{Authorized, Bundle, OutPoint, TxIn},
+            pq::ParameterSet,
+        };
+        use zcash_primitives::transaction::{
+            TransactionData,
+            v7::{CoinbaseBundle, PqParts, PqTxOut, V7Fields},
+        };
+        use zcash_protocol::{
+            consensus::BranchId,
+            value::{ZatBalance, Zatoshis},
+        };
+        let commitment = conn
+            .query_row(
+                "SELECT commitment FROM pq_transparent_keys WHERE account_id=?1 AND key_index=?2",
+                params![account, key_index],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let amount = Zatoshis::from_u64(value).unwrap();
+        let output = PqTxOut::new(amount, ParameterSet::Bonsai, commitment);
+        let mut fields = V7Fields::default();
+        let legacy = if coinbase {
+            fields.coinbase_bundle =
+                Some(CoinbaseBundle::new(mined, amount, vec![], vec![], None).unwrap());
+            fields.value_deltas.coinbase = ZatBalance::const_from_i64(value as i64);
+            fields.value_deltas.transparent = ZatBalance::const_from_i64(-(value as i64));
+            None
+        } else {
+            Some(Bundle {
+                vin: vec![TxIn::from_parts(
+                    OutPoint::new([1; 32], key_index),
+                    Script::default(),
+                    u32::MAX,
+                )],
+                vout: vec![],
+                authorization: Authorized,
+            })
+        };
+        let tx =
+            TransactionData::<zcash_primitives::transaction::Authorized>::from_parts_v7_with_pq(
+                BranchId::Nu8,
+                0,
+                mined,
+                legacy,
+                None,
+                None,
+                None,
+                fields,
+                Some(PqParts::from_parts(vec![], vec![output])),
+            )
+            .unwrap()
+            .freeze()
+            .unwrap();
+        let mut raw = vec![];
+        tx.write(&mut raw).unwrap();
+        let txid = tx.txid();
+        conn.execute(
+            "INSERT INTO pq_transparent_transactions (account_id,key_index,txid,mined_height,raw)
+            VALUES (?1,?2,?3,?4,?5)",
+            params![account, key_index, txid.as_ref(), u32::from(mined), raw],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO pq_transparent_receipts (account_id,key_index,txid,output_index,mined_height,value_zat)
+            VALUES (?1,?2,?3,0,?4,?5)", params![account,key_index,txid.as_ref(),u32::from(mined),value]).unwrap();
+        txid
     }
 
     #[test]
@@ -670,11 +821,33 @@ mod tests {
             )
             .unwrap();
         let account_id = wallet::get_account_ref(&db.conn, account).unwrap().0;
-        for (index, value) in [(1u8, 4_000_000), (2, 2_000_000)] {
-            db.conn.execute("INSERT INTO pq_transparent_receipts
-                (txid,output_index,account_id,key_index,value_zat,mined_height) VALUES (?1,0,?2,?3,?4,11)",
-                params![[index;32],account_id,index,value]).unwrap();
-        }
+        index_payment(&db.conn, account_id, 1, 4_000_000, 12.into(), false);
+        let exact = index_payment(&db.conn, account_id, 2, 2_000_000, 12.into(), false);
+        let immature = index_payment(&db.conn, account_id, 3, 3_000_000, 12.into(), true);
+        let list = db
+            .spendable_pq_transparent_coins(account, 13.into())
+            .unwrap();
+        assert!(list.iter().all(|coin| coin.outpoint.txid() != &immature));
+        assert!(
+            proposals::check_pq_funding(&db.conn, account_id, &immature, 0, 111.into(), None)
+                .is_err()
+        );
+        proposals::check_pq_funding(&db.conn, account_id, &immature, 0, 112.into(), None).unwrap();
+        let recipient = Destination::Legacy {
+            network: network.network_type(),
+            address: transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
+        };
+        assert!(
+            db.propose_pq_transparent_spend(
+                account,
+                &tip,
+                vec![],
+                &recipient,
+                PaymentAmount::Exact(Zatoshis::const_from_u64(3_000_000 - 53 * 5_000)),
+                &FeeRule::standard(),
+            )
+            .is_err()
+        );
         let (reservation, quote) = db
             .propose_pq_transparent_spend(
                 account,
@@ -691,12 +864,11 @@ mod tests {
         assert_eq!(quote.change_value, Zatoshis::ZERO);
         let inputs = quote.pczt.pq_transparent().inputs();
         assert_eq!(inputs.len(), 1);
-        assert_eq!(inputs[0].prevout_txid().as_ref(), &[2; 32]);
+        assert_eq!(inputs[0].prevout_txid(), &exact);
         assert!(db.cancel_pq_transparent_payment(reservation).unwrap());
         // The largest receipt now falls short, but adding either smaller receipt
         // would overshoot. The two smaller ones together pay the exact invoice.
-        db.conn.execute("INSERT INTO pq_transparent_receipts (txid,output_index,account_id,key_index,value_zat,mined_height)
-            VALUES (?1,0,?2,3,3000000,11)", params![[3u8;32],account_id]).unwrap();
+        let other = index_payment(&db.conn, account_id, 4, 3_000_000, 12.into(), false);
         let recipient = Destination::Legacy {
             network: network.network_type(),
             address: transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
@@ -719,7 +891,7 @@ mod tests {
             .iter()
             .map(|i| *i.prevout_txid().as_ref())
             .collect();
-        assert_eq!(picked, vec![[3; 32], [2; 32]]);
+        assert_eq!(picked, vec![*other.as_ref(), *exact.as_ref()]);
         assert_eq!(pair.change_value, Zatoshis::ZERO);
 
         // PQ discovery reached block 12 before the local block scanner ran.
