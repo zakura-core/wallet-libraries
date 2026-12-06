@@ -162,11 +162,19 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 4. **The policy fixes W at 10.** New accounts and seed restores both start with indices 0–9. When reopening a saved account, pass its highest used and settled indices and its issued and provisioned ends to `PqPoolState::from_parts`. Save the state before showing a receiver.
 5. **W does not change any key.** zips#27 keeps the window out of the derivation path.
 6. **NU8 activation controls availability on each network.** At the proposed mining height, the wallet checks the configured network's NU8 schedule before issuing a receiver, constructing a signing request, or sending a payment. The network also binds key derivation, address encoding and signing. The context string and ZIP number are provisional; changing either changes every key.
-7. **Funds never drop to ECDSA.** Change from any payment that spends a PQ coin goes to a
-   fresh PQ address of the same account.
+7. **Funds never drop to ECDSA.** Change from a payment that spends PQ coins goes to a
+   fresh PQ address of the same account. Change from a payment that spends Ironwood notes
+   goes back to the account's internal Ironwood address.
 8. **A coin is in at most one unsigned payment.** Selecting coins reserves them in the
    same database transaction that saves the signing request, so a second payment cannot
    pick them while a hardware signer is still working.
+9. **A payment never mixes shielded and transparent inputs.** It spends Ironwood notes,
+   or transparent coins (PQ, ECDSA, or both), never notes and coins together, as other
+   Zcash wallets keep shielded spends apart from shielding. The notes a payment spends are
+   locked to it with the wallet's ordinary note locks. Cancelling an unsigned payment
+   releases them. Handing a signed payment off for broadcast records them as spent by its
+   transaction, which keeps them out of selection until it is mined or expires, and
+   releases the locks. A lock that is never released ends when the payment expires.
 
 ## Decisions
 
@@ -230,10 +238,14 @@ for PQ addresses.
 | Viewing key list | Defined (zcash/zips#1518) | Not built: Common keeps PQ receivers out of viewing keys while Common 794 is parked, and the wallet has no export | Build the export described above once Common parses the item. |
 | Bonsai version | 0.2.0 (`zpq-sha2-160`) | 0.2.0 in wallet-libraries; Keystone firmware was built against 0.1.0 | Move the firmware to 0.2.0, or the device derives different public keys. |
 
+See [the software wallet follow-up plan](pq-transparent-software-wallet-followups.md)
+for remaining work on shielding and unshielding.
+
 ## Not covered here
 
-- Shielding PQ funds into Ironwood and unshielding to PQ addresses. See
-  [the software wallet follow-up plan](pq-transparent-software-wallet-followups.md).
+- Payments that spend Ironwood notes and transparent coins together (rule 9).
+- A wallet step that moves ECDSA coins into PQ coins. A PQ payment may spend ECDSA coins
+  beside PQ coins, but nothing migrates them on its own.
 - High-volume (custody) profile keys. The first slice uses the regular profile only.
 - Scripts other than the single-key script, such as thresholds.
 - Hardware wallets: how Ledger and Keystone provision keys and sign. See

@@ -26,6 +26,8 @@ pub(super) use coverage::{invalidate_above, invalidate_birthday};
 pub use discovery::{PqTransparentBalance, PqTransparentBalanceStatus, PqTransparentSync};
 mod coins;
 pub use coins::SpendablePqTransparentCoin;
+#[cfg(feature = "orchard")]
+mod notes;
 pub(super) mod proposals;
 mod selection;
 #[cfg(feature = "orchard")]
@@ -1248,3 +1250,6 @@ mod regtest;
 
 #[cfg(all(test, feature = "pczt-tests"))]
 mod shielding_tests;
+
+#[cfg(all(test, feature = "pczt-tests"))]
+mod unshielding_tests;

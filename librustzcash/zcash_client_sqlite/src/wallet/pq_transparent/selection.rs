@@ -71,14 +71,11 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
         indexed_tip: &BlockId,
         rule: &FeeRule,
     ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
-        use zcash_client_backend::data_api::Account as _;
         self.transactionally(|db| {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
             let id = wallet::get_account_ref(conn, account)?.0;
-            let fvk = wallet::get_account(conn, db.params, account)?
-                .and_then(|account| account.ufvk().and_then(|ufvk| ufvk.orchard().cloned()))
-                .ok_or_else(|| invalid("the account has no Orchard-protocol viewing key"))?;
+            let fvk = super::notes::internal_fvk(conn, db.params, account)?;
             let recipient = Destination::Ironwood {
                 network: db.params.network_type(),
                 address: fvk.address_at(0u32, orchard::keys::Scope::Internal),
@@ -131,6 +128,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 target,
                 &quote.pczt,
                 &quote.pczt.serialize(),
+                &[],
             )?;
             Ok((proposal, quote))
         })
@@ -184,7 +182,7 @@ fn spendable_coins<P: Parameters>(
 
 #[allow(clippy::too_many_arguments)]
 fn select_and_reserve<P: Parameters + Clone>(
-    conn: &Connection,
+    conn: &rusqlite::Transaction<'_>,
     params: &P,
     id: i64,
 
@@ -296,6 +294,7 @@ fn select_and_reserve<P: Parameters + Clone>(
         target,
         &quote.pczt,
         &quote.pczt.serialize(),
+        &[],
     )?;
     Ok((proposal, quote))
 }

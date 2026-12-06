@@ -19,6 +19,7 @@ use zcash_client_backend::{
         BlockId, ChainSpec, GetAddressUtxosArg, TxFilter,
         compact_tx_streamer_client::CompactTxStreamerClient,
     },
+    wallet::OutputRef,
 };
 use zcash_primitives::transaction::{Transaction, builder::default_tx_expiry_delta};
 use zcash_protocol::consensus::{
@@ -53,7 +54,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             if super::coverage::complete_tip(conn, db.params, account)?.is_none() {
                 return Err(invalid("PQ transparent discovery is incomplete"));
             }
-            reserve(conn, db.params, account, target, &checked, &encoded)
+            reserve(conn, db.params, account, target, &checked, &encoded, &[])
         })
     }
 
@@ -117,7 +118,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             .await
             .map_err(invalid)?
             .into_inner();
-        let (proposal, raw) = self.broadcast_candidate(id, &tip)?;
+        let (proposal, raw) = self.broadcast_candidate(id, &tip, false)?;
         if !proposal.transparent().inputs().is_empty() {
             verify_legacy_funding(&self.params, client, &tip, &proposal, &raw, || {
                 super::discovery::check_public_dispatch(self.conn.borrow(), generation)
@@ -136,15 +137,17 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         }
         // Another wallet handle may have updated the account while the RPCs were in flight.
         super::discovery::check_public_dispatch(self.conn.borrow(), generation).map_err(invalid)?;
-        let (_, current) = self.broadcast_candidate(id, &tip)?;
+        // This last check also records the payment's Ironwood notes as spent by it, which
+        // releases their locks.
+        let (_, current) = self.broadcast_candidate(id, &tip, true)?;
         Ok(current)
     }
 
-    fn broadcast_candidate(
+    pub(super) fn broadcast_candidate(
         &mut self,
         id: Uuid,
-
         tip: &BlockId,
+        record: bool,
     ) -> Result<(Pczt, Vec<u8>), SqliteClientError> {
         self.transactionally(|db| {
             let conn = db.conn.0;
@@ -158,19 +161,37 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             checked_discovery(conn, account, db.params, target, tip)?;
             let proposal = Pczt::parse(&encoded, db.params, target)
                 .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
-            let txid = Transaction::read(raw.as_slice(), BranchId::Nu8)?.txid();
+            let tx = Transaction::read(raw.as_slice(), BranchId::Nu8)?;
+            let txid = tx.txid();
             check_funding(conn, db.params, account, target, &proposal, Some(txid))?;
+            // A payment that spends Ironwood notes must still find them unspent elsewhere.
+            // Shielding spends no funded note, so it is left out.
+            #[cfg(feature = "orchard")]
+            if proposal
+                .spends_ironwood_notes()
+                .map_err(|_| invalid("invalid saved PQ transparent proposal"))?
+            {
+                let fee = proposal
+                    .fee()
+                    .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
+                super::notes::check_ironwood_spends(conn, db.params, target, &tx, fee, record)?;
+            }
+            #[cfg(not(feature = "orchard"))]
+            let _ = (tx, record);
             Ok((proposal, raw))
         })
     }
 
-    /// Releases an unsigned payment when review or device approval is cancelled.
-    /// Signed payments keep their inputs reserved until expiry is beyond the rewind window.
+    /// Cancels an unsigned payment and releases its transparent outpoints and Ironwood notes.
+    /// A signed payment keeps its transparent outpoints reserved through the rewind window.
     pub fn cancel_pq_transparent_payment(&mut self, id: Uuid) -> Result<bool, SqliteClientError> {
         self.transactionally(|db| {
-            Ok(wallet::transparent_reservations::cancel_unsigned(
-                db.conn.0, id,
-            )?)
+            let cancelled = wallet::transparent_reservations::cancel_unsigned(db.conn.0, id)?;
+            #[cfg(feature = "orchard")]
+            if cancelled {
+                super::notes::release_notes(db.conn.0, lock_owner(id))?;
+            }
+            Ok(cancelled)
         })
     }
 }
@@ -295,13 +316,17 @@ pub(super) fn check_reservation_expiry<P: Parameters>(
     Ok(())
 }
 
+/// Saves a payment and reserves what it spends: its transparent coins, or the Ironwood
+/// `notes` it spends, which are locked to it until it is cancelled, expires, or is
+/// handed off for broadcast. A payment never spends notes and transparent coins together.
 pub(super) fn reserve<P: Parameters>(
-    conn: &Connection,
+    conn: &rusqlite::Transaction<'_>,
     params: &P,
     account: i64,
     target: BlockHeight,
     checked: &Pczt,
     encoded: &[u8],
+    notes: &[OutputRef],
 ) -> Result<Uuid, SqliteClientError> {
     let expiry = u32::from(checked.expiry_height());
     if expiry == 0 {
@@ -309,15 +334,20 @@ pub(super) fn reserve<P: Parameters>(
             "a PQ transparent payment must expire, so its coins are not locked for good",
         ));
     }
-    // Only transparent coins are locked here, so a request that also spent Ironwood
-    // notes would leave those notes free for another payment. A payment never spends
-    // notes and transparent coins together, and unshielding locks notes itself.
-    if checked
+    let spends_notes = checked
         .spends_ironwood_notes()
-        .map_err(|_| invalid("invalid Ironwood bundle in a PQ transparent proposal"))?
-    {
+        .map_err(|_| invalid("invalid Ironwood bundle in a PQ transparent proposal"))?;
+    let spends_coins =
+        !checked.transparent().inputs().is_empty() || !checked.pq_transparent().inputs().is_empty();
+    if spends_notes && spends_coins {
         return Err(invalid(
-            "a PQ transparent payment spends transparent coins only, never Ironwood notes",
+            "a payment spends Ironwood notes or transparent coins, never both",
+        ));
+    }
+    // Only notes the wallet selected, and so can lock, may be spent.
+    if spends_notes == notes.is_empty() {
+        return Err(invalid(
+            "a payment that spends Ironwood notes must lock exactly the notes it selected",
         ));
     }
     wallet::transparent_reservations::release_expired(conn, target)?;
@@ -327,6 +357,15 @@ pub(super) fn reserve<P: Parameters>(
         "INSERT INTO pq_transparent_proposals (id,account_id,expiry_height,envelope) VALUES (?1,?2,?3,?4)",
         params![id, account, expiry, encoded],
     )?;
+    if !notes.is_empty() {
+        crate::wallet::locking::lock_outputs(conn, notes, lock_owner(id), checked.expiry_height())
+            .map_err(|error| match error {
+                crate::error::LockError::Storage(error) => SqliteClientError::from(error),
+                crate::error::LockError::LockFailure(_) => {
+                    invalid("an Ironwood note of this payment is locked by another payment")
+                }
+            })?;
+    }
     let mut reserve = conn.prepare_cached(
         "INSERT INTO transparent_outpoint_reservations (txid, output_index, proposal_id)
          VALUES (?1, ?2, ?3) ON CONFLICT(txid, output_index) DO NOTHING",
@@ -349,6 +388,15 @@ pub(super) fn reserve<P: Parameters>(
         }
     }
     Ok(id)
+}
+
+/// The owner of the note locks that the payment with this id holds. It is derived from
+/// the id so that cancelling the payment releases exactly its notes.
+pub(super) fn lock_owner(id: Uuid) -> zcash_client_backend::wallet::LockOwner {
+    let mut bytes = [0; 32];
+    bytes[..16].copy_from_slice(b"pq payment\0\0\0\0\0\0");
+    bytes[16..].copy_from_slice(id.as_bytes());
+    zcash_client_backend::wallet::LockOwner::new(bytes)
 }
 
 /// Checks wallet funding in the same snapshot as a reservation or broadcast decision.
