@@ -139,7 +139,8 @@ impl Pczt {
 
     /// Signs every unsigned Ironwood spend that `ask` authorizes, each over its own
     /// action's digest, and returns how many it signed. Spends of other keys are left for
-    /// another signer. The caller reviews outputs and change first.
+    /// another signer. The caller reviews the outputs and change first, the Ironwood ones
+    /// through [`Pczt::ironwood_outputs`].
     pub fn sign_ironwood(&mut self, ask: &SpendAuthorizingKey) -> Result<usize, Error> {
         let Some(digests) = self.ironwood_digests()? else {
             return Ok(0);
@@ -252,8 +253,9 @@ impl Pczt {
     }
 
     /// Delivers Common's recomputed, network-bound requests to the signer. A signer may
-    /// leave inputs for another signer. The caller reviews outputs and change first.
-    /// Signatures accepted before a signer error remain available for a retry.
+    /// leave inputs for another signer. The caller reviews the outputs and change first,
+    /// the Ironwood ones through [`Pczt::ironwood_outputs`]. Signatures accepted before a
+    /// signer error remain available for a retry.
     pub fn sign_bonsai<E>(
         &mut self,
         funding: &[Transaction],

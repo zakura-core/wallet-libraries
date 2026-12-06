@@ -371,7 +371,10 @@ fn split_signers_combine_their_halves() {
             .finalize()
             .is_err_and(|e| matches!(e, Error::Unfinalized))
     );
-    assert!(parse(&pq_half.serialize()).extract(&funding).is_err());
+    assert!(matches!(
+        parse(&pq_half.serialize()).extract(&funding),
+        Err(Error::Unfinalized)
+    ));
 
     let combined = parse(&ironwood_half.serialize())
         .combine(parse(&pq_half.serialize()))
@@ -380,10 +383,99 @@ fn split_signers_combine_their_halves() {
     let tx = combined.extract(&funding).unwrap();
     assert_ironwood_verifies(&combined, &tx);
 
-    // Halves of different payments do not combine.
-    let (_, other) = payment(UNSHIELDING);
-    let other = Pczt::from_parts(other, 12.into()).unwrap();
-    assert!(parse(&bytes).combine(other).is_err());
+    // A half with the same post-quantum part but a different Ironwood output, or that
+    // moves a different amount through Ironwood, does not combine.
+    let mut other_output = parse(&bytes);
+    other_output.ironwood.as_mut().unwrap().actions[0]
+        .output
+        .cmx = Some([1; 32]);
+    assert!(parse(&bytes).combine(other_output).is_err());
+    let mut other_value = parse(&bytes);
+    other_value.ironwood.as_mut().unwrap().value_sum.0 += 1;
+    assert!(matches!(
+        parse(&bytes).combine(other_value),
+        Err(Error::EffectsMismatch)
+    ));
+}
+
+#[test]
+fn signers_review_ironwood_outputs_against_their_commitments() {
+    let (_, parts) = payment(MIXED);
+    let request = Pczt::from_parts(parts, 12.into()).unwrap();
+    assert_eq!(
+        request.ironwood_outputs().unwrap(),
+        [IronwoodOutput {
+            recipient: ironwood_recipient(),
+            value: Zatoshis::const_from_u64(IRONWOOD_PAYMENT),
+        }]
+    );
+
+    // A request that shows a larger payment than its note commits to is refused.
+    let mut inflated = Pczt::parse(&request.serialize(), &network(), 12.into()).unwrap();
+    for action in &mut inflated.ironwood.as_mut().unwrap().actions {
+        if action.output.value == Some(IRONWOOD_PAYMENT) {
+            action.output.value = Some(IRONWOOD_PAYMENT + 1);
+        }
+    }
+    assert!(matches!(
+        inflated.ironwood_outputs(),
+        Err(Error::InvalidIronwood)
+    ));
+}
+
+#[test]
+fn a_wrong_binding_key_is_refused() {
+    let (funded, parts) = payment(UNSHIELDING);
+    let funding = [funded];
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    request.finalize_io().unwrap();
+    request.prove(proving_key()).unwrap();
+    request
+        .sign_ironwood(&SpendAuthorizingKey::from(&ironwood_key()))
+        .unwrap();
+    let mut request = request.finalize().unwrap();
+
+    // Every spend signature still verifies, but the binding signature made with another
+    // payment's key does not match this bundle's value commitments.
+    let (_, other) = payment(MIXED);
+    let mut other = Pczt::from_parts(other, 12.into()).unwrap();
+    other.finalize_io().unwrap();
+    request.ironwood.as_mut().unwrap().bsk = other.ironwood.unwrap().bsk;
+    assert!(matches!(
+        request.extract(&funding),
+        Err(Error::InvalidSignature)
+    ));
+}
+
+#[test]
+fn an_ironwood_only_payment_is_refused() {
+    let build = |value: Zatoshis| {
+        let (note, path) = ironwood_note(IRONWOOD_NOTE);
+        let mut builder = builder(Some(path.root(note.commitment().into())));
+        // Without post-quantum parts the builder would choose an older version.
+        builder
+            .propose_version::<Infallible>(TxVersion::V7)
+            .unwrap();
+        builder
+            .add_ironwood_spend::<Infallible>(FullViewingKey::from(&ironwood_key()), note, path)
+            .unwrap();
+        builder
+            .add_ironwood_output::<Infallible>(
+                None,
+                ironwood_recipient(),
+                value,
+                MemoBytes::empty(),
+            )
+            .unwrap();
+        builder
+    };
+    let rule = zip317::FeeRule::standard();
+    let fee = build(Zatoshis::const_from_u64(1)).get_fee(&rule).unwrap();
+    let rest = Zatoshis::from_u64(IRONWOOD_NOTE - fee.into_u64()).unwrap();
+    assert!(matches!(
+        Pczt::from_parts(parts(build(rest), &rule), 12.into()),
+        Err(Error::UnsupportedBundle)
+    ));
 }
 
 #[test]
@@ -477,6 +569,22 @@ fn ironwood_bundle_survives_the_wire() {
         parsed.ironwood_value_balance().unwrap(),
         request.ironwood_value_balance().unwrap()
     );
+
+    // A request with an empty Ironwood bundle on the wire is refused.
+    let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    let mut empty = ironwood_wire::EMPTY_IRONWOOD;
+    empty.anchor = Some([0; 32]);
+    wire.ironwood = Some(ironwood_wire::v2::Bundle::try_from(empty).unwrap());
+    let emptied = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+    assert!(matches!(
+        Pczt::parse(&emptied, &network(), 12.into()),
+        Err(Error::InvalidIronwood)
+    ));
+
+    // A request whose Ironwood bundle sets a reserved flag bit is refused.
+    let mut reserved_flag = Pczt::parse(&bytes, &network(), 12.into()).unwrap();
+    reserved_flag.ironwood.as_mut().unwrap().flags |= 0b1000_0000;
+    assert!(Pczt::parse(&reserved_flag.serialize(), &network(), 12.into()).is_err());
 
     // A request without its Ironwood bundle no longer balances.
     let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();

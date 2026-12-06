@@ -76,6 +76,13 @@ struct Wire {
     ironwood: Option<ironwood_wire::v2::Bundle>,
 }
 
+/// An Ironwood output that a signer reviews: where it pays, and how much.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IronwoodOutput {
+    pub recipient: orchard::Address,
+    pub value: Zatoshis,
+}
+
 /// A proposal ready for transparent signing. The wallet independently resolves its coins
 /// and reviews destinations before authorizing or broadcasting it.
 pub struct Pczt {
@@ -271,6 +278,33 @@ impl Pczt {
         self.ironwood.clone().map(ironwood_from_wire).transpose()
     }
 
+    /// The Ironwood outputs that carry value, in action order, for a signer to review
+    /// before it signs. Each recipient and value is checked against the output's note
+    /// commitment and its action's value commitment, so a request cannot show one payment
+    /// and commit to another. Empty without an Ironwood bundle.
+    pub fn ironwood_outputs(&self) -> Result<Vec<IronwoodOutput>, Error> {
+        let Some(bundle) = self.ironwood_parsed()? else {
+            return Ok(Vec::new());
+        };
+        let mut outputs = Vec::new();
+        for action in bundle.actions() {
+            action.verify_cv_net().map_err(|_| Error::InvalidIronwood)?;
+            let output = action.output();
+            output
+                .verify_note_commitment(action.spend())
+                .map_err(|_| Error::InvalidIronwood)?;
+            let value = output.value().ok_or(Error::InvalidIronwood)?.inner();
+            if value == 0 {
+                continue;
+            }
+            outputs.push(IronwoodOutput {
+                recipient: output.recipient().ok_or(Error::InvalidIronwood)?,
+                value: Zatoshis::from_u64(value).map_err(|_| Error::InvalidAmounts)?,
+            });
+        }
+        Ok(outputs)
+    }
+
     /// The value the Ironwood bundle releases into the transaction: its spent notes less
     /// its outputs, negative when the transaction shields value into Ironwood.
     pub fn ironwood_value_balance(&self) -> Result<ZatBalance, Error> {
@@ -334,6 +368,11 @@ impl Pczt {
             || postcard::to_allocvec(&self.global).map_err(|_| Error::InvalidEncoding)?
                 != postcard::to_allocvec(&other.global).map_err(|_| Error::InvalidEncoding)?
         {
+            return Err(Error::EffectsMismatch);
+        }
+        // Before IO finalization the wire merge does not compare value balances, so a
+        // half that moves a different amount through Ironwood is refused here.
+        if self.ironwood_value_balance()? != other.ironwood_value_balance()? {
             return Err(Error::EffectsMismatch);
         }
         // An omitted sequence is final. Adding a different sequence changes the signed
