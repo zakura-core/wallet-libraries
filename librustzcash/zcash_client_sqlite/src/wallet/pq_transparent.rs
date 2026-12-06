@@ -769,6 +769,11 @@ mod tests {
 
     #[test]
     fn restarted_wallet_issues_provisioned_pq_transparent_keys_and_rolls_back_a_bad_refill() {
+        #[cfg(feature = "orchard")]
+        use zcash_client_backend::data_api::WalletRead;
+        #[cfg(feature = "orchard")]
+        use zcash_keys::keys::UnifiedAddressRequest;
+
         let network = network();
         let file = tempfile::NamedTempFile::new().unwrap();
         let open = || WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
@@ -819,6 +824,11 @@ mod tests {
                 .address()
         };
         #[cfg(feature = "orchard")]
+        let (shielded, _) = db
+            .get_next_available_address(account, UnifiedAddressRequest::ORCHARD)
+            .unwrap()
+            .unwrap();
+        #[cfg(feature = "orchard")]
         {
             // If the paired address cannot be saved, its PQ key must remain unissued.
             db.conn
@@ -844,6 +854,17 @@ mod tests {
         assert!(combined.transparent().is_none());
         drop(db);
         let mut db = open();
+        #[cfg(feature = "orchard")]
+        {
+            let latest = |request| {
+                db.get_last_generated_address_matching(account, request)
+                    .unwrap()
+                    .unwrap()
+            };
+            assert_eq!(latest(UnifiedAddressRequest::ALLOW_ALL), combined);
+            assert_eq!(latest(UnifiedAddressRequest::SHIELDED), shielded);
+            assert_eq!(latest(UnifiedAddressRequest::ORCHARD), shielded);
+        }
         #[cfg(feature = "orchard")]
         assert!(
             wallet::list_addresses(&db.conn, &network, account)

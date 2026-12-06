@@ -7,6 +7,9 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- Shielded-only and Orchard-only address lookups now skip addresses that
+  also admit a post-quantum transparent payment.
+
 - After NU8 activation, new default addresses and newly issued addresses with optional
   Sapling receivers omit Sapling when an Orchard-protocol receiver is available.
   Explicit receiver requests and recovery of pre-activation defaults are unchanged.

@@ -260,7 +260,8 @@ impl ReceiverFlags {
             flags |= ReceiverFlags::SAPLING;
         }
         if matches!(request.p2pkh(), ReceiverRequirement::Omit) {
-            flags |= ReceiverFlags::P2PKH;
+            // Shielded-only requests have no separate switch for PQ receivers.
+            flags |= ReceiverFlags::P2PKH | ReceiverFlags::PQ_TRANSPARENT;
         }
         flags
     }
