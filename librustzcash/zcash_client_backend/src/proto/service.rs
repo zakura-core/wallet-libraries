@@ -274,7 +274,7 @@ pub struct PqOutputData {
     /// One-byte output format (`0` for format 0: SHA-256 commitment).
     #[prost(uint32, tag = "1")]
     pub format: u32,
-    /// One-byte signature scheme within `format` (`1` for Bonsai / ZPQ-SHA2-160).
+    /// One-byte signature scheme within `format` (`1` for Bonsai / ZPQ-B2SB-160).
     #[prost(uint32, tag = "2")]
     pub scheme: u32,
     /// Commitment to the spending script body (32-byte SHA-256 hash for format 0).

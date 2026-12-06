@@ -260,7 +260,7 @@ def main():
         # The wallet PIR config profile adds only the endpoint parser to it.
         ("pir-config", "zakura/pir-config", [], wallet_roles | server_roles | native_evaluators | endpoint_stack | {"tokio", "reqwest", "hyper", "zakura-filters", "zcash_protocol"}, {"zakura-service-config", "zakura-pir-protocol", "http"}),
         # PQ keys depend on Bonsai and ZIP 32 only, not on the encoding crates.
-        ("pq-keys", "zakura/pq-keys", [], recovery_forbidden | wallet_roles - {"zakura-protocol"} | server_roles | {"zakura-transparent", "zakura-keys"}, {"zpq-sha2-160", "zip32", "zakura-protocol"}),
+        ("pq-keys", "zakura/pq-keys", [], recovery_forbidden | wallet_roles - {"zakura-protocol"} | server_roles | {"zakura-transparent", "zakura-keys"}, {"zpq-blake2-160", "zip32", "zakura-protocol"}),
         ("test-support", "librustzcash/zcash_client_sqlite", ["test-dependencies"], {"wagyu-zcash-parameters"}, set()),
         ("proving", "librustzcash/zcash_client_sqlite", ["pczt-tests"], set(), {"wagyu-zcash-parameters"}),
     ]

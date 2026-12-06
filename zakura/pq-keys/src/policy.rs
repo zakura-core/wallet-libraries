@@ -4,10 +4,10 @@ use zcash_protocol::consensus::NetworkType;
 use zip32::AccountId;
 
 /// Bytes in one encoded PQ public key.
-pub const PQ_PUBLIC_KEY_BYTES: usize = zpq_sha2_160::PUBLIC_KEY_BYTES;
+pub const PQ_PUBLIC_KEY_BYTES: usize = zpq_blake2_160::PUBLIC_KEY_BYTES;
 
 /// Bytes in one PQ signature, without any sighash-type byte.
-pub const PQ_SIGNATURE_BYTES: usize = zpq_sha2_160::SIGNATURE_BYTES;
+pub const PQ_SIGNATURE_BYTES: usize = zpq_blake2_160::SIGNATURE_BYTES;
 
 /// The only derivation version this crate implements.
 pub const DERIVATION_VERSION_1: u8 = 1;
@@ -19,7 +19,7 @@ pub const PQ_KEY_WINDOW: u32 = 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PqScheme {
-    /// Bonsai (ZPQ-SHA2-160).
+    /// Bonsai (ZPQ-B2SB-160).
     Bonsai,
 }
 
@@ -69,10 +69,10 @@ impl PqProfile {
         }
     }
 
-    pub(crate) const fn bonsai_mode(self) -> zpq_sha2_160::KeyMode {
+    pub(crate) const fn bonsai_mode(self) -> zpq_blake2_160::KeyMode {
         match self {
-            Self::Regular => zpq_sha2_160::KeyMode::Regular,
-            Self::HighVolume => zpq_sha2_160::KeyMode::Custody,
+            Self::Regular => zpq_blake2_160::KeyMode::Regular,
+            Self::HighVolume => zpq_blake2_160::KeyMode::Custody,
         }
     }
 }
