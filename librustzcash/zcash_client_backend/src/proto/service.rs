@@ -150,6 +150,9 @@ pub struct LightdInfo {
     /// populate `GetAddressUtxosReply.pq`.
     #[prost(bool, tag = "19")]
     pub pq_transparent_support: bool,
+    /// True when GetBonsaiHistory accepts a height and hash for a complete snapshot.
+    #[prost(bool, tag = "20")]
+    pub bonsai_history_support: bool,
 }
 /// TransparentAddressBlockFilter restricts the results of the GRPC methods that
 /// use it to the transactions that involve the given address and were mined in
