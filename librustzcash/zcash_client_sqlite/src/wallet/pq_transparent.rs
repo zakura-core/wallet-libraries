@@ -20,6 +20,7 @@ fn receipt_is_final(tip: u64, mined: BlockHeight) -> bool {
     tip.saturating_sub(u64::from(u32::from(mined))) >= PQ_TRANSPARENT_SETTLEMENT_DEPTH
 }
 
+mod change;
 mod coverage;
 mod discovery;
 pub(super) use coverage::{invalidate_above, invalidate_birthday};
@@ -36,6 +37,7 @@ pub use selection::MAX_SHIELDED_COINS;
 
 /// The result of requesting a receive address from the provisioned window.
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum IssuedReceiver {
     /// The wallet committed this newly issued receiver to the database.
     Fresh(String),
@@ -46,6 +48,10 @@ pub enum IssuedReceiver {
     RefillRequired,
     /// A previously received payment must settle before another address can be issued.
     AwaitingSettlement,
+    /// Saved payments pay every unpaid index that remains. Cancelling an unsigned payment
+    /// frees its index; a signed one frees it once mined and settled, or once its expiry is
+    /// beyond the rewind window.
+    HeldByPayments,
     /// Finish initial recovery or refresh history before reusing an address.
     SyncRequired,
 }
@@ -151,11 +157,13 @@ fn paid_indices(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Read receipts and allocate against that view inside the caller's transaction.
+/// Read receipts and allocate against that view inside the caller's transaction, never
+/// offering an index `held` by a saved payment.
 fn issue_from_history(
     conn: &Connection,
     id: i64,
     pool: &mut PqPoolState,
+    held: &std::collections::BTreeSet<u32>,
 ) -> Result<Result<PqIssue, zakura_pq_keys::PqPoolError>, SqliteClientError> {
     let start = pool
         .highest_settled()
@@ -165,7 +173,8 @@ fn issue_from_history(
     if let Some(&last) = paid.last() {
         pool.record_received(last.try_into().map_err(invalid)?);
     }
-    Ok(pool.issue(|index| paid.contains(&index.index())))
+    change::skip_held(pool, held)?;
+    Ok(pool.issue(|index| paid.contains(&index.index()) || held.contains(&index.index())))
 }
 
 fn store_pool(
@@ -421,7 +430,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     ) -> Result<IssuedReceiver, SqliteClientError> {
         self.transactionally(|db| {
             let conn = db.conn.0;
-            active_target(conn, db.params)?;
+            let target = active_target(conn, db.params)?;
             let id = wallet::get_account_ref(conn, account)?.0;
             let initial_scan_required = conn.query_row(
                 "SELECT initial_scan_required FROM pq_transparent_key_pools WHERE account_id = ?1",
@@ -433,10 +442,14 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 Some(false) => {}
             }
             let mut pool = load_pool(conn, id, db.params.network_type())?;
-            let issue = match issue_from_history(conn, id, &mut pool)? {
+            // Delete expired payments first, so a rewind cannot revive one whose change key
+            // is issued here meanwhile.
+            wallet::transparent_reservations::release_expired(conn, target)?;
+            let held = change::held_indices(conn, db.params, id, target)?;
+            let issue = match issue_from_history(conn, id, &mut pool, &held)? {
                 Ok(issue) => issue,
                 Err(zakura_pq_keys::PqPoolError::AwaitingSettlement) => {
-                    return Ok(if coverage::complete_tip(conn, db.params, id)?.is_some() { IssuedReceiver::AwaitingSettlement } else { IssuedReceiver::SyncRequired });
+                    return change::blocked_issuance(conn, db.params, id, &held);
                 }
                 Err(error) => return Err(invalid(error)),
             };

@@ -1,7 +1,7 @@
-//! Select indexed wallet coins and commit their reservations and fresh change together.
+//! Select indexed wallet coins and reserve them for a payment whose change takes a fresh key.
 //! Shielding moves every spendable PQ transparent coin into the account's Ironwood pool.
 use super::{
-    active_target, checked_discovery, coins, invalid, issue_from_history, proposals, store_pool,
+    active_target, change, checked_discovery, coins, invalid, issue_from_history, proposals,
 };
 use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
 use rusqlite::{Connection, params};
@@ -196,8 +196,11 @@ fn select_and_reserve<P: Parameters + Clone>(
     let mut pool = checked_discovery(conn, id, params, target, indexed_tip)?;
     let origin = key_origin(conn, id)?;
     let coins = spendable_coins(conn, params, id, target)?;
-    // Change takes only a fresh index, so no issued index is offered again here.
-    let change = match issue_from_history(conn, id, &mut pool)? {
+    // Change takes only a fresh index, so no issued index is offered again here. The pool is
+    // not stored: the index stays held while the saved payment is unsigned, and is issued
+    // only when the signed payment is stored.
+    let held = change::held_indices(conn, params, id, target)?;
+    let change = match issue_from_history(conn, id, &mut pool, &held)? {
         Ok(PqIssue::Fresh(index)) => {
             let commitment = conn.query_row(
                 "SELECT commitment FROM pq_transparent_keys WHERE account_id=?1 AND key_index=?2",
@@ -284,9 +287,6 @@ fn select_and_reserve<P: Parameters + Clone>(
             "insufficient spendable PQ transparent funds"
         })
     })?;
-    if quote.change_value.is_positive() {
-        store_pool(conn, id, pool)?;
-    }
     let proposal = proposals::reserve(
         conn,
         params,

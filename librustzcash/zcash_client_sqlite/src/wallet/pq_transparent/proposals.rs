@@ -80,8 +80,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         self.transactionally(|db| {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
-            let saved: Vec<u8> = conn.query_row(
-                "SELECT envelope FROM pq_transparent_proposals WHERE id=?1", [id], |row| row.get(0)
+            let (account, saved): (i64, Vec<u8>) = conn.query_row(
+                "SELECT account_id, envelope FROM pq_transparent_proposals WHERE id=?1", [id],
+                |row| Ok((row.get(0)?, row.get(1)?))
             )?;
             let decode = |bytes: &[u8]| Pczt::parse(bytes, db.params, target)
                 .map_err(|_| invalid("inactive or invalid PQ transparent signing envelope"));
@@ -126,7 +127,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             )? != 1 {
                 return Err(invalid("this payment already has different signed bytes"));
             }
-            Ok(())
+            super::change::record_signed(conn, db.params.network_type(), account, &decode(&saved)?)
         })
     }
 
