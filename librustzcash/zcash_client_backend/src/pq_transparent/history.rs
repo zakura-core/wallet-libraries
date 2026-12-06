@@ -257,12 +257,13 @@ mod tests {
 
     #[test]
     fn received_outputs_must_match_all_three_receiver_fields() {
-        use super::super::BonsaiReceiver;
+        use super::super::PqTransparentReceiver;
         use transparent::pq::ParameterSet;
         use zcash_protocol::value::Zatoshis;
 
-        let receiver = PqReceiver::from(BonsaiReceiver::from_commitment(
+        let receiver = PqReceiver::from(PqTransparentReceiver::from_commitment(
             NetworkType::Regtest,
+            zcash_address::unified::PqScheme::Bonsai,
             [3; 32],
         ));
         let coin = PqTxOut::new(Zatoshis::ZERO, ParameterSet::Bonsai, [3; 32]);

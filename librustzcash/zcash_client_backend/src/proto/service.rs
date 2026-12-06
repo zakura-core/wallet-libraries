@@ -144,7 +144,7 @@ pub struct LightdInfo {
     /// version of <https://github.com/zcash/lightwallet-protocol> served by this server
     #[prost(string, tag = "18")]
     pub lightwallet_protocol_version: ::prost::alloc::string::String,
-    /// ztreamer / Bonsai extension, not yet in upstream lightwallet-protocol.
+    /// ztreamer / PQ transparent extension, not yet in upstream lightwallet-protocol.
     /// True when this server's transparent address RPCs accept Revision 2 `tu`
     /// Unified Addresses holding a single post-quantum transparent receiver and
     /// populate `GetAddressUtxosReply.pq`.
@@ -785,7 +785,7 @@ pub mod compact_tx_streamer_client {
                 );
             self.inner.server_streaming(req, path, codec).await
         }
-        /// Returns Bonsai receipts created in the inclusive range and transactions spending
+        /// Returns PQ transparent receipts created in the inclusive range and transactions spending
         /// those receipts through its end. start is a height and end names both height and
         /// 32-byte block hash in protocol order. Successful end-of-stream certifies that
         /// every row, including an empty result, belongs to that chain snapshot. Clients

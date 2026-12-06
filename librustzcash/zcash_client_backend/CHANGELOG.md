@@ -7,22 +7,21 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
-- Receiver history accepts a `bonsai::history::PqReceiver` and sends its format, scheme and commitment to the server’s block-pinned history RPC. Use `PqReceiver::from(receiver)` for a `BonsaiReceiver`.
+- Receiver history accepts a `pq_transparent::history::PqReceiver` and sends its format, scheme and commitment to the server’s block-pinned history RPC. Use `PqReceiver::from(receiver)` for a `PqTransparentReceiver`.
 - Legacy payment destinations retain the network on which they were decoded.
-- Mixed Orchard and Bonsai addresses select a receiver supported by the wallet backend build.
-- Bonsai signing requests carry the derivation origins of wallet inputs and fresh change.
+- Mixed Orchard and PQ transparent addresses select a receiver supported by the wallet backend build.
+- PQ transparent signing requests carry the derivation origins of wallet inputs and fresh change.
 
 ### Added
-- `bonsai`, available on networks with active NU8: single-key Bonsai
-  (post-quantum transparent) receivers on activated Regtest chains. It turns a
+- `pq_transparent`, available on networks with active NU8: single-key PQ transparent receivers using Bonsai on activated Regtest chains. It turns a
   signer's public keys into receivers, builds and checks payments to and from
   them as v3 PCZTs, and reads their history from a light wallet server.
 - The light wallet protocol carries post-quantum outputs: `LightdInfo` says
   whether the server supports them, and `GetAddressUtxosReply.pq` describes such
   an output. A reply to a legacy-only request that holds one is rejected.
-- At NU8 activation, the greedy input selector refuses to pay a Bonsai
-  receiver on the configured network with `GreedyInputSelectorError::BonsaiPaymentRequired`;
-  such payments go through `bonsai` instead.
+- At NU8 activation, the greedy input selector refuses to pay a PQ transparent
+  receiver on the configured network with `GreedyInputSelectorError::PqTransparentPaymentRequired`;
+  such payments go through `pq_transparent` instead.
 - `data_api::read_transaction` reads one transaction and, when that fails,
   reports a well-formed v7 transaction with bundles this library cannot
   interpret as `TransactionReadError::UnsupportedBundles`, listing the

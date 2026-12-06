@@ -67,10 +67,10 @@
 // default query depth when `tor` is built without the TLS root features.
 #![cfg_attr(feature = "tor", recursion_limit = "256")]
 
-pub mod bonsai;
 pub mod data_api;
 mod decrypt;
 pub mod fees;
+pub mod pq_transparent;
 pub mod proposal;
 pub mod proto;
 pub mod scan;

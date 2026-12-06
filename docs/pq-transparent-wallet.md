@@ -73,9 +73,9 @@ flowchart LR
 | --- | --- | --- |
 | Signer | `zakura/pq-keys/src/signer.rs` (`PqSigner`, `SeedPqSigner`); Keystone firmware for hardware | The seed and every secret. Returns public keys for a range of indices, and signatures for a list of requests. Keeps no state, including no signature count. |
 | Key layer | `zakura/pq-keys` (`derive_pq_key_material`, `PqKeyPolicy`, `PqPoolState`) | The derivation path, the key policy (scheme, profile, derivation version, window), and the rule for which index to hand out next. No I/O. |
-| Wallet store | `librustzcash/zcash_client_sqlite/src/wallet/bonsai*` | Public keys and their commitments, the pool state per account, payments seen on chain, spendable coins, coins reserved by an unsigned payment, and saved signing requests. |
-| Discovery | `librustzcash/zcash_client_backend/src/bonsai/history.rs` | Asking the indexer (lightwalletd or ztreamer with PQ support) for the full history of each watched address, and checking it is consistent at one block. |
-| Payment builder | `librustzcash/zcash_client_backend/src/bonsai/payment.rs`, `librustzcash/pczt/src/v3` | The fee quote, change, and the signing request (a PCZT version 3 with a PQ section) that a software or hardware signer can sign. |
+| Wallet store | `librustzcash/zcash_client_sqlite/src/wallet/pq_transparent*` | Public keys and their commitments, the pool state per account, payments seen on chain, spendable coins, coins reserved by an unsigned payment, and saved signing requests. |
+| Discovery | `librustzcash/zcash_client_backend/src/pq_transparent/history.rs` | Asking the indexer (lightwalletd or ztreamer with PQ support) for the full history of each watched address, and checking it is consistent at one block. |
+| Payment builder | `librustzcash/zcash_client_backend/src/pq_transparent/payment.rs`, `librustzcash/pczt/src/v3` | The fee quote, change, and the signing request (a PCZT version 3 with a PQ section) that a software or hardware signer can sign. |
 | Common | Common 7.0.0-alpha.2 on crates.io | The output and address encodings, the signature digest and signing context, the transaction builder. This is zcash/zips#1518 territory. |
 
 ## Key lifecycle
@@ -134,11 +134,11 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 
 | # | Decision | Why | In the code today |
 | --- | --- | --- | --- |
-| 1 | **A payment settles at 100 blocks.** This is a wallet constant, not the node's reorganization limit. | At 1,000 blocks (about 21 hours) a paid address holds its window slot for most of a day. A reorganization deeper than 100 blocks breaks far more than the window. | Done: `BONSAI_SETTLEMENT_DEPTH` in `zcash_client_sqlite/src/wallet/bonsai.rs`. |
+| 1 | **A payment settles at 100 blocks.** This is a wallet constant, not the node's reorganization limit. | At 1,000 blocks (about 21 hours) a paid address holds its window slot for most of a day. A reorganization deeper than 100 blocks breaks far more than the window. | Done: `PQ_TRANSPARENT_SETTLEMENT_DEPTH` in `zcash_client_sqlite/src/wallet/pq_transparent.rs`. |
 | 2 | **Receiving and change share one key sequence.** No separate change range. | Matches zips#27 (one sequence per profile, no change level), and restore needs no second scan. With 100-block settlement, about W payments with change inside 100 blocks fill the window, which is acceptable for now. Revisit before Testnet users. | Done: change takes a fresh index from the shared pool, and there is no separate change range or table. |
 | 3 | **This key policy uses a window of 10.** | Seed recovery always scans the same distance ahead. | Issuance and recovery use the same constant. |
 | 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |
-| 5 | **The default receive address is PQ plus Orchard** once the account has Orchard keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. zcash/zips#1518 allows exactly this pair and nothing else beside the PQ receiver. | Not yet: the wallet issues PQ-only addresses (`UnifiedAddress::from_pq_transparent_receiver` in `bonsai.rs`), on Regtest only. |
+| 5 | **The default receive address is PQ plus Orchard** once the account has Orchard keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. zcash/zips#1518 allows exactly this pair and nothing else beside the PQ receiver. | Not yet: the wallet issues PQ-only addresses (`UnifiedAddress::from_pq_transparent_receiver` in `pq_transparent.rs`), on Regtest only. |
 
 ## Address shape
 
