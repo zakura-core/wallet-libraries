@@ -28,6 +28,18 @@ pub struct BonsaiReceiver {
     commitment: [u8; 32],
 }
 
+#[cfg(feature = "lightwalletd-tonic-transport")]
+impl From<BonsaiReceiver> for history::PqReceiver {
+    fn from(receiver: BonsaiReceiver) -> Self {
+        Self {
+            network: receiver.network,
+            format: zcash_primitives::transaction::v7::PQ_FORMAT_0,
+            scheme: ParameterSet::Bonsai.scheme(),
+            commitment: receiver.commitment,
+        }
+    }
+}
+
 /// A wallet operation cannot proceed with the supplied chain or key data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BonsaiError {
