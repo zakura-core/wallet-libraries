@@ -7,6 +7,7 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- Bonsai history requires the server’s block-pinned history RPC. Legacy payment destinations retain the network on which they were decoded.
 - Mixed Orchard and Bonsai addresses select a receiver supported by the wallet backend build.
 - Bonsai signing requests carry the derivation origins of wallet inputs and fresh change.
 
