@@ -47,6 +47,10 @@ and this library adheres to Rust's notion of
   `reserve_pq_transparent_payment` refuses a request that spends Ironwood notes, since
   only the wallet's own selection can lock them.
 
+### Changed
+- A new `block_parents` table stores the parent hash that each scanned block states.
+  Blocks scanned before the upgrade have no parent hash until the wallet scans them again.
+
 ### Fixed
 - Cancelling or expiring a PQ transparent payment releases its inputs even on
   connections with SQLite foreign key enforcement disabled.

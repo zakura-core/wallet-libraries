@@ -4752,6 +4752,10 @@ pub(crate) fn truncate_to_height_internal<P: consensus::Parameters>(
             "DELETE FROM blocks WHERE height > ?",
             [u32::from(truncation_height)],
         )?;
+        conn.execute(
+            "DELETE FROM block_parents WHERE height > ?",
+            [u32::from(truncation_height)],
+        )?;
 
         // Delete from the nullifier map any entries with a locator referencing a block
         // height greater than the truncation height.
@@ -5294,12 +5298,14 @@ pub(crate) fn get_account_ids(
     Ok(result)
 }
 
-/// Inserts information about a scanned block into the database.
+/// Inserts information about a scanned block into the database, including the parent hash
+/// that the block states. PQ transparent settlement checks those links.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn put_block(
     conn: &rusqlite::Transaction<'_>,
     block_height: BlockHeight,
     block_hash: BlockHash,
+    prev_hash: BlockHash,
     block_time: u32,
     sapling_commitment_tree_size: u32,
     sapling_output_count: u32,
@@ -5383,6 +5389,11 @@ pub(crate) fn put_block(
         ":ironwood_commitment_tree_size": ironwood_commitment_tree_size,
         ":ironwood_action_count": ironwood_action_count,
     ])?;
+    conn.prepare_cached(
+        "INSERT INTO block_parents (height, prev_hash) VALUES (?1, ?2)
+         ON CONFLICT (height) DO UPDATE SET prev_hash = excluded.prev_hash",
+    )?
+    .execute(params![u32::from(block_height), &prev_hash.0[..]])?;
 
     // If we now have a block corresponding to a received transparent output that had not been
     // scanned at the time the UTXO was discovered, update the associated transaction record to

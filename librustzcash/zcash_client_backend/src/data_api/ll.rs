@@ -339,12 +339,14 @@ pub trait LowLevelWalletRead {
 ///
 /// [`WalletWrite`]: super::WalletWrite
 pub trait LowLevelWalletWrite: LowLevelWalletRead {
-    /// Add metadata about a block to the wallet data store.
+    /// Add metadata about a block to the wallet data store. `prev_hash` is the parent hash
+    /// that the block states.
     #[allow(clippy::too_many_arguments)]
     fn put_block_meta(
         &mut self,
         block_height: BlockHeight,
         block_hash: BlockHash,
+        prev_hash: BlockHash,
         block_time: u32,
         sapling_commitment_tree_size: u32,
         sapling_output_count: u32,

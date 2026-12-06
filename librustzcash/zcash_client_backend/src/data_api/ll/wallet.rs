@@ -412,6 +412,7 @@ where
             .put_block_meta(
                 block.height(),
                 block.block_hash(),
+                block.prev_hash(),
                 block.block_time(),
                 block.sapling().final_tree_size(),
                 block.sapling().commitments().len().try_into().unwrap(),
