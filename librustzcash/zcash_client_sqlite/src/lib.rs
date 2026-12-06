@@ -5992,6 +5992,70 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn nu8_address_issuance_preserves_explicit_requests_and_historical_defaults() {
+        use zcash_protocol::local_consensus::LocalNetwork;
+        let activation = BlockHeight::from_u32(100_001);
+        let network = LocalNetwork {
+            nu7: Some(activation - 1),
+            nu8: Some(activation),
+            ..TestBuilder::<(), ()>::DEFAULT_NETWORK
+        };
+        let mut st = TestBuilder::new()
+            .with_network(network)
+            .with_data_store_factory(TestDbFactory::default())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let id = st.test_account().unwrap().id();
+        let original = st
+            .wallet()
+            .get_last_generated_address_matching(id, UnifiedAddressRequest::AllAvailableKeys)
+            .unwrap()
+            .unwrap();
+        assert!(original.has_sapling());
+        st.wallet_mut().update_chain_tip(activation - 1).unwrap();
+        let (before, _) = st
+            .wallet_mut()
+            .get_next_available_address(id, UnifiedAddressRequest::SHIELDED)
+            .unwrap()
+            .unwrap();
+        assert!(before.has_sapling());
+        st.wallet_mut().update_chain_tip(activation).unwrap();
+        let (after, _) = st
+            .wallet_mut()
+            .get_next_available_address(id, UnifiedAddressRequest::SHIELDED)
+            .unwrap()
+            .unwrap();
+        assert!(after.has_orchard());
+        assert!(!after.has_sapling());
+        let explicit = UnifiedAddressRequest::unsafe_custom(Require, Require, Omit);
+        let (requested, _) = st
+            .wallet_mut()
+            .get_next_available_address(id, explicit)
+            .unwrap()
+            .unwrap();
+        assert!(requested.has_sapling());
+        assert!(requested.has_orchard());
+
+        let at_birth = TestBuilder::new()
+            .with_network(LocalNetwork {
+                nu8: Some(activation - 1),
+                ..network
+            })
+            .with_data_store_factory(TestDbFactory::default())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let id = at_birth.test_account().unwrap().id();
+        let default = at_birth
+            .wallet()
+            .get_last_generated_address_matching(id, UnifiedAddressRequest::ALLOW_ALL)
+            .unwrap()
+            .unwrap();
+        assert!(default.has_orchard());
+        assert!(!default.has_sapling());
+    }
+
     #[test]
     pub(crate) fn get_next_available_address() {
         let mut st = TestBuilder::new()
