@@ -3558,13 +3558,6 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
             &self.gap_limits,
         )?;
 
-        // A recovery birthday also signals that this seed may have issued receivers before.
-        wallet::pq_transparent::initialize_key_pool(
-            self.conn.0,
-            account.internal_id(),
-            self.params.network_type(),
-            birthday.recover_until().is_some(),
-        )?;
         Ok((account.id(), usk))
     }
 
@@ -6606,6 +6599,14 @@ mod tests {
                 )
             })
             .unwrap();
+
+        // The new-seed entry point must leave an existing watch-only account intact.
+        assert_matches!(
+            st.wallet_mut().db_mut().create_account_from_new_seed(
+                "duplicate", &SecretVec::new(seed.clone()), &birthday, None
+            ),
+            Err(SqliteClientError::AccountCollision(id)) if id == ivk_account.id()
+        );
 
         // (a) Same IVK import should fail (duplicate, no new capability).
         assert_matches!(

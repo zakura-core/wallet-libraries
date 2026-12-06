@@ -5215,12 +5215,7 @@ pub(crate) fn rewind_to_chain_state<P: consensus::Parameters>(
             )
             .map_err(|e| RewindError::DataSource(e.into()))?;
         if lowered > 0 {
-            conn.execute("UPDATE pq_transparent_key_pools SET scan_generation=scan_generation+1, initial_scan_required=1,
-                target_height=NULL,target_hash=NULL WHERE account_id=(SELECT id FROM accounts WHERE uuid=?1)", [uuid.0])
-                .map_err(|e| RewindError::DataSource(e.into()))?;
-            conn.execute("UPDATE pq_transparent_keys SET scanned_start=NULL,scanned_height=NULL,scanned_hash=NULL
-                WHERE account_id=(SELECT id FROM accounts WHERE uuid=?1)", [uuid.0])
-                .map_err(|e| RewindError::DataSource(e.into()))?;
+            pq_transparent::invalidate_birthday(conn, *uuid).map_err(RewindError::DataSource)?;
             one_time_rewind::reopen_discovery(conn, *uuid).map_err(RewindError::DataSource)?;
         }
     }

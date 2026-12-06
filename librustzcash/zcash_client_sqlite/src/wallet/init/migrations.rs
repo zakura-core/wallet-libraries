@@ -677,6 +677,17 @@ pub const V_ZAKURA_0_1_0_RC7: &[Uuid] = &[
 /// The migration that creates the transparent ledger schema.
 pub(crate) const TRANSPARENT_LEDGER_SCHEMA_ID: Uuid = transparent_ledger_schema::MIGRATION_ID;
 
+/// Whether this wallet has applied the migration that introduced PQ receiver tracking.
+pub(crate) fn has_pq_transparent_keys_schema(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM schemer_migrations WHERE id = ?1)",
+        [pq_transparent_keys::MIGRATION_ID.as_bytes().as_slice()],
+        |row| row.get(0),
+    )
+}
+
 /// Test support: forgets that `ironwood_transparent_output_shape` and every migration after it
 /// were applied, dropping the tables those later migrations create, so the next migration run
 /// applies them to an existing wallet. The caller reverts the shape migration's own column.
