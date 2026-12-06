@@ -31,7 +31,7 @@ Hardware wallets have [their own plan](pq-transparent-hardware-signers.md).
   (coin selection, reservations, signed payments) has no tests of its own. The live
   Regtest test (fund, spend, restore) is ignored in normal runs, CI never runs it, and
   nothing in the repository starts the node and indexer it needs.
-- **Discovery is public, even in private mode.** Bonsai discovery asks lightwalletd for the
+- **Discovery is public, even in private mode.** PQ transparent discovery asks lightwalletd for the
   history of every watched PQ address and never checks the wallet's private-mode
   setting, which legacy transparent discovery obeys. The PIR server cannot help yet: it
   looks addresses up by their locking script, PQ outputs have none (only a 32-byte
@@ -44,18 +44,18 @@ Tests come first because they gate merging the first slice. Each unit test lands
 pull request whose code it tests, before that pull request leaves draft.
 
 The unit tests build wallet state directly, as the existing Bonsai key test in
-`zcash_client_sqlite/src/wallet/bonsai.rs` does: a wallet database on a local network
+`zcash_client_sqlite/src/wallet/pq_transparent.rs` does: a wallet database on a local network
 with NU8 active, coins inserted as rows, and funding transactions built offline with the
 helpers in `pczt/src/v3/tests.rs`. The offline fake chain cannot help here: it produces
 compact blocks with no PQ data.
 
 | Layer | What to cover |
 | --- | --- |
-| Spend layer | Selection refuses a stale tip or unfinished discovery; spends the largest coins first; adds no change on an exact match; refuses or skips change when no fresh key is free (window waiting on settlement, exhausted, or reusing a receiver). Reservations: a signed payment whose bytes or authorization do not match is refused; an expired payment is not broadcast; a signed payment cannot be cancelled; expired reservations are released. Spendable coins, and the rule that keeps legacy coins reserved by a Bonsai payment out of ordinary spending. |
+| Spend layer | Selection refuses a stale tip or unfinished discovery; spends the largest coins first; adds no change on an exact match; refuses or skips change when no fresh key is free (window waiting on settlement, exhausted, or reusing a receiver). Reservations: a signed payment whose bytes or authorization do not match is refused; an expired payment is not broadcast; a signed payment cannot be cancelled; expired reservations are released. Spendable coins, and the rule that keeps legacy coins reserved by a PQ transparent payment out of ordinary spending. |
 | Payment builder | A duplicate input, missing PQ change, and sends near the full balance. Which receiver wins when an address carries several. The ordinary path's refusal of PQ-only addresses. |
 | PCZT version 3 | Expiry; conflicting halves in a combine; PQ-only and legacy-only payments; a Bonsai signature from the wrong key; a spent coin whose value or script differs from the request. |
 | Discovery | Put the lightwalletd calls behind a small trait so discovery runs offline. Cover settlement at 100 blocks, stopping when the tip moves, resuming after a disconnect, and a reorganization deeper than one block. |
-| Migrations | The constraints on the Bonsai key and payment tables. |
+| Migrations | The constraints on the PQ transparent key and payment tables. |
 
 **The live Regtest test** gets a script in `scripts/` that starts a throwaway Zakura
 Regtest node and its indexer (ztreamer) with the test's genesis, NU8 at height 103 and a
@@ -90,29 +90,29 @@ value balance across the transparent and Ironwood parts. It stays Regtest-only.
 
 ### Wallet
 
-- Shielding takes Bonsai coins as well as coins at legacy addresses.
+- Shielding takes PQ transparent coins as well as coins at legacy addresses.
 - Payment proposals carry PQ coins and PQ outputs beside Ironwood notes, and fees count
   PQ inputs and outputs as transparent bytes, as Common and the node do.
 - Ironwood funds can pay a PQ-only address.
-- A payment that spends Ironwood notes reserves them like Bonsai coins until it is sent
+- A payment that spends Ironwood notes reserves them like PQ transparent coins until it is sent
   or cancelled.
 
 ### Order of work
 
 Each step is one pull request in wallet-libraries, after the Common change:
 
-1. **Shielding.** Bonsai coins to Ironwood. The transaction has shielded outputs only, so
+1. **Shielding.** PQ transparent coins to Ironwood. The transaction has shielded outputs only, so
    it needs proofs but no shielded signatures, and PQ signing already works.
 2. **Unshielding.** Ironwood notes paying a PQ address, someone else's or the wallet's
    own. Needs Ironwood spends and their signatures in the request.
-3. **Mixed payments.** Bonsai coins and Ironwood notes in one payment.
+3. **Mixed payments.** PQ transparent coins and Ironwood notes in one payment.
 
 Vizor then adds a shield action for the PQ balance and lets Ironwood funds pay a PQ
 address; that work is planned in Vizor.
 
 ## PIR for PQ addresses
 
-1. **Respect private mode now.** When the wallet requires private retrieval, Bonsai
+1. **Respect private mode now.** When the wallet requires private retrieval, PQ transparent
    discovery must not send PQ addresses to lightwalletd; it waits for the private path.
    This is a small change in wallet-libraries and comes first.
 2. **Parse version 7 transactions** in the shared transaction parser
@@ -126,7 +126,7 @@ address; that work is planned in Vizor.
    the same key for the coin it spends.
 4. **Publish PQ events** from the wallet-pir publisher: receipts and spends.
 5. **Watch PQ keys privately.** The client adds the Bonsai key window to the addresses it
-   watches, stores what it finds in the Bonsai tables rather than the legacy ones, and
+   watches, stores what it finds in the PQ transparent tables rather than the legacy ones, and
    moves the window by the key pool's rule: only settled payments move it.
 6. **Prove it on Regtest.** Run the publisher and a PIR server locally against the node
    from the test script. Fund, spend and restore an account with private mode on, and
@@ -143,7 +143,7 @@ Regtest.
 | 2 | Carry shielded bundles in the PCZT version 3, built by Common's PCZT builder. | The software wallet and hardware wallets sign through one path, and reservations keep working on the stored request. |
 | 3 | Look PQ outputs up in the same PIR tables as legacy scripts, with their own tag domain. | One set of filters and pages to publish, and the key fits the existing size limit. |
 | 4 | The live Regtest test gets a local launch script, not a CI job. | It needs a node and an indexer; run it by hand before merging the stack and the steps above. |
-| 5 | Change goes to Ironwood whenever a payment spends Ironwood notes, including payments that also spend Bonsai coins; it goes to a fresh Bonsai key only when a payment spends Bonsai coins alone. | Shielded change stays private and does not use a key from the window. Change from a mixed payment is then authorized by Ironwood's elliptic-curve signatures rather than Bonsai; that is accepted. |
+| 5 | Change goes to Ironwood whenever a payment spends Ironwood notes, including payments that also spend PQ transparent coins; it goes to a fresh Bonsai key only when a payment spends PQ transparent coins alone. | Shielded change stays private and does not use a key from the window. Change from a mixed payment is then authorized by Ironwood's elliptic-curve signatures rather than Bonsai; that is accepted. |
 | 6 | The default receive address is PQ plus Ironwood (architecture decision 5). | Ironwood has no receiver of its own: it uses the Orchard-protocol receiver, which a sender pays into Ironwood since NU6.3. zcash/zips#1518 and Common already allow that receiver beside a PQ receiver, so no specification change is needed. |
 | 7 | PQ payments spend and pay Ironwood only, never Sapling or Orchard. | Sapling is closed to deposits at NU8 and Orchard since NU6.3, and both pools' funds already have a migration path into Ironwood. One shielded pool keeps the signing request and coin selection small, and a Sapling signing request cannot be built inside the ZIP 212 grace period that a fresh Regtest chain sits in. |
 
