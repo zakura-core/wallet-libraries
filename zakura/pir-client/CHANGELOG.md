@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- `StatusError::UnsupportedTransaction`: the lightwalletd status source got a
+  well-formed v7 transaction with bundles this wallet cannot interpret, which
+  was previously reported as `Malformed`.
+
 ## [0.2.0-alpha.1] - 2026-12-05
 
 ### Changed

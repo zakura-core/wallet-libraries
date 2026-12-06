@@ -18,6 +18,12 @@ and this library adheres to Rust's notion of
   default features. To use v3 with Sensei, disable defaults, enable `v3`, and
   select `backend-sensei` on the application's Common dependency.
 
+### Changed
+
+- `roles::updater::Updater` sets anchors on NU8 PCZTs, which use the v6 format
+  without post-quantum parts. Anchor updates on any format other than v6,
+  including v3 PCZTs, return `AnchorUpdateError::UnsupportedTransactionFormat`.
+
 ## [0.2.0-alpha.1] - 2026-12-05
 
 ### Changed

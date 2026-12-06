@@ -110,7 +110,10 @@ pub mod enhance_pir;
 #[cfg(feature = "orchard")]
 pub mod one_time_ivk;
 pub mod status;
+mod transaction_read;
 pub mod transparent_ledger;
+
+pub use transaction_read::{TransactionReadError, read_transaction};
 
 #[cfg(feature = "transparent-inputs")]
 use {
