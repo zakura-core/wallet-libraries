@@ -126,6 +126,10 @@ and this library adheres to Rust's notion of
   payments held, even on
   connections with foreign key enforcement disabled. Before, the rows could stay behind,
   keeping coins held and making a later import of the same seed fail.
+- Deleting an account keeps another account's legacy coin held when one of the deleted
+  account's signed PQ transparent payments spends it. The hold becomes an ordinary output
+  lock that lasts until the payment's expiry height plus 1,000 blocks. Before, the coin
+  became selectable again while the signed payment could still be mined.
 - Cancelling or expiring an unsigned PQ transparent payment gives its change key back.
   Before, ten cancelled payments could leave no fresh change key until one of those unused
   addresses was paid and that payment settled. One exception remains: a receive address

@@ -132,16 +132,18 @@ payments hold the only unpaid keys left, issuance reports that
 Deleting a saved payment, whether by cancellation, expiry, `clear_locked_outputs`,
 account deletion or the repair migration, also releases the Ironwood notes it locked.
 
-Two limits follow from what the wallet can know:
+One limit follows from what the wallet can know. A payment counts as signed only once the
+signer's reply is stored. An app must cancel a payment only if its request was never signed
+or the reply was discarded. A reply kept outside the wallet stays valid until the payment's
+expiry height, and cancelling has already made its coins and its change key available to
+other payments and addresses.
 
-- A payment counts as signed only once the signer's reply is stored. An app must cancel a
-  payment only if its request was never signed or the reply was discarded. A reply kept
-  outside the wallet stays valid until the payment's expiry height, and cancelling has
-  already made its coins and its change key available to other payments and addresses.
-- Deleting an account deletes its saved payments, signed ones included, and releases
-  everything they held. If a caller funded such a payment with a legacy coin of another
-  account, that coin becomes selectable again while the signed payment may still be mined;
-  a later spend of it then conflicts, and the chain accepts one of the two.
+Deleting an account deletes its saved payments, signed ones included. A signed payment may
+still be mined after that. If a caller funded it with a legacy coin of another account, that
+coin stays in the wallet, so its hold is kept as an ordinary output lock on the coin until
+the payment's expiry height plus 1,000 blocks, the same time the payment would have held it.
+`clear_locked_outputs` on the coin's account releases that lock, as it does any ordinary
+lock.
 
 Two saved payments never pay the same key of the account unless the key was already issued:
 a request that would share an unissued key with another saved payment is refused
