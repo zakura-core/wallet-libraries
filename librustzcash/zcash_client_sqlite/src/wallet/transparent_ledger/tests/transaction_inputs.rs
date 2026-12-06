@@ -259,12 +259,7 @@ fn a_lock_left_on_a_coin_that_is_already_spent_is_not_listed() {
     let (mut st, _, outpoint) = funded_wallet();
     let account = st.test_account().unwrap().id();
     let output = OutputRef::new(*outpoint.txid(), PoolType::TRANSPARENT, outpoint.n());
-    // Another account's signed payment spent this coin and was mined.
-    let network = *st.network();
-    let height = st.wallet().chain_height().unwrap();
-    let payment = transaction(vec![outpoint.clone()], 0);
-    decrypt_and_store_transaction(&network, st.wallet_mut(), &payment, height).unwrap();
-    // That account was then deleted, which left the payment's hold on the coin as a lock.
+    // Deleting another account left its signed payment's hold on this coin as a lock.
     let until = u32::from(target(&st)) + 1_000;
     let owner = crate::wallet::pq_transparent::proposals::lock_owner(uuid::Uuid::new_v4());
     assert_eq!(
@@ -283,6 +278,32 @@ fn a_lock_left_on_a_coin_that_is_already_spent_is_not_listed() {
             )
             .unwrap(),
         1
+    );
+    // While the coin is unspent, the lock is listed.
+    assert!(
+        st.wallet()
+            .db()
+            .get_locked_outputs(account)
+            .unwrap()
+            .contains(&output)
+    );
+    // The payment that held the coin is then mined, which spends it.
+    let network = *st.network();
+    let height = st.wallet().chain_height().unwrap();
+    let payment = transaction(vec![outpoint.clone()], 0);
+    decrypt_and_store_transaction(&network, st.wallet_mut(), &payment, height).unwrap();
+    // The lock is still on the coin, so only the recorded spend keeps it off the list.
+    assert_eq!(
+        conn(&st)
+            .query_row(
+                "SELECT lock_expiry_height FROM transparent_received_outputs
+                 WHERE output_index = ?1
+                   AND transaction_id = (SELECT id_tx FROM transactions WHERE txid = ?2)",
+                rusqlite::params![outpoint.n(), outpoint.txid().as_ref()],
+                |row| row.get::<_, Option<u32>>(0),
+            )
+            .unwrap(),
+        Some(until)
     );
     assert!(
         !st.wallet()
