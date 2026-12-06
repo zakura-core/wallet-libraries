@@ -5,7 +5,8 @@ software wallet still needs after the first Regtest slice:
 
 1. Tests that make the slice safe to merge.
 2. Moving value between PQ coins and Ironwood, the one shielded pool that takes
-   deposits: shielding, unshielding, and payments that mix the two.
+   deposits: shielding and unshielding. A payment never spends shielded notes and
+   transparent coins together (decision 8).
 3. Private retrieval (PIR) for PQ addresses.
 
 Hardware wallets have [their own plan](pq-transparent-hardware-signers.md).
@@ -91,7 +92,8 @@ value balance across the transparent and Ironwood parts. It stays Regtest-only.
 ### Wallet
 
 - Shielding takes PQ transparent coins as well as coins at legacy addresses.
-- Payment proposals carry PQ coins and PQ outputs beside Ironwood notes, and fees count
+- A payment spends Ironwood notes or transparent coins, never both (decision 8).
+  Transparent coins may be PQ, legacy, or both, since all of them are public. Fees count
   PQ inputs and outputs as transparent bytes, as Common and the node do.
 - Ironwood funds can pay a PQ-only address.
 - A payment that spends Ironwood notes reserves them like PQ transparent coins until it is sent
@@ -104,8 +106,8 @@ Each step is one pull request in wallet-libraries, after the Common change:
 1. **Shielding.** PQ transparent coins to Ironwood. The transaction has shielded outputs only, so
    it needs proofs but no shielded signatures, and PQ signing already works.
 2. **Unshielding.** Ironwood notes paying a PQ address, someone else's or the wallet's
-   own. Needs Ironwood spends and their signatures in the request.
-3. **Mixed payments.** PQ transparent coins and Ironwood notes in one payment.
+   own. Needs Ironwood spends and their signatures in the request. Coin selection
+   refuses to combine notes with transparent coins in one payment.
 
 Vizor then adds a shield action for the PQ balance and lets Ironwood funds pay a PQ
 address; that work is planned in Vizor.
@@ -143,14 +145,16 @@ Regtest.
 | 2 | Carry shielded bundles in the PCZT version 3, built by Common's PCZT builder. | The software wallet and hardware wallets sign through one path, and reservations keep working on the stored request. |
 | 3 | Look PQ outputs up in the same PIR tables as legacy scripts, with their own tag domain. | One set of filters and pages to publish, and the key fits the existing size limit. |
 | 4 | The live Regtest test gets a local launch script, not a CI job. | It needs a node and an indexer; run it by hand before merging the stack and the steps above. |
-| 5 | Change goes to Ironwood whenever a payment spends Ironwood notes, including payments that also spend PQ transparent coins; it goes to a fresh Bonsai key only when a payment spends PQ transparent coins alone. | Shielded change stays private and does not use a key from the window. Change from a mixed payment is then authorized by Ironwood's elliptic-curve signatures rather than Bonsai; that is accepted. |
+| 5 | Change goes to Ironwood when a payment spends Ironwood notes, and to a fresh Bonsai key when it spends PQ transparent coins. | Shielded change stays private and does not use a key from the window. |
 | 6 | The default receive address is PQ plus Ironwood (architecture decision 5). | Ironwood has no receiver of its own: it uses the Orchard-protocol receiver, which a sender pays into Ironwood since NU6.3. zcash/zips#1518 and Common already allow that receiver beside a PQ receiver, so no specification change is needed. |
 | 7 | PQ payments spend and pay Ironwood only, never Sapling or Orchard. | Sapling is closed to deposits at NU8 and Orchard since NU6.3, and both pools' funds already have a migration path into Ironwood. One shielded pool keeps the signing request and coin selection small, and a Sapling signing request cannot be built inside the ZIP 212 grace period that a fresh Regtest chain sits in. |
+| 8 | A payment never mixes shielded and transparent inputs: it spends Ironwood notes, or transparent coins (PQ, legacy, or both), never notes and coins together. There is no wallet step that moves legacy coins into PQ coins. | Existing wallets do not mix them either: they spend shielded notes only and move transparent coins through a separate shielding step. PQ and legacy coins are both public, so spending them together reveals nothing. |
 
 ## What this plan does not build
 
 - Mainnet support.
-- Mixing on hardware wallets.
+- Payments that spend shielded notes and transparent coins together, in software or on hardware wallets.
+- A wallet step that moves legacy transparent coins into PQ coins.
 - Sapling or Orchard spends in PQ payments.
 - Deploying PQ PIR to staging or production.
 - A CI job for the live Regtest test.
