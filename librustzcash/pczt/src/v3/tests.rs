@@ -86,7 +86,7 @@ fn proposal<P: Parameters>(builder: Builder<P, ()>, rule: &zip317::FeeRule) -> P
 #[test]
 fn mixed_spend_round_trips_signs_combines_and_checks_spent_coins() {
     for network in [NetworkType::Main, NetworkType::Test, NetworkType::Regtest] {
-        check_mixed_spend(ScheduledNetwork(network));
+        check_mixed_spend(ScheduledNetwork(network), false);
     }
 }
 
@@ -101,7 +101,12 @@ impl Parameters for ScheduledNetwork {
     }
 }
 
-fn check_mixed_spend(params: ScheduledNetwork) {
+#[test]
+fn grouped_payment_signs_two_receipts_once_across_wire_round_trips() {
+    check_mixed_spend(ScheduledNetwork(NetworkType::Regtest), true);
+}
+
+fn check_mixed_spend(params: ScheduledNetwork, grouped: bool) {
     let rule = zip317::FeeRule::standard();
     let secp_key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
     let pk = secp256k1::PublicKey::from_secret_key(&secp_key);
@@ -120,12 +125,21 @@ fn check_mixed_spend(params: ScheduledNetwork) {
         .unwrap();
         fund.add_transparent_output(&legacy, amount(1_000_000))
             .unwrap();
+        if grouped {
+            fund.add_transparent_pq_output::<Infallible>(
+                ParameterSet::Bonsai,
+                &lock,
+                amount(1_000_000),
+            )
+            .unwrap();
+        }
         fund.add_transparent_pq_output::<Infallible>(ParameterSet::Bonsai, &lock, change)
             .unwrap();
         fund
     };
     let fee = fund(amount(1)).get_fee(&rule).unwrap();
-    let mut fund = proposal(fund((amount(3_000_000) - fee).unwrap()), &rule);
+    let available = amount(if grouped { 2_000_000 } else { 3_000_000 });
+    let mut fund = proposal(fund((available - fee).unwrap()), &rule);
     fund.sign_legacy(0, &secp_key, core::slice::from_ref(&seed))
         .unwrap();
     let funded = fund
@@ -150,6 +164,16 @@ fn check_mixed_spend(params: ScheduledNetwork) {
                 pq_coin,
             )
             .unwrap();
+        if grouped {
+            spend
+                .add_transparent_pq_input_external::<Infallible>(
+                    &pq_key.public_key(),
+                    OutPoint::new(*funded.txid().as_ref(), 2),
+                    funded.pq_parts().unwrap().outputs()[1],
+                )
+                .unwrap();
+            spend.group_pq_inputs().unwrap();
+        }
         spend
             .add_transparent_output(&legacy, amount(100_000))
             .unwrap();
@@ -160,7 +184,7 @@ fn check_mixed_spend(params: ScheduledNetwork) {
     };
     let quote = spend(amount(1)).get_fee(&rule).unwrap();
     let original = proposal(
-        spend(((pq_coin.value() + amount(900_000)).unwrap() - quote).unwrap()),
+        spend(((amount(3_900_000) - fee).unwrap() - quote).unwrap()),
         &rule,
     );
     assert_eq!(original.fee().unwrap(), quote);
@@ -200,8 +224,13 @@ fn check_mixed_spend(params: ScheduledNetwork) {
             section::SignerError::Signature(_)
         ))
     ));
+    let mut calls = 0;
     pq_half
         .sign_bonsai(&funding, |request| -> Result<_, Infallible> {
+            calls += 1;
+            if grouped {
+                assert_eq!(request.covered_inputs(), &[0, 1]);
+            }
             Ok(Some(
                 pq_key
                     .sign(request.digest(), request.signing_context())
@@ -209,6 +238,7 @@ fn check_mixed_spend(params: ScheduledNetwork) {
             ))
         })
         .unwrap();
+    assert_eq!(calls, 1);
     // A device can return a completed legacy script while the Bonsai signer
     // returns a partial signature for the same payment.
     let parse = |bytes: &[u8]| Pczt::parse(bytes, &params, 12.into()).unwrap();
@@ -231,7 +261,13 @@ fn check_mixed_spend(params: ScheduledNetwork) {
         .unwrap();
     assert_eq!(device_tx.txid(), tx.txid());
     assert_eq!(tx.transparent_bundle().unwrap().vin.len(), 1);
-    assert_eq!(tx.pq_parts().unwrap().inputs().len(), 1);
+    let inputs = tx.pq_parts().unwrap().inputs();
+    assert_eq!(inputs.len(), if grouped { 2 } else { 1 });
+    if grouped {
+        assert_eq!(inputs[0].group_first(), Some(0));
+        assert_eq!(inputs[1].group_first(), Some(0));
+        assert!(inputs[1].script_sig().0.0.is_empty());
+    }
     assert_eq!(tx.pq_parts().unwrap().outputs()[0].commitment(), &[3; 32]);
     assert_eq!(
         tx.transparent_bundle().unwrap().vout[0].value(),

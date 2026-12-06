@@ -264,6 +264,9 @@ impl Pczt {
             }
         }
         for input in self.pq.inputs() {
+            if input.group_first().is_some() && self.network != NetworkType::Regtest {
+                return Err(Error::Inactive);
+            }
             if !outpoints.insert((*input.prevout_txid().as_ref(), input.prevout_index())) {
                 return Err(Error::DuplicateInput);
             }

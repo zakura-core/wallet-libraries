@@ -201,6 +201,40 @@ pub fn propose<P: Parameters + Clone>(
     change: Option<&Change>,
     rule: &FeeRule,
 ) -> Result<QuotedPayment, PaymentError> {
+    propose_with_grouping(
+        params, target, inputs, recipient, amount, change, rule, false,
+    )
+}
+
+/// Quotes and constructs a Regtest payment sharing one authorization per
+/// matching PQ lock. Both fee estimates and the final PCZT use that partition.
+pub fn propose_grouped<P: Parameters + Clone>(
+    params: &P,
+
+    target: BlockHeight,
+    inputs: &[SelectedCoin],
+    recipient: &Destination,
+    amount: PaymentAmount,
+    change: Option<&Change>,
+    rule: &FeeRule,
+) -> Result<QuotedPayment, PaymentError> {
+    propose_with_grouping(
+        params, target, inputs, recipient, amount, change, rule, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn propose_with_grouping<P: Parameters + Clone>(
+    params: &P,
+
+    target: BlockHeight,
+    inputs: &[SelectedCoin],
+    recipient: &Destination,
+    amount: PaymentAmount,
+    change: Option<&Change>,
+    rule: &FeeRule,
+    grouped: bool,
+) -> Result<QuotedPayment, PaymentError> {
     check_activation(params, target).map_err(|_| PaymentError::Inactive)?;
     if recipient.network() != params.network_type()
         || change.is_some_and(|to| to.destination().network() != params.network_type())
@@ -250,6 +284,10 @@ pub fn propose<P: Parameters + Clone>(
                     )
                     .map_err(|_| PaymentError::InvalidInput)?,
             }
+        }
+        if grouped {
+            b.group_pq_inputs()
+                .map_err(|_| PaymentError::InvalidInput)?;
         }
         recipient.add(&mut b, value)?;
         if let Some((to, amt)) = remainder {
@@ -457,6 +495,56 @@ mod tests {
             quote(&local, None),
             Err(PaymentError::InsufficientFunds)
         ));
+    }
+
+    #[test]
+    fn grouped_quote_charges_for_one_script_and_preserves_the_two_receipts() {
+        let net = activated_network();
+        let public_key = [7; 40];
+        let commitment =
+            transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap();
+        let inputs = [0, 1].map(|index| SelectedCoin::PqTransparent {
+            outpoint: OutPoint::new([1; 32], index),
+            coin: PqTxOut::new(
+                Zatoshis::const_from_u64(4_000_000),
+                ParameterSet::Bonsai,
+                commitment,
+            ),
+            public_key,
+            origin: KeyOrigin::new([1; 32], 2, 3, 0, 1),
+        });
+        let to = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+            net.network_type(),
+            PqScheme::Bonsai,
+            [9; 32],
+        ));
+        let rule = FeeRule::standard();
+        let individual = propose(
+            &net,
+            2.into(),
+            &inputs,
+            &to,
+            PaymentAmount::Max,
+            None,
+            &rule,
+        )
+        .unwrap();
+        let grouped = propose_grouped(
+            &net,
+            2.into(),
+            &inputs,
+            &to,
+            PaymentAmount::Max,
+            None,
+            &rule,
+        )
+        .unwrap();
+        assert!(grouped.fee < individual.fee);
+        assert!(grouped.recipient_value > individual.recipient_value);
+        let parsed = Pczt::parse(&grouped.pczt.serialize(), &net, 2.into()).unwrap();
+        let inputs = parsed.pq_transparent().inputs();
+        assert_eq!(inputs.len(), 2);
+        assert!(inputs.iter().all(|input| input.group_first() == Some(0)));
     }
 
     #[test]
