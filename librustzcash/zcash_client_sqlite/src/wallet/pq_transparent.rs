@@ -463,6 +463,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
 #[cfg(test)]
 mod tests {
+    mod legacy_reservations;
+
     use super::*;
     use crate::{
         testing::db::{test_clock, test_rng},
