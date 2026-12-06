@@ -28,6 +28,8 @@ mod coins;
 pub use coins::SpendablePqTransparentCoin;
 pub(super) mod proposals;
 mod selection;
+#[cfg(feature = "orchard")]
+pub use selection::MAX_SHIELDED_COINS;
 
 /// The result of requesting a receive address from the provisioned window.
 #[derive(Debug, PartialEq, Eq)]

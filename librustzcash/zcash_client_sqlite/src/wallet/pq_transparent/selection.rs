@@ -59,9 +59,13 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
         })
     }
 
-    /// Shields every spendable Bonsai coin into the account's internal Ironwood address,
-    /// at the supplied indexed tip, and reserves the coins until the payment is sent,
-    /// cancelled or expires. The coins are spent whole, so the payment has no change.
+    /// Shields the account's spendable Bonsai coins into its internal Ironwood address, at
+    /// the supplied indexed tip, and reserves them until the payment is sent, cancelled or
+    /// expires. The coins are spent whole, so the payment has no change.
+    ///
+    /// One payment takes at most [`MAX_SHIELDED_COINS`] coins, largest first, and leaves
+    /// out any coin that costs more in fee than it holds. Call again once a shielding is
+    /// sent to move the rest.
     #[cfg(feature = "orchard")]
     pub fn propose_bonsai_shielding(
         &mut self,
@@ -74,32 +78,66 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
             let id = wallet::get_account_ref(conn, account)?.0;
-            let address = wallet::get_account(conn, db.params, account)?
+            let fvk = wallet::get_account(conn, db.params, account)?
                 .and_then(|account| account.ufvk().and_then(|ufvk| ufvk.orchard().cloned()))
-                .ok_or_else(|| invalid("the account has no Orchard-protocol viewing key"))?
-                .address_at(0u32, orchard::keys::Scope::Internal);
+                .ok_or_else(|| invalid("the account has no Orchard-protocol viewing key"))?;
+            let recipient = Destination::Ironwood {
+                address: fvk.address_at(0u32, orchard::keys::Scope::Internal),
+                ovk: Some(fvk.to_ovk(orchard::keys::Scope::Internal)),
+            };
             checked_discovery(conn, id, db.params.network_type(), target, indexed_tip)?;
             proposals::release_expired(conn, target)?;
-            let coins = spendable_coins(conn, id)?;
+            let mut coins = spendable_coins(conn, id)?;
             if coins.is_empty() {
                 return Err(invalid("no spendable Bonsai coins to shield"));
             }
-            let quote = payment::propose(
-                db.params,
-                target,
-                &coins,
-                &Destination::Ironwood { address, ovk: None },
-                PaymentAmount::Max,
-                None,
-                rule,
-            )
-            .map_err(|error| invalid(format!("Bonsai shielding: {error:?}")))?;
+            coins.truncate(MAX_SHIELDED_COINS);
+            let quote = |coins: &[SelectedCoin]| {
+                payment::propose(
+                    db.params,
+                    target,
+                    coins,
+                    &recipient,
+                    PaymentAmount::Max,
+                    None,
+                    rule,
+                )
+            };
+            // Coins are largest first, so each one dropped from the end adds the least.
+            // Keep dropping while that leaves more in Ironwood; a payment the coins
+            // cannot fund counts as leaving nothing.
+            let mut best: Option<QuotedPayment> = None;
+            while !coins.is_empty() {
+                match quote(&coins) {
+                    Ok(next) => {
+                        if best
+                            .as_ref()
+                            .is_some_and(|best| best.recipient_value >= next.recipient_value)
+                        {
+                            break;
+                        }
+                        best = Some(next);
+                    }
+                    Err(PaymentError::InsufficientFunds) if best.is_some() => break,
+                    Err(PaymentError::InsufficientFunds) => {}
+                    Err(error) => return Err(invalid(format!("Bonsai shielding: {error:?}"))),
+                }
+                coins.pop();
+            }
+            let quote =
+                best.ok_or_else(|| invalid("no Bonsai coins hold more than their fee to shield"))?;
             let proposal =
                 proposals::reserve(conn, id, target, &quote.pczt, &quote.pczt.serialize())?;
             Ok((proposal, quote))
         })
     }
 }
+
+/// The most coins one shielding spends. Each Bonsai input carries a large signature, so
+/// this keeps a shielding well inside a block and within what a hardware signer handles
+/// in one session.
+#[cfg(feature = "orchard")]
+pub const MAX_SHIELDED_COINS: usize = 20;
 
 /// The Bonsai coins the account can spend: confirmed receipts that no payment spent or
 /// reserved, largest first.

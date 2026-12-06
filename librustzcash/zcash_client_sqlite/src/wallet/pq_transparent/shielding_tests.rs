@@ -35,7 +35,10 @@ use zcash_primitives::{
 };
 use zcash_protocol::{consensus::BranchId, local_consensus::LocalNetwork, value::Zatoshis};
 
-const COINS: [u64; 2] = [3_000_000, 2_000_000];
+/// The coins discovery finds. The last is worth less than the fee of spending it.
+const COINS: [u64; 3] = [3_000_000, 2_000_000, 100_000];
+/// The coins worth shielding.
+const SHIELDED: usize = 2;
 
 fn network() -> LocalNetwork {
     let first = Some(1.into());
@@ -129,7 +132,7 @@ fn fund(locks: &[[u8; 32]]) -> Transaction {
 }
 
 #[test]
-fn shields_every_bonsai_coin_into_the_accounts_ironwood_pool() {
+fn shields_bonsai_coins_into_the_accounts_ironwood_pool() {
     let network = network();
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
@@ -154,9 +157,9 @@ fn shields_every_bonsai_coin_into_the_accounts_ironwood_pool() {
             .commitment()
     };
 
-    // Discovery has found one coin at each of the first two keys. Post-quantum outputs
+    // Discovery has found one coin at each of the first three keys. Post-quantum outputs
     // are numbered after the funding transaction's one legacy output.
-    let funding = fund(&[lock(0), lock(1)]);
+    let funding = fund(&[lock(0), lock(1), lock(2)]);
     let account_id = wallet::get_account_ref(&db.conn, account).unwrap().0;
     for (n, value) in COINS.into_iter().enumerate() {
         db.conn
@@ -184,8 +187,9 @@ fn shields_every_bonsai_coin_into_the_accounts_ironwood_pool() {
     let tip = scanned(&db, 11);
     let rule = FeeRule::standard();
 
-    // The quote spends both coins whole into one Ironwood output that only the
-    // account's internal address receives.
+    // The quote spends the two large coins whole into one Ironwood output that only the
+    // account's internal address receives, and leaves out the coin worth less than its
+    // fee.
     let (id, quote) = db.propose_bonsai_shielding(account, &tip, &rule).unwrap();
     let ufvk = db
         .get_account(account)
@@ -195,18 +199,23 @@ fn shields_every_bonsai_coin_into_the_accounts_ironwood_pool() {
         .unwrap()
         .clone();
     let internal = ufvk.orchard().unwrap().address_at(0u32, Scope::Internal);
-    let total: u64 = COINS.iter().sum();
+    let total: u64 = COINS[..SHIELDED].iter().sum();
     let fee = quote.pczt.fee().unwrap().into_u64();
     let outputs = quote.pczt.ironwood_outputs().unwrap();
     assert_eq!(outputs.len(), 1);
     assert_eq!(outputs[0].recipient, internal);
     assert_eq!(outputs[0].value.into_u64(), total - fee);
     assert_eq!(quote.change_value, Zatoshis::ZERO);
-    assert_eq!(quote.pczt.pq_transparent().inputs().len(), COINS.len());
+    assert_eq!(quote.pczt.pq_transparent().inputs().len(), SHIELDED);
     assert!(quote.pczt.pq_transparent().outputs().is_empty());
 
-    // The reserved coins cannot be shielded twice.
-    assert!(db.propose_bonsai_shielding(account, &tip, &rule).is_err());
+    // The reserved coins cannot be shielded twice, and the coin left over is not worth
+    // shielding on its own.
+    assert!(matches!(
+        db.propose_bonsai_shielding(account, &tip, &rule),
+        Err(SqliteClientError::CorruptedData(message))
+            if message == "no Bonsai coins hold more than their fee to shield"
+    ));
 
     // The signer finalizes the Ironwood bundle, proves it, and signs every coin.
     let envelope = quote.pczt.serialize();
@@ -255,7 +264,40 @@ fn shields_every_bonsai_coin_into_the_accounts_ironwood_pool() {
     db.update_chain_tip(expiry.into()).unwrap();
     let tip = scanned(&db, expiry.into());
     let (_, again) = db.propose_bonsai_shielding(account, &tip, &rule).unwrap();
-    assert_eq!(again.pczt.pq_transparent().inputs().len(), COINS.len());
+    assert_eq!(again.pczt.pq_transparent().inputs().len(), SHIELDED);
+
+    // With more coins than one shielding takes, it spends the largest and leaves the
+    // rest for the next. Quoting does not read the funding transactions, so these coins
+    // need none.
+    let extra = MAX_SHIELDED_COINS + 5;
+    for n in 0..extra {
+        db.conn
+            .execute(
+                "INSERT INTO bonsai_receipts
+                    (txid,output_index,account_id,key_index,value_zat,mined_height)
+                 VALUES (?1,0,?2,?3,?4,11)",
+                params![
+                    [100 + n as u8; 32],
+                    account_id,
+                    n % 10,
+                    1_000_000 + n * 1_000
+                ],
+            )
+            .unwrap();
+    }
+    let (_, capped) = db.propose_bonsai_shielding(account, &tip, &rule).unwrap();
+    let mut spent: Vec<u64> = capped
+        .pczt
+        .pq_transparent()
+        .inputs()
+        .iter()
+        .map(|input| input.coin().value().into_u64())
+        .collect();
+    spent.sort_unstable();
+    let largest: Vec<u64> = (extra - MAX_SHIELDED_COINS..extra)
+        .map(|n| 1_000_000 + n as u64 * 1_000)
+        .collect();
+    assert_eq!(spent, largest);
 }
 
 /// The signing-key origin of the provisioned key with this public key.
