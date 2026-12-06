@@ -531,7 +531,22 @@ mod tests {
         };
 
         let first = reserve(&db.conn, None);
+        // A pending payment can come from a build with Orchard enabled.
+        db.conn
+            .execute(
+                "INSERT INTO ironwood_received_notes
+             (transaction_id, action_index, account_id, diversifier, value, rho, rseed,
+              is_change, note_version, lock_owner, lock_expiry_height)
+             VALUES (1, 0, 1, zeroblob(11), 1, zeroblob(32), zeroblob(32), 0, 3, ?1, 20)",
+                [proposals::lock_owner(first).as_bytes()],
+            )
+            .unwrap();
         assert!(db.cancel_pq_transparent_payment(first).unwrap());
+        assert!(db.conn.query_row(
+            "SELECT lock_owner IS NULL AND lock_expiry_height IS NULL FROM ironwood_received_notes",
+            [],
+            |row| row.get::<_, bool>(0),
+        ).unwrap());
         assert!(!db.cancel_pq_transparent_payment(first).unwrap());
         reserve(&db.conn, None);
         wallet::transparent_reservations::release_expired(&db.conn, 21.into()).unwrap();
