@@ -340,7 +340,7 @@ impl Pczt {
                 .map_err(|_| Error::InvalidSignature)?;
             for index in 0..pq_coins.len() {
                 prepared
-                    .verify(&tx, self.network, index)
+                    .verify(self.network, index)
                     .map_err(|_| Error::InvalidSignature)?;
             }
         }
