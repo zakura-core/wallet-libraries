@@ -222,24 +222,23 @@ class PublishingTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_real_manifest_order_covers_all_workspace_crates(self):
-        packages, upstream = release.release_packages(release.ROOT)
+        packages, upstream = release.ordered_packages(release.ROOT)
         workspace = release.tomllib.loads((release.ROOT / "Cargo.toml").read_text())["workspace"]
         manifests = [release.tomllib.loads((release.ROOT / directory / "Cargo.toml").read_text())["package"]
                      for directory in workspace["members"]]
         members = {package["name"] for package in manifests if package.get("publish") is not False}
         self.assertEqual({p["name"] for p in packages}, members)
-        # The facade pins the complete Common family. Publication must wait for
-        # those exact registry versions when development uses a git revision.
-        facade = release.tomllib.loads((release.ROOT / "wallet-lib/Cargo.toml").read_text())
-        common_prerequisites = sorted({
-            (dependency["package"], dependency["version"].removeprefix("="))
-            for dependency in facade["dependencies"].values()
-            if isinstance(dependency, dict)
-            and dependency.get("git") == "https://github.com/zakura-core/common.git"
-        })
-        self.assertEqual(upstream, sorted(common_prerequisites + [
-            ("reinspiring", "0.1.3-rc.1"),
-        ]))
+        common = {
+            (dep["package"], dep["version"])
+            for dep in workspace["dependencies"].values()
+            if isinstance(dep, dict) and dep.get("git") == "https://github.com/zakura-core/common.git"
+        }
+        self.assertEqual(set(upstream), common | {("reinspiring", "=0.1.3-rc.1")})
+        if common:
+            # Cargo strips Git sources on publication. The current registry
+            # release lacks the signing APIs used by the development revision.
+            with self.assertRaisesRegex(release.ReleaseError, "exact registry version"):
+                release.release_packages(release.ROOT)
 
     def test_wallet_pir_packages_are_refused_under_any_source(self):
         declarations = (

@@ -66,7 +66,8 @@ def forbidden_dependency(root, name, dep):
         set(policy["wallet_pir_packages"]), set(policy["node_packages"]))
 
 
-def release_packages(root):
+def ordered_packages(root):
+    """Validate local dependency order even during development on unpublished Git sources."""
     workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
     packages = []
     for directory in ORDER:
@@ -100,12 +101,17 @@ def release_packages(root):
                     if name not in seen:
                         raise ReleaseError(f"{name} must be published before {package['name']}.")
                 elif "git" in dep:
-                    requirement = dep.get("version", "")
-                    if not requirement.startswith("="):
-                        raise ReleaseError(f"{name} needs an exact registry version before publishing.")
-                    upstream.add((name, requirement[1:]))
+                    upstream.add((name, dep.get("version", "")))
         seen.add(package["name"])
     return packages, sorted(upstream)
+
+
+def release_packages(root):
+    packages, upstream = ordered_packages(root)
+    for name, requirement in upstream:
+        if not requirement.startswith("="):
+            raise ReleaseError(f"{name} needs an exact registry version before publishing.")
+    return packages, [(name, requirement[1:]) for name, requirement in upstream]
 
 
 def registry_version(name, version):
