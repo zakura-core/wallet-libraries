@@ -311,6 +311,53 @@ fn preserves_device_script_and_finishes_the_other_legacy_input() {
 }
 
 #[test]
+fn external_legacy_signing_matches_in_process_signing() {
+    let (parts, funding, key) = two_input_payment();
+    let funding = [funding];
+    let request = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
+    let copy = || Pczt::parse(&request, &network(), 12.into()).unwrap();
+    let pubkey = secp256k1::PublicKey::from_secret_key(&key).serialize();
+
+    let mut in_process = copy();
+    in_process
+        .sign_legacy_batch([(0, &key), (1, &key)], &funding)
+        .unwrap();
+    let mut device = copy();
+    let mut asked = vec![];
+    device
+        .sign_legacy_external([(0, pubkey), (1, pubkey)], &funding, |index, digest| {
+            asked.push(index);
+            let message = secp256k1::Message::from_digest(digest);
+            Ok::<_, Infallible>(
+                secp256k1::ecdsa::sign(message, &key)
+                    .serialize_der()
+                    .to_vec(),
+            )
+        })
+        .unwrap();
+    assert_eq!(asked, [0, 1]);
+    assert_eq!(
+        legacy_wire::Bundle::serialize_ref(&device.legacy),
+        legacy_wire::Bundle::serialize_ref(&in_process.legacy)
+    );
+    device.finalize().unwrap().extract(&funding).unwrap();
+
+    let other = secp256k1::SecretKey::from_secret_bytes([2; 32]).unwrap();
+    let other = secp256k1::PublicKey::from_secret_key(&other).serialize();
+    let mut refused = copy();
+    assert!(matches!(
+        refused.sign_legacy_external([(0, other)], &funding, |_, _| -> Result<_, Infallible> {
+            unreachable!("a key that doesn't control the input is refused first")
+        }),
+        Err(LegacySigningError::Proposal(Error::InvalidLegacy))
+    ));
+    assert!(matches!(
+        refused.sign_legacy_external([(0, pubkey)], &funding, |_, _| Err("declined")),
+        Err(LegacySigningError::Signer("declined"))
+    ));
+}
+
+#[test]
 fn a_request_without_ironwood_has_no_ironwood_digest() {
     let (parts, _, _) = two_input_payment();
     let request = Pczt::from_parts(parts, 12.into()).unwrap();
