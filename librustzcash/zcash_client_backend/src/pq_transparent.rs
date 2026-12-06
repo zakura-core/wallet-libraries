@@ -1,4 +1,4 @@
-//! Single-key Bonsai receivers and verified indexed coins after the configured NU8 activation.
+//! Single-key PQ transparent receivers and verified indexed coins after the configured NU8 activation.
 
 /// Receiver history from the configured address index.
 #[cfg(feature = "lightwalletd-tonic-transport")]
@@ -23,18 +23,19 @@ use crate::proto::service::GetAddressUtxosReply;
 
 /// An address issued from a public key provisioned by the account's signer.
 #[derive(Clone, Copy, Debug)]
-pub struct BonsaiReceiver {
+pub struct PqTransparentReceiver {
+    scheme: PqScheme,
     network: NetworkType,
     commitment: [u8; 32],
 }
 
 #[cfg(feature = "lightwalletd-tonic-transport")]
-impl From<BonsaiReceiver> for history::PqReceiver {
-    fn from(receiver: BonsaiReceiver) -> Self {
+impl From<PqTransparentReceiver> for history::PqReceiver {
+    fn from(receiver: PqTransparentReceiver) -> Self {
         Self {
             network: receiver.network,
-            format: zcash_primitives::transaction::v7::PQ_FORMAT_0,
-            scheme: ParameterSet::Bonsai.scheme(),
+            format: receiver.scheme.format(),
+            scheme: receiver.scheme.scheme(),
             commitment: receiver.commitment,
         }
     }
@@ -42,8 +43,8 @@ impl From<BonsaiReceiver> for history::PqReceiver {
 
 /// A wallet operation cannot proceed with the supplied chain or key data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BonsaiError {
-    /// The network or target height has no active Bonsai output rules.
+pub enum PqTransparentError {
+    /// The network or target height has no active PQ transparent output rules.
     Inactive,
     /// The provisioned key belongs to a different network, profile, or derivation version.
     KeyPolicy,
@@ -57,18 +58,22 @@ pub(crate) fn has_payable_shielded_receiver(address: &UnifiedAddress) -> bool {
 }
 
 /// Requires NU8 to be active for the proposed mining height on this network.
-pub fn check_activation<P: Parameters>(params: &P, target: BlockHeight) -> Result<(), BonsaiError> {
+pub fn check_activation<P: Parameters>(
+    params: &P,
+    target: BlockHeight,
+) -> Result<(), PqTransparentError> {
     if params.is_nu_active(NetworkUpgrade::Nu8, target) {
         Ok(())
     } else {
-        Err(BonsaiError::Inactive)
+        Err(PqTransparentError::Inactive)
     }
 }
 
-impl BonsaiReceiver {
+impl PqTransparentReceiver {
     /// Constructs a receiver from the single-key commitment stored in an address or output.
-    pub fn from_commitment(network: NetworkType, commitment: [u8; 32]) -> Self {
+    pub fn from_commitment(network: NetworkType, scheme: PqScheme, commitment: [u8; 32]) -> Self {
         Self {
+            scheme,
             network,
             commitment,
         }
@@ -79,21 +84,40 @@ impl BonsaiReceiver {
         params: &P,
         key: &PqPublicKeyRecord,
         target: BlockHeight,
-    ) -> Result<Self, BonsaiError> {
+    ) -> Result<Self, PqTransparentError> {
         check_activation(params, target)?;
         if key.origin.network != params.network_type()
             || key.origin.policy != PqKeyPolicy::first_slice()
         {
-            return Err(BonsaiError::KeyPolicy);
+            return Err(PqTransparentError::KeyPolicy);
         }
-        let commitment = single_key::commitment(ParameterSet::Bonsai, &key.public_key)
-            .map_err(|_| BonsaiError::KeyPolicy)?;
-        Ok(Self::from_commitment(params.network_type(), commitment))
+        let scheme = match key.origin.policy.scheme {
+            zakura_pq_keys::PqScheme::Bonsai => PqScheme::Bonsai,
+            _ => return Err(PqTransparentError::KeyPolicy),
+        };
+        let commitment = single_key::commitment(Self::parameters(scheme), &key.public_key)
+            .map_err(|_| PqTransparentError::KeyPolicy)?;
+        Ok(Self::from_commitment(
+            params.network_type(),
+            scheme,
+            commitment,
+        ))
+    }
+
+    fn parameters(scheme: PqScheme) -> ParameterSet {
+        match scheme {
+            PqScheme::Bonsai => ParameterSet::Bonsai,
+        }
+    }
+
+    /// Signature scheme selected by this receiver.
+    pub fn scheme(&self) -> PqScheme {
+        self.scheme
     }
 
     /// The single-receiver Revision 2 payment address for display or indexed lookup.
     pub fn address(&self) -> String {
-        UnifiedAddress::from_pq_transparent_receiver(PqScheme::Bonsai, self.commitment, None, None)
+        UnifiedAddress::from_pq_transparent_receiver(self.scheme, self.commitment, None, None)
             .to_zcash_address(self.network)
             .to_string()
     }
@@ -109,14 +133,14 @@ impl BonsaiReceiver {
         &self,
         reply: &GetAddressUtxosReply,
         funding: &Transaction,
-    ) -> Result<(OutPoint, PqTxOut), BonsaiError> {
-        let invalid = BonsaiError::InvalidCoin;
+    ) -> Result<(OutPoint, PqTxOut), PqTransparentError> {
+        let invalid = PqTransparentError::InvalidCoin;
         let claimed = reply.pq.as_ref().ok_or(invalid)?;
         let lookup = pq_lookup::parse(&reply.address, self.network).map_err(|_| invalid)?;
-        if claimed.format != 0
-            || claimed.scheme != 1
+        if claimed.format != u32::from(self.scheme.format())
+            || claimed.scheme != u32::from(self.scheme.scheme())
             || claimed.commitment != self.commitment
-            || lookup.scheme() != PqScheme::Bonsai
+            || lookup.scheme() != self.scheme
             || lookup.commitment() != &self.commitment
             || !reply.script.is_empty()
             || reply.txid.as_slice() != funding.txid().as_ref()
@@ -135,7 +159,7 @@ impl BonsaiReceiver {
             .and_then(|bundle| bundle.outputs().get(position))
             .ok_or(invalid)?;
         let value = Zatoshis::from_nonnegative_i64(reply.value_zat).map_err(|_| invalid)?;
-        if coin.parameters() != ParameterSet::Bonsai
+        if coin.parameters() != Self::parameters(self.scheme)
             || coin.commitment() != &self.commitment
             || coin.value() != value
         {
@@ -176,7 +200,7 @@ mod tests {
             104.into(),
         )
         .unwrap();
-        for row in include_str!("bonsai/recovery_vectors.txt")
+        for row in include_str!("pq_transparent/bonsai_recovery_vectors.txt")
             .lines()
             .filter(|row| !row.starts_with('#'))
         {
@@ -193,7 +217,7 @@ mod tests {
                 .unwrap();
             let key = &batch[0];
             let height = BlockHeight::from_u32(104);
-            let receiver = BonsaiReceiver::from_provisioned_key(
+            let receiver = PqTransparentReceiver::from_provisioned_key(
                 &Chain(NetworkType::Regtest, Some(height)),
                 key,
                 height,
@@ -222,7 +246,7 @@ mod tests {
             .try_into()
             .unwrap(),
         };
-        let receiver = BonsaiReceiver::from_provisioned_key(
+        let receiver = PqTransparentReceiver::from_provisioned_key(
             &Chain(NetworkType::Regtest, Some(height)),
             &key,
             height,
@@ -256,13 +280,14 @@ mod tests {
             key.origin.network = network;
             assert_eq!(
                 check_activation(&Chain(network, None), height),
-                Err(BonsaiError::Inactive)
+                Err(PqTransparentError::Inactive)
             );
             assert_eq!(
                 check_activation(&params, 9.into()),
-                Err(BonsaiError::Inactive)
+                Err(PqTransparentError::Inactive)
             );
-            let receiver = BonsaiReceiver::from_provisioned_key(&params, &key, height).unwrap();
+            let receiver =
+                PqTransparentReceiver::from_provisioned_key(&params, &key, height).unwrap();
             assert_eq!(
                 pq_lookup::parse(&receiver.address(), network)
                     .unwrap()

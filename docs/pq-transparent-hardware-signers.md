@@ -23,7 +23,7 @@ payment the user has reviewed on its screen. Vizor will support Ledger and Keyst
   Ledger's Rust SDK; outside contributions go to its `develop` branch as pull requests.
   It has no Bonsai support. Vizor's Bonsai branch refuses Ledger accounts with "Ledger
   cannot derive this wallet's Bonsai addresses".
-- **Keystone has a Regtest firmware branch.** It provisions Bonsai receivers from the
+- **Keystone has a Regtest firmware branch.** It provisions PQ transparent receivers from the
   seed and signs a payment after the user reviews it, but it was built on Bonsai 0.1.0
   and has been tested only through a host-side adapter, not over QR codes.
 

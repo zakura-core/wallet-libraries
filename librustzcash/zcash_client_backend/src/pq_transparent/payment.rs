@@ -6,7 +6,6 @@ use pczt::v3::Pczt;
 use transparent::{
     address::TransparentAddress,
     bundle::{OutPoint, TxOut},
-    pq::ParameterSet,
 };
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding},
@@ -19,7 +18,7 @@ use zcash_protocol::{
     value::Zatoshis,
 };
 
-use super::{BonsaiReceiver, check_activation};
+use super::{PqTransparentReceiver, check_activation};
 
 /// A wallet-selected outpoint together with its spent coin and expected signing key.
 pub enum SelectedCoin {
@@ -28,7 +27,7 @@ pub enum SelectedCoin {
         coin: TxOut,
         public_key: secp256k1::PublicKey,
     },
-    Bonsai {
+    PqTransparent {
         outpoint: OutPoint,
         coin: PqTxOut,
         public_key: [u8; 40],
@@ -39,12 +38,12 @@ impl SelectedCoin {
     fn value(&self) -> Zatoshis {
         match self {
             Self::Legacy { coin, .. } => coin.value(),
-            Self::Bonsai { coin, .. } => coin.value(),
+            Self::PqTransparent { coin, .. } => coin.value(),
         }
     }
     fn outpoint(&self) -> &OutPoint {
         match self {
-            Self::Legacy { outpoint, .. } | Self::Bonsai { outpoint, .. } => outpoint,
+            Self::Legacy { outpoint, .. } | Self::PqTransparent { outpoint, .. } => outpoint,
         }
     }
 }
@@ -56,7 +55,7 @@ pub enum Destination {
         network: NetworkType,
         address: TransparentAddress,
     },
-    Bonsai(BonsaiReceiver),
+    PqTransparent(PqTransparentReceiver),
 }
 
 /// Wallet-owned change. A signer must rederive the supplied Bonsai origin and verify
@@ -66,8 +65,8 @@ pub enum Change {
         network: NetworkType,
         address: TransparentAddress,
     },
-    Bonsai {
-        receiver: BonsaiReceiver,
+    PqTransparent {
+        receiver: PqTransparentReceiver,
         origin: KeyOrigin,
     },
 }
@@ -79,7 +78,7 @@ impl Change {
                 network: *network,
                 address: *address,
             },
-            Self::Bonsai { receiver, .. } => Destination::Bonsai(*receiver),
+            Self::PqTransparent { receiver, .. } => Destination::PqTransparent(*receiver),
         }
     }
 }
@@ -109,22 +108,21 @@ pub enum PaymentError {
     ChangeUnavailable,
     UnsupportedAddressExpiry,
     InsufficientFunds,
-    BonsaiChangeRequired,
+    PqTransparentChangeRequired,
     Build,
     Envelope(pczt::v3::Error),
 }
 
 impl Destination {
-    /// Selects the Bonsai receiver only after the supported shielded receivers have
+    /// Selects the PQ transparent receiver only after the supported shielded receivers have
     /// been considered. The unified address is decoded for the configured network.
-    /// A plain transparent recipient can also be used for a spend from Bonsai funds.
+    /// A plain transparent recipient can also be used for a spend from PQ transparent funds.
     pub fn from_payment_address<P: Parameters>(
         params: &P,
 
         target: BlockHeight,
         encoded: &str,
     ) -> Result<Option<Self>, PaymentError> {
-        use zcash_address::unified::PqScheme;
         use zcash_keys::address::Address;
         check_activation(params, target).map_err(|_| PaymentError::Inactive)?;
         match Address::decode(params, encoded).ok_or(PaymentError::InvalidOutput)? {
@@ -139,8 +137,9 @@ impl Destination {
                 if address.expiry_height().is_some() || address.expiry_time().is_some() {
                     return Err(PaymentError::UnsupportedAddressExpiry);
                 }
-                if let Some((PqScheme::Bonsai, commitment)) = address.pq_transparent() {
-                    return Ok(Some(Self::Bonsai(BonsaiReceiver {
+                if let Some((scheme, commitment)) = address.pq_transparent() {
+                    return Ok(Some(Self::PqTransparent(PqTransparentReceiver {
+                        scheme,
                         network: params.network_type(),
                         commitment: *commitment,
                     })));
@@ -162,7 +161,7 @@ impl Destination {
     fn network(&self) -> NetworkType {
         match self {
             Self::Legacy { network, .. } => *network,
-            Self::Bonsai(receiver) => receiver.network,
+            Self::PqTransparent(receiver) => receiver.network,
         }
     }
 
@@ -175,9 +174,9 @@ impl Destination {
             Self::Legacy { address, .. } => b
                 .add_transparent_output(address, value)
                 .map_err(|_| PaymentError::InvalidOutput),
-            Self::Bonsai(receiver) => b
+            Self::PqTransparent(receiver) => b
                 .add_transparent_pq_output::<Infallible>(
-                    ParameterSet::Bonsai,
+                    PqTransparentReceiver::parameters(receiver.scheme),
                     receiver.commitment(),
                     value,
                 )
@@ -187,7 +186,7 @@ impl Destination {
 }
 
 /// Uses the configured marginal fee, the selected spent coins, and the encoded sizes of the
-/// final outputs. A Bonsai spend that needs change must supply its fresh wallet receiver.
+/// final outputs. A PQ transparent spend that needs change must supply its fresh wallet receiver.
 pub fn propose<P: Parameters + Clone>(
     params: &P,
 
@@ -234,7 +233,7 @@ pub fn propose<P: Parameters + Clone>(
                 } => b
                     .add_transparent_p2pkh_input(*public_key, outpoint.clone(), coin.clone())
                     .map_err(|_| PaymentError::InvalidInput)?,
-                SelectedCoin::Bonsai {
+                SelectedCoin::PqTransparent {
                     outpoint,
                     coin,
                     public_key,
@@ -272,10 +271,10 @@ pub fn propose<P: Parameters + Clone>(
         let to = change.ok_or(PaymentError::ChangeUnavailable)?;
         if inputs
             .iter()
-            .any(|c| matches!(c, SelectedCoin::Bonsai { .. }))
-            && !matches!(to, Change::Bonsai { .. })
+            .any(|c| matches!(c, SelectedCoin::PqTransparent { .. }))
+            && !matches!(to, Change::PqTransparent { .. })
         {
-            return Err(PaymentError::BonsaiChangeRequired);
+            return Err(PaymentError::PqTransparentChangeRequired);
         }
         let fee = build(value, Some((to, one)))?
             .get_fee(rule)
@@ -294,7 +293,7 @@ pub fn propose<P: Parameters + Clone>(
         // Common retains the order of PQ inputs within the transparent bundle.
         let mut built = section.inputs_mut().iter_mut();
         for coin in inputs {
-            if let SelectedCoin::Bonsai {
+            if let SelectedCoin::PqTransparent {
                 outpoint, origin, ..
             } = coin
             {
@@ -306,8 +305,8 @@ pub fn propose<P: Parameters + Clone>(
                 input.set_key_origin(origin.clone());
             }
         }
-        if let Some((Change::Bonsai { receiver, origin }, _)) = remainder {
-            // Change is added after the recipient, including when both are Bonsai outputs.
+        if let Some((Change::PqTransparent { receiver, origin }, _)) = remainder {
+            // Change is added after the recipient, including when both are PQ transparent outputs.
             let output = section
                 .outputs_mut()
                 .last_mut()
@@ -333,6 +332,8 @@ pub fn propose<P: Parameters + Clone>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use transparent::pq::ParameterSet;
+    use zcash_address::unified::PqScheme;
     use zcash_protocol::local_consensus::LocalNetwork;
 
     fn activated_network() -> LocalNetwork {
@@ -355,7 +356,7 @@ mod tests {
 
     #[test]
     fn mixed_address_uses_a_receiver_this_backend_can_pay() {
-        use zcash_address::unified::{Address, Encoding, PqScheme, Receiver, Revision, Uitem};
+        use zcash_address::unified::{Address, Encoding, Receiver, Revision, Uitem};
 
         let net = activated_network();
         let orchard = zcash_address::test_vectors::UNIFIED
@@ -379,7 +380,7 @@ mod tests {
             assert!(destination.is_none());
         } else {
             assert!(
-                matches!(destination, Some(Destination::Bonsai(r)) if r.commitment() == &[7; 32])
+                matches!(destination, Some(Destination::PqTransparent(r)) if r.commitment() == &[7; 32])
             );
         }
     }
@@ -406,8 +407,11 @@ mod tests {
         let main = Destination::from_payment_address(&ActivatedMainnet, 2.into(), &encoded)
             .unwrap()
             .unwrap();
-        let local =
-            Destination::Bonsai(BonsaiReceiver::from_commitment(net.network_type(), [1; 32]));
+        let local = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+            net.network_type(),
+            PqScheme::Bonsai,
+            [1; 32],
+        ));
         let change = Change::Legacy {
             network: NetworkType::Main,
             address: raw,
@@ -445,14 +449,15 @@ mod tests {
             transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap();
         let value = Zatoshis::const_from_u64(4_000_000);
         let origin = |index| KeyOrigin::new([1; 32], 2, index, 0, 1);
-        let coin = SelectedCoin::Bonsai {
+        let coin = SelectedCoin::PqTransparent {
             outpoint: OutPoint::new([1; 32], 0),
             coin: PqTxOut::new(value, ParameterSet::Bonsai, commitment),
             public_key,
             origin: origin(3),
         };
-        let receiver = BonsaiReceiver::from_commitment(net.network_type(), [9; 32]);
-        let change = Change::Bonsai {
+        let receiver =
+            PqTransparentReceiver::from_commitment(net.network_type(), PqScheme::Bonsai, [9; 32]);
+        let change = Change::PqTransparent {
             receiver,
             origin: origin(4),
         };
@@ -460,7 +465,7 @@ mod tests {
             &net,
             2.into(),
             &[coin],
-            &Destination::Bonsai(receiver),
+            &Destination::PqTransparent(receiver),
             PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
             Some(&change),
             &FeeRule::standard(),

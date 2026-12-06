@@ -356,8 +356,8 @@ pub enum GreedyInputSelectorError {
     Balance(BalanceError),
     /// A unified address did not contain a supported receiver.
     UnsupportedAddress(Box<UnifiedAddress>),
-    /// The selected receiver requires a transparent-only Bonsai proposal.
-    BonsaiPaymentRequired,
+    /// The selected receiver requires a transparent-only PQ transparent proposal.
+    PqTransparentPaymentRequired,
     /// Support for transparent-source-only (TEX) addresses requires the transparent-inputs feature.
     UnsupportedTexAddress,
 }
@@ -374,8 +374,8 @@ impl fmt::Display for GreedyInputSelectorError {
                 // don't have network parameters here
                 write!(f, "Unified address contains no supported receivers.")
             }
-            GreedyInputSelectorError::BonsaiPaymentRequired => {
-                write!(f, "This receiver requires a Bonsai transparent payment.")
+            GreedyInputSelectorError::PqTransparentPaymentRequired => {
+                write!(f, "This receiver requires a PQ transparent payment.")
             }
             GreedyInputSelectorError::UnsupportedTexAddress => {
                 write!(
@@ -1025,7 +1025,7 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                     if params.is_nu_active(consensus::NetworkUpgrade::Nu8, target_height.into())
                         && addr.has_pq_transparent()
                     {
-                        return Err(GreedyInputSelectorError::BonsaiPaymentRequired.into());
+                        return Err(GreedyInputSelectorError::PqTransparentPaymentRequired.into());
                     }
                     if let Some(addr) = addr.transparent() {
                         payment_pools.insert(*idx, PoolType::TRANSPARENT);
@@ -2096,11 +2096,11 @@ where
         Address::Unified(addr) => {
             if params.is_nu_active(consensus::NetworkUpgrade::Nu8, target_height.into())
                 && addr.has_pq_transparent()
-                && !crate::bonsai::has_payable_shielded_receiver(addr)
+                && !crate::pq_transparent::has_payable_shielded_receiver(addr)
             {
-                return Err(GreedyInputSelectorError::BonsaiPaymentRequired.into());
+                return Err(GreedyInputSelectorError::PqTransparentPaymentRequired.into());
             }
-            addr.has_transparent() && !crate::bonsai::has_payable_shielded_receiver(addr)
+            addr.has_transparent() && !crate::pq_transparent::has_payable_shielded_receiver(addr)
         }
         _ => false,
     };

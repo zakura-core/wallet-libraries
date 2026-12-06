@@ -4,6 +4,8 @@ Use the development workflow in [docs/development.md](docs/development.md).
 These rules apply to Codex, Claude Code, and Cursor. Shared personal/runbook
 instructions still apply; do not duplicate them here.
 
+Use ‘PQ transparent’ for outputs, receivers, coins, payments, balances, and discovery. Use ‘Bonsai’ only when the code or text specifically selects, implements, or describes the Bonsai signature scheme.
+
 ## Repository map
 
 - `librustzcash/zcash_client_backend`: package `zakura-client-backend`.
