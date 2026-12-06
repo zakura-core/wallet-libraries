@@ -28,7 +28,6 @@ pub(super) fn unreserved_output(txid: &str, index: &str) -> String {
 }
 
 /// Historical wallet schemas have no saved payment reservations.
-#[cfg(feature = "transparent-inputs")]
 pub(super) fn legacy_unreserved_output(conn: &Connection) -> rusqlite::Result<String> {
     Ok(if has_transparent_reservations_schema(conn)? {
         unreserved_output("t.txid", "u.output_index")

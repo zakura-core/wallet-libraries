@@ -52,7 +52,7 @@ fn ordinary_transparent_writes_respect_a_pq_payment_reservation() {
         wallet::{LockOwner, OutputRef},
     };
     use zcash_protocol::PoolType;
-    let (mut st, _, outpoint) = funded_wallet();
+    let (mut st, address, outpoint) = funded_wallet();
     let account = st.test_account().unwrap().id();
     let target = target(&st);
     st.wallet_mut()
@@ -74,6 +74,35 @@ fn ordinary_transparent_writes_respect_a_pq_payment_reservation() {
     )
     .unwrap();
     let output = OutputRef::new(*outpoint.txid(), PoolType::TRANSPARENT, outpoint.n());
+    let check_balances = |st: &State, reserved: bool| {
+        let db = st.wallet().db();
+        let addresses = db
+            .get_transparent_balances(account, target, ConfirmationsPolicy::MIN)
+            .unwrap();
+        let summary = db
+            .get_wallet_summary(ConfirmationsPolicy::MIN)
+            .unwrap()
+            .unwrap();
+        let value = Zatoshis::const_from_u64(100_000);
+        for balance in [
+            &addresses[&address].1,
+            summary.account_balances()[&account].unshielded_regular_balance(),
+        ] {
+            assert_eq!(
+                balance.locked_value(),
+                if reserved { value } else { Zatoshis::ZERO }
+            );
+            assert_eq!(
+                balance.spendable_value(),
+                if reserved { Zatoshis::ZERO } else { value }
+            );
+        }
+        assert_eq!(
+            db.get_locked_outputs(account).unwrap().contains(&output),
+            reserved
+        );
+    };
+    check_balances(&st, true);
     let owner = LockOwner::new([1; 32]);
     assert!(
         st.wallet_mut()
@@ -116,6 +145,7 @@ fn ordinary_transparent_writes_respect_a_pq_payment_reservation() {
             .cancel_pq_transparent_payment(id)
             .unwrap()
     );
+    check_balances(&st, false);
     st.wallet_mut()
         .db_mut()
         .lock_outputs(&[output], owner, target.into())

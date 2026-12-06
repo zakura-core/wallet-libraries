@@ -26,7 +26,7 @@ and this library adheres to Rust's notion of
   cancelled. Signed payments keep their coins until expiry is beyond the rewind window.
 - One durable outpoint reservation table protects legacy and PQ transparent inputs
   held for a saved PQ transparent payment. Ordinary transparent spending honors
-  these reservations.
+  these reservations. Wallet balances and the locked-output list include reserved legacy coins.
 - Addresses with a post-quantum transparent receiver are flagged as such.
 - `WalletDb::propose_pq_transparent_shielding`, with the `orchard` feature: quotes a
   payment that moves an account's spendable PQ transparent coins into its own Ironwood

@@ -2089,8 +2089,9 @@ pub(crate) fn get_transparent_balances<P: consensus::Parameters>(
 
     let mut result = HashMap::new();
 
+    let available = super::transparent_reservations::legacy_unreserved_output(conn)?;
     let mut stmt_address_balances = conn.prepare(&format!(
-        "SELECT u.address, u.value_zat, u.lock_expiry_height, addresses.key_scope
+        "SELECT u.address, u.value_zat, u.lock_expiry_height, addresses.key_scope, NOT ({available}) AS reserved
          FROM transparent_received_outputs u
          JOIN accounts ON accounts.id = u.account_id
          JOIN transactions t ON t.id_tx = u.transaction_id
@@ -2118,13 +2119,15 @@ pub(crate) fn get_transparent_balances<P: consensus::Parameters>(
         let taddr = TransparentAddress::decode(params, &taddr_str)?;
         let value = Zatoshis::from_nonnegative_i64(row.get("value_zat")?)?;
         let lock_expiry_height: Option<u32> = row.get("lock_expiry_height")?;
+        let locked =
+            row.get::<_, bool>("reserved")? || is_locked_at(lock_expiry_height, target_height);
         let key_scope_code: i64 = row.get("key_scope")?;
         let key_origin = KeyScope::decode(key_scope_code)?.as_key_origin();
 
         let entry = result.entry(taddr).or_insert((key_origin, Balance::ZERO));
         if value <= zip317::MARGINAL_FEE {
             entry.1.add_uneconomic_value(value)?;
-        } else if is_locked_at(lock_expiry_height, target_height) {
+        } else if locked {
             entry.1.add_locked_value(value)?;
         } else {
             entry.1.add_spendable_value(value)?;
@@ -2336,8 +2339,9 @@ pub(crate) fn add_transparent_account_balances(
 ) -> Result<(), SqliteClientError> {
     let min_confirmations = balance_min_confirmations(confirmations_policy);
 
+    let available = super::transparent_reservations::legacy_unreserved_output(conn)?;
     let mut stmt_account_spendable_balances = conn.prepare(&format!(
-        "SELECT accounts.uuid, u.lock_expiry_height, SUM(u.value_zat),
+        "SELECT accounts.uuid, u.lock_expiry_height, SUM(u.value_zat), NOT ({available}) AS reserved,
             (IFNULL(t.tx_index, 1) == 0) AS is_coinbase,
             (t.mined_height IS NOT NULL
              AND :target_height - t.mined_height >= {COINBASE_MATURITY_BLOCKS}) AS is_mature
@@ -2351,7 +2355,7 @@ pub(crate) fn add_transparent_account_balances(
          AND ({}) -- the output has the required origin
          AND ({}) -- exclude withdrawn ledger-only receives
          AND (:account IS NULL OR accounts.uuid = :account)
-         GROUP BY accounts.uuid, lock_expiry_height, is_coinbase, is_mature",
+         GROUP BY accounts.uuid, lock_expiry_height, reserved, is_coinbase, is_mature",
         tx_unexpired_condition_minconf_0("t"),
         spent_utxos_clause(nu7_activation_height,),
         excluding_wallet_internal_ephemeral_outputs("u", "addresses", "t", "accounts"),
@@ -2369,6 +2373,8 @@ pub(crate) fn add_transparent_account_balances(
     while let Some(row) = rows.next()? {
         let account = AccountUuid(row.get(0)?);
         let lock_expiry_height: Option<u32> = row.get(1)?;
+        let locked =
+            row.get::<_, bool>("reserved")? || is_locked_at(lock_expiry_height, target_height);
         let raw_value = row.get(2)?;
         let value = Zatoshis::from_nonnegative_i64(raw_value).map_err(|_| {
             SqliteClientError::CorruptedData(format!("Negative UTXO value {raw_value:?}"))
@@ -2383,7 +2389,7 @@ pub(crate) fn add_transparent_account_balances(
             balance.with_unshielded_coinbase_balance_mut(|bal| {
                 if value <= zip317::MARGINAL_FEE {
                     bal.add_uneconomic_value(value)
-                } else if is_locked_at(lock_expiry_height, target_height) {
+                } else if locked {
                     // A locked coinbase output (selected by an in-flight shielding
                     // proposal) is excluded from the spendable balance, exactly like a
                     // locked non-coinbase output.
@@ -2400,7 +2406,7 @@ pub(crate) fn add_transparent_account_balances(
             balance.with_unshielded_regular_balance_mut(|bal| {
                 if value <= zip317::MARGINAL_FEE {
                     bal.add_uneconomic_value(value)
-                } else if is_locked_at(lock_expiry_height, target_height) {
+                } else if locked {
                     bal.add_locked_value(value)
                 } else {
                     bal.add_spendable_value(value)
@@ -2415,7 +2421,7 @@ pub(crate) fn add_transparent_account_balances(
     // TODO (#1592): Ability to distinguish between Transparent pending change and pending non-change
     if min_confirmations > 0 {
         let mut stmt_account_unconfirmed_balances = conn.prepare(&format!(
-            "SELECT accounts.uuid, u.lock_expiry_height, SUM(u.value_zat),
+            "SELECT accounts.uuid, u.lock_expiry_height, SUM(u.value_zat), NOT ({available}) AS reserved,
                 (IFNULL(t.tx_index, 1) == 0) AS is_coinbase
              FROM transparent_received_outputs u
              JOIN accounts ON accounts.id = u.account_id
@@ -2427,7 +2433,7 @@ pub(crate) fn add_transparent_account_balances(
              AND ({}) -- the output has the required origin
              AND ({}) -- exclude withdrawn ledger-only receives
              AND (:account IS NULL OR accounts.uuid = :account)
-         GROUP BY accounts.uuid, lock_expiry_height, is_coinbase",
+         GROUP BY accounts.uuid, lock_expiry_height, reserved, is_coinbase",
             tx_unconfirmed_condition("t"),
             spent_utxos_clause(nu7_activation_height,),
             excluding_wallet_internal_ephemeral_outputs("u", "addresses", "t", "accounts"),
@@ -2445,6 +2451,8 @@ pub(crate) fn add_transparent_account_balances(
         while let Some(row) = rows.next()? {
             let account = AccountUuid(row.get(0)?);
             let lock_expiry_height: Option<u32> = row.get(1)?;
+            let locked =
+                row.get::<_, bool>("reserved")? || is_locked_at(lock_expiry_height, target_height);
             let raw_value = row.get(2)?;
             let value = Zatoshis::from_nonnegative_i64(raw_value).map_err(|_| {
                 SqliteClientError::CorruptedData(format!("Negative UTXO value {raw_value:?}"))
@@ -2454,7 +2462,7 @@ pub(crate) fn add_transparent_account_balances(
             let add_pending = |bal: &mut Balance| {
                 if value <= zip317::MARGINAL_FEE {
                     bal.add_uneconomic_value(value)
-                } else if is_locked_at(lock_expiry_height, target_height) {
+                } else if locked {
                     bal.add_locked_value(value)
                 } else {
                     bal.add_pending_spendable_value(value)

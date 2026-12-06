@@ -36,8 +36,7 @@ pub(crate) fn get_locked_outputs(
 
     let mut result = Vec::new();
 
-    // `lock_expiry_height > chain_tip` is `lock_expiry_height >= chain_tip + 1`, i.e. the
-    // locked-balance condition evaluated at the standard target height.
+    let available = super::transparent_reservations::legacy_unreserved_output(conn)?;
     for pool in [
         PoolType::SAPLING,
         PoolType::ORCHARD,
@@ -45,18 +44,23 @@ pub(crate) fn get_locked_outputs(
         PoolType::TRANSPARENT,
     ] {
         let (table, index_col) = received_outputs_table(pool);
+        let unlocked = if pool == PoolType::TRANSPARENT {
+            available.as_str()
+        } else {
+            "1"
+        };
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT t.txid, rn.{index_col}
-             FROM {table} rn
-             JOIN transactions t ON t.id_tx = rn.transaction_id
-             JOIN accounts a ON a.id = rn.account_id
-             WHERE rn.lock_expiry_height > :chain_tip
+            "SELECT t.txid, u.{index_col}
+             FROM {table} u
+             JOIN transactions t ON t.id_tx = u.transaction_id
+             JOIN accounts a ON a.id = u.account_id
+             WHERE (u.lock_expiry_height >= :target_height OR NOT ({unlocked}))
              AND a.uuid = :account_uuid"
         ))?;
         let rows = stmt.query_map(
             named_params![
                 ":account_uuid": account.0,
-                ":chain_tip": chain_tip
+                ":target_height": u64::from(chain_tip) + 1
             ],
             |row| {
                 let txid: [u8; 32] = row.get(0)?;
