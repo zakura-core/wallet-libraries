@@ -19,23 +19,6 @@ probe_root="$(mktemp -d "${TMPDIR:-/tmp}/wallet-lib-modes.XXXXXX")"
 trap 'rm -rf "$probe_root"' EXIT
 export WALLET_LIB_PROBE_ROOT="$probe_root"
 export WALLET_LIB_REPO_ROOT="$repo_root"
-# Cargo applies `[patch.crates-io]` only from the root manifest, so each probe
-# repeats the workspace's table to build against the same Common.
-WALLET_LIB_PATCHES="$(python3 - "$repo_root/Cargo.toml" <<'PATCHES'
-import json
-import sys
-import tomllib
-from pathlib import Path
-
-patches = tomllib.loads(Path(sys.argv[1]).read_text()).get("patch", {}).get("crates-io", {})
-if patches:
-    print("[patch.crates-io]")
-    for name, source in patches.items():
-        fields = ", ".join(f"{key} = {json.dumps(value)}" for key, value in source.items())
-        print(f"{name} = {{ {fields} }}")
-PATCHES
-)"
-export WALLET_LIB_PATCHES
 
 # The facade's package name, read through the directory the manifest names.
 facade="$(python3 - "$manifest" "$repo_root" <<'PY'
@@ -144,8 +127,6 @@ edition = "2021"
 
 [dependencies]
 {dependency}
-
-{os.environ["WALLET_LIB_PATCHES"]}
 """
     )
     (consumer / "src" / "main.rs").write_text(
@@ -179,9 +160,13 @@ for consumer in ("lrz", "zakura", "zakura-default"):
     resolved_names = {
         packages_by_id[node["id"]] for node in metadata["resolve"]["nodes"]
     }
-    # Patches the probe leaves unused are listed after the resolved packages.
-    resolved_lock = (root / "Cargo.lock").read_text().partition("[[patch.unused]]")[0]
-    lock_names = set(re.findall(r'^name = "([^"]+)"$', resolved_lock, re.MULTILINE))
+    lock_names = set(
+        re.findall(
+            r'^name = "([^"]+)"$',
+            (root / "Cargo.lock").read_text(),
+            re.MULTILINE,
+        )
+    )
 
     if consumer == "lrz":
         allowed = {"zakura-wallet-lib"}
@@ -249,6 +234,21 @@ if cargo check --manifest-path "$repo_root/Cargo.toml" \
   exit 1
 fi
 
+# A standalone signer must compile without a wallet workspace patch or lockfile.
+signer="$probe_root/standalone-signer"
+mkdir -p "$signer/src"
+cat > "$signer/Cargo.toml" <<EOF
+[package]
+name = "standalone-signer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+zakura-pczt = { path = "$repo_root/librustzcash/pczt", features = ["io-finalizer"] }
+EOF
+echo 'pub use pczt::roles::io_finalizer::IoFinalizer;' > "$signer/src/lib.rs"
+cargo check --manifest-path "$signer/Cargo.toml"
+
 # Resolve the facade as a fresh external consumer. The workspace lockfile
 # cannot protect downstream users. Check that compatible Common requirements
 # resolve without duplicate package identities and still build on the promised MSRV.
@@ -264,8 +264,6 @@ rust-version = "1.97"
 
 [dependencies]
 zakura-wallet-lib = { path = "$repo_root/wallet-lib" }
-
-$WALLET_LIB_PATCHES
 EOF
 cat > "$consumer/src/lib.rs" <<'EOF'
 pub use zakura_wallet_lib::*;
@@ -279,14 +277,13 @@ cargo +1.97 generate-lockfile --manifest-path "$consumer/Cargo.toml"
 cargo +1.97 metadata --manifest-path "$consumer/Cargo.toml" \
   --format-version 1 --locked > "$consumer/metadata.json"
 
-python3 - "$consumer/metadata.json" "$repo_root/Cargo.toml" <<'PY'
+python3 - "$consumer/metadata.json" "$manifest" <<'PY'
 import json
 import sys
 import tomllib
 from pathlib import Path
 
 packages = json.loads(Path(sys.argv[1]).read_text())["packages"]
-patches = tomllib.loads(Path(sys.argv[2]).read_text()).get("patch", {}).get("crates-io", {})
 expected = {
     "zakura-proofs",
     "zakura-zip321",
@@ -313,23 +310,19 @@ expected = {
     "zakura-sinsemilla",
 }
 # Cargo checks the declared version ranges; inspect package identities here.
-# A package the workspace pins to a Common commit must come from that commit.
-def required_source(name):
-    pin = patches.get(name)
-    if pin is None:
-        return "registry+https://github.com/rust-lang/crates.io-index"
-    return f"git+{pin['git']}?rev={pin['rev']}#{pin['rev']}"
-
-
+required_source = "registry+https://github.com/rust-lang/crates.io-index"
+common = tomllib.loads(Path(sys.argv[2]).read_text()).get("common_git")
+if common:
+    required_source = f"git+{common['git']}?rev={common['rev']}#{common['rev']}"
 problems = []
 for name in sorted(expected):
     matches = [package for package in packages if package["name"] == name]
     if (
         len(matches) != 1
-        or matches[0]["source"] != required_source(name)
+        or matches[0]["source"] != required_source
     ):
         problems.append(
-            f"{name}: expected exactly one compatible package from {required_source(name)}, "
+            f"{name}: expected exactly one compatible package from {required_source}, "
             f"found {matches or 'missing'}"
         )
 if problems:

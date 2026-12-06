@@ -12,22 +12,6 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def workspace_patches():
-    """The workspace's `[patch.crates-io]` table, which a consumer manifest must repeat.
-
-    Cargo applies patches only from the root manifest, so a fresh consumer would otherwise
-    resolve the published Common packages instead of the commit the workspace builds with.
-    """
-    patches = tomllib.loads((ROOT / "Cargo.toml").read_text()).get("patch", {}).get("crates-io", {})
-    if not patches:
-        return ""
-    lines = ["[patch.crates-io]"]
-    for name, source in patches.items():
-        fields = ", ".join(f"{key} = {json.dumps(value)}" for key, value in source.items())
-        lines.append(f"{name} = {{ {fields} }}")
-    return "\n".join(lines) + "\n"
-
-
 def consumer_graph(directory, dependency, features, *, default_features=True):
     """Resolve one path dependency outside the workspace's feature unification."""
     package = directory.name
@@ -39,7 +23,6 @@ def consumer_graph(directory, dependency, features, *, default_features=True):
         '[workspace]\nresolver = "2"\n[dependencies]\n'
         f'subject = {{ package = {json.dumps(subject)}, path = {json.dumps(str(ROOT / dependency))}, '
         f'features = {json.dumps(features)}, default-features = {json.dumps(default_features)} }}\n'
-        + workspace_patches()
     )
     result = subprocess.check_output(
         ["cargo", "tree", "--manifest-path", str(directory / "Cargo.toml"),
@@ -323,10 +306,9 @@ def main():
                 # as the workspace, without reaching through transaction parsing.
                 protocol = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["dependencies"]["zcash_protocol"]
                 manifest = Path(temporary) / name / "Cargo.toml"
-                fields = ", ".join(f"{key} = {json.dumps(value)}" for key, value in protocol.items())
-                # The dependency joins `[dependencies]`, ahead of any patch table.
-                head, patch, tail = manifest.read_text().partition("[patch.crates-io]")
-                manifest.write_text(f"{head}zcash_protocol = {{ {fields} }}\n{patch}{tail}")
+                with manifest.open("a") as consumer:
+                    fields = ", ".join(f"{key} = {json.dumps(value)}" for key, value in protocol.items())
+                    consumer.write(f"zcash_protocol = {{ {fields} }}\n")
                 example = ROOT / "zakura/pir-client/examples/transaction_status/private-source.rs"
                 source = example.read_text().replace("zakura_pir_client", "subject")
                 (Path(temporary) / name / "src/main.rs").write_text(source)

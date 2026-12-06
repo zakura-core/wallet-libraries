@@ -38,39 +38,39 @@ lrz-primitives = { package = "zcash_primitives", version = "0.31.0", default-fea
 # -- Zakura: the default stack, under the upstream names consumers expect ----
 zcash-client-backend = { package = "zakura-client-backend", path = "../librustzcash/zcash_client_backend", version = "0.2.0-alpha.1", default-features = false, optional = true }
 zcash-client-sqlite = { package = "zakura-client-sqlite", path = "../librustzcash/zcash_client_sqlite", version = "0.2.0-alpha.1", default-features = false, optional = true }
-zcash-keys = { package = "zakura-keys", version = "7.0.0-alpha.2", default-features = false, optional = true }
-orchard = { package = "zakura-orchard", version = "7.0.0-alpha.2", optional = true }
+zcash-keys = { workspace = true, optional = true }
+orchard = { workspace = true, optional = true, features = ["default"] }
 pczt = { package = "zakura-pczt", path = "../librustzcash/pczt", version = "0.2.0-alpha.1", optional = true }
-zcash-primitives = { package = "zakura-primitives", version = "7.0.0-alpha.2", default-features = false, optional = true }
+zcash-primitives = { workspace = true, optional = true }
 
 # Require the minimum supported Common family in fresh consumer lockfiles.
-# Compatible upgrades remain selectable by downstream applications.
-zakura-bellman-pin = { package = "zakura-bellman", version = "7.0.0-alpha.2", default-features = false, optional = true }
-zakura-bls12-381-pin = { package = "zakura-bls12-381", version = "7.0.0-alpha.2", default-features = false, optional = true }
-zakura-halo2-gadgets-pin = { package = "zakura-halo2-gadgets", version = "7.0.0-alpha.2", default-features = false, optional = true }
-zakura-halo2-poseidon-pin = { package = "zakura-halo2-poseidon", version = "7.0.0-alpha.2", default-features = false, optional = true }
-zakura-halo2-proofs-pin = { package = "zakura-halo2-proofs", version = "7.0.0-alpha.2", default-features = false, optional = true }
-zakura-jubjub-pin = { package = "zakura-jubjub", version = "7.0.0-alpha.2", default-features = false, optional = true }
-zakura-note-encryption-pin = { package = "zakura-note-encryption", version = "7.0.0-alpha.2", default-features = false, optional = true }
-zakura-orchard-legacy-pin = { package = "zakura-orchard-legacy", version = "7.0.0-alpha.2", default-features = false, optional = true }
-zakura-pairing-pin = { package = "zakura-pairing", version = "7.0.0-alpha.2", default-features = false, optional = true }
-zakura-pasta-curves-pin = { package = "zakura-pasta-curves", version = "7.0.0-alpha.2", default-features = false, optional = true }
-zakura-reddsa-pin = { package = "zakura-reddsa", version = "7.0.0-alpha.2", default-features = false, optional = true }
-zakura-redjubjub-pin = { package = "zakura-redjubjub", version = "7.0.0-alpha.2", default-features = false, optional = true }
-zakura-sapling-crypto-pin = { package = "zakura-sapling-crypto", version = "7.0.0-alpha.2", default-features = false, optional = true }
-zakura-sinsemilla-pin = { package = "zakura-sinsemilla", version = "7.0.0-alpha.2", default-features = false, optional = true }
+# Inherit the same source as the backend, including during development.
+zakura-bellman-pin = { workspace = true, optional = true }
+zakura-bls12-381-pin = { workspace = true, optional = true }
+zakura-halo2-gadgets-pin = { workspace = true, optional = true }
+zakura-halo2-poseidon-pin = { workspace = true, optional = true }
+zakura-halo2-proofs-pin = { workspace = true, optional = true }
+zakura-jubjub-pin = { workspace = true, optional = true }
+zakura-note-encryption-pin = { workspace = true, optional = true }
+zakura-orchard-legacy-pin = { workspace = true, optional = true }
+zakura-pairing-pin = { workspace = true, optional = true }
+zakura-pasta-curves-pin = { workspace = true, optional = true }
+zakura-reddsa-pin = { workspace = true, optional = true }
+zakura-redjubjub-pin = { workspace = true, optional = true }
+zakura-sapling-crypto-pin = { workspace = true, optional = true }
+zakura-sinsemilla-pin = { workspace = true, optional = true }
 
-zakura-address-pin = { package = "zakura-address", version = "7.0.0-alpha.2", default-features = false, optional = true }
+zakura-address-pin = { workspace = true, optional = true }
 
-zakura-protocol-pin = { package = "zakura-protocol", version = "7.0.0-alpha.2", default-features = false, optional = true }
+zakura-protocol-pin = { workspace = true, optional = true }
 
-zakura-transparent-pin = { package = "zakura-transparent", version = "7.0.0-alpha.2", default-features = false, optional = true }
+zakura-transparent-pin = { workspace = true, optional = true }
 
-zakura-equihash-pin = { package = "zakura-equihash", version = "7.0.0-alpha.2", default-features = false, optional = true }
+zakura-equihash-pin = { workspace = true, optional = true }
 
-zakura-zip321-pin = { package = "zakura-zip321", version = "7.0.0-alpha.2", default-features = false, optional = true }
+zakura-zip321-pin = { workspace = true, optional = true }
 
-zakura-proofs-pin = { package = "zakura-proofs", version = "7.0.0-alpha.2", default-features = false, optional = true }
+zakura-proofs-pin = { workspace = true, optional = true }
 
 [features]
 default = ["zakura"]

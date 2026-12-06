@@ -66,23 +66,16 @@ to those keys in a receiver directory.
 
 ## How the rewiring works
 
-Nothing is patched at the source level. `manifests/sources.toml` holds a
-`[rewire]` table, and the generated root `Cargo.toml` turns each entry into a
-Cargo dependency rename:
+The workspace generator reads `[rewire]` and `[common_rewire]` from
+`manifests/sources.toml`. It keeps source names such as `orchard` while
+selecting the corresponding fork, such as `zakura-orchard`. The facade
+inherits its optional aliases from `[facade_common]`.
 
-```toml
-orchard = { version = "4.0.0", package = "zakura-orchard" }
-```
-
-The dependency key stays `orchard`, so every `orchard::` path in the vendored
-sources keeps compiling, while the package that satisfies it is the fork. The
-vendored crates inherit these through `workspace = true`. The small source
-patches in this repository expose NU7 through the wallet APIs and remove the
-obsolete ZIP 233 feature that Common no longer provides.
-
-There is no `[patch.crates-io]` anywhere in this design. Package names differ
-from their upstream originals, so consumers declare these crates directly and
-every edge is explicit — the same reasoning `libraries` documents.
+While Common has unpublished changes, `[common_git]` supplies the same Git
+revision to both sets of Common dependencies. Cargo carries these declarations
+into path and Git consumers. Applications need no workspace patches. Before
+publishing wallet crates, remove `[common_git]`, update both sets of Common
+requirements to compatible published versions, and regenerate the workspace.
 
 ## Wallet integration
 
