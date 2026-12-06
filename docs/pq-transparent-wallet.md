@@ -73,7 +73,7 @@ flowchart LR
 | --- | --- | --- |
 | Signer | `zakura/pq-keys/src/signer.rs` (`PqSigner`, `SeedPqSigner`); Keystone firmware for hardware | The seed and every secret. Returns public keys for a range of indices, and signatures for a list of requests. Keeps no state, including no signature count. |
 | Key layer | `zakura/pq-keys` (`derive_pq_key_material`, `PqKeyPolicy`, `PqPoolState`) | The derivation path, the key policy (scheme, profile, derivation version, window), and the rule for which index to hand out next. No I/O. |
-| Wallet store | `librustzcash/zcash_client_sqlite/src/wallet/pq_transparent*` | Public keys and their commitments, the pool state per account, payments seen on chain, spendable coins, and saved signing requests. Payment reservations apply to both kinds of transparent coin (see Storage below). |
+| Wallet store | `librustzcash/zcash_client_sqlite/src/wallet/pq_transparent*` | Public keys and their commitments, the signatures charged to each key, the pool state per account, payments seen on chain, spendable coins, and saved signing requests. Payment reservations apply to both kinds of transparent coin (see Storage below). |
 | Discovery | `librustzcash/zcash_client_backend/src/pq_transparent/history.rs` | Asking the indexer (lightwalletd or ztreamer with PQ support) for the full history of each watched address, and checking it is consistent at one block. |
 | Payment builder | `librustzcash/zcash_client_backend/src/pq_transparent/payment.rs`, `librustzcash/pczt/src/v3` | The fee quote, change, and the signing request (a PCZT version 3 with a PQ section) that a software or hardware signer can sign. |
 | Common | The revision pinned in [`manifests/sources.toml`](../manifests/sources.toml) | The output and address encodings, the signature digest and signing context, the transaction builder. This is zcash/zips#1518 territory. |
@@ -140,6 +140,8 @@ Planned, not done yet:
    same sequence for change, builds the signing request and sends it to the signer. Each
    input names its key by origin (seed fingerprint, account, key index, profile,
    derivation version), so the signer re-derives that key, signs, and drops it.
+   `WalletDb::sign_pq_transparent_input` charges the key one signature before the
+   signer signs each input.
 6. **Restore.** A wallet restored from the seed provisions the first W keys, watches them,
    and moves its window as it finds settled payments, provisioning more as it goes.
    Change is found the same way, since it uses the same sequence. The restored wallet
@@ -184,7 +186,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 | 1 | **A payment settles after 1,000 descendants.** | A seed restore can rely on the receipt only after Zakura has finalized its block. | Discovery advances the issuance window at Zakura’s maximum reorganization depth. |
 | 2 | **Receiving and change share one key sequence.** No separate change range. | Matches zips#27 (one sequence per profile, no change level), and restore needs no second scan. With 1,000-block settlement, ten payments with change before a receipt settles fill the window, which is acceptable for now. Revisit before Testnet users. | Done: change takes a fresh index from the shared pool, and there is no separate change range or table. |
 | 3 | **This key policy uses a window of 10.** | Seed recovery always scans the same distance ahead. | Issuance and recovery use the same constant. |
-| 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |
+| 4 | **The wallet counts every signature of each key.** | A revised proposal signs one coin twice. A payment approved in part, cancelled or expired leaves signatures that no stored payment records. Only a count kept apart from payments bounds a key's signatures (BF-S06 in the pre-deployment audit). | `WalletDb::sign_pq_transparent_input` charges the key in `pq_transparent_keys.signatures_charged` and commits the charge before the signer runs. It refuses a signature beyond 2^21 for a Regular key or 2^28 for a high-volume key. A crash after the commit leaves the charge. A seed restore counts one signature per spent coin. Still open: whether the Regular budget drops to 2^20.5, and how copies of one seed share a budget. |
 | 5 | **The default receive address is PQ plus Ironwood** once the account has Orchard-protocol keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. Ironwood has no receiver of its own: it uses the Orchard-protocol receiver (typecode `0x03`), and since NU6.3 a sender pays that receiver into Ironwood, because Orchard takes no deposits. zcash/zips#1518 and Common allow exactly this pair beside the PQ receiver. | Use `issue_pq_transparent_address` for the paired address and `issue_pq_transparent_receiver` for PQ-only issuance. Both use the same key window after NU8 activates. |
 
 ## Address shape

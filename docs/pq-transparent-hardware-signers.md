@@ -151,6 +151,7 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
   wallet software follows the configured NU8 activation height.
 - High-volume (custody) keys on a device, thresholds, or mixing PQ coins with shielded
   inputs.
-- A signature counter on the device (decision 4 of the architecture).
+- A signature counter on the device. The host wallet counts signatures (decision 4 of
+  the architecture).
 - Nano X support or Bluetooth tuning beyond measuring it.
 - A listing in Ledger Live.
