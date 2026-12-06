@@ -24,6 +24,7 @@ pub const PQ_KEY_MATERIAL_BYTES: usize = 3 * zpq_sha2_160::params::N;
 /// The Bonsai key-generation inputs `sk_seed ‖ sk_prf ‖ pk_seed` of one key.
 ///
 /// The bytes are zeroized on drop, and `Debug` prints no secret byte.
+#[derive(ZeroizeOnDrop)]
 pub struct PqKeyMaterial(Zeroizing<[u8; PQ_KEY_MATERIAL_BYTES]>);
 
 impl PqKeyMaterial {
@@ -32,9 +33,6 @@ impl PqKeyMaterial {
         &self.0
     }
 }
-
-// The only field is `Zeroizing`, which wipes the bytes on drop.
-impl ZeroizeOnDrop for PqKeyMaterial {}
 
 impl core::fmt::Debug for PqKeyMaterial {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

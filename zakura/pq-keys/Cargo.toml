@@ -16,7 +16,7 @@ test-dependencies = ["dep:blake2b_simd"]
 [dependencies]
 secrecy.workspace = true
 zcash_protocol.workspace = true
-zeroize.workspace = true
+zeroize = { workspace = true, features = ["derive"] }
 # Keep the workspace account and error types in the public API. The registered
 # derivation implementation in 0.3 can wipe intermediate extended keys on drop.
 zip32.workspace = true
