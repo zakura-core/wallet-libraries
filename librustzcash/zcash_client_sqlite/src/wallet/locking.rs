@@ -220,14 +220,20 @@ pub(crate) fn clear_locked_outputs(
         })
         .collect::<Result<_, _>>()?;
     // A transparent output is locked for a saved payment only when account deletion handed
-    // a signed payment's hold over to it. That payment may still be mined too.
+    // a signed payment's hold over to it. That payment may still be mined too, until the
+    // lock expires. Without a known chain tip, no such lock counts as expired.
+    let chain_tip = chain_tip_height(conn)?.map(u32::from);
     let handed_over: Vec<Vec<u8>> = conn
         .prepare(
             "SELECT DISTINCT u.lock_owner FROM transparent_received_outputs u
              JOIN accounts a ON a.id = u.account_id
-             WHERE a.uuid = :account_uuid AND u.lock_owner IS NOT NULL",
+             WHERE a.uuid = :account_uuid AND u.lock_owner IS NOT NULL
+               AND u.lock_expiry_height > COALESCE(:chain_tip, 0)",
         )?
-        .query_map(named_params![":account_uuid": account.0], |row| row.get(0))?
+        .query_map(
+            named_params![":account_uuid": account.0, ":chain_tip": chain_tip],
+            |row| row.get(0),
+        )?
         .collect::<Result<_, _>>()?;
     let mut signed: Vec<Value> = signed;
     signed.extend(

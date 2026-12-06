@@ -215,3 +215,54 @@ fn deleting_an_account_keeps_another_accounts_coin_held_for_its_signed_payment()
     ));
     reserve(conn, owner_row, signed_coin, (until + 1).into()).unwrap();
 }
+
+#[test]
+fn clearing_locked_outputs_releases_a_handed_over_hold_that_has_expired() {
+    with_account(|conn, account| {
+        let txid = [6u8; 32];
+        conn.execute(
+            "INSERT INTO transactions (txid, min_observed_height) VALUES (?1, 12)",
+            [txid],
+        )
+        .unwrap();
+        // The hold account deletion left on this coin ended at block 30.
+        conn.execute(
+            "INSERT INTO transparent_received_outputs
+             (transaction_id, output_index, account_id, address_id, address, script, value_zat,
+              lock_expiry_height, lock_owner)
+             SELECT t.id_tx, 0, a.account_id, a.id, a.address, X'00', 1000000, 30, ?3
+             FROM transactions t JOIN addresses a ON a.account_id=?1 WHERE t.txid=?2 LIMIT 1",
+            params![
+                account,
+                txid,
+                proposals::lock_owner(uuid::Uuid::new_v4()).as_bytes()
+            ],
+        )
+        .unwrap();
+        let uuid: uuid::Uuid = conn
+            .query_row(
+                "SELECT uuid FROM accounts WHERE id = ?1",
+                [account],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let clear = |tip: u32| {
+            // The wallet reads its chain tip from the end of what it has queued to scan.
+            conn.execute("DELETE FROM scan_queue", []).unwrap();
+            conn.execute(
+                "INSERT INTO scan_queue (block_range_start, block_range_end, priority)
+                 VALUES (1, ?1, 10)",
+                [tip + 1],
+            )
+            .unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            let cleared =
+                wallet::locking::clear_locked_outputs(&tx, crate::AccountUuid(uuid)).unwrap();
+            tx.commit().unwrap();
+            cleared
+        };
+        // Block 30 can still be the payment's block, so the hold stays; after it, it goes.
+        assert_eq!(clear(29), 0);
+        assert_eq!(clear(30), 1);
+    });
+}

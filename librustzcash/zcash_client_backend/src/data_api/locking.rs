@@ -295,7 +295,8 @@ pub trait OutputLockStore {
     /// A backend that also holds outputs for requests it saves itself, such as
     /// `zcash_client_sqlite`'s PQ transparent payments, cancels the account's requests that
     /// are not yet signed and releases their outputs. A signed request stays held, since its
-    /// transaction may still be mined.
+    /// transaction may still be mined, and so does an output the backend keeps held for a
+    /// signed request of an account that was deleted since.
     ///
     /// Returns the number of outputs that were unlocked or released.
     fn clear_locked_outputs(&mut self, account: Self::AccountId) -> Result<usize, Self::Error>;
