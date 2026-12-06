@@ -1,9 +1,9 @@
 # Post-quantum transparent payments: software wallet follow-ups
 
 This plan follows [the wallet architecture](pq-transparent-wallet.md) and covers what the
-software wallet still needs after the first Regtest slice:
+software wallet still needs after the first transparent-only slice:
 
-1. Tests that make the slice safe to merge.
+1. Follow-up tests for the cases below and a launcher for the funded Regtest test.
 2. Moving value between PQ coins and Ironwood, the one shielded pool that takes
    deposits: shielding and unshielding. A payment never spends shielded notes and
    transparent coins together (decision 8).
@@ -13,36 +13,32 @@ Hardware wallets have [their own plan](pq-transparent-hardware-signers.md).
 
 ## Where things stand
 
-- **The first slice is written and in review.** The wallet can provision Bonsai keys,
-  find payments to them through lightwalletd, and spend them in a transparent-only
-  transaction on Regtest. Signing goes through a PCZT version 3, the signing request
+- **The first slice is on main.** The wallet can provision Bonsai keys, find payments
+  to them through lightwalletd in public mode, and spend them in a transparent-only
+  transaction after NU8 activates on the configured network. The funded test runs
+  on Regtest. Signing goes through PCZT version 3, the signing request
   format a hardware wallet will also use.
-- **Its payments are transparent only.** The PCZT version 3 carries legacy transparent
-  and PQ parts and refuses anything shielded. Common's transaction format and its
-  direct builder already allow PQ parts beside Sapling, Orchard and Ironwood bundles in
-  one version 7 transaction, but Common's PCZT builder refuses version 7 transactions
-  with shielded parts, because a PCZT cannot yet carry their signatures.
-- **The ordinary payment path refuses PQ-only addresses**, so shielded funds cannot pay
-  one, and shielding (`propose_shielding`) only takes coins at legacy addresses.
+- **The signing request supports Ironwood.** PCZT version 3 can carry Ironwood
+  alongside legacy and PQ transparent parts in a version 7 transaction. Wallet
+  shielding and unshielding use that format.
 - **Orchard is closed to deposits.** Since NU6.3, consensus refuses any transaction that
   adds value to the Orchard pool, in Common and in the node. Shielding of legacy
   transparent funds already goes to Ironwood. No rule forbids PQ parts beside any
   shielded bundle.
-- **Tests are thin below the key crate.** The key crate is well covered. The spend layer
-  (coin selection, reservations, signed payments) has no tests of its own. The live
-  Regtest test (fund, spend, restore) is ignored in normal runs, CI never runs it, and
-  nothing in the repository starts the node and indexer it needs.
-- **Discovery is public, even in private mode.** PQ transparent discovery asks lightwalletd for the
-  history of every watched PQ address and never checks the wallet's private-mode
-  setting, which legacy transparent discovery obeys. The PIR server cannot help yet: it
-  looks addresses up by their locking script, PQ outputs have none (only a 32-byte
-  commitment), and its transaction parser accepts versions 1 to 6 only, so a block with a
-  version 7 transaction fails to parse.
+- **Payment and recovery tests are on main.** The SQLite tests cover coin selection
+  and reservations. The funded Regtest test covers funding, spending, and restoring
+  from the seed past the initial key window. It is opt-in and needs a disposable node
+  and indexer.
+- **Private mode blocks public PQ discovery.** The wallet only queries lightwalletd
+  for watched PQ addresses when public discovery is enabled. PQ discovery in private
+  mode still needs a PIR path. The publisher looks up legacy addresses by locking
+  script. For PQ outputs, it needs to look up the scheme and commitment from the v7
+  transaction reader.
 
 ## Tests
 
-Tests come first because they gate merging the first slice. Each unit test lands in the
-pull request whose code it tests, before that pull request leaves draft.
+The cases below are the coverage checklist for the first slice and follow-up work.
+Add any missing regression coverage with the pull request that changes the behavior.
 
 The unit tests build wallet state directly, as the existing Bonsai key test in
 `zcash_client_sqlite/src/wallet/pq_transparent.rs` does: a wallet database on a local network
@@ -55,14 +51,15 @@ compact blocks with no PQ data.
 | Spend layer | Selection refuses a stale tip or unfinished discovery; spends the largest coins first; adds no change on an exact match; refuses or skips change when no fresh key is free (window waiting on settlement, exhausted, or reusing a receiver). Reservations: a signed payment whose bytes or authorization do not match is refused; an expired payment is not broadcast; a signed payment cannot be cancelled; expired reservations are released. Spendable coins, and the rule that keeps legacy coins reserved by a PQ transparent payment out of ordinary spending. |
 | Payment builder | A duplicate input, missing PQ change, and sends near the full balance. Which receiver wins when an address carries several. The ordinary path's refusal of PQ-only addresses. |
 | PCZT version 3 | Expiry; conflicting halves in a combine; PQ-only and legacy-only payments; a Bonsai signature from the wrong key; a spent coin whose value or script differs from the request. |
-| Discovery | Put the lightwalletd calls behind a small trait so discovery runs offline. Cover settlement at 100 blocks, stopping when the tip moves, resuming after a disconnect, and a reorganization deeper than one block. |
+| Discovery | Put the lightwalletd calls behind a small trait so discovery runs offline. Cover settlement at the configured finality depth, stopping when the tip moves, resuming after a disconnect, and a reorganization deeper than one block. |
 | Migrations | The constraints on the PQ transparent key and payment tables. |
 
 **The live Regtest test** gets a script in `scripts/` that starts a throwaway Zakura
 Regtest node and its indexer (ztreamer) with the test's genesis, NU8 at height 103 and a
-funded miner, sets the test's environment, and runs it. `docs/development.md` documents
-the script. The test also mines past 100 blocks so that settlement, which moves the key
-window, actually happens. It runs locally before merges, not in CI (decision 4).
+funded miner, sets the test's environment, and runs it. Document the launcher in
+[`docs/development.md`](development.md). The existing test mines through finality to
+exercise advancement of the key window. Run it locally for relevant changes
+(decision 4).
 
 ## Moving value between PQ coins and Ironwood
 
@@ -73,21 +70,17 @@ Ironwood first, through the existing pool migration.
 
 ### Common
 
-Common needs an update before the wallet work starts. Its PCZT builder must produce
-version 7 transactions with Sapling, Orchard and Ironwood bundles beside the PQ parts,
-and Common must define the digest each shielded signature commits to in a version 7
-transaction, including whether it covers the PQ inputs and outputs. A hardware wallet
-and the builder must compute the same digest, and anything the digest leaves out could
-be changed after signing. This lands in Common first; wallet-libraries works against the
-pull request's head and repins when it merges.
+Wallet-libraries pins a Common revision that supports shielded bundles in version 7
+transactions and defines the per-action signature digests. Software and hardware
+signers use those same digests for Ironwood spends.
 
 ### PCZT version 3
 
-Extend the signing request to carry an Ironwood bundle (decision 2), so the software
-wallet and a hardware wallet share one path. Version 3 reuses the version 2 format's
-Orchard-protocol bundle type for it, and keeps refusing Sapling and Orchard bundles. It
-gains the roles that create proofs and sign Ironwood spends, and computes the fee and
-value balance across the transparent and Ironwood parts. It stays Regtest-only.
+The signing request carries an Ironwood bundle (decision 2) so software and hardware
+wallets share one format. Version 3 reuses the version 2 format's Orchard-protocol
+bundle type for Ironwood and rejects Sapling and Orchard bundles. It can create
+proofs and sign Ironwood spends, and computes the fee and value balance across the
+transparent and Ironwood parts.
 
 ### Wallet
 
@@ -99,9 +92,9 @@ value balance across the transparent and Ironwood parts. It stays Regtest-only.
 - A payment that spends Ironwood notes reserves them like PQ transparent coins until it is sent
   or cancelled.
 
-### Order of work
+### Wallet milestones
 
-Each step is one pull request in wallet-libraries, after the Common change:
+Each step is one pull request in wallet-libraries:
 
 1. **Shielding.** PQ transparent coins to Ironwood. The transaction has shielded outputs only, so
    it needs proofs but no shielded signatures, and PQ signing already works.
@@ -114,13 +107,13 @@ address; that work is planned in Vizor.
 
 ## PIR for PQ addresses
 
-1. **Respect private mode now.** When the wallet requires private retrieval, PQ transparent
-   discovery must not send PQ addresses to lightwalletd; it waits for the private path.
-   This is a small change in wallet-libraries and comes first.
-2. **Parse version 7 transactions** in the shared transaction parser
-   (`zakura/transaction-wire`): PQ outputs, and the coins PQ inputs spend. The PIR
-   publisher in wallet-pir then repins. Until then, the publisher cannot read any chain
-   that has version 7 transactions.
+1. **Keep the private-mode guard.** PQ transparent discovery already refuses public
+   lookups when the wallet requires private retrieval. Preserve that behavior as the
+   private path is added.
+2. **Adopt the v7 reader in wallet-pir.** The shared reader
+   (`zakura/transaction-wire`) already decodes PQ outputs and the outpoints spent
+   by PQ inputs. Repin the publisher and update its adapter to read those fields
+   so it can index blocks that contain v7 transactions.
 3. **Look PQ outputs up in the same tables** as legacy scripts (decision 3). The key is
    34 bytes (format byte, scheme byte, and the commitment), under the 40-byte limit for
    a lookup key. It is tagged in its own domain and events carry a kind flag, so no
@@ -134,8 +127,7 @@ address; that work is planned in Vizor.
    from the test script. Fund, spend and restore an account with private mode on, and
    check that lightwalletd never sees a PQ address.
 
-No staging or production deployment is part of this plan: PQ payments exist only on
-Regtest.
+This plan validates PQ shielding, unshielding, and private retrieval on Regtest.
 
 ## Decided
 

@@ -76,7 +76,7 @@ flowchart LR
 | Wallet store | `librustzcash/zcash_client_sqlite/src/wallet/pq_transparent*` | Public keys and their commitments, the pool state per account, payments seen on chain, spendable coins, and saved signing requests. Coins a payment holds are locked with the wallet's ordinary output locks (see Storage below). |
 | Discovery | `librustzcash/zcash_client_backend/src/pq_transparent/history.rs` | Asking the indexer (lightwalletd or ztreamer with PQ support) for the full history of each watched address, and checking it is consistent at one block. |
 | Payment builder | `librustzcash/zcash_client_backend/src/pq_transparent/payment.rs`, `librustzcash/pczt/src/v3` | The fee quote, change, and the signing request (a PCZT version 3 with a PQ section) that a software or hardware signer can sign. |
-| Common | Common 7.0.0-alpha.2 on crates.io | The output and address encodings, the signature digest and signing context, the transaction builder. This is zcash/zips#1518 territory. |
+| Common | The revision pinned in [`manifests/sources.toml`](../manifests/sources.toml) | The output and address encodings, the signature digest and signing context, the transaction builder. This is zcash/zips#1518 territory. |
 
 ## Storage: what is PQ-specific and what is shared
 
@@ -174,7 +174,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 | 2 | **Receiving and change share one key sequence.** No separate change range. | Matches zips#27 (one sequence per profile, no change level), and restore needs no second scan. With 1,000-block settlement, ten payments with change before a receipt settles fill the window, which is acceptable for now. Revisit before Testnet users. | Done: change takes a fresh index from the shared pool, and there is no separate change range or table. |
 | 3 | **This key policy uses a window of 10.** | Seed recovery always scans the same distance ahead. | Issuance and recovery use the same constant. |
 | 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |
-| 5 | **The default receive address is PQ plus Ironwood** once the account has Orchard-protocol keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. Ironwood has no receiver of its own: it uses the Orchard-protocol receiver (typecode `0x03`), and since NU6.3 a sender pays that receiver into Ironwood, because Orchard takes no deposits. zcash/zips#1518 and Common allow exactly this pair beside the PQ receiver. | Not yet: the wallet issues PQ-only addresses (`UnifiedAddress::from_pq_transparent_receiver` in `pq_transparent.rs`), after NU8 activation. |
+| 5 | **The default receive address is PQ plus Ironwood** once the account has Orchard-protocol keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. Ironwood has no receiver of its own: it uses the Orchard-protocol receiver (typecode `0x03`), and since NU6.3 a sender pays that receiver into Ironwood, because Orchard takes no deposits. zcash/zips#1518 and Common allow exactly this pair beside the PQ receiver. | PQ receiver issuance is gated on NU8 activation. |
 
 ## Address shape
 
@@ -212,26 +212,25 @@ has no export.
 
 ## Discovery and privacy
 
-Discovery asks the indexer for the history of each watched address. The indexer
+With public discovery enabled, the wallet asks the indexer for the history of each
+watched address. The indexer
 therefore learns every address the wallet watches, the whole window included, and can
 link them as one wallet. This is the same exposure as legacy transparent addresses today.
-A private-retrieval path, like the one wallet-libraries already has for legacy
-transparent addresses, is not built for PQ addresses.
-[The follow-up plan](pq-transparent-software-wallet-followups.md) adds one.
+The wallet blocks these lookups unless public discovery is enabled. The
+[follow-up plan](pq-transparent-software-wallet-followups.md) adds private retrieval
+for PQ addresses.
 
 ## Where the code and the specifications differ
 
 | Topic | Specification | Code today | What has to happen |
 | --- | --- | --- | --- |
-| Receiver bytes | 33 bytes: scheme byte, then the 32-byte commitment (zcash/zips#1518) | 32 bytes, scheme implied by the typecode (Common pin) | Repin when Common 812 (draft, the 33-byte form) merges. Regtest addresses issued today stop parsing then. |
 | Derivation context | `Zcash PQ transparent keys` and an assigned ZIP number (zips#27) | `Zakura PQ transparent keys PROVISIONAL` and placeholder number `0xFFFF` | Switch once the number is assigned. Every key changes, so prototype receivers are lost unless restored with the old parameters. |
 | Viewing key list | Defined (zcash/zips#1518) | Not built: Common keeps PQ receivers out of viewing keys while Common 794 is parked, and the wallet has no export | Build the export described above once Common parses the item. |
 | Bonsai version | 0.2.0 (`zpq-sha2-160`) | 0.2.0 in wallet-libraries; Keystone firmware was built against 0.1.0 | Move the firmware to 0.2.0, or the device derives different public keys. |
 
 ## Not covered here
 
-- Shielding PQ funds (into Ironwood, since Orchard takes no deposits), unshielding to
-  PQ addresses, and mixing PQ coins with shielded inputs in one payment. See
+- Shielding PQ funds into Ironwood and unshielding to PQ addresses. See
   [the software wallet follow-up plan](pq-transparent-software-wallet-followups.md).
 - High-volume (custody) profile keys. The first slice uses the regular profile only.
 - Scripts other than the single-key script, such as thresholds.
