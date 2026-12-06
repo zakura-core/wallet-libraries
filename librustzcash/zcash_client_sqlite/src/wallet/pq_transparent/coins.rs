@@ -42,17 +42,22 @@ impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             &self.params,
             id,
             height,
-            min_confirmations(confirmations),
+            min_confirmations(confirmations, false),
         )
     }
 }
 
 /// The confirmations a PQ transparent coin needs before it is spendable. Like legacy
 /// transparent outputs, every coin counts as untrusted, the wallet's own change included.
-pub(super) fn min_confirmations(confirmations: ConfirmationsPolicy) -> u32 {
-    #[cfg(feature = "transparent-inputs")]
-    if confirmations.allow_zero_conf_shielding() {
-        return 0;
+/// The policy's zero-confirmation exception applies to `shielding` only: legacy coins are
+/// only ever shielded, but a PQ coin can also pay a recipient, and a payment keeps the
+/// untrusted depth.
+pub(super) fn min_confirmations(confirmations: ConfirmationsPolicy, shielding: bool) -> u32 {
+    if shielding {
+        #[cfg(feature = "transparent-inputs")]
+        if confirmations.allow_zero_conf_shielding() {
+            return 0;
+        }
     }
     u32::from(confirmations.untrusted())
 }

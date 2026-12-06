@@ -288,7 +288,12 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         self.transactionally(|db| {
             let conn = db.conn.0;
             let id = wallet::get_account_ref(conn, account)?.0;
-            discovery::balance(conn, db.params, id, coins::min_confirmations(confirmations))
+            discovery::balance(
+                conn,
+                db.params,
+                id,
+                coins::min_confirmations(confirmations, false),
+            )
         })
     }
 
