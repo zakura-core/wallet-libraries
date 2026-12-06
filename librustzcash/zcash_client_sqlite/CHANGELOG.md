@@ -52,6 +52,11 @@ and this library adheres to Rust's notion of
   Blocks scanned before the upgrade have no parent hash until the wallet scans them again.
 
 ### Fixed
+- PQ transparent discovery settles a payment, and moves the account's window, only on
+  the wallet's own scanned chain: the wallet must hold the payment's block and its next
+  1,000 descendants, each naming the block below it as its parent, and the block at the
+  tip that the index server reports. The server's tip height alone no longer settles a
+  payment, so a wallet must scan blocks before its window moves past a payment.
 - Cancelling or expiring a PQ transparent payment releases its inputs even on
   connections with SQLite foreign key enforcement disabled.
 - PQ transparent payment reservations apply to unindexed legacy inputs and survive

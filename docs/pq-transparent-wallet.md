@@ -134,8 +134,10 @@ Planned, not done yet:
    receiver is paid, retry after settlement or after an unsettled payment disappears.
    At the index limit a dropped payment can still free a receiver for reuse.
 3. **Receive.** Discovery finds a payment to a watched address and records it.
-4. **Settle.** A payment is settled once it has 1,000 descendants. The window then moves
-   past it. Only settled payments move the window.
+4. **Settle.** A payment is settled once the wallet has scanned its block and 1,000
+   descendants, each naming the block below it as its parent, and has scanned the tip
+   that the index server reports. The window then moves past it. Only settled payments
+   move the window.
 5. **Spend.** The wallet selects coins, reserves them, takes the next fresh index of the
    same sequence for change, builds the signing request and sends it to the signer. Each
    input names its key by origin (seed fingerprint, account, key index, profile,
@@ -181,7 +183,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 
 | # | Decision | Why | In the code today |
 | --- | --- | --- | --- |
-| 1 | **A payment settles after 1,000 descendants.** | A seed restore can rely on the receipt only after Zakura has finalized its block. | Discovery advances the issuance window at Zakura’s maximum reorganization depth. |
+| 1 | **A payment settles after 1,000 descendants.** | A seed restore can rely on the receipt only after Zakura has finalized its block. | Discovery advances the issuance window at Zakura’s maximum reorganization depth, counted on the wallet’s own scanned chain of parent hashes. The wallet checks no proof of work. |
 | 2 | **Receiving and change share one key sequence.** No separate change range. | Matches zips#27 (one sequence per profile, no change level), and restore needs no second scan. With 1,000-block settlement, ten payments with change before a receipt settles fill the window, which is acceptable for now. Revisit before Testnet users. | Done: change takes a fresh index from the shared pool, and there is no separate change range or table. |
 | 3 | **This key policy uses a window of 10.** | Seed recovery always scans the same distance ahead. | Issuance and recovery use the same constant. |
 | 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |
