@@ -36,7 +36,8 @@ pub use selection::MAX_SHIELDED_COINS;
 pub enum IssuedReceiver {
     /// The wallet committed this newly issued receiver to the database.
     Fresh(String),
-    /// No unused index remains in the current window. The address is still unpaid.
+    /// No unused PQ index remains. This reuses an unpaid PQ receiver, which may be paired
+    /// with a newly issued Orchard receiver.
     Reused(String),
     /// The signer must provide more public keys before the wallet can issue.
     RefillRequired,
@@ -364,7 +365,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         self.issue_with_address(account, |db, commitment| {
             let acct = wallet::get_account(db.conn.0, db.params, account)?
                 .ok_or(SqliteClientError::AccountUnknown)?;
-            if !acct.uivk().has_orchard() {
+            if !cfg!(feature = "orchard") || !acct.uivk().has_orchard() {
                 return Ok(pq_only_address(db.params, commitment));
             }
             let orchard_only = UnifiedAddressRequest::unsafe_custom(
@@ -372,7 +373,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 ReceiverRequirement::Omit,
                 ReceiverRequirement::Omit,
             );
-            let (address, _) = wallet::get_next_available_address(
+            let (address, _) = wallet::get_next_available_address_with(
                 db.conn.0,
                 db.params,
                 db.clock,
@@ -380,11 +381,17 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 orchard_only,
                 #[cfg(feature = "transparent-inputs")]
                 &db.gap_limits,
+                |address| {
+                    address
+                        .with_pq_transparent_receiver(
+                            zcash_address::unified::PqScheme::Bonsai,
+                            commitment,
+                        )
+                        .map_err(invalid)
+                },
             )?
             .ok_or(SqliteClientError::AccountUnknown)?;
             Ok(address
-                .with_pq_transparent_receiver(zcash_address::unified::PqScheme::Bonsai, commitment)
-                .map_err(invalid)?
                 .to_zcash_address(db.params.network_type())
                 .to_string())
         })
@@ -811,6 +818,20 @@ mod tests {
                 .unwrap()
                 .address()
         };
+        #[cfg(feature = "orchard")]
+        {
+            // If the paired address cannot be saved, its PQ key must remain unissued.
+            db.conn
+                .execute_batch(
+                    "CREATE TEMP TRIGGER reject_issued_address
+                BEFORE INSERT ON addresses BEGIN SELECT RAISE(ABORT, 'address unavailable'); END;",
+                )
+                .unwrap();
+            assert!(db.issue_pq_transparent_address(account).is_err());
+            db.conn
+                .execute_batch("DROP TRIGGER reject_issued_address")
+                .unwrap();
+        }
         let IssuedReceiver::Fresh(address) = db.issue_pq_transparent_address(account).unwrap()
         else {
             panic!("a provisioned key should yield a fresh address");
@@ -823,6 +844,13 @@ mod tests {
         assert!(combined.transparent().is_none());
         drop(db);
         let mut db = open();
+        #[cfg(feature = "orchard")]
+        assert!(
+            wallet::list_addresses(&db.conn, &network, account)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.address().to_zcash_address(&network).to_string() == address)
+        );
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
             IssuedReceiver::RefillRequired
