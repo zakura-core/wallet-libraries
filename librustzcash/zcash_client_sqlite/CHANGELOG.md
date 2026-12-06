@@ -19,6 +19,7 @@ and this library adheres to Rust's notion of
 - Addresses with a post-quantum transparent receiver are flagged as such.
 
 ### Fixed
+- Rewinding below a PQ transparent discovery checkpoint invalidates its balance and in-flight searches even when the local block scan is behind.
 - Reading back an unmined v5, v6 or v7 transaction no longer rebuilds it from its
   parts. A v7 (ZIP 248) transaction panicked there, and a v6 transaction lost its
   Ironwood bundle.
