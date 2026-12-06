@@ -157,9 +157,15 @@ async fn restore_from_seed<C: BorrowMut<Connection>, CL, R>(
         SeedPqSigner::new(seed, wallet.params(), target).unwrap()
     };
     loop {
-        match wallet.sync_pq_transparent_account(client, account).await.unwrap() {
+        match wallet
+            .sync_pq_transparent_account(client, account)
+            .await
+            .unwrap()
+        {
             PqTransparentSync::Provision(range) => {
-                wallet.provision_pq_transparent_keys(account, &mut signer, range).unwrap();
+                wallet
+                    .provision_pq_transparent_keys(account, &mut signer, range)
+                    .unwrap();
             }
             PqTransparentSync::Complete(balance) => return balance,
         }
@@ -226,11 +232,17 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     };
     let file = tempfile::NamedTempFile::new().unwrap();
     let (mut db, account) = open(&file, &birthday);
-    db.provision_pq_transparent_keys(account, &mut signer, PqKeyIndex::ZERO..PqKeyIndex::new(PQ_KEY_WINDOW).unwrap()).unwrap();
+    db.provision_pq_transparent_keys(
+        account,
+        &mut signer,
+        PqKeyIndex::ZERO..PqKeyIndex::new(PQ_KEY_WINDOW).unwrap(),
+    )
+    .unwrap();
     let receivers: Vec<_> = keys
         .iter()
         .map(|key| {
-            PqTransparentReceiver::from_provisioned_key(&network(), key, (start + 1).into()).unwrap()
+            PqTransparentReceiver::from_provisioned_key(&network(), key, (start + 1).into())
+                .unwrap()
         })
         .collect();
     for receiver in &receivers[..2] {
@@ -239,8 +251,10 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             IssuedReceiver::Fresh(receiver.address())
         );
     }
-    let PqTransparentSync::Complete(initial_balance) =
-        db.sync_pq_transparent_account(&mut client, account).await.unwrap()
+    let PqTransparentSync::Complete(initial_balance) = db
+        .sync_pq_transparent_account(&mut client, account)
+        .await
+        .unwrap()
     else {
         panic!("all ten keys were provisioned")
     };
@@ -303,7 +317,10 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             Destination::from_payment_address(&network(), target, &receivers[step + 1].address())
                 .unwrap()
                 .expect("single PQ transparent receiver");
-        let p2pkh = Destination::Legacy { network: network().network_type(), address: legacy };
+        let p2pkh = Destination::Legacy {
+            network: network().network_type(),
+            address: legacy,
+        };
         let (to, paid) = if step == 0 {
             (&pq, 4_000_000)
         } else {
@@ -334,14 +351,20 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                 &inputs,
                 to,
                 PaymentAmount::Exact(amount(paid)),
-                Some(&Change::Legacy { network: network().network_type(), address: legacy }),
+                Some(&Change::Legacy {
+                    network: network().network_type(),
+                    address: legacy,
+                }),
                 &rule,
             )
             .unwrap();
-            let cancelled = db.reserve_pq_transparent_payment(account, &quote.pczt).unwrap();
+            let cancelled = db
+                .reserve_pq_transparent_payment(account, &quote.pczt)
+                .unwrap();
             assert!(db.cancel_pq_transparent_payment(cancelled).unwrap());
             (
-                db.reserve_pq_transparent_payment(account, &quote.pczt).unwrap(),
+                db.reserve_pq_transparent_payment(account, &quote.pczt)
+                    .unwrap(),
                 quote,
             )
         } else {
@@ -365,13 +388,27 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                     .is_err()
                 );
                 let (max_id, max) = db
-                    .propose_pq_transparent_spend(account, &tip, vec![], to, PaymentAmount::Max, &rule)
+                    .propose_pq_transparent_spend(
+                        account,
+                        &tip,
+                        vec![],
+                        to,
+                        PaymentAmount::Max,
+                        &rule,
+                    )
                     .unwrap();
                 assert_eq!(max.recipient_value, amount(4_000_000 - 53 * marginal));
                 assert_eq!(max.change_value, Zatoshis::ZERO);
                 assert!(
-                    db.propose_pq_transparent_spend(account, &tip, vec![], to, PaymentAmount::Max, &rule)
-                        .is_err()
+                    db.propose_pq_transparent_spend(
+                        account,
+                        &tip,
+                        vec![],
+                        to,
+                        PaymentAmount::Max,
+                        &rule
+                    )
+                    .is_err()
                 );
                 assert!(db.cancel_pq_transparent_payment(max_id).unwrap());
             }
@@ -395,7 +432,10 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             quote.change_value
         }
         .into_u64();
-        assert!(db.reserve_pq_transparent_payment(account, &quote.pczt).is_err());
+        assert!(
+            db.reserve_pq_transparent_payment(account, &quote.pczt)
+                .is_err()
+        );
         let envelope = quote.pczt.serialize();
         let decode = || Pczt::parse(&envelope, &network(), target).unwrap();
         let mut signed = decode();
@@ -406,9 +446,11 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             transactions.as_slice()
         };
         // The firmware host adapter only accepts the public disposable test seed.
-        let device = std::env::var_os("PQ_TRANSPARENT_REGTEST_KEYSTONE_TEST_SIGNER").filter(|_| step == 1);
+        let device =
+            std::env::var_os("PQ_TRANSPARENT_REGTEST_KEYSTONE_TEST_SIGNER").filter(|_| step == 1);
         let scratch = tempfile::tempdir().unwrap();
-        let export = std::env::var_os("PQ_TRANSPARENT_REGTEST_VECTOR_DIR").map(std::path::PathBuf::from);
+        let export =
+            std::env::var_os("PQ_TRANSPARENT_REGTEST_VECTOR_DIR").map(std::path::PathBuf::from);
         if step == 1 && (device.is_some() || export.is_some()) {
             let dir = export.as_deref().unwrap_or(scratch.path());
             let mut raw = vec![];
@@ -518,7 +560,9 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                 .await
                 .is_err()
         );
-        db.sync_pq_transparent_account(&mut client, account).await.unwrap();
+        db.sync_pq_transparent_account(&mut client, account)
+            .await
+            .unwrap();
         if step > 0 {
             let input = &quote.pczt.pq_transparent().inputs()[0];
             let outpoint = params![input.prevout_txid().as_ref(), input.prevout_index()];
@@ -559,11 +603,16 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             .unwrap()
             .extract(funding)
             .unwrap();
-        eprintln!("pay {paid} fee {} PQ transparent output {change}", fee.into_u64());
+        eprintln!(
+            "pay {paid} fee {} PQ transparent output {change}",
+            fee.into_u64()
+        );
         node.mine(&mut client, &tx, recovered, target).await;
         db.update_chain_tip(target).unwrap();
-        let PqTransparentSync::Complete(balance) =
-            db.sync_pq_transparent_account(&mut client, account).await.unwrap()
+        let PqTransparentSync::Complete(balance) = db
+            .sync_pq_transparent_account(&mut client, account)
+            .await
+            .unwrap()
         else {
             panic!("already provisioned")
         };
@@ -715,7 +764,9 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         .unwrap()
         .keygen_public(zip32::AccountId::ZERO, policy, range.clone())
         .unwrap();
-    restored.provision_pq_transparent_keys(account, &mut signer, range).unwrap();
+    restored
+        .provision_pq_transparent_keys(account, &mut signer, range)
+        .unwrap();
     let PqTransparentSync::Complete(before) = restored
         .sync_pq_transparent_account(&mut client, account)
         .await
@@ -724,7 +775,8 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         panic!("requested keys have been provisioned")
     };
     let target = BlockHeight::from_u32(finalized + 1);
-    let late = PqTransparentReceiver::from_provisioned_key(&network(), &extension[0], target).unwrap();
+    let late =
+        PqTransparentReceiver::from_provisioned_key(&network(), &extension[0], target).unwrap();
     for expected in receivers.iter().skip(4).chain(std::iter::once(&late)) {
         let issued = restored.issue_pq_transparent_receiver(account).unwrap();
         assert_eq!(issued, IssuedReceiver::Fresh(expected.address()));
@@ -732,7 +784,9 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
 
     // Fund the first key beyond the initial ten using the ordinary public selector
     // with a legacy input. It exactly pays the new receiver and needs no change.
-    use zcash_client_backend::pq_transparent::payment::{self, Destination, PaymentAmount, SelectedCoin};
+    use zcash_client_backend::pq_transparent::payment::{
+        self, Destination, PaymentAmount, SelectedCoin,
+    };
     let funding = &transactions[1];
     let legacy_coin = SelectedCoin::Legacy {
         public_key: pk,
@@ -787,23 +841,38 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let end = node.height();
     wait_for_index(&mut client, end).await;
     let later = AccountBirthday::from_parts(
-        ChainState::empty((end-1).into(), node.block(end-1).header().hash()), None);
+        ChainState::empty((end - 1).into(), node.block(end - 1).header().hash()),
+        None,
+    );
     let late_file = tempfile::NamedTempFile::new().unwrap();
     let (mut late_wallet, late_account) = open(&late_file, &later);
     let empty = restore_from_seed(&mut late_wallet, &mut client, late_account, &seed).await;
     assert_eq!(empty.value, Zatoshis::ZERO);
-    let id = wallet::get_account_ref(&late_wallet.conn, late_account).unwrap().0;
+    let id = wallet::get_account_ref(&late_wallet.conn, late_account)
+        .unwrap()
+        .0;
     let old = coverage::Scan::begin(&late_wallet.conn, &network(), id, &empty.tip).unwrap();
-    late_wallet.rewind_to_chain_state(birthday.prior_chain_state().clone(), [late_account].into()).unwrap();
+    late_wallet
+        .rewind_to_chain_state(birthday.prior_chain_state().clone(), [late_account].into())
+        .unwrap();
     late_wallet.update_chain_tip(end.into()).unwrap();
-    assert!(old.verify(&late_wallet.conn, &network(), id, &empty.tip).is_err());
-    assert!(matches!(late_wallet.pq_transparent_balance(late_account).unwrap(), PqTransparentBalanceStatus::SyncRequired));
-    let PqTransparentSync::Provision(extra) = late_wallet.sync_pq_transparent_account(&mut client, late_account).await.unwrap() else {
+    assert!(
+        old.verify(&late_wallet.conn, &network(), id, &empty.tip)
+            .is_err()
+    );
+    assert!(matches!(
+        late_wallet.pq_transparent_balance(late_account).unwrap(),
+        PqTransparentBalanceStatus::SyncRequired
+    ));
+    let PqTransparentSync::Provision(extra) = late_wallet
+        .sync_pq_transparent_account(&mut client, late_account)
+        .await
+        .unwrap()
+    else {
         panic!("recovering a settled receipt must search beyond the initial ten keys");
     };
     assert_eq!(extra.start.index(), PQ_KEY_WINDOW);
     let corrected = restore_from_seed(&mut late_wallet, &mut client, late_account, &seed).await;
     assert_eq!(corrected.tip, empty.tip);
     assert_eq!(corrected.value, balance.value);
-
 }
