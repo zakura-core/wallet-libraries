@@ -511,8 +511,10 @@ fn applies_an_external_signature_only_over_its_own_digest() {
     let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
     request.finalize_io().unwrap();
     request.prove(proving_key()).unwrap();
-    let digests = request.ironwood_spend_digests().unwrap();
     let bundle = request.ironwood_parsed().unwrap().unwrap();
+    let digests = (0..bundle.actions().len())
+        .map(|index| request.ironwood_sighash(index).unwrap())
+        .collect::<Vec<_>>();
     let ask = SpendAuthorizingKey::from(&ironwood_key());
     let (index, alpha) = bundle
         .actions()
@@ -536,11 +538,14 @@ fn applies_an_external_signature_only_over_its_own_digest() {
         request.apply_ironwood_signature(index, sign(&other, &mut rng)),
         Err(Error::InvalidSignature)
     ));
-    assert!(
-        request
-            .apply_ironwood_signature(digests.len(), [0; 64])
-            .is_err()
-    );
+    assert!(matches!(
+        request.ironwood_sighash(digests.len()),
+        Err(Error::InvalidIndex)
+    ));
+    assert!(matches!(
+        request.apply_ironwood_signature(digests.len(), [0; 64]),
+        Err(Error::InvalidIndex)
+    ));
 
     request
         .apply_ironwood_signature(index, sign(&digests[index], &mut rng))
@@ -548,6 +553,25 @@ fn applies_an_external_signature_only_over_its_own_digest() {
     let request = request.finalize().unwrap();
     let tx = request.extract(&funding).unwrap();
     assert_ironwood_verifies(&request, &tx);
+}
+
+#[test]
+fn each_ironwood_action_signs_a_digest_of_its_own_position() {
+    let (_, parts) = payment(MIXED);
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    request.finalize_io().unwrap();
+    let actions = request.ironwood_parsed().unwrap().unwrap().actions().len();
+    assert!(actions >= 2, "the payment has a spend and an output");
+    let digests = (0..actions)
+        .map(|index| request.ironwood_sighash(index).unwrap())
+        .collect::<Vec<_>>();
+    let expected = request.ironwood_digests().unwrap().unwrap();
+    assert_eq!(digests, expected.spend_auth());
+    assert!(
+        digests.windows(2).all(|pair| pair[0] != pair[1]),
+        "no two actions share a digest"
+    );
+    assert!(!digests.contains(&expected.binding()));
 }
 
 #[test]

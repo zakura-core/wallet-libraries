@@ -127,14 +127,18 @@ impl Pczt {
         })
     }
 
-    /// The digest that each Ironwood action's spend authorization signature signs, in
-    /// action order, for a signer that holds the key elsewhere. Empty without an
-    /// Ironwood bundle.
-    pub fn ironwood_spend_digests(&self) -> Result<Vec<[u8; 32]>, Error> {
-        Ok(self
-            .ironwood_digests()?
-            .map(|digests| digests.spend_auth().to_vec())
-            .unwrap_or_default())
+    /// The digest that the spend authorization signature of the Ironwood action at
+    /// `index` signs, for a signer that holds the key elsewhere.
+    ///
+    /// Every signature of a v7 transaction signs a digest of its own position (ZIP 248),
+    /// so a v3 request offers no digest shared by all its shielded signatures.
+    ///
+    /// Returns [`Error::InvalidIndex`] if the request has no Ironwood action at `index`,
+    /// including when it has no Ironwood bundle.
+    pub fn ironwood_sighash(&self, index: usize) -> Result<[u8; 32], Error> {
+        self.ironwood_digests()?
+            .and_then(|digests| digests.spend_auth().get(index).copied())
+            .ok_or(Error::InvalidIndex)
     }
 
     /// Signs every unsigned Ironwood spend that `ask` authorizes, each over its own
@@ -162,17 +166,15 @@ impl Pczt {
     }
 
     /// Applies a spend authorization signature made elsewhere to the Ironwood action at
-    /// `index`, after checking it against that action's digest.
+    /// `index`, after checking it against that action's digest,
+    /// [`Pczt::ironwood_sighash`]. Returns [`Error::InvalidIndex`] if there is no such
+    /// action.
     pub fn apply_ironwood_signature(
         &mut self,
         index: usize,
         signature: [u8; 64],
     ) -> Result<(), Error> {
-        let digests = self.ironwood_digests()?.ok_or(Error::InvalidIronwood)?;
-        let digest = *digests
-            .spend_auth()
-            .get(index)
-            .ok_or(Error::InvalidIronwood)?;
+        let digest = self.ironwood_sighash(index)?;
         self.update_ironwood(|bundle| {
             bundle.actions_mut()[index]
                 .apply_signature(digest, redpallas::Signature::from(signature))

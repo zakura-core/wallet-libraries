@@ -58,6 +58,8 @@ pub enum Error {
     Unfinalized,
     /// The Ironwood bundle is malformed, or a role could not act on it.
     InvalidIronwood,
+    /// The request has no Ironwood action at the given position.
+    InvalidIndex,
 }
 
 /// Failure preparing the proposal or signing its Bonsai inputs.

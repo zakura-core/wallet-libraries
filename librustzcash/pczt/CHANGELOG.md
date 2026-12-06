@@ -19,9 +19,11 @@ and this library adheres to Rust's notion of
 - `v3` requests may carry an Ironwood bundle, so a payment can shield Bonsai coins into
   Ironwood, pay a post-quantum address from Ironwood notes, or both. Sapling and Orchard
   bundles are refused. `Pczt::finalize_io`, `Pczt::prove` (with the `prover` feature),
-  `Pczt::sign_ironwood`, `Pczt::ironwood_spend_digests` and
-  `Pczt::apply_ironwood_signature` play the Ironwood roles, each signature over its own
-  digest, and `Pczt::extract` binds the bundle and checks its binding signature.
+  `Pczt::sign_ironwood` and `Pczt::apply_ironwood_signature` play the Ironwood roles,
+  and `Pczt::extract` binds the bundle and checks its binding signature. Each signature
+  signs the digest of its own position, which `Pczt::ironwood_sighash` gives a signer
+  that holds the key elsewhere; a v3 request has no digest shared by all its shielded
+  signatures.
   Parsing an Ironwood bundle needs the `orchard` feature.
 
 ### Changed

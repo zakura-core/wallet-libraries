@@ -311,6 +311,16 @@ fn preserves_device_script_and_finishes_the_other_legacy_input() {
 }
 
 #[test]
+fn a_request_without_ironwood_has_no_ironwood_digest() {
+    let (parts, _, _) = two_input_payment();
+    let request = Pczt::from_parts(parts, 12.into()).unwrap();
+    assert!(matches!(
+        request.ironwood_sighash(0),
+        Err(Error::InvalidIndex)
+    ));
+}
+
+#[test]
 fn nonzero_lock_time_is_refused_from_builder_parts() {
     let (mut parts, _, _) = two_input_payment();
     parts.lock_time = 1;
