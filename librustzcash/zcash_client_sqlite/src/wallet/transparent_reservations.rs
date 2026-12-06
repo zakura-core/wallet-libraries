@@ -13,7 +13,8 @@ use crate::error::{RefusalReason, SqliteClientError};
 
 /// A signed payment can become valid again on a rewind. Keep its outpoints until the
 /// expiry block is beyond the same rewind window used for PQ transparent receipts.
-fn active_reservation() -> String {
+/// Callers bind `:target_height`.
+pub(super) fn active_reservation() -> String {
     format!("p.expiry_height = 0 OR p.expiry_height >= :target_height
         OR (p.signed_tx IS NOT NULL AND p.expiry_height + {PQ_TRANSPARENT_SETTLEMENT_DEPTH} >= :target_height)")
 }
