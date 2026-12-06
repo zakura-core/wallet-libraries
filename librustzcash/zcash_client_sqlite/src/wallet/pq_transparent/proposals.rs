@@ -502,10 +502,16 @@ pub(in crate::wallet) fn check_legacy_conflict<P: Parameters>(
             RefusalReason::CompetingSpend,
         ));
     }
-    let locked: bool = conn.prepare_cached("SELECT EXISTS (
-        SELECT 1 FROM transparent_received_outputs u JOIN transactions t ON t.id_tx = u.transaction_id
-        WHERE t.txid=?1 AND u.output_index=?2 AND u.lock_expiry_height>=?3
-    )")?.query_row(params![outpoint.txid().as_ref(), outpoint.n(), u32::from(target)], |row| row.get(0))?;
+    let mut lock_expiries = conn.prepare_cached(
+        "SELECT u.lock_expiry_height FROM transparent_received_outputs u
+        JOIN transactions t ON t.id_tx = u.transaction_id
+        WHERE t.txid=?1 AND u.output_index=?2",
+    )?;
+    let mut rows = lock_expiries.query(params![outpoint.txid().as_ref(), outpoint.n()])?;
+    let mut locked = false;
+    while let Some(row) = rows.next()? {
+        locked |= wallet::locking::is_locked_at(row.get(0)?, target.into());
+    }
     if locked {
         return Err(wallet::transparent_ledger::refused(
             RefusalReason::CompetingSpend,

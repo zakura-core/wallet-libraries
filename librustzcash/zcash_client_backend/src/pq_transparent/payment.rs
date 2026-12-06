@@ -100,7 +100,7 @@ pub enum Destination {
     },
 }
 
-/// Wallet-owned change. A signer must rederive the supplied Bonsai origin and verify
+/// Wallet-owned change. A signer must rederive the supplied key origin and verify
 /// the output commitment before displaying it as change.
 pub enum Change {
     Legacy {

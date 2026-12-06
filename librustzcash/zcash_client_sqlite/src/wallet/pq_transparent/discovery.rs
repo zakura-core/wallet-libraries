@@ -268,7 +268,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let history = receiver_history_at(
                 &self.params,
                 client,
-                &receiver.into(),
+                &receiver,
                 scan.start,
                 tip.clone(),
                 || check_public_dispatch(self.conn.borrow(), generation).map_err(dispatch_status),
