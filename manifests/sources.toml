@@ -234,7 +234,7 @@ forbidden = [
 # revision on direct dependencies so external applications inherit it too.
 [common_git]
 git = "https://github.com/zakura-core/common.git"
-rev = "d037fc96d8eb20081402f502f44237e29c26a47c"
+rev = "fb532c71df496a549d76db4af8030e5dba5666bf"
 
 # The facade uses separate aliases to keep its optional dependencies and
 # feature defaults independent of the vendored crates.
