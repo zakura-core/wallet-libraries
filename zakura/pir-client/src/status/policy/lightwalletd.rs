@@ -260,7 +260,9 @@ mod tests {
 
     #[test]
     fn unsupported_delta_requires_the_requested_transaction_id() {
-        use zcash_primitives::transaction::v7::{BundleId, Envelope, Header, ValuePoolDelta};
+        use zcash_primitives::transaction::v7::{
+            BundleId, BundleType, BundleVariant, Envelope, Header, ValuePoolDelta,
+        };
 
         let envelope = Envelope::new(
             Header {
@@ -268,7 +270,7 @@ mod tests {
                 expiry_height: 0,
             },
             vec![ValuePoolDelta {
-                bundle: BundleId::NSM,
+                bundle: BundleId::new(BundleType::new(9), BundleVariant::V0),
                 value: (-1).try_into().unwrap(),
             }],
             vec![],

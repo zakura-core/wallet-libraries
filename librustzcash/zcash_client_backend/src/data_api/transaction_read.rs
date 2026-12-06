@@ -19,7 +19,7 @@ pub enum TransactionReadError {
     /// The v7 envelope contains unsupported bundles. Recognized payloads passed decoding.
     /// Rules specific to an unknown consensus branch or bundle remain unverified.
     UnsupportedBundles {
-        /// Unregistered pairs and the inactive ZIP 233 NSM field, once each in increasing order.
+        /// Unregistered type and variant pairs, once each in increasing order.
         bundles: Vec<BundleId>,
         /// ID of the original envelope when every effecting bundle has a known digest.
         txid: Option<TxId>,
@@ -78,7 +78,9 @@ fn unsupported_bundles(bytes: &[u8]) -> Option<TransactionReadError> {
         .map(|delta| delta.bundle)
         .chain(envelope.effect_bundles().iter().map(|b| b.bundle))
         .chain(envelope.auth_bundles().iter().map(|b| b.bundle));
-    let unsupported = ids.filter(|id| !is_supported(*id)).collect::<BTreeSet<_>>();
+    let unsupported = ids
+        .filter(|id| id.registration().is_none())
+        .collect::<BTreeSet<_>>();
     if unsupported.is_empty() {
         return None;
     }
@@ -118,9 +120,9 @@ fn validate_recognized_bundles(envelope: Envelope) -> Option<()> {
     {
         return None;
     }
-    deltas.retain(|d| is_supported(d.bundle));
-    effects.retain(|b| is_supported(b.bundle));
-    auths.retain(|b| is_supported(b.bundle));
+    deltas.retain(|d| d.bundle.registration().is_some());
+    effects.retain(|b| b.bundle.registration().is_some());
+    auths.retain(|b| b.bundle.registration().is_some());
     // Coinbase expiry heights are unbounded even when its variant is unfamiliar. Removing
     // that bundle would otherwise apply the ordinary expiry limit to a coinbase.
     if is_coinbase && !effects.iter().any(|b| b.bundle == BundleId::COINBASE) {
@@ -139,12 +141,6 @@ fn validate_recognized_bundles(envelope: Envelope) -> Option<()> {
         recognized.auth_digest(|_| None).ok()?;
     }
     Some(())
-}
-
-/// Whether this library can interpret a bundle. The ZIP 233 NSM field is registered for v7, but
-/// no network upgrade known to this library activates it, so its transactions cannot be read.
-fn is_supported(id: BundleId) -> bool {
-    id.registration().is_some() && id != BundleId::NSM
 }
 
 #[cfg(test)]
@@ -194,8 +190,9 @@ mod tests {
         let bytes = encode(
             vec![
                 delta(unknown_variant, -2_000),
-                delta(BundleId::FEE, 1_000),
-                delta(unregistered_type, 1_000),
+                delta(BundleId::FEE, -1_000),
+                delta(BundleId::NSM, -1_000),
+                delta(unregistered_type, 4_000),
             ],
             vec![payload(unknown_variant), payload(unregistered_type)],
             vec![payload(unregistered_type)],
@@ -211,19 +208,50 @@ mod tests {
     }
 
     #[test]
-    fn an_nsm_delta_is_reported_as_unsupported() {
+    fn zip233_removal_is_preserved_separately_from_the_miner_fee() {
+        use zcash_protocol::value::{BalanceError, Zatoshis};
+
+        // ZIP 233 removal from Common's independently checked ZIP 248 transaction vectors.
+        let bytes = hex::decode(concat!(
+            "07000080f7ffffff9230e142e8c62d0003000060900f00000000000500e0b1ffffffffffff0600c0bdf0ffff",
+            "ffffff0100007a0244cdcf18462cd975f32d02233acaf533e343ac7a3534aace380fa910326252ca4b000000",
+            "4fea1c3d9d32fc717f347140c19e2a02c37e404e6daefb4558c031649c79f950b905aaa26000000015ffd08a",
+            "0160011200000000001976a914000102030405060708090a0b0c0d0e0f1011121388ac000000000000010000",
+            "a70100095165ac52ac6a6a656301009853ac526352636aac516500536a6551515165536a515153516352006a",
+            "656aac6a536a63516563ac51515253006aac005352ac6553516a5151005363006552ac535352530065525352",
+            "6551636565636352526300000000526552636aac65ac53ac525351636a006a006a6552526a63005163006553",
+            "650000ac006365ac00656a6a656353656a6a63ac53006a51ac6300526a63516a5351006a",
+        )).unwrap();
+        let tx = read_transaction(&bytes, BranchId::Nu8).unwrap();
+        assert_eq!(
+            i64::from(tx.v7_fields().unwrap().value_deltas.nsm),
+            -1_000_000
+        );
+        assert_eq!(
+            tx.fee_paid::<BalanceError, _>(|_| panic!("v7 carries its fee explicitly"))
+                .unwrap(),
+            Some(Zatoshis::const_from_u64(20_000))
+        );
+        assert_eq!(
+            hex::encode(tx.txid().as_ref()),
+            "63ce0febde2737d1e6355376bdd435cae07cda7c3a937c4517345a7825d5ca91"
+        );
+        let mut encoded = vec![];
+        tx.write(&mut encoded).unwrap();
+        assert_eq!(encoded, bytes);
+    }
+
+    #[test]
+    fn an_unknown_bundle_does_not_hide_a_forbidden_monetary_removal_payload() {
+        let unknown = BundleId::new(BundleType::new(9), BundleVariant::V0);
         let bytes = encode(
-            vec![delta(BundleId::FEE, 1_000), delta(BundleId::NSM, -1_000)],
             vec![],
+            vec![payload(BundleId::NSM), payload(unknown)],
             vec![],
         );
-
         assert_eq!(
             read_transaction(&bytes, BranchId::Nu8).err(),
-            Some(TransactionReadError::UnsupportedBundles {
-                bundles: vec![BundleId::NSM],
-                txid: Some(Envelope::read(&bytes[..]).unwrap().txid(|_| None).unwrap()),
-            })
+            Some(TransactionReadError::Malformed)
         );
     }
 
