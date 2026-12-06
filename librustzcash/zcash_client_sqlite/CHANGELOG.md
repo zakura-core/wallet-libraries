@@ -28,10 +28,10 @@ and this library adheres to Rust's notion of
   held for a saved PQ transparent payment. Ordinary transparent spending honors
   these reservations.
 - Addresses with a post-quantum transparent receiver are flagged as such.
-- `WalletDb::propose_bonsai_shielding`, with the `orchard` feature: quotes a
-  payment that moves an account's spendable Bonsai coins into its own Ironwood
-  pool, and reserves those coins like any other Bonsai payment. One payment
-  spends at most `wallet::bonsai::MAX_SHIELDED_COINS` coins, largest first, and
+- `WalletDb::propose_pq_transparent_shielding`, with the `orchard` feature: quotes a
+  payment that moves an account's spendable PQ transparent coins into its own Ironwood
+  pool, and reserves those coins like any other PQ transparent payment. One payment
+  spends at most `wallet::pq_transparent::MAX_SHIELDED_COINS` coins, largest first, and
   leaves out coins that cost more in fee than they hold.
 
 ### Fixed

@@ -1,4 +1,4 @@
-//! Shielding Bonsai coins into the account's Ironwood pool, from the quote through the
+//! Shielding PQ transparent coins into the account's Ironwood pool, from the quote through the
 //! signed transaction the wallet stores.
 
 use super::*;
@@ -58,7 +58,7 @@ fn network() -> LocalNetwork {
     }
 }
 
-/// A legacy coin that pays for the Bonsai coins' funding transaction.
+/// A legacy coin that pays for the PQ transparent coins' funding transaction.
 fn seed_coin(legacy: &TransparentAddress) -> Transaction {
     TransactionData::<Authorized>::from_parts(
         TxVersion::V5,
@@ -81,7 +81,7 @@ fn seed_coin(legacy: &TransparentAddress) -> Transaction {
     .unwrap()
 }
 
-/// A signed transaction that pays one Bonsai coin of each of [`COINS`] to `locks`.
+/// A signed transaction that pays one PQ transparent coin of each of [`COINS`] to `locks`.
 fn fund(locks: &[[u8; 32]]) -> Transaction {
     let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
     let pk = secp256k1::PublicKey::from_secret_key(&key);
@@ -132,7 +132,7 @@ fn fund(locks: &[[u8; 32]]) -> Transaction {
 }
 
 #[test]
-fn shields_bonsai_coins_into_the_accounts_ironwood_pool() {
+fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
     let network = network();
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
@@ -150,9 +150,10 @@ fn shields_bonsai_coins_into_the_accounts_ironwood_pool() {
     let keys = signer
         .keygen_public(zip32::AccountId::ZERO, policy, index(0)..index(10))
         .unwrap();
-    db.provision_bonsai_keys(account, &keys).unwrap();
+    db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
+        .unwrap();
     let lock = |n: usize| {
-        *BonsaiReceiver::from_provisioned_key(&network, &keys[n], 12.into())
+        *PqTransparentReceiver::from_provisioned_key(&network, &keys[n], 12.into())
             .unwrap()
             .commitment()
     };
@@ -164,7 +165,7 @@ fn shields_bonsai_coins_into_the_accounts_ironwood_pool() {
     for (n, value) in COINS.into_iter().enumerate() {
         db.conn
             .execute(
-                "INSERT INTO bonsai_receipts
+                "INSERT INTO pq_transparent_receipts
                     (txid,output_index,account_id,key_index,value_zat,mined_height)
                  VALUES (?1,?2,?3,?4,?5,11)",
                 params![funding.txid().as_ref(), n + 1, account_id, n, value],
@@ -176,21 +177,32 @@ fn shields_bonsai_coins_into_the_accounts_ironwood_pool() {
             height,
             hash: vec![7; 32],
         };
+        let scan = coverage::Scan::begin(&db.conn, &network, account_id, &tip).unwrap();
         db.conn
             .execute(
-                "UPDATE bonsai_keys SET scanned_height=?1,scanned_hash=?2",
-                params![tip.height, &tip.hash],
+                "UPDATE pq_transparent_keys SET scanned_height=?1,scanned_hash=?2,scanned_start=?3",
+                params![tip.height, &tip.hash, u32::from(scan.start)],
             )
             .unwrap();
         tip
     };
+    let incomplete_tip = BlockId {
+        height: 11,
+        hash: vec![7; 32],
+    };
+    assert!(
+        db.propose_pq_transparent_shielding(account, &incomplete_tip, &FeeRule::standard())
+            .is_err()
+    );
     let tip = scanned(&db, 11);
     let rule = FeeRule::standard();
 
     // The quote spends the two large coins whole into one Ironwood output that only the
     // account's internal address receives, and leaves out the coin worth less than its
     // fee.
-    let (id, quote) = db.propose_bonsai_shielding(account, &tip, &rule).unwrap();
+    let (id, quote) = db
+        .propose_pq_transparent_shielding(account, &tip, &rule)
+        .unwrap();
     let ufvk = db
         .get_account(account)
         .unwrap()
@@ -212,9 +224,9 @@ fn shields_bonsai_coins_into_the_accounts_ironwood_pool() {
     // The reserved coins cannot be shielded twice, and the coin left over is not worth
     // shielding on its own.
     assert!(matches!(
-        db.propose_bonsai_shielding(account, &tip, &rule),
+        db.propose_pq_transparent_shielding(account, &tip, &rule),
         Err(SqliteClientError::CorruptedData(message))
-            if message == "no Bonsai coins hold more than their fee to shield"
+            if message == "no PQ transparent coins hold more than their fee to shield"
     ));
 
     // The signer finalizes the Ironwood bundle, proves it, and signs every coin.
@@ -236,7 +248,7 @@ fn shields_bonsai_coins_into_the_accounts_ironwood_pool() {
             Ok::<_, zakura_pq_keys::PqSignerError>(Some(signatures.into_iter().next().unwrap().0))
         })
         .unwrap();
-    db.store_signed_bonsai_payment(id, &signed.serialize(), funding)
+    db.store_signed_pq_transparent_payment(id, &signed.serialize(), funding)
         .unwrap();
 
     // The stored transaction decrypts to the shielded value, as a payment from the account
@@ -244,7 +256,7 @@ fn shields_bonsai_coins_into_the_accounts_ironwood_pool() {
     let raw: Vec<u8> = db
         .conn
         .query_row(
-            "SELECT signed_tx FROM bonsai_proposals WHERE id=?1",
+            "SELECT signed_tx FROM pq_transparent_proposals WHERE id=?1",
             [id],
             |row| row.get(0),
         )
@@ -263,7 +275,9 @@ fn shields_bonsai_coins_into_the_accounts_ironwood_pool() {
     let expiry = u32::from(quote.pczt.expiry_height());
     db.update_chain_tip(expiry.into()).unwrap();
     let tip = scanned(&db, expiry.into());
-    let (_, again) = db.propose_bonsai_shielding(account, &tip, &rule).unwrap();
+    let (_, again) = db
+        .propose_pq_transparent_shielding(account, &tip, &rule)
+        .unwrap();
     assert_eq!(again.pczt.pq_transparent().inputs().len(), SHIELDED);
 
     // With more coins than one shielding takes, it spends the largest and leaves the
@@ -273,7 +287,7 @@ fn shields_bonsai_coins_into_the_accounts_ironwood_pool() {
     for n in 0..extra {
         db.conn
             .execute(
-                "INSERT INTO bonsai_receipts
+                "INSERT INTO pq_transparent_receipts
                     (txid,output_index,account_id,key_index,value_zat,mined_height)
                  VALUES (?1,0,?2,?3,?4,11)",
                 params![
@@ -285,7 +299,9 @@ fn shields_bonsai_coins_into_the_accounts_ironwood_pool() {
             )
             .unwrap();
     }
-    let (_, capped) = db.propose_bonsai_shielding(account, &tip, &rule).unwrap();
+    let (_, capped) = db
+        .propose_pq_transparent_shielding(account, &tip, &rule)
+        .unwrap();
     let mut spent: Vec<u64> = capped
         .pczt
         .pq_transparent()

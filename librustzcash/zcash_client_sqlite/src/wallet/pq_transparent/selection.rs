@@ -1,5 +1,5 @@
 //! Select indexed wallet coins and commit their reservations and fresh change together.
-//! Shielding moves every spendable Bonsai coin into the account's Ironwood pool.
+//! Shielding moves every spendable PQ transparent coin into the account's Ironwood pool.
 use super::{active_target, checked_discovery, invalid, issue_from_history, proposals, store_pool};
 use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
 use rusqlite::{Connection, params};
@@ -8,8 +8,8 @@ use transparent::{bundle::OutPoint, pq::ParameterSet};
 use uuid::Uuid;
 use zakura_pq_keys::{PqIssue, PqKeyPolicy, PqPoolError};
 use zcash_client_backend::{
-    bonsai::{
-        BonsaiReceiver,
+    pq_transparent::{
+        PqTransparentReceiver,
         payment::{
             self, Change, Destination, PaymentAmount, PaymentError, QuotedPayment, SelectedCoin,
         },
@@ -23,9 +23,9 @@ use zcash_protocol::{
 };
 
 impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, R> {
-    /// Selects confirmed Bonsai receipts at the supplied indexed tip. Legacy coins chosen by the
-    /// wallet's transparent selector may also contribute. Any change goes to a fresh Bonsai key.
-    pub fn propose_bonsai_spend(
+    /// Selects confirmed PQ transparent receipts at the supplied indexed tip. Legacy coins chosen by the
+    /// wallet's transparent selector may also contribute. Any change goes to a fresh PQ transparent key.
+    pub fn propose_pq_transparent_spend(
         &mut self,
         account: AccountUuid,
 
@@ -59,7 +59,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
         })
     }
 
-    /// Shields the account's spendable Bonsai coins into its internal Ironwood address, at
+    /// Shields the account's spendable PQ transparent coins into its internal Ironwood address, at
     /// the supplied indexed tip, and reserves them until the payment is sent, cancelled or
     /// expires. The coins are spent whole, so the payment has no change.
     ///
@@ -67,7 +67,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
     /// out any coin that costs more in fee than it holds. Call again once a shielding is
     /// sent to move the rest.
     #[cfg(feature = "orchard")]
-    pub fn propose_bonsai_shielding(
+    pub fn propose_pq_transparent_shielding(
         &mut self,
         account: AccountUuid,
         indexed_tip: &BlockId,
@@ -82,14 +82,15 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 .and_then(|account| account.ufvk().and_then(|ufvk| ufvk.orchard().cloned()))
                 .ok_or_else(|| invalid("the account has no Orchard-protocol viewing key"))?;
             let recipient = Destination::Ironwood {
+                network: db.params.network_type(),
                 address: fvk.address_at(0u32, orchard::keys::Scope::Internal),
                 ovk: Some(fvk.to_ovk(orchard::keys::Scope::Internal)),
             };
-            checked_discovery(conn, id, db.params.network_type(), target, indexed_tip)?;
+            checked_discovery(conn, id, db.params, target, indexed_tip)?;
             proposals::release_expired(conn, target)?;
             let mut coins = spendable_coins(conn, id)?;
             if coins.is_empty() {
-                return Err(invalid("no spendable Bonsai coins to shield"));
+                return Err(invalid("no spendable PQ transparent coins to shield"));
             }
             coins.truncate(MAX_SHIELDED_COINS);
             let quote = |coins: &[SelectedCoin]| {
@@ -120,12 +121,15 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                     }
                     Err(PaymentError::InsufficientFunds) if best.is_some() => break,
                     Err(PaymentError::InsufficientFunds) => {}
-                    Err(error) => return Err(invalid(format!("Bonsai shielding: {error:?}"))),
+                    Err(error) => {
+                        return Err(invalid(format!("PQ transparent shielding: {error:?}")));
+                    }
                 }
                 coins.pop();
             }
-            let quote =
-                best.ok_or_else(|| invalid("no Bonsai coins hold more than their fee to shield"))?;
+            let quote = best.ok_or_else(|| {
+                invalid("no PQ transparent coins hold more than their fee to shield")
+            })?;
             let proposal =
                 proposals::reserve(conn, id, target, &quote.pczt, &quote.pczt.serialize())?;
             Ok((proposal, quote))
@@ -133,21 +137,21 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
     }
 }
 
-/// The most coins one shielding spends. Each Bonsai input carries a large signature, so
+/// The most coins one shielding spends. Each PQ transparent input carries a large signature, so
 /// this keeps a shielding well inside a block and within what a hardware signer handles
 /// in one session.
 #[cfg(feature = "orchard")]
 pub const MAX_SHIELDED_COINS: usize = 20;
 
-/// The Bonsai coins the account can spend: confirmed receipts that no payment spent or
+/// The PQ transparent coins the account can spend: confirmed receipts that no payment spent or
 /// reserved, largest first.
 const SPENDABLE_RECEIPTS: &str = "SELECT r.txid,r.output_index,r.value_zat,k.public_key,k.commitment,k.key_index
-    FROM bonsai_receipts r JOIN bonsai_keys k USING (account_id,key_index)
+    FROM pq_transparent_receipts r JOIN pq_transparent_keys k USING (account_id,key_index)
     WHERE r.account_id=?1 AND r.spent_by IS NULL AND NOT EXISTS (
-        SELECT 1 FROM bonsai_reserved_inputs i WHERE i.txid=r.txid AND i.output_index=r.output_index)
+        SELECT 1 FROM pq_transparent_reserved_inputs i WHERE i.txid=r.txid AND i.output_index=r.output_index)
     ORDER BY r.value_zat DESC,r.txid,r.output_index";
 
-/// The signing-key origin of the account's Bonsai key at an index.
+/// The signing-key origin of the account's PQ transparent key at an index.
 fn key_origin(conn: &Connection, id: i64) -> Result<impl Fn(u32) -> KeyOrigin, SqliteClientError> {
     let (fingerprint, account): ([u8; 32], u32) = conn.query_row(
         "SELECT hd_seed_fingerprint, hd_account_index FROM accounts WHERE id = ?1",
@@ -173,7 +177,7 @@ fn receipt_coin(
 ) -> Result<SelectedCoin, SqliteClientError> {
     let value = Zatoshis::from_nonnegative_i64(row.get(2)?)
         .map_err(|_| invalid("invalid indexed coin value"))?;
-    Ok(SelectedCoin::Bonsai {
+    Ok(SelectedCoin::PqTransparent {
         outpoint: OutPoint::new(row.get(0)?, row.get(1)?),
         public_key: row.get(3)?,
         coin: PqTxOut::new(value, ParameterSet::Bonsai, row.get(4)?),
@@ -181,7 +185,7 @@ fn receipt_coin(
     })
 }
 
-/// Every spendable Bonsai coin of the account, largest first.
+/// Every spendable PQ transparent coin of the account, largest first.
 #[cfg(feature = "orchard")]
 fn spendable_coins(conn: &Connection, id: i64) -> Result<Vec<SelectedCoin>, SqliteClientError> {
     let origin = key_origin(conn, id)?;
@@ -207,7 +211,7 @@ fn select_and_reserve<P: Parameters + Clone>(
     amount: PaymentAmount,
     rule: &FeeRule,
 ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
-    let mut pool = checked_discovery(conn, id, params.network_type(), target, indexed_tip)?;
+    let mut pool = checked_discovery(conn, id, params, target, indexed_tip)?;
     let origin = key_origin(conn, id)?;
     proposals::release_expired(conn, target)?;
     let mut coins = conn.prepare_cached(SPENDABLE_RECEIPTS)?;
@@ -216,12 +220,16 @@ fn select_and_reserve<P: Parameters + Clone>(
     let change = match issue_from_history(conn, id, &mut pool)? {
         Ok(PqIssue::Fresh(index)) => {
             let commitment = conn.query_row(
-                "SELECT commitment FROM bonsai_keys WHERE account_id=?1 AND key_index=?2",
+                "SELECT commitment FROM pq_transparent_keys WHERE account_id=?1 AND key_index=?2",
                 params![id, index.index()],
                 |row| row.get(0),
             )?;
-            Some(Change::Bonsai {
-                receiver: BonsaiReceiver::from_commitment(params.network_type(), commitment),
+            Some(Change::PqTransparent {
+                receiver: PqTransparentReceiver::from_commitment(
+                    params.network_type(),
+                    zcash_address::unified::PqScheme::Bonsai,
+                    commitment,
+                ),
                 origin: origin(index.index()),
             })
         }
@@ -241,9 +249,9 @@ fn select_and_reserve<P: Parameters + Clone>(
         )
     };
     // Quote the caller's legacy inputs first. A legacy-only payment to a legacy
-    // recipient belongs to the ordinary selector unless a Bonsai output is created.
+    // recipient belongs to the ordinary selector unless a PQ transparent output is created.
     let mut needs_change = false;
-    let mut best = if !inputs.is_empty() && matches!(recipient, Destination::Bonsai(_)) {
+    let mut best = if !inputs.is_empty() && matches!(recipient, Destination::PqTransparent(_)) {
         match quote(inputs) {
             Ok(proposal) => Some(proposal),
             Err(PaymentError::InsufficientFunds) => None,
@@ -251,7 +259,7 @@ fn select_and_reserve<P: Parameters + Clone>(
                 needs_change = true;
                 None
             }
-            Err(error) => return Err(invalid(format!("Bonsai payment: {error:?}"))),
+            Err(error) => return Err(invalid(format!("PQ transparent payment: {error:?}"))),
         }
     } else {
         None
@@ -283,7 +291,7 @@ fn select_and_reserve<P: Parameters + Clone>(
                 inputs.pop();
                 needs_change = true;
             }
-            Err(error) => return Err(invalid(format!("Bonsai payment: {error:?}"))),
+            Err(error) => return Err(invalid(format!("PQ transparent payment: {error:?}"))),
         }
     }
     if best.is_none() && needs_change && try_combinations {
@@ -292,9 +300,9 @@ fn select_and_reserve<P: Parameters + Clone>(
     }
     let quote = best.ok_or_else(|| {
         invalid(if needs_change {
-            "fresh Bonsai change key unavailable"
+            "fresh PQ transparent change key unavailable"
         } else {
-            "insufficient spendable Bonsai funds"
+            "insufficient spendable PQ transparent funds"
         })
     })?;
     if quote.change_value.is_positive() {
@@ -319,7 +327,7 @@ fn exact_combinations(
         loop {
             if remaining == 0 {
                 return Err(invalid(
-                    "exact Bonsai coin selection reached its search limit",
+                    "exact PQ transparent coin selection reached its search limit",
                 ));
             }
             remaining -= 1;
@@ -328,7 +336,7 @@ fn exact_combinations(
             match quote(inputs) {
                 Ok(payment) => return Ok(Some(payment)),
                 Err(PaymentError::InsufficientFunds | PaymentError::ChangeUnavailable) => {}
-                Err(error) => return Err(invalid(format!("Bonsai payment: {error:?}"))),
+                Err(error) => return Err(invalid(format!("PQ transparent payment: {error:?}"))),
             }
             // Advance to the next combination of this length in lexicographic order.
             let Some(i) = (0..count).rfind(|&i| positions[i] < candidates.len() - count + i) else {
