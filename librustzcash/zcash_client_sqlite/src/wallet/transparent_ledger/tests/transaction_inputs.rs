@@ -42,6 +42,139 @@ fn target(st: &State) -> TargetHeight {
 }
 
 #[test]
+fn ordinary_transparent_writes_respect_a_pq_payment_reservation() {
+    use crate::wallet::pq_transparent::proposals::check_legacy_conflict;
+    use zcash_client_backend::{
+        data_api::{
+            OutputLockStore, SentTransaction, WalletWrite,
+            transparent_ledger::TransparentLedgerMode,
+        },
+        wallet::{LockOwner, OutputRef},
+    };
+    use zcash_protocol::PoolType;
+    let (mut st, _, outpoint) = funded_wallet();
+    let account = st.test_account().unwrap().id();
+    let target = target(&st);
+    st.wallet_mut()
+        .db_mut()
+        .set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    let conn = conn(&st);
+    let account_id = crate::wallet::get_account_ref(conn, account).unwrap().0;
+    let id = uuid::Uuid::new_v4();
+    conn.execute(
+        "INSERT INTO pq_transparent_proposals (id,account_id,expiry_height,envelope)
+        VALUES (?1,?2,?3,X'00')",
+        rusqlite::params![id, account_id, u32::from(target)],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE transparent_received_outputs SET lock_expiry_height=?3, lock_owner=?4
+        WHERE output_index=?2 AND transaction_id=(SELECT id_tx FROM transactions WHERE txid=?1)",
+        rusqlite::params![
+            outpoint.txid().as_ref(),
+            outpoint.n(),
+            u32::from(target),
+            crate::wallet::pq_transparent::proposals::lock_owner(id).as_bytes()
+        ],
+    )
+    .unwrap();
+    let output = OutputRef::new(*outpoint.txid(), PoolType::TRANSPARENT, outpoint.n());
+    let owner = LockOwner::new([1; 32]);
+    assert!(
+        st.wallet_mut()
+            .db_mut()
+            .lock_outputs(&[output], owner, target.into())
+            .is_err()
+    );
+    let tx = transaction(vec![outpoint.clone()], 0);
+    assert!(
+        st.wallet()
+            .db()
+            .get_unspent_transparent_output(&outpoint, target)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        st.wallet()
+            .db()
+            .check_transparent_transaction_inputs(&tx, &[], target)
+            .is_err()
+    );
+    let sent = SentTransaction::new(
+        &tx,
+        time::OffsetDateTime::UNIX_EPOCH,
+        target,
+        account,
+        &[],
+        Zatoshis::ZERO,
+        std::slice::from_ref(&outpoint),
+    );
+    assert!(matches!(
+        st.wallet_mut().store_transactions_to_be_sent(&[sent]),
+        Err(SqliteClientError::TransparentAuthorityUnavailable(
+            AuthorityRefusal::Refused(RefusalReason::CompetingSpend)
+        ))
+    ));
+    assert!(
+        st.wallet_mut()
+            .db_mut()
+            .cancel_pq_transparent_payment(id)
+            .unwrap()
+    );
+    st.wallet_mut()
+        .db_mut()
+        .lock_outputs(&[output], owner, target.into())
+        .unwrap();
+    assert!(
+        check_legacy_conflict(
+            self::conn(&st),
+            st.network(),
+            &outpoint,
+            target.into(),
+            None,
+            None
+        )
+        .is_err()
+    );
+    st.wallet_mut()
+        .db_mut()
+        .unlock_output(&output, owner)
+        .unwrap();
+    check_legacy_conflict(
+        self::conn(&st),
+        st.network(),
+        &outpoint,
+        target.into(),
+        None,
+        None,
+    )
+    .unwrap();
+    let sent = SentTransaction::new(
+        &tx,
+        time::OffsetDateTime::UNIX_EPOCH,
+        target,
+        account,
+        &[],
+        Zatoshis::ZERO,
+        std::slice::from_ref(&outpoint),
+    );
+    st.wallet_mut()
+        .store_transactions_to_be_sent(&[sent])
+        .unwrap();
+    assert!(
+        check_legacy_conflict(
+            self::conn(&st),
+            st.network(),
+            &outpoint,
+            target.into(),
+            None,
+            None
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn retry_authorization_requires_exact_bytes_and_excludes_only_own_spend() {
     let (mut st, _, outpoint) = funded_wallet();
     let tx = transaction(vec![outpoint.clone()], 0);

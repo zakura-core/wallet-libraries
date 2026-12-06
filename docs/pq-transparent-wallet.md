@@ -73,10 +73,43 @@ flowchart LR
 | --- | --- | --- |
 | Signer | `zakura/pq-keys/src/signer.rs` (`PqSigner`, `SeedPqSigner`); Keystone firmware for hardware | The seed and every secret. Returns public keys for a range of indices, and signatures for a list of requests. Keeps no state, including no signature count. |
 | Key layer | `zakura/pq-keys` (`derive_pq_key_material`, `PqKeyPolicy`, `PqPoolState`) | The derivation path, the key policy (scheme, profile, derivation version, window), and the rule for which index to hand out next. No I/O. |
-| Wallet store | `librustzcash/zcash_client_sqlite/src/wallet/pq_transparent*` | Public keys and their commitments, the pool state per account, payments seen on chain, spendable coins, coins reserved by an unsigned payment, and saved signing requests. |
+| Wallet store | `librustzcash/zcash_client_sqlite/src/wallet/pq_transparent*` | Public keys and their commitments, the pool state per account, payments seen on chain, spendable coins, and saved signing requests. Coins a payment holds are locked with the wallet's ordinary output locks (see Storage below). |
 | Discovery | `librustzcash/zcash_client_backend/src/pq_transparent/history.rs` | Asking the indexer (lightwalletd or ztreamer with PQ support) for the full history of each watched address, and checking it is consistent at one block. |
 | Payment builder | `librustzcash/zcash_client_backend/src/pq_transparent/payment.rs`, `librustzcash/pczt/src/v3` | The fee quote, change, and the signing request (a PCZT version 3 with a PQ section) that a software or hardware signer can sign. |
 | Common | Common 7.0.0-alpha.2 on crates.io | The output and address encodings, the signature digest and signing context, the transaction builder. This is zcash/zips#1518 territory. |
+
+## Storage: what is PQ-specific and what is shared
+
+The wallet keeps PQ transparent data in its own `pq_transparent_*` tables. Only part of
+that separation is needed.
+
+Specific to PQ, and staying separate:
+
+- **Keys and the key pool** (`pq_transparent_keys`, `pq_transparent_key_pools`). A PQ key
+  cannot be derived from a viewing key: the signer hands over each public key, and the
+  window rules above have no legacy counterpart.
+- **Discovery coverage**, the block each key has been searched through. A balance is
+  reported only once every key is covered through the same block, which legacy
+  transparent discovery does not track.
+
+Shared with the rest of the wallet:
+
+- **Holding coins for a payment.** A payment waiting for its signature locks its coins
+  with the lock columns every other spend uses (`lock_owner`, `lock_expiry_height`), for
+  its PQ coins and its legacy coins alike, until the payment expires or is cancelled.
+  The lock owner is derived from the payment's id, so cancelling releases exactly its
+  coins, and ordinary transparent spends skip them through their usual lock check. The
+  signing request and its signed bytes stay in `pq_transparent_proposals`.
+
+Planned, not done yet:
+
+- Received PQ coins move into `transparent_received_outputs`, and their transactions
+  into `transactions`, marked as PQ. That replaces `pq_transparent_receipts` and
+  `pq_transparent_transactions`, which today keep one copy of a transaction per key.
+- Coin selection and balances then go through the wallet's ordinary transparent paths,
+  which today refuse PQ-only receivers.
+- `pq_transparent_receipts` and `pq_transparent_transactions` shipped in
+  zakura-client-sqlite 0.2.0-alpha.1, so this move needs a migration.
 
 ## Key lifecycle
 

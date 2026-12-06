@@ -2298,7 +2298,7 @@ pub(super) const TABLE_PQ_TRANSPARENT_RECEIPTS: &str = "CREATE TABLE pq_transpar
     key_index INTEGER NOT NULL,
     value_zat INTEGER NOT NULL CHECK(value_zat >= 0),
     mined_height INTEGER NOT NULL,
-    spent_by BLOB CHECK(length(spent_by) = 32),
+    spent_by BLOB CHECK(length(spent_by) = 32), lock_expiry_height INTEGER, lock_owner BLOB,
     PRIMARY KEY(txid, output_index),
     FOREIGN KEY(account_id, key_index) REFERENCES pq_transparent_keys(account_id, key_index) ON DELETE CASCADE
 )";
@@ -2311,4 +2311,12 @@ pub(super) const TABLE_PQ_TRANSPARENT_TRANSACTIONS: &str = "CREATE TABLE pq_tran
     raw BLOB NOT NULL,
     PRIMARY KEY(account_id, key_index, txid),
     FOREIGN KEY(account_id, key_index) REFERENCES pq_transparent_keys(account_id, key_index) ON DELETE CASCADE
+)";
+
+pub(super) const TABLE_PQ_TRANSPARENT_PROPOSALS: &str = "CREATE TABLE pq_transparent_proposals (
+    id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    expiry_height INTEGER NOT NULL CHECK(expiry_height BETWEEN 0 AND 4294967295),
+    envelope BLOB NOT NULL,
+    signed_tx BLOB
 )";

@@ -88,6 +88,14 @@ pub(crate) fn lock_outputs(
 
     let mut rows_updated = 0;
     for output in outputs {
+        if output.pool() == PoolType::TRANSPARENT {
+            let point =
+                transparent::bundle::OutPoint::new(*output.txid().as_ref(), output.output_index());
+            let target = BlockHeight::from_u32(chain_tip.map_or(0, |tip| tip.saturating_add(1)));
+            if !super::pq_transparent::output_is_unreserved(conn, &point, target)? {
+                return Err(crate::error::LockError::LockFailure(*output));
+            }
+        }
         let (table, index_col) = received_outputs_table(output.pool());
         let updated = conn
             .execute(

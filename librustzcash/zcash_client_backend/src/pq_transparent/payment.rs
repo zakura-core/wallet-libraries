@@ -21,6 +21,7 @@ use zcash_protocol::{
 use super::{PqTransparentReceiver, check_activation};
 
 /// A wallet-selected outpoint together with its spent coin and expected signing key.
+#[derive(Clone)]
 pub enum SelectedCoin {
     Legacy {
         outpoint: OutPoint,

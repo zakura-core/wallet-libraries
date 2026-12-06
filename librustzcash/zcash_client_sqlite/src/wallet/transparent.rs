@@ -1557,6 +1557,7 @@ pub(crate) fn get_wallet_transparent_output(
     // rewind or spent in a transaction that has not been observed by this wallet. There isn't a
     // way to detect the circumstance related to anchor invalidation at present, but it should be
     // vanishingly rare as the vast majority of rewinds are of a single block.
+    let available = super::pq_transparent::unreserved_output("t.txid", "u.output_index");
     let spendable = input_conditions(nu7_activation_height)
         .map(|(_, condition)| format!("({condition})"))
         .join(" AND ");
@@ -1572,7 +1573,7 @@ pub(crate) fn get_wallet_transparent_output(
          JOIN addresses ON addresses.id = u.address_id
          WHERE t.txid = :txid
          AND u.output_index = :output_index
-         AND (:allow_unspendable OR ({spendable}))
+         AND (:allow_unspendable OR ({spendable} AND {available}))
          AND ({INPUT_AUTHORITY_CONDITION}) -- the transparent authority admits the output",
     ))?;
 
@@ -1600,36 +1601,6 @@ pub(crate) fn get_wallet_transparent_output(
         .transpose();
 
     result
-}
-
-/// Checks both linked wallet spends and spends recorded before a receive was discovered.
-pub(crate) fn has_competing_transparent_spend(
-    nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,
-    conn: &rusqlite::Connection,
-    outpoint: &OutPoint,
-    target: TargetHeight,
-    retry_txid: Option<TxId>,
-) -> Result<bool, SqliteClientError> {
-    let retry_bytes = retry_txid.map(|id| *id.as_ref());
-    Ok(conn.query_row(
-        &format!(
-            "SELECT EXISTS(
-                SELECT 1 FROM transactions stx WHERE stx.id_tx IN (
-                    SELECT s.transaction_id FROM transparent_received_output_spends s
-                    JOIN transparent_received_outputs o ON o.id = s.transparent_received_output_id
-                    JOIN transactions parent ON parent.id_tx = o.transaction_id
-                    WHERE parent.txid = :prevout_txid AND o.output_index = :output_index
-                    UNION
-                    SELECT spending_transaction_id FROM transparent_spend_map
-                    WHERE prevout_txid = :prevout_txid AND prevout_output_index = :output_index
-                ) AND ({}) AND (:retry_txid IS NULL OR stx.txid != :retry_txid)
-            )",
-            tx_unexpired_condition_at(nu7_activation_height, "stx")
-        ),
-        named_params![":prevout_txid": outpoint.txid().as_ref(), ":output_index": outpoint.n(),
-            ":target_height": u32::from(target), ":retry_txid": retry_bytes],
-        |row| row.get(0),
-    )?)
 }
 
 /// Where a wallet output stands as an input to a transaction targeting a given height, before
@@ -1742,6 +1713,7 @@ fn spendable_transparent_outputs_query(
     lock_eligible_sql: &str,
     order_by_sql: &str,
 ) -> String {
+    let available = super::pq_transparent::unreserved_output("t.txid", "u.output_index");
     format!(
         "SELECT t.txid, u.output_index, u.script,
                 u.value_zat, addresses.key_scope,
@@ -1754,6 +1726,7 @@ fn spendable_transparent_outputs_query(
          JOIN accounts ON accounts.id = u.account_id
          JOIN addresses ON addresses.id = u.address_id
          WHERE {address_predicate_sql}
+         AND {available}
          AND u.value_zat > :min_value
          AND ({}) -- the transaction is mined or unexpired with minconf 0
          AND u.id NOT IN ({}) -- and the output is unspent

@@ -3,8 +3,9 @@ use super::*;
 use std::ops::Range;
 use tonic::{Status, transport::Channel};
 use zakura_pq_keys::PqKeyOrigin;
+use zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode;
 use zcash_client_backend::{
-    pq_transparent::history::receiver_history,
+    pq_transparent::history::receiver_history_with_dispatch_check,
     proto::service::{BlockId, ChainSpec, compact_tx_streamer_client::CompactTxStreamerClient},
 };
 use zcash_protocol::value::Zatoshis;
@@ -76,10 +77,38 @@ pub(super) fn finish_discovery<P: Parameters>(
     }
 }
 
+/// Refuses, before any request, unless the handle's transparent ledger mode keeps public
+/// discovery. An unset mode fails closed, as legacy transparent discovery does.
+pub(super) fn require_public_discovery(
+    conn: &Connection,
+    configured: Option<TransparentLedgerMode>,
+) -> Result<u64, Status> {
+    let policy = wallet::transparent_ledger::applied_transparent_policy(conn, configured)
+        .map_err(|e| Status::failed_precondition(e.to_string()))?;
+    if configured.is_some_and(TransparentLedgerMode::retains_public_authority)
+        && policy.mode.retains_public_authority()
+    {
+        Ok(policy.generation)
+    } else {
+        Err(Status::failed_precondition(
+            "private retrieval is required, so PQ transparent addresses are not sent to lightwalletd",
+        ))
+    }
+}
+
+pub(super) fn check_public_dispatch(conn: &Connection, generation: u64) -> Result<(), Status> {
+    wallet::transparent_ledger::check_transparent_policy_generation(conn, generation)
+        .map_err(|e| Status::failed_precondition(e.to_string()))
+}
+
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Queries the configured service for full receiver histories, committing each key's
     /// results and checkpoint atomically. Disconnects resume at the first unfinished key.
     /// An unpaid window must also be provisioned and checked to complete seed recovery.
+    ///
+    /// This sends every provisioned PQ transparent address to the service, so it runs only
+    /// when the handle's transparent ledger mode keeps public discovery: it refuses before
+    /// any request when the mode is unset or when private retrieval is required.
     pub async fn sync_pq_transparent_account(
         &mut self,
         client: &mut CompactTxStreamerClient<Channel>,
@@ -87,6 +116,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     ) -> Result<PqTransparentSync, Status> {
         let wallet_error = |e: SqliteClientError| Status::failed_precondition(e.to_string());
         let conn = self.conn.borrow_mut();
+        let generation = require_public_discovery(conn, self.transparent_ledger_mode)?;
         let target = active_target(conn, &self.params).map_err(wallet_error)?;
         let id = wallet::get_account_ref(conn, account)
             .map_err(wallet_error)?
@@ -161,8 +191,14 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             };
             let receiver = PqTransparentReceiver::from_provisioned_key(&self.params, &key, target)
                 .map_err(|_| Status::data_loss("invalid provisioned key"))?;
-            let history =
-                receiver_history(&self.params, client, &receiver.into(), scan.start).await?;
+            let history = receiver_history_with_dispatch_check(
+                &self.params,
+                client,
+                &receiver.into(),
+                scan.start,
+                || check_public_dispatch(self.conn.borrow(), generation),
+            )
+            .await?;
             if history.tip != tip {
                 return Err(Status::aborted("chain changed during address discovery"));
             }
@@ -170,7 +206,17 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 let conn=db.conn.0;
                 scan.verify(conn,db.params,id,&tip)?;
                 let mut pool = load_pool(conn,id,db.params.network_type())?;
-                conn.execute("DELETE FROM pq_transparent_receipts WHERE account_id=?1 AND key_index=?2",params![id,idx])?;
+                // Rewrite this key's coins in place so a payment's locks on them survive a rescan;
+                // only coins the history no longer shows are removed.
+                let stale: Vec<([u8;32],u32)> = conn.prepare("SELECT txid,output_index FROM pq_transparent_receipts WHERE account_id=?1 AND key_index=?2")?
+                    .query_map(params![id,idx], |r| Ok((r.get(0)?,r.get(1)?)))?
+                    .collect::<Result<Vec<_>,_>>()?
+                    .into_iter()
+                    .filter(|(txid,n)| !history.received.keys().any(|p| p.hash()==txid && p.n()==*n))
+                    .collect();
+                for (txid,n) in stale {
+                    conn.execute("DELETE FROM pq_transparent_receipts WHERE txid=?1 AND output_index=?2",params![txid,n])?;
+                }
                 conn.execute("DELETE FROM pq_transparent_transactions WHERE account_id=?1 AND key_index=?2",params![id,idx])?;
                 for (txid,(height,tx)) in &history.transactions {
                     let mut raw=vec![];
@@ -179,7 +225,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 }
                 for (point,coin) in &history.received {
                     let height = history.transactions.get(point.txid()).ok_or_else(|| invalid("missing indexed funding transaction"))?.0;
-                    conn.execute("INSERT INTO pq_transparent_receipts(txid,output_index,account_id,key_index,value_zat,mined_height,spent_by) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    conn.execute("INSERT INTO pq_transparent_receipts(txid,output_index,account_id,key_index,value_zat,mined_height,spent_by) VALUES (?1,?2,?3,?4,?5,?6,?7)
+                        ON CONFLICT(txid,output_index) DO UPDATE SET account_id=excluded.account_id,key_index=excluded.key_index,
+                        value_zat=excluded.value_zat,mined_height=excluded.mined_height,spent_by=excluded.spent_by",
                         params![point.hash(),point.n(),id,idx,coin.value().into_u64(),u32::from(height),history.spent.get(point).map(|v|v.as_ref())])?;
                     pool.record_received(index);
                     if super::receipt_is_final(tip.height, height) { pool.record_settled(index); }

@@ -21,7 +21,15 @@ and this library adheres to Rust's notion of
 - Restored and pre-existing accounts complete PQ transparent discovery before issuing their first receive address. Apps that have just generated a seed can call `WalletDb::create_account_from_new_seed` to issue provisioned keys offline for its first account. Ordinary account creation requires discovery even with no recovery height.
 - Key provisioning checks the seed identity returned by the signer session.
 - Balance reads return a complete block and amount, or `SyncRequired` when any receiver lacks coverage from the account birthday or activation.
-- Four `pq_transparent_*` tables, created by one new migration for every wallet.
+- The wallet selects confirmed, mature coins for a PQ transparent payment and sends
+  change to a fresh key from the receiving sequence. Unsigned payments can be
+  cancelled. Signed payments keep their coins until expiry is beyond the rewind window.
+- Five `pq_transparent_*` tables, created by two new migrations for every wallet. A PQ
+  transparent payment holds its PQ and legacy coins with the wallet's ordinary output
+  locks, so ordinary transparent spends skip them through their usual lock check, and
+  ordinary and PQ transparent payments reject each other's held inputs. Receiver
+  discovery and broadcast funding lookups recheck public authority before sending
+  wallet data.
 - Addresses with a post-quantum transparent receiver are flagged as such.
 
 ### Fixed

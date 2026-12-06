@@ -107,6 +107,18 @@ pub async fn receiver_history<P: Parameters>(
     receiver: &PqReceiver,
     birthday: BlockHeight,
 ) -> Result<IndexedHistory, Status> {
+    receiver_history_with_dispatch_check(params, client, receiver, birthday, || Ok(())).await
+}
+
+/// Like [`receiver_history`], but checks authorization immediately before sending the receiver.
+/// The caller must also cancel and join outstanding work when revoking that authorization.
+pub async fn receiver_history_with_dispatch_check<P: Parameters>(
+    params: &P,
+    client: &mut CompactTxStreamerClient<Channel>,
+    receiver: &PqReceiver,
+    birthday: BlockHeight,
+    check_dispatch: impl FnOnce() -> Result<(), Status>,
+) -> Result<IndexedHistory, Status> {
     let activation = params
         .activation_height(NetworkUpgrade::Nu8)
         .ok_or_else(|| Status::failed_precondition("NU8 has no activation height"))?;
@@ -139,6 +151,7 @@ pub async fn receiver_history<P: Parameters>(
             "index has not reached the wallet birthday",
         ));
     }
+    check_dispatch()?;
     let mut stream = client
         .get_pq_receiver_history(history_request(receiver, start, &tip))
         .await?

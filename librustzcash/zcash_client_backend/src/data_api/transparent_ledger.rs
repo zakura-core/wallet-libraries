@@ -289,7 +289,8 @@ pub trait TransparentLedgerWrite: TransparentLedgerRead {
     /// `PrivateRequired` policy via a weaker handle configuration.
     ///
     /// Before applying [`TransparentLedgerMode::PrivateRequired`], callers must cancel and join
-    /// every outstanding public transparent-discovery operation. A generation check immediately
+    /// every outstanding public transparent-discovery operation, including funding lookups
+    /// for PQ transparent broadcast preparation. A generation check immediately
     /// before dispatch prevents new public work from starting after a concurrent transition, but
     /// it cannot recall a network request that has already begun. Arbitrary older readers that do
     /// not implement this contract are not supported rollback targets.

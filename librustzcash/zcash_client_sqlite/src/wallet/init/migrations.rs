@@ -48,6 +48,7 @@ mod orchard_note_version;
 mod orchard_received_notes;
 mod orchard_shardtree;
 mod pq_transparent_keys;
+mod pq_transparent_payments;
 mod received_notes_nullable_nf;
 mod receiving_key_scopes;
 mod sapling_memo_consistency;
@@ -174,6 +175,7 @@ pub mod ids {
         orchard_received_notes::MIGRATION_ID as ORCHARD_RECEIVED_NOTES,
         orchard_shardtree::MIGRATION_ID as ORCHARD_SHARDTREE,
         pq_transparent_keys::MIGRATION_ID as PQ_TRANSPARENT_KEYS,
+        pq_transparent_payments::MIGRATION_ID as PQ_TRANSPARENT_PAYMENTS,
         received_notes_nullable_nf::MIGRATION_ID as RECEIVED_NOTES_NULLABLE_NF,
         receiving_key_scopes::MIGRATION_ID as RECEIVING_KEY_SCOPES,
         sapling_memo_consistency::MIGRATION_ID as SAPLING_MEMO_CONSISTENCY,
@@ -430,6 +432,7 @@ pub(super) fn all_migrations<
         Box::new(transactions_mined_height_index::Migration),
         Box::new(addresses_account_scope_child_index::Migration),
         Box::new(pq_transparent_keys::Migration),
+        Box::new(pq_transparent_payments::Migration),
         Box::new(orchard_ironwood_migration_tables::Migration),
         Box::new(tree_retained_checkpoints::Migration),
         Box::new(note_locking::Migration),
@@ -727,7 +730,7 @@ pub(crate) fn forget_txid_enhancement(conn: &rusqlite::Connection) {
 }
 
 /// Leaf migrations as of the current repository state.
-pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_keys::MIGRATION_ID];
+pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_payments::MIGRATION_ID];
 
 pub(super) fn verify_network_compatibility<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
@@ -838,6 +841,7 @@ pub(crate) mod tests {
             ids::ADDRESSES_ACCOUNT_SCOPE_CHILD_INDEX,
             ids::ADDRESSES_TABLE,
             ids::PQ_TRANSPARENT_KEYS,
+            ids::PQ_TRANSPARENT_PAYMENTS,
             ids::DROP_ZIP318_POOL_MIGRATION,
             ids::ENSURE_DEFAULT_TRANSPARENT_ADDRESS,
             ids::ENSURE_ORCHARD_UA_RECEIVER,

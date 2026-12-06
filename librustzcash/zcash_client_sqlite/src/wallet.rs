@@ -3739,6 +3739,13 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
     #[cfg(feature = "transparent-inputs")] gap_limits: &GapLimits,
     sent_tx: &SentTransaction<AccountUuid>,
 ) -> Result<(), SqliteClientError> {
+    if let Some(bundle) = sent_tx.tx().transparent_bundle() {
+        let target: BlockHeight = sent_tx.target_height().into();
+        let target = chain_tip_height(conn)?.map_or(target, |tip| target.min(tip + 1));
+        for input in &bundle.vin {
+            pq_transparent::require_unreserved(conn, input.prevout(), target)?;
+        }
+    }
     let tx_ref = put_tx_data(
         conn,
         sent_tx.tx(),

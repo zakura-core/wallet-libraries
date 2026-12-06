@@ -249,6 +249,7 @@ mod tests {
         for table in [
             "pq_transparent_key_pools",
             "pq_transparent_keys",
+            "pq_transparent_proposals",
             "pq_transparent_receipts",
             "pq_transparent_transactions",
             "ironwood_journal_coverage",
