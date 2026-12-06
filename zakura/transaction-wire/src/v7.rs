@@ -209,15 +209,35 @@ fn sighash(r: &mut Reader<'_>) -> Result<(), DecodeError> {
 }
 fn coinbase(r: &mut Reader<'_>) -> Result<u32, DecodeError> {
     let height = r.u32_le("block height")?;
+    if height == 0 {
+        return Err(DecodeError::InvalidV7("zero coinbase height"));
+    }
     amount(r)?;
     let deposits = r.count("lockbox deposits", 9)?;
+    let mut previous = None;
     for _ in 0..deposits {
-        r.compact_size("lockbox ID")?;
-        amount(r)?;
+        let id = r.compact_size("lockbox ID")?;
+        if previous.is_some_and(|p| id <= p) {
+            return Err(DecodeError::InvalidV7("lockbox IDs must increase"));
+        }
+        previous = Some(id);
+        if amount(r)?.is_zero() {
+            return Err(DecodeError::InvalidV7("zero lockbox deposit"));
+        }
     }
-    r.var_bytes("miner data")?;
+    if r.var_bytes("miner data")?.len() > 94 {
+        return Err(DecodeError::InvalidV7("miner data exceeds 94 bytes"));
+    }
     let signals = r.count("miner signals", 2)?;
-    r.take(2 * signals, "miner signals")?;
+    let encoded = r.take(2 * signals, "miner signals")?;
+    if !encoded
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .is_sorted_by(|a, b| a[0] < b[0])
+    {
+        return Err(DecodeError::InvalidV7("miner signal codes must increase"));
+    }
     if signals > 0 {
         r.take(16, "poll digest")?;
     }

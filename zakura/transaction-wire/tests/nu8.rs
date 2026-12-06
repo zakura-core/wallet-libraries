@@ -121,3 +121,103 @@ fn supported_fixtures_match_the_typed_reader_field_for_field() {
         common::assert_matches_oracle(&hex::decode(wire.trim()).unwrap());
     }
 }
+
+use zcash_primitives::transaction::v7::{BundleType, Envelope};
+
+#[test]
+fn v7_maps_match_common_including_monetary_removal() {
+    for (wire, _) in VECTORS {
+        let bytes = hex::decode(wire.trim()).unwrap();
+        let envelope = Envelope::read(&bytes[..]).unwrap();
+        let tx = TransactionView::parse_exact(&bytes).unwrap();
+        let fields = tx.v7().unwrap();
+        for ty in 0..=6 {
+            assert_eq!(
+                i64::from(fields.value_pool_delta(ty).unwrap()),
+                envelope.value_pool_delta(BundleType::new(ty.into()))
+            );
+        }
+        assert_eq!(
+            i64::from(fields.fee_delta()),
+            envelope.value_pool_delta(BundleType::FEE)
+        );
+        assert_eq!(
+            i64::from(fields.monetary_removal_delta()),
+            envelope.value_pool_delta(BundleType::NSM)
+        );
+        assert_eq!(
+            fields.coinbase_payload(),
+            envelope
+                .effect_bundle(BundleType::COINBASE)
+                .map(|b| b.data.as_slice())
+        );
+    }
+}
+
+#[test]
+fn v7_id_excludes_input_scripts_but_commits_to_pq_outputs() {
+    let mut bytes = hex::decode(include_str!("fixtures/v7/mixed.hex").trim()).unwrap();
+    let tx = common::assert_matches_oracle(&bytes);
+    let id = tx.txid();
+    let fields = tx.v7().unwrap();
+    let script = fields.pq_inputs()[0].script_sig.as_ptr() as usize - bytes.as_ptr() as usize;
+    let commitment = fields.pq_outputs()[0].commitment.as_ptr() as usize - bytes.as_ptr() as usize;
+    bytes[script] ^= 1;
+    assert_eq!(common::assert_matches_oracle(&bytes).txid(), id);
+    bytes[script] ^= 1;
+    bytes[commitment] ^= 1;
+    assert_ne!(common::assert_matches_oracle(&bytes).txid(), id);
+}
+
+fn coinbase_bytes(height: u32, deposits: &[(u8, u64)], data_len: u8, codes: &[u8]) -> Vec<u8> {
+    let bytes = hex::decode(include_str!("fixtures/v7/coinbase.hex").trim()).unwrap();
+    let (header, deltas, mut effects, auth) = Envelope::read(&bytes[..]).unwrap().into_parts();
+    let payload = &mut effects
+        .iter_mut()
+        .find(|b| b.bundle.bundle_type == BundleType::COINBASE)
+        .unwrap()
+        .data;
+    payload.clear();
+    payload.extend(height.to_le_bytes());
+    payload.extend(100u64.to_le_bytes());
+    payload.push(deposits.len() as u8);
+    for &(id, value) in deposits {
+        payload.push(id);
+        payload.extend(value.to_le_bytes());
+    }
+    payload.push(data_len);
+    payload.extend(vec![0; data_len as usize]);
+    payload.push(codes.len() as u8);
+    for &code in codes {
+        payload.extend([code, 0]);
+    }
+    if !codes.is_empty() {
+        payload.extend([0; 16]);
+    }
+    let mut wire = Vec::new();
+    Envelope::new(header, deltas, effects, auth)
+        .unwrap()
+        .write(&mut wire)
+        .unwrap();
+    wire
+}
+
+#[test]
+fn coinbase_checks_local_encoding_limits() {
+    let valid = coinbase_bytes(1, &[(0, 1), (1, 1)], 94, &[0, 1]);
+    common::assert_matches_oracle(&valid);
+    for malformed in [
+        coinbase_bytes(0, &[], 0, &[]),
+        coinbase_bytes(1, &[(0, 0)], 0, &[]),
+        coinbase_bytes(1, &[(1, 1), (1, 1)], 0, &[]),
+        coinbase_bytes(1, &[(2, 1), (1, 1)], 0, &[]),
+        coinbase_bytes(1, &[], 95, &[]),
+        coinbase_bytes(1, &[], 0, &[1, 1]),
+        coinbase_bytes(1, &[], 0, &[2, 1]),
+    ] {
+        assert!(matches!(
+            TransactionView::parse_exact(&malformed),
+            Err(DecodeError::InvalidV7(_))
+        ));
+    }
+}

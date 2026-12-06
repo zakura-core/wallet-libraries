@@ -44,6 +44,36 @@ pub fn assert_view_matches(view: &TransactionView<'_>, tx: &Transaction) {
         u32::from(tx.expiry_height())
     );
 
+    if let Some(fields) = view.v7() {
+        let pq = tx.pq_parts();
+        let inputs = pq.map_or(&[][..], |p| p.inputs());
+        let outputs = pq.map_or(&[][..], |p| p.outputs());
+        assert_eq!(fields.pq_inputs().len(), inputs.len());
+        for (w, t) in fields.pq_inputs().iter().zip(inputs) {
+            assert_eq!(w.prevout_txid, t.prevout().hash());
+            assert_eq!(w.prevout_index, t.prevout().n());
+            assert_eq!(w.sequence, t.sequence());
+            assert_eq!(w.script_sig, &t.script_sig().0.0[..]);
+        }
+        let legacy = tx.transparent_bundle().map_or(0, |b| b.vout.len());
+        assert_eq!(fields.pq_outputs().len(), outputs.len());
+        for (i, (w, t)) in fields.pq_outputs().iter().zip(outputs).enumerate() {
+            assert_eq!(
+                Some(w.outpoint_index),
+                zcash_primitives::transaction::v7::pq_output_index(legacy, i)
+            );
+            assert_eq!(w.value, t.value());
+            assert_eq!(w.format, t.format());
+            assert_eq!(w.scheme, t.scheme());
+            assert_eq!(w.commitment, t.commitment());
+        }
+        assert_eq!(view.is_coinbase(), tx.is_coinbase());
+        assert_eq!(
+            fields.coinbase_height(),
+            tx.coinbase_bundle().map(|b| u32::from(b.block_height()))
+        );
+    }
+
     // Transparent.
     let (vin, vout) = tx
         .transparent_bundle()

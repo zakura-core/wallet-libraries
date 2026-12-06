@@ -72,7 +72,7 @@ Do not treat a parsed transaction as a valid one. A transaction taken from a
 node's block or mempool was validated by that node; one from anywhere else was
 not.
 
-Version 7 supports the registered NU8 bundle types at variant zero, including the ZIP 233 removal. It checks map ordering, the association of each authorization with its effecting payload, and the layout of each payload. Unknown types or variants return an explicit error. The reader cannot identify an opaque effect without an external digest. It does not validate the balance between bundles or the economic rules for coinbase transactions.
+Version 7 supports the registered NU8 bundle types at variant zero, including the ZIP 233 removal. It checks map ordering, the association of each authorization with its effecting payload, and the layout of each payload. Coinbase heights and deposits must be nonzero, lockbox IDs and miner signal codes must strictly increase, and miner data is limited to 94 bytes. Unknown types or variants return an explicit error. The reader cannot identify an opaque effect without an external digest. It does not validate the balance between bundles or the economic rules for coinbase transactions.
 
 ## Transaction IDs
 
