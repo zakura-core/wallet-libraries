@@ -121,7 +121,7 @@ impl Destination {
         match Address::decode(params, encoded).ok_or(PaymentError::InvalidOutput)? {
             Address::Transparent(address) => Ok(Some(Self::Legacy(address))),
             Address::Unified(address) => {
-                if address.has_orchard() || address.has_sapling() {
+                if super::has_payable_shielded_receiver(&address) {
                     return Ok(None);
                 }
                 if address.expiry_height().is_some() || address.expiry_time().is_some() {
@@ -313,10 +313,9 @@ mod tests {
     use super::*;
     use zcash_protocol::local_consensus::LocalNetwork;
 
-    #[test]
-    fn exported_proposal_identifies_the_input_and_only_the_change_output() {
+    fn activated_network() -> LocalNetwork {
         let first = Some(1.into());
-        let net = LocalNetwork {
+        LocalNetwork {
             overwinter: first,
             sapling: first,
             blossom: first,
@@ -329,7 +328,43 @@ mod tests {
             nu6_3: first,
             nu7: first,
             nu8: first,
-        };
+        }
+    }
+
+    #[test]
+    fn mixed_address_uses_a_receiver_this_backend_can_pay() {
+        use zcash_address::unified::{Address, Encoding, PqScheme, Receiver, Revision, Uitem};
+
+        let net = activated_network();
+        let orchard = zcash_address::test_vectors::UNIFIED
+            .iter()
+            .find_map(|vector| vector.orchard_raw_addr)
+            .unwrap();
+        let address = Address::try_from_items(
+            Revision::R2,
+            vec![
+                Uitem::Data(Receiver::Orchard(orchard)),
+                Uitem::Data(Receiver::PqTransparent {
+                    scheme: PqScheme::Bonsai,
+                    commitment: [7; 32],
+                }),
+            ],
+        )
+        .unwrap()
+        .encode(&net.network_type());
+        let destination = Destination::from_payment_address(&net, 2.into(), &address).unwrap();
+        if cfg!(feature = "orchard") {
+            assert!(destination.is_none());
+        } else {
+            assert!(
+                matches!(destination, Some(Destination::Bonsai(r)) if r.commitment() == &[7; 32])
+            );
+        }
+    }
+
+    #[test]
+    fn exported_proposal_identifies_the_input_and_only_the_change_output() {
+        let net = activated_network();
         let public_key = [7; 40];
         let commitment =
             transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap();

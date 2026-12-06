@@ -7,6 +7,7 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- Mixed Orchard and Bonsai addresses select a receiver supported by the wallet backend build.
 - Bonsai signing requests carry the derivation origins of wallet inputs and fresh change.
 
 ### Added

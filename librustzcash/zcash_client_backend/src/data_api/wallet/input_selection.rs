@@ -2096,11 +2096,11 @@ where
         Address::Unified(addr) => {
             if params.is_nu_active(consensus::NetworkUpgrade::Nu8, target_height.into())
                 && addr.has_pq_transparent()
-                && !(addr.has_sapling() || addr.has_orchard())
+                && !crate::bonsai::has_payable_shielded_receiver(addr)
             {
                 return Err(GreedyInputSelectorError::BonsaiPaymentRequired.into());
             }
-            addr.has_transparent() && !(addr.has_sapling() || addr.has_orchard())
+            addr.has_transparent() && !crate::bonsai::has_payable_shielded_receiver(addr)
         }
         _ => false,
     };
