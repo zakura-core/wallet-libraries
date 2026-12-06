@@ -152,6 +152,7 @@ fn propose(db: &mut Db, account: AccountUuid, tip: &BlockId, to: u8) -> (uuid::U
                 address: TransparentAddress::PublicKeyHash([to; 20]),
             },
             PaymentAmount::Max,
+            crate::wallet::pq_transparent::one_confirmation(),
             &FeeRule::standard(),
         )
         .unwrap();

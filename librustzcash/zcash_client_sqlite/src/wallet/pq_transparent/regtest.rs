@@ -159,7 +159,11 @@ async fn restore_from_seed<C: BorrowMut<Connection>, CL, R>(
     };
     loop {
         match wallet
-            .sync_pq_transparent_account(client, account)
+            .sync_pq_transparent_account(
+                client,
+                account,
+                crate::wallet::pq_transparent::one_confirmation(),
+            )
             .await
             .unwrap()
         {
@@ -211,10 +215,11 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     .unwrap();
     let mut client = CompactTxStreamerClient::new(channel);
     let info = client.get_lightd_info(Empty {}).await.unwrap().into_inner();
-    assert_eq!(info.chain_name, "regtest");
+    // lightwalletd names Regtest "test"; `check_index` tells them apart by block one.
+    assert!(matches!(info.chain_name.as_str(), "regtest" | "test"));
     assert!(
-        info.pq_transparent_support && info.pq_receiver_history_support,
-        "the disposable indexer must support PQ transparent coins and block-pinned receiver history"
+        info.pq_transparent_support,
+        "the disposable indexer must support PQ addresses in its transparent address RPCs"
     );
     let start = node.height();
     assert!(network().is_nu_active(
@@ -278,13 +283,17 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         );
     }
     let PqTransparentSync::Complete(initial_balance) = db
-        .sync_pq_transparent_account(&mut client, account)
+        .sync_pq_transparent_account(
+            &mut client,
+            account,
+            crate::wallet::pq_transparent::one_confirmation(),
+        )
         .await
         .unwrap()
     else {
         panic!("all ten keys were provisioned")
     };
-    assert_eq!(initial_balance.value, Zatoshis::ZERO);
+    assert_eq!(initial_balance.total(), Zatoshis::ZERO);
     let marginal = node.rpc("getstandardfee", json!([]))["standard_fee"]
         .as_u64()
         .unwrap();
@@ -365,6 +374,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                     }],
                     to,
                     PaymentAmount::Max,
+                    crate::wallet::pq_transparent::one_confirmation(),
                     &rule,
                 )
                 .unwrap();
@@ -391,15 +401,26 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                     [],
                 )
                 .unwrap();
-            assert!(db.spendable_pq_transparent_coins(account, target).is_err());
+            assert!(
+                db.spendable_pq_transparent_coins(
+                    account,
+                    target,
+                    crate::wallet::pq_transparent::one_confirmation()
+                )
+                .is_err()
+            );
             assert!(
                 db.reserve_pq_transparent_payment(account, &quote.pczt)
                     .is_err()
             );
             assert!(matches!(
-                db.sync_pq_transparent_account(&mut client, account)
-                    .await
-                    .unwrap(),
+                db.sync_pq_transparent_account(
+                    &mut client,
+                    account,
+                    crate::wallet::pq_transparent::one_confirmation()
+                )
+                .await
+                .unwrap(),
                 PqTransparentSync::Complete(_)
             ));
             let indexed: bool = db
@@ -459,6 +480,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                         vec![],
                         to,
                         PaymentAmount::Max,
+                        crate::wallet::pq_transparent::one_confirmation(),
                         &rule
                     )
                     .is_err()
@@ -470,6 +492,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                         vec![],
                         to,
                         PaymentAmount::Max,
+                        crate::wallet::pq_transparent::one_confirmation(),
                         &rule,
                     )
                     .unwrap();
@@ -482,6 +505,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                         vec![],
                         to,
                         PaymentAmount::Max,
+                        crate::wallet::pq_transparent::one_confirmation(),
                         &rule
                     )
                     .is_err()
@@ -494,6 +518,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                 inputs,
                 to,
                 PaymentAmount::Exact(amount(paid)),
+                crate::wallet::pq_transparent::one_confirmation(),
                 &rule,
             )
             .unwrap()
@@ -638,9 +663,13 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             db.update_chain_tip(parent.into()).unwrap();
             wait_for_index(&mut client, parent).await;
             assert!(matches!(
-                db.sync_pq_transparent_account(&mut client, account)
-                    .await
-                    .unwrap(),
+                db.sync_pq_transparent_account(
+                    &mut client,
+                    account,
+                    crate::wallet::pq_transparent::one_confirmation()
+                )
+                .await
+                .unwrap(),
                 PqTransparentSync::Complete(_)
             ));
             assert!(
@@ -653,9 +682,13 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             db.update_chain_tip(funded.into()).unwrap();
             wait_for_index(&mut client, funded).await;
             assert!(matches!(
-                db.sync_pq_transparent_account(&mut client, account)
-                    .await
-                    .unwrap(),
+                db.sync_pq_transparent_account(
+                    &mut client,
+                    account,
+                    crate::wallet::pq_transparent::one_confirmation()
+                )
+                .await
+                .unwrap(),
                 PqTransparentSync::Complete(_)
             ));
             assert!(
@@ -663,9 +696,13 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                 "discovery restored the same funding outpoint"
             );
             assert!(
-                db.spendable_pq_transparent_coins(account, target)
-                    .unwrap()
-                    .is_empty()
+                db.spendable_pq_transparent_coins(
+                    account,
+                    target,
+                    crate::wallet::pq_transparent::one_confirmation()
+                )
+                .unwrap()
+                .is_empty()
             );
             assert_reservation_conflict(db.reserve_pq_transparent_payment(account, &quote.pczt));
         }
@@ -693,9 +730,13 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                 .await
                 .is_err()
         );
-        db.sync_pq_transparent_account(&mut client, account)
-            .await
-            .unwrap();
+        db.sync_pq_transparent_account(
+            &mut client,
+            account,
+            crate::wallet::pq_transparent::one_confirmation(),
+        )
+        .await
+        .unwrap();
         if step > 0 {
             let input = &quote.pczt.pq_transparent().inputs()[0];
             let outpoint = params![input.prevout_txid().as_ref(), input.prevout_index()];
@@ -744,13 +785,17 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         node.mine(&mut client, &tx, recovered, target).await;
         db.update_chain_tip(target).unwrap();
         let PqTransparentSync::Complete(balance) = db
-            .sync_pq_transparent_account(&mut client, account)
+            .sync_pq_transparent_account(
+                &mut client,
+                account,
+                crate::wallet::pq_transparent::one_confirmation(),
+            )
             .await
             .unwrap()
         else {
             panic!("already provisioned")
         };
-        assert_eq!(balance.value, amount(change));
+        assert_eq!(balance.total(), amount(change));
         assert_eq!(
             db.pq_transparent_payment_for_broadcast(id, &mut client)
                 .await
@@ -798,7 +843,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let (mut restored, account) = restore(&restored_file, &birthday);
     let balance = restore_from_seed(&mut restored, &mut client, account, &seed).await;
     assert_eq!(
-        balance.value.into_u64(),
+        balance.total().into_u64(),
         oracle
             .values()
             .filter(|r| r.1.is_none())
@@ -816,16 +861,21 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             .collect::<Result<BTreeMap<_, _>, _>>()
             .unwrap();
         assert_eq!(rows, oracle);
+        // One stored transaction for each transaction that funds a coin, and no others.
         assert_eq!(
             wallet
                 .conn
                 .query_row(
-                    "SELECT count(DISTINCT txid) FROM pq_transparent_transactions",
+                    "SELECT count(*) FROM pq_transparent_transactions",
                     [],
-                    |r| r.get::<_, u32>(0)
+                    |r| { r.get::<_, usize>(0) }
                 )
                 .unwrap(),
-            3
+            oracle
+                .keys()
+                .map(|(txid, _)| txid)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
         );
     }
     // A reorganized wallet must recover the previously spent change at the new tip.
@@ -844,13 +894,17 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     restored.update_chain_tip((last_height - 1).into()).unwrap();
     wait_for_index(&mut client, previous_height).await;
     let PqTransparentSync::Complete(balance) = restored
-        .sync_pq_transparent_account(&mut client, account)
+        .sync_pq_transparent_account(
+            &mut client,
+            account,
+            crate::wallet::pq_transparent::one_confirmation(),
+        )
         .await
         .unwrap()
     else {
         panic!("the recovery window is already provisioned");
     };
-    assert_eq!(balance.value.into_u64(), 3_847_000);
+    assert_eq!(balance.total().into_u64(), 3_847_000);
     let disconnected: u32 = restored
         .conn
         .query_row(
@@ -873,7 +927,11 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     restored.update_chain_tip(before_final.into()).unwrap();
     assert!(matches!(
         restored
-            .sync_pq_transparent_account(&mut client, account)
+            .sync_pq_transparent_account(
+                &mut client,
+                account,
+                crate::wallet::pq_transparent::one_confirmation()
+            )
             .await
             .unwrap(),
         PqTransparentSync::Complete(_)
@@ -884,7 +942,11 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     wait_for_index(&mut client, finalized).await;
     restored.update_chain_tip(finalized.into()).unwrap();
     let PqTransparentSync::Provision(range) = restored
-        .sync_pq_transparent_account(&mut client, account)
+        .sync_pq_transparent_account(
+            &mut client,
+            account,
+            crate::wallet::pq_transparent::one_confirmation(),
+        )
         .await
         .unwrap()
     else {
@@ -928,7 +990,11 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         .provision_pq_transparent_keys(account, &mut signer, range)
         .unwrap();
     let PqTransparentSync::Complete(before) = restored
-        .sync_pq_transparent_account(&mut client, account)
+        .sync_pq_transparent_account(
+            &mut client,
+            account,
+            crate::wallet::pq_transparent::one_confirmation(),
+        )
         .await
         .unwrap()
     else {
@@ -972,6 +1038,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             vec![legacy_coin],
             &to,
             PaymentAmount::Exact(max),
+            crate::wallet::pq_transparent::one_confirmation(),
             &rule,
         )
         .unwrap();
@@ -991,7 +1058,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let (mut recovered, account) = restore(&file, &birthday);
     let balance = restore_from_seed(&mut recovered, &mut client, account, &seed).await;
-    assert_eq!(balance.value, (before.value + max).unwrap());
+    assert_eq!(balance.total(), (before.total() + max).unwrap());
     let late_receipt: (u32,u64) = recovered.conn.query_row(
         "SELECT key_index,value_zat FROM pq_transparent_receipts WHERE txid=?1 AND output_index=0 AND spent_by IS NULL",
         [tx.txid().as_ref()], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
@@ -1007,7 +1074,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let late_file = tempfile::NamedTempFile::new().unwrap();
     let (mut late_wallet, late_account) = restore(&late_file, &later);
     let empty = restore_from_seed(&mut late_wallet, &mut client, late_account, &seed).await;
-    assert_eq!(empty.value, Zatoshis::ZERO);
+    assert_eq!(empty.total(), Zatoshis::ZERO);
     let id = wallet::get_account_ref(&late_wallet.conn, late_account)
         .unwrap()
         .0;
@@ -1021,11 +1088,20 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             .is_err()
     );
     assert!(matches!(
-        late_wallet.pq_transparent_balance(late_account).unwrap(),
+        late_wallet
+            .pq_transparent_balance(
+                late_account,
+                crate::wallet::pq_transparent::one_confirmation()
+            )
+            .unwrap(),
         PqTransparentBalanceStatus::SyncRequired
     ));
     let PqTransparentSync::Provision(extra) = late_wallet
-        .sync_pq_transparent_account(&mut client, late_account)
+        .sync_pq_transparent_account(
+            &mut client,
+            late_account,
+            crate::wallet::pq_transparent::one_confirmation(),
+        )
         .await
         .unwrap()
     else {
@@ -1034,5 +1110,5 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     assert_eq!(extra.start.index(), PQ_KEY_WINDOW);
     let corrected = restore_from_seed(&mut late_wallet, &mut client, late_account, &seed).await;
     assert_eq!(corrected.tip, empty.tip);
-    assert_eq!(corrected.value, balance.value);
+    assert_eq!(corrected.total(), balance.total());
 }

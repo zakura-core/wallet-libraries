@@ -47,8 +47,10 @@ mod orchard_ironwood_migration_unsatisfiability;
 mod orchard_note_version;
 mod orchard_received_notes;
 mod orchard_shardtree;
+mod pq_transparent_coin_storage;
 mod pq_transparent_keys;
 mod pq_transparent_payments;
+mod pq_transparent_schema_repair;
 mod pq_transparent_signing_budget;
 mod received_notes_nullable_nf;
 mod receiving_key_scopes;
@@ -175,8 +177,10 @@ pub mod ids {
         orchard_note_version::MIGRATION_ID as ORCHARD_NOTE_VERSION,
         orchard_received_notes::MIGRATION_ID as ORCHARD_RECEIVED_NOTES,
         orchard_shardtree::MIGRATION_ID as ORCHARD_SHARDTREE,
+        pq_transparent_coin_storage::MIGRATION_ID as PQ_TRANSPARENT_COIN_STORAGE,
         pq_transparent_keys::MIGRATION_ID as PQ_TRANSPARENT_KEYS,
         pq_transparent_payments::MIGRATION_ID as PQ_TRANSPARENT_PAYMENTS,
+        pq_transparent_schema_repair::MIGRATION_ID as PQ_TRANSPARENT_SCHEMA_REPAIR,
         pq_transparent_signing_budget::MIGRATION_ID as PQ_TRANSPARENT_SIGNING_BUDGET,
         received_notes_nullable_nf::MIGRATION_ID as RECEIVED_NOTES_NULLABLE_NF,
         receiving_key_scopes::MIGRATION_ID as RECEIVING_KEY_SCOPES,
@@ -435,6 +439,10 @@ pub(super) fn all_migrations<
         Box::new(addresses_account_scope_child_index::Migration),
         Box::new(pq_transparent_keys::Migration),
         Box::new(pq_transparent_payments::Migration),
+        Box::new(pq_transparent_schema_repair::Migration {
+            params: params.clone(),
+        }),
+        Box::new(pq_transparent_coin_storage::Migration),
         Box::new(pq_transparent_signing_budget::Migration),
         Box::new(orchard_ironwood_migration_tables::Migration),
         Box::new(tree_retained_checkpoints::Migration),
@@ -687,26 +695,36 @@ pub const V_ZAKURA_0_2_0_ALPHA_1: &[Uuid] = &[pq_transparent_keys::MIGRATION_ID]
 /// The migration that creates the transparent ledger schema.
 pub(crate) const TRANSPARENT_LEDGER_SCHEMA_ID: Uuid = transparent_ledger_schema::MIGRATION_ID;
 
-/// Whether this wallet has applied the migration that introduced PQ receiver tracking.
+/// Whether the PQ transparent key pool and key tables exist in the shape current code reads.
+///
+/// Earlier builds recorded the migration that creates them while creating other tables, so the
+/// migration record alone does not show they exist. Until the repair migration has run, only
+/// the exact published tables count.
 pub(crate) fn has_pq_transparent_keys_schema(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM schemer_migrations WHERE id = ?1)",
-        [pq_transparent_keys::MIGRATION_ID.as_bytes().as_slice()],
-        |row| row.get(0),
+    use pq_transparent_schema_repair::{KEY_POOLS, KEYS, stored_as_published};
+    Ok(
+        is_applied(conn, pq_transparent_schema_repair::MIGRATION_ID)?
+            || stored_as_published(conn, &[KEY_POOLS, KEYS])?,
     )
 }
 
-/// Whether the wallet has applied the migration for durable transparent reservations.
+/// Whether the saved payment and durable transparent reservation tables exist in the shape
+/// current code reads, under the same rule as [`has_pq_transparent_keys_schema`].
 pub(crate) fn has_transparent_reservations_schema(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<bool> {
+    use pq_transparent_schema_repair::{PROPOSALS, RESERVATIONS, stored_as_published};
+    Ok(
+        is_applied(conn, pq_transparent_schema_repair::MIGRATION_ID)?
+            || stored_as_published(conn, &[PROPOSALS, RESERVATIONS])?,
+    )
+}
+
+fn is_applied(conn: &rusqlite::Connection, migration: Uuid) -> rusqlite::Result<bool> {
     conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM schemer_migrations WHERE id = ?1)")?
-        .query_row(
-            [pq_transparent_payments::MIGRATION_ID.as_bytes().as_slice()],
-            |row| row.get(0),
-        )
+        .query_row([migration.as_bytes().as_slice()], |row| row.get(0))
 }
 
 /// Test support: forgets that `ironwood_transparent_output_shape` and every migration after it
@@ -860,6 +878,8 @@ pub(crate) mod tests {
             ids::ADDRESSES_TABLE,
             ids::PQ_TRANSPARENT_KEYS,
             ids::PQ_TRANSPARENT_PAYMENTS,
+            ids::PQ_TRANSPARENT_SCHEMA_REPAIR,
+            ids::PQ_TRANSPARENT_COIN_STORAGE,
             ids::PQ_TRANSPARENT_SIGNING_BUDGET,
             ids::DROP_ZIP318_POOL_MIGRATION,
             ids::ENSURE_DEFAULT_TRANSPARENT_ADDRESS,

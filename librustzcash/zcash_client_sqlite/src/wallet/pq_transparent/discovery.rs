@@ -1,11 +1,14 @@
 //! Resume indexed account discovery at the first public key without a matching tip.
 use super::*;
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 use tonic::{Status, transport::Channel};
+use transparent::bundle::OutPoint;
 use zakura_pq_keys::PqKeyOrigin;
-use zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode;
+use zcash_client_backend::data_api::{
+    transparent_ledger::TransparentLedgerMode, wallet::ConfirmationsPolicy,
+};
 use zcash_client_backend::{
-    pq_transparent::history::receiver_history_with_dispatch_check,
+    pq_transparent::history::{IndexedHistory, index_chain_links, receiver_history_at},
     proto::service::{BlockId, ChainSpec, compact_tx_streamer_client::CompactTxStreamerClient},
 };
 use zcash_protocol::value::Zatoshis;
@@ -20,12 +23,32 @@ pub enum PqTransparentSync {
 }
 
 /// Balance at a specific block after every required receiver's history was checked.
+///
+/// Every unspent coin of the account's PQ transparent receivers counts in exactly one of
+/// the values, named as in the wallet's ordinary balance.
 #[derive(Debug)]
 pub struct PqTransparentBalance {
     /// Height and hash shared by all the key checkpoints.
     pub tip: BlockId,
-    /// Total confirmed unspent value for the account's PQ transparent receivers.
-    pub value: Zatoshis,
+    /// The value of the coins a payment at the next block can select: the sum of
+    /// [`WalletDb::spendable_pq_transparent_coins`] at that height, under the same
+    /// confirmations policy.
+    pub spendable_value: Zatoshis,
+    /// The value of coins a saved payment holds. They return to the spendable value if an
+    /// unsigned payment is cancelled or expires, or once a signed payment's expiry is beyond
+    /// the rewind window without it being mined.
+    pub locked_value: Zatoshis,
+    /// The value of coins that need more confirmations, or are coinbase and not yet mature.
+    pub value_pending_spendability: Zatoshis,
+    /// The sum of the three values, checked when the balance was read.
+    total: Zatoshis,
+}
+
+impl PqTransparentBalance {
+    /// The value of every unspent coin: spendable, locked and pending.
+    pub fn total(&self) -> Zatoshis {
+        self.total
+    }
 }
 
 /// A balance read distinguishes missing or partial discovery from confirmed zero.
@@ -41,15 +64,67 @@ pub(super) fn balance<P: Parameters>(
     conn: &Connection,
     params: &P,
     id: i64,
+    min_confirmations: u32,
 ) -> Result<PqTransparentBalanceStatus, SqliteClientError> {
     let Some(tip) = coverage::complete_tip(conn, params, id)? else {
         return Ok(PqTransparentBalanceStatus::SyncRequired);
     };
-    let total:i64 = conn.query_row("SELECT COALESCE(SUM(value_zat),0) FROM pq_transparent_receipts WHERE account_id=?1 AND spent_by IS NULL",[id],|r|r.get(0))?;
+    let target = u32::try_from(tip.height)
+        .ok()
+        .and_then(|height| height.checked_add(1))
+        .map(BlockHeight::from_u32)
+        .ok_or_else(|| invalid("invalid PQ transparent coverage height"))?;
+    let add = |sum: Zatoshis, value: u64| {
+        Zatoshis::from_u64(value)
+            .ok()
+            .and_then(|value| sum + value)
+            .ok_or_else(|| invalid("invalid PQ transparent balance"))
+    };
+    // Selection's own query decides what is spendable, so the two cannot disagree.
+    let mut spendable_value = Zatoshis::ZERO;
+    for coin in super::coins::load_spendable_coins(conn, params, id, target, min_confirmations)? {
+        spendable_value = add(spendable_value, coin.output.value().into_u64())?;
+    }
+    // Every other unspent coin is held by a saved payment, needs more confirmations, or is
+    // immature coinbase.
+    let available = wallet::transparent_reservations::unreserved_output("r.txid", "r.output_index");
+    let mut query = conn.prepare_cached(&format!(
+        "SELECT r.txid, r.value_zat, t.raw, t.mined_height, NOT ({available})
+         FROM pq_transparent_receipts r JOIN pq_transparent_transactions t ON t.txid = r.txid
+         WHERE r.account_id = :account AND r.spent_by IS NULL"
+    ))?;
+    let mut rows = query.query(rusqlite::named_params![
+        ":account": id,
+        ":target_height": u32::from(target),
+    ])?;
+    let (mut locked_value, mut value_pending_spendability) = (Zatoshis::ZERO, Zatoshis::ZERO);
+    while let Some(row) = rows.next()? {
+        let txid: [u8; 32] = row.get(0)?;
+        let value: u64 = row.get(1)?;
+        let raw: Vec<u8> = row.get(2)?;
+        let mined: u32 = row.get(3)?;
+        if row.get::<_, bool>(4)? {
+            locked_value = add(locked_value, value)?;
+        } else if !super::coins::eligible_at(
+            &super::coins::read_funding(&raw, &txid)?,
+            mined,
+            target,
+            min_confirmations,
+        ) {
+            value_pending_spendability = add(value_pending_spendability, value)?;
+        }
+    }
+    // The index supplies the coins, so the buckets may be in range one by one and still
+    // exceed the money supply together.
+    let total = (spendable_value + locked_value)
+        .and_then(|sum| sum + value_pending_spendability)
+        .ok_or_else(|| invalid("invalid PQ transparent balance"))?;
     Ok(PqTransparentBalanceStatus::Complete(PqTransparentBalance {
         tip,
-        value: Zatoshis::from_nonnegative_i64(total)
-            .map_err(|_| invalid("invalid PQ transparent balance"))?,
+        spendable_value,
+        locked_value,
+        value_pending_spendability,
+        total,
     }))
 }
 
@@ -58,11 +133,12 @@ pub(super) fn finish_discovery<P: Parameters>(
     conn: &Connection,
     params: &P,
     id: i64,
+    min_confirmations: u32,
 ) -> Result<PqTransparentSync, SqliteClientError> {
     if let Some(range) = load_pool(conn, id, params.network_type())?.replenish_request() {
         return Ok(PqTransparentSync::Provision(range));
     }
-    match balance(conn, params, id)? {
+    match balance(conn, params, id, min_confirmations)? {
         PqTransparentBalanceStatus::Complete(balance) => {
             conn.execute(
                 "UPDATE pq_transparent_key_pools SET initial_scan_required=0
@@ -72,7 +148,7 @@ pub(super) fn finish_discovery<P: Parameters>(
             Ok(PqTransparentSync::Complete(balance))
         }
         PqTransparentBalanceStatus::SyncRequired => {
-            Err(invalid("account coverage changed during discovery"))
+            Err(PqTransparentWalletError::ChainChanged.into())
         }
     }
 }
@@ -82,28 +158,36 @@ pub(super) fn finish_discovery<P: Parameters>(
 pub(super) fn require_public_discovery(
     conn: &Connection,
     configured: Option<TransparentLedgerMode>,
-) -> Result<u64, Status> {
-    let policy = wallet::transparent_ledger::applied_transparent_policy(conn, configured)
-        .map_err(|e| Status::failed_precondition(e.to_string()))?;
+) -> Result<u64, SqliteClientError> {
+    let policy = wallet::transparent_ledger::applied_transparent_policy(conn, configured)?;
     if configured.is_some_and(TransparentLedgerMode::retains_public_authority)
         && policy.mode.retains_public_authority()
     {
         Ok(policy.generation)
     } else {
-        Err(Status::failed_precondition(
-            "private retrieval is required, so PQ transparent addresses are not sent to lightwalletd",
-        ))
+        Err(PqTransparentWalletError::PrivateRetrievalRequired.into())
     }
 }
 
-pub(super) fn check_public_dispatch(conn: &Connection, generation: u64) -> Result<(), Status> {
+/// Fails with [`SqliteClientError::StaleTransparentPolicy`] once another handle has changed
+/// the transparent ledger mode since `generation` was read.
+pub(super) fn check_public_dispatch(
+    conn: &Connection,
+    generation: u64,
+) -> Result<(), SqliteClientError> {
     wallet::transparent_ledger::check_transparent_policy_generation(conn, generation)
-        .map_err(|e| Status::failed_precondition(e.to_string()))
+}
+
+/// Discovery reports a refused dispatch to its caller as a failed precondition.
+fn dispatch_status(error: SqliteClientError) -> Status {
+    Status::failed_precondition(error.to_string())
 }
 
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
-    /// Queries the configured service for full receiver histories, committing each key's
-    /// results and checkpoint atomically. Disconnects resume at the first unfinished key.
+    /// Queries the configured service for receiver histories, committing each key's results
+    /// and checkpoint atomically. Disconnects resume at the first unfinished key. A key whose
+    /// last read is still on the index's chain is read only from the block after it, as
+    /// legacy transparent discovery resumes; any other key is read again from the birthday.
     /// An unpaid window must also be provisioned and checked to complete seed recovery.
     ///
     /// This sends every provisioned PQ transparent address to the service, so it runs only
@@ -113,10 +197,12 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         &mut self,
         client: &mut CompactTxStreamerClient<Channel>,
         account: AccountUuid,
+        confirmations: ConfirmationsPolicy,
     ) -> Result<PqTransparentSync, Status> {
         let wallet_error = |e: SqliteClientError| Status::failed_precondition(e.to_string());
         let conn = self.conn.borrow_mut();
-        let generation = require_public_discovery(conn, self.transparent_ledger_mode)?;
+        let generation = require_public_discovery(conn, self.transparent_ledger_mode)
+            .map_err(dispatch_status)?;
         let target = active_target(conn, &self.params).map_err(wallet_error)?;
         let id = wallet::get_account_ref(conn, account)
             .map_err(wallet_error)?
@@ -162,19 +248,35 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 PqKeyIndex::ZERO..PqPoolState::new().discovery_end(),
             ));
         };
+        // Keys last read at the same block share one check that `tip` descends from it.
+        let mut on_chain = HashMap::<(u64, Vec<u8>), bool>::new();
         loop {
             let conn = self.conn.borrow_mut();
-            let key: Option<(u32,[u8;40])> = conn.query_row("SELECT key_index,public_key FROM pq_transparent_keys WHERE account_id=?1 AND (scanned_hash IS NOT ?2 OR scanned_height IS NOT ?3 OR scanned_start IS NOT ?4) ORDER BY key_index LIMIT 1",
-                params![id,&tip.hash,tip.height,u32::from(scan.start)], |r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
-            let Some((idx, public_key)) = key else {
-                if client.get_latest_block(ChainSpec {}).await?.into_inner() != tip {
-                    return Err(Status::aborted("chain changed during discovery"));
-                }
+            #[allow(clippy::type_complexity)]
+            let key: Option<(u32, [u8; 40], Option<u32>, Option<u64>, Option<Vec<u8>>)> = conn
+                .query_row(
+                    "SELECT key_index,public_key,scanned_start,scanned_height,scanned_hash
+                     FROM pq_transparent_keys WHERE account_id=?1
+                     AND (scanned_hash IS NOT ?2 OR scanned_height IS NOT ?3 OR scanned_start IS NOT ?4)
+                     ORDER BY key_index LIMIT 1",
+                    params![id, &tip.hash, tip.height, u32::from(scan.start)],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .map_err(db_error)?;
+            // Every key was read at `tip`, so the result stands for `tip` even if the chain has
+            // moved on since. Payments check the indexed tip again before broadcast.
+            let Some((idx, public_key, scanned_start, scanned_height, scanned_hash)) = key else {
                 return self
                     .transactionally(|db| {
                         let conn = db.conn.0;
                         scan.verify(conn, db.params, id, &tip)?;
-                        finish_discovery(conn, db.params, id)
+                        finish_discovery(
+                            conn,
+                            db.params,
+                            id,
+                            super::coins::min_confirmations(confirmations, false),
+                        )
                     })
                     .map_err(wallet_error);
             };
@@ -191,32 +293,61 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             };
             let receiver = PqTransparentReceiver::from_provisioned_key(&self.params, &key, target)
                 .map_err(|_| Status::data_loss("invalid provisioned key"))?;
-            let history = receiver_history_with_dispatch_check(
-                &self.params,
-                client,
-                &receiver.into(),
-                scan.start,
-                || check_public_dispatch(self.conn.borrow(), generation),
-            )
-            .await?;
-            if history.tip != tip {
-                return Err(Status::aborted("chain changed during address discovery"));
-            }
+            // A key read at an ancestor of `tip` missed only the blocks after it. Further back
+            // than `RESUME_LIMIT`, reading the linking blocks costs more than it saves.
+            let checkpoint = (scanned_start, scanned_height, scanned_hash.clone());
+            let resume_after = match (scanned_start, scanned_height, scanned_hash) {
+                (Some(start), Some(height), Some(hash))
+                    if start == u32::from(scan.start)
+                        && height < tip.height
+                        && tip.height - height <= RESUME_LIMIT =>
+                {
+                    let last = (height, hash);
+                    let links = match on_chain.get(&last) {
+                        Some(links) => *links,
+                        None => {
+                            let block = BlockId {
+                                height: last.0,
+                                hash: last.1.clone(),
+                            };
+                            let links = index_chain_links(client, &block, &tip).await?;
+                            on_chain.insert(last, links);
+                            links
+                        }
+                    };
+                    links.then_some(height)
+                }
+                _ => None,
+            };
+            let start = match resume_after {
+                // `height` is below `tip`, whose successor `target` is a block height. A read
+                // that ended before the birthday resumes at the birthday, as a full read starts.
+                Some(height) => u32::try_from(height + 1)
+                    .map(|next| BlockHeight::from_u32(next).max(scan.start))
+                    .map_err(|_| Status::data_loss("invalid key checkpoint"))?,
+                None => scan.start,
+            };
+            let history =
+                receiver_history_at(&self.params, client, &receiver, start, tip.clone(), || {
+                    check_public_dispatch(self.conn.borrow(), generation).map_err(dispatch_status)
+                })
+                .await?;
             self.transactionally(|db| -> Result<_,SqliteClientError> {
                 let conn=db.conn.0;
                 scan.verify(conn,db.params,id,&tip)?;
-                let mut pool = load_pool(conn,id,db.params.network_type())?;
-                conn.execute("DELETE FROM pq_transparent_receipts WHERE account_id=?1 AND key_index=?2",params![id,idx])?;
-                conn.execute("DELETE FROM pq_transparent_transactions WHERE account_id=?1 AND key_index=?2",params![id,idx])?;
-                for (txid,(height,tx)) in &history.transactions {
-                    let mut raw=vec![];
-                    tx.write(&mut raw).map_err(invalid)?;
-                    conn.execute("INSERT INTO pq_transparent_transactions(account_id,key_index,txid,mined_height,raw) VALUES (?1,?2,?3,?4,?5)",params![id,idx,txid.as_ref(),u32::from(*height),raw])?;
+                // Another handle may have stored this key since it was selected. Its read
+                // stands, and the loop selects the key again if it still needs one.
+                let current: (Option<u32>, Option<u64>, Option<Vec<u8>>) = conn.query_row(
+                    "SELECT scanned_start,scanned_height,scanned_hash FROM pq_transparent_keys
+                     WHERE account_id=?1 AND key_index=?2",
+                    params![id, idx],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                if current != checkpoint {
+                    return Ok(());
                 }
-                for (point,coin) in &history.received {
-                    let height = history.transactions.get(point.txid()).ok_or_else(|| invalid("missing indexed funding transaction"))?.0;
-                    conn.execute("INSERT INTO pq_transparent_receipts(txid,output_index,account_id,key_index,value_zat,mined_height,spent_by) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                        params![point.hash(),point.n(),id,idx,coin.value().into_u64(),u32::from(height),history.spent.get(point).map(|v|v.as_ref())])?;
+                let mut pool = load_pool(conn,id,db.params.network_type())?;
+                for height in store_key_history(conn, id, idx, &history, resume_after.is_some())? {
                     pool.record_received(index);
                     if super::receipt_is_final(tip.height, height) { pool.record_settled(index); }
                 }
@@ -228,6 +359,976 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     }
 }
 
+/// How many blocks a key's last read may be behind the tip and still resume. Each resumed
+/// scan reads that many compact blocks once to check they link to the tip.
+const RESUME_LIMIT: u64 = 100;
+
+/// Stores one key's coins from `history` and returns the mined height of every coin the key
+/// now holds, spent or not. A full read replaces the key's coins. A resumed read covers only
+/// the blocks after the key's last read, so it adds to them, and a coin or spend that
+/// contradicts what the key already holds is invalid index data. Either way, each of the
+/// key's coins that a transaction in `history` spends is marked spent.
+///
+/// Each funding transaction is stored once, whichever keys it pays; transactions that only
+/// spend from the key are not stored. Whether a connection enforces foreign keys depends on
+/// how it was opened, so this neither relies on cascades nor breaks a reference: it deletes
+/// coins first and then every transaction no coin refers to any more.
+fn store_key_history(
+    conn: &Connection,
+    id: i64,
+    idx: u32,
+    history: &IndexedHistory,
+    resumed: bool,
+) -> Result<Vec<BlockHeight>, SqliteClientError> {
+    if !resumed {
+        // A coin the full read no longer finds was reorganized away.
+        let stored = conn
+            .prepare(
+                "SELECT txid, output_index FROM pq_transparent_receipts
+                 WHERE account_id=?1 AND key_index=?2",
+            )?
+            .query_map(params![id, idx], |r| {
+                Ok(OutPoint::new(r.get::<_, [u8; 32]>(0)?, r.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for point in stored {
+            if !history.received.contains_key(&point) {
+                conn.execute(
+                    "DELETE FROM pq_transparent_receipts WHERE txid=?1 AND output_index=?2",
+                    params![point.hash(), point.n()],
+                )?;
+            }
+        }
+    }
+    for (point, coin) in &history.received {
+        let (height, tx) = history
+            .transactions
+            .get(point.txid())
+            .ok_or(PqTransparentWalletError::InvalidIndexData)?;
+        let mut raw = vec![];
+        tx.write(&mut raw).map_err(invalid)?;
+        let stored_height: Option<u32> = conn
+            .query_row(
+                "SELECT mined_height FROM pq_transparent_transactions WHERE txid=?1",
+                [point.hash()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if stored_height.is_some_and(|stored| stored != u32::from(*height)) {
+            // One block can't hold a transaction at two heights, so a key already read at
+            // this tip that found it elsewhere means the index contradicts itself.
+            let read_at_tip: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pq_transparent_receipts r
+                 JOIN pq_transparent_keys k ON k.account_id = r.account_id AND k.key_index = r.key_index
+                 WHERE r.txid = ?1 AND k.scanned_height = ?2 AND k.scanned_hash = ?3)",
+                params![point.hash(), history.tip.height, &history.tip.hash],
+                |r| r.get(0),
+            )?;
+            if read_at_tip {
+                return Err(PqTransparentWalletError::InvalidIndexData.into());
+            }
+            forget_other_reads(conn, id, point.hash(), &history.tip)?;
+        }
+        // The latest search's view of the transaction replaces an older key's.
+        conn.execute(
+            "INSERT INTO pq_transparent_transactions(txid,mined_height,raw) VALUES (?1,?2,?3)
+             ON CONFLICT(txid) DO UPDATE SET mined_height=excluded.mined_height, raw=excluded.raw",
+            params![point.hash(), u32::from(*height), raw],
+        )?;
+        // A full read is the latest word on whether the coin is spent: the loop below marks
+        // it again if so. A resumed read can't receive a coin the key already holds, and a
+        // coin of another key or account is invalid index data either way.
+        let stored = conn.execute(
+            if resumed {
+                "INSERT INTO pq_transparent_receipts(txid,output_index,account_id,key_index,value_zat,spent_by)
+                 VALUES (?1,?2,?3,?4,?5,NULL) ON CONFLICT(txid,output_index) DO NOTHING"
+            } else {
+                "INSERT INTO pq_transparent_receipts(txid,output_index,account_id,key_index,value_zat,spent_by)
+                 VALUES (?1,?2,?3,?4,?5,NULL)
+                 ON CONFLICT(txid,output_index) DO UPDATE SET value_zat=excluded.value_zat, spent_by=NULL
+                 WHERE pq_transparent_receipts.account_id=excluded.account_id
+                 AND pq_transparent_receipts.key_index=excluded.key_index"
+            },
+            params![point.hash(), point.n(), id, idx, coin.value().into_u64()],
+        )?;
+        if stored != 1 {
+            return Err(PqTransparentWalletError::InvalidIndexData.into());
+        }
+    }
+    for (point, spender) in &history.spent {
+        let recorded: Option<Option<[u8; 32]>> = conn
+            .query_row(
+                "SELECT spent_by FROM pq_transparent_receipts
+                 WHERE txid=?1 AND output_index=?2 AND account_id=?3 AND key_index=?4",
+                params![point.hash(), point.n(), id, idx],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match recorded {
+            // Not one of the key's coins.
+            None => {}
+            Some(Some(other)) if &other != spender.as_ref() => {
+                return Err(PqTransparentWalletError::InvalidIndexData.into());
+            }
+            Some(_) => {
+                conn.execute(
+                    "UPDATE pq_transparent_receipts SET spent_by=?3 WHERE txid=?1 AND output_index=?2",
+                    params![point.hash(), point.n(), spender.as_ref()],
+                )?;
+            }
+        }
+    }
+    if !resumed {
+        delete_unlinked_transactions(conn)?;
+    }
+    let heights = conn
+        .prepare(
+            "SELECT t.mined_height FROM pq_transparent_receipts r
+             JOIN pq_transparent_transactions t ON t.txid = r.txid
+             WHERE r.account_id=?1 AND r.key_index=?2 ORDER BY t.mined_height",
+        )?
+        .query_map(params![id, idx], |r| {
+            r.get::<_, u32>(0).map(BlockHeight::from)
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(heights)
+}
+
+/// A key's coverage stands for its coins' funding heights as that key last read them. When a
+/// read finds a stored funding transaction at another height, every key holding a coin from
+/// it that was last read at a block other than `tip` is read again in full, and another
+/// account's scan in progress restarts, so none resumes on the old height.
+fn forget_other_reads(
+    conn: &Connection,
+    id: i64,
+    txid: &[u8; 32],
+    tip: &BlockId,
+) -> rusqlite::Result<()> {
+    let readers = "SELECT r.account_id, r.key_index FROM pq_transparent_receipts r
+        JOIN pq_transparent_keys k ON k.account_id = r.account_id AND k.key_index = r.key_index
+        WHERE r.txid = ?1 AND (k.scanned_height IS NOT ?2 OR k.scanned_hash IS NOT ?3)";
+    conn.execute(
+        &format!(
+            "UPDATE pq_transparent_key_pools SET scan_generation = scan_generation + 1
+             WHERE account_id <> ?4 AND account_id IN (SELECT account_id FROM ({readers}))"
+        ),
+        params![txid, tip.height, &tip.hash, id],
+    )?;
+    conn.execute(
+        &format!(
+            "UPDATE pq_transparent_keys SET scanned_start = NULL, scanned_height = NULL,
+             scanned_hash = NULL WHERE (account_id, key_index) IN ({readers})"
+        ),
+        params![txid, tip.height, &tip.hash],
+    )?;
+    Ok(())
+}
+
+fn delete_unlinked_transactions(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM pq_transparent_transactions WHERE NOT EXISTS
+         (SELECT 1 FROM pq_transparent_receipts r WHERE r.txid = pq_transparent_transactions.txid)",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Deletes a deleted account's coins, keys and key pool, and every funding transaction no
+/// remaining coin refers to. Delete its saved payments first. A connection may not enforce
+/// foreign keys, so this deletes children before parents instead of relying on cascades
+/// from `accounts`.
+pub(in crate::wallet) fn delete_account_rows(
+    conn: &Connection,
+    account_uuid: &[u8],
+) -> rusqlite::Result<()> {
+    let account = "(SELECT id FROM accounts WHERE uuid = ?1)";
+    conn.execute(
+        &format!("DELETE FROM pq_transparent_receipts WHERE account_id IN {account}"),
+        [account_uuid],
+    )?;
+    delete_unlinked_transactions(conn)?;
+    conn.execute(
+        &format!("DELETE FROM pq_transparent_keys WHERE account_id IN {account}"),
+        [account_uuid],
+    )?;
+    conn.execute(
+        &format!("DELETE FROM pq_transparent_key_pools WHERE account_id IN {account}"),
+        [account_uuid],
+    )?;
+    Ok(())
+}
+
 fn db_error(error: rusqlite::Error) -> Status {
     Status::internal(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use secrecy::SecretVec;
+    use transparent::{
+        address::Script,
+        bundle::{Authorized, Bundle, TxIn},
+        pq::ParameterSet,
+    };
+    use zcash_client_backend::data_api::{
+        AccountBirthday, WalletWrite, chain::ChainState, testing::TestRng,
+    };
+    use zcash_primitives::{
+        block::BlockHash,
+        transaction::{
+            Transaction, TransactionData,
+            v7::{PqParts, PqTxOut, V7Fields},
+        },
+    };
+    use zcash_protocol::{TxId, consensus::BranchId, local_consensus::LocalNetwork};
+
+    use super::*;
+    use crate::{
+        testing::db::{test_clock, test_rng},
+        wallet::init::WalletMigrator,
+    };
+
+    /// A transaction with one PQ transparent output of 1000 zatoshis per commitment.
+    fn pays(commitments: &[[u8; 32]], tag: u32) -> Transaction {
+        let outputs = commitments
+            .iter()
+            .map(|c| PqTxOut::new(Zatoshis::const_from_u64(1000), ParameterSet::Bonsai, *c))
+            .collect();
+        TransactionData::<zcash_primitives::transaction::Authorized>::from_parts_v7_with_pq(
+            BranchId::Nu8,
+            0,
+            20.into(),
+            Some(Bundle {
+                vin: vec![TxIn::from_parts(
+                    OutPoint::new([1; 32], tag),
+                    Script::default(),
+                    u32::MAX,
+                )],
+                vout: vec![],
+                authorization: Authorized,
+            }),
+            None,
+            None,
+            None,
+            V7Fields::default(),
+            Some(PqParts::from_parts(vec![], outputs)),
+        )
+        .unwrap()
+        .freeze()
+        .unwrap()
+    }
+
+    /// A key's history: the given outputs of `funding`, mined at `height`, and a transaction
+    /// that only spends from the key.
+    fn history(
+        funding: &Transaction,
+        outputs: &[u32],
+        height: u32,
+        spend: &Transaction,
+    ) -> IndexedHistory {
+        let mut transactions = BTreeMap::new();
+        transactions.insert(funding.txid(), (height.into(), funding.clone()));
+        transactions.insert(spend.txid(), (21.into(), spend.clone()));
+        let coins = funding.pq_parts().unwrap().outputs();
+        IndexedHistory {
+            tip: BlockId {
+                height: 30,
+                hash: vec![7; 32],
+            },
+            transactions,
+            received: outputs
+                .iter()
+                .map(|&n| {
+                    (
+                        OutPoint::new(*funding.txid().as_ref(), n),
+                        coins[n as usize],
+                    )
+                })
+                .collect(),
+            spent: BTreeMap::new(),
+        }
+    }
+
+    fn stored_transactions(conn: &Connection) -> Vec<(TxId, u32)> {
+        conn.prepare("SELECT txid, mined_height FROM pq_transparent_transactions ORDER BY txid")
+            .unwrap()
+            .query_map([], |row| Ok((TxId::from_bytes(row.get(0)?), row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn unlinked_transactions(conn: &Connection) -> u32 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM pq_transparent_transactions t WHERE NOT EXISTS
+             (SELECT 1 FROM pq_transparent_receipts r WHERE r.txid = t.txid)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// A wallet with an account holding keys 0 and 1, whose commitments are `[0; 32]` and
+    /// `[1; 32]`, on a connection that does not enforce foreign keys.
+    fn two_key_wallet() -> (
+        tempfile::NamedTempFile,
+        WalletDb<Connection, LocalNetwork, crate::util::testing::FixedClock, TestRng>,
+        i64,
+    ) {
+        let first = Some(1.into());
+        let network = LocalNetwork {
+            overwinter: first,
+            sapling: first,
+            blossom: first,
+            heartwood: first,
+            canopy: first,
+            nu5: first,
+            nu6: first,
+            nu6_1: first,
+            nu6_2: first,
+            nu6_3: first,
+            nu7: first,
+            nu8: Some(12.into()),
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let (account, _) = db
+            .create_account("Existing", &SecretVec::new(vec![42; 32]), &birthday, None)
+            .unwrap();
+        let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+        let conn = &db.conn;
+        conn.execute(
+            "INSERT INTO pq_transparent_key_pools (account_id, network, scheme, profile,
+                 derivation_version, window_size, provisioned_end)
+             VALUES (?1, 2, 1, 0, 1, 10, 2)",
+            [id],
+        )
+        .unwrap();
+        for key in 0..2u8 {
+            conn.execute(
+                "INSERT INTO pq_transparent_keys (account_id, key_index, public_key, commitment)
+                 VALUES (?1, ?2, zeroblob(40), ?3)",
+                params![id, key, [key; 32]],
+            )
+            .unwrap();
+        }
+        // Ordinary connections do not enforce foreign keys, so the writer must keep the
+        // references itself.
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        (file, db, id)
+    }
+
+    fn spent_by(conn: &Connection, point: &OutPoint) -> Option<[u8; 32]> {
+        conn.query_row(
+            "SELECT spent_by FROM pq_transparent_receipts WHERE txid = ?1 AND output_index = ?2",
+            params![point.hash(), point.n()],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rewriting_keys_that_share_a_funding_transaction_keeps_one_linked_copy() {
+        let (_file, db, id) = two_key_wallet();
+        let conn = &db.conn;
+        let shared = pays(&[[0; 32], [1; 32]], 0);
+        let spend = pays(&[[9; 32]], 1);
+        let write = |key: u32, history: &IndexedHistory| {
+            store_key_history(conn, id, key, history, false).unwrap()
+        };
+        let receipts = |key: u32| -> u32 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pq_transparent_receipts WHERE key_index = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            write(0, &history(&shared, &[0], 20, &spend)),
+            vec![20.into()]
+        );
+        assert_eq!(
+            write(1, &history(&shared, &[1], 20, &spend)),
+            vec![20.into()]
+        );
+        // Rewriting a key, including at a new height after a reorganization, updates the
+        // one shared copy instead of adding another.
+        write(0, &history(&shared, &[0], 20, &spend));
+        write(0, &history(&shared, &[0], 22, &spend));
+        assert_eq!(stored_transactions(conn), vec![(shared.txid(), 22)]);
+        assert_eq!((receipts(0), receipts(1)), (1, 1));
+        assert_eq!(unlinked_transactions(conn), 0);
+
+        // The copy stays while either key still holds a coin from it.
+        let empty = IndexedHistory {
+            received: BTreeMap::new(),
+            ..history(&shared, &[], 22, &spend)
+        };
+        write(0, &empty);
+        assert_eq!(stored_transactions(conn), vec![(shared.txid(), 22)]);
+        write(1, &empty);
+        assert_eq!(stored_transactions(conn), vec![]);
+        assert_eq!((receipts(0), receipts(1)), (0, 0));
+        assert!(
+            conn.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .query([])
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_resumed_read_adds_coins_and_marks_earlier_coins_spent() {
+        let (_file, db, id) = two_key_wallet();
+        let conn = &db.conn;
+        let old = pays(&[[0; 32]], 0);
+        let new = pays(&[[0; 32]], 1);
+        let spend = pays(&[[9; 32]], 2);
+        let old_coin = OutPoint::new(*old.txid().as_ref(), 0);
+        let new_coin = OutPoint::new(*new.txid().as_ref(), 0);
+        store_key_history(conn, id, 0, &history(&old, &[0], 20, &spend), false).unwrap();
+
+        // Blocks 21 to 25 hold a new coin for the key and a spend of the coin from block 20,
+        // which this read does not list as received.
+        let mut later = history(&new, &[0], 23, &spend);
+        later.spent.insert(old_coin.clone(), spend.txid());
+        assert_eq!(
+            store_key_history(conn, id, 0, &later, true).unwrap(),
+            vec![20.into(), 23.into()]
+        );
+        assert_eq!(spent_by(conn, &old_coin), Some(*spend.txid().as_ref()));
+        assert_eq!(spent_by(conn, &new_coin), None);
+
+        // A full read that no longer finds the block 23 coin drops it, and its transaction.
+        let mut full = history(&old, &[0], 20, &spend);
+        full.spent.insert(old_coin.clone(), spend.txid());
+        store_key_history(conn, id, 0, &full, false).unwrap();
+        assert_eq!(stored_transactions(conn), vec![(old.txid(), 20)]);
+        assert_eq!(spent_by(conn, &old_coin), Some(*spend.txid().as_ref()));
+
+        // A resumed read can't receive the block 20 coin again or name another spender for
+        // it. Either is the index contradicting what the key holds.
+        let invalid = |history: &IndexedHistory| {
+            matches!(
+                store_key_history(conn, id, 0, history, true),
+                Err(SqliteClientError::PqTransparent(
+                    PqTransparentWalletError::InvalidIndexData
+                ))
+            )
+        };
+        assert!(invalid(&history(&old, &[0], 20, &spend)));
+        let mut other_spender = history(&new, &[], 23, &spend);
+        other_spender.spent.insert(old_coin.clone(), new.txid());
+        assert!(invalid(&other_spender));
+    }
+
+    #[test]
+    fn a_new_funding_height_makes_other_keys_read_the_transaction_again() {
+        let (_file, db, id) = two_key_wallet();
+        let conn = &db.conn;
+        let shared = pays(&[[0; 32], [1; 32]], 0);
+        let spend = pays(&[[9; 32]], 1);
+        let read_at = |key: u32, height: u32| {
+            conn.execute(
+                "UPDATE pq_transparent_keys SET scanned_start = 12, scanned_height = ?2,
+                 scanned_hash = ?3 WHERE key_index = ?1",
+                params![key, height, [height as u8; 32]],
+            )
+            .unwrap();
+        };
+        let covered = |key: u32| -> bool {
+            conn.query_row(
+                "SELECT scanned_height IS NOT NULL FROM pq_transparent_keys WHERE key_index = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        store_key_history(conn, id, 0, &history(&shared, &[0], 20, &spend), false).unwrap();
+        read_at(0, 25);
+
+        // Key 1 finds the shared transaction at block 20 too, so key 0 may still resume.
+        store_key_history(conn, id, 1, &history(&shared, &[1], 20, &spend), false).unwrap();
+        assert!(covered(0));
+        // At block 22, after a reorganization key 0 has not read, key 0 must read it again.
+        store_key_history(conn, id, 1, &history(&shared, &[1], 22, &spend), false).unwrap();
+        assert!(!covered(0));
+
+        // Once key 0 has read it at block 22 at the same tip as this read, block 23 is the
+        // index contradicting itself.
+        store_key_history(conn, id, 0, &history(&shared, &[0], 22, &spend), false).unwrap();
+        conn.execute(
+            "UPDATE pq_transparent_keys SET scanned_start = 12, scanned_height = 30,
+             scanned_hash = ?1 WHERE key_index = 0",
+            [[7u8; 32]],
+        )
+        .unwrap();
+        assert!(matches!(
+            store_key_history(conn, id, 1, &history(&shared, &[1], 23, &spend), false),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::InvalidIndexData
+            ))
+        ));
+    }
+
+    #[test]
+    fn deleting_an_account_with_foreign_keys_enforced_leaves_nothing_behind() {
+        use zakura_pq_keys::SeedPqSigner;
+        use zcash_client_backend::data_api::WalletWrite as _;
+
+        let network = super::super::tests::network();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        db.conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let seed = SecretVec::new(vec![42; 32]);
+        let other_seed = SecretVec::new(vec![43; 32]);
+        // A new seed may issue offline, so the deleted account also has an issued address.
+        let (deleted, _) = db
+            .create_account_from_new_seed("Deleted", &seed, &birthday, None)
+            .unwrap();
+        let (kept, _) = db
+            .create_account("Kept", &other_seed, &birthday, None)
+            .unwrap();
+        db.update_chain_tip(12.into()).unwrap();
+        let keys = PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap();
+        for (account, seed) in [(deleted, &seed), (kept, &other_seed)] {
+            let mut signer = SeedPqSigner::new(seed, &network, 12.into()).unwrap();
+            db.provision_pq_transparent_keys(account, &mut signer, keys.clone())
+                .unwrap();
+        }
+        assert!(matches!(
+            db.issue_pq_transparent_address(deleted).unwrap(),
+            super::super::IssuedReceiver::Fresh(_)
+        ));
+        let deleted_id = wallet::get_account_ref(&db.conn, deleted).unwrap().0;
+        let kept_id = wallet::get_account_ref(&db.conn, kept).unwrap().0;
+        let conn = &db.conn;
+        super::super::tests::index_payment(conn, deleted_id, 0, 1000, 12.into(), false);
+        super::super::tests::index_payment(conn, kept_id, 0, 1000, 12.into(), false);
+        for (account, signed, held) in [
+            (deleted_id, None, [1u8; 32]),
+            (deleted_id, Some(&[1u8][..]), [2; 32]),
+            (kept_id, Some(&[1u8][..]), [3; 32]),
+        ] {
+            let id = uuid::Uuid::new_v4();
+            conn.execute(
+                "INSERT INTO pq_transparent_proposals (id, account_id, expiry_height, envelope, signed_tx)
+                 VALUES (?1, ?2, 20, X'00', ?3)",
+                params![id, account, signed],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO transparent_outpoint_reservations (txid, output_index, proposal_id)
+                 VALUES (?1, 0, ?2)",
+                params![held, id],
+            )
+            .unwrap();
+        }
+
+        db.delete_account(deleted).unwrap();
+
+        let conn = &db.conn;
+        let count = |sql: &str, account: i64| -> u32 {
+            conn.query_row(sql, [account], |row| row.get(0)).unwrap()
+        };
+        for table in [
+            "pq_transparent_key_pools",
+            "pq_transparent_keys",
+            "pq_transparent_receipts",
+            "pq_transparent_proposals",
+            "addresses",
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?1");
+            assert_eq!(count(&sql, deleted_id), 0, "{table}");
+            assert!(count(&sql, kept_id) > 0, "{table}");
+        }
+        let held: Vec<[u8; 32]> = conn
+            .prepare("SELECT txid FROM transparent_outpoint_reservations")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(held, vec![[3; 32]]);
+        assert_eq!(unlinked_transactions(conn), 0);
+        assert!(
+            conn.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .query([])
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn deleting_an_account_removes_its_pq_transparent_rows_without_foreign_key_cascades() {
+        use zakura_pq_keys::SeedPqSigner;
+        use zcash_client_backend::data_api::WalletWrite as _;
+
+        let network = super::super::tests::network();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        // A connection opened without foreign key enforcement does not cascade deletes.
+        db.conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let seed = SecretVec::new(vec![42; 32]);
+        let other_seed = SecretVec::new(vec![43; 32]);
+        let (deleted, _) = db
+            .create_account("Deleted", &seed, &birthday, None)
+            .unwrap();
+        let (kept, _) = db
+            .create_account("Kept", &other_seed, &birthday, None)
+            .unwrap();
+        db.update_chain_tip(12.into()).unwrap();
+        let keys = PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap();
+        for (account, seed) in [(deleted, &seed), (kept, &other_seed)] {
+            let mut signer = SeedPqSigner::new(seed, &network, 12.into()).unwrap();
+            db.provision_pq_transparent_keys(account, &mut signer, keys.clone())
+                .unwrap();
+        }
+        let deleted_id = wallet::get_account_ref(&db.conn, deleted).unwrap().0;
+        let kept_id = wallet::get_account_ref(&db.conn, kept).unwrap().0;
+
+        // Each account has a coin of its own, and one funding transaction pays both.
+        let conn = &db.conn;
+        let own = super::super::tests::index_payment(conn, deleted_id, 0, 1000, 12.into(), false);
+        let other = super::super::tests::index_payment(conn, kept_id, 0, 1000, 12.into(), false);
+        conn.execute(
+            "INSERT INTO pq_transparent_transactions (txid, mined_height, raw)
+             VALUES (?1, 12, X'00')",
+            [[9u8; 32]],
+        )
+        .unwrap();
+        for (output, account) in [(0, deleted_id), (1, kept_id)] {
+            conn.execute(
+                "INSERT INTO pq_transparent_receipts (txid, output_index, account_id, key_index, value_zat)
+                 VALUES (?1, ?2, ?3, 1, 500)",
+                params![[9u8; 32], output, account],
+            )
+            .unwrap();
+        }
+        // The deleted account has an unsigned and a signed saved payment; the other account
+        // has one too. Each holds one outpoint.
+        for (account, signed, held) in [
+            (deleted_id, None, [1u8; 32]),
+            (deleted_id, Some(&[1u8][..]), [2; 32]),
+            (kept_id, Some(&[1u8][..]), [3; 32]),
+        ] {
+            let id = uuid::Uuid::new_v4();
+            conn.execute(
+                "INSERT INTO pq_transparent_proposals (id, account_id, expiry_height, envelope, signed_tx)
+                 VALUES (?1, ?2, 20, X'00', ?3)",
+                params![id, account, signed],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO transparent_outpoint_reservations (txid, output_index, proposal_id)
+                 VALUES (?1, 0, ?2)",
+                params![held, id],
+            )
+            .unwrap();
+        }
+
+        db.delete_account(deleted).unwrap();
+
+        let conn = &db.conn;
+        let count = |sql: &str, account: i64| -> u32 {
+            conn.query_row(sql, [account], |row| row.get(0)).unwrap()
+        };
+        for table in [
+            "pq_transparent_key_pools",
+            "pq_transparent_keys",
+            "pq_transparent_receipts",
+            "pq_transparent_proposals",
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?1");
+            assert_eq!(count(&sql, deleted_id), 0, "{table}");
+            assert!(count(&sql, kept_id) > 0, "{table}");
+        }
+        let held: Vec<[u8; 32]> = conn
+            .prepare("SELECT txid FROM transparent_outpoint_reservations")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(held, vec![[3; 32]]);
+        let mut transactions: Vec<TxId> = stored_transactions(conn)
+            .into_iter()
+            .map(|(txid, _)| txid)
+            .collect();
+        transactions.sort();
+        let mut expected = vec![other, TxId::from_bytes([9; 32])];
+        expected.sort();
+        assert_eq!(transactions, expected);
+        assert!(!transactions.contains(&own));
+
+        // The same seed imported again gets a new account, which can store the same keys.
+        // Ordinary account deletion also relies on cascades for the account's addresses,
+        // which would collide first; remove those so only PQ transparent rows are tested.
+        conn.execute(
+            "DELETE FROM addresses WHERE account_id NOT IN (SELECT id FROM accounts)",
+            [],
+        )
+        .unwrap();
+        let (again, _) = db.create_account("Again", &seed, &birthday, None).unwrap();
+        let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
+        db.provision_pq_transparent_keys(again, &mut signer, keys)
+            .unwrap();
+        assert!(db.has_pq_transparent_keys(again).unwrap());
+    }
+
+    #[test]
+    fn balance_separates_spendable_held_and_immature_coins() {
+        use super::super::tests::index_payment;
+        use zakura_pq_keys::SeedPqSigner;
+
+        let network = super::super::tests::network();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let seed = SecretVec::new(vec![42; 32]);
+        let (account, _) = db
+            .create_account("Balance", &seed, &birthday, None)
+            .unwrap();
+        db.update_chain_tip(12.into()).unwrap();
+        let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
+        db.provision_pq_transparent_keys(
+            account,
+            &mut signer,
+            PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap(),
+        )
+        .unwrap();
+        let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+        let conn = &db.conn;
+        index_payment(conn, id, 0, 2_000_000, 12.into(), false);
+        let held = index_payment(conn, id, 1, 3_000_000, 12.into(), false);
+        index_payment(conn, id, 2, 4_000_000, 12.into(), true);
+        let spent = index_payment(conn, id, 3, 5_000_000, 12.into(), false);
+        conn.execute(
+            "UPDATE pq_transparent_receipts SET spent_by = ?1 WHERE txid = ?2",
+            params![[8u8; 32], spent.as_ref()],
+        )
+        .unwrap();
+        let payment = uuid::Uuid::new_v4();
+        conn.execute(
+            "INSERT INTO pq_transparent_proposals (id, account_id, expiry_height, envelope)
+             VALUES (?1, ?2, 20, X'00')",
+            params![payment, id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transparent_outpoint_reservations (txid, output_index, proposal_id)
+             VALUES (?1, 0, ?2)",
+            params![held.as_ref(), payment],
+        )
+        .unwrap();
+        let tip = BlockId {
+            height: 12,
+            hash: vec![7; 32],
+        };
+        let scan = coverage::Scan::begin(conn, &network, id, &tip).unwrap();
+        conn.execute(
+            "UPDATE pq_transparent_keys SET scanned_height = ?1, scanned_hash = ?2, scanned_start = ?3",
+            params![tip.height, &tip.hash, u32::from(scan.start)],
+        )
+        .unwrap();
+
+        let PqTransparentBalanceStatus::Complete(balance) = db
+            .pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation())
+            .unwrap()
+        else {
+            panic!("every key was searched at the wallet tip");
+        };
+        // The spendable value is exactly what selection would offer at the next block.
+        let selectable = db
+            .spendable_pq_transparent_coins(
+                account,
+                13.into(),
+                crate::wallet::pq_transparent::one_confirmation(),
+            )
+            .unwrap()
+            .iter()
+            .map(|coin| coin.output.value().into_u64())
+            .sum::<u64>();
+        assert_eq!(balance.spendable_value.into_u64(), selectable);
+        assert_eq!(selectable, 2_000_000);
+        assert_eq!(balance.locked_value.into_u64(), 3_000_000);
+        assert_eq!(balance.value_pending_spendability.into_u64(), 4_000_000);
+        assert_eq!(balance.total().into_u64(), 9_000_000);
+
+        // Cancelling the payment returns its coin to the spendable value.
+        assert!(db.cancel_pq_transparent_payment(payment).unwrap());
+        let PqTransparentBalanceStatus::Complete(balance) = db
+            .pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation())
+            .unwrap()
+        else {
+            panic!("coverage is unchanged");
+        };
+        assert_eq!(balance.spendable_value.into_u64(), 5_000_000);
+        assert_eq!(balance.locked_value, Zatoshis::ZERO);
+
+        // The coins have one confirmation at block 13. A policy that wants two keeps them
+        // pending, and selection offers none of them, as for legacy transparent coins. Its
+        // zero-confirmation exception is for shielding, so payments still wait.
+        let two = ConfirmationsPolicy::new_symmetrical_unchecked(
+            2,
+            #[cfg(feature = "transparent-inputs")]
+            true,
+        );
+        let PqTransparentBalanceStatus::Complete(balance) =
+            db.pq_transparent_balance(account, two).unwrap()
+        else {
+            panic!("coverage is unchanged");
+        };
+        assert_eq!(balance.spendable_value, Zatoshis::ZERO);
+        assert_eq!(balance.value_pending_spendability.into_u64(), 9_000_000);
+        assert!(
+            db.spendable_pq_transparent_coins(account, 13.into(), two)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A new account with ten provisioned keys, searched at the wallet's tip of 12.
+    fn balance_wallet() -> (
+        tempfile::NamedTempFile,
+        WalletDb<
+            Connection,
+            LocalNetwork,
+            crate::util::testing::FixedClock,
+            zcash_client_backend::data_api::testing::TestRng,
+        >,
+        AccountUuid,
+        i64,
+    ) {
+        use zakura_pq_keys::SeedPqSigner;
+
+        let network = super::super::tests::network();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let seed = SecretVec::new(vec![42; 32]);
+        let (account, _) = db
+            .create_account("Balance", &seed, &birthday, None)
+            .unwrap();
+        db.update_chain_tip(12.into()).unwrap();
+        let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
+        db.provision_pq_transparent_keys(
+            account,
+            &mut signer,
+            PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap(),
+        )
+        .unwrap();
+        let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+        (file, db, account, id)
+    }
+
+    /// Moves the wallet's tip to `height` and marks every key as searched there.
+    fn searched_at(
+        db: &mut WalletDb<
+            Connection,
+            LocalNetwork,
+            crate::util::testing::FixedClock,
+            zcash_client_backend::data_api::testing::TestRng,
+        >,
+        id: i64,
+        height: u32,
+    ) {
+        db.update_chain_tip(height.into()).unwrap();
+        let tip = BlockId {
+            height: height.into(),
+            hash: vec![7; 32],
+        };
+        let scan = coverage::Scan::begin(&db.conn, &db.params, id, &tip).unwrap();
+        db.conn
+            .execute(
+                "UPDATE pq_transparent_keys SET scanned_height = ?1, scanned_hash = ?2, scanned_start = ?3",
+                params![tip.height, &tip.hash, u32::from(scan.start)],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn balance_values_that_overflow_only_together_are_refused() {
+        use super::super::tests::index_payment;
+
+        let (_file, mut db, account, id) = balance_wallet();
+        // Each bucket holds the whole money supply, which is in range on its own.
+        let all = zcash_protocol::value::MAX_MONEY;
+        index_payment(&db.conn, id, 0, all, 12.into(), false);
+        index_payment(&db.conn, id, 1, all, 12.into(), true);
+        searched_at(&mut db, id, 12);
+        assert!(matches!(
+            db.pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation()),
+            Err(SqliteClientError::CorruptedData(_))
+        ));
+    }
+
+    #[test]
+    fn a_saved_payment_holds_its_coin_through_the_last_height_of_its_hold() {
+        use super::super::tests::index_payment;
+
+        let (_file, mut db, account, id) = balance_wallet();
+        let unsigned = index_payment(&db.conn, id, 0, 2_000_000, 12.into(), false);
+        let signed = index_payment(&db.conn, id, 1, 3_000_000, 12.into(), false);
+        for (coin, signed_tx) in [(unsigned, None), (signed, Some(&[1u8][..]))] {
+            let payment = uuid::Uuid::new_v4();
+            db.conn
+                .execute(
+                    "INSERT INTO pq_transparent_proposals (id, account_id, expiry_height, envelope, signed_tx)
+                     VALUES (?1, ?2, 20, X'00', ?3)",
+                    params![payment, id, signed_tx],
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO transparent_outpoint_reservations (txid, output_index, proposal_id)
+                     VALUES (?1, 0, ?2)",
+                    params![coin.as_ref(), payment],
+                )
+                .unwrap();
+        }
+        let mut balance_at = |height: u32| {
+            searched_at(&mut db, id, height);
+            let PqTransparentBalanceStatus::Complete(balance) = db
+                .pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation())
+                .unwrap()
+            else {
+                panic!("every key was searched at the wallet tip");
+            };
+            (
+                balance.spendable_value.into_u64(),
+                balance.locked_value.into_u64(),
+            )
+        };
+        // At a target equal to the expiry, both payments may still be mined.
+        assert_eq!(balance_at(19), (0, 5_000_000));
+        // One block later the unsigned payment has expired.
+        assert_eq!(balance_at(20), (2_000_000, 3_000_000));
+        // A signed payment holds its coin until its expiry is 1,000 blocks behind the target.
+        assert_eq!(balance_at(1019), (2_000_000, 3_000_000));
+        assert_eq!(balance_at(1020), (5_000_000, 0));
+    }
 }

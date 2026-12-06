@@ -231,7 +231,7 @@ bitflags! {
         const SAPLING = 0b00000100;
         /// The associated address can receive Orchard outputs.
         const ORCHARD = 0b00001000;
-        /// The address can receive PQ transparent transparent outputs.
+        /// The address can receive PQ transparent outputs.
         const PQ_TRANSPARENT = 0b00010000;
     }
 }

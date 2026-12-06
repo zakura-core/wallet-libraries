@@ -5,14 +5,14 @@
 //! context layout matches Common's `zcash_transparent::pq::bonsai`
 //! in the v7 transparent bundle.
 
-use zpq_sha2_160::params::N;
+use zpq_blake2_160::params::N;
 
 use crate::derivation::PQ_KEY_MATERIAL_BYTES;
 use crate::policy::{PQ_PUBLIC_KEY_BYTES, PQ_SIGNATURE_BYTES, PqProfile};
 
 /// A Bonsai signing key. No `Debug`, no `Clone`, no secret export. The dependency zeroizes
 /// its secret seeds on drop.
-pub(crate) struct SigningKey(zpq_sha2_160::SigningKey);
+pub(crate) struct SigningKey(zpq_blake2_160::SigningKey);
 
 /// A context longer than 255 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +29,7 @@ pub(crate) fn keygen_internal(
             .expect("material holds three nodes")
     };
     // `from_seeds` zeroizes its copies of the two secret inputs.
-    SigningKey(zpq_sha2_160::SigningKey::from_seeds(
+    SigningKey(zpq_blake2_160::SigningKey::from_seeds(
         profile.bonsai_mode(),
         part(0),
         part(1),
@@ -56,7 +56,7 @@ pub(crate) fn sign(
 /// Returns whether `sig` signs `message` under `ctx` and `pk`.
 #[cfg(any(test, feature = "test-dependencies"))]
 pub(crate) fn verify(pk: &[u8], message: &[u8], sig: &[u8], ctx: &[u8]) -> bool {
-    context_message(message, ctx).is_ok_and(|m| zpq_sha2_160::verify(pk, &m, sig))
+    context_message(message, ctx).is_ok_and(|m| zpq_blake2_160::verify(pk, &m, sig))
 }
 
 fn context_message(message: &[u8], ctx: &[u8]) -> Result<Vec<u8>, ContextTooLong> {
@@ -70,7 +70,7 @@ fn context_message(message: &[u8], ctx: &[u8]) -> Result<Vec<u8>, ContextTooLong
 
 #[test]
 fn regular_key_matches_common_bonsai_vector() {
-    // Common #802 takes these public fixtures from the Bonsai 0.2.0 known-answer test.
+    // Common uses the same public fixtures from the Bonsai 0.3.0 known-answer test.
     let key = keygen_internal(
         PqProfile::Regular,
         include_bytes!("test_vectors/bonsai_ledger.seed"),
