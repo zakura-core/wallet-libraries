@@ -3,7 +3,7 @@
 use core::num::NonZeroUsize;
 use core::ops::Range;
 
-use secrecy::SecretVec;
+use secrecy::{ExposeSecret, SecretVec};
 use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parameters};
 use zip32::AccountId;
 
@@ -63,6 +63,8 @@ pub struct PqSignature(pub Vec<u8>);
 /// A signer failure. All-or-nothing: a failed call returns no keys or signatures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PqSignerError {
+    /// The seed length is outside the range accepted for a ZIP 32 seed fingerprint.
+    InvalidSeedLength,
     /// Key derivation failed.
     Derivation(DerivationError),
     /// The signer does not support this policy.
@@ -95,6 +97,7 @@ impl core::fmt::Display for PqSignerError {
             Self::ContextTooLong(n) => write!(f, "context of {n} bytes exceeds 255"),
             Self::BatchTooLarge(n) => write!(f, "batch of {n} exceeds the signer limit"),
             Self::InvalidRange => write!(f, "index range start exceeds its end"),
+            Self::InvalidSeedLength => f.write_str("invalid ZIP 32 seed length"),
             Self::Nu8Inactive => f.write_str("NU8 is inactive at the target height"),
         }
     }
@@ -133,6 +136,19 @@ pub trait PqSigner {
 
     /// Signs every request and returns one signature per request, in request order.
     fn sign(&mut self, requests: &[PqSignRequest]) -> Result<Vec<PqSignature>, Self::Error>;
+}
+
+/// A signer session that identifies the seed that actually generated a batch of public keys.
+/// Hardware adapters must obtain the ZIP 32 seed fingerprint and keys from the same
+/// authenticated pairing. A host-supplied account label cannot identify the device seed.
+pub trait PqProvisioningSigner: PqSigner {
+    /// Derives the requested contiguous range and returns its signer-verified seed identity.
+    fn provision_keys(
+        &mut self,
+        account: AccountId,
+        policy: PqKeyPolicy,
+        indices: Range<PqKeyIndex>,
+    ) -> Result<(zip32::fingerprint::SeedFingerprint, Vec<PqPublicKeyRecord>), Self::Error>;
 }
 
 /// Checks a keygen call against `capabilities`, including the batch limit, before it
@@ -236,6 +252,19 @@ impl<'a> SeedPqSigner<'a> {
             origin.policy.profile,
             material.expose_secret(),
         ))
+    }
+}
+
+impl PqProvisioningSigner for SeedPqSigner<'_> {
+    fn provision_keys(
+        &mut self,
+        account: AccountId,
+        policy: PqKeyPolicy,
+        indices: Range<PqKeyIndex>,
+    ) -> Result<(zip32::fingerprint::SeedFingerprint, Vec<PqPublicKeyRecord>), PqSignerError> {
+        let fingerprint = zip32::fingerprint::SeedFingerprint::from_seed(self.seed.expose_secret())
+            .ok_or(PqSignerError::InvalidSeedLength)?;
+        Ok((fingerprint, self.keygen_public(account, policy, indices)?))
     }
 }
 
