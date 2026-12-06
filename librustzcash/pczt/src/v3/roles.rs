@@ -1,6 +1,12 @@
 //! Compute signing digests and extract against the original funding transactions.
+//!
+//! Every signature of a v7 transaction signs its own digest (ZIP 248). Each role
+//! derives the digests it needs from the transaction's effects alone, which proofs and
+//! signatures do not change, so the roles can run in any order a signer needs.
 
 use alloc::{collections::BTreeMap, vec::Vec};
+use orchard::{keys::SpendAuthorizingKey, primitives::redpallas};
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use transparent::{
     address::{Script, TransparentAddress},
     bundle::{self, MapAuth, TxOut},
@@ -9,18 +15,21 @@ use transparent::{
 use zcash_primitives::transaction::{
     Authorization, Authorized, Transaction, TransactionData,
     builder::PqSigningRequest,
-    sighash::{SignableInput, V7SignatureHashes},
-    v7::{PqTxOut, V7Fields},
+    sighash::{SignableInput, V7ShieldedSighashes, V7SignatureHashes},
+    v7::{PqTxOut, ShieldedBundleType, V7Fields},
 };
 use zcash_protocol::{consensus::BranchId, value::ZatBalance};
 
-use super::{BonsaiSigningError, Error, Pczt, legacy, legacy_wire};
+use super::{BonsaiSigningError, Error, Pczt, ironwood_to_wire, legacy, legacy_wire};
 
+/// The effects of a transaction: what every signature commits to, without proofs or
+/// signatures.
 struct Effects;
 impl Authorization for Effects {
     type TransparentAuth = bundle::EffectsOnly;
+    // A v3 request never carries a Sapling bundle.
     type SaplingAuth = <Authorized as Authorization>::SaplingAuth;
-    type OrchardAuth = <Authorized as Authorization>::OrchardAuth;
+    type OrchardAuth = orchard::bundle::EffectsOnly;
 }
 
 struct Bind;
@@ -34,11 +43,12 @@ impl MapAuth<Unbound, bundle::Authorized> for Bind {
 }
 
 impl Pczt {
+    /// The value pool deltas that no bundle carries: the transparent delta, and the fee
+    /// delta that balances it against the Ironwood bundle's own value balance.
     fn fields(&self) -> Result<V7Fields, Error> {
-        let balance = ZatBalance::from(self.fee()?);
         let mut fields = V7Fields::default();
-        fields.value_deltas.transparent = balance;
-        fields.value_deltas.fee = -balance;
+        fields.value_deltas.transparent = self.transparent_balance()?;
+        fields.value_deltas.fee = -ZatBalance::from(self.fee()?);
         Ok(fields)
     }
 
@@ -52,11 +62,124 @@ impl Pczt {
                 .map_err(|_| Error::InvalidLegacy)?,
             None,
             None,
-            None,
+            match self.ironwood_parsed()? {
+                Some(bundle) => bundle
+                    .extract_effects()
+                    .map_err(|_| Error::InvalidIronwood)?,
+                None => None,
+            },
             self.fields()?,
             self.pq.extract_effects(),
         )
         .map_err(|_| Error::EffectsMismatch)
+    }
+
+    /// The digests that the Ironwood bundle's spend authorization signatures and binding
+    /// signature sign, or `None` without an Ironwood bundle.
+    pub(super) fn ironwood_digests(&self) -> Result<Option<V7ShieldedSighashes>, Error> {
+        if self.ironwood.is_none() {
+            return Ok(None);
+        }
+        let effects = self.effects()?;
+        V7SignatureHashes::new(&effects)
+            .and_then(|hashes| hashes.shielded_sighashes(ShieldedBundleType::Ironwood))
+            .map(Some)
+            .map_err(|_| Error::EffectsMismatch)
+    }
+
+    /// Parses the Ironwood bundle, lets `act` change it, and stores the result.
+    fn update_ironwood<T>(
+        &mut self,
+        act: impl FnOnce(&mut orchard::pczt::Bundle) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut bundle = self.ironwood_parsed()?.ok_or(Error::InvalidIronwood)?;
+        let result = act(&mut bundle)?;
+        self.ironwood = Some(ironwood_to_wire(bundle)?);
+        Ok(result)
+    }
+
+    /// Plays the IO Finalizer for the Ironwood bundle: derives the binding signing key and
+    /// signs each dummy spend with its own action's digest. Does nothing without an
+    /// Ironwood bundle. Run it before proving and before the transaction is extracted.
+    pub fn finalize_io(&mut self) -> Result<(), Error> {
+        let Some(digests) = self.ironwood_digests()? else {
+            return Ok(());
+        };
+        let digests = ironwood_signature_digests(digests)?;
+        self.update_ironwood(|bundle| {
+            bundle
+                .finalize_io(digests, UnwrapErr(SysRng))
+                .map_err(|_| Error::InvalidIronwood)
+        })
+    }
+
+    /// Proves the Ironwood bundle with the proving key of NU8's Orchard-protocol circuit.
+    /// Does nothing without an Ironwood bundle.
+    #[cfg(feature = "prover")]
+    pub fn prove(&mut self, pk: &orchard::circuit::ProvingKey) -> Result<(), Error> {
+        if self.ironwood.is_none() {
+            return Ok(());
+        }
+        self.update_ironwood(|bundle| {
+            bundle
+                .create_proof(pk, UnwrapErr(SysRng))
+                .map_err(|_| Error::InvalidIronwood)
+        })
+    }
+
+    /// The digest that the spend authorization signature of the Ironwood action at
+    /// `index` signs, for a signer that holds the key elsewhere.
+    ///
+    /// Every signature of a v7 transaction signs a digest of its own position (ZIP 248),
+    /// so a v3 request offers no digest shared by all its shielded signatures.
+    ///
+    /// Returns [`Error::InvalidIndex`] if the request has no Ironwood action at `index`,
+    /// including when it has no Ironwood bundle.
+    pub fn ironwood_sighash(&self, index: usize) -> Result<[u8; 32], Error> {
+        self.ironwood_digests()?
+            .and_then(|digests| digests.spend_auth().get(index).copied())
+            .ok_or(Error::InvalidIndex)
+    }
+
+    /// Signs every unsigned Ironwood spend that `ask` authorizes, each over its own
+    /// action's digest, and returns how many it signed. Spends of other keys are left for
+    /// another signer. The caller reviews the outputs and change first, the Ironwood ones
+    /// through [`Pczt::ironwood_outputs`].
+    pub fn sign_ironwood(&mut self, ask: &SpendAuthorizingKey) -> Result<usize, Error> {
+        let Some(digests) = self.ironwood_digests()? else {
+            return Ok(0);
+        };
+        self.update_ironwood(|bundle| {
+            let mut signed = 0;
+            for (action, digest) in bundle.actions_mut().iter_mut().zip(digests.spend_auth()) {
+                if action.spend().spend_auth_sig().is_some() {
+                    continue;
+                }
+                match action.sign(*digest, ask, UnwrapErr(SysRng)) {
+                    Ok(()) => signed += 1,
+                    Err(orchard::pczt::SignerError::WrongSpendAuthorizingKey) => {}
+                    Err(_) => return Err(Error::InvalidSignature),
+                }
+            }
+            Ok(signed)
+        })
+    }
+
+    /// Applies a spend authorization signature made elsewhere to the Ironwood action at
+    /// `index`, after checking it against that action's digest,
+    /// [`Pczt::ironwood_sighash`]. Returns [`Error::InvalidIndex`] if there is no such
+    /// action.
+    pub fn apply_ironwood_signature(
+        &mut self,
+        index: usize,
+        signature: [u8; 64],
+    ) -> Result<(), Error> {
+        let digest = self.ironwood_sighash(index)?;
+        self.update_ironwood(|bundle| {
+            bundle.actions_mut()[index]
+                .apply_signature(digest, redpallas::Signature::from(signature))
+                .map_err(|_| Error::InvalidSignature)
+        })
     }
 
     /// Resolves every claimed coin by transaction ID and consensus outpoint index.
@@ -132,8 +255,9 @@ impl Pczt {
     }
 
     /// Delivers Common's recomputed, network-bound requests to the signer. A signer may
-    /// leave inputs for another signer. The caller reviews outputs and change first.
-    /// Signatures accepted before a signer error remain available for a retry.
+    /// leave inputs for another signer. The caller reviews the outputs and change first,
+    /// the Ironwood ones through [`Pczt::ironwood_outputs`]. Signatures accepted before a
+    /// signer error remain available for a retry.
     pub fn sign_bonsai<E>(
         &mut self,
         funding: &[Transaction],
@@ -157,8 +281,31 @@ impl Pczt {
 
     /// Extracts the authorized payment and verifies the final scripts of every input
     /// against its funding transaction, including scripts already finalized by a device.
+    /// The Ironwood bundle is bound after each spend authorization signature is checked
+    /// against its own digest, and its binding signature is checked against the bundle's
+    /// value commitments and value balance. Its proof is left to the caller's verifier.
     pub fn extract(&self, funding: &[Transaction]) -> Result<Transaction, Error> {
         self.verify_spent_coins(funding)?;
+        let ironwood = match (self.ironwood_parsed()?, self.ironwood_digests()?) {
+            (Some(bundle), Some(digests)) => {
+                let binding = digests.binding();
+                let bound = bundle
+                    .extract::<ZatBalance>()
+                    .map_err(|_| Error::Unfinalized)?
+                    .ok_or(Error::InvalidIronwood)?
+                    .apply_binding_signature(
+                        ironwood_signature_digests(digests)?,
+                        UnwrapErr(SysRng),
+                    )
+                    .map_err(|_| Error::InvalidSignature)?;
+                bound
+                    .binding_validating_key()
+                    .verify(&binding, bound.authorization().binding_signature())
+                    .map_err(|_| Error::InvalidSignature)?;
+                Some(bound)
+            }
+            _ => None,
+        };
         let tx = TransactionData::<Authorized>::from_parts_v7_with_pq(
             BranchId::Nu8,
             self.global.fallback_lock_time.unwrap_or(0),
@@ -169,7 +316,7 @@ impl Pczt {
                 .map(|bundle| bundle.map_authorization(Bind)),
             None,
             None,
-            None,
+            ironwood,
             self.fields()?,
             self.pq.extract().map_err(|_| Error::Unfinalized)?,
         )
@@ -288,4 +435,14 @@ fn verify_p2pkh(sig_script: &[u8], prev_script: &Script, digest: [u8; 32]) -> Re
         secp256k1::ecdsa::Signature::from_der(der).map_err(|_| Error::InvalidSignature)?;
     secp256k1::ecdsa::verify(&signature, secp256k1::Message::from_digest(digest), &key)
         .map_err(|_| Error::InvalidSignature)
+}
+
+/// Gives the Ironwood bundle's roles its per-signature digests, tagged with the Ironwood
+/// pool so that an Orchard bundle would refuse them.
+fn ironwood_signature_digests(
+    digests: V7ShieldedSighashes,
+) -> Result<orchard::bundle::SignatureDigests, Error> {
+    digests
+        .into_orchard_digests(orchard::ValuePool::Ironwood)
+        .map_err(|_| Error::EffectsMismatch)
 }
