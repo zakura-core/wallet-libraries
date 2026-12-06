@@ -196,6 +196,200 @@ fn ordinary_transparent_writes_respect_a_pq_payment_reservation() {
     );
 }
 
+/// Saves a PQ transparent payment of `account` that holds `outpoint`, signed or not.
+fn hold_for_payment(st: &State, outpoint: &OutPoint, signed: bool) -> uuid::Uuid {
+    let account = st.test_account().unwrap().id();
+    let conn = conn(st);
+    let account_id = crate::wallet::get_account_ref(conn, account).unwrap().0;
+    let id = uuid::Uuid::new_v4();
+    conn.execute(
+        "INSERT INTO pq_transparent_proposals (id, account_id, expiry_height, envelope, signed_tx)
+         VALUES (?1, ?2, ?3, X'00', ?4)",
+        rusqlite::params![
+            id,
+            account_id,
+            u32::from(target(st)),
+            signed.then_some(&[1u8][..])
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO transparent_outpoint_reservations (txid, output_index, proposal_id)
+         VALUES (?1, ?2, ?3)",
+        rusqlite::params![outpoint.txid().as_ref(), outpoint.n(), id],
+    )
+    .unwrap();
+    id
+}
+
+#[test]
+fn a_held_coin_is_no_longer_listed_as_locked_once_its_spend_is_recorded() {
+    use zcash_client_backend::{data_api::OutputLockStore, wallet::OutputRef};
+    use zcash_protocol::PoolType;
+    let (mut st, _, outpoint) = funded_wallet();
+    let account = st.test_account().unwrap().id();
+    hold_for_payment(&st, &outpoint, true);
+    let output = OutputRef::new(*outpoint.txid(), PoolType::TRANSPARENT, outpoint.n());
+    assert!(
+        st.wallet()
+            .db()
+            .get_locked_outputs(account)
+            .unwrap()
+            .contains(&output)
+    );
+    // The signed payment is mined. Its hold outlives that by the rewind window, but the
+    // wallet now records the coin as spent.
+    let network = *st.network();
+    let height = st.wallet().chain_height().unwrap();
+    let payment = transaction(vec![outpoint.clone()], 0);
+    decrypt_and_store_transaction(&network, st.wallet_mut(), &payment, height).unwrap();
+    assert!(
+        !st.wallet()
+            .db()
+            .get_locked_outputs(account)
+            .unwrap()
+            .contains(&output)
+    );
+}
+
+#[test]
+fn clearing_locks_cancels_unsigned_payments_and_keeps_signed_ones_held() {
+    use zcash_client_backend::{data_api::OutputLockStore, wallet::OutputRef};
+    use zcash_protocol::PoolType;
+    let (mut st, address, unsigned_coin) = funded_wallet();
+    let account = st.test_account().unwrap().id();
+    let signed_coin = OutPoint::new([0x55; 32], 0);
+    put_public_utxo(&mut st, &address, signed_coin.clone(), 50_000);
+    let unsigned = hold_for_payment(&st, &unsigned_coin, false);
+    let signed = hold_for_payment(&st, &signed_coin, true);
+    let output = |point: &OutPoint| OutputRef::new(*point.txid(), PoolType::TRANSPARENT, point.n());
+    let locked = |st: &State| st.wallet().db().get_locked_outputs(account).unwrap();
+    assert!(locked(&st).contains(&output(&unsigned_coin)));
+    assert!(locked(&st).contains(&output(&signed_coin)));
+
+    // Only the unsigned payment's coin is released.
+    assert_eq!(
+        st.wallet_mut()
+            .db_mut()
+            .clear_locked_outputs(account)
+            .unwrap(),
+        1
+    );
+    assert_eq!(locked(&st), vec![output(&signed_coin)]);
+    let saved = |id: uuid::Uuid| -> bool {
+        conn(&st)
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM pq_transparent_proposals WHERE id = ?1)",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert!(!saved(unsigned));
+    assert!(saved(signed));
+}
+
+#[test]
+fn a_held_coin_is_listed_again_when_its_unmined_spend_expires() {
+    use zcash_client_backend::{
+        data_api::{OutputLockStore, WalletWrite as _},
+        wallet::OutputRef,
+    };
+    use zcash_protocol::PoolType;
+    let (mut st, _, outpoint) = funded_wallet();
+    let account = st.test_account().unwrap().id();
+    hold_for_payment(&st, &outpoint, true);
+    let output = OutputRef::new(*outpoint.txid(), PoolType::TRANSPARENT, outpoint.n());
+    let listed = |st: &State| {
+        st.wallet()
+            .db()
+            .get_locked_outputs(account)
+            .unwrap()
+            .contains(&output)
+    };
+    // The signed payment is broadcast and not yet mined. While it may still be mined, the
+    // wallet counts the coin as spent.
+    let network = *st.network();
+    let height = st.wallet().chain_height().unwrap().unwrap();
+    let expiry = height + 1;
+    let pending = TransactionData::<zcash_primitives::transaction::Authorized>::from_parts(
+        TxVersion::V5,
+        BranchId::Nu5,
+        0,
+        expiry,
+        Some(transparent::bundle::Bundle {
+            vin: vec![transparent::bundle::TxIn::from_parts(
+                outpoint.clone(),
+                transparent::address::Script::default(),
+                u32::MAX,
+            )],
+            vout: vec![TxOut::new(
+                Zatoshis::const_from_u64(10_000),
+                transparent::address::Script::default(),
+            )],
+            authorization: transparent::bundle::Authorized,
+        }),
+        None,
+        None,
+        None,
+    )
+    .freeze()
+    .unwrap();
+    decrypt_and_store_transaction(&network, st.wallet_mut(), &pending, None).unwrap();
+    assert!(!listed(&st));
+    // Once it can no longer be mined, the coin is unspent again, and the payment's hold,
+    // which lasts through the rewind window, shows it as locked.
+    st.wallet_mut()
+        .db_mut()
+        .update_chain_tip(expiry + 1)
+        .unwrap();
+    assert!(listed(&st));
+}
+
+#[test]
+fn clearing_locks_keeps_the_notes_of_signed_payments_held() {
+    use crate::wallet::pq_transparent::proposals::lock_owner;
+    use zcash_client_backend::data_api::OutputLockStore;
+    let (mut st, _, coin) = funded_wallet();
+    let account = st.test_account().unwrap().id();
+    let unsigned = hold_for_payment(&st, &coin, false);
+    let signed = hold_for_payment(&st, &OutPoint::new([0x56; 32], 0), true);
+    let account_id = crate::wallet::get_account_ref(conn(&st), account)
+        .unwrap()
+        .0;
+    let until = u32::from(target(&st)) + 1000;
+    for (action, owner) in [(0u32, unsigned), (1, signed)] {
+        conn(&st)
+            .execute(
+                "INSERT INTO ironwood_received_notes
+                 (transaction_id, action_index, account_id, diversifier, value, rho, rseed,
+                  is_change, note_version, lock_owner, lock_expiry_height)
+                 SELECT MIN(id_tx), ?1, ?2, zeroblob(11), 1, zeroblob(32), zeroblob(32), 0, 3,
+                     ?3, ?4
+                 FROM transactions",
+                rusqlite::params![action, account_id, lock_owner(owner).as_bytes(), until],
+            )
+            .unwrap();
+    }
+
+    st.wallet_mut()
+        .db_mut()
+        .clear_locked_outputs(account)
+        .unwrap();
+
+    let locks: Vec<Option<Vec<u8>>> = conn(&st)
+        .prepare("SELECT lock_owner FROM ironwood_received_notes ORDER BY action_index")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        locks,
+        vec![None, Some(lock_owner(signed).as_bytes().to_vec())]
+    );
+}
+
 #[test]
 fn retry_authorization_requires_exact_bytes_and_excludes_only_own_spend() {
     let (mut st, _, outpoint) = funded_wallet();

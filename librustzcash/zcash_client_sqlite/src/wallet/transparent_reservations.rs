@@ -66,21 +66,25 @@ pub(crate) fn require_unreserved(
 
 /// Delete both rows in the caller's transaction even when a pooled connection has
 /// foreign key enforcement disabled. Use the same condition for both deletes so
-/// cancellation cannot release a signed payment's inputs.
+/// cancellation cannot release a signed payment's inputs. Returns the number of
+/// outpoints released and of payments deleted.
 fn delete_payments(
     conn: &Connection,
     condition: &str,
     bindings: impl rusqlite::Params + Copy,
-) -> rusqlite::Result<usize> {
-    conn.prepare_cached(&format!(
-        "DELETE FROM transparent_outpoint_reservations WHERE proposal_id IN
+) -> rusqlite::Result<(usize, usize)> {
+    let released = conn
+        .prepare_cached(&format!(
+            "DELETE FROM transparent_outpoint_reservations WHERE proposal_id IN
          (SELECT p.id FROM pq_transparent_proposals AS p WHERE {condition})"
-    ))?
-    .execute(bindings)?;
-    conn.prepare_cached(&format!(
-        "DELETE FROM pq_transparent_proposals AS p WHERE {condition}"
-    ))?
-    .execute(bindings)
+        ))?
+        .execute(bindings)?;
+    let deleted = conn
+        .prepare_cached(&format!(
+            "DELETE FROM pq_transparent_proposals AS p WHERE {condition}"
+        ))?
+        .execute(bindings)?;
+    Ok((released, deleted))
 }
 
 /// Deletes every saved payment of a deleted account, signed or not, with its reservations.
@@ -95,7 +99,19 @@ pub(super) fn delete_account_payments(
 }
 
 pub(super) fn cancel_unsigned(conn: &Connection, id: uuid::Uuid) -> rusqlite::Result<bool> {
-    Ok(delete_payments(conn, "p.id = ?1 AND p.signed_tx IS NULL", [id])? == 1)
+    Ok(delete_payments(conn, "p.id = ?1 AND p.signed_tx IS NULL", [id])?.1 == 1)
+}
+
+/// Cancels every unsigned saved payment of an account and returns the number of outpoints
+/// they held. Signed payments stay held, since they may still be mined.
+pub(super) fn cancel_account_unsigned(
+    conn: &Connection,
+    account_uuid: &[u8],
+) -> rusqlite::Result<usize> {
+    let condition =
+        "p.account_id IN (SELECT id FROM accounts WHERE uuid = ?1) AND p.signed_tx IS NULL";
+    release_payment_notes(conn, condition, [account_uuid])?;
+    Ok(delete_payments(conn, condition, [account_uuid])?.0)
 }
 
 pub(super) fn release_expired(conn: &Connection, target: BlockHeight) -> rusqlite::Result<()> {

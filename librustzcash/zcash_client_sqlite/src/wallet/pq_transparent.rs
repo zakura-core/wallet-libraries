@@ -946,7 +946,7 @@ mod tests {
         else {
             panic!("all receivers covered");
         };
-        assert_eq!(balance.value.into_u64(), 0);
+        assert_eq!(balance.total().into_u64(), 0);
         assert_eq!(balance.tip, tip);
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
@@ -1001,7 +1001,7 @@ mod tests {
             reader.pq_transparent_balance(account).unwrap(),
             PqTransparentBalanceStatus::SyncRequired
         ));
-        receipt(2, 9, 75);
+        index_payment(&db.conn, id, 9, 75, 12.into(), false);
         db.conn
             .execute(
                 "UPDATE pq_transparent_keys SET scanned_hash=?1 WHERE key_index=9",
@@ -1014,7 +1014,7 @@ mod tests {
             panic!("change address must complete coverage");
         };
         assert_eq!(balance.tip, replacement);
-        assert_eq!(balance.value.into_u64(), 75);
+        assert_eq!(balance.spendable_value.into_u64(), 75);
         // Both receipts are in an exhausted window. The larger one needs change;
         // the smaller one alone pays this invoice and the exact single-input fee.
         use zcash_client_backend::pq_transparent::payment::{Destination, PaymentAmount};
@@ -1243,26 +1243,12 @@ mod tests {
             db.issue_pq_transparent_receiver(account).unwrap(),
             IssuedReceiver::SyncRequired
         );
-        db.conn
-            .execute(
-                "INSERT INTO pq_transparent_transactions (txid,mined_height,raw)
-            VALUES (?1,12,X'00')",
-                [[42u8; 32]],
-            )
-            .unwrap();
-        db.conn
-            .execute(
-                "INSERT INTO pq_transparent_receipts
-            (txid,output_index,account_id,key_index,value_zat)
-            VALUES (?1,0,?2,0,75)",
-                params![[42u8; 32], id],
-            )
-            .unwrap();
+        index_payment(&db.conn, id, 0, 75, 12.into(), false);
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
             WHERE account_id=?2 AND key_index=9", params![tip.hash, id]).unwrap();
         assert!(
             matches!(discovery::finish_discovery(&db.conn, &network, id).unwrap(),
-            PqTransparentSync::Complete(balance) if balance.value.into_u64() == 75)
+            PqTransparentSync::Complete(balance) if balance.total().into_u64() == 75)
         );
         drop(db);
 
