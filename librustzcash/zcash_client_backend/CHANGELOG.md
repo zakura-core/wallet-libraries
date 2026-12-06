@@ -40,8 +40,8 @@ and this library adheres to Rust's notion of
 - `pq_transparent::signing::PqWatchedKeys` resolves the key origins of a v3 request
   against the PQ transparent keys a wallet watches. It is the key material of
   `Pczt::checked_bonsai_signer`, so an output labelled with an unwatched origin is a
-  payment, never change. `QuotedPayment::matches_review` approves a checked Signer's
-  review only when it shows the quoted transparent outputs and fee.
+  payment, never change. `QuotedPayment::matches_request` tells whether a request is the
+  quoted transaction. A software signer approves only such a request automatically.
 
 ## [0.2.0-alpha.1] - 2026-12-05
 

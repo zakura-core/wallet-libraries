@@ -1,6 +1,6 @@
 //! The wallet's half of Common's checked PQ transparent Signer: the key material that
-//! decides which inputs and outputs are the wallet's own, and the rule that approves what
-//! the Signer shows.
+//! decides which inputs and outputs are the wallet's own, and the rule that approves a
+//! request without asking the user.
 //!
 //! A wallet signs a v3 request in three steps:
 //!
@@ -8,22 +8,22 @@
 //!    key material. Before any signature, Common refuses an output labelled with a watched
 //!    key origin unless it pays that key. It also refuses any input that would make the
 //!    transaction invalid.
-//! 2. [`QuotedPayment::matches_review`] on the checked Signer's review. A software signer
-//!    signs only a review that shows the payment the wallet quoted. A hardware signer shows
-//!    the review to its user instead.
+//! 2. Approval. A software signer approves a request automatically only when
+//!    [`QuotedPayment::matches_request`] holds: the request is the transaction that the
+//!    wallet quoted and the user approved. Every other request needs the user's explicit
+//!    approval of the checked Signer's review and of [`pczt::v3::Pczt::ironwood_outputs`].
+//!    That covers every request that the wallet did not quote itself, such as one from
+//!    another party, one built on another device for this account, or one that spends coins
+//!    of more than one account. A hardware signer always shows the review to its user.
 //! 3. `CheckedSigner::sign`, which asks only for the inputs that spend a watched key.
 //!    [`PqWatchedKeys::signing_origin`] names each request's key for the signer.
 
 use std::collections::BTreeMap;
 
-use transparent::{address::Script, bundle::TxOut, pq::ParameterSet};
+use pczt::v3::Pczt;
+use transparent::pq::ParameterSet;
 use zakura_pq_keys::{PqKeyOrigin, PqPublicKeyRecord, PqScheme};
-use zcash_primitives::transaction::{
-    builder::PqSigningRequest,
-    pq::pczt::{KeyOrigin, SignerReview},
-    v7::PqTxOut,
-};
-use zcash_protocol::value::ZatBalance;
+use zcash_primitives::transaction::{builder::PqSigningRequest, pq::pczt::KeyOrigin};
 use zip32::fingerprint::SeedFingerprint;
 
 use super::payment::QuotedPayment;
@@ -98,38 +98,24 @@ impl PqWatchedKeys {
 }
 
 impl QuotedPayment {
-    /// Returns whether a checked Signer's review shows this quote's transparent outputs and
-    /// fee: each PQ output that the wallet labelled as its change as change, every other PQ
-    /// output and every legacy output as a payment, in output order, and the quoted fee.
+    /// Returns whether `request` asks the signer to authorize the transaction of this quote:
+    /// the same inputs, outputs, Ironwood actions, fee, lock time and expiry height. Labels,
+    /// proofs and signatures may differ.
     ///
-    /// A software signer signs a request automatically only when this holds. An output that
-    /// a host labelled with a key the wallet does not watch appears in the review as a
-    /// payment, so the review does not match. The Ironwood outputs are not in the review:
-    /// compare [`pczt::v3::Pczt::ironwood_outputs`] separately.
-    pub fn matches_review(&self, review: &SignerReview) -> bool {
-        let (change, payments): (Vec<_>, Vec<_>) = self
-            .pczt
-            .pq_transparent()
-            .outputs()
-            .iter()
-            .partition(|output| output.key_origin().is_some());
-        let txouts = |outputs: Vec<&zcash_primitives::transaction::pq::pczt::Output>| {
-            outputs
-                .into_iter()
-                .map(|output| *output.txout())
-                .collect::<Vec<PqTxOut>>()
-        };
-        let legacy_payments: Vec<TxOut> = self
-            .pczt
-            .transparent()
-            .outputs()
-            .iter()
-            .map(|output| TxOut::new(*output.value(), Script::from(output.script_pubkey())))
-            .collect();
-        review.change() == txouts(change)
-            && review.payments() == txouts(payments)
-            && review.legacy_payments() == legacy_payments
-            && review.fee() == ZatBalance::from(self.fee)
+    /// A software signer has no user who reads the checked Signer's review, so it signs a
+    /// request automatically only when this holds. The user approved the quote, and the
+    /// quote's transaction pays only the quoted recipients and the wallet's own change.
+    /// Any other output, such as change that a host replaced with its own output with or
+    /// without the change label, or a shielding output to another Ironwood address, makes
+    /// this false.
+    pub fn matches_request(&self, request: &Pczt) -> bool {
+        // Invariant: automatic approval covers only the transaction that the user approved.
+        // The identifier commits to every output, the Ironwood outputs included, and to the
+        // fee (BF-S02 in the pre-deployment audit).
+        matches!(
+            (self.pczt.txid(), request.txid()),
+            (Ok(quoted), Ok(requested)) if quoted == requested
+        )
     }
 }
 

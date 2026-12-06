@@ -587,12 +587,12 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                 .collect();
             if device.is_none() {
                 let keys = db.pq_transparent_watched_keys(account).unwrap();
+                assert!(quote.matches_request(&signed));
                 let checked = signed
                     .checked_bonsai_signer(funding, |origin, parameters| {
                         Ok::<_, std::convert::Infallible>(keys.public_key(origin, parameters))
                     })
                     .unwrap();
-                assert!(quote.matches_review(checked.review()));
                 checked
                     .sign(|request| {
                         let key = owned[request.pq_input()];

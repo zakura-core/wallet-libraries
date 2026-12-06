@@ -1,7 +1,8 @@
 //! The wallet's signing path for a PQ transparent payment: Common's checked Signer with the
 //! account's watched keys as its key material, the quote as its approval rule, and the seed
-//! signer. A host that substitutes or splits the change, or that labels change with a key the
-//! wallet does not watch, gets no signature (BF-S02 in the pre-deployment audit).
+//! signer. A host that substitutes or splits the change, labels change with a key the wallet
+//! does not watch, or redirects a shielding gets no signature (BF-S02 in the pre-deployment
+//! audit).
 
 use super::*;
 use crate::{
@@ -50,11 +51,13 @@ fn network() -> LocalNetwork {
     }
 }
 
-/// A wallet with one PQ transparent coin, the payment it quoted from that coin to another
-/// wallet with change to a fresh key, and the request it sends to its signer.
+type Db = WalletDb<rusqlite::Connection, LocalNetwork, FixedClock, TestRng>;
+
+/// A wallet with one PQ transparent coin, the payment it quoted from that coin, and the
+/// request it sends to its signer.
 struct Quoted {
     _file: tempfile::NamedTempFile,
-    db: WalletDb<rusqlite::Connection, LocalNetwork, FixedClock, TestRng>,
+    db: Db,
     seed: SecretVec<u8>,
     account: AccountUuid,
     proposal: uuid::Uuid,
@@ -63,7 +66,31 @@ struct Quoted {
     envelope: Vec<u8>,
 }
 
+/// The wallet's payment from its one coin to another wallet, with change to a fresh key.
 fn quoted() -> Quoted {
+    quoted_with(|db, account, tip| {
+        let recipient = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+            NetworkType::Regtest,
+            zcash_address::unified::PqScheme::Bonsai,
+            [9; 32],
+        ));
+        db.propose_pq_transparent_spend(
+            account,
+            tip,
+            vec![],
+            &recipient,
+            PaymentAmount::Exact(Zatoshis::const_from_u64(PAYMENT)),
+            &FeeRule::standard(),
+        )
+        .unwrap()
+    })
+}
+
+/// A wallet with one PQ transparent coin at key index 0, and the quote that `propose` makes
+/// from that coin.
+fn quoted_with(
+    propose: impl FnOnce(&mut Db, AccountUuid, &BlockId) -> (uuid::Uuid, QuotedPayment),
+) -> Quoted {
     let network = network();
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
@@ -101,21 +128,7 @@ fn quoted() -> Quoted {
             params![tip.height, &tip.hash, u32::from(scan.start)],
         )
         .unwrap();
-    let recipient = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
-        network.network_type(),
-        zcash_address::unified::PqScheme::Bonsai,
-        [9; 32],
-    ));
-    let (proposal, quote) = db
-        .propose_pq_transparent_spend(
-            account,
-            &tip,
-            vec![],
-            &recipient,
-            PaymentAmount::Exact(Zatoshis::const_from_u64(PAYMENT)),
-            &FeeRule::standard(),
-        )
-        .unwrap();
+    let (proposal, quote) = propose(&mut db, account, &tip);
     let envelope = quote.pczt.serialize();
     Quoted {
         _file: file,
@@ -134,8 +147,8 @@ fn quoted() -> Quoted {
 enum Refusal {
     /// Common's checked Signer refused the request.
     Checked(BonsaiSigningError<Infallible>),
-    /// The review does not show the quoted payment.
-    Review,
+    /// The request is not the transaction that the wallet quoted.
+    Quote,
 }
 
 /// Signs `envelope` through the wallet's signing path. Returns the request, the result and
@@ -148,14 +161,17 @@ fn sign(wallet: &Quoted, envelope: &[u8]) -> (Pczt, Result<(), Refusal>, usize) 
         .unwrap();
     let mut signer = SeedPqSigner::new(&wallet.seed, &network(), 12.into()).unwrap();
     let mut signatures = 0;
+    // The checked Signer borrows the request, so the approval rule runs first. Common's
+    // refusal still takes precedence, so each test records which side refused.
+    let approved = wallet.quote.matches_request(&request);
     let result = request
         .checked_bonsai_signer(&wallet.funding, |origin, parameters| {
             Ok(keys.public_key(origin, parameters))
         })
         .map_err(Refusal::Checked)
         .and_then(|checked| {
-            if !wallet.quote.matches_review(checked.review()) {
-                return Err(Refusal::Review);
+            if !approved {
+                return Err(Refusal::Quote);
             }
             checked
                 .sign(|request| {
@@ -319,7 +335,7 @@ fn a_split_change_gets_no_signature() {
 /// The host pays the change to a key of the wallet's seed that the wallet does not watch,
 /// and labels it with that key's origin. The signer derives the key, so the commitment
 /// matches, but discovery would never find the coin. The checked Signer shows the output
-/// as a payment, and the review no longer matches the quote.
+/// as a payment, and the request is no longer the quoted transaction.
 #[test]
 fn change_labelled_with_an_unwatched_key_gets_no_signature() {
     let wallet = quoted();
@@ -358,7 +374,82 @@ fn change_labelled_with_an_unwatched_key_gets_no_signature() {
             vec![outputs[0].clone(), output(value, commitment, Some(&origin))]
         });
         let (request, result, signatures) = sign(&wallet, &edited);
-        assert!(matches!(result, Err(Refusal::Review)));
+        assert!(matches!(result, Err(Refusal::Quote)));
         assert_unsigned(&request, signatures);
     }
+}
+
+/// The host replaces the change with its own output and drops the label. Common's checked
+/// Signer cannot tell that output from a payment, so it accepts the request. The wallet's
+/// approval rule refuses it, because the request is not the quoted transaction.
+#[test]
+fn an_unlabelled_substitute_for_the_change_gets_no_signature() {
+    let wallet = quoted();
+    let edited = host_edit(&wallet.envelope, |outputs| {
+        let (value, _) = change(outputs);
+        vec![outputs[0].clone(), output(value, HOST, None)]
+    });
+    let (request, result, signatures) = sign(&wallet, &edited);
+    assert!(matches!(result, Err(Refusal::Quote)));
+    assert_unsigned(&request, signatures);
+}
+
+/// The wallet quotes a shielding of its coin into its own Ironwood address. The host builds
+/// a request that spends the same coin, with the same labels and fee, into the host's
+/// Ironwood address. The request has no PQ or legacy output, so Common's checked Signer
+/// accepts it and its review shows only the fee. Only the Ironwood output differs from the
+/// quote.
+#[cfg(feature = "orchard")]
+#[test]
+fn a_substituted_shielding_recipient_gets_no_signature() {
+    use orchard::keys::{FullViewingKey, Scope, SpendingKey};
+    use transparent::bundle::OutPoint;
+    use zcash_client_backend::pq_transparent::payment::{self, SelectedCoin};
+
+    let wallet = quoted_with(|db, account, tip| {
+        db.propose_pq_transparent_shielding(account, tip, &FeeRule::standard())
+            .unwrap()
+    });
+    let keys = wallet
+        .db
+        .pq_transparent_watched_keys(wallet.account)
+        .unwrap();
+    let coins: Vec<SelectedCoin> = wallet
+        .quote
+        .pczt
+        .pq_transparent()
+        .inputs()
+        .iter()
+        .map(|input| {
+            let origin = input.key_origin().unwrap().clone();
+            SelectedCoin::PqTransparent {
+                outpoint: OutPoint::new(*input.prevout_txid().as_ref(), input.prevout_index()),
+                coin: *input.coin(),
+                public_key: keys
+                    .key(&origin, transparent::pq::ParameterSet::Bonsai)
+                    .unwrap()
+                    .public_key,
+                origin,
+            }
+        })
+        .collect();
+    let host = FullViewingKey::from(&SpendingKey::from_bytes([7; 32]).unwrap());
+    let hostile = payment::propose(
+        &network(),
+        12.into(),
+        &coins,
+        &Destination::Ironwood {
+            network: NetworkType::Regtest,
+            address: host.address_at(0u32, Scope::External),
+            ovk: None,
+        },
+        PaymentAmount::Max,
+        None,
+        &FeeRule::standard(),
+    )
+    .unwrap();
+    assert_eq!(hostile.fee, wallet.quote.fee);
+    let (request, result, signatures) = sign(&wallet, &hostile.pczt.serialize());
+    assert!(matches!(result, Err(Refusal::Quote)));
+    assert_unsigned(&request, signatures);
 }
