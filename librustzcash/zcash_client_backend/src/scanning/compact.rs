@@ -620,6 +620,7 @@ where
     Ok(ScannedBlock::from_parts(
         cur_height,
         cur_hash,
+        block.prev_hash(),
         block.time,
         wtxs,
         ScannedBundles::new(

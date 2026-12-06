@@ -5,7 +5,7 @@ use tonic::{Status, transport::Channel};
 use zakura_pq_keys::PqKeyOrigin;
 use zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode;
 use zcash_client_backend::{
-    pq_transparent::history::receiver_history_at,
+    pq_transparent::history::{IndexedHistory, receiver_history_at},
     proto::service::{BlockId, ChainSpec, compact_tx_streamer_client::CompactTxStreamerClient},
 };
 use zcash_protocol::value::Zatoshis;
@@ -199,30 +199,58 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 || check_public_dispatch(self.conn.borrow(), generation),
             )
             .await?;
-            self.transactionally(|db| -> Result<_,SqliteClientError> {
-                let conn=db.conn.0;
-                scan.verify(conn,db.params,id,&tip)?;
-                let mut pool = load_pool(conn,id,db.params.network_type())?;
-                conn.execute("DELETE FROM pq_transparent_receipts WHERE account_id=?1 AND key_index=?2",params![id,idx])?;
-                conn.execute("DELETE FROM pq_transparent_transactions WHERE account_id=?1 AND key_index=?2",params![id,idx])?;
-                for (txid,(height,tx)) in &history.transactions {
-                    let mut raw=vec![];
-                    tx.write(&mut raw).map_err(invalid)?;
-                    conn.execute("INSERT INTO pq_transparent_transactions(account_id,key_index,txid,mined_height,raw) VALUES (?1,?2,?3,?4,?5)",params![id,idx,txid.as_ref(),u32::from(*height),raw])?;
-                }
-                for (point,coin) in &history.received {
-                    let height = history.transactions.get(point.txid()).ok_or_else(|| invalid("missing indexed funding transaction"))?.0;
-                    conn.execute("INSERT INTO pq_transparent_receipts(txid,output_index,account_id,key_index,value_zat,mined_height,spent_by) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                        params![point.hash(),point.n(),id,idx,coin.value().into_u64(),u32::from(height),history.spent.get(point).map(|v|v.as_ref())])?;
-                    pool.record_received(index);
-                    if super::receipt_is_final(tip.height, height) { pool.record_settled(index); }
-                }
-                store_pool(conn,id,pool)?;
-                conn.execute("UPDATE pq_transparent_keys SET scanned_hash=?3,scanned_height=?4,scanned_start=?5 WHERE account_id=?1 AND key_index=?2", params![id,idx,&tip.hash,tip.height,u32::from(scan.start)])?;
-                Ok(())
-            }).map_err(wallet_error)?;
+            self.transactionally(|db| {
+                commit_key_history(db.conn.0, db.params, id, index, &scan, &tip, &history)
+            })
+            .map_err(wallet_error)?;
         }
     }
+}
+
+/// Replaces one key's receipts with `history` at `tip`, settles them on the wallet's scanned
+/// chain and records the key's checkpoint. Called in a write transaction.
+pub(super) fn commit_key_history<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    id: i64,
+    index: PqKeyIndex,
+    scan: &coverage::Scan,
+    tip: &BlockId,
+    history: &IndexedHistory,
+) -> Result<(), SqliteClientError> {
+    let idx = index.index();
+    scan.verify(conn, params, id, tip)?;
+    let mut pool = load_pool(conn, id, params.network_type())?;
+    conn.execute(
+        "DELETE FROM pq_transparent_receipts WHERE account_id=?1 AND key_index=?2",
+        params![id, idx],
+    )?;
+    conn.execute(
+        "DELETE FROM pq_transparent_transactions WHERE account_id=?1 AND key_index=?2",
+        params![id, idx],
+    )?;
+    for (txid, (height, tx)) in &history.transactions {
+        let mut raw = vec![];
+        tx.write(&mut raw).map_err(invalid)?;
+        conn.execute("INSERT INTO pq_transparent_transactions(account_id,key_index,txid,mined_height,raw) VALUES (?1,?2,?3,?4,?5)",params![id,idx,txid.as_ref(),u32::from(*height),raw])?;
+    }
+    for (point, coin) in &history.received {
+        let height = history
+            .transactions
+            .get(point.txid())
+            .ok_or_else(|| invalid("missing indexed funding transaction"))?
+            .0;
+        conn.execute("INSERT INTO pq_transparent_receipts(txid,output_index,account_id,key_index,value_zat,mined_height,spent_by) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![point.hash(),point.n(),id,idx,coin.value().into_u64(),u32::from(height),history.spent.get(point).map(|v|v.as_ref())])?;
+        pool.record_received(index);
+        // The index server supplies `tip`. Only the wallet's own scanned chain settles a receipt.
+        if pool.highest_settled() < Some(index) && super::settlement(conn, tip, height)?.is_ok() {
+            pool.record_settled(index);
+        }
+    }
+    store_pool(conn, id, pool)?;
+    conn.execute("UPDATE pq_transparent_keys SET scanned_hash=?3,scanned_height=?4,scanned_start=?5 WHERE account_id=?1 AND key_index=?2", params![id,idx,&tip.hash,tip.height,u32::from(scan.start)])?;
+    Ok(())
 }
 
 fn db_error(error: rusqlite::Error) -> Status {

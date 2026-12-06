@@ -37,6 +37,7 @@ and this library adheres to Rust's notion of
   address. `propose` refuses a payment that spends notes and transparent coins together
   (`PaymentError::MixedInputs`), and one that spends notes without Ironwood change
   (`PaymentError::IronwoodChangeRequired`).
+- `data_api::ScannedBlock::prev_hash` returns the parent hash that a scanned block states.
 
 ## [0.2.0-alpha.1] - 2026-12-05
 
