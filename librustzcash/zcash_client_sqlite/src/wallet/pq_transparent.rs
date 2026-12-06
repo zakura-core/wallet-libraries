@@ -443,6 +443,38 @@ mod tests {
     }
 
     #[test]
+    fn a_reservation_must_expire_within_the_default_window() {
+        use zcash_primitives::transaction::builder::default_tx_expiry_delta;
+        let first = Some(1.into());
+        let network = LocalNetwork {
+            overwinter: first,
+            sapling: first,
+            blossom: first,
+            heartwood: first,
+            canopy: first,
+            nu5: first,
+            nu6: first,
+            nu6_1: first,
+            nu6_2: first,
+            nu6_3: first,
+            nu7: first,
+            nu8: Some(12.into()),
+        };
+        let target = BlockHeight::from_u32(20);
+        let latest = target + default_tx_expiry_delta(&network, target);
+        let check = |expiry: u32| {
+            proposals::check_reservation_expiry(&network, target, BlockHeight::from_u32(expiry))
+        };
+        // A request that never expires, or expires past the window, could keep its coins
+        // reserved for good once signed, since signed payments cannot be cancelled.
+        assert!(check(0).is_err());
+        assert!(check(u32::from(latest) + 1).is_err());
+        assert!(check(499_999_999).is_err());
+        assert!(check(u32::from(target)).is_ok());
+        assert!(check(u32::from(latest)).is_ok());
+    }
+
+    #[test]
     fn only_finalized_receipts_extend_seed_discovery() {
         let mined = BlockHeight::from_u32(12);
         for descendants in [0, 100, 101, 999] {
@@ -630,7 +662,7 @@ mod tests {
         use zcash_client_backend::pq_transparent::payment::{Destination, PaymentAmount};
         use zcash_primitives::transaction::fees::zip317::FeeRule;
         use zcash_protocol::value::Zatoshis;
-        let tip = replacement;
+        let tip = replacement.clone();
         db.conn
             .execute(
                 "DELETE FROM pq_transparent_receipts WHERE account_id=?1",
@@ -689,8 +721,6 @@ mod tests {
             .collect();
         assert_eq!(picked, vec![[3; 32], [2; 32]]);
         assert_eq!(pair.change_value, Zatoshis::ZERO);
-
-
 
         // PQ discovery reached block 12 before the local block scanner ran.
         let rewind = |height| ChainState::empty(BlockHeight::from_u32(height), BlockHash([0; 32]));

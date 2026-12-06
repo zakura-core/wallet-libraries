@@ -16,7 +16,7 @@ use zcash_client_backend::{
         compact_tx_streamer_client::CompactTxStreamerClient,
     },
 };
-use zcash_primitives::transaction::Transaction;
+use zcash_primitives::transaction::{Transaction, builder::default_tx_expiry_delta};
 use zcash_protocol::consensus::{BlockHeight, Parameters};
 use zcash_protocol::{TxId, consensus::BranchId};
 
@@ -38,6 +38,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let target = active_target(conn, db.params)?;
             let checked = Pczt::parse(&encoded, db.params, target)
                 .map_err(|_| invalid("inactive or invalid PQ transparent proposal"))?;
+            check_reservation_expiry(db.params, target, checked.expiry_height())?;
             let account = wallet::get_account_ref(conn, account)?.0;
             if super::coverage::complete_tip(conn, db.params, account)?.is_none() {
                 return Err(invalid("PQ transparent discovery is incomplete"));
@@ -87,6 +88,13 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
         client: &mut CompactTxStreamerClient<Channel>,
     ) -> Result<Vec<u8>, SqliteClientError> {
+        // The funding check below sends the payment's legacy addresses and its txid to the
+        // service, so it runs only where public discovery is allowed.
+        super::discovery::require_public_discovery(
+            self.conn.borrow(),
+            self.transparent_ledger_mode,
+        )
+        .map_err(|status| invalid(status.message()))?;
         check_index(client, self.params.network_type())
             .await
             .map_err(invalid)?;
@@ -224,6 +232,24 @@ async fn verify_legacy_funding<P: Parameters>(
                 "legacy funding is unavailable and this payment is not mined",
             ));
         }
+    }
+    Ok(())
+}
+
+/// Refuses a request that never expires or expires later than the default window from
+/// `target`. A signed payment cannot be cancelled, so its coins stay reserved until it
+/// expires; a request with no expiry, or a far one, could hold them for good.
+pub(super) fn check_reservation_expiry<P: Parameters>(
+    params: &P,
+    target: BlockHeight,
+    expiry: BlockHeight,
+) -> Result<(), SqliteClientError> {
+    let latest = target + default_tx_expiry_delta(params, target);
+    if u32::from(expiry) == 0 || expiry > latest {
+        return Err(invalid(format!(
+            "a PQ transparent payment must expire by height {}, so its coins cannot stay reserved indefinitely",
+            u32::from(latest)
+        )));
     }
     Ok(())
 }
