@@ -27,7 +27,7 @@ pub struct PqSignerCapabilities {
     pub derivation_versions: Vec<u8>,
     /// The most public keys one `keygen_public` call returns, if limited.
     pub max_keygen_batch: Option<NonZeroUsize>,
-    /// The most requests one `sign` call accepts, if limited.
+    /// The most requests one `sign_spend` call accepts, if limited.
     pub max_sign_batch: Option<NonZeroUsize>,
 }
 
@@ -42,17 +42,32 @@ impl PqSignerCapabilities {
     }
 }
 
-/// One message to sign, shaped like the FIPS 205 `sign(sk, M, ctx)` inputs. The origin
-/// names the key; the signer finds or derives the secret key itself.
+/// The PQ spend signing context of `scheme` on `network`: `ZCASH/PQ/OUT/<network>`, then
+/// the output format byte `00` and the scheme byte.
+///
+/// It equals Common's `zcash_transparent::pq::output::signing_context`. This crate keeps
+/// Common's encoding crates out of its dependencies, so it cannot call that function; a
+/// test in `zakura-client-backend` compares the two on every network.
+pub const fn spend_signing_context(network: NetworkType, scheme: PqScheme) -> &'static [u8] {
+    match (network, scheme) {
+        (NetworkType::Main, PqScheme::Bonsai) => b"ZCASH/PQ/OUT/main\x00\x01",
+        (NetworkType::Test, PqScheme::Bonsai) => b"ZCASH/PQ/OUT/test\x00\x01",
+        (NetworkType::Regtest, PqScheme::Bonsai) => b"ZCASH/PQ/OUT/regtest\x00\x01",
+    }
+}
+
+/// One PQ spend to sign: the signature digest of one input. The origin names the key; the
+/// signer finds or derives the secret key itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PqSignRequest {
+pub struct PqSpendRequest {
     /// The key to sign with.
     pub origin: PqKeyOrigin,
-    /// The message M, signed as supplied.
-    pub message: Vec<u8>,
-    /// The context string, at most 255 bytes. A PQ spend uses Common's
-    /// `pq::output::signing_context`: `ZCASH/PQ/OUT/<network>` followed by the format and
-    /// scheme bytes `00 01`.
+    /// The ZIP 248 signature digest of the input, as Common's `PqSigningRequest::digest`
+    /// gives it.
+    pub digest: [u8; 32],
+    /// The signing context the transaction names, as Common's
+    /// `PqSigningRequest::signing_context` gives it. The signer refuses the request unless
+    /// it equals [`spend_signing_context`] of the signer's network and the key's scheme.
     pub ctx: Vec<u8>,
 }
 
@@ -78,6 +93,9 @@ pub enum PqSignerError {
     },
     /// A context is longer than 255 bytes.
     ContextTooLong(usize),
+    /// A request names a context other than the spend context of the signer's network and
+    /// the key's scheme.
+    NotSpendContext,
     /// The batch is larger than the signer accepts.
     BatchTooLarge(usize),
     /// The index range is reversed.
@@ -95,6 +113,7 @@ impl core::fmt::Display for PqSignerError {
                 write!(f, "request for {request:?} sent to a {signer:?} signer")
             }
             Self::ContextTooLong(n) => write!(f, "context of {n} bytes exceeds 255"),
+            Self::NotSpendContext => f.write_str("context is not the signer's PQ spend context"),
             Self::BatchTooLarge(n) => write!(f, "batch of {n} exceeds the signer limit"),
             Self::InvalidRange => write!(f, "index range start exceeds its end"),
             Self::InvalidSeedLength => f.write_str("invalid ZIP 32 seed length"),
@@ -113,8 +132,9 @@ impl From<DerivationError> for PqSignerError {
 
 /// A PQ signer. The software signer here and hardware transports (pqt-hw) implement it.
 ///
-/// The names follow FIPS 205: `keygen_public` returns what `keygen` publishes, and `sign`
-/// takes `(sk, M, ctx)` with the key named by its origin. Signers keep no signature count:
+/// `keygen_public` returns what FIPS 205 `keygen` publishes. `sign_spend` signs spend
+/// digests with the key each origin names, only under the spend context of the signer's
+/// own network; no method signs a caller-chosen context. Signers keep no signature count:
 /// the caller enforces the signing budget (2^21 regular, 2^28 high-volume per key).
 pub trait PqSigner {
     /// The signer's error.
@@ -134,8 +154,12 @@ pub trait PqSigner {
         indices: Range<PqKeyIndex>,
     ) -> Result<Vec<PqPublicKeyRecord>, Self::Error>;
 
-    /// Signs every request and returns one signature per request, in request order.
-    fn sign(&mut self, requests: &[PqSignRequest]) -> Result<Vec<PqSignature>, Self::Error>;
+    /// Signs every spend digest and returns one signature per request, in request order.
+    ///
+    /// The signer builds each context itself, as [`spend_signing_context`] of its own network
+    /// and the key's scheme. It refuses the whole batch before it signs anything if a request
+    /// names any other context, including another network's spend context or an empty one.
+    fn sign_spend(&mut self, requests: &[PqSpendRequest]) -> Result<Vec<PqSignature>, Self::Error>;
 }
 
 /// A signer session that identifies the seed that actually generated a batch of public keys.
@@ -185,7 +209,7 @@ pub(crate) fn keygen_origins(
 /// Checks a sign call against `capabilities` before any signing starts.
 pub(crate) fn check_sign_requests(
     capabilities: &PqSignerCapabilities,
-    requests: &[PqSignRequest],
+    requests: &[PqSpendRequest],
 ) -> Result<(), PqSignerError> {
     if capabilities
         .max_sign_batch
@@ -204,8 +228,10 @@ pub(crate) fn check_sign_requests(
         if !capabilities.supports(&origin.policy) {
             return Err(PqSignerError::UnsupportedPolicy(origin.policy));
         }
-        if request.ctx.len() > usize::from(u8::MAX) {
-            return Err(PqSignerError::ContextTooLong(request.ctx.len()));
+        // Invariant: a signer signs only the spend context of its own network and the key's
+        // scheme, so no request can obtain a signature for another network or protocol.
+        if request.ctx != spend_signing_context(capabilities.network, origin.policy.scheme) {
+            return Err(PqSignerError::NotSpendContext);
         }
     }
     Ok(())
@@ -253,6 +279,30 @@ impl<'a> SeedPqSigner<'a> {
             material.expose_secret(),
         ))
     }
+
+    /// Signs `message` under `ctx`, any context of at most 255 bytes, with the key at
+    /// `origin`. For tests only: wallets sign through [`PqSigner::sign_spend`], which signs
+    /// spend contexts only.
+    #[cfg(any(test, feature = "test-dependencies"))]
+    pub fn sign_raw(
+        &mut self,
+        origin: &PqKeyOrigin,
+        message: &[u8],
+        ctx: &[u8],
+    ) -> Result<PqSignature, PqSignerError> {
+        if origin.network != self.network {
+            return Err(PqSignerError::NetworkMismatch {
+                signer: self.network,
+                request: origin.network,
+            });
+        }
+        if !self.capabilities().supports(&origin.policy) {
+            return Err(PqSignerError::UnsupportedPolicy(origin.policy));
+        }
+        let signature = bonsai::sign(&self.key(origin)?, message, ctx)
+            .map_err(|_| PqSignerError::ContextTooLong(ctx.len()))?;
+        Ok(PqSignature(signature.to_vec()))
+    }
 }
 
 impl PqProvisioningSigner for SeedPqSigner<'_> {
@@ -299,7 +349,10 @@ impl PqSigner for SeedPqSigner<'_> {
             .collect()
     }
 
-    fn sign(&mut self, requests: &[PqSignRequest]) -> Result<Vec<PqSignature>, PqSignerError> {
+    fn sign_spend(
+        &mut self,
+        requests: &[PqSpendRequest],
+    ) -> Result<Vec<PqSignature>, PqSignerError> {
         check_sign_requests(&self.capabilities(), requests)?;
         let mut signatures = Vec::with_capacity(requests.len());
         // Consecutive requests for one key reuse it rather than rebuilding it.
@@ -311,8 +364,11 @@ impl PqSigner for SeedPqSigner<'_> {
                 current = Some((request.origin, self.key(&request.origin)?));
             }
             let (_, sk) = current.as_ref().expect("set above");
-            let signature = bonsai::sign(sk, &request.message, &request.ctx)
-                .map_err(|_| PqSignerError::ContextTooLong(request.ctx.len()))?;
+            // Sign under the context built from the signer's own network, never the
+            // request's bytes.
+            let ctx = spend_signing_context(self.network, request.origin.policy.scheme);
+            let signature = bonsai::sign(sk, &request.digest, ctx)
+                .map_err(|_| PqSignerError::ContextTooLong(ctx.len()))?;
             signatures.push(PqSignature(signature.to_vec()));
         }
         Ok(signatures)
@@ -320,7 +376,7 @@ impl PqSigner for SeedPqSigner<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     use super::*;
     use crate::derivation::tests::{origin, test_seed};
@@ -338,6 +394,15 @@ mod tests {
 
     fn account(n: u32) -> AccountId {
         AccountId::try_from(n).unwrap()
+    }
+
+    /// A spend request for `origin` under the spend context of its network.
+    pub(crate) fn spend(origin: PqKeyOrigin, digest: [u8; 32]) -> PqSpendRequest {
+        PqSpendRequest {
+            origin,
+            digest,
+            ctx: spend_signing_context(origin.network, origin.policy.scheme).to_vec(),
+        }
     }
 
     #[test]
@@ -431,39 +496,73 @@ mod tests {
             .unwrap()
             .remove(0);
         assert_eq!(record.public_key.len(), PQ_PUBLIC_KEY_BYTES);
-        let request = PqSignRequest {
-            origin: record.origin,
-            message: b"sighash stand-in".to_vec(),
-            ctx: b"ZCASH/PQ/OUT/regtest\x00\x01".to_vec(),
-        };
-        let other = PqSignRequest {
-            message: b"another message".to_vec(),
+        let request = spend(record.origin, [1; 32]);
+        assert_eq!(request.ctx, b"ZCASH/PQ/OUT/regtest\x00\x01");
+        let other = PqSpendRequest {
+            digest: [2; 32],
             ..request.clone()
         };
-        let signatures = signer.sign(&[request.clone(), other.clone()]).unwrap();
+        let signatures = signer
+            .sign_spend(&[request.clone(), other.clone()])
+            .unwrap();
         assert_eq!(signatures.len(), 2);
         let sig = &signatures[0].0;
         assert_eq!(sig.len(), PQ_SIGNATURE_BYTES);
         let pk = &record.public_key;
-        assert!(bonsai::verify(pk, &request.message, sig, &request.ctx));
+        assert!(bonsai::verify(pk, &request.digest, sig, &request.ctx));
         assert!(bonsai::verify(
             pk,
-            &other.message,
+            &other.digest,
             &signatures[1].0,
             &other.ctx
         ));
-        assert!(!bonsai::verify(pk, &other.message, sig, &request.ctx));
-        assert!(!bonsai::verify(pk, &request.message, sig, b"other ctx"));
+        assert!(!bonsai::verify(pk, &other.digest, sig, &request.ctx));
+        assert!(!bonsai::verify(pk, &request.digest, sig, b"other ctx"));
         let mut flipped = sig.clone();
         flipped[100] ^= 1;
-        assert!(!bonsai::verify(
-            pk,
-            &request.message,
-            &flipped,
-            &request.ctx
-        ));
+        assert!(!bonsai::verify(pk, &request.digest, &flipped, &request.ctx));
         // Signing is deterministic.
-        assert_eq!(signer.sign(&[request]).unwrap()[0].0, *sig);
+        assert_eq!(signer.sign_spend(&[request]).unwrap()[0].0, *sig);
+    }
+
+    /// A spend request for the signer's own key that names another network's spend context,
+    /// free text or the empty context gets an error and no signature, alone or after a valid
+    /// request in the same batch.
+    #[test]
+    fn signs_only_its_own_networks_spend_context() {
+        let seed = test_seed(5);
+        let mut signer = SeedPqSigner::new(
+            &seed,
+            &crate::tests::Scheduled(NetworkType::Regtest),
+            10.into(),
+        )
+        .unwrap();
+        let good = spend(origin(NetworkType::Regtest, 0, 0), [0x42; 32]);
+        let hostile: [&[u8]; 4] = [
+            spend_signing_context(NetworkType::Main, PqScheme::Bonsai),
+            spend_signing_context(NetworkType::Test, PqScheme::Bonsai),
+            b"I owe the bearer 1000 ZEC",
+            b"",
+        ];
+        for ctx in hostile {
+            let request = PqSpendRequest {
+                ctx: ctx.to_vec(),
+                ..good.clone()
+            };
+            assert_eq!(
+                signer.sign_spend(core::slice::from_ref(&request)),
+                Err(PqSignerError::NotSpendContext)
+            );
+            assert_eq!(
+                signer.sign_spend(&[good.clone(), request]),
+                Err(PqSignerError::NotSpendContext)
+            );
+        }
+        // The test-only raw signer still signs any context.
+        let raw = signer
+            .sign_raw(&good.origin, b"I owe the bearer 1000 ZEC", b"")
+            .unwrap();
+        assert_eq!(raw.0.len(), PQ_SIGNATURE_BYTES);
     }
 
     #[test]
@@ -475,34 +574,31 @@ mod tests {
             10.into(),
         )
         .unwrap();
-        let good = PqSignRequest {
-            origin: origin(NetworkType::Test, 0, 0),
-            message: vec![1],
-            ctx: vec![],
-        };
-        let wrong_network = PqSignRequest {
-            origin: origin(NetworkType::Regtest, 0, 0),
-            ..good.clone()
-        };
+        let good = spend(origin(NetworkType::Test, 0, 0), [1; 32]);
+        let wrong_network = spend(origin(NetworkType::Regtest, 0, 0), [1; 32]);
         assert_eq!(
-            signer.sign(&[good.clone(), wrong_network]),
+            signer.sign_spend(&[good.clone(), wrong_network]),
             Err(PqSignerError::NetworkMismatch {
                 signer: NetworkType::Test,
                 request: NetworkType::Regtest
             })
         );
-        let long_ctx = PqSignRequest {
+        let long_ctx = PqSpendRequest {
             ctx: vec![0; 256],
             ..good.clone()
         };
         assert_eq!(
-            signer.sign(&[long_ctx]),
+            signer.sign_spend(&[long_ctx]),
+            Err(PqSignerError::NotSpendContext)
+        );
+        assert_eq!(
+            signer.sign_raw(&good.origin, &[1], &[0; 256]),
             Err(PqSignerError::ContextTooLong(256))
         );
         let mut v2 = good.clone();
         v2.origin.policy.derivation_version = 2;
         assert_eq!(
-            signer.sign(&[v2.clone()]),
+            signer.sign_spend(&[v2.clone()]),
             Err(PqSignerError::UnsupportedPolicy(v2.origin.policy))
         );
         assert_eq!(
@@ -585,18 +681,14 @@ mod tests {
             .unwrap()
             .remove(0);
         assert_ne!(record.public_key[..20], regular.public_key[..20]);
-        let request = PqSignRequest {
-            origin: record.origin,
-            message: b"m".to_vec(),
-            ctx: b"c".to_vec(),
-        };
+        let request = spend(record.origin, [3; 32]);
         let sig = signer
-            .sign(core::slice::from_ref(&request))
+            .sign_spend(core::slice::from_ref(&request))
             .unwrap()
             .remove(0);
         assert!(bonsai::verify(
             &record.public_key,
-            &request.message,
+            &request.digest,
             &sig.0,
             &request.ctx
         ));

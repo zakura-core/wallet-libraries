@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, process::Command, time::Duration};
 use tonic::transport::{Channel, Endpoint};
 use transparent::{address::TransparentAddress, bundle::OutPoint};
-use zakura_pq_keys::{PqSignRequest, PqSigner, SeedPqSigner};
+use zakura_pq_keys::{PqSigner, PqSpendRequest, SeedPqSigner};
 use zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode;
 use zcash_client_backend::{
     data_api::{AccountBirthday, WalletWrite, chain::ChainState},
@@ -590,9 +590,9 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                     .sign_bonsai(funding, |request| {
                         let key = owned[request.pq_input()];
                         assert_eq!(request.public_key(), key.public_key);
-                        let signatures = signer.sign(&[PqSignRequest {
+                        let signatures = signer.sign_spend(&[PqSpendRequest {
                             origin: key.origin,
-                            message: request.digest().to_vec(),
+                            digest: *request.digest(),
                             ctx: request.signing_context().into(),
                         }])?;
                         Ok::<_, zakura_pq_keys::PqSignerError>(Some(

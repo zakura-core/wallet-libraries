@@ -298,4 +298,51 @@ mod tests {
             );
         }
     }
+
+    /// The seed signer keeps its own copy of the spend context because `zakura-pq-keys`
+    /// does not depend on Common's transparent crate. The copy must equal the context that
+    /// Common verifies under, on every network, and a spend signature must verify there.
+    #[test]
+    fn signer_spend_context_is_commons() {
+        use transparent::pq::output::signing_context;
+        use zakura_pq_keys::{PqScheme, PqSigner, PqSpendRequest, SeedPqSigner};
+        for network in [NetworkType::Main, NetworkType::Test, NetworkType::Regtest] {
+            assert_eq!(
+                zakura_pq_keys::spend_signing_context(network, PqScheme::Bonsai),
+                signing_context(network, ParameterSet::Bonsai)
+            );
+        }
+        let seed = secrecy::SecretVec::new((0..32).collect());
+        let height = BlockHeight::from_u32(10);
+        let mut signer =
+            SeedPqSigner::new(&seed, &Chain(NetworkType::Regtest, Some(height)), height).unwrap();
+        let key = signer
+            .keygen_public(
+                AccountId::ZERO,
+                PqKeyPolicy::first_slice(),
+                PqKeyIndex::ZERO..PqKeyIndex::new(1).unwrap(),
+            )
+            .unwrap()
+            .remove(0);
+        let ctx = signing_context(NetworkType::Regtest, ParameterSet::Bonsai);
+        let digest = [7; 32];
+        let signature = signer
+            .sign_spend(&[PqSpendRequest {
+                origin: key.origin,
+                digest,
+                ctx: ctx.to_vec(),
+            }])
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            transparent::pq::verify(
+                ParameterSet::Bonsai,
+                &key.public_key,
+                &digest,
+                ctx,
+                &signature.0
+            ),
+            Ok(())
+        );
+    }
 }
