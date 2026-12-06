@@ -174,14 +174,15 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
         for (n, &value) in values.iter().enumerate() {
             let index = n % keys.len();
             conn.execute(
-                "INSERT INTO pq_transparent_transactions(account_id,key_index,txid,mined_height,raw)
-                 VALUES (?1,?2,?3,11,?4) ON CONFLICT(account_id,key_index,txid) DO NOTHING",
-                params![account_id, index, tx.txid().as_ref(), &raw],
-            ).unwrap();
+                "INSERT INTO pq_transparent_transactions(txid,mined_height,raw)
+                 VALUES (?1,11,?2) ON CONFLICT(txid) DO NOTHING",
+                params![tx.txid().as_ref(), &raw],
+            )
+            .unwrap();
             conn.execute(
                 "INSERT INTO pq_transparent_receipts
-                    (txid,output_index,account_id,key_index,value_zat,mined_height)
-                 VALUES (?1,?2,?3,?4,?5,11)",
+                    (txid,output_index,account_id,key_index,value_zat)
+                 VALUES (?1,?2,?3,?4,?5)",
                 params![tx.txid().as_ref(), n + 1, account_id, index, value],
             )
             .unwrap();
@@ -242,8 +243,9 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
     // shielding on its own.
     assert!(matches!(
         db.propose_pq_transparent_shielding(account, &tip, &rule),
-        Err(SqliteClientError::CorruptedData(message))
-            if message == "no PQ transparent coins hold more than their fee to shield"
+        Err(SqliteClientError::PqTransparent(
+            crate::error::PqTransparentWalletError::NothingToShield
+        ))
     ));
 
     // The signer finalizes the Ironwood bundle, proves it, and signs every coin.

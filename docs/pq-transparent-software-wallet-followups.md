@@ -52,7 +52,7 @@ compact blocks with no PQ data.
 | Payment builder | A duplicate input, missing PQ change, and sends near the full balance. Which receiver wins when an address carries several. The ordinary path's refusal of PQ-only addresses. |
 | PCZT version 3 | Expiry; conflicting halves in a combine; PQ-only and legacy-only payments; a Bonsai signature from the wrong key; a spent coin whose value or script differs from the request. |
 | Discovery | Put the lightwalletd calls behind a small trait so discovery runs offline. Cover settlement at the configured finality depth, stopping when the tip moves, resuming after a disconnect, and a reorganization deeper than one block. |
-| Migrations | The constraints on the PQ transparent key and payment tables. |
+| Migrations | The constraints on the PQ transparent key and payment tables. Upgrades from zakura-client-sqlite 0.2.0-alpha.1 and from the table shapes of earlier development builds, and carrying coins over into one stored funding transaction per transaction ID, are covered by the schema repair and coin storage migration tests and the published-wallet upgrade check. |
 
 **The live Regtest test** gets a script in `scripts/` that starts a throwaway Zakura
 Regtest node and its indexer (ztreamer) with the test's genesis, NU8 at height 103 and a
@@ -120,9 +120,11 @@ address; that work is planned in Vizor.
    legacy script can be crafted to show up as a PQ payment. A spend of a PQ coin carries
    the same key for the coin it spends.
 4. **Publish PQ events** from the wallet-pir publisher: receipts and spends.
-5. **Watch PQ keys privately.** The client adds the Bonsai key window to the addresses it
-   watches, stores what it finds in the PQ transparent tables rather than the legacy ones, and
-   moves the window by the key pool's rule: only settled payments move it.
+5. **Watch PQ keys privately.** The client adds the PQ transparent key window to the
+   addresses it watches, stores what it finds wherever PQ coins live at that point (the
+   PQ transparent coin tables today, the ordinary transparent tables after the move the
+   [architecture](pq-transparent-wallet.md#storage-what-is-pq-specific-and-what-is-shared)
+   plans), and moves the window by the key pool's rule: only settled payments move it.
 6. **Prove it on Regtest.** Run the publisher and a PIR server locally against the node
    from the test script. Fund, spend and restore an account with private mode on, and
    check that lightwalletd never sees a PQ address.

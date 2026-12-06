@@ -1,4 +1,5 @@
-//! Single-key PQ transparent receivers and verified indexed coins after the configured NU8 activation.
+//! Single-key PQ transparent receivers, their indexed history and payments after the
+//! configured NU8 activation.
 
 /// Receiver history from the configured address index.
 #[cfg(feature = "lightwalletd-tonic-transport")]
@@ -6,20 +7,11 @@ pub mod history;
 /// Transparent-only NU8 payment proposals.
 pub mod payment;
 
-use transparent::{
-    bundle::OutPoint,
-    pq::{ParameterSet, single_key},
-};
+use transparent::pq::{ParameterSet, single_key};
 use zakura_pq_keys::{PqKeyPolicy, PqPublicKeyRecord};
-use zcash_address::unified::{PqScheme, pq_lookup};
+use zcash_address::unified::PqScheme;
 use zcash_keys::address::UnifiedAddress;
-use zcash_primitives::transaction::{Transaction, v7::PqTxOut};
-use zcash_protocol::{
-    consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parameters},
-    value::Zatoshis,
-};
-
-use crate::proto::service::GetAddressUtxosReply;
+use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parameters};
 
 /// An address issued from a public key provisioned by the account's signer.
 #[derive(Clone, Copy, Debug)]
@@ -29,19 +21,6 @@ pub struct PqTransparentReceiver {
     commitment: [u8; 32],
 }
 
-#[cfg(feature = "lightwalletd-tonic-transport")]
-impl From<PqTransparentReceiver> for history::PqReceiver {
-    fn from(receiver: PqTransparentReceiver) -> Self {
-        Self {
-            network: receiver.network,
-            // The unified receiver carries a scheme and commitment for output format zero.
-            format: 0,
-            scheme: receiver.scheme.byte(),
-            commitment: receiver.commitment,
-        }
-    }
-}
-
 /// A wallet operation cannot proceed with the supplied chain or key data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PqTransparentError {
@@ -49,8 +28,6 @@ pub enum PqTransparentError {
     Inactive,
     /// The provisioned key belongs to a different network, profile, or derivation version.
     KeyPolicy,
-    /// The index returned data inconsistent with the address or funding transaction.
-    InvalidCoin,
 }
 
 /// Whether this backend build can deliver to a shielded receiver in the address.
@@ -128,53 +105,15 @@ impl PqTransparentReceiver {
     pub fn commitment(&self) -> &[u8; 32] {
         &self.commitment
     }
-
-    /// Validates a service reply against this receiver and the full funding transaction.
-    /// The outpoint index on the wire counts all legacy outputs before any PQ output.
-    pub fn resolve_coin(
-        &self,
-        reply: &GetAddressUtxosReply,
-        funding: &Transaction,
-    ) -> Result<(OutPoint, PqTxOut), PqTransparentError> {
-        let invalid = PqTransparentError::InvalidCoin;
-        let claimed = reply.pq.as_ref().ok_or(invalid)?;
-        let lookup = pq_lookup::parse(&reply.address, self.network).map_err(|_| invalid)?;
-        if claimed.format != 0
-            || claimed.scheme != u32::from(self.scheme.byte())
-            || claimed.commitment != self.commitment
-            || lookup.scheme() != self.scheme
-            || lookup.commitment() != &self.commitment
-            || !reply.script.is_empty()
-            || reply.txid.as_slice() != funding.txid().as_ref()
-        {
-            return Err(invalid);
-        }
-        let index = u32::try_from(reply.index).map_err(|_| invalid)?;
-        let legacy_outputs = funding
-            .transparent_bundle()
-            .map_or(0, |bundle| bundle.vout.len());
-        let position = (index as usize)
-            .checked_sub(legacy_outputs)
-            .ok_or(invalid)?;
-        let coin = funding
-            .pq_parts()
-            .and_then(|bundle| bundle.outputs().get(position))
-            .ok_or(invalid)?;
-        let value = Zatoshis::from_nonnegative_i64(reply.value_zat).map_err(|_| invalid)?;
-        if coin.parameters() != Self::parameters(self.scheme)?
-            || coin.commitment() != &self.commitment
-            || coin.value() != value
-        {
-            return Err(invalid);
-        }
-        Ok((OutPoint::new(*funding.txid().as_ref(), index), *coin))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use zakura_pq_keys::{PqKeyIndex, PqKeyOrigin};
+    use zcash_address::unified::pq_lookup;
+    use zcash_primitives::transaction::v7::PqTxOut;
+    use zcash_protocol::value::Zatoshis;
     use zip32::AccountId;
 
     #[derive(Clone, Copy)]

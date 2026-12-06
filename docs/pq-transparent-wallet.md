@@ -80,38 +80,132 @@ flowchart LR
 
 ## Storage: what is PQ-specific and what is shared
 
-The wallet keeps PQ transparent data in its own `pq_transparent_*` tables. Only part of
-that separation is needed.
+The wallet keeps PQ transparent keys, coins and saved payments in their own
+`pq_transparent_*` tables. Only the table that holds coins for a payment is shared with
+legacy transparent coins. Keys and discovery coverage stay PQ-specific by design; coins
+and their transactions are planned to move into the ordinary transparent tables.
 
-Specific to PQ, and staying separate:
+What each table holds today:
 
-- **Keys and the key pool** (`pq_transparent_keys`, `pq_transparent_key_pools`). A PQ key
-  cannot be derived from a viewing key: the signer hands over each public key, and the
+- **Key pools** (`pq_transparent_key_pools`): one row per account with the key policy
+  (scheme, profile, derivation version, window), the pool state that decides which index
+  to hand out next, whether discovery must complete before the wallet issues an address
+  offline, and the block the last completed discovery reached.
+- **Keys** (`pq_transparent_keys`): every public key the signer provisioned, its
+  commitment, and how far its history has been searched (its discovery coverage). A PQ
+  key cannot be derived from a viewing key, so the signer hands over each one, and the
   window rules above have no legacy counterpart.
-- **Discovery coverage**, the block each key has been searched through. A balance is
-  reported only once every key is covered through the same block, which legacy
-  transparent discovery does not track.
+- **Funding transactions** (`pq_transparent_transactions`): one row per transaction ID,
+  holding the raw transaction and the height it was mined at. Only transactions that pay
+  one of the wallet's coins are kept; a transaction that only spends from a key is not
+  stored. A coin's mined height is read from its funding transaction, so it is stored
+  once however many of the wallet's keys the transaction pays.
+- **Coins** (`pq_transparent_receipts`): one row per received output, with its account,
+  key index, value, the funding transaction it belongs to, and the transaction that spent
+  it, if any. When discovery searches a key again, it replaces that key's coins and then
+  deletes every funding transaction no coin refers to any more.
+- **Saved payments** (`pq_transparent_proposals`): the signing request of each payment the
+  wallet saved, its expiry, and, once signed, the signed transaction.
+- **Outpoint reservations** (`transparent_outpoint_reservations`): the coins each saved
+  payment holds, by transaction ID and consensus output index, for PQ and legacy coins
+  alike. A reservation does not depend on the coin's row: it applies even to legacy funding
+  the wallet has never indexed, and survives a rewind that temporarily removes the coin.
+  Ordinary selection, lock acquisition and spend authorization all honor it. Cancelling an
+  unsigned payment, or letting it expire, releases its coins. A signed payment holds its
+  coins until its expiry is beyond the rewind window, since it may still be mined.
 
-Shared with the rest of the wallet:
+The change key of a saved payment that is not yet signed is only held: the wallet reads it
+from the saved signing request, and neither change for another payment nor a new receive
+address takes it. It becomes issued when the signed payment is stored. Cancelling or
+expiring the unsigned payment gives the key back, with one exception: keys are issued in
+order, so a receive address issued while unsigned payments are open takes the next key
+after theirs and the keys before it count as issued from then on. If those payments are
+cancelled later, their keys can be reused as receive addresses but are no longer fresh
+change keys. A signed payment keeps every key of the
+account it pays held, so none is reused for a receive address, while it holds its coins.
+A request a caller built is read the same way, so a payment to one of the account's own
+keys holds that key too. Issuing a receive address first deletes expired payments, so a
+rewind cannot revive an expired draft whose change key was just given out. When saved
+payments hold the only unpaid keys left, issuance reports that
+(`IssuedReceiver::HeldByPayments`) rather than asking the caller to wait for settlement.
 
-- **Holding coins for a payment.** Saved payments reserve outpoints in
-  `transparent_outpoint_reservations`, using the transaction ID and consensus output index
-  for PQ and legacy coins. The reservation is independent of the discovery row. It applies
-  even to caller-supplied legacy funding the wallet has never indexed, and survives a rewind
-  that temporarily removes the coin from discovery. Ordinary selection, lock acquisition,
-  and spend authorization all honor it. Cancelling an unsigned payment releases its inputs.
-  Signed inputs are held until expiry is beyond the rewind window. The signing request and
-  its signed bytes stay in `pq_transparent_proposals`.
+Deleting a saved payment, whether by cancellation, expiry, `clear_locked_outputs`,
+account deletion or the repair migration, also releases the Ironwood notes it locked.
+
+One limit follows from what the wallet can know. A payment counts as signed only once the
+signer's reply is stored. An app must cancel a payment only if its request was never signed
+or the reply was discarded, and must never broadcast a reply the wallet has not stored. A
+reply kept outside the wallet can be mined until the payment's expiry height, and after a
+chain rewind even once the wallet has seen the tip pass that height. Cancelling, or the
+draft's expiry, has by then made its coins and its change key available to other payments
+and addresses.
+
+Deleting an account deletes its saved payments, signed ones included. A signed payment may
+still be mined after that. If a caller funded it with a legacy coin of another account, that
+coin stays in the wallet, so its hold is kept as an output lock on the coin until the
+payment's expiry height plus 1,000 blocks, the same time the payment would have held it.
+`clear_locked_outputs` does not release that lock. The lock is weaker than the payment's
+hold in two ways. It is set only on a coin the wallet has already stored, so a coin that
+is found later is selectable at once. And it stops the wallet from selecting the coin, but
+not from storing a transaction that a caller built to spend it.
+
+`clear_locked_outputs` cancels the unsigned saved payments of the account it is called for.
+A coin of that account that another account's unsigned payment holds stays listed as locked
+until that payment is cancelled or expires.
+
+Two saved payments never pay the same key of the account unless the key was already issued:
+a request that would share an unissued key with another saved payment is refused
+(`PqTransparentWalletError::OutputKeyHeld`).
+
+The balance (`PqTransparentBalance`) splits the account's unspent coins into spendable
+value (what a payment at the next block can select), locked value (coins a saved payment
+holds) and value pending spendability (coinbase coins that are not yet mature). It is
+reported only once every key in the recovery window has been searched through the same
+block; otherwise the wallet reports that discovery is required.
+
+The parts of the balance are added with a checked sum when it is read, so a damaged
+stored value is reported as corrupted data rather than overflowing.
+
+Deleting an account deletes its PQ transparent rows explicitly, so it does not depend on
+the connection enforcing foreign keys.
 
 Planned, not done yet:
 
-- Received PQ coins move into `transparent_received_outputs`, and their transactions
-  into `transactions`, marked as PQ. That replaces `pq_transparent_receipts` and
-  `pq_transparent_transactions`, which today keep one copy of a transaction per key.
-- Coin selection and balances then go through the wallet's ordinary transparent paths,
-  which today refuse PQ-only receivers.
-- `pq_transparent_receipts` and `pq_transparent_transactions` shipped in
-  zakura-client-sqlite 0.2.0-alpha.1, so this move needs a migration.
+- Received PQ coins move into `transparent_received_outputs`, and their funding
+  transactions into `transactions`, marked as PQ.
+- PQ coins then appear in the wallet's transaction history views and its wallet summary,
+  and coin selection and balances go through the ordinary transparent paths, which today
+  refuse PQ-only receivers.
+
+This is not done yet because many legacy queries read those tables and assume every row
+is a legacy output. A legacy output has a script and a known address, which a PQ coin
+lacks. A rewind keeps a legacy row and clears its mined height, while discovery replaces a
+PQ key's coins as of one block. Legacy value counts in the balance once scanned, while PQ value
+counts only at complete discovery. A query that mishandled a PQ row would show up only once
+PQ coins exist on a public network, inside the balance and selection that guard legacy
+funds today. The move first needs the ordinary transaction storage path to understand a
+transaction's PQ parts.
+
+### Migrations
+
+`pq_transparent_keys` shipped in zakura-client-sqlite 0.2.0-alpha.1. The migrations
+`pq_transparent_payments`, `pq_transparent_schema_repair` and
+`pq_transparent_coin_storage` are frozen once merged: a later schema change is a new
+migration. The repair migration compares each stored table with what `pq_transparent_keys`
+and `pq_transparent_payments` create. Where the key, coin or transaction tables differ, it
+resets every PQ table; where only the saved payment tables differ, including saved payments
+without the Ironwood anchor columns, it resets only those. Only development builds wrote
+such tables. A reset releases the Ironwood notes the reset payments locked, and keeps
+issued addresses with a PQ receiver, since the same seed derives the same key again and
+deleting them would delete the notes they received. In tables it keeps, the repair deletes
+the PQ rows of accounts that no longer exist and coin reservations whose saved payment is
+gone. Unlike account deletion, it releases a deleted account's signed payment's hold on
+another account's legacy coin instead of keeping it as a lock, since saved payments exist
+only in databases that unpublished builds wrote. It also makes accounts that never
+completed discovery complete it before issuing an address offline. The coin storage migration keeps one copy of each
+funding transaction and carries existing coins over. Where stored copies disagreed, or a
+coin's funding transaction was never stored, it clears the affected keys' coverage, so the
+wallet asks for discovery again and that discovery rewrites them.
 
 ## Key lifecycle
 
@@ -132,12 +226,15 @@ Planned, not done yet:
    When the window is full, the pool reuses the newest locally stored receiver without
    a current payment. If more keys are needed, provision them and retry. If every
    receiver is paid, retry after settlement or after an unsettled payment disappears.
+   If saved payments hold the only unpaid receivers, retry once one is cancelled or
+   settles.
    At the index limit a dropped payment can still free a receiver for reuse.
 3. **Receive.** Discovery finds a payment to a watched address and records it.
 4. **Settle.** A payment is settled once it has 1,000 descendants. The window then moves
    past it. Only settled payments move the window.
-5. **Spend.** The wallet selects coins, reserves them, takes the next fresh index of the
-   same sequence for change, builds the signing request and sends it to the signer. Each
+5. **Spend.** The wallet selects coins, reserves them, holds the next fresh index of the
+   same sequence for change, builds the signing request and sends it to the signer. The
+   change index counts as issued once the signed payment is stored. Each
    input names its key by origin (seed fingerprint, account, key index, profile,
    derivation version), so the signer re-derives that key, signs, and drops it.
 6. **Restore.** A wallet restored from the seed provisions the first W keys, watches them,

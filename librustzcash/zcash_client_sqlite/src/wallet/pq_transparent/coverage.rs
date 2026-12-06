@@ -58,7 +58,7 @@ pub(super) fn scan_start<P: Parameters>(
     )?;
     let activation = params
         .activation_height(NetworkUpgrade::Nu8)
-        .ok_or_else(|| invalid("NU8 is unscheduled"))?;
+        .ok_or(PqTransparentWalletError::Inactive)?;
     Ok(BlockHeight::from(birthday).max(activation))
 }
 
@@ -85,7 +85,7 @@ impl Scan {
         tip: &BlockId,
     ) -> Result<Self, SqliteClientError> {
         if !wallet_matches(conn, tip)? {
-            return Err(invalid("wallet and index disagree on the current block"));
+            return Err(PqTransparentWalletError::ChainChanged.into());
         }
         conn.execute("UPDATE pq_transparent_key_pools SET target_height=?2, target_hash=?3, scan_generation=scan_generation+1
             WHERE account_id=?1 AND (target_height IS NOT ?2 OR target_hash IS NOT ?3)",params![id,tip.height,&tip.hash])?;
@@ -117,7 +117,7 @@ impl Scan {
         if current && wallet_matches(conn, tip)? && scan_start(conn, params, id)? == self.start {
             Ok(())
         } else {
-            Err(invalid("wallet scan changed during discovery"))
+            Err(PqTransparentWalletError::ChainChanged.into())
         }
     }
 }

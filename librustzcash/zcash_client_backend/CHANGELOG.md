@@ -10,15 +10,22 @@ and this library adheres to Rust's notion of
 - From the configured NU8 activation height, transactions with Sapling outputs spend only
   Sapling funds. Checks include change and padded outputs and apply again before signing.
 
-- Receiver history accepts a `pq_transparent::history::PqReceiver` and reads it with `GetTaddressTransactions` on its single-receiver address, as legacy transparent discovery does. Servers need `pqTransparentSupport`, not `pqReceiverHistorySupport`. Use `PqReceiver::from(receiver)` for a `PqTransparentReceiver`.
+- Receiver history takes a `PqTransparentReceiver` and reads it with `GetTaddressTransactions` on its single-receiver address, as legacy transparent discovery does. Servers need `pqTransparentSupport`, not `pqReceiverHistorySupport`.
 - Legacy payment destinations retain the network on which they were decoded.
 - Mixed Orchard and PQ transparent addresses select a receiver supported by the wallet backend build.
 - PQ transparent signing requests carry the derivation origins of wallet inputs and fresh change.
 
 ### Added
-- `pq_transparent`, available on networks with active NU8: single-key PQ transparent receivers using Bonsai on activated Regtest chains. It turns a
-  signer's public keys into receivers, builds and checks payments to and from
-  them as v3 PCZTs, and reads their history from a light wallet server.
+- `pq_transparent::history::receiver_history_at` reads a receiver's history at a tip the
+  caller passes, read once from the same server after `check_index`, so every receiver of
+  one scan shares a tip. It takes a `&PqTransparentReceiver` and a check that runs just
+  before the receiver is sent.
+- `pq_transparent`: single-key PQ transparent receivers, whose coins are spent with
+  signatures from the Bonsai scheme, on any network where NU8 is active at the target
+  height. No public network schedules NU8 yet, so in practice this means Regtest chains
+  configured with an NU8 activation height. It turns a signer's public keys into
+  receivers, builds and checks payments to and from them as v3 PCZTs, and reads their
+  history from a light wallet server.
 - The light wallet protocol carries post-quantum outputs: `LightdInfo` says
   whether the server supports them, and `GetAddressUtxosReply.pq` describes such
   an output. A reply to a legacy-only request that holds one is rejected.
@@ -37,6 +44,20 @@ and this library adheres to Rust's notion of
   address. `propose` refuses a payment that spends notes and transparent coins together
   (`PaymentError::MixedInputs`), and one that spends notes without Ironwood change
   (`PaymentError::IronwoodChangeRequired`).
+
+### Changed
+- The documentation of `data_api::OutputLockStore::clear_locked_outputs` allows a backend
+  that holds outputs for requests it saved itself to cancel the account's requests that are
+  not yet signed, and to count the outputs they held in the returned number.
+
+### Removed
+- `pq_transparent::PqTransparentReceiver::resolve_coin` and
+  `pq_transparent::PqTransparentError::InvalidCoin`, which only it returned. Wallets read
+  a receiver's coins from its history instead.
+- `pq_transparent::history::receiver_history`. Call `check_index`, read the tip, then call
+  `receiver_history_at` with a check that returns `Ok(())`.
+- `pq_transparent::history::PqReceiver` and its conversion from `PqTransparentReceiver`.
+  Pass the `PqTransparentReceiver` itself.
 
 ## [0.2.0-alpha.1] - 2026-12-05
 

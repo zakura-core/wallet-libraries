@@ -2812,7 +2812,8 @@ where
     // for the target height: version 6 from NU6.3 onward, except that at NU8 a transaction with
     // no Ironwood actions is version 5. Versions 5 and 6, including the Ironwood bundle, are fully
     // representable as a PCZT; a requested version 7 is refused below by
-    // `Creator::build_from_parts`, since Bonsai payments build their v7 PCZTs through `bonsai`.
+    // `Creator::build_from_parts`, since PQ transparent payments build their v7 PCZTs through
+    // `pq_transparent::payment`.
     let current_target = wallet_db
         .chain_height()
         .map_err(Error::DataSource)?

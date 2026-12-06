@@ -23,13 +23,14 @@ and this library adheres to Rust's notion of
 - Accounts created before the PQ key-pool migration start recovery when first provisioned after upgrade.
 - Restored and pre-existing accounts complete PQ transparent discovery before issuing their first receive address. Apps that have just generated a seed can call `WalletDb::create_account_from_new_seed` to issue provisioned keys offline for its first account. Ordinary account creation requires discovery even with no recovery height.
 - Key provisioning checks the seed identity returned by the signer session.
-- Balance reads return a complete block and amount, or `SyncRequired` when any receiver lacks coverage from the account birthday or activation.
+- Balance reads return a complete block with the spendable, locked and pending value, or `SyncRequired` when any receiver lacks coverage from the account birthday or activation.
 - The wallet selects confirmed, mature coins for a PQ transparent payment and sends
   change to a fresh key from the receiving sequence. Unsigned payments can be
   cancelled. Signed payments keep their coins until expiry is beyond the rewind window.
 - One durable outpoint reservation table protects legacy and PQ transparent inputs
   held for a saved PQ transparent payment. Ordinary transparent spending honors
-  these reservations. Wallet balances and the locked-output list include reserved legacy coins.
+  these reservations. Wallet balances and the locked-output list include reserved legacy
+  coins that are not yet recorded as spent.
 - Addresses with a post-quantum transparent receiver are flagged as such.
 - `WalletDb::propose_pq_transparent_shielding`, with the `orchard` feature: quotes a
   payment that moves an account's spendable PQ transparent coins into its own Ironwood
@@ -46,10 +47,108 @@ and this library adheres to Rust's notion of
   records the spend and pending change together.
   `reserve_pq_transparent_payment` refuses a request that spends Ironwood notes, since
   only the wallet's own selection can lock them.
+- `error::PqTransparentWalletError`, returned as `SqliteClientError::PqTransparent`: why
+  the wallet refused a PQ transparent operation, such as insufficient funds, incomplete
+  discovery, no fresh change key, an expiry outside the allowed range, an input that is
+  spent or immature, a failed index request or a signer whose keys do not match.
+  `PqTransparentWalletError::OutputKeyHeld` refuses a payment that pays a key of the
+  account that was never issued and that another saved payment already pays, so a request
+  a caller built cannot share a fresh key with another saved payment.
+- `wallet::pq_transparent::PqTransparentBalance::{spendable_value, locked_value,
+  value_pending_spendability}` and `PqTransparentBalance::total`. A stored balance whose
+  parts add up to more than the money supply is reported as corrupted data.
+- `wallet::pq_transparent::IssuedReceiver::HeldByPayments`: saved payments pay every
+  unpaid key that remains, so no receive address can be issued until one of them is
+  cancelled, or until a signed one settles or its expiry passes the rewind window.
+- `wallet::init::migrations::V_ZAKURA_0_2_0_ALPHA_1`, the leaf migrations of the
+  published zakura-client-sqlite 0.2.0-alpha.1.
+- Migration `pq_transparent_schema_repair`. A wallet whose PQ transparent tables are
+  exactly what the published migrations create keeps every row of the accounts it still
+  has. The PQ transparent key pools, keys, coins, stored transactions and saved payments
+  of accounts that no longer exist are deleted, whatever shape the tables had: the
+  published release left them behind when it deleted an account on a connection that did
+  not enforce foreign keys, which kept coins and Ironwood notes held by those payments and
+  stopped the same seed's keys from being stored again. The coins and Ironwood notes those
+  payments held are released. A coin reservation whose saved payment is gone, which an
+  earlier build could leave behind, is deleted as well, so the coin can be spent again. A wallet whose tables
+  have another shape, which only development builds from before publication created
+  (including their `bonsai_*` tables), has its PQ transparent keys, coins and saved
+  payments reset to empty tables; if only the saved payments differ (including saved
+  payments without the Ironwood anchor columns), only they are reset, and their coins
+  become selectable again. Either reset releases the Ironwood notes the reset payments
+  locked. Addresses already issued with a PQ transparent receiver are kept, since the same
+  seed derives the same key again. An account that was allowed to issue PQ
+  transparent addresses offline without ever completing discovery must complete it first.
+- Migration `pq_transparent_coin_storage`, which reshapes the PQ transparent coin tables
+  (see Changed).
+
+### Changed
+- `pq_transparent_transactions` keeps one row per transaction ID, and only for
+  transactions that fund a coin of the wallet. `pq_transparent_receipts` refers to that
+  row and no longer stores a mined height; a coin's height is read from its funding
+  transaction. Existing coins are carried over. Where a key's stored transaction or height
+  disagreed with the copy kept, or a coin's funding transaction was never stored (that
+  coin is dropped), the key's discovery coverage is cleared, and the account reports that
+  discovery is required before balances, payments and offline issuance until discovery
+  runs again and writes the coins back.
+- `wallet::init::migrations::CURRENT_LEAF_MIGRATIONS` is now
+  `[pq_transparent_coin_storage]`.
+- `wallet::pq_transparent::IssuedReceiver` is now `#[non_exhaustive]` and has the new
+  `HeldByPayments` variant (see Added), so a `match` on it needs a wildcard arm.
+- `PqTransparentBalance::value` is replaced by `spendable_value`, `locked_value` (coins a
+  saved payment holds) and `value_pending_spendability` (immature coinbase coins). The
+  previous total is `PqTransparentBalance::total()`. The balance is still reported only at
+  complete discovery coverage.
+- Refusals of PQ transparent operations are returned as `SqliteClientError::PqTransparent`
+  instead of `SqliteClientError::CorruptedData`, which is now kept for stored data that
+  fails to decode or contradicts itself. A coin that another payment or transaction
+  already spends or holds is still refused as
+  `SqliteClientError::TransparentAuthorityUnavailable`, as for legacy coins. A build
+  without the `orchard` feature refuses a saved payment that spends Ironwood notes with
+  `PqTransparentWalletError::IronwoodUnsupported`. An unknown saved payment is reported as
+  `PqTransparentWalletError::UnknownPayment` when storing its signed bytes or
+  broadcasting it. A public index request refused by the wallet's transparent lookup
+  policy is reported as `PqTransparentWalletError::PrivateRetrievalRequired` rather than
+  as a failed index request.
+- `WalletDb`'s `OutputLockStore::get_locked_outputs` no longer lists a transparent
+  output that the wallet records as spent by a transaction that has not expired, for
+  example after a saved payment was mined, whether a saved payment holds the output or a
+  lock remains on it.
+- `WalletDb`'s `OutputLockStore::clear_locked_outputs` also cancels the account's
+  unsigned saved PQ transparent payments, releasing the outputs and Ironwood notes they
+  hold, and counts those outputs in its result. Signed payments keep their outputs and
+  notes held, since they may still be mined.
+- Proposing a PQ transparent payment no longer records its change key as issued. While the
+  payment is saved unsigned, the key is held: no other payment's change and no new receive
+  address takes it. Storing the signed payment records the key as issued, and the payment
+  keeps holding it, so it is not reused, while it holds its inputs. A payment saved from a
+  caller's request holds every key of the account it pays.
 
 ### Fixed
 - Cancelling or expiring a PQ transparent payment releases its inputs even on
   connections with SQLite foreign key enforcement disabled.
+- Deleting an account deletes its PQ transparent key pool, keys, coins, funding
+  transactions and saved payments, and releases the coins and Ironwood notes those
+  payments held, even on
+  connections with foreign key enforcement disabled. Before, the rows could stay behind,
+  keeping coins held and stopping the same seed's keys from being stored again. On such a
+  connection the account's addresses still stay behind and still block importing the same
+  seed, which is not specific to PQ transparent.
+- Deleting an account keeps another account's legacy coin held when one of the deleted
+  account's signed PQ transparent payments spends it. The hold becomes an ordinary output
+  lock that lasts until the payment's expiry height plus 1,000 blocks, and that
+  `clear_locked_outputs` does not release. Before, the coin became selectable again while
+  the signed payment could still be mined. A coin the wallet has not stored yet gets no
+  lock, and the lock does not refuse a transaction a caller built to spend the coin.
+- Cancelling or expiring an unsigned PQ transparent payment gives its change key back.
+  Before, ten cancelled payments could leave no fresh change key until one of those unused
+  addresses was paid and that payment settled. One exception remains: a receive address
+  issued while unsigned payments are open takes the next key after theirs, and the keys
+  before it then count as issued. Cancelling those payments afterwards makes their keys
+  available for reuse as receive addresses, but not as fresh change keys.
+- An expired PQ transparent payment is deleted, and its Ironwood notes released, before a
+  receive address is issued, so a rewind cannot revive an expired draft whose change key
+  was given out as that address.
 - PQ transparent payment reservations apply to unindexed legacy inputs and survive
   a rewind that temporarily removes a funding output from discovery.
 
