@@ -2318,7 +2318,8 @@ pub(super) const TABLE_PQ_TRANSPARENT_PROPOSALS: &str = "CREATE TABLE pq_transpa
     account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     expiry_height INTEGER NOT NULL CHECK(expiry_height BETWEEN 0 AND 4294967295),
     envelope BLOB NOT NULL,
-    signed_tx BLOB
+    signed_tx BLOB,
+    signed_reply_digest BLOB CHECK(length(signed_reply_digest) = 32)
 )";
 
 pub(super) const INDEX_TRANSPARENT_OUTPOINT_RESERVATIONS_PROPOSAL: &str =

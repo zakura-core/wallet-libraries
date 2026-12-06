@@ -2,6 +2,7 @@
 
 use pczt::v3::Pczt;
 use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 use std::{
     borrow::BorrowMut,
     collections::{BTreeMap, BTreeSet},
@@ -61,7 +62,6 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     pub fn store_signed_pq_transparent_payment(
         &mut self,
         id: Uuid,
-
         signed_envelope: &[u8],
         funding: &[Transaction],
     ) -> Result<(), SqliteClientError> {
@@ -79,9 +79,14 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 .map_err(|_| invalid("PQ transparent reply did not authorize the saved payment and coins"))?;
             let mut raw = vec![];
             tx.write(&mut raw)?;
+            // Extracting an Ironwood bundle produces a fresh binding signature. A retry
+            // of the same verified reply must keep the bytes chosen for the first broadcast.
+            let digest = Sha256::digest(signed_envelope);
             if conn.execute(
-                "UPDATE pq_transparent_proposals SET signed_tx=?2 WHERE id=?1 AND (signed_tx IS NULL OR signed_tx=?2)",
-                params![id, raw],
+                "UPDATE pq_transparent_proposals
+                 SET signed_tx=COALESCE(signed_tx, ?2), signed_reply_digest=COALESCE(signed_reply_digest, ?3)
+                 WHERE id=?1 AND (signed_tx IS NULL OR signed_tx=?2 OR signed_reply_digest=?3)",
+                params![id, raw, &digest[..]],
             )? != 1 {
                 return Err(invalid("this payment already has different signed bytes"));
             }
