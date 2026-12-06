@@ -118,8 +118,10 @@ pub async fn receiver_history_at<P: Parameters>(
         return Err(Status::unavailable("index has not reached NU8"));
     }
     // At the block before activation a wallet can prepare its first NU8 payment.
-    // There are no mined NU8 receipts or spends at that tip.
-    if height < activation {
+    // There are no mined NU8 receipts or spends at that tip. Likewise, an account created at
+    // `tip` has its birthday one block later and nothing to read yet.
+    let start = birthday.max(activation);
+    if height < start {
         return Ok(IndexedHistory {
             tip,
             transactions: BTreeMap::new(),
@@ -127,12 +129,7 @@ pub async fn receiver_history_at<P: Parameters>(
             spent: BTreeMap::new(),
         });
     }
-    let start = u64::from(u32::from(birthday.max(activation)));
-    if start > tip.height {
-        return Err(Status::unavailable(
-            "index has not reached the wallet birthday",
-        ));
-    }
+    let start = u64::from(u32::from(start));
     let filter = address_filter(receiver, start, tip.height);
     check_dispatch()?;
     let mut stream = client.get_taddress_transactions(filter).await?.into_inner();

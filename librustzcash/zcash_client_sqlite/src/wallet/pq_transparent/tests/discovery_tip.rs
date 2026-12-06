@@ -172,9 +172,11 @@ impl ServerStreamingService<TransparentAddressBlockFilter> for History {
     }
 }
 
-/// Creates a wallet with provisioned keys at `TIP` and connects it to an index whose chain
-/// moves as `change` says during the history reads.
+/// Creates a wallet with provisioned keys at `TIP`, for an account whose birthday tree state
+/// is at `tree_height`, and connects it to an index whose chain moves as `change` says during
+/// the history reads.
 async fn wallet_and_index(
+    tree_height: u32,
     change: fn(usize) -> Option<BlockId>,
 ) -> (
     tempfile::NamedTempFile,
@@ -191,8 +193,10 @@ async fn wallet_and_index(
         .with_transparent_ledger_mode(TransparentLedgerMode::Public);
     WalletMigrator::new().init_or_migrate(&mut db).unwrap();
     let seed = SecretVec::new(vec![42; 32]);
-    let birthday =
-        AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+    let birthday = AccountBirthday::from_parts(
+        ChainState::empty(tree_height.into(), BlockHash([0; 32])),
+        None,
+    );
     let (account, _) = db
         .create_account("Discovery", &seed, &birthday, None)
         .unwrap();
@@ -228,7 +232,7 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
     let network = network();
     // A block arrives on top of the requested one, which stays on the chain.
     let (_file, mut db, account, window, index, mut client) =
-        wallet_and_index(|_| Some(block(TIP + 1, 8))).await;
+        wallet_and_index(1, |_| Some(block(TIP + 1, 8))).await;
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
 
     // Block 21 arrives after the first key is read. The scan still completes at block 20,
@@ -272,7 +276,7 @@ async fn discovery_aborts_when_the_tip_is_replaced_mid_read() {
     let network = network();
     // Block 20 is replaced while the second key is read.
     let (_file, mut db, account, _, index, mut client) =
-        wallet_and_index(|read| (read == 2).then(|| block(TIP, 9))).await;
+        wallet_and_index(1, |read| (read == 2).then(|| block(TIP, 9))).await;
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
 
     let refused = db
@@ -290,4 +294,25 @@ async fn discovery_aborts_when_the_tip_is_replaced_mid_read() {
     for tip in [block(TIP, 7), block(TIP, 9)] {
         assert!(checked_discovery(&db.conn, id, &network, target, &tip).is_err());
     }
+}
+
+#[tokio::test]
+async fn discovery_completes_for_an_account_born_after_the_tip() {
+    // An account created at block 20 has its birthday at block 21, so there is nothing to
+    // read yet. Discovery completes at block 20 without sending any receiver.
+    let (_file, mut db, account, _, index, mut client) = wallet_and_index(TIP, |_| None).await;
+
+    let PqTransparentSync::Complete(balance) = db
+        .sync_pq_transparent_account(
+            &mut client,
+            account,
+            crate::wallet::pq_transparent::one_confirmation(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("discovery should complete");
+    };
+    assert_eq!(balance.tip, block(TIP, 7));
+    assert!(index.lock().unwrap().history_ends.is_empty());
 }
