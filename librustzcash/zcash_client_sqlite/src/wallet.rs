@@ -685,17 +685,19 @@ pub(crate) fn add_account<P: consensus::Parameters>(
     // key has fewer components than the wallet supports (most likely due to this being an
     // imported viewing key), derive an address containing the common subset of receivers.
     // Use the birthday to reproduce the original default when restoring an account.
-    let default_request =
-        if params.is_nu_active(NetworkUpgrade::Nu8, birthday.height()) && uivk.has_orchard() {
-            let available = uivk.receiver_requirements(UnifiedAddressRequest::AllAvailableKeys)?;
-            UnifiedAddressRequest::unsafe_custom(
-                ReceiverRequirement::Require,
-                ReceiverRequirement::Omit,
-                available.p2pkh(),
-            )
-        } else {
-            UnifiedAddressRequest::AllAvailableKeys
-        };
+    let default_request = if cfg!(feature = "orchard")
+        && params.is_nu_active(NetworkUpgrade::Nu8, birthday.height())
+        && uivk.has_orchard()
+    {
+        let available = uivk.receiver_requirements(UnifiedAddressRequest::AllAvailableKeys)?;
+        UnifiedAddressRequest::unsafe_custom(
+            ReceiverRequirement::Require,
+            ReceiverRequirement::Omit,
+            available.p2pkh(),
+        )
+    } else {
+        UnifiedAddressRequest::AllAvailableKeys
+    };
     let (address, d_idx) = account.default_address(default_request)?;
     upsert_address(
         conn,
@@ -1133,7 +1135,8 @@ pub(crate) fn get_next_available_address<P: consensus::Parameters, C: Clock>(
     // requirements and keep a usable shielded receiver for Sapling-only accounts.
     let request = match request {
         UnifiedAddressRequest::Custom(req)
-            if params.is_nu_active(NetworkUpgrade::Nu8, chain_tip_height)
+            if cfg!(feature = "orchard")
+                && params.is_nu_active(NetworkUpgrade::Nu8, chain_tip_height)
                 && uivk.has_orchard()
                 && req.orchard() != ReceiverRequirement::Omit
                 && req.sapling() == ReceiverRequirement::Allow =>
