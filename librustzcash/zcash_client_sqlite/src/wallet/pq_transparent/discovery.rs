@@ -900,7 +900,11 @@ mod tests {
 
         // The coins have one confirmation at block 13. A policy that wants two keeps them
         // pending, and selection offers none of them, as for legacy transparent coins.
-        let two = ConfirmationsPolicy::new_symmetrical_unchecked(2, false);
+        let two = ConfirmationsPolicy::new_symmetrical_unchecked(
+            2,
+            #[cfg(feature = "transparent-inputs")]
+            false,
+        );
         let PqTransparentBalanceStatus::Complete(balance) =
             db.pq_transparent_balance(account, two).unwrap()
         else {
