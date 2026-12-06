@@ -102,6 +102,9 @@ pub enum PqSignerError {
     InvalidRange,
     /// NU8 is unscheduled or is above the wallet's target height.
     Nu8Inactive,
+    /// The software signer refuses Mainnet while the key derivation is provisional, so no
+    /// live receiver comes from a key that the final derivation would not restore.
+    ProvisionalOnMainnet,
 }
 
 impl core::fmt::Display for PqSignerError {
@@ -118,6 +121,9 @@ impl core::fmt::Display for PqSignerError {
             Self::InvalidRange => write!(f, "index range start exceeds its end"),
             Self::InvalidSeedLength => f.write_str("invalid ZIP 32 seed length"),
             Self::Nu8Inactive => f.write_str("NU8 is inactive at the target height"),
+            Self::ProvisionalOnMainnet => f.write_str(
+                "the PQ key derivation is provisional, so the software signer refuses Mainnet",
+            ),
         }
     }
 }
@@ -242,9 +248,10 @@ pub(crate) fn check_sign_requests(
 ///
 /// **PROVISIONAL:** it derives keys with [`derive_pq_key_material`], whose path, context
 /// string and ZIP number are undecided. A change to the derivation changes the
-/// addresses recovered from a seed. Construct the signer at the wallet's target height.
+/// addresses recovered from a seed. Until they are final, [`SeedPqSigner::new`] refuses
+/// Mainnet. Construct the signer at the wallet's target height.
 ///
-////// Key setup dominates its cost: about 512 Bonsai leaves per regular key and 65,536 per
+/// Key setup dominates its cost: about 512 Bonsai leaves per regular key and 65,536 per
 /// high-volume key, for every `keygen_public` index and every distinct signing key.
 pub struct SeedPqSigner<'a> {
     seed: &'a SecretVec<u8>,
@@ -258,11 +265,20 @@ impl<'a> SeedPqSigner<'a> {
     pub const MAX_KEYGEN_BATCH: NonZeroUsize = NonZeroUsize::new(1000).expect("nonzero");
 
     /// Opens a signer for the wallet network when NU8 is active at the supplied height.
+    /// Refuses Mainnet with [`PqSignerError::ProvisionalOnMainnet`] whatever its NU8 height.
     pub fn new<P: Parameters>(
         seed: &'a SecretVec<u8>,
         params: &P,
         target: BlockHeight,
     ) -> Result<Self, PqSignerError> {
+        // Invariant: no Mainnet key comes from the provisional derivation
+        // (`PROVISIONAL_CONTEXT_STRING`, `PROVISIONAL_ZIP_NUMBER`), even after NU8 gets a
+        // Mainnet height. This check does not depend on the activation table. The change that
+        // lands the final derivation constants (BF-C18 in the pre-deployment audit) deletes
+        // this check and its test.
+        if params.network_type() == NetworkType::Main {
+            return Err(PqSignerError::ProvisionalOnMainnet);
+        }
         if !params.is_nu_active(NetworkUpgrade::Nu8, target) {
             return Err(PqSignerError::Nu8Inactive);
         }
@@ -616,7 +632,7 @@ pub(crate) mod tests {
     #[test]
     fn signer_uses_each_networks_nu8_height() {
         let seed = test_seed(5);
-        for network in [NetworkType::Main, NetworkType::Test, NetworkType::Regtest] {
+        for network in [NetworkType::Test, NetworkType::Regtest] {
             let params = crate::tests::Scheduled(network);
             assert!(matches!(
                 SeedPqSigner::new(&seed, &params, 9.into()),
@@ -627,6 +643,22 @@ pub(crate) mod tests {
                 .keygen_public(account(0), policy(), range(0, 1))
                 .unwrap();
             assert_eq!(keys[0].origin.network, network);
+        }
+    }
+
+    /// With NU8 scheduled on Mainnet, the seed signer still refuses Mainnet before, at and
+    /// after activation, because the derivation is provisional. Delete this test with the
+    /// check in `SeedPqSigner::new` when the final derivation constants land.
+    #[test]
+    fn refuses_mainnet_while_the_derivation_is_provisional() {
+        let seed = test_seed(5);
+        let params = crate::tests::Scheduled(NetworkType::Main);
+        assert!(params.is_nu_active(NetworkUpgrade::Nu8, 10.into()));
+        for target in [9, 10, 1_000_000] {
+            assert!(matches!(
+                SeedPqSigner::new(&seed, &params, target.into()),
+                Err(PqSignerError::ProvisionalOnMainnet)
+            ));
         }
     }
 

@@ -202,6 +202,47 @@ pub(crate) mod tests {
         );
     }
 
+    /// Seven provisional vectors from an independent Python implementation of ZIP 32
+    /// registered derivation: both profiles on all three networks, and the largest account
+    /// and index with a 252-byte seed. The material function still derives Mainnet keys;
+    /// only `SeedPqSigner::new` refuses Mainnet.
+    #[test]
+    fn provisional_derivation_vectors() {
+        let hex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let rows = include_str!("test_vectors/provisional_derivation.txt")
+            .lines()
+            .filter(|row| !row.starts_with('#'));
+        let mut count = 0;
+        for row in rows {
+            let f: Vec<_> = row.split_whitespace().collect();
+            let network = [NetworkType::Main, NetworkType::Test, NetworkType::Regtest]
+                [f[1].parse::<usize>().unwrap()];
+            let profile = PqProfile::from_code(f[2].parse().unwrap()).unwrap();
+            let origin = PqKeyOrigin {
+                network,
+                account: AccountId::try_from(f[3].parse::<u32>().unwrap()).unwrap(),
+                policy: PqKeyPolicy {
+                    profile,
+                    ..PqKeyPolicy::first_slice()
+                },
+                index: PqKeyIndex::new(f[4].parse().unwrap()).unwrap(),
+            };
+            let material = derive_pq_key_material(&SecretVec::new(hex(f[0])), &origin).unwrap();
+            assert_eq!(material.expose_secret()[..], hex(f[5]), "{row}");
+            if f[6] != "-" {
+                let key = crate::bonsai::keygen_internal(profile, material.expose_secret());
+                assert_eq!(key.public_key()[..], hex(f[6]), "{row}");
+            }
+            count += 1;
+        }
+        assert_eq!(count, 7);
+    }
+
     #[test]
     fn debug_redacts_material() {
         let material =
