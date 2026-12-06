@@ -419,8 +419,8 @@ impl Pczt {
     }
 }
 
-/// Parses an Ironwood bundle from its wire form. Signatures in a v7 transaction commit to
-/// the anchor through the transaction identifier, so a non-empty bundle must carry one.
+/// Parses an Ironwood bundle from its wire form. The proof is made against the anchor and
+/// the extracted transaction carries it, so a non-empty bundle must carry one.
 #[cfg(feature = "orchard")]
 fn ironwood_from_wire(bundle: ironwood_wire::Bundle) -> Result<orchard::pczt::Bundle, Error> {
     bundle
