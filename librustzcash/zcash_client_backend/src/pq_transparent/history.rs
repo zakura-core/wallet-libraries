@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tonic::{Status, transport::Channel};
 use transparent::bundle::OutPoint;
+use zcash_address::unified::PQ_FORMAT_0;
 use zcash_primitives::transaction::{
     Transaction,
     v7::{PqTxOut, pq_outpoint},
@@ -13,32 +14,18 @@ use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade, Parameters},
 };
 
-use zcash_address::unified::PqScheme;
-
 use super::PqTransparentReceiver;
 use crate::proto::service::{
-    BlockId, BlockRange, ChainSpec, Empty, TransparentAddressBlockFilter,
+    BlockId, BlockRange, Empty, TransparentAddressBlockFilter,
     compact_tx_streamer_client::CompactTxStreamerClient,
 };
 
-/// Identifies a post-quantum transparent output on one network for history lookup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PqReceiver {
-    /// Network the receiver belongs to, checked before disclosing it to the server.
-    pub network: NetworkType,
-    /// Output format byte.
-    pub format: u8,
-    /// Signature scheme byte within that format.
-    pub scheme: u8,
-    /// Commitment to the spending script body.
-    pub commitment: [u8; 32],
-}
-
-impl PqReceiver {
+impl PqTransparentReceiver {
+    /// Whether `coin` pays this receiver: the receiver's output format, scheme and commitment.
     fn matches(&self, coin: &PqTxOut) -> bool {
-        self.format == coin.format()
-            && self.scheme == coin.scheme()
-            && &self.commitment == coin.commitment()
+        coin.format() == PQ_FORMAT_0
+            && coin.scheme() == self.scheme.byte()
+            && coin.commitment() == &self.commitment
     }
 }
 
@@ -95,24 +82,14 @@ pub async fn check_index(
     ))
 }
 
-/// Reads the receiver's mined history from the account birthday through the index's current
-/// tip with the transparent address RPC, as legacy transparent discovery does. The address
-/// service learns the receiver.
-pub async fn receiver_history<P: Parameters>(
-    params: &P,
-    client: &mut CompactTxStreamerClient<Channel>,
-    receiver: &PqReceiver,
-    birthday: BlockHeight,
-) -> Result<IndexedHistory, Status> {
-    check_index(client, receiver.network).await?;
-    let tip = client.get_latest_block(ChainSpec {}).await?.into_inner();
-    receiver_history_at(params, client, receiver, birthday, tip, || Ok(())).await
-}
-
-/// Like [`receiver_history`], but through `tip`, which the caller read from this server after
-/// [`check_index`], so that every receiver in one scan shares a tip and the server is checked
-/// once. It also checks authorization immediately before sending the receiver. The caller
-/// must also cancel and join outstanding work when revoking that authorization.
+/// Reads the receiver's mined history from the account birthday through `tip` with the
+/// transparent address RPC, as legacy transparent discovery does. The caller read `tip` from
+/// this server after [`check_index`], so that every receiver in one scan shares a tip and the
+/// server is checked once. The address service learns the receiver.
+///
+/// `check_dispatch` runs immediately before the receiver is sent, so the caller can check
+/// that it is still authorized to disclose it. The caller must also cancel and join
+/// outstanding work when revoking that authorization.
 ///
 /// The request names heights only, so after the read this checks that `tip` is still the
 /// index's block at its height and returns ABORTED if not. Blocks added on top of `tip` are
@@ -121,7 +98,7 @@ pub async fn receiver_history<P: Parameters>(
 pub async fn receiver_history_at<P: Parameters>(
     params: &P,
     client: &mut CompactTxStreamerClient<Channel>,
-    receiver: &PqReceiver,
+    receiver: &PqTransparentReceiver,
     birthday: BlockHeight,
     tip: BlockId,
     check_dispatch: impl FnOnce() -> Result<(), Status>,
@@ -156,7 +133,7 @@ pub async fn receiver_history_at<P: Parameters>(
             "index has not reached the wallet birthday",
         ));
     }
-    let filter = address_filter(receiver, start, tip.height)?;
+    let filter = address_filter(receiver, start, tip.height);
     check_dispatch()?;
     let mut stream = client.get_taddress_transactions(filter).await?.into_inner();
 
@@ -233,106 +210,77 @@ pub async fn receiver_history_at<P: Parameters>(
 }
 
 /// Builds the address RPC request for the receiver's single-receiver address over
-/// `start..=end`. Only output format 0 has an address encoding.
+/// `start..=end`.
 fn address_filter(
-    receiver: &PqReceiver,
+    receiver: &PqTransparentReceiver,
     start: u64,
     end: u64,
-) -> Result<TransparentAddressBlockFilter, Status> {
-    if receiver.format != 0 {
-        return Err(Status::invalid_argument(
-            "receiver output format has no address encoding",
-        ));
-    }
-    let address = PqTransparentReceiver::from_commitment(
-        receiver.network,
-        PqScheme::from_byte(receiver.scheme),
-        receiver.commitment,
-    )
-    .address();
+) -> TransparentAddressBlockFilter {
     let height = |height| {
         Some(BlockId {
             height,
             hash: vec![],
         })
     };
-    Ok(TransparentAddressBlockFilter {
-        address,
+    TransparentAddressBlockFilter {
+        address: receiver.address(),
         range: Some(BlockRange {
             start: height(start),
             end: height(end),
             pool_types: vec![],
         }),
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use transparent::pq::ParameterSet;
+    use zcash_address::unified::PqScheme;
+    use zcash_protocol::value::Zatoshis;
 
     #[test]
     fn address_filter_sends_the_receiver_address_and_heights() {
-        let receiver = PqReceiver {
-            network: NetworkType::Regtest,
-            format: 0,
-            scheme: 1,
-            commitment: [3; 32],
+        // A scheme other than Bonsai's makes a hard-coded scheme observable in the address.
+        for scheme in [PqScheme::Bonsai, PqScheme::Unknown(17)] {
+            let receiver =
+                PqTransparentReceiver::from_commitment(NetworkType::Regtest, scheme, [3; 32]);
+            let filter = address_filter(&receiver, 490, 500);
+            assert_eq!(filter.address, receiver.address());
+            let range = filter.range.unwrap();
+            assert_eq!(
+                range.start.unwrap(),
+                BlockId {
+                    height: 490,
+                    hash: vec![]
+                }
+            );
+            assert_eq!(
+                range.end.unwrap(),
+                BlockId {
+                    height: 500,
+                    hash: vec![]
+                }
+            );
+        }
+        let address = |scheme| {
+            PqTransparentReceiver::from_commitment(NetworkType::Regtest, scheme, [3; 32]).address()
         };
-        let filter = address_filter(&receiver, 490, 500).unwrap();
-        assert_eq!(
-            filter.address,
-            PqTransparentReceiver::from_commitment(NetworkType::Regtest, PqScheme::Bonsai, [3; 32])
-                .address()
-        );
-        let range = filter.range.unwrap();
-        assert_eq!(
-            range.start.unwrap(),
-            BlockId {
-                height: 490,
-                hash: vec![]
-            }
-        );
-        assert_eq!(
-            range.end.unwrap(),
-            BlockId {
-                height: 500,
-                hash: vec![]
-            }
-        );
-        // No address encodes another output format, so it never reaches the server.
-        assert!(
-            address_filter(
-                &PqReceiver {
-                    format: 9,
-                    ..receiver
-                },
-                490,
-                500
-            )
-            .is_err()
-        );
+        assert_ne!(address(PqScheme::Bonsai), address(PqScheme::Unknown(17)));
     }
 
     #[test]
-    fn received_outputs_must_match_all_three_receiver_fields() {
-        use transparent::pq::ParameterSet;
-        use zcash_protocol::value::Zatoshis;
-
-        let receiver = PqReceiver::from(PqTransparentReceiver::from_commitment(
-            NetworkType::Regtest,
-            PqScheme::Bonsai,
-            [3; 32],
-        ));
+    fn received_outputs_must_match_the_receiver_scheme_and_commitment() {
+        let receiver =
+            PqTransparentReceiver::from_commitment(NetworkType::Regtest, PqScheme::Bonsai, [3; 32]);
         let coin = PqTxOut::new(Zatoshis::ZERO, ParameterSet::Bonsai, [3; 32]);
-        assert_eq!(receiver.network, NetworkType::Regtest);
         assert!(receiver.matches(&coin));
-        for (format, scheme, commitment) in [(9, 1, [3; 32]), (0, 17, [3; 32]), (0, 1, [4; 32])] {
-            let other = PqReceiver {
-                format,
-                scheme,
-                commitment,
-                ..receiver
-            };
+        for (scheme, commitment) in [
+            (PqScheme::Unknown(17), [3; 32]),
+            (PqScheme::Bonsai, [4; 32]),
+        ] {
+            let other =
+                PqTransparentReceiver::from_commitment(NetworkType::Regtest, scheme, commitment);
             assert!(!other.matches(&coin));
         }
     }
