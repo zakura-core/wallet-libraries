@@ -295,6 +295,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 .map_err(|_| Status::data_loss("invalid provisioned key"))?;
             // A key read at an ancestor of `tip` missed only the blocks after it. Further back
             // than `RESUME_LIMIT`, reading the linking blocks costs more than it saves.
+            let checkpoint = (scanned_start, scanned_height, scanned_hash.clone());
             let resume_after = match (scanned_start, scanned_height, scanned_hash) {
                 (Some(start), Some(height), Some(hash))
                     if start == u32::from(scan.start)
@@ -334,6 +335,17 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             self.transactionally(|db| -> Result<_,SqliteClientError> {
                 let conn=db.conn.0;
                 scan.verify(conn,db.params,id,&tip)?;
+                // Another handle may have stored this key since it was selected. Its read
+                // stands, and the loop selects the key again if it still needs one.
+                let current: (Option<u32>, Option<u64>, Option<Vec<u8>>) = conn.query_row(
+                    "SELECT scanned_start,scanned_height,scanned_hash FROM pq_transparent_keys
+                     WHERE account_id=?1 AND key_index=?2",
+                    params![id, idx],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                if current != checkpoint {
+                    return Ok(());
+                }
                 let mut pool = load_pool(conn,id,db.params.network_type())?;
                 for height in store_key_history(conn, id, idx, &history, resume_after.is_some())? {
                     pool.record_received(index);
