@@ -36,7 +36,7 @@ pub enum IssuedReceiver {
     RefillRequired,
     /// A previously received payment must settle before another address can be issued.
     AwaitingSettlement,
-    /// History must be fully synchronized before reusing an address.
+    /// Finish initial recovery or refresh history before reusing an address.
     SyncRequired,
 }
 
@@ -50,6 +50,22 @@ fn network_id(network: NetworkType) -> u8 {
         NetworkType::Test => 1,
         NetworkType::Regtest => 2,
     }
+}
+
+/// Only an explicitly newly created account can start issuing before its first full scan.
+pub(crate) fn initialize_key_pool(
+    conn: &Connection,
+    account: crate::AccountRef,
+    network: NetworkType,
+    initial_scan_required: bool,
+) -> Result<(), SqliteClientError> {
+    conn.execute(
+        "INSERT INTO pq_transparent_key_pools
+         (account_id, network, scheme, profile, derivation_version, window_size, initial_scan_required)
+         VALUES (?1, ?2, 1, 0, 1, ?3, ?4) ON CONFLICT(account_id) DO NOTHING",
+        params![account.0, network_id(network), PQ_KEY_WINDOW, initial_scan_required],
+    )?;
+    Ok(())
 }
 
 fn load_pool(
@@ -240,8 +256,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let first = zakura_pq_keys::PqKeyOrigin {
                 account: hd, network: db.params.network_type(), policy, index: range.start,
             };
-            conn.execute("INSERT INTO pq_transparent_key_pools (account_id, network, scheme, profile, derivation_version, window_size)
-                VALUES (?1, ?3, 1, 0, 1, ?2) ON CONFLICT(account_id) DO NOTHING", params![id, PQ_KEY_WINDOW,network_id(first.network)])?;
+            initialize_key_pool(conn, crate::AccountRef(id), first.network, true)?;
             let mut pool = load_pool(conn, id, db.params.network_type())?;
             pool.record_provisioned(range.clone()).map_err(invalid)?;
             for (key, index) in keys.iter().zip(range.start.index()..range.end.index()) {
@@ -261,6 +276,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     }
 
     /// Issues the next address atomically from public keys already stored for this account.
+    /// Imported and pre-existing accounts must finish initial discovery before issuing.
     pub fn issue_pq_transparent_receiver(
         &mut self,
         account: AccountUuid,
@@ -269,16 +285,14 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let conn = db.conn.0;
             active_target(conn, db.params)?;
             let id = wallet::get_account_ref(conn, account)?.0;
-            if conn
-                .query_row(
-                    "SELECT 1 FROM pq_transparent_key_pools WHERE account_id = ?1",
-                    [id],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_none()
-            {
-                return Ok(IssuedReceiver::RefillRequired);
+            let initial_scan_required = conn.query_row(
+                "SELECT initial_scan_required FROM pq_transparent_key_pools WHERE account_id = ?1",
+                [id], |row| row.get::<_, bool>(0),
+            ).optional()?;
+            match initial_scan_required {
+                None => return Ok(IssuedReceiver::RefillRequired),
+                Some(true) => return Ok(IssuedReceiver::SyncRequired),
+                Some(false) => {}
             }
             let mut pool = load_pool(conn, id, db.params.network_type())?;
             let issue = match issue_from_history(conn, id, &mut pool)? {
@@ -339,10 +353,9 @@ mod tests {
         assert!(receipt_is_final(1012, mined));
     }
 
-    #[test]
-    fn restarted_wallet_issues_provisioned_pq_transparent_keys_and_rolls_back_a_bad_refill() {
+    fn network() -> LocalNetwork {
         let first = Some(1.into());
-        let network = LocalNetwork {
+        LocalNetwork {
             overwinter: first,
             sapling: first,
             blossom: first,
@@ -355,7 +368,12 @@ mod tests {
             nu6_3: first,
             nu7: first,
             nu8: Some(12.into()),
-        };
+        }
+    }
+
+    #[test]
+    fn restarted_wallet_issues_provisioned_pq_transparent_keys_and_rolls_back_a_bad_refill() {
+        let network = network();
         let file = tempfile::NamedTempFile::new().unwrap();
         let open = || WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
         let mut db = open();
@@ -530,6 +548,91 @@ mod tests {
             reader.pq_transparent_balance(account).unwrap(),
             PqTransparentBalanceStatus::SyncRequired
         ));
+        assert_eq!(
+            db.issue_pq_transparent_receiver(account).unwrap(),
+            IssuedReceiver::SyncRequired
+        );
+    }
+
+    #[test]
+    fn restored_account_waits_for_all_receivers_before_issuing_offline() {
+        use zcash_client_backend::data_api::Account;
+        use zcash_client_backend::proto::service::BlockId;
+
+        let network = network();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let open = || WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        let mut db = open();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        let seed = SecretVec::new(vec![42; 32]);
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let (restored, _) = db
+            .import_account_hd("Restored", &seed, zip32::AccountId::ZERO, &birthday, None)
+            .unwrap();
+        let account = restored.id();
+        let id = restored.internal_id().0;
+        db.update_chain_tip(12.into()).unwrap();
+        let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
+        let index = |n| PqKeyIndex::new(n).unwrap();
+        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
+            .unwrap();
+        assert_eq!(
+            db.issue_pq_transparent_receiver(account).unwrap(),
+            IssuedReceiver::SyncRequired
+        );
+
+        let tip = BlockId {
+            height: 12,
+            hash: vec![1; 32],
+        };
+        coverage::Scan::begin(&db.conn, &network, id, &tip).unwrap();
+        db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
+            WHERE account_id=?2 AND key_index<9", params![tip.hash, id]).unwrap();
+        assert!(discovery::finish_discovery(&db.conn, &network, id).is_err());
+        drop(db);
+        let mut db = open();
+        assert_eq!(
+            db.issue_pq_transparent_receiver(account).unwrap(),
+            IssuedReceiver::SyncRequired
+        );
+        db.conn
+            .execute(
+                "INSERT INTO pq_transparent_receipts
+            (txid,output_index,account_id,key_index,value_zat,mined_height)
+            VALUES (?1,0,?2,0,75,12)",
+                params![[42u8; 32], id],
+            )
+            .unwrap();
+        db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
+            WHERE account_id=?2 AND key_index=9", params![tip.hash, id]).unwrap();
+        assert!(
+            matches!(discovery::finish_discovery(&db.conn, &network, id).unwrap(),
+            PqTransparentSync::Complete(balance) if balance.value.into_u64() == 75)
+        );
+        drop(db);
+
+        // The saved recovery result permits offline issuance beyond the previously paid receiver.
+        let mut db = open();
+        db.update_chain_tip(13.into()).unwrap();
+        let next = signer
+            .keygen_public(
+                zip32::AccountId::ZERO,
+                PqKeyPolicy::first_slice(),
+                index(1)..index(2),
+            )
+            .unwrap();
+        let receiver =
+            PqTransparentReceiver::from_provisioned_key(&network, &next[0], 13.into()).unwrap();
+        assert_eq!(
+            db.issue_pq_transparent_receiver(account).unwrap(),
+            IssuedReceiver::Fresh(receiver.address())
+        );
+        db.rewind_to_chain_state(
+            ChainState::empty(11.into(), BlockHash([0; 32])),
+            Default::default(),
+        )
+        .unwrap();
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
             IssuedReceiver::SyncRequired

@@ -52,6 +52,30 @@ pub(super) fn balance<P: Parameters>(
     }))
 }
 
+/// Enables offline issuance only after checking the entire recovery window in this transaction.
+pub(super) fn finish_discovery<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    id: i64,
+) -> Result<PqTransparentSync, SqliteClientError> {
+    if let Some(range) = load_pool(conn, id, params.network_type())?.replenish_request() {
+        return Ok(PqTransparentSync::Provision(range));
+    }
+    match balance(conn, params, id)? {
+        PqTransparentBalanceStatus::Complete(balance) => {
+            conn.execute(
+                "UPDATE pq_transparent_key_pools SET initial_scan_required=0
+                 WHERE account_id=?1 AND initial_scan_required=1",
+                [id],
+            )?;
+            Ok(PqTransparentSync::Complete(balance))
+        }
+        PqTransparentBalanceStatus::SyncRequired => {
+            Err(invalid("account coverage changed during discovery"))
+        }
+    }
+}
+
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Queries the configured service for full receiver histories, committing each key's
     /// results and checkpoint atomically. Disconnects resume at the first unfinished key.
@@ -120,19 +144,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     .transactionally(|db| {
                         let conn = db.conn.0;
                         scan.verify(conn, db.params, id, &tip)?;
-                        if let Some(range) =
-                            load_pool(conn, id, db.params.network_type())?.replenish_request()
-                        {
-                            return Ok(PqTransparentSync::Provision(range));
-                        }
-                        match balance(conn, db.params, id)? {
-                            PqTransparentBalanceStatus::Complete(balance) => {
-                                Ok(PqTransparentSync::Complete(balance))
-                            }
-                            PqTransparentBalanceStatus::SyncRequired => {
-                                Err(invalid("account coverage changed during discovery"))
-                            }
-                        }
+                        finish_discovery(conn, db.params, id)
                     })
                     .map_err(wallet_error);
             };

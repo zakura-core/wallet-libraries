@@ -3558,6 +3558,13 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
             &self.gap_limits,
         )?;
 
+        // A recovery birthday also signals that this seed may have issued receivers before.
+        wallet::pq_transparent::initialize_key_pool(
+            self.conn.0,
+            account.internal_id(),
+            self.params.network_type(),
+            birthday.recover_until().is_some(),
+        )?;
         Ok((account.id(), usk))
     }
 
