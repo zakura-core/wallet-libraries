@@ -17,9 +17,10 @@ use zcash_primitives::transaction::{
     Authorization, Authorized, Transaction, TransactionData,
     pq::pczt::{CheckedSigner, KeyOrigin},
     sighash::{SignableInput, V7ShieldedSighashes, V7SignatureHashes},
+    txid::{TxIdDigester, to_txid},
     v7::{PqTxOut, ShieldedBundleType, V7Fields},
 };
-use zcash_protocol::{consensus::BranchId, value::ZatBalance};
+use zcash_protocol::{TxId, consensus::BranchId, value::ZatBalance};
 
 use super::{BonsaiSigningError, Error, Pczt, ironwood_wire, legacy, legacy_wire};
 
@@ -73,6 +74,19 @@ impl Pczt {
             self.pq.extract_effects(),
         )
         .map_err(|_| Error::EffectsMismatch)
+    }
+
+    /// The identifier of the transaction that this request asks its signers to authorize.
+    /// It commits to every input's outpoint, every output, the Ironwood actions, the value
+    /// pool deltas, the lock time and the expiry height. Labels, proofs and signatures do
+    /// not change it, so two requests with one identifier authorize the same payment.
+    pub fn txid(&self) -> Result<TxId, Error> {
+        let effects = self.effects()?;
+        Ok(to_txid(
+            effects.version(),
+            effects.consensus_branch_id(),
+            &effects.digest(TxIdDigester),
+        ))
     }
 
     /// The digests that the Ironwood bundle's spend authorization signatures and binding

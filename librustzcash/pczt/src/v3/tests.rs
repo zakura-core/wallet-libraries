@@ -339,6 +339,7 @@ fn labelled_spend(label: usize) -> (Pczt, Transaction, bonsai::SigningKey) {
 fn the_signer_signs_genuine_change_and_refuses_a_moved_change_label() {
     let (mut request, funded, pq_key) = labelled_spend(1);
     let funding = [funded];
+    let txid = request.txid().unwrap();
     let outputs: Vec<PqTxOut> = request.pq.outputs().iter().map(|o| *o.txout()).collect();
     let checked = request
         .checked_bonsai_signer(&funding, watched(pq_key.public_key()))
@@ -354,7 +355,8 @@ fn the_signer_signs_genuine_change_and_refuses_a_moved_change_label() {
             ))
         })
         .unwrap();
-    request.finalize().unwrap().extract(&funding).unwrap();
+    let tx = request.finalize().unwrap().extract(&funding).unwrap();
+    assert_eq!(tx.txid(), txid);
 
     let (mut request, funded, pq_key) = labelled_spend(0);
     let mut asked = 0;

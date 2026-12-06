@@ -36,6 +36,9 @@ and this library adheres to Rust's notion of
   with an output that names one of the signer's key origins and pays another key, before
   any signature. It returns the review that the signer shows, and a handle that signs only
   the signer's own inputs.
+- `Pczt::txid` returns the identifier of the transaction that a `v3` request authorizes.
+  Labels, proofs and signatures do not change it, so a wallet can tell whether a request
+  asks for the transaction it quoted.
 
 ### Changed
 

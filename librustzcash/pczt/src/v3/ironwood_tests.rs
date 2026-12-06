@@ -323,6 +323,7 @@ fn round_trip(shape: Shape) -> Transaction {
     let reparse = |request: &Pczt| Pczt::parse(&request.serialize(), &params, 12.into()).unwrap();
     let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
     let quoted = request.fee().unwrap();
+    let quoted_txid = request.txid().unwrap();
 
     request.finalize_io().unwrap();
     let mut request = reparse(&request);
@@ -339,6 +340,8 @@ fn round_trip(shape: Shape) -> Transaction {
     let request = reparse(&request).finalize().unwrap();
     assert_eq!(request.fee().unwrap(), quoted);
     let tx = request.extract(&funding).unwrap();
+    // No role changes the transaction that the quote identifies.
+    assert_eq!(tx.txid(), quoted_txid);
 
     assert_ironwood_verifies(&tx);
     if shape.ironwood_output {
