@@ -7,6 +7,15 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Fixed
+- Reading back an unmined v5, v6 or v7 transaction no longer rebuilds it from its
+  parts. A v7 (ZIP 248) transaction panicked there, and a v6 transaction lost its
+  Ironwood bundle.
+- A v7 coinbase transaction is recognised by its coinbase bundle rather than a null
+  transparent input, so one stored outside block scanning keeps coinbase maturity,
+  shows as coinbase in transparent details, passes the PIR projection's coinbase
+  check, and names a transparent source in its receipt.
+
 ## [0.2.0-alpha.1] - 2026-12-05
 
 ### Changed

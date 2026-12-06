@@ -105,7 +105,7 @@ pub(super) fn project_receive<P: consensus::Parameters>(
                 outpoint.clone(),
             )));
         }
-        if bundle.is_some_and(|b| b.is_coinbase()) != receive.coinbase {
+        if tx.is_coinbase() != receive.coinbase {
             return Err(integrity(IntegrityFailure::TransactionCoinbase(txid)));
         }
     }
