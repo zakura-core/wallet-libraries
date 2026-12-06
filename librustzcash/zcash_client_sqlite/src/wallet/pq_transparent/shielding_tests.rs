@@ -278,6 +278,24 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
             |row| row.get(0),
         )
         .unwrap();
+    // Resubmitting the device reply preserves the exact transaction already queued for
+    // broadcast. Knowing the reply alone still does not establish its funding.
+    let reply = signed.serialize();
+    assert!(
+        db.store_signed_pq_transparent_payment(id, &reply, &[])
+            .is_err()
+    );
+    db.store_signed_pq_transparent_payment(id, &reply, funding)
+        .unwrap();
+    let stored_again: Vec<u8> = db
+        .conn
+        .query_row(
+            "SELECT signed_tx FROM pq_transparent_proposals WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw, stored_again);
     let tx = Transaction::read(&raw[..], BranchId::Nu8).unwrap();
     let ufvks = HashMap::from([(account, ufvk)]);
     let plain = decrypt_transaction(&network, None, Some(11.into()), &tx, &ufvks);

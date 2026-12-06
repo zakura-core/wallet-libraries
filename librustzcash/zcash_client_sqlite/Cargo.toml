@@ -27,6 +27,7 @@ features = [
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+sha2.workspace = true
 tonic = { workspace = true, features = ["transport"] }
 zakura-pq-keys = { path = "../../zakura/pq-keys", version = "=0.0.1" }
 zcash_address.workspace = true
