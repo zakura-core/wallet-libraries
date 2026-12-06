@@ -338,7 +338,8 @@ pub(in crate::wallet) fn lock_owner(id: Uuid) -> LockOwner {
 /// Saves the request and locks its coins until it expires, with the same lock columns and
 /// rule as every other spend: a lock counts while its expiry height is at or above the
 /// target height. A coin locked by another unexpired payment refuses the request. A legacy
-/// coin this wallet does not hold has nothing to lock here.
+/// coin this wallet does not store has no record to lock, so it is refused only when another
+/// active saved payment already spends it.
 pub(super) fn reserve<P: Parameters>(
     conn: &Connection,
     params: &P,
@@ -400,7 +401,8 @@ pub(super) fn reserve<P: Parameters>(
             owner.as_bytes(),
             u32::from(target)
         ])? == 0
-            && held.query_row(params![txid, index], |row| row.get::<_, bool>(0))?
+            && (held.query_row(params![txid, index], |row| row.get::<_, bool>(0))?
+                || saved_payment_spends(conn, params, target, id, txid, *index)?)
         {
             return Err(invalid(
                 "a legacy coin in this payment is held by another payment",
@@ -408,6 +410,38 @@ pub(super) fn reserve<P: Parameters>(
         }
     }
     Ok(id)
+}
+
+/// Whether an active saved payment other than `own` spends the legacy coin. This covers coins
+/// the wallet does not store, which carry no lock of their own.
+fn saved_payment_spends<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    target: BlockHeight,
+    own: Uuid,
+    txid: &[u8; 32],
+    index: u32,
+) -> Result<bool, SqliteClientError> {
+    let mut saved = conn.prepare_cached(&format!(
+        "SELECT p.envelope FROM pq_transparent_proposals AS p
+         WHERE p.id != :own AND ({})",
+        active_reservation()
+    ))?;
+    let mut rows = saved.query(named_params![":own": own, ":target_height": u32::from(target)])?;
+    while let Some(row) = rows.next()? {
+        let envelope: Vec<u8> = row.get(0)?;
+        let payment = Pczt::parse(&envelope, params, target)
+            .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
+        if payment
+            .transparent()
+            .inputs()
+            .iter()
+            .any(|input| input.prevout_txid().as_ref() == txid && *input.prevout_index() == index)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A rewind can make a signed payment valid again, so keep it, and its coins locked, until
@@ -422,7 +456,7 @@ const LOCK_OWNER_PREFIX: &[u8; 16] = b"pq-transparent\0\0";
 
 /// SQL predicate: the row of a received-outputs table (alias `row`) is held by an active PQ
 /// transparent payment. Callers bind `:target_height`.
-fn pq_locked(row: &str) -> String {
+pub(super) fn pq_locked(row: &str) -> String {
     let prefix: String = LOCK_OWNER_PREFIX
         .iter()
         .map(|b| format!("{b:02x}"))

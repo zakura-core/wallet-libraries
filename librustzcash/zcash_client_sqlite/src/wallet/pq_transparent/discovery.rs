@@ -45,7 +45,15 @@ pub(super) fn balance<P: Parameters>(
     let Some(tip) = coverage::complete_tip(conn, params, id)? else {
         return Ok(PqTransparentBalanceStatus::SyncRequired);
     };
-    let total:i64 = conn.query_row("SELECT COALESCE(SUM(value_zat),0) FROM pq_transparent_receipts WHERE account_id=?1 AND spent_by IS NULL",[id],|r|r.get(0))?;
+    let total: i64 = conn.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(r.value_zat),0) FROM pq_transparent_receipts r
+             WHERE r.account_id=?1 AND r.spent_by IS NULL AND {}",
+            super::FUNDING_INDEXED
+        ),
+        [id],
+        |r| r.get(0),
+    )?;
     Ok(PqTransparentBalanceStatus::Complete(PqTransparentBalance {
         tip,
         value: Zatoshis::from_nonnegative_i64(total)
@@ -206,8 +214,11 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 let conn=db.conn.0;
                 scan.verify(conn,db.params,id,&tip)?;
                 let mut pool = load_pool(conn,id,db.params.network_type())?;
-                // Rewrite this key's coins in place so a payment's locks on them survive a rescan;
-                // only coins the history no longer shows are removed.
+                // Rewrite this key's coins in place so a payment's locks on them survive a rescan.
+                // A coin the history no longer shows is removed, unless an active payment holds
+                // it: then it stays, with its lock, until the payment is released, and it counts
+                // for nothing while its funding transaction is not indexed. If the coin comes
+                // back, the insert below updates that row and the lock still applies.
                 let stale: Vec<([u8;32],u32)> = conn.prepare("SELECT txid,output_index FROM pq_transparent_receipts WHERE account_id=?1 AND key_index=?2")?
                     .query_map(params![id,idx], |r| Ok((r.get(0)?,r.get(1)?)))?
                     .collect::<Result<Vec<_>,_>>()?
@@ -215,7 +226,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     .filter(|(txid,n)| !history.received.keys().any(|p| p.hash()==txid && p.n()==*n))
                     .collect();
                 for (txid,n) in stale {
-                    conn.execute("DELETE FROM pq_transparent_receipts WHERE txid=?1 AND output_index=?2",params![txid,n])?;
+                    forget_receipt(conn, &txid, n, target)?;
                 }
                 conn.execute("DELETE FROM pq_transparent_transactions WHERE account_id=?1 AND key_index=?2",params![id,idx])?;
                 for (txid,(height,tx)) in &history.transactions {
@@ -238,6 +249,27 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             }).map_err(wallet_error)?;
         }
     }
+}
+
+/// Deletes a receipt the chain no longer shows, unless an active PQ transparent payment holds it.
+pub(super) fn forget_receipt(
+    conn: &Connection,
+    txid: &[u8; 32],
+    index: u32,
+    target: BlockHeight,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        &format!(
+            "DELETE FROM pq_transparent_receipts AS r
+             WHERE r.txid=:txid AND r.output_index=:output_index AND NOT {}",
+            super::proposals::pq_locked("r")
+        ),
+        rusqlite::named_params![
+            ":txid": txid,
+            ":output_index": index,
+            ":target_height": u32::from(target),
+        ],
+    )
 }
 
 fn db_error(error: rusqlite::Error) -> Status {

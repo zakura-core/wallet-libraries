@@ -100,6 +100,12 @@ Shared with the rest of the wallet:
   The lock owner is derived from the payment's id, so cancelling releases exactly its
   coins, and ordinary transparent spends skip them through their usual lock check. The
   signing request and its signed bytes stay in `pq_transparent_proposals`.
+  A lock lives on the wallet's record of the coin, so that record is kept while the lock
+  holds: a rescan that no longer finds a held PQ coin keeps it, outside the balance, until
+  the payment is released, and a coin that comes back keeps its lock. Legacy records with
+  a lock are already never deleted. A legacy coin the wallet does not store has no record
+  to lock; a second payment that spends it is refused because the first saved payment
+  already does.
 
 Planned, not done yet:
 

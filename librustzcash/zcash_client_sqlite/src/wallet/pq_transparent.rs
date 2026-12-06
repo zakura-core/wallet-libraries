@@ -16,6 +16,12 @@ use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
 /// Matches `zakura_chain::parameters::constants::MAX_BLOCK_REORG_HEIGHT`.
 pub const PQ_TRANSPARENT_SETTLEMENT_DEPTH: u64 = 1_000;
 
+/// SQL predicate: the receipt `r`'s funding transaction is indexed. Discovery keeps a receipt
+/// the chain no longer shows while a payment holds it; without its funding transaction it is
+/// not part of the balance, the paid keys or the coins to spend.
+const FUNDING_INDEXED: &str = "EXISTS (SELECT 1 FROM pq_transparent_transactions t
+    WHERE t.account_id = r.account_id AND t.key_index = r.key_index AND t.txid = r.txid)";
+
 fn receipt_is_final(tip: u64, mined: BlockHeight) -> bool {
     tip.saturating_sub(u64::from(u32::from(mined))) >= PQ_TRANSPARENT_SETTLEMENT_DEPTH
 }
@@ -124,15 +130,16 @@ fn checked_discovery<P: Parameters>(
 
 /// The key indices from `from` up that the chain, as last discovered, shows as paid.
 /// Discovery replaces a key's receipts with what the chain holds, so a payment that left
-/// the chain is no longer listed.
+/// the chain is no longer listed, even when a held receipt is kept.
 fn paid_indices(
     conn: &Connection,
     account: i64,
     from: PqKeyIndex,
 ) -> Result<std::collections::BTreeSet<u32>, SqliteClientError> {
-    let mut query = conn.prepare_cached(
-        "SELECT DISTINCT key_index FROM pq_transparent_receipts WHERE account_id = ?1 AND key_index >= ?2",
-    )?;
+    let mut query = conn.prepare_cached(&format!(
+        "SELECT DISTINCT r.key_index FROM pq_transparent_receipts r
+         WHERE r.account_id = ?1 AND r.key_index >= ?2 AND {FUNDING_INDEXED}"
+    ))?;
     let rows = query.query_map(params![account, from.index()], |row| row.get(0))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
@@ -504,6 +511,76 @@ mod tests {
     }
 
     #[test]
+    fn a_held_coin_the_chain_drops_keeps_its_lock_and_counts_for_nothing() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let (account, _) = db
+            .create_account("Regtest", &SecretVec::new(vec![42; 32]), &birthday, None)
+            .unwrap();
+        let account = wallet::get_account_ref(&db.conn, account).unwrap().0;
+        // The coins stand alone here, without the keys that received them.
+        db.conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        let payment = uuid::Uuid::new_v4();
+        db.conn
+            .execute(
+                "INSERT INTO pq_transparent_proposals (id, account_id, expiry_height, envelope)
+                VALUES (?1, ?2, 20, X'00')",
+                params![payment, account],
+            )
+            .unwrap();
+        let owner = proposals::lock_owner(payment);
+        for (txid, held) in [([1u8; 32], true), ([2u8; 32], false)] {
+            db.conn
+                .execute(
+                    "INSERT INTO pq_transparent_receipts (txid, output_index, account_id, key_index,
+                    value_zat, mined_height, lock_expiry_height, lock_owner)
+                    VALUES (?1, 0, ?2, 0, 1, 1, ?3, ?4)",
+                    params![
+                        txid,
+                        account,
+                        held.then_some(20),
+                        held.then(|| owner.as_bytes().to_vec())
+                    ],
+                )
+                .unwrap();
+        }
+        // A rescan finds neither coin on the chain any more.
+        let target = BlockHeight::from_u32(20);
+        assert_eq!(
+            discovery::forget_receipt(&db.conn, &[1; 32], 0, target).unwrap(),
+            0
+        );
+        assert_eq!(
+            discovery::forget_receipt(&db.conn, &[2; 32], 0, target).unwrap(),
+            1
+        );
+        let lock: (Option<u32>, Option<Vec<u8>>) = db
+            .conn
+            .query_row(
+                "SELECT lock_expiry_height, lock_owner FROM pq_transparent_receipts WHERE txid=?1",
+                [[1u8; 32]],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(lock, (Some(20), Some(owner.as_bytes().to_vec())));
+        // Without its funding transaction, the kept coin pays no key and is not a coin to spend.
+        assert!(
+            paid_indices(&db.conn, account, PqKeyIndex::ZERO)
+                .unwrap()
+                .is_empty()
+        );
+        // Once the payment is released, the next rescan forgets the coin.
+        assert!(db.cancel_pq_transparent_payment(payment).unwrap());
+        assert_eq!(
+            discovery::forget_receipt(&db.conn, &[1; 32], 0, target).unwrap(),
+            1
+        );
+    }
+
+    #[test]
     fn signed_reservation_survives_expiry_until_it_is_beyond_the_rewind_window() {
         use transparent::bundle::OutPoint;
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -784,6 +861,14 @@ mod tests {
                     params![[point; 32], id, key, amount],
                 )
                 .unwrap();
+            // Discovery stores each receipt with its funding transaction.
+            db.conn
+                .execute(
+                    "INSERT INTO pq_transparent_transactions (account_id,key_index,txid,mined_height,raw)
+                VALUES (?1,?2,?3,12,X'00')",
+                    params![id, key, [point; 32]],
+                )
+                .unwrap();
         };
         receipt(1, 0, 100);
         db.conn
@@ -908,6 +993,57 @@ mod tests {
         );
         assert!(db.cancel_pq_transparent_payment(reservation).unwrap());
         assert_eq!(lock(&db), (None, None));
+        // A legacy coin the wallet does not store has no record to lock. Two payments still
+        // cannot both spend it: the second one finds it in the first saved payment.
+        {
+            use zcash_client_backend::pq_transparent::payment::{self, SelectedCoin};
+            let mut scalar = [0; 32];
+            scalar[31] = 7;
+            let key = secp256k1::SecretKey::from_secret_bytes(scalar).unwrap();
+            let public_key = secp256k1::PublicKey::from_secret_key(&key);
+            let outside = SelectedCoin::Legacy {
+                public_key,
+                outpoint: transparent::bundle::OutPoint::new([9; 32], 0),
+                coin: transparent::bundle::TxOut::new(
+                    Zatoshis::const_from_u64(1_000_000),
+                    transparent::address::TransparentAddress::from_pubkey(&public_key)
+                        .script()
+                        .into(),
+                ),
+            };
+            let quote = payment::propose(
+                &network,
+                target,
+                std::slice::from_ref(&outside),
+                &Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+                    network.network_type(),
+                    zcash_address::unified::PqScheme::Bonsai,
+                    [5; 32],
+                )),
+                PaymentAmount::Max,
+                None,
+                &FeeRule::standard(),
+            )
+            .unwrap();
+            let reserve = |conn: &Connection| {
+                proposals::reserve(
+                    conn,
+                    &network,
+                    account_id,
+                    target,
+                    &quote.pczt,
+                    &quote.pczt.serialize(),
+                )
+            };
+            let first = reserve(&db.conn).unwrap();
+            // The wallet saves a payment inside a transaction, so a refused one leaves nothing.
+            let attempt = db.conn.unchecked_transaction().unwrap();
+            assert!(reserve(&attempt).is_err());
+            drop(attempt);
+            assert!(db.cancel_pq_transparent_payment(first).unwrap());
+            let second = reserve(&db.conn).unwrap();
+            assert!(db.cancel_pq_transparent_payment(second).unwrap());
+        }
         // The largest receipt now falls short, but adding either smaller receipt
         // would overshoot. The two smaller ones together pay the exact invoice.
         let other = index_payment(&db.conn, account_id, 4, 3_000_000, 12.into(), false);
@@ -1068,6 +1204,13 @@ mod tests {
             (txid,output_index,account_id,key_index,value_zat,mined_height)
             VALUES (?1,0,?2,0,75,12)",
                 params![[42u8; 32], id],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO pq_transparent_transactions (account_id,key_index,txid,mined_height,raw)
+            VALUES (?1,0,?2,12,X'00')",
+                params![id, [42u8; 32]],
             )
             .unwrap();
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
