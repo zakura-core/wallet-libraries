@@ -10,7 +10,7 @@ and this library adheres to Rust's notion of
 - From the configured NU8 activation height, transactions with Sapling outputs spend only
   Sapling funds. Checks include change and padded outputs and apply again before signing.
 
-- Receiver history accepts a `pq_transparent::history::PqReceiver` and sends its format, scheme and commitment to the server’s block-pinned history RPC. Use `PqReceiver::from(receiver)` for a `PqTransparentReceiver`.
+- Receiver history accepts a `pq_transparent::history::PqReceiver` and reads it with `GetTaddressTransactions` on its single-receiver address, as legacy transparent discovery does. Servers need `pqTransparentSupport`, not `pqReceiverHistorySupport`. Use `PqReceiver::from(receiver)` for a `PqTransparentReceiver`.
 - Legacy payment destinations retain the network on which they were decoded.
 - Mixed Orchard and PQ transparent addresses select a receiver supported by the wallet backend build.
 - PQ transparent signing requests carry the derivation origins of wallet inputs and fresh change.

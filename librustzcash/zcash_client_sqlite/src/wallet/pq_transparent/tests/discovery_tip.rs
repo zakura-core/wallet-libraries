@@ -1,8 +1,10 @@
 //! Discovery reads every key at the tip it starts from, against an in-process index server.
 
 use super::*;
+use crate::util::testing::FixedClock;
 use std::{
     convert::Infallible,
+    ops::Range,
     sync::{Arc, Mutex},
 };
 use tonic::{
@@ -12,10 +14,12 @@ use tonic::{
     server::{Grpc, NamedService, ServerStreamingService, UnaryService},
 };
 use zakura_pq_keys::SeedPqSigner;
+use zcash_client_backend::data_api::testing::TestRng;
 use zcash_client_backend::{
     data_api::transparent_ledger::TransparentLedgerMode,
+    proto::compact_formats::CompactBlock,
     proto::service::{
-        BlockId, ChainSpec, Empty, LightdInfo, PqReceiverHistoryRequest, RawTransaction,
+        BlockId, ChainSpec, Empty, LightdInfo, RawTransaction, TransparentAddressBlockFilter,
         compact_tx_streamer_client::CompactTxStreamerClient,
     },
 };
@@ -31,8 +35,12 @@ fn block(height: u32, hash: u8) -> BlockId {
 
 /// What the index server has answered so far.
 struct Index {
-    /// The tip `GetLatestBlock` reports. The first history request moves it one block on.
+    /// The tip `GetLatestBlock` reports and the best chain `GetBlock` serves.
     tip: BlockId,
+    /// Changes the chain during the history read with this index.
+    change: fn(usize) -> Option<BlockId>,
+    /// The hash of the block at `TIP` on the best chain.
+    at_tip: u8,
     info_calls: usize,
     tip_calls: usize,
     history_ends: Vec<BlockId>,
@@ -68,7 +76,12 @@ impl Service<http::Request<Body>> for Server {
                         .unary(Latest(server), req)
                         .await
                 }
-                Some("GetPqReceiverHistory") => {
+                Some("GetBlock") => {
+                    Grpc::new(tonic_prost::ProstCodec::default())
+                        .unary(Block(server), req)
+                        .await
+                }
+                Some("GetTaddressTransactions") => {
                     Grpc::new(tonic_prost::ProstCodec::default())
                         .server_streaming(History(server), req)
                         .await
@@ -91,7 +104,6 @@ impl UnaryService<Empty> for Info {
             Ok(Response::new(LightdInfo {
                 chain_name: "regtest".into(),
                 pq_transparent_support: true,
-                pq_receiver_history_support: true,
                 ..Default::default()
             }))
         })
@@ -112,20 +124,46 @@ impl UnaryService<ChainSpec> for Latest {
     }
 }
 
+struct Block(Server);
+
+impl UnaryService<BlockId> for Block {
+    type Response = CompactBlock;
+    type Future = BoxFuture<Response<CompactBlock>, Status>;
+
+    fn call(&mut self, req: Request<BlockId>) -> Self::Future {
+        let index = self.0.0.lock().unwrap();
+        let height = req.into_inner().height;
+        let reply = if height == u64::from(TIP) {
+            Ok(Response::new(CompactBlock {
+                height,
+                hash: vec![index.at_tip; 32],
+                ..Default::default()
+            }))
+        } else {
+            Err(Status::not_found("not served by this test"))
+        };
+        Box::pin(async { reply })
+    }
+}
+
 struct History(Server);
 
-impl ServerStreamingService<PqReceiverHistoryRequest> for History {
+impl ServerStreamingService<TransparentAddressBlockFilter> for History {
     type Response = RawTransaction;
     type ResponseStream = BoxStream<RawTransaction>;
     type Future = BoxFuture<Response<Self::ResponseStream>, Status>;
 
-    fn call(&mut self, req: Request<PqReceiverHistoryRequest>) -> Self::Future {
+    fn call(&mut self, req: Request<TransparentAddressBlockFilter>) -> Self::Future {
         let req = req.into_inner();
         let mut index = self.0.0.lock().unwrap();
         let end = req.range.unwrap().end.unwrap();
         index.history_ends.push(end);
-        // A block arrives on top of the requested one, which stays on the chain.
-        index.tip = block(TIP + 1, 8);
+        if let Some(tip) = (index.change)(index.history_ends.len()) {
+            if tip.height == u64::from(TIP) {
+                index.at_tip = tip.hash[0];
+            }
+            index.tip = tip;
+        }
         Box::pin(async {
             Ok(Response::new(
                 Box::pin(tokio_stream::empty()) as Self::ResponseStream
@@ -134,8 +172,18 @@ impl ServerStreamingService<PqReceiverHistoryRequest> for History {
     }
 }
 
-#[tokio::test]
-async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
+/// Creates a wallet with provisioned keys at `TIP` and connects it to an index whose chain
+/// moves as `change` says during the history reads.
+async fn wallet_and_index(
+    change: fn(usize) -> Option<BlockId>,
+) -> (
+    tempfile::NamedTempFile,
+    WalletDb<rusqlite::Connection, LocalNetwork, FixedClock, TestRng>,
+    AccountUuid,
+    Range<PqKeyIndex>,
+    Arc<Mutex<Index>>,
+    CompactTxStreamerClient<tonic::transport::Channel>,
+) {
     let network = network();
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng())
@@ -153,10 +201,11 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
     let window = PqKeyIndex::ZERO..PqPoolState::new().discovery_end();
     db.provision_pq_transparent_keys(account, &mut signer, window.clone())
         .unwrap();
-    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
 
     let index = Arc::new(Mutex::new(Index {
         tip: block(TIP, 7),
+        change,
+        at_tip: 7,
         info_calls: 0,
         tip_calls: 0,
         history_ends: vec![],
@@ -167,9 +216,20 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
         Server(index.clone()),
         tokio_stream::wrappers::TcpListenerStream::new(listener),
     ));
-    let mut client = CompactTxStreamerClient::connect(format!("http://{addr}"))
+    let client = CompactTxStreamerClient::connect(format!("http://{addr}"))
         .await
         .unwrap();
+
+    (file, db, account, window, index, client)
+}
+
+#[tokio::test]
+async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
+    let network = network();
+    // A block arrives on top of the requested one, which stays on the chain.
+    let (_file, mut db, account, window, index, mut client) =
+        wallet_and_index(|_| Some(block(TIP + 1, 8))).await;
+    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
 
     // Block 21 arrives after the first key is read. The scan still completes at block 20,
     // with every key read there, after one capability check and one tip read.
@@ -187,7 +247,12 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
             index.history_ends.len(),
             usize::try_from(window.end.index()).unwrap()
         );
-        assert!(index.history_ends.iter().all(|end| *end == block(TIP, 7)));
+        assert!(
+            index
+                .history_ends
+                .iter()
+                .all(|end| end.height == u64::from(TIP))
+        );
         assert_eq!((index.info_calls, index.tip_calls), (1, 1));
     }
 
@@ -196,4 +261,25 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
     let target = BlockHeight::from(TIP + 1);
     assert!(checked_discovery(&db.conn, id, &network, target, &block(TIP, 7)).is_ok());
     assert!(checked_discovery(&db.conn, id, &network, target, &block(TIP + 1, 8)).is_err());
+}
+
+#[tokio::test]
+async fn discovery_aborts_when_the_tip_is_replaced_mid_read() {
+    let network = network();
+    // Block 20 is replaced while the second key is read.
+    let (_file, mut db, account, _, index, mut client) =
+        wallet_and_index(|read| (read == 2).then(|| block(TIP, 9))).await;
+    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+
+    let refused = db
+        .sync_pq_transparent_account(&mut client, account)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Aborted);
+    assert_eq!(index.lock().unwrap().history_ends.len(), 2);
+    // The scan never completes on either chain, so no payment goes out on the mixed read.
+    let target = BlockHeight::from(TIP + 1);
+    for tip in [block(TIP, 7), block(TIP, 9)] {
+        assert!(checked_discovery(&db.conn, id, &network, target, &tip).is_err());
+    }
 }
