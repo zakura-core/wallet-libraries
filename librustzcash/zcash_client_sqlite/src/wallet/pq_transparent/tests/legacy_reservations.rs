@@ -124,3 +124,88 @@ fn discovering_a_legacy_coin_does_not_release_its_reservation() {
         ));
     });
 }
+
+#[test]
+fn deleting_an_account_keeps_another_accounts_coin_held_for_its_signed_payment() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng()).unwrap();
+    WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+    let birthday =
+        AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+    let mut create = |name: &str, seed: u8| {
+        let (id, _) = db
+            .create_account_from_new_seed(name, &SecretVec::new(vec![seed; 32]), &birthday, None)
+            .unwrap();
+        (id, wallet::get_account_ref(&db.conn, id).unwrap().0)
+    };
+    let (payer, payer_row) = create("payer", 42);
+    let (_, owner_row) = create("owner", 43);
+
+    // Both coins belong to `owner`; `payer` saved one payment spending each.
+    let (signed_coin, draft_coin) = ([4u8; 32], [5u8; 32]);
+    let target = BlockHeight::from_u32(13);
+    for txid in [signed_coin, draft_coin] {
+        db.conn
+            .execute(
+                "INSERT INTO transactions (txid, min_observed_height) VALUES (?1, 12)",
+                [txid],
+            )
+            .unwrap();
+        assert_eq!(
+            db.conn
+                .execute(
+                    "INSERT INTO transparent_received_outputs
+             (transaction_id, output_index, account_id, address_id, address, script, value_zat)
+             SELECT t.id_tx, 0, a.account_id, a.id, a.address, X'00', 1000000
+             FROM transactions t JOIN addresses a ON a.account_id=?1 WHERE t.txid=?2 LIMIT 1",
+                    params![owner_row, txid],
+                )
+                .unwrap(),
+            1
+        );
+    }
+    let signed = reserve(&db.conn, payer_row, signed_coin, target).unwrap();
+    reserve(&db.conn, payer_row, draft_coin, target).unwrap();
+    let expiry: u32 = db
+        .conn
+        .query_row(
+            "UPDATE pq_transparent_proposals SET signed_tx=X'01' WHERE id=?1 RETURNING expiry_height",
+            [signed],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    db.delete_account(payer).unwrap();
+
+    let conn = &db.conn;
+    let saved: u32 = conn
+        .query_row("SELECT COUNT(*) FROM pq_transparent_proposals", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(saved, 0);
+    // The draft could never be mined, so its coin is free again.
+    reserve(conn, owner_row, draft_coin, target).unwrap();
+    // The signed payment could still be mined, so its coin stays held for as long as the
+    // deleted payment would have held it.
+    let until = expiry + PQ_TRANSPARENT_SETTLEMENT_DEPTH as u32;
+    let lock: (u32, Vec<u8>) = conn
+        .query_row(
+            "SELECT u.lock_expiry_height, u.lock_owner FROM transparent_received_outputs u
+             JOIN transactions t ON t.id_tx = u.transaction_id WHERE t.txid = ?1",
+            [signed_coin],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        lock,
+        (until, proposals::lock_owner(signed).as_bytes().to_vec())
+    );
+    assert!(matches!(
+        reserve(conn, owner_row, signed_coin, until.into()),
+        Err(SqliteClientError::TransparentAuthorityUnavailable(
+            AuthorityRefusal::Refused(RefusalReason::CompetingSpend)
+        ))
+    ));
+    reserve(conn, owner_row, signed_coin, (until + 1).into()).unwrap();
+}

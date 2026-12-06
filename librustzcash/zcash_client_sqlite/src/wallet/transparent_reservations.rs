@@ -90,17 +90,73 @@ fn delete_payments(
 
 /// Deletes every saved payment of a deleted account, signed or not, with its reservations.
 ///
-/// A saved payment belongs to one account, so none can outlive it, and its reservations go
-/// with it, as they did when the deletion cascaded. That includes a legacy coin of another
-/// account that the caller chose as an input. If the deleted account's signed payment is still
-/// mined, a later spend of that coin conflicts with it and the chain accepts one of the two.
+/// A saved payment belongs to one account, so none can outlive it. A signed one may still be
+/// mined, though, and the caller may have funded it with a legacy coin of another account.
+/// That coin stays in the wallet, so the hold on it is kept: see
+/// [`keep_other_accounts_coins_held`].
 pub(super) fn delete_account_payments(
     conn: &Connection,
     account_uuid: &[u8],
 ) -> rusqlite::Result<()> {
     let condition = "p.account_id IN (SELECT id FROM accounts WHERE uuid = ?1)";
+    keep_other_accounts_coins_held(conn, account_uuid)?;
     release_payment_notes(conn, condition, [account_uuid])?;
     delete_payments(conn, condition, [account_uuid])?;
+    Ok(())
+}
+
+/// Turns the reservations that a deleted account's signed payments hold on other accounts'
+/// legacy coins into ordinary output locks, which do not need the payment's row. Each lock
+/// lasts as long as the reservation would have, see [`active_reservation`], and is owned by
+/// the deleted payment, so no other flow releases it by owner. Call it before deleting the
+/// payments.
+///
+/// An ordinary lock is weaker than a reservation in one way: `clear_locked_outputs` on the
+/// coin's account releases it.
+fn keep_other_accounts_coins_held(conn: &Connection, account_uuid: &[u8]) -> rusqlite::Result<()> {
+    let held = conn
+        .prepare_cached(
+            "SELECT p.id, p.expiry_height, r.txid, r.output_index
+             FROM transparent_outpoint_reservations AS r
+             JOIN pq_transparent_proposals AS p ON p.id = r.proposal_id
+             WHERE p.signed_tx IS NOT NULL
+               AND p.account_id IN (SELECT id FROM accounts WHERE uuid = ?1)",
+        )?
+        .query_map([account_uuid], |row| {
+            Ok((
+                row.get::<_, uuid::Uuid>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, [u8; 32]>(2)?,
+                row.get::<_, u32>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // A lock that is already at least as long is left alone. No shorter lock of another flow
+    // can be current here, since saving the payment refused a locked coin and locking refuses
+    // a reserved one.
+    let mut lock = conn.prepare_cached(
+        "UPDATE transparent_received_outputs
+         SET lock_expiry_height = :until, lock_owner = :owner
+         WHERE output_index = :output_index
+           AND transaction_id = (SELECT id_tx FROM transactions WHERE txid = :txid)
+           AND account_id NOT IN (SELECT id FROM accounts WHERE uuid = :account_uuid)
+           AND (lock_expiry_height IS NULL OR lock_expiry_height < :until)",
+    )?;
+    for (id, expiry, txid, output_index) in held {
+        // A payment without an expiry height holds its coins for good.
+        let until = match expiry {
+            0 => u32::MAX,
+            expiry => u32::try_from(u64::from(expiry) + PQ_TRANSPARENT_SETTLEMENT_DEPTH)
+                .unwrap_or(u32::MAX),
+        };
+        lock.execute(named_params![
+            ":until": until,
+            ":owner": proposals::lock_owner(id).as_bytes(),
+            ":output_index": output_index,
+            ":txid": txid,
+            ":account_uuid": account_uuid,
+        ])?;
+    }
     Ok(())
 }
 
