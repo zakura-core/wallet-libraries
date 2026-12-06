@@ -292,7 +292,12 @@ pub trait OutputLockStore {
     /// become selectable by new proposals, re-creating the conflict that locking exists to
     /// prevent. Only call this when no in-flight proposal or PCZT for the account remains.
     ///
-    /// Returns the number of outputs that were unlocked.
+    /// A backend that also holds outputs for requests it saves itself, such as
+    /// `zcash_client_sqlite`'s PQ transparent payments, cancels the account's requests that
+    /// are not yet signed and releases their outputs. A signed request stays held, since its
+    /// transaction may still be mined.
+    ///
+    /// Returns the number of outputs that were unlocked or released.
     fn clear_locked_outputs(&mut self, account: Self::AccountId) -> Result<usize, Self::Error>;
 
     /// Returns the set of currently locked outputs for the given account.

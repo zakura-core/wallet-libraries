@@ -20,12 +20,31 @@ pub enum PqTransparentSync {
 }
 
 /// Balance at a specific block after every required receiver's history was checked.
+///
+/// Every unspent coin of the account's PQ transparent receivers counts in exactly one of
+/// the values, named as in the wallet's ordinary balance.
 #[derive(Debug)]
 pub struct PqTransparentBalance {
     /// Height and hash shared by all the key checkpoints.
     pub tip: BlockId,
-    /// Total confirmed unspent value for the account's PQ transparent receivers.
-    pub value: Zatoshis,
+    /// The value of the coins a payment at the next block can select: the sum of
+    /// [`WalletDb::spendable_pq_transparent_coins`] at that height.
+    pub spendable_value: Zatoshis,
+    /// The value of coins a saved payment holds. They return to the spendable value if an
+    /// unsigned payment is cancelled or expires, or once a signed payment's expiry is beyond
+    /// the rewind window without it being mined.
+    pub locked_value: Zatoshis,
+    /// The value of coinbase coins that are not yet mature.
+    pub value_pending_spendability: Zatoshis,
+    /// The sum of the three values, checked when the balance was read.
+    total: Zatoshis,
+}
+
+impl PqTransparentBalance {
+    /// The value of every unspent coin: spendable, locked and pending.
+    pub fn total(&self) -> Zatoshis {
+        self.total
+    }
 }
 
 /// A balance read distinguishes missing or partial discovery from confirmed zero.
@@ -45,11 +64,60 @@ pub(super) fn balance<P: Parameters>(
     let Some(tip) = coverage::complete_tip(conn, params, id)? else {
         return Ok(PqTransparentBalanceStatus::SyncRequired);
     };
-    let total:i64 = conn.query_row("SELECT COALESCE(SUM(value_zat),0) FROM pq_transparent_receipts WHERE account_id=?1 AND spent_by IS NULL",[id],|r|r.get(0))?;
+    let target = u32::try_from(tip.height)
+        .ok()
+        .and_then(|height| height.checked_add(1))
+        .map(BlockHeight::from_u32)
+        .ok_or_else(|| invalid("invalid PQ transparent coverage height"))?;
+    let add = |sum: Zatoshis, value: u64| {
+        Zatoshis::from_u64(value)
+            .ok()
+            .and_then(|value| sum + value)
+            .ok_or_else(|| invalid("invalid PQ transparent balance"))
+    };
+    // Selection's own query decides what is spendable, so the two cannot disagree.
+    let mut spendable_value = Zatoshis::ZERO;
+    for coin in super::coins::load_spendable_coins(conn, params, id, target)? {
+        spendable_value = add(spendable_value, coin.output.value().into_u64())?;
+    }
+    // Every other unspent coin is held by a saved payment or is immature coinbase.
+    let available = wallet::transparent_reservations::unreserved_output("r.txid", "r.output_index");
+    let mut query = conn.prepare_cached(&format!(
+        "SELECT r.txid, r.value_zat, t.raw, t.mined_height, NOT ({available})
+         FROM pq_transparent_receipts r JOIN pq_transparent_transactions t ON t.txid = r.txid
+         WHERE r.account_id = :account AND r.spent_by IS NULL"
+    ))?;
+    let mut rows = query.query(rusqlite::named_params![
+        ":account": id,
+        ":target_height": u32::from(target),
+    ])?;
+    let (mut locked_value, mut value_pending_spendability) = (Zatoshis::ZERO, Zatoshis::ZERO);
+    while let Some(row) = rows.next()? {
+        let txid: [u8; 32] = row.get(0)?;
+        let value: u64 = row.get(1)?;
+        let raw: Vec<u8> = row.get(2)?;
+        let mined: u32 = row.get(3)?;
+        if row.get::<_, bool>(4)? {
+            locked_value = add(locked_value, value)?;
+        } else if !super::coins::eligible_at(
+            &super::coins::read_funding(&raw, &txid)?,
+            mined,
+            target,
+        ) {
+            value_pending_spendability = add(value_pending_spendability, value)?;
+        }
+    }
+    // The index supplies the coins, so the buckets may be in range one by one and still
+    // exceed the money supply together.
+    let total = (spendable_value + locked_value)
+        .and_then(|sum| sum + value_pending_spendability)
+        .ok_or_else(|| invalid("invalid PQ transparent balance"))?;
     Ok(PqTransparentBalanceStatus::Complete(PqTransparentBalance {
         tip,
-        value: Zatoshis::from_nonnegative_i64(total)
-            .map_err(|_| invalid("invalid PQ transparent balance"))?,
+        spendable_value,
+        locked_value,
+        value_pending_spendability,
+        total,
     }))
 }
 
@@ -603,21 +671,7 @@ mod tests {
         use zakura_pq_keys::SeedPqSigner;
         use zcash_client_backend::data_api::WalletWrite as _;
 
-        let first = Some(1.into());
-        let network = LocalNetwork {
-            overwinter: first,
-            sapling: first,
-            blossom: first,
-            heartwood: first,
-            canopy: first,
-            nu5: first,
-            nu6: first,
-            nu6_1: first,
-            nu6_2: first,
-            nu6_3: first,
-            nu7: first,
-            nu8: Some(12.into()),
-        };
+        let network = super::super::tests::network();
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
         WalletMigrator::new().init_or_migrate(&mut db).unwrap();
@@ -730,5 +784,214 @@ mod tests {
         db.provision_pq_transparent_keys(again, &mut signer, keys)
             .unwrap();
         assert!(db.has_pq_transparent_keys(again).unwrap());
+    }
+
+    #[test]
+    fn balance_separates_spendable_held_and_immature_coins() {
+        use super::super::tests::index_payment;
+        use zakura_pq_keys::SeedPqSigner;
+
+        let network = super::super::tests::network();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let seed = SecretVec::new(vec![42; 32]);
+        let (account, _) = db
+            .create_account("Balance", &seed, &birthday, None)
+            .unwrap();
+        db.update_chain_tip(12.into()).unwrap();
+        let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
+        db.provision_pq_transparent_keys(
+            account,
+            &mut signer,
+            PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap(),
+        )
+        .unwrap();
+        let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+        let conn = &db.conn;
+        index_payment(conn, id, 0, 2_000_000, 12.into(), false);
+        let held = index_payment(conn, id, 1, 3_000_000, 12.into(), false);
+        index_payment(conn, id, 2, 4_000_000, 12.into(), true);
+        let spent = index_payment(conn, id, 3, 5_000_000, 12.into(), false);
+        conn.execute(
+            "UPDATE pq_transparent_receipts SET spent_by = ?1 WHERE txid = ?2",
+            params![[8u8; 32], spent.as_ref()],
+        )
+        .unwrap();
+        let payment = uuid::Uuid::new_v4();
+        conn.execute(
+            "INSERT INTO pq_transparent_proposals (id, account_id, expiry_height, envelope)
+             VALUES (?1, ?2, 20, X'00')",
+            params![payment, id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transparent_outpoint_reservations (txid, output_index, proposal_id)
+             VALUES (?1, 0, ?2)",
+            params![held.as_ref(), payment],
+        )
+        .unwrap();
+        let tip = BlockId {
+            height: 12,
+            hash: vec![7; 32],
+        };
+        let scan = coverage::Scan::begin(conn, &network, id, &tip).unwrap();
+        conn.execute(
+            "UPDATE pq_transparent_keys SET scanned_height = ?1, scanned_hash = ?2, scanned_start = ?3",
+            params![tip.height, &tip.hash, u32::from(scan.start)],
+        )
+        .unwrap();
+
+        let PqTransparentBalanceStatus::Complete(balance) =
+            db.pq_transparent_balance(account).unwrap()
+        else {
+            panic!("every key was searched at the wallet tip");
+        };
+        // The spendable value is exactly what selection would offer at the next block.
+        let selectable = db
+            .spendable_pq_transparent_coins(account, 13.into())
+            .unwrap()
+            .iter()
+            .map(|coin| coin.output.value().into_u64())
+            .sum::<u64>();
+        assert_eq!(balance.spendable_value.into_u64(), selectable);
+        assert_eq!(selectable, 2_000_000);
+        assert_eq!(balance.locked_value.into_u64(), 3_000_000);
+        assert_eq!(balance.value_pending_spendability.into_u64(), 4_000_000);
+        assert_eq!(balance.total().into_u64(), 9_000_000);
+
+        // Cancelling the payment returns its coin to the spendable value.
+        assert!(db.cancel_pq_transparent_payment(payment).unwrap());
+        let PqTransparentBalanceStatus::Complete(balance) =
+            db.pq_transparent_balance(account).unwrap()
+        else {
+            panic!("coverage is unchanged");
+        };
+        assert_eq!(balance.spendable_value.into_u64(), 5_000_000);
+        assert_eq!(balance.locked_value, Zatoshis::ZERO);
+    }
+
+    /// A new account with ten provisioned keys, searched at the wallet's tip of 12.
+    fn balance_wallet() -> (
+        tempfile::NamedTempFile,
+        WalletDb<
+            Connection,
+            LocalNetwork,
+            crate::util::testing::FixedClock,
+            zcash_client_backend::data_api::testing::TestRng,
+        >,
+        AccountUuid,
+        i64,
+    ) {
+        use zakura_pq_keys::SeedPqSigner;
+
+        let network = super::super::tests::network();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let seed = SecretVec::new(vec![42; 32]);
+        let (account, _) = db
+            .create_account("Balance", &seed, &birthday, None)
+            .unwrap();
+        db.update_chain_tip(12.into()).unwrap();
+        let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
+        db.provision_pq_transparent_keys(
+            account,
+            &mut signer,
+            PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap(),
+        )
+        .unwrap();
+        let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+        (file, db, account, id)
+    }
+
+    /// Moves the wallet's tip to `height` and marks every key as searched there.
+    fn searched_at(
+        db: &mut WalletDb<
+            Connection,
+            LocalNetwork,
+            crate::util::testing::FixedClock,
+            zcash_client_backend::data_api::testing::TestRng,
+        >,
+        id: i64,
+        height: u32,
+    ) {
+        db.update_chain_tip(height.into()).unwrap();
+        let tip = BlockId {
+            height: height.into(),
+            hash: vec![7; 32],
+        };
+        let scan = coverage::Scan::begin(&db.conn, &db.params, id, &tip).unwrap();
+        db.conn
+            .execute(
+                "UPDATE pq_transparent_keys SET scanned_height = ?1, scanned_hash = ?2, scanned_start = ?3",
+                params![tip.height, &tip.hash, u32::from(scan.start)],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn balance_values_that_overflow_only_together_are_refused() {
+        use super::super::tests::index_payment;
+
+        let (_file, mut db, account, id) = balance_wallet();
+        // Each bucket holds the whole money supply, which is in range on its own.
+        let all = zcash_protocol::value::MAX_MONEY;
+        index_payment(&db.conn, id, 0, all, 12.into(), false);
+        index_payment(&db.conn, id, 1, all, 12.into(), true);
+        searched_at(&mut db, id, 12);
+        assert!(matches!(
+            db.pq_transparent_balance(account),
+            Err(SqliteClientError::CorruptedData(_))
+        ));
+    }
+
+    #[test]
+    fn a_saved_payment_holds_its_coin_through_the_last_height_of_its_hold() {
+        use super::super::tests::index_payment;
+
+        let (_file, mut db, account, id) = balance_wallet();
+        let unsigned = index_payment(&db.conn, id, 0, 2_000_000, 12.into(), false);
+        let signed = index_payment(&db.conn, id, 1, 3_000_000, 12.into(), false);
+        for (coin, signed_tx) in [(unsigned, None), (signed, Some(&[1u8][..]))] {
+            let payment = uuid::Uuid::new_v4();
+            db.conn
+                .execute(
+                    "INSERT INTO pq_transparent_proposals (id, account_id, expiry_height, envelope, signed_tx)
+                     VALUES (?1, ?2, 20, X'00', ?3)",
+                    params![payment, id, signed_tx],
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO transparent_outpoint_reservations (txid, output_index, proposal_id)
+                     VALUES (?1, 0, ?2)",
+                    params![coin.as_ref(), payment],
+                )
+                .unwrap();
+        }
+        let mut balance_at = |height: u32| {
+            searched_at(&mut db, id, height);
+            let PqTransparentBalanceStatus::Complete(balance) =
+                db.pq_transparent_balance(account).unwrap()
+            else {
+                panic!("every key was searched at the wallet tip");
+            };
+            (
+                balance.spendable_value.into_u64(),
+                balance.locked_value.into_u64(),
+            )
+        };
+        // At a target equal to the expiry, both payments may still be mined.
+        assert_eq!(balance_at(19), (0, 5_000_000));
+        // One block later the unsigned payment has expired.
+        assert_eq!(balance_at(20), (2_000_000, 3_000_000));
+        // A signed payment holds its coin until its expiry is 1,000 blocks behind the target.
+        assert_eq!(balance_at(1019), (2_000_000, 3_000_000));
+        assert_eq!(balance_at(1020), (5_000_000, 0));
     }
 }

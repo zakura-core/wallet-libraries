@@ -285,7 +285,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     else {
         panic!("all ten keys were provisioned")
     };
-    assert_eq!(initial_balance.value, Zatoshis::ZERO);
+    assert_eq!(initial_balance.total(), Zatoshis::ZERO);
     let marginal = node.rpc("getstandardfee", json!([]))["standard_fee"]
         .as_u64()
         .unwrap();
@@ -751,7 +751,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         else {
             panic!("already provisioned")
         };
-        assert_eq!(balance.value, amount(change));
+        assert_eq!(balance.total(), amount(change));
         assert_eq!(
             db.pq_transparent_payment_for_broadcast(id, &mut client)
                 .await
@@ -799,7 +799,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let (mut restored, account) = restore(&restored_file, &birthday);
     let balance = restore_from_seed(&mut restored, &mut client, account, &seed).await;
     assert_eq!(
-        balance.value.into_u64(),
+        balance.total().into_u64(),
         oracle
             .values()
             .filter(|r| r.1.is_none())
@@ -856,7 +856,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     else {
         panic!("the recovery window is already provisioned");
     };
-    assert_eq!(balance.value.into_u64(), 3_847_000);
+    assert_eq!(balance.total().into_u64(), 3_847_000);
     let disconnected: u32 = restored
         .conn
         .query_row(
@@ -997,7 +997,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let (mut recovered, account) = restore(&file, &birthday);
     let balance = restore_from_seed(&mut recovered, &mut client, account, &seed).await;
-    assert_eq!(balance.value, (before.value + max).unwrap());
+    assert_eq!(balance.total(), (before.total() + max).unwrap());
     let late_receipt: (u32,u64) = recovered.conn.query_row(
         "SELECT key_index,value_zat FROM pq_transparent_receipts WHERE txid=?1 AND output_index=0 AND spent_by IS NULL",
         [tx.txid().as_ref()], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
@@ -1013,7 +1013,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let late_file = tempfile::NamedTempFile::new().unwrap();
     let (mut late_wallet, late_account) = restore(&late_file, &later);
     let empty = restore_from_seed(&mut late_wallet, &mut client, late_account, &seed).await;
-    assert_eq!(empty.value, Zatoshis::ZERO);
+    assert_eq!(empty.total(), Zatoshis::ZERO);
     let id = wallet::get_account_ref(&late_wallet.conn, late_account)
         .unwrap()
         .0;
@@ -1040,5 +1040,5 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     assert_eq!(extra.start.index(), PQ_KEY_WINDOW);
     let corrected = restore_from_seed(&mut late_wallet, &mut client, late_account, &seed).await;
     assert_eq!(corrected.tip, empty.tip);
-    assert_eq!(corrected.value, balance.value);
+    assert_eq!(corrected.total(), balance.total());
 }
