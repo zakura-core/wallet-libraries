@@ -1537,8 +1537,8 @@ fn input_conditions(
 
 /// Get information about a transparent output controlled by the wallet.
 ///
-/// This is a direct lookup by `outpoint`, not a selection query, so it does not filter on lock
-/// state: a locked output that is otherwise unspent and unexpired is still returned.
+/// Direct lookup excludes durable payment reservations at `target_height`. Temporary output
+/// locks can still be inspected by callers that already know the outpoint.
 ///
 /// # Parameters
 /// - `outpoint`: The identifier for the output to be retrieved.
@@ -1557,7 +1557,7 @@ pub(crate) fn get_wallet_transparent_output(
     // rewind or spent in a transaction that has not been observed by this wallet. There isn't a
     // way to detect the circumstance related to anchor invalidation at present, but it should be
     // vanishingly rare as the vast majority of rewinds are of a single block.
-    let available = super::pq_transparent::unreserved_output("t.txid", "u.output_index");
+    let available = super::transparent_reservations::legacy_unreserved_output(conn)?;
     let spendable = input_conditions(nu7_activation_height)
         .map(|(_, condition)| format!("({condition})"))
         .join(" AND ");
@@ -1703,7 +1703,8 @@ pub(crate) fn transparent_input_standing(
 /// and `select_spendable_transparent_outputs`.
 ///
 /// The query body is parameterized over the address-predicate SQL fragment, the lock-eligibility
-/// fragment (see [`output_eligible_condition`]), and the `ORDER BY` fragment, so callers can match
+/// fragment (see [`output_eligible_condition`]), the durable reservation predicate, and the
+/// `ORDER BY` fragment, so callers can match
 /// on a single address, a set of addresses, or an account; and can order by address+index
 /// (per-address determinism) or by value descending (value-bounded selection), optionally prefixed
 /// with a lock-tier preference key.
@@ -1712,8 +1713,8 @@ fn spendable_transparent_outputs_query(
     address_predicate_sql: &str,
     lock_eligible_sql: &str,
     order_by_sql: &str,
+    available: &str,
 ) -> String {
-    let available = super::pq_transparent::unreserved_output("t.txid", "u.output_index");
     format!(
         "SELECT t.txid, u.output_index, u.script,
                 u.value_zat, addresses.key_scope,
@@ -1844,6 +1845,7 @@ pub(crate) fn get_spendable_transparent_outputs_for_addresses<P: consensus::Para
         "addresses.cached_transparent_receiver_address IN rarray(:addresses)",
         &output_eligible_condition(lock_filter, "u"),
         "addresses.cached_transparent_receiver_address, u.output_index",
+        &super::transparent_reservations::legacy_unreserved_output(conn)?,
     ))?;
 
     // We treat all transparent UTXOs as untrusted; however, if zero-conf shielding
@@ -1972,6 +1974,7 @@ pub(crate) fn select_spendable_transparent_outputs<P: consensus::Parameters>(
          )",
         &output_eligible_condition(lock_filter, "u"),
         &order_by_sql,
+        &super::transparent_reservations::legacy_unreserved_output(conn)?,
     ))?;
 
     // We treat all transparent UTXOs as untrusted; however, if zero-conf shielding

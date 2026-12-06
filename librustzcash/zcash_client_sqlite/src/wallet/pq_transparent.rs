@@ -27,9 +27,6 @@ pub use discovery::{PqTransparentBalance, PqTransparentBalanceStatus, PqTranspar
 mod coins;
 pub use coins::SpendablePqTransparentCoin;
 pub(super) mod proposals;
-#[cfg(feature = "transparent-inputs")]
-pub(crate) use proposals::unreserved_output;
-pub(crate) use proposals::{output_is_unreserved, require_unreserved};
 mod selection;
 
 /// The result of requesting a receive address from the provisioned window.
@@ -515,26 +512,17 @@ mod tests {
             .create_account("Regtest", &SecretVec::new(vec![42; 32]), &birthday, None)
             .unwrap();
         let account = wallet::get_account_ref(&db.conn, account).unwrap().0;
-        // The coins stand alone here, without the keys that received them.
-        db.conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
-        // Lock each coin as reserving does, and as signing extends it.
+        // A saved payment holds its outpoint even before discovery has a matching coin row.
         let insert = |txid: [u8; 32], signed: Option<&[u8]>| {
             let id = uuid::Uuid::new_v4();
             db.conn.execute("INSERT INTO pq_transparent_proposals
                 (id, account_id, expiry_height, envelope, signed_tx) VALUES (?1, ?2, 20, X'00', ?3)",
                 params![id, account, signed]).unwrap();
-            let held = 20
-                + if signed.is_some() {
-                    PQ_TRANSPARENT_SETTLEMENT_DEPTH
-                } else {
-                    0
-                };
             db.conn
                 .execute(
-                    "INSERT INTO pq_transparent_receipts (txid, output_index, account_id, key_index,
-                    value_zat, mined_height, lock_expiry_height, lock_owner)
-                    VALUES (?1, 0, ?2, 0, 1, 1, ?3, ?4)",
-                    params![txid, account, held, proposals::lock_owner(id).as_bytes()],
+                    "INSERT INTO transparent_outpoint_reservations
+                (txid, output_index, proposal_id) VALUES (?1, 0, ?2)",
+                    params![txid, id],
                 )
                 .unwrap();
             OutPoint::new(txid, 0)
@@ -542,17 +530,21 @@ mod tests {
         let signed = insert([1; 32], Some(&[1]));
         let unsigned = insert([2; 32], None);
         let availability = |point, height| {
-            proposals::require_unreserved(&db.conn, point, BlockHeight::from_u32(height))
+            wallet::transparent_reservations::require_unreserved(
+                &db.conn,
+                point,
+                BlockHeight::from_u32(height),
+            )
         };
         assert!(availability(&unsigned, 20).is_err());
-        proposals::release_expired(&db.conn, 21.into()).unwrap();
+        wallet::transparent_reservations::release_expired(&db.conn, 21.into()).unwrap();
         assert!(availability(&unsigned, 20).is_ok());
         assert!(availability(&signed, 21).is_err());
         // A later rewind can make the expired authorization valid again.
         assert!(availability(&signed, 20).is_err());
-        proposals::release_expired(&db.conn, 1020.into()).unwrap();
+        wallet::transparent_reservations::release_expired(&db.conn, 1020.into()).unwrap();
         assert!(availability(&signed, 1020).is_err());
-        proposals::release_expired(&db.conn, 1021.into()).unwrap();
+        wallet::transparent_reservations::release_expired(&db.conn, 1021.into()).unwrap();
         assert!(availability(&signed, 1021).is_ok());
         assert!(availability(&signed, 20).is_ok());
     }
@@ -875,39 +867,23 @@ mod tests {
         let inputs = quote.pczt.pq_transparent().inputs();
         assert_eq!(inputs.len(), 1);
         assert_eq!(inputs[0].prevout_txid(), &exact);
-        // The payment holds its coin with the wallet's ordinary output lock until it expires.
-        let lock =
-            |db: &WalletDb<rusqlite::Connection, _, _, _>| -> (Option<u32>, Option<Vec<u8>>) {
-                db.conn
-                .query_row(
-                    "SELECT lock_expiry_height,lock_owner FROM pq_transparent_receipts WHERE txid=?1",
-                    [exact.as_ref()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap()
-            };
-        assert_eq!(
-            lock(&db),
-            (
-                Some(u32::from(quote.pczt.expiry_height())),
-                Some(proposals::lock_owner(reservation).as_bytes().to_vec())
-            )
-        );
-        // A second payment cannot take a coin the first one holds.
+        // A second request cannot hold the same outpoint. Cancelling releases it for selection.
         let target = active_target(&db.conn, &network).unwrap();
-        assert!(
-            proposals::reserve(
+        let unreserved = |db: &WalletDb<rusqlite::Connection, _, _, _>| {
+            wallet::transparent_reservations::output_is_unreserved(
                 &db.conn,
-                &network,
-                account_id,
+                &transparent::bundle::OutPoint::new(*exact.as_ref(), 0),
                 target,
-                &quote.pczt,
-                &quote.pczt.serialize()
             )
-            .is_err()
+            .unwrap()
+        };
+        assert!(!unreserved(&db));
+        assert!(
+            db.reserve_pq_transparent_payment(account, &quote.pczt)
+                .is_err()
         );
         assert!(db.cancel_pq_transparent_payment(reservation).unwrap());
-        assert_eq!(lock(&db), (None, None));
+        assert!(unreserved(&db));
         // The largest receipt now falls short, but adding either smaller receipt
         // would overshoot. The two smaller ones together pay the exact invoice.
         let other = index_payment(&db.conn, account_id, 4, 3_000_000, 12.into(), false);

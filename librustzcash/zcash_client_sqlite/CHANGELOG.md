@@ -24,15 +24,15 @@ and this library adheres to Rust's notion of
 - The wallet selects confirmed, mature coins for a PQ transparent payment and sends
   change to a fresh key from the receiving sequence. Unsigned payments can be
   cancelled. Signed payments keep their coins until expiry is beyond the rewind window.
-- Five `pq_transparent_*` tables, created by two new migrations for every wallet. A PQ
-  transparent payment holds its PQ and legacy coins with the wallet's ordinary output
-  locks, so ordinary transparent spends skip them through their usual lock check, and
-  ordinary and PQ transparent payments reject each other's held inputs. Receiver
-  discovery and broadcast funding lookups recheck public authority before sending
-  wallet data.
+- One durable outpoint reservation table protects legacy and PQ transparent inputs
+  held for a saved PQ transparent payment. Ordinary transparent spending honors
+  these reservations.
 - Addresses with a post-quantum transparent receiver are flagged as such.
 
 ### Fixed
+- PQ transparent payment reservations apply to unindexed legacy inputs and survive
+  a rewind that temporarily removes a funding output from discovery.
+
 - Rewinding below a PQ transparent discovery checkpoint invalidates its balance and in-flight searches even when the local block scan is behind.
 - Reading back an unmined v5, v6 or v7 transaction no longer rebuilds it from its
   parts. A v7 (ZIP 248) transaction panicked there, and a v6 transaction lost its

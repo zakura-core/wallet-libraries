@@ -86,7 +86,6 @@ fn select_and_reserve<P: Parameters + Clone>(
             policy.derivation_version,
         )
     };
-    proposals::release_expired(conn, target)?;
     let coins = coins::load_spendable_coins(conn, params, id, target)?;
     // Change takes only a fresh index, so no issued index is offered again here.
     let change = match issue_from_history(conn, id, &mut pool)? {
