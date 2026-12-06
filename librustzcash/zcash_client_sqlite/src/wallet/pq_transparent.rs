@@ -34,6 +34,11 @@ enum Unsettled {
 /// hold the receipt's block and its next [`PQ_TRANSPARENT_SETTLEMENT_DEPTH`] descendants, each
 /// descendant must name the block below it as its parent, and the wallet must hold the
 /// discovery tip. The index server reports `tip`, so its height alone settles nothing.
+///
+/// The index server also states `mined`, and the scanned blocks do not show which block holds
+/// a PQ transparent receipt. A server that states a height deeper than the receipt's real one
+/// therefore still settles a shallow receipt. Binding the receipt to its block needs the full
+/// block or an inclusion proof.
 fn settlement(
     conn: &Connection,
     tip: &zcash_client_backend::proto::service::BlockId,

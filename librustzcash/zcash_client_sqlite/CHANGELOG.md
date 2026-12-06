@@ -49,7 +49,10 @@ and this library adheres to Rust's notion of
 
 ### Changed
 - A new `block_parents` table stores the parent hash that each scanned block states.
-  Blocks scanned before the upgrade have no parent hash until the wallet scans them again.
+  Blocks scanned before the upgrade have no parent hash, and the wallet does not scan them
+  again by itself. A PQ transparent payment whose 1,000 descendants include such a block
+  stays unsettled until the application truncates the wallet below that block and scans
+  again.
 
 ### Fixed
 - PQ transparent discovery settles a payment, and moves the account's window, only on

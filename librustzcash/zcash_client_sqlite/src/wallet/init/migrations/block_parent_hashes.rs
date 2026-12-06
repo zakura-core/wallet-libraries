@@ -2,8 +2,10 @@
 //!
 //! PQ transparent settlement requires a chain of scanned blocks in which each block names the
 //! block below it as its parent. Blocks that the wallet scanned before this migration have no
-//! stored parent, so they settle no receipt until the wallet scans them again. The parents live
-//! in their own table, so the upgrade leaves every existing `blocks` row unchanged.
+//! stored parent. The wallet does not scan a stored block again by itself, so a receipt whose
+//! descendants include such a block stays unsettled until the application truncates the wallet
+//! below that block and scans again. The parents live in their own table, so the upgrade leaves
+//! every existing `blocks` row unchanged.
 use std::collections::HashSet;
 
 use schemerz_rusqlite::RusqliteMigration;

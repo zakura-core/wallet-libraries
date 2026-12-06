@@ -183,7 +183,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 
 | # | Decision | Why | In the code today |
 | --- | --- | --- | --- |
-| 1 | **A payment settles after 1,000 descendants.** | A seed restore can rely on the receipt only after Zakura has finalized its block. | Discovery advances the issuance window at Zakura’s maximum reorganization depth, counted on the wallet’s own scanned chain of parent hashes. The wallet checks no proof of work. |
+| 1 | **A payment settles after 1,000 descendants.** | A seed restore can rely on the receipt only after Zakura has finalized its block. | Discovery advances the issuance window at Zakura’s maximum reorganization depth, counted on the wallet’s own scanned chain of parent hashes. The wallet checks no proof of work. It takes the payment’s height from the index server and does not check that the block at that height holds the payment. |
 | 2 | **Receiving and change share one key sequence.** No separate change range. | Matches zips#27 (one sequence per profile, no change level), and restore needs no second scan. With 1,000-block settlement, ten payments with change before a receipt settles fill the window, which is acceptable for now. Revisit before Testnet users. | Done: change takes a fresh index from the shared pool, and there is no separate change range or table. |
 | 3 | **This key policy uses a window of 10.** | Seed recovery always scans the same distance ahead. | Issuance and recovery use the same constant. |
 | 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |
