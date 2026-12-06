@@ -333,39 +333,44 @@ fn the_wallet_refuses_a_signature_beyond_the_budget() {
     assert_eq!(signer.calls, [(0, PQ_REGULAR_SIGNING_BUDGET)]);
 }
 
-/// Two wallet handles that request a key's last signature at once: exactly one obtains it.
+/// Two handles request a key's last signature, and the second asks while the first holds its
+/// transaction between reading the charge and writing it. The second waits for the first
+/// commit and is refused, so only one signer call can follow.
 #[test]
-fn two_requests_race_for_the_last_signature() {
+fn a_second_request_waits_for_the_first_charge_to_commit() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let seed = SecretVec::new(vec![42; 32]);
     let (db, _, _, _, _) = wallet(&file, &seed, 0);
-    let key = public_key(&db.conn, 0);
-    let start = std::sync::Barrier::new(2);
-    let results: Vec<_> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..2)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut conn = Connection::open(file.path()).unwrap();
-                    start.wait();
-                    charge_signature::<PqSignerError>(
-                        &mut conn,
-                        network().network_type(),
-                        &key,
-                        |_| 1,
-                    )
-                })
+    let key = &public_key(&db.conn, 0);
+    let path = file.path();
+    let network = network().network_type();
+    let (read, first_has_read) = std::sync::mpsc::channel();
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(move || {
+            let mut conn = Connection::open(path).unwrap();
+            // The ledger asks for the budget after it reads the charge and before it writes
+            // the new one. The first handle pauses there.
+            charge_signature::<PqSignerError>(&mut conn, network, key, |_| {
+                read.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                1
             })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let second = scope.spawn(move || {
+            first_has_read.recv().unwrap();
+            let mut conn = Connection::open(path).unwrap();
+            charge_signature::<PqSignerError>(&mut conn, network, key, |_| 1)
+        });
+        (first.join().unwrap(), second.join().unwrap())
     });
-    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
-    assert!(results.iter().any(|r| matches!(
-        r,
+    assert!(first.is_ok());
+    assert!(matches!(
+        second,
         Err(PqSigningError::BudgetExhausted {
             charged: 1,
             budget: 1
         })
-    )));
+    ));
     assert_eq!(charged(&db.conn, 0), 1);
 }
 
