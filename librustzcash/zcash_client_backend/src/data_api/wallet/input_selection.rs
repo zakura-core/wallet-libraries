@@ -1040,12 +1040,20 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
             }
         }
 
+        // ZIP 219 requires Sapling payments to draw exclusively on Sapling funds.
+        let requires_sapling_inputs = !sapling_outputs.is_empty()
+            && params.is_nu_active(consensus::NetworkUpgrade::Nu8, target_height.into());
+        #[cfg(feature = "transparent-inputs")]
+        let transparent_source = spend_policy
+            .transparent()
+            .filter(|_| !requires_sapling_inputs);
+
         #[cfg(not(feature = "transparent-inputs"))]
         let transparent_inputs = vec![];
         #[cfg(feature = "transparent-inputs")]
         let mut amount_at_transparent_gather = Zatoshis::ZERO;
         #[cfg(feature = "transparent-inputs")]
-        let mut transparent_inputs = match spend_policy.transparent() {
+        let mut transparent_inputs = match transparent_source {
             None => {
                 // No transparent spending is permitted; skip the gather entirely.
                 Vec::new()
@@ -1109,7 +1117,10 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
         // pool boundary is privacy-breaking, so a pool the policy does not name is never drawn
         // upon — not even as a fallback when the permitted pools cannot cover the request, in
         // which case input selection reports `InsufficientFunds`.
-        pool_preference.retain(|pool| spend_policy.permits_shielded(*pool));
+        pool_preference.retain(|pool| {
+            spend_policy.permits_shielded(*pool)
+                && (!requires_sapling_inputs || *pool == ShieldedPool::Sapling)
+        });
 
         // This loop is guaranteed to terminate because on each iteration we check that the amount
         // of funds selected is strictly increasing. The loop will either return a successful
@@ -1583,7 +1594,7 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                         ),
                     )
                     .and_then(|proposal| {
-                        proposal.validate_shielded_budget(params)?;
+                        proposal.validate_for_proposed_target(params)?;
                         Ok(proposal)
                     })
                     .map_err(InputSelectorError::Proposal);
@@ -1624,7 +1635,7 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                     // defensive fallback. The common case (fee estimate was close) is
                     // a no-op.
                     #[cfg(feature = "transparent-inputs")]
-                    if let Some(transparent) = spend_policy.transparent()
+                    if let Some(transparent) = transparent_source
                         && required > amount_at_transparent_gather
                     {
                         let address_allow_list = transparent.address_allow_list();
@@ -2295,7 +2306,7 @@ where
             }),
     )
     .and_then(|proposal| {
-        proposal.validate_shielded_budget(params)?;
+        proposal.validate_for_proposed_target(params)?;
         Ok(proposal)
     })
     .map_err(InputSelectorError::Proposal)
@@ -2487,7 +2498,7 @@ impl<DbT: InputSource> ShieldingSelector for GreedyInputSelector<DbT> {
                 ironwood_active_at(params, target_height),
             )
             .and_then(|proposal| {
-                proposal.validate_shielded_budget(params)?;
+                proposal.validate_for_proposed_target(params)?;
                 Ok(proposal)
             })
             .map_err(InputSelectorError::Proposal)
@@ -2669,7 +2680,7 @@ impl<DbT: InputSource> ShieldingSelector for GreedyInputSelector<DbT> {
             ironwood_active_at(params, target_height),
         )
         .and_then(|proposal| {
-            proposal.validate_shielded_budget(params)?;
+            proposal.validate_for_proposed_target(params)?;
             Ok(proposal)
         })
         .map_err(InputSelectorError::Proposal)

@@ -769,7 +769,7 @@ where
         spend_policy,
         proposed_version,
     )?;
-    proposal.validate_shielded_budget(params)?;
+    proposal.validate_for_proposed_target(params)?;
     if let Some(request) = lock_inputs {
         let lock_expiry_height = target_height + request.for_blocks();
         lock_proposal_inputs(wallet_db, &proposal, request.owner(), lock_expiry_height)?;
@@ -1042,7 +1042,7 @@ where
         locked_input_policy,
     )?;
 
-    proposal.validate_shielded_budget(params)?;
+    proposal.validate_for_proposed_target(params)?;
     if let Some(request) = lock_inputs {
         let lock_expiry_height = target_height + request.for_blocks();
         lock_proposal_inputs(wallet_db, &proposal, request.owner(), lock_expiry_height)?;
@@ -1105,7 +1105,7 @@ where
         )
         .map_err(Error::from)?;
 
-    proposal.validate_shielded_budget(params)?;
+    proposal.validate_for_proposed_target(params)?;
     if let Some(request) = lock_inputs {
         let lock_expiry_height = target_height + request.for_blocks();
         lock_proposal_inputs(wallet_db, &proposal, request.owner(), lock_expiry_height)?;
@@ -1203,7 +1203,7 @@ where
         )
         .map_err(Error::from)?;
 
-    proposal.validate_shielded_budget(params)?;
+    proposal.validate_for_proposed_target(params)?;
     if let Some(request) = lock_inputs {
         let lock_expiry_height = target_height + request.for_blocks();
         lock_proposal_inputs(wallet_db, &proposal, request.owner(), lock_expiry_height)?;
