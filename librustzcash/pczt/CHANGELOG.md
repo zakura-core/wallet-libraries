@@ -33,8 +33,10 @@ and this library adheres to Rust's notion of
   holds value, after checking each spend against its value commitment.
 - `v3-signer`, the part of `v3` that a hardware wallet needs to review and sign a request.
   It leaves out the OS RNG and Common's `transparent-inputs`. With it,
-  `Pczt::sign_legacy_external` signs legacy P2PKH inputs with keys the device holds and
-  returns `LegacySigningError`.
+  `Pczt::parse_on_device` reads a request without a mining height, `Pczt::network` gives
+  the network it names, and `Pczt::sign_legacy_external` (returning `LegacySigningError`)
+  and `Pczt::sign_bonsai_without_funding` sign legacy P2PKH and Bonsai inputs with keys
+  the device holds, without the funding transactions.
 
 ### Changed
 

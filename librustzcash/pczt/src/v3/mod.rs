@@ -39,6 +39,13 @@ fn wire_network(network: NetworkType) -> u8 {
     }
 }
 
+/// The network whose [`wire_network`] code is `code`.
+fn network_from_wire(code: u8) -> Option<NetworkType> {
+    [NetworkType::Main, NetworkType::Test, NetworkType::Regtest]
+        .into_iter()
+        .find(|network| wire_network(*network) == code)
+}
+
 /// An error creating or exchanging a fixed NU8 payment.
 #[derive(Debug)]
 pub enum Error {
@@ -155,7 +162,7 @@ impl Pczt {
             pq: parts.pq_transparent.ok_or(Error::UnsupportedBundle)?,
             ironwood,
         };
-        proposal.validate(target)?;
+        proposal.validate(Some(target))?;
         Ok(proposal)
     }
 
@@ -167,6 +174,36 @@ impl Pczt {
         target: BlockHeight,
     ) -> Result<Self, Error> {
         check_activation(params, target)?;
+        let result = Self::decode(bytes)?;
+        if result.network != params.network_type() || result.global.coin_type != params.coin_type()
+        {
+            return Err(Error::WrongNetwork);
+        }
+        result.validate(Some(target))?;
+        Ok(result)
+    }
+
+    /// Decodes the signing envelope on a signer that can't see the chain, such as a
+    /// hardware wallet, for the network the envelope names. Unlike [`Self::parse`], it
+    /// checks neither NU8's activation nor the expiry height against a mining height, which
+    /// such a signer could only take from the wallet. Every signature commits to the NU8
+    /// consensus branch ID, so it verifies only where NU8 is active.
+    pub fn parse_on_device(bytes: &[u8]) -> Result<Self, Error> {
+        let result = Self::decode(bytes)?;
+        if result.global.coin_type != result.network.coin_type() {
+            return Err(Error::WrongNetwork);
+        }
+        result.validate(None)?;
+        Ok(result)
+    }
+
+    /// The network the request pays on.
+    pub fn network(&self) -> NetworkType {
+        self.network
+    }
+
+    /// Decodes the envelope for the network it names, leaving its fields unchecked.
+    fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let (version, body) =
             parse_header(bytes, MAGIC_BYTES).map_err(|_| Error::InvalidEncoding)?;
         if version != VERSION {
@@ -177,13 +214,8 @@ impl Pczt {
         if !rest.is_empty() {
             return Err(Error::InvalidEncoding);
         }
-        if wire.network != wire_network(params.network_type())
-            || wire.global.coin_type != params.coin_type()
-        {
-            return Err(Error::WrongNetwork);
-        }
         let mut result = Self {
-            network: params.network_type(),
+            network: network_from_wire(wire.network).ok_or(Error::WrongNetwork)?,
             global: wire.global,
             legacy: wire
                 .transparent
@@ -206,7 +238,6 @@ impl Pczt {
                 .resolve_fields()
                 .map_err(|_| Error::InvalidIronwood)?;
         }
-        result.validate(target)?;
         Ok(result)
     }
 
@@ -235,7 +266,9 @@ impl Pczt {
             .expect("serializing into a Vec")
     }
 
-    fn validate(&self, target: BlockHeight) -> Result<(), Error> {
+    /// Checks the fixed v7 fields, and the expiry height against `target` when there is
+    /// one.
+    fn validate(&self, target: Option<BlockHeight>) -> Result<(), Error> {
         if self.global.tx_version != V7_TX_VERSION
             || self.global.version_group_id != V7_VERSION_GROUP_ID
             || self.global.consensus_branch_id != u32::from(BranchId::Nu8)
@@ -250,7 +283,9 @@ impl Pczt {
         if self.global.expiry_height > 499_999_999 {
             return Err(Error::InvalidExpiryHeight);
         }
-        if self.global.expiry_height != 0 && self.global.expiry_height < u32::from(target) {
+        if target.is_some_and(|target| {
+            self.global.expiry_height != 0 && self.global.expiry_height < u32::from(target)
+        }) {
             return Err(Error::Inactive);
         }
         if self.pq.inputs().is_empty() && self.pq.outputs().is_empty() {
