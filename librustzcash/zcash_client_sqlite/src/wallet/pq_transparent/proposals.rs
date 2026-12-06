@@ -87,6 +87,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 .map_err(|_| invalid("inactive or invalid PQ transparent signing envelope"));
             let proposal = decode(&saved)?;
             let spends_notes = spends_ironwood_notes(&proposal)?;
+            #[cfg(feature = "orchard")]
+            let note_count = if spends_notes { proposal.ironwood_spend_nullifiers().map_err(|_| invalid("invalid Ironwood spends"))?.len() } else { 0 };
             let tx = proposal.combine(decode(signed_envelope)?)
                 .and_then(Pczt::finalize)
                 .and_then(|signed| signed.extract(funding))
@@ -98,6 +100,17 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     let bundle = tx.ironwood_bundle().ok_or_else(|| invalid("missing Ironwood spend"))?;
                     let vk = orchard::circuit::VerifyingKey::build(bundle.bundle_version().circuit_version());
                     bundle.verify_proof(&vk).map_err(|_| invalid("invalid Ironwood spend proof"))?;
+                    // A rewind can revive a signed transaction after its nominal expiry.
+                    let until = u64::from(u32::from(tx.expiry_height()))
+                        .saturating_add(super::PQ_TRANSPARENT_SETTLEMENT_DEPTH)
+                        .min(u64::from(u32::MAX));
+                    let held = conn.execute(
+                        "UPDATE ironwood_received_notes SET lock_expiry_height=?1 WHERE lock_owner=?2",
+                        params![until, lock_owner(id).as_bytes()],
+                    )?;
+                    if held != note_count {
+                        return Err(invalid("Ironwood payment no longer holds its funding notes"));
+                    }
                 }
             }
             let mut raw = vec![];
@@ -159,8 +172,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         }
         // Another wallet handle may have updated the account while the RPCs were in flight.
         super::discovery::check_public_dispatch(self.conn.borrow(), generation).map_err(invalid)?;
-        // This last check also records the payment's Ironwood notes as spent by it, which
-        // releases their locks.
+        // Record the spend and pending change only after the network checks pass.
         let (_, current) = self.broadcast_candidate(id, &tip, true)?;
         Ok(current)
     }
@@ -189,7 +201,15 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             if spends_ironwood_notes(&proposal)? {
                 #[cfg(feature = "orchard")]
                 super::notes::check_ironwood_spends(
-                    conn, db.params, target, &tx, &proposal, id, account, record,
+                    conn,
+                    db.params,
+                    target,
+                    &tx,
+                    &proposal,
+                    id,
+                    account,
+                    &db.transparent_pir_session,
+                    record,
                 )?;
                 #[cfg(not(feature = "orchard"))]
                 let _ = record;
@@ -199,7 +219,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     }
 
     /// Cancels an unsigned payment and releases its transparent outpoints and Ironwood notes.
-    /// A signed payment keeps its transparent outpoints reserved through the rewind window.
+    /// A signed payment keeps its inputs reserved through the rewind window.
     pub fn cancel_pq_transparent_payment(&mut self, id: Uuid) -> Result<bool, SqliteClientError> {
         self.transactionally(|db| {
             let cancelled = wallet::transparent_reservations::cancel_unsigned(db.conn.0, id)?;
@@ -332,8 +352,8 @@ pub(super) fn check_reservation_expiry<P: Parameters>(
 }
 
 /// Saves a payment and reserves what it spends: its transparent coins, or the Ironwood
-/// `notes` it spends, which are locked to it until it is cancelled, expires, or is
-/// handed off for broadcast. A payment never spends notes and transparent coins together.
+/// notes. Signing extends the initial reservation through the rewind window after
+/// expiry. A payment never spends notes and transparent coins together.
 pub(super) fn reserve<P: Parameters>(
     conn: &rusqlite::Transaction<'_>,
     params: &P,
@@ -414,7 +434,7 @@ pub(super) fn lock_owner(id: Uuid) -> zcash_client_backend::wallet::LockOwner {
     zcash_client_backend::wallet::LockOwner::new(bytes)
 }
 
-/// Releases the notes a payment locked, on cancellation or handoff.
+/// Releases the notes a payment locked, on cancellation.
 pub(super) fn release_notes(conn: &Connection, owner: LockOwner) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE ironwood_received_notes SET lock_expiry_height = NULL, lock_owner = NULL

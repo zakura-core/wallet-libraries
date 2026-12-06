@@ -41,8 +41,9 @@ and this library adheres to Rust's notion of
   post-quantum address from the account's Ironwood notes, largest first, with change to
   its internal Ironwood address. Send-max selects the largest notes that fit in one
   payment. An exact amount beyond that limit fails without locking notes.
-  The notes stay locked to the payment until it is
-  cancelled, expires, or is handed off for broadcast, which records them as spent.
+  Unsigned payments release notes on cancellation or expiry. Signed payments keep
+  them locked for 1,000 blocks after expiry in case the chain rewinds. Broadcast
+  records the spend and pending change together.
   `reserve_pq_transparent_payment` refuses a request that spends Ironwood notes, since
   only the wallet's own selection can lock them.
 

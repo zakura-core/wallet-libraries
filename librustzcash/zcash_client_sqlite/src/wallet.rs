@@ -1892,7 +1892,7 @@ pub(crate) fn get_account<P: Parameters>(
     rows.next().transpose()
 }
 
-#[cfg(feature = "transparent-inputs")]
+#[cfg(any(feature = "transparent-inputs", feature = "orchard"))]
 pub(crate) fn get_account_internal<P: Parameters>(
     conn: &rusqlite::Connection,
     params: &P,
