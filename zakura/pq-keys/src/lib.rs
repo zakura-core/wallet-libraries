@@ -14,8 +14,8 @@
 //!
 //! This is a prototype. Do not issue live receivers to keys derived by this crate: a change
 //! to the provisional derivation would make them unrecoverable from the seed. Wallet signing requires NU8 on the configured network.
-//! The software signer refuses Mainnet while the derivation is provisional, even when NU8
-//! has a Mainnet height.
+//! The derivation and the software signer refuse Mainnet while the derivation is
+//! provisional, even when NU8 has a Mainnet height.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

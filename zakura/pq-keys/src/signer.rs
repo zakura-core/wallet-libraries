@@ -8,7 +8,7 @@ use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parame
 use zip32::AccountId;
 
 use crate::bonsai;
-use crate::derivation::{DerivationError, derive_pq_key_material};
+use crate::derivation::{DerivationError, check_network, derive_pq_key_material};
 use crate::policy::{
     DERIVATION_VERSION_1, PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqProfile, PqPublicKeyRecord,
     PqScheme,
@@ -102,9 +102,6 @@ pub enum PqSignerError {
     InvalidRange,
     /// NU8 is unscheduled or is above the wallet's target height.
     Nu8Inactive,
-    /// The software signer refuses Mainnet while the key derivation is provisional, so no
-    /// live receiver comes from a key that the final derivation would not restore.
-    ProvisionalOnMainnet,
 }
 
 impl core::fmt::Display for PqSignerError {
@@ -121,9 +118,6 @@ impl core::fmt::Display for PqSignerError {
             Self::InvalidRange => write!(f, "index range start exceeds its end"),
             Self::InvalidSeedLength => f.write_str("invalid ZIP 32 seed length"),
             Self::Nu8Inactive => f.write_str("NU8 is inactive at the target height"),
-            Self::ProvisionalOnMainnet => f.write_str(
-                "the PQ key derivation is provisional, so the software signer refuses Mainnet",
-            ),
         }
     }
 }
@@ -265,20 +259,18 @@ impl<'a> SeedPqSigner<'a> {
     pub const MAX_KEYGEN_BATCH: NonZeroUsize = NonZeroUsize::new(1000).expect("nonzero");
 
     /// Opens a signer for the wallet network when NU8 is active at the supplied height.
-    /// Refuses Mainnet with [`PqSignerError::ProvisionalOnMainnet`] whatever its NU8 height.
+    /// Refuses Mainnet with [`DerivationError::ProvisionalOnMainnet`] whatever its NU8
+    /// height.
     pub fn new<P: Parameters>(
         seed: &'a SecretVec<u8>,
         params: &P,
         target: BlockHeight,
     ) -> Result<Self, PqSignerError> {
-        // Invariant: no Mainnet key comes from the provisional derivation
-        // (`PROVISIONAL_CONTEXT_STRING`, `PROVISIONAL_ZIP_NUMBER`), even after NU8 gets a
-        // Mainnet height. This check does not depend on the activation table. The change that
-        // lands the final derivation constants (BF-C18 in the pre-deployment audit) deletes
-        // this check and its test.
-        if params.network_type() == NetworkType::Main {
-            return Err(PqSignerError::ProvisionalOnMainnet);
-        }
+        // Invariant: no Mainnet key comes from the provisional derivation, even after NU8
+        // gets a Mainnet height. The derivation refuses Mainnet too; refusing here first
+        // keeps the activation table from deciding. The change that lands the final
+        // derivation constants (BF-C18 in the pre-deployment audit) deletes this call.
+        check_network(params.network_type())?;
         if !params.is_nu_active(NetworkUpgrade::Nu8, target) {
             return Err(PqSignerError::Nu8Inactive);
         }
@@ -657,7 +649,9 @@ pub(crate) mod tests {
         for target in [9, 10, 1_000_000] {
             assert!(matches!(
                 SeedPqSigner::new(&seed, &params, target.into()),
-                Err(PqSignerError::ProvisionalOnMainnet)
+                Err(PqSignerError::Derivation(
+                    DerivationError::ProvisionalOnMainnet
+                ))
             ));
         }
     }
