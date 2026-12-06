@@ -415,6 +415,18 @@ fn store_key_history(
             )
             .optional()?;
         if stored_height.is_some_and(|stored| stored != u32::from(*height)) {
+            // One block can't hold a transaction at two heights, so a key already read at
+            // this tip that found it elsewhere means the index contradicts itself.
+            let read_at_tip: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pq_transparent_receipts r
+                 JOIN pq_transparent_keys k ON k.account_id = r.account_id AND k.key_index = r.key_index
+                 WHERE r.txid = ?1 AND k.scanned_height = ?2 AND k.scanned_hash = ?3)",
+                params![point.hash(), history.tip.height, &history.tip.hash],
+                |r| r.get(0),
+            )?;
+            if read_at_tip {
+                return Err(PqTransparentWalletError::InvalidIndexData.into());
+            }
             forget_other_reads(conn, id, point.hash(), &history.tip)?;
         }
         // The latest search's view of the transaction replaces an older key's.
@@ -851,6 +863,22 @@ mod tests {
         // At block 22, after a reorganization key 0 has not read, key 0 must read it again.
         store_key_history(conn, id, 1, &history(&shared, &[1], 22, &spend), false).unwrap();
         assert!(!covered(0));
+
+        // Once key 0 has read it at block 22 at the same tip as this read, block 23 is the
+        // index contradicting itself.
+        store_key_history(conn, id, 0, &history(&shared, &[0], 22, &spend), false).unwrap();
+        conn.execute(
+            "UPDATE pq_transparent_keys SET scanned_start = 12, scanned_height = 30,
+             scanned_hash = ?1 WHERE key_index = 0",
+            [[7u8; 32]],
+        )
+        .unwrap();
+        assert!(matches!(
+            store_key_history(conn, id, 1, &history(&shared, &[1], 23, &spend), false),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::InvalidIndexData
+            ))
+        ));
     }
 
     #[test]
