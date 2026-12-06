@@ -1697,18 +1697,19 @@ impl Bundle {
         }
 
         // If `bsk` is set on either bundle, the IO Finalizer has run, which means we
-        // cannot have differing numbers of actions, and the value sums must match.
-        match (self.bsk.as_mut(), bsk) {
-            (Some(lhs), Some(rhs)) if lhs != &rhs => return None,
-            (Some(_), _) | (_, Some(_))
-                if self.actions.len() != actions.len() || self.value_sum != value_sum =>
+        // cannot have differing numbers of actions, and the value sums must match. The
+        // merged bundle keeps the `bsk`, so a finalized half combined with an
+        // unfinalized copy of the same bundle can still be bound.
+        if self.bsk.is_some() || bsk.is_some() {
+            if self.actions.len() != actions.len()
+                || self.value_sum != value_sum
+                || !merge_optional(&mut self.bsk, bsk)
             {
                 return None;
             }
-            // IO Finalizer has run, and neither bundle has excess spends or outputs.
-            (Some(_), _) | (_, Some(_)) => (),
+        } else {
             // IO Finalizer has not run on either bundle.
-            (None, None) => match (
+            match (
                 self_global.shielded_modifiable(),
                 other_global.shielded_modifiable(),
                 self.actions.len().cmp(&actions.len()),
@@ -1726,7 +1727,7 @@ impl Bundle {
                 }
                 // Do nothing otherwise.
                 (_, _, Ordering::Equal) | (_, true, Ordering::Greater) => (),
-            },
+            }
         }
 
         if !merge_optional(&mut self.anchor, anchor) {

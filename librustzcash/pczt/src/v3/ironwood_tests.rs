@@ -326,6 +326,32 @@ fn round_trip(shape: Shape) -> Transaction {
     tx
 }
 
+/// A wallet keeps the request it quoted and combines it with the signer's reply, which
+/// has since finalized, proven and signed the Ironwood bundle. In either order the
+/// combined request keeps the reply's binding key and extracts.
+#[test]
+fn a_saved_quote_combines_with_its_signed_reply() {
+    let (funded, parts) = payment(SHIELDING);
+    let funding = [funded];
+    let params = network();
+    let saved = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
+    let parse = |bytes: &[u8]| Pczt::parse(bytes, &params, 12.into()).unwrap();
+    let mut reply = parse(&saved);
+    reply.finalize_io().unwrap();
+    reply.prove(proving_key()).unwrap();
+    sign_pq(&mut reply, &funding);
+    let reply = reply.serialize();
+    for (ours, theirs) in [(&saved, &reply), (&reply, &saved)] {
+        let request = parse(ours)
+            .combine(parse(theirs))
+            .unwrap()
+            .finalize()
+            .unwrap();
+        let tx = request.extract(&funding).unwrap();
+        assert_ironwood_verifies(&request, &tx);
+    }
+}
+
 #[test]
 fn shields_post_quantum_coins_into_ironwood() {
     let tx = round_trip(SHIELDING);
