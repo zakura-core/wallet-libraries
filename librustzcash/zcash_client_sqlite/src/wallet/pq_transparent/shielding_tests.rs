@@ -59,7 +59,7 @@ fn network() -> LocalNetwork {
 }
 
 /// A legacy coin that pays for the PQ transparent coins' funding transaction.
-fn seed_coin(legacy: &TransparentAddress) -> Transaction {
+fn seed_coin(legacy: &TransparentAddress, value: u64) -> Transaction {
     TransactionData::<Authorized>::from_parts(
         TxVersion::V5,
         BranchId::Nu5,
@@ -68,7 +68,7 @@ fn seed_coin(legacy: &TransparentAddress) -> Transaction {
         Some(bundle::Bundle {
             vin: vec![],
             vout: vec![TxOut::new(
-                Zatoshis::const_from_u64(10_000_000),
+                Zatoshis::const_from_u64(value),
                 legacy.script().into(),
             )],
             authorization: bundle::Authorized,
@@ -81,12 +81,13 @@ fn seed_coin(legacy: &TransparentAddress) -> Transaction {
     .unwrap()
 }
 
-/// A signed transaction that pays one PQ transparent coin of each of [`COINS`] to `locks`.
-fn fund(locks: &[[u8; 32]]) -> Transaction {
+/// A signed transaction with a legacy change output and the specified PQ transparent outputs.
+fn fund(outputs: &[([u8; 32], u64)]) -> Transaction {
     let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
     let pk = secp256k1::PublicKey::from_secret_key(&key);
     let legacy = TransparentAddress::from_pubkey(&pk);
-    let seed = seed_coin(&legacy);
+    let total: u64 = outputs.iter().map(|(_, value)| value).sum();
+    let seed = seed_coin(&legacy, total + 10_000_000);
     let rule = FeeRule::standard();
     let funding = |rest: Zatoshis| {
         let mut builder = Builder::new(
@@ -107,7 +108,7 @@ fn fund(locks: &[[u8; 32]]) -> Transaction {
                 seed.transparent_bundle().unwrap().vout[0].clone(),
             )
             .unwrap();
-        for (lock, value) in locks.iter().zip(COINS) {
+        for &(ref lock, value) in outputs {
             builder
                 .add_transparent_pq_output::<Infallible>(
                     ParameterSet::Bonsai,
@@ -120,7 +121,7 @@ fn fund(locks: &[[u8; 32]]) -> Transaction {
         builder
     };
     let fee = funding(Zatoshis::const_from_u64(1)).get_fee(&rule).unwrap();
-    let rest = 10_000_000 - COINS.iter().sum::<u64>() - fee.into_u64();
+    let rest = 10_000_000 - fee.into_u64();
     let parts = funding(Zatoshis::const_from_u64(rest))
         .build_for_pczt(test_rng(), &rule)
         .unwrap()
@@ -160,18 +161,34 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
 
     // Discovery has found one coin at each of the first three keys. Post-quantum outputs
     // are numbered after the funding transaction's one legacy output.
-    let funding = fund(&[lock(0), lock(1), lock(2)]);
     let account_id = wallet::get_account_ref(&db.conn, account).unwrap().0;
-    for (n, value) in COINS.into_iter().enumerate() {
-        db.conn
-            .execute(
+    let save_funding = |conn: &rusqlite::Connection, values: &[u64]| {
+        let outputs: Vec<_> = values
+            .iter()
+            .enumerate()
+            .map(|(n, &v)| (lock(n % keys.len()), v))
+            .collect();
+        let tx = fund(&outputs);
+        let mut raw = Vec::new();
+        tx.write(&mut raw).unwrap();
+        for (n, &value) in values.iter().enumerate() {
+            let index = n % keys.len();
+            conn.execute(
+                "INSERT INTO pq_transparent_transactions(account_id,key_index,txid,mined_height,raw)
+                 VALUES (?1,?2,?3,11,?4) ON CONFLICT(account_id,key_index,txid) DO NOTHING",
+                params![account_id, index, tx.txid().as_ref(), &raw],
+            ).unwrap();
+            conn.execute(
                 "INSERT INTO pq_transparent_receipts
                     (txid,output_index,account_id,key_index,value_zat,mined_height)
                  VALUES (?1,?2,?3,?4,?5,11)",
-                params![funding.txid().as_ref(), n + 1, account_id, n, value],
+                params![tx.txid().as_ref(), n + 1, account_id, index, value],
             )
             .unwrap();
-    }
+        }
+        tx
+    };
+    let funding = save_funding(&db.conn, &COINS);
     let scanned = |db: &WalletDb<rusqlite::Connection, _, _, _>, height: u64| {
         let tip = BlockId {
             height,
@@ -271,34 +288,30 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
         .collect();
     assert_eq!(received, vec![(TransferType::AccountInternal, total - fee)]);
 
-    // An expired quote releases its coins, so they can be shielded again.
+    // A rewind can still make a signed payment valid just after expiry.
     let expiry = u32::from(quote.pczt.expiry_height());
     db.update_chain_tip(expiry.into()).unwrap();
     let tip = scanned(&db, expiry.into());
+    assert!(
+        db.propose_pq_transparent_shielding(account, &tip, &rule)
+            .is_err()
+    );
+
+    // Once expiry is beyond the rewind window, the wallet can use the coins again.
+    let settled = u64::from(expiry) + PQ_TRANSPARENT_SETTLEMENT_DEPTH;
+    db.update_chain_tip(u32::try_from(settled).unwrap().into())
+        .unwrap();
+    let tip = scanned(&db, settled);
     let (_, again) = db
         .propose_pq_transparent_shielding(account, &tip, &rule)
         .unwrap();
     assert_eq!(again.pczt.pq_transparent().inputs().len(), SHIELDED);
 
     // With more coins than one shielding takes, it spends the largest and leaves the
-    // rest for the next. Quoting does not read the funding transactions, so these coins
-    // need none.
+    // rest for the next. Each receipt has the funding transaction that discovery saves.
     let extra = MAX_SHIELDED_COINS + 5;
-    for n in 0..extra {
-        db.conn
-            .execute(
-                "INSERT INTO pq_transparent_receipts
-                    (txid,output_index,account_id,key_index,value_zat,mined_height)
-                 VALUES (?1,0,?2,?3,?4,11)",
-                params![
-                    [100 + n as u8; 32],
-                    account_id,
-                    n % 10,
-                    1_000_000 + n * 1_000
-                ],
-            )
-            .unwrap();
-    }
+    let values: Vec<_> = (0..extra).map(|n| 1_000_000 + n as u64 * 1_000).collect();
+    save_funding(&db.conn, &values);
     let (_, capped) = db
         .propose_pq_transparent_shielding(account, &tip, &rule)
         .unwrap();
