@@ -427,7 +427,7 @@ pub(super) fn reserve<P: Parameters>(
 
 /// The owner of the note locks that the payment with this id holds. It is derived from
 /// the id so that cancelling the payment releases exactly its notes.
-pub(super) fn lock_owner(id: Uuid) -> zcash_client_backend::wallet::LockOwner {
+pub(in crate::wallet) fn lock_owner(id: Uuid) -> zcash_client_backend::wallet::LockOwner {
     let mut bytes = [0; 32];
     bytes[..16].copy_from_slice(b"pq payment\0\0\0\0\0\0");
     bytes[16..].copy_from_slice(id.as_bytes());
