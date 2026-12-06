@@ -212,7 +212,7 @@ message SubtreeRoot {
 message PqOutputData {
     // One-byte output format (`0` for format 0: SHA-256 commitment).
     uint32 format = 1;
-    // One-byte signature scheme within `format` (`1` for Bonsai / ZPQ-SHA2-160).
+    // One-byte signature scheme within `format` (`1` for Bonsai / ZPQ-B2SB-160).
     uint32 scheme = 2;
     // Commitment to the spending script body (32-byte SHA-256 hash for format 0).
     bytes commitment = 3;

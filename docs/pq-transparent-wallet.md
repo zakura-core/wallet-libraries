@@ -334,7 +334,7 @@ for PQ addresses.
 | --- | --- | --- | --- |
 | Derivation context | `Zcash PQ transparent keys` and an assigned ZIP number (zips#27) | `Zakura PQ transparent keys PROVISIONAL` and placeholder number `0xFFFF` | Switch once the number is assigned. Every key changes, so prototype receivers are lost unless restored with the old parameters. |
 | Viewing key list | Defined (zcash/zips#1518) | Not built: Common keeps PQ receivers out of viewing keys while Common 794 is parked, and the wallet has no export | Build the export described above once Common parses the item. |
-| Bonsai version | 0.2.0 (`zpq-sha2-160`) | 0.2.0 in wallet-libraries; Keystone firmware was built against 0.1.0 | Move the firmware to 0.2.0, or the device derives different public keys. |
+| Bonsai version | 0.3.0 (`zpq-blake2-160`) | The software wallet uses BLAKE2. The Keystone prototype used SHA-2. | Update the firmware before comparing recovery vectors. The same seed produces different keys and receivers under SHA-2 and BLAKE2. |
 
 See [the software wallet follow-up plan](pq-transparent-software-wallet-followups.md)
 for remaining work on shielding and unshielding.

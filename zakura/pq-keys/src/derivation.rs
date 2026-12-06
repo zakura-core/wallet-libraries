@@ -19,7 +19,7 @@ pub const PROVISIONAL_CONTEXT_STRING: &[u8] = b"Zakura PQ transparent keys PROVI
 pub const PROVISIONAL_ZIP_NUMBER: u16 = 0xFFFF;
 
 /// Bytes of key material per key: three 20-byte Bonsai key-generation inputs.
-pub const PQ_KEY_MATERIAL_BYTES: usize = 3 * zpq_sha2_160::params::N;
+pub const PQ_KEY_MATERIAL_BYTES: usize = 3 * zpq_blake2_160::params::N;
 
 /// The Bonsai key-generation inputs `sk_seed ‖ sk_prf ‖ pk_seed` of one key.
 ///

@@ -132,8 +132,8 @@ mod tests {
     }
 
     #[test]
-    fn keystone_and_software_restore_the_same_receivers() {
-        use zakura_pq_keys::{PqSigner, SeedPqSigner};
+    fn software_signer_restores_and_can_spend_from_the_fixture_receivers() {
+        use zakura_pq_keys::{PqSignRequest, PqSigner, SeedPqSigner};
         let seed = secrecy::SecretVec::new((0..32).collect());
         let mut signer = SeedPqSigner::new(
             &seed,
@@ -167,6 +167,22 @@ mod tests {
             assert_eq!(hex::encode(key.public_key), fields[2]);
             assert_eq!(hex::encode(receiver.commitment()), fields[3]);
             assert_eq!(receiver.address(), fields[4]);
+
+            // The wallet signer and Common verifier must agree on the suite and context.
+            let ctx = transparent::pq::output::signing_context(
+                NetworkType::Regtest,
+                ParameterSet::Bonsai,
+            );
+            let message = [42; 32];
+            let signatures = signer
+                .sign(&[PqSignRequest {
+                    origin: key.origin,
+                    message: message.to_vec(),
+                    ctx: ctx.to_vec(),
+                }])
+                .unwrap();
+            transparent::pq::bonsai::verify(&key.public_key, &message, ctx, &signatures[0].0)
+                .unwrap();
         }
     }
 
