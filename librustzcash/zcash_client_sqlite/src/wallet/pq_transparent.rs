@@ -23,6 +23,7 @@ fn receipt_is_final(tip: u64, mined: BlockHeight) -> bool {
 mod coverage;
 mod discovery;
 pub(super) use coverage::{invalidate_above, invalidate_birthday};
+pub(super) use discovery::delete_account_rows;
 pub use discovery::{PqTransparentBalance, PqTransparentBalanceStatus, PqTransparentSync};
 mod coins;
 pub use coins::SpendablePqTransparentCoin;
@@ -616,8 +617,21 @@ mod tests {
             |row| row.get::<_, bool>(0),
         ).unwrap());
         assert!(!db.cancel_pq_transparent_payment(first).unwrap());
-        reserve(&db.conn, None);
+        // Expiry releases the notes of the payment it deletes too, since a rewind could
+        // otherwise make that payment's locks current again with nothing left to release them.
+        let expiring = reserve(&db.conn, None);
+        db.conn
+            .execute(
+                "UPDATE ironwood_received_notes SET lock_owner = ?1, lock_expiry_height = 20",
+                [proposals::lock_owner(expiring).as_bytes()],
+            )
+            .unwrap();
         wallet::transparent_reservations::release_expired(&db.conn, 21.into()).unwrap();
+        assert!(db.conn.query_row(
+            "SELECT lock_owner IS NULL AND lock_expiry_height IS NULL FROM ironwood_received_notes",
+            [],
+            |row| row.get::<_, bool>(0),
+        ).unwrap());
         let signed = reserve(&db.conn, Some(&[1]));
         assert!(!db.cancel_pq_transparent_payment(signed).unwrap());
         wallet::transparent_reservations::release_expired(&db.conn, 1020.into()).unwrap();
@@ -691,7 +705,7 @@ mod tests {
         assert!(receipt_is_final(1012, mined));
     }
 
-    fn network() -> LocalNetwork {
+    pub(super) fn network() -> LocalNetwork {
         let first = Some(1.into());
         LocalNetwork {
             overwinter: first,
