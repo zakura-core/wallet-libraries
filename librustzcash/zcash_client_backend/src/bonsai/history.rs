@@ -15,7 +15,7 @@ use zcash_protocol::{
 
 use super::BonsaiReceiver;
 use crate::proto::service::{
-    BlockId, BlockRange, ChainSpec, Empty, GetAddressUtxosArg, TransparentAddressBlockFilter,
+    BlockId, BlockRange, ChainSpec, Empty, TransparentAddressBlockFilter,
     compact_tx_streamer_client::CompactTxStreamerClient,
 };
 
@@ -74,7 +74,8 @@ pub async fn check_index(
 
 /// Reads the complete range from the account birthday at a fixed tip. The address service
 /// learns the receiver. A capability failure, changed tip, missing transaction or inconsistent
-/// UTXO listing returns an error before the caller can commit a checkpoint.
+/// stream returns an error before the caller can commit a checkpoint. A successful
+/// stream covers the chain ending at the requested hash, even when it contains no rows.
 pub async fn receiver_history<P: Parameters>(
     params: &P,
     client: &mut CompactTxStreamerClient<Channel>,
@@ -113,22 +114,8 @@ pub async fn receiver_history<P: Parameters>(
             "index has not reached the wallet birthday",
         ));
     }
-    let address = receiver.address();
     let mut stream = client
-        .get_taddress_transactions(TransparentAddressBlockFilter {
-            address: address.clone(),
-            range: Some(BlockRange {
-                start: Some(BlockId {
-                    height: start,
-                    hash: vec![],
-                }),
-                end: Some(BlockId {
-                    height: tip.height,
-                    hash: vec![],
-                }),
-                pool_types: vec![],
-            }),
-        })
+        .get_bonsai_history(history_request(receiver, start, &tip))
         .await?
         .into_inner();
 
@@ -187,46 +174,49 @@ pub async fn receiver_history<P: Parameters>(
             "indexed history contains an unrelated transaction",
         ));
     }
-    let mut unspent = received
-        .keys()
-        .filter(|coin| !spent.contains_key(*coin))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let mut coins = client
-        .get_address_utxos_stream(GetAddressUtxosArg {
-            addresses: vec![address],
-            start_height: start,
-            max_entries: 0,
-        })
-        .await?
-        .into_inner();
-    while let Some(row) = coins.message().await? {
-        let id = row
-            .txid
-            .as_slice()
-            .try_into()
-            .map(TxId::from_bytes)
-            .map_err(|_| Status::data_loss("invalid indexed transaction ID"))?;
-        let (height, funding) = transactions
-            .get(&id)
-            .ok_or_else(|| Status::data_loss("UTXO missing from history"))?;
-        let (point, _) = receiver
-            .resolve_coin(&row, funding)
-            .map_err(|_| Status::data_loss("UTXO disagrees with funding transaction"))?;
-        if u64::from(u32::from(*height)) != row.height || !unspent.remove(&point) {
-            return Err(Status::data_loss("unexpected indexed coin"));
-        }
-    }
-    if !unspent.is_empty() {
-        return Err(Status::data_loss("index omitted an unspent coin"));
-    }
-    if client.get_latest_block(ChainSpec {}).await?.into_inner() != tip {
-        return Err(Status::aborted("chain tip changed during Bonsai discovery"));
-    }
     Ok(IndexedHistory {
         tip,
         transactions,
         received,
         spent,
     })
+}
+
+fn history_request(
+    receiver: &BonsaiReceiver,
+    start: u64,
+    tip: &BlockId,
+) -> TransparentAddressBlockFilter {
+    TransparentAddressBlockFilter {
+        address: receiver.address(),
+        range: Some(BlockRange {
+            start: Some(BlockId {
+                height: start,
+                hash: vec![],
+            }),
+            end: Some(tip.clone()),
+            pool_types: vec![],
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_request_distinguishes_forks_at_the_same_height() {
+        let receiver = BonsaiReceiver::from_commitment(NetworkType::Regtest, [3; 32]);
+        for hash in [[1; 32], [2; 32]] {
+            let tip = BlockId {
+                height: 500,
+                hash: hash.to_vec(),
+            };
+            let request = history_request(&receiver, 490, &tip);
+            assert_eq!(request.address, receiver.address());
+            let range = request.range.unwrap();
+            assert_eq!(range.start.unwrap().height, 490);
+            assert_eq!(range.end.as_ref(), Some(&tip));
+        }
+    }
 }

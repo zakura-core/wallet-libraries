@@ -315,6 +315,13 @@ service CompactTxStreamer {
     // Mempool transactions are not included in the results.
     rpc GetTaddressTransactions(TransparentAddressBlockFilter) returns (stream RawTransaction) {}
 
+    // Returns Bonsai receipts created in the inclusive range and transactions spending
+    // those receipts through its end. start is a height and end names both height and
+    // 32-byte block hash in protocol order. Successful end-of-stream certifies that
+    // every row, including an empty result, belongs to that chain snapshot. Clients
+    // discard partial results on error. A changed chain returns ABORTED.
+    rpc GetBonsaiHistory(TransparentAddressBlockFilter) returns (stream RawTransaction) {}
+
     rpc GetTaddressBalance(AddressList) returns (Balance) {}
     rpc GetTaddressBalanceStream(stream Address) returns (Balance) {}
 
