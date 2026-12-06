@@ -231,6 +231,7 @@ pczt-tests = [
     "orchard",
     "transparent-inputs",
     "zcash_client_backend/pczt",
+    "pczt/prover",
     "proving-tests",
 ]
 

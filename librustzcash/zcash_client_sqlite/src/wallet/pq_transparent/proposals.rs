@@ -353,6 +353,17 @@ pub(super) fn reserve<P: Parameters>(
             "a PQ transparent payment must expire, so its coins are not locked for good",
         ));
     }
+    // Only transparent coins are locked here, so a request that also spent Ironwood
+    // notes would leave those notes free for another payment. A payment never spends
+    // notes and transparent coins together, and unshielding locks notes itself.
+    if checked
+        .spends_ironwood_notes()
+        .map_err(|_| invalid("invalid Ironwood bundle in a PQ transparent proposal"))?
+    {
+        return Err(invalid(
+            "a PQ transparent payment spends transparent coins only, never Ironwood notes",
+        ));
+    }
     release_expired(conn, target)?;
     check_funding(conn, params, account, target, checked, None)?;
     let id = Uuid::new_v4();

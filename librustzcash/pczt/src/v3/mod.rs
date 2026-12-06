@@ -323,6 +323,33 @@ impl Pczt {
         Ok(outputs)
     }
 
+    /// Whether the Ironwood bundle spends a note that holds value. Shielding pads its
+    /// actions with zero-value spends, so this is false for it. Each spend's value is
+    /// checked against its action's value commitment, whose output is checked against its
+    /// note commitment, so a request cannot hide a funded spend behind a zero value.
+    pub fn spends_ironwood_notes(&self) -> Result<bool, Error> {
+        let Some(bundle) = self.ironwood_parsed()? else {
+            return Ok(false);
+        };
+        for action in bundle.actions() {
+            action.verify_cv_net().map_err(|_| Error::InvalidIronwood)?;
+            action
+                .output()
+                .verify_note_commitment(action.spend())
+                .map_err(|_| Error::InvalidIronwood)?;
+            if action
+                .spend()
+                .value()
+                .ok_or(Error::InvalidIronwood)?
+                .inner()
+                != 0
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The value the Ironwood bundle releases into the transaction: its spent notes less
     /// its outputs, negative when the transaction shields value into Ironwood.
     pub fn ironwood_value_balance(&self) -> Result<ZatBalance, Error> {

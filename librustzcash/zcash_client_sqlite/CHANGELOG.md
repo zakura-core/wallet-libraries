@@ -31,6 +31,13 @@ and this library adheres to Rust's notion of
   discovery and broadcast funding lookups recheck public authority before sending
   wallet data.
 - Addresses with a post-quantum transparent receiver are flagged as such.
+- `WalletDb::propose_pq_transparent_shielding`, with the `orchard` feature: quotes a
+  payment that moves an account's spendable PQ transparent coins into its own Ironwood
+  pool, and reserves those coins like any other PQ transparent payment. One payment
+  spends at most `wallet::pq_transparent::MAX_SHIELDED_COINS` coins, largest first, and
+  chooses the count that shields the most value after fees.
+  A PQ transparent payment that also spends Ironwood notes is refused, since only its
+  transparent coins are reserved.
 
 ### Fixed
 - Rewinding below a PQ transparent discovery checkpoint invalidates its balance and in-flight searches even when the local block scan is behind.

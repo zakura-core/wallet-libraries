@@ -31,6 +31,8 @@ pub(super) mod proposals;
 pub(crate) use proposals::unreserved_output;
 pub(crate) use proposals::{output_is_unreserved, require_unreserved};
 mod selection;
+#[cfg(feature = "orchard")]
+pub use selection::MAX_SHIELDED_COINS;
 
 /// The result of requesting a receive address from the provisioned window.
 #[derive(Debug, PartialEq, Eq)]
@@ -585,7 +587,7 @@ mod tests {
     }
 
     /// Records an indexed PQ output with a decodable v7 funding transaction and its real outpoint.
-    fn index_payment(
+    pub(super) fn index_payment(
         conn: &Connection,
         account: i64,
         key_index: u32,
@@ -1108,3 +1110,6 @@ mod tests {
 
 #[cfg(test)]
 mod regtest;
+
+#[cfg(all(test, feature = "pczt-tests"))]
+mod shielding_tests;
