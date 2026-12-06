@@ -172,8 +172,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         }
         // Another wallet handle may have updated the account while the RPCs were in flight.
         super::discovery::check_public_dispatch(self.conn.borrow(), generation).map_err(invalid)?;
-        // This last check also records the payment's Ironwood notes as spent by it, which
-        // releases their locks.
+        // Record the spend and pending change only after the network checks pass.
         let (_, current) = self.broadcast_candidate(id, &tip, true)?;
         Ok(current)
     }
@@ -220,7 +219,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     }
 
     /// Cancels an unsigned payment and releases its transparent outpoints and Ironwood notes.
-    /// A signed payment keeps its transparent outpoints reserved through the rewind window.
+    /// A signed payment keeps its inputs reserved through the rewind window.
     pub fn cancel_pq_transparent_payment(&mut self, id: Uuid) -> Result<bool, SqliteClientError> {
         self.transactionally(|db| {
             let cancelled = wallet::transparent_reservations::cancel_unsigned(db.conn.0, id)?;
@@ -353,8 +352,8 @@ pub(super) fn check_reservation_expiry<P: Parameters>(
 }
 
 /// Saves a payment and reserves what it spends: its transparent coins, or the Ironwood
-/// `notes` it spends, which are locked to it until it is cancelled, expires, or is
-/// handed off for broadcast. A payment never spends notes and transparent coins together.
+/// notes. Signing extends the initial reservation through the rewind window after
+/// expiry. A payment never spends notes and transparent coins together.
 pub(super) fn reserve<P: Parameters>(
     conn: &rusqlite::Transaction<'_>,
     params: &P,

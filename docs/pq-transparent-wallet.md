@@ -171,10 +171,11 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 9. **A payment never mixes shielded and transparent inputs.** It spends Ironwood notes,
    or transparent coins (PQ, ECDSA, or both), never notes and coins together, as other
    Zcash wallets keep shielded spends apart from shielding. The notes a payment spends are
-   locked to it with the wallet's ordinary note locks. Cancelling an unsigned payment
-   releases them. Handing a signed payment off for broadcast records them as spent by its
-   transaction, which keeps them out of selection until it is mined or expires, and
-   releases the locks. A lock that is never released ends when the payment expires.
+   locked to it with the wallet's ordinary note locks. Cancellation or expiry releases
+   unsigned notes. Signing extends their locks through 1,000 blocks after expiry,
+   because a rewind could make the signed transaction valid again. Broadcast handoff
+   records the spend and pending change together. The wallet checks the proof root
+   against its checkpoints or the saved hash of the block used to build the proof.
 
 ## Decisions
 

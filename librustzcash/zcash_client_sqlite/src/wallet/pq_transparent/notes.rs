@@ -232,9 +232,8 @@ fn spendable_notes<P: Parameters>(
     Ok((coins, outputs, anchor_height))
 }
 
-/// Checks that no other transaction has spent the wallet's notes that `tx` spends. With
-/// `record`, records them as spent by `tx` and releases their locks: from then on the
-/// spend record keeps them out of selection until `tx` is mined or expires.
+/// Checks the funding notes, their locks and the signed anchor. The final check
+/// records both the spend and pending change while preserving the signed locks.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_ironwood_spends<P: Parameters>(
     conn: &SqlTransaction<'_>,
