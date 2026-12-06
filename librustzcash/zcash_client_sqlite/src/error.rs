@@ -374,6 +374,10 @@ pub enum PqTransparentWalletError {
     InputUnavailable,
     /// An input of the payment is not yet confirmed, or is immature coinbase.
     InputImmature,
+    /// The payment pays a key of the account that was never issued and that another saved
+    /// payment already pays. Two saved payments never share such a key, since only one of
+    /// them may ever be mined. Cancel the other payment, or pay an issued address.
+    OutputKeyHeld,
     /// The index returned data inconsistent with the wallet's request.
     InvalidIndexData,
     /// A request to the index failed. Retrying may succeed.
@@ -445,6 +449,10 @@ impl fmt::Display for PqTransparentWalletError {
                     "PQ transparent payment input is not mature and confirmed"
                 )
             }
+            Self::OutputKeyHeld => write!(
+                f,
+                "another saved payment already pays this unissued PQ transparent key"
+            ),
             Self::InvalidIndexData => write!(f, "the index returned inconsistent data"),
             Self::Index(status) => write!(f, "index request failed: {}", status.message()),
             Self::PrivateRetrievalRequired => write!(
