@@ -6487,14 +6487,17 @@ mod tests {
         let full_uivk = ufvk.to_unified_incoming_viewing_key();
 
         // Create a UIVK with only the Sapling component (a subset of the full UIVK).
-        use zcash_address::unified::{Encoding, Ivk, Revision, Uitem, Uivk};
-        let item = Ivk::Sapling(full_uivk.sapling().as_ref().unwrap().to_bytes());
-        let encoded = Uivk::try_from_items(Revision::R0, vec![Uitem::Data(item)]).unwrap();
-        let sapling_only_uivk = UnifiedIncomingViewingKey::decode(
-            st.network(),
-            &encoded.encode(&consensus::Parameters::network_type(st.network())),
-        )
-        .unwrap();
+        let sapling_only_uivk = UnifiedIncomingViewingKey::new(
+            #[cfg(feature = "transparent-inputs")]
+            None,
+            full_uivk.sapling().clone(),
+            #[cfg(feature = "orchard")]
+            None,
+            vec![],
+            None,
+            None,
+            vec![],
+        );
 
         // Import the sapling-only IVK as an IVK-only account.
         let network = *st.network();
@@ -6978,13 +6981,20 @@ mod tests {
             .cloned()
             .expect("UA must have sapling receiver");
 
-        use zcash_address::unified::{Address as Ua, Encoding, Receiver, Revision, Uitem};
-        let ua = Ua::try_from_items(
-            Revision::R0,
-            vec![Uitem::Data(Receiver::Sapling(sapling_receiver.to_bytes()))],
-        )
-        .unwrap();
-        let address = Address::from(UnifiedAddress::try_from(ua).unwrap());
+        let address = Address::from(
+            {
+                #[cfg(feature = "orchard")]
+                {
+                    UnifiedAddress::from_receivers(None, Some(sapling_receiver), None, None, None)
+                }
+
+                #[cfg(not(feature = "orchard"))]
+                {
+                    UnifiedAddress::from_receivers(Some(sapling_receiver), None, None, None)
+                }
+            }
+            .expect("sapling-only UA must be valid"),
+        );
 
         // Asserts that the account is still found via the shielded receiver flags path
         let result = state
