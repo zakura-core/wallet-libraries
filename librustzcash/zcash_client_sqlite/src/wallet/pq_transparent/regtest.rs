@@ -386,7 +386,8 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             .unwrap();
             db.conn
                 .execute(
-                    "UPDATE pq_transparent_keys SET scanned_hash=NULL WHERE key_index=0",
+                    "UPDATE pq_transparent_keys
+                     SET scanned_start=NULL, scanned_height=NULL, scanned_hash=NULL WHERE key_index=0",
                     [],
                 )
                 .unwrap();
