@@ -31,6 +31,10 @@ and this library adheres to Rust's notion of
   before broadcast, excluding zero-value padding.
 - `Pczt::spends_ironwood_notes` tells whether a `v3` request spends an Ironwood note that
   holds value, after checking each spend against its value commitment.
+- `v3-signer`, the part of `v3` that a hardware wallet needs to review and sign a request.
+  It leaves out the OS RNG and Common's `transparent-inputs`. With it,
+  `Pczt::sign_legacy_external` signs legacy P2PKH inputs with keys the device holds and
+  returns `LegacySigningError`.
 
 ### Changed
 

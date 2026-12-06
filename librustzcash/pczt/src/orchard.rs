@@ -7,10 +7,10 @@ use getset::Getters;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 // `NoteVersion` is re-exported, so it keeps its own statement.
-#[cfg(any(feature = "orchard", feature = "v3"))]
+#[cfg(any(feature = "orchard", feature = "v3-signer"))]
 pub(crate) use orchard::note::NoteVersion;
 
-#[cfg(any(feature = "orchard", feature = "v3"))]
+#[cfg(any(feature = "orchard", feature = "v3-signer"))]
 use {
     ::orchard::{
         Address, Note,
@@ -35,7 +35,7 @@ use crate::{
     roles::combiner::{merge_map, merge_optional},
 };
 
-#[cfg(not(any(feature = "orchard", feature = "v3")))]
+#[cfg(not(any(feature = "orchard", feature = "v3-signer")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NoteVersion {
     V2,
@@ -197,7 +197,7 @@ impl fmt::Display for MemoPlaintextError {
 /// [`Parsed::reserialize`] can restore it after an operation that does not itself
 /// change the anchor, even though parsing may have substituted a placeholder for it
 /// (see [ZIP 374: Anchors and pre-authorization](https://zips.z.cash/zip-0374#anchors-and-pre-authorization)).
-#[cfg(any(feature = "orchard", feature = "v3"))]
+#[cfg(any(feature = "orchard", feature = "v3-signer"))]
 pub(crate) struct Parsed {
     pub(crate) bundle: orchard::pczt::Bundle,
     #[cfg(feature = "orchard")]
@@ -387,7 +387,7 @@ impl EncCiphertext {
     }
 }
 
-#[cfg(any(feature = "orchard", feature = "v3"))]
+#[cfg(any(feature = "orchard", feature = "v3-signer"))]
 pub(crate) fn recover_memo_plaintext_from_ciphertext_and_action(
     action: &Action,
     note_version: NoteVersion,
@@ -1855,7 +1855,7 @@ pub(crate) fn orchard_bundle_version(global: &crate::common::Global) -> Option<B
 
 /// Errors that can occur while parsing a logical Orchard-protocol bundle (Orchard or
 /// Ironwood) into the form used by the `orchard` crate.
-#[cfg(any(feature = "orchard", feature = "v3"))]
+#[cfg(any(feature = "orchard", feature = "v3-signer"))]
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ParseError {
@@ -1868,7 +1868,7 @@ pub enum ParseError {
     Bundle(orchard::pczt::ParseError),
 }
 
-#[cfg(any(feature = "orchard", feature = "v3"))]
+#[cfg(any(feature = "orchard", feature = "v3-signer"))]
 impl From<orchard::pczt::ParseError> for ParseError {
     fn from(e: orchard::pczt::ParseError) -> Self {
         ParseError::Bundle(e)
@@ -1937,7 +1937,7 @@ pub(crate) fn verify_witnesses_root_to_anchor(
     Ok(())
 }
 
-#[cfg(any(feature = "orchard", feature = "v3"))]
+#[cfg(any(feature = "orchard", feature = "v3-signer"))]
 impl Output {
     /// Recomputes `cmx`, if this output carries it as an omitted field.
     fn resolve_cmx(
@@ -2048,7 +2048,7 @@ impl Output {
     }
 }
 
-#[cfg(any(feature = "orchard", feature = "v3"))]
+#[cfg(any(feature = "orchard", feature = "v3-signer"))]
 impl Action {
     /// Recomputes `cv_net`, if this action carries it as an omitted field.
     fn resolve_cv_net(&mut self) -> Result<(), orchard::pczt::ParseError> {
@@ -2078,7 +2078,7 @@ impl Action {
     }
 }
 
-#[cfg(any(feature = "orchard", feature = "v3"))]
+#[cfg(any(feature = "orchard", feature = "v3-signer"))]
 impl Bundle {
     /// Resolves fields that are optionally redacted in the PCZT but implied by
     /// other known fields.
