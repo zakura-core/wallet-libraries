@@ -10,7 +10,11 @@ use zakura_pq_keys::{
 use zcash_client_backend::pq_transparent::{PqTransparentReceiver, check_activation};
 use zcash_protocol::consensus::{BlockHeight, NetworkType, Parameters};
 
-use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
+use crate::{
+    AccountUuid, WalletDb,
+    error::{PqTransparentWalletError, SqliteClientError},
+    wallet,
+};
 
 /// Number of descendants needed to put a receipt beyond Zakura's non-finalized chain.
 /// Matches `zakura_chain::parameters::constants::MAX_BLOCK_REORG_HEIGHT`.
@@ -137,7 +141,7 @@ fn checked_discovery<P: Parameters>(
     if tip.height.checked_add(1) != Some(u64::from(u32::from(target)))
         || coverage::complete_tip(conn, params, id)?.as_ref() != Some(tip)
     {
-        return Err(invalid("PQ transparent discovery is incomplete"));
+        return Err(PqTransparentWalletError::DiscoveryIncomplete.into());
     }
     load_pool(conn, id, params.network_type())
 }
@@ -205,8 +209,7 @@ fn active_target<P: Parameters>(
         .checked_add(1)
         .map(BlockHeight::from_u32)
         .ok_or_else(|| invalid("wallet height overflow"))?;
-    check_activation(params, target)
-        .map_err(|_| invalid("NU8 is inactive at the wallet target height"))?;
+    check_activation(params, target).map_err(|_| PqTransparentWalletError::Inactive)?;
     Ok(target)
 }
 
@@ -320,12 +323,12 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         )?;
         let hd = zip32::AccountId::try_from(hd).map_err(|_| invalid("invalid HD account index"))?;
         if range.is_empty() || range.end.index() - range.start.index() > PQ_KEY_WINDOW {
-            return Err(invalid("invalid PQ transparent provisioning range"));
+            return Err(PqTransparentWalletError::InvalidProvisioningRange.into());
         }
         let policy = PqKeyPolicy::first_slice();
         let (seed, keys) = signer
             .provision_keys(hd, policy, range.clone())
-            .map_err(invalid)?;
+            .map_err(|e| PqTransparentWalletError::Signer(e.to_string()))?;
         self.transactionally(|db| {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
@@ -335,28 +338,28 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 [id], |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             if identity != (expected_seed, u32::from(hd)) || seed.to_bytes() != expected_seed {
-                return Err(invalid("PQ transparent keys belong to another seed or account"));
+                return Err(PqTransparentWalletError::SignerMismatch.into());
             }
             if keys.len() != (range.end.index() - range.start.index()) as usize {
-                return Err(invalid("signer returned a different number of keys"));
+                return Err(PqTransparentWalletError::SignerMismatch.into());
             }
             let first = zakura_pq_keys::PqKeyOrigin {
                 account: hd, network: db.params.network_type(), policy, index: range.start,
             };
             initialize_key_pool(conn, crate::AccountRef(id), first.network, true)?;
             let mut pool = load_pool(conn, id, db.params.network_type())?;
-            pool.record_provisioned(range.clone()).map_err(invalid)?;
+            pool.record_provisioned(range.clone()).map_err(|_| PqTransparentWalletError::InvalidProvisioningRange)?;
             for (key, index) in keys.iter().zip(range.start.index()..range.end.index()) {
                 if key.origin != (zakura_pq_keys::PqKeyOrigin { index: PqKeyIndex::new(index).expect("validated range"), ..first }) {
-                    return Err(invalid("unexpected PQ transparent key origin or index"));
+                    return Err(PqTransparentWalletError::SignerMismatch.into());
                 }
                 let receiver = PqTransparentReceiver::from_provisioned_key(db.params, key, target)
-                    .map_err(|_| invalid("invalid PQ transparent public key"))?;
+                    .map_err(|_| PqTransparentWalletError::SignerMismatch)?;
                 let changed = conn.execute("INSERT INTO pq_transparent_keys (account_id, key_index, public_key, commitment) VALUES (?1, ?2, ?3, ?4)
                     ON CONFLICT(account_id, key_index) DO UPDATE SET public_key = excluded.public_key
                     WHERE pq_transparent_keys.public_key = excluded.public_key AND pq_transparent_keys.commitment = excluded.commitment",
                     params![id, index, key.public_key.as_slice(), receiver.commitment().as_slice()])?;
-                if changed != 1 { return Err(invalid("signer changed a provisioned PQ transparent key")); }
+                if changed != 1 { return Err(PqTransparentWalletError::SignerMismatch.into()); }
             }
             store_pool(conn, id, pool)
         })
@@ -451,6 +454,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 Err(zakura_pq_keys::PqPoolError::AwaitingSettlement) => {
                     return change::blocked_issuance(conn, db.params, id, &held);
                 }
+                Err(zakura_pq_keys::PqPoolError::Exhausted) => {
+                    return Err(PqTransparentWalletError::KeysExhausted.into());
+                }
                 Err(error) => return Err(invalid(error)),
             };
             let (PqIssue::Fresh(index) | PqIssue::Reused(index)) = issue else {
@@ -519,10 +525,16 @@ mod tests {
         let conn = &db.conn;
         // An unconfigured handle fails closed, and a wallet that requires private retrieval
         // never reaches the service.
-        for mode in [None, Some(TransparentLedgerMode::PrivateRequired)] {
-            let refused = discovery::require_public_discovery(conn, mode).unwrap_err();
-            assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
-        }
+        assert!(matches!(
+            discovery::require_public_discovery(conn, None),
+            Err(SqliteClientError::TransparentLedgerModeNotConfigured)
+        ));
+        assert!(matches!(
+            discovery::require_public_discovery(conn, Some(TransparentLedgerMode::PrivateRequired)),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::PrivateRetrievalRequired
+            ))
+        ));
         assert!(
             discovery::require_public_discovery(conn, Some(TransparentLedgerMode::Public)).is_ok()
         );
@@ -553,7 +565,12 @@ mod tests {
         };
         // A request that never expires, or expires past the window, could keep its coins
         // reserved for good once signed, since signed payments cannot be cancelled.
-        assert!(check(0).is_err());
+        assert!(matches!(
+            check(0),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::ExpiryOutOfRange { latest: refused }
+            )) if refused == latest
+        ));
         assert!(check(u32::from(latest) + 1).is_err());
         assert!(check(499_999_999).is_err());
         assert!(check(u32::from(target)).is_ok());
@@ -578,7 +595,11 @@ mod tests {
         let generation = discovery::require_public_discovery(&reader.conn, Some(Public)).unwrap();
         discovery::check_public_dispatch(&reader.conn, generation).unwrap();
         writer.apply_transparent_policy(PrivateRequired).unwrap();
-        assert!(discovery::check_public_dispatch(&reader.conn, generation).is_err());
+        // A changed mode is its own refusal, never an index failure a caller would retry.
+        assert!(matches!(
+            discovery::check_public_dispatch(&reader.conn, generation),
+            Err(SqliteClientError::StaleTransparentPolicy { .. })
+        ));
         assert!(discovery::require_public_discovery(&reader.conn, Some(Public)).is_err());
         writer.apply_transparent_policy(Public).unwrap();
         assert!(discovery::check_public_dispatch(&reader.conn, generation).is_err());
@@ -1057,7 +1078,7 @@ mod tests {
             network: network.network_type(),
             address: transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
         };
-        assert!(
+        assert!(matches!(
             db.propose_pq_transparent_spend(
                 account,
                 &tip,
@@ -1065,9 +1086,11 @@ mod tests {
                 &recipient,
                 PaymentAmount::Exact(Zatoshis::const_from_u64(3_000_000 - 53 * 5_000)),
                 &FeeRule::standard(),
-            )
-            .is_err()
-        );
+            ),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::ChangeKeyUnavailable
+            ))
+        ));
         let (reservation, quote) = db
             .propose_pq_transparent_spend(
                 account,

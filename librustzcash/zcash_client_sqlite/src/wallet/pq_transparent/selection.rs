@@ -3,7 +3,11 @@
 use super::{
     active_target, change, checked_discovery, coins, invalid, issue_from_history, proposals,
 };
-use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
+use crate::{
+    AccountUuid, WalletDb,
+    error::{PqTransparentWalletError, SqliteClientError},
+    wallet,
+};
 use rusqlite::{Connection, params};
 use std::borrow::BorrowMut;
 use uuid::Uuid;
@@ -37,7 +41,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
             .iter()
             .any(|c| !matches!(c, SelectedCoin::Legacy { .. }))
         {
-            return Err(invalid("expected legacy transparent inputs"));
+            return Err(PqTransparentWalletError::Payment(PaymentError::InvalidInput).into());
         }
         self.transactionally(|db| {
             let conn = db.conn.0;
@@ -84,7 +88,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
             checked_discovery(conn, id, db.params, target, indexed_tip)?;
             let mut coins = spendable_coins(conn, db.params, id, target)?;
             if coins.is_empty() {
-                return Err(invalid("no spendable PQ transparent coins to shield"));
+                return Err(PqTransparentWalletError::NothingToShield.into());
             }
             coins.truncate(MAX_SHIELDED_COINS);
             let quote = |coins: &[SelectedCoin]| {
@@ -113,14 +117,12 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                     }
                     Err(PaymentError::InsufficientFunds) => {}
                     Err(error) => {
-                        return Err(invalid(format!("PQ transparent shielding: {error:?}")));
+                        return Err(PqTransparentWalletError::Payment(error).into());
                     }
                 }
                 coins.pop();
             }
-            let quote = best.ok_or_else(|| {
-                invalid("no PQ transparent coins hold more than their fee to shield")
-            })?;
+            let quote = best.ok_or(PqTransparentWalletError::NothingToShield)?;
             let proposal = proposals::reserve(
                 conn,
                 db.params,
@@ -242,7 +244,7 @@ fn select_and_reserve<P: Parameters + Clone>(
                 needs_change = true;
                 None
             }
-            Err(error) => return Err(invalid(format!("PQ transparent payment: {error:?}"))),
+            Err(error) => return Err(PqTransparentWalletError::Payment(error).into()),
         }
     } else {
         None
@@ -273,19 +275,17 @@ fn select_and_reserve<P: Parameters + Clone>(
                 inputs.pop();
                 needs_change = true;
             }
-            Err(error) => return Err(invalid(format!("PQ transparent payment: {error:?}"))),
+            Err(error) => return Err(PqTransparentWalletError::Payment(error).into()),
         }
     }
     if best.is_none() && needs_change && try_combinations {
         inputs.truncate(legacy_count);
         best = exact_combinations(inputs, &candidates, quote)?;
     }
-    let quote = best.ok_or_else(|| {
-        invalid(if needs_change {
-            "fresh PQ transparent change key unavailable"
-        } else {
-            "insufficient spendable PQ transparent funds"
-        })
+    let quote = best.ok_or(if needs_change {
+        PqTransparentWalletError::ChangeKeyUnavailable
+    } else {
+        PqTransparentWalletError::InsufficientFunds
     })?;
     let proposal = proposals::reserve(
         conn,
@@ -313,9 +313,7 @@ fn exact_combinations(
         let mut positions: Vec<_> = (0..count).collect();
         loop {
             if remaining == 0 {
-                return Err(invalid(
-                    "exact PQ transparent coin selection reached its search limit",
-                ));
+                return Err(PqTransparentWalletError::SelectionLimit.into());
             }
             remaining -= 1;
             inputs.truncate(legacy_count);
@@ -323,7 +321,7 @@ fn exact_combinations(
             match quote(inputs) {
                 Ok(payment) => return Ok(Some(payment)),
                 Err(PaymentError::InsufficientFunds | PaymentError::ChangeUnavailable) => {}
-                Err(error) => return Err(invalid(format!("PQ transparent payment: {error:?}"))),
+                Err(error) => return Err(PqTransparentWalletError::Payment(error).into()),
             }
             // Advance to the next combination of this length in lexicographic order.
             let Some(i) = (0..count).rfind(|&i| positions[i] < candidates.len() - count + i) else {

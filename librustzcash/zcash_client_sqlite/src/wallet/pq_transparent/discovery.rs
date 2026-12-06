@@ -140,7 +140,7 @@ pub(super) fn finish_discovery<P: Parameters>(
             Ok(PqTransparentSync::Complete(balance))
         }
         PqTransparentBalanceStatus::SyncRequired => {
-            Err(invalid("account coverage changed during discovery"))
+            Err(PqTransparentWalletError::ChainChanged.into())
         }
     }
 }
@@ -150,23 +150,29 @@ pub(super) fn finish_discovery<P: Parameters>(
 pub(super) fn require_public_discovery(
     conn: &Connection,
     configured: Option<TransparentLedgerMode>,
-) -> Result<u64, Status> {
-    let policy = wallet::transparent_ledger::applied_transparent_policy(conn, configured)
-        .map_err(|e| Status::failed_precondition(e.to_string()))?;
+) -> Result<u64, SqliteClientError> {
+    let policy = wallet::transparent_ledger::applied_transparent_policy(conn, configured)?;
     if configured.is_some_and(TransparentLedgerMode::retains_public_authority)
         && policy.mode.retains_public_authority()
     {
         Ok(policy.generation)
     } else {
-        Err(Status::failed_precondition(
-            "private retrieval is required, so PQ transparent addresses are not sent to lightwalletd",
-        ))
+        Err(PqTransparentWalletError::PrivateRetrievalRequired.into())
     }
 }
 
-pub(super) fn check_public_dispatch(conn: &Connection, generation: u64) -> Result<(), Status> {
+/// Fails with [`SqliteClientError::StaleTransparentPolicy`] once another handle has changed
+/// the transparent ledger mode since `generation` was read.
+pub(super) fn check_public_dispatch(
+    conn: &Connection,
+    generation: u64,
+) -> Result<(), SqliteClientError> {
     wallet::transparent_ledger::check_transparent_policy_generation(conn, generation)
-        .map_err(|e| Status::failed_precondition(e.to_string()))
+}
+
+/// Discovery reports a refused dispatch to its caller as a failed precondition.
+fn dispatch_status(error: SqliteClientError) -> Status {
+    Status::failed_precondition(error.to_string())
 }
 
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
@@ -184,7 +190,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     ) -> Result<PqTransparentSync, Status> {
         let wallet_error = |e: SqliteClientError| Status::failed_precondition(e.to_string());
         let conn = self.conn.borrow_mut();
-        let generation = require_public_discovery(conn, self.transparent_ledger_mode)?;
+        let generation = require_public_discovery(conn, self.transparent_ledger_mode)
+            .map_err(dispatch_status)?;
         let target = active_target(conn, &self.params).map_err(wallet_error)?;
         let id = wallet::get_account_ref(conn, account)
             .map_err(wallet_error)?
@@ -264,7 +271,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 &receiver.into(),
                 scan.start,
                 tip.clone(),
-                || check_public_dispatch(self.conn.borrow(), generation),
+                || check_public_dispatch(self.conn.borrow(), generation).map_err(dispatch_status),
             )
             .await?;
             self.transactionally(|db| -> Result<_,SqliteClientError> {
@@ -304,7 +311,7 @@ fn replace_key_receipts(
         let (height, tx) = history
             .transactions
             .get(point.txid())
-            .ok_or_else(|| invalid("missing indexed funding transaction"))?;
+            .ok_or(PqTransparentWalletError::InvalidIndexData)?;
         let mut raw = vec![];
         tx.write(&mut raw).map_err(invalid)?;
         // The latest search's view of the transaction replaces an older key's.
