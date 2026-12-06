@@ -28,7 +28,6 @@ use zcash_primitives::transaction::{Transaction, fees::zip317::FeeRule};
 use zcash_protocol::{
     PoolType,
     consensus::{BlockHeight, NetworkUpgrade, Parameters},
-    value::Zatoshis,
 };
 
 use super::{active_target, checked_discovery, invalid, proposals};
@@ -40,7 +39,9 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
     /// address.
     ///
     /// The notes are locked to this payment until it is cancelled, expires, or is handed
-    /// off for broadcast, so no other payment selects them meanwhile. Notes received at a
+    /// off for broadcast, so no other payment selects them meanwhile. The returned
+    /// proving request contains the full viewing key. Share it only with a trusted prover.
+    /// Notes received at a
     /// one-time address are left for the ordinary wallet, which holds their keys.
     pub fn propose_ironwood_payment(
         &mut self,
@@ -210,17 +211,24 @@ fn spendable_notes<P: Parameters>(
 /// Checks that no other transaction has spent the wallet's notes that `tx` spends. With
 /// `record`, records them as spent by `tx` and releases their locks: from then on the
 /// spend record keeps them out of selection until `tx` is mined or expires.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check_ironwood_spends<P: Parameters>(
-    conn: &Connection,
+    conn: &SqlTransaction<'_>,
     params: &P,
     target: BlockHeight,
     tx: &Transaction,
-    fee: Zatoshis,
+    proposal: &pczt::v3::Pczt,
+    id: Uuid,
+    account: i64,
     record: bool,
 ) -> Result<(), SqliteClientError> {
-    let Some(bundle) = tx.ironwood_bundle() else {
-        return Ok(());
-    };
+    let bundle = tx
+        .ironwood_bundle()
+        .ok_or_else(|| invalid("missing Ironwood spend"))?;
+    let funded = proposal
+        .ironwood_spend_nullifiers()
+        .map_err(|_| invalid("invalid Ironwood spends"))?;
+    let owner = proposals::lock_owner(id);
     let unexpired = wallet::common::tx_unexpired_condition_at(
         params.activation_height(NetworkUpgrade::Nu7),
         "stx",
@@ -232,10 +240,23 @@ pub(super) fn check_ironwood_spends<P: Parameters>(
             WHERE n.nf = :nf AND stx.txid != :txid AND ({unexpired}))"
     ))?;
     let txid = tx.txid();
-    for action in bundle.actions() {
+    // A rewind can unmine the receipt or let another proposal acquire the note.
+    // After handoff only our own recorded spend can stand in for the released lock.
+    let mut held = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM ironwood_received_notes n
+         JOIN transactions funding ON funding.id_tx = n.transaction_id
+         WHERE n.nf = :nf AND n.account_id = :account AND funding.mined_height < :target_height
+           AND n.commitment_tree_position IS NOT NULL
+           AND ((n.lock_owner = :owner AND n.lock_expiry_height >= :target_height)
+             OR (n.lock_owner IS NULL AND EXISTS (
+                 SELECT 1 FROM ironwood_received_note_spends spends
+                 JOIN transactions sent ON sent.id_tx = spends.transaction_id
+                 WHERE spends.ironwood_received_note_id = n.id AND sent.txid = :txid))))",
+    )?;
+    for nf in &funded {
         let taken: bool = spent_elsewhere.query_row(
             named_params![
-                ":nf": action.nullifier().to_bytes(),
+                ":nf": nf.to_bytes(),
                 ":txid": txid.as_ref(),
                 ":target_height": u32::from(target),
             ],
@@ -244,8 +265,48 @@ pub(super) fn check_ironwood_spends<P: Parameters>(
         if taken {
             return Err(invalid("an Ironwood note of this payment is already spent"));
         }
+        let ours: bool = held.query_row(
+            named_params![
+                ":nf": nf.to_bytes(), ":account": account, ":target_height": u32::from(target),
+                ":owner": owner.as_bytes(), ":txid": txid.as_ref(),
+            ],
+            |row| row.get(0),
+        )?;
+        if !ours {
+            return Err(invalid(
+                "Ironwood funding is missing or no longer held by this payment",
+            ));
+        }
+    }
+    // Match the signed anchor against retained checkpoints on the current chain.
+    // Empty blocks share a position and need only one root calculation.
+    let tree = crate::ironwood_tree(conn).map_err(SqliteClientError::CommitmentTree)?;
+    let mut checkpoints = conn.prepare_cached(
+        "SELECT MAX(checkpoint_id) AS height FROM ironwood_tree_checkpoints
+         WHERE checkpoint_id < ?1 AND position IS NOT NULL GROUP BY position ORDER BY height DESC",
+    )?;
+    let mut rows = checkpoints.query([u32::from(target)])?;
+    let mut anchored = false;
+    while let Some(row) = rows.next()? {
+        let height = BlockHeight::from_u32(row.get(0)?);
+        if tree
+            .root_at_checkpoint_id(&height)
+            .map_err(SqliteClientError::CommitmentTree)?
+            .is_some_and(|root| orchard::Anchor::from(root) == *bundle.anchor())
+        {
+            anchored = true;
+            break;
+        }
+    }
+    if !anchored {
+        return Err(invalid(
+            "Ironwood payment anchor is no longer on the wallet chain",
+        ));
     }
     if record {
+        let fee = proposal
+            .fee()
+            .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
         let tx_ref = wallet::put_tx_data(
             conn,
             tx,
@@ -254,15 +315,15 @@ pub(super) fn check_ironwood_spends<P: Parameters>(
             Some(TargetHeight::from(target)),
             target,
         )?;
-        for action in bundle.actions() {
-            wallet::orchard::mark_ironwood_note_spent(conn, tx_ref, action.nullifier())?;
+        for nf in &funded {
+            wallet::orchard::mark_ironwood_note_spent(conn, tx_ref, nf)?;
         }
-        wallet::locking::unlock_spent_notes(conn, tx_ref)?;
+        release_notes(conn, owner)?;
     }
     Ok(())
 }
 
-/// Releases the notes a payment locked, when it is cancelled before signing.
+/// Releases the notes a payment locked, on cancellation or handoff.
 pub(super) fn release_notes(conn: &Connection, owner: LockOwner) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE ironwood_received_notes SET lock_expiry_height = NULL, lock_owner = NULL

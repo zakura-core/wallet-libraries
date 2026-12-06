@@ -27,6 +27,8 @@ and this library adheres to Rust's notion of
   Both Halo2 and Sensei support Ironwood parsing with `v3` alone. Signer review
   authenticates encrypted notes for nonzero outputs. Combining requests checks
   reconstructed commitments before accepting signatures from another copy.
+- `Pczt::ironwood_spend_nullifiers` identifies funded Ironwood inputs for wallet checks
+  before broadcast, excluding zero-value padding.
 - `Pczt::spends_ironwood_notes` tells whether a `v3` request spends an Ironwood note that
   holds value, after checking each spend against its value commitment.
 
