@@ -20,3 +20,7 @@ from wallet-pir's test fixtures (commit
 - `main-3496114-ironwood-2060cf68.hex`: transaction
   `2060cf68088b55dcd9e2f91556c72528e1ab8c6834ea3f71b8c80fca9fc51653`, block
   height 3496114, fetched with `getrawtransaction <txid> 0`.
+
+The v7 encodings come from the ZIP 248 transaction vectors and PQ transparent vectors in
+[Common](https://github.com/zakura-core/common/tree/eb96225c88a9bb1d4315c07f97baa9277d0aeca9/crates/zcash_primitives/src/transaction/v7/tests).
+Their expected transaction IDs were checked with Common's independent Python oracle.

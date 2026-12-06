@@ -82,6 +82,9 @@ pub(crate) fn txid(tx: &TransactionView<'_>) -> [u8; 32] {
     if tx.version <= TxVersion::V4 {
         return Sha256::digest(Sha256::digest(tx.raw)).into();
     }
+    if let Some(fields) = tx.v7() {
+        return v7(tx, fields);
+    }
     let branch_id = u32::from(tx.branch_id.expect("v5 and v6 always carry a branch ID"));
     let v6 = tx.version == TxVersion::V6;
 
@@ -95,13 +98,13 @@ pub(crate) fn txid(tx: &TransactionView<'_>) -> [u8; 32] {
     h.update(
         tx.sapling
             .as_ref()
-            .map_or_else(|| empty(SAPLING), |b| sapling_digest(b, v6))
+            .map_or_else(|| empty(SAPLING), |b| sapling_digest(b, tx.version))
             .as_bytes(),
     );
     let orchard_domain = if v6 { &ORCHARD_V6 } else { &ORCHARD_V5 };
-    h.update(action_digest(tx.orchard.as_ref(), orchard_domain).as_bytes());
+    h.update(action_digest(tx.orchard.as_ref(), orchard_domain, false).as_bytes());
     if v6 {
-        h.update(action_digest(tx.ironwood.as_ref(), &IRONWOOD_V6).as_bytes());
+        h.update(action_digest(tx.ironwood.as_ref(), &IRONWOOD_V6, false).as_bytes());
     }
     h.finalize().as_bytes().try_into().expect("32-byte hash")
 }
@@ -125,8 +128,12 @@ fn header_digest(tx: &TransactionView<'_>, branch_id: u32) -> Hash {
 /// ZIP 244 T.2. A transaction with neither inputs nor outputs hashes the empty
 /// transparent digest, as Common does for an absent transparent bundle.
 fn transparent_digest(tx: &TransactionView<'_>) -> Hash {
-    let mut h = hasher(TRANSPARENT);
-    if !(tx.transparent_inputs.is_empty() && tx.transparent_outputs.is_empty()) {
+    let mut h = hasher(if tx.v7.is_some() {
+        b"ZTxIdTranspaH_v7"
+    } else {
+        TRANSPARENT
+    });
+    if tx.v7.is_some() || !(tx.transparent_inputs.is_empty() && tx.transparent_outputs.is_empty()) {
         let mut prevouts = hasher(PREVOUTS);
         let mut sequence = hasher(SEQUENCE);
         for input in &tx.transparent_inputs {
@@ -143,6 +150,17 @@ fn transparent_digest(tx: &TransactionView<'_>) -> Hash {
         h.update(prevouts.finalize().as_bytes());
         h.update(sequence.finalize().as_bytes());
         h.update(outputs.finalize().as_bytes());
+        if let Some(fields) = tx.v7() {
+            h.update(
+                hasher(b"ZTxIdPqTrnspHash")
+                    .update(fields.pq_effects)
+                    .finalize()
+                    .as_bytes(),
+            );
+            if !tx.transparent_inputs.is_empty() || !fields.pq_inputs().is_empty() {
+                h.update(&tx.lock_time.to_le_bytes());
+            }
+        }
     }
     h.finalize()
 }
@@ -162,7 +180,8 @@ fn write_compact_size(h: &mut State, n: usize) {
 }
 
 /// ZIP 244 T.3; ZIP 229 drops the per-spend anchor from the v6 noncompact digest.
-fn sapling_digest(bundle: &SaplingBundle<'_>, v6: bool) -> Hash {
+fn sapling_digest(bundle: &SaplingBundle<'_>, version: TxVersion) -> Hash {
+    let v6 = version >= TxVersion::V6;
     let mut spends = hasher(SAPLING_SPENDS);
     if !bundle.spends.is_empty() {
         let mut compact = hasher(SAPLING_SPENDS_COMPACT);
@@ -202,15 +221,21 @@ fn sapling_digest(bundle: &SaplingBundle<'_>, v6: bool) -> Hash {
         outputs.update(noncompact.finalize().as_bytes());
     }
 
-    let mut h = hasher(SAPLING);
+    let mut h = hasher(if version == TxVersion::V7 {
+        b"ZTxIdSaplingH_v7"
+    } else {
+        SAPLING
+    });
     h.update(spends.finalize().as_bytes());
     h.update(outputs.finalize().as_bytes());
-    h.update(&i64::from(bundle.value_balance).to_le_bytes());
+    if version != TxVersion::V7 {
+        h.update(&i64::from(bundle.value_balance).to_le_bytes());
+    }
     h.finalize()
 }
 
 /// ZIP 244 T.4 for Orchard, and the ZIP 229 Orchard v6 and Ironwood variants.
-fn action_digest(bundle: Option<&ActionBundle<'_>>, domain: &ActionDomain) -> Hash {
+fn action_digest(bundle: Option<&ActionBundle<'_>>, domain: &ActionDomain, v7: bool) -> Hash {
     let Some(bundle) = bundle else {
         return empty(domain.bundle);
     };
@@ -237,9 +262,67 @@ fn action_digest(bundle: Option<&ActionBundle<'_>>, domain: &ActionDomain) -> Ha
     h.update(memos.finalize().as_bytes());
     h.update(noncompact.finalize().as_bytes());
     h.update(&[bundle.flags]);
-    h.update(&i64::from(bundle.value_balance).to_le_bytes());
+    if !v7 {
+        h.update(&i64::from(bundle.value_balance).to_le_bytes());
+    }
     if domain.includes_anchor {
         h.update(bundle.anchor);
     }
     h.finalize()
+}
+
+/// ZIP 248 commits to the map entries in wire order, excluding the map counts.
+/// The bundle's shielded value balance is already committed in the delta map.
+fn v7(tx: &TransactionView<'_>, fields: &crate::V7Fields<'_>) -> [u8; 32] {
+    let mut effects = hasher(b"ZTxIdEffBnd_Hash");
+    for (ty, payload) in fields
+        .effects
+        .iter()
+        .enumerate()
+        .filter_map(|(t, e)| e.map(|p| (t, p)))
+    {
+        let hash = match ty {
+            0 => transparent_digest(tx),
+            1 => hasher(b"ZTxIdCoinbasHash").update(payload).finalize(),
+            2 => sapling_digest(tx.sapling().expect("parsed Sapling bundle"), TxVersion::V7),
+            3 => action_digest(
+                tx.orchard(),
+                &ActionDomain {
+                    bundle: b"ZTxIdOrchardH_v7",
+                    ..ORCHARD_V6
+                },
+                true,
+            ),
+            4 => action_digest(
+                tx.ironwood(),
+                &ActionDomain {
+                    bundle: b"ZTxIdIronwd_Hash",
+                    ..IRONWOOD_V6
+                },
+                true,
+            ),
+            _ => unreachable!("registered effecting bundle"),
+        };
+        effects.update(&[ty as u8, 0]).update(hash.as_bytes());
+    }
+    let mut personal = *b"ZcashTxHash_0000";
+    personal[12..].copy_from_slice(&tx.raw[8..12]);
+    let mut root = hasher(&personal);
+    root.update(
+        hasher(b"ZTxIdHeadersH_v7")
+            .update(&tx.raw[..16])
+            .finalize()
+            .as_bytes(),
+    );
+    root.update(
+        hasher(b"ZTxIdVPDeltaHash")
+            .update(fields.deltas_raw)
+            .finalize()
+            .as_bytes(),
+    );
+    root.update(effects.finalize().as_bytes())
+        .finalize()
+        .as_bytes()
+        .try_into()
+        .expect("32-byte hash")
 }

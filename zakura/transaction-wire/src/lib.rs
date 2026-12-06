@@ -1,7 +1,7 @@
 //! Experimental, borrowed reader for the Zcash transaction wire format.
 //!
 //! [`TransactionView`] checks that a byte string is a *structurally* valid
-//! encoding of a version 1 to 6 transaction and exposes its fields as borrowed
+//! encoding of a version 1 to 7 transaction and exposes its fields as borrowed
 //! slices of the input, together with the exact transaction ID.
 //!
 //! # Trust boundary
@@ -26,6 +26,7 @@
 //!
 //! The transaction ID is computed from the parsed fields with SHA-256d for
 //! versions 1 to 4 and the ZIP 244 / ZIP 229 BLAKE2b tree for versions 5 and 6.
+//! Version 7 uses the ZIP 248 bundle commitment.
 #![no_std]
 #![deny(missing_docs)]
 
@@ -46,6 +47,8 @@ use zcash_protocol::{
 mod error;
 mod reader;
 mod txid;
+mod v7;
+pub use v7::{PqInput, PqOutput, V7Fields};
 
 pub use error::DecodeError;
 use reader::Reader;
@@ -100,10 +103,12 @@ pub enum TxVersion {
     V5,
     /// Version 6 (ZIP 229): adds the Ironwood pool.
     V6,
+    /// NU8 version 7 (ZIP 248), with separate effecting and authorizing maps.
+    V7,
 }
 
 impl TxVersion {
-    /// The transaction version number (1 to 6).
+    /// The transaction version number (1 to 7).
     pub fn number(self) -> u32 {
         match self {
             TxVersion::V1 => 1,
@@ -112,6 +117,7 @@ impl TxVersion {
             TxVersion::V4 => V4_TX_VERSION,
             TxVersion::V5 => V5_TX_VERSION,
             TxVersion::V6 => V6_TX_VERSION,
+            TxVersion::V7 => v7::VERSION,
         }
     }
 
@@ -131,6 +137,7 @@ impl TxVersion {
             TxVersion::V4 => Some(V4_VERSION_GROUP_ID),
             TxVersion::V5 => Some(V5_VERSION_GROUP_ID),
             TxVersion::V6 => Some(V6_VERSION_GROUP_ID),
+            TxVersion::V7 => Some(v7::GROUP_ID),
         }
     }
 
@@ -143,7 +150,7 @@ impl TxVersion {
         self <= TxVersion::V4
     }
 
-    /// Mirrors `zakura_primitives::transaction::TxVersion::valid_in_branch` for v5/v6.
+    /// Mirrors `zakura_primitives::transaction::TxVersion::valid_in_branch` for versions carrying an embedded branch ID.
     fn valid_in_branch(self, branch: BranchId) -> bool {
         use BranchId::*;
         match self {
@@ -156,6 +163,7 @@ impl TxVersion {
                 | Nu6_1 | Nu6_2 => false,
                 Nu6_3 | Nu7 | Nu8 => true,
             },
+            TxVersion::V7 => branch == Nu8,
             // Earlier versions carry no branch ID.
             _ => true,
         }
@@ -232,7 +240,7 @@ pub struct SproutBundle<'a> {
 pub struct SaplingSpend<'a> {
     /// The value commitment.
     pub cv: &'a [u8; 32],
-    /// The anchor: per spend in v4, shared by all spends in v5/v6.
+    /// The anchor: per spend in v4, shared by all spends from v5 onward.
     pub anchor: &'a [u8; 32],
     /// The nullifier.
     pub nullifier: &'a [u8; 32],
@@ -277,9 +285,9 @@ pub struct SaplingBundle<'a> {
 /// Which Orchard-protocol pool an action bundle belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActionPool {
-    /// The Orchard pool (v5 and v6).
+    /// The Orchard pool, introduced in v5.
     Orchard,
-    /// The Ironwood pool (v6 only).
+    /// The Ironwood pool, introduced in v6.
     Ironwood,
 }
 
@@ -350,6 +358,7 @@ impl ActionBundle<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransactionView<'a> {
     raw: &'a [u8],
+    v7: Option<V7Fields<'a>>,
     version: TxVersion,
     branch_id: Option<BranchId>,
     lock_time: u32,
@@ -385,6 +394,7 @@ impl<'a> TransactionView<'a> {
         let version = read_version(r)?;
         let mut view = TransactionView {
             raw: &[],
+            v7: None,
             version,
             branch_id: None,
             lock_time: 0,
@@ -398,6 +408,8 @@ impl<'a> TransactionView<'a> {
         };
         if version.has_legacy_txid() {
             view.read_v1_to_v4(r)?;
+        } else if version == TxVersion::V7 {
+            v7::read(&mut view, r)?;
         } else {
             view.read_v5_v6(r)?;
         }
@@ -517,7 +529,7 @@ impl<'a> TransactionView<'a> {
         self.version
     }
 
-    /// The consensus branch ID embedded in v5 and v6 transactions; `None` for v1 to v4.
+    /// The consensus branch ID carried by v5 and later transactions, or `None` for v1 to v4.
     pub fn branch_id(&self) -> Option<BranchId> {
         self.branch_id
     }
@@ -542,9 +554,16 @@ impl<'a> TransactionView<'a> {
         &self.transparent_outputs
     }
 
-    /// Whether this has the shape of a coinbase transaction: exactly one input,
-    /// with the null outpoint. Coinbase consensus rules are not checked.
+    /// The ZIP 248 fields, including PQ inputs and outputs, in a version 7 transaction.
+    pub fn v7(&self) -> Option<&V7Fields<'a>> {
+        self.v7.as_ref()
+    }
+
+    /// Whether this carries a coinbase bundle (v7) or has one null input (earlier versions).
     pub fn is_coinbase(&self) -> bool {
+        if let Some(fields) = self.v7() {
+            return fields.coinbase_payload().is_some();
+        }
         matches!(self.transparent_inputs.as_slice(), [input] if input.is_null_prevout())
     }
 
@@ -563,7 +582,7 @@ impl<'a> TransactionView<'a> {
         self.orchard.as_ref()
     }
 
-    /// The Ironwood bundle, if it has any actions (v6 only).
+    /// The Ironwood bundle, if it has any actions (v6 and later).
     pub fn ironwood(&self) -> Option<&ActionBundle<'a>> {
         self.ironwood.as_ref()
     }
@@ -640,6 +659,7 @@ fn read_version(r: &mut Reader<'_>) -> Result<TxVersion, DecodeError> {
         (V4_TX_VERSION, V4_VERSION_GROUP_ID) => Ok(TxVersion::V4),
         (V5_TX_VERSION, V5_VERSION_GROUP_ID) => Ok(TxVersion::V5),
         (V6_TX_VERSION, V6_VERSION_GROUP_ID) => Ok(TxVersion::V6),
+        (v7::VERSION, v7::GROUP_ID) => Ok(TxVersion::V7),
         _ => Err(DecodeError::UnsupportedVersion {
             header,
             version_group_id: Some(group),

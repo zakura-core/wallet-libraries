@@ -1,7 +1,7 @@
 # zakura-transaction-wire (prototype)
 
 An experimental, unpublished (`publish = false`) reader for the Zcash
-transaction wire format, versions 1 to 6. It checks that bytes are a
+transaction wire format, versions 1 to 7. It checks that bytes are a
 structurally valid transaction, exposes every field as a borrowed slice of the
 input, and computes the exact transaction ID. Its only Common dependency is
 `zakura-protocol`; it pulls in no Sapling, Orchard, Halo2, primitives, wallet
@@ -29,12 +29,13 @@ let id: [u8; 32] = tx.txid(); // protocol byte order; reverse for display
 | Method | Returns |
 | --- | --- |
 | `raw()` | the exact consumed bytes |
-| `version()` | `TxVersion::V1..=V6` (`number()`, `header()`, `version_group_id()`) |
-| `branch_id()` | embedded `BranchId` (v5/v6 only) |
+| `version()` | `TxVersion::V1..=V7` (`number()`, `header()`, `version_group_id()`) |
+| `branch_id()` | embedded `BranchId` (v5 onward) |
 | `lock_time()`, `expiry_height()` | `u32`, `Option<u32>` (v3+) |
 | `transparent_inputs()` | `TransparentInput { prevout_txid, prevout_index, script_sig, sequence }` |
 | `transparent_outputs()` | `TransparentOutput { value: Zatoshis, script_pubkey }` |
-| `is_coinbase()` | one input with the null outpoint (shape only) |
+| `is_coinbase()` | the v7 coinbase bundle, or one input with the null outpoint in earlier formats |
+| `v7()` | PQ inputs with their prevouts and authorization scripts, PQ outputs with their shared outpoint indices, signed pool deltas, the explicit fee and monetary removal, and the coinbase height and payload |
 | `sprout()` | `SproutBundle { joinsplits: [JoinSplit { vpub_old, vpub_new, nullifiers, commitments, .. }], .. }` |
 | `sapling()` | `SaplingBundle { spends: [SaplingSpend { nullifier, cv, rk, anchor, .. }], outputs: [SaplingOutput { cmu, ephemeral_key, enc_ciphertext, out_ciphertext, .. }], value_balance, .. }` |
 | `orchard()`, `ironwood()` | `ActionBundle { pool, actions: [Action { cv, nullifier, rk, cmx, ephemeral_key, enc_ciphertext /*580*/, out_ciphertext /*80*/, .. }], flags, value_balance, anchor, proof, binding_sig }` |
@@ -47,16 +48,14 @@ Amounts use `zakura-protocol`'s `Zatoshis` (`0..=MAX_MONEY`) and `ZatBalance`
 field types. Only the per-element metadata vectors allocate, and each element
 count is checked against the remaining input before allocating.
 
-The normal dependency accepts Common protocol releases from `4.0.0-rc1` onward.
-Consumers can retain that protocol pin; the typed-decoder tests use the current
-Common family selected by this workspace.
+The normal dependency uses the workspace’s current Common protocol family. Consumers sharing its amount or branch types must use a compatible version.
 
 ## Trust boundary
 
 A successful parse means the bytes follow the wire grammar, nothing more.
 
 Checked: canonical CompactSize encodings no larger than `0x02000000`; the
-header, version group and (v5/v6) branch ID combination; amount ranges;
+header, version group and embedded branch ID combination; amount ranges;
 field lengths; the Sapling zero-balance rule for empty v4 bundles; per-pool
 flag bits (bits 3..7 never set, cross-address bit only for Ironwood); the
 canonical Orchard/Ironwood proof length (except Orchard before NU6.2, as in
@@ -73,7 +72,11 @@ Do not treat a parsed transaction as a valid one. A transaction taken from a
 node's block or mempool was validated by that node; one from anywhere else was
 not.
 
+Version 7 supports the registered NU8 bundle types at variant zero, including the ZIP 233 removal. It checks map ordering, the association of each authorization with its effecting payload, and the layout of each payload. Coinbase heights and deposits must be nonzero, lockbox IDs and miner signal codes must strictly increase, and miner data is limited to 94 bytes. Unknown types or variants return an explicit error. The reader cannot identify an opaque effect without an external digest. It does not validate the balance between bundles or the economic rules for coinbase transactions.
+
 ## Transaction IDs
+
+Version 7 uses ZIP 248 commitments over the header, value pool deltas, and ordered bundle effects. PQ inputs and outputs have their own commitment inside the transparent bundle. Authorization bytes do not change the transaction ID.
 
 Versions 1 to 4 use SHA-256d of the encoding. Versions 5 and 6 port the
 [ZIP 244] and [ZIP 229] digest tree from `zakura_primitives::transaction::txid`

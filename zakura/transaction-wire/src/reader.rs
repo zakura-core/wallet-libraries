@@ -20,6 +20,11 @@ impl<'a> Reader<'a> {
         self.pos
     }
 
+    /// Bytes consumed since an earlier position of this cursor.
+    pub(crate) fn since(&self, start: usize) -> &'a [u8] {
+        &self.data[start..self.pos]
+    }
+
     pub(crate) fn remaining(&self) -> usize {
         self.data.len() - self.pos
     }

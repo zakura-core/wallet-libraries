@@ -25,6 +25,10 @@ pub enum DecodeError {
         header: u32,
         version_group_id: Option<u32>,
     },
+    /// This reader cannot interpret the specified v7 bundle type and variant.
+    UnsupportedBundle { bundle_type: usize, variant: usize },
+    /// The v7 maps or a registered payload violate the wire grammar.
+    InvalidV7(&'static str),
     /// The embedded consensus branch ID is not a known branch.
     UnknownBranchId(u32),
     /// The transaction version is not permitted under the embedded branch ID.
@@ -69,6 +73,11 @@ impl fmt::Display for DecodeError {
                 f,
                 "unsupported transaction header {header:#010x} with version group {version_group_id:?}"
             ),
+            DecodeError::UnsupportedBundle {
+                bundle_type,
+                variant,
+            } => write!(f, "unsupported v7 bundle ({bundle_type}, {variant})"),
+            DecodeError::InvalidV7(reason) => write!(f, "invalid v7 transaction: {reason}"),
             DecodeError::UnknownBranchId(id) => write!(f, "unknown consensus branch ID {id:#010x}"),
             DecodeError::VersionNotValidInBranch { version, branch_id } => write!(
                 f,
