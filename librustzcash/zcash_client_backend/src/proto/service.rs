@@ -150,9 +150,18 @@ pub struct LightdInfo {
     /// populate `GetAddressUtxosReply.pq`.
     #[prost(bool, tag = "19")]
     pub pq_transparent_support: bool,
-    /// True when GetBonsaiHistory accepts a height and hash for a complete snapshot.
+    /// True when GetPqReceiverHistory accepts a height and hash for a complete snapshot.
     #[prost(bool, tag = "20")]
-    pub bonsai_history_support: bool,
+    pub pq_receiver_history_support: bool,
+}
+/// Identifies a transparent PQ lock independently of the address string used to share it.
+/// The server's network is verified by the caller before it discloses the receiver.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PqReceiverHistoryRequest {
+    #[prost(message, optional, tag = "1")]
+    pub receiver: ::core::option::Option<PqOutputData>,
+    #[prost(message, optional, tag = "2")]
+    pub range: ::core::option::Option<BlockRange>,
 }
 /// TransparentAddressBlockFilter restricts the results of the GRPC methods that
 /// use it to the transactions that involve the given address and were mined in
@@ -781,9 +790,9 @@ pub mod compact_tx_streamer_client {
         /// 32-byte block hash in protocol order. Successful end-of-stream certifies that
         /// every row, including an empty result, belongs to that chain snapshot. Clients
         /// discard partial results on error. A changed chain returns ABORTED.
-        pub async fn get_bonsai_history(
+        pub async fn get_pq_receiver_history(
             &mut self,
-            request: impl tonic::IntoRequest<super::TransparentAddressBlockFilter>,
+            request: impl tonic::IntoRequest<super::PqReceiverHistoryRequest>,
         ) -> std::result::Result<
             tonic::Response<tonic::codec::Streaming<super::RawTransaction>>,
             tonic::Status,
@@ -798,14 +807,14 @@ pub mod compact_tx_streamer_client {
                 })?;
             let codec = tonic_prost::ProstCodec::default();
             let path = http::uri::PathAndQuery::from_static(
-                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBonsaiHistory",
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetPqReceiverHistory",
             );
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(
                     GrpcMethod::new(
                         "cash.z.wallet.sdk.rpc.CompactTxStreamer",
-                        "GetBonsaiHistory",
+                        "GetPqReceiverHistory",
                     ),
                 );
             self.inner.server_streaming(req, path, codec).await

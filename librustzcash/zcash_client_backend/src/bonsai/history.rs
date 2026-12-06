@@ -15,7 +15,7 @@ use zcash_protocol::{
 
 use super::BonsaiReceiver;
 use crate::proto::service::{
-    BlockId, BlockRange, ChainSpec, Empty, TransparentAddressBlockFilter,
+    BlockId, BlockRange, ChainSpec, Empty, PqOutputData, PqReceiverHistoryRequest,
     compact_tx_streamer_client::CompactTxStreamerClient,
 };
 
@@ -34,7 +34,7 @@ pub async fn check_index(
     network: NetworkType,
 ) -> Result<(), Status> {
     let info = client.get_lightd_info(Empty {}).await?.into_inner();
-    if !info.bonsai_history_support {
+    if !info.pq_receiver_history_support {
         return Err(Status::unimplemented(
             "server does not support block-pinned Bonsai history",
         ));
@@ -120,7 +120,7 @@ pub async fn receiver_history<P: Parameters>(
         ));
     }
     let mut stream = client
-        .get_bonsai_history(history_request(receiver, start, &tip))
+        .get_pq_receiver_history(history_request(receiver, start, &tip))
         .await?
         .into_inner();
 
@@ -191,9 +191,13 @@ fn history_request(
     receiver: &BonsaiReceiver,
     start: u64,
     tip: &BlockId,
-) -> TransparentAddressBlockFilter {
-    TransparentAddressBlockFilter {
-        address: receiver.address(),
+) -> PqReceiverHistoryRequest {
+    PqReceiverHistoryRequest {
+        receiver: Some(PqOutputData {
+            format: 0,
+            scheme: 1,
+            commitment: receiver.commitment().to_vec(),
+        }),
         range: Some(BlockRange {
             start: Some(BlockId {
                 height: start,
@@ -218,7 +222,14 @@ mod tests {
                 hash: hash.to_vec(),
             };
             let request = history_request(&receiver, 490, &tip);
-            assert_eq!(request.address, receiver.address());
+            assert_eq!(
+                request.receiver.unwrap(),
+                PqOutputData {
+                    format: 0,
+                    scheme: 1,
+                    commitment: vec![3; 32]
+                }
+            );
             let range = request.range.unwrap();
             assert_eq!(range.start.unwrap().height, 490);
             assert_eq!(range.end.as_ref(), Some(&tip));
