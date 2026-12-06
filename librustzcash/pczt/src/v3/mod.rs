@@ -62,7 +62,7 @@ pub enum Error {
     InvalidIndex,
 }
 
-/// Failure preparing the proposal or signing its Bonsai inputs.
+/// Failure preparing the proposal or signing PQ transparent inputs with Bonsai.
 #[derive(Debug)]
 pub enum BonsaiSigningError<E> {
     Proposal(Error),
@@ -359,7 +359,7 @@ impl Pczt {
     pub fn transparent(&self) -> &legacy::Bundle {
         &self.legacy
     }
-    /// The Bonsai inputs and outputs, in transaction order, for device review.
+    /// The PQ transparent inputs and outputs, in transaction order, for device review.
     pub fn pq_transparent(&self) -> &section::Bundle {
         &self.pq
     }
