@@ -39,6 +39,11 @@ pub enum StatusError {
     Stale,
     Timeout,
     Malformed,
+    /// The source returned a well-formed v7 transaction carrying bundles this
+    /// wallet cannot interpret, such as a bundle added by a later network
+    /// upgrade. The payload is not corrupt: upgrading the wallet may let it
+    /// read the transaction.
+    UnsupportedTransaction,
     Cancelled,
     Transport {
         code: i32,

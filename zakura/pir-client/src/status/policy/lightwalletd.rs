@@ -5,10 +5,13 @@ use crate::status::policy::{
 };
 use std::{future::Future, time::Duration};
 use tonic::{Code, Request, transport::Channel};
-use zcash_client_backend::proto::service::{
-    RawTransaction, TxFilter, compact_tx_streamer_client::CompactTxStreamerClient,
+use zcash_client_backend::{
+    data_api::{TransactionReadError, read_transaction},
+    proto::service::{
+        RawTransaction, TxFilter, compact_tx_streamer_client::CompactTxStreamerClient,
+    },
 };
-use zcash_primitives::transaction::{Transaction, TxId};
+use zcash_primitives::transaction::TxId;
 use zcash_protocol::consensus::{BlockHeight, BranchId};
 
 impl From<tonic::Status> for StatusError {
@@ -139,10 +142,11 @@ fn decode_response(
 
 /// The payload must be exactly one transaction with the requested txid.
 fn decode(txid: TxId, raw: RawTransaction) -> Result<StatusObservation, StatusError> {
-    let mut data = &raw.data[..];
-    let transaction =
-        Transaction::read(&mut data, BranchId::Sapling).map_err(|_| StatusError::Malformed)?;
-    if !data.is_empty() || transaction.txid() != txid {
+    let transaction = read_transaction(&raw.data, BranchId::Sapling).map_err(|e| match e {
+        TransactionReadError::UnsupportedBundles(_) => StatusError::UnsupportedTransaction,
+        TransactionReadError::Malformed => StatusError::Malformed,
+    })?;
+    if transaction.txid() != txid {
         return Err(StatusError::Malformed);
     }
     Ok(match raw.height {
@@ -211,6 +215,37 @@ mod tests {
         assert_eq!(
             decode(transaction.txid(), raw),
             Ok(StatusObservation::Mined(BlockHeight::from_u32(42)))
+        );
+    }
+
+    #[test]
+    fn unsupported_v7_bundles_are_not_reported_as_malformed() {
+        use core::num::NonZeroI64;
+        use zcash_primitives::transaction::v7::{
+            BundleData, BundleId, BundleType, BundleVariant, Envelope, Header, ValuePoolDelta,
+        };
+        let unregistered = BundleId::new(BundleType::new(9), BundleVariant::V0);
+        let envelope = Envelope::new(
+            Header {
+                consensus_branch_id: BranchId::Nu8.into(),
+                expiry_height: 0,
+            },
+            vec![ValuePoolDelta {
+                bundle: unregistered,
+                value: NonZeroI64::new(1_000).unwrap(),
+            }],
+            vec![BundleData {
+                bundle: unregistered,
+                data: vec![1],
+            }],
+            vec![],
+        )
+        .unwrap();
+        let mut data = Vec::new();
+        envelope.write(&mut data).unwrap();
+        assert_eq!(
+            decode(txid_other(), RawTransaction { data, height: 42 }),
+            Err(StatusError::UnsupportedTransaction)
         );
     }
 

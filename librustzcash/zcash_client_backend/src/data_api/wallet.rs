@@ -2806,9 +2806,11 @@ where
     let proposal_step = proposal.steps().first();
 
     let unused_transparent_outputs = &mut HashMap::new();
-    // Build at the version the proposal requested, falling back to the version implied by the
-    // target height (version 6 from NU6.3 onward). Both the version 6 format and its Ironwood
-    // bundle are fully representable as a PCZT.
+    // Build at the version the proposal requested, falling back to the version the builder picks
+    // for the target height: version 6 from NU6.3 onward, except that at NU8 a transaction with
+    // no Ironwood actions is version 5. Versions 5 and 6, including the Ironwood bundle, are fully
+    // representable as a PCZT; a requested version 7 is refused below by
+    // `Creator::build_from_parts`, since Bonsai payments build their v7 PCZTs through `bonsai`.
     let current_target = wallet_db
         .chain_height()
         .map_err(Error::DataSource)?

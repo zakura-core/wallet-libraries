@@ -230,16 +230,29 @@ fn ensure_no_orchard_proof_for_witness(
 
 #[cfg(any(feature = "sapling", feature = "orchard"))]
 fn ensure_anchor_update_supported(global: &Global) -> Result<(), AnchorUpdateError> {
-    if global.tx_version < V6_TX_VERSION
-        || (global.tx_version == V6_TX_VERSION && global.version_group_id != V6_VERSION_GROUP_ID)
-    {
+    // Only v6 shielded signatures leave the anchors out of what they sign. Earlier formats
+    // commit to them, and the v7 (ZIP 248) PCZT does not carry shielded bundles yet, so both
+    // are refused rather than assumed to behave like v6.
+    if global.tx_version != V6_TX_VERSION || global.version_group_id != V6_VERSION_GROUP_ID {
         return Err(AnchorUpdateError::UnsupportedTransactionFormat);
     }
 
+    // Branches are listed one by one, so a new one is refused until it is added here.
     match BranchId::try_from(global.consensus_branch_id) {
-        Ok(BranchId::Nu6_3) => Ok(()),
-        Ok(BranchId::Nu7) => Ok(()),
-        Ok(_) => Err(AnchorUpdateError::UnsupportedConsensusBranchId),
+        // `Creator::new` gives NU8 the v6 format when the PCZT has no post-quantum parts.
+        Ok(BranchId::Nu6_3 | BranchId::Nu7 | BranchId::Nu8) => Ok(()),
+        Ok(
+            BranchId::Sprout
+            | BranchId::Overwinter
+            | BranchId::Sapling
+            | BranchId::Blossom
+            | BranchId::Heartwood
+            | BranchId::Canopy
+            | BranchId::Nu5
+            | BranchId::Nu6
+            | BranchId::Nu6_1
+            | BranchId::Nu6_2,
+        ) => Err(AnchorUpdateError::UnsupportedConsensusBranchId),
         Err(_) => Err(AnchorUpdateError::UnknownConsensusBranchId),
     }
 }
