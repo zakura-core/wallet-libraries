@@ -238,19 +238,26 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         ChainState::empty((start - 1).into(), node.block(start - 1).header().hash()),
         None,
     );
-    let open = |file: &tempfile::NamedTempFile, birthday: &AccountBirthday| {
+    let open_db = |file: &tempfile::NamedTempFile| {
         let mut db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng())
             .unwrap()
             .with_transparent_ledger_mode(TransparentLedgerMode::Public);
         WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        db.update_chain_tip(node.height().into()).unwrap();
+        db
+    };
+    let restore = |file: &tempfile::NamedTempFile, birthday: &AccountBirthday| {
+        let mut db = open_db(file);
         let (account, _) = db
             .create_account("PQ transparent Regtest", &seed, birthday, None)
             .unwrap();
-        db.update_chain_tip(node.height().into()).unwrap();
         (db, account)
     };
     let file = tempfile::NamedTempFile::new().unwrap();
-    let (mut db, account) = open(&file, &birthday);
+    let mut db = open_db(&file);
+    let (account, _) = db
+        .create_account_from_new_seed("PQ transparent Regtest", &seed, &birthday, None)
+        .unwrap();
     db.provision_pq_transparent_keys(
         account,
         &mut signer,
@@ -787,7 +794,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         2
     );
     let restored_file = tempfile::NamedTempFile::new().unwrap();
-    let (mut restored, account) = open(&restored_file, &birthday);
+    let (mut restored, account) = restore(&restored_file, &birthday);
     let balance = restore_from_seed(&mut restored, &mut client, account, &seed).await;
     assert_eq!(
         balance.value.into_u64(),
@@ -981,7 +988,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let tx = signed.finalize().unwrap().extract(funding).unwrap();
     node.mine(&mut client, &tx, raw, target).await;
     let file = tempfile::NamedTempFile::new().unwrap();
-    let (mut recovered, account) = open(&file, &birthday);
+    let (mut recovered, account) = restore(&file, &birthday);
     let balance = restore_from_seed(&mut recovered, &mut client, account, &seed).await;
     assert_eq!(balance.value, (before.value + max).unwrap());
     let late_receipt: (u32,u64) = recovered.conn.query_row(
@@ -997,7 +1004,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         None,
     );
     let late_file = tempfile::NamedTempFile::new().unwrap();
-    let (mut late_wallet, late_account) = open(&late_file, &later);
+    let (mut late_wallet, late_account) = restore(&late_file, &later);
     let empty = restore_from_seed(&mut late_wallet, &mut client, late_account, &seed).await;
     assert_eq!(empty.value, Zatoshis::ZERO);
     let id = wallet::get_account_ref(&late_wallet.conn, late_account)
