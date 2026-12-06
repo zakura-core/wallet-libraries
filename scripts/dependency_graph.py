@@ -36,15 +36,19 @@ def check_pczt_features(directory):
     """Compile real consumers without the workspace's Halo2 and proving dev-dependencies."""
     pczt = ROOT / "librustzcash/pczt"
     orchard = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["dependencies"]["orchard"]
+    orchard_source = ", ".join(
+        f"{field} = {json.dumps(orchard[field])}"
+        for field in ("package", "version", "git", "rev")
+        if field in orchard
+    )
     (directory / "src").mkdir(parents=True)
     manifest = directory / "Cargo.toml"
     manifest.write_text(
         '[package]\nname = "pczt-consumer"\nversion = "0.0.0"\nedition = "2024"\n'
         '[workspace]\nresolver = "2"\n[dependencies]\n'
         f'pczt = {{ package = "zakura-pczt", path = {json.dumps(str(pczt))}, default-features = false }}\n'
-        f'orchard = {{ package = "zakura-orchard", version = {json.dumps(orchard["version"])}, '
+        f'orchard = {{ {orchard_source}, '
         'default-features = false, optional = true, features = ["backend-sensei"] }\n'
-        + workspace_patches()
     )
     for features, symbol, expected_orchard in (
         ([], "Pczt", set()),
@@ -65,10 +69,15 @@ def check_pczt_features(directory):
             ["cargo", "tree", *args, "-e", "normal,build", "--prefix", "none", "--format", "{p}|{f}"],
             text=True,
         )
+        orchard_packages = set()
         orchard_features = set()
         for line in tree.splitlines():
             if line.startswith("zakura-orchard "):
-                orchard_features.update(line.partition("|")[2].removesuffix(" (*)").split(","))
+                package, _, enabled_features = line.partition("|")
+                orchard_packages.add(package)
+                orchard_features.update(enabled_features.removesuffix(" (*)").split(","))
+        if len(orchard_packages) > 1:
+            raise RuntimeError(f"PCZT {features}: multiple Orchard sources {sorted(orchard_packages)}")
         checked_features = {"backend-halo2", "backend-sensei", "circuit", "prover", "verifier"}
         if orchard_features & checked_features != expected_orchard or bool(orchard_features) != bool(expected_orchard):
             raise RuntimeError(f"PCZT {features}: unexpected Orchard features {sorted(orchard_features)}")
