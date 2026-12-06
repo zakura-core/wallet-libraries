@@ -29,7 +29,11 @@ already signs. Ledger follows.
   and has been tested only through a host-side adapter, not over QR codes. A device
   signer builds `zakura-pczt` with the `v3-signer` feature, which leaves out the OS RNG
   and Common's transparent key derivation, and signs legacy inputs with its own keys
-  through `Pczt::sign_legacy_external`.
+  through `Pczt::sign_legacy_external`. It reads the request with `Pczt::parse_on_device`,
+  which takes the network from the request and needs no mining height, and it doesn't
+  need the funding transactions. Every v7 signature commits to the amount and script of
+  each legacy coin spent, and a Bonsai signature to every PQ transparent coin spent, as
+  ZIP 244 does for v5, so a misstated coin only yields a signature that doesn't verify.
 
 ## What the Ledger work has to solve
 
@@ -149,9 +153,6 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
 
 - **Bluetooth time.** All measurements are over USB. A signature is about 31 replies, and
   provisioning sends about 10 KB per key, so Bluetooth may add noticeably to both.
-- **Input amounts.** If the v7 digest commits to every input's amount and script, as
-  ZIP 244 does for v5, the device does not need the funding transactions. The Keystone
-  branch checks the full funding transactions; confirm which is needed.
 - **Ledger's review.** Users install apps Ledger has reviewed and signed; anything else
   needs a developer sideload (Nano S Plus, Stax and Flex allow it; Nano X does not).
   Ledger decides when the pull requests merge and when Mainnet support can ship.

@@ -135,17 +135,23 @@ mod tests {
     fn software_signer_restores_and_can_spend_from_the_fixture_receivers() {
         use zakura_pq_keys::{PqSignRequest, PqSigner, SeedPqSigner};
         let seed = secrecy::SecretVec::new((0..32).collect());
-        let mut signer = SeedPqSigner::new(
-            &seed,
-            &Chain(NetworkType::Regtest, Some(104.into())),
-            104.into(),
-        )
-        .unwrap();
+        let height = BlockHeight::from_u32(104);
         for row in include_str!("pq_transparent/bonsai_recovery_vectors.txt")
             .lines()
             .filter(|row| !row.starts_with('#'))
         {
             let fields: Vec<_> = row.split_whitespace().collect();
+            let chain = Chain(
+                match fields[0] {
+                    "main" => NetworkType::Main,
+                    "test" => NetworkType::Test,
+                    "regtest" => NetworkType::Regtest,
+                    other => panic!("unknown network {other}"),
+                },
+                Some(height),
+            );
+            let mut signer = SeedPqSigner::new(&seed, &chain, height).unwrap();
+            let fields = &fields[1..];
             let account = AccountId::try_from(fields[0].parse::<u32>().unwrap()).unwrap();
             let index = fields[1].parse::<u32>().unwrap();
             let policy = PqKeyPolicy::first_slice();
@@ -157,13 +163,8 @@ mod tests {
                 )
                 .unwrap();
             let key = &batch[0];
-            let height = BlockHeight::from_u32(104);
-            let receiver = PqTransparentReceiver::from_provisioned_key(
-                &Chain(NetworkType::Regtest, Some(height)),
-                key,
-                height,
-            )
-            .unwrap();
+            let receiver =
+                PqTransparentReceiver::from_provisioned_key(&chain, key, height).unwrap();
             assert_eq!(hex::encode(key.public_key), fields[2]);
             assert_eq!(hex::encode(receiver.commitment()), fields[3]);
             assert_eq!(receiver.address(), fields[4]);

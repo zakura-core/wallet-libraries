@@ -274,19 +274,18 @@ impl Pczt {
     }
 
     /// Signs the selected P2PKH inputs with keys held elsewhere, such as on a hardware
-    /// wallet, after one funding check and one set of signature hashes. Each input names
-    /// the compressed public key that must control its script. `sign` gets the input's
-    /// index and signature hash and returns a DER ECDSA signature, which this does not
-    /// verify: [`Pczt::extract`] does. The caller reviews the outputs and change first.
-    /// Signatures added before an error remain in the proposal.
+    /// wallet, from one set of signature hashes and without the funding transactions (see
+    /// [`Pczt::sign_bonsai_without_funding`] for why). Each input names the compressed
+    /// public key that must control its script. `sign` gets the input's index and signature
+    /// hash and returns a DER ECDSA signature, which this does not verify: [`Pczt::extract`]
+    /// does. The caller reviews the outputs and change first. Signatures added before an
+    /// error remain in the proposal.
     pub fn sign_legacy_external<E>(
         &mut self,
         inputs: impl IntoIterator<Item = (usize, [u8; 33])>,
-        funding: &[Transaction],
         mut sign: impl FnMut(usize, [u8; 32]) -> Result<Vec<u8>, E>,
     ) -> Result<(), LegacySigningError<E>> {
         let proposal = LegacySigningError::Proposal;
-        self.verify_spent_coins(funding).map_err(proposal)?;
         let effects = self.effects().map_err(proposal)?;
         let hashes =
             V7SignatureHashes::new(&effects).map_err(|_| proposal(Error::EffectsMismatch))?;
@@ -327,6 +326,19 @@ impl Pczt {
     ) -> Result<(), BonsaiSigningError<E>> {
         self.verify_spent_coins(funding)
             .map_err(BonsaiSigningError::Proposal)?;
+        self.sign_bonsai_without_funding(sign)
+    }
+
+    /// Like [`Pczt::sign_bonsai`], for a signer that doesn't hold the funding transactions,
+    /// such as a hardware wallet. It doesn't need them: every digest commits to the amount
+    /// and script of each legacy input's coin, and a Bonsai signature's digest also commits
+    /// to every coin the PQ transparent inputs spend, so a signature over a misstated coin
+    /// doesn't verify against the real one. [`Pczt::extract`] checks the funding
+    /// transactions.
+    pub fn sign_bonsai_without_funding<E>(
+        &mut self,
+        sign: impl FnMut(&PqSigningRequest) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<(), BonsaiSigningError<E>> {
         let effects = self.effects().map_err(BonsaiSigningError::Proposal)?;
         self.pq
             .sign(&effects, self.network, sign)

@@ -322,10 +322,11 @@ fn external_legacy_signing_matches_in_process_signing() {
     in_process
         .sign_legacy_batch([(0, &key), (1, &key)], &funding)
         .unwrap();
-    let mut device = copy();
+    let mut device = Pczt::parse_on_device(&request).unwrap();
+    assert_eq!(device.network(), NetworkType::Regtest);
     let mut asked = vec![];
     device
-        .sign_legacy_external([(0, pubkey), (1, pubkey)], &funding, |index, digest| {
+        .sign_legacy_external([(0, pubkey), (1, pubkey)], |index, digest| {
             asked.push(index);
             let message = secp256k1::Message::from_digest(digest);
             Ok::<_, Infallible>(
@@ -346,14 +347,44 @@ fn external_legacy_signing_matches_in_process_signing() {
     let other = secp256k1::PublicKey::from_secret_key(&other).serialize();
     let mut refused = copy();
     assert!(matches!(
-        refused.sign_legacy_external([(0, other)], &funding, |_, _| -> Result<_, Infallible> {
+        refused.sign_legacy_external([(0, other)], |_, _| -> Result<_, Infallible> {
             unreachable!("a key that doesn't control the input is refused first")
         }),
         Err(LegacySigningError::Proposal(Error::InvalidLegacy))
     ));
     assert!(matches!(
-        refused.sign_legacy_external([(0, pubkey)], &funding, |_, _| Err("declined")),
+        refused.sign_legacy_external([(0, pubkey)], |_, _| Err("declined")),
         Err(LegacySigningError::Signer("declined"))
+    ));
+}
+
+#[test]
+fn a_device_signature_over_a_misstated_amount_does_not_verify() {
+    let (parts, funding, key) = two_input_payment();
+    let request = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
+    let mut device = Pczt::parse_on_device(&request).unwrap();
+    let restate = |pczt: &mut Pczt, value| {
+        let mut wire = legacy_wire::Bundle::serialize_ref(&pczt.legacy);
+        wire.inputs[0].value = value;
+        pczt.legacy = wire.into_parsed().unwrap();
+    };
+    let real = legacy_wire::Bundle::serialize_ref(&device.legacy).inputs[0].value;
+    restate(&mut device, real - 1);
+    let pubkey = secp256k1::PublicKey::from_secret_key(&key).serialize();
+    device
+        .sign_legacy_external([(0, pubkey), (1, pubkey)], |_, digest| {
+            let message = secp256k1::Message::from_digest(digest);
+            Ok::<_, Infallible>(
+                secp256k1::ecdsa::sign(message, &key)
+                    .serialize_der()
+                    .to_vec(),
+            )
+        })
+        .unwrap();
+    restate(&mut device, real);
+    assert!(matches!(
+        device.finalize().unwrap().extract(&[funding]),
+        Err(Error::InvalidSignature)
     ));
 }
 
