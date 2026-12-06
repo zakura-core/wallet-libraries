@@ -4471,6 +4471,7 @@ dependencies = [
  "time",
  "tokio",
  "tonic",
+ "tonic-prost",
  "tracing",
  "uuid",
  "zakura-address",

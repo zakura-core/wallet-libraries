@@ -97,9 +97,9 @@ pub async fn check_index(
     ))
 }
 
-/// Reads the complete range from the account birthday at a fixed tip. The address service
-/// learns the receiver. A capability failure, changed tip, missing transaction or inconsistent
-/// stream returns an error before the caller can commit a checkpoint. A successful
+/// Reads the complete range from the account birthday at the index's current tip. The address
+/// service learns the receiver. A capability failure, changed tip, missing transaction or
+/// inconsistent stream returns an error before the caller can commit a checkpoint. A successful
 /// stream covers the chain ending at the requested hash, even when it contains no rows.
 pub async fn receiver_history<P: Parameters>(
     params: &P,
@@ -107,16 +107,21 @@ pub async fn receiver_history<P: Parameters>(
     receiver: &PqReceiver,
     birthday: BlockHeight,
 ) -> Result<IndexedHistory, Status> {
-    receiver_history_with_dispatch_check(params, client, receiver, birthday, || Ok(())).await
+    check_index(client, receiver.network).await?;
+    let tip = client.get_latest_block(ChainSpec {}).await?.into_inner();
+    receiver_history_at(params, client, receiver, birthday, tip, || Ok(())).await
 }
 
-/// Like [`receiver_history`], but checks authorization immediately before sending the receiver.
-/// The caller must also cancel and join outstanding work when revoking that authorization.
-pub async fn receiver_history_with_dispatch_check<P: Parameters>(
+/// Like [`receiver_history`], but at `tip`, which the caller read from this server after
+/// [`check_index`], so that every receiver in one scan shares a tip and the server is checked
+/// once. It also checks authorization immediately before sending the receiver. The caller
+/// must also cancel and join outstanding work when revoking that authorization.
+pub async fn receiver_history_at<P: Parameters>(
     params: &P,
     client: &mut CompactTxStreamerClient<Channel>,
     receiver: &PqReceiver,
     birthday: BlockHeight,
+    tip: BlockId,
     check_dispatch: impl FnOnce() -> Result<(), Status>,
 ) -> Result<IndexedHistory, Status> {
     let activation = params
@@ -127,8 +132,6 @@ pub async fn receiver_history_with_dispatch_check<P: Parameters>(
             "receiver belongs to another network",
         ));
     }
-    check_index(client, receiver.network).await?;
-    let tip = client.get_latest_block(ChainSpec {}).await?.into_inner();
     let height =
         BlockHeight::try_from(tip.height).map_err(|_| Status::data_loss("invalid index height"))?;
     if tip.hash.len() != 32 || tip.height == 0 || tip.height + 1 < u64::from(u32::from(activation))

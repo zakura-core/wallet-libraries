@@ -463,6 +463,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
 #[cfg(test)]
 mod tests {
+    mod discovery_tip;
     mod legacy_reservations;
 
     use super::*;
