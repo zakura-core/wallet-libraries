@@ -85,7 +85,6 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 ovk: Some(fvk.to_ovk(orchard::keys::Scope::Internal)),
             };
             checked_discovery(conn, id, db.params, target, indexed_tip)?;
-            proposals::release_expired(conn, target)?;
             let mut coins = spendable_coins(conn, db.params, id, target)?;
             if coins.is_empty() {
                 return Err(invalid("no spendable PQ transparent coins to shield"));
@@ -198,7 +197,6 @@ fn select_and_reserve<P: Parameters + Clone>(
 ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
     let mut pool = checked_discovery(conn, id, params, target, indexed_tip)?;
     let origin = key_origin(conn, id)?;
-    proposals::release_expired(conn, target)?;
     let coins = spendable_coins(conn, params, id, target)?;
     // Change takes only a fresh index, so no issued index is offered again here.
     let change = match issue_from_history(conn, id, &mut pool)? {

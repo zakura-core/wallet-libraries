@@ -92,7 +92,7 @@ pub(crate) fn lock_outputs(
             let point =
                 transparent::bundle::OutPoint::new(*output.txid().as_ref(), output.output_index());
             let target = BlockHeight::from_u32(chain_tip.map_or(0, |tip| tip.saturating_add(1)));
-            if !super::pq_transparent::output_is_unreserved(conn, &point, target)? {
+            if !super::transparent_reservations::output_is_unreserved(conn, &point, target)? {
                 return Err(crate::error::LockError::LockFailure(*output));
             }
         }

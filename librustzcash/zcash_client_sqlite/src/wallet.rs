@@ -208,6 +208,7 @@ pub(crate) mod transaction_reconfirmation;
 #[cfg(feature = "transparent-inputs")]
 pub(crate) mod transparent;
 pub(crate) mod transparent_ledger;
+pub(crate) mod transparent_reservations;
 
 pub(crate) const BLOCK_SAPLING_FRONTIER_ABSENT: &[u8] = &[0x0];
 
@@ -3743,7 +3744,7 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
         let target: BlockHeight = sent_tx.target_height().into();
         let target = chain_tip_height(conn)?.map_or(target, |tip| target.min(tip + 1));
         for input in &bundle.vin {
-            pq_transparent::require_unreserved(conn, input.prevout(), target)?;
+            transparent_reservations::require_unreserved(conn, input.prevout(), target)?;
         }
     }
     let tx_ref = put_tx_data(

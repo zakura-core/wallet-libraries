@@ -46,7 +46,7 @@ pub(super) fn load_spendable_coins<P: Parameters>(
     account: i64,
     target: BlockHeight,
 ) -> Result<Vec<SpendablePqTransparentCoin>, SqliteClientError> {
-    let available = super::proposals::unreserved_output("r.txid", "r.output_index");
+    let available = wallet::transparent_reservations::unreserved_output("r.txid", "r.output_index");
     let mut query = conn.prepare_cached(&format!("SELECT r.txid,r.output_index,r.value_zat,k.public_key,k.commitment,k.key_index,t.raw,p.window_size,r.mined_height,a.hd_account_index
         FROM pq_transparent_receipts r JOIN accounts a ON a.id=r.account_id
         JOIN pq_transparent_keys k ON (k.account_id,k.key_index)=(r.account_id,r.key_index)

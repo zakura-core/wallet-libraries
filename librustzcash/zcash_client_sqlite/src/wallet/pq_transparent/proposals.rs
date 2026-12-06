@@ -1,8 +1,7 @@
-//! Durable PQ transparent signing requests. The coins a request holds are locked with the
-//! wallet's ordinary output locks, owned by the request's id.
+//! Durable PQ transparent signing requests and their reserved consensus outpoints.
 
 use pczt::v3::Pczt;
-use rusqlite::{Connection, OptionalExtension, named_params, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     borrow::BorrowMut,
     collections::{BTreeMap, BTreeSet},
@@ -19,7 +18,6 @@ use zcash_client_backend::{
         BlockId, ChainSpec, GetAddressUtxosArg, TxFilter,
         compact_tx_streamer_client::CompactTxStreamerClient,
     },
-    wallet::LockOwner,
 };
 use zcash_primitives::transaction::{Transaction, builder::default_tx_expiry_delta};
 use zcash_protocol::consensus::{
@@ -27,7 +25,7 @@ use zcash_protocol::consensus::{
 };
 use zcash_protocol::{TxId, consensus::BranchId};
 
-use super::{PQ_TRANSPARENT_SETTLEMENT_DEPTH, active_target, checked_discovery, coins, invalid};
+use super::{active_target, checked_discovery, coins, invalid};
 use crate::{
     AccountUuid, WalletDb,
     error::{RefusalReason, SqliteClientError},
@@ -35,9 +33,8 @@ use crate::{
 };
 
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
-    /// Records the reviewed payment and locks all of its PQ and legacy coins together,
-    /// until it expires. A coin another unexpired payment holds rolls back the whole
-    /// request, so nothing is locked.
+    /// Records the reviewed payment and reserves all of its legacy and typed outpoints
+    /// together. Conflicting requests roll back without reserving any inputs.
     pub fn reserve_pq_transparent_payment(
         &mut self,
         account: AccountUuid,
@@ -71,9 +68,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         self.transactionally(|db| {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
-            let (saved, expiry): (Vec<u8>, u32) = conn.query_row(
-                "SELECT envelope,expiry_height FROM pq_transparent_proposals WHERE id=?1", [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+            let saved: Vec<u8> = conn.query_row(
+                "SELECT envelope FROM pq_transparent_proposals WHERE id=?1", [id], |row| row.get(0)
             )?;
             let decode = |bytes: &[u8]| Pczt::parse(bytes, db.params, target)
                 .map_err(|_| invalid("inactive or invalid PQ transparent signing envelope"));
@@ -88,15 +84,6 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 params![id, raw],
             )? != 1 {
                 return Err(invalid("this payment already has different signed bytes"));
-            }
-            // A rewind can make the signed payment valid again after it expires, so its coins
-            // stay locked until its expiry is beyond the rewind window, as the payment itself is kept.
-            let owner = lock_owner(id);
-            for table in ["pq_transparent_receipts", "transparent_received_outputs"] {
-                conn.execute(
-                    &format!("UPDATE {table} SET lock_expiry_height=?2 WHERE lock_owner=?1"),
-                    params![owner.as_bytes(), u64::from(expiry) + PQ_TRANSPARENT_SETTLEMENT_DEPTH],
-                )?;
             }
             Ok(())
         })
@@ -167,41 +154,19 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let proposal = Pczt::parse(&encoded, db.params, target)
                 .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
             let txid = Transaction::read(raw.as_slice(), BranchId::Nu8)?.txid();
-            check_funding(
-                conn,
-                db.params,
-                account,
-                target,
-                &proposal,
-                Some((txid, id)),
-            )?;
+            check_funding(conn, db.params, account, target, &proposal, Some(txid))?;
             Ok((proposal, raw))
         })
     }
 
-    /// Releases an unsigned payment and its coins when review or device approval is
-    /// cancelled. Signed payments keep their coins until expiry is beyond the rewind window.
+    /// Releases an unsigned payment when review or device approval is cancelled.
+    /// Signed payments keep their inputs reserved until expiry is beyond the rewind window.
     pub fn cancel_pq_transparent_payment(&mut self, id: Uuid) -> Result<bool, SqliteClientError> {
         self.transactionally(|db| {
-            let conn = db.conn.0;
-            if conn.execute(
+            Ok(db.conn.0.execute(
                 "DELETE FROM pq_transparent_proposals WHERE id=?1 AND signed_tx IS NULL",
                 [id],
-            )? != 1
-            {
-                return Ok(false);
-            }
-            let owner = lock_owner(id);
-            for table in ["pq_transparent_receipts", "transparent_received_outputs"] {
-                conn.execute(
-                    &format!(
-                        "UPDATE {table} SET lock_expiry_height=NULL, lock_owner=NULL
-                         WHERE lock_owner=?1"
-                    ),
-                    [owner.as_bytes()],
-                )?;
-            }
-            Ok(true)
+            )? == 1)
         })
     }
 }
@@ -326,19 +291,6 @@ pub(super) fn check_reservation_expiry<P: Parameters>(
     Ok(())
 }
 
-/// The owner of the output locks a payment holds, derived from its id so that cancelling it
-/// releases exactly its coins.
-pub(in crate::wallet) fn lock_owner(id: Uuid) -> LockOwner {
-    let mut bytes = [0; 32];
-    bytes[..16].copy_from_slice(LOCK_OWNER_PREFIX);
-    bytes[16..].copy_from_slice(id.as_bytes());
-    LockOwner::new(bytes)
-}
-
-/// Saves the request and locks its coins until it expires, with the same lock columns and
-/// rule as every other spend: a lock counts while its expiry height is at or above the
-/// target height. A coin locked by another unexpired payment refuses the request. A legacy
-/// coin this wallet does not hold has nothing to lock here.
 pub(super) fn reserve<P: Parameters>(
     conn: &Connection,
     params: &P,
@@ -364,160 +316,49 @@ pub(super) fn reserve<P: Parameters>(
             "a PQ transparent payment spends transparent coins only, never Ironwood notes",
         ));
     }
-    release_expired(conn, target)?;
+    wallet::transparent_reservations::release_expired(conn, target)?;
     check_funding(conn, params, account, target, checked, None)?;
     let id = Uuid::new_v4();
     conn.execute(
         "INSERT INTO pq_transparent_proposals (id,account_id,expiry_height,envelope) VALUES (?1,?2,?3,?4)",
         params![id, account, expiry, encoded],
     )?;
-    let owner = lock_owner(id);
-    let mut lock_pq = conn.prepare_cached(
-        "UPDATE pq_transparent_receipts SET lock_expiry_height=?3, lock_owner=?4
-         WHERE txid=?1 AND output_index=?2 AND account_id=?5 AND spent_by IS NULL
-         AND (lock_expiry_height IS NULL OR lock_expiry_height<?6)",
+    let mut reserve = conn.prepare_cached(
+        "INSERT INTO transparent_outpoint_reservations (txid, output_index, proposal_id)
+         VALUES (?1, ?2, ?3) ON CONFLICT(txid, output_index) DO NOTHING",
     )?;
-    for input in checked.pq_transparent().inputs() {
-        if lock_pq.execute(params![
-            input.prevout_txid().as_ref(),
-            input.prevout_index(),
-            expiry,
-            owner.as_bytes(),
-            account,
-            u32::from(target),
-        ])? != 1
-        {
-            return Err(invalid(
-                "a PQ transparent coin in this payment is spent, not this account's, or held by another payment",
-            ));
-        }
-    }
-    let mut lock_legacy = conn.prepare_cached(
-        "UPDATE transparent_received_outputs SET lock_expiry_height=?3, lock_owner=?4
-         WHERE output_index=?2 AND transaction_id=(SELECT id_tx FROM transactions WHERE txid=?1)
-         AND (lock_expiry_height IS NULL OR lock_expiry_height<?5)",
-    )?;
-    let mut held = conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM transparent_received_outputs
-         WHERE output_index=?2 AND transaction_id=(SELECT id_tx FROM transactions WHERE txid=?1))",
-    )?;
-    for input in checked.transparent().inputs() {
-        let txid = input.prevout_txid().as_ref();
-        let index = input.prevout_index();
-        if lock_legacy.execute(params![
-            txid,
-            index,
-            expiry,
-            owner.as_bytes(),
-            u32::from(target)
-        ])? == 0
-            && held.query_row(params![txid, index], |row| row.get::<_, bool>(0))?
-        {
-            return Err(invalid(
-                "a legacy coin in this payment is held by another payment",
+    let legacy = checked
+        .transparent()
+        .inputs()
+        .iter()
+        .map(|input| (input.prevout_txid(), *input.prevout_index()));
+    let pq = checked
+        .pq_transparent()
+        .inputs()
+        .iter()
+        .map(|input| (input.prevout_txid(), input.prevout_index()));
+    for (txid, index) in legacy.chain(pq) {
+        if reserve.execute(params![txid.as_ref(), index, id])? != 1 {
+            return Err(wallet::transparent_ledger::refused(
+                RefusalReason::CompetingSpend,
             ));
         }
     }
     Ok(id)
 }
 
-/// A rewind can make a signed payment valid again, so keep it, and its coins locked, until
-/// the expiry block is beyond the same rewind window used for PQ transparent receipt settlement.
-fn active_reservation() -> String {
-    format!("p.expiry_height = 0 OR p.expiry_height >= :target_height
-        OR (p.signed_tx IS NOT NULL AND p.expiry_height + {PQ_TRANSPARENT_SETTLEMENT_DEPTH} >= :target_height)")
-}
-
-/// The first half of every PQ transparent payment's lock owner; the second half is its id.
-const LOCK_OWNER_PREFIX: &[u8; 16] = b"pq-transparent\0\0";
-
-/// SQL predicate: the row of a received-outputs table (alias `row`) is held by an active PQ
-/// transparent payment. Callers bind `:target_height`.
-fn pq_locked(row: &str) -> String {
-    let prefix: String = LOCK_OWNER_PREFIX
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    format!(
-        "({row}.lock_owner IS NOT NULL AND substr({row}.lock_owner, 1, 16) = X'{prefix}'
-          AND {row}.lock_expiry_height >= :target_height)"
-    )
-}
-
-/// SQL predicate for an outpoint no active PQ transparent payment holds, whether it is a
-/// legacy coin or a PQ coin. Callers bind `:target_height`.
-pub(crate) fn unreserved_output(txid: &str, index: &str) -> String {
-    format!(
-        "(NOT EXISTS (SELECT 1 FROM transparent_received_outputs pq_u
-            JOIN transactions pq_t ON pq_t.id_tx = pq_u.transaction_id
-            WHERE pq_t.txid = {txid} AND pq_u.output_index = {index} AND {})
-          AND NOT EXISTS (SELECT 1 FROM pq_transparent_receipts pq_r
-            WHERE pq_r.txid = {txid} AND pq_r.output_index = {index} AND {}))",
-        pq_locked("pq_u"),
-        pq_locked("pq_r"),
-    )
-}
-
-pub(crate) fn output_is_unreserved(
-    conn: &Connection,
-    point: &OutPoint,
-    target: BlockHeight,
-) -> rusqlite::Result<bool> {
-    let sql = format!("SELECT {}", unreserved_output(":txid", ":output_index"));
-    conn.prepare_cached(&sql)?.query_row(
-        named_params![":txid": point.txid().as_ref(), ":output_index": point.n(),
-            ":target_height": u32::from(target)],
-        |row| row.get(0),
-    )
-}
-
-pub(crate) fn require_unreserved(
-    conn: &Connection,
-    point: &OutPoint,
-    target: BlockHeight,
-) -> Result<(), SqliteClientError> {
-    if !output_is_unreserved(conn, point, target)? {
-        return Err(wallet::transparent_ledger::refused(
-            RefusalReason::CompetingSpend,
-        ));
-    }
-    Ok(())
-}
-
-/// Forgets saved requests that are no longer active and releases their coins, so a rewind
-/// below their expiry cannot bring the locks of a forgotten payment back into force.
-pub(super) fn release_expired(conn: &Connection, target: BlockHeight) -> rusqlite::Result<()> {
-    conn.prepare_cached(&format!(
-        "DELETE FROM pq_transparent_proposals AS p WHERE NOT ({})",
-        active_reservation()
-    ))?
-    .execute(named_params![":target_height": u32::from(target)])?;
-    for table in ["pq_transparent_receipts", "transparent_received_outputs"] {
-        conn.prepare_cached(&format!(
-            "UPDATE {table} SET lock_expiry_height = NULL, lock_owner = NULL
-             WHERE substr(lock_owner, 1, 16) = ?1
-               AND substr(lock_owner, 17) NOT IN (SELECT id FROM pq_transparent_proposals)"
-        ))?
-        .execute([&LOCK_OWNER_PREFIX[..]])?;
-    }
-    Ok(())
-}
-
-/// Checks wallet funding in the same snapshot as a reservation or broadcast decision. A
-/// broadcast passes its signed txid and payment id, so its own spend and locks do not count.
+/// Checks wallet funding in the same snapshot as a reservation or broadcast decision.
 fn check_funding<P: Parameters>(
     conn: &Connection,
     params: &P,
     account: i64,
     target: BlockHeight,
     proposal: &Pczt,
-    retry: Option<(TxId, Uuid)>,
+    retry: Option<TxId>,
 ) -> Result<(), SqliteClientError> {
-    let own = retry.map(|(_, id)| lock_owner(id));
-    let retry = retry.map(|(txid, _)| txid);
     for input in proposal.transparent().inputs() {
         let outpoint = OutPoint::new(*input.prevout_txid().as_ref(), *input.prevout_index());
-        check_legacy_conflict(conn, params, &outpoint, target, retry, own.as_ref())?;
+        check_legacy_conflict(conn, params, &outpoint, target, retry)?;
     }
     for input in proposal.pq_transparent().inputs() {
         check_pq_funding(
@@ -538,7 +379,6 @@ pub(in crate::wallet) fn check_legacy_conflict<P: Parameters>(
     outpoint: &OutPoint,
     target: BlockHeight,
     retry: Option<TxId>,
-    own: Option<&LockOwner>,
 ) -> Result<(), SqliteClientError> {
     if wallet::common::has_competing_transparent_spend(
         params.activation_height(NetworkUpgrade::Nu7),
@@ -554,11 +394,7 @@ pub(in crate::wallet) fn check_legacy_conflict<P: Parameters>(
     let locked: bool = conn.prepare_cached("SELECT EXISTS (
         SELECT 1 FROM transparent_received_outputs u JOIN transactions t ON t.id_tx = u.transaction_id
         WHERE t.txid=?1 AND u.output_index=?2 AND u.lock_expiry_height>=?3
-          AND (?4 IS NULL OR u.lock_owner IS NOT ?4)
-    )")?.query_row(
-        params![outpoint.txid().as_ref(), outpoint.n(), u32::from(target), own.map(LockOwner::as_bytes)],
-        |row| row.get(0),
-    )?;
+    )")?.query_row(params![outpoint.txid().as_ref(), outpoint.n(), u32::from(target)], |row| row.get(0))?;
     if locked {
         return Err(wallet::transparent_ledger::refused(
             RefusalReason::CompetingSpend,

@@ -173,6 +173,19 @@ async fn restore_from_seed<C: BorrowMut<Connection>, CL, R>(
     }
 }
 
+fn assert_reservation_conflict(result: Result<uuid::Uuid, SqliteClientError>) {
+    use crate::error::{AuthorityRefusal, RefusalReason};
+    assert!(
+        matches!(
+            result,
+            Err(SqliteClientError::TransparentAuthorityUnavailable(
+                AuthorityRefusal::Refused(RefusalReason::CompetingSpend)
+            ))
+        ),
+        "expected an outpoint reservation conflict, got {result:?}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires a disposable activated Zakura Regtest and its ztreamer"]
 async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
@@ -225,19 +238,26 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         ChainState::empty((start - 1).into(), node.block(start - 1).header().hash()),
         None,
     );
-    let open = |file: &tempfile::NamedTempFile, birthday: &AccountBirthday| {
+    let open_db = |file: &tempfile::NamedTempFile| {
         let mut db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng())
             .unwrap()
             .with_transparent_ledger_mode(TransparentLedgerMode::Public);
         WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        db.update_chain_tip(node.height().into()).unwrap();
+        db
+    };
+    let restore = |file: &tempfile::NamedTempFile, birthday: &AccountBirthday| {
+        let mut db = open_db(file);
         let (account, _) = db
             .create_account("PQ transparent Regtest", &seed, birthday, None)
             .unwrap();
-        db.update_chain_tip(node.height().into()).unwrap();
         (db, account)
     };
     let file = tempfile::NamedTempFile::new().unwrap();
-    let (mut db, account) = open(&file, &birthday);
+    let mut db = open_db(&file);
+    let (account, _) = db
+        .create_account_from_new_seed("PQ transparent Regtest", &seed, &birthday, None)
+        .unwrap();
     db.provision_pq_transparent_keys(
         account,
         &mut signer,
@@ -366,7 +386,8 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             .unwrap();
             db.conn
                 .execute(
-                    "UPDATE pq_transparent_keys SET scanned_hash=NULL WHERE key_index=0",
+                    "UPDATE pq_transparent_keys
+                     SET scanned_start=NULL, scanned_height=NULL, scanned_hash=NULL WHERE key_index=0",
                     [],
                 )
                 .unwrap();
@@ -381,10 +402,42 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                     .unwrap(),
                 PqTransparentSync::Complete(_)
             ));
-            let cancelled = db
+            let indexed: bool = db
+                .conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM transparent_received_outputs u
+                  JOIN transactions t ON t.id_tx = u.transaction_id
+                  WHERE t.txid = ?1 AND u.output_index = ?2)",
+                    params![coinbase.txid().as_ref(), coin_index as u32],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                !indexed,
+                "the miner's legacy coin has no wallet discovery row"
+            );
+            let first = db
                 .reserve_pq_transparent_payment(account, &quote.pczt)
                 .unwrap();
-            assert!(db.cancel_pq_transparent_payment(cancelled).unwrap());
+            let other = payment::propose(
+                &network(),
+                target,
+                &inputs,
+                &Destination::PqTransparent(receivers[2]),
+                PaymentAmount::Exact(amount(paid)),
+                Some(&Change::Legacy {
+                    network: network().network_type(),
+                    address: legacy,
+                }),
+                &rule,
+            )
+            .unwrap();
+            assert_reservation_conflict(db.reserve_pq_transparent_payment(account, &other.pczt));
+            assert!(db.cancel_pq_transparent_payment(first).unwrap());
+            let second = db
+                .reserve_pq_transparent_payment(account, &other.pczt)
+                .unwrap();
+            assert!(db.cancel_pq_transparent_payment(second).unwrap());
             (
                 db.reserve_pq_transparent_payment(account, &quote.pczt)
                     .unwrap(),
@@ -561,6 +614,61 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         db.store_signed_pq_transparent_payment(id, &signed_bytes, funding)
             .unwrap();
         assert!(!db.cancel_pq_transparent_payment(id).unwrap());
+        if step == 1 {
+            let input = &quote.pczt.pq_transparent().inputs()[0];
+            let outpoint = params![input.prevout_txid().as_ref(), input.prevout_index()];
+            let has_receipt = |conn: &Connection| {
+                conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pq_transparent_receipts WHERE txid=?1 AND output_index=?2)",
+                outpoint, |row| row.get::<_, bool>(0),
+            ).unwrap()
+            };
+            let funded = node.height();
+            let funded_hash = node.rpc("getblockhash", json!([funded]));
+            assert!(has_receipt(&db.conn));
+
+            node.rpc("invalidateblock", json!([funded_hash]));
+            let parent = funded - 1;
+            assert_eq!(node.height(), parent);
+            db.truncate_to_chain_state(ChainState::empty(
+                parent.into(),
+                node.block(parent).header().hash(),
+            ))
+            .unwrap();
+            db.update_chain_tip(parent.into()).unwrap();
+            wait_for_index(&mut client, parent).await;
+            assert!(matches!(
+                db.sync_pq_transparent_account(&mut client, account)
+                    .await
+                    .unwrap(),
+                PqTransparentSync::Complete(_)
+            ));
+            assert!(
+                !has_receipt(&db.conn),
+                "discovery removed the orphaned funding receipt"
+            );
+
+            node.rpc("reconsiderblock", json!([funded_hash]));
+            assert_eq!(node.height(), funded);
+            db.update_chain_tip(funded.into()).unwrap();
+            wait_for_index(&mut client, funded).await;
+            assert!(matches!(
+                db.sync_pq_transparent_account(&mut client, account)
+                    .await
+                    .unwrap(),
+                PqTransparentSync::Complete(_)
+            ));
+            assert!(
+                has_receipt(&db.conn),
+                "discovery restored the same funding outpoint"
+            );
+            assert!(
+                db.spendable_pq_transparent_coins(account, target)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_reservation_conflict(db.reserve_pq_transparent_payment(account, &quote.pczt));
+        }
         let retry = db
             .pq_transparent_payment_for_broadcast(id, &mut client)
             .await
@@ -687,7 +795,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         2
     );
     let restored_file = tempfile::NamedTempFile::new().unwrap();
-    let (mut restored, account) = open(&restored_file, &birthday);
+    let (mut restored, account) = restore(&restored_file, &birthday);
     let balance = restore_from_seed(&mut restored, &mut client, account, &seed).await;
     assert_eq!(
         balance.value.into_u64(),
@@ -881,7 +989,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let tx = signed.finalize().unwrap().extract(funding).unwrap();
     node.mine(&mut client, &tx, raw, target).await;
     let file = tempfile::NamedTempFile::new().unwrap();
-    let (mut recovered, account) = open(&file, &birthday);
+    let (mut recovered, account) = restore(&file, &birthday);
     let balance = restore_from_seed(&mut recovered, &mut client, account, &seed).await;
     assert_eq!(balance.value, (before.value + max).unwrap());
     let late_receipt: (u32,u64) = recovered.conn.query_row(
@@ -897,7 +1005,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         None,
     );
     let late_file = tempfile::NamedTempFile::new().unwrap();
-    let (mut late_wallet, late_account) = open(&late_file, &later);
+    let (mut late_wallet, late_account) = restore(&late_file, &later);
     let empty = restore_from_seed(&mut late_wallet, &mut client, late_account, &seed).await;
     assert_eq!(empty.value, Zatoshis::ZERO);
     let id = wallet::get_account_ref(&late_wallet.conn, late_account)

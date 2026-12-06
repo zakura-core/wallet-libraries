@@ -68,14 +68,9 @@ fn ordinary_transparent_writes_respect_a_pq_payment_reservation() {
     )
     .unwrap();
     conn.execute(
-        "UPDATE transparent_received_outputs SET lock_expiry_height=?3, lock_owner=?4
-        WHERE output_index=?2 AND transaction_id=(SELECT id_tx FROM transactions WHERE txid=?1)",
-        rusqlite::params![
-            outpoint.txid().as_ref(),
-            outpoint.n(),
-            u32::from(target),
-            crate::wallet::pq_transparent::proposals::lock_owner(id).as_bytes()
-        ],
+        "INSERT INTO transparent_outpoint_reservations (txid,output_index,proposal_id)
+         VALUES (?1,?2,?3)",
+        rusqlite::params![outpoint.txid().as_ref(), outpoint.n(), id],
     )
     .unwrap();
     let output = OutputRef::new(*outpoint.txid(), PoolType::TRANSPARENT, outpoint.n());
@@ -132,7 +127,6 @@ fn ordinary_transparent_writes_respect_a_pq_payment_reservation() {
             &outpoint,
             target.into(),
             None,
-            None
         )
         .is_err()
     );
@@ -145,7 +139,6 @@ fn ordinary_transparent_writes_respect_a_pq_payment_reservation() {
         st.network(),
         &outpoint,
         target.into(),
-        None,
         None,
     )
     .unwrap();
@@ -168,7 +161,6 @@ fn ordinary_transparent_writes_respect_a_pq_payment_reservation() {
             &outpoint,
             target.into(),
             None,
-            None
         )
         .is_err()
     );
