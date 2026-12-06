@@ -27,7 +27,10 @@ use zcash_client_backend::{
 use zcash_primitives::transaction::{Transaction, fees::zip317::FeeRule};
 use zcash_protocol::{
     PoolType,
-    consensus::{BlockHeight, NetworkUpgrade, Parameters},
+    consensus::{
+        BlockHeight, NU8_GLOBAL_SHIELDED_BUDGET, NU8_ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT,
+        NetworkUpgrade, Parameters,
+    },
 };
 
 use super::{active_target, checked_discovery, invalid, proposals};
@@ -36,13 +39,13 @@ use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
 impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, R> {
     /// Pays a post-quantum address from the account's spendable Ironwood notes, largest
     /// first, at the supplied indexed tip. Change goes to the account's internal Ironwood
-    /// address.
+    /// address. Send-max spends the largest notes that fit in one payment. An exact
+    /// amount that needs more notes fails without reserving any of them.
     ///
     /// The notes are locked to this payment until it is cancelled, expires, or is handed
     /// off for broadcast, so no other payment selects them meanwhile. The returned
     /// proving request contains the full viewing key. Share it only with a trusted prover.
-    /// Notes received at a
-    /// one-time address are left for the ordinary wallet, which holds their keys.
+    /// Notes received at a one-time address are left for the ordinary wallet, which holds their keys.
     pub fn propose_ironwood_payment(
         &mut self,
         account: AccountUuid,
@@ -87,9 +90,20 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
             };
             let (quote, used) = match amount {
                 // Add notes largest first until they pay the amount and the fee.
-                PaymentAmount::Exact(_) => {
+                PaymentAmount::Exact(amount) => {
                     let mut found = None;
-                    for count in 1..=coins.len() {
+                    // Avoid rebuilding every shorter prefix when the notes alone
+                    // cannot cover the amount, even before fees.
+                    let mut available = 0u64;
+                    for (index, coin) in coins.iter().enumerate() {
+                        let SelectedCoin::Ironwood { note, .. } = coin else {
+                            return Err(invalid("expected an Ironwood note"));
+                        };
+                        available = available.saturating_add(note.value().inner());
+                        if available < amount.into_u64() {
+                            continue;
+                        }
+                        let count = index + 1;
                         match quote(&coins[..count]) {
                             Ok(quote) => {
                                 found = Some((quote, count));
@@ -176,6 +190,9 @@ fn spendable_notes<P: Parameters>(
     )?;
     notes.retain(|note| note.one_time_key_id().is_none());
     notes.sort_by_key(|note| std::cmp::Reverse(note.note().value().inner()));
+    // This NU8 payment has no other shielded bundle. Ironwood change can share
+    // an action with a spend, so each selected note costs one action at the limit.
+    notes.truncate(NU8_ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT.min(NU8_GLOBAL_SHIELDED_BUDGET));
     // Witness at the anchor that note selection used: the newest checkpoint at the
     // confirmation depth, which may lie below it while scanning catches up.
     let Some(anchor_height) = wallet::get_anchor_height(conn, target, confirmations.trusted())?
