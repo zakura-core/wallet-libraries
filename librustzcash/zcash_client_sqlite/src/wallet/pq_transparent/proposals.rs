@@ -231,6 +231,13 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
     /// Cancels an unsigned payment and releases its transparent outpoints and Ironwood notes.
     /// A signed payment keeps its inputs reserved through the rewind window.
+    ///
+    /// The wallet counts a payment as signed only once
+    /// [`Self::store_signed_pq_transparent_payment`] has stored the signer's reply. Cancel a
+    /// payment only if its signing request was never signed or the signed reply was discarded:
+    /// a reply kept outside the wallet stays valid until the payment's expiry height, and if it
+    /// were broadcast it would spend coins and pay a change key that cancelling made available
+    /// to other payments and receive addresses.
     pub fn cancel_pq_transparent_payment(&mut self, id: Uuid) -> Result<bool, SqliteClientError> {
         self.transactionally(|db| {
             let cancelled = wallet::transparent_reservations::cancel_unsigned(db.conn.0, id)?;
@@ -398,6 +405,7 @@ pub(super) fn reserve<P: Parameters>(
     }
     wallet::transparent_reservations::release_expired(conn, target)?;
     check_funding(conn, params, account, target, checked, None)?;
+    super::change::require_unshared_fresh_keys(conn, params, account, target, checked)?;
     let id = Uuid::new_v4();
     conn.execute(
         "INSERT INTO pq_transparent_proposals (id,account_id,expiry_height,envelope) VALUES (?1,?2,?3,?4)",

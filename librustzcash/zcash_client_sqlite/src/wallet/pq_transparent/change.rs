@@ -76,6 +76,34 @@ pub(super) fn held_indices<P: Parameters>(
     Ok(held)
 }
 
+/// Refuses a payment that pays a key of the account that was never issued and that another
+/// saved payment already holds. The wallet's own selection never picks such a key for
+/// change, so this stops a request a caller built from sharing one: if both payments were
+/// mined, the same fresh key would be paid twice.
+pub(super) fn require_unshared_fresh_keys<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    account: i64,
+    target: BlockHeight,
+    payment: &Pczt,
+) -> Result<(), SqliteClientError> {
+    let own = own_outputs(conn, account, payment)?;
+    if own.is_empty() {
+        return Ok(());
+    }
+    let issued_end = load_pool(conn, account, params.network_type())?
+        .issued_end()
+        .index();
+    let held = held_indices(conn, params, account, target)?;
+    if own
+        .iter()
+        .any(|index| *index >= issued_end && held.contains(index))
+    {
+        return Err(PqTransparentWalletError::OutputKeyHeld.into());
+    }
+    Ok(())
+}
+
 /// What issuance reports when no index is free at `target`: discovery is out of date, saved
 /// payments hold the only unpaid indices left, or a received payment must settle first.
 pub(super) fn blocked_issuance<P: Parameters>(
@@ -521,6 +549,51 @@ mod tests {
         }
         wallet.sign_and_store(id, &payment);
         assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(7)));
+    }
+
+    #[test]
+    fn two_saved_payments_cannot_pay_the_same_unissued_key() {
+        let mut wallet = Wallet::with_coins(&[4_000_000, 4_000_000]);
+        let recipient = Destination::PqTransparent(wallet.receiver(5));
+        let amount = || PaymentAmount::Exact(Zatoshis::const_from_u64(1_000_000));
+        let (first, _) = wallet.propose(&recipient, amount());
+
+        // The second payment would spend the other coin, so only the shared key refuses it.
+        let tip = wallet.tip();
+        let refused = wallet.db.propose_pq_transparent_spend(
+            wallet.account,
+            &tip,
+            vec![],
+            &recipient,
+            amount(),
+            &FeeRule::standard(),
+        );
+        assert!(matches!(
+            refused,
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::OutputKeyHeld
+            ))
+        ));
+        assert_eq!(wallet.saved_payments(), 1);
+
+        // Cancelling the first payment frees the key for another one.
+        assert!(wallet.db.cancel_pq_transparent_payment(first).unwrap());
+        wallet.propose(&recipient, amount());
+        assert_eq!(wallet.saved_payments(), 1);
+    }
+
+    #[test]
+    fn saved_payments_may_pay_the_same_issued_key() {
+        let mut wallet = Wallet::with_coins(&[4_000_000, 4_000_000]);
+        let IssuedReceiver::Fresh(_) = wallet.issue() else {
+            panic!("the first receive address is fresh");
+        };
+        // Key 1 was just issued as a receive address, so any number of payments may pay it.
+        let recipient = Destination::PqTransparent(wallet.receiver(1));
+        let amount = || PaymentAmount::Exact(Zatoshis::const_from_u64(1_000_000));
+        wallet.propose(&recipient, amount());
+        wallet.propose(&recipient, amount());
+        assert_eq!(wallet.saved_payments(), 2);
     }
 
     #[test]

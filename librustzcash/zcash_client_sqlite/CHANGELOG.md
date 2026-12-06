@@ -51,6 +51,9 @@ and this library adheres to Rust's notion of
   the wallet refused a PQ transparent operation, such as insufficient funds, incomplete
   discovery, no fresh change key, an expiry outside the allowed range, an input that is
   spent or immature, a failed index request or a signer whose keys do not match.
+  `PqTransparentWalletError::OutputKeyHeld` refuses a payment that pays a key of the
+  account that was never issued and that another saved payment already pays, so a request
+  a caller built cannot share a fresh key with another saved payment.
 - `wallet::pq_transparent::PqTransparentBalance::{spendable_value, locked_value,
   value_pending_spendability}` and `PqTransparentBalance::total`. A stored balance whose
   parts add up to more than the money supply is reported as corrupted data.

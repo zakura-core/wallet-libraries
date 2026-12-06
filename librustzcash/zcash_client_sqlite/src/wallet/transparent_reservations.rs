@@ -89,6 +89,11 @@ fn delete_payments(
 }
 
 /// Deletes every saved payment of a deleted account, signed or not, with its reservations.
+///
+/// A saved payment belongs to one account, so none can outlive it, and its reservations go
+/// with it, as they did when the deletion cascaded. That includes a legacy coin of another
+/// account that the caller chose as an input. If the deleted account's signed payment is still
+/// mined, a later spend of that coin conflicts with it and the chain accepts one of the two.
 pub(super) fn delete_account_payments(
     conn: &Connection,
     account_uuid: &[u8],

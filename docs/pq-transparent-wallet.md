@@ -132,6 +132,21 @@ payments hold the only unpaid keys left, issuance reports that
 Deleting a saved payment, whether by cancellation, expiry, `clear_locked_outputs`,
 account deletion or the repair migration, also releases the Ironwood notes it locked.
 
+Two limits follow from what the wallet can know:
+
+- A payment counts as signed only once the signer's reply is stored. An app must cancel a
+  payment only if its request was never signed or the reply was discarded. A reply kept
+  outside the wallet stays valid until the payment's expiry height, and cancelling has
+  already made its coins and its change key available to other payments and addresses.
+- Deleting an account deletes its saved payments, signed ones included, and releases
+  everything they held. If a caller funded such a payment with a legacy coin of another
+  account, that coin becomes selectable again while the signed payment may still be mined;
+  a later spend of it then conflicts, and the chain accepts one of the two.
+
+Two saved payments never pay the same key of the account unless the key was already issued:
+a request that would share an unissued key with another saved payment is refused
+(`PqTransparentWalletError::OutputKeyHeld`).
+
 The balance (`PqTransparentBalance`) splits the account's unspent coins into spendable
 value (what a payment at the next block can select), locked value (coins a saved payment
 holds) and value pending spendability (coinbase coins that are not yet mature). It is
