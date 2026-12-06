@@ -15,7 +15,7 @@ use zcash_primitives::transaction::{
     v7::PqTxOut,
 };
 use zcash_protocol::{
-    consensus::{BlockHeight, Parameters},
+    consensus::{BlockHeight, NetworkType, Parameters},
     value::Zatoshis,
 };
 
@@ -52,14 +52,20 @@ impl SelectedCoin {
 /// A single receiver already selected for this transparent payment.
 #[derive(Clone, Debug)]
 pub enum Destination {
-    Legacy(TransparentAddress),
+    Legacy {
+        network: NetworkType,
+        address: TransparentAddress,
+    },
     Bonsai(BonsaiReceiver),
 }
 
 /// Wallet-owned change. A signer must rederive the supplied Bonsai origin and verify
 /// the output commitment before displaying it as change.
 pub enum Change {
-    Legacy(TransparentAddress),
+    Legacy {
+        network: NetworkType,
+        address: TransparentAddress,
+    },
     Bonsai {
         receiver: BonsaiReceiver,
         origin: KeyOrigin,
@@ -69,7 +75,10 @@ pub enum Change {
 impl Change {
     fn destination(&self) -> Destination {
         match self {
-            Self::Legacy(address) => Destination::Legacy(*address),
+            Self::Legacy { network, address } => Destination::Legacy {
+                network: *network,
+                address: *address,
+            },
             Self::Bonsai { receiver, .. } => Destination::Bonsai(*receiver),
         }
     }
@@ -119,7 +128,10 @@ impl Destination {
         use zcash_keys::address::Address;
         check_activation(params, target).map_err(|_| PaymentError::Inactive)?;
         match Address::decode(params, encoded).ok_or(PaymentError::InvalidOutput)? {
-            Address::Transparent(address) => Ok(Some(Self::Legacy(address))),
+            Address::Transparent(address) => Ok(Some(Self::Legacy {
+                network: params.network_type(),
+                address,
+            })),
             Address::Unified(address) => {
                 if super::has_payable_shielded_receiver(&address) {
                     return Ok(None);
@@ -136,11 +148,21 @@ impl Destination {
                 address
                     .transparent()
                     .copied()
-                    .map(Self::Legacy)
+                    .map(|address| Self::Legacy {
+                        network: params.network_type(),
+                        address,
+                    })
                     .map(Some)
                     .ok_or(PaymentError::InvalidOutput)
             }
             _ => Ok(None),
+        }
+    }
+
+    fn network(&self) -> NetworkType {
+        match self {
+            Self::Legacy { network, .. } => *network,
+            Self::Bonsai(receiver) => receiver.network,
         }
     }
 
@@ -150,8 +172,8 @@ impl Destination {
         value: Zatoshis,
     ) -> Result<(), PaymentError> {
         match self {
-            Self::Legacy(addr) => b
-                .add_transparent_output(addr, value)
+            Self::Legacy { address, .. } => b
+                .add_transparent_output(address, value)
                 .map_err(|_| PaymentError::InvalidOutput),
             Self::Bonsai(receiver) => b
                 .add_transparent_pq_output::<Infallible>(
@@ -177,8 +199,8 @@ pub fn propose<P: Parameters + Clone>(
     rule: &FeeRule,
 ) -> Result<QuotedPayment, PaymentError> {
     check_activation(params, target).map_err(|_| PaymentError::Inactive)?;
-    if matches!(recipient, Destination::Bonsai(r) if r.network != params.network_type())
-        || matches!(change, Some(Change::Bonsai { receiver, .. }) if receiver.network != params.network_type())
+    if recipient.network() != params.network_type()
+        || change.is_some_and(|to| to.destination().network() != params.network_type())
     {
         return Err(PaymentError::InvalidOutput);
     }
@@ -360,6 +382,59 @@ mod tests {
                 matches!(destination, Some(Destination::Bonsai(r)) if r.commitment() == &[7; 32])
             );
         }
+    }
+
+    #[test]
+    fn legacy_recipient_and_change_keep_the_network_used_to_decode_them() {
+        use zcash_keys::address::Address;
+        use zcash_protocol::consensus::NetworkUpgrade;
+
+        #[derive(Clone)]
+        struct ActivatedMainnet;
+        impl Parameters for ActivatedMainnet {
+            fn network_type(&self) -> NetworkType {
+                NetworkType::Main
+            }
+            fn activation_height(&self, _: NetworkUpgrade) -> Option<BlockHeight> {
+                Some(1.into())
+            }
+        }
+
+        let net = activated_network();
+        let raw = TransparentAddress::PublicKeyHash([3; 20]);
+        let encoded = Address::Transparent(raw).encode(&ActivatedMainnet);
+        let main = Destination::from_payment_address(&ActivatedMainnet, 2.into(), &encoded)
+            .unwrap()
+            .unwrap();
+        let local =
+            Destination::Bonsai(BonsaiReceiver::from_commitment(net.network_type(), [1; 32]));
+        let change = Change::Legacy {
+            network: NetworkType::Main,
+            address: raw,
+        };
+        let quote = |recipient, change| {
+            propose(
+                &net,
+                2.into(),
+                &[],
+                recipient,
+                PaymentAmount::Max,
+                change,
+                &FeeRule::standard(),
+            )
+        };
+        assert!(matches!(
+            quote(&main, None),
+            Err(PaymentError::InvalidOutput)
+        ));
+        assert!(matches!(
+            quote(&local, Some(&change)),
+            Err(PaymentError::InvalidOutput)
+        ));
+        assert!(matches!(
+            quote(&local, None),
+            Err(PaymentError::InsufficientFunds)
+        ));
     }
 
     #[test]
