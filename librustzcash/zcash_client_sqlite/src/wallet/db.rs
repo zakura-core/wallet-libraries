@@ -2321,6 +2321,10 @@ pub(super) const TABLE_PQ_TRANSPARENT_PROPOSALS: &str = "CREATE TABLE pq_transpa
     signed_tx BLOB
 )";
 
+pub(super) const INDEX_TRANSPARENT_OUTPOINT_RESERVATIONS_PROPOSAL: &str =
+    "CREATE INDEX idx_transparent_outpoint_reservations_proposal
+    ON transparent_outpoint_reservations (proposal_id)";
+
 pub(super) const TABLE_TRANSPARENT_OUTPOINT_RESERVATIONS: &str =
     "CREATE TABLE transparent_outpoint_reservations (
     txid BLOB NOT NULL CHECK(length(txid) = 32),
