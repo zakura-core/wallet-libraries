@@ -151,28 +151,25 @@ async fn restore_from_seed<C: BorrowMut<Connection>, CL, R>(
     client: &mut CompactTxStreamerClient<Channel>,
     account: AccountUuid,
     seed: &SecretVec<u8>,
-) -> BonsaiBalance {
+) -> PqTransparentBalance {
     let mut signer = {
         let target = active_target(wallet.conn.borrow_mut(), &wallet.params).unwrap();
         SeedPqSigner::new(seed, wallet.params(), target).unwrap()
     };
     loop {
-        match wallet.sync_bonsai_account(client, account).await.unwrap() {
-            BonsaiSync::Provision(range) => {
-                let batch = signer
-                    .keygen_public(zip32::AccountId::ZERO, PqKeyPolicy::first_slice(), range)
-                    .unwrap();
-                wallet.provision_bonsai_keys(account, &batch).unwrap();
+        match wallet.sync_pq_transparent_account(client, account).await.unwrap() {
+            PqTransparentSync::Provision(range) => {
+                wallet.provision_pq_transparent_keys(account, &mut signer, range).unwrap();
             }
-            BonsaiSync::Complete(balance) => return balance,
+            PqTransparentSync::Complete(balance) => return balance,
         }
     }
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable activated Zakura Regtest and its ztreamer"]
-async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
-    let node = Node(port("BONSAI_REGTEST_RPC_PORT"));
+async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
+    let node = Node(port("PQ_TRANSPARENT_REGTEST_RPC_PORT"));
     assert_eq!(node.rpc("getblockhash", json!([0])), GENESIS);
     let info = node.rpc("getblockchaininfo", json!([]));
     let nu8 = format!(
@@ -185,7 +182,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
     );
     let channel = Endpoint::new(format!(
         "http://127.0.0.1:{}",
-        port("BONSAI_REGTEST_GRPC_PORT")
+        port("PQ_TRANSPARENT_REGTEST_GRPC_PORT")
     ))
     .unwrap()
     .timeout(Duration::from_secs(15))
@@ -218,32 +215,32 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
         ChainState::empty((start - 1).into(), node.block(start - 1).header().hash()),
         None,
     );
-    let open = |file: &tempfile::NamedTempFile| {
+    let open = |file: &tempfile::NamedTempFile, birthday: &AccountBirthday| {
         let mut db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng()).unwrap();
         WalletMigrator::new().init_or_migrate(&mut db).unwrap();
         let (account, _) = db
-            .create_account("Bonsai Regtest", &seed, &birthday, None)
+            .create_account("PQ transparent Regtest", &seed, birthday, None)
             .unwrap();
         db.update_chain_tip(node.height().into()).unwrap();
         (db, account)
     };
     let file = tempfile::NamedTempFile::new().unwrap();
-    let (mut db, account) = open(&file);
-    db.provision_bonsai_keys(account, &keys).unwrap();
+    let (mut db, account) = open(&file, &birthday);
+    db.provision_pq_transparent_keys(account, &mut signer, PqKeyIndex::ZERO..PqKeyIndex::new(PQ_KEY_WINDOW).unwrap()).unwrap();
     let receivers: Vec<_> = keys
         .iter()
         .map(|key| {
-            BonsaiReceiver::from_provisioned_key(&network(), key, (start + 1).into()).unwrap()
+            PqTransparentReceiver::from_provisioned_key(&network(), key, (start + 1).into()).unwrap()
         })
         .collect();
     for receiver in &receivers[..2] {
         assert_eq!(
-            db.issue_bonsai_receiver(account).unwrap(),
+            db.issue_pq_transparent_receiver(account).unwrap(),
             IssuedReceiver::Fresh(receiver.address())
         );
     }
-    let BonsaiSync::Complete(initial_balance) =
-        db.sync_bonsai_account(&mut client, account).await.unwrap()
+    let PqTransparentSync::Complete(initial_balance) =
+        db.sync_pq_transparent_account(&mut client, account).await.unwrap()
     else {
         panic!("all ten keys were provisioned")
     };
@@ -291,7 +288,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             2 => Some((&transactions[0], 0)),
             _ => None,
         };
-        use zcash_client_backend::bonsai::payment::{
+        use zcash_client_backend::pq_transparent::payment::{
             self, Change, Destination, PaymentAmount, SelectedCoin,
         };
         let mut inputs = vec![];
@@ -305,17 +302,17 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
         let pq =
             Destination::from_payment_address(&network(), target, &receivers[step + 1].address())
                 .unwrap()
-                .expect("single Bonsai receiver");
-        let p2pkh = Destination::Legacy(legacy);
+                .expect("single PQ transparent receiver");
+        let p2pkh = Destination::Legacy { network: network().network_type(), address: legacy };
         let (to, paid) = if step == 0 {
             (&pq, 4_000_000)
         } else {
             (&p2pkh, 100_000)
         };
         let (id, quote) = if step == 0 {
-            // A wallet with no Bonsai receipts can fund a Bonsai payment from legacy coins.
+            // A wallet with no PQ transparent receipts can fund a PQ transparent payment from legacy coins.
             let (legacy_only, max) = db
-                .propose_bonsai_spend(
+                .propose_pq_transparent_spend(
                     account,
                     &initial_balance.tip,
                     vec![SelectedCoin::Legacy {
@@ -330,21 +327,21 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
                 .unwrap();
             assert!(max.pczt.pq_transparent().inputs().is_empty());
             assert_eq!(max.change_value, Zatoshis::ZERO);
-            assert!(db.cancel_bonsai_payment(legacy_only).unwrap());
+            assert!(db.cancel_pq_transparent_payment(legacy_only).unwrap());
             let quote = payment::propose(
                 &network(),
                 target,
                 &inputs,
                 to,
                 PaymentAmount::Exact(amount(paid)),
-                Some(&Change::Legacy(legacy)),
+                Some(&Change::Legacy { network: network().network_type(), address: legacy }),
                 &rule,
             )
             .unwrap();
-            let cancelled = db.reserve_bonsai_payment(account, &quote.pczt).unwrap();
-            assert!(db.cancel_bonsai_payment(cancelled).unwrap());
+            let cancelled = db.reserve_pq_transparent_payment(account, &quote.pczt).unwrap();
+            assert!(db.cancel_pq_transparent_payment(cancelled).unwrap());
             (
-                db.reserve_bonsai_payment(account, &quote.pczt).unwrap(),
+                db.reserve_pq_transparent_payment(account, &quote.pczt).unwrap(),
                 quote,
             )
         } else {
@@ -357,7 +354,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
                 let mut other_chain = tip.clone();
                 other_chain.hash[0] ^= 1;
                 assert!(
-                    db.propose_bonsai_spend(
+                    db.propose_pq_transparent_spend(
                         account,
                         &other_chain,
                         vec![],
@@ -368,17 +365,17 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
                     .is_err()
                 );
                 let (max_id, max) = db
-                    .propose_bonsai_spend(account, &tip, vec![], to, PaymentAmount::Max, &rule)
+                    .propose_pq_transparent_spend(account, &tip, vec![], to, PaymentAmount::Max, &rule)
                     .unwrap();
                 assert_eq!(max.recipient_value, amount(4_000_000 - 53 * marginal));
                 assert_eq!(max.change_value, Zatoshis::ZERO);
                 assert!(
-                    db.propose_bonsai_spend(account, &tip, vec![], to, PaymentAmount::Max, &rule)
+                    db.propose_pq_transparent_spend(account, &tip, vec![], to, PaymentAmount::Max, &rule)
                         .is_err()
                 );
-                assert!(db.cancel_bonsai_payment(max_id).unwrap());
+                assert!(db.cancel_pq_transparent_payment(max_id).unwrap());
             }
-            db.propose_bonsai_spend(
+            db.propose_pq_transparent_spend(
                 account,
                 &tip,
                 inputs,
@@ -398,7 +395,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             quote.change_value
         }
         .into_u64();
-        assert!(db.reserve_bonsai_payment(account, &quote.pczt).is_err());
+        assert!(db.reserve_pq_transparent_payment(account, &quote.pczt).is_err());
         let envelope = quote.pczt.serialize();
         let decode = || Pczt::parse(&envelope, &network(), target).unwrap();
         let mut signed = decode();
@@ -409,9 +406,9 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             transactions.as_slice()
         };
         // The firmware host adapter only accepts the public disposable test seed.
-        let device = std::env::var_os("BONSAI_REGTEST_KEYSTONE_TEST_SIGNER").filter(|_| step == 1);
+        let device = std::env::var_os("PQ_TRANSPARENT_REGTEST_KEYSTONE_TEST_SIGNER").filter(|_| step == 1);
         let scratch = tempfile::tempdir().unwrap();
-        let export = std::env::var_os("BONSAI_REGTEST_VECTOR_DIR").map(std::path::PathBuf::from);
+        let export = std::env::var_os("PQ_TRANSPARENT_REGTEST_VECTOR_DIR").map(std::path::PathBuf::from);
         if step == 1 && (device.is_some() || export.is_some()) {
             let dir = export.as_deref().unwrap_or(scratch.path());
             let mut raw = vec![];
@@ -457,7 +454,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
                 output.key_origin().expect("exported change origin"),
             );
             let change_receiver =
-                BonsaiReceiver::from_provisioned_key(&network(), &change, target).unwrap();
+                PqTransparentReceiver::from_provisioned_key(&network(), &change, target).unwrap();
             assert_eq!(change_receiver.commitment(), output.txout().commitment());
             let owned: Vec<_> = signed
                 .pq_transparent()
@@ -488,19 +485,19 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             }
         }
         assert!(
-            db.store_signed_bonsai_payment(id, &envelope, funding)
+            db.store_signed_pq_transparent_payment(id, &envelope, funding)
                 .is_err()
         );
         let signed_bytes = signed.serialize();
         assert!(
-            db.store_signed_bonsai_payment(id, &signed_bytes, &[])
+            db.store_signed_pq_transparent_payment(id, &signed_bytes, &[])
                 .is_err()
         );
-        db.store_signed_bonsai_payment(id, &signed_bytes, funding)
+        db.store_signed_pq_transparent_payment(id, &signed_bytes, funding)
             .unwrap();
-        assert!(!db.cancel_bonsai_payment(id).unwrap());
+        assert!(!db.cancel_pq_transparent_payment(id).unwrap());
         let retry = db
-            .bonsai_payment_for_broadcast(id, &mut client)
+            .pq_transparent_payment_for_broadcast(id, &mut client)
             .await
             .unwrap();
         drop(db);
@@ -512,28 +509,28 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             .into_inner();
         db.conn
             .execute(
-                "UPDATE bonsai_keys SET scanned_hash=zeroblob(32) WHERE key_index=0",
+                "UPDATE pq_transparent_keys SET scanned_hash=zeroblob(32) WHERE key_index=0",
                 [],
             )
             .unwrap();
         assert!(
-            db.bonsai_payment_for_broadcast(id, &mut client)
+            db.pq_transparent_payment_for_broadcast(id, &mut client)
                 .await
                 .is_err()
         );
-        db.sync_bonsai_account(&mut client, account).await.unwrap();
+        db.sync_pq_transparent_account(&mut client, account).await.unwrap();
         if step > 0 {
             let input = &quote.pczt.pq_transparent().inputs()[0];
             let outpoint = params![input.prevout_txid().as_ref(), input.prevout_index()];
-            assert_eq!(db.conn.execute("UPDATE bonsai_receipts SET spent_by=zeroblob(32) WHERE txid=?1 AND output_index=?2", outpoint).unwrap(),1);
+            assert_eq!(db.conn.execute("UPDATE pq_transparent_receipts SET spent_by=zeroblob(32) WHERE txid=?1 AND output_index=?2", outpoint).unwrap(),1);
             assert!(
-                db.bonsai_payment_for_broadcast(id, &mut client)
+                db.pq_transparent_payment_for_broadcast(id, &mut client)
                     .await
                     .is_err()
             );
             db.conn
                 .execute(
-                    "UPDATE bonsai_receipts SET spent_by=NULL WHERE txid=?1 AND output_index=?2",
+                    "UPDATE pq_transparent_receipts SET spent_by=NULL WHERE txid=?1 AND output_index=?2",
                     outpoint,
                 )
                 .unwrap();
@@ -546,12 +543,12 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             WalletDb::for_path(file.path(), later, test_clock(), test_rng()).unwrap();
         assert!(
             inactive
-                .bonsai_payment_for_broadcast(id, &mut client)
+                .pq_transparent_payment_for_broadcast(id, &mut client)
                 .await
                 .is_err()
         );
         let recovered = db
-            .bonsai_payment_for_broadcast(id, &mut client)
+            .pq_transparent_payment_for_broadcast(id, &mut client)
             .await
             .unwrap();
         assert_eq!(retry, recovered);
@@ -562,17 +559,17 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             .unwrap()
             .extract(funding)
             .unwrap();
-        eprintln!("pay {paid} fee {} Bonsai output {change}", fee.into_u64());
+        eprintln!("pay {paid} fee {} PQ transparent output {change}", fee.into_u64());
         node.mine(&mut client, &tx, recovered, target).await;
         db.update_chain_tip(target).unwrap();
-        let BonsaiSync::Complete(balance) =
-            db.sync_bonsai_account(&mut client, account).await.unwrap()
+        let PqTransparentSync::Complete(balance) =
+            db.sync_pq_transparent_account(&mut client, account).await.unwrap()
         else {
             panic!("already provisioned")
         };
         assert_eq!(balance.value, amount(change));
         assert_eq!(
-            db.bonsai_payment_for_broadcast(id, &mut client)
+            db.pq_transparent_payment_for_broadcast(id, &mut client)
                 .await
                 .unwrap(),
             retry
@@ -615,7 +612,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
         2
     );
     let restored_file = tempfile::NamedTempFile::new().unwrap();
-    let (mut restored, account) = open(&restored_file);
+    let (mut restored, account) = open(&restored_file, &birthday);
     let balance = restore_from_seed(&mut restored, &mut client, account, &seed).await;
     assert_eq!(
         balance.value.into_u64(),
@@ -628,7 +625,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
     for wallet in [&db, &restored] {
         let mut query = wallet
             .conn
-            .prepare("SELECT txid, output_index, value_zat, spent_by FROM bonsai_receipts")
+            .prepare("SELECT txid, output_index, value_zat, spent_by FROM pq_transparent_receipts")
             .unwrap();
         let rows = query
             .query_map([], |r| Ok(((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?))))
@@ -640,7 +637,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
             wallet
                 .conn
                 .query_row(
-                    "SELECT count(DISTINCT txid) FROM bonsai_transactions",
+                    "SELECT count(DISTINCT txid) FROM pq_transparent_transactions",
                     [],
                     |r| r.get::<_, u32>(0)
                 )
@@ -663,8 +660,8 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
         .unwrap();
     restored.update_chain_tip((last_height - 1).into()).unwrap();
     wait_for_index(&mut client, previous_height).await;
-    let BonsaiSync::Complete(balance) = restored
-        .sync_bonsai_account(&mut client, account)
+    let PqTransparentSync::Complete(balance) = restored
+        .sync_pq_transparent_account(&mut client, account)
         .await
         .unwrap()
     else {
@@ -674,7 +671,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
     let disconnected: u32 = restored
         .conn
         .query_row(
-            "SELECT COUNT(*) FROM bonsai_transactions WHERE txid=?1",
+            "SELECT COUNT(*) FROM pq_transparent_transactions WHERE txid=?1",
             [transactions[2].txid().as_ref()],
             |row| row.get(0),
         )
@@ -693,18 +690,18 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
     restored.update_chain_tip(before_final.into()).unwrap();
     assert!(matches!(
         restored
-            .sync_bonsai_account(&mut client, account)
+            .sync_pq_transparent_account(&mut client, account)
             .await
             .unwrap(),
-        BonsaiSync::Complete(_)
+        PqTransparentSync::Complete(_)
     ));
-    assert_eq!(restored.bonsai_refill_range(account).unwrap(), None);
+    assert_eq!(restored.pq_transparent_refill_range(account).unwrap(), None);
     node.rpc("generate", json!([1]));
     let finalized = before_final + 1;
     wait_for_index(&mut client, finalized).await;
     restored.update_chain_tip(finalized.into()).unwrap();
-    let BonsaiSync::Provision(range) = restored
-        .sync_bonsai_account(&mut client, account)
+    let PqTransparentSync::Provision(range) = restored
+        .sync_pq_transparent_account(&mut client, account)
         .await
         .unwrap()
     else {
@@ -716,33 +713,33 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
     );
     let extension = SeedPqSigner::new(&seed, &network(), finalized.into())
         .unwrap()
-        .keygen_public(zip32::AccountId::ZERO, policy, range)
+        .keygen_public(zip32::AccountId::ZERO, policy, range.clone())
         .unwrap();
-    restored.provision_bonsai_keys(account, &extension).unwrap();
-    let BonsaiSync::Complete(before) = restored
-        .sync_bonsai_account(&mut client, account)
+    restored.provision_pq_transparent_keys(account, &mut signer, range).unwrap();
+    let PqTransparentSync::Complete(before) = restored
+        .sync_pq_transparent_account(&mut client, account)
         .await
         .unwrap()
     else {
         panic!("requested keys have been provisioned")
     };
     let target = BlockHeight::from_u32(finalized + 1);
-    let late = BonsaiReceiver::from_provisioned_key(&network(), &extension[0], target).unwrap();
+    let late = PqTransparentReceiver::from_provisioned_key(&network(), &extension[0], target).unwrap();
     for expected in receivers.iter().skip(4).chain(std::iter::once(&late)) {
-        let issued = restored.issue_bonsai_receiver(account).unwrap();
+        let issued = restored.issue_pq_transparent_receiver(account).unwrap();
         assert_eq!(issued, IssuedReceiver::Fresh(expected.address()));
     }
 
     // Fund the first key beyond the initial ten using the ordinary public selector
     // with a legacy input. It exactly pays the new receiver and needs no change.
-    use zcash_client_backend::bonsai::payment::{self, Destination, PaymentAmount, SelectedCoin};
+    use zcash_client_backend::pq_transparent::payment::{self, Destination, PaymentAmount, SelectedCoin};
     let funding = &transactions[1];
     let legacy_coin = SelectedCoin::Legacy {
         public_key: pk,
         outpoint: OutPoint::new(*funding.txid().as_ref(), 0),
         coin: funding.transparent_bundle().unwrap().vout[0].clone(),
     };
-    let to = Destination::Bonsai(late);
+    let to = Destination::PqTransparent(late);
     let max = payment::propose(
         &network(),
         target,
@@ -755,7 +752,7 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
     .unwrap()
     .recipient_value;
     let (id, quote) = restored
-        .propose_bonsai_spend(
+        .propose_pq_transparent_spend(
             account,
             &before.tip,
             vec![legacy_coin],
@@ -769,20 +766,44 @@ async fn mines_bonsai_payments_and_restores_spent_history_from_seed() {
     let funding = std::slice::from_ref(funding);
     signed.sign_legacy(0, &legacy_key, funding).unwrap();
     restored
-        .store_signed_bonsai_payment(id, &signed.serialize(), funding)
+        .store_signed_pq_transparent_payment(id, &signed.serialize(), funding)
         .unwrap();
     let raw = restored
-        .bonsai_payment_for_broadcast(id, &mut client)
+        .pq_transparent_payment_for_broadcast(id, &mut client)
         .await
         .unwrap();
     let tx = signed.finalize().unwrap().extract(funding).unwrap();
     node.mine(&mut client, &tx, raw, target).await;
     let file = tempfile::NamedTempFile::new().unwrap();
-    let (mut recovered, account) = open(&file);
+    let (mut recovered, account) = open(&file, &birthday);
     let balance = restore_from_seed(&mut recovered, &mut client, account, &seed).await;
     assert_eq!(balance.value, (before.value + max).unwrap());
     let late_receipt: (u32,u64) = recovered.conn.query_row(
-        "SELECT key_index,value_zat FROM bonsai_receipts WHERE txid=?1 AND output_index=0 AND spent_by IS NULL",
+        "SELECT key_index,value_zat FROM pq_transparent_receipts WHERE txid=?1 AND output_index=0 AND spent_by IS NULL",
         [tx.txid().as_ref()], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
     assert_eq!(late_receipt, (10, max.into_u64()));
+    // Import after the most recent receipt, then correct the birthday at the same chain tip.
+    node.rpc("generate", json!([1]));
+    let end = node.height();
+    wait_for_index(&mut client, end).await;
+    let later = AccountBirthday::from_parts(
+        ChainState::empty((end-1).into(), node.block(end-1).header().hash()), None);
+    let late_file = tempfile::NamedTempFile::new().unwrap();
+    let (mut late_wallet, late_account) = open(&late_file, &later);
+    let empty = restore_from_seed(&mut late_wallet, &mut client, late_account, &seed).await;
+    assert_eq!(empty.value, Zatoshis::ZERO);
+    let id = wallet::get_account_ref(&late_wallet.conn, late_account).unwrap().0;
+    let old = coverage::Scan::begin(&late_wallet.conn, &network(), id, &empty.tip).unwrap();
+    late_wallet.rewind_to_chain_state(birthday.prior_chain_state().clone(), [late_account].into()).unwrap();
+    late_wallet.update_chain_tip(end.into()).unwrap();
+    assert!(old.verify(&late_wallet.conn, &network(), id, &empty.tip).is_err());
+    assert!(matches!(late_wallet.pq_transparent_balance(late_account).unwrap(), PqTransparentBalanceStatus::SyncRequired));
+    let PqTransparentSync::Provision(extra) = late_wallet.sync_pq_transparent_account(&mut client, late_account).await.unwrap() else {
+        panic!("recovering a settled receipt must search beyond the initial ten keys");
+    };
+    assert_eq!(extra.start.index(), PQ_KEY_WINDOW);
+    let corrected = restore_from_seed(&mut late_wallet, &mut client, late_account, &seed).await;
+    assert_eq!(corrected.tip, empty.tip);
+    assert_eq!(corrected.value, balance.value);
+
 }
