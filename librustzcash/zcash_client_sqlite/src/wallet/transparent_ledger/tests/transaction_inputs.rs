@@ -253,6 +253,90 @@ fn a_held_coin_is_no_longer_listed_as_locked_once_its_spend_is_recorded() {
 }
 
 #[test]
+fn a_mined_pq_transparent_payment_leaves_its_legacy_input_spent_after_the_hold_ends() {
+    use transparent::pq::ParameterSet;
+    use transparent::{
+        address::Script,
+        bundle::{Authorized, Bundle, TxIn},
+    };
+    use zcash_client_backend::data_api::{CoinbaseFilter, locking::LockFilter};
+    use zcash_client_backend::data_api::{InputSource as _, WalletWrite as _};
+    use zcash_primitives::transaction::v7::{PqParts, PqTxIn, PqTxOut, V7Fields};
+    let (mut st, address, outpoint) = funded_wallet();
+    let account = st.test_account().unwrap().id();
+    hold_for_payment(&st, &outpoint, true);
+
+    // The signed payment spends the legacy coin alongside a PQ transparent input and
+    // arrives mined, the way the wallet stores any transaction it finds on chain.
+    let height = st.wallet().chain_height().unwrap().unwrap();
+    let payment =
+        TransactionData::<zcash_primitives::transaction::Authorized>::from_parts_v7_with_pq(
+            BranchId::Nu8,
+            0,
+            height + 40,
+            Some(Bundle {
+                vin: vec![TxIn::from_parts(
+                    outpoint.clone(),
+                    Script::default(),
+                    u32::MAX,
+                )],
+                vout: vec![],
+                authorization: Authorized,
+            }),
+            None,
+            None,
+            None,
+            V7Fields::default(),
+            Some(PqParts::from_parts(
+                vec![PqTxIn::from_parts(
+                    OutPoint::new([0x33; 32], 0),
+                    Script::default(),
+                    u32::MAX,
+                )],
+                vec![PqTxOut::new(
+                    Zatoshis::const_from_u64(90_000),
+                    ParameterSet::Bonsai,
+                    [5; 32],
+                )],
+            )),
+        )
+        .unwrap()
+        .freeze()
+        .unwrap();
+    let network = *st.network();
+    decrypt_and_store_transaction(&network, st.wallet_mut(), &payment, Some(height)).unwrap();
+
+    // Move past the payment's expiry and the rewind window that keeps it held.
+    st.wallet_mut().update_chain_tip(height + 1100).unwrap();
+    let later = target(&st);
+    let db = st.wallet().db();
+    assert!(
+        db.get_unspent_transparent_output(&outpoint, later)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.get_spendable_transparent_outputs(
+            &address,
+            later,
+            ConfirmationsPolicy::MIN,
+            CoinbaseFilter::AllTransparentOutputs,
+            LockFilter::Unfiltered,
+        )
+        .unwrap()
+        .is_empty()
+    );
+    let balances = db
+        .get_transparent_balances(account, later, ConfirmationsPolicy::MIN)
+        .unwrap();
+    assert!(
+        balances
+            .get(&address)
+            .is_none_or(|(_, balance)| balance.total() == Zatoshis::ZERO)
+    );
+}
+
+#[test]
 fn clearing_locks_cancels_unsigned_payments_and_keeps_signed_ones_held() {
     use zcash_client_backend::{data_api::OutputLockStore, wallet::OutputRef};
     use zcash_protocol::PoolType;
