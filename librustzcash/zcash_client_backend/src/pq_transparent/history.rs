@@ -13,8 +13,11 @@ use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade, Parameters},
 };
 
+use zcash_address::unified::PqScheme;
+
+use super::PqTransparentReceiver;
 use crate::proto::service::{
-    BlockId, BlockRange, ChainSpec, Empty, PqOutputData, PqReceiverHistoryRequest,
+    BlockId, BlockRange, ChainSpec, Empty, TransparentAddressBlockFilter,
     compact_tx_streamer_client::CompactTxStreamerClient,
 };
 
@@ -54,11 +57,6 @@ pub async fn check_index(
     network: NetworkType,
 ) -> Result<(), Status> {
     let info = client.get_lightd_info(Empty {}).await?.into_inner();
-    if !info.pq_receiver_history_support {
-        return Err(Status::unimplemented(
-            "server does not support block-pinned PQ receiver history",
-        ));
-    }
     if info.pq_transparent_support {
         match (network, info.chain_name.as_str()) {
             (NetworkType::Main, "main" | "mainnet") | (NetworkType::Regtest, "regtest") => {
@@ -97,10 +95,9 @@ pub async fn check_index(
     ))
 }
 
-/// Reads the complete range from the account birthday at the index's current tip. The address
-/// service learns the receiver. A capability failure, changed tip, missing transaction or
-/// inconsistent stream returns an error before the caller can commit a checkpoint. A successful
-/// stream covers the chain ending at the requested hash, even when it contains no rows.
+/// Reads the receiver's mined history from the account birthday through the index's current
+/// tip with the transparent address RPC, as legacy transparent discovery does. The address
+/// service learns the receiver.
 pub async fn receiver_history<P: Parameters>(
     params: &P,
     client: &mut CompactTxStreamerClient<Channel>,
@@ -112,10 +109,14 @@ pub async fn receiver_history<P: Parameters>(
     receiver_history_at(params, client, receiver, birthday, tip, || Ok(())).await
 }
 
-/// Like [`receiver_history`], but at `tip`, which the caller read from this server after
+/// Like [`receiver_history`], but through `tip`, which the caller read from this server after
 /// [`check_index`], so that every receiver in one scan shares a tip and the server is checked
 /// once. It also checks authorization immediately before sending the receiver. The caller
 /// must also cancel and join outstanding work when revoking that authorization.
+///
+/// The request names heights only, so it is not pinned to `tip`'s hash. A reorg during the
+/// read is repaired the way legacy transparent outputs are: the wallet's rewind clears the
+/// receiver's coverage and the next scan reads it again.
 pub async fn receiver_history_at<P: Parameters>(
     params: &P,
     client: &mut CompactTxStreamerClient<Channel>,
@@ -154,11 +155,9 @@ pub async fn receiver_history_at<P: Parameters>(
             "index has not reached the wallet birthday",
         ));
     }
+    let filter = address_filter(receiver, start, tip.height)?;
     check_dispatch()?;
-    let mut stream = client
-        .get_pq_receiver_history(history_request(receiver, start, &tip))
-        .await?
-        .into_inner();
+    let mut stream = client.get_taddress_transactions(filter).await?.into_inner();
 
     let mut transactions = BTreeMap::new();
     let mut received = BTreeMap::new();
@@ -187,8 +186,10 @@ pub async fn receiver_history_at<P: Parameters>(
                 }
             }
         }
-        if transactions.insert(id, (height, tx)).is_some() {
-            return Err(Status::data_loss("duplicate indexed transaction"));
+        if let Some((seen, _)) = transactions.insert(id, (height, tx))
+            && seen != height
+        {
+            return Err(Status::data_loss("transaction indexed at two heights"));
         }
     }
 
@@ -207,11 +208,9 @@ pub async fn receiver_history_at<P: Parameters>(
             }
         }
     }
-    if touched.len() != transactions.len() {
-        return Err(Status::data_loss(
-            "indexed history contains an unrelated transaction",
-        ));
-    }
+    // The address index also lists spends of coins received before `start`, which this
+    // history does not cover.
+    transactions.retain(|id, _| touched.contains(id));
     Ok(IndexedHistory {
         tip,
         transactions,
@@ -220,22 +219,38 @@ pub async fn receiver_history_at<P: Parameters>(
     })
 }
 
-fn history_request(receiver: &PqReceiver, start: u64, tip: &BlockId) -> PqReceiverHistoryRequest {
-    PqReceiverHistoryRequest {
-        receiver: Some(PqOutputData {
-            format: u32::from(receiver.format),
-            scheme: u32::from(receiver.scheme),
-            commitment: receiver.commitment.to_vec(),
-        }),
+/// Builds the address RPC request for the receiver's single-receiver address over
+/// `start..=end`. Only output format 0 has an address encoding.
+fn address_filter(
+    receiver: &PqReceiver,
+    start: u64,
+    end: u64,
+) -> Result<TransparentAddressBlockFilter, Status> {
+    if receiver.format != 0 {
+        return Err(Status::invalid_argument(
+            "receiver output format has no address encoding",
+        ));
+    }
+    let address = PqTransparentReceiver::from_commitment(
+        receiver.network,
+        PqScheme::from_byte(receiver.scheme),
+        receiver.commitment,
+    )
+    .address();
+    let height = |height| {
+        Some(BlockId {
+            height,
+            hash: vec![],
+        })
+    };
+    Ok(TransparentAddressBlockFilter {
+        address,
         range: Some(BlockRange {
-            start: Some(BlockId {
-                height: start,
-                hash: vec![],
-            }),
-            end: Some(tip.clone()),
+            start: height(start),
+            end: height(end),
             pool_types: vec![],
         }),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -243,43 +258,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn history_request_distinguishes_forks_at_the_same_height() {
-        // Distinct non-Bonsai tags make a hard-coded format or scheme observable on the wire.
+    fn address_filter_sends_the_receiver_address_and_heights() {
         let receiver = PqReceiver {
             network: NetworkType::Regtest,
-            format: 9,
-            scheme: 17,
+            format: 0,
+            scheme: 1,
             commitment: [3; 32],
         };
-        for hash in [[1; 32], [2; 32]] {
-            let tip = BlockId {
+        let filter = address_filter(&receiver, 490, 500).unwrap();
+        assert_eq!(
+            filter.address,
+            PqTransparentReceiver::from_commitment(NetworkType::Regtest, PqScheme::Bonsai, [3; 32])
+                .address()
+        );
+        let range = filter.range.unwrap();
+        assert_eq!(
+            range.start.unwrap(),
+            BlockId {
+                height: 490,
+                hash: vec![]
+            }
+        );
+        assert_eq!(
+            range.end.unwrap(),
+            BlockId {
                 height: 500,
-                hash: hash.to_vec(),
-            };
-            let request = history_request(&receiver, 490, &tip);
-            assert_eq!(
-                request.receiver.unwrap(),
-                PqOutputData {
+                hash: vec![]
+            }
+        );
+        // No address encodes another output format, so it never reaches the server.
+        assert!(
+            address_filter(
+                &PqReceiver {
                     format: 9,
-                    scheme: 17,
-                    commitment: vec![3; 32]
-                }
-            );
-            let range = request.range.unwrap();
-            assert_eq!(range.start.unwrap().height, 490);
-            assert_eq!(range.end.as_ref(), Some(&tip));
-        }
+                    ..receiver
+                },
+                490,
+                500
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn received_outputs_must_match_all_three_receiver_fields() {
-        use super::super::PqTransparentReceiver;
         use transparent::pq::ParameterSet;
         use zcash_protocol::value::Zatoshis;
 
         let receiver = PqReceiver::from(PqTransparentReceiver::from_commitment(
             NetworkType::Regtest,
-            zcash_address::unified::PqScheme::Bonsai,
+            PqScheme::Bonsai,
             [3; 32],
         ));
         let coin = PqTxOut::new(Zatoshis::ZERO, ParameterSet::Bonsai, [3; 32]);

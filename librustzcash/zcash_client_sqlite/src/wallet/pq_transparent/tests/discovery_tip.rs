@@ -15,7 +15,7 @@ use zakura_pq_keys::SeedPqSigner;
 use zcash_client_backend::{
     data_api::transparent_ledger::TransparentLedgerMode,
     proto::service::{
-        BlockId, ChainSpec, Empty, LightdInfo, PqReceiverHistoryRequest, RawTransaction,
+        BlockId, ChainSpec, Empty, LightdInfo, RawTransaction, TransparentAddressBlockFilter,
         compact_tx_streamer_client::CompactTxStreamerClient,
     },
 };
@@ -68,7 +68,7 @@ impl Service<http::Request<Body>> for Server {
                         .unary(Latest(server), req)
                         .await
                 }
-                Some("GetPqReceiverHistory") => {
+                Some("GetTaddressTransactions") => {
                     Grpc::new(tonic_prost::ProstCodec::default())
                         .server_streaming(History(server), req)
                         .await
@@ -91,7 +91,6 @@ impl UnaryService<Empty> for Info {
             Ok(Response::new(LightdInfo {
                 chain_name: "regtest".into(),
                 pq_transparent_support: true,
-                pq_receiver_history_support: true,
                 ..Default::default()
             }))
         })
@@ -114,12 +113,12 @@ impl UnaryService<ChainSpec> for Latest {
 
 struct History(Server);
 
-impl ServerStreamingService<PqReceiverHistoryRequest> for History {
+impl ServerStreamingService<TransparentAddressBlockFilter> for History {
     type Response = RawTransaction;
     type ResponseStream = BoxStream<RawTransaction>;
     type Future = BoxFuture<Response<Self::ResponseStream>, Status>;
 
-    fn call(&mut self, req: Request<PqReceiverHistoryRequest>) -> Self::Future {
+    fn call(&mut self, req: Request<TransparentAddressBlockFilter>) -> Self::Future {
         let req = req.into_inner();
         let mut index = self.0.0.lock().unwrap();
         let end = req.range.unwrap().end.unwrap();
@@ -187,7 +186,12 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
             index.history_ends.len(),
             usize::try_from(window.end.index()).unwrap()
         );
-        assert!(index.history_ends.iter().all(|end| *end == block(TIP, 7)));
+        assert!(
+            index
+                .history_ends
+                .iter()
+                .all(|end| end.height == u64::from(TIP))
+        );
         assert_eq!((index.info_calls, index.tip_calls), (1, 1));
     }
 

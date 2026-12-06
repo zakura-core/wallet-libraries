@@ -211,10 +211,11 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     .unwrap();
     let mut client = CompactTxStreamerClient::new(channel);
     let info = client.get_lightd_info(Empty {}).await.unwrap().into_inner();
-    assert_eq!(info.chain_name, "regtest");
+    // lightwalletd names Regtest "test"; `check_index` tells them apart by block one.
+    assert!(matches!(info.chain_name.as_str(), "regtest" | "test"));
     assert!(
-        info.pq_transparent_support && info.pq_receiver_history_support,
-        "the disposable indexer must support PQ transparent coins and block-pinned receiver history"
+        info.pq_transparent_support,
+        "the disposable indexer must support PQ addresses in its transparent address RPCs"
     );
     let start = node.height();
     assert!(network().is_nu_active(
