@@ -161,7 +161,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
    addresses the wallet already showed.
 4. **The policy fixes W at 10.** New accounts and seed restores both start with indices 0–9. When reopening a saved account, pass its highest used and settled indices and its issued and provisioned ends to `PqPoolState::from_parts`. Save the state before showing a receiver.
 5. **W does not change any key.** zips#27 keeps the window out of the derivation path.
-6. **NU8 activation controls availability on each network.** At the proposed mining height, the wallet checks the configured network's NU8 schedule before issuing a receiver, constructing a signing request, or sending a payment. The network also binds key derivation, address encoding and signing. The context string and ZIP number are provisional; changing either changes every key. Until they are final, the software signer refuses Mainnet even when NU8 has a Mainnet height.
+6. **NU8 activation controls availability on each network.** At the proposed mining height, the wallet checks the configured network's NU8 schedule before issuing a receiver, constructing a signing request, or sending a payment. The network also binds key derivation, address encoding and signing. The context string and ZIP number are provisional; changing either changes every key. Until they are final, the derivation, the software signer and the receiver constructor for provisioned keys refuse Mainnet even when NU8 has a Mainnet height, so no signer, software or hardware, yields a Mainnet receiver.
 7. **Funds never drop to ECDSA.** Change from a payment that spends PQ coins goes to a
    fresh PQ address of the same account. Change from a payment that spends Ironwood notes
    goes back to the account's internal Ironwood address.
@@ -235,7 +235,7 @@ for PQ addresses.
 
 | Topic | Specification | Code today | What has to happen |
 | --- | --- | --- | --- |
-| Derivation context | `Zcash PQ transparent keys` and an assigned ZIP number (zips#27) | `Zakura PQ transparent keys PROVISIONAL` and placeholder number `0xFFFF` | Switch once the number is assigned, and remove the software signer's Mainnet refusal in the same change. Every key changes, so prototype receivers are lost unless restored with the old parameters. |
+| Derivation context | `Zcash PQ transparent keys` and an assigned ZIP number (zips#27) | `Zakura PQ transparent keys PROVISIONAL` and placeholder number `0xFFFF` | Switch once the number is assigned, and remove the Mainnet refusals in `zakura-pq-keys` and `PqTransparentReceiver::from_provisioned_key` in the same change. Every key changes, so prototype receivers are lost unless restored with the old parameters. |
 | Viewing key list | Defined (zcash/zips#1518) | Not built: Common keeps PQ receivers out of viewing keys while Common 794 is parked, and the wallet has no export | Build the export described above once Common parses the item. |
 | Bonsai version | 0.2.0 (`zpq-sha2-160`) | 0.2.0 in wallet-libraries; Keystone firmware was built against 0.1.0 | Move the firmware to 0.2.0, or the device derives different public keys. |
 

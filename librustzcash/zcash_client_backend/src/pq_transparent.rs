@@ -47,7 +47,8 @@ impl From<PqTransparentReceiver> for history::PqReceiver {
 pub enum PqTransparentError {
     /// The network or target height has no active PQ transparent output rules.
     Inactive,
-    /// The provisioned key belongs to a different network, profile, or derivation version.
+    /// The provisioned key belongs to a different network, profile, or derivation version, or
+    /// it is a Mainnet key while its derivation is provisional.
     KeyPolicy,
     /// The index returned data inconsistent with the address or funding transaction.
     InvalidCoin,
@@ -81,11 +82,22 @@ impl PqTransparentReceiver {
     }
 
     /// Computes the receiver from the standard body of the signer's public key.
+    ///
+    /// Refuses every Mainnet key with [`PqTransparentError::KeyPolicy`], whatever the NU8
+    /// activation height: the accepted policy uses derivation version 1, which is
+    /// provisional, so the final derivation would not restore the key from the seed.
     pub fn from_provisioned_key<P: Parameters>(
         params: &P,
         key: &PqPublicKeyRecord,
         target: BlockHeight,
     ) -> Result<Self, PqTransparentError> {
+        // Invariant: the wallet issues no Mainnet receiver from a provisionally derived key.
+        // `zakura-pq-keys` refuses Mainnet in its own derivation; this check also covers keys
+        // that a hardware signer derives. The change that lands the final derivation constants
+        // (BF-C18 in the pre-deployment audit) deletes it.
+        if params.network_type() == NetworkType::Main {
+            return Err(PqTransparentError::KeyPolicy);
+        }
         check_activation(params, target)?;
         if key.origin.network != params.network_type()
             || key.origin.policy != PqKeyPolicy::first_slice()
@@ -288,6 +300,9 @@ mod tests {
                 check_activation(&params, 9.into()),
                 Err(PqTransparentError::Inactive)
             );
+            if network == NetworkType::Main {
+                continue;
+            }
             let receiver =
                 PqTransparentReceiver::from_provisioned_key(&params, &key, height).unwrap();
             assert_eq!(
@@ -295,6 +310,30 @@ mod tests {
                     .unwrap()
                     .commitment(),
                 receiver.commitment()
+            );
+        }
+    }
+
+    /// A Mainnet key comes from the provisional derivation, so the receiver constructor
+    /// refuses it before, at and after a scheduled NU8 activation, whichever signer derived
+    /// it. Delete this test with the check when the final derivation constants land.
+    #[test]
+    fn refuses_provisional_keys_on_mainnet() {
+        let key = PqPublicKeyRecord {
+            origin: PqKeyOrigin {
+                network: NetworkType::Main,
+                account: AccountId::ZERO,
+                policy: PqKeyPolicy::first_slice(),
+                index: PqKeyIndex::new(0).unwrap(),
+            },
+            public_key: [7; zakura_pq_keys::PQ_PUBLIC_KEY_BYTES],
+        };
+        let params = Chain(NetworkType::Main, Some(10.into()));
+        for target in [9, 10, 1_000_000] {
+            assert_eq!(
+                PqTransparentReceiver::from_provisioned_key(&params, &key, target.into())
+                    .map(|_| ()),
+                Err(PqTransparentError::KeyPolicy)
             );
         }
     }
