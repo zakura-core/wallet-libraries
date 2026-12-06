@@ -817,16 +817,21 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             .collect::<Result<BTreeMap<_, _>, _>>()
             .unwrap();
         assert_eq!(rows, oracle);
+        // One stored transaction for each transaction that funds a coin, and no others.
         assert_eq!(
             wallet
                 .conn
                 .query_row(
-                    "SELECT count(DISTINCT txid) FROM pq_transparent_transactions",
+                    "SELECT count(*) FROM pq_transparent_transactions",
                     [],
-                    |r| r.get::<_, u32>(0)
+                    |r| { r.get::<_, usize>(0) }
                 )
                 .unwrap(),
-            3
+            oracle
+                .keys()
+                .map(|(txid, _)| txid)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
         );
     }
     // A reorganized wallet must recover the previously spent change at the new tip.

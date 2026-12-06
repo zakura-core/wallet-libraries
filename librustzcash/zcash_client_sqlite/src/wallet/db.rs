@@ -2291,27 +2291,26 @@ pub(super) const TABLE_PQ_TRANSPARENT_KEYS: &str = "CREATE TABLE pq_transparent_
     PRIMARY KEY (account_id, key_index)
 )";
 
-pub(super) const TABLE_PQ_TRANSPARENT_RECEIPTS: &str = "CREATE TABLE pq_transparent_receipts (
-    txid BLOB NOT NULL CHECK(length(txid) = 32),
+pub(super) const TABLE_PQ_TRANSPARENT_RECEIPTS: &str = r#"CREATE TABLE "pq_transparent_receipts" (
+    txid BLOB NOT NULL REFERENCES pq_transparent_transactions(txid),
     output_index INTEGER NOT NULL CHECK(output_index BETWEEN 0 AND 4294967295),
     account_id INTEGER NOT NULL,
     key_index INTEGER NOT NULL,
     value_zat INTEGER NOT NULL CHECK(value_zat >= 0),
-    mined_height INTEGER NOT NULL,
     spent_by BLOB CHECK(length(spent_by) = 32),
     PRIMARY KEY(txid, output_index),
     FOREIGN KEY(account_id, key_index) REFERENCES pq_transparent_keys(account_id, key_index) ON DELETE CASCADE
-)";
+)"#;
+pub(super) const INDEX_PQ_TRANSPARENT_RECEIPTS_ACCOUNT_KEY: &str =
+    "CREATE INDEX idx_pq_transparent_receipts_account_key
+    ON pq_transparent_receipts (account_id, key_index, spent_by)";
 
-pub(super) const TABLE_PQ_TRANSPARENT_TRANSACTIONS: &str = "CREATE TABLE pq_transparent_transactions (
-    account_id INTEGER NOT NULL,
-    key_index INTEGER NOT NULL,
-    txid BLOB NOT NULL CHECK(length(txid) = 32),
-    mined_height INTEGER NOT NULL,
-    raw BLOB NOT NULL,
-    PRIMARY KEY(account_id, key_index, txid),
-    FOREIGN KEY(account_id, key_index) REFERENCES pq_transparent_keys(account_id, key_index) ON DELETE CASCADE
-)";
+/// One copy of each transaction that funds a PQ transparent coin.
+pub(super) const TABLE_PQ_TRANSPARENT_TRANSACTIONS: &str = r#"CREATE TABLE "pq_transparent_transactions" (
+    txid BLOB PRIMARY KEY NOT NULL CHECK(length(txid) = 32),
+    mined_height INTEGER NOT NULL CHECK(mined_height BETWEEN 0 AND 4294967295),
+    raw BLOB NOT NULL
+)"#;
 
 pub(super) const TABLE_PQ_TRANSPARENT_PROPOSALS: &str = "CREATE TABLE pq_transparent_proposals (
     id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),

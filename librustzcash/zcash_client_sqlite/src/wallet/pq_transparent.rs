@@ -777,13 +777,16 @@ mod tests {
         tx.write(&mut raw).unwrap();
         let txid = tx.txid();
         conn.execute(
-            "INSERT INTO pq_transparent_transactions (account_id,key_index,txid,mined_height,raw)
-            VALUES (?1,?2,?3,?4,?5)",
-            params![account, key_index, txid.as_ref(), u32::from(mined), raw],
+            "INSERT INTO pq_transparent_transactions (txid,mined_height,raw) VALUES (?1,?2,?3)",
+            params![txid.as_ref(), u32::from(mined), raw],
         )
         .unwrap();
-        conn.execute("INSERT INTO pq_transparent_receipts (account_id,key_index,txid,output_index,mined_height,value_zat)
-            VALUES (?1,?2,?3,0,?4,?5)", params![account,key_index,txid.as_ref(),u32::from(mined),value]).unwrap();
+        conn.execute(
+            "INSERT INTO pq_transparent_receipts (account_id,key_index,txid,output_index,value_zat)
+            VALUES (?1,?2,?3,0,?4)",
+            params![account, key_index, txid.as_ref(), value],
+        )
+        .unwrap();
         txid
     }
 
@@ -951,9 +954,16 @@ mod tests {
         let receipt = |point: u8, key: u32, amount: u64| {
             db.conn
                 .execute(
+                    "INSERT INTO pq_transparent_transactions (txid,mined_height,raw)
+                VALUES (?1,12,X'00')",
+                    [[point; 32]],
+                )
+                .unwrap();
+            db.conn
+                .execute(
                     "INSERT INTO pq_transparent_receipts
-                (txid,output_index,account_id,key_index,value_zat,mined_height)
-                VALUES (?1,0,?2,?3,?4,12)",
+                (txid,output_index,account_id,key_index,value_zat)
+                VALUES (?1,0,?2,?3,?4)",
                     params![[point; 32], id, key, amount],
                 )
                 .unwrap();
@@ -1221,9 +1231,16 @@ mod tests {
         );
         db.conn
             .execute(
+                "INSERT INTO pq_transparent_transactions (txid,mined_height,raw)
+            VALUES (?1,12,X'00')",
+                [[42u8; 32]],
+            )
+            .unwrap();
+        db.conn
+            .execute(
                 "INSERT INTO pq_transparent_receipts
-            (txid,output_index,account_id,key_index,value_zat,mined_height)
-            VALUES (?1,0,?2,0,75,12)",
+            (txid,output_index,account_id,key_index,value_zat)
+            VALUES (?1,0,?2,0,75)",
                 params![[42u8; 32], id],
             )
             .unwrap();

@@ -460,8 +460,11 @@ mod tests {
         (db, ids)
     }
 
-    fn migrate_to_current(db: &mut Db) {
-        WalletMigrator::new().init_or_migrate(db).unwrap();
+    /// Applies this migration and nothing after it.
+    fn repair(db: &mut Db) {
+        WalletMigrator::new()
+            .init_or_migrate_to(db, &[super::MIGRATION_ID])
+            .unwrap();
     }
 
     fn record_applied(conn: &Connection, id: Uuid) {
@@ -632,7 +635,7 @@ mod tests {
         let pq_before: Vec<_> = PQ_TABLES.iter().map(|t| rows(&db.conn, t)).collect();
         let unrelated_before = unrelated_tables(&db.conn);
 
-        migrate_to_current(&mut db);
+        repair(&mut db);
 
         let pq_after: Vec<_> = PQ_TABLES.iter().map(|t| rows(&db.conn, t)).collect();
         assert_eq!(pq_after, pq_before);
@@ -773,7 +776,7 @@ mod tests {
         record_applied(&db.conn, pq_transparent_keys::MIGRATION_ID);
         let unrelated_before = unrelated_tables(&db.conn);
 
-        migrate_to_current(&mut db);
+        repair(&mut db);
 
         assert_repaired(&db, &unrelated_before);
         for table in PQ_TABLES {
@@ -835,7 +838,7 @@ mod tests {
         record_applied(&db.conn, pq_transparent_payments::MIGRATION_ID);
         let unrelated_before = unrelated_tables(&db.conn);
 
-        migrate_to_current(&mut db);
+        repair(&mut db);
 
         assert_repaired(&db, &unrelated_before);
         for table in PQ_TABLES {
@@ -902,7 +905,7 @@ mod tests {
         let unrelated_before = unrelated_tables(&db.conn);
         let keys_before: Vec<_> = PQ_TABLES[..4].iter().map(|t| rows(&db.conn, t)).collect();
 
-        migrate_to_current(&mut db);
+        repair(&mut db);
 
         assert_repaired(&db, &unrelated_before);
         let keys_after: Vec<_> = PQ_TABLES[..4].iter().map(|t| rows(&db.conn, t)).collect();
@@ -974,7 +977,7 @@ mod tests {
         let unrelated_before = unrelated_tables(&db.conn);
         let keys_before: Vec<_> = PQ_TABLES[..4].iter().map(|t| rows(&db.conn, t)).collect();
 
-        migrate_to_current(&mut db);
+        repair(&mut db);
 
         assert_published_shape(&db.conn);
         let keys_after: Vec<_> = PQ_TABLES[..4].iter().map(|t| rows(&db.conn, t)).collect();
@@ -1098,7 +1101,7 @@ mod tests {
             )
             .unwrap();
 
-        migrate_to_current(&mut db);
+        repair(&mut db);
 
         assert!(initial_scan_required(&db.conn, created));
         assert!(!initial_scan_required(&db.conn, discovered));
@@ -1133,7 +1136,7 @@ mod tests {
             )
             .unwrap();
 
-        migrate_to_current(&mut db);
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
 
         db.update_chain_tip(12.into()).unwrap();
         let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
@@ -1248,7 +1251,7 @@ mod tests {
         assert!(live_before.iter().all(|table| !table.is_empty()));
         let mut unrelated_before = unrelated_tables(&db.conn);
 
-        migrate_to_current(&mut db);
+        repair(&mut db);
 
         // Every table holds exactly the remaining account's rows, unchanged.
         let after: Vec<_> = PQ_TABLES.iter().map(|t| rows(&db.conn, t)).collect();
