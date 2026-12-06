@@ -98,9 +98,14 @@ fn nu8_sapling_payments_use_only_the_eligible_pool() {
     use zcash_primitives::block::BlockHash;
     use zcash_protocol::{PoolType, local_consensus::LocalNetwork};
 
+    use incrementalmerkletree::frontier::Frontier;
+    use zcash_client_backend::data_api::testing::InitialChainState;
+    use zcash_protocol::consensus::ZIP212_GRACE_PERIOD;
+    // A Sapling PCZT needs notes created after ZIP 212's grace period.
+    let birthday = BlockHeight::from_u32(100_000) + ZIP212_GRACE_PERIOD;
     let network = LocalNetwork {
         nu7: Some(100_000.into()),
-        nu8: Some(100_003.into()),
+        nu8: Some(birthday + 3),
         ..TestBuilder::<(), ()>::DEFAULT_NETWORK
     };
     let mut st = TestDsl::from(
@@ -108,7 +113,18 @@ fn nu8_sapling_payments_use_only_the_eligible_pool() {
             .with_network(network)
             .with_data_store_factory(TestDbFactory::default())
             .with_block_cache(BlockCache::new())
-            .with_account_from_sapling_activation(BlockHash([0; 32])),
+            .with_initial_chain_state(|_, _| InitialChainState {
+                chain_state: ChainState::new(
+                    birthday - 1,
+                    BlockHash([0; 32]),
+                    Frontier::empty(),
+                    Frontier::empty(),
+                    Frontier::empty(),
+                ),
+                prior_sapling_roots: vec![],
+                prior_orchard_roots: vec![],
+            })
+            .with_account_having_current_birthday(),
     )
     .build::<SaplingPoolTester>();
     let account = st.test_account().cloned().unwrap();
@@ -167,6 +183,56 @@ fn nu8_sapling_payments_use_only_the_eligible_pool() {
         )
         .unwrap();
     assert_eq!(max.steps().head.shielded_inputs().unwrap().notes().len(), 1);
+    #[cfg(feature = "pczt-tests")]
+    {
+        use std::convert::Infallible;
+        use zcash_client_backend::data_api::{
+            error::AcceptanceError,
+            wallet::{
+                input_selection::LockedInputPolicy, propose_send_max_transfer,
+                validate_pczt_for_target,
+            },
+        };
+        use zcash_client_backend::wallet::OvkPolicy;
+        let destination = OrchardPoolTester::sk_default_address(&OrchardPoolTester::sk(&[8; 32]))
+            .to_zcash_address(&network);
+        let withdrawal = propose_send_max_transfer::<_, _, _, Infallible>(
+            st.wallet_mut(),
+            &network,
+            account.id(),
+            &[ShieldedPool::Sapling],
+            &StandardFeeRule::Zip317,
+            destination,
+            None,
+            MaxSpendMode::MaxSpendable,
+            ConfirmationsPolicy::MIN,
+            &LockedInputPolicy::Exclude,
+            None,
+        )
+        .unwrap();
+        let authoritative = st
+            .create_pczt_from_proposal::<Infallible, _, Infallible>(
+                account.id(),
+                OvkPolicy::Sender,
+                &withdrawal,
+                None,
+            )
+            .unwrap();
+        let target = withdrawal.min_target_height().into();
+        assert!(!authoritative.sapling().outputs().is_empty());
+        assert!(!authoritative.ironwood().actions().is_empty());
+        assert_eq!(
+            validate_pczt_for_target(&network, target, &authoritative),
+            Ok(())
+        );
+        let redacted = pczt::roles::redactor::Redactor::new(authoritative)
+            .redact_ironwood_with(|mut b| b.redact_actions(|mut a| a.clear_spend_value()))
+            .finish();
+        assert_eq!(
+            validate_pczt_for_target(&network, target, &redacted),
+            Err(AcceptanceError::SaplingFunding)
+        );
+    }
     // The other pool cannot cover a shortfall on a fixed-amount Sapling payment.
     assert!(matches!(
         st.propose_standard_transfer::<std::convert::Infallible>(
