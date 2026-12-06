@@ -109,15 +109,21 @@ impl<'a> TransactionExtractor<'a> {
             |t| Ok(t.map(|t| t.map_authorization(transparent::RemoveInputInfo))),
             |s| {
                 s.map(|s| {
-                    s.apply_binding_signature(*shielded_sighash.as_ref(), UnwrapErr(SysRng))
-                        .ok_or(Error::SighashMismatch)
+                    s.apply_binding_signature(
+                        ::sapling::bundle::SignatureDigests::shared(*shielded_sighash.as_ref()),
+                        UnwrapErr(SysRng),
+                    )
+                    .map_err(|_| Error::SighashMismatch)
                 })
                 .transpose()
             },
             |o| {
                 o.map(|o| {
-                    o.apply_binding_signature(*shielded_sighash.as_ref(), UnwrapErr(SysRng))
-                        .ok_or(Error::SighashMismatch)
+                    o.apply_binding_signature(
+                        ::orchard::bundle::SignatureDigests::shared(*shielded_sighash.as_ref()),
+                        UnwrapErr(SysRng),
+                    )
+                    .map_err(|_| Error::SighashMismatch)
                 })
                 .transpose()
             },

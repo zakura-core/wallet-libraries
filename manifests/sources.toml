@@ -229,13 +229,13 @@ forbidden = [
   "pairing",
 ]
 
-# Common is taken from Common PR #817 at one commit until it is merged and
-# published: it lets v7 PCZTs carry shielded bundles, which the post-quantum
+# Common is taken from its main branch at one commit until it is published:
+# that commit lets v7 PCZTs carry shielded bundles, which the post-quantum
 # payment request needs. The generator turns this table into a
 # `[patch.crates-io]` entry per package.
 [common_git]
 git = "https://github.com/zakura-core/common.git"
-rev = "538c1147f2a2cb5eba8ca8640b9f8df027b6c62f"
+rev = "7e8cd8abe6f29a340f36248d90f32fb1bde6b047"
 packages = [
     "zakura-address",
     "zakura-bellman",

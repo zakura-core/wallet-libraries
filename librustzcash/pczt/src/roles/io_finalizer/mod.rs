@@ -81,7 +81,10 @@ impl IoFinalizer {
         // the bundle is empty.
         sapling
             .bundle
-            .finalize_io(shielded_sighash, UnwrapErr(SysRng))
+            .finalize_io(
+                ::sapling::bundle::SignatureDigests::shared(shielded_sighash),
+                UnwrapErr(SysRng),
+            )
             .map_err(Error::SaplingFinalize)?;
         // An empty Orchard-protocol bundle carries no value commitment information
         // and contributes nothing to the transaction; leave its `bsk` unset so that
@@ -90,13 +93,19 @@ impl IoFinalizer {
         if has_orchard_actions {
             orchard
                 .bundle
-                .finalize_io(shielded_sighash, UnwrapErr(SysRng))
+                .finalize_io(
+                    ::orchard::bundle::SignatureDigests::shared(shielded_sighash),
+                    UnwrapErr(SysRng),
+                )
                 .map_err(Error::OrchardFinalize)?;
         }
         if has_ironwood_actions {
             ironwood
                 .bundle
-                .finalize_io(shielded_sighash, UnwrapErr(SysRng))
+                .finalize_io(
+                    ::orchard::bundle::SignatureDigests::shared(shielded_sighash),
+                    UnwrapErr(SysRng),
+                )
                 .map_err(Error::IronwoodFinalize)?;
         }
 
