@@ -155,6 +155,7 @@ and this library adheres to Rust's notion of
   a rewind that temporarily removes a funding output from discovery.
 
 - Rewinding below a PQ transparent discovery checkpoint invalidates its balance and in-flight searches even when the local block scan is behind.
+- PQ transparent discovery reads each key only from the block after its last read, while that block is still on the index's chain, and updates the key's coins in place. Like legacy transparent discovery, a new block no longer means reading every key's history from the birthday again.
 - Reading back an unmined v5, v6 or v7 transaction no longer rebuilds it from its
   parts. A v7 (ZIP 248) transaction panicked there, and a v6 transaction lost its
   Ironwood bundle.

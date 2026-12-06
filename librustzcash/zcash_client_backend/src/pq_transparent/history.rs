@@ -29,11 +29,15 @@ impl PqTransparentReceiver {
     }
 }
 
-/// A coherent receiver history at the stated block. The spent map includes the spending txid.
+/// A coherent receiver history at the stated block.
 pub struct IndexedHistory {
     pub tip: BlockId,
+    /// The transactions that fund or spend a coin in `received`.
     pub transactions: BTreeMap<TxId, (BlockHeight, Transaction)>,
     pub received: BTreeMap<OutPoint, PqTxOut>,
+    /// Every PQ coin a returned transaction spends, with the spending txid. That includes the
+    /// receiver's coins received before the requested range, and can include other
+    /// receivers' coins spent in the same transaction.
     pub spent: BTreeMap<OutPoint, TxId>,
 }
 
@@ -82,8 +86,9 @@ pub async fn check_index(
     ))
 }
 
-/// Reads the receiver's mined history from the account birthday through `tip` with the
-/// transparent address RPC, as legacy transparent discovery does. The caller read `tip` from
+/// Reads the receiver's mined history over `start..=tip` with the transparent address RPC, as
+/// legacy transparent discovery does. `start` is the account birthday for a full read, or the
+/// block after the last read when resuming. The caller read `tip` from
 /// this server after [`check_index`], so that every receiver in one scan shares a tip and the
 /// server is checked once. The address service learns the receiver.
 ///
@@ -99,7 +104,7 @@ pub async fn receiver_history_at<P: Parameters>(
     params: &P,
     client: &mut CompactTxStreamerClient<Channel>,
     receiver: &PqTransparentReceiver,
-    birthday: BlockHeight,
+    start: BlockHeight,
     tip: BlockId,
     check_dispatch: impl FnOnce() -> Result<(), Status>,
 ) -> Result<IndexedHistory, Status> {
@@ -120,7 +125,7 @@ pub async fn receiver_history_at<P: Parameters>(
     // At the block before activation a wallet can prepare its first NU8 payment.
     // There are no mined NU8 receipts or spends at that tip. Likewise, an account created at
     // `tip` has its birthday one block later and nothing to read yet.
-    let start = birthday.max(activation);
+    let start = start.max(activation);
     if height < start {
         return Ok(IndexedHistory {
             tip,
@@ -167,14 +172,7 @@ pub async fn receiver_history_at<P: Parameters>(
             return Err(Status::data_loss("transaction indexed at two heights"));
         }
     }
-    let block = client
-        .get_block(BlockId {
-            height: tip.height,
-            hash: vec![],
-        })
-        .await?
-        .into_inner();
-    if block.height != tip.height || block.hash != tip.hash {
+    if !indexed_block_matches(client, &tip).await? {
         return Err(Status::aborted(
             "chain changed during receiver history read",
         ));
@@ -184,19 +182,17 @@ pub async fn receiver_history_at<P: Parameters>(
     for (id, (_, tx)) in &transactions {
         if let Some(parts) = tx.pq_parts() {
             for input in parts.inputs() {
+                if spent.insert(input.prevout().clone(), *id).is_some() {
+                    return Err(Status::data_loss(
+                        "two mined transactions spend the same coin",
+                    ));
+                }
                 if received.contains_key(input.prevout()) {
-                    if spent.insert(input.prevout().clone(), *id).is_some() {
-                        return Err(Status::data_loss(
-                            "two mined transactions spend the same coin",
-                        ));
-                    }
                     touched.insert(*id);
                 }
             }
         }
     }
-    // The address index also lists spends of coins received before `start`, which this
-    // history does not cover.
     transactions.retain(|id, _| touched.contains(id));
     Ok(IndexedHistory {
         tip,
@@ -204,6 +200,22 @@ pub async fn receiver_history_at<P: Parameters>(
         received,
         spent,
     })
+}
+
+/// Whether `block` is the index's block at its height. A caller resuming a read uses this to
+/// check that the block it last read at is still on the index's chain.
+pub async fn indexed_block_matches(
+    client: &mut CompactTxStreamerClient<Channel>,
+    block: &BlockId,
+) -> Result<bool, Status> {
+    let indexed = client
+        .get_block(BlockId {
+            height: block.height,
+            hash: vec![],
+        })
+        .await?
+        .into_inner();
+    Ok(indexed.height == block.height && indexed.hash == block.hash)
 }
 
 /// Builds the address RPC request for the receiver's single-receiver address over

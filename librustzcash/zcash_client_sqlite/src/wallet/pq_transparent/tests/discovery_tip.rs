@@ -3,6 +3,7 @@
 use super::*;
 use crate::util::testing::FixedClock;
 use std::{
+    collections::BTreeMap,
     convert::Infallible,
     ops::Range,
     sync::{Arc, Mutex},
@@ -39,10 +40,14 @@ struct Index {
     tip: BlockId,
     /// Changes the chain during the history read with this index.
     change: fn(usize) -> Option<BlockId>,
-    /// The hash of the block at `TIP` on the best chain.
-    at_tip: u8,
+    /// The hash byte of each block `GetBlock` serves, by height.
+    chain: BTreeMap<u64, u8>,
     info_calls: usize,
     tip_calls: usize,
+    /// The heights `GetBlock` was asked for.
+    block_calls: Vec<u64>,
+    /// The first height of each history read.
+    history_starts: Vec<u64>,
     history_ends: Vec<BlockId>,
 }
 
@@ -131,16 +136,16 @@ impl UnaryService<BlockId> for Block {
     type Future = BoxFuture<Response<CompactBlock>, Status>;
 
     fn call(&mut self, req: Request<BlockId>) -> Self::Future {
-        let index = self.0.0.lock().unwrap();
+        let mut index = self.0.0.lock().unwrap();
         let height = req.into_inner().height;
-        let reply = if height == u64::from(TIP) {
-            Ok(Response::new(CompactBlock {
+        index.block_calls.push(height);
+        let reply = match index.chain.get(&height) {
+            Some(hash) => Ok(Response::new(CompactBlock {
                 height,
-                hash: vec![index.at_tip; 32],
+                hash: vec![*hash; 32],
                 ..Default::default()
-            }))
-        } else {
-            Err(Status::not_found("not served by this test"))
+            })),
+            None => Err(Status::not_found("not served by this test")),
         };
         Box::pin(async { reply })
     }
@@ -156,12 +161,11 @@ impl ServerStreamingService<TransparentAddressBlockFilter> for History {
     fn call(&mut self, req: Request<TransparentAddressBlockFilter>) -> Self::Future {
         let req = req.into_inner();
         let mut index = self.0.0.lock().unwrap();
-        let end = req.range.unwrap().end.unwrap();
-        index.history_ends.push(end);
+        let range = req.range.unwrap();
+        index.history_starts.push(range.start.unwrap().height);
+        index.history_ends.push(range.end.unwrap());
         if let Some(tip) = (index.change)(index.history_ends.len()) {
-            if tip.height == u64::from(TIP) {
-                index.at_tip = tip.hash[0];
-            }
+            index.chain.insert(tip.height, tip.hash[0]);
             index.tip = tip;
         }
         Box::pin(async {
@@ -209,9 +213,11 @@ async fn wallet_and_index(
     let index = Arc::new(Mutex::new(Index {
         tip: block(TIP, 7),
         change,
-        at_tip: 7,
+        chain: BTreeMap::from([(u64::from(TIP), 7)]),
         info_calls: 0,
         tip_calls: 0,
+        block_calls: vec![],
+        history_starts: vec![],
         history_ends: vec![],
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -315,4 +321,72 @@ async fn discovery_completes_for_an_account_born_after_the_tip() {
     };
     assert_eq!(balance.tip, block(TIP, 7));
     assert!(index.lock().unwrap().history_ends.is_empty());
+}
+
+/// Syncs `account` and returns the tip discovery completed at.
+async fn complete(
+    db: &mut WalletDb<rusqlite::Connection, LocalNetwork, FixedClock, TestRng>,
+    client: &mut CompactTxStreamerClient<tonic::transport::Channel>,
+    account: AccountUuid,
+) -> BlockId {
+    match db
+        .sync_pq_transparent_account(
+            client,
+            account,
+            crate::wallet::pq_transparent::one_confirmation(),
+        )
+        .await
+        .unwrap()
+    {
+        PqTransparentSync::Complete(balance) => balance.tip,
+        PqTransparentSync::Provision(_) => panic!("discovery should complete"),
+    }
+}
+
+/// Moves the index and the wallet to block 25, keeping or replacing block 20 on the index,
+/// and returns the first height of each history read discovery then makes.
+async fn read_starts_after_five_blocks(block_20: u8) -> (Vec<u64>, Vec<u64>, usize) {
+    let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
+    assert_eq!(complete(&mut db, &mut client, account).await, block(TIP, 7));
+    let full = index.lock().unwrap().history_starts.clone();
+    {
+        let mut index = index.lock().unwrap();
+        index.tip = block(TIP + 5, 8);
+        index.chain.insert(u64::from(TIP + 5), 8);
+        index.chain.insert(u64::from(TIP), block_20);
+        index.block_calls.clear();
+        index.history_starts.clear();
+    }
+    db.update_chain_tip((TIP + 5).into()).unwrap();
+    assert_eq!(
+        complete(&mut db, &mut client, account).await,
+        block(TIP + 5, 8)
+    );
+    let index = index.lock().unwrap();
+    let checks_of_20 = index
+        .block_calls
+        .iter()
+        .filter(|&&height| height == u64::from(TIP))
+        .count();
+    (full, index.history_starts.clone(), checks_of_20)
+}
+
+#[tokio::test]
+async fn discovery_resumes_each_key_after_its_last_read() {
+    // Block 20 is still on the index's chain, so each key reads only blocks 21 to 25, after
+    // one shared check of block 20.
+    let (full, resumed, checks_of_20) = read_starts_after_five_blocks(7).await;
+    assert_eq!(resumed.len(), full.len());
+    assert!(resumed.iter().all(|&start| start == u64::from(TIP + 1)));
+    assert_eq!(checks_of_20, 1);
+}
+
+#[tokio::test]
+async fn discovery_reads_from_the_birthday_when_the_last_read_block_was_replaced() {
+    // The index replaced block 20 although the wallet has not rewound, so the keys' last
+    // reads may hold coins from the old branch. Each key is read again in full.
+    let (full, resumed, checks_of_20) = read_starts_after_five_blocks(9).await;
+    assert_eq!(resumed, full);
+    assert!(full.iter().all(|&start| start < u64::from(TIP)));
+    assert_eq!(checks_of_20, 1);
 }

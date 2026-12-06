@@ -19,7 +19,11 @@ and this library adheres to Rust's notion of
 - `pq_transparent::history::receiver_history_at` reads a receiver's history at a tip the
   caller passes, read once from the same server after `check_index`, so every receiver of
   one scan shares a tip. It takes a `&PqTransparentReceiver` and a check that runs just
-  before the receiver is sent.
+  before the receiver is sent. It reads from a start height the caller picks, so a caller
+  can resume after its last read, and its spent map lists every coin a returned
+  transaction spends, including coins received before the start.
+- `pq_transparent::history::indexed_block_matches` checks that a block is still the
+  index's block at its height.
 - `pq_transparent`: single-key PQ transparent receivers, whose coins are spent with
   signatures from the Bonsai scheme, on any network where NU8 is active at the target
   height. No public network schedules NU8 yet, so in practice this means Regtest chains
