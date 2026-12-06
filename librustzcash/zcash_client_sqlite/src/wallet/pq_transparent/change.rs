@@ -557,6 +557,58 @@ mod tests {
     }
 
     #[test]
+    fn truncating_the_chain_requires_discovery_again_and_keeps_coins_and_held_inputs() {
+        use crate::wallet::pq_transparent::PqTransparentBalanceStatus;
+        use zcash_client_backend::data_api::WalletWrite as _;
+        let mut wallet = Wallet::with_coins(&[4_000_000]);
+        wallet.db.update_chain_tip(20.into()).unwrap();
+        wallet.discovered_at(20);
+        assert!(matches!(
+            wallet.db.pq_transparent_balance(wallet.account).unwrap(),
+            PqTransparentBalanceStatus::Complete(_)
+        ));
+        wallet.draft();
+        let count = |wallet: &Wallet, table: &str| -> u32 {
+            wallet
+                .db
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        let rows = |wallet: &Wallet| {
+            [
+                "pq_transparent_receipts",
+                "pq_transparent_proposals",
+                "transparent_outpoint_reservations",
+            ]
+            .map(|table| count(wallet, table))
+        };
+        let before = rows(&wallet);
+        assert_eq!(before, [1, 1, 1]);
+
+        // Rewind below the discovered tip but above the coin, to a block the wallet has
+        // scanned.
+        wallet
+            .db
+            .conn
+            .execute(
+                "INSERT INTO blocks (height, hash, time, sapling_tree)
+                 VALUES (15, ?1, 0, X'00')",
+                [[15u8; 32]],
+            )
+            .unwrap();
+        assert_eq!(wallet.db.truncate_to_height(15.into()).unwrap(), 15.into());
+        assert!(matches!(
+            wallet.db.pq_transparent_balance(wallet.account).unwrap(),
+            PqTransparentBalanceStatus::SyncRequired
+        ));
+        assert_eq!(wallet.issue(), IssuedReceiver::SyncRequired);
+        assert_eq!(rows(&wallet), before);
+    }
+
+    #[test]
     fn an_expired_draft_gives_its_change_key_back() {
         let mut wallet = Wallet::with_coins(&[4_000_000]);
         let (_, draft) = wallet.draft();
