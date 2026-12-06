@@ -64,12 +64,34 @@ pub(crate) fn require_unreserved(
     Ok(())
 }
 
-/// Deletes expired payments and their reservations through the foreign key.
-pub(super) fn release_expired(conn: &Connection, target: BlockHeight) -> rusqlite::Result<()> {
+/// Delete both rows in the caller's transaction even when a pooled connection has
+/// foreign key enforcement disabled. Use the same condition for both deletes so
+/// cancellation cannot release a signed payment's inputs.
+fn delete_payments(
+    conn: &Connection,
+    condition: &str,
+    bindings: impl rusqlite::Params + Copy,
+) -> rusqlite::Result<usize> {
     conn.prepare_cached(&format!(
-        "DELETE FROM pq_transparent_proposals AS p WHERE NOT ({})",
-        active_reservation()
+        "DELETE FROM transparent_outpoint_reservations WHERE proposal_id IN
+         (SELECT p.id FROM pq_transparent_proposals AS p WHERE {condition})"
     ))?
-    .execute(named_params![":target_height": u32::from(target)])?;
+    .execute(bindings)?;
+    conn.prepare_cached(&format!(
+        "DELETE FROM pq_transparent_proposals AS p WHERE {condition}"
+    ))?
+    .execute(bindings)
+}
+
+pub(super) fn cancel_unsigned(conn: &Connection, id: uuid::Uuid) -> rusqlite::Result<bool> {
+    Ok(delete_payments(conn, "p.id = ?1 AND p.signed_tx IS NULL", [id])? == 1)
+}
+
+pub(super) fn release_expired(conn: &Connection, target: BlockHeight) -> rusqlite::Result<()> {
+    delete_payments(
+        conn,
+        &format!("NOT ({})", active_reservation()),
+        named_params![":target_height": u32::from(target)],
+    )?;
     Ok(())
 }

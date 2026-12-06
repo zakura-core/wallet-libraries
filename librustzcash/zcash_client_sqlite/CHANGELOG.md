@@ -37,6 +37,8 @@ and this library adheres to Rust's notion of
   transparent coins are reserved.
 
 ### Fixed
+- Cancelling or expiring a PQ transparent payment releases its inputs even on
+  connections with SQLite foreign key enforcement disabled.
 - PQ transparent payment reservations apply to unindexed legacy inputs and survive
   a rewind that temporarily removes a funding output from discovery.
 

@@ -503,6 +503,52 @@ mod tests {
     }
 
     #[test]
+    fn reservation_cleanup_allows_reuse_without_foreign_key_cascades() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        db.conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+
+        // Reuse the same outpoint each time. An orphaned reservation is invisible to
+        // selection but its primary key would still prevent the next insert.
+        let reserve = |conn: &rusqlite::Connection, signed: Option<&[u8]>| {
+            let id = uuid::Uuid::new_v4();
+            conn.execute(
+                "INSERT INTO pq_transparent_proposals
+                 (id, account_id, expiry_height, envelope, signed_tx) VALUES (?1, 1, 20, X'00', ?2)",
+                params![id, signed],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO transparent_outpoint_reservations
+                 (txid, output_index, proposal_id) VALUES (zeroblob(32), 0, ?1)",
+                [id],
+            )
+            .unwrap();
+            id
+        };
+
+        let first = reserve(&db.conn, None);
+        assert!(db.cancel_pq_transparent_payment(first).unwrap());
+        assert!(!db.cancel_pq_transparent_payment(first).unwrap());
+        reserve(&db.conn, None);
+        wallet::transparent_reservations::release_expired(&db.conn, 21.into()).unwrap();
+        let signed = reserve(&db.conn, Some(&[1]));
+        assert!(!db.cancel_pq_transparent_payment(signed).unwrap());
+        wallet::transparent_reservations::release_expired(&db.conn, 1020.into()).unwrap();
+        assert!(
+            !wallet::transparent_reservations::output_is_unreserved(
+                &db.conn,
+                &transparent::bundle::OutPoint::new([0; 32], 0),
+                1020.into(),
+            )
+            .unwrap()
+        );
+        wallet::transparent_reservations::release_expired(&db.conn, 1021.into()).unwrap();
+        reserve(&db.conn, None);
+    }
+
+    #[test]
     fn signed_reservation_survives_expiry_until_it_is_beyond_the_rewind_window() {
         use transparent::bundle::OutPoint;
         let file = tempfile::NamedTempFile::new().unwrap();
