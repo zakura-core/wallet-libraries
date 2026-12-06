@@ -173,6 +173,19 @@ async fn restore_from_seed<C: BorrowMut<Connection>, CL, R>(
     }
 }
 
+fn assert_reservation_conflict(result: Result<uuid::Uuid, SqliteClientError>) {
+    use crate::error::{AuthorityRefusal, RefusalReason};
+    assert!(
+        matches!(
+            result,
+            Err(SqliteClientError::TransparentAuthorityUnavailable(
+                AuthorityRefusal::Refused(RefusalReason::CompetingSpend)
+            ))
+        ),
+        "expected an outpoint reservation conflict, got {result:?}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires a disposable activated Zakura Regtest and its ztreamer"]
 async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
@@ -381,10 +394,42 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                     .unwrap(),
                 PqTransparentSync::Complete(_)
             ));
-            let cancelled = db
+            let indexed: bool = db
+                .conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM transparent_received_outputs u
+                  JOIN transactions t ON t.id_tx = u.transaction_id
+                  WHERE t.txid = ?1 AND u.output_index = ?2)",
+                    params![coinbase.txid().as_ref(), coin_index as u32],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                !indexed,
+                "the miner's legacy coin has no wallet discovery row"
+            );
+            let first = db
                 .reserve_pq_transparent_payment(account, &quote.pczt)
                 .unwrap();
-            assert!(db.cancel_pq_transparent_payment(cancelled).unwrap());
+            let other = payment::propose(
+                &network(),
+                target,
+                &inputs,
+                &Destination::PqTransparent(receivers[2]),
+                PaymentAmount::Exact(amount(paid)),
+                Some(&Change::Legacy {
+                    network: network().network_type(),
+                    address: legacy,
+                }),
+                &rule,
+            )
+            .unwrap();
+            assert_reservation_conflict(db.reserve_pq_transparent_payment(account, &other.pczt));
+            assert!(db.cancel_pq_transparent_payment(first).unwrap());
+            let second = db
+                .reserve_pq_transparent_payment(account, &other.pczt)
+                .unwrap();
+            assert!(db.cancel_pq_transparent_payment(second).unwrap());
             (
                 db.reserve_pq_transparent_payment(account, &quote.pczt)
                     .unwrap(),
@@ -561,6 +606,61 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         db.store_signed_pq_transparent_payment(id, &signed_bytes, funding)
             .unwrap();
         assert!(!db.cancel_pq_transparent_payment(id).unwrap());
+        if step == 1 {
+            let input = &quote.pczt.pq_transparent().inputs()[0];
+            let outpoint = params![input.prevout_txid().as_ref(), input.prevout_index()];
+            let has_receipt = |conn: &Connection| {
+                conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pq_transparent_receipts WHERE txid=?1 AND output_index=?2)",
+                outpoint, |row| row.get::<_, bool>(0),
+            ).unwrap()
+            };
+            let funded = node.height();
+            let funded_hash = node.rpc("getblockhash", json!([funded]));
+            assert!(has_receipt(&db.conn));
+
+            node.rpc("invalidateblock", json!([funded_hash]));
+            let parent = funded - 1;
+            assert_eq!(node.height(), parent);
+            db.truncate_to_chain_state(ChainState::empty(
+                parent.into(),
+                node.block(parent).header().hash(),
+            ))
+            .unwrap();
+            db.update_chain_tip(parent.into()).unwrap();
+            wait_for_index(&mut client, parent).await;
+            assert!(matches!(
+                db.sync_pq_transparent_account(&mut client, account)
+                    .await
+                    .unwrap(),
+                PqTransparentSync::Complete(_)
+            ));
+            assert!(
+                !has_receipt(&db.conn),
+                "discovery removed the orphaned funding receipt"
+            );
+
+            node.rpc("reconsiderblock", json!([funded_hash]));
+            assert_eq!(node.height(), funded);
+            db.update_chain_tip(funded.into()).unwrap();
+            wait_for_index(&mut client, funded).await;
+            assert!(matches!(
+                db.sync_pq_transparent_account(&mut client, account)
+                    .await
+                    .unwrap(),
+                PqTransparentSync::Complete(_)
+            ));
+            assert!(
+                has_receipt(&db.conn),
+                "discovery restored the same funding outpoint"
+            );
+            assert!(
+                db.spendable_pq_transparent_coins(account, target)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_reservation_conflict(db.reserve_pq_transparent_payment(account, &quote.pczt));
+        }
         let retry = db
             .pq_transparent_payment_for_broadcast(id, &mut client)
             .await

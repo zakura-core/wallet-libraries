@@ -2320,3 +2320,11 @@ pub(super) const TABLE_PQ_TRANSPARENT_PROPOSALS: &str = "CREATE TABLE pq_transpa
     envelope BLOB NOT NULL,
     signed_tx BLOB
 )";
+
+pub(super) const TABLE_TRANSPARENT_OUTPOINT_RESERVATIONS: &str =
+    "CREATE TABLE transparent_outpoint_reservations (
+    txid BLOB NOT NULL CHECK(length(txid) = 32),
+    output_index INTEGER NOT NULL CHECK(output_index BETWEEN 0 AND 4294967295),
+    proposal_id BLOB NOT NULL REFERENCES pq_transparent_proposals(id) ON DELETE CASCADE,
+    PRIMARY KEY(txid, output_index)
+)";

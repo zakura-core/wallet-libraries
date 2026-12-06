@@ -250,6 +250,7 @@ mod tests {
             "pq_transparent_key_pools",
             "pq_transparent_keys",
             "pq_transparent_proposals",
+            "transparent_outpoint_reservations",
             "pq_transparent_receipts",
             "pq_transparent_transactions",
             "ironwood_journal_coverage",

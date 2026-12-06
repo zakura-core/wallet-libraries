@@ -691,6 +691,17 @@ pub(crate) fn has_pq_transparent_keys_schema(
     )
 }
 
+/// Whether the wallet has applied the migration for durable transparent reservations.
+pub(crate) fn has_transparent_reservations_schema(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM schemer_migrations WHERE id = ?1)")?
+        .query_row(
+            [pq_transparent_payments::MIGRATION_ID.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+}
+
 /// Test support: forgets that `ironwood_transparent_output_shape` and every migration after it
 /// were applied, dropping the tables those later migrations create, so the next migration run
 /// applies them to an existing wallet. The caller reverts the shape migration's own column.
