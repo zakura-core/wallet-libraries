@@ -20,8 +20,8 @@ use zcash_client_backend::{
     data_api::{
         Account as _, WalletRead,
         testing::{
-            AddressType, IronwoodFvk, TestBuilder, TestState, orchard::OrchardPoolTester,
-            pool::ShieldedPoolTester,
+            AddressType, FakeCompactOutput, IronwoodFvk, TestBuilder, TestState,
+            orchard::OrchardPoolTester, pool::ShieldedPoolTester,
         },
         wallet::ConfirmationsPolicy,
     },
@@ -49,6 +49,10 @@ const AMOUNT: u64 = 300_000;
 /// A wallet whose account holds one confirmed Ironwood note, has provisioned PQ transparent keys,
 /// and has discovered them up to the chain tip.
 fn funded() -> (State, Vec<PqPublicKeyRecord>, BlockId) {
+    funded_with_notes(1, NOTE)
+}
+
+fn funded_with_notes(count: usize, value: u64) -> (State, Vec<PqPublicKeyRecord>, BlockId) {
     let activation = BlockHeight::from_u32(100_000);
     let network = LocalNetwork {
         nu7: Some(activation),
@@ -62,11 +66,12 @@ fn funded() -> (State, Vec<PqPublicKeyRecord>, BlockId) {
         .with_account_from_sapling_activation(BlockHash([0; 32]))
         .build();
     let received = IronwoodFvk(OrchardPoolTester::test_account_fvk(&st));
-    let (h, _, _) = st.generate_next_block(
+    let output = FakeCompactOutput::new(
         &received,
         AddressType::DefaultExternal,
-        Zatoshis::const_from_u64(NOTE),
+        Zatoshis::from_u64(value).unwrap(),
     );
+    let (h, _, _) = st.generate_next_block_multi(&vec![output; count]);
     st.scan_cached_blocks(h, 1);
     // Further blocks give the note's anchor a checkpoint to witness against.
     let mut tip = h;
@@ -459,4 +464,45 @@ fn another_spend_of_the_note_blocks_broadcast() {
 
 fn tip_target(tip: &BlockId) -> BlockHeight {
     BlockHeight::from_u32(u32::try_from(tip.height).unwrap() + 1)
+}
+
+#[test]
+fn oversized_ironwood_payment_leaves_excess_notes_available() {
+    // NU8 permits 264 Ironwood actions. The extra note would cover the
+    // oversized request and its fee if the wallet ignored that limit.
+    let limit = 264;
+    let value = 10_000_000;
+    let (mut st, keys, tip) = funded_with_notes(limit + 1, value);
+    let to = recipient(&st, &keys);
+    let account = st.test_account().unwrap().id();
+    let db = st.wallet_mut().db_mut();
+    let pay = |db: &mut WalletDb<_, _, _, _>, amount| {
+        db.propose_ironwood_payment(
+            account,
+            &tip,
+            &to,
+            amount,
+            ConfirmationsPolicy::MIN,
+            &FeeRule::standard(),
+        )
+    };
+    let total = value * limit as u64;
+    assert!(matches!(
+        pay(db, PaymentAmount::Exact(Zatoshis::from_u64(total + 1).unwrap())),
+        Err(SqliteClientError::CorruptedData(message)) if message == "insufficient spendable Ironwood funds"
+    ));
+    assert_eq!(locks(&db.conn), vec![(None, None); limit + 1]);
+    let (id, quote) = pay(db, PaymentAmount::Max).unwrap();
+    assert_eq!(
+        quote.recipient_value.into_u64() + quote.fee.into_u64(),
+        total
+    );
+    assert_eq!(quote.pczt.ironwood_spend_nullifiers().unwrap().len(), limit);
+    assert!(db.cancel_pq_transparent_payment(id).unwrap());
+
+    // Change shares an Ironwood action even at the limit.
+    let exact = Zatoshis::from_u64(quote.recipient_value.into_u64() - 1).unwrap();
+    let (_, quote) = pay(db, PaymentAmount::Exact(exact)).unwrap();
+    assert_eq!(quote.change_value.into_u64(), 1);
+    assert_eq!(spendable(&st).into_u64(), value);
 }

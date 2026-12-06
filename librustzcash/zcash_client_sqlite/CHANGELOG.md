@@ -39,7 +39,9 @@ and this library adheres to Rust's notion of
   A payment that spends Ironwood notes and transparent coins together is refused.
 - `WalletDb::propose_ironwood_payment`, with the `orchard` feature: quotes a payment to a
   post-quantum address from the account's Ironwood notes, largest first, with change to
-  its internal Ironwood address. The notes stay locked to the payment until it is
+  its internal Ironwood address. Send-max selects the largest notes that fit in one
+  payment. An exact amount beyond that limit fails without locking notes.
+  The notes stay locked to the payment until it is
   cancelled, expires, or is handed off for broadcast, which records them as spent.
   `reserve_pq_transparent_payment` refuses a request that spends Ironwood notes, since
   only the wallet's own selection can lock them.
