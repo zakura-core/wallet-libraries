@@ -331,6 +331,7 @@ async fn verify_legacy_funding<P: Parameters>(
                 &coins::read_funding(&found.data, txid.as_ref())?,
                 u32::try_from(height).map_err(|_| PqTransparentWalletError::InvalidIndexData)?,
                 target,
+                0,
             )
         {
             return Err(PqTransparentWalletError::InputImmature.into());
@@ -553,7 +554,9 @@ pub(super) fn check_pq_funding(
     let Some((raw, mined)) = funding else {
         return Err(PqTransparentWalletError::InputUnavailable.into());
     };
-    if !coins::eligible_at(&coins::read_funding(&raw, txid.as_ref())?, mined, target) {
+    // Selection applied the confirmations policy. Here the coin only has to still be mined
+    // and mature.
+    if !coins::eligible_at(&coins::read_funding(&raw, txid.as_ref())?, mined, target, 0) {
         return Err(PqTransparentWalletError::InputImmature.into());
     }
     Ok(())

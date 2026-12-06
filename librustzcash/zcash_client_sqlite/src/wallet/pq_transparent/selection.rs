@@ -13,6 +13,7 @@ use std::borrow::BorrowMut;
 use uuid::Uuid;
 use zakura_pq_keys::{PqIssue, PqKeyPolicy, PqPoolError};
 use zcash_client_backend::{
+    data_api::wallet::ConfirmationsPolicy,
     pq_transparent::{
         PqTransparentReceiver,
         payment::{
@@ -25,8 +26,9 @@ use zcash_primitives::transaction::{fees::zip317::FeeRule, pq::pczt::KeyOrigin};
 use zcash_protocol::consensus::{BlockHeight, Parameters};
 
 impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, R> {
-    /// Selects confirmed PQ transparent receipts at the supplied indexed tip. Legacy coins chosen by the
-    /// wallet's transparent selector may also contribute. Any change goes to a fresh PQ transparent key.
+    /// Selects PQ transparent receipts with the confirmations `confirmations` requires of
+    /// transparent coins, at the supplied indexed tip. Legacy coins chosen by the wallet's
+    /// transparent selector may also contribute. Any change goes to a fresh PQ transparent key.
     pub fn propose_pq_transparent_spend(
         &mut self,
         account: AccountUuid,
@@ -35,6 +37,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
         mut legacy_inputs: Vec<SelectedCoin>,
         recipient: &Destination,
         amount: PaymentAmount,
+        confirmations: ConfirmationsPolicy,
         rule: &FeeRule,
     ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
         if legacy_inputs
@@ -56,13 +59,14 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 &mut legacy_inputs,
                 recipient,
                 amount,
+                coins::min_confirmations(confirmations),
                 rule,
             )
         })
     }
 
-    /// Shields the account's spendable PQ transparent coins into its internal Ironwood address, at
-    /// the supplied indexed tip. Signed payments keep their reservations through the rewind
+    /// Shields the account's PQ transparent coins that `confirmations` makes spendable into its
+    /// internal Ironwood address, at the supplied indexed tip. Signed payments keep their reservations through the rewind
     /// window after expiry. The coins are spent whole, so the payment has no change.
     ///
     /// One payment takes at most [`MAX_SHIELDED_COINS`] coins, largest first, choosing
@@ -73,6 +77,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
         &mut self,
         account: AccountUuid,
         indexed_tip: &BlockId,
+        confirmations: ConfirmationsPolicy,
         rule: &FeeRule,
     ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
         self.transactionally(|db| {
@@ -86,7 +91,13 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 ovk: Some(fvk.to_ovk(orchard::keys::Scope::Internal)),
             };
             checked_discovery(conn, id, db.params, target, indexed_tip)?;
-            let mut coins = spendable_coins(conn, db.params, id, target)?;
+            let mut coins = spendable_coins(
+                conn,
+                db.params,
+                id,
+                target,
+                coins::min_confirmations(confirmations),
+            )?;
             if coins.is_empty() {
                 return Err(PqTransparentWalletError::NothingToShield.into());
             }
@@ -162,24 +173,27 @@ fn key_origin(conn: &Connection, id: i64) -> Result<impl Fn(u32) -> KeyOrigin, S
     })
 }
 
-/// Every spendable PQ transparent coin of the account, largest first: confirmed, mature
+/// Every spendable PQ transparent coin of the account, largest first: sufficiently confirmed, mature
 /// receipts that no payment spent or holds, checked against their funding transactions.
 fn spendable_coins<P: Parameters>(
     conn: &Connection,
     params: &P,
     id: i64,
     target: BlockHeight,
+    min_confirmations: u32,
 ) -> Result<Vec<SelectedCoin>, SqliteClientError> {
     let origin = key_origin(conn, id)?;
-    Ok(coins::load_spendable_coins(conn, params, id, target)?
-        .into_iter()
-        .map(|spendable| SelectedCoin::PqTransparent {
-            outpoint: spendable.outpoint,
-            public_key: spendable.key.public_key,
-            coin: spendable.output,
-            origin: origin(spendable.key.origin.index.index()),
-        })
-        .collect())
+    Ok(
+        coins::load_spendable_coins(conn, params, id, target, min_confirmations)?
+            .into_iter()
+            .map(|spendable| SelectedCoin::PqTransparent {
+                outpoint: spendable.outpoint,
+                public_key: spendable.key.public_key,
+                coin: spendable.output,
+                origin: origin(spendable.key.origin.index.index()),
+            })
+            .collect(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -193,11 +207,12 @@ fn select_and_reserve<P: Parameters + Clone>(
     inputs: &mut Vec<SelectedCoin>,
     recipient: &Destination,
     amount: PaymentAmount,
+    min_confirmations: u32,
     rule: &FeeRule,
 ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
     let mut pool = checked_discovery(conn, id, params, target, indexed_tip)?;
     let origin = key_origin(conn, id)?;
-    let coins = spendable_coins(conn, params, id, target)?;
+    let coins = spendable_coins(conn, params, id, target, min_confirmations)?;
     // Change takes only a fresh index, so no issued index is offered again here. The pool is
     // not stored: the index stays held while the saved payment is unsigned, and is issued
     // only when the signed payment is stored.

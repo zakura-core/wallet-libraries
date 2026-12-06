@@ -24,6 +24,16 @@ fn receipt_is_final(tip: u64, mined: BlockHeight) -> bool {
     tip.saturating_sub(u64::from(u32::from(mined))) >= PQ_TRANSPARENT_SETTLEMENT_DEPTH
 }
 
+/// The policy most tests use: a PQ coin is spendable at one confirmation.
+#[cfg(test)]
+pub(crate) fn one_confirmation() -> zcash_client_backend::data_api::wallet::ConfirmationsPolicy {
+    zcash_client_backend::data_api::wallet::ConfirmationsPolicy::new_symmetrical_unchecked(
+        1,
+        #[cfg(feature = "transparent-inputs")]
+        false,
+    )
+}
+
 mod change;
 mod coverage;
 mod discovery;
@@ -268,15 +278,17 @@ impl<C: std::borrow::Borrow<Connection>, P, CL, R> WalletDb<C, P, CL, R> {
 }
 
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
-    /// Returns a balance pinned to one block, or an explicit incomplete result.
+    /// Returns a balance pinned to one block, or an explicit incomplete result. Coins count as
+    /// spendable once they have the confirmations `confirmations` requires of transparent coins.
     pub fn pq_transparent_balance(
         &mut self,
         account: AccountUuid,
+        confirmations: zcash_client_backend::data_api::wallet::ConfirmationsPolicy,
     ) -> Result<PqTransparentBalanceStatus, SqliteClientError> {
         self.transactionally(|db| {
             let conn = db.conn.0;
             let id = wallet::get_account_ref(conn, account)?.0;
-            discovery::balance(conn, db.params, id)
+            discovery::balance(conn, db.params, id, coins::min_confirmations(confirmations))
         })
     }
 
@@ -971,12 +983,15 @@ mod tests {
         let scan = coverage::Scan::begin(&db.conn, &network, id, &tip).unwrap();
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12,scanned_height=12,scanned_hash=?1 WHERE key_index<9",[&tip.hash]).unwrap();
         assert!(matches!(
-            reader.pq_transparent_balance(account).unwrap(),
+            reader
+                .pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation())
+                .unwrap(),
             PqTransparentBalanceStatus::SyncRequired
         ));
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12,scanned_height=12,scanned_hash=?1 WHERE key_index=9",[&tip.hash]).unwrap();
-        let PqTransparentBalanceStatus::Complete(balance) =
-            reader.pq_transparent_balance(account).unwrap()
+        let PqTransparentBalanceStatus::Complete(balance) = reader
+            .pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation())
+            .unwrap()
         else {
             panic!("all receivers covered");
         };
@@ -993,7 +1008,9 @@ mod tests {
         coverage::Scan::begin(&db.conn, &network, id, &replacement).unwrap();
         assert!(scan.verify(&db.conn, &network, id, &tip).is_err());
         assert!(matches!(
-            reader.pq_transparent_balance(account).unwrap(),
+            reader
+                .pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation())
+                .unwrap(),
             PqTransparentBalanceStatus::SyncRequired
         ));
 
@@ -1032,7 +1049,9 @@ mod tests {
         drop(reader);
         let mut reader = open();
         assert!(matches!(
-            reader.pq_transparent_balance(account).unwrap(),
+            reader
+                .pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation())
+                .unwrap(),
             PqTransparentBalanceStatus::SyncRequired
         ));
         index_payment(&db.conn, id, 9, 75, 12.into(), false);
@@ -1042,8 +1061,9 @@ mod tests {
                 [&replacement.hash],
             )
             .unwrap();
-        let PqTransparentBalanceStatus::Complete(balance) =
-            reader.pq_transparent_balance(account).unwrap()
+        let PqTransparentBalanceStatus::Complete(balance) = reader
+            .pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation())
+            .unwrap()
         else {
             panic!("change address must complete coverage");
         };
@@ -1066,7 +1086,11 @@ mod tests {
         let exact = index_payment(&db.conn, account_id, 2, 2_000_000, 12.into(), false);
         let immature = index_payment(&db.conn, account_id, 3, 3_000_000, 12.into(), true);
         let list = db
-            .spendable_pq_transparent_coins(account, 13.into())
+            .spendable_pq_transparent_coins(
+                account,
+                13.into(),
+                crate::wallet::pq_transparent::one_confirmation(),
+            )
             .unwrap();
         assert!(list.iter().all(|coin| coin.outpoint.txid() != &immature));
         assert!(
@@ -1085,6 +1109,7 @@ mod tests {
                 vec![],
                 &recipient,
                 PaymentAmount::Exact(Zatoshis::const_from_u64(3_000_000 - 53 * 5_000)),
+                crate::wallet::pq_transparent::one_confirmation(),
                 &FeeRule::standard(),
             ),
             Err(SqliteClientError::PqTransparent(
@@ -1101,6 +1126,7 @@ mod tests {
                     address: transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
                 },
                 PaymentAmount::Exact(Zatoshis::const_from_u64(2_000_000 - 53 * 5_000)),
+                crate::wallet::pq_transparent::one_confirmation(),
                 &FeeRule::standard(),
             )
             .unwrap();
@@ -1140,6 +1166,7 @@ mod tests {
                 vec![],
                 &recipient,
                 PaymentAmount::Exact(Zatoshis::const_from_u64(5_000_000 - 106 * 5_000)),
+                crate::wallet::pq_transparent::one_confirmation(),
                 &rule,
             )
             .unwrap();
@@ -1158,7 +1185,9 @@ mod tests {
         db.rewind_to_chain_state(rewind(12), Default::default())
             .unwrap();
         assert!(matches!(
-            reader.pq_transparent_balance(account).unwrap(),
+            reader
+                .pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation())
+                .unwrap(),
             PqTransparentBalanceStatus::Complete(_)
         ));
         let prior_scan = coverage::Scan::begin(&db.conn, &network, id, &replacement).unwrap();
@@ -1170,7 +1199,9 @@ mod tests {
                 .is_err()
         );
         assert!(matches!(
-            reader.pq_transparent_balance(account).unwrap(),
+            reader
+                .pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation())
+                .unwrap(),
             PqTransparentBalanceStatus::SyncRequired
         ));
         assert_eq!(
@@ -1272,7 +1303,7 @@ mod tests {
         coverage::Scan::begin(&db.conn, &network, id, &tip).unwrap();
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
             WHERE account_id=?2 AND key_index<9", params![tip.hash, id]).unwrap();
-        assert!(discovery::finish_discovery(&db.conn, &network, id).is_err());
+        assert!(discovery::finish_discovery(&db.conn, &network, id, 1).is_err());
         drop(db);
         let mut db = open();
         assert_eq!(
@@ -1283,7 +1314,7 @@ mod tests {
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
             WHERE account_id=?2 AND key_index=9", params![tip.hash, id]).unwrap();
         assert!(
-            matches!(discovery::finish_discovery(&db.conn, &network, id).unwrap(),
+            matches!(discovery::finish_discovery(&db.conn, &network, id, 1).unwrap(),
             PqTransparentSync::Complete(balance) if balance.total().into_u64() == 75)
         );
         drop(db);

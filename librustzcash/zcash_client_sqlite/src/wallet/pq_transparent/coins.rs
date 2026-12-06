@@ -4,6 +4,7 @@ use rusqlite::named_params;
 use std::borrow::Borrow;
 use transparent::bundle::OutPoint;
 use zakura_pq_keys::PqKeyOrigin;
+use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
 use zcash_primitives::transaction::{Transaction, v7::PqTxOut};
 use zcash_protocol::consensus::{BranchId, COINBASE_MATURITY_BLOCKS};
 
@@ -20,11 +21,13 @@ pub struct SpendablePqTransparentCoin {
 }
 
 impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
-    /// Returns confirmed, mature, unreserved receipts in descending value order.
+    /// Returns mature, unreserved receipts with the confirmations `confirmations` requires
+    /// of transparent coins, in descending value order.
     pub fn spendable_pq_transparent_coins(
         &self,
         account: AccountUuid,
         height: BlockHeight,
+        confirmations: ConfirmationsPolicy,
     ) -> Result<Vec<SpendablePqTransparentCoin>, SqliteClientError> {
         let conn = self.conn.borrow().unchecked_transaction()?;
         let id = wallet::get_account_ref(&conn, account)?.0;
@@ -34,8 +37,24 @@ impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             return Err(PqTransparentWalletError::DiscoveryIncomplete.into());
         }
         check_activation(&self.params, height).map_err(|_| PqTransparentWalletError::Inactive)?;
-        load_spendable_coins(&conn, &self.params, id, height)
+        load_spendable_coins(
+            &conn,
+            &self.params,
+            id,
+            height,
+            min_confirmations(confirmations),
+        )
     }
+}
+
+/// The confirmations a PQ transparent coin needs before it is spendable. Like legacy
+/// transparent outputs, every coin counts as untrusted, the wallet's own change included.
+pub(super) fn min_confirmations(confirmations: ConfirmationsPolicy) -> u32 {
+    #[cfg(feature = "transparent-inputs")]
+    if confirmations.allow_zero_conf_shielding() {
+        return 0;
+    }
+    u32::from(confirmations.untrusted())
 }
 
 /// Reads and validates the funding of every candidate in the caller's wallet snapshot.
@@ -44,6 +63,7 @@ pub(super) fn load_spendable_coins<P: Parameters>(
     params: &P,
     account: i64,
     target: BlockHeight,
+    min_confirmations: u32,
 ) -> Result<Vec<SpendablePqTransparentCoin>, SqliteClientError> {
     let available = wallet::transparent_reservations::unreserved_output("r.txid", "r.output_index");
     let mut query = conn.prepare_cached(&format!("SELECT r.txid,r.output_index,r.value_zat,k.public_key,k.commitment,k.key_index,t.raw,p.window_size,t.mined_height,a.hd_account_index
@@ -77,7 +97,7 @@ pub(super) fn load_spendable_coins<P: Parameters>(
         let mined: u32 = row.get(8)?;
         let hd: u32 = row.get(9)?;
         let funding = read_funding(&raw, &txid)?;
-        if !eligible_at(&funding, mined, target) {
+        if !eligible_at(&funding, mined, target, min_confirmations) {
             continue;
         }
         let legacy = funding.transparent_bundle().map_or(0, |b| b.vout.len());
@@ -129,7 +149,16 @@ pub(super) fn read_funding(raw: &[u8], txid: &[u8; 32]) -> Result<Transaction, S
     Ok(funding)
 }
 
-pub(super) fn eligible_at(funding: &Transaction, mined: u32, target: BlockHeight) -> bool {
+/// Whether a coin mined at `mined` is spendable at `target`: mined below it, with at least
+/// `min_confirmations`, and mature if it is coinbase.
+pub(super) fn eligible_at(
+    funding: &Transaction,
+    mined: u32,
+    target: BlockHeight,
+    min_confirmations: u32,
+) -> bool {
     let target = u32::from(target);
-    mined < target && (!funding.is_coinbase() || target - mined >= COINBASE_MATURITY_BLOCKS)
+    mined < target
+        && target - mined >= min_confirmations
+        && (!funding.is_coinbase() || target - mined >= COINBASE_MATURITY_BLOCKS)
 }

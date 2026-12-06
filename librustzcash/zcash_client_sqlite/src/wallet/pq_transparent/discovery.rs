@@ -3,7 +3,9 @@ use super::*;
 use std::ops::Range;
 use tonic::{Status, transport::Channel};
 use zakura_pq_keys::PqKeyOrigin;
-use zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode;
+use zcash_client_backend::data_api::{
+    transparent_ledger::TransparentLedgerMode, wallet::ConfirmationsPolicy,
+};
 use zcash_client_backend::{
     pq_transparent::history::{IndexedHistory, receiver_history_at},
     proto::service::{BlockId, ChainSpec, compact_tx_streamer_client::CompactTxStreamerClient},
@@ -28,13 +30,14 @@ pub struct PqTransparentBalance {
     /// Height and hash shared by all the key checkpoints.
     pub tip: BlockId,
     /// The value of the coins a payment at the next block can select: the sum of
-    /// [`WalletDb::spendable_pq_transparent_coins`] at that height.
+    /// [`WalletDb::spendable_pq_transparent_coins`] at that height, under the same
+    /// confirmations policy.
     pub spendable_value: Zatoshis,
     /// The value of coins a saved payment holds. They return to the spendable value if an
     /// unsigned payment is cancelled or expires, or once a signed payment's expiry is beyond
     /// the rewind window without it being mined.
     pub locked_value: Zatoshis,
-    /// The value of coinbase coins that are not yet mature.
+    /// The value of coins that need more confirmations, or are coinbase and not yet mature.
     pub value_pending_spendability: Zatoshis,
     /// The sum of the three values, checked when the balance was read.
     total: Zatoshis,
@@ -60,6 +63,7 @@ pub(super) fn balance<P: Parameters>(
     conn: &Connection,
     params: &P,
     id: i64,
+    min_confirmations: u32,
 ) -> Result<PqTransparentBalanceStatus, SqliteClientError> {
     let Some(tip) = coverage::complete_tip(conn, params, id)? else {
         return Ok(PqTransparentBalanceStatus::SyncRequired);
@@ -77,10 +81,11 @@ pub(super) fn balance<P: Parameters>(
     };
     // Selection's own query decides what is spendable, so the two cannot disagree.
     let mut spendable_value = Zatoshis::ZERO;
-    for coin in super::coins::load_spendable_coins(conn, params, id, target)? {
+    for coin in super::coins::load_spendable_coins(conn, params, id, target, min_confirmations)? {
         spendable_value = add(spendable_value, coin.output.value().into_u64())?;
     }
-    // Every other unspent coin is held by a saved payment or is immature coinbase.
+    // Every other unspent coin is held by a saved payment, needs more confirmations, or is
+    // immature coinbase.
     let available = wallet::transparent_reservations::unreserved_output("r.txid", "r.output_index");
     let mut query = conn.prepare_cached(&format!(
         "SELECT r.txid, r.value_zat, t.raw, t.mined_height, NOT ({available})
@@ -103,6 +108,7 @@ pub(super) fn balance<P: Parameters>(
             &super::coins::read_funding(&raw, &txid)?,
             mined,
             target,
+            min_confirmations,
         ) {
             value_pending_spendability = add(value_pending_spendability, value)?;
         }
@@ -126,11 +132,12 @@ pub(super) fn finish_discovery<P: Parameters>(
     conn: &Connection,
     params: &P,
     id: i64,
+    min_confirmations: u32,
 ) -> Result<PqTransparentSync, SqliteClientError> {
     if let Some(range) = load_pool(conn, id, params.network_type())?.replenish_request() {
         return Ok(PqTransparentSync::Provision(range));
     }
-    match balance(conn, params, id)? {
+    match balance(conn, params, id, min_confirmations)? {
         PqTransparentBalanceStatus::Complete(balance) => {
             conn.execute(
                 "UPDATE pq_transparent_key_pools SET initial_scan_required=0
@@ -187,6 +194,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         &mut self,
         client: &mut CompactTxStreamerClient<Channel>,
         account: AccountUuid,
+        confirmations: ConfirmationsPolicy,
     ) -> Result<PqTransparentSync, Status> {
         let wallet_error = |e: SqliteClientError| Status::failed_precondition(e.to_string());
         let conn = self.conn.borrow_mut();
@@ -248,7 +256,12 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     .transactionally(|db| {
                         let conn = db.conn.0;
                         scan.verify(conn, db.params, id, &tip)?;
-                        finish_discovery(conn, db.params, id)
+                        finish_discovery(
+                            conn,
+                            db.params,
+                            id,
+                            super::coins::min_confirmations(confirmations),
+                        )
                     })
                     .map_err(wallet_error);
             };
@@ -851,14 +864,19 @@ mod tests {
         )
         .unwrap();
 
-        let PqTransparentBalanceStatus::Complete(balance) =
-            db.pq_transparent_balance(account).unwrap()
+        let PqTransparentBalanceStatus::Complete(balance) = db
+            .pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation())
+            .unwrap()
         else {
             panic!("every key was searched at the wallet tip");
         };
         // The spendable value is exactly what selection would offer at the next block.
         let selectable = db
-            .spendable_pq_transparent_coins(account, 13.into())
+            .spendable_pq_transparent_coins(
+                account,
+                13.into(),
+                crate::wallet::pq_transparent::one_confirmation(),
+            )
             .unwrap()
             .iter()
             .map(|coin| coin.output.value().into_u64())
@@ -871,13 +889,30 @@ mod tests {
 
         // Cancelling the payment returns its coin to the spendable value.
         assert!(db.cancel_pq_transparent_payment(payment).unwrap());
-        let PqTransparentBalanceStatus::Complete(balance) =
-            db.pq_transparent_balance(account).unwrap()
+        let PqTransparentBalanceStatus::Complete(balance) = db
+            .pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation())
+            .unwrap()
         else {
             panic!("coverage is unchanged");
         };
         assert_eq!(balance.spendable_value.into_u64(), 5_000_000);
         assert_eq!(balance.locked_value, Zatoshis::ZERO);
+
+        // The coins have one confirmation at block 13. A policy that wants two keeps them
+        // pending, and selection offers none of them, as for legacy transparent coins.
+        let two = ConfirmationsPolicy::new_symmetrical_unchecked(2, false);
+        let PqTransparentBalanceStatus::Complete(balance) =
+            db.pq_transparent_balance(account, two).unwrap()
+        else {
+            panic!("coverage is unchanged");
+        };
+        assert_eq!(balance.spendable_value, Zatoshis::ZERO);
+        assert_eq!(balance.value_pending_spendability.into_u64(), 9_000_000);
+        assert!(
+            db.spendable_pq_transparent_coins(account, 13.into(), two)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// A new account with ten provisioned keys, searched at the wallet's tip of 12.
@@ -952,7 +987,7 @@ mod tests {
         index_payment(&db.conn, id, 1, all, 12.into(), true);
         searched_at(&mut db, id, 12);
         assert!(matches!(
-            db.pq_transparent_balance(account),
+            db.pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation()),
             Err(SqliteClientError::CorruptedData(_))
         ));
     }
@@ -983,8 +1018,9 @@ mod tests {
         }
         let mut balance_at = |height: u32| {
             searched_at(&mut db, id, height);
-            let PqTransparentBalanceStatus::Complete(balance) =
-                db.pq_transparent_balance(account).unwrap()
+            let PqTransparentBalanceStatus::Complete(balance) = db
+                .pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation())
+                .unwrap()
             else {
                 panic!("every key was searched at the wallet tip");
             };

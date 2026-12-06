@@ -234,7 +234,11 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
     // Block 21 arrives after the first key is read. The scan still completes at block 20,
     // with every key read there, after one capability check and one tip read.
     let PqTransparentSync::Complete(balance) = db
-        .sync_pq_transparent_account(&mut client, account)
+        .sync_pq_transparent_account(
+            &mut client,
+            account,
+            crate::wallet::pq_transparent::one_confirmation(),
+        )
         .await
         .unwrap()
     else {
@@ -272,7 +276,11 @@ async fn discovery_aborts_when_the_tip_is_replaced_mid_read() {
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
 
     let refused = db
-        .sync_pq_transparent_account(&mut client, account)
+        .sync_pq_transparent_account(
+            &mut client,
+            account,
+            crate::wallet::pq_transparent::one_confirmation(),
+        )
         .await
         .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::Aborted);

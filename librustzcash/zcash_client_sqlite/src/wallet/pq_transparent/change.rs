@@ -301,6 +301,7 @@ mod tests {
                     vec![],
                     &recipient,
                     PaymentAmount::Exact(Zatoshis::const_from_u64(1_000_000)),
+                    crate::wallet::pq_transparent::one_confirmation(),
                     &FeeRule::standard(),
                 )
                 .unwrap();
@@ -386,6 +387,7 @@ mod tests {
                     vec![],
                     recipient,
                     amount,
+                    crate::wallet::pq_transparent::one_confirmation(),
                     &FeeRule::standard(),
                 )
                 .unwrap()
@@ -571,6 +573,7 @@ mod tests {
             vec![],
             &recipient,
             amount(),
+            crate::wallet::pq_transparent::one_confirmation(),
             &FeeRule::standard(),
         );
         assert!(matches!(
@@ -643,7 +646,13 @@ mod tests {
         wallet.db.update_chain_tip(20.into()).unwrap();
         wallet.discovered_at(20);
         assert!(matches!(
-            wallet.db.pq_transparent_balance(wallet.account).unwrap(),
+            wallet
+                .db
+                .pq_transparent_balance(
+                    wallet.account,
+                    crate::wallet::pq_transparent::one_confirmation()
+                )
+                .unwrap(),
             PqTransparentBalanceStatus::Complete(_)
         ));
         wallet.draft();
@@ -680,7 +689,13 @@ mod tests {
             .unwrap();
         assert_eq!(wallet.db.truncate_to_height(15.into()).unwrap(), 15.into());
         assert!(matches!(
-            wallet.db.pq_transparent_balance(wallet.account).unwrap(),
+            wallet
+                .db
+                .pq_transparent_balance(
+                    wallet.account,
+                    crate::wallet::pq_transparent::one_confirmation()
+                )
+                .unwrap(),
             PqTransparentBalanceStatus::SyncRequired
         ));
         assert_eq!(wallet.issue(), IssuedReceiver::SyncRequired);
