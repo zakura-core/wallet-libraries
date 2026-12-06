@@ -865,6 +865,13 @@ pub(crate) fn delete_account(
         delete_tx.execute(named_params![":tx": id])?;
     }
 
+    // Whether a connection enforces foreign keys depends on how it was opened, so the
+    // account's PQ transparent rows are deleted here rather than left to cascade from
+    // `accounts`. Left behind, they would keep the coins of its signed payments held and make
+    // the same seed's keys collide when it is imported again.
+    transparent_reservations::delete_account_payments(conn, account_uuid.0.as_bytes())?;
+    pq_transparent::delete_account_rows(conn, account_uuid.0.as_bytes())?;
+
     // At this point, the only information remaining about the account is its entry in the
     // accounts table and its addresses; delete them. Any in-progress pool migration for this
     // account is removed by the `ON DELETE CASCADE` on `orchard_ironwood_migrations.account_id`

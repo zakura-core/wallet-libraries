@@ -6,7 +6,8 @@ use zcash_protocol::consensus::BlockHeight;
 
 use super::{
     init::migrations::has_transparent_reservations_schema,
-    pq_transparent::PQ_TRANSPARENT_SETTLEMENT_DEPTH, transparent_ledger,
+    pq_transparent::{PQ_TRANSPARENT_SETTLEMENT_DEPTH, proposals},
+    transparent_ledger,
 };
 use crate::error::{RefusalReason, SqliteClientError};
 
@@ -82,15 +83,46 @@ fn delete_payments(
     .execute(bindings)
 }
 
+/// Deletes every saved payment of a deleted account, signed or not, with its reservations.
+pub(super) fn delete_account_payments(
+    conn: &Connection,
+    account_uuid: &[u8],
+) -> rusqlite::Result<()> {
+    let condition = "p.account_id IN (SELECT id FROM accounts WHERE uuid = ?1)";
+    release_payment_notes(conn, condition, [account_uuid])?;
+    delete_payments(conn, condition, [account_uuid])?;
+    Ok(())
+}
+
 pub(super) fn cancel_unsigned(conn: &Connection, id: uuid::Uuid) -> rusqlite::Result<bool> {
     Ok(delete_payments(conn, "p.id = ?1 AND p.signed_tx IS NULL", [id])? == 1)
 }
 
 pub(super) fn release_expired(conn: &Connection, target: BlockHeight) -> rusqlite::Result<()> {
-    delete_payments(
-        conn,
-        &format!("NOT ({})", active_reservation()),
-        named_params![":target_height": u32::from(target)],
-    )?;
+    // A rewind can make an expired payment's note locks current again, and nothing could
+    // release them once the payment is gone.
+    let condition = format!("NOT ({})", active_reservation());
+    let bindings = named_params![":target_height": u32::from(target)];
+    release_payment_notes(conn, &condition, bindings)?;
+    delete_payments(conn, &condition, bindings)?;
+    Ok(())
+}
+
+/// Releases the Ironwood notes held by the saved payments that `condition` selects, the
+/// same way cancelling one payment does. Call it before deleting those payments.
+fn release_payment_notes(
+    conn: &Connection,
+    condition: &str,
+    bindings: impl rusqlite::Params + Copy,
+) -> rusqlite::Result<()> {
+    let ids = conn
+        .prepare_cached(&format!(
+            "SELECT p.id FROM pq_transparent_proposals AS p WHERE {condition}"
+        ))?
+        .query_map(bindings, |row| row.get::<_, uuid::Uuid>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        proposals::release_notes(conn, proposals::lock_owner(id))?;
+    }
     Ok(())
 }

@@ -259,12 +259,42 @@ fn replace_key_receipts(
         )?;
         heights.push(*height);
     }
+    delete_unlinked_transactions(conn)?;
+    Ok(heights)
+}
+
+fn delete_unlinked_transactions(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM pq_transparent_transactions WHERE NOT EXISTS
          (SELECT 1 FROM pq_transparent_receipts r WHERE r.txid = pq_transparent_transactions.txid)",
         [],
     )?;
-    Ok(heights)
+    Ok(())
+}
+
+/// Deletes a deleted account's coins, keys and key pool, and every funding transaction no
+/// remaining coin refers to. Delete its saved payments first. A connection may not enforce
+/// foreign keys, so this deletes children before parents instead of relying on cascades
+/// from `accounts`.
+pub(in crate::wallet) fn delete_account_rows(
+    conn: &Connection,
+    account_uuid: &[u8],
+) -> rusqlite::Result<()> {
+    let account = "(SELECT id FROM accounts WHERE uuid = ?1)";
+    conn.execute(
+        &format!("DELETE FROM pq_transparent_receipts WHERE account_id IN {account}"),
+        [account_uuid],
+    )?;
+    delete_unlinked_transactions(conn)?;
+    conn.execute(
+        &format!("DELETE FROM pq_transparent_keys WHERE account_id IN {account}"),
+        [account_uuid],
+    )?;
+    conn.execute(
+        &format!("DELETE FROM pq_transparent_key_pools WHERE account_id IN {account}"),
+        [account_uuid],
+    )?;
+    Ok(())
 }
 
 fn db_error(error: rusqlite::Error) -> Status {
@@ -472,5 +502,233 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn deleting_an_account_with_foreign_keys_enforced_leaves_nothing_behind() {
+        use zakura_pq_keys::SeedPqSigner;
+        use zcash_client_backend::data_api::WalletWrite as _;
+
+        let network = super::super::tests::network();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        db.conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let seed = SecretVec::new(vec![42; 32]);
+        let other_seed = SecretVec::new(vec![43; 32]);
+        // A new seed may issue offline, so the deleted account also has an issued address.
+        let (deleted, _) = db
+            .create_account_from_new_seed("Deleted", &seed, &birthday, None)
+            .unwrap();
+        let (kept, _) = db
+            .create_account("Kept", &other_seed, &birthday, None)
+            .unwrap();
+        db.update_chain_tip(12.into()).unwrap();
+        let keys = PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap();
+        for (account, seed) in [(deleted, &seed), (kept, &other_seed)] {
+            let mut signer = SeedPqSigner::new(seed, &network, 12.into()).unwrap();
+            db.provision_pq_transparent_keys(account, &mut signer, keys.clone())
+                .unwrap();
+        }
+        assert!(matches!(
+            db.issue_pq_transparent_address(deleted).unwrap(),
+            super::super::IssuedReceiver::Fresh(_)
+        ));
+        let deleted_id = wallet::get_account_ref(&db.conn, deleted).unwrap().0;
+        let kept_id = wallet::get_account_ref(&db.conn, kept).unwrap().0;
+        let conn = &db.conn;
+        super::super::tests::index_payment(conn, deleted_id, 0, 1000, 12.into(), false);
+        super::super::tests::index_payment(conn, kept_id, 0, 1000, 12.into(), false);
+        for (account, signed, held) in [
+            (deleted_id, None, [1u8; 32]),
+            (deleted_id, Some(&[1u8][..]), [2; 32]),
+            (kept_id, Some(&[1u8][..]), [3; 32]),
+        ] {
+            let id = uuid::Uuid::new_v4();
+            conn.execute(
+                "INSERT INTO pq_transparent_proposals (id, account_id, expiry_height, envelope, signed_tx)
+                 VALUES (?1, ?2, 20, X'00', ?3)",
+                params![id, account, signed],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO transparent_outpoint_reservations (txid, output_index, proposal_id)
+                 VALUES (?1, 0, ?2)",
+                params![held, id],
+            )
+            .unwrap();
+        }
+
+        db.delete_account(deleted).unwrap();
+
+        let conn = &db.conn;
+        let count = |sql: &str, account: i64| -> u32 {
+            conn.query_row(sql, [account], |row| row.get(0)).unwrap()
+        };
+        for table in [
+            "pq_transparent_key_pools",
+            "pq_transparent_keys",
+            "pq_transparent_receipts",
+            "pq_transparent_proposals",
+            "addresses",
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?1");
+            assert_eq!(count(&sql, deleted_id), 0, "{table}");
+            assert!(count(&sql, kept_id) > 0, "{table}");
+        }
+        let held: Vec<[u8; 32]> = conn
+            .prepare("SELECT txid FROM transparent_outpoint_reservations")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(held, vec![[3; 32]]);
+        assert_eq!(unlinked_transactions(conn), 0);
+        assert!(
+            conn.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .query([])
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn deleting_an_account_removes_its_pq_transparent_rows_without_foreign_key_cascades() {
+        use zakura_pq_keys::SeedPqSigner;
+        use zcash_client_backend::data_api::WalletWrite as _;
+
+        let first = Some(1.into());
+        let network = LocalNetwork {
+            overwinter: first,
+            sapling: first,
+            blossom: first,
+            heartwood: first,
+            canopy: first,
+            nu5: first,
+            nu6: first,
+            nu6_1: first,
+            nu6_2: first,
+            nu6_3: first,
+            nu7: first,
+            nu8: Some(12.into()),
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        // A connection opened without foreign key enforcement does not cascade deletes.
+        db.conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let seed = SecretVec::new(vec![42; 32]);
+        let other_seed = SecretVec::new(vec![43; 32]);
+        let (deleted, _) = db
+            .create_account("Deleted", &seed, &birthday, None)
+            .unwrap();
+        let (kept, _) = db
+            .create_account("Kept", &other_seed, &birthday, None)
+            .unwrap();
+        db.update_chain_tip(12.into()).unwrap();
+        let keys = PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap();
+        for (account, seed) in [(deleted, &seed), (kept, &other_seed)] {
+            let mut signer = SeedPqSigner::new(seed, &network, 12.into()).unwrap();
+            db.provision_pq_transparent_keys(account, &mut signer, keys.clone())
+                .unwrap();
+        }
+        let deleted_id = wallet::get_account_ref(&db.conn, deleted).unwrap().0;
+        let kept_id = wallet::get_account_ref(&db.conn, kept).unwrap().0;
+
+        // Each account has a coin of its own, and one funding transaction pays both.
+        let conn = &db.conn;
+        let own = super::super::tests::index_payment(conn, deleted_id, 0, 1000, 12.into(), false);
+        let other = super::super::tests::index_payment(conn, kept_id, 0, 1000, 12.into(), false);
+        conn.execute(
+            "INSERT INTO pq_transparent_transactions (txid, mined_height, raw)
+             VALUES (?1, 12, X'00')",
+            [[9u8; 32]],
+        )
+        .unwrap();
+        for (output, account) in [(0, deleted_id), (1, kept_id)] {
+            conn.execute(
+                "INSERT INTO pq_transparent_receipts (txid, output_index, account_id, key_index, value_zat)
+                 VALUES (?1, ?2, ?3, 1, 500)",
+                params![[9u8; 32], output, account],
+            )
+            .unwrap();
+        }
+        // The deleted account has an unsigned and a signed saved payment; the other account
+        // has one too. Each holds one outpoint.
+        for (account, signed, held) in [
+            (deleted_id, None, [1u8; 32]),
+            (deleted_id, Some(&[1u8][..]), [2; 32]),
+            (kept_id, Some(&[1u8][..]), [3; 32]),
+        ] {
+            let id = uuid::Uuid::new_v4();
+            conn.execute(
+                "INSERT INTO pq_transparent_proposals (id, account_id, expiry_height, envelope, signed_tx)
+                 VALUES (?1, ?2, 20, X'00', ?3)",
+                params![id, account, signed],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO transparent_outpoint_reservations (txid, output_index, proposal_id)
+                 VALUES (?1, 0, ?2)",
+                params![held, id],
+            )
+            .unwrap();
+        }
+
+        db.delete_account(deleted).unwrap();
+
+        let conn = &db.conn;
+        let count = |sql: &str, account: i64| -> u32 {
+            conn.query_row(sql, [account], |row| row.get(0)).unwrap()
+        };
+        for table in [
+            "pq_transparent_key_pools",
+            "pq_transparent_keys",
+            "pq_transparent_receipts",
+            "pq_transparent_proposals",
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?1");
+            assert_eq!(count(&sql, deleted_id), 0, "{table}");
+            assert!(count(&sql, kept_id) > 0, "{table}");
+        }
+        let held: Vec<[u8; 32]> = conn
+            .prepare("SELECT txid FROM transparent_outpoint_reservations")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(held, vec![[3; 32]]);
+        let mut transactions: Vec<TxId> = stored_transactions(conn)
+            .into_iter()
+            .map(|(txid, _)| txid)
+            .collect();
+        transactions.sort();
+        let mut expected = vec![other, TxId::from_bytes([9; 32])];
+        expected.sort();
+        assert_eq!(transactions, expected);
+        assert!(!transactions.contains(&own));
+
+        // The same seed imported again gets a new account, which can store the same keys.
+        // Ordinary account deletion also relies on cascades for the account's addresses,
+        // which would collide first; remove those so only PQ transparent rows are tested.
+        conn.execute(
+            "DELETE FROM addresses WHERE account_id NOT IN (SELECT id FROM accounts)",
+            [],
+        )
+        .unwrap();
+        let (again, _) = db.create_account("Again", &seed, &birthday, None).unwrap();
+        let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
+        db.provision_pq_transparent_keys(again, &mut signer, keys)
+            .unwrap();
+        assert!(db.has_pq_transparent_keys(again).unwrap());
     }
 }

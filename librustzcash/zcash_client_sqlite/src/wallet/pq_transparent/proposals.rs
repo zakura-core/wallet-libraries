@@ -434,8 +434,11 @@ pub(in crate::wallet) fn lock_owner(id: Uuid) -> zcash_client_backend::wallet::L
     zcash_client_backend::wallet::LockOwner::new(bytes)
 }
 
-/// Releases the notes a payment locked, on cancellation.
-pub(super) fn release_notes(conn: &Connection, owner: LockOwner) -> rusqlite::Result<()> {
+/// Releases the notes a payment locked, when it is cancelled or otherwise deleted.
+pub(in crate::wallet) fn release_notes(
+    conn: &Connection,
+    owner: LockOwner,
+) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE ironwood_received_notes SET lock_expiry_height = NULL, lock_owner = NULL
          WHERE lock_owner = ?1",
