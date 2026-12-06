@@ -59,7 +59,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 &mut legacy_inputs,
                 recipient,
                 amount,
-                coins::min_confirmations(confirmations),
+                coins::min_confirmations(confirmations, false),
                 rule,
             )
         })
@@ -96,7 +96,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 db.params,
                 id,
                 target,
-                coins::min_confirmations(confirmations),
+                coins::min_confirmations(confirmations, true),
             )?;
             if coins.is_empty() {
                 return Err(PqTransparentWalletError::NothingToShield.into());

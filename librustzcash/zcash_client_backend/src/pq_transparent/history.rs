@@ -124,8 +124,14 @@ pub async fn receiver_history_at<P: Parameters>(
     }
     // At the block before activation a wallet can prepare its first NU8 payment.
     // There are no mined NU8 receipts or spends at that tip. Likewise, an account created at
-    // `tip` has its birthday one block later and nothing to read yet.
+    // `tip` has its birthday one block later and nothing to read yet. A start further ahead
+    // means the index is behind the account, so there is no history to read yet.
     let start = start.max(activation);
+    if u64::from(u32::from(start)) > tip.height + 1 {
+        return Err(Status::unavailable(
+            "index has not reached the wallet birthday",
+        ));
+    }
     if height < start {
         return Ok(IndexedHistory {
             tip,

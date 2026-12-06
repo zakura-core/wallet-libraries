@@ -275,7 +275,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                             conn,
                             db.params,
                             id,
-                            super::coins::min_confirmations(confirmations),
+                            super::coins::min_confirmations(confirmations, false),
                         )
                     })
                     .map_err(wallet_error);
@@ -1030,11 +1030,12 @@ mod tests {
         assert_eq!(balance.locked_value, Zatoshis::ZERO);
 
         // The coins have one confirmation at block 13. A policy that wants two keeps them
-        // pending, and selection offers none of them, as for legacy transparent coins.
+        // pending, and selection offers none of them, as for legacy transparent coins. Its
+        // zero-confirmation exception is for shielding, so payments still wait.
         let two = ConfirmationsPolicy::new_symmetrical_unchecked(
             2,
             #[cfg(feature = "transparent-inputs")]
-            false,
+            true,
         );
         let PqTransparentBalanceStatus::Complete(balance) =
             db.pq_transparent_balance(account, two).unwrap()

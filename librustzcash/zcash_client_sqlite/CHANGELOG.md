@@ -27,7 +27,9 @@ and this library adheres to Rust's notion of
 - The wallet selects mature coins for a PQ transparent payment and sends
   change to a fresh key from the receiving sequence. Like legacy transparent coins, a coin
   needs the untrusted confirmations of the caller's `ConfirmationsPolicy`, which selection,
-  shielding, balance reads and discovery all take. Unsigned payments can be
+  shielding, balance reads and discovery all take. The policy's zero-confirmation
+  exception applies to PQ shielding only, so payments and the spendable balance keep the
+  untrusted depth. Unsigned payments can be
   cancelled. Signed payments keep their coins until expiry is beyond the rewind window.
 - One durable outpoint reservation table protects legacy and PQ transparent inputs
   held for a saved PQ transparent payment. Ordinary transparent spending honors
