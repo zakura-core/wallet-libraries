@@ -4,8 +4,8 @@ This plan follows [the wallet architecture](pq-transparent-wallet.md) and covers
 software wallet still needs after the first Regtest slice:
 
 1. Tests that make the slice safe to merge.
-2. Moving value between PQ coins and the shielded pools: shielding, unshielding, and
-   payments that mix the two.
+2. Moving value between PQ coins and Ironwood, the one shielded pool that takes
+   deposits: shielding, unshielding, and payments that mix the two.
 3. Private retrieval (PIR) for PQ addresses.
 
 Hardware wallets have [their own plan](pq-transparent-hardware-signers.md).
@@ -63,10 +63,12 @@ funded miner, sets the test's environment, and runs it. `docs/development.md` do
 the script. The test also mines past 100 blocks so that settlement, which moves the key
 window, actually happens. It runs locally before merges, not in CI (decision 4).
 
-## Moving value between PQ coins and shielded pools
+## Moving value between PQ coins and Ironwood
 
-PQ funds are shielded into Ironwood (decision 1). Orchard notes can still be spent to a
-PQ address, since that takes value out of Orchard.
+Ironwood is the only shielded pool PQ payments touch (decisions 1 and 7). PQ funds are
+shielded into Ironwood, and only Ironwood notes pay PQ addresses. Sapling is closed to
+deposits at NU8 and Orchard since NU6.3; their funds reach PQ coins by moving to
+Ironwood first, through the existing pool migration.
 
 ### Common
 
@@ -80,19 +82,19 @@ pull request's head and repins when it merges.
 
 ### PCZT version 3
 
-Extend the signing request to carry the shielded bundles (decision 2), so the software
-wallet and a hardware wallet share one path. The version 2 format already has bundle
-types for Sapling, Orchard and Ironwood (Ironwood reuses the Orchard bundle type);
-version 3 reuses them. It gains the roles that create proofs and sign shielded spends,
-and computes the fee and value balance across all pools. It stays Regtest-only.
+Extend the signing request to carry an Ironwood bundle (decision 2), so the software
+wallet and a hardware wallet share one path. Version 3 reuses the version 2 format's
+Orchard-protocol bundle type for it, and keeps refusing Sapling and Orchard bundles. It
+gains the roles that create proofs and sign Ironwood spends, and computes the fee and
+value balance across the transparent and Ironwood parts. It stays Regtest-only.
 
 ### Wallet
 
 - Shielding takes Bonsai coins as well as coins at legacy addresses.
-- Payment proposals carry PQ coins and PQ outputs beside shielded notes, and fees count
+- Payment proposals carry PQ coins and PQ outputs beside Ironwood notes, and fees count
   PQ inputs and outputs as transparent bytes, as Common and the node do.
-- Shielded funds can pay a PQ-only address.
-- A payment that spends shielded notes reserves them like Bonsai coins until it is sent
+- Ironwood funds can pay a PQ-only address.
+- A payment that spends Ironwood notes reserves them like Bonsai coins until it is sent
   or cancelled.
 
 ### Order of work
@@ -101,11 +103,11 @@ Each step is one pull request in wallet-libraries, after the Common change:
 
 1. **Shielding.** Bonsai coins to Ironwood. The transaction has shielded outputs only, so
    it needs proofs but no shielded signatures, and PQ signing already works.
-2. **Unshielding.** Shielded notes paying a PQ address, someone else's or the wallet's
-   own. Needs shielded spends and their signatures in the request.
-3. **Mixed payments.** Bonsai coins and shielded notes in one payment.
+2. **Unshielding.** Ironwood notes paying a PQ address, someone else's or the wallet's
+   own. Needs Ironwood spends and their signatures in the request.
+3. **Mixed payments.** Bonsai coins and Ironwood notes in one payment.
 
-Vizor then adds a shield action for the PQ balance and lets shielded funds pay a PQ
+Vizor then adds a shield action for the PQ balance and lets Ironwood funds pay a PQ
 address; that work is planned in Vizor.
 
 ## PIR for PQ addresses
@@ -141,13 +143,15 @@ Regtest.
 | 2 | Carry shielded bundles in the PCZT version 3, built by Common's PCZT builder. | The software wallet and hardware wallets sign through one path, and reservations keep working on the stored request. |
 | 3 | Look PQ outputs up in the same PIR tables as legacy scripts, with their own tag domain. | One set of filters and pages to publish, and the key fits the existing size limit. |
 | 4 | The live Regtest test gets a local launch script, not a CI job. | It needs a node and an indexer; run it by hand before merging the stack and the steps above. |
-| 5 | Change goes to Ironwood whenever a payment spends shielded notes, including payments that also spend Bonsai coins; it goes to a fresh Bonsai key only when a payment spends Bonsai coins alone. | Shielded change stays private and does not use a key from the window. Change from a mixed payment is then authorized by Ironwood's elliptic-curve signatures rather than Bonsai; that is accepted. |
+| 5 | Change goes to Ironwood whenever a payment spends Ironwood notes, including payments that also spend Bonsai coins; it goes to a fresh Bonsai key only when a payment spends Bonsai coins alone. | Shielded change stays private and does not use a key from the window. Change from a mixed payment is then authorized by Ironwood's elliptic-curve signatures rather than Bonsai; that is accepted. |
 | 6 | The default receive address is PQ plus Ironwood (architecture decision 5). | Ironwood has no receiver of its own: it uses the Orchard-protocol receiver, which a sender pays into Ironwood since NU6.3. zcash/zips#1518 and Common already allow that receiver beside a PQ receiver, so no specification change is needed. |
+| 7 | PQ payments spend and pay Ironwood only, never Sapling or Orchard. | Sapling is closed to deposits at NU8 and Orchard since NU6.3, and both pools' funds already have a migration path into Ironwood. One shielded pool keeps the signing request and coin selection small, and a Sapling signing request cannot be built inside the ZIP 212 grace period that a fresh Regtest chain sits in. |
 
 ## What this plan does not build
 
 - Mainnet support.
 - Mixing on hardware wallets.
+- Sapling or Orchard spends in PQ payments.
 - Deploying PQ PIR to staging or production.
 - A CI job for the live Regtest test.
 - High-volume (custody) keys and threshold scripts.
