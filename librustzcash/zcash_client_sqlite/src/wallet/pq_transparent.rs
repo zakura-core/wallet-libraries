@@ -1307,6 +1307,9 @@ mod tests {
 #[cfg(test)]
 mod regtest;
 
+#[cfg(test)]
+mod signing_tests;
+
 #[cfg(all(test, feature = "pczt-tests"))]
 mod shielding_tests;
 

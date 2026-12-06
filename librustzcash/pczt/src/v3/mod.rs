@@ -62,10 +62,13 @@ pub enum Error {
     InvalidIndex,
 }
 
-/// Failure preparing the proposal or signing PQ transparent inputs with Bonsai.
+/// Failure checking a proposal for its Bonsai signer.
 #[derive(Debug)]
 pub enum BonsaiSigningError<E> {
+    /// The proposal does not match its funding transactions or its own fields.
     Proposal(Error),
+    /// Common's checked Signer refused the PQ transparent inputs and outputs, or the key
+    /// material failed.
     Signing(section::SignerError<E>),
 }
 
