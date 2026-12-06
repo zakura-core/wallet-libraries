@@ -22,6 +22,7 @@ fn receipt_is_final(tip: u64, mined: BlockHeight) -> bool {
 
 mod coverage;
 mod discovery;
+pub(super) use coverage::invalidate_above;
 pub use discovery::{PqTransparentBalance, PqTransparentBalanceStatus, PqTransparentSync};
 
 /// The result of requesting a receive address from the provisioned window.
@@ -508,5 +509,30 @@ mod tests {
         };
         assert_eq!(balance.tip, replacement);
         assert_eq!(balance.value.into_u64(), 75);
+
+        // PQ discovery reached block 12 before the local block scanner ran.
+        let rewind = |height| ChainState::empty(BlockHeight::from_u32(height), BlockHash([0; 32]));
+        db.rewind_to_chain_state(rewind(12), Default::default())
+            .unwrap();
+        assert!(matches!(
+            reader.pq_transparent_balance(account).unwrap(),
+            PqTransparentBalanceStatus::Complete(_)
+        ));
+        let prior_scan = coverage::Scan::begin(&db.conn, &network, id, &replacement).unwrap();
+        db.rewind_to_chain_state(rewind(11), Default::default())
+            .unwrap();
+        assert!(
+            prior_scan
+                .verify(&db.conn, &network, id, &replacement)
+                .is_err()
+        );
+        assert!(matches!(
+            reader.pq_transparent_balance(account).unwrap(),
+            PqTransparentBalanceStatus::SyncRequired
+        ));
+        assert_eq!(
+            db.issue_pq_transparent_receiver(account).unwrap(),
+            IssuedReceiver::SyncRequired
+        );
     }
 }

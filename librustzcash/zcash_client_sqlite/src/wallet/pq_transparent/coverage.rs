@@ -3,6 +3,24 @@ use super::*;
 use zcash_client_backend::proto::service::BlockId;
 use zcash_protocol::consensus::NetworkUpgrade;
 
+/// Discard indexed history coverage above the last block retained by a rewind.
+pub(in crate::wallet) fn invalidate_above(
+    conn: &Connection,
+    rescan_floor: BlockHeight,
+) -> Result<(), SqliteClientError> {
+    conn.execute(
+        "UPDATE pq_transparent_key_pools SET scan_generation=scan_generation+1,
+        target_height=NULL,target_hash=NULL WHERE target_height>?1",
+        [u32::from(rescan_floor)],
+    )?;
+    conn.execute(
+        "UPDATE pq_transparent_keys SET scanned_start=NULL,scanned_height=NULL,scanned_hash=NULL
+        WHERE scanned_height>?1",
+        [u32::from(rescan_floor)],
+    )?;
+    Ok(())
+}
+
 pub(super) fn scan_start<P: Parameters>(
     conn: &Connection,
     params: &P,

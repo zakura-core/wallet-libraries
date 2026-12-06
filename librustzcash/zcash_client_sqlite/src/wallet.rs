@@ -4467,16 +4467,7 @@ pub(crate) fn truncate_to_height_internal<P: consensus::Parameters>(
     // Every block above the rescan floor may be replaced, not only those above the
     // truncation height.
     one_time_rewind::truncate(conn, rescan_floor)?;
-    conn.execute(
-        "UPDATE pq_transparent_key_pools SET scan_generation=scan_generation+1,
-        target_height=NULL,target_hash=NULL WHERE target_height>?1",
-        [u32::from(rescan_floor)],
-    )?;
-    conn.execute(
-        "UPDATE pq_transparent_keys SET scanned_start=NULL,scanned_height=NULL,scanned_hash=NULL
-        WHERE scanned_height>?1",
-        [u32::from(rescan_floor)],
-    )?;
+    pq_transparent::invalidate_above(conn, rescan_floor)?;
     // Mark transparent utxos as un-mined. Since the TXO is now not mined, it would ideally be
     // considered to have been returned to the mempool; it _might_ be spendable in this state, but
     // we must also set its max_observed_unspent_height field to NULL because the transaction may
@@ -5133,6 +5124,9 @@ pub(crate) fn rewind_to_chain_state<P: consensus::Parameters>(
             target_height,
         )
         .map_err(RewindError::DataSource)?;
+    } else {
+        // Indexed receivers can be ahead of the highest locally scanned block.
+        pq_transparent::invalidate_above(conn, target_height).map_err(RewindError::DataSource)?;
     }
 
     // Even an unscanned suffix can contain a transaction on the replacement branch.
