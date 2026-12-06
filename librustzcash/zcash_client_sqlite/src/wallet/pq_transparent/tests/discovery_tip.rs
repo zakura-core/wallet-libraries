@@ -1,13 +1,12 @@
 //! Discovery reads every key at the tip it starts from, against an in-process index server.
 
 use super::*;
+use crate::util::testing::FixedClock;
 use std::{
     convert::Infallible,
     ops::Range,
     sync::{Arc, Mutex},
 };
-use crate::util::testing::FixedClock;
-use zcash_client_backend::data_api::testing::TestRng;
 use tonic::{
     Request, Response, Status,
     body::Body,
@@ -15,13 +14,14 @@ use tonic::{
     server::{Grpc, NamedService, ServerStreamingService, UnaryService},
 };
 use zakura_pq_keys::SeedPqSigner;
+use zcash_client_backend::data_api::testing::TestRng;
 use zcash_client_backend::{
     data_api::transparent_ledger::TransparentLedgerMode,
+    proto::compact_formats::CompactBlock,
     proto::service::{
         BlockId, ChainSpec, Empty, LightdInfo, RawTransaction, TransparentAddressBlockFilter,
         compact_tx_streamer_client::CompactTxStreamerClient,
     },
-    proto::compact_formats::CompactBlock,
 };
 
 const TIP: u32 = 20;

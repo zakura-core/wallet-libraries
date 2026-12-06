@@ -201,7 +201,9 @@ pub async fn receiver_history_at<P: Parameters>(
         .await?
         .into_inner();
     if block.height != tip.height || block.hash != tip.hash {
-        return Err(Status::aborted("chain changed during receiver history read"));
+        return Err(Status::aborted(
+            "chain changed during receiver history read",
+        ));
     }
 
     let mut spent = BTreeMap::new();
