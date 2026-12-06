@@ -228,3 +228,45 @@ forbidden = [
   "jubjub",
   "pairing",
 ]
+
+# Common is taken from its main branch at one commit until it is published:
+# that commit lets v7 PCZTs carry shielded bundles, which the post-quantum
+# payment request needs. The generator turns this table into a
+# `[patch.crates-io]` entry per package.
+[common_git]
+git = "https://github.com/zakura-core/common.git"
+rev = "7e8cd8abe6f29a340f36248d90f32fb1bde6b047"
+packages = [
+    "zakura-address",
+    "zakura-bellman",
+    "zakura-bento",
+    "zakura-bento-core",
+    "zakura-bento-macros",
+    "zakura-bls12-381",
+    "zakura-equihash",
+    "zakura-halo2-gadgets",
+    "zakura-halo2-poseidon",
+    "zakura-halo2-proofs",
+    "zakura-jubjub",
+    "zakura-keys",
+    "zakura-note-encryption",
+    "zakura-orchard",
+    "zakura-orchard-legacy",
+    "zakura-pairing",
+    "zakura-pasta-curves",
+    "zakura-primitives",
+    "zakura-proofs",
+    "zakura-protocol",
+    "zakura-reddsa",
+    "zakura-redjubjub",
+    "zakura-sapling-crypto",
+    "zakura-sensei",
+    "zakura-sensei-artifacts",
+    "zakura-sensei-macros",
+    "zakura-sensei-shared",
+    "zakura-sinsemilla",
+    "zakura-transparent",
+    "zakura-udon",
+    "zakura-zcash-script",
+    "zakura-zip321",
+]

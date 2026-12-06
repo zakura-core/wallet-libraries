@@ -330,7 +330,7 @@ impl TryFromAddress for ReceiverFlags {
                 Receiver::Sapling(_) => result |= ReceiverFlags::SAPLING,
                 Receiver::P2pkh(_) => result |= ReceiverFlags::P2PKH,
                 Receiver::P2sh(_) => result |= ReceiverFlags::P2SH,
-                Receiver::PqTransparent { .. } => result |= ReceiverFlags::PQ_TRANSPARENT,
+                Receiver::PqTransparent(_) => result |= ReceiverFlags::PQ_TRANSPARENT,
                 Receiver::Unknown { .. } => {}
             }
         }
