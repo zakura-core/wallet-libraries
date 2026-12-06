@@ -592,7 +592,7 @@ mod tests {
     /// before the note or its path is used.
     fn ironwood_coin() -> SelectedCoin {
         use orchard::{
-            keys::{FullViewingKey, Scope, SpendingKey},
+            keys::{Diversifier, FullViewingKey, Scope, SpendingKey},
             note::{NoteVersion, RandomSeed, Rho},
             tree::{MerkleHashOrchard, MerklePath},
             value::NoteValue,
@@ -603,7 +603,7 @@ mod tests {
             .find_map(|n| Option::from(RandomSeed::from_bytes([n; 32], &rho)))
             .unwrap();
         let note = orchard::Note::from_parts(
-            fvk.address_at(0u32, Scope::External),
+            fvk.address(Diversifier::from_bytes([0; 11]), Scope::External),
             NoteValue::from_raw(1_000_000),
             rho,
             rseed,
