@@ -19,7 +19,7 @@ use zcash_client_backend::{
         BlockId, ChainSpec, GetAddressUtxosArg, TxFilter,
         compact_tx_streamer_client::CompactTxStreamerClient,
     },
-    wallet::OutputRef,
+    wallet::{LockOwner, OutputRef},
 };
 use zcash_primitives::transaction::{Transaction, builder::default_tx_expiry_delta};
 use zcash_protocol::consensus::{
@@ -203,9 +203,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     pub fn cancel_pq_transparent_payment(&mut self, id: Uuid) -> Result<bool, SqliteClientError> {
         self.transactionally(|db| {
             let cancelled = wallet::transparent_reservations::cancel_unsigned(db.conn.0, id)?;
-            #[cfg(feature = "orchard")]
             if cancelled {
-                super::notes::release_notes(db.conn.0, lock_owner(id))?;
+                release_notes(db.conn.0, lock_owner(id))?;
             }
             Ok(cancelled)
         })
@@ -413,6 +412,16 @@ pub(super) fn lock_owner(id: Uuid) -> zcash_client_backend::wallet::LockOwner {
     bytes[..16].copy_from_slice(b"pq payment\0\0\0\0\0\0");
     bytes[16..].copy_from_slice(id.as_bytes());
     zcash_client_backend::wallet::LockOwner::new(bytes)
+}
+
+/// Releases the notes a payment locked, on cancellation or handoff.
+pub(super) fn release_notes(conn: &Connection, owner: LockOwner) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE ironwood_received_notes SET lock_expiry_height = NULL, lock_owner = NULL
+         WHERE lock_owner = ?1",
+        [owner.as_bytes()],
+    )?;
+    Ok(())
 }
 
 /// Checks wallet funding in the same snapshot as a reservation or broadcast decision.

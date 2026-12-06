@@ -22,7 +22,7 @@ use zcash_client_backend::{
         self, Change, Destination, PaymentAmount, PaymentError, QuotedPayment, SelectedCoin,
     },
     proto::service::BlockId,
-    wallet::{LockOwner, OutputRef},
+    wallet::OutputRef,
 };
 use zcash_primitives::transaction::{Transaction, fees::zip317::FeeRule};
 use zcash_protocol::{
@@ -318,17 +318,7 @@ pub(super) fn check_ironwood_spends<P: Parameters>(
         for nf in &funded {
             wallet::orchard::mark_ironwood_note_spent(conn, tx_ref, nf)?;
         }
-        release_notes(conn, owner)?;
+        proposals::release_notes(conn, owner)?;
     }
-    Ok(())
-}
-
-/// Releases the notes a payment locked, on cancellation or handoff.
-pub(super) fn release_notes(conn: &Connection, owner: LockOwner) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE ironwood_received_notes SET lock_expiry_height = NULL, lock_owner = NULL
-         WHERE lock_owner = ?1",
-        [owner.as_bytes()],
-    )?;
     Ok(())
 }
