@@ -319,12 +319,18 @@ fn broadcast_records_the_spend_and_releases_the_lock() {
         .unwrap();
     let tx = Transaction::read(&raw[..], BranchId::Nu8).unwrap();
 
+    // The block still authenticates the original root after normal pruning.
+    db.conn
+        .execute("DELETE FROM ironwood_tree_checkpoints", [])
+        .unwrap();
+    db.broadcast_candidate(id, &tip, false).unwrap();
+
     // Simulate a rewind that unmines the funding, a later proposal taking the
     // lock, and a fork replacing the anchor. Each must fail before recording.
     for change in [
         "UPDATE transactions SET mined_height=NULL WHERE id_tx IN (SELECT transaction_id FROM ironwood_received_notes)",
         "UPDATE ironwood_received_notes SET lock_owner=zeroblob(32)",
-        "DELETE FROM ironwood_tree_checkpoints",
+        "UPDATE blocks SET hash = randomblob(32) WHERE height IN (SELECT ironwood_anchor_height FROM pq_transparent_proposals)",
     ] {
         let snapshot = db.conn.transaction().unwrap();
         snapshot.execute(change, []).unwrap();
