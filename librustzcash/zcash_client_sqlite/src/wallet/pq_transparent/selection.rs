@@ -1,10 +1,11 @@
 //! Select indexed wallet coins and commit their reservations and fresh change together.
 //! Shielding moves every spendable PQ transparent coin into the account's Ironwood pool.
-use super::{active_target, checked_discovery, invalid, issue_from_history, proposals, store_pool};
+use super::{
+    active_target, checked_discovery, coins, invalid, issue_from_history, proposals, store_pool,
+};
 use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
 use rusqlite::{Connection, params};
 use std::borrow::BorrowMut;
-use transparent::{bundle::OutPoint, pq::ParameterSet};
 use uuid::Uuid;
 use zakura_pq_keys::{PqIssue, PqKeyPolicy, PqPoolError};
 use zcash_client_backend::{
@@ -16,11 +17,8 @@ use zcash_client_backend::{
     },
     proto::service::BlockId,
 };
-use zcash_primitives::transaction::{fees::zip317::FeeRule, pq::pczt::KeyOrigin, v7::PqTxOut};
-use zcash_protocol::{
-    consensus::{BlockHeight, Parameters},
-    value::Zatoshis,
-};
+use zcash_primitives::transaction::{fees::zip317::FeeRule, pq::pczt::KeyOrigin};
+use zcash_protocol::consensus::{BlockHeight, Parameters};
 
 impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, R> {
     /// Selects confirmed PQ transparent receipts at the supplied indexed tip. Legacy coins chosen by the
@@ -87,8 +85,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 ovk: Some(fvk.to_ovk(orchard::keys::Scope::Internal)),
             };
             checked_discovery(conn, id, db.params, target, indexed_tip)?;
-            proposals::release_expired(conn, target)?;
-            let mut coins = spendable_coins(conn, id)?;
+            let mut coins = spendable_coins(conn, db.params, id, target)?;
             if coins.is_empty() {
                 return Err(invalid("no spendable PQ transparent coins to shield"));
             }
@@ -130,8 +127,14 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
             let quote = best.ok_or_else(|| {
                 invalid("no PQ transparent coins hold more than their fee to shield")
             })?;
-            let proposal =
-                proposals::reserve(conn, id, target, &quote.pczt, &quote.pczt.serialize())?;
+            let proposal = proposals::reserve(
+                conn,
+                db.params,
+                id,
+                target,
+                &quote.pczt,
+                &quote.pczt.serialize(),
+            )?;
             Ok((proposal, quote))
         })
     }
@@ -142,14 +145,6 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
 /// in one session.
 #[cfg(feature = "orchard")]
 pub const MAX_SHIELDED_COINS: usize = 20;
-
-/// The PQ transparent coins the account can spend: confirmed receipts that no payment spent or
-/// reserved, largest first.
-const SPENDABLE_RECEIPTS: &str = "SELECT r.txid,r.output_index,r.value_zat,k.public_key,k.commitment,k.key_index
-    FROM pq_transparent_receipts r JOIN pq_transparent_keys k USING (account_id,key_index)
-    WHERE r.account_id=?1 AND r.spent_by IS NULL AND NOT EXISTS (
-        SELECT 1 FROM pq_transparent_reserved_inputs i WHERE i.txid=r.txid AND i.output_index=r.output_index)
-    ORDER BY r.value_zat DESC,r.txid,r.output_index";
 
 /// The signing-key origin of the account's PQ transparent key at an index.
 fn key_origin(conn: &Connection, id: i64) -> Result<impl Fn(u32) -> KeyOrigin, SqliteClientError> {
@@ -170,32 +165,24 @@ fn key_origin(conn: &Connection, id: i64) -> Result<impl Fn(u32) -> KeyOrigin, S
     })
 }
 
-/// Reads one row of [`SPENDABLE_RECEIPTS`] as a coin to spend.
-fn receipt_coin(
-    row: &rusqlite::Row<'_>,
-    origin: &impl Fn(u32) -> KeyOrigin,
-) -> Result<SelectedCoin, SqliteClientError> {
-    let value = Zatoshis::from_nonnegative_i64(row.get(2)?)
-        .map_err(|_| invalid("invalid indexed coin value"))?;
-    Ok(SelectedCoin::PqTransparent {
-        outpoint: OutPoint::new(row.get(0)?, row.get(1)?),
-        public_key: row.get(3)?,
-        coin: PqTxOut::new(value, ParameterSet::Bonsai, row.get(4)?),
-        origin: origin(row.get(5)?),
-    })
-}
-
-/// Every spendable PQ transparent coin of the account, largest first.
-#[cfg(feature = "orchard")]
-fn spendable_coins(conn: &Connection, id: i64) -> Result<Vec<SelectedCoin>, SqliteClientError> {
+/// Every spendable PQ transparent coin of the account, largest first: confirmed, mature
+/// receipts that no payment spent or holds, checked against their funding transactions.
+fn spendable_coins<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    id: i64,
+    target: BlockHeight,
+) -> Result<Vec<SelectedCoin>, SqliteClientError> {
     let origin = key_origin(conn, id)?;
-    let mut statement = conn.prepare_cached(SPENDABLE_RECEIPTS)?;
-    let mut rows = statement.query([id])?;
-    let mut coins = Vec::new();
-    while let Some(row) = rows.next()? {
-        coins.push(receipt_coin(row, &origin)?);
-    }
-    Ok(coins)
+    Ok(coins::load_spendable_coins(conn, params, id, target)?
+        .into_iter()
+        .map(|spendable| SelectedCoin::PqTransparent {
+            outpoint: spendable.outpoint,
+            public_key: spendable.key.public_key,
+            coin: spendable.output,
+            origin: origin(spendable.key.origin.index.index()),
+        })
+        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -213,9 +200,7 @@ fn select_and_reserve<P: Parameters + Clone>(
 ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
     let mut pool = checked_discovery(conn, id, params, target, indexed_tip)?;
     let origin = key_origin(conn, id)?;
-    proposals::release_expired(conn, target)?;
-    let mut coins = conn.prepare_cached(SPENDABLE_RECEIPTS)?;
-    let mut rows = coins.query([id])?;
+    let coins = spendable_coins(conn, params, id, target)?;
     // Change takes only a fresh index, so no issued index is offered again here.
     let change = match issue_from_history(conn, id, &mut pool)? {
         Ok(PqIssue::Fresh(index)) => {
@@ -267,11 +252,10 @@ fn select_and_reserve<P: Parameters + Clone>(
     let legacy_count = inputs.len();
     let try_combinations = change.is_none() && matches!(amount, PaymentAmount::Exact(_));
     let mut candidates = Vec::new();
-    while let Some(row) = rows.next()? {
+    for coin in coins {
         if best.is_some() && matches!(amount, PaymentAmount::Exact(_)) {
             break;
         }
-        let coin = receipt_coin(row, &origin)?;
         if try_combinations {
             candidates.push(coin.clone());
         }
@@ -308,7 +292,14 @@ fn select_and_reserve<P: Parameters + Clone>(
     if quote.change_value.is_positive() {
         store_pool(conn, id, pool)?;
     }
-    let proposal = proposals::reserve(conn, id, target, &quote.pczt, &quote.pczt.serialize())?;
+    let proposal = proposals::reserve(
+        conn,
+        params,
+        id,
+        target,
+        &quote.pczt,
+        &quote.pczt.serialize(),
+    )?;
     Ok((proposal, quote))
 }
 
