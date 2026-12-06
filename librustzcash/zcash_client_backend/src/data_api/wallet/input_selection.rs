@@ -82,6 +82,20 @@ pub enum InputSelectorError<DbErrT, SelectorErrT, ChangeErrT, N> {
     SyncRequired,
 }
 
+impl<DE, SE, CE, N> InputSelectorError<DE, SE, CE, N> {
+    /// Whether a separate funding source can produce a valid payment despite this failure.
+    fn permits_alternate_funding(&self) -> bool {
+        matches!(
+            self,
+            Self::InsufficientFunds { .. }
+                | Self::Proposal(
+                    ProposalError::ShieldedBudget(_)
+                        | ProposalError::SaplingOutputWithExternalInput
+                )
+        )
+    }
+}
+
 impl<DE: fmt::Display, SE: fmt::Display, CE: fmt::Display, N: fmt::Display> fmt::Display
     for InputSelectorError<DE, SE, CE, N>
 {
@@ -1084,12 +1098,7 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                         first,
                         proposed_version,
                     ) {
-                        Err(
-                            InputSelectorError::InsufficientFunds { .. }
-                            | InputSelectorError::Proposal(
-                                ProposalError::SaplingOutputWithExternalInput,
-                            ),
-                        ) => {
+                        Err(error) if error.permits_alternate_funding() => {
                             spend_policy = second;
                         }
                         result => return result,
@@ -2095,8 +2104,7 @@ where
                 };
                 Ok(if delivered(&a) > delivered(&b) { a } else { b })
             }
-            (Ok(p), Err(InputSelectorError::InsufficientFunds { .. }))
-            | (Err(InputSelectorError::InsufficientFunds { .. }), Ok(p)) => Ok(p),
+            (Ok(p), Err(error)) | (Err(error), Ok(p)) if error.permits_alternate_funding() => Ok(p),
             (Err(e), _) | (_, Err(e)) => Err(e),
         };
     }
@@ -3103,6 +3111,21 @@ mod spend_policy_tests {
     #[cfg(feature = "transparent-inputs")]
     use crate::data_api::CoinbaseFilter;
     use crate::wallet::LockOwner;
+
+    #[test]
+    fn nu8_alternate_funding_handles_source_specific_failures() {
+        type Error = InputSelectorError<(), (), (), ()>;
+        assert!(
+            Error::Proposal(ProposalError::ShieldedBudget("too many shielded actions"))
+                .permits_alternate_funding()
+        );
+        assert!(
+            Error::Proposal(ProposalError::SaplingOutputWithExternalInput)
+                .permits_alternate_funding()
+        );
+        assert!(!Error::DataSource(()).permits_alternate_funding());
+        assert!(!Error::SyncRequired.permits_alternate_funding());
+    }
 
     // The default spend policy preserves the historical `ShieldedOnly` behavior: notes may be
     // selected from every shielded pool present in the build, and no transparent UTXOs are

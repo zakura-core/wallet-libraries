@@ -5995,7 +5995,8 @@ mod tests {
     #[cfg(feature = "orchard")]
     #[test]
     fn nu8_address_issuance_preserves_explicit_requests_and_historical_defaults() {
-        use zcash_protocol::local_consensus::LocalNetwork;
+        use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork};
+
         let activation = BlockHeight::from_u32(100_001);
         let network = LocalNetwork {
             nu7: Some(activation - 1),
@@ -6015,12 +6016,19 @@ mod tests {
             .unwrap();
         assert!(original.has_sapling());
         st.wallet_mut().update_chain_tip(activation - 1).unwrap();
-        let (before, _) = st
+        let (before, index) = st
             .wallet_mut()
             .get_next_available_address(id, UnifiedAddressRequest::SHIELDED)
             .unwrap()
             .unwrap();
-        assert!(before.has_sapling());
+        assert_eq!(
+            before,
+            st.test_account()
+                .unwrap()
+                .uivk()
+                .address(index, UnifiedAddressRequest::SHIELDED)
+                .unwrap()
+        );
         st.wallet_mut().update_chain_tip(activation).unwrap();
         let (after, _) = st
             .wallet_mut()
@@ -6047,6 +6055,13 @@ mod tests {
             .with_account_from_sapling_activation(BlockHash([0; 32]))
             .build();
         let id = at_birth.test_account().unwrap().id();
+        assert!(
+            at_birth
+                .wallet()
+                .get_last_generated_address_matching(id, UnifiedAddressRequest::AllAvailableKeys)
+                .unwrap()
+                .is_none()
+        );
         let default = at_birth
             .wallet()
             .get_last_generated_address_matching(id, UnifiedAddressRequest::ALLOW_ALL)
