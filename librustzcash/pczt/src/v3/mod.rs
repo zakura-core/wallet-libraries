@@ -1,23 +1,33 @@
-//! PCZT v3 carries an immutable transparent-only v7 payment.
+//! PCZT v3 carries an immutable v7 payment that spends or pays post-quantum coins.
+//! Beside its legacy and post-quantum transparent parts it may carry an Ironwood
+//! bundle, which shields coins into Ironwood or spends Ironwood notes. Sapling and
+//! Orchard bundles are refused: those pools are closed to new value, and their funds
+//! reach post-quantum coins through Ironwood.
 //! The wire network distinguishes Testnet and Regtest, which share a coin type.
 
 use alloc::{collections::BTreeSet, vec::Vec};
 use serde::{Deserialize, Serialize};
 use transparent::pczt as legacy;
-use zcash_primitives::transaction::{TxVersion, builder::PcztParts, pq::pczt as section};
+use zcash_primitives::transaction::{
+    TxVersion, builder::PcztParts, components::orchard::bundle_version_for_branch,
+    pq::pczt as section,
+};
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkConstants, NetworkType, NetworkUpgrade, Parameters},
     constants::{V7_TX_VERSION, V7_VERSION_GROUP_ID},
-    value::Zatoshis,
+    value::{ZatBalance, Zatoshis},
 };
 
+#[cfg(all(test, feature = "orchard", feature = "prover"))]
+mod ironwood_tests;
 mod pq;
 mod roles;
 #[cfg(test)]
 mod tests;
 
 use crate::{
-    MAGIC_BYTES, common::Global, parse_header, serialize_header, transparent as legacy_wire,
+    MAGIC_BYTES, common::Global, orchard as ironwood_wire, parse_header, serialize_header,
+    transparent as legacy_wire,
 };
 
 const VERSION: u32 = 3;
@@ -46,6 +56,8 @@ pub enum Error {
     EffectsMismatch,
     InvalidSignature,
     Unfinalized,
+    /// The Ironwood bundle is malformed, or a role could not act on it.
+    InvalidIronwood,
 }
 
 /// Failure preparing the proposal or signing its Bonsai inputs.
@@ -61,6 +73,7 @@ struct Wire {
     network: u8,
     transparent: legacy_wire::Bundle,
     pq_transparent: pq::Bundle,
+    ironwood: Option<ironwood_wire::v2::Bundle>,
 }
 
 /// A proposal ready for transparent signing. The wallet independently resolves its coins
@@ -70,6 +83,9 @@ pub struct Pczt {
     global: Global,
     legacy: legacy::Bundle,
     pq: section::Bundle,
+    /// The Ironwood bundle in its wire form, which unlike Common's parsed bundle can be
+    /// copied. Each role parses it, acts on it and stores the result back.
+    ironwood: Option<ironwood_wire::Bundle>,
 }
 
 impl Pczt {
@@ -83,9 +99,21 @@ impl Pczt {
         if parts.version != TxVersion::V7 || parts.consensus_branch_id != BranchId::Nu8 {
             return Err(Error::InvalidVersion);
         }
-        if parts.sapling.is_some() || parts.orchard.is_some() || parts.ironwood.is_some() {
+        if parts.sapling.is_some() || parts.orchard.is_some() {
             return Err(Error::UnsupportedBundle);
         }
+        let ironwood = match parts.ironwood {
+            Some(bundle) if bundle.actions().is_empty() => None,
+            Some(bundle) => {
+                if Some(*bundle.bundle_version())
+                    != bundle_version_for_branch(BranchId::Nu8, orchard::ValuePool::Ironwood)
+                {
+                    return Err(Error::UnsupportedBundle);
+                }
+                Some(ironwood_to_wire(bundle)?)
+            }
+            None => None,
+        };
         let global = Global {
             tx_version: V7_TX_VERSION,
             version_group_id: V7_VERSION_GROUP_ID,
@@ -107,6 +135,7 @@ impl Pczt {
             global,
             legacy,
             pq: parts.pq_transparent.ok_or(Error::UnsupportedBundle)?,
+            ironwood,
         };
         proposal.validate(target)?;
         Ok(proposal)
@@ -146,6 +175,11 @@ impl Pczt {
                 .pq_transparent
                 .into_parsed()
                 .map_err(Error::InvalidPq)?,
+            ironwood: wire
+                .ironwood
+                .map(|bundle| bundle.into_logical())
+                .transpose()
+                .map_err(|_| Error::InvalidIronwood)?,
         };
         result.validate(target)?;
         Ok(result)
@@ -159,12 +193,18 @@ impl Pczt {
             network: u8,
             transparent: legacy_wire::Bundle,
             pq_transparent: pq::Bundle,
+            ironwood: Option<ironwood_wire::v2::Bundle>,
         }
         let wire = Borrowed {
             global: &self.global,
             network: wire_network(self.network),
             transparent: legacy_wire::Bundle::serialize_ref(&self.legacy),
             pq_transparent: pq::Bundle::from(&self.pq),
+            // The v2 wire form holds every field of a logical Orchard-protocol bundle.
+            ironwood: self.ironwood.clone().and_then(|bundle| {
+                ironwood_wire::v2::encode(bundle, &ironwood_wire::EMPTY_IRONWOOD)
+                    .expect("the v2 wire form encodes every Ironwood bundle")
+            }),
         };
         postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION))
             .expect("serializing into a Vec")
@@ -191,7 +231,14 @@ impl Pczt {
         if self.pq.inputs().is_empty() && self.pq.outputs().is_empty() {
             return Err(Error::UnsupportedBundle);
         }
-        if self.legacy.outputs().is_empty() && self.pq.outputs().is_empty() {
+        // A non-empty Ironwood bundle both spends and pays: every action has a spend
+        // and an output, dummy or real.
+        let ironwood = self.ironwood_parsed()?;
+        if ironwood.is_some_and(|bundle| bundle.actions().is_empty()) {
+            return Err(Error::InvalidIronwood);
+        }
+        let shielded = self.ironwood.is_some();
+        if self.legacy.outputs().is_empty() && self.pq.outputs().is_empty() && !shielded {
             return Err(Error::InvalidAmounts);
         }
         let mut outpoints = BTreeSet::new();
@@ -212,15 +259,35 @@ impl Pczt {
                 return Err(Error::DuplicateInput);
             }
         }
-        if outpoints.is_empty() {
+        if outpoints.is_empty() && !shielded {
             return Err(Error::InvalidAmounts);
         }
         self.fee()?;
         Ok(())
     }
 
-    /// The exact fee paid by the claimed spent coins.
-    pub fn fee(&self) -> Result<Zatoshis, Error> {
+    /// Parses the Ironwood bundle, if any.
+    fn ironwood_parsed(&self) -> Result<Option<orchard::pczt::Bundle>, Error> {
+        self.ironwood.clone().map(ironwood_from_wire).transpose()
+    }
+
+    /// The value the Ironwood bundle releases into the transaction: its spent notes less
+    /// its outputs, negative when the transaction shields value into Ironwood.
+    pub fn ironwood_value_balance(&self) -> Result<ZatBalance, Error> {
+        Ok(match self.ironwood_parsed()? {
+            Some(bundle) => *bundle
+                .extract_effects::<ZatBalance>()
+                .map_err(|_| Error::InvalidIronwood)?
+                .ok_or(Error::InvalidIronwood)?
+                .value_balance(),
+            None => ZatBalance::zero(),
+        })
+    }
+
+    /// The transparent bundle's delta: what the legacy and post-quantum coins spent hold
+    /// less what the legacy and post-quantum outputs pay. Negative when the transaction
+    /// moves Ironwood value into transparent outputs.
+    fn transparent_balance(&self) -> Result<ZatBalance, Error> {
         let inputs = self
             .legacy
             .inputs()
@@ -237,7 +304,14 @@ impl Pczt {
             .chain(self.pq.outputs().iter().map(|out| out.txout().value()))
             .sum::<Option<Zatoshis>>()
             .ok_or(Error::InvalidAmounts)?;
-        (inputs - outputs).ok_or(Error::InvalidAmounts)
+        (ZatBalance::from(inputs) - ZatBalance::from(outputs)).ok_or(Error::InvalidAmounts)
+    }
+
+    /// The exact fee: what the transparent bundle and the Ironwood bundle release.
+    pub fn fee(&self) -> Result<Zatoshis, Error> {
+        let fee = (self.transparent_balance()? + self.ironwood_value_balance()?)
+            .ok_or(Error::InvalidAmounts)?;
+        Zatoshis::try_from(fee).map_err(|_| Error::InvalidAmounts)
     }
 
     /// The last height at which this proposal can be mined, or zero when unbounded.
@@ -283,13 +357,54 @@ impl Pczt {
             .into_parsed()
             .map_err(|_| Error::InvalidLegacy)?;
         let pq = self.pq.merge(other.pq).ok_or(Error::EffectsMismatch)?;
-        Ok(Self {
+        let ironwood = match (self.ironwood, other.ironwood) {
+            (None, None) => None,
+            (Some(ours), Some(theirs)) => Some(
+                ours.merge(theirs, &self.global, &other.global)
+                    .ok_or(Error::EffectsMismatch)?,
+            ),
+            _ => return Err(Error::EffectsMismatch),
+        };
+        let combined = Self {
             network: self.network,
             global: self.global,
             legacy,
             pq,
-        })
+            ironwood,
+        };
+        // A merged Ironwood bundle must still parse, as each half did.
+        combined.ironwood_parsed()?;
+        Ok(combined)
     }
+}
+
+/// Parses an Ironwood bundle from its wire form. Signatures in a v7 transaction commit to
+/// the anchor through the transaction identifier, so a non-empty bundle must carry one.
+#[cfg(feature = "orchard")]
+fn ironwood_from_wire(bundle: ironwood_wire::Bundle) -> Result<orchard::pczt::Bundle, Error> {
+    bundle
+        .into_ironwood_parsed(crate::common::AnchorRequirement::Required)
+        .map(|parsed| parsed.bundle)
+        .map_err(|_| Error::InvalidIronwood)
+}
+
+/// Without the `orchard` feature this crate cannot parse Orchard-protocol bundles, so a
+/// request that carries an Ironwood bundle is refused.
+#[cfg(not(feature = "orchard"))]
+fn ironwood_from_wire(_: ironwood_wire::Bundle) -> Result<orchard::pczt::Bundle, Error> {
+    Err(Error::UnsupportedBundle)
+}
+
+/// Converts a parsed Ironwood bundle to its wire form.
+#[cfg(feature = "orchard")]
+fn ironwood_to_wire(bundle: orchard::pczt::Bundle) -> Result<ironwood_wire::Bundle, Error> {
+    Ok(ironwood_wire::Bundle::serialize_from(bundle))
+}
+
+/// See the `not(feature = "orchard")` [`ironwood_from_wire`].
+#[cfg(not(feature = "orchard"))]
+fn ironwood_to_wire(_: orchard::pczt::Bundle) -> Result<ironwood_wire::Bundle, Error> {
+    Err(Error::UnsupportedBundle)
 }
 
 fn check_activation<P: Parameters>(params: &P, target: BlockHeight) -> Result<(), Error> {

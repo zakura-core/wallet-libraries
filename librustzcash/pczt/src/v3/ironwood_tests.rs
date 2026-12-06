@@ -1,0 +1,486 @@
+//! Requests that move value between post-quantum coins and the Ironwood pool.
+//!
+//! Each test builds a transaction with Common's builder, plays every role through the
+//! v3 request, and checks the extracted transaction the way a validator would: the
+//! Ironwood proof and signatures against the digests it computes from the final
+//! transaction, and the post-quantum spends against their coins.
+
+extern crate std;
+
+use alloc::vec::Vec;
+use core::convert::Infallible;
+use std::sync::OnceLock;
+
+use orchard::{
+    Address, Anchor, Note,
+    bundle::BatchValidator,
+    circuit::{OrchardCircuitVersion, ProvingKey, VerifyingKey},
+    keys::{FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
+    note::{NoteVersion, RandomSeed, Rho},
+    tree::{MerkleHashOrchard, MerklePath},
+    value::NoteValue,
+};
+use rand_chacha_10::{ChaCha20Rng, rand_core::SeedableRng};
+use transparent::{
+    address::TransparentAddress,
+    bundle::OutPoint,
+    pq::{ParameterSet, bonsai, single_key},
+};
+use zcash_primitives::transaction::{
+    Transaction,
+    builder::{BuildConfig, Builder, BundlePadding},
+    fees::zip317,
+    v7::PqTxOut,
+};
+use zcash_protocol::{local_consensus::LocalNetwork, memo::MemoBytes};
+
+use super::tests::{network, seed_coin};
+use super::*;
+
+/// The value of each post-quantum coin a payment spends.
+const PQ_COIN: u64 = 1_000_000;
+/// The value of the Ironwood note a payment spends.
+const IRONWOOD_NOTE: u64 = 700_000;
+/// What a mixed payment pays into Ironwood; its post-quantum output takes the rest.
+const IRONWOOD_PAYMENT: u64 = 300_000;
+
+fn ironwood_key() -> SpendingKey {
+    SpendingKey::from_bytes([9; 32]).unwrap()
+}
+
+fn pq_key() -> bonsai::SigningKey {
+    bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &[2; bonsai::SEED_BYTES])
+}
+
+fn pq_lock() -> [u8; 32] {
+    single_key::commitment(ParameterSet::Bonsai, &pq_key().public_key()).unwrap()
+}
+
+fn ironwood_recipient() -> Address {
+    FullViewingKey::from(&SpendingKey::from_bytes([0; 32]).unwrap())
+        .address_at(0u32, Scope::External)
+}
+
+/// An Ironwood note of `value` to [`ironwood_key`], with a Merkle path to it. The path
+/// is made up, so its root is the anchor the note is spent at.
+fn ironwood_note(value: u64) -> (Note, MerklePath) {
+    let fvk = FullViewingKey::from(&ironwood_key());
+    let rho = Rho::from_bytes(&[2; 32]).unwrap();
+    let rseed = (0u8..=255)
+        .find_map(|b| RandomSeed::from_bytes([b; 32], &rho).into_option())
+        .expect("at least one test rseed is valid");
+    let note = Note::from_parts(
+        fvk.address_at(0u32, Scope::External),
+        NoteValue::from_raw(value),
+        rho,
+        rseed,
+        NoteVersion::V3,
+    )
+    .unwrap();
+    let path = MerklePath::from_parts(0, [MerkleHashOrchard::from_bytes(&[0; 32]).unwrap(); 32]);
+    (note, path)
+}
+
+/// A v7 transaction that pays `count` post-quantum coins of [`PQ_COIN`] to
+/// [`pq_lock`], funded by a legacy coin and built through a v3 request itself.
+fn fund_pq(count: usize) -> Transaction {
+    let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+    let pk = secp256k1::PublicKey::from_secret_key(&key);
+    let legacy = TransparentAddress::from_pubkey(&pk);
+    let seed = seed_coin(&legacy, &[10_000_000]);
+    let rule = zip317::FeeRule::standard();
+    let funding = |rest: Zatoshis| {
+        let mut builder = builder(None);
+        builder
+            .add_transparent_p2pkh_input(
+                pk,
+                OutPoint::new(*seed.txid().as_ref(), 0),
+                seed.transparent_bundle().unwrap().vout[0].clone(),
+            )
+            .unwrap();
+        for _ in 0..count {
+            builder
+                .add_transparent_pq_output::<Infallible>(
+                    ParameterSet::Bonsai,
+                    &pq_lock(),
+                    Zatoshis::const_from_u64(PQ_COIN),
+                )
+                .unwrap();
+        }
+        builder.add_transparent_output(&legacy, rest).unwrap();
+        builder
+    };
+    let fee = funding(Zatoshis::const_from_u64(1)).get_fee(&rule).unwrap();
+    let rest = Zatoshis::from_u64(10_000_000 - PQ_COIN * count as u64 - fee.into_u64()).unwrap();
+    let mut request = request(funding(rest), &rule);
+    request
+        .sign_legacy(0, &key, core::slice::from_ref(&seed))
+        .unwrap();
+    request
+        .finalize()
+        .unwrap()
+        .extract(core::slice::from_ref(&seed))
+        .unwrap()
+}
+
+/// A builder at the NU8 test height whose Ironwood bundle is anchored at `anchor`, or
+/// at the empty tree when the payment spends no Ironwood note.
+fn builder(anchor: Option<Anchor>) -> Builder<LocalNetwork, ()> {
+    Builder::new(
+        network(),
+        12.into(),
+        BuildConfig::Standard {
+            sapling_anchor: None,
+            orchard_anchor: None,
+            ironwood_anchor: Some(anchor.unwrap_or_else(Anchor::empty_tree)),
+            orchard_padding: BundlePadding::DEFAULT,
+            ironwood_padding: BundlePadding::DEFAULT,
+        },
+    )
+}
+
+fn parts(builder: Builder<LocalNetwork, ()>, rule: &zip317::FeeRule) -> PcztParts<LocalNetwork> {
+    builder
+        .build_for_pczt(ChaCha20Rng::seed_from_u64(3), rule)
+        .unwrap()
+        .pczt_parts
+}
+
+fn request(builder: Builder<LocalNetwork, ()>, rule: &zip317::FeeRule) -> Pczt {
+    Pczt::from_parts(parts(builder, rule), 12.into()).unwrap()
+}
+
+/// What a payment spends and pays. Its last output, the post-quantum one when it has
+/// one, takes what the inputs hold less the fee.
+#[derive(Clone, Copy)]
+struct Shape {
+    pq_inputs: usize,
+    ironwood_spend: bool,
+    ironwood_output: bool,
+    pq_output: bool,
+}
+
+/// Post-quantum coins into an Ironwood note.
+const SHIELDING: Shape = Shape {
+    pq_inputs: 2,
+    ironwood_spend: false,
+    ironwood_output: true,
+    pq_output: false,
+};
+
+/// An Ironwood note into a post-quantum coin.
+const UNSHIELDING: Shape = Shape {
+    pq_inputs: 0,
+    ironwood_spend: true,
+    ironwood_output: false,
+    pq_output: true,
+};
+
+/// A post-quantum coin and an Ironwood note into an Ironwood note and a post-quantum
+/// coin.
+const MIXED: Shape = Shape {
+    pq_inputs: 1,
+    ironwood_spend: true,
+    ironwood_output: true,
+    pq_output: true,
+};
+
+/// The funding transaction and the parts of a balanced payment of `shape`.
+fn payment(shape: Shape) -> (Transaction, PcztParts<LocalNetwork>) {
+    let funded = fund_pq(shape.pq_inputs.max(1));
+    let coins: Vec<PqTxOut> = funded.pq_parts().unwrap().outputs()[..shape.pq_inputs].to_vec();
+    let legacy_outputs = funded.transparent_bundle().map_or(0, |b| b.vout.len());
+    let (note, path) = ironwood_note(IRONWOOD_NOTE);
+    let anchor = shape
+        .ironwood_spend
+        .then(|| path.root(note.commitment().into()));
+    let spent = PQ_COIN * shape.pq_inputs as u64
+        + if shape.ironwood_spend {
+            IRONWOOD_NOTE
+        } else {
+            0
+        };
+    let build = |rest: Zatoshis| {
+        let mut builder = builder(anchor);
+        for (index, coin) in coins.iter().enumerate() {
+            builder
+                .add_transparent_pq_input_external::<Infallible>(
+                    &pq_key().public_key(),
+                    OutPoint::new(*funded.txid().as_ref(), (legacy_outputs + index) as u32),
+                    *coin,
+                )
+                .unwrap();
+        }
+        if shape.ironwood_spend {
+            builder
+                .add_ironwood_spend::<Infallible>(
+                    FullViewingKey::from(&ironwood_key()),
+                    note,
+                    path.clone(),
+                )
+                .unwrap();
+        }
+        if shape.ironwood_output {
+            let value = if shape.pq_output {
+                Zatoshis::const_from_u64(IRONWOOD_PAYMENT)
+            } else {
+                rest
+            };
+            builder
+                .add_ironwood_output::<Infallible>(
+                    None,
+                    ironwood_recipient(),
+                    value,
+                    MemoBytes::empty(),
+                )
+                .unwrap();
+        }
+        if shape.pq_output {
+            builder
+                .add_transparent_pq_output::<Infallible>(ParameterSet::Bonsai, &[3; 32], rest)
+                .unwrap();
+        }
+        builder
+    };
+    let rule = zip317::FeeRule::standard();
+    let fee = build(Zatoshis::const_from_u64(1)).get_fee(&rule).unwrap();
+    let paid = if shape.pq_output && shape.ironwood_output {
+        IRONWOOD_PAYMENT
+    } else {
+        0
+    };
+    let rest = Zatoshis::from_u64(spent - paid - fee.into_u64()).unwrap();
+    let parts = parts(build(rest), &rule);
+    (funded, parts)
+}
+
+fn proving_key() -> &'static ProvingKey {
+    static KEY: OnceLock<ProvingKey> = OnceLock::new();
+    KEY.get_or_init(|| ProvingKey::build(OrchardCircuitVersion::PostNu6_3).unwrap())
+}
+
+fn sign_pq(request: &mut Pczt, funding: &[Transaction]) {
+    request
+        .sign_bonsai(funding, |signing| -> Result<_, Infallible> {
+            Ok(Some(
+                pq_key()
+                    .sign(signing.digest(), signing.signing_context())
+                    .unwrap(),
+            ))
+        })
+        .unwrap();
+}
+
+/// Checks the extracted transaction's Ironwood bundle as a validator does: its proof,
+/// every spend authorization signature and the binding signature, against the digests
+/// that `request` committed to.
+fn assert_ironwood_verifies(request: &Pczt, tx: &Transaction) {
+    let bundle = tx.ironwood_bundle().expect("an Ironwood bundle");
+    let digests = request.ironwood_digests().unwrap().unwrap();
+    let vk = VerifyingKey::build(bundle.bundle_version().circuit_version());
+    let mut validator = BatchValidator::new(&vk);
+    validator
+        .add_bundle(
+            bundle,
+            digests
+                .into_orchard_digests(orchard::ValuePool::Ironwood)
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(validator.validate(ChaCha20Rng::seed_from_u64(9)));
+}
+
+/// Plays every role on `shape` through serialized copies and returns the extracted
+/// transaction.
+fn round_trip(shape: Shape) -> Transaction {
+    let (funded, parts) = payment(shape);
+    let funding = [funded];
+    let params = network();
+    let reparse = |request: &Pczt| Pczt::parse(&request.serialize(), &params, 12.into()).unwrap();
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    let quoted = request.fee().unwrap();
+
+    request.finalize_io().unwrap();
+    let mut request = reparse(&request);
+    request.prove(proving_key()).unwrap();
+    let mut request = reparse(&request);
+    let signed = request
+        .sign_ironwood(&SpendAuthorizingKey::from(&ironwood_key()))
+        .unwrap();
+    assert_eq!(signed, usize::from(shape.ironwood_spend));
+    let mut request = reparse(&request);
+    if shape.pq_inputs > 0 {
+        sign_pq(&mut request, &funding);
+    }
+    let request = reparse(&request).finalize().unwrap();
+    assert_eq!(request.fee().unwrap(), quoted);
+    let tx = request.extract(&funding).unwrap();
+
+    assert_ironwood_verifies(&request, &tx);
+    let pq = tx.pq_parts();
+    assert_eq!(pq.map_or(0, |pq| pq.inputs().len()), shape.pq_inputs);
+    assert_eq!(
+        pq.map_or(0, |pq| pq.outputs().len()),
+        usize::from(shape.pq_output)
+    );
+    tx
+}
+
+#[test]
+fn shields_post_quantum_coins_into_ironwood() {
+    let tx = round_trip(SHIELDING);
+    let balance = i64::from(*tx.ironwood_bundle().unwrap().value_balance());
+    assert!(balance < 0, "shielding moves value into Ironwood");
+    assert!(tx.transparent_bundle().is_none_or(|b| b.vin.is_empty()));
+}
+
+#[test]
+fn unshields_an_ironwood_note_to_a_post_quantum_address() {
+    let tx = round_trip(UNSHIELDING);
+    assert_eq!(
+        i64::from(*tx.ironwood_bundle().unwrap().value_balance()),
+        IRONWOOD_NOTE as i64
+    );
+}
+
+#[test]
+fn spends_post_quantum_coins_and_ironwood_notes_together() {
+    round_trip(MIXED);
+}
+
+#[test]
+fn split_signers_combine_their_halves() {
+    let (funded, parts) = payment(MIXED);
+    let funding = [funded];
+    let params = network();
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    request.finalize_io().unwrap();
+    request.prove(proving_key()).unwrap();
+    let bytes = request.serialize();
+    let parse = |bytes: &[u8]| Pczt::parse(bytes, &params, 12.into()).unwrap();
+
+    let mut ironwood_half = parse(&bytes);
+    ironwood_half
+        .sign_ironwood(&SpendAuthorizingKey::from(&ironwood_key()))
+        .unwrap();
+    let mut pq_half = parse(&bytes);
+    sign_pq(&mut pq_half, &funding);
+    // Each half lacks the other's signature.
+    assert!(
+        parse(&ironwood_half.serialize())
+            .finalize()
+            .is_err_and(|e| matches!(e, Error::Unfinalized))
+    );
+    assert!(parse(&pq_half.serialize()).extract(&funding).is_err());
+
+    let combined = parse(&ironwood_half.serialize())
+        .combine(parse(&pq_half.serialize()))
+        .unwrap();
+    let combined = combined.finalize().unwrap();
+    let tx = combined.extract(&funding).unwrap();
+    assert_ironwood_verifies(&combined, &tx);
+
+    // Halves of different payments do not combine.
+    let (_, other) = payment(UNSHIELDING);
+    let other = Pczt::from_parts(other, 12.into()).unwrap();
+    assert!(parse(&bytes).combine(other).is_err());
+}
+
+#[test]
+fn applies_an_external_signature_only_over_its_own_digest() {
+    let (funded, parts) = payment(UNSHIELDING);
+    let funding = [funded];
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    request.finalize_io().unwrap();
+    request.prove(proving_key()).unwrap();
+    let digests = request.ironwood_spend_digests().unwrap();
+    let bundle = request.ironwood_parsed().unwrap().unwrap();
+    let ask = SpendAuthorizingKey::from(&ironwood_key());
+    let (index, alpha) = bundle
+        .actions()
+        .iter()
+        .enumerate()
+        .find(|(_, action)| action.spend().spend_auth_sig().is_none())
+        .map(|(index, action)| (index, *action.spend().alpha()))
+        .unwrap();
+    let rsk = ask.randomize(&alpha.unwrap());
+    let mut rng = ChaCha20Rng::seed_from_u64(5);
+    let sign =
+        |digest: &[u8; 32], rng: &mut ChaCha20Rng| -> [u8; 64] { (&rsk.sign(rng, digest)).into() };
+
+    let other = digests
+        .iter()
+        .enumerate()
+        .find(|(i, _)| *i != index)
+        .map(|(_, d)| *d)
+        .unwrap();
+    assert!(matches!(
+        request.apply_ironwood_signature(index, sign(&other, &mut rng)),
+        Err(Error::InvalidSignature)
+    ));
+    assert!(
+        request
+            .apply_ironwood_signature(digests.len(), [0; 64])
+            .is_err()
+    );
+
+    request
+        .apply_ironwood_signature(index, sign(&digests[index], &mut rng))
+        .unwrap();
+    let request = request.finalize().unwrap();
+    let tx = request.extract(&funding).unwrap();
+    assert_ironwood_verifies(&request, &tx);
+}
+
+#[test]
+fn a_changed_value_balance_is_refused() {
+    let (funded, parts) = payment(UNSHIELDING);
+    let funding = [funded];
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    request.finalize_io().unwrap();
+    request.prove(proving_key()).unwrap();
+    request
+        .sign_ironwood(&SpendAuthorizingKey::from(&ironwood_key()))
+        .unwrap();
+    let mut request = request.finalize().unwrap();
+
+    // Releasing one more zatoshi from Ironwood raises the fee by one. The signatures
+    // and the binding key no longer match the bundle's effects.
+    let bundle = request.ironwood.as_mut().unwrap();
+    assert!(!bundle.value_sum.1, "unshielding releases value");
+    bundle.value_sum.0 += 1;
+    assert!(matches!(
+        request.extract(&funding),
+        Err(Error::InvalidSignature)
+    ));
+}
+
+#[test]
+fn sapling_and_orchard_bundles_are_refused() {
+    let (_, mut parts) = payment(SHIELDING);
+    parts.orchard = parts.ironwood.take();
+    assert!(matches!(
+        Pczt::from_parts(parts, 12.into()),
+        Err(Error::UnsupportedBundle)
+    ));
+}
+
+#[test]
+fn ironwood_bundle_survives_the_wire() {
+    let (_, parts) = payment(MIXED);
+    let request = Pczt::from_parts(parts, 12.into()).unwrap();
+    let bytes = request.serialize();
+    let parsed = Pczt::parse(&bytes, &network(), 12.into()).unwrap();
+    assert_eq!(parsed.serialize(), bytes);
+    assert_eq!(parsed.fee().unwrap(), request.fee().unwrap());
+    assert_eq!(
+        parsed.ironwood_value_balance().unwrap(),
+        request.ironwood_value_balance().unwrap()
+    );
+
+    // A request without its Ironwood bundle no longer balances.
+    let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    wire.ironwood = None;
+    let stripped = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+    assert!(Pczt::parse(&stripped, &network(), 12.into()).is_err());
+}

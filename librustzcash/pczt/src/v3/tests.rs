@@ -15,7 +15,7 @@ use zcash_protocol::{consensus::Network, local_consensus::LocalNetwork};
 
 use super::*;
 
-fn network() -> LocalNetwork {
+pub(super) fn network() -> LocalNetwork {
     let first = Some(1.into());
     LocalNetwork {
         overwinter: first,
@@ -51,7 +51,7 @@ fn builder_for<P: Parameters>(params: P) -> Builder<P, ()> {
     )
 }
 
-fn seed_coin(legacy: &TransparentAddress, values: &[u64]) -> Transaction {
+pub(super) fn seed_coin(legacy: &TransparentAddress, values: &[u64]) -> Transaction {
     TransactionData::<Authorized>::from_parts(
         TxVersion::V5,
         BranchId::Nu5,

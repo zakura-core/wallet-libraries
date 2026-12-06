@@ -70,9 +70,9 @@ zip32.workspace = true
 
 [features]
 default = ["std", "v3", "zcash_primitives/backend-halo2"]
-## Enables transparent-only v7 signing. With default features disabled, select an
+## Enables v7 signing of Bonsai and Ironwood payments. With default features disabled, select an
 ## Orchard backend on the application's Common dependency (Halo2 or Sensei).
-v3 = ["transparent", "dep:zcash_primitives"]
+v3 = ["transparent", "dep:orchard", "dep:rand", "dep:zcash_primitives"]
 std = []
 ## Enables functionality that requires Orchard protocol types.
 orchard = [
