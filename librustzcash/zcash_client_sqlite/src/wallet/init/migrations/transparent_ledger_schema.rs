@@ -251,7 +251,6 @@ mod tests {
             "pq_transparent_keys",
             "pq_transparent_proposals",
             "pq_transparent_receipts",
-            "pq_transparent_reserved_inputs",
             "pq_transparent_transactions",
             "ironwood_journal_coverage",
             "ironwood_nullifier_scan_blocks",

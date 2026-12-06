@@ -1,4 +1,5 @@
-//! PQ transparent payments waiting for a signature, and the coins each one reserves.
+//! PQ transparent payments waiting for a signature. The coins each one holds are locked with
+//! the wallet's ordinary output lock columns, which this migration adds to received PQ coins.
 use std::collections::HashSet;
 
 use schemerz_rusqlite::RusqliteMigration;
@@ -19,7 +20,7 @@ impl schemerz::Migration<Uuid> for Migration {
         HashSet::from([super::pq_transparent_keys::MIGRATION_ID])
     }
     fn description(&self) -> &'static str {
-        "Stores Regtest PQ transparent payment proposals and the coins they reserve."
+        "Stores Regtest PQ transparent payment proposals and lets received PQ coins be locked."
     }
 }
 
@@ -27,7 +28,10 @@ impl RusqliteMigration for Migration {
     type Error = WalletMigrationError;
     fn up(&self, tx: &rusqlite::Transaction) -> Result<(), Self::Error> {
         tx.execute_batch(TABLE_PQ_TRANSPARENT_PROPOSALS)?;
-        tx.execute_batch(TABLE_PQ_TRANSPARENT_RESERVED_INPUTS)?;
+        tx.execute_batch(
+            "ALTER TABLE pq_transparent_receipts ADD COLUMN lock_expiry_height INTEGER;
+             ALTER TABLE pq_transparent_receipts ADD COLUMN lock_owner BLOB;",
+        )?;
         Ok(())
     }
     fn down(&self, _: &rusqlite::Transaction) -> Result<(), Self::Error> {
@@ -41,11 +45,4 @@ const TABLE_PQ_TRANSPARENT_PROPOSALS: &str = "CREATE TABLE pq_transparent_propos
     expiry_height INTEGER NOT NULL CHECK(expiry_height BETWEEN 0 AND 4294967295),
     envelope BLOB NOT NULL,
     signed_tx BLOB
-)";
-
-const TABLE_PQ_TRANSPARENT_RESERVED_INPUTS: &str = "CREATE TABLE pq_transparent_reserved_inputs (
-    txid BLOB NOT NULL CHECK(length(txid) = 32),
-    output_index INTEGER NOT NULL CHECK(output_index BETWEEN 0 AND 4294967295),
-    proposal_id BLOB NOT NULL REFERENCES pq_transparent_proposals(id) ON DELETE CASCADE,
-    PRIMARY KEY(txid, output_index)
 )";

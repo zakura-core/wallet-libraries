@@ -206,7 +206,17 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 let conn=db.conn.0;
                 scan.verify(conn,db.params,id,&tip)?;
                 let mut pool = load_pool(conn,id,db.params.network_type())?;
-                conn.execute("DELETE FROM pq_transparent_receipts WHERE account_id=?1 AND key_index=?2",params![id,idx])?;
+                // Rewrite this key's coins in place so a payment's locks on them survive a rescan;
+                // only coins the history no longer shows are removed.
+                let stale: Vec<([u8;32],u32)> = conn.prepare("SELECT txid,output_index FROM pq_transparent_receipts WHERE account_id=?1 AND key_index=?2")?
+                    .query_map(params![id,idx], |r| Ok((r.get(0)?,r.get(1)?)))?
+                    .collect::<Result<Vec<_>,_>>()?
+                    .into_iter()
+                    .filter(|(txid,n)| !history.received.keys().any(|p| p.hash()==txid && p.n()==*n))
+                    .collect();
+                for (txid,n) in stale {
+                    conn.execute("DELETE FROM pq_transparent_receipts WHERE txid=?1 AND output_index=?2",params![txid,n])?;
+                }
                 conn.execute("DELETE FROM pq_transparent_transactions WHERE account_id=?1 AND key_index=?2",params![id,idx])?;
                 for (txid,(height,tx)) in &history.transactions {
                     let mut raw=vec![];
@@ -215,7 +225,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 }
                 for (point,coin) in &history.received {
                     let height = history.transactions.get(point.txid()).ok_or_else(|| invalid("missing indexed funding transaction"))?.0;
-                    conn.execute("INSERT INTO pq_transparent_receipts(txid,output_index,account_id,key_index,value_zat,mined_height,spent_by) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    conn.execute("INSERT INTO pq_transparent_receipts(txid,output_index,account_id,key_index,value_zat,mined_height,spent_by) VALUES (?1,?2,?3,?4,?5,?6,?7)
+                        ON CONFLICT(txid,output_index) DO UPDATE SET account_id=excluded.account_id,key_index=excluded.key_index,
+                        value_zat=excluded.value_zat,mined_height=excluded.mined_height,spent_by=excluded.spent_by",
                         params![point.hash(),point.n(),id,idx,coin.value().into_u64(),u32::from(height),history.spent.get(point).map(|v|v.as_ref())])?;
                     pool.record_received(index);
                     if super::receipt_is_final(tip.height, height) { pool.record_settled(index); }
