@@ -208,9 +208,8 @@ pub async fn receiver_history_at<P: Parameters>(
     })
 }
 
-/// Whether `block` is the index's block at its height. A caller resuming a read uses this to
-/// check that the block it last read at is still on the index's chain.
-pub async fn indexed_block_matches(
+/// Whether `block` is the index's block at its height.
+async fn indexed_block_matches(
     client: &mut CompactTxStreamerClient<Channel>,
     block: &BlockId,
 ) -> Result<bool, Status> {
@@ -222,6 +221,43 @@ pub async fn indexed_block_matches(
         .await?
         .into_inner();
     Ok(indexed.height == block.height && indexed.hash == block.hash)
+}
+
+/// Whether `tip` descends from `from` on the index's chain: the compact blocks after `from`
+/// link to it and to each other by `prev_hash`, and the last one is `tip`. Unlike checking
+/// `from` alone, this can't pass on a server that serves a cached block from a replaced
+/// branch. A caller resuming a read after `from` uses this, and reads `tip.height -
+/// from.height` blocks to do it.
+pub async fn index_chain_links(
+    client: &mut CompactTxStreamerClient<Channel>,
+    from: &BlockId,
+    tip: &BlockId,
+) -> Result<bool, Status> {
+    if from.height >= tip.height {
+        return Ok(false);
+    }
+    let height = |height| {
+        Some(BlockId {
+            height,
+            hash: vec![],
+        })
+    };
+    let mut blocks = client
+        .get_block_range(BlockRange {
+            start: height(from.height + 1),
+            end: height(tip.height),
+            pool_types: vec![],
+        })
+        .await?
+        .into_inner();
+    let (mut height, mut hash) = (from.height, from.hash.clone());
+    while let Some(block) = blocks.message().await? {
+        if block.height != height + 1 || block.prev_hash != hash {
+            return Ok(false);
+        }
+        (height, hash) = (block.height, block.hash);
+    }
+    Ok(height == tip.height && hash == tip.hash)
 }
 
 /// Builds the address RPC request for the receiver's single-receiver address over

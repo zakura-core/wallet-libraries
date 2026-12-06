@@ -20,8 +20,8 @@ use zcash_client_backend::{
     data_api::transparent_ledger::TransparentLedgerMode,
     proto::compact_formats::CompactBlock,
     proto::service::{
-        BlockId, ChainSpec, Empty, LightdInfo, RawTransaction, TransparentAddressBlockFilter,
-        compact_tx_streamer_client::CompactTxStreamerClient,
+        BlockId, BlockRange, ChainSpec, Empty, LightdInfo, RawTransaction,
+        TransparentAddressBlockFilter, compact_tx_streamer_client::CompactTxStreamerClient,
     },
 };
 
@@ -44,8 +44,8 @@ struct Index {
     chain: BTreeMap<u64, u8>,
     info_calls: usize,
     tip_calls: usize,
-    /// The heights `GetBlock` was asked for.
-    block_calls: Vec<u64>,
+    /// The first height of each `GetBlockRange` request.
+    range_starts: Vec<u64>,
     /// The first height of each history read.
     history_starts: Vec<u64>,
     history_ends: Vec<BlockId>,
@@ -84,6 +84,11 @@ impl Service<http::Request<Body>> for Server {
                 Some("GetBlock") => {
                     Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(Block(server), req)
+                        .await
+                }
+                Some("GetBlockRange") => {
+                    Grpc::new(tonic_prost::ProstCodec::default())
+                        .server_streaming(Blocks(server), req)
                         .await
                 }
                 Some("GetTaddressTransactions") => {
@@ -136,9 +141,8 @@ impl UnaryService<BlockId> for Block {
     type Future = BoxFuture<Response<CompactBlock>, Status>;
 
     fn call(&mut self, req: Request<BlockId>) -> Self::Future {
-        let mut index = self.0.0.lock().unwrap();
+        let index = self.0.0.lock().unwrap();
         let height = req.into_inner().height;
-        index.block_calls.push(height);
         let reply = match index.chain.get(&height) {
             Some(hash) => Ok(Response::new(CompactBlock {
                 height,
@@ -148,6 +152,39 @@ impl UnaryService<BlockId> for Block {
             None => Err(Status::not_found("not served by this test")),
         };
         Box::pin(async { reply })
+    }
+}
+
+struct Blocks(Server);
+
+impl ServerStreamingService<BlockRange> for Blocks {
+    type Response = CompactBlock;
+    type ResponseStream = BoxStream<CompactBlock>;
+    type Future = BoxFuture<Response<Self::ResponseStream>, Status>;
+
+    fn call(&mut self, req: Request<BlockRange>) -> Self::Future {
+        let req = req.into_inner();
+        let (start, end) = (req.start.unwrap().height, req.end.unwrap().height);
+        let mut index = self.0.0.lock().unwrap();
+        index.range_starts.push(start);
+        let blocks = (start..=end)
+            .map(
+                |height| match (index.chain.get(&(height - 1)), index.chain.get(&height)) {
+                    (Some(prev), Some(hash)) => Ok(CompactBlock {
+                        height,
+                        hash: vec![*hash; 32],
+                        prev_hash: vec![*prev; 32],
+                        ..Default::default()
+                    }),
+                    _ => Err(Status::not_found("not served by this test")),
+                },
+            )
+            .collect::<Vec<_>>();
+        Box::pin(async {
+            Ok(Response::new(
+                Box::pin(tokio_stream::iter(blocks)) as Self::ResponseStream
+            ))
+        })
     }
 }
 
@@ -216,7 +253,7 @@ async fn wallet_and_index(
         chain: BTreeMap::from([(u64::from(TIP), 7)]),
         info_calls: 0,
         tip_calls: 0,
-        block_calls: vec![],
+        range_starts: vec![],
         history_starts: vec![],
         history_ends: vec![],
     }));
@@ -344,7 +381,8 @@ async fn complete(
 }
 
 /// Moves the index and the wallet to block 25, keeping or replacing block 20 on the index,
-/// and returns the first height of each history read discovery then makes.
+/// and returns the first height of each history read discovery then makes, and how many
+/// block ranges it read to check that block 20 links to block 25.
 async fn read_starts_after_five_blocks(block_20: u8) -> (Vec<u64>, Vec<u64>, usize) {
     let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
     assert_eq!(complete(&mut db, &mut client, account).await, block(TIP, 7));
@@ -352,9 +390,10 @@ async fn read_starts_after_five_blocks(block_20: u8) -> (Vec<u64>, Vec<u64>, usi
     {
         let mut index = index.lock().unwrap();
         index.tip = block(TIP + 5, 8);
-        index.chain.insert(u64::from(TIP + 5), 8);
+        for height in TIP + 1..=TIP + 5 {
+            index.chain.insert(u64::from(height), 8);
+        }
         index.chain.insert(u64::from(TIP), block_20);
-        index.block_calls.clear();
         index.history_starts.clear();
     }
     db.update_chain_tip((TIP + 5).into()).unwrap();
@@ -363,30 +402,32 @@ async fn read_starts_after_five_blocks(block_20: u8) -> (Vec<u64>, Vec<u64>, usi
         block(TIP + 5, 8)
     );
     let index = index.lock().unwrap();
-    let checks_of_20 = index
-        .block_calls
-        .iter()
-        .filter(|&&height| height == u64::from(TIP))
-        .count();
-    (full, index.history_starts.clone(), checks_of_20)
+    assert!(
+        index
+            .range_starts
+            .iter()
+            .all(|&start| start == u64::from(TIP + 1))
+    );
+    (full, index.history_starts.clone(), index.range_starts.len())
 }
 
 #[tokio::test]
 async fn discovery_resumes_each_key_after_its_last_read() {
-    // Block 20 is still on the index's chain, so each key reads only blocks 21 to 25, after
-    // one shared check of block 20.
-    let (full, resumed, checks_of_20) = read_starts_after_five_blocks(7).await;
+    // Blocks 21 to 25 link back to block 20, so each key reads only blocks 21 to 25, after
+    // one shared check of the links.
+    let (full, resumed, range_checks) = read_starts_after_five_blocks(7).await;
     assert_eq!(resumed.len(), full.len());
     assert!(resumed.iter().all(|&start| start == u64::from(TIP + 1)));
-    assert_eq!(checks_of_20, 1);
+    assert_eq!(range_checks, 1);
 }
 
 #[tokio::test]
 async fn discovery_reads_from_the_birthday_when_the_last_read_block_was_replaced() {
-    // The index replaced block 20 although the wallet has not rewound, so the keys' last
-    // reads may hold coins from the old branch. Each key is read again in full.
-    let (full, resumed, checks_of_20) = read_starts_after_five_blocks(9).await;
+    // The index replaced block 20 although the wallet has not rewound, so block 21 no longer
+    // links to the block the keys were last read at, and their reads may hold coins from the
+    // old branch. Each key is read again in full.
+    let (full, resumed, range_checks) = read_starts_after_five_blocks(9).await;
     assert_eq!(resumed, full);
     assert!(full.iter().all(|&start| start < u64::from(TIP)));
-    assert_eq!(checks_of_20, 1);
+    assert_eq!(range_checks, 1);
 }
