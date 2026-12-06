@@ -9,14 +9,14 @@ and this library adheres to Rust's notion of
 
 ### Added
 
-- `v3`, available at NU8 activation: a PCZT format for v7 transactions with Bonsai
-  (post-quantum) inputs and outputs, bound to the configured network when signing. Its
+- `v3`, available at NU8 activation: a PCZT format for v7 transactions with PQ transparent
+  inputs and outputs, bound to the configured network when signing. Its
   roles create, sign, combine and extract such a transaction, preserving scripts already finalized by a device. The
   format requires zero transaction locktime and may change without notice.
   Default builds include v3 with Halo2. Serialization-only consumers can disable
   default features. To use v3 with Sensei, disable defaults, enable `v3`, and
   select `backend-sensei` on the application's Common dependency.
-- `v3` requests may carry an Ironwood bundle, so a payment can shield Bonsai coins into
+- `v3` requests may carry an Ironwood bundle, so a payment can shield PQ transparent coins into
   Ironwood, pay a post-quantum address from Ironwood notes, or both. Sapling and Orchard
   bundles are refused. `Pczt::finalize_io`, `Pczt::prove` (with the `prover` feature),
   `Pczt::sign_ironwood` and `Pczt::apply_ironwood_signature` play the Ironwood roles,
