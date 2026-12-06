@@ -114,9 +114,10 @@ pub async fn receiver_history<P: Parameters>(
 /// once. It also checks authorization immediately before sending the receiver. The caller
 /// must also cancel and join outstanding work when revoking that authorization.
 ///
-/// The request names heights only, so it is not pinned to `tip`'s hash. A reorg during the
-/// read is repaired the way legacy transparent outputs are: the wallet's rewind clears the
-/// receiver's coverage and the next scan reads it again.
+/// The request names heights only, so after the read this checks that `tip` is still the
+/// index's block at its height and returns ABORTED if not. Blocks added on top of `tip` are
+/// fine. A reorg after the check is repaired the way legacy transparent outputs are: the
+/// wallet's rewind clears the receiver's coverage and the next scan reads it again.
 pub async fn receiver_history_at<P: Parameters>(
     params: &P,
     client: &mut CompactTxStreamerClient<Channel>,
@@ -191,6 +192,16 @@ pub async fn receiver_history_at<P: Parameters>(
         {
             return Err(Status::data_loss("transaction indexed at two heights"));
         }
+    }
+    let block = client
+        .get_block(BlockId {
+            height: tip.height,
+            hash: vec![],
+        })
+        .await?
+        .into_inner();
+    if block.height != tip.height || block.hash != tip.hash {
+        return Err(Status::aborted("chain changed during receiver history read"));
     }
 
     let mut spent = BTreeMap::new();
