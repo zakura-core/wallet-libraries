@@ -20,6 +20,8 @@ fn receipt_is_final(tip: u64, mined: BlockHeight) -> bool {
     tip.saturating_sub(u64::from(u32::from(mined))) >= PQ_TRANSPARENT_SETTLEMENT_DEPTH
 }
 
+mod budget;
+pub use budget::PqSigningError;
 mod coverage;
 mod discovery;
 pub(super) use coverage::{invalidate_above, invalidate_birthday};
@@ -464,6 +466,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 #[cfg(test)]
 mod tests {
     mod legacy_reservations;
+    mod signing_budget;
 
     use super::*;
     use crate::{

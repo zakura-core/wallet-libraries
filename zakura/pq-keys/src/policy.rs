@@ -15,6 +15,16 @@ pub const DERIVATION_VERSION_1: u8 = 1;
 /// Number of public keys watched ahead of the last settled payment for this key policy.
 pub const PQ_KEY_WINDOW: u32 = 10;
 
+/// The most signatures a wallet lets one [`PqProfile::Regular`] key make: 2^21.
+///
+/// The pre-deployment audit left open whether the signature ZIP lowers this budget to
+/// 2^20.5 (decision D-15(b)). The wallet keeps the budget that the scheme states until
+/// that decision lands. A wallet charges a signature to the key before the signer runs.
+pub const PQ_REGULAR_SIGNING_BUDGET: u64 = 1 << 21;
+
+/// The most signatures a wallet lets one [`PqProfile::HighVolume`] key make: 2^28.
+pub const PQ_HIGH_VOLUME_SIGNING_BUDGET: u64 = 1 << 28;
+
 /// The hash-based signature scheme of a PQ key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -66,6 +76,15 @@ impl PqProfile {
             0 => Some(Self::Regular),
             1 => Some(Self::HighVolume),
             _ => None,
+        }
+    }
+
+    /// The most signatures a wallet lets one key of this profile make:
+    /// [`PQ_REGULAR_SIGNING_BUDGET`] or [`PQ_HIGH_VOLUME_SIGNING_BUDGET`].
+    pub const fn signing_budget(self) -> u64 {
+        match self {
+            Self::Regular => PQ_REGULAR_SIGNING_BUDGET,
+            Self::HighVolume => PQ_HIGH_VOLUME_SIGNING_BUDGET,
         }
     }
 

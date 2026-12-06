@@ -46,6 +46,12 @@ and this library adheres to Rust's notion of
   records the spend and pending change together.
   `reserve_pq_transparent_payment` refuses a request that spends Ironwood notes, since
   only the wallet's own selection can lock them.
+- `WalletDb::sign_pq_transparent_input` answers one request of Common's PQ Signer with a
+  `zakura_pq_keys::PqSigner`. It first charges the input's key one signature in
+  `pq_transparent_keys.signatures_charged` and commits the charge. Revised, partially
+  approved, cancelled and expired payments keep their charges. A signature beyond the
+  key's signing budget fails with `PqSigningError::BudgetExhausted` before the signer
+  runs. A wallet restored from its seed counts at least one signature per spent coin.
 
 ### Fixed
 - Cancelling or expiring a PQ transparent payment releases its inputs even on
