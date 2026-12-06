@@ -12,6 +12,7 @@ use std::{collections::BTreeMap, process::Command, time::Duration};
 use tonic::transport::{Channel, Endpoint};
 use transparent::{address::TransparentAddress, bundle::OutPoint};
 use zakura_pq_keys::{PqSignRequest, PqSigner, SeedPqSigner};
+use zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode;
 use zcash_client_backend::{
     data_api::{AccountBirthday, WalletWrite, chain::ChainState},
     proto::service::{
@@ -225,7 +226,9 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         None,
     );
     let open = |file: &tempfile::NamedTempFile, birthday: &AccountBirthday| {
-        let mut db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng()).unwrap();
+        let mut db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng())
+            .unwrap()
+            .with_transparent_ledger_mode(TransparentLedgerMode::Public);
         WalletMigrator::new().init_or_migrate(&mut db).unwrap();
         let (account, _) = db
             .create_account("PQ transparent Regtest", &seed, birthday, None)
@@ -563,7 +566,9 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             .await
             .unwrap();
         drop(db);
-        db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng()).unwrap();
+        db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng())
+            .unwrap()
+            .with_transparent_ledger_mode(TransparentLedgerMode::Public);
         let tip = client
             .get_latest_block(ChainSpec {})
             .await
@@ -603,8 +608,9 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         // must fail before signed bytes can leave the wallet.
         let mut later = network();
         later.nu8 = Some((tip.height as u32 + 2).into());
-        let mut inactive =
-            WalletDb::for_path(file.path(), later, test_clock(), test_rng()).unwrap();
+        let mut inactive = WalletDb::for_path(file.path(), later, test_clock(), test_rng())
+            .unwrap()
+            .with_transparent_ledger_mode(TransparentLedgerMode::Public);
         assert!(
             inactive
                 .pq_transparent_payment_for_broadcast(id, &mut client)
@@ -790,7 +796,9 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     );
     drop(restored);
     let mut restored =
-        WalletDb::for_path(restored_file.path(), network(), test_clock(), test_rng()).unwrap();
+        WalletDb::for_path(restored_file.path(), network(), test_clock(), test_rng())
+            .unwrap()
+            .with_transparent_ledger_mode(TransparentLedgerMode::Public);
     assert_eq!(
         restored.pq_transparent_refill_range(account).unwrap(),
         Some(range.clone())
