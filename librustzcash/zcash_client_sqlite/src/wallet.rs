@@ -186,7 +186,6 @@ use {
     zcash_script::{descriptor::sh, script::Evaluable},
 };
 
-pub mod bonsai;
 pub mod commitment_tree;
 pub(crate) mod common;
 mod db;
@@ -202,6 +201,7 @@ pub mod one_time_ivk;
 pub(crate) mod one_time_rewind;
 #[cfg(feature = "orchard")]
 pub(crate) mod orchard;
+pub mod pq_transparent;
 pub(crate) mod sapling;
 pub(crate) mod scanning;
 pub(crate) mod transaction_reconfirmation;
@@ -4467,6 +4467,16 @@ pub(crate) fn truncate_to_height_internal<P: consensus::Parameters>(
     // Every block above the rescan floor may be replaced, not only those above the
     // truncation height.
     one_time_rewind::truncate(conn, rescan_floor)?;
+    conn.execute(
+        "UPDATE pq_transparent_key_pools SET scan_generation=scan_generation+1,
+        target_height=NULL,target_hash=NULL WHERE target_height>?1",
+        [u32::from(rescan_floor)],
+    )?;
+    conn.execute(
+        "UPDATE pq_transparent_keys SET scanned_start=NULL,scanned_height=NULL,scanned_hash=NULL
+        WHERE scanned_height>?1",
+        [u32::from(rescan_floor)],
+    )?;
     // Mark transparent utxos as un-mined. Since the TXO is now not mined, it would ideally be
     // considered to have been returned to the mempool; it _might_ be spendable in this state, but
     // we must also set its max_observed_unspent_height field to NULL because the transaction may
@@ -5179,6 +5189,12 @@ pub(crate) fn rewind_to_chain_state<P: consensus::Parameters>(
             )
             .map_err(|e| RewindError::DataSource(e.into()))?;
         if lowered > 0 {
+            conn.execute("UPDATE pq_transparent_key_pools SET scan_generation=scan_generation+1,
+                target_height=NULL,target_hash=NULL WHERE account_id=(SELECT id FROM accounts WHERE uuid=?1)", [uuid.0])
+                .map_err(|e| RewindError::DataSource(e.into()))?;
+            conn.execute("UPDATE pq_transparent_keys SET scanned_start=NULL,scanned_height=NULL,scanned_hash=NULL
+                WHERE account_id=(SELECT id FROM accounts WHERE uuid=?1)", [uuid.0])
+                .map_err(|e| RewindError::DataSource(e.into()))?;
             one_time_rewind::reopen_discovery(conn, *uuid).map_err(RewindError::DataSource)?;
         }
     }

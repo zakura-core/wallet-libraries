@@ -17,7 +17,6 @@ mod add_transparent_value_index;
 mod add_utxo_account;
 mod addresses_account_scope_child_index;
 mod addresses_table;
-mod bonsai_keys;
 mod drop_zip318_pool_migration;
 mod ensure_default_transparent_address;
 mod ensure_orchard_ua_receiver;
@@ -48,6 +47,7 @@ mod orchard_ironwood_migration_unsatisfiability;
 mod orchard_note_version;
 mod orchard_received_notes;
 mod orchard_shardtree;
+mod pq_transparent_keys;
 mod received_notes_nullable_nf;
 mod receiving_key_scopes;
 mod sapling_memo_consistency;
@@ -145,7 +145,7 @@ pub mod ids {
         add_transparent_value_index::MIGRATION_ID as ADD_TRANSPARENT_VALUE_INDEX,
         add_utxo_account::MIGRATION_ID as ADD_UTXO_ACCOUNT,
         addresses_account_scope_child_index::MIGRATION_ID as ADDRESSES_ACCOUNT_SCOPE_CHILD_INDEX,
-        addresses_table::MIGRATION_ID as ADDRESSES_TABLE, bonsai_keys::MIGRATION_ID as BONSAI_KEYS,
+        addresses_table::MIGRATION_ID as ADDRESSES_TABLE,
         drop_zip318_pool_migration::MIGRATION_ID as DROP_ZIP318_POOL_MIGRATION,
         ensure_default_transparent_address::MIGRATION_ID as ENSURE_DEFAULT_TRANSPARENT_ADDRESS,
         ensure_orchard_ua_receiver::MIGRATION_ID as ENSURE_ORCHARD_UA_RECEIVER,
@@ -173,6 +173,7 @@ pub mod ids {
         orchard_note_version::MIGRATION_ID as ORCHARD_NOTE_VERSION,
         orchard_received_notes::MIGRATION_ID as ORCHARD_RECEIVED_NOTES,
         orchard_shardtree::MIGRATION_ID as ORCHARD_SHARDTREE,
+        pq_transparent_keys::MIGRATION_ID as PQ_TRANSPARENT_KEYS,
         received_notes_nullable_nf::MIGRATION_ID as RECEIVED_NOTES_NULLABLE_NF,
         receiving_key_scopes::MIGRATION_ID as RECEIVING_KEY_SCOPES,
         sapling_memo_consistency::MIGRATION_ID as SAPLING_MEMO_CONSISTENCY,
@@ -428,7 +429,7 @@ pub(super) fn all_migrations<
         Box::new(transparent_spend_map_prevout_index::Migration),
         Box::new(transactions_mined_height_index::Migration),
         Box::new(addresses_account_scope_child_index::Migration),
-        Box::new(bonsai_keys::Migration),
+        Box::new(pq_transparent_keys::Migration),
         Box::new(orchard_ironwood_migration_tables::Migration),
         Box::new(tree_retained_checkpoints::Migration),
         Box::new(note_locking::Migration),
@@ -715,7 +716,7 @@ pub(crate) fn forget_txid_enhancement(conn: &rusqlite::Connection) {
 }
 
 /// Leaf migrations as of the current repository state.
-pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[bonsai_keys::MIGRATION_ID];
+pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_keys::MIGRATION_ID];
 
 pub(super) fn verify_network_compatibility<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
@@ -825,7 +826,7 @@ pub(crate) mod tests {
             ids::ADD_UTXO_ACCOUNT,
             ids::ADDRESSES_ACCOUNT_SCOPE_CHILD_INDEX,
             ids::ADDRESSES_TABLE,
-            ids::BONSAI_KEYS,
+            ids::PQ_TRANSPARENT_KEYS,
             ids::DROP_ZIP318_POOL_MIGRATION,
             ids::ENSURE_DEFAULT_TRANSPARENT_ADDRESS,
             ids::ENSURE_ORCHARD_UA_RECEIVER,

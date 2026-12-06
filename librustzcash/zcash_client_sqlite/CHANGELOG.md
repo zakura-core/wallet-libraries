@@ -8,12 +8,14 @@ and this library adheres to Rust's notion of
 ## [Unreleased]
 
 ### Added
-- `wallet::bonsai`, available at NU8 activation: stores a
-  wallet's Bonsai (post-quantum transparent) keys and the coins they receive on
+- `wallet::pq_transparent`, available at NU8 activation: stores a
+  wallet's PQ transparent (post-quantum transparent) keys and the coins they receive on
   NU8-active networks, hands out receive addresses from the provisioned
   window, and finds payments to them. A payment settles, and moves the
   account's window, after 1,000 descendants put it beyond the node reorganization limit.
-- Four `bonsai_*` tables, created by one new migration for every wallet.
+- Key provisioning checks the seed identity returned by the signer session.
+- Balance reads return a complete block and amount, or `SyncRequired` when any receiver lacks coverage from the account birthday or activation.
+- Four `pq_transparent_*` tables, created by one new migration for every wallet.
 - Addresses with a post-quantum transparent receiver are flagged as such.
 
 ### Fixed
