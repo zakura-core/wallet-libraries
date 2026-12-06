@@ -39,6 +39,11 @@ pub enum BonsaiError {
     InvalidCoin,
 }
 
+/// Whether this backend build can deliver to a shielded receiver in the address.
+pub(crate) fn has_payable_shielded_receiver(address: &UnifiedAddress) -> bool {
+    address.has_sapling() || (cfg!(feature = "orchard") && address.has_orchard())
+}
+
 /// Requires NU8 to be active for the proposed mining height on this network.
 pub fn check_activation<P: Parameters>(params: &P, target: BlockHeight) -> Result<(), BonsaiError> {
     if params.is_nu_active(NetworkUpgrade::Nu8, target) {
