@@ -13,11 +13,31 @@ use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade, Parameters},
 };
 
-use super::BonsaiReceiver;
 use crate::proto::service::{
     BlockId, BlockRange, ChainSpec, Empty, PqOutputData, PqReceiverHistoryRequest,
     compact_tx_streamer_client::CompactTxStreamerClient,
 };
+
+/// Identifies a post-quantum transparent output on one network for history lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PqReceiver {
+    /// Network the receiver belongs to, checked before disclosing it to the server.
+    pub network: NetworkType,
+    /// Output format byte.
+    pub format: u8,
+    /// Signature scheme byte within that format.
+    pub scheme: u8,
+    /// Commitment to the spending script body.
+    pub commitment: [u8; 32],
+}
+
+impl PqReceiver {
+    fn matches(&self, coin: &PqTxOut) -> bool {
+        self.format == coin.format()
+            && self.scheme == coin.scheme()
+            && &self.commitment == coin.commitment()
+    }
+}
 
 /// A coherent receiver history at the stated block. The spent map includes the spending txid.
 pub struct IndexedHistory {
@@ -36,7 +56,7 @@ pub async fn check_index(
     let info = client.get_lightd_info(Empty {}).await?.into_inner();
     if !info.pq_receiver_history_support {
         return Err(Status::unimplemented(
-            "server does not support block-pinned Bonsai history",
+            "server does not support block-pinned PQ receiver history",
         ));
     }
     if info.pq_transparent_support {
@@ -73,7 +93,7 @@ pub async fn check_index(
         }
     }
     Err(Status::failed_precondition(
-        "Bonsai indexing unavailable for the configured network",
+        "PQ receiver indexing unavailable for the configured network",
     ))
 }
 
@@ -84,7 +104,7 @@ pub async fn check_index(
 pub async fn receiver_history<P: Parameters>(
     params: &P,
     client: &mut CompactTxStreamerClient<Channel>,
-    receiver: &BonsaiReceiver,
+    receiver: &PqReceiver,
     birthday: BlockHeight,
 ) -> Result<IndexedHistory, Status> {
     let activation = params
@@ -143,10 +163,7 @@ pub async fn receiver_history<P: Parameters>(
         let offset = tx.transparent_bundle().map_or(0, |b| b.vout.len());
         if let Some(parts) = tx.pq_parts() {
             for (j, coin) in parts.outputs().iter().enumerate() {
-                if coin.commitment() == receiver.commitment()
-                    && coin.format() == 0
-                    && coin.scheme() == 1
-                {
+                if receiver.matches(coin) {
                     let outpoint = pq_outpoint(id, offset, j)
                         .ok_or_else(|| Status::data_loss("outpoint overflow"))?;
                     received.insert(outpoint, *coin);
@@ -187,16 +204,12 @@ pub async fn receiver_history<P: Parameters>(
     })
 }
 
-fn history_request(
-    receiver: &BonsaiReceiver,
-    start: u64,
-    tip: &BlockId,
-) -> PqReceiverHistoryRequest {
+fn history_request(receiver: &PqReceiver, start: u64, tip: &BlockId) -> PqReceiverHistoryRequest {
     PqReceiverHistoryRequest {
         receiver: Some(PqOutputData {
-            format: 0,
-            scheme: 1,
-            commitment: receiver.commitment().to_vec(),
+            format: u32::from(receiver.format),
+            scheme: u32::from(receiver.scheme),
+            commitment: receiver.commitment.to_vec(),
         }),
         range: Some(BlockRange {
             start: Some(BlockId {
@@ -215,7 +228,13 @@ mod tests {
 
     #[test]
     fn history_request_distinguishes_forks_at_the_same_height() {
-        let receiver = BonsaiReceiver::from_commitment(NetworkType::Regtest, [3; 32]);
+        // Distinct non-Bonsai tags make a hard-coded format or scheme observable on the wire.
+        let receiver = PqReceiver {
+            network: NetworkType::Regtest,
+            format: 9,
+            scheme: 17,
+            commitment: [3; 32],
+        };
         for hash in [[1; 32], [2; 32]] {
             let tip = BlockId {
                 height: 500,
@@ -225,14 +244,38 @@ mod tests {
             assert_eq!(
                 request.receiver.unwrap(),
                 PqOutputData {
-                    format: 0,
-                    scheme: 1,
+                    format: 9,
+                    scheme: 17,
                     commitment: vec![3; 32]
                 }
             );
             let range = request.range.unwrap();
             assert_eq!(range.start.unwrap().height, 490);
             assert_eq!(range.end.as_ref(), Some(&tip));
+        }
+    }
+
+    #[test]
+    fn received_outputs_must_match_all_three_receiver_fields() {
+        use super::super::BonsaiReceiver;
+        use transparent::pq::ParameterSet;
+        use zcash_protocol::value::Zatoshis;
+
+        let receiver = PqReceiver::from(BonsaiReceiver::from_commitment(
+            NetworkType::Regtest,
+            [3; 32],
+        ));
+        let coin = PqTxOut::new(Zatoshis::ZERO, ParameterSet::Bonsai, [3; 32]);
+        assert_eq!(receiver.network, NetworkType::Regtest);
+        assert!(receiver.matches(&coin));
+        for (format, scheme, commitment) in [(9, 1, [3; 32]), (0, 17, [3; 32]), (0, 1, [4; 32])] {
+            let other = PqReceiver {
+                format,
+                scheme,
+                commitment,
+                ..receiver
+            };
+            assert!(!other.matches(&coin));
         }
     }
 }
