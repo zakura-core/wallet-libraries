@@ -579,7 +579,7 @@ mod tests {
     }
 
     /// Records an indexed PQ output with a decodable v7 funding transaction and its real outpoint.
-    fn index_payment(
+    pub(super) fn index_payment(
         conn: &Connection,
         account: i64,
         key_index: u32,

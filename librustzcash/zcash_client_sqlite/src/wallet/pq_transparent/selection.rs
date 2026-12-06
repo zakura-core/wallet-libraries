@@ -58,11 +58,11 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
     }
 
     /// Shields the account's spendable PQ transparent coins into its internal Ironwood address, at
-    /// the supplied indexed tip, and reserves them until the payment is sent, cancelled or
-    /// expires. The coins are spent whole, so the payment has no change.
+    /// the supplied indexed tip. Signed payments keep their reservations through the rewind
+    /// window after expiry. The coins are spent whole, so the payment has no change.
     ///
-    /// One payment takes at most [`MAX_SHIELDED_COINS`] coins, largest first, and leaves
-    /// out any coin that costs more in fee than it holds. Call again once a shielding is
+    /// One payment takes at most [`MAX_SHIELDED_COINS`] coins, largest first, choosing
+    /// the count that shields the most value after fees. Call again once a shielding is
     /// sent to move the rest.
     #[cfg(feature = "orchard")]
     pub fn propose_pq_transparent_shielding(
@@ -101,22 +101,19 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                     rule,
                 )
             };
-            // Coins are largest first, so each one dropped from the end adds the least.
-            // Keep dropping while that leaves more in Ironwood; a payment the coins
-            // cannot fund counts as leaving nothing.
+            // ZIP 317 rounds the total input size. Removing one coin can lower the
+            // proceeds even when removing two raises them, so compare every count.
             let mut best: Option<QuotedPayment> = None;
             while !coins.is_empty() {
                 match quote(&coins) {
                     Ok(next) => {
                         if best
                             .as_ref()
-                            .is_some_and(|best| best.recipient_value >= next.recipient_value)
+                            .is_none_or(|best| next.recipient_value > best.recipient_value)
                         {
-                            break;
+                            best = Some(next);
                         }
-                        best = Some(next);
                     }
-                    Err(PaymentError::InsufficientFunds) if best.is_some() => break,
                     Err(PaymentError::InsufficientFunds) => {}
                     Err(error) => {
                         return Err(invalid(format!("PQ transparent shielding: {error:?}")));

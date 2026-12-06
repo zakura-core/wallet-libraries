@@ -339,3 +339,45 @@ fn signed_origin(
         .expect("the payment spends only the account's coins")
         .origin
 }
+
+#[test]
+fn shielding_looks_past_a_local_peak_in_rounded_fees() {
+    let network = network();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+    WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let birthday =
+        AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+    let (account, _) = db
+        .create_account("Shielding", &seed, &birthday, None)
+        .unwrap();
+    db.update_chain_tip(12.into()).unwrap();
+    let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
+    let index = |n| PqKeyIndex::new(n).unwrap();
+    db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
+        .unwrap();
+    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    for (key, value) in [1_000_000, 260_500, 260_500, 260_500]
+        .into_iter()
+        .enumerate()
+    {
+        tests::index_payment(&db.conn, id, key as u32, value, 12.into(), false);
+    }
+    let tip = BlockId {
+        height: 12,
+        hash: vec![7; 32],
+    };
+    let scan = coverage::Scan::begin(&db.conn, &network, id, &tip).unwrap();
+    db.conn.execute(
+        "UPDATE pq_transparent_keys SET scanned_height=?1,scanned_hash=?2,scanned_start=?3 WHERE account_id=?4",
+        params![tip.height, &tip.hash, u32::from(scan.start), id],
+    ).unwrap();
+
+    // Four inputs shield 716,500, more than three (716,000), but one beats both.
+    let (_, quote) = db
+        .propose_pq_transparent_shielding(account, &tip, &FeeRule::standard())
+        .unwrap();
+    assert_eq!(quote.pczt.pq_transparent().inputs().len(), 1);
+    assert_eq!(quote.recipient_value.into_u64(), 725_000);
+}
