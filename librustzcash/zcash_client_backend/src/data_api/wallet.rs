@@ -981,7 +981,9 @@ where
 ///   [`MaxSpendMode::MaxSpendable`] skips such notes and proposes a transaction spending
 ///   the rest; [`MaxSpendMode::Everything`] returns an error instead, so that a caller who
 ///   needs the pools genuinely emptied cannot be handed a partial result that looks like a
-///   complete one.
+///   complete one. At NU8, Sapling notes cannot be combined with other funding sources
+///   because spending them creates padded Sapling outputs. For a send-max payment the
+///   wallet chooses the eligible source group that delivers the most after fees.
 /// * `confirmations_policy`: The minimum number of confirmations that a previously
 ///   received note must have in the blockchain in order to be considered for being
 ///   spent. A value of 10 confirmations is recommended and 0-conf transactions are

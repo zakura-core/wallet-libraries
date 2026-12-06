@@ -84,6 +84,105 @@ pub(crate) fn send_max_spends_inputs_across_pools<
     )
 }
 
+#[cfg(all(test, feature = "orchard"))]
+#[test]
+fn nu8_sapling_payments_use_only_the_eligible_pool() {
+    use zcash_client_backend::{
+        data_api::{
+            Account, MaxSpendMode, error::Error as WalletError, testing::TestBuilder,
+            wallet::ConfirmationsPolicy,
+        },
+        fees::StandardFeeRule,
+        proposal::ProposalError,
+    };
+    use zcash_primitives::block::BlockHash;
+    use zcash_protocol::{PoolType, local_consensus::LocalNetwork};
+
+    let network = LocalNetwork {
+        nu7: Some(100_000.into()),
+        nu8: Some(100_003.into()),
+        ..TestBuilder::<(), ()>::DEFAULT_NETWORK
+    };
+    let mut st = TestDsl::from(
+        TestBuilder::new()
+            .with_network(network)
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32])),
+    )
+    .build::<SaplingPoolTester>();
+    let account = st.test_account().cloned().unwrap();
+    let sapling = SaplingPoolTester::test_account_fvk(&st);
+    let orchard = OrchardPoolTester::test_account_fvk(&st);
+    let value = Zatoshis::const_from_u64(350_000);
+    st.generate_next_block(&sapling, AddressType::DefaultExternal, value);
+    st.generate_next_block(&orchard, AddressType::DefaultExternal, value);
+    st.scan_cached_blocks(account.birthday().height(), 2);
+    st.add_empty_blocks(1);
+    let to = SaplingPoolTester::sk_default_address(&SaplingPoolTester::sk(&[7; 32]));
+    let addr = to.to_zcash_address(st.network());
+    let proposal = st
+        .propose_send_max_transfer(
+            account.id(),
+            &StandardFeeRule::Zip317,
+            addr.clone(),
+            None,
+            MaxSpendMode::MaxSpendable,
+            ConfirmationsPolicy::MIN,
+        )
+        .unwrap();
+    let step = &proposal.steps().head;
+    assert_eq!(step.input_count_in_pool(PoolType::SAPLING), 1);
+    assert_eq!(step.shielded_inputs().unwrap().notes().len(), 1);
+    assert_eq!(
+        step.transaction_request().total().unwrap().unwrap(),
+        (value - step.balance().fee_required()).unwrap()
+    );
+    assert!(matches!(
+        st.propose_send_max_transfer(
+            account.id(),
+            &StandardFeeRule::Zip317,
+            addr,
+            None,
+            MaxSpendMode::Everything,
+            ConfirmationsPolicy::MIN
+        ),
+        Err(WalletError::Proposal(
+            ProposalError::SaplingOutputWithExternalInput
+        ))
+    ));
+    // Both sources may pay a transparent address. Only one may fund this payment.
+    let public_recipient = zcash_keys::address::Address::Transparent(
+        transparent::address::TransparentAddress::PublicKeyHash([9; 20]),
+    )
+    .to_zcash_address(st.network());
+    let max = st
+        .propose_send_max_transfer(
+            account.id(),
+            &StandardFeeRule::Zip317,
+            public_recipient,
+            None,
+            MaxSpendMode::MaxSpendable,
+            ConfirmationsPolicy::MIN,
+        )
+        .unwrap();
+    assert_eq!(max.steps().head.shielded_inputs().unwrap().notes().len(), 1);
+    // The other pool cannot cover a shortfall on a fixed-amount Sapling payment.
+    assert!(matches!(
+        st.propose_standard_transfer::<std::convert::Infallible>(
+            account.id(),
+            StandardFeeRule::Zip317,
+            ConfirmationsPolicy::MIN,
+            &to,
+            value,
+            None,
+            None,
+            ShieldedPool::Sapling
+        ),
+        Err(WalletError::InsufficientFunds { .. })
+    ));
+}
+
 #[cfg(feature = "transparent-inputs")]
 pub(crate) fn send_max_fee_overflow_is_an_error<T: ShieldedPoolTester>() {
     zcash_client_backend::data_api::testing::pool::send_max_fee_overflow_is_an_error::<T>(
