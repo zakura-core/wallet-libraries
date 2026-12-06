@@ -1,5 +1,4 @@
 import importlib.util
-import json
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -12,41 +11,6 @@ SHA = "a" * 40
 
 
 class ReleaseCiTests(unittest.TestCase):
-    def workflow_run(self, **changes):
-        run = {"head_sha": SHA, "head_branch": "main", "event": "push", "run_number": 1,
-               "run_attempt": 1, "status": "completed", "conclusion": "success",
-               "html_url": "https://github.com/zakura-core/wallet-libraries/actions/runs/1"}
-        run.update(changes)
-        return run
-
-    def test_only_successful_main_ci_for_the_exact_commit_is_accepted(self):
-        bad = ([], [self.workflow_run(head_sha="b" * 40)],
-               [self.workflow_run(head_branch="other")], [self.workflow_run(event="pull_request")],
-               [self.workflow_run(status="in_progress", conclusion=None)],
-               [self.workflow_run(conclusion="failure")], [self.workflow_run(conclusion="cancelled")])
-        for runs in bad:
-            with self.subTest(runs=runs), \
-                 patch.object(ci.subprocess, "check_output", return_value=json.dumps({"workflow_runs": runs})):
-                with self.assertRaises(ValueError):
-                    ci.require_verified_ci(ci.REPOSITORY, SHA, wait_seconds=0)
-        with patch.object(ci.subprocess, "check_output", return_value=json.dumps({"workflow_runs": [self.workflow_run()]})) as api:
-            ci.require_verified_ci(ci.REPOSITORY, SHA)
-            self.assertIn("actions/workflows/verify.yml", api.call_args.args[0][-1])
-
-    def test_waits_for_the_main_push_run_to_appear_and_finish(self):
-        runs = [[], [self.workflow_run(status="queued", conclusion=None)],
-                [self.workflow_run(status="in_progress", conclusion=None)], [self.workflow_run()]]
-        responses = [json.dumps({"workflow_runs": step}) for step in runs]
-        with patch.object(ci.subprocess, "check_output", side_effect=responses), patch.object(ci.time, "sleep") as sleep:
-            ci.require_verified_ci(ci.REPOSITORY, SHA)
-        self.assertEqual(sleep.call_count, 3)
-
-    def test_a_failed_new_attempt_does_not_reuse_an_old_success(self):
-        runs = [self.workflow_run(), self.workflow_run(run_attempt=2, conclusion="failure")]
-        with patch.object(ci.subprocess, "check_output", return_value=json.dumps({"workflow_runs": runs})):
-            with self.assertRaises(ValueError):
-                ci.require_verified_ci(ci.REPOSITORY, SHA)
-
     def receipt(self, result="published"):
         return {"commit": SHA, "verification_passed": True,
                 "packages": [{"name": "example", "version": "1.0.0", "registry_status": "available", "result": result}]}

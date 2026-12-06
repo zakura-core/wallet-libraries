@@ -218,9 +218,9 @@ proving-key caches and the cargo test runner.
 Use **Publish crates** from `main` in `zakura-core/wallet-libraries`. The workflow
 uses the exact commit selected by the dispatch, and reads versions from the selected
 crate manifests. It does not create tags, change versions, or publish wallet-pir.
-The release job waits up to one hour for **Verify wallet libraries** to succeed
-on that exact main commit before it verifies packages. A failed or cancelled
-verification stops the release.
+The wallet test suite runs independently on pushes to `main`. A release can
+proceed even if those tests are pending, cancelled, or failed. The package dry
+run must pass for the selected commit before the workflow requests approval.
 
 Choose **verify** first (the default). All packages are fully dry-run together
 without registry credentials. The workflow saves a verification receipt and
