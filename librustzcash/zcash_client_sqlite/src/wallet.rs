@@ -684,7 +684,21 @@ pub(crate) fn add_account<P: consensus::Parameters>(
     // Always derive the default Unified Address for the account. If the account's viewing
     // key has fewer components than the wallet supports (most likely due to this being an
     // imported viewing key), derive an address containing the common subset of receivers.
-    let (address, d_idx) = account.default_address(UnifiedAddressRequest::AllAvailableKeys)?;
+    // Use the birthday to reproduce the original default when restoring an account.
+    let default_request = if cfg!(feature = "orchard")
+        && params.is_nu_active(NetworkUpgrade::Nu8, birthday.height())
+        && uivk.has_orchard()
+    {
+        let available = uivk.receiver_requirements(UnifiedAddressRequest::AllAvailableKeys)?;
+        UnifiedAddressRequest::unsafe_custom(
+            ReceiverRequirement::Require,
+            ReceiverRequirement::Omit,
+            available.p2pkh(),
+        )
+    } else {
+        UnifiedAddressRequest::AllAvailableKeys
+    };
+    let (address, d_idx) = account.default_address(default_request)?;
     upsert_address(
         conn,
         params,
@@ -1115,8 +1129,27 @@ pub(crate) fn get_next_available_address<P: consensus::Parameters, C: Clock>(
         }
     };
 
-    // This will also ensure that the provided request can be satisfied by the account's UIVK
-    let requirements = account.uivk().receiver_requirements(request)?;
+    let chain_tip_height = chain_tip_height(conn)?.ok_or(SqliteClientError::ChainHeightUnknown)?;
+    let uivk = account.uivk();
+    // ZIP 219 recommends leaving Sapling out of new addresses. Honor explicit receiver
+    // requirements and keep a usable shielded receiver for Sapling-only accounts.
+    let request = match request {
+        UnifiedAddressRequest::Custom(req)
+            if cfg!(feature = "orchard")
+                && params.is_nu_active(NetworkUpgrade::Nu8, chain_tip_height)
+                && uivk.has_orchard()
+                && req.orchard() != ReceiverRequirement::Omit
+                && req.sapling() == ReceiverRequirement::Allow =>
+        {
+            UnifiedAddressRequest::unsafe_custom(
+                req.orchard(),
+                ReceiverRequirement::Omit,
+                req.p2pkh(),
+            )
+        }
+        explicit => explicit,
+    };
+    let requirements = uivk.receiver_requirements(request)?;
 
     let (addr, diversifier_index) = if requirements.p2pkh() == ReceiverRequirement::Require {
         #[cfg(not(feature = "transparent-inputs"))]
@@ -1217,7 +1250,6 @@ pub(crate) fn get_next_available_address<P: consensus::Parameters, C: Clock>(
         }
     };
 
-    let chain_tip_height = chain_tip_height(conn)?.ok_or(SqliteClientError::ChainHeightUnknown)?;
     upsert_address(
         conn,
         params,

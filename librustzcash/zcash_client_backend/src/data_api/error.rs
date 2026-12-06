@@ -231,6 +231,9 @@ pub enum AcceptanceError {
     /// The transaction's padded shielded bundles exceed an NU7 per-pool or combined block
     /// budget, as reported by Common's budget check.
     ShieldedBudget(&'static str),
+    /// A transaction with Sapling outputs has outside funding, or its PCZT lacks
+    /// the information needed to establish Sapling-only funding.
+    SaplingFunding,
 }
 
 impl fmt::Display for AcceptanceError {
@@ -253,6 +256,10 @@ impl fmt::Display for AcceptanceError {
                 f,
                 "The transaction expires at height {expiry_height}, below the candidate height \
                  {target_height}; rebuild and re-sign it."
+            ),
+            AcceptanceError::SaplingFunding => write!(
+                f,
+                "NU8 requires Sapling-only funding for payments with Sapling outputs."
             ),
             AcceptanceError::ShieldedBudget(reason) => write!(
                 f,

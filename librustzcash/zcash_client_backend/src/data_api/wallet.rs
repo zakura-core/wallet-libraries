@@ -769,7 +769,7 @@ where
         spend_policy,
         proposed_version,
     )?;
-    proposal.validate_shielded_budget(params)?;
+    proposal.validate_for_proposed_target(params)?;
     if let Some(request) = lock_inputs {
         let lock_expiry_height = target_height + request.for_blocks();
         lock_proposal_inputs(wallet_db, &proposal, request.owner(), lock_expiry_height)?;
@@ -981,7 +981,9 @@ where
 ///   [`MaxSpendMode::MaxSpendable`] skips such notes and proposes a transaction spending
 ///   the rest; [`MaxSpendMode::Everything`] returns an error instead, so that a caller who
 ///   needs the pools genuinely emptied cannot be handed a partial result that looks like a
-///   complete one.
+///   complete one. At NU8, Sapling notes cannot be combined with other funding sources
+///   because spending them creates padded Sapling outputs. For a send-max payment the
+///   wallet chooses the eligible source group that delivers the most after fees.
 /// * `confirmations_policy`: The minimum number of confirmations that a previously
 ///   received note must have in the blockchain in order to be considered for being
 ///   spent. A value of 10 confirmations is recommended and 0-conf transactions are
@@ -1042,7 +1044,7 @@ where
         locked_input_policy,
     )?;
 
-    proposal.validate_shielded_budget(params)?;
+    proposal.validate_for_proposed_target(params)?;
     if let Some(request) = lock_inputs {
         let lock_expiry_height = target_height + request.for_blocks();
         lock_proposal_inputs(wallet_db, &proposal, request.owner(), lock_expiry_height)?;
@@ -1105,7 +1107,7 @@ where
         )
         .map_err(Error::from)?;
 
-    proposal.validate_shielded_budget(params)?;
+    proposal.validate_for_proposed_target(params)?;
     if let Some(request) = lock_inputs {
         let lock_expiry_height = target_height + request.for_blocks();
         lock_proposal_inputs(wallet_db, &proposal, request.owner(), lock_expiry_height)?;
@@ -1203,7 +1205,7 @@ where
         )
         .map_err(Error::from)?;
 
-    proposal.validate_shielded_budget(params)?;
+    proposal.validate_for_proposed_target(params)?;
     if let Some(request) = lock_inputs {
         let lock_expiry_height = target_height + request.for_blocks();
         lock_proposal_inputs(wallet_db, &proposal, request.owner(), lock_expiry_height)?;

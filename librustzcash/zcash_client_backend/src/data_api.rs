@@ -2168,7 +2168,9 @@ pub trait WalletRead {
     /// account for this wallet.
     ///
     /// This will return `Ok(None)` if no previously generated address conforms to the specified
-    /// request.
+    /// request. To retrieve the latest address regardless of its receivers, use
+    /// `UnifiedAddressRequest::ALLOW_ALL`. A default address created after NU8 may
+    /// omit Sapling even when the account has a Sapling viewing key.
     fn get_last_generated_address_matching(
         &self,
         account: Self::AccountId,
