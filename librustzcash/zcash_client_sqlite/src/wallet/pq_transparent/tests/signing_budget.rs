@@ -1,12 +1,13 @@
 //! The signing-budget ledger across the payment paths that the pre-deployment audit traced
-//! (BF-S06): a revised proposal, partial approval, cancellation, expiry, a cached retry,
-//! a restore from the seed and two requests for a key's last signature.
+//! (BF-S06), and the share of each copy (WD-4): a revised proposal, partial approval,
+//! cancellation, expiry, a lost reply, a failed broadcast, a cached retry, a restored copy,
+//! the share boundary and two requests for a key's last signature.
 use super::*;
 use pczt::v3::{BonsaiSigningError, Pczt};
 use transparent::address::TransparentAddress;
 use zakura_pq_keys::{
-    PQ_REGULAR_SIGNING_BUDGET, PqKeyIndex, PqKeyPolicy, PqProfile, PqPublicKeyRecord,
-    PqSignRequest, PqSignature, PqSignerCapabilities, PqSignerError,
+    PqKeyIndex, PqKeyPolicy, PqProfile, PqPublicKeyRecord, PqSignRequest, PqSignature,
+    PqSignerCapabilities, PqSignerError,
 };
 use zcash_client_backend::{
     data_api::testing::TestRng,
@@ -30,6 +31,8 @@ struct Observed<'a> {
     calls: Vec<(u32, u64)>,
     /// Fails every call, as a device that disconnects after the wallet charged the key.
     fail: bool,
+    /// Returns no signature, as a faulty device does.
+    empty: bool,
 }
 
 impl<'a> Observed<'a> {
@@ -39,6 +42,7 @@ impl<'a> Observed<'a> {
             ledger: Connection::open(file.path()).unwrap(),
             calls: vec![],
             fail: false,
+            empty: false,
         }
     }
 }
@@ -64,6 +68,9 @@ impl PqSigner for Observed<'_> {
         if self.fail {
             return Err(PqSignerError::InvalidRange);
         }
+        if self.empty {
+            return Ok(vec![]);
+        }
         self.inner.sign(requests)
     }
 }
@@ -75,6 +82,15 @@ fn charged(conn: &Connection, index: u32) -> u64 {
         |row| row.get(0),
     )
     .unwrap()
+}
+
+/// Sets the count of key `index`, as if this copy had made that many signatures.
+fn set_charged(conn: &Connection, index: u32, count: u64) {
+    conn.execute(
+        "UPDATE pq_transparent_keys SET signatures_charged = ?2 WHERE key_index = ?1",
+        params![index, count],
+    )
+    .unwrap();
 }
 
 fn public_key(conn: &Connection, index: u32) -> Vec<u8> {
@@ -189,8 +205,9 @@ fn reopen(file: &tempfile::NamedTempFile) -> Db {
     WalletDb::for_path(file.path(), network(), test_clock(), test_rng()).unwrap()
 }
 
-/// The charge commits before the signer runs, and a signer failure after the commit keeps
-/// it, as a crash between the commit and the signature does.
+/// The charge commits before the signer runs. A signer failure after the commit keeps it,
+/// as a crash between the commit and the signature does, and so does a signer that returns
+/// no signature.
 #[test]
 fn the_charge_commits_before_the_signer_runs() {
     let file = tempfile::NamedTempFile::new().unwrap();
@@ -206,16 +223,22 @@ fn the_charge_commits_before_the_signer_runs() {
         sign(&mut db, &mut signer, &envelope, &funding, None),
         Err(PqSigningError::Signer(PqSignerError::InvalidRange))
     ));
-    assert_eq!(signer.calls, [(0, 1), (0, 2)]);
+    signer.fail = false;
+    signer.empty = true;
+    assert!(matches!(
+        sign(&mut db, &mut signer, &envelope, &funding, None),
+        Err(PqSigningError::SignatureCount(0))
+    ));
+    assert_eq!(signer.calls, [(0, 1), (0, 2), (0, 3)]);
     drop(db);
-    assert_eq!(charged(&reopen(&file).conn, 0), 2);
+    assert_eq!(charged(&reopen(&file).conn, 0), 3);
 }
 
-/// A revised proposal signs the same coin again, and the ledger charges both signatures.
-/// Cancelling the first proposal keeps its charge. Retrying a stored reply calls no signer
-/// and charges nothing. Signing the stored payment again charges again.
+/// A revised proposal signs the same coin again over a new digest, and the ledger charges
+/// a new unit. Cancelling the first proposal keeps its charge. Signing a payment again
+/// computes its signature again, so it charges again.
 #[test]
-fn a_revised_proposal_charges_each_signature_of_one_coin() {
+fn a_revised_transaction_charges_a_new_unit() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let seed = SecretVec::new(vec![42; 32]);
     let (mut db, account, _, funding, tip) = wallet(&file, &seed, 1);
@@ -225,17 +248,76 @@ fn a_revised_proposal_charges_each_signature_of_one_coin() {
     assert!(db.cancel_pq_transparent_payment(first).unwrap());
     assert_eq!(charged(&db.conn, 0), 1);
 
-    let (second, envelope) = propose(&mut db, account, &tip, 2);
-    let (reply, second_digests) = sign(&mut db, &mut signer, &envelope, &funding, None).unwrap();
+    let (_, envelope) = propose(&mut db, account, &tip, 2);
+    let (_, second_digests) = sign(&mut db, &mut signer, &envelope, &funding, None).unwrap();
     assert_ne!(first_digests, second_digests);
-    db.store_signed_pq_transparent_payment(second, &reply, &funding)
-        .unwrap();
-    assert_eq!(signer.calls, [(0, 1), (0, 2)]);
+    sign(&mut db, &mut signer, &envelope, &funding, None).unwrap();
+    assert_eq!(signer.calls, [(0, 1), (0, 2), (0, 3)]);
+}
 
+/// A retried store reuses the stored reply, before and after the wallet reopens. It calls
+/// no signer and charges nothing.
+#[test]
+fn a_retried_store_reuses_the_stored_reply_without_charging() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let (mut db, account, _, funding, tip) = wallet(&file, &seed, 1);
+    let mut signer = Observed::new(&seed, &file);
+    let (payment, envelope) = propose(&mut db, account, &tip, 1);
+    let (reply, _) = sign(&mut db, &mut signer, &envelope, &funding, None).unwrap();
+    db.store_signed_pq_transparent_payment(payment, &reply, &funding)
+        .unwrap();
+    db.store_signed_pq_transparent_payment(payment, &reply, &funding)
+        .unwrap();
     drop(db);
     let mut db = reopen(&file);
-    db.store_signed_pq_transparent_payment(second, &reply, &funding)
+    db.store_signed_pq_transparent_payment(payment, &reply, &funding)
         .unwrap();
+    assert_eq!(charged(&db.conn, 0), 1);
+    assert_eq!(signer.calls, [(0, 1)]);
+}
+
+/// No event after the charge lowers the count: a reply that never reaches the wallet, a
+/// broadcast that fails, a second hand-out of the stored bytes, and a payment that is never
+/// mined.
+#[test]
+fn a_lost_reply_a_failed_broadcast_and_an_unmined_payment_keep_every_charge() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let (mut db, account, id, funding, tip) = wallet(&file, &seed, 1);
+    let mut signer = Observed::new(&seed, &file);
+
+    // The signer's reply is lost on its way back. The wallet never stores it, and the user
+    // cancels the payment.
+    let (lost, envelope) = propose(&mut db, account, &tip, 1);
+    sign(&mut db, &mut signer, &envelope, &funding, None).unwrap();
+    assert!(db.cancel_pq_transparent_payment(lost).unwrap());
+    assert_eq!(charged(&db.conn, 0), 1);
+
+    // The wallet stores the next reply and hands out its bytes, and the broadcast fails.
+    // Handing out the stored bytes again returns the same bytes and calls no signer.
+    let (payment, envelope) = propose(&mut db, account, &tip, 2);
+    let (reply, _) = sign(&mut db, &mut signer, &envelope, &funding, None).unwrap();
+    db.store_signed_pq_transparent_payment(payment, &reply, &funding)
+        .unwrap();
+    let (_, sent) = db.broadcast_candidate(payment, &tip, true).unwrap();
+    let (_, sent_again) = db.broadcast_candidate(payment, &tip, true).unwrap();
+    assert_eq!(sent, sent_again);
+    assert_eq!(charged(&db.conn, 0), 2);
+
+    // The payment is never mined. Past its expiry and the rewind window, the next proposal
+    // takes its coin, and the count stays.
+    let expiry: u32 = db
+        .conn
+        .query_row(
+            "SELECT expiry_height FROM pq_transparent_proposals WHERE id=?1",
+            [payment],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let later = scan_at(&mut db, id, expiry + 1000);
+    let (replacement, envelope) = propose(&mut db, account, &later, 3);
+    assert_ne!(replacement, payment);
     assert_eq!(charged(&db.conn, 0), 2);
     sign(&mut db, &mut signer, &envelope, &funding, None).unwrap();
     assert_eq!(signer.calls, [(0, 1), (0, 2), (0, 3)]);
@@ -291,47 +373,99 @@ fn partial_approval_and_expiry_keep_every_charge() {
     assert_eq!((charged(&db.conn, 0), charged(&db.conn, 1)), (2, 2));
 }
 
-/// The ledger refuses the signature that would pass the budget, before the signer runs,
-/// both under a small test budget and at the Regular profile's own budget.
+/// A copy charges each signature until it has used its share. Then it refuses before the
+/// signer runs and keeps its count. An unknown key is refused without a charge.
 #[test]
-fn the_wallet_refuses_a_signature_beyond_the_budget() {
+fn a_copy_reaches_its_share_and_then_refuses() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let seed = SecretVec::new(vec![42; 32]);
-    let (mut db, account, _, funding, tip) = wallet(&file, &seed, 1);
+    let (mut db, _, _, _, _) = wallet(&file, &seed, 0);
     let network = network().network_type();
     let key = public_key(&db.conn, 1);
-    let small = |_: PqProfile| 2;
-    for _ in 0..2 {
+    let small = |_: PqProfile| 3;
+    for count in 1..=3 {
         charge_signature::<PqSignerError>(&mut db.conn, network, &key, small).unwrap();
+        assert_eq!(charged(&db.conn, 1), count);
     }
-    assert!(matches!(
-        charge_signature::<PqSignerError>(&mut db.conn, network, &key, small),
-        Err(PqSigningError::BudgetExhausted {
-            charged: 2,
-            budget: 2
-        })
-    ));
-    assert_eq!(charged(&db.conn, 1), 2);
+    for _ in 0..2 {
+        assert!(matches!(
+            charge_signature::<PqSignerError>(&mut db.conn, network, &key, small),
+            Err(PqSigningError::ShareExhausted {
+                charged: 3,
+                share: 3
+            })
+        ));
+    }
+    assert_eq!((charged(&db.conn, 0), charged(&db.conn, 1)), (0, 3));
     assert!(matches!(
         charge_signature::<PqSignerError>(&mut db.conn, network, &[0; 40], small),
         Err(PqSigningError::UnknownKey)
     ));
+}
 
-    db.conn
-        .execute(
-            "UPDATE pq_transparent_keys SET signatures_charged = ?1 WHERE key_index = 0",
-            [PQ_REGULAR_SIGNING_BUDGET - 1],
-        )
-        .unwrap();
+/// At the Regular profile's share, a copy with share − 1 signatures signs once. A copy at
+/// the share, or at share + 1, is refused before the signer runs, and its count stays.
+#[test]
+fn the_share_boundary() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let (mut db, account, _, funding, tip) = wallet(&file, &seed, 1);
+    let share = PqProfile::Regular.copy_share();
+    set_charged(&db.conn, 0, share - 1);
     let mut signer = Observed::new(&seed, &file);
     let (_, envelope) = propose(&mut db, account, &tip, 1);
     sign(&mut db, &mut signer, &envelope, &funding, None).unwrap();
+    assert_eq!(charged(&db.conn, 0), share);
+    for count in [share, share + 1] {
+        set_charged(&db.conn, 0, count);
+        assert!(matches!(
+            sign(&mut db, &mut signer, &envelope, &funding, None),
+            Err(PqSigningError::ShareExhausted { charged: c, share: s })
+                if c == count && s == share
+        ));
+        assert_eq!(charged(&db.conn, 0), count);
+    }
+    assert_eq!(signer.calls, [(0, share)]);
+}
+
+/// A wallet restored from the seed is a new copy with a fresh share. The first copy has
+/// used its whole share of key 0 and has spent two coins of that key. The restored copy's
+/// discovery finds those spent coins. The restored copy still signs with key 0 and counts
+/// only its own signature, and the first copy still refuses.
+#[test]
+fn a_restored_copy_gets_a_fresh_share() {
+    let seed = SecretVec::new(vec![42; 32]);
+    let share = PqProfile::Regular.copy_share();
+    let first_file = tempfile::NamedTempFile::new().unwrap();
+    let (mut first, first_account, _, funding, tip) = wallet(&first_file, &seed, 1);
+    set_charged(&first.conn, 0, share);
+    let mut first_signer = Observed::new(&seed, &first_file);
+    let (_, envelope) = propose(&mut first, first_account, &tip, 1);
     assert!(matches!(
-        sign(&mut db, &mut signer, &envelope, &funding, None),
-        Err(PqSigningError::BudgetExhausted { charged, budget })
-            if charged == PQ_REGULAR_SIGNING_BUDGET && budget == PQ_REGULAR_SIGNING_BUDGET
+        sign(&mut first, &mut first_signer, &envelope, &funding, None),
+        Err(PqSigningError::ShareExhausted { .. })
     ));
-    assert_eq!(signer.calls, [(0, PQ_REGULAR_SIGNING_BUDGET)]);
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let (mut db, account, id, funding, _) = wallet(&file, &seed, 1);
+    assert_eq!(public_key(&db.conn, 0), public_key(&first.conn, 0));
+    for value in [2_000_000, 3_000_000] {
+        index_payment(&db.conn, id, 0, value, 11.into(), false);
+    }
+    db.conn
+        .execute(
+            "UPDATE pq_transparent_receipts SET spent_by = zeroblob(32)
+             WHERE key_index = 0 AND value_zat > 1000000",
+            [],
+        )
+        .unwrap();
+    let tip = scan_at(&mut db, id, 11);
+    let mut signer = Observed::new(&seed, &file);
+    let (_, envelope) = propose(&mut db, account, &tip, 1);
+    sign(&mut db, &mut signer, &envelope, &funding, None).unwrap();
+    assert_eq!(signer.calls, [(0, 1)]);
+    assert_eq!(charged(&first.conn, 0), share);
+    assert!(first_signer.calls.is_empty());
 }
 
 /// Two handles request a key's last signature, and the second asks while the first holds its
@@ -367,43 +501,10 @@ fn a_second_request_waits_for_the_first_charge_to_commit() {
     assert!(first.is_ok());
     assert!(matches!(
         second,
-        Err(PqSigningError::BudgetExhausted {
+        Err(PqSigningError::ShareExhausted {
             charged: 1,
-            budget: 1
+            share: 1
         })
     ));
     assert_eq!(charged(&db.conn, 0), 1);
-}
-
-/// A wallet restored from its seed counts at least one signature for every spent coin of a
-/// key that discovery found, and never lowers a larger stored count.
-#[test]
-fn a_restored_wallet_counts_every_spent_coin_of_a_key() {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let seed = SecretVec::new(vec![42; 32]);
-    let (mut db, _, id, _, _) = wallet(&file, &seed, 0);
-    for value in [1_000_000, 2_000_000, 3_000_000] {
-        index_payment(&db.conn, id, 0, value, 11.into(), false);
-    }
-    // Discovery found three coins of key 0, and another copy of the seed spent two.
-    db.conn
-        .execute(
-            "UPDATE pq_transparent_receipts SET spent_by = zeroblob(32)
-             WHERE key_index = 0 AND value_zat < 3000000",
-            [],
-        )
-        .unwrap();
-    let network = network().network_type();
-    let key = public_key(&db.conn, 0);
-    let budget = PqProfile::signing_budget;
-    charge_signature::<PqSignerError>(&mut db.conn, network, &key, budget).unwrap();
-    assert_eq!(charged(&db.conn, 0), 3);
-    db.conn
-        .execute(
-            "UPDATE pq_transparent_keys SET signatures_charged = 5 WHERE key_index = 0",
-            [],
-        )
-        .unwrap();
-    charge_signature::<PqSignerError>(&mut db.conn, network, &key, budget).unwrap();
-    assert_eq!(charged(&db.conn, 0), 6);
 }

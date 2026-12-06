@@ -15,15 +15,43 @@ pub const DERIVATION_VERSION_1: u8 = 1;
 /// Number of public keys watched ahead of the last settled payment for this key policy.
 pub const PQ_KEY_WINDOW: u32 = 10;
 
-/// The most signatures a wallet lets one [`PqProfile::Regular`] key make: 2^21.
+/// The most signatures that all copies of one [`PqProfile::Regular`] key may make together:
+/// 2^21.
 ///
 /// The pre-deployment audit left open whether the signature ZIP lowers this budget to
 /// 2^20.5 (decision D-15(b)). The wallet keeps the budget that the scheme states until
-/// that decision lands. A wallet charges a signature to the key before the signer runs.
+/// that decision lands. A new value must be a multiple of [`PQ_MAX_SIGNING_COPIES`].
 pub const PQ_REGULAR_SIGNING_BUDGET: u64 = 1 << 21;
 
-/// The most signatures a wallet lets one [`PqProfile::HighVolume`] key make: 2^28.
+/// The most signatures that all copies of one [`PqProfile::HighVolume`] key may make
+/// together: 2^28.
 pub const PQ_HIGH_VOLUME_SIGNING_BUDGET: u64 = 1 << 28;
+
+/// The most copies of one seed that may ever sign (decision WD-4 of the pre-deployment
+/// audit).
+///
+/// A copy is one wallet database, or one device, that counts its own signatures. Each copy
+/// may make [`PqProfile::copy_share`] signatures with each key: the signing budget divided
+/// by this value. A copy refuses to sign with a key once it has used that share.
+///
+/// Restoring the seed, importing it again, reinstalling a wallet that lost its database,
+/// and restoring or copying a wallet database each start a new copy with a new share. A
+/// hardware device that signs without the host wallet's count is a copy of its own.
+///
+/// The signing budget bounds the number of signatures, not which signatures a key makes,
+/// so the copies need no coordination. If at most this many copies of a seed ever sign,
+/// each key makes at most its signing budget. Two copies that count the same signature,
+/// as a database restored from a backup does, only lower that total.
+///
+/// A seed therefore supports at most this many signing copies over its life. The wallet
+/// cannot count the copies, so its users must know this limit. Sixteen copies leave room
+/// for a few devices that are each replaced or reinstalled a few times, and each share
+/// stays far above what one key of a wallet signs.
+pub const PQ_MAX_SIGNING_COPIES: u64 = 16;
+
+// The copies' shares add up to exactly each profile's signing budget.
+const _: () = assert!(PQ_REGULAR_SIGNING_BUDGET % PQ_MAX_SIGNING_COPIES == 0);
+const _: () = assert!(PQ_HIGH_VOLUME_SIGNING_BUDGET % PQ_MAX_SIGNING_COPIES == 0);
 
 /// The hash-based signature scheme of a PQ key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -79,13 +107,20 @@ impl PqProfile {
         }
     }
 
-    /// The most signatures a wallet lets one key of this profile make:
+    /// The most signatures that all copies of one key of this profile may make together:
     /// [`PQ_REGULAR_SIGNING_BUDGET`] or [`PQ_HIGH_VOLUME_SIGNING_BUDGET`].
     pub const fn signing_budget(self) -> u64 {
         match self {
             Self::Regular => PQ_REGULAR_SIGNING_BUDGET,
             Self::HighVolume => PQ_HIGH_VOLUME_SIGNING_BUDGET,
         }
+    }
+
+    /// The most signatures that one copy may make with one key of this profile: the
+    /// signing budget divided by [`PQ_MAX_SIGNING_COPIES`]. That is 131,072 (2^17) for a
+    /// Regular key and 16,777,216 (2^24) for a high-volume key.
+    pub const fn copy_share(self) -> u64 {
+        self.signing_budget() / PQ_MAX_SIGNING_COPIES
     }
 
     pub(crate) const fn bonsai_mode(self) -> zpq_blake2_160::KeyMode {
@@ -230,6 +265,19 @@ mod tests {
             assert_eq!(profile.bonsai_mode() as u8, profile.code());
         }
         assert_eq!(PqProfile::from_code(2), None);
+    }
+
+    #[test]
+    fn each_profile_divides_its_budget_into_equal_integer_shares() {
+        assert_eq!(PQ_MAX_SIGNING_COPIES, 16);
+        assert_eq!(PqProfile::Regular.copy_share(), 131_072);
+        assert_eq!(PqProfile::HighVolume.copy_share(), 16_777_216);
+        for profile in [PqProfile::Regular, PqProfile::HighVolume] {
+            assert_eq!(
+                profile.copy_share() * PQ_MAX_SIGNING_COPIES,
+                profile.signing_budget()
+            );
+        }
     }
 
     #[test]

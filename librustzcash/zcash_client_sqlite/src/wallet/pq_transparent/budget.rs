@@ -1,23 +1,44 @@
-//! The signing-budget ledger: a durable count of the signatures charged to each PQ
-//! transparent key.
+//! The signing-budget ledger: a durable count of the signatures that this copy of the
+//! wallet made with each PQ transparent key.
 //!
-//! A key's signing budget bounds the signatures that one public key may ever make
-//! ([`PqProfile::signing_budget`]). Every signature counts, including a second signature
-//! of the same coin under a revised proposal, a signature of a payment that the user
-//! approves only in part, and a signature of a payment that later expires or is cancelled.
-//! The count lives in `pq_transparent_keys.signatures_charged`, apart from any payment, so
-//! deleting a payment never lowers it.
+//! A key's signing budget bounds the signatures that all copies of one public key make
+//! together ([`PqProfile::signing_budget`]). Each copy of a seed may make a fixed share of
+//! that budget with each key, [`PqProfile::copy_share`]: the budget divided by
+//! [`PQ_MAX_SIGNING_COPIES`](zakura_pq_keys::PQ_MAX_SIGNING_COPIES). The budget counts
+//! signatures, not which signatures, so the copies need no coordination. If at most
+//! `PQ_MAX_SIGNING_COPIES` copies of a seed ever sign, each key stays within its budget
+//! (decision WD-4 of the pre-deployment audit).
+//!
+//! This database is one copy. A wallet restored from its seed, imported again, or
+//! reinstalled without its database is a new copy, and it starts each key at zero. A
+//! database restored from a backup, or copied to a second device, is also a new copy. It
+//! starts at the backup's count, which only lowers what it may sign. The wallet cannot
+//! count the copies, so its users must keep a seed to at most `PQ_MAX_SIGNING_COPIES`
+//! signing copies over the seed's life.
+//!
+//! Every signature counts, including a second signature of the same coin under a revised
+//! proposal, and a signature of a payment that the user approves only in part. A signature
+//! also counts when its payment is cancelled, expires, fails to broadcast, or is never
+//! mined. The count lives in `pq_transparent_keys.signatures_charged`, apart from any
+//! payment, and no code path lowers it.
 //!
 //! [`WalletDb::sign_pq_transparent_input`] charges the key and commits the charge before
 //! it calls the signer. A crash or a signer failure after the commit leaves the charge in
 //! place. The wallet cannot tell whether a signature left the signer, so it never returns
-//! a charge.
+//! a charge. A retried store of a signed reply reuses the stored reply and calls no signer.
 //!
-//! A wallet restored from its seed does not know the signatures of earlier copies. The
-//! chain shows one signature for every spent coin of a key, so the ledger never counts
-//! fewer signatures than that. Signatures that never reached the chain stay unknown;
-//! decision WD-4 of the pre-deployment audit decides how a restored wallet accounts for
-//! them.
+//! The count does not start at the number of the key's spent coins on chain. Other copies
+//! spent some of those coins under their own shares, so counting them here could exhaust
+//! a new copy's share before it signs.
+//!
+//! A hardware device that signs a whole transaction on its own, as Keystone does, sends no
+//! request through this ledger. Such a device is a copy of its own and needs its own count,
+//! which no device keeps yet.
+//!
+//! An online server that needs a key's whole budget, not one share, needs the online
+//! authoritative owner of the signing-budget contract: a counter that every copy shares
+//! and that no backup can lower. The wallet does not implement it. Such an owner would
+//! replace `charge_signature` and reserve against [`PqProfile::signing_budget`].
 
 use std::{borrow::BorrowMut, fmt};
 
@@ -31,25 +52,29 @@ use zcash_protocol::consensus::{NetworkType, Parameters};
 use super::{invalid, network_id};
 use crate::{WalletDb, error::SqliteClientError};
 
-/// Why [`WalletDb::sign_pq_transparent_input`] returned no signature.
+/// Why [`WalletDb::sign_pq_transparent_input`] returned no signature. Each variant says
+/// whether the wallet charged the key and called the signer.
 #[derive(Debug)]
 pub enum PqSigningError<E> {
     /// No provisioned key of this wallet has the request's public key. The wallet charged
     /// nothing and did not call the signer.
     UnknownKey,
-    /// Another signature would exceed the key's signing budget. The wallet charged nothing
-    /// and did not call the signer.
-    BudgetExhausted {
-        /// The signatures already charged to the key.
+    /// This copy has used its whole share of the key's signing budget. The wallet charged
+    /// nothing and did not call the signer.
+    ShareExhausted {
+        /// The signatures that this copy charged to the key.
         charged: u64,
-        /// The key's signing budget.
-        budget: u64,
+        /// This copy's share of the key's signing budget.
+        share: u64,
     },
-    /// The wallet database failed before the charge committed, or the signer returned
-    /// other than one signature after it.
+    /// The wallet database failed before the charge committed. The wallet did not call the
+    /// signer.
     Wallet(SqliteClientError),
     /// The signer failed after the wallet committed the charge. The charge stays.
     Signer(E),
+    /// The signer returned this number of signatures for one request, after the wallet
+    /// committed the charge. The charge stays, and the wallet returns none of them.
+    SignatureCount(usize),
 }
 
 impl<E: fmt::Display> fmt::Display for PqSigningError<E> {
@@ -58,12 +83,18 @@ impl<E: fmt::Display> fmt::Display for PqSigningError<E> {
             Self::UnknownKey => {
                 f.write_str("the wallet holds no PQ transparent key for this request")
             }
-            Self::BudgetExhausted { charged, budget } => write!(
+            Self::ShareExhausted { charged, share } => write!(
                 f,
-                "the PQ transparent key has {charged} of its {budget} signatures charged"
+                "this wallet has charged {charged} of its {share} signatures with the PQ \
+                 transparent key"
             ),
             Self::Wallet(e) => write!(f, "{e}"),
             Self::Signer(e) => write!(f, "PQ signer failed after the wallet charged the key: {e}"),
+            Self::SignatureCount(count) => write!(
+                f,
+                "the PQ signer returned {count} signatures for one request after the wallet \
+                 charged the key"
+            ),
         }
     }
 }
@@ -78,7 +109,7 @@ impl<E> From<rusqlite::Error> for PqSigningError<E> {
 
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Signs one PQ transparent input with `signer`, after charging the input's key one
-    /// signature of its signing budget.
+    /// signature of this copy's share.
     ///
     /// Answer each request of Common's PQ Signer with this method, so that the wallet
     /// counts every signature of every key. The wallet finds the key by the request's public
@@ -86,18 +117,22 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// must hold the seed of that key's account.
     ///
     /// The charge commits before the signer runs. A refused request reaches no signer. A
-    /// signer failure after the commit keeps the charge.
+    /// signer failure after the commit keeps the charge. Once this copy has charged
+    /// [`PqProfile::copy_share`] signatures to a key, every request for that key fails with
+    /// [`PqSigningError::ShareExhausted`].
     pub fn sign_pq_transparent_input<S: PqSigner>(
         &mut self,
         signer: &mut S,
         request: &PqSigningRequest,
     ) -> Result<Vec<u8>, PqSigningError<S::Error>> {
         let network = self.params.network_type();
+        // The limit is this copy's share. An online authoritative owner would replace this
+        // call with a reservation against a shared counter and the whole signing budget.
         let origin = charge_signature(
             self.conn.borrow_mut(),
             network,
             request.public_key(),
-            PqProfile::signing_budget,
+            PqProfile::copy_share,
         )?;
         let signatures = signer
             .sign(&[PqSignRequest {
@@ -108,22 +143,19 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             .map_err(PqSigningError::Signer)?;
         match <[_; 1]>::try_from(signatures) {
             Ok([signature]) => Ok(signature.0),
-            Err(signatures) => Err(PqSigningError::Wallet(invalid(format!(
-                "the PQ signer returned {} signatures for one request",
-                signatures.len()
-            )))),
+            Err(signatures) => Err(PqSigningError::SignatureCount(signatures.len())),
         }
     }
 }
 
 /// Charges one signature to the provisioned key with `public_key` and commits the charge.
-/// Returns the origin that a signer derives the key from. `budget` gives each profile's
-/// signing budget.
+/// Returns the origin that a signer derives the key from. `share` gives this copy's share
+/// of each profile's signing budget.
 pub(super) fn charge_signature<E>(
     conn: &mut Connection,
     network: NetworkType,
     public_key: &[u8],
-    budget: impl Fn(PqProfile) -> u64,
+    share: impl Fn(PqProfile) -> u64,
 ) -> Result<PqKeyOrigin, PqSigningError<E>> {
     // An immediate transaction takes the write lock before the read, so two handles that
     // race for a key's last signature serialize, and the second sees the first charge.
@@ -131,12 +163,7 @@ pub(super) fn charge_signature<E>(
     let key = tx
         .query_row(
             "SELECT k.account_id, k.key_index, a.hd_account_index,
-                    p.scheme, p.profile, p.derivation_version,
-                    MAX(k.signatures_charged, (
-                        SELECT count(*) FROM pq_transparent_receipts r
-                        WHERE r.account_id = k.account_id AND r.key_index = k.key_index
-                        AND r.spent_by IS NOT NULL
-                    ))
+                    p.scheme, p.profile, p.derivation_version, k.signatures_charged
              FROM pq_transparent_keys k
              JOIN pq_transparent_key_pools p ON p.account_id = k.account_id
              JOIN accounts a ON a.id = k.account_id
@@ -173,12 +200,13 @@ pub(super) fn charge_signature<E>(
         policy,
         index: PqKeyIndex::try_from(key_index).map_err(|e| PqSigningError::Wallet(invalid(e)))?,
     };
-    // Invariant: a key never makes more signatures than its budget, and the charge for a
-    // signature commits before the signer can compute it (BF-S06 in the pre-deployment
-    // audit).
-    let budget = budget(policy.profile);
-    if charged >= budget {
-        return Err(PqSigningError::BudgetExhausted { charged, budget });
+    // Invariant: this copy never makes more signatures with a key than its share, and the
+    // charge for a signature commits before the signer can compute it (BF-S06 and WD-4 in
+    // the pre-deployment audit). With at most PQ_MAX_SIGNING_COPIES copies, every key stays
+    // within its signing budget.
+    let share = share(policy.profile);
+    if charged >= share {
+        return Err(PqSigningError::ShareExhausted { charged, share });
     }
     tx.execute(
         "UPDATE pq_transparent_keys SET signatures_charged = ?3

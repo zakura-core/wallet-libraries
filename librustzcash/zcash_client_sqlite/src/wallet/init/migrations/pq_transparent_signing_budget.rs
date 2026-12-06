@@ -1,10 +1,10 @@
-//! The signatures charged to each PQ transparent key.
+//! The signatures that this copy of the wallet charged to each PQ transparent key.
 //!
 //! The published zakura-client-sqlite 0.2.0-alpha.1 created `pq_transparent_keys` without a
 //! charge, so this migration adds the column instead of the `pq_transparent_keys` migration.
 //! It runs after the schema repair, which resets PQ transparent tables whose shape differs
-//! from the published one. Existing keys start at zero. The ledger never counts fewer
-//! signatures than the key's spent coins.
+//! from the published one. Existing keys start at zero, as in a new copy, because the
+//! release kept no count.
 use std::collections::HashSet;
 
 use schemerz_rusqlite::RusqliteMigration;
@@ -28,7 +28,7 @@ impl schemerz::Migration<Uuid> for Migration {
         DEPENDENCIES.iter().copied().collect()
     }
     fn description(&self) -> &'static str {
-        "Counts the signatures charged to each PQ transparent key."
+        "Counts the signatures that this copy charged to each PQ transparent key."
     }
 }
 

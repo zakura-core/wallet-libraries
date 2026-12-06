@@ -87,10 +87,13 @@ and this library adheres to Rust's notion of
   (see Changed).
 - `WalletDb::sign_pq_transparent_input` answers one request of Common's PQ Signer with a
   `zakura_pq_keys::PqSigner`. It first charges the input's key one signature in
-  `pq_transparent_keys.signatures_charged` and commits the charge. Revised, partially
-  approved, cancelled and expired payments keep their charges. A signature beyond the
-  key's signing budget fails with `PqSigningError::BudgetExhausted` before the signer
-  runs. A wallet restored from its seed counts at least one signature per spent coin.
+  `pq_transparent_keys.signatures_charged` and commits the charge. The count belongs to
+  this copy of the wallet. A copy may make `PqProfile::copy_share` signatures with each
+  key: the profile's signing budget divided by `zakura_pq_keys::PQ_MAX_SIGNING_COPIES`
+  (16). The request after that fails with `PqSigningError::ShareExhausted`, and the
+  signer does not run. No path lowers the count, so revised, partially approved,
+  cancelled, expired and unmined payments keep their charges. A wallet restored from its
+  seed is a new copy and starts each key at zero.
 - Migration `pq_transparent_signing_budget`, which adds
   `pq_transparent_keys.signatures_charged`. A wallet that 0.2.0-alpha.1 created starts
   each existing key at zero.
