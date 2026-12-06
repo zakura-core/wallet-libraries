@@ -67,7 +67,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
             let fvk = internal_fvk(conn, db.params, account)?;
             checked_discovery(conn, id, db.params, target, indexed_tip)?;
             wallet::transparent_reservations::release_expired(conn, target)?;
-            let (coins, mut outputs) =
+            let (coins, mut outputs, anchor_height) =
                 spendable_notes(conn, db.params, account, target, confirmations, &fvk)?;
             if coins.is_empty() {
                 return Err(invalid("no spendable Ironwood notes"));
@@ -150,6 +150,15 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 &quote.pczt.serialize(),
                 &outputs,
             )?;
+            // The signed root may outlive its checkpoint. Bind this wallet-built
+            // request to the block whose tree supplied its witnesses.
+            let hash = wallet::get_block_hash(conn, anchor_height)?
+                .ok_or_else(|| invalid("missing Ironwood anchor block"))?;
+            conn.execute(
+                "UPDATE pq_transparent_proposals
+                 SET ironwood_anchor_height = ?1, ironwood_anchor_hash = ?2 WHERE id = ?3",
+                rusqlite::params![u32::from(anchor_height), hash.0, proposal],
+            )?;
             Ok((proposal, quote))
         })
     }
@@ -176,7 +185,7 @@ fn spendable_notes<P: Parameters>(
     target: BlockHeight,
     confirmations: ConfirmationsPolicy,
     fvk: &FullViewingKey,
-) -> Result<(Vec<SelectedCoin>, Vec<OutputRef>), SqliteClientError> {
+) -> Result<(Vec<SelectedCoin>, Vec<OutputRef>, BlockHeight), SqliteClientError> {
     let target = TargetHeight::from(target);
     let mut notes = wallet::orchard::select_spendable_ironwood_notes(
         conn,
@@ -197,7 +206,7 @@ fn spendable_notes<P: Parameters>(
     // confirmation depth, which may lie below it while scanning catches up.
     let Some(anchor_height) = wallet::get_anchor_height(conn, target, confirmations.trusted())?
     else {
-        return Ok((vec![], vec![]));
+        return Err(invalid("no spendable Ironwood notes"));
     };
     let mut tree = crate::ironwood_tree(conn).map_err(SqliteClientError::CommitmentTree)?;
     let mut coins = Vec::with_capacity(notes.len());
@@ -222,7 +231,7 @@ fn spendable_notes<P: Parameters>(
             u32::from(selected.output_index()),
         ));
     }
-    Ok((coins, outputs))
+    Ok((coins, outputs, anchor_height))
 }
 
 /// Checks that no other transaction has spent the wallet's notes that `tx` spends. With
@@ -314,6 +323,17 @@ pub(super) fn check_ironwood_spends<P: Parameters>(
             anchored = true;
             break;
         }
+    }
+    if !anchored {
+        // Checkpoint pruning alone does not invalidate a proof. The same block
+        // commits to the same history, while a rewind removes or replaces it.
+        anchored = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pq_transparent_proposals p
+             JOIN blocks b ON b.height = p.ironwood_anchor_height AND b.hash = p.ironwood_anchor_hash
+             WHERE p.id = ?1 AND b.height < ?2)",
+            rusqlite::params![id, u32::from(target)],
+            |row| row.get(0),
+        )?;
     }
     if !anchored {
         return Err(invalid(
