@@ -501,6 +501,7 @@ const PUBLIC_MIGRATION_STATES: &[&[Uuid]] = &[
     V_0_22_0_RC2,
     V_ZAKURA_0_1_0_RC5,
     V_ZAKURA_0_1_0_RC7,
+    V_ZAKURA_0_2_0_ALPHA_1,
 ];
 
 /// Leaf migrations in the 0.4.0 release.
@@ -681,6 +682,9 @@ pub const V_ZAKURA_0_1_0_RC7: &[Uuid] = &[
     add_transparent_receiver_address_index::MIGRATION_ID,
     add_transparent_value_index::MIGRATION_ID,
 ];
+
+/// Leaf migrations in the published zakura-client-sqlite 0.2.0-alpha.1 release.
+pub const V_ZAKURA_0_2_0_ALPHA_1: &[Uuid] = &[pq_transparent_keys::MIGRATION_ID];
 
 /// The migration that creates the transparent ledger schema.
 pub(crate) const TRANSPARENT_LEDGER_SCHEMA_ID: Uuid = transparent_ledger_schema::MIGRATION_ID;
