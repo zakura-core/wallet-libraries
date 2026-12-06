@@ -53,7 +53,7 @@ fn network_id(network: NetworkType) -> u8 {
 }
 
 /// Only an explicitly newly created account can start issuing before its first full scan.
-pub(crate) fn initialize_key_pool(
+fn initialize_key_pool(
     conn: &Connection,
     account: crate::AccountRef,
     network: NetworkType,
@@ -162,6 +162,47 @@ fn active_target<P: Parameters>(
     check_activation(params, target)
         .map_err(|_| invalid("NU8 is inactive at the wallet target height"))?;
     Ok(target)
+}
+
+impl<C: BorrowMut<Connection>, P: Parameters, CL: crate::util::Clock, R: rand_core::Rng>
+    WalletDb<C, P, CL, R>
+{
+    /// Creates account zero for a seed the caller has just generated. Its provisioned
+    /// PQ transparent keys can be issued offline before the first history scan.
+    ///
+    /// Use ordinary account creation or import for a restored or previously used seed.
+    /// Those paths require initial discovery even when the birthday has no recovery horizon.
+    pub fn create_account_from_new_seed(
+        &mut self,
+        account_name: &str,
+        seed: &secrecy::SecretVec<u8>,
+        birthday: &zcash_client_backend::data_api::AccountBirthday,
+        key_source: Option<&str>,
+    ) -> Result<(AccountUuid, zcash_keys::keys::UnifiedSpendingKey), SqliteClientError> {
+        use zcash_client_backend::data_api::{Account, WalletWrite};
+
+        self.transactionally(|db| {
+            let existing_accounts = wallet::get_account_ids(db.conn.0)?;
+            let (account, usk) = db.import_account_hd(
+                account_name,
+                seed,
+                zip32::AccountId::ZERO,
+                birthday,
+                key_source,
+            )?;
+            // Import can upgrade an existing viewing key. Only a new account may skip discovery.
+            if existing_accounts.contains(&account.id()) {
+                return Err(SqliteClientError::AccountCollision(account.id()));
+            }
+            initialize_key_pool(
+                db.conn.0,
+                account.internal_id(),
+                db.params.network_type(),
+                false,
+            )?;
+            Ok((account.id(), usk))
+        })
+    }
 }
 
 impl<C: std::borrow::Borrow<Connection>, P, CL, R> WalletDb<C, P, CL, R> {
@@ -382,7 +423,7 @@ mod tests {
         let birthday =
             AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
         let (account, _) = db
-            .create_account("Regtest", &seed, &birthday, None)
+            .create_account_from_new_seed("Regtest", &seed, &birthday, None)
             .unwrap();
         db.update_chain_tip(10.into()).unwrap();
         let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
@@ -572,6 +613,32 @@ mod tests {
             .create_account("Existing", &seed, &birthday, None)
             .unwrap();
         WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        db.update_chain_tip(12.into()).unwrap();
+        let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
+        db.provision_pq_transparent_keys(
+            account,
+            &mut signer,
+            PqKeyIndex::ZERO..PqKeyIndex::new(1).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            db.issue_pq_transparent_receiver(account).unwrap(),
+            IssuedReceiver::SyncRequired
+        );
+    }
+
+    #[test]
+    fn ordinary_account_creation_without_recovery_height_requires_discovery() {
+        let network = network();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        let seed = SecretVec::new(vec![42; 32]);
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let (account, _) = db
+            .create_account("Restored", &seed, &birthday, None)
+            .unwrap();
         db.update_chain_tip(12.into()).unwrap();
         let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
         db.provision_pq_transparent_keys(
