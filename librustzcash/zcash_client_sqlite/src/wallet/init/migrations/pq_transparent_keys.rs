@@ -1,5 +1,4 @@
-//! Public keys needed to issue PQ transparent receivers while the signer is disconnected,
-//! and the signatures charged to each key.
+//! Public keys needed to issue PQ transparent receivers while the signer is disconnected.
 use std::collections::HashSet;
 
 use schemerz_rusqlite::RusqliteMigration;
@@ -65,7 +64,6 @@ const TABLE_PQ_TRANSPARENT_KEYS: &str = "CREATE TABLE pq_transparent_keys (
     scanned_start INTEGER CHECK(scanned_start >= 0),
     scanned_height INTEGER CHECK(scanned_height >= 0),
     scanned_hash BLOB CHECK(length(scanned_hash) = 32),
-    signatures_charged INTEGER NOT NULL DEFAULT 0 CHECK(signatures_charged >= 0),
     CHECK ((scanned_start IS NULL) = (scanned_height IS NULL)),
     CHECK ((scanned_height IS NULL) = (scanned_hash IS NULL)),
     PRIMARY KEY (account_id, key_index)

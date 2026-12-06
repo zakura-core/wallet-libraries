@@ -52,6 +52,8 @@ and this library adheres to Rust's notion of
   approved, cancelled and expired payments keep their charges. A signature beyond the
   key's signing budget fails with `PqSigningError::BudgetExhausted` before the signer
   runs. A wallet restored from its seed counts at least one signature per spent coin.
+  A new migration adds the column, so a wallet that 0.2.0-alpha.1 created starts each
+  existing key at zero charged signatures.
 
 ### Fixed
 - Cancelling or expiring a PQ transparent payment releases its inputs even on

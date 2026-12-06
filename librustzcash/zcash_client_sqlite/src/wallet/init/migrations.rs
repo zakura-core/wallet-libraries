@@ -49,6 +49,7 @@ mod orchard_received_notes;
 mod orchard_shardtree;
 mod pq_transparent_keys;
 mod pq_transparent_payments;
+mod pq_transparent_signing_budget;
 mod received_notes_nullable_nf;
 mod receiving_key_scopes;
 mod sapling_memo_consistency;
@@ -176,6 +177,7 @@ pub mod ids {
         orchard_shardtree::MIGRATION_ID as ORCHARD_SHARDTREE,
         pq_transparent_keys::MIGRATION_ID as PQ_TRANSPARENT_KEYS,
         pq_transparent_payments::MIGRATION_ID as PQ_TRANSPARENT_PAYMENTS,
+        pq_transparent_signing_budget::MIGRATION_ID as PQ_TRANSPARENT_SIGNING_BUDGET,
         received_notes_nullable_nf::MIGRATION_ID as RECEIVED_NOTES_NULLABLE_NF,
         receiving_key_scopes::MIGRATION_ID as RECEIVING_KEY_SCOPES,
         sapling_memo_consistency::MIGRATION_ID as SAPLING_MEMO_CONSISTENCY,
@@ -433,6 +435,7 @@ pub(super) fn all_migrations<
         Box::new(addresses_account_scope_child_index::Migration),
         Box::new(pq_transparent_keys::Migration),
         Box::new(pq_transparent_payments::Migration),
+        Box::new(pq_transparent_signing_budget::Migration),
         Box::new(orchard_ironwood_migration_tables::Migration),
         Box::new(tree_retained_checkpoints::Migration),
         Box::new(note_locking::Migration),
@@ -496,6 +499,7 @@ const PUBLIC_MIGRATION_STATES: &[&[Uuid]] = &[
     V_0_22_0_RC2,
     V_ZAKURA_0_1_0_RC5,
     V_ZAKURA_0_1_0_RC7,
+    V_ZAKURA_0_2_0_ALPHA_1,
 ];
 
 /// Leaf migrations in the 0.4.0 release.
@@ -677,6 +681,9 @@ pub const V_ZAKURA_0_1_0_RC7: &[Uuid] = &[
     add_transparent_value_index::MIGRATION_ID,
 ];
 
+/// Leaf migrations in the published zakura-client-sqlite 0.2.0-alpha.1 release.
+pub const V_ZAKURA_0_2_0_ALPHA_1: &[Uuid] = &[pq_transparent_keys::MIGRATION_ID];
+
 /// The migration that creates the transparent ledger schema.
 pub(crate) const TRANSPARENT_LEDGER_SCHEMA_ID: Uuid = transparent_ledger_schema::MIGRATION_ID;
 
@@ -741,7 +748,7 @@ pub(crate) fn forget_txid_enhancement(conn: &rusqlite::Connection) {
 }
 
 /// Leaf migrations as of the current repository state.
-pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_payments::MIGRATION_ID];
+pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_signing_budget::MIGRATION_ID];
 
 pub(super) fn verify_network_compatibility<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
@@ -853,6 +860,7 @@ pub(crate) mod tests {
             ids::ADDRESSES_TABLE,
             ids::PQ_TRANSPARENT_KEYS,
             ids::PQ_TRANSPARENT_PAYMENTS,
+            ids::PQ_TRANSPARENT_SIGNING_BUDGET,
             ids::DROP_ZIP318_POOL_MIGRATION,
             ids::ENSURE_DEFAULT_TRANSPARENT_ADDRESS,
             ids::ENSURE_ORCHARD_UA_RECEIVER,
