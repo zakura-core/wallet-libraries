@@ -87,7 +87,11 @@ flowchart LR
    body"). This is the expensive step: about 512 Bonsai leaves per regular key, and about
    20 seconds per key on a Nano S Plus.
 2. **Issue.** When the user asks to receive, the pool hands out the next unused index
-   inside the window. Use one consistent view of current payments while issuing.
+   inside the window. A newly created account can issue its stored keys offline. An imported
+   account, or one that predates PQ tracking, first completes discovery of the recoverable
+   window. The wallet saves that completion so offline issuance works after reopening.
+   A rewind that invalidates coverage or lowers the account birthday requires discovery again.
+   Use one consistent view of current payments while issuing.
    If the next fresh index already has a payment, record the receipt and retry.
    When the window is full, the pool reuses the newest locally stored receiver without
    a current payment. If more keys are needed, provision them and retry. If every

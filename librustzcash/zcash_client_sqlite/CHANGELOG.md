@@ -13,6 +13,7 @@ and this library adheres to Rust's notion of
   NU8-active networks, hands out receive addresses from the provisioned
   window, and finds payments to them. A payment settles, and moves the
   account's window, after 1,000 descendants put it beyond the node reorganization limit.
+- Restored and pre-existing accounts complete PQ transparent discovery before issuing their first receive address. Newly created accounts can issue provisioned keys offline.
 - Key provisioning checks the seed identity returned by the signer session.
 - Balance reads return a complete block and amount, or `SyncRequired` when any receiver lacks coverage from the account birthday or activation.
 - Four `pq_transparent_*` tables, created by one new migration for every wallet.

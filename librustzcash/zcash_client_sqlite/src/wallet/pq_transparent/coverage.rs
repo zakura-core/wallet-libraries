@@ -9,7 +9,7 @@ pub(in crate::wallet) fn invalidate_above(
     rescan_floor: BlockHeight,
 ) -> Result<(), SqliteClientError> {
     conn.execute(
-        "UPDATE pq_transparent_key_pools SET scan_generation=scan_generation+1,
+        "UPDATE pq_transparent_key_pools SET scan_generation=scan_generation+1, initial_scan_required=1,
         target_height=NULL,target_hash=NULL WHERE target_height>?1",
         [u32::from(rescan_floor)],
     )?;
