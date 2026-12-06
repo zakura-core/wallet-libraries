@@ -20,9 +20,9 @@ fn active_reservation() -> String {
 /// SQL predicate for an available consensus outpoint. Callers bind `:target_height`.
 pub(super) fn unreserved_output(txid: &str, index: &str) -> String {
     format!(
-        "NOT EXISTS (SELECT 1 FROM transparent_outpoint_reservations r
-        JOIN pq_transparent_proposals p ON p.id = r.proposal_id
-        WHERE (r.txid, r.output_index) = ({txid}, {index}) AND ({}))",
+        "NOT EXISTS (SELECT 1 FROM transparent_outpoint_reservations reservation
+        JOIN pq_transparent_proposals p ON p.id = reservation.proposal_id
+        WHERE (reservation.txid, reservation.output_index) = ({txid}, {index}) AND ({}))",
         active_reservation()
     )
 }
