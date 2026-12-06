@@ -50,8 +50,8 @@ pub const PQ_HIGH_VOLUME_SIGNING_BUDGET: u64 = 1 << 28;
 pub const PQ_MAX_SIGNING_COPIES: u64 = 16;
 
 // The copies' shares add up to exactly each profile's signing budget.
-const _: () = assert!(PQ_REGULAR_SIGNING_BUDGET % PQ_MAX_SIGNING_COPIES == 0);
-const _: () = assert!(PQ_HIGH_VOLUME_SIGNING_BUDGET % PQ_MAX_SIGNING_COPIES == 0);
+const _: () = assert!(PQ_REGULAR_SIGNING_BUDGET.is_multiple_of(PQ_MAX_SIGNING_COPIES));
+const _: () = assert!(PQ_HIGH_VOLUME_SIGNING_BUDGET.is_multiple_of(PQ_MAX_SIGNING_COPIES));
 
 /// The hash-based signature scheme of a PQ key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
