@@ -386,6 +386,43 @@ mod tests {
     use zcash_protocol::local_consensus::LocalNetwork;
 
     #[test]
+    fn discovery_sends_pq_transparent_addresses_only_in_public_mode() {
+        use zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(
+            file.path(),
+            LocalNetwork {
+                overwinter: Some(1.into()),
+                sapling: Some(1.into()),
+                blossom: Some(1.into()),
+                heartwood: Some(1.into()),
+                canopy: Some(1.into()),
+                nu5: Some(1.into()),
+                nu6: Some(1.into()),
+                nu6_1: Some(1.into()),
+                nu6_2: Some(1.into()),
+                nu6_3: Some(1.into()),
+                nu7: Some(1.into()),
+                nu8: Some(12.into()),
+            },
+            test_clock(),
+            test_rng(),
+        )
+        .unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        let conn = &db.conn;
+        // An unconfigured handle fails closed, and a wallet that requires private retrieval
+        // never reaches the service.
+        for mode in [None, Some(TransparentLedgerMode::PrivateRequired)] {
+            let refused = discovery::require_public_discovery(conn, mode).unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        }
+        assert!(
+            discovery::require_public_discovery(conn, Some(TransparentLedgerMode::Public)).is_ok()
+        );
+    }
+
+    #[test]
     fn only_finalized_receipts_extend_seed_discovery() {
         let mined = BlockHeight::from_u32(12);
         for descendants in [0, 100, 101, 999] {

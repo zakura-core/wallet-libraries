@@ -3,6 +3,7 @@ use super::*;
 use std::ops::Range;
 use tonic::{Status, transport::Channel};
 use zakura_pq_keys::PqKeyOrigin;
+use zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode;
 use zcash_client_backend::{
     pq_transparent::history::receiver_history,
     proto::service::{BlockId, ChainSpec, compact_tx_streamer_client::CompactTxStreamerClient},
@@ -76,10 +77,31 @@ pub(super) fn finish_discovery<P: Parameters>(
     }
 }
 
+/// Refuses, before any request, unless the handle's transparent ledger mode keeps public
+/// discovery. An unset mode fails closed, as legacy transparent discovery does.
+pub(super) fn require_public_discovery(
+    conn: &Connection,
+    configured: Option<TransparentLedgerMode>,
+) -> Result<(), Status> {
+    let mode = wallet::transparent_ledger::resolve_mode(conn, configured)
+        .map_err(|e| Status::failed_precondition(e.to_string()))?;
+    if mode.retains_public_authority() {
+        Ok(())
+    } else {
+        Err(Status::failed_precondition(
+            "private retrieval is required, so PQ transparent addresses are not sent to lightwalletd",
+        ))
+    }
+}
+
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Queries the configured service for full receiver histories, committing each key's
     /// results and checkpoint atomically. Disconnects resume at the first unfinished key.
     /// An unpaid window must also be provisioned and checked to complete seed recovery.
+    ///
+    /// This sends every provisioned PQ transparent address to the service, so it runs only
+    /// when the handle's transparent ledger mode keeps public discovery: it refuses before
+    /// any request when the mode is unset or when private retrieval is required.
     pub async fn sync_pq_transparent_account(
         &mut self,
         client: &mut CompactTxStreamerClient<Channel>,
@@ -87,6 +109,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     ) -> Result<PqTransparentSync, Status> {
         let wallet_error = |e: SqliteClientError| Status::failed_precondition(e.to_string());
         let conn = self.conn.borrow_mut();
+        require_public_discovery(conn, self.transparent_ledger_mode)?;
         let target = active_target(conn, &self.params).map_err(wallet_error)?;
         let id = wallet::get_account_ref(conn, account)
             .map_err(wallet_error)?
