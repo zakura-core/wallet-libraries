@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Verify upgrades from disposable published rc5 to rc9.3 wallets and the last pre-migration revision.
+"""Verify upgrades from disposable published rc5 to 0.2.0-alpha.1 wallets and the last pre-migration revision.
 
 Older consumers ingest transaction/UTXO fixtures before the current library upgrades them: the
-published rc5, rc7 (the mobile 0.0.50 baseline), rc9, rc9.1, rc9.2 and rc9.3 releases, and this repository at
-PRE_MIGRATIONS, the last revision before the unconditional ironwood_unsupported_memo_retry,
+published rc5, rc7 (the mobile 0.0.50 baseline), rc9, rc9.1, rc9.2, rc9.3 and 0.2.0-alpha.1 releases,
+and this repository at PRE_MIGRATIONS, the last revision before the unconditional ironwood_unsupported_memo_retry,
 ironwood_transparent_output_shape, transparent_txid_enhancement, one_time_ivk and
 one_time_ivk_discovery migrations. Abandoned feature progress has no compatibility contract. The probe
 verifies preserved data, classification values, legacy provenance, that the upgrade queues no
@@ -47,9 +47,9 @@ ONE_TIME_IVK_TABLES = (
     "ironwood_one_time_recovery", "ironwood_one_time_lookups",
     "ironwood_spend_journal", "ironwood_spend_journal_nullifiers", "ironwood_journal_coverage",
 )
-WRITERS = ("rc5", "rc7", "rc9", "rc9.1", "rc9.2", "rc9.3", "pre-migrations")
+WRITERS = ("rc5", "rc7", "rc9", "rc9.1", "rc9.2", "rc9.3", "0.2.0-alpha.1", "pre-migrations")
 # Writers whose library refuses a database with migrations it does not know.
-REFUSING_READERS = ("rc9", "rc9.1", "rc9.2", "rc9.3", "pre-migrations")
+REFUSING_READERS = ("rc9", "rc9.1", "rc9.2", "rc9.3", "0.2.0-alpha.1", "pre-migrations")
 # Writers that also use the published one-time IVK feature before the upgrade.
 ONE_TIME_WRITERS = ("rc9.2",)
 # Each published writer's Zakura Common family and the PCZT release built on it.
@@ -58,6 +58,7 @@ COMMON = {
     "rc9.1": ("4.0.0-rc2", "0.1.0-rc7"),
     "rc9.2": ("4.0.0-rc3", "0.1.0-rc8"),
     "rc9.3": ("4.0.0", "0.1.0-rc9"),
+    "0.2.0-alpha.1": ("7.0.0-alpha.2", "0.2.0-alpha.1"),
 }
 # One-time state the upgrade keeps: keys and operations, compared by these columns.
 ONE_TIME_KEPT = {
@@ -66,6 +67,10 @@ ONE_TIME_KEPT = {
 }
 # rc9.2's scan priority code for a scanned range.
 SCANNED = 10
+# The published writer whose new accounts get a PQ transparent key pool, and the key tables
+# the upgrade must keep exactly as that release created them.
+PQ_WRITER = "0.2.0-alpha.1"
+PQ_KEY_TABLES = ("pq_transparent_key_pools", "pq_transparent_keys")
 
 
 def source_tree(root, rev):
@@ -99,6 +104,11 @@ def workspace_source(package):
     raise SystemExit(f"no {package} dependency in the workspace manifest")
 
 
+def published_version(writer):
+    """The crate version of a published writer: 0.1.0 release candidates go by their suffix."""
+    return writer if writer[0].isdigit() else f"0.1.0-{writer}"
+
+
 def consumer(root, version):
     dest = root / version
     (dest / "src").mkdir(parents=True)
@@ -111,7 +121,7 @@ def consumer(root, version):
         ("zcash_client_sqlite", "zakura-client-sqlite", "zcash_client_sqlite"),
         ("zcash_client_backend", "zakura-client-backend", "zcash_client_backend"),
     ]:
-        source = f'path = {json.dumps(str(tree / "librustzcash" / directory))}' if tree else f'version = "=0.1.0-{version}"'
+        source = f'path = {json.dumps(str(tree / "librustzcash" / directory))}' if tree else f'version = "={published_version(version)}"'
         manifest += f'{alias} = {{ package = "{package}", {source}, features = ["orchard", "transparent-inputs", "test-dependencies"] }}\n'
     if version == "rc5":
         manifest += 'zcash_primitives = { package = "zakura-primitives", version = "=1.2.0" }\nzcash_protocol = "=0.10.4"\n'
@@ -203,6 +213,15 @@ def has_column(conn, relation, column):
     return column in columns(conn, relation)
 
 
+def pq_key_state(conn):
+    """The PQ transparent key pools, column by column, and the stored SQL of the key tables."""
+    names = columns(conn, "pq_transparent_key_pools")
+    pools = [dict(zip(names, row)) for row in conn.execute("SELECT * FROM pq_transparent_key_pools ORDER BY account_id")]
+    sql = {table: conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
+           for table in PQ_KEY_TABLES}
+    return pools, sql
+
+
 def snapshot(path):
     with sqlite3.connect(path) as conn:
         return conn.execute("SELECT id FROM schemer_migrations ORDER BY id").fetchall()
@@ -257,6 +276,13 @@ def main():
                 assert len(accounts) == 1
                 assert len(old_rows) == 2
                 assert len(old_outputs) == 2
+                pq_before = None
+                if version == PQ_WRITER:
+                    # That release let a new account issue PQ transparent addresses offline
+                    # before any discovery.
+                    pq_before = pq_key_state(conn)
+                    pools = pq_before[0]
+                    assert [(pool["account_id"], pool["initial_scan_required"]) for pool in pools] == [(accounts[0][0], 0)], pools
             run("current", "init", db)
             after_upgrade = snapshot(db)
             run("current", "init", db)
@@ -269,10 +295,17 @@ def main():
                 assert has_column(conn, "v_transactions", "zip318_kind")
                 assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
                 assert conn.execute("SELECT count(*) FROM tpir_coverage").fetchone()[0] == 0
+                if pq_before is not None:
+                    # The upgrade keeps the key pool and the published key tables, and the
+                    # account must complete discovery before it issues an address.
+                    pools, sql = pq_key_state(conn)
+                    assert pools == [{**pool, "initial_scan_required": 1} for pool in pq_before[0]], pools
+                    assert sql == pq_before[1], f"{version}: the upgrade changed the PQ transparent key tables"
             assert snapshot(db) == after_upgrade
             assert_no_private_work(db, version, kept)
             one_time = "; one-time keys and operations kept, abandoned progress dropped, recovery disabled" if kept else ""
-            print(f"PASS {version}: ingestion before upgrade; current upgrade preserved accounts, transactions, classification values and UTXOs; legacy provenance grants no coverage; the unconditional migrations queued no private work; repeat initialization preserved journal{one_time}", flush=True)
+            pq = "; PQ transparent key pool and key tables kept, discovery required before issuance" if pq_before else ""
+            print(f"PASS {version}: ingestion before upgrade; current upgrade preserved accounts, transactions, classification values and UTXOs; legacy provenance grants no coverage; the unconditional migrations queued no private work; repeat initialization preserved journal{one_time}{pq}", flush=True)
             # The writer, now a prior reader, opens the upgraded database. A build that checks
             # for unknown migrations refuses it and changes nothing; rc5 and rc7 predate that
             # check, which is reported rather than assumed.
