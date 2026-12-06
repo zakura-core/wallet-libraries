@@ -328,8 +328,15 @@ impl Pczt {
     /// checked against its action's value commitment, whose output is checked against its
     /// note commitment, so a request cannot hide a funded spend behind a zero value.
     pub fn spends_ironwood_notes(&self) -> Result<bool, Error> {
+        Ok(!self.ironwood_spend_nullifiers()?.is_empty())
+    }
+
+    /// Returns the nullifiers of funded spends, excluding verified zero-value padding.
+    /// A wallet uses these to recheck each selected note before broadcast.
+    pub fn ironwood_spend_nullifiers(&self) -> Result<Vec<orchard::note::Nullifier>, Error> {
+        let mut funded = Vec::new();
         let Some(bundle) = self.ironwood_parsed()? else {
-            return Ok(false);
+            return Ok(funded);
         };
         for action in bundle.actions() {
             action.verify_cv_net().map_err(|_| Error::InvalidIronwood)?;
@@ -344,10 +351,10 @@ impl Pczt {
                 .inner()
                 != 0
             {
-                return Ok(true);
+                funded.push(*action.spend().nullifier());
             }
         }
-        Ok(false)
+        Ok(funded)
     }
 
     /// The value the Ironwood bundle releases into the transaction: its spent notes less

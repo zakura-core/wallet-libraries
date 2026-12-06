@@ -34,6 +34,17 @@ use crate::{
     wallet,
 };
 
+/// A shared wallet may contain spends prepared by a build with Ironwood support.
+fn spends_ironwood_notes(proposal: &Pczt) -> Result<bool, SqliteClientError> {
+    let spends = proposal
+        .spends_ironwood_notes()
+        .map_err(|_| invalid("invalid Ironwood bundle"))?;
+    if spends && !cfg!(feature = "orchard") {
+        return Err(invalid("Ironwood spending requires the orchard feature"));
+    }
+    Ok(spends)
+}
+
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Records the reviewed payment and reserves all of its legacy and typed outpoints
     /// together. Conflicting requests roll back without reserving any inputs.
@@ -74,10 +85,21 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             )?;
             let decode = |bytes: &[u8]| Pczt::parse(bytes, db.params, target)
                 .map_err(|_| invalid("inactive or invalid PQ transparent signing envelope"));
-            let tx = decode(&saved)?.combine(decode(signed_envelope)?)
+            let proposal = decode(&saved)?;
+            let spends_notes = spends_ironwood_notes(&proposal)?;
+            let tx = proposal.combine(decode(signed_envelope)?)
                 .and_then(Pczt::finalize)
                 .and_then(|signed| signed.extract(funding))
                 .map_err(|_| invalid("PQ transparent reply did not authorize the saved payment and coins"))?;
+            if spends_notes {
+                #[cfg(feature = "orchard")]
+                {
+                    // Extraction verifies signatures but leaves proof verification to the wallet.
+                    let bundle = tx.ironwood_bundle().ok_or_else(|| invalid("missing Ironwood spend"))?;
+                    let vk = orchard::circuit::VerifyingKey::build(bundle.bundle_version().circuit_version());
+                    bundle.verify_proof(&vk).map_err(|_| invalid("invalid Ironwood spend proof"))?;
+                }
+            }
             let mut raw = vec![];
             tx.write(&mut raw)?;
             // Extracting an Ironwood bundle produces a fresh binding signature. A retry
@@ -164,20 +186,14 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let tx = Transaction::read(raw.as_slice(), BranchId::Nu8)?;
             let txid = tx.txid();
             check_funding(conn, db.params, account, target, &proposal, Some(txid))?;
-            // A payment that spends Ironwood notes must still find them unspent elsewhere.
-            // Shielding spends no funded note, so it is left out.
-            #[cfg(feature = "orchard")]
-            if proposal
-                .spends_ironwood_notes()
-                .map_err(|_| invalid("invalid saved PQ transparent proposal"))?
-            {
-                let fee = proposal
-                    .fee()
-                    .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
-                super::notes::check_ironwood_spends(conn, db.params, target, &tx, fee, record)?;
+            if spends_ironwood_notes(&proposal)? {
+                #[cfg(feature = "orchard")]
+                super::notes::check_ironwood_spends(
+                    conn, db.params, target, &tx, &proposal, id, account, record,
+                )?;
+                #[cfg(not(feature = "orchard"))]
+                let _ = record;
             }
-            #[cfg(not(feature = "orchard"))]
-            let _ = (tx, record);
             Ok((proposal, raw))
         })
     }

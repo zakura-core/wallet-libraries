@@ -275,6 +275,30 @@ fn broadcast_records_the_spend_and_releases_the_lock() {
         1
     );
     let db = st.wallet_mut().db_mut();
+    // The signatures bind the effects, so corrupting only the proof must fail
+    // before it can occupy the one saved transaction slot.
+    let extracted = Pczt::parse(&signed.serialize(), &network, target)
+        .unwrap()
+        .finalize()
+        .unwrap()
+        .extract(&[])
+        .unwrap();
+    let proof = extracted
+        .ironwood_bundle()
+        .unwrap()
+        .authorization()
+        .proof()
+        .as_ref();
+    let mut invalid_reply = signed.serialize();
+    let offset = invalid_reply
+        .windows(proof.len())
+        .position(|bytes| bytes == proof)
+        .unwrap();
+    invalid_reply[offset] ^= 1;
+    assert!(matches!(
+        db.store_signed_pq_transparent_payment(id, &invalid_reply, &[]),
+        Err(SqliteClientError::CorruptedData(message)) if message == "invalid Ironwood spend proof"
+    ));
     db.store_signed_pq_transparent_payment(id, &signed.serialize(), &[])
         .unwrap();
 
@@ -289,6 +313,34 @@ fn broadcast_records_the_spend_and_releases_the_lock() {
         )
         .unwrap();
     let tx = Transaction::read(&raw[..], BranchId::Nu8).unwrap();
+
+    // Simulate a rewind that unmines the funding, a later proposal taking the
+    // lock, and a fork replacing the anchor. Each must fail before recording.
+    for change in [
+        "UPDATE transactions SET mined_height=NULL WHERE id_tx IN (SELECT transaction_id FROM ironwood_received_notes)",
+        "UPDATE ironwood_received_notes SET lock_owner=zeroblob(32)",
+        "DELETE FROM ironwood_tree_checkpoints",
+    ] {
+        let snapshot = db.conn.transaction().unwrap();
+        snapshot.execute(change, []).unwrap();
+        let before = locks(&snapshot);
+        let account = snapshot
+            .query_row(
+                "SELECT account_id FROM pq_transparent_proposals WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                notes::check_ironwood_spends(&snapshot, &network, target, &tx, &quote.pczt, id, account, true),
+                Err(SqliteClientError::CorruptedData(message)) if message.starts_with("Ironwood")
+            ),
+            "{change}"
+        );
+        assert_eq!(locks(&snapshot), before);
+        snapshot.rollback().unwrap();
+    }
 
     // The checks before the RPCs change nothing. The last check before broadcast records
     // the note as spent by this transaction and drops the lock, and doing so again is
