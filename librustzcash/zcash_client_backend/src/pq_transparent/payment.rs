@@ -1,4 +1,4 @@
-//! Quote and construct the same immutable transparent payment for software and device signing.
+//! Quote and construct the same immutable post-quantum payment for software and device signing.
 use core::convert::Infallible;
 use std::collections::BTreeSet;
 
@@ -15,6 +15,7 @@ use zcash_primitives::transaction::{
 };
 use zcash_protocol::{
     consensus::{BlockHeight, NetworkType, Parameters},
+    memo::MemoBytes,
     value::Zatoshis,
 };
 
@@ -49,7 +50,7 @@ impl SelectedCoin {
     }
 }
 
-/// A single receiver already selected for this transparent payment.
+/// A single receiver already selected for this payment.
 #[derive(Clone, Debug)]
 pub enum Destination {
     Legacy {
@@ -57,6 +58,13 @@ pub enum Destination {
         address: TransparentAddress,
     },
     PqTransparent(PqTransparentReceiver),
+    /// An Orchard-protocol receiver paid into the Ironwood pool. `ovk` lets its holder
+    /// recover the output later; the wallet's own internal outputs need none.
+    Ironwood {
+        network: NetworkType,
+        address: orchard::Address,
+        ovk: Option<orchard::keys::OutgoingViewingKey>,
+    },
 }
 
 /// Wallet-owned change. A signer must rederive the supplied Bonsai origin and verify
@@ -163,7 +171,7 @@ impl Destination {
 
     fn network(&self) -> NetworkType {
         match self {
-            Self::Legacy { network, .. } => *network,
+            Self::Legacy { network, .. } | Self::Ironwood { network, .. } => *network,
             Self::PqTransparent(receiver) => receiver.network,
         }
     }
@@ -184,6 +192,9 @@ impl Destination {
                     receiver.commitment(),
                     value,
                 )
+                .map_err(|_| PaymentError::InvalidOutput),
+            Self::Ironwood { address, ovk, .. } => b
+                .add_ironwood_output::<Infallible>(ovk.clone(), *address, value, MemoBytes::empty())
                 .map_err(|_| PaymentError::InvalidOutput),
         }
     }
@@ -216,6 +227,10 @@ pub fn propose<P: Parameters + Clone>(
         .map(SelectedCoin::value)
         .sum::<Option<Zatoshis>>()
         .ok_or(PaymentError::InvalidAmount)?;
+    // A payment into Ironwood spends no Ironwood note, so its bundle is anchored at the
+    // empty tree.
+    let ironwood_anchor =
+        matches!(recipient, Destination::Ironwood { .. }).then(orchard::Anchor::empty_tree);
     let build = |value, remainder: Option<(&Change, Zatoshis)>| {
         let mut b = Builder::new(
             params.clone(),
@@ -223,7 +238,7 @@ pub fn propose<P: Parameters + Clone>(
             BuildConfig::Standard {
                 sapling_anchor: None,
                 orchard_anchor: None,
-                ironwood_anchor: None,
+                ironwood_anchor,
                 orchard_padding: BundlePadding::DEFAULT,
                 ironwood_padding: BundlePadding::DEFAULT,
             },

@@ -1084,3 +1084,6 @@ mod tests {
 
 #[cfg(test)]
 mod regtest;
+
+#[cfg(all(test, feature = "pczt-tests"))]
+mod shielding_tests;

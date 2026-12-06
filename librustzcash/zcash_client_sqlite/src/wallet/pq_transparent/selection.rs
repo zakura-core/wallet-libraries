@@ -1,28 +1,31 @@
 //! Select indexed wallet coins and commit their reservations and fresh change together.
-use super::{
-    active_target, checked_discovery, coins, invalid, issue_from_history, proposals, store_pool,
-};
+//! Shielding moves every spendable Bonsai coin into the account's Ironwood pool.
+use super::{active_target, checked_discovery, invalid, issue_from_history, proposals, store_pool};
 use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
 use rusqlite::{Connection, params};
 use std::borrow::BorrowMut;
+use transparent::{bundle::OutPoint, pq::ParameterSet};
 use uuid::Uuid;
 use zakura_pq_keys::{PqIssue, PqKeyPolicy, PqPoolError};
 use zcash_client_backend::{
-    pq_transparent::{
-        PqTransparentReceiver,
+    bonsai::{
+        BonsaiReceiver,
         payment::{
             self, Change, Destination, PaymentAmount, PaymentError, QuotedPayment, SelectedCoin,
         },
     },
     proto::service::BlockId,
 };
-use zcash_primitives::transaction::{fees::zip317::FeeRule, pq::pczt::KeyOrigin};
-use zcash_protocol::consensus::{BlockHeight, Parameters};
+use zcash_primitives::transaction::{fees::zip317::FeeRule, pq::pczt::KeyOrigin, v7::PqTxOut};
+use zcash_protocol::{
+    consensus::{BlockHeight, Parameters},
+    value::Zatoshis,
+};
 
 impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, R> {
-    /// Selects confirmed PQ transparent receipts at the supplied indexed tip. Legacy coins chosen by the
-    /// wallet's transparent selector may also contribute. Any change goes to a fresh PQ transparent key.
-    pub fn propose_pq_transparent_spend(
+    /// Selects confirmed Bonsai receipts at the supplied indexed tip. Legacy coins chosen by the
+    /// wallet's transparent selector may also contribute. Any change goes to a fresh Bonsai key.
+    pub fn propose_bonsai_spend(
         &mut self,
         account: AccountUuid,
 
@@ -55,6 +58,102 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
             )
         })
     }
+
+    /// Shields every spendable Bonsai coin into the account's internal Ironwood address,
+    /// at the supplied indexed tip, and reserves the coins until the payment is sent,
+    /// cancelled or expires. The coins are spent whole, so the payment has no change.
+    #[cfg(feature = "orchard")]
+    pub fn propose_bonsai_shielding(
+        &mut self,
+        account: AccountUuid,
+        indexed_tip: &BlockId,
+        rule: &FeeRule,
+    ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
+        use zcash_client_backend::data_api::Account as _;
+        self.transactionally(|db| {
+            let conn = db.conn.0;
+            let target = active_target(conn, db.params)?;
+            let id = wallet::get_account_ref(conn, account)?.0;
+            let address = wallet::get_account(conn, db.params, account)?
+                .and_then(|account| account.ufvk().and_then(|ufvk| ufvk.orchard().cloned()))
+                .ok_or_else(|| invalid("the account has no Orchard-protocol viewing key"))?
+                .address_at(0u32, orchard::keys::Scope::Internal);
+            checked_discovery(conn, id, db.params.network_type(), target, indexed_tip)?;
+            proposals::release_expired(conn, target)?;
+            let coins = spendable_coins(conn, id)?;
+            if coins.is_empty() {
+                return Err(invalid("no spendable Bonsai coins to shield"));
+            }
+            let quote = payment::propose(
+                db.params,
+                target,
+                &coins,
+                &Destination::Ironwood { address, ovk: None },
+                PaymentAmount::Max,
+                None,
+                rule,
+            )
+            .map_err(|error| invalid(format!("Bonsai shielding: {error:?}")))?;
+            let proposal =
+                proposals::reserve(conn, id, target, &quote.pczt, &quote.pczt.serialize())?;
+            Ok((proposal, quote))
+        })
+    }
+}
+
+/// The Bonsai coins the account can spend: confirmed receipts that no payment spent or
+/// reserved, largest first.
+const SPENDABLE_RECEIPTS: &str = "SELECT r.txid,r.output_index,r.value_zat,k.public_key,k.commitment,k.key_index
+    FROM bonsai_receipts r JOIN bonsai_keys k USING (account_id,key_index)
+    WHERE r.account_id=?1 AND r.spent_by IS NULL AND NOT EXISTS (
+        SELECT 1 FROM bonsai_reserved_inputs i WHERE i.txid=r.txid AND i.output_index=r.output_index)
+    ORDER BY r.value_zat DESC,r.txid,r.output_index";
+
+/// The signing-key origin of the account's Bonsai key at an index.
+fn key_origin(conn: &Connection, id: i64) -> Result<impl Fn(u32) -> KeyOrigin, SqliteClientError> {
+    let (fingerprint, account): ([u8; 32], u32) = conn.query_row(
+        "SELECT hd_seed_fingerprint, hd_account_index FROM accounts WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let policy = PqKeyPolicy::first_slice();
+    Ok(move |index| {
+        KeyOrigin::new(
+            fingerprint,
+            account,
+            index,
+            policy.profile.code(),
+            policy.derivation_version,
+        )
+    })
+}
+
+/// Reads one row of [`SPENDABLE_RECEIPTS`] as a coin to spend.
+fn receipt_coin(
+    row: &rusqlite::Row<'_>,
+    origin: &impl Fn(u32) -> KeyOrigin,
+) -> Result<SelectedCoin, SqliteClientError> {
+    let value = Zatoshis::from_nonnegative_i64(row.get(2)?)
+        .map_err(|_| invalid("invalid indexed coin value"))?;
+    Ok(SelectedCoin::Bonsai {
+        outpoint: OutPoint::new(row.get(0)?, row.get(1)?),
+        public_key: row.get(3)?,
+        coin: PqTxOut::new(value, ParameterSet::Bonsai, row.get(4)?),
+        origin: origin(row.get(5)?),
+    })
+}
+
+/// Every spendable Bonsai coin of the account, largest first.
+#[cfg(feature = "orchard")]
+fn spendable_coins(conn: &Connection, id: i64) -> Result<Vec<SelectedCoin>, SqliteClientError> {
+    let origin = key_origin(conn, id)?;
+    let mut statement = conn.prepare_cached(SPENDABLE_RECEIPTS)?;
+    let mut rows = statement.query([id])?;
+    let mut coins = Vec::new();
+    while let Some(row) = rows.next()? {
+        coins.push(receipt_coin(row, &origin)?);
+    }
+    Ok(coins)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -70,37 +169,21 @@ fn select_and_reserve<P: Parameters + Clone>(
     amount: PaymentAmount,
     rule: &FeeRule,
 ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
-    let mut pool = checked_discovery(conn, id, params, target, indexed_tip)?;
-    let (fingerprint, account): ([u8; 32], u32) = conn.query_row(
-        "SELECT hd_seed_fingerprint, hd_account_index FROM accounts WHERE id = ?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let policy = PqKeyPolicy::first_slice();
-    let origin = |index| {
-        KeyOrigin::new(
-            fingerprint,
-            account,
-            index,
-            policy.profile.code(),
-            policy.derivation_version,
-        )
-    };
-    let coins = coins::load_spendable_coins(conn, params, id, target)?;
+    let mut pool = checked_discovery(conn, id, params.network_type(), target, indexed_tip)?;
+    let origin = key_origin(conn, id)?;
+    proposals::release_expired(conn, target)?;
+    let mut coins = conn.prepare_cached(SPENDABLE_RECEIPTS)?;
+    let mut rows = coins.query([id])?;
     // Change takes only a fresh index, so no issued index is offered again here.
     let change = match issue_from_history(conn, id, &mut pool)? {
         Ok(PqIssue::Fresh(index)) => {
             let commitment = conn.query_row(
-                "SELECT commitment FROM pq_transparent_keys WHERE account_id=?1 AND key_index=?2",
+                "SELECT commitment FROM bonsai_keys WHERE account_id=?1 AND key_index=?2",
                 params![id, index.index()],
                 |row| row.get(0),
             )?;
-            Some(Change::PqTransparent {
-                receiver: PqTransparentReceiver::from_commitment(
-                    params.network_type(),
-                    zcash_address::unified::PqScheme::Bonsai,
-                    commitment,
-                ),
+            Some(Change::Bonsai {
+                receiver: BonsaiReceiver::from_commitment(params.network_type(), commitment),
                 origin: origin(index.index()),
             })
         }
@@ -120,9 +203,9 @@ fn select_and_reserve<P: Parameters + Clone>(
         )
     };
     // Quote the caller's legacy inputs first. A legacy-only payment to a legacy
-    // recipient belongs to the ordinary selector unless a PQ transparent output is created.
+    // recipient belongs to the ordinary selector unless a Bonsai output is created.
     let mut needs_change = false;
-    let mut best = if !inputs.is_empty() && matches!(recipient, Destination::PqTransparent(_)) {
+    let mut best = if !inputs.is_empty() && matches!(recipient, Destination::Bonsai(_)) {
         match quote(inputs) {
             Ok(proposal) => Some(proposal),
             Err(PaymentError::InsufficientFunds) => None,
@@ -130,7 +213,7 @@ fn select_and_reserve<P: Parameters + Clone>(
                 needs_change = true;
                 None
             }
-            Err(error) => return Err(invalid(format!("PQ transparent payment: {error:?}"))),
+            Err(error) => return Err(invalid(format!("Bonsai payment: {error:?}"))),
         }
     } else {
         None
@@ -138,16 +221,11 @@ fn select_and_reserve<P: Parameters + Clone>(
     let legacy_count = inputs.len();
     let try_combinations = change.is_none() && matches!(amount, PaymentAmount::Exact(_));
     let mut candidates = Vec::new();
-    for spendable in coins {
+    while let Some(row) = rows.next()? {
         if best.is_some() && matches!(amount, PaymentAmount::Exact(_)) {
             break;
         }
-        let coin = SelectedCoin::PqTransparent {
-            outpoint: spendable.outpoint,
-            public_key: spendable.key.public_key,
-            coin: spendable.output,
-            origin: origin(spendable.key.origin.index.index()),
-        };
+        let coin = receipt_coin(row, &origin)?;
         if try_combinations {
             candidates.push(coin.clone());
         }
@@ -167,7 +245,7 @@ fn select_and_reserve<P: Parameters + Clone>(
                 inputs.pop();
                 needs_change = true;
             }
-            Err(error) => return Err(invalid(format!("PQ transparent payment: {error:?}"))),
+            Err(error) => return Err(invalid(format!("Bonsai payment: {error:?}"))),
         }
     }
     if best.is_none() && needs_change && try_combinations {
@@ -176,22 +254,15 @@ fn select_and_reserve<P: Parameters + Clone>(
     }
     let quote = best.ok_or_else(|| {
         invalid(if needs_change {
-            "fresh PQ transparent change key unavailable"
+            "fresh Bonsai change key unavailable"
         } else {
-            "insufficient spendable PQ transparent funds"
+            "insufficient spendable Bonsai funds"
         })
     })?;
     if quote.change_value.is_positive() {
         store_pool(conn, id, pool)?;
     }
-    let proposal = proposals::reserve(
-        conn,
-        params,
-        id,
-        target,
-        &quote.pczt,
-        &quote.pczt.serialize(),
-    )?;
+    let proposal = proposals::reserve(conn, id, target, &quote.pczt, &quote.pczt.serialize())?;
     Ok((proposal, quote))
 }
 
@@ -210,7 +281,7 @@ fn exact_combinations(
         loop {
             if remaining == 0 {
                 return Err(invalid(
-                    "exact PQ transparent coin selection reached its search limit",
+                    "exact Bonsai coin selection reached its search limit",
                 ));
             }
             remaining -= 1;
@@ -219,7 +290,7 @@ fn exact_combinations(
             match quote(inputs) {
                 Ok(payment) => return Ok(Some(payment)),
                 Err(PaymentError::InsufficientFunds | PaymentError::ChangeUnavailable) => {}
-                Err(error) => return Err(invalid(format!("PQ transparent payment: {error:?}"))),
+                Err(error) => return Err(invalid(format!("Bonsai payment: {error:?}"))),
             }
             // Advance to the next combination of this length in lexicographic order.
             let Some(i) = (0..count).rfind(|&i| positions[i] < candidates.len() - count + i) else {
