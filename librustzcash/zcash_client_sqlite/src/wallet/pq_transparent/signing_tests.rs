@@ -1,0 +1,364 @@
+//! The wallet's signing path for a PQ transparent payment: Common's checked Signer with the
+//! account's watched keys as its key material, the quote as its approval rule, and the seed
+//! signer. A host that substitutes or splits the change, or that labels change with a key the
+//! wallet does not watch, gets no signature (BF-S02 in the pre-deployment audit).
+
+use super::*;
+use crate::{
+    testing::db::{test_clock, test_rng},
+    util::testing::FixedClock,
+    wallet::init::WalletMigrator,
+};
+use core::convert::Infallible;
+use pczt::v3::{BonsaiSigningError, Pczt};
+use secrecy::SecretVec;
+use std::collections::BTreeMap;
+use zakura_pq_keys::{PqProfile, PqSignRequest, PqSigner, PqSignerError, SeedPqSigner};
+use zcash_client_backend::{
+    data_api::{AccountBirthday, WalletWrite, chain::ChainState, testing::TestRng},
+    pq_transparent::payment::{Destination, PaymentAmount, QuotedPayment},
+    proto::service::BlockId,
+};
+use zcash_primitives::{
+    block::BlockHash,
+    transaction::{
+        Transaction, TxVersion, builder::PcztParts, fees::zip317::FeeRule, pq::pczt as section,
+    },
+};
+use zcash_protocol::{consensus::BranchId, local_consensus::LocalNetwork, value::Zatoshis};
+
+/// The value of the account's one coin, at key index 0.
+const COIN: u64 = 4_000_000;
+/// What the payment sends to another wallet.
+const PAYMENT: u64 = 1_000_000;
+
+fn network() -> LocalNetwork {
+    let first = Some(1.into());
+    LocalNetwork {
+        overwinter: first,
+        sapling: first,
+        blossom: first,
+        heartwood: first,
+        canopy: first,
+        nu5: first,
+        nu6: first,
+        nu6_1: first,
+        nu6_2: first,
+        nu6_3: first,
+        nu7: first,
+        nu8: Some(12.into()),
+    }
+}
+
+/// A wallet with one PQ transparent coin, the payment it quoted from that coin to another
+/// wallet with change to a fresh key, and the request it sends to its signer.
+struct Quoted {
+    _file: tempfile::NamedTempFile,
+    db: WalletDb<rusqlite::Connection, LocalNetwork, FixedClock, TestRng>,
+    seed: SecretVec<u8>,
+    account: AccountUuid,
+    proposal: uuid::Uuid,
+    quote: QuotedPayment,
+    funding: [Transaction; 1],
+    envelope: Vec<u8>,
+}
+
+fn quoted() -> Quoted {
+    let network = network();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+    WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let birthday =
+        AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+    let (account, _) = db
+        .create_account("Signing", &seed, &birthday, None)
+        .unwrap();
+    db.update_chain_tip(11.into()).unwrap();
+    let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
+    let index = |n| PqKeyIndex::new(n).unwrap();
+    db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
+        .unwrap();
+    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    let txid = super::tests::index_payment(&db.conn, id, 0, COIN, 11.into(), false);
+    let raw: Vec<u8> = db
+        .conn
+        .query_row(
+            "SELECT raw FROM pq_transparent_transactions WHERE txid=?1",
+            [txid.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let funding = [Transaction::read(&raw[..], BranchId::Nu8).unwrap()];
+    let tip = BlockId {
+        height: 11,
+        hash: vec![7; 32],
+    };
+    let scan = coverage::Scan::begin(&db.conn, &network, id, &tip).unwrap();
+    db.conn
+        .execute(
+            "UPDATE pq_transparent_keys SET scanned_height=?1,scanned_hash=?2,scanned_start=?3",
+            params![tip.height, &tip.hash, u32::from(scan.start)],
+        )
+        .unwrap();
+    let recipient = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+        network.network_type(),
+        zcash_address::unified::PqScheme::Bonsai,
+        [9; 32],
+    ));
+    let (proposal, quote) = db
+        .propose_pq_transparent_spend(
+            account,
+            &tip,
+            vec![],
+            &recipient,
+            PaymentAmount::Exact(Zatoshis::const_from_u64(PAYMENT)),
+            &FeeRule::standard(),
+        )
+        .unwrap();
+    let envelope = quote.pczt.serialize();
+    Quoted {
+        _file: file,
+        db,
+        seed,
+        account,
+        proposal,
+        quote,
+        funding,
+        envelope,
+    }
+}
+
+/// Why the wallet's signer made no signature.
+#[derive(Debug)]
+enum Refusal {
+    /// Common's checked Signer refused the request.
+    Checked(BonsaiSigningError<Infallible>),
+    /// The review does not show the quoted payment.
+    Review,
+}
+
+/// Signs `envelope` through the wallet's signing path. Returns the request, the result and
+/// the number of signatures that the seed signer made.
+fn sign(wallet: &Quoted, envelope: &[u8]) -> (Pczt, Result<(), Refusal>, usize) {
+    let mut request = Pczt::parse(envelope, &network(), 12.into()).unwrap();
+    let keys = wallet
+        .db
+        .pq_transparent_watched_keys(wallet.account)
+        .unwrap();
+    let mut signer = SeedPqSigner::new(&wallet.seed, &network(), 12.into()).unwrap();
+    let mut signatures = 0;
+    let result = request
+        .checked_bonsai_signer(&wallet.funding, |origin, parameters| {
+            Ok(keys.public_key(origin, parameters))
+        })
+        .map_err(Refusal::Checked)
+        .and_then(|checked| {
+            if !wallet.quote.matches_review(checked.review()) {
+                return Err(Refusal::Review);
+            }
+            checked
+                .sign(|request| {
+                    let origin = keys.signing_origin(request).expect("a watched key");
+                    let signed = signer.sign(&[PqSignRequest {
+                        origin,
+                        message: request.digest().to_vec(),
+                        ctx: request.signing_context().into(),
+                    }])?;
+                    signatures += 1;
+                    Ok::<_, PqSignerError>(Some(signed.into_iter().next().unwrap().0))
+                })
+                .unwrap();
+            Ok(())
+        });
+    (request, result, signatures)
+}
+
+/// The host's copy of `envelope` with the PQ outputs that `edit` returns, re-encoded with
+/// the wallet's inputs and their labels.
+fn host_edit(
+    envelope: &[u8],
+    edit: impl FnOnce(&[section::Output]) -> Vec<section::Output>,
+) -> Vec<u8> {
+    let request = Pczt::parse(envelope, &network(), 12.into()).unwrap();
+    let section = request.pq_transparent();
+    let edited =
+        section::Bundle::parse(section.inputs().to_vec(), edit(section.outputs())).unwrap();
+    Pczt::from_parts(
+        PcztParts {
+            params: network(),
+            version: TxVersion::V7,
+            consensus_branch_id: BranchId::Nu8,
+            lock_time: 0,
+            expiry_height: request.expiry_height(),
+            transparent: None,
+            sapling: None,
+            orchard: None,
+            ironwood: None,
+            pq_transparent: Some(edited),
+        },
+        12.into(),
+    )
+    .unwrap()
+    .serialize()
+}
+
+/// A PQ output of the Bonsai scheme.
+fn output(
+    value: u64,
+    commitment: [u8; 32],
+    origin: Option<&section::KeyOrigin>,
+) -> section::Output {
+    section::Output::parse(value, 0, 1, commitment, origin.cloned(), BTreeMap::new()).unwrap()
+}
+
+/// Output 0 pays the recipient. Output 1 is the change with its label. Returns the change
+/// value and label.
+fn change(outputs: &[section::Output]) -> (u64, section::KeyOrigin) {
+    assert_eq!(outputs.len(), 2);
+    assert!(outputs[0].key_origin().is_none());
+    (
+        outputs[1].txout().value().into_u64(),
+        outputs[1].key_origin().unwrap().clone(),
+    )
+}
+
+/// The commitment of the host's own key.
+const HOST: [u8; 32] = [0xaa; 32];
+
+#[test]
+fn genuine_change_to_a_fresh_key_signs_and_extracts() {
+    let mut wallet = quoted();
+    // The host re-encodes the request unchanged, so the edits below change only outputs.
+    assert_eq!(host_edit(&wallet.envelope, <[_]>::to_vec), wallet.envelope);
+    let outputs = wallet.quote.pczt.pq_transparent().outputs();
+    let (value, label) = change(outputs);
+    assert_eq!(
+        value,
+        COIN - PAYMENT - wallet.quote.fee.into_u64(),
+        "change takes the rest"
+    );
+    // The change key is fresh: discovery recorded the payment to key 0.
+    assert_ne!(label.key_index(), 0);
+    let keys = wallet
+        .db
+        .pq_transparent_watched_keys(wallet.account)
+        .unwrap();
+    assert!(
+        outputs[1].is_single_key_output_of(
+            &keys
+                .public_key(&label, transparent::pq::ParameterSet::Bonsai)
+                .unwrap()
+        )
+    );
+
+    let (signed, result, signatures) = sign(&wallet, &wallet.envelope);
+    result.unwrap();
+    assert_eq!(signatures, 1);
+    // Storing extracts the transaction and verifies its PQ spend against the coin.
+    let reply = signed.serialize();
+    let funding = wallet.funding.clone();
+    wallet
+        .db
+        .store_signed_pq_transparent_payment(wallet.proposal, &reply, &funding)
+        .unwrap();
+}
+
+/// Asserts that the wallet's signer refused `request` before the seed signer made any
+/// signature, and that the request carries none.
+fn assert_unsigned(request: &Pczt, signatures: usize) {
+    assert_eq!(signatures, 0);
+    assert!(
+        request
+            .pq_transparent()
+            .inputs()
+            .iter()
+            .all(|input| input.signature().is_none() && input.script_sig().is_none())
+    );
+}
+
+#[test]
+fn a_substituted_change_commitment_under_the_kept_label_gets_no_signature() {
+    let wallet = quoted();
+    let forged = host_edit(&wallet.envelope, |outputs| {
+        let (value, label) = change(outputs);
+        vec![outputs[0].clone(), output(value, HOST, Some(&label))]
+    });
+    let (request, result, signatures) = sign(&wallet, &forged);
+    assert!(matches!(
+        result,
+        Err(Refusal::Checked(BonsaiSigningError::Signing(
+            section::SignerError::ForgedChange(1)
+        )))
+    ));
+    assert_unsigned(&request, signatures);
+}
+
+#[test]
+fn a_split_change_gets_no_signature() {
+    let wallet = quoted();
+    let forged = host_edit(&wallet.envelope, |outputs| {
+        let (value, label) = change(outputs);
+        let genuine = *outputs[1].txout().commitment();
+        vec![
+            outputs[0].clone(),
+            output(1_000, genuine, Some(&label)),
+            output(value - 1_000, HOST, Some(&label)),
+        ]
+    });
+    let (request, result, signatures) = sign(&wallet, &forged);
+    assert!(matches!(
+        result,
+        Err(Refusal::Checked(BonsaiSigningError::Signing(
+            section::SignerError::ForgedChange(2)
+        )))
+    ));
+    assert_unsigned(&request, signatures);
+}
+
+/// The host pays the change to a key of the wallet's seed that the wallet does not watch,
+/// and labels it with that key's origin. The signer derives the key, so the commitment
+/// matches, but discovery would never find the coin. The checked Signer shows the output
+/// as a payment, and the review no longer matches the quote.
+#[test]
+fn change_labelled_with_an_unwatched_key_gets_no_signature() {
+    let wallet = quoted();
+    let mut signer = SeedPqSigner::new(&wallet.seed, &network(), 12.into()).unwrap();
+    let (_, label) = change(wallet.quote.pczt.pq_transparent().outputs());
+    let first_slice = PqKeyPolicy::first_slice();
+    let high_volume = PqKeyPolicy {
+        profile: PqProfile::HighVolume,
+        ..first_slice
+    };
+    // Index 10 is the first index past the provisioned window. The high-volume key has the
+    // change key's index and another profile.
+    for (policy, index) in [(first_slice, 10), (high_volume, label.key_index())] {
+        let index = PqKeyIndex::new(index).unwrap();
+        let key = signer
+            .keygen_public(
+                zip32::AccountId::ZERO,
+                policy,
+                index..index.saturating_add(1),
+            )
+            .unwrap()[0];
+        let commitment = transparent::pq::single_key::commitment(
+            transparent::pq::ParameterSet::Bonsai,
+            &key.public_key,
+        )
+        .unwrap();
+        let origin = section::KeyOrigin::new(
+            *label.seed_fingerprint(),
+            label.account(),
+            index.index(),
+            policy.profile.code(),
+            policy.derivation_version,
+        );
+        let edited = host_edit(&wallet.envelope, |outputs| {
+            let (value, _) = change(outputs);
+            vec![outputs[0].clone(), output(value, commitment, Some(&origin))]
+        });
+        let (request, result, signatures) = sign(&wallet, &edited);
+        assert!(matches!(result, Err(Refusal::Review)));
+        assert_unsigned(&request, signatures);
+    }
+}

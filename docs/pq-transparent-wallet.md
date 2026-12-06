@@ -139,7 +139,11 @@ Planned, not done yet:
 5. **Spend.** The wallet selects coins, reserves them, takes the next fresh index of the
    same sequence for change, builds the signing request and sends it to the signer. Each
    input names its key by origin (seed fingerprint, account, key index, profile,
-   derivation version), so the signer re-derives that key, signs, and drops it.
+   derivation version), so the signer re-derives that key, signs, and drops it. The
+   wallet signs only through Common's checked Signer, with its watched keys as key
+   material. The checked Signer accepts an output as change only if the output pays the
+   watched key that its origin names. The software signer signs only a review that shows
+   the quoted payment.
 6. **Restore.** A wallet restored from the seed provisions the first W keys, watches them,
    and moves its window as it finds settled payments, provisioning more as it goes.
    Change is found the same way, since it uses the same sequence. The restored wallet

@@ -27,6 +27,8 @@ and this library adheres to Rust's notion of
 - The wallet selects confirmed, mature coins for a PQ transparent payment and sends
   change to a fresh key from the receiving sequence. Unsigned payments can be
   cancelled. Signed payments keep their coins until expiry is beyond the rewind window.
+- `WalletDb::pq_transparent_watched_keys` returns an account's provisioned PQ
+  transparent keys as the key material of the wallet's checked Signer.
 - One durable outpoint reservation table protects legacy and PQ transparent inputs
   held for a saved PQ transparent payment. Ordinary transparent spending honors
   these reservations. Wallet balances and the locked-output list include reserved legacy coins.

@@ -10,6 +10,7 @@ use zcash_primitives::transaction::{
     Authorized, Transaction, TransactionData,
     builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317,
+    v7::PqTxOut,
 };
 use zcash_protocol::{consensus::Network, local_consensus::LocalNetwork};
 
@@ -81,6 +82,27 @@ fn proposal<P: Parameters>(builder: Builder<P, ()>, rule: &zip317::FeeRule) -> P
         .unwrap()
         .pczt_parts;
     Pczt::from_parts(parts, 12.into()).unwrap()
+}
+
+/// The key origin at which the test signer derives its PQ key, as a wallet's Updater
+/// labels the inputs that key spends.
+pub(super) fn pq_origin() -> section::KeyOrigin {
+    section::KeyOrigin::new([7; 32], 0, 0, 0, 1)
+}
+
+/// The test signer's key material for the checked Signer: the key `public_key` at
+/// [`pq_origin`], and no key at any other origin.
+pub(super) fn watched(
+    public_key: [u8; bonsai::PUBLIC_KEY_BYTES],
+) -> impl FnMut(&section::KeyOrigin, ParameterSet) -> Result<Option<Vec<u8>>, Infallible> {
+    move |origin, _| Ok((*origin == pq_origin()).then(|| public_key.to_vec()))
+}
+
+/// Labels every PQ input with [`pq_origin`].
+pub(super) fn label_pq_inputs(section: &mut section::Bundle) {
+    for input in section.inputs_mut() {
+        input.set_key_origin(pq_origin());
+    }
 }
 
 #[test]
@@ -159,10 +181,11 @@ fn check_mixed_spend(params: ScheduledNetwork) {
         spend
     };
     let quote = spend(amount(1)).get_fee(&rule).unwrap();
-    let original = proposal(
+    let mut original = proposal(
         spend(((pq_coin.value() + amount(900_000)).unwrap() - quote).unwrap()),
         &rule,
     );
+    label_pq_inputs(&mut original.pq);
     assert_eq!(original.fee().unwrap(), quote);
     let bytes = original.serialize();
     assert!(matches!(
@@ -188,20 +211,30 @@ fn check_mixed_spend(params: ScheduledNetwork) {
     let funding = [funded];
     assert!(legacy_half.sign_legacy(0, &secp_key, &[seed]).is_err());
     legacy_half.sign_legacy(0, &secp_key, &funding).unwrap();
+    fn checked<'a>(
+        pczt: &'a mut Pczt,
+        funding: &[Transaction],
+        key: &bonsai::SigningKey,
+    ) -> section::CheckedSigner<'a> {
+        pczt.checked_bonsai_signer(funding, watched(key.public_key()))
+            .unwrap()
+    }
     assert!(matches!(
-        pq_half.sign_bonsai(&funding, |_| Err("device disconnected")),
-        Err(BonsaiSigningError::Signing(section::SignerError::Signer(
-            "device disconnected"
-        )))
+        checked(&mut pq_half, &funding, &pq_key).sign(|_| Err("device disconnected")),
+        Err(section::SignerError::Signer("device disconnected"))
     ));
     assert!(matches!(
-        pq_half.sign_bonsai(&funding, |_| Ok::<_, Infallible>(Some(vec![]))),
-        Err(BonsaiSigningError::Signing(
-            section::SignerError::Signature(_)
-        ))
+        checked(&mut pq_half, &funding, &pq_key).sign(|_| Ok::<_, Infallible>(Some(vec![]))),
+        Err(section::SignerError::Signature(_))
     ));
-    pq_half
-        .sign_bonsai(&funding, |request| -> Result<_, Infallible> {
+    let checked = checked(&mut pq_half, &funding, &pq_key);
+    // The legacy output and the PQ output to `[3; 32]` pay someone else.
+    assert!(checked.review().change().is_empty());
+    assert_eq!(checked.review().payments().len(), 1);
+    assert_eq!(checked.review().legacy_payments().len(), 1);
+    assert_eq!(checked.review().fee(), ZatBalance::from(quote));
+    checked
+        .sign(|request| -> Result<_, Infallible> {
             Ok(Some(
                 pq_key
                     .sign(request.digest(), request.signing_context())
@@ -237,6 +270,110 @@ fn check_mixed_spend(params: ScheduledNetwork) {
         tx.transparent_bundle().unwrap().vout[0].value(),
         amount(100_000)
     );
+}
+
+/// A request that spends one coin of the test signer's PQ key into a payment of
+/// 1,000,000 zatoshis to `[3; 32]` (output 0) and change to the same key (output 1). It
+/// labels the input, and output `label`, with [`pq_origin`].
+fn labelled_spend(label: usize) -> (Pczt, Transaction, bonsai::SigningKey) {
+    let rule = zip317::FeeRule::standard();
+    let secp_key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+    let pk = secp256k1::PublicKey::from_secret_key(&secp_key);
+    let seed = seed_coin(&TransparentAddress::from_pubkey(&pk), &[4_000_000]);
+    let pq_key = bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &[2; bonsai::SEED_BYTES]);
+    let lock = single_key::commitment(ParameterSet::Bonsai, &pq_key.public_key()).unwrap();
+    let fund = |value| {
+        let mut fund = builder();
+        fund.add_transparent_p2pkh_input(
+            pk,
+            OutPoint::new(*seed.txid().as_ref(), 0),
+            seed.transparent_bundle().unwrap().vout[0].clone(),
+        )
+        .unwrap();
+        fund.add_transparent_pq_output::<Infallible>(ParameterSet::Bonsai, &lock, value)
+            .unwrap();
+        fund
+    };
+    let fee = fund(Zatoshis::const_from_u64(1)).get_fee(&rule).unwrap();
+    let mut funding = proposal(
+        fund((Zatoshis::const_from_u64(4_000_000) - fee).unwrap()),
+        &rule,
+    );
+    let seeds = core::slice::from_ref(&seed);
+    funding.sign_legacy(0, &secp_key, seeds).unwrap();
+    let funded = funding.finalize().unwrap().extract(seeds).unwrap();
+    let coin = funded.pq_parts().unwrap().outputs()[0];
+    let spend = |change| {
+        let mut spend = builder();
+        spend
+            .add_transparent_pq_input_external::<Infallible>(
+                &pq_key.public_key(),
+                OutPoint::new(*funded.txid().as_ref(), 0),
+                coin,
+            )
+            .unwrap();
+        spend
+            .add_transparent_pq_output::<Infallible>(
+                ParameterSet::Bonsai,
+                &[3; 32],
+                Zatoshis::const_from_u64(1_000_000),
+            )
+            .unwrap();
+        spend
+            .add_transparent_pq_output::<Infallible>(ParameterSet::Bonsai, &lock, change)
+            .unwrap();
+        spend
+    };
+    let fee = spend(Zatoshis::const_from_u64(1)).get_fee(&rule).unwrap();
+    let change = ((coin.value() - Zatoshis::const_from_u64(1_000_000)).unwrap() - fee).unwrap();
+    let mut request = proposal(spend(change), &rule);
+    label_pq_inputs(&mut request.pq);
+    request.pq.outputs_mut()[label].set_key_origin(pq_origin());
+    (request, funded, pq_key)
+}
+
+/// Genuine change signs. A host that moves the change label to its own output, keeping
+/// the label's origin, gets no signature: the checked Signer refuses the request before
+/// it asks for one (BF-S02).
+#[test]
+fn the_signer_signs_genuine_change_and_refuses_a_moved_change_label() {
+    let (mut request, funded, pq_key) = labelled_spend(1);
+    let funding = [funded];
+    let outputs: Vec<PqTxOut> = request.pq.outputs().iter().map(|o| *o.txout()).collect();
+    let checked = request
+        .checked_bonsai_signer(&funding, watched(pq_key.public_key()))
+        .unwrap();
+    assert_eq!(checked.review().payments(), &outputs[..1]);
+    assert_eq!(checked.review().change(), &outputs[1..]);
+    checked
+        .sign(|request| -> Result<_, Infallible> {
+            Ok(Some(
+                pq_key
+                    .sign(request.digest(), request.signing_context())
+                    .unwrap(),
+            ))
+        })
+        .unwrap();
+    request.finalize().unwrap().extract(&funding).unwrap();
+
+    let (mut request, funded, pq_key) = labelled_spend(0);
+    let mut asked = 0;
+    let refused = request
+        .checked_bonsai_signer(&[funded], watched(pq_key.public_key()))
+        .map(|checked| {
+            checked.sign(|_| {
+                asked += 1;
+                Ok::<_, Infallible>(None)
+            })
+        });
+    assert!(matches!(
+        refused,
+        Err(BonsaiSigningError::Signing(
+            section::SignerError::ForgedChange(0)
+        ))
+    ));
+    assert_eq!(asked, 0);
+    assert!(request.pq.inputs()[0].signature().is_none());
 }
 
 fn two_input_payment() -> (PcztParts<LocalNetwork>, Transaction, secp256k1::SecretKey) {

@@ -11,10 +11,11 @@ use transparent::{
     address::{Script, TransparentAddress},
     bundle::{self, MapAuth, TxOut},
     pczt::Unbound,
+    pq::ParameterSet,
 };
 use zcash_primitives::transaction::{
     Authorization, Authorized, Transaction, TransactionData,
-    builder::PqSigningRequest,
+    pq::pczt::{CheckedSigner, KeyOrigin},
     sighash::{SignableInput, V7ShieldedSighashes, V7SignatureHashes},
     v7::{PqTxOut, ShieldedBundleType, V7Fields},
 };
@@ -258,20 +259,31 @@ impl Pczt {
         Ok(())
     }
 
-    /// Delivers Common's recomputed, network-bound requests to the signer. A signer may
-    /// leave inputs for another signer. The caller reviews the outputs and change first,
-    /// the Ironwood ones through [`Pczt::ironwood_outputs`]. Signatures accepted before a
-    /// signer error remain available for a retry.
-    pub fn sign_bonsai<E>(
+    /// Checks the PQ transparent inputs and outputs as their Signer, and returns Common's
+    /// checked Signer for them. The caller shows [`CheckedSigner::review`] and the Ironwood
+    /// outputs from [`Pczt::ironwood_outputs`], and calls [`CheckedSigner::sign`] only after
+    /// the user approves both.
+    ///
+    /// `public_key` is the signer's own key material, as for Common's
+    /// [`Bundle::checked_signer`](zcash_primitives::transaction::pq::pczt::Bundle::checked_signer).
+    /// Given a key origin, it returns the public key that the signer's wallet watches at that
+    /// origin, or `None` for an origin the wallet does not watch. The checked Signer refuses
+    /// an output that names a watched origin and does not pay its key, and asks only for the
+    /// inputs that spend a watched key. A refused request releases no signature. Signatures
+    /// accepted before a signer error remain available for a retry.
+    pub fn checked_bonsai_signer<E>(
         &mut self,
         funding: &[Transaction],
-        sign: impl FnMut(&PqSigningRequest) -> Result<Option<Vec<u8>>, E>,
-    ) -> Result<(), BonsaiSigningError<E>> {
+        public_key: impl FnMut(&KeyOrigin, ParameterSet) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<CheckedSigner<'_>, BonsaiSigningError<E>> {
         self.verify_spent_coins(funding)
             .map_err(BonsaiSigningError::Proposal)?;
         let effects = self.effects().map_err(BonsaiSigningError::Proposal)?;
+        // Invariant: a PQ input is signed only through Common's checked Signer, which
+        // recomputes the commitment of every output labelled as the signer's own before it
+        // asks for the first signature (BF-S02 in the pre-deployment audit).
         self.pq
-            .sign(&effects, self.network, sign)
+            .checked_signer(&effects, self.network, public_key)
             .map_err(BonsaiSigningError::Signing)
     }
 
@@ -340,7 +352,7 @@ impl Pczt {
                 .map_err(|_| Error::InvalidSignature)?;
             for index in 0..pq_coins.len() {
                 prepared
-                    .verify(&tx, self.network, index)
+                    .verify(self.network, index)
                     .map_err(|_| Error::InvalidSignature)?;
             }
         }
