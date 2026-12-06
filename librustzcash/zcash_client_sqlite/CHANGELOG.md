@@ -110,9 +110,10 @@ and this library adheres to Rust's notion of
   broadcasting it. A public index request refused by the wallet's transparent lookup
   policy is reported as `PqTransparentWalletError::PrivateRetrievalRequired` rather than
   as a failed index request.
-- `WalletDb`'s `OutputLockStore::get_locked_outputs` no longer lists a legacy output
-  that a saved payment holds once the wallet records it as spent, for example after the
-  payment was mined.
+- `WalletDb`'s `OutputLockStore::get_locked_outputs` no longer lists a transparent
+  output that the wallet records as spent by a transaction that has not expired, for
+  example after a saved payment was mined, whether a saved payment holds the output or a
+  lock remains on it.
 - `WalletDb`'s `OutputLockStore::clear_locked_outputs` also cancels the account's
   unsigned saved PQ transparent payments, releasing the outputs and Ironwood notes they
   hold, and counts those outputs in its result. Signed payments keep their outputs and
