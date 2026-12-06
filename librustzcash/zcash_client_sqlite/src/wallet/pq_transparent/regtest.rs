@@ -198,7 +198,10 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let mut client = CompactTxStreamerClient::new(channel);
     let info = client.get_lightd_info(Empty {}).await.unwrap().into_inner();
     assert_eq!(info.chain_name, "regtest");
-    assert!(info.pq_transparent_support);
+    assert!(
+        info.pq_transparent_support && info.pq_receiver_history_support,
+        "the disposable indexer must support PQ transparent coins and block-pinned receiver history"
+    );
     let start = node.height();
     assert!(network().is_nu_active(
         zcash_protocol::consensus::NetworkUpgrade::Nu8,
@@ -358,6 +361,23 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                 &rule,
             )
             .unwrap();
+            db.conn
+                .execute(
+                    "UPDATE pq_transparent_keys SET scanned_hash=NULL WHERE key_index=0",
+                    [],
+                )
+                .unwrap();
+            assert!(db.spendable_pq_transparent_coins(account, target).is_err());
+            assert!(
+                db.reserve_pq_transparent_payment(account, &quote.pczt)
+                    .is_err()
+            );
+            assert!(matches!(
+                db.sync_pq_transparent_account(&mut client, account)
+                    .await
+                    .unwrap(),
+                PqTransparentSync::Complete(_)
+            ));
             let cancelled = db
                 .reserve_pq_transparent_payment(account, &quote.pczt)
                 .unwrap();
@@ -760,6 +780,30 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         range,
         PqKeyIndex::new(10).unwrap()..PqKeyIndex::new(12).unwrap()
     );
+    // The requested refill has no stored keys against which to compare public bytes.
+    let other_seed = SecretVec::new(vec![91; 32]);
+    let mut other = SeedPqSigner::new(&other_seed, &network(), finalized.into()).unwrap();
+    assert!(
+        restored
+            .provision_pq_transparent_keys(account, &mut other, range.clone())
+            .is_err()
+    );
+    drop(restored);
+    let mut restored =
+        WalletDb::for_path(restored_file.path(), network(), test_clock(), test_rng()).unwrap();
+    assert_eq!(
+        restored.pq_transparent_refill_range(account).unwrap(),
+        Some(range.clone())
+    );
+    let saved: u32 = restored
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM pq_transparent_keys WHERE key_index>=?1",
+            [range.start.index()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved, 0);
     let extension = SeedPqSigner::new(&seed, &network(), finalized.into())
         .unwrap()
         .keygen_public(zip32::AccountId::ZERO, policy, range.clone())
