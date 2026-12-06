@@ -259,7 +259,7 @@ fn an_external_request_cannot_spend_notes_without_locking_them() {
 }
 
 #[test]
-fn broadcast_records_the_spend_and_releases_the_lock() {
+fn broadcast_records_change_and_keeps_signed_notes_locked_through_rewinds() {
     let (mut st, keys, tip) = funded();
     let to = recipient(&st, &keys);
     let (id, quote) = propose(&mut st, &tip, &to).unwrap();
@@ -344,7 +344,7 @@ fn broadcast_records_the_spend_and_releases_the_lock() {
             .unwrap();
         assert!(
             matches!(
-                notes::check_ironwood_spends(&snapshot, &network, target, &tx, &quote.pczt, id, account, true),
+                notes::check_ironwood_spends(&snapshot, &network, target, &tx, &quote.pczt, id, account, &db.transparent_pir_session, true),
                 Err(SqliteClientError::CorruptedData(message)) if message.starts_with("Ironwood")
             ),
             "{change}"
@@ -354,13 +354,30 @@ fn broadcast_records_the_spend_and_releases_the_lock() {
     }
 
     // The checks before the RPCs change nothing. The last check before broadcast records
-    // the note as spent by this transaction and drops the lock, and doing so again is
+    // the note as spent by this transaction and retains the lock, and doing so again is
     // harmless.
     db.broadcast_candidate(id, &tip, false).unwrap();
     assert!(locks(&db.conn)[0].0.is_some());
     db.broadcast_candidate(id, &tip, true).unwrap();
     db.broadcast_candidate(id, &tip, true).unwrap();
-    assert_eq!(locks(&db.conn), vec![(None, None)]);
+    let until = u32::from(quote.pczt.expiry_height()) + PQ_TRANSPARENT_SETTLEMENT_DEPTH as u32;
+    let held = (Some(*proposals::lock_owner(id).as_bytes()), Some(until));
+    let after = locks(&db.conn);
+    assert_eq!(after.len(), 2);
+    assert!(after.contains(&held));
+    assert!(after.contains(&(None, None)));
+    let change: Vec<u64> = db
+        .conn
+        .prepare(
+            "SELECT n.value FROM ironwood_received_notes n JOIN transactions t
+         ON t.id_tx=n.transaction_id WHERE t.txid=?1 AND t.mined_height IS NULL AND n.is_change=1",
+        )
+        .unwrap()
+        .query_map([tx.txid().as_ref()], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(change, vec![quote.change_value.into_u64()]);
     let spent_by: Vec<u8> = db
         .conn
         .query_row(
@@ -372,7 +389,7 @@ fn broadcast_records_the_spend_and_releases_the_lock() {
         .unwrap();
     assert_eq!(spent_by, tx.txid().as_ref());
 
-    // The spend record, not the lock, now keeps the note out of selection.
+    // The funding note remains unavailable.
     assert_eq!(spendable(&st), Zatoshis::ZERO);
     assert!(matches!(
         propose(&mut st, &tip, &to),
