@@ -216,9 +216,8 @@ fn source<P: consensus::Parameters>(
     source
 }
 
-/// The stored raw transaction's source: shielded without a transparent input (legacy or
-/// post-quantum) unless it is a coinbase, else the first legacy input whose unlocking script ends
-/// with a compressed public key.
+/// The stored raw transaction's source: shielded without a transparent input unless it is a
+/// coinbase, else the first input whose unlocking script ends with a compressed public key.
 fn raw_source<P: consensus::Parameters>(params: &P, raw: Option<&[u8]>) -> ReceiptSource {
     let unknown = ReceiptSource {
         pool: SourcePool::Unknown,
@@ -233,11 +232,10 @@ fn raw_source<P: consensus::Parameters>(params: &P, raw: Option<&[u8]>) -> Recei
     let legacy_vin = tx
         .transparent_bundle()
         .map_or(&[][..], |bundle| &bundle.vin[..]);
-    // A v7 coinbase has a coinbase bundle and no transparent input, and a v7 transaction may
-    // spend only post-quantum transparent inputs: both are transparent sources, read the same
-    // way as an earlier coinbase (whose null-prevout input names no address).
-    let pq_inputs = tx.pq_parts().is_some_and(|pq| !pq.inputs().is_empty());
-    if legacy_vin.is_empty() && !tx.is_coinbase() && !pq_inputs {
+    // A v7 coinbase has a coinbase bundle and no transparent input: it is a transparent
+    // source, read the same way as an earlier coinbase (whose null-prevout input names no
+    // address).
+    if legacy_vin.is_empty() && !tx.is_coinbase() {
         return ReceiptSource {
             pool: SourcePool::Shielded,
             address: None,
@@ -752,6 +750,18 @@ mod tests {
             raw_source(&Network::MainNetwork, Some(&raw)),
             ReceiptSource {
                 pool: SourcePool::Transparent,
+                address: None,
+            }
+        );
+        // A v7 transaction with no transparent input and no coinbase bundle stays shielded.
+        let mut raw = vec![];
+        crate::wallet::v7_tests::v7_transfer(120)
+            .write(&mut raw)
+            .unwrap();
+        assert_eq!(
+            raw_source(&Network::MainNetwork, Some(&raw)),
+            ReceiptSource {
+                pool: SourcePool::Shielded,
                 address: None,
             }
         );

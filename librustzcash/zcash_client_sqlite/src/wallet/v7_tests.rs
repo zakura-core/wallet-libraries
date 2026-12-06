@@ -27,6 +27,34 @@ use crate::testing::{BlockCache, db::TestDbFactory};
 
 use super::{parse_tx, put_tx_data};
 
+/// A v7 transaction that is not a coinbase: one P2PKH output, with no transparent input.
+/// Its value pool deltas need not balance, since balancing is a consensus rule.
+pub(crate) fn v7_transfer(expiry_height: u32) -> Transaction {
+    let value = Zatoshis::const_from_u64(10_000);
+    let mut fields = V7Fields::default();
+    fields.value_deltas.transparent = -ZatBalance::from(value);
+    TransactionData::from_parts_v7(
+        BranchId::Nu8,
+        0,
+        BlockHeight::from_u32(expiry_height),
+        Some(Bundle {
+            vin: vec![],
+            vout: vec![TxOut::new(
+                value,
+                TransparentAddress::PublicKeyHash([8; 20]).script().into(),
+            )],
+            authorization: Authorized,
+        }),
+        None,
+        None,
+        None,
+        fields,
+    )
+    .unwrap()
+    .freeze()
+    .unwrap()
+}
+
 /// A v7 coinbase transaction paying its whole subsidy to one P2PKH output.
 pub(crate) fn v7_coinbase(height: u32, expiry_height: u32) -> Transaction {
     let subsidy = Zatoshis::const_from_u64(312_500_000);
@@ -100,16 +128,19 @@ fn a_v7_coinbase_stored_outside_scanning_is_marked_coinbase() {
         .with_block_cache(BlockCache::new())
         .with_account_from_sapling_activation(BlockHash([0; 32]))
         .build();
-    let tx = v7_coinbase(100, 100);
     let conn = st.wallet().conn();
-    put_tx_data(conn, &tx, None, None, None, BlockHeight::from_u32(100)).unwrap();
-    // Coinbase maturity and the coinbase balance read `tx_index = 0`.
-    let tx_index: Option<i64> = conn
-        .query_row(
+    let tx_index = |tx: &Transaction| -> Option<i64> {
+        put_tx_data(conn, tx, None, None, None, BlockHeight::from_u32(100)).unwrap();
+        conn.query_row(
             "SELECT tx_index FROM transactions WHERE txid = :txid",
             named_params![":txid": tx.txid().as_ref()],
             |row| row.get(0),
         )
-        .unwrap();
-    assert_eq!(tx_index, Some(0));
+        .unwrap()
+    };
+    // Coinbase maturity and the coinbase balance read `tx_index = 0`.
+    assert_eq!(tx_index(&v7_coinbase(100, 100)), Some(0));
+    // A v7 transaction without a coinbase bundle is not a coinbase, even with no
+    // transparent input.
+    assert_eq!(tx_index(&v7_transfer(120)), None);
 }
