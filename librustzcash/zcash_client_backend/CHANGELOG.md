@@ -30,6 +30,8 @@ and this library adheres to Rust's notion of
   `TransactionReadError::UnsupportedBundles { bundles, txid }` includes the ID
   when it can be derived from the original reply.
 - Serialized proposals accept a requested transaction version of 7.
+- `pq_transparent::payment::Destination::Ironwood`: a PQ transparent payment can pay an
+  Ironwood address, so a wallet can shield its post-quantum coins.
 
 ## [0.2.0-alpha.1] - 2026-12-05
 

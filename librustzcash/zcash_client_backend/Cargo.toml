@@ -38,7 +38,8 @@ zcash_script.workspace = true
 zip32.workspace = true
 zip321.workspace = true
 transparent = { workspace = true, features = ["transparent-inputs"] }
-pczt.workspace = true
+# Post-quantum payments that shield into Ironwood carry an Orchard-protocol bundle.
+pczt = { workspace = true, features = ["orchard"] }
 
 # Dependencies exposed in a public API:
 # (Breaking upgrades to these require a breaking upgrade to this crate.)

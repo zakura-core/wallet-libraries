@@ -1,4 +1,5 @@
 //! Select indexed wallet coins and commit their reservations and fresh change together.
+//! Shielding moves every spendable PQ transparent coin into the account's Ironwood pool.
 use super::{
     active_target, checked_discovery, coins, invalid, issue_from_history, proposals, store_pool,
 };
@@ -55,6 +56,131 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
             )
         })
     }
+
+    /// Shields the account's spendable PQ transparent coins into its internal Ironwood address, at
+    /// the supplied indexed tip. Signed payments keep their reservations through the rewind
+    /// window after expiry. The coins are spent whole, so the payment has no change.
+    ///
+    /// One payment takes at most [`MAX_SHIELDED_COINS`] coins, largest first, choosing
+    /// the count that shields the most value after fees. Call again once a shielding is
+    /// sent to move the rest.
+    #[cfg(feature = "orchard")]
+    pub fn propose_pq_transparent_shielding(
+        &mut self,
+        account: AccountUuid,
+        indexed_tip: &BlockId,
+        rule: &FeeRule,
+    ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
+        use zcash_client_backend::data_api::Account as _;
+        self.transactionally(|db| {
+            let conn = db.conn.0;
+            let target = active_target(conn, db.params)?;
+            let id = wallet::get_account_ref(conn, account)?.0;
+            let fvk = wallet::get_account(conn, db.params, account)?
+                .and_then(|account| account.ufvk().and_then(|ufvk| ufvk.orchard().cloned()))
+                .ok_or_else(|| invalid("the account has no Orchard-protocol viewing key"))?;
+            let recipient = Destination::Ironwood {
+                network: db.params.network_type(),
+                address: fvk.address_at(0u32, orchard::keys::Scope::Internal),
+                ovk: Some(fvk.to_ovk(orchard::keys::Scope::Internal)),
+            };
+            checked_discovery(conn, id, db.params, target, indexed_tip)?;
+            proposals::release_expired(conn, target)?;
+            let mut coins = spendable_coins(conn, db.params, id, target)?;
+            if coins.is_empty() {
+                return Err(invalid("no spendable PQ transparent coins to shield"));
+            }
+            coins.truncate(MAX_SHIELDED_COINS);
+            let quote = |coins: &[SelectedCoin]| {
+                payment::propose(
+                    db.params,
+                    target,
+                    coins,
+                    &recipient,
+                    PaymentAmount::Max,
+                    None,
+                    rule,
+                )
+            };
+            // ZIP 317 rounds the total input size. Removing one coin can lower the
+            // proceeds even when removing two raises them, so compare every count.
+            let mut best: Option<QuotedPayment> = None;
+            while !coins.is_empty() {
+                match quote(&coins) {
+                    Ok(next) => {
+                        if best
+                            .as_ref()
+                            .is_none_or(|best| next.recipient_value > best.recipient_value)
+                        {
+                            best = Some(next);
+                        }
+                    }
+                    Err(PaymentError::InsufficientFunds) => {}
+                    Err(error) => {
+                        return Err(invalid(format!("PQ transparent shielding: {error:?}")));
+                    }
+                }
+                coins.pop();
+            }
+            let quote = best.ok_or_else(|| {
+                invalid("no PQ transparent coins hold more than their fee to shield")
+            })?;
+            let proposal = proposals::reserve(
+                conn,
+                db.params,
+                id,
+                target,
+                &quote.pczt,
+                &quote.pczt.serialize(),
+            )?;
+            Ok((proposal, quote))
+        })
+    }
+}
+
+/// The most coins one shielding spends. Each PQ transparent input carries a large signature, so
+/// this keeps a shielding well inside a block and within what a hardware signer handles
+/// in one session.
+#[cfg(feature = "orchard")]
+pub const MAX_SHIELDED_COINS: usize = 20;
+
+/// The signing-key origin of the account's PQ transparent key at an index.
+fn key_origin(conn: &Connection, id: i64) -> Result<impl Fn(u32) -> KeyOrigin, SqliteClientError> {
+    let (fingerprint, account): ([u8; 32], u32) = conn.query_row(
+        "SELECT hd_seed_fingerprint, hd_account_index FROM accounts WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let policy = PqKeyPolicy::first_slice();
+    Ok(move |index| {
+        KeyOrigin::new(
+            fingerprint,
+            account,
+            index,
+            policy.profile.code(),
+            policy.derivation_version,
+        )
+    })
+}
+
+/// Every spendable PQ transparent coin of the account, largest first: confirmed, mature
+/// receipts that no payment spent or holds, checked against their funding transactions.
+fn spendable_coins<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    id: i64,
+    target: BlockHeight,
+) -> Result<Vec<SelectedCoin>, SqliteClientError> {
+    let origin = key_origin(conn, id)?;
+    Ok(coins::load_spendable_coins(conn, params, id, target)?
+        .into_iter()
+        .map(|spendable| SelectedCoin::PqTransparent {
+            outpoint: spendable.outpoint,
+            public_key: spendable.key.public_key,
+            coin: spendable.output,
+            origin: origin(spendable.key.origin.index.index()),
+        })
+        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -71,23 +197,9 @@ fn select_and_reserve<P: Parameters + Clone>(
     rule: &FeeRule,
 ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
     let mut pool = checked_discovery(conn, id, params, target, indexed_tip)?;
-    let (fingerprint, account): ([u8; 32], u32) = conn.query_row(
-        "SELECT hd_seed_fingerprint, hd_account_index FROM accounts WHERE id = ?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let policy = PqKeyPolicy::first_slice();
-    let origin = |index| {
-        KeyOrigin::new(
-            fingerprint,
-            account,
-            index,
-            policy.profile.code(),
-            policy.derivation_version,
-        )
-    };
+    let origin = key_origin(conn, id)?;
     proposals::release_expired(conn, target)?;
-    let coins = coins::load_spendable_coins(conn, params, id, target)?;
+    let coins = spendable_coins(conn, params, id, target)?;
     // Change takes only a fresh index, so no issued index is offered again here.
     let change = match issue_from_history(conn, id, &mut pool)? {
         Ok(PqIssue::Fresh(index)) => {
@@ -139,16 +251,10 @@ fn select_and_reserve<P: Parameters + Clone>(
     let legacy_count = inputs.len();
     let try_combinations = change.is_none() && matches!(amount, PaymentAmount::Exact(_));
     let mut candidates = Vec::new();
-    for spendable in coins {
+    for coin in coins {
         if best.is_some() && matches!(amount, PaymentAmount::Exact(_)) {
             break;
         }
-        let coin = SelectedCoin::PqTransparent {
-            outpoint: spendable.outpoint,
-            public_key: spendable.key.public_key,
-            coin: spendable.output,
-            origin: origin(spendable.key.origin.index.index()),
-        };
         if try_combinations {
             candidates.push(coin.clone());
         }
