@@ -32,6 +32,11 @@ and this library adheres to Rust's notion of
 - Serialized proposals accept a requested transaction version of 7.
 - `pq_transparent::payment::Destination::Ironwood`: a PQ transparent payment can pay an
   Ironwood address, so a wallet can shield its post-quantum coins.
+- `pq_transparent::payment::SelectedCoin::Ironwood` and `Change::Ironwood`: a payment can
+  spend Ironwood notes, with its change going back to the wallet's internal Ironwood
+  address. `propose` refuses a payment that spends notes and transparent coins together
+  (`PaymentError::MixedInputs`), and one that spends notes without Ironwood change
+  (`PaymentError::IronwoodChangeRequired`).
 
 ## [0.2.0-alpha.1] - 2026-12-05
 

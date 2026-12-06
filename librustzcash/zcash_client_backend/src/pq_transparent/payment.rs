@@ -21,7 +21,11 @@ use zcash_protocol::{
 
 use super::{PqTransparentReceiver, check_activation};
 
-/// A wallet-selected outpoint together with its spent coin and expected signing key.
+/// A wallet-selected input: a transparent coin with its expected signing key, or an
+/// Ironwood note with its path to the anchor and the viewing key that spends it.
+// An Ironwood note carries its Merkle path. A payment selects a few coins, so their size
+// does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub enum SelectedCoin {
     Legacy {
@@ -35,17 +39,46 @@ pub enum SelectedCoin {
         public_key: [u8; 40],
         origin: KeyOrigin,
     },
+    /// A wallet Ironwood note with its Merkle path. Every note of one payment must have a
+    /// path to the same anchor.
+    Ironwood {
+        note: orchard::Note,
+        path: orchard::tree::MerklePath,
+        fvk: orchard::keys::FullViewingKey,
+    },
 }
 impl SelectedCoin {
-    fn value(&self) -> Zatoshis {
+    fn value(&self) -> Option<Zatoshis> {
         match self {
-            Self::Legacy { coin, .. } => coin.value(),
-            Self::PqTransparent { coin, .. } => coin.value(),
+            Self::Legacy { coin, .. } => Some(coin.value()),
+            Self::PqTransparent { coin, .. } => Some(coin.value()),
+            Self::Ironwood { note, .. } => Zatoshis::from_u64(note.value().inner()).ok(),
         }
     }
-    fn outpoint(&self) -> &OutPoint {
+
+    /// The anchor this input's note is spent at, for an Ironwood note.
+    fn ironwood_anchor(&self) -> Option<orchard::Anchor> {
         match self {
-            Self::Legacy { outpoint, .. } | Self::PqTransparent { outpoint, .. } => outpoint,
+            Self::Ironwood { note, path, .. } => Some(path.root(note.commitment().into())),
+            _ => None,
+        }
+    }
+}
+
+/// Identifies an input so a payment cannot spend it twice.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum InputId<'a> {
+    Outpoint(&'a OutPoint),
+    Nullifier([u8; 32]),
+}
+
+impl SelectedCoin {
+    fn id(&self) -> InputId<'_> {
+        match self {
+            Self::Legacy { outpoint, .. } | Self::PqTransparent { outpoint, .. } => {
+                InputId::Outpoint(outpoint)
+            }
+            Self::Ironwood { note, fvk, .. } => InputId::Nullifier(note.nullifier(fvk).to_bytes()),
         }
     }
 }
@@ -78,6 +111,13 @@ pub enum Change {
         receiver: PqTransparentReceiver,
         origin: KeyOrigin,
     },
+    /// The wallet's internal Ironwood address, required whenever the payment spends an
+    /// Ironwood note.
+    Ironwood {
+        network: NetworkType,
+        address: orchard::Address,
+        ovk: Option<orchard::keys::OutgoingViewingKey>,
+    },
 }
 
 impl Change {
@@ -88,6 +128,15 @@ impl Change {
                 address: *address,
             },
             Self::PqTransparent { receiver, .. } => Destination::PqTransparent(*receiver),
+            Self::Ironwood {
+                network,
+                address,
+                ovk,
+            } => Destination::Ironwood {
+                network: *network,
+                address: *address,
+                ovk: ovk.clone(),
+            },
         }
     }
 }
@@ -111,6 +160,9 @@ pub struct QuotedPayment {
 pub enum PaymentError {
     Inactive,
     DuplicateInput,
+    /// The inputs combine Ironwood notes with transparent coins. A payment spends one kind
+    /// or the other: notes, or PQ transparent and legacy coins.
+    MixedInputs,
     InvalidAmount,
     InvalidInput,
     InvalidOutput,
@@ -118,6 +170,7 @@ pub enum PaymentError {
     UnsupportedAddressExpiry,
     InsufficientFunds,
     PqTransparentChangeRequired,
+    IronwoodChangeRequired,
     Build,
     Envelope(pczt::v3::Error),
 }
@@ -201,7 +254,9 @@ impl Destination {
 }
 
 /// Uses the configured marginal fee, the selected spent coins, and the encoded sizes of the
-/// final outputs. A PQ transparent spend that needs change must supply its fresh wallet receiver.
+/// final outputs. Change goes to the wallet's internal Ironwood address when the payment
+/// spends Ironwood notes, and otherwise to a fresh PQ transparent receiver when it spends a
+/// PQ transparent coin. A payment never spends notes and transparent coins together.
 pub fn propose<P: Parameters + Clone>(
     params: &P,
 
@@ -218,19 +273,39 @@ pub fn propose<P: Parameters + Clone>(
     {
         return Err(PaymentError::InvalidOutput);
     }
-    let mut points = BTreeSet::new();
-    if inputs.iter().any(|c| !points.insert(c.outpoint())) {
+    let mut ids = BTreeSet::new();
+    if inputs.iter().any(|c| !ids.insert(c.id())) {
         return Err(PaymentError::DuplicateInput);
+    }
+    let spends_notes = inputs
+        .iter()
+        .any(|c| matches!(c, SelectedCoin::Ironwood { .. }));
+    if spends_notes
+        && inputs
+            .iter()
+            .any(|c| !matches!(c, SelectedCoin::Ironwood { .. }))
+    {
+        return Err(PaymentError::MixedInputs);
     }
     let available = inputs
         .iter()
         .map(SelectedCoin::value)
-        .sum::<Option<Zatoshis>>()
+        .collect::<Option<Vec<_>>>()
+        .and_then(|values| values.into_iter().sum::<Option<Zatoshis>>())
         .ok_or(PaymentError::InvalidAmount)?;
-    // A payment into Ironwood spends no Ironwood note, so its bundle is anchored at the
-    // empty tree.
-    let ironwood_anchor =
-        matches!(recipient, Destination::Ironwood { .. }).then(orchard::Anchor::empty_tree);
+    // Ironwood notes are spent at their common anchor. A payment that only pays into
+    // Ironwood spends no note, so its bundle is anchored at the empty tree.
+    let mut anchors = inputs.iter().filter_map(SelectedCoin::ironwood_anchor);
+    let ironwood_anchor = match anchors.next() {
+        Some(anchor) if anchors.all(|other| other == anchor) => Some(anchor),
+        Some(_) => return Err(PaymentError::InvalidInput),
+        None => (matches!(recipient, Destination::Ironwood { .. })
+            || matches!(change, Some(Change::Ironwood { .. })))
+        .then(orchard::Anchor::empty_tree),
+    };
+    let spends_pq_transparent = inputs
+        .iter()
+        .any(|c| matches!(c, SelectedCoin::PqTransparent { .. }));
     let build = |value, remainder: Option<(&Change, Zatoshis)>| {
         let mut b = Builder::new(
             params.clone(),
@@ -264,6 +339,9 @@ pub fn propose<P: Parameters + Clone>(
                         *coin,
                     )
                     .map_err(|_| PaymentError::InvalidInput)?,
+                SelectedCoin::Ironwood { note, path, fvk } => b
+                    .add_ironwood_spend::<Infallible>(fvk.clone(), *note, path.clone())
+                    .map_err(|_| PaymentError::InvalidInput)?,
             }
         }
         recipient.add(&mut b, value)?;
@@ -288,11 +366,10 @@ pub fn propose<P: Parameters + Clone>(
         (base_fee, None)
     } else {
         let to = change.ok_or(PaymentError::ChangeUnavailable)?;
-        if inputs
-            .iter()
-            .any(|c| matches!(c, SelectedCoin::PqTransparent { .. }))
-            && !matches!(to, Change::PqTransparent { .. })
-        {
+        if spends_notes && !matches!(to, Change::Ironwood { .. }) {
+            return Err(PaymentError::IronwoodChangeRequired);
+        }
+        if spends_pq_transparent && !matches!(to, Change::PqTransparent { .. }) {
             return Err(PaymentError::PqTransparentChangeRequired);
         }
         let fee = build(value, Some((to, one)))?
@@ -509,5 +586,99 @@ mod tests {
         assert_eq!(section.inputs()[0].key_origin(), Some(&origin(3)));
         assert_eq!(section.outputs()[0].key_origin(), None);
         assert_eq!(section.outputs()[1].key_origin(), Some(&origin(4)));
+    }
+
+    /// An Ironwood note of a fixed test key, with a placeholder path. Mixing is refused
+    /// before the note or its path is used.
+    fn ironwood_coin() -> SelectedCoin {
+        use orchard::{
+            keys::{FullViewingKey, Scope, SpendingKey},
+            note::{NoteVersion, RandomSeed, Rho},
+            tree::{MerkleHashOrchard, MerklePath},
+            value::NoteValue,
+        };
+        let fvk = FullViewingKey::from(&SpendingKey::from_bytes([7; 32]).unwrap());
+        let rho = Rho::from_bytes(&[0; 32]).unwrap();
+        let rseed = (0u8..)
+            .find_map(|n| Option::from(RandomSeed::from_bytes([n; 32], &rho)))
+            .unwrap();
+        let note = orchard::Note::from_parts(
+            fvk.address_at(0u32, Scope::External),
+            NoteValue::from_raw(1_000_000),
+            rho,
+            rseed,
+            NoteVersion::V3,
+        )
+        .unwrap();
+        let leaf = MerkleHashOrchard::from_bytes(&[0; 32]).unwrap();
+        SelectedCoin::Ironwood {
+            note,
+            path: MerklePath::from_parts(0, [leaf; 32]),
+            fvk,
+        }
+    }
+
+    #[test]
+    fn a_payment_never_spends_notes_and_transparent_coins_together() {
+        let first = Some(1.into());
+        let net = LocalNetwork {
+            overwinter: first,
+            sapling: first,
+            blossom: first,
+            heartwood: first,
+            canopy: first,
+            nu5: first,
+            nu6: first,
+            nu6_1: first,
+            nu6_2: first,
+            nu6_3: first,
+            nu7: first,
+            nu8: first,
+        };
+        let value = Zatoshis::const_from_u64(4_000_000);
+        let public_key = [7; 40];
+        let pq = SelectedCoin::PqTransparent {
+            outpoint: OutPoint::new([1; 32], 0),
+            coin: PqTxOut::new(
+                value,
+                ParameterSet::Bonsai,
+                transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap(),
+            ),
+            public_key,
+            origin: KeyOrigin::new([1; 32], 2, 3, 0, 1),
+        };
+        let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+        let public_key = secp256k1::PublicKey::from_secret_key(&key);
+        let legacy = SelectedCoin::Legacy {
+            outpoint: OutPoint::new([2; 32], 0),
+            coin: TxOut::new(
+                value,
+                TransparentAddress::from_pubkey(&public_key).script().into(),
+            ),
+            public_key,
+        };
+        let recipient = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+            net.network_type(),
+            PqScheme::Bonsai,
+            [9; 32],
+        ));
+        for mixed in [
+            vec![ironwood_coin(), pq.clone()],
+            vec![legacy.clone(), ironwood_coin()],
+            vec![pq, ironwood_coin(), legacy],
+        ] {
+            assert!(matches!(
+                propose(
+                    &net,
+                    2.into(),
+                    &mixed,
+                    &recipient,
+                    PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+                    None,
+                    &FeeRule::standard(),
+                ),
+                Err(PaymentError::MixedInputs)
+            ));
+        }
     }
 }
