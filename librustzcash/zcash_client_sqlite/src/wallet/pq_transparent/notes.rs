@@ -1,10 +1,8 @@
 //! Pay a post-quantum address from the account's Ironwood notes.
 //!
 //! The notes a payment spends are held with the wallet's ordinary note locks, owned by the
-//! payment, so ordinary selection and other PQ transparent payments leave them alone. The locks
-//! end when the payment is cancelled, when it expires, or when it is handed off for
-//! broadcast: the wallet then records the notes as spent by the signed transaction, and
-//! that record keeps them out of selection until the transaction is mined or expires.
+//! payment. Unsigned reservations end on cancellation or expiry. Signed reservations
+//! survive broadcast and the rewind window after expiry.
 
 use orchard::keys::{FullViewingKey, Scope};
 use rusqlite::{Connection, Transaction as SqlTransaction, named_params};
@@ -42,8 +40,8 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
     /// address. Send-max spends the largest notes that fit in one payment. An exact
     /// amount that needs more notes fails without reserving any of them.
     ///
-    /// The notes are locked to this payment until it is cancelled, expires, or is handed
-    /// off for broadcast, so no other payment selects them meanwhile. The returned
+    /// The notes are locked to this payment until cancellation or expiry. Signing extends
+    /// the lock through the rewind window after expiry. The returned
     /// proving request contains the full viewing key. Share it only with a trusted prover.
     /// Notes received at a one-time address are left for the ordinary wallet, which holds their keys.
     pub fn propose_ironwood_payment(
@@ -246,6 +244,7 @@ pub(super) fn check_ironwood_spends<P: Parameters>(
     proposal: &pczt::v3::Pczt,
     id: Uuid,
     account: i64,
+    session: &wallet::transparent_ledger::session::SessionState,
     record: bool,
 ) -> Result<(), SqliteClientError> {
     let bundle = tx
@@ -267,17 +266,12 @@ pub(super) fn check_ironwood_spends<P: Parameters>(
     ))?;
     let txid = tx.txid();
     // A rewind can unmine the receipt or let another proposal acquire the note.
-    // After handoff only our own recorded spend can stand in for the released lock.
     let mut held = conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM ironwood_received_notes n
          JOIN transactions funding ON funding.id_tx = n.transaction_id
          WHERE n.nf = :nf AND n.account_id = :account AND funding.mined_height < :target_height
            AND n.commitment_tree_position IS NOT NULL
-           AND ((n.lock_owner = :owner AND n.lock_expiry_height >= :target_height)
-             OR (n.lock_owner IS NULL AND EXISTS (
-                 SELECT 1 FROM ironwood_received_note_spends spends
-                 JOIN transactions sent ON sent.id_tx = spends.transaction_id
-                 WHERE spends.ironwood_received_note_id = n.id AND sent.txid = :txid))))",
+           AND n.lock_owner = :owner AND n.lock_expiry_height >= :target_height)",
     )?;
     for nf in &funded {
         let taken: bool = spent_elsewhere.query_row(
@@ -294,7 +288,7 @@ pub(super) fn check_ironwood_spends<P: Parameters>(
         let ours: bool = held.query_row(
             named_params![
                 ":nf": nf.to_bytes(), ":account": account, ":target_height": u32::from(target),
-                ":owner": owner.as_bytes(), ":txid": txid.as_ref(),
+                ":owner": owner.as_bytes(),
             ],
             |row| row.get(0),
         )?;
@@ -355,7 +349,31 @@ pub(super) fn check_ironwood_spends<P: Parameters>(
         for nf in &funded {
             wallet::orchard::mark_ironwood_note_spent(conn, tx_ref, nf)?;
         }
-        proposals::release_notes(conn, owner)?;
+        // Include unmined change in the balance as soon as the spend is recorded.
+        let sender = wallet::get_account_internal(conn, params, crate::AccountRef(account))?
+            .ok_or_else(|| invalid("missing Ironwood sender"))?;
+        let key = sender
+            .ufvk()
+            .ok_or_else(|| invalid("missing Ironwood viewing key"))?;
+        let decrypted = zcash_client_backend::decrypt_transaction(
+            params,
+            None,
+            Some(target - 1),
+            tx,
+            &std::collections::HashMap::from([(sender.id(), key.clone())]),
+        );
+        for output in decrypted.ironwood_outputs() {
+            wallet::orchard::put_received_note(
+                conn,
+                session,
+                params,
+                zcash_protocol::ShieldedPool::Ironwood,
+                output,
+                tx_ref,
+                Some(target),
+                None,
+            )?;
+        }
     }
     Ok(())
 }
