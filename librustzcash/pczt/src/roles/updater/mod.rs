@@ -230,9 +230,8 @@ fn ensure_no_orchard_proof_for_witness(
 
 #[cfg(any(feature = "sapling", feature = "orchard"))]
 fn ensure_anchor_update_supported(global: &Global) -> Result<(), AnchorUpdateError> {
-    // Only v6 shielded signatures leave the anchors out of what they sign. Earlier formats
-    // commit to them, and the v7 (ZIP 248) PCZT does not carry shielded bundles yet, so both
-    // are refused rather than assumed to behave like v6.
+    // This updater handles shielded anchor updates for v6, whose shielded signatures
+    // omit anchors. The separate v3 PCZT type for v7 payments cannot enter this updater.
     if global.tx_version != V6_TX_VERSION || global.version_group_id != V6_VERSION_GROUP_ID {
         return Err(AnchorUpdateError::UnsupportedTransactionFormat);
     }
