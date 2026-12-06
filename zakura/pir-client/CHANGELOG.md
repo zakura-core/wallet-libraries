@@ -4,9 +4,10 @@
 
 ### Added
 
-- `StatusError::UnsupportedTransaction`: the lightwalletd status source got a
-  well-formed v7 transaction with bundles this wallet cannot interpret, which
-  was previously reported as `Malformed`.
+- The lightwalletd status source returns `StatusError::UnsupportedTransaction`
+  for unsupported v7 bundles when the reply matches the requested transaction ID.
+  It returns `UnverifiedTransactionId` when the reply lacks the digest needed to
+  identify the transaction, and `Malformed` for an ID mismatch or invalid height.
 
 ## [0.2.0-alpha.1] - 2026-12-05
 

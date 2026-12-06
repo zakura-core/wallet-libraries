@@ -142,19 +142,25 @@ fn decode_response(
 
 /// The payload must be exactly one transaction with the requested txid.
 fn decode(txid: TxId, raw: RawTransaction) -> Result<StatusObservation, StatusError> {
-    let transaction = read_transaction(&raw.data, BranchId::Sapling).map_err(|e| match e {
-        TransactionReadError::UnsupportedBundles(_) => StatusError::UnsupportedTransaction,
-        TransactionReadError::Malformed => StatusError::Malformed,
-    })?;
-    if transaction.txid() != txid {
-        return Err(StatusError::Malformed);
-    }
-    Ok(match raw.height {
+    let observation = match raw.height {
         0 => StatusObservation::Mempool,
         u64::MAX => StatusObservation::Forked,
         1..=0xffff_ffff => StatusObservation::Mined(BlockHeight::from_u32(raw.height as u32)),
         _ => return Err(StatusError::Malformed),
-    })
+    };
+    match read_transaction(&raw.data, BranchId::Sapling) {
+        Ok(transaction) if transaction.txid() == txid => Ok(observation),
+        Err(TransactionReadError::UnsupportedBundles { txid: Some(id), .. }) if id == txid => {
+            Err(StatusError::UnsupportedTransaction)
+        }
+        Err(TransactionReadError::UnsupportedBundles { txid: None, .. }) => {
+            Err(StatusError::UnverifiedTransactionId)
+        }
+        Ok(_)
+        | Err(TransactionReadError::UnsupportedBundles { .. } | TransactionReadError::Malformed) => {
+            Err(StatusError::Malformed)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -219,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_v7_bundles_are_not_reported_as_malformed() {
+    fn opaque_effects_leave_the_requested_transaction_id_unverified() {
         use core::num::NonZeroI64;
         use zcash_primitives::transaction::v7::{
             BundleData, BundleId, BundleType, BundleVariant, Envelope, Header, ValuePoolDelta,
@@ -243,10 +249,41 @@ mod tests {
         .unwrap();
         let mut data = Vec::new();
         envelope.write(&mut data).unwrap();
+        let mut reply = RawTransaction { data, height: 42 };
         assert_eq!(
-            decode(txid_other(), RawTransaction { data, height: 42 }),
+            decode(txid_other(), reply.clone()),
+            Err(StatusError::UnverifiedTransactionId)
+        );
+        reply.height = u64::from(u32::MAX) + 1;
+        assert_eq!(decode(txid_other(), reply), Err(StatusError::Malformed));
+    }
+
+    #[test]
+    fn unsupported_delta_requires_the_requested_transaction_id() {
+        use zcash_primitives::transaction::v7::{BundleId, Envelope, Header, ValuePoolDelta};
+
+        let envelope = Envelope::new(
+            Header {
+                consensus_branch_id: BranchId::Nu8.into(),
+                expiry_height: 0,
+            },
+            vec![ValuePoolDelta {
+                bundle: BundleId::NSM,
+                value: (-1).try_into().unwrap(),
+            }],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let expected_id = envelope.txid(|_| None).unwrap();
+        let mut data = Vec::new();
+        envelope.write(&mut data).unwrap();
+        let reply = RawTransaction { data, height: 42 };
+        assert_eq!(
+            decode(expected_id, reply.clone()),
             Err(StatusError::UnsupportedTransaction)
         );
+        assert_eq!(decode(txid_other(), reply), Err(StatusError::Malformed));
     }
 
     fn txid_other() -> TxId {

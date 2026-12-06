@@ -28,9 +28,10 @@ and this library adheres to Rust's notion of
 
 ### Changed
 
-- `roles::updater::Updater` sets anchors on NU8 PCZTs, which use the v6 format
-  without post-quantum parts. Anchor updates on any format other than v6,
-  including v3 PCZTs, return `AnchorUpdateError::UnsupportedTransactionFormat`.
+- `roles::updater::Updater` accepts NU8 when setting anchors on a v6 transaction.
+  Other transaction formats passed to this updater return
+  `AnchorUpdateError::UnsupportedTransactionFormat`. This updater does not accept
+  the separate v3 PCZT type, including v3 payments with an Ironwood bundle.
 
 ## [0.2.0-alpha.1] - 2026-12-05
 
