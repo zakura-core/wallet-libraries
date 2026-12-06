@@ -253,6 +253,47 @@ fn a_held_coin_is_no_longer_listed_as_locked_once_its_spend_is_recorded() {
 }
 
 #[test]
+fn a_lock_left_on_a_coin_that_is_already_spent_is_not_listed() {
+    use zcash_client_backend::{data_api::OutputLockStore, wallet::OutputRef};
+    use zcash_protocol::PoolType;
+    let (mut st, _, outpoint) = funded_wallet();
+    let account = st.test_account().unwrap().id();
+    let output = OutputRef::new(*outpoint.txid(), PoolType::TRANSPARENT, outpoint.n());
+    // Another account's signed payment spent this coin and was mined.
+    let network = *st.network();
+    let height = st.wallet().chain_height().unwrap();
+    let payment = transaction(vec![outpoint.clone()], 0);
+    decrypt_and_store_transaction(&network, st.wallet_mut(), &payment, height).unwrap();
+    // That account was then deleted, which left the payment's hold on the coin as a lock.
+    let until = u32::from(target(&st)) + 1_000;
+    let owner = crate::wallet::pq_transparent::proposals::lock_owner(uuid::Uuid::new_v4());
+    assert_eq!(
+        conn(&st)
+            .execute(
+                "UPDATE transparent_received_outputs
+                 SET lock_expiry_height = ?1, lock_owner = ?2
+                 WHERE output_index = ?3
+                   AND transaction_id = (SELECT id_tx FROM transactions WHERE txid = ?4)",
+                rusqlite::params![
+                    until,
+                    owner.as_bytes(),
+                    outpoint.n(),
+                    outpoint.txid().as_ref()
+                ],
+            )
+            .unwrap(),
+        1
+    );
+    assert!(
+        !st.wallet()
+            .db()
+            .get_locked_outputs(account)
+            .unwrap()
+            .contains(&output)
+    );
+}
+
+#[test]
 fn a_mined_pq_transparent_payment_leaves_its_legacy_input_spent_after_the_hold_ends() {
     use transparent::pq::ParameterSet;
     use transparent::{

@@ -177,6 +177,10 @@ fn release_payment_note_locks(conn: &Connection, held_by: HeldBy) -> rusqlite::R
 /// keys, its keys and its key pool. A transaction that also pays a remaining account stays,
 /// since that account stored its own copy.
 ///
+/// A coin reservation whose saved payment is gone is deleted too. An earlier build could
+/// leave one when it cancelled or expired a payment without foreign keys enforced. Nothing
+/// counts such a coin as held, yet no new payment could reserve it.
+///
 /// Account deletion keeps a signed payment's hold on another account's legacy coin as an
 /// ordinary lock. This does not: saved payments exist only in databases that unpublished
 /// builds wrote, and a hold lost here ends at worst in a conflicting spend.
@@ -191,6 +195,8 @@ const DELETE_ROWS_OF_DELETED_ACCOUNTS: &str = "
         WHERE account_id NOT IN (SELECT id FROM accounts)
     );
     DELETE FROM pq_transparent_proposals WHERE account_id NOT IN (SELECT id FROM accounts);
+    DELETE FROM transparent_outpoint_reservations
+        WHERE proposal_id NOT IN (SELECT id FROM pq_transparent_proposals);
     DELETE FROM pq_transparent_receipts WHERE account_id NOT IN (SELECT id FROM accounts);
     DELETE FROM pq_transparent_transactions WHERE account_id NOT IN (SELECT id FROM accounts);
     DELETE FROM pq_transparent_keys WHERE account_id NOT IN (SELECT id FROM accounts);
@@ -1282,6 +1288,44 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap()
+    }
+
+    #[test]
+    fn a_reservation_whose_payment_is_gone_is_deleted() {
+        let file = NamedTempFile::new().unwrap();
+        let (mut db, accounts) = wallet_at(&file, &[pq_transparent_payments::MIGRATION_ID], &[1]);
+        let saved = uuid::Uuid::new_v4();
+        db.conn
+            .execute(
+                "INSERT INTO pq_transparent_proposals (id, account_id, expiry_height, envelope)
+                 VALUES (?1, ?2, 20, X'00')",
+                params![saved, accounts[0]],
+            )
+            .unwrap();
+        // The second reservation's payment was deleted without it.
+        db.conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        for (txid, payment) in [([1u8; 32], saved), ([2u8; 32], uuid::Uuid::new_v4())] {
+            db.conn
+                .execute(
+                    "INSERT INTO transparent_outpoint_reservations (txid, output_index, proposal_id)
+                     VALUES (?1, 0, ?2)",
+                    params![txid, payment],
+                )
+                .unwrap();
+        }
+        db.conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+
+        repair(&mut db);
+
+        let held: Vec<Vec<u8>> = db
+            .conn
+            .prepare("SELECT txid FROM transparent_outpoint_reservations")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(held, vec![vec![1u8; 32]]);
     }
 
     #[test]

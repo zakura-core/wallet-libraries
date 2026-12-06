@@ -513,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn storing_the_same_signed_reply_twice_issues_its_change_key_once() {
+    fn storing_the_same_signed_reply_twice_leaves_its_change_key_issued() {
         let mut wallet = Wallet::with_coins(&[4_000_000]);
         let (id, draft) = wallet.draft();
         let signed = wallet.sign(&draft);
@@ -626,8 +626,9 @@ mod tests {
         assert!(!wallet.db.cancel_pq_transparent_payment(id).unwrap());
         assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(2)));
 
-        // Once the signed payment expires, it no longer holds its change key, which stays
-        // issued because the payment may have reached the network.
+        // After the signed payment's expiry height its change key is still not handed out
+        // again: it was recorded as issued when the reply was stored, because the payment
+        // may have reached the network.
         let expiry = u32::from(draft.pczt.expiry_height());
         wallet.db.update_chain_tip((expiry + 1).into()).unwrap();
         wallet.discovered_at(expiry + 1);

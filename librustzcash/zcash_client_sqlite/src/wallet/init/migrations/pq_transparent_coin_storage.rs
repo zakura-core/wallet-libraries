@@ -45,7 +45,7 @@ impl RusqliteMigration for Migration {
                 raw BLOB NOT NULL
             );
             CREATE TABLE pq_transparent_receipts_new (
-                txid BLOB NOT NULL REFERENCES pq_transparent_transactions(txid),
+                txid BLOB NOT NULL CHECK(length(txid) = 32) REFERENCES pq_transparent_transactions(txid),
                 output_index INTEGER NOT NULL CHECK(output_index BETWEEN 0 AND 4294967295),
                 account_id INTEGER NOT NULL,
                 key_index INTEGER NOT NULL,
@@ -131,12 +131,19 @@ impl RusqliteMigration for Migration {
             DROP TABLE pq_transparent_stale_keys;
 
             DROP TABLE pq_transparent_receipts;
-            DROP TABLE pq_transparent_transactions;
-            PRAGMA legacy_alter_table = ON;
-            ALTER TABLE pq_transparent_transactions_new RENAME TO pq_transparent_transactions;
-            ALTER TABLE pq_transparent_receipts_new RENAME TO pq_transparent_receipts;
-            PRAGMA legacy_alter_table = OFF;
-            CREATE INDEX idx_pq_transparent_receipts_account_key
+            DROP TABLE pq_transparent_transactions;",
+        )?;
+        // A rollback does not undo this connection setting, so switch it back whether or
+        // not the renames succeed.
+        conn.execute_batch("PRAGMA legacy_alter_table = ON")?;
+        let renamed = conn.execute_batch(
+            "ALTER TABLE pq_transparent_transactions_new RENAME TO pq_transparent_transactions;
+            ALTER TABLE pq_transparent_receipts_new RENAME TO pq_transparent_receipts;",
+        );
+        conn.execute_batch("PRAGMA legacy_alter_table = OFF")?;
+        renamed?;
+        conn.execute_batch(
+            "CREATE INDEX idx_pq_transparent_receipts_account_key
                 ON pq_transparent_receipts (account_id, key_index, spent_by);",
         )?;
         Ok(())

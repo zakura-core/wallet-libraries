@@ -191,13 +191,18 @@ transaction's PQ parts.
 `pq_transparent_keys` shipped in zakura-client-sqlite 0.2.0-alpha.1. The migrations
 `pq_transparent_payments`, `pq_transparent_schema_repair` and
 `pq_transparent_coin_storage` are frozen once merged: a later schema change is a new
-migration. The repair migration resets the PQ tables of a wallet whose stored table shapes
-are not exactly the published ones, which only development builds from before
-publication created, including saved payments without the Ironwood anchor columns. A
-reset releases the Ironwood notes the reset payments locked, and keeps issued addresses
-with a PQ receiver, since the same seed derives the same key again and deleting them
-would delete the notes they received. It also makes accounts that never completed
-discovery complete it before issuing an address offline. The coin storage migration keeps one copy of each
+migration. The repair migration compares each stored table with what `pq_transparent_keys`
+and `pq_transparent_payments` create. Where the key, coin or transaction tables differ, it
+resets every PQ table; where only the saved payment tables differ, including saved payments
+without the Ironwood anchor columns, it resets only those. Only development builds wrote
+such tables. A reset releases the Ironwood notes the reset payments locked, and keeps
+issued addresses with a PQ receiver, since the same seed derives the same key again and
+deleting them would delete the notes they received. In tables it keeps, the repair deletes
+the PQ rows of accounts that no longer exist and coin reservations whose saved payment is
+gone. Unlike account deletion, it releases a deleted account's signed payment's hold on
+another account's legacy coin instead of keeping it as a lock, since saved payments exist
+only in databases that unpublished builds wrote. It also makes accounts that never
+completed discovery complete it before issuing an address offline. The coin storage migration keeps one copy of each
 funding transaction and carries existing coins over. Where stored copies disagreed, or a
 coin's funding transaction was never stored, it clears the affected keys' coverage, so the
 wallet asks for discovery again and that discovery rewrites them.
