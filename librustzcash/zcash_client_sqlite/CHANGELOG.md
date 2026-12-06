@@ -32,8 +32,7 @@ and this library adheres to Rust's notion of
   payment that moves an account's spendable PQ transparent coins into its own Ironwood
   pool, and reserves those coins like any other PQ transparent payment. One payment
   spends at most `wallet::pq_transparent::MAX_SHIELDED_COINS` coins, largest first, and
-"  chooses the count that shields the most value after fees.
-" . substr(  leaves out coins that cost more in fee than they hold.
+  chooses the count that shields the most value after fees.
   A payment that spends Ironwood notes and transparent coins together is refused.
 - `WalletDb::propose_ironwood_payment`, with the `orchard` feature: quotes a payment to a
   post-quantum address from the account's Ironwood notes, largest first, with change to
@@ -41,15 +40,7 @@ and this library adheres to Rust's notion of
   cancelled, expires, or is handed off for broadcast, which records them as spent.
   `reserve_pq_transparent_payment` refuses a request that spends Ironwood notes, since
   only the wallet's own selection can lock them.
-, index(  leaves out coins that cost more in fee than they hold.
-  A payment that spends Ironwood notes and transparent coins together is refused.
-- `WalletDb::propose_ironwood_payment`, with the `orchard` feature: quotes a payment to a
-  post-quantum address from the account's Ironwood notes, largest first, with change to
-  its internal Ironwood address. The notes stay locked to the payment until it is
-  cancelled, expires, or is handed off for broadcast, which records them as spent.
-  `reserve_pq_transparent_payment` refuses a request that spends Ironwood notes, since
-  only the wallet's own selection can lock them.
-, "  A payment"))
+
 ### Fixed
 - Cancelling or expiring a PQ transparent payment releases its inputs even on
   connections with SQLite foreign key enforcement disabled.
