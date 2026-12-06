@@ -27,10 +27,11 @@ use transparent::{
     pq::{ParameterSet, bonsai, single_key},
 };
 use zcash_primitives::transaction::{
-    Transaction,
+    Authorization, Authorized, Transaction,
     builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317,
-    v7::PqTxOut,
+    sighash::V7SignatureHashes,
+    v7::{PqTxOut, ShieldedBundleType},
 };
 use zcash_protocol::{local_consensus::LocalNetwork, memo::MemoBytes};
 
@@ -271,12 +272,29 @@ fn sign_pq(request: &mut Pczt, funding: &[Transaction]) {
         .unwrap();
 }
 
-/// Checks the extracted transaction's Ironwood bundle as a validator does: its proof,
-/// every spend authorization signature and the binding signature, against the digests
-/// that `request` committed to.
-fn assert_ironwood_verifies(request: &Pczt, tx: &Transaction) {
-    let bundle = tx.ironwood_bundle().expect("an Ironwood bundle");
-    let digests = request.ironwood_digests().unwrap().unwrap();
+/// Recompute the digests from the final transaction independently of the request.
+fn assert_ironwood_verifies(tx: &Transaction) {
+    struct Verified;
+    impl Authorization for Verified {
+        type TransparentAuth = transparent::bundle::EffectsOnly;
+        type SaplingAuth = <Authorized as Authorization>::SaplingAuth;
+        type OrchardAuth = <Authorized as Authorization>::OrchardAuth;
+    }
+    // These fixtures have no legacy inputs needing previous amounts or scripts.
+    let effects = tx.clone().into_data().map_bundles::<Verified>(
+        |legacy| {
+            assert!(legacy.is_none());
+            None
+        },
+        |sapling| sapling,
+        |bundle| bundle,
+        |pq| pq.map(|parts| parts.map_script_sigs(|_| ())),
+    );
+    let bundle = tx.ironwood_bundle().unwrap();
+    let digests = V7SignatureHashes::new(&effects)
+        .unwrap()
+        .shielded_sighashes(ShieldedBundleType::Ironwood)
+        .unwrap();
     let vk = VerifyingKey::build(bundle.bundle_version().circuit_version());
     let mut validator = BatchValidator::new(&vk);
     validator
@@ -316,7 +334,17 @@ fn round_trip(shape: Shape) -> Transaction {
     assert_eq!(request.fee().unwrap(), quoted);
     let tx = request.extract(&funding).unwrap();
 
-    assert_ironwood_verifies(&request, &tx);
+    assert_ironwood_verifies(&tx);
+    if shape.ironwood_output {
+        let ivk = FullViewingKey::from(&SpendingKey::from_bytes([0; 32]).unwrap())
+            .to_ivk(Scope::External);
+        let bundle = tx.ironwood_bundle().unwrap();
+        assert!((0..bundle.actions().len()).any(|i| {
+            bundle
+                .decrypt_output_with_key(i, &ivk)
+                .is_some_and(|(_, address, _)| address == ironwood_recipient())
+        }));
+    }
     let pq = tx.pq_parts();
     assert_eq!(pq.map_or(0, |pq| pq.inputs().len()), shape.pq_inputs);
     assert_eq!(
@@ -348,7 +376,7 @@ fn a_saved_quote_combines_with_its_signed_reply() {
             .finalize()
             .unwrap();
         let tx = request.extract(&funding).unwrap();
-        assert_ironwood_verifies(&request, &tx);
+        assert_ironwood_verifies(&tx);
     }
 }
 
@@ -407,7 +435,7 @@ fn split_signers_combine_their_halves() {
         .unwrap();
     let combined = combined.finalize().unwrap();
     let tx = combined.extract(&funding).unwrap();
-    assert_ironwood_verifies(&combined, &tx);
+    assert_ironwood_verifies(&tx);
 
     // A half with the same post-quantum part but a different Ironwood output, or that
     // moves a different amount through Ironwood, does not combine.
@@ -447,6 +475,58 @@ fn signers_review_ironwood_outputs_against_their_commitments() {
         inflated.ironwood_outputs(),
         Err(Error::InvalidIronwood)
     ));
+}
+
+#[test]
+fn review_rejects_corrupted_recipient_ciphertext() {
+    let (_, parts) = payment(MIXED);
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    let action = request
+        .ironwood
+        .as_mut()
+        .unwrap()
+        .actions
+        .iter_mut()
+        .find(|a| a.output.value == Some(IRONWOOD_PAYMENT))
+        .unwrap();
+    let ironwood_wire::EncCiphertext::Encrypted(bytes) = &mut action.output.enc_ciphertext else {
+        panic!("the builder supplies an encrypted note");
+    };
+    bytes[0] ^= 1;
+    let parsed = Pczt::parse(&request.serialize(), &network(), 12.into()).unwrap();
+    assert!(matches!(
+        parsed.ironwood_outputs(),
+        Err(Error::InvalidIronwood)
+    ));
+}
+
+#[test]
+fn combine_compares_reconstructed_commitments_in_both_orders() {
+    let (_, parts) = payment(MIXED);
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    let original = request.serialize();
+    let parse = |bytes: &[u8]| Pczt::parse(bytes, &network(), 12.into()).unwrap();
+    let action = &mut request.ironwood.as_mut().unwrap().actions[0];
+    action.output.cmx = None;
+    action.cv_net = None;
+    let compact = request.serialize();
+    parse(&compact).combine(parse(&original)).unwrap();
+    for change_note in [true, false] {
+        let mut other = parse(&original);
+        let actions = &mut other.ironwood.as_mut().unwrap().actions;
+        if change_note {
+            actions[0].output.cmx = actions[1].output.cmx;
+        } else {
+            actions[0].cv_net = actions[1].cv_net;
+        }
+        let changed = other.serialize();
+        for (a, b) in [(&compact, &changed), (&changed, &compact)] {
+            assert!(matches!(
+                parse(a).combine(parse(b)),
+                Err(Error::EffectsMismatch)
+            ));
+        }
+    }
 }
 
 #[test]
@@ -552,7 +632,7 @@ fn applies_an_external_signature_only_over_its_own_digest() {
         .unwrap();
     let request = request.finalize().unwrap();
     let tx = request.extract(&funding).unwrap();
-    assert_ironwood_verifies(&request, &tx);
+    assert_ironwood_verifies(&tx);
 }
 
 #[test]

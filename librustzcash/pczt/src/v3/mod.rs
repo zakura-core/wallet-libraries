@@ -18,7 +18,7 @@ use zcash_protocol::{
     value::{ZatBalance, Zatoshis},
 };
 
-#[cfg(all(test, feature = "orchard", feature = "prover"))]
+#[cfg(all(test, feature = "prover"))]
 mod ironwood_tests;
 mod pq;
 mod roles;
@@ -119,7 +119,7 @@ impl Pczt {
                 {
                     return Err(Error::UnsupportedBundle);
                 }
-                Some(ironwood_to_wire(bundle)?)
+                Some(ironwood_wire::Bundle::serialize_from(bundle))
             }
             None => None,
         };
@@ -173,7 +173,7 @@ impl Pczt {
         {
             return Err(Error::WrongNetwork);
         }
-        let result = Self {
+        let mut result = Self {
             network: params.network_type(),
             global: wire.global,
             legacy: wire
@@ -190,6 +190,13 @@ impl Pczt {
                 .transpose()
                 .map_err(|_| Error::InvalidIronwood)?,
         };
+        // Compare the commitments each half actually signs, even when a sender
+        // omitted a field that can be reconstructed from the note.
+        if let Some(bundle) = &mut result.ironwood {
+            bundle
+                .resolve_fields()
+                .map_err(|_| Error::InvalidIronwood)?;
+        }
         result.validate(target)?;
         Ok(result)
     }
@@ -283,13 +290,15 @@ impl Pczt {
     /// The Ironwood outputs that carry value, in action order, for a signer to review
     /// before it signs. Each recipient and value is checked against the output's note
     /// commitment and its action's value commitment, so a request cannot show one payment
-    /// and commit to another. Empty without an Ironwood bundle.
+    /// and commit to another. Nonzero outputs must also authenticate under the
+    /// recipient’s note encryption key. Empty without an Ironwood bundle.
     pub fn ironwood_outputs(&self) -> Result<Vec<IronwoodOutput>, Error> {
         let Some(bundle) = self.ironwood_parsed()? else {
             return Ok(Vec::new());
         };
         let mut outputs = Vec::new();
-        for action in bundle.actions() {
+        let wire = self.ironwood.as_ref().ok_or(Error::InvalidIronwood)?;
+        for (action, encoded) in bundle.actions().iter().zip(&wire.actions) {
             action.verify_cv_net().map_err(|_| Error::InvalidIronwood)?;
             let output = action.output();
             output
@@ -299,6 +308,13 @@ impl Pczt {
             if value == 0 {
                 continue;
             }
+            // A proof binds the note commitment but cannot tell the recipient
+            // whether the encrypted note will authenticate during scanning.
+            ironwood_wire::recover_memo_plaintext_from_ciphertext_and_action(
+                encoded,
+                orchard::note::NoteVersion::V3,
+            )
+            .ok_or(Error::InvalidIronwood)?;
             outputs.push(IronwoodOutput {
                 recipient: output.recipient().ok_or(Error::InvalidIronwood)?,
                 value: Zatoshis::from_u64(value).map_err(|_| Error::InvalidAmounts)?,
@@ -421,31 +437,13 @@ impl Pczt {
 
 /// Parses an Ironwood bundle from its wire form. The proof is made against the anchor and
 /// the extracted transaction carries it, so a non-empty bundle must carry one.
-#[cfg(feature = "orchard")]
 fn ironwood_from_wire(bundle: ironwood_wire::Bundle) -> Result<orchard::pczt::Bundle, Error> {
     bundle
-        .into_ironwood_parsed(crate::common::AnchorRequirement::Required)
+        .into_ironwood_parsed(crate::common::AnchorRequirement::for_pre_authorization(
+            V7_TX_VERSION,
+        ))
         .map(|parsed| parsed.bundle)
         .map_err(|_| Error::InvalidIronwood)
-}
-
-/// Without the `orchard` feature this crate cannot parse Orchard-protocol bundles, so a
-/// request that carries an Ironwood bundle is refused.
-#[cfg(not(feature = "orchard"))]
-fn ironwood_from_wire(_: ironwood_wire::Bundle) -> Result<orchard::pczt::Bundle, Error> {
-    Err(Error::UnsupportedBundle)
-}
-
-/// Converts a parsed Ironwood bundle to its wire form.
-#[cfg(feature = "orchard")]
-fn ironwood_to_wire(bundle: orchard::pczt::Bundle) -> Result<ironwood_wire::Bundle, Error> {
-    Ok(ironwood_wire::Bundle::serialize_from(bundle))
-}
-
-/// See the `not(feature = "orchard")` [`ironwood_from_wire`].
-#[cfg(not(feature = "orchard"))]
-fn ironwood_to_wire(_: orchard::pczt::Bundle) -> Result<ironwood_wire::Bundle, Error> {
-    Err(Error::UnsupportedBundle)
 }
 
 fn check_activation<P: Parameters>(params: &P, target: BlockHeight) -> Result<(), Error> {

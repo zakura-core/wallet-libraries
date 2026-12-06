@@ -20,7 +20,7 @@ use zcash_primitives::transaction::{
 };
 use zcash_protocol::{consensus::BranchId, value::ZatBalance};
 
-use super::{BonsaiSigningError, Error, Pczt, ironwood_to_wire, legacy, legacy_wire};
+use super::{BonsaiSigningError, Error, Pczt, ironwood_wire, legacy, legacy_wire};
 
 /// The effects of a transaction: what every signature commits to, without proofs or
 /// signatures.
@@ -94,7 +94,7 @@ impl Pczt {
     ) -> Result<T, Error> {
         let mut bundle = self.ironwood_parsed()?.ok_or(Error::InvalidIronwood)?;
         let result = act(&mut bundle)?;
-        self.ironwood = Some(ironwood_to_wire(bundle)?);
+        self.ironwood = Some(ironwood_wire::Bundle::serialize_from(bundle));
         Ok(result)
     }
 
@@ -129,6 +129,10 @@ impl Pczt {
 
     /// The digest that the spend authorization signature of the Ironwood action at
     /// `index` signs, for a signer that holds the key elsewhere.
+    ///
+    /// The external signer needs the action index and spend randomizer from the
+    /// transaction creator. It must check the randomized key against that action
+    /// and review the payment before signing.
     ///
     /// Every signature of a v7 transaction signs a digest of its own position (ZIP 248),
     /// so a v3 request offers no digest shared by all its shielded signatures.

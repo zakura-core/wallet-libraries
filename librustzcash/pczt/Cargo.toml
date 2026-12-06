@@ -75,7 +75,7 @@ zip32.workspace = true
 default = ["std", "v3", "zcash_primitives/backend-halo2"]
 ## Enables v7 signing of PQ transparent and Ironwood payments. With default features disabled, select an
 ## Orchard backend on the application's Common dependency (Halo2 or Sensei).
-v3 = ["transparent", "dep:orchard", "dep:rand", "dep:zcash_primitives"]
+v3 = ["transparent", "dep:orchard", "dep:zcash_note_encryption", "dep:rand", "dep:zcash_primitives"]
 std = []
 ## Enables functionality that requires Orchard protocol types.
 orchard = [
