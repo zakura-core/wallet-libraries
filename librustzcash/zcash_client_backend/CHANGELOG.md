@@ -39,10 +39,6 @@ and this library adheres to Rust's notion of
   (`PaymentError::IronwoodChangeRequired`).
 - `data_api::ScannedBlock::prev_hash` returns the parent hash that a scanned block states.
 
-### Changed
-- `data_api::ll::LowLevelWalletWrite::put_block_meta` takes the block's parent hash
-  (`prev_hash`) after `block_hash`. Implementers store it with the block.
-
 ## [0.2.0-alpha.1] - 2026-12-05
 
 ### Fixed

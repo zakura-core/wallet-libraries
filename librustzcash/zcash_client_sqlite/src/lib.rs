@@ -3463,6 +3463,10 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             .iter()
             .map(|block| (block.height(), block.block_hash()))
             .collect();
+        let parents: Vec<_> = blocks
+            .iter()
+            .map(|block| (block.height(), block.prev_hash()))
+            .collect();
         #[cfg(feature = "orchard")]
         let journal = wallet::one_time_ivk::journal::collect(&blocks);
         // A refund memo stored before its block, or mined again by a reorg's replacement
@@ -3482,6 +3486,7 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             anchor_retention.as_ref(),
         )
         .map_err(SqliteClientError::from)?;
+        wallet::put_block_parents(self.conn.0, &parents)?;
 
         wallet::transaction_reconfirmation::reconcile_scanned_blocks(
             self.conn.0,
@@ -4255,7 +4260,6 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
         &mut self,
         block_height: BlockHeight,
         block_hash: BlockHash,
-        prev_hash: BlockHash,
         block_time: u32,
         sapling_commitment_tree_size: u32,
         sapling_output_count: u32,
@@ -4268,7 +4272,6 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
             self.conn.borrow(),
             block_height,
             block_hash,
-            prev_hash,
             block_time,
             sapling_commitment_tree_size,
             sapling_output_count,

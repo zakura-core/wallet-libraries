@@ -5298,14 +5298,12 @@ pub(crate) fn get_account_ids(
     Ok(result)
 }
 
-/// Inserts information about a scanned block into the database, including the parent hash
-/// that the block states. PQ transparent settlement checks those links.
+/// Inserts information about a scanned block into the database.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn put_block(
     conn: &rusqlite::Transaction<'_>,
     block_height: BlockHeight,
     block_hash: BlockHash,
-    prev_hash: BlockHash,
     block_time: u32,
     sapling_commitment_tree_size: u32,
     sapling_output_count: u32,
@@ -5389,11 +5387,6 @@ pub(crate) fn put_block(
         ":ironwood_commitment_tree_size": ironwood_commitment_tree_size,
         ":ironwood_action_count": ironwood_action_count,
     ])?;
-    conn.prepare_cached(
-        "INSERT INTO block_parents (height, prev_hash) VALUES (?1, ?2)
-         ON CONFLICT (height) DO UPDATE SET prev_hash = excluded.prev_hash",
-    )?
-    .execute(params![u32::from(block_height), &prev_hash.0[..]])?;
 
     // If we now have a block corresponding to a received transparent output that had not been
     // scanned at the time the UTXO was discovered, update the associated transaction record to
@@ -5414,6 +5407,23 @@ pub(crate) fn put_block(
     stmt_update_transaction_block_reference
         .execute(named_params![":height": u32::from(block_height),])?;
 
+    Ok(())
+}
+
+/// Stores the parent hash that each scanned block states, keyed by the block's height. The
+/// scanner checks a range's first block against the stored block below it, but not the range's
+/// last block against a stored block above it. PQ transparent settlement checks every link.
+pub(crate) fn put_block_parents(
+    conn: &rusqlite::Transaction<'_>,
+    parents: &[(BlockHeight, BlockHash)],
+) -> Result<(), SqliteClientError> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO block_parents (height, prev_hash) VALUES (?1, ?2)
+         ON CONFLICT (height) DO UPDATE SET prev_hash = excluded.prev_hash",
+    )?;
+    for (height, prev_hash) in parents {
+        stmt.execute(params![u32::from(*height), &prev_hash.0[..]])?;
+    }
     Ok(())
 }
 
