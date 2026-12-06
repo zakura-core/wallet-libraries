@@ -1149,14 +1149,13 @@ mod tests {
     ) {
         let extsk = ExtendedSpendingKey::master(&[0x42; 32]);
         let dfvk = extsk.to_diversifiable_full_viewing_key();
-        let ufvk = UnifiedFullViewingKey::new(
-            #[cfg(feature = "transparent-inputs")]
-            None,
-            Some(dfvk.clone()),
-            #[cfg(feature = "orchard")]
-            None,
+        use zcash_address::unified::{Encoding, Fvk, Revision, Ufvk, Uitem};
+        let key = Ufvk::try_from_items(
+            Revision::R0,
+            vec![Uitem::Data(Fvk::Sapling(dfvk.to_bytes()))],
         )
         .unwrap();
+        let ufvk = UnifiedFullViewingKey::parse(&key).unwrap();
         (dfvk, ufvk)
     }
 

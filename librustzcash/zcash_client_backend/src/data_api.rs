@@ -4931,23 +4931,6 @@ mod tests {
         }
     }
 
-    fn unified_account_with(
-        transparent: Option<TransparentAddress>,
-        sapling: Option<sapling::PaymentAddress>,
-        #[cfg(feature = "orchard")] orchard: Option<orchard::Address>,
-    ) -> Address {
-        UnifiedAddress::from_receivers(
-            #[cfg(feature = "orchard")]
-            Some(orchard).flatten(),
-            Some(sapling).flatten(),
-            transparent,
-            None,
-            None,
-        )
-        .expect("test UA must be valid")
-        .into()
-    }
-
     #[test]
     fn find_account_for_transparent_address_returns_matching_account() {
         let wallet = MockWalletDb::from_account_addresses(
@@ -4979,43 +4962,33 @@ mod tests {
         let transparent = transparent_address_for_tag(1);
         let sapling_address = sapling_address_for_tag(11);
 
-        #[cfg(feature = "orchard")]
-        {
-            let wallet = MockWalletDb::from_account_addresses(
-                zcash_protocol::consensus::Network::MainNetwork,
-                [(
-                    1,
-                    vec![address_info_of(unified_account_with(
-                        Some(transparent),
-                        Some(sapling_address),
-                        None,
-                    ))],
+        use zcash_address::unified::{self, Encoding, Receiver, Revision, Uitem};
+        let t_receiver = match transparent {
+            TransparentAddress::PublicKeyHash(hash) => Receiver::P2pkh(hash),
+            TransparentAddress::ScriptHash(hash) => Receiver::P2sh(hash),
+        };
+        let ua = unified::Address::try_from_items(
+            Revision::R0,
+            vec![
+                Uitem::Data(t_receiver),
+                Uitem::Data(Receiver::Sapling(sapling_address.to_bytes())),
+            ],
+        )
+        .unwrap();
+        let wallet = MockWalletDb::from_account_addresses(
+            zcash_protocol::consensus::Network::MainNetwork,
+            [(
+                1,
+                vec![address_info_of(
+                    UnifiedAddress::try_from(ua).unwrap().into(),
                 )],
-            );
-            let result = wallet.find_account_for_address(
-                &zcash_protocol::consensus::Network::MainNetwork,
-                &Address::Transparent(transparent),
-            );
-            assert_eq!(result.unwrap(), Some(1));
-        }
-        #[cfg(not(feature = "orchard"))]
-        {
-            let wallet = MockWalletDb::from_account_addresses(
-                zcash_protocol::consensus::Network::MainNetwork,
-                [(
-                    1,
-                    vec![address_info_of(unified_account_with(
-                        Some(transparent),
-                        Some(sapling_address),
-                    ))],
-                )],
-            );
-            let result = wallet.find_account_for_address(
-                &zcash_protocol::consensus::Network::MainNetwork,
-                &Address::Transparent(transparent),
-            );
-            assert_eq!(result.unwrap(), Some(1));
-        }
+            )],
+        );
+        let result = wallet.find_account_for_address(
+            &zcash_protocol::consensus::Network::MainNetwork,
+            &Address::Transparent(transparent),
+        );
+        assert_eq!(result.unwrap(), Some(1));
     }
 
     #[test]
