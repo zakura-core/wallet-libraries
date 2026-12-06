@@ -1,8 +1,8 @@
 //! Seed-to-key-material derivation. See [`derive_pq_key_material`].
 
 use secrecy::{ExposeSecret, SecretVec};
-use zcash_protocol::consensus::NetworkConstants;
-use zeroize::{Zeroize, Zeroizing};
+use zcash_protocol::consensus::{NetworkConstants, NetworkType};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use zip32::registered::DerivationError as Zip32Error;
 use zip32_kdf::{
     ChildIndex,
@@ -24,6 +24,7 @@ pub const PQ_KEY_MATERIAL_BYTES: usize = 3 * zpq_sha2_160::params::N;
 /// The Bonsai key-generation inputs `sk_seed ‖ sk_prf ‖ pk_seed` of one key.
 ///
 /// The bytes are zeroized on drop, and `Debug` prints no secret byte.
+#[derive(ZeroizeOnDrop)]
 pub struct PqKeyMaterial(Zeroizing<[u8; PQ_KEY_MATERIAL_BYTES]>);
 
 impl PqKeyMaterial {
@@ -46,6 +47,9 @@ pub enum DerivationError {
     Zip32(Zip32Error),
     /// This crate does not implement the requested derivation version.
     UnsupportedDerivationVersion(u8),
+    /// The derivation is provisional, so it refuses Mainnet keys: the final derivation
+    /// would not restore them from the seed.
+    ProvisionalOnMainnet,
 }
 
 impl core::fmt::Display for DerivationError {
@@ -54,6 +58,9 @@ impl core::fmt::Display for DerivationError {
             Self::Zip32(e) => write!(f, "ZIP 32 registered derivation failed: {e}"),
             Self::UnsupportedDerivationVersion(v) => {
                 write!(f, "PQ key derivation version {v} is not supported")
+            }
+            Self::ProvisionalOnMainnet => {
+                f.write_str("the PQ key derivation is provisional, so it refuses Mainnet")
             }
         }
     }
@@ -70,6 +77,8 @@ impl std::error::Error for DerivationError {}
 /// firmware must match them once they are decided. Keys
 /// derived here are for tests and prototypes only. Do not issue live receivers to them,
 /// because a later change to any of these values makes them unrecoverable from the seed.
+/// Until the values are final, a Mainnet origin fails with
+/// [`DerivationError::ProvisionalOnMainnet`], whatever the NU8 activation height.
 ///
 /// The construction uses ZIP 32 registered key derivation with intermediate key
 /// zeroization (`registered::cryptovalue_from_subpath`):
@@ -94,6 +103,31 @@ impl std::error::Error for DerivationError {}
 /// and index of `origin`, and on nothing else. Two origins that differ in any of those give
 /// unrelated material, so no two keys share the Bonsai public seed.
 pub fn derive_pq_key_material(
+    seed: &SecretVec<u8>,
+    origin: &PqKeyOrigin,
+) -> Result<PqKeyMaterial, DerivationError> {
+    check_network(origin.network)?;
+    derive_any_network(seed, origin)
+}
+
+/// Refuses Mainnet while the derivation is provisional.
+///
+/// Invariant: no Mainnet key comes from the provisional derivation
+/// ([`PROVISIONAL_CONTEXT_STRING`], [`PROVISIONAL_ZIP_NUMBER`]), even after NU8 gets a
+/// Mainnet height, so no live receiver comes from a key that the final derivation would
+/// not restore. The check does not consult the activation table. [`derive_pq_key_material`]
+/// and [`SeedPqSigner::new`](crate::SeedPqSigner::new) call it. The change that lands the
+/// final derivation constants (BF-C18 in the pre-deployment audit) deletes it.
+pub(crate) fn check_network(network: NetworkType) -> Result<(), DerivationError> {
+    match network {
+        NetworkType::Main => Err(DerivationError::ProvisionalOnMainnet),
+        NetworkType::Test | NetworkType::Regtest => Ok(()),
+    }
+}
+
+/// [`derive_pq_key_material`] without the Mainnet refusal. The tests use it to pin the
+/// provisional Mainnet material.
+fn derive_any_network(
     seed: &SecretVec<u8>,
     origin: &PqKeyOrigin,
 ) -> Result<PqKeyMaterial, DerivationError> {
@@ -174,8 +208,9 @@ pub(crate) mod tests {
         }
     }
 
+    /// Derives on any network, including Mainnet, which the public function refuses.
     fn derive(origin: &PqKeyOrigin) -> [u8; PQ_KEY_MATERIAL_BYTES] {
-        *derive_pq_key_material(&test_seed(7), origin)
+        *derive_any_network(&test_seed(7), origin)
             .unwrap()
             .expose_secret()
     }
@@ -202,17 +237,79 @@ pub(crate) mod tests {
         );
     }
 
+    /// Seven provisional vectors from an independent Python implementation of ZIP 32
+    /// registered derivation: both profiles on all three networks, and the largest account
+    /// and index with a 252-byte seed. The public function refuses Mainnet, so the Mainnet
+    /// rows pin the derivation behind that refusal.
+    #[test]
+    fn provisional_derivation_vectors() {
+        let hex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let rows = include_str!("test_vectors/provisional_derivation.txt")
+            .lines()
+            .filter(|row| !row.starts_with('#'));
+        let mut count = 0;
+        for row in rows {
+            let f: Vec<_> = row.split_whitespace().collect();
+            let network = [NetworkType::Main, NetworkType::Test, NetworkType::Regtest]
+                [f[1].parse::<usize>().unwrap()];
+            let profile = PqProfile::from_code(f[2].parse().unwrap()).unwrap();
+            let origin = PqKeyOrigin {
+                network,
+                account: AccountId::try_from(f[3].parse::<u32>().unwrap()).unwrap(),
+                policy: PqKeyPolicy {
+                    profile,
+                    ..PqKeyPolicy::first_slice()
+                },
+                index: PqKeyIndex::new(f[4].parse().unwrap()).unwrap(),
+            };
+            let seed = SecretVec::new(hex(f[0]));
+            let material = if network == NetworkType::Main {
+                derive_any_network(&seed, &origin)
+            } else {
+                derive_pq_key_material(&seed, &origin)
+            }
+            .unwrap();
+            assert_eq!(material.expose_secret()[..], hex(f[5]), "{row}");
+            if f[6] != "-" {
+                let key = crate::bonsai::keygen_internal(profile, material.expose_secret());
+                assert_eq!(key.public_key()[..], hex(f[6]), "{row}");
+            }
+            count += 1;
+        }
+        assert_eq!(count, 7);
+    }
+
+    /// The provisional derivation refuses every Mainnet origin, whatever the NU8 activation
+    /// height. Delete this test with `check_network` when the final derivation constants
+    /// land.
+    #[test]
+    fn refuses_mainnet_while_the_derivation_is_provisional() {
+        for profile in [PqProfile::Regular, PqProfile::HighVolume] {
+            let mut o = origin(NetworkType::Main, 0, 0);
+            o.policy.profile = profile;
+            assert_eq!(
+                derive_pq_key_material(&test_seed(1), &o).map(|_| ()),
+                Err(DerivationError::ProvisionalOnMainnet)
+            );
+        }
+    }
+
     #[test]
     fn debug_redacts_material() {
         let material =
-            derive_pq_key_material(&test_seed(1), &origin(NetworkType::Main, 0, 0)).unwrap();
+            derive_pq_key_material(&test_seed(1), &origin(NetworkType::Test, 0, 0)).unwrap();
         let shown = format!("{material:?}");
         assert_eq!(shown, "PqKeyMaterial(<redacted>)");
     }
 
     #[test]
     fn seed_changes_material() {
-        let o = origin(NetworkType::Main, 0, 0);
+        let o = origin(NetworkType::Test, 0, 0);
         let a = derive_pq_key_material(&test_seed(1), &o).unwrap();
         let b = derive_pq_key_material(&test_seed(2), &o).unwrap();
         assert_ne!(a.expose_secret(), b.expose_secret());
@@ -285,7 +382,7 @@ pub(crate) mod tests {
 
     #[test]
     fn rejects_unsupported_version_and_short_seed() {
-        let mut o = origin(NetworkType::Main, 0, 0);
+        let mut o = origin(NetworkType::Test, 0, 0);
         assert_eq!(
             derive_pq_key_material(&SecretVec::new(vec![0; 31]), &o).map(|_| ()),
             Err(DerivationError::Zip32(Zip32Error::SeedInvalid))

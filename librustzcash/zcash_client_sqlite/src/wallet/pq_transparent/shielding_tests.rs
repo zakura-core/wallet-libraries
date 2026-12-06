@@ -19,7 +19,7 @@ use transparent::{
     bundle::{self, OutPoint, TxOut},
     pq::ParameterSet,
 };
-use zakura_pq_keys::{PqSignRequest, PqSigner, SeedPqSigner};
+use zakura_pq_keys::{PqSigner, PqSpendRequest, SeedPqSigner};
 use zcash_client_backend::{
     data_api::{Account as _, AccountBirthday, WalletRead, WalletWrite, chain::ChainState},
     proto::service::BlockId,
@@ -257,9 +257,9 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
     signed
         .sign_bonsai(funding, |request| {
             let origin = signed_origin(&keys, request.public_key());
-            let signatures = signer.sign(&[PqSignRequest {
+            let signatures = signer.sign_spend(&[PqSpendRequest {
                 origin,
-                message: request.digest().to_vec(),
+                digest: *request.digest(),
                 ctx: request.signing_context().into(),
             }])?;
             Ok::<_, zakura_pq_keys::PqSignerError>(Some(signatures.into_iter().next().unwrap().0))

@@ -4,8 +4,9 @@
 //! - [`PqKeyPolicy`], [`PqKeyOrigin`] and [`PqPublicKeyRecord`] name keys with public data.
 //! - [`derive_pq_key_material`] derives the Bonsai key-generation inputs of one key from the
 //!   wallet seed. **PROVISIONAL:** its path, context string and ZIP number are undecided.
-//! - [`PqSigner`] is the interface software and hardware signers implement, shaped like the
-//!   FIPS 205 `keygen`/`sign` functions. [`SeedPqSigner`] is the software signer.
+//! - [`PqSigner`] is the interface software and hardware signers implement. It publishes
+//!   public keys and signs spend digests under the signer's own network's spend context,
+//!   [`spend_signing_context`]. [`SeedPqSigner`] is the software signer.
 //! - [`PqPoolState`] decides which key index to issue and how far recovery watches, with one
 //!   window W for both.
 //!
@@ -13,6 +14,8 @@
 //!
 //! This is a prototype. Do not issue live receivers to keys derived by this crate: a change
 //! to the provisional derivation would make them unrecoverable from the seed. Wallet signing requires NU8 on the configured network.
+//! The derivation and the software signer refuse Mainnet while the derivation is
+//! provisional, even when NU8 has a Mainnet height.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -37,8 +40,8 @@ pub use policy::{
 };
 pub use pool::{PqIssue, PqPoolError, PqPoolState};
 pub use signer::{
-    PqProvisioningSigner, PqSignRequest, PqSignature, PqSigner, PqSignerCapabilities,
-    PqSignerError, SeedPqSigner,
+    PqProvisioningSigner, PqSignature, PqSigner, PqSignerCapabilities, PqSignerError,
+    PqSpendRequest, SeedPqSigner, spend_signing_context,
 };
 
 /// Returns whether `sig` is a valid Bonsai signature of `message` under `ctx` and `pk`,

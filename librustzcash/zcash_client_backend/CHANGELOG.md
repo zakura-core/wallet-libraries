@@ -14,6 +14,9 @@ and this library adheres to Rust's notion of
 - Legacy payment destinations retain the network on which they were decoded.
 - Mixed Orchard and PQ transparent addresses select a receiver supported by the wallet backend build.
 - PQ transparent signing requests carry the derivation origins of wallet inputs and fresh change.
+- `PqTransparentReceiver::from_provisioned_key` refuses every Mainnet key with
+  `PqTransparentError::KeyPolicy` while the PQ key derivation is provisional, even when NU8
+  has a Mainnet height.
 
 ### Added
 - `pq_transparent`, available on networks with active NU8: single-key PQ transparent receivers using Bonsai on activated Regtest chains. It turns a

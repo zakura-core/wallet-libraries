@@ -5,10 +5,22 @@
 //! context layout matches Common's `zcash_transparent::pq::bonsai`
 //! in the v7 transparent bundle.
 
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 use zpq_sha2_160::params::N;
 
-use crate::derivation::PQ_KEY_MATERIAL_BYTES;
+use crate::derivation::{PQ_KEY_MATERIAL_BYTES, PqKeyMaterial};
 use crate::policy::{PQ_PUBLIC_KEY_BYTES, PQ_SIGNATURE_BYTES, PqProfile};
+
+/// The three key-generation inputs `sk_seed`, `sk_prf` and `pk_seed`, wiped on drop.
+type Parts = Zeroizing<[[u8; N]; 3]>;
+
+// The key material and the parts copied from it wipe themselves when they drop. This fails to
+// compile if either type stops doing so.
+const _: () = {
+    const fn zeroize_on_drop<T: ZeroizeOnDrop>() {}
+    zeroize_on_drop::<PqKeyMaterial>();
+    zeroize_on_drop::<Parts>();
+};
 
 /// A Bonsai signing key. No `Debug`, no `Clone`, no secret export. The dependency zeroizes
 /// its secret seeds on drop.
@@ -23,17 +35,17 @@ pub(crate) fn keygen_internal(
     profile: PqProfile,
     material: &[u8; PQ_KEY_MATERIAL_BYTES],
 ) -> SigningKey {
-    let part = |i: usize| -> [u8; N] {
-        material[i * N..(i + 1) * N]
-            .try_into()
-            .expect("material holds three nodes")
-    };
-    // `from_seeds` zeroizes its copies of the two secret inputs.
+    let mut parts: Parts = Zeroizing::new([[0; N]; 3]);
+    parts.as_flattened_mut().copy_from_slice(material);
+    // `from_seeds` takes each input by value. Bonsai wipes the copies of `sk_seed` and `sk_prf`
+    // it derives the key's secrets from, and `parts` wipes this function's copies when it
+    // drops. Neither wipes an intermediate copy that the compiler makes to pass an argument;
+    // only a Bonsai function that borrows its inputs avoids those.
     SigningKey(zpq_sha2_160::SigningKey::from_seeds(
         profile.bonsai_mode(),
-        part(0),
-        part(1),
-        part(2),
+        parts[0],
+        parts[1],
+        parts[2],
     ))
 }
 

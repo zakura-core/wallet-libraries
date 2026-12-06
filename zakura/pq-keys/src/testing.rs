@@ -13,7 +13,7 @@ use crate::policy::{
     PqKeyPolicy, PqProfile, PqPublicKeyRecord, PqScheme, network_code,
 };
 use crate::signer::{
-    PqSignRequest, PqSignature, PqSigner, PqSignerCapabilities, PqSignerError, SeedPqSigner,
+    PqSignature, PqSigner, PqSignerCapabilities, PqSignerError, PqSpendRequest, SeedPqSigner,
     check_sign_requests, keygen_origins,
 };
 
@@ -35,7 +35,7 @@ pub struct PqKeygenCall {
 pub struct FakePqSigner {
     capabilities: PqSignerCapabilities,
     keygen_calls: Vec<PqKeygenCall>,
-    sign_requests: Vec<PqSignRequest>,
+    sign_requests: Vec<PqSpendRequest>,
 }
 
 impl FakePqSigner {
@@ -65,8 +65,8 @@ impl FakePqSigner {
         &self.keygen_calls
     }
 
-    /// Every request passed to `sign` so far, in order.
-    pub fn sign_requests(&self) -> &[PqSignRequest] {
+    /// Every request passed to `sign_spend` so far, in order.
+    pub fn sign_requests(&self) -> &[PqSpendRequest] {
         &self.sign_requests
     }
 
@@ -78,11 +78,11 @@ impl FakePqSigner {
     }
 
     /// The placeholder signature this signer returns for `request`.
-    pub fn fake_signature(request: &PqSignRequest) -> PqSignature {
+    pub fn fake_signature(request: &PqSpendRequest) -> PqSignature {
         let mut input = origin_bytes(&request.origin).to_vec();
         input.extend_from_slice(&(request.ctx.len() as u64).to_le_bytes());
         input.extend_from_slice(&request.ctx);
-        input.extend_from_slice(&request.message);
+        input.extend_from_slice(&request.digest);
         let mut signature = vec![0; PQ_SIGNATURE_BYTES];
         fill(b"ZakuraFakePqSig_", &input, &mut signature);
         PqSignature(signature)
@@ -118,7 +118,10 @@ impl PqSigner for FakePqSigner {
         )
     }
 
-    fn sign(&mut self, requests: &[PqSignRequest]) -> Result<Vec<PqSignature>, PqSignerError> {
+    fn sign_spend(
+        &mut self,
+        requests: &[PqSpendRequest],
+    ) -> Result<Vec<PqSignature>, PqSignerError> {
         self.sign_requests.extend_from_slice(requests);
         check_sign_requests(&self.capabilities, requests)?;
         Ok(requests.iter().map(Self::fake_signature).collect())
@@ -159,6 +162,7 @@ mod tests {
     use super::*;
     use crate::derivation::tests::{origin, test_seed};
     use crate::pool::PqPoolState;
+    use crate::signer::tests::spend;
 
     fn range(start: u32, end: u32) -> Range<PqKeyIndex> {
         PqKeyIndex::new(start).unwrap()..PqKeyIndex::new(end).unwrap()
@@ -181,21 +185,22 @@ mod tests {
         assert_ne!(keys[0].public_key, keys[1].public_key);
         assert_eq!(keys[2].origin, origin(NetworkType::Main, 0, 2));
 
-        let request = PqSignRequest {
-            origin: keys[0].origin,
-            message: b"m".to_vec(),
-            ctx: b"c".to_vec(),
-        };
-        let other = PqSignRequest {
-            ctx: b"d".to_vec(),
-            ..request.clone()
-        };
-        let sigs = a.sign(&[request.clone(), other.clone()]).unwrap();
+        let request = spend(keys[0].origin, [1; 32]);
+        let other = spend(keys[0].origin, [2; 32]);
+        let sigs = a.sign_spend(&[request.clone(), other.clone()]).unwrap();
         assert_eq!(sigs[0].0.len(), PQ_SIGNATURE_BYTES);
-        assert_eq!(sigs[0], b.sign(core::slice::from_ref(&request)).unwrap()[0]);
+        assert_eq!(
+            sigs[0],
+            b.sign_spend(core::slice::from_ref(&request)).unwrap()[0]
+        );
         assert_ne!(sigs[0], sigs[1]);
         // Placeholders never verify.
-        assert!(!crate::verify(&keys[0].public_key, b"m", &sigs[0].0, b"c"));
+        assert!(!crate::verify(
+            &keys[0].public_key,
+            &request.digest,
+            &sigs[0].0,
+            &request.ctx
+        ));
 
         assert_eq!(
             a.keygen_calls(),
@@ -222,25 +227,18 @@ mod tests {
         let mut v2 = origin(NetworkType::Test, 0, 0);
         v2.policy.derivation_version = 2;
         let bad = [
-            PqSignRequest {
-                origin: origin(NetworkType::Regtest, 0, 0),
-                message: vec![],
+            spend(origin(NetworkType::Regtest, 0, 0), [0; 32]),
+            PqSpendRequest {
                 ctx: vec![],
+                ..spend(origin(NetworkType::Test, 0, 0), [0; 32])
             },
-            PqSignRequest {
-                origin: origin(NetworkType::Test, 0, 0),
-                message: vec![],
-                ctx: vec![0; 256],
-            },
-            PqSignRequest {
-                origin: v2,
-                message: vec![],
-                ctx: vec![],
-            },
+            spend(v2, [0; 32]),
         ];
         for request in bad {
-            let expected = real.sign(core::slice::from_ref(&request)).unwrap_err();
-            assert_eq!(fake.sign(&[request]), Err(expected));
+            let expected = real
+                .sign_spend(core::slice::from_ref(&request))
+                .unwrap_err();
+            assert_eq!(fake.sign_spend(&[request]), Err(expected));
         }
         assert_eq!(fake.capabilities(), real.capabilities());
     }
@@ -256,13 +254,9 @@ mod tests {
             fake.keygen_public(AccountId::ZERO, policy(), range(0, 3)),
             Err(PqSignerError::BatchTooLarge(3))
         );
-        let request = PqSignRequest {
-            origin: origin(NetworkType::Test, 0, 0),
-            message: vec![],
-            ctx: vec![],
-        };
+        let request = spend(origin(NetworkType::Test, 0, 0), [0; 32]);
         assert_eq!(
-            fake.sign(&[request.clone(), request]),
+            fake.sign_spend(&[request.clone(), request]),
             Err(PqSignerError::BatchTooLarge(2))
         );
         assert_eq!(fake.keygen_calls().len(), 1);
