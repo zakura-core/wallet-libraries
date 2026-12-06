@@ -2298,7 +2298,7 @@ pub(super) const TABLE_PQ_TRANSPARENT_RECEIPTS: &str = "CREATE TABLE pq_transpar
     key_index INTEGER NOT NULL,
     value_zat INTEGER NOT NULL CHECK(value_zat >= 0),
     mined_height INTEGER NOT NULL,
-    spent_by BLOB CHECK(length(spent_by) = 32), lock_expiry_height INTEGER, lock_owner BLOB,
+    spent_by BLOB CHECK(length(spent_by) = 32),
     PRIMARY KEY(txid, output_index),
     FOREIGN KEY(account_id, key_index) REFERENCES pq_transparent_keys(account_id, key_index) ON DELETE CASCADE
 )";
