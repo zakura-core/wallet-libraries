@@ -25,8 +25,8 @@ and this library adheres to Rust's notion of
 - At NU8 activation, the greedy input selector refuses to pay a PQ transparent
   receiver on the configured network with `GreedyInputSelectorError::PqTransparentPaymentRequired`;
   such payments go through `pq_transparent` instead.
-- `data_api::read_transaction` checks recognized v7 bundle encodings before
-  reporting unsupported bundle types, variants, or the inactive ZIP 233 NSM field.
+- `data_api::read_transaction` recognizes ZIP 233 monetary removals and checks
+  recognized v7 bundle encodings before reporting unsupported types or variants.
   `TransactionReadError::UnsupportedBundles { bundles, txid }` includes the ID
   when it can be derived from the original reply.
 - Serialized proposals accept a requested transaction version of 7.
