@@ -40,6 +40,8 @@ struct Index {
     tip: BlockId,
     /// Changes the chain during the history read with this index.
     change: fn(usize) -> Option<BlockId>,
+    /// The history read, counted from 1, from which reads never answer.
+    stall_from: usize,
     /// The hash byte of each block `GetBlock` serves, by height.
     chain: BTreeMap<u64, u8>,
     info_calls: usize,
@@ -209,11 +211,12 @@ impl ServerStreamingService<TransparentAddressBlockFilter> for History {
             index.chain.insert(tip.height, tip.hash[0]);
             index.tip = tip;
         }
-        Box::pin(async {
-            Ok(Response::new(
-                Box::pin(tokio_stream::empty()) as Self::ResponseStream
-            ))
-        })
+        let stream = if index.history_ends.len() >= index.stall_from {
+            Box::pin(tokio_stream::pending()) as Self::ResponseStream
+        } else {
+            Box::pin(tokio_stream::empty())
+        };
+        Box::pin(async { Ok(Response::new(stream)) })
     }
 }
 
@@ -254,6 +257,7 @@ async fn wallet_and_index(
     let index = Arc::new(Mutex::new(Index {
         tip: block(TIP, 7),
         change,
+        stall_from: usize::MAX,
         chain: BTreeMap::from([(u64::from(TIP), 7)]),
         info_calls: 0,
         tip_calls: 0,
@@ -448,6 +452,46 @@ async fn discovery_reports_an_index_behind_the_wallet_as_a_tip_mismatch() {
         );
     }
     assert!(index.lock().unwrap().history_ends.is_empty());
+}
+
+#[tokio::test]
+async fn discovery_keeps_finished_rounds_when_cancelled() {
+    // A used account has 20 keys, and discovery reads them in rounds of 16. Reads from the
+    // 17th on never answer, so the call is cancelled in its second round, after the first
+    // round committed.
+    const ROUND: usize = 16;
+    let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
+    let network = network();
+    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    let mut pool = load_pool(&db.conn, id, network.network_type()).unwrap();
+    pool.record_settled(PqKeyIndex::try_from(9).unwrap());
+    store_pool(&db.conn, id, pool).unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
+    let used = PqKeyIndex::try_from(10).unwrap()..PqKeyIndex::try_from(20).unwrap();
+    db.provision_pq_transparent_keys(account, &mut signer, used)
+        .unwrap();
+    index.lock().unwrap().stall_from = ROUND + 1;
+
+    let sync = db.sync_pq_transparent_account(
+        &mut client,
+        account,
+        crate::wallet::pq_transparent::one_confirmation(),
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), sync)
+            .await
+            .is_err()
+    );
+    let read: usize = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM pq_transparent_keys WHERE account_id=?1 AND scanned_height=?2",
+            rusqlite::params![id, TIP],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(read, ROUND);
 }
 
 /// Syncs `account` and returns the tip discovery completed at.

@@ -241,10 +241,11 @@ impl UnreadKey {
 }
 
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
-    /// Queries the configured service for receiver histories at the wallet's chain tip. Up to
-    /// [`MAX_CONCURRENT_READS`] keys are read at once over `client`'s channel, and each round's
-    /// results commit, with every key's checkpoint, in one transaction. A failed read keeps
-    /// the keys already read, and the next call resumes with the rest. A key whose last read
+    /// Queries the configured service for receiver histories at the wallet's chain tip. Rounds
+    /// of up to [`MAX_CONCURRENT_READS`] keys are read at once over `client`'s channel, and each
+    /// round's results commit, with every key's checkpoint, in one transaction. A failed read
+    /// keeps the keys already read, a cancelled call keeps the rounds already committed, and
+    /// the next call resumes with the rest. A key whose last read
     /// is still on the index's chain is read only from the block after it, as legacy
     /// transparent discovery resumes; any other key is read again from the birthday. An
     /// unpaid window must also be provisioned and checked to complete seed recovery.
@@ -336,7 +337,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             for row in conn
                 .prepare_cached(&format!(
                     "SELECT key_index,public_key,scanned_start,scanned_height,scanned_hash
-                     FROM pq_transparent_keys WHERE {UNREAD_AT_TIP} ORDER BY key_index"
+                     FROM pq_transparent_keys WHERE {UNREAD_AT_TIP}
+                     ORDER BY key_index LIMIT {MAX_CONCURRENT_READS}"
                 ))
                 .map_err(db_error)?
                 .query_map(
@@ -537,8 +539,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     }
 }
 
-/// How many receiver histories discovery reads at once. One round covers a new account's
-/// window of ten keys and the keys a used account adds after it.
+/// How many receiver histories one discovery round reads at once and commits together. One
+/// round covers a new account's window of ten keys, and a cancelled call loses at most one
+/// round.
 const MAX_CONCURRENT_READS: usize = 16;
 
 /// How many blocks a key's last read may be behind the tip and still resume. Each resumed
