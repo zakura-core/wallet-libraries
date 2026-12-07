@@ -108,7 +108,7 @@ and this library adheres to Rust's notion of
   discovery is required before balances, payments and offline issuance until discovery
   runs again and writes the coins back.
 - `wallet::init::migrations::CURRENT_LEAF_MIGRATIONS` is now
-  `[pq_transparent_signing_budget]`.
+  `[pq_transparent_signing_budget, block_parent_hashes]`.
 - `wallet::pq_transparent::IssuedReceiver` is now `#[non_exhaustive]` and has the new
   `HeldByPayments` variant (see Added), so a `match` on it needs a wildcard arm.
 - `PqTransparentBalance::value` is replaced by `spendable_value`, `locked_value` (coins a
@@ -139,8 +139,18 @@ and this library adheres to Rust's notion of
   address takes it. Storing the signed payment records the key as issued, and the payment
   keeps holding it, so it is not reused, while it holds its inputs. A payment saved from a
   caller's request holds every key of the account it pays.
+- A new `block_parents` table stores the parent hash that each scanned block states.
+  Blocks scanned before the upgrade have no parent hash, and the wallet does not scan them
+  again by itself. A PQ transparent payment whose 1,000 descendants include such a block
+  stays unsettled until the application truncates the wallet below that block and scans
+  again.
 
 ### Fixed
+- PQ transparent discovery settles a payment, and moves the account's window, only on
+  the wallet's own scanned chain: the wallet must hold the payment's block and its next
+  1,000 descendants, each naming the block below it as its parent, and the block at the
+  tip that the index server reports. The server's tip height alone no longer settles a
+  payment, so a wallet must scan blocks before its window moves past a payment.
 - Cancelling or expiring a PQ transparent payment releases its inputs even on
   connections with SQLite foreign key enforcement disabled.
 - Deleting an account deletes its PQ transparent key pool, keys, coins, funding

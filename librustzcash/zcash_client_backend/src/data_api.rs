@@ -2847,6 +2847,7 @@ pub struct ScannedBlockCommitments {
 pub struct ScannedBlock<AccountId> {
     block_height: BlockHeight,
     block_hash: BlockHash,
+    prev_hash: BlockHash,
     block_time: u32,
     transactions: Vec<WalletTx<AccountId>>,
     sapling: ScannedBundles<sapling::Node, sapling::Nullifier>,
@@ -2860,9 +2861,11 @@ pub struct ScannedBlock<AccountId> {
 
 impl<AccountId> ScannedBlock<AccountId> {
     /// Constructs a new `ScannedBlock`
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         block_height: BlockHeight,
         block_hash: BlockHash,
+        prev_hash: BlockHash,
         block_time: u32,
         transactions: Vec<WalletTx<AccountId>>,
         sapling: ScannedBundles<sapling::Node, sapling::Nullifier>,
@@ -2879,6 +2882,7 @@ impl<AccountId> ScannedBlock<AccountId> {
         Self {
             block_height,
             block_hash,
+            prev_hash,
             block_time,
             transactions,
             sapling,
@@ -2910,6 +2914,11 @@ impl<AccountId> ScannedBlock<AccountId> {
     /// Returns the block hash of the block that was scanned.
     pub fn block_hash(&self) -> BlockHash {
         self.block_hash
+    }
+
+    /// Returns the hash of the parent block, as the scanned block states it.
+    pub fn prev_hash(&self) -> BlockHash {
+        self.prev_hash
     }
 
     /// Returns the block time of the block that was scanned, as a Unix timestamp in seconds.

@@ -17,6 +17,7 @@ mod add_transparent_value_index;
 mod add_utxo_account;
 mod addresses_account_scope_child_index;
 mod addresses_table;
+mod block_parent_hashes;
 mod drop_zip318_pool_migration;
 mod ensure_default_transparent_address;
 mod ensure_orchard_ua_receiver;
@@ -150,6 +151,7 @@ pub mod ids {
         add_utxo_account::MIGRATION_ID as ADD_UTXO_ACCOUNT,
         addresses_account_scope_child_index::MIGRATION_ID as ADDRESSES_ACCOUNT_SCOPE_CHILD_INDEX,
         addresses_table::MIGRATION_ID as ADDRESSES_TABLE,
+        block_parent_hashes::MIGRATION_ID as BLOCK_PARENT_HASHES,
         drop_zip318_pool_migration::MIGRATION_ID as DROP_ZIP318_POOL_MIGRATION,
         ensure_default_transparent_address::MIGRATION_ID as ENSURE_DEFAULT_TRANSPARENT_ADDRESS,
         ensure_orchard_ua_receiver::MIGRATION_ID as ENSURE_ORCHARD_UA_RECEIVER,
@@ -444,6 +446,7 @@ pub(super) fn all_migrations<
         }),
         Box::new(pq_transparent_coin_storage::Migration),
         Box::new(pq_transparent_signing_budget::Migration),
+        Box::new(block_parent_hashes::Migration),
         Box::new(orchard_ironwood_migration_tables::Migration),
         Box::new(tree_retained_checkpoints::Migration),
         Box::new(note_locking::Migration),
@@ -766,7 +769,10 @@ pub(crate) fn forget_txid_enhancement(conn: &rusqlite::Connection) {
 }
 
 /// Leaf migrations as of the current repository state.
-pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_signing_budget::MIGRATION_ID];
+pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[
+    pq_transparent_signing_budget::MIGRATION_ID,
+    block_parent_hashes::MIGRATION_ID,
+];
 
 pub(super) fn verify_network_compatibility<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
@@ -876,6 +882,7 @@ pub(crate) mod tests {
             ids::ADD_UTXO_ACCOUNT,
             ids::ADDRESSES_ACCOUNT_SCOPE_CHILD_INDEX,
             ids::ADDRESSES_TABLE,
+            ids::BLOCK_PARENT_HASHES,
             ids::PQ_TRANSPARENT_KEYS,
             ids::PQ_TRANSPARENT_PAYMENTS,
             ids::PQ_TRANSPARENT_SCHEMA_REPAIR,

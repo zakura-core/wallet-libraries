@@ -4759,6 +4759,10 @@ pub(crate) fn truncate_to_height_internal<P: consensus::Parameters>(
             "DELETE FROM blocks WHERE height > ?",
             [u32::from(truncation_height)],
         )?;
+        conn.execute(
+            "DELETE FROM block_parents WHERE height > ?",
+            [u32::from(truncation_height)],
+        )?;
 
         // Delete from the nullifier map any entries with a locator referencing a block
         // height greater than the truncation height.
@@ -5410,6 +5414,23 @@ pub(crate) fn put_block(
     stmt_update_transaction_block_reference
         .execute(named_params![":height": u32::from(block_height),])?;
 
+    Ok(())
+}
+
+/// Stores the parent hash that each scanned block states, keyed by the block's height. The
+/// scanner checks a range's first block against the stored block below it, but not the range's
+/// last block against a stored block above it. PQ transparent settlement checks every link.
+pub(crate) fn put_block_parents(
+    conn: &rusqlite::Transaction<'_>,
+    parents: &[(BlockHeight, BlockHash)],
+) -> Result<(), SqliteClientError> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO block_parents (height, prev_hash) VALUES (?1, ?2)
+         ON CONFLICT (height) DO UPDATE SET prev_hash = excluded.prev_hash",
+    )?;
+    for (height, prev_hash) in parents {
+        stmt.execute(params![u32::from(*height), &prev_hash.0[..]])?;
+    }
     Ok(())
 }
 

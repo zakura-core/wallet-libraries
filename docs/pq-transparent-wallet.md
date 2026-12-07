@@ -230,8 +230,10 @@ wallet asks for discovery again and that discovery rewrites them.
    settles.
    At the index limit a dropped payment can still free a receiver for reuse.
 3. **Receive.** Discovery finds a payment to a watched address and records it.
-4. **Settle.** A payment is settled once it has 1,000 descendants. The window then moves
-   past it. Only settled payments move the window.
+4. **Settle.** A payment is settled once the wallet has scanned its block and 1,000
+   descendants, each naming the block below it as its parent, and has scanned the tip
+   that the index server reports. The window then moves past it. Only settled payments
+   move the window.
 5. **Spend.** The wallet selects coins, reserves them, holds the next fresh index of the
    same sequence for change, builds the signing request and sends it to the signer. The
    change index counts as issued once the signed payment is stored. Each
@@ -280,7 +282,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 
 | # | Decision | Why | In the code today |
 | --- | --- | --- | --- |
-| 1 | **A payment settles after 1,000 descendants.** | A seed restore can rely on the receipt only after Zakura has finalized its block. | Discovery advances the issuance window at Zakura’s maximum reorganization depth. |
+| 1 | **A payment settles after 1,000 descendants.** | A seed restore can rely on the receipt only after Zakura has finalized its block. | Discovery advances the issuance window at Zakura’s maximum reorganization depth, counted on the wallet’s own scanned chain of parent hashes. The wallet checks no proof of work. It takes the payment’s height from the index server and does not check that the block at that height holds the payment. |
 | 2 | **Receiving and change share one key sequence.** No separate change range. | Matches zips#27 (one sequence per profile, no change level), and restore needs no second scan. With 1,000-block settlement, ten payments with change before a receipt settles fill the window, which is acceptable for now. Revisit before Testnet users. | Done: change takes a fresh index from the shared pool, and there is no separate change range or table. |
 | 3 | **This key policy uses a window of 10.** | Seed recovery always scans the same distance ahead. | Issuance and recovery use the same constant. |
 | 4 | **Each copy of a seed counts its own signatures and makes at most a fixed share of each key's budget.** | A revised proposal signs one coin twice. A payment approved in part, cancelled or expired leaves signatures that no stored payment records. Only a count kept apart from payments bounds a key's signatures (BF-S06 in the pre-deployment audit). A restored copy cannot learn what other copies signed. The budget counts signatures, not which signatures, so equal shares need no coordination (WD-4). The wallet signs only approved payments, so copies split a user's signatures rather than add to them: 99.99% of Zcash keys have signed at most 9,280 times, far below one share. The share bounds a copy that malfunctions, and each such copy, or rollback during one, adds at most one share; sixteen leave a key at its budget. | `WalletDb::sign_pq_transparent_input` charges the key in `pq_transparent_keys.signatures_charged` and commits the charge before the signer runs. It refuses a signature beyond the copy's share, `PqProfile::copy_share`: the budget divided by `PQ_SHARES_PER_BUDGET` (16), which is 131,072 for a Regular key and 16,777,216 for a high-volume key. A crash after the commit leaves the charge. A seed restore, a reinstall without the database, and a restored or copied database each start a new copy. Still open: whether the Regular budget drops to 2^20.5, a count on devices that sign on their own, and a shared counter for servers that need a key's whole budget. |

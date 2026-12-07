@@ -332,9 +332,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     check_public_dispatch(self.conn.borrow(), generation).map_err(dispatch_status)
                 })
                 .await?;
-            self.transactionally(|db| -> Result<_,SqliteClientError> {
-                let conn=db.conn.0;
-                scan.verify(conn,db.params,id,&tip)?;
+            self.transactionally(|db| -> Result<_, SqliteClientError> {
+                let conn = db.conn.0;
+                scan.verify(conn, db.params, id, &tip)?;
                 // Another handle may have stored this key since it was selected. Its read
                 // stands, and the loop selects the key again if it still needs one.
                 let current: (Option<u32>, Option<u64>, Option<Vec<u8>>) = conn.query_row(
@@ -346,17 +346,48 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 if current != checkpoint {
                     return Ok(());
                 }
-                let mut pool = load_pool(conn,id,db.params.network_type())?;
-                for height in store_key_history(conn, id, idx, &history, resume_after.is_some())? {
-                    pool.record_received(index);
-                    if super::receipt_is_final(tip.height, height) { pool.record_settled(index); }
-                }
-                store_pool(conn,id,pool)?;
-                conn.execute("UPDATE pq_transparent_keys SET scanned_hash=?3,scanned_height=?4,scanned_start=?5 WHERE account_id=?1 AND key_index=?2", params![id,idx,&tip.hash,tip.height,u32::from(scan.start)])?;
-                Ok(())
-            }).map_err(wallet_error)?;
+                commit_key_history(
+                    conn,
+                    db.params,
+                    id,
+                    index,
+                    &scan,
+                    &tip,
+                    &history,
+                    resume_after.is_some(),
+                )
+            })
+            .map_err(wallet_error)?;
         }
     }
+}
+
+/// Stores one key's `history` at `tip`, settles the key's receipts on the wallet's scanned
+/// chain and records the key's checkpoint. Called in a write transaction after `scan` was
+/// verified.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_key_history<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    id: i64,
+    index: PqKeyIndex,
+    scan: &coverage::Scan,
+    tip: &BlockId,
+    history: &IndexedHistory,
+    resumed: bool,
+) -> Result<(), SqliteClientError> {
+    let idx = index.index();
+    let mut pool = load_pool(conn, id, params.network_type())?;
+    for height in store_key_history(conn, id, idx, history, resumed)? {
+        pool.record_received(index);
+        // The index server supplies `tip`. Only the wallet's own scanned chain settles a receipt.
+        if pool.highest_settled() < Some(index) && super::settlement(conn, tip, height)?.is_ok() {
+            pool.record_settled(index);
+        }
+    }
+    store_pool(conn, id, pool)?;
+    conn.execute("UPDATE pq_transparent_keys SET scanned_hash=?3,scanned_height=?4,scanned_start=?5 WHERE account_id=?1 AND key_index=?2", params![id,idx,&tip.hash,tip.height,u32::from(scan.start)])?;
+    Ok(())
 }
 
 /// How many blocks a key's last read may be behind the tip and still resume. Each resumed
