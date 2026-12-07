@@ -291,7 +291,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         .await
         .unwrap()
     else {
-        panic!("all ten keys were provisioned")
+        panic!("every key in the window was provisioned")
     };
     assert_eq!(initial_balance.total(), Zatoshis::ZERO);
     let marginal = node.rpc("getstandardfee", json!([]))["standard_fee"]
@@ -925,9 +925,9 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     node.rpc("reconsiderblock", json!([last_hash]));
     assert_eq!(node.height(), last_height);
 
-    // The first receipt advances discovery only when the node finalizes its block.
+    // The first receipt advances discovery only once its block is at the settlement depth.
     let first_receipt = start + 1;
-    let before_final = first_receipt + 999;
+    let before_final = first_receipt + PQ_TRANSPARENT_SETTLEMENT_DEPTH as u32 - 1;
     while node.height() < before_final {
         node.rpc("generate", json!([(before_final - node.height()).min(50)]));
     }
@@ -962,7 +962,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     };
     assert_eq!(
         range,
-        PqKeyIndex::new(10).unwrap()..PqKeyIndex::new(12).unwrap()
+        PqKeyIndex::new(PQ_KEY_WINDOW).unwrap()..PqKeyIndex::new(PQ_KEY_WINDOW + 2).unwrap()
     );
     // The requested refill has no stored keys against which to compare public bytes.
     let other_seed = SecretVec::new(vec![91; 32]);
@@ -1018,7 +1018,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         assert_eq!(issued, IssuedReceiver::Fresh(expected.address()));
     }
 
-    // Fund the first key beyond the initial ten using the ordinary public selector
+    // Fund the first key beyond the initial window using the ordinary public selector
     // with a legacy input. It exactly pays the new receiver and needs no change.
     use zcash_client_backend::pq_transparent::payment::{
         self, Destination, PaymentAmount, SelectedCoin,
@@ -1072,7 +1072,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let late_receipt: (u32,u64) = recovered.conn.query_row(
         "SELECT key_index,value_zat FROM pq_transparent_receipts WHERE txid=?1 AND output_index=0 AND spent_by IS NULL",
         [tx.txid().as_ref()], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
-    assert_eq!(late_receipt, (10, max.into_u64()));
+    assert_eq!(late_receipt, (PQ_KEY_WINDOW, max.into_u64()));
     // Import after the most recent receipt, then correct the birthday at the same chain tip.
     node.rpc("generate", json!([1]));
     let end = node.height();
@@ -1115,7 +1115,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         .await
         .unwrap()
     else {
-        panic!("recovering a settled receipt must search beyond the initial ten keys");
+        panic!("recovering a settled receipt must search beyond the initial window");
     };
     assert_eq!(extra.start.index(), PQ_KEY_WINDOW);
     let corrected = restore_from_seed(&mut late_wallet, &mut client, late_account, &seed).await;

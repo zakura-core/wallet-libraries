@@ -317,9 +317,9 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
 #[tokio::test]
 async fn discovery_aborts_when_the_tip_is_replaced_mid_read() {
     let network = network();
-    // Block 20 is replaced while the second key is read.
+    // Block 20 is replaced while the account's one key is read.
     let (_file, mut db, account, _, index, mut client) =
-        wallet_and_index(1, |read| (read == 2).then(|| block(TIP, 9))).await;
+        wallet_and_index(1, |read| (read == 1).then(|| block(TIP, 9))).await;
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
 
     let refused = db
@@ -331,7 +331,7 @@ async fn discovery_aborts_when_the_tip_is_replaced_mid_read() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::Aborted);
-    assert_eq!(index.lock().unwrap().history_ends.len(), 2);
+    assert_eq!(index.lock().unwrap().history_ends.len(), 1);
     // The scan never completes on either chain, so no payment goes out on the mixed read.
     let target = BlockHeight::from(TIP + 1);
     for tip in [block(TIP, 7), block(TIP, 9)] {

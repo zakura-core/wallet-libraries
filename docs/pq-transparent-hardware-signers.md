@@ -34,7 +34,8 @@ shape the design.
 
 1. **The wallet cannot compute public keys.** There is no extended public key, so the
    device derives every key, and each one costs a key setup of about 11 s. Provisioning
-   the window of W = 10 keys takes about two minutes, and a restore at least as long.
+   the window of W = 1 key takes about 11 seconds. A restore derives one more key on the
+   device for each settled payment it finds, since each one moves the window by one key.
 2. **Signing needs data the device cannot hold.** A Bonsai signature walks the key's
    top tree (512 leaves, about 10 KB of public data per key). The research app sends the
    leaves out during setup and keeps only the tree's root, so the wallet must store the
@@ -68,8 +69,8 @@ shape the design.
   tree, so a key costs one setup in its life, not one per payment. The tag key comes from
   the seed, so tags survive app restarts and a restore re-creates them. A tag proves only
   that this device computed that root, so the wallet learns nothing secret from it.
-- The wallet provisions ahead whenever the device is connected: the whole window at
-  pairing (with a progress screen), and the next keys after a payment settles. If no
+- The wallet provisions whenever the device is connected: the window's one key at
+  pairing (with a progress screen), and the next key after a payment settles. If no
   fresh address is left while the device is away, Vizor asks the user to connect it.
   It never reuses an address to cover the gap.
 - W stays fixed by the key policy (decision 3 of the architecture). A Ledger account

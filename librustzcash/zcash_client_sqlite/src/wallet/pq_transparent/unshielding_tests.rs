@@ -89,11 +89,11 @@ fn funded_with_notes(count: usize, value: u64) -> (State, Vec<PqPublicKeyRecord>
         .keygen_public(
             zip32::AccountId::ZERO,
             PqKeyPolicy::first_slice(),
-            index(0)..index(10),
+            index(0)..index(1),
         )
         .unwrap();
     let db = st.wallet_mut().db_mut();
-    db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
+    db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(1))
         .unwrap();
     let hash = wallet::get_block_hash(&db.conn, tip).unwrap().unwrap();
     let indexed = BlockId {
@@ -116,7 +116,7 @@ fn funded_with_notes(count: usize, value: u64) -> (State, Vec<PqPublicKeyRecord>
 fn recipient(st: &State, keys: &[PqPublicKeyRecord]) -> Destination {
     let target = st.wallet().chain_height().unwrap().unwrap() + 1;
     Destination::PqTransparent(
-        PqTransparentReceiver::from_provisioned_key(st.network(), &keys[5], target).unwrap(),
+        PqTransparentReceiver::from_provisioned_key(st.network(), &keys[0], target).unwrap(),
     )
 }
 

@@ -67,18 +67,19 @@ ONE_TIME_KEPT = {
 }
 # rc9.2's scan priority code for a scanned range.
 SCANNED = 10
-# The published writer whose new accounts get a PQ transparent key pool, and the key tables
-# the upgrade must keep exactly as that release created them.
+# The published writer whose new accounts get a PQ transparent key pool, and its key tables.
 PQ_WRITER = "0.2.0-alpha.1"
 # Source commit recorded in the published SQLite crate's .cargo_vcs_info.json.
 PQ_WRITER_REV = "58dfa534ff5992564192c6bc1037552303c9d8a0"
 PQ_KEY_TABLES = ("pq_transparent_key_pools", "pq_transparent_keys")
 # What the upgrade leaves in a published key pool besides its account, network and policy:
-# every counter back at its start and discovery required.
+# the window of 1 key, every counter back at its start and discovery required.
 PQ_POOL_AFTER_UPGRADE = {
-    "initial_scan_required": 1, "target_height": None, "target_hash": None,
+    "window_size": 1, "initial_scan_required": 1, "target_height": None, "target_hash": None,
     "highest_used": None, "highest_settled": None, "issued_end": 0, "provisioned_end": 0,
 }
+# The upgrade empties a published key pool twice: once for the scope level, once for the window.
+PQ_POOL_RESETS = 2
 
 
 def source_tree(root, rev):
@@ -310,19 +311,23 @@ def main():
                 assert conn.execute("SELECT count(*) FROM tpir_coverage").fetchone()[0] == 0
                 if pq_before is not None:
                     # That release derived its keys without the scope level, so the same
-                    # seed no longer derives them. The upgrade keeps the published key
-                    # tables and each account's key pool, emptied, and deletes the keys:
-                    # the account provisions again and must complete discovery before it
-                    # issues an address.
+                    # seed no longer derives them, and it filled its pools under a window
+                    # of 10 keys. The upgrade keeps each account's key pool, emptied and
+                    # with the window of 1, and deletes the keys: the account provisions
+                    # again and must complete discovery before it issues an address. The
+                    # key table is kept as published; only the pool table's window check
+                    # changes.
                     pools, sql = pq_key_state(conn)
-                    assert pools == [{**pool, **PQ_POOL_AFTER_UPGRADE, "scan_generation": pool["scan_generation"] + 1}
+                    assert pools == [{**pool, **PQ_POOL_AFTER_UPGRADE, "scan_generation": pool["scan_generation"] + PQ_POOL_RESETS}
                                      for pool in pq_before[0]], pools
-                    assert sql == pq_before[1], f"{version}: the upgrade changed the PQ transparent key tables"
+                    assert all(pool["window_size"] == 10 for pool in pq_before[0]), pq_before[0]
+                    assert sql["pq_transparent_keys"] == pq_before[1]["pq_transparent_keys"], f"{version}: the upgrade changed the PQ transparent key table"
+                    assert "CHECK(window_size = 1)" in sql["pq_transparent_key_pools"][0], sql
                     assert conn.execute("SELECT count(*) FROM pq_transparent_keys").fetchone()[0] == 0
             assert snapshot(db) == after_upgrade
             assert_no_private_work(db, version, kept)
             one_time = "; one-time keys and operations kept, abandoned progress dropped, recovery disabled" if kept else ""
-            pq = "; PQ transparent key tables kept, key pool emptied, keys derived without a scope level deleted, discovery required before issuance" if pq_before else ""
+            pq = "; PQ transparent key pool emptied and given the window of 1, keys derived without a scope level deleted, discovery required before issuance" if pq_before else ""
             print(f"PASS {version}: ingestion before upgrade; current upgrade preserved accounts, transactions, classification values and UTXOs; legacy provenance grants no coverage; the unconditional migrations queued no private work; repeat initialization preserved journal{one_time}{pq}", flush=True)
             # The writer, now a prior reader, opens the upgraded database. A build that checks
             # for unknown migrations refuses it and changes nothing; rc5 and rc7 predate that

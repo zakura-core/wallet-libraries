@@ -517,12 +517,6 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        // The account can still issue offline, past the paid key.
-        db.update_chain_tip(30.into()).unwrap();
-        assert!(matches!(
-            db.issue_pq_transparent_receiver(account).unwrap(),
-            IssuedReceiver::Fresh(_)
-        ));
     }
 
     #[test]
