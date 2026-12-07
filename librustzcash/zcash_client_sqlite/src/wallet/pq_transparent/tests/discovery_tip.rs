@@ -797,3 +797,46 @@ async fn a_wallet_restored_from_an_older_backup_finds_later_receivers_payments()
     let pool = load_pool(&restored.conn, id, network().network_type()).unwrap();
     assert_eq!(pool.highest_used(), PqKeyIndex::new(6));
 }
+
+// zcash/zips#1521 "Parameters" and "Terminology": a payment is settled once its transaction
+// has SettlementDepth = 100 confirmations, counting the block that holds it and the last
+// scanned block. Key 9 is paid at block 12. A restore at tip 110 (99 confirmations) leaves
+// the payment unsettled and the window at [0, 10). A restore at tip 111 (100 confirmations)
+// settles it, so the window moves to [10, 20) and the restore provisions keys 10 to 19.
+#[tokio::test]
+async fn a_payment_settles_at_one_hundred_confirmations() {
+    const MINED: u32 = 12;
+    const SETTLEMENT_DEPTH: u32 = 100;
+    let at = |n| PqKeyIndex::new(n).unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let receivers = receivers(&seed, 10);
+    for (confirmations, settled) in [
+        (SETTLEMENT_DEPTH - 1, None),
+        (SETTLEMENT_DEPTH, Some(at(9))),
+    ] {
+        let tip = MINED + confirmations - 1;
+        let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
+        let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+        let (_, raw) = pays(*receivers[9].commitment(), 1_000_000, MINED, 1);
+        {
+            let mut index = index.lock().unwrap();
+            index.tip = block(tip, 7);
+            index.chain.insert(tip.into(), 7);
+            index.payments = vec![(receivers[9].address(), raw)];
+        }
+        db.update_chain_tip(tip.into()).unwrap();
+        let (provisioned, balance) = restore(&mut db, &mut client, account, &seed).await;
+        assert_eq!(balance.total().into_u64(), 1_000_000);
+        let pool = load_pool(&db.conn, id, network().network_type()).unwrap();
+        assert_eq!(
+            pool.highest_settled(),
+            settled,
+            "{confirmations} confirmations"
+        );
+        assert_eq!(
+            provisioned.first(),
+            settled.map(|_| at(10)..at(20)).as_ref(),
+            "{confirmations} confirmations"
+        );
+    }
+}

@@ -1,5 +1,6 @@
 //! zips#45 and wallet-rule conformance of PQ transparent payments: signed retries, coin
-//! maturity, the relay dust floor, expiring addresses and unmined change.
+//! maturity, the relay dust floor, expiring addresses and unmined change. The change scope
+//! follows zcash/zips#1521.
 
 use super::fixture::*;
 use super::*;
@@ -434,4 +435,49 @@ fn a_payment_never_has_more_pq_inputs_than_a_block_holds() {
             inputs * PQ_INPUT_BYTES
         );
     }
+}
+
+/// The commitments of the zcash/zips#1521 vectors whose label starts with `prefix`. The
+/// clean-room script `zakura/pq-keys/test_vectors/zip1521_derivation.py` computed them.
+fn zip1521_commitments(prefix: &str) -> Vec<[u8; 32]> {
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../zakura/pq-keys/test_vectors/zip1521_derivation.txt"
+    ))
+    .lines()
+    .filter(|line| line.starts_with(prefix))
+    .map(|line| {
+        let commitment = line.split_whitespace().nth(10).unwrap();
+        hex::decode(commitment).unwrap().try_into().unwrap()
+    })
+    .collect()
+}
+
+// zcash/zips#1521 "Reservation of internal key indices": "A wallet that creates a transaction
+// which pays change to a PQ receiver MUST pay that change to the receiver of an internal
+// key." The fixture's seed, account and network are those of the vectors fixture-internal-0
+// to 4: the internal window [0, W_internal) with W_internal = 5.
+#[test]
+fn pq_change_pays_an_internal_key_receiver() {
+    let (wallet, _, quote) = quoted(&[4_000_000], exact(1_000_000));
+    let change = *quote
+        .pczt
+        .pq_transparent()
+        .outputs()
+        .iter()
+        .find(|output| output.txout().commitment() != &STRANGER)
+        .expect("the payment has PQ change")
+        .txout()
+        .commitment();
+    let external = wallet
+        .keys
+        .iter()
+        .position(|key| single_key_commitment(&key.public_key) == change);
+    assert_eq!(
+        external, None,
+        "the change pays the receiver of external key {external:?}"
+    );
+    let internal = zip1521_commitments("fixture-internal-");
+    assert_eq!(internal.len(), 5);
+    assert!(internal.contains(&change));
 }
