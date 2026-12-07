@@ -302,3 +302,55 @@ fn stored_change_is_not_spendable_until_it_is_mined() {
     wallet.discovered_at(TIP + 1);
     assert_eq!(spendable(&wallet), vec![value]);
 }
+
+/// The ZIP 317 fee of shielding `coins` single-key PQ coins of 7,904 bytes each into
+/// Ironwood: two padded Ironwood actions plus one action per 150 bytes of transparent
+/// input, at 5,000 zatoshis per action.
+fn shielding_fee(coins: u64) -> u64 {
+    5_000 * (2 + (coins * 7_904).div_ceil(150))
+}
+
+// wallet-testing-67: ZIP 317. The quoted fee of shielding n PQ coins is
+// 5,000 × (2 + ⌈7,904·n / 150⌉): 275,000 for one coin. The wallet's shielding proposal
+// gives the formula's fee for ten coins, and a send-max to the wallet's internal Ironwood
+// address gives it for one, two and five.
+#[cfg(feature = "orchard")]
+#[test]
+fn the_shielding_fee_is_the_zip_317_fee() {
+    assert_eq!(shielding_fee(1), 275_000);
+    assert_eq!(shielding_fee(20), 5_280_000);
+    let mut wallet = Wallet::with_coins(&[1_000_000; 10]);
+    let tip = wallet.tip();
+    let (_, shielding) = wallet
+        .db
+        .propose_pq_transparent_shielding(
+            wallet.account,
+            &tip,
+            super::super::one_confirmation(),
+            &FeeRule::standard(),
+        )
+        .unwrap();
+    let coins = selected(&shielding.pczt);
+    assert_eq!(coins.len(), 10);
+    assert_eq!(shielding.fee.into_u64(), shielding_fee(10));
+    let fvk =
+        super::super::notes::internal_fvk(&wallet.db.conn, &network(), wallet.account).unwrap();
+    let internal = Destination::Ironwood {
+        network: NetworkType::Regtest,
+        address: fvk.address_at(0u32, orchard::keys::Scope::Internal),
+        ovk: None,
+    };
+    for n in [1, 2, 5] {
+        let quote = payment::propose(
+            &network(),
+            (TIP + 1).into(),
+            &coins[..n],
+            &internal,
+            PaymentAmount::Max,
+            None,
+            &FeeRule::standard(),
+        )
+        .unwrap();
+        assert_eq!(quote.fee.into_u64(), shielding_fee(n as u64), "{n} coins");
+    }
+}
