@@ -9,7 +9,7 @@ use zip32_kdf::{
     registered::{self, PathElement},
 };
 
-use crate::policy::{DERIVATION_VERSION_1, PqKeyOrigin, network_code};
+use crate::policy::PqKeyOrigin;
 
 /// PROVISIONAL: the ZIP 32 registered context string. Undecided.
 pub const PROVISIONAL_CONTEXT_STRING: &[u8] = b"Zakura PQ transparent keys PROVISIONAL";
@@ -44,17 +44,12 @@ impl core::fmt::Debug for PqKeyMaterial {
 pub enum DerivationError {
     /// ZIP 32 rejected an input; for a seed, it must hold 32 to 252 bytes.
     Zip32(Zip32Error),
-    /// This crate does not implement the requested derivation version.
-    UnsupportedDerivationVersion(u8),
 }
 
 impl core::fmt::Display for DerivationError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Zip32(e) => write!(f, "ZIP 32 registered derivation failed: {e}"),
-            Self::UnsupportedDerivationVersion(v) => {
-                write!(f, "PQ key derivation version {v} is not supported")
-            }
         }
     }
 }
@@ -76,31 +71,34 @@ impl std::error::Error for DerivationError {}
 ///
 /// ```text
 /// m_ctx / zip_number' / coin_type' / account' / index'[tag]
-/// tag = [derivation_version, scheme, profile, network]
+/// tag = [scheme, profile]
 /// ```
 ///
 /// - `m_ctx` is the master key for [`PROVISIONAL_CONTEXT_STRING`].
 /// - `zip_number` is [`PROVISIONAL_ZIP_NUMBER`], a placeholder.
 /// - `coin_type` is the SLIP 44 coin type of the network (133 on Mainnet, 1 otherwise).
-/// - The tag on the last element binds the derivation version, the scheme, the profile and
-///   the network. The network byte separates Testnet from Regtest, which share coin type 1.
+/// - The tag on the last element is two bytes: the scheme number and the profile's mode
+///   number ([`PqScheme::code`](crate::PqScheme::code) and
+///   [`PqProfile::code`](crate::PqProfile::code)), as in the draft ZIP "Post-Quantum
+///   Transparent Key and Address Derivation". It holds no derivation version: a different
+///   derivation would get its own ZIP number and so its own subtree.
+///
+/// The network enters only through the coin type. Testnet and Regtest share coin type 1, so
+/// one seed gives the same key on both, as ZIP 32 and BIP 44 keys do; Mainnet keys are in a
+/// subtree of their own.
 ///
 /// The derivation returns the 64-byte cryptovalue at that path. Its first 60 bytes are the
 /// three Bonsai key-generation inputs, in order: `sk_seed ‖ sk_prf ‖ pk_seed`. The last
 /// 4 bytes are discarded. The window W does not enter the derivation, so changing W never
 /// changes a key.
 ///
-/// The output depends on the seed, network, account, scheme, profile, derivation version
-/// and index of `origin`, and on nothing else. Two origins that differ in any of those give
-/// unrelated material, so no two keys share the Bonsai public seed.
+/// The output depends on the seed, coin type, account, scheme, profile and index of
+/// `origin`, and on nothing else. Two origins that differ in any of those give unrelated
+/// material, so no two keys share the Bonsai public seed.
 pub fn derive_pq_key_material(
     seed: &SecretVec<u8>,
     origin: &PqKeyOrigin,
 ) -> Result<PqKeyMaterial, DerivationError> {
-    let version = origin.policy.derivation_version;
-    if version != DERIVATION_VERSION_1 {
-        return Err(DerivationError::UnsupportedDerivationVersion(version));
-    }
     derive_at(
         seed.expose_secret(),
         origin.network.coin_type(),
@@ -110,17 +108,12 @@ pub fn derive_pq_key_material(
     )
 }
 
-/// The tag on the index element: derivation version, scheme, profile, network.
-pub(crate) fn path_tag(origin: &PqKeyOrigin) -> [u8; 4] {
-    [
-        origin.policy.derivation_version,
-        origin.policy.scheme.code(),
-        origin.policy.profile.code(),
-        network_code(origin.network),
-    ]
+/// The tag on the index element: the scheme number, then the mode number.
+pub(crate) fn path_tag(origin: &PqKeyOrigin) -> [u8; 2] {
+    [origin.policy.scheme.code(), origin.policy.profile.code()]
 }
 
-/// Derives at `zip' / coin_type' / account' / index'[tag]` without checking the version.
+/// Derives at `zip' / coin_type' / account' / index'[tag]`.
 fn derive_at(
     seed: &[u8],
     coin_type: u32,
@@ -187,19 +180,38 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn provisional_regtest_derivation_vector() {
-        // Public fixture: seed bytes 0..31, Regtest, regular profile, account 3, index 9.
-        // The BLAKE2b-256 fingerprint covers all three Bonsai inputs and was computed
-        // independently with Python's hashlib using the path documented above.
-        let material =
-            derive_pq_key_material(&test_seed(0), &origin(NetworkType::Regtest, 3, 9)).unwrap();
-        let fingerprint = blake2b_simd::Params::new()
-            .hash_length(32)
-            .hash(material.expose_secret());
-        assert_eq!(
-            fingerprint.to_hex().as_str(),
-            "5fbc0e14b43622b5d62584358219d5396aab05d261d23b8a97016f2ee9940162"
-        );
+    fn provisional_test_network_derivation_vector() {
+        // Public fixture: seed bytes 0..31, coin type 1, regular profile, account 3, index 9,
+        // tag [1, 0]. Testnet and Regtest both give it. The BLAKE2b-256 fingerprint covers
+        // all three Bonsai inputs and was computed independently with Python's hashlib using
+        // the path documented above.
+        for network in [NetworkType::Test, NetworkType::Regtest] {
+            let material = derive_pq_key_material(&test_seed(0), &origin(network, 3, 9)).unwrap();
+            let fingerprint = blake2b_simd::Params::new()
+                .hash_length(32)
+                .hash(material.expose_secret());
+            assert_eq!(
+                fingerprint.to_hex().as_str(),
+                "d866190bd2fbaa430327e1ca01dfbad6d645d38f32ea45a96aa9cd5beb2968dd",
+                "{network:?}"
+            );
+        }
+    }
+
+    /// The network enters the derivation only through the coin type: Testnet and Regtest
+    /// share coin type 1 and so every key, while a Mainnet key is unrelated to both.
+    #[test]
+    fn test_networks_share_keys_and_mainnet_differs() {
+        for (account, index) in [(0, 0), (1, 4), (3, 9)] {
+            let test = derive(&origin(NetworkType::Test, account, index));
+            let regtest = derive(&origin(NetworkType::Regtest, account, index));
+            let main = derive(&origin(NetworkType::Main, account, index));
+            assert_eq!(test, regtest);
+            for part in 0..3 {
+                let bytes = part * 20..(part + 1) * 20;
+                assert_ne!(main[bytes.clone()], test[bytes]);
+            }
+        }
     }
 
     #[test]
@@ -223,10 +235,10 @@ pub(crate) mod tests {
     #[test]
     fn each_origin_field_changes_material() {
         let base = origin(NetworkType::Test, 1, 4);
-        let mut variants = vec![];
-        for network in [NetworkType::Main, NetworkType::Regtest] {
-            variants.push(PqKeyOrigin { network, ..base });
-        }
+        let mut variants = vec![PqKeyOrigin {
+            network: NetworkType::Main,
+            ..base
+        }];
         variants.push(PqKeyOrigin {
             account: AccountId::try_from(2).unwrap(),
             ..base
@@ -254,12 +266,21 @@ pub(crate) mod tests {
         }
     }
 
-    /// Only one scheme and one version exist, so test the version and scheme bytes through
-    /// the tag: changing any tag byte changes all three Bonsai inputs.
+    /// The tag is exactly `[scheme, mode]`. Only one scheme exists, so test the scheme byte
+    /// through the tag: changing either tag byte changes all three Bonsai inputs.
     #[test]
-    fn version_and_scheme_bytes_change_material() {
+    fn scheme_and_mode_bytes_change_material() {
         let base = origin(NetworkType::Main, 0, 0);
         let tag = path_tag(&base);
+        assert_eq!(tag, [1, 0]);
+        let high_volume = PqKeyOrigin {
+            policy: PqKeyPolicy {
+                profile: PqProfile::HighVolume,
+                ..base.policy
+            },
+            ..base
+        };
+        assert_eq!(path_tag(&high_volume), [1, 1]);
         let seed = test_seed(7);
         let at = |tag: &[u8]| {
             *derive_at(seed.expose_secret(), 133, 0, 0, tag)
@@ -284,16 +305,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_version_and_short_seed() {
-        let mut o = origin(NetworkType::Main, 0, 0);
+    fn rejects_short_seed() {
+        let o = origin(NetworkType::Main, 0, 0);
         assert_eq!(
             derive_pq_key_material(&SecretVec::new(vec![0; 31]), &o).map(|_| ()),
             Err(DerivationError::Zip32(Zip32Error::SeedInvalid))
-        );
-        o.policy.derivation_version = 2;
-        assert_eq!(
-            derive_pq_key_material(&test_seed(0), &o).map(|_| ()),
-            Err(DerivationError::UnsupportedDerivationVersion(2))
         );
     }
 }
