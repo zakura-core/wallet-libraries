@@ -230,6 +230,13 @@ forbidden = [
   "pairing",
 ]
 
+# Cargo ignores dependency workspaces' patches. Put the temporary Common
+# revision on direct dependencies so external applications inherit it too.
+# This revision carries the final ZIP 248 v7 version group ID.
+[common_git]
+git = "https://github.com/zakura-core/common.git"
+rev = "93ac1cef9a1947e627eabb0785a333cd161ac1ac"
+
 # The facade uses separate aliases to keep its optional dependencies and
 # feature defaults independent of the vendored crates.
 [facade_common]
