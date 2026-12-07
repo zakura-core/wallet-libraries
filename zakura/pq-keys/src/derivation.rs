@@ -16,14 +16,14 @@ use crate::policy::PqKeyOrigin;
 /// "Post-Quantum Transparent Key and Address Derivation", which still marks it provisional.
 pub const PROVISIONAL_CONTEXT_STRING: &[u8] = b"Zcash PQ transparent keys";
 
-/// PROVISIONAL: the ZIP number in the registered derivation path. A placeholder that no
-/// ZIP uses; the real number is undecided.
-pub const PROVISIONAL_ZIP_NUMBER: u16 = 0xFFFF;
+/// PROVISIONAL: the ZIP number in the registered derivation path. Bonsai 0.3.0 used 0xFFFF.
+/// Use a separate subtree so the two revisions never share a public seed.
+pub const PROVISIONAL_ZIP_NUMBER: u16 = 0xFFFE;
 
-/// Bytes of key material per key: three 20-byte Bonsai key-generation inputs.
+/// Bytes of key material per key: a 40-byte secret and a 20-byte public seed.
 pub const PQ_KEY_MATERIAL_BYTES: usize = 3 * zpq_blake2_160::params::N;
 
-/// The Bonsai key-generation inputs `sk_seed ‖ sk_prf ‖ pk_seed` of one key.
+/// The Bonsai key-generation inputs `secret ‖ pk_seed` of one key.
 ///
 /// The bytes are zeroized on drop, and `Debug` prints no secret byte.
 pub struct PqKeyMaterial(Zeroizing<[u8; PQ_KEY_MATERIAL_BYTES]>);
@@ -58,7 +58,7 @@ impl core::fmt::Display for DerivationError {
 
 impl std::error::Error for DerivationError {}
 
-/// PROVISIONAL: derives the Bonsai key-generation inputs `sk_seed ‖ sk_prf ‖ pk_seed` for
+/// PROVISIONAL: derives the Bonsai key-generation inputs `secret ‖ pk_seed` for
 /// one key.
 ///
 /// # PROVISIONAL
@@ -90,7 +90,7 @@ impl std::error::Error for DerivationError {}
 /// subtree of their own.
 ///
 /// The derivation returns the 64-byte cryptovalue at that path. Its first 60 bytes are the
-/// three Bonsai key-generation inputs, in order: `sk_seed ‖ sk_prf ‖ pk_seed`. The last
+/// two Bonsai key-generation inputs, in order: `secret ‖ pk_seed`. The last
 /// 4 bytes are discarded. The window W does not enter the derivation, so changing W never
 /// changes a key.
 ///
@@ -185,7 +185,7 @@ pub(crate) mod tests {
     fn provisional_test_network_derivation_vector() {
         // Public fixture: seed bytes 0..31, coin type 1, regular profile, account 3, index 9,
         // tag [1, 0]. Testnet and Regtest both give it. The BLAKE2b-256 fingerprint covers
-        // all three Bonsai inputs and was computed independently with Python's hashlib using
+        // both Bonsai inputs and was computed independently with Python's hashlib using
         // the path documented above.
         for network in [NetworkType::Test, NetworkType::Regtest] {
             let material = derive_pq_key_material(&test_seed(0), &origin(network, 3, 9)).unwrap();
@@ -194,7 +194,7 @@ pub(crate) mod tests {
                 .hash(material.expose_secret());
             assert_eq!(
                 fingerprint.to_hex().as_str(),
-                "2c79632a3b9b2d92cf49626bc0d93f11d50486193f6d54469b6ad5d45f65995e",
+                "78e548e885a35776247818d749a8d98899f7cbb6b729fad2e798d89a75f6e673",
                 "{network:?}"
             );
         }
@@ -239,7 +239,7 @@ pub(crate) mod tests {
         assert_ne!(a.expose_secret(), b.expose_secret());
     }
 
-    /// Every origin field that selects a key changes all three Bonsai inputs, including the
+    /// Every origin field that selects a key changes both Bonsai inputs, including the
     /// public seed, so no two keys share one.
     #[test]
     fn each_origin_field_changes_material() {
@@ -276,7 +276,7 @@ pub(crate) mod tests {
     }
 
     /// The tag is exactly `[scheme, mode]`. Only one scheme exists, so test the scheme byte
-    /// through the tag: changing either tag byte changes all three Bonsai inputs.
+    /// through the tag: changing either tag byte changes both Bonsai inputs.
     #[test]
     fn scheme_and_mode_bytes_change_material() {
         let base = origin(NetworkType::Main, 0, 0);
