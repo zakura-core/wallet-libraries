@@ -379,17 +379,27 @@ pub fn propose<P: Parameters + Clone>(
         if spent_key.is_some() && change.is_some() {
             return Err(PaymentError::PqTransparentChangeRequired);
         }
-        let to = change_to.as_ref().ok_or(PaymentError::ChangeUnavailable)?;
+        // A legacy payment to a PQ transparent receiver may have no available change
+        // address. Price a second output of the same size before reporting that a new
+        // receiver would help. Only the fee estimate may reuse the recipient.
+        let fee_destination = match change_to.as_ref() {
+            Some(to) => to,
+            None if !spends_notes && matches!(recipient, Destination::PqTransparent(_)) => {
+                recipient
+            }
+            None => return Err(PaymentError::ChangeUnavailable),
+        };
         if spends_notes && !matches!(change, Some(Change::Ironwood { .. })) {
             return Err(PaymentError::IronwoodChangeRequired);
         }
-        let fee = build(value, Some((to, one)))?
+        let fee = build(value, Some((fee_destination, one)))?
             .get_fee(rule)
             .map_err(|_| PaymentError::Build)?;
         let remainder = (available - value)
             .and_then(|v| v - fee)
             .filter(|v| v.is_positive())
             .ok_or(PaymentError::InsufficientFunds)?;
+        let to = change_to.as_ref().ok_or(PaymentError::ChangeUnavailable)?;
         (fee, Some((to, remainder)))
     };
     let mut parts = build(value, remainder)?

@@ -407,6 +407,14 @@ mod tests {
             &mut self,
             output_index: u32,
         ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
+            self.legacy_draft_with_value(output_index, 1_000_000)
+        }
+
+        fn legacy_draft_with_value(
+            &mut self,
+            output_index: u32,
+            value: u64,
+        ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
             let tip = self.tip();
             let key = secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap();
             let public_key = secp256k1::PublicKey::from_secret_key(&key);
@@ -414,7 +422,7 @@ mod tests {
                 public_key,
                 outpoint: transparent::bundle::OutPoint::new([9; 32], output_index),
                 coin: transparent::bundle::TxOut::new(
-                    Zatoshis::const_from_u64(1_000_000),
+                    Zatoshis::const_from_u64(value),
                     transparent::address::TransparentAddress::from_pubkey(&public_key)
                         .script()
                         .into(),
@@ -801,6 +809,46 @@ mod tests {
         let (_, draft) = wallet.legacy_draft(0).unwrap();
         assert!(draft.pczt.pq_transparent().inputs().is_empty());
         assert_eq!(wallet.change_index(&draft), 1);
+    }
+
+    #[test]
+    fn legacy_fallback_uses_a_spent_key_when_the_window_is_full() {
+        let mut wallet = Wallet::with_coins(&[4_000_000; 10]);
+        assert_eq!(wallet.issue(), IssuedReceiver::AwaitingSettlement);
+        let before = wallet.pool();
+        let (_, draft) = wallet.legacy_draft_with_value(0, 120_000).unwrap();
+        assert_eq!(draft.pczt.transparent().inputs().len(), 1);
+        let spent = wallet.spent_indices(&draft);
+        assert_eq!(spent.len(), 1);
+        assert!(draft.change_value.is_positive());
+        assert_eq!(wallet.change_index(&draft), spent[0]);
+        assert_eq!(wallet.pool(), before);
+    }
+
+    #[test]
+    fn legacy_fallback_reports_a_blocked_receiver_when_mixed_fees_are_too_high() {
+        let mut wallet = Wallet::with_coins(&[1_000; 10]);
+        assert_eq!(wallet.issue(), IssuedReceiver::AwaitingSettlement);
+        assert!(matches!(
+            wallet.legacy_draft_with_value(0, 120_000),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::ChangeKeyUnavailable
+            ))
+        ));
+        // One zatoshi above the no-change cost cannot fund the extra output.
+        assert!(matches!(
+            wallet.legacy_draft_with_value(0, 110_001),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::InsufficientFunds
+            ))
+        ));
+        assert_eq!(wallet.saved_payments(), 0);
+
+        // With a free receiver the same legacy coin covers the payment and change.
+        let mut available = Wallet::with_coins(&[1_000]);
+        let (_, draft) = available.legacy_draft_with_value(0, 120_000).unwrap();
+        assert!(draft.pczt.pq_transparent().inputs().is_empty());
+        assert_eq!(draft.change_value.into_u64(), 5_000);
     }
 
     /// When the window is full of paid keys and no PQ coin is spendable, legacy change has

@@ -336,7 +336,7 @@ pub enum PqTransparentWalletError {
     InsufficientFunds,
     /// The payment needs change and spends only legacy coins, no receiver of the account can
     /// be issued to take it (the window is full of paid keys, or the signer must provide more
-    /// keys), and the account has no spendable PQ transparent coin to add. Change never goes
+    /// keys), and adding PQ transparent coins cannot cover the resulting fees. Change never goes
     /// to a legacy address. Provision keys or wait for a received payment to settle, or send
     /// the legacy coins' whole value.
     ChangeKeyUnavailable,

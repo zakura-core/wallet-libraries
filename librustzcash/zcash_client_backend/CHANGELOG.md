@@ -20,6 +20,8 @@ and this library adheres to Rust's notion of
   `PaymentError::PqTransparentChangeRequired`. `pq_transparent::payment::spent_key_change`
   names that receiver. `payment::Change::PqTransparent` is accepted only for a payment
   that spends no PQ transparent coin, and its output carries the given key origin.
+  For legacy inputs paying a PQ transparent receiver, the builder checks that the
+  payment can afford the change output before reporting missing change information.
 
 ### Added
 - `pq_transparent::history::receiver_history_at` reads a receiver's history at a tip the

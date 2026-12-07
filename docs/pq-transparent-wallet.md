@@ -277,8 +277,11 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 
    For an exact payment to a PQ transparent recipient, the wallet tries adding a PQ
    transparent coin if the ECDSA coins fall short or no address can take change. This
-   links the two kinds of inputs on-chain. If no receiver can take change and no spendable
-   PQ transparent coin can supply one, the wallet returns `ChangeKeyUnavailable`.
+   links the two kinds of inputs on-chain. If all mixed payments fail for lack of funds,
+   the wallet returns `ChangeKeyUnavailable` when a free receiver would let the ECDSA
+   coins pay the amount, fees and positive change. A PQ transparent coin can be spendable
+   yet cost more in fees than it contributes. If the ECDSA coins cannot cover the extra
+   output either, the wallet returns `InsufficientFunds`.
 8. **A coin is in at most one unsigned payment.** Selecting coins reserves them in the
    same database transaction that saves the signing request, so a second payment cannot
    pick them while a hardware signer is still working.

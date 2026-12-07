@@ -228,7 +228,7 @@ fn select_and_reserve<P: Parameters + Clone>(
     // Quote the caller's legacy inputs first. A legacy-only payment to a legacy
     // recipient belongs to the ordinary selector unless a PQ transparent output is created.
     // Prefer an available receiver over linking a PQ transparent coin to the legacy inputs.
-    let mut needs_change = false;
+    let mut missing_receiver = false;
     let mut best = if !inputs.is_empty() && matches!(recipient, Destination::PqTransparent(_)) {
         let origin = key_origin(conn, id)?;
         let change = match change::current_receiver(conn, params, id, target, &pool)? {
@@ -251,7 +251,7 @@ fn select_and_reserve<P: Parameters + Clone>(
             Ok(proposal) => Some(proposal),
             Err(PaymentError::InsufficientFunds) => None,
             Err(PaymentError::ChangeUnavailable) => {
-                needs_change = true;
+                missing_receiver = true;
                 None
             }
             Err(error) => return Err(PqTransparentWalletError::Payment(error).into()),
@@ -261,7 +261,8 @@ fn select_and_reserve<P: Parameters + Clone>(
     };
     // Legacy coins that need change and have no receiver to take it can still add a PQ coin,
     // whose key then takes the change.
-    let no_change_key = needs_change && coins.is_empty();
+    // A spendable coin may cost more in fees than it contributes. Keep the legacy
+    // quote error if no mixed payment succeeds.
     for coin in coins {
         if best.is_some() && matches!(amount, PaymentAmount::Exact(_)) {
             break;
@@ -280,7 +281,7 @@ fn select_and_reserve<P: Parameters + Clone>(
             Err(error) => return Err(PqTransparentWalletError::Payment(error).into()),
         }
     }
-    let quote = best.ok_or(if no_change_key {
+    let quote = best.ok_or(if missing_receiver {
         PqTransparentWalletError::ChangeKeyUnavailable
     } else {
         PqTransparentWalletError::InsufficientFunds
