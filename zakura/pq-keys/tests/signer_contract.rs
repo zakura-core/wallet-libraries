@@ -332,7 +332,7 @@ fn the_profiles_give_different_keys() {
 /// equals the reference crate's custody key and differs from the regular key. Scheduled
 /// tier: high-volume key setup builds 65,536 leaves, which takes more than a second.
 #[test]
-#[ignore = "scheduled tier: high-volume key setup takes more than a second"]
+#[ignore = "scheduled tier (pq-transparent-scheduled workflow): high-volume key setup takes more than a second"]
 fn the_high_volume_key_equals_direct_bonsai() {
     let _guard = bonsai_counters();
     let seed = seed();

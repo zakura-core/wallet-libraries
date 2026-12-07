@@ -508,6 +508,8 @@ mod tests {
     mod legacy_reservations;
     mod payments;
     mod reservations;
+    #[cfg(all(feature = "orchard", feature = "pczt-tests"))]
+    mod scheduled;
     mod signing_route;
 
     use super::*;
