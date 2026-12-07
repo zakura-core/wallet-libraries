@@ -1130,28 +1130,6 @@ pub(crate) fn get_next_available_address<P: consensus::Parameters, C: Clock>(
     request: UnifiedAddressRequest,
     #[cfg(feature = "transparent-inputs")] gap_limits: &GapLimits,
 ) -> Result<Option<(UnifiedAddress, DiversifierIndex)>, SqliteClientError> {
-    get_next_available_address_with(
-        conn,
-        params,
-        clock,
-        account_uuid,
-        request,
-        #[cfg(feature = "transparent-inputs")]
-        gap_limits,
-        Ok,
-    )
-}
-
-/// Persists the final address shown to the caller, including any externally provisioned receiver.
-fn get_next_available_address_with<P: consensus::Parameters, C: Clock>(
-    conn: &rusqlite::Transaction,
-    params: &P,
-    clock: &C,
-    account_uuid: AccountUuid,
-    request: UnifiedAddressRequest,
-    #[cfg(feature = "transparent-inputs")] gap_limits: &GapLimits,
-    encode: impl FnOnce(UnifiedAddress) -> Result<UnifiedAddress, SqliteClientError>,
-) -> Result<Option<(UnifiedAddress, DiversifierIndex)>, SqliteClientError> {
     let account: Account = match get_account(conn, params, account_uuid)? {
         Some(account) => account,
         None => {
@@ -1280,7 +1258,6 @@ fn get_next_available_address_with<P: consensus::Parameters, C: Clock>(
         }
     };
 
-    let addr = encode(addr)?;
     upsert_address(
         conn,
         params,

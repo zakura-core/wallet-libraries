@@ -302,7 +302,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 | 2 | **Change goes back to a key the payment spends from.** No change keys and no change range. | Each Bonsai key costs about 10 s of key setup on a Ledger Nano S Plus, at first use and again on restore, and every fresh change key would use a slot of the small window of unsettled keys. Paying change back to a spent key needs no new key, no window slot and no reservation. A signer recognises it because it commits to a key it is already signing with, and a restored or watch-only wallet finds it at a receiver it already watches. The cost is privacy: the change output is visibly the sender's. A payment that spends no PQ coin pays change to an available external receiver instead (rule 7). Proposed for the initial launch on zcash/zips#1521. | Done: `spent_key_change` in `payment.rs` picks the spent key with the lowest key index, and the change output carries that key's origin. Selection reads no key pool for it, and storing the signed payment issues nothing. Legacy-only change uses `current_receiver` in `change.rs`. |
 | 3 | **This key policy uses a window of 10.** | Seed recovery always scans the same distance ahead. | Issuance and recovery use the same constant. |
 | 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |
-| 5 | **The default receive address is PQ plus Ironwood** once the account has Orchard-protocol keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. Ironwood has no receiver of its own: it uses the Orchard-protocol receiver (typecode `0x03`), and since NU6.3 a sender pays that receiver into Ironwood, because Orchard takes no deposits. zcash/zips#1518 and Common allow exactly this pair beside the PQ receiver. | Use `issue_pq_transparent_address` for the paired address and `issue_pq_transparent_receiver` for PQ-only issuance. Both use the same key window after NU8 activates. |
+| 5 | **The default receive address is PQ plus Ironwood** once the account has Orchard-protocol keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. Ironwood has no receiver of its own: it uses the Orchard-protocol receiver (typecode `0x03`), and since NU6.3 a sender pays that receiver into Ironwood, because Orchard takes no deposits. zcash/zips#1518 and Common allow exactly this pair beside the PQ receiver. | Use `issue_pq_transparent_address` for the paired address and `issue_pq_transparent_receiver` for PQ-only issuance. Both use the same key window after NU8 activates. The paired address for key *j* is the address at diversifier index *j*; it is PQ-only when another shown address already carries that index's Orchard receiver, which for an account created after NU8 includes key 0 (see Address shape). |
 
 ## Address shape
 
@@ -313,9 +313,40 @@ receiver first, since a shielded payment is private. No other receiver may appea
 the PQ receiver (zcash/zips#1518), so a sender that cannot pay PQ never falls back to an
 ECDSA address.
 
-The PQ key index and the Orchard-protocol diversifier index are independent (zips#27).
-Reusing an unpaid PQ receiver, as the pool does when the window is full, may pair it with
-a new diversifier.
+The address that carries external PQ key *j* is the unified address at diversifier index
+*j*, as zcash/zips#1521 ("Unified Addresses") requires: its Orchard-protocol receiver, when
+present, is the account's receiver at index *j*. The reason is the watch-only wallet. It
+computes Orchard receivers from the viewing key but gets PQ receivers only as an exported
+list, so it rebuilds address *j* by pairing Orchard receiver *j* with list entry *j*. That
+matches the full wallet only if the full wallet paired them the same way.
+
+The wallet saves the address as the account's address at index *j*, in place of the
+ECDSA address that index would otherwise show (whose transparent receiver stays watched).
+A restart reads the same string back, reusing an unpaid PQ receiver shows the same
+address again, and a wallet restored from the seed derives it again. The next ECDSA
+address skips every index whose address carries a PQ key, since showing it would repeat
+that index's Orchard receiver.
+
+The draft forbids showing Orchard receiver *j* beside the PQ receiver if any other address
+already showed it. The wallet then issues key *j* as a PQ-only address, which the draft
+allows. Two kinds of address already shown can take index *j*:
+
+- The default address, created with the account at the first index that yields every
+  receiver it needs. For an account created after NU8 that is index 0, so key 0 is always
+  PQ-only there. For an older account it is the first index with a valid Sapling receiver
+  (0 for about half of seeds).
+- ECDSA transparent addresses the wallet showed before PQ issuance began. These take
+  indices 1, 2, … in order, so each one shown makes the PQ key with the same index
+  PQ-only.
+
+Shielded-only addresses use time-based indices above 2^31 and never collide with a key
+index.
+
+A restored wallet cannot tell how index *j* was shown before; it sees only which indices
+received funds. It leaves Orchard receiver *j* out whenever index *j* received a payment,
+the safe choice. So when someone paid the Orchard receiver of a paired address, the
+restored wallet shows that key as PQ-only, a different string for the same key. Payment
+detection is unaffected.
 
 ## Watch-only wallets
 
@@ -329,11 +360,9 @@ Since keys are only ever appended, this satisfies the append-only rule. A watch-
 wallet sees every payment to every exported receiver, change included, since change pays
 a receiver the wallet spent from.
 
-To raise on zcash/zips#1518: the draft maps Unified Address index *j* to list entry *j*, while
-zips#27 makes the key index independent of the address index. A watch-only wallet that
-derives addresses therefore pairs key *j* with Orchard diversifier *j*, which need not
-match the address the full wallet showed for key *j*. Payment detection is unaffected;
-only the addresses it would show differ.
+Because the full wallet builds the address for key *j* at diversifier index *j* (see
+Address shape), a watch-only wallet that pairs Orchard receiver *j* with entry *j* shows
+the same address, except where the full wallet left Orchard receiver *j* out.
 
 Not built yet: Common reads typecode `0x04` in a viewing key as unknown, and the wallet
 has no export.
