@@ -354,3 +354,84 @@ fn the_shielding_fee_is_the_zip_317_fee() {
         assert_eq!(quote.fee.into_u64(), shielding_fee(n as u64), "{n} coins");
     }
 }
+
+// wallet-testing-61: decided rule D-12(4) ("coinbase PQ coins still require a shielded
+// hop"). A mature coinbase coin pays only into the account's Ironwood pool. The wallet
+// refuses a payment that spends it to a legacy or PQ transparent recipient.
+#[test]
+fn a_coinbase_coin_is_spent_only_into_a_shielded_pool() {
+    let mut wallet = Wallet::with_coins(&[]);
+    index_payment(&wallet.db.conn, wallet.id, 0, 4_000_000, TIP.into(), true);
+    // At the target TIP + 100, the coin has 100 confirmations and is mature.
+    let tip = TIP + 99;
+    wallet.db.update_chain_tip(tip.into()).unwrap();
+    let tip = wallet.discovered_at(tip);
+    let mut proposed = vec![];
+    for (recipient, name) in [
+        (legacy_recipient(), "legacy"),
+        (stranger(), "PQ transparent"),
+    ] {
+        if let Ok((id, _)) = wallet.propose(&recipient, exact(1_000_000)) {
+            assert!(wallet.db.cancel_pq_transparent_payment(id).unwrap());
+            proposed.push(name);
+        }
+    }
+    #[cfg(feature = "orchard")]
+    {
+        let (_, quote) = wallet
+            .db
+            .propose_pq_transparent_shielding(
+                wallet.account,
+                &tip,
+                super::super::one_confirmation(),
+                &FeeRule::standard(),
+            )
+            .unwrap();
+        assert!(quote.pczt.pq_transparent().outputs().is_empty());
+        assert!(quote.pczt.transparent().outputs().is_empty());
+        assert_eq!(quote.pczt.ironwood_outputs().unwrap().len(), 1);
+    }
+    #[cfg(not(feature = "orchard"))]
+    let _ = tip;
+    assert!(
+        proposed.is_empty(),
+        "the wallet proposed spending a coinbase coin to a {proposed:?} recipient"
+    );
+}
+
+/// The serialized size of a single-key PQ input, as the ZIP 317 fee of the PQ inputs counts it.
+const PQ_INPUT_BYTES: u64 = 7_904;
+/// The consensus limit on a block's size.
+const MAX_BLOCK_BYTES: u64 = 2_000_000;
+/// A block header: 140 bytes, then the 1,344-byte Equihash solution and its 3-byte length.
+const BLOCK_HEADER_BYTES: u64 = 1_487;
+
+// wallet-testing-76: hand-derived from the consensus block size. 253 single-key PQ inputs
+// take 253 × 7,904 = 1,999,712 bytes, which leaves 288 bytes of a 2,000,000-byte block for
+// its 1,487-byte header, its coinbase transaction and the rest of the payment. So a
+// payment holds at most 252 such inputs. The node has no standard transaction size below
+// the block size. A send-max over 254 coins never proposes more than 252 inputs.
+#[test]
+fn a_payment_never_has_more_pq_inputs_than_a_block_holds() {
+    let most = (MAX_BLOCK_BYTES - BLOCK_HEADER_BYTES) / PQ_INPUT_BYTES;
+    assert_eq!(most, 252);
+    let mut wallet = Wallet::with_coins(&[]);
+    for n in 0..254u32 {
+        index_payment(
+            &wallet.db.conn,
+            wallet.id,
+            n % 10,
+            1_000_000 + u64::from(n),
+            TIP.into(),
+            false,
+        );
+    }
+    if let Ok((_, quote)) = wallet.propose(&stranger(), PaymentAmount::Max) {
+        let inputs = quote.pczt.pq_transparent().inputs().len() as u64;
+        assert!(
+            inputs <= most,
+            "the wallet proposed {inputs} PQ inputs, {} bytes of inputs alone",
+            inputs * PQ_INPUT_BYTES
+        );
+    }
+}
