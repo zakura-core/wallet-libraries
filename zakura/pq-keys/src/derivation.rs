@@ -16,9 +16,9 @@ use crate::policy::PqKeyOrigin;
 /// "Post-Quantum Transparent Key and Address Derivation", which still marks it provisional.
 pub const PROVISIONAL_CONTEXT_STRING: &[u8] = b"Zcash PQ transparent keys";
 
-/// PROVISIONAL: the ZIP number in the registered derivation path. Bonsai 0.3.0 used 0xFFFF.
-/// Use a separate subtree so the two revisions never share a public seed.
-pub const PROVISIONAL_ZIP_NUMBER: u16 = 0xFFFE;
+/// Proposed number for [the draft PQ derivation ZIP](https://github.com/zcash/zips/pull/1521).
+/// Changing this hardened child changes every key derived from a seed.
+pub const PROVISIONAL_ZIP_NUMBER: u16 = 333;
 
 /// Bytes of key material per key: a 40-byte secret and a 20-byte public seed.
 pub const PQ_KEY_MATERIAL_BYTES: usize = 3 * zpq_blake2_160::params::N;
@@ -77,7 +77,7 @@ impl std::error::Error for DerivationError {}
 /// ```
 ///
 /// - `m_ctx` is the master key for [`PROVISIONAL_CONTEXT_STRING`].
-/// - `zip_number` is [`PROVISIONAL_ZIP_NUMBER`], a placeholder.
+/// - `zip_number` is [`PROVISIONAL_ZIP_NUMBER`], currently proposed as 333.
 /// - `coin_type` is the SLIP 44 coin type of the network (133 on Mainnet, 1 otherwise).
 /// - `scope` is 0, the external scope, the only one defined
 ///   ([`PqKeyScope`](crate::PqKeyScope)). The level is hardened and sits in the path so that
@@ -190,8 +190,8 @@ pub(crate) mod tests {
 
     #[test]
     fn provisional_test_network_derivation_vector() {
-        // Public fixture: seed bytes 0..31, coin type 1, regular profile, account 3, external
-        // scope, index 9, tag [1, 0]. Testnet and Regtest both give it. The BLAKE2b-256 fingerprint covers
+        // Public fixture: seed bytes 0..31, path 333' / 1' / 3' / 0' / 9', tag [1, 0].
+        // Testnet and Regtest share this path. The BLAKE2b-256 fingerprint covers
         // both Bonsai inputs and was computed independently with Python's hashlib using
         // the path documented above.
         for network in [NetworkType::Test, NetworkType::Regtest] {
@@ -201,7 +201,7 @@ pub(crate) mod tests {
                 .hash(material.expose_secret());
             assert_eq!(
                 fingerprint.to_hex().as_str(),
-                "bc2a3334b43ae006b7e4cb69a5fd61fb0186717f6878d5712c9a4781fb844ea5",
+                "9fdafed532c0836a9cf98429187ec4d91c56148e4e9a7fa210bc5f2f9f4739d6",
                 "{network:?}"
             );
         }
