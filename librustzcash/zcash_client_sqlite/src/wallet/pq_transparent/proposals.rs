@@ -14,7 +14,7 @@ use transparent::{
 };
 use uuid::Uuid;
 use zcash_client_backend::{
-    pq_transparent::history::{check_index, index_response},
+    pq_transparent::history::{check_index, index_message, index_response},
     proto::service::{
         BlockId, ChainSpec, GetAddressUtxosArg, TxFilter,
         compact_tx_streamer_client::CompactTxStreamerClient,
@@ -289,7 +289,7 @@ async fn verify_legacy_funding<P: Parameters>(
     .map_err(index)?
     .into_inner();
     let mut recent_funding = BTreeMap::new();
-    while let Some(row) = index_response(utxos.message()).await.map_err(index)? {
+    while let Some(row) = index_message(utxos.message()).await.map_err(index)? {
         let (Ok(hash), Ok(index)) = (row.txid.try_into(), u32::try_from(row.index)) else {
             return Err(PqTransparentWalletError::InvalidIndexData.into());
         };

@@ -33,9 +33,11 @@ impl PqTransparentReceiver {
     }
 }
 
-/// How long the index has to answer a request, or to send the next message of a streamed
-/// answer. A long history that keeps arriving is never cut off.
+/// How long the index has to answer a request, including the start of a streamed answer.
 const RESPONSE_DEADLINE: Duration = Duration::from_secs(20);
+/// How long a streamed answer may go without its next message. Since the wait restarts
+/// with each message, a long history that keeps arriving is never cut off.
+const MESSAGE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Awaits one answer from the index, failing with DEADLINE_EXCEEDED after
 /// [`RESPONSE_DEADLINE`], so a connection that stops answering (a dropped Tor circuit, for
@@ -43,7 +45,23 @@ const RESPONSE_DEADLINE: Duration = Duration::from_secs(20);
 pub async fn index_response<T>(
     answer: impl Future<Output = Result<T, Status>>,
 ) -> Result<T, Status> {
-    tokio::time::timeout(RESPONSE_DEADLINE, answer)
+    within(RESPONSE_DEADLINE, answer).await
+}
+
+/// [`index_response`] for the next message of a streamed answer, which has
+/// [`MESSAGE_DEADLINE`] to arrive.
+pub async fn index_message<T>(
+    message: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    within(MESSAGE_DEADLINE, message).await
+}
+
+/// Awaits `answer`, failing with DEADLINE_EXCEEDED once `deadline` passes.
+async fn within<T>(
+    deadline: Duration,
+    answer: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    tokio::time::timeout(deadline, answer)
         .await
         .unwrap_or_else(|_| Err(Status::deadline_exceeded("address index stopped answering")))
 }
@@ -170,7 +188,7 @@ pub async fn receiver_history_at<P: Parameters>(
     let mut transactions = BTreeMap::new();
     let mut received = BTreeMap::new();
     let mut touched = BTreeSet::new();
-    while let Some(raw) = index_response(stream.message()).await? {
+    while let Some(raw) = index_message(stream.message()).await? {
         let height = BlockHeight::try_from(raw.height)
             .map_err(|_| Status::data_loss("invalid transaction height"))?;
         if !(start..=tip.height).contains(&raw.height) {
@@ -271,7 +289,7 @@ pub async fn index_chain_links(
     .await?
     .into_inner();
     let (mut height, mut hash) = (from.height, from.hash.clone());
-    while let Some(block) = index_response(blocks.message()).await? {
+    while let Some(block) = index_message(blocks.message()).await? {
         if block.height != height + 1 || block.prev_hash != hash {
             return Ok(false);
         }
@@ -342,11 +360,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_index_that_stops_answering_fails_the_read() {
-        let stalled = index_response(std::future::pending::<Result<(), Status>>());
-        assert_eq!(
-            stalled.await.unwrap_err().code(),
-            tonic::Code::DeadlineExceeded
-        );
+        let start = tokio::time::Instant::now();
+        let stalled = index_response(std::future::pending::<Result<(), Status>>()).await;
+        assert_eq!(stalled.unwrap_err().code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(start.elapsed(), RESPONSE_DEADLINE);
+
+        let start = tokio::time::Instant::now();
+        let stalled = index_message(std::future::pending::<Result<(), Status>>()).await;
+        assert_eq!(stalled.unwrap_err().code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(start.elapsed(), MESSAGE_DEADLINE);
     }
 
     #[test]
