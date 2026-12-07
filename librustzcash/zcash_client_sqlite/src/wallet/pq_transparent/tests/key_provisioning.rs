@@ -19,6 +19,8 @@ enum Fault {
     Shifted(usize),
     /// Every record names the high-volume profile.
     HighVolume,
+    /// The signer names the fingerprint of another seed.
+    ForeignSeed,
 }
 
 impl zakura_pq_keys::PqSigner for Misbehaving<'_> {
@@ -63,6 +65,10 @@ impl PqProvisioningSigner for Misbehaving<'_> {
                 for key in &mut keys {
                     key.origin.policy.profile = PqProfile::HighVolume;
                 }
+            }
+            Fault::ForeignSeed => {
+                let foreign = zip32::fingerprint::SeedFingerprint::from_seed(&[7; 32]).unwrap();
+                return Ok((foreign, keys));
             }
         }
         Ok((seed, keys))
@@ -203,4 +209,105 @@ fn every_receiver_and_change_output_commits_to_its_own_key() {
             "an issued receiver commits to no key"
         );
     }
+}
+
+/// The largest index, 2^31 − 1: an end bound that no key reaches.
+const MAX: u32 = PqKeyIndex::MAX.index();
+
+fn index(n: u32) -> PqKeyIndex {
+    PqKeyIndex::new(n).unwrap()
+}
+
+// wallet-testing-57: zips#45 "Derivation" (every index is below 2^31) and "Window". With
+// `highest_used` = `highest_settled` = MAX − 11 and `issued_end` = `provisioned_end` =
+// MAX − 10, the window ends at MAX, so the refill range is MAX − 10..MAX. A signer that
+// shifts a record, returns a record at MAX or names another seed stores nothing.
+// Provisioning stores MAX − 10 to MAX − 1, and issuance returns each of them fresh. Then
+// the pool reuses MAX − 1, and once every key is paid issuance is exhausted.
+#[test]
+fn the_last_window_below_2_31_provisions_issues_and_exhausts() {
+    let (_file, mut db, account, seed) = unprovisioned();
+    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    db.conn
+        .execute(
+            "UPDATE pq_transparent_key_pools SET highest_used = ?1, highest_settled = ?1,
+             issued_end = ?2, provisioned_end = ?2 WHERE account_id = ?3",
+            params![MAX - 11, MAX - 10, id],
+        )
+        .unwrap();
+    let saved = load_pool(&db.conn, id, network().network_type()).unwrap();
+    let range = db.pq_transparent_refill_range(account).unwrap().unwrap();
+    assert_eq!(range, index(MAX - 10)..PqKeyIndex::MAX);
+
+    for fault in [Fault::Shifted(0), Fault::Shifted(9), Fault::ForeignSeed] {
+        let mut signer = Misbehaving {
+            inner: SeedPqSigner::new(&seed, &network(), (TIP + 1).into()).unwrap(),
+            fault,
+        };
+        assert!(
+            matches!(
+                db.provision_pq_transparent_keys(account, &mut signer, range.clone()),
+                Err(SqliteClientError::PqTransparent(
+                    PqTransparentWalletError::SignerMismatch
+                ))
+            ),
+            "{fault:?}"
+        );
+        assert!(stored_keys(&db).is_empty(), "{fault:?}: a key was stored");
+        assert_eq!(
+            load_pool(&db.conn, id, network().network_type()).unwrap(),
+            saved,
+            "{fault:?}"
+        );
+    }
+
+    let mut signer = SeedPqSigner::new(&seed, &network(), (TIP + 1).into()).unwrap();
+    db.provision_pq_transparent_keys(account, &mut signer, range.clone())
+        .unwrap();
+    let stored: Vec<u32> = stored_keys(&db).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(stored, (MAX - 10..MAX).collect::<Vec<_>>());
+    assert_eq!(db.pq_transparent_refill_range(account).unwrap(), None);
+
+    let commitment = |db: &Db, n: u32| -> [u8; 32] {
+        db.conn
+            .query_row(
+                "SELECT commitment FROM pq_transparent_keys WHERE key_index = ?1",
+                [n],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    for n in MAX - 10..MAX {
+        let IssuedReceiver::Fresh(address) = db.issue_pq_transparent_receiver(account).unwrap()
+        else {
+            panic!("key {n} is fresh");
+        };
+        let address = zcash_keys::address::UnifiedAddress::decode(&network(), &address).unwrap();
+        assert_eq!(address.pq_transparent().unwrap().1, &commitment(&db, n));
+    }
+
+    // The next receiver reuses MAX − 1. The wallet returns it only once discovery has read
+    // every key below the window's end, and this database holds only the last window's
+    // keys, so it asks for a sync. The issuance step below that check picks MAX − 1.
+    assert_eq!(
+        db.issue_pq_transparent_receiver(account).unwrap(),
+        IssuedReceiver::SyncRequired
+    );
+    let mut pool = load_pool(&db.conn, id, network().network_type()).unwrap();
+    assert_eq!(
+        issue_from_history(&db.conn, id, &mut pool, &Default::default())
+            .unwrap()
+            .unwrap(),
+        PqIssue::Reused(index(MAX - 1))
+    );
+
+    for (n, value) in (MAX - 10..MAX).zip(1_000_000..) {
+        index_payment(&db.conn, id, n, value, TIP.into(), false);
+    }
+    assert!(matches!(
+        db.issue_pq_transparent_receiver(account),
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::KeysExhausted
+        ))
+    ));
 }
