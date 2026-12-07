@@ -235,7 +235,7 @@ forbidden = [
 # This revision carries the final ZIP 248 v7 version group ID.
 [common_git]
 git = "https://github.com/zakura-core/common.git"
-rev = "93ac1cef9a1947e627eabb0785a333cd161ac1ac"
+rev = "42e58bc512e81fa55bfcd9c032da7242ee086d97"
 
 # The facade uses separate aliases to keep its optional dependencies and
 # feature defaults independent of the vendored crates.
