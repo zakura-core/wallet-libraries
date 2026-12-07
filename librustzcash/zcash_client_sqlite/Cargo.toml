@@ -27,6 +27,7 @@ features = [
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 sha2.workspace = true
 tonic = { workspace = true, features = ["transport"] }
 zakura-pq-keys = { path = "../../zakura/pq-keys", version = "=0.0.1" }

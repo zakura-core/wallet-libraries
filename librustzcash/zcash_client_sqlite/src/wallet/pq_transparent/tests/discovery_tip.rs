@@ -40,6 +40,10 @@ struct Index {
     tip: BlockId,
     /// Changes the chain during the history read with this index.
     change: fn(usize) -> Option<BlockId>,
+    /// The history read, counted from 1, from which reads never answer.
+    stall_from: usize,
+    /// When false, `GetLightdInfo` reports no PQ transparent index, whatever `info` says.
+    pq_support: bool,
     /// The hash byte of each block `GetBlock` serves, by height.
     chain: BTreeMap<u64, u8>,
     info_calls: usize,
@@ -116,7 +120,10 @@ impl UnaryService<Empty> for Info {
     fn call(&mut self, _: Request<Empty>) -> Self::Future {
         let mut index = self.0.0.lock().unwrap();
         index.info_calls += 1;
-        let info = index.info.clone();
+        let info = LightdInfo {
+            pq_transparent_support: index.info.pq_transparent_support && index.pq_support,
+            ..index.info.clone()
+        };
         Box::pin(async { Ok(Response::new(info)) })
     }
 }
@@ -150,6 +157,10 @@ impl UnaryService<BlockId> for Block {
                 hash: vec![*hash; 32],
                 ..Default::default()
             })),
+            // As a light server answers for a height it hasn't reached.
+            None if height > index.tip.height => {
+                Err(Status::out_of_range("block is above the chain tip"))
+            }
             None => Err(Status::not_found("not served by this test")),
         };
         Box::pin(async { reply })
@@ -215,11 +226,12 @@ impl ServerStreamingService<TransparentAddressBlockFilter> for History {
             index.chain.insert(tip.height, tip.hash[0]);
             index.tip = tip;
         }
-        Box::pin(async {
-            Ok(Response::new(
-                Box::pin(tokio_stream::iter(history)) as Self::ResponseStream
-            ))
-        })
+        let stream = if index.history_ends.len() >= index.stall_from {
+            Box::pin(tokio_stream::pending()) as Self::ResponseStream
+        } else {
+            Box::pin(tokio_stream::iter(history))
+        };
+        Box::pin(async { Ok(Response::new(stream)) })
     }
 }
 
@@ -282,6 +294,8 @@ async fn serve(
     let index = Arc::new(Mutex::new(Index {
         tip: block(TIP, 7),
         change,
+        stall_from: usize::MAX,
+        pq_support: true,
         chain: BTreeMap::from([(1, 3), (u64::from(TIP), 7)]),
         info_calls: 0,
         tip_calls: 0,
@@ -312,7 +326,9 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
 
     // Block 21 arrives after the first key is read. The scan still completes at block 20,
-    // with every key read there, after one capability check and one tip read.
+    // the wallet's tip, with every key read there after one capability check. The wallet has
+    // not scanned block 20, so the index's block at that height stands for it, and discovery
+    // never asks for the index's latest block.
     let PqTransparentSync::Complete(balance) = db
         .sync_pq_transparent_account(
             &mut client,
@@ -337,7 +353,7 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
                 .iter()
                 .all(|end| end.height == u64::from(TIP))
         );
-        assert_eq!((index.info_calls, index.tip_calls), (1, 1));
+        assert_eq!((index.info_calls, index.tip_calls), (1, 0));
     }
 
     // Spending needs discovery at the index's current tip, so a payment can't be sent on
@@ -350,7 +366,8 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
 #[tokio::test]
 async fn discovery_aborts_when_the_tip_is_replaced_mid_read() {
     let network = network();
-    // Block 20 is replaced while the second key is read.
+    // Block 20 is replaced once the second key's read reaches the index. The keys are read
+    // at once, so others may already be on their way.
     let (_file, mut db, account, _, index, mut client) =
         wallet_and_index(1, |read| (read == 2).then(|| block(TIP, 9))).await;
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
@@ -364,7 +381,7 @@ async fn discovery_aborts_when_the_tip_is_replaced_mid_read() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::Aborted);
-    assert_eq!(index.lock().unwrap().history_ends.len(), 2);
+    assert!(index.lock().unwrap().history_ends.len() >= 2);
     // The scan never completes on either chain, so no payment goes out on the mixed read.
     let target = BlockHeight::from(TIP + 1);
     for tip in [block(TIP, 7), block(TIP, 9)] {
@@ -391,6 +408,157 @@ async fn discovery_completes_for_an_account_born_after_the_tip() {
     };
     assert_eq!(balance.tip, block(TIP, 7));
     assert!(index.lock().unwrap().history_ends.is_empty());
+}
+
+#[tokio::test]
+async fn discovery_reads_at_the_wallet_tip_when_the_index_is_ahead() {
+    // The index already has block 21 when discovery starts, and the wallet is at block 20.
+    // Every key is read at block 20 instead of discovery refusing to start.
+    let (_file, mut db, account, window, index, mut client) = wallet_and_index(1, |_| None).await;
+    {
+        let mut index = index.lock().unwrap();
+        index.tip = block(TIP + 1, 8);
+        index.chain.insert(u64::from(TIP + 1), 8);
+    }
+    assert_eq!(complete(&mut db, &mut client, account).await, block(TIP, 7));
+    let ends = &index.lock().unwrap().history_ends;
+    assert_eq!(ends.len(), usize::try_from(window.end.index()).unwrap());
+    assert!(ends.iter().all(|end| end.height == u64::from(TIP)));
+}
+
+#[tokio::test]
+async fn discovery_refuses_an_index_without_the_wallets_tip_before_sending_a_receiver() {
+    // The wallet scanned block 20 with hash 9, but the index's block 20 has hash 7.
+    let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
+    let scanned = |db: &WalletDb<rusqlite::Connection, _, _, _>, hash: u8| {
+        db.conn
+            .execute(
+                "INSERT INTO blocks (height, hash, time, sapling_tree) VALUES (?1, ?2, 0, x'')
+                 ON CONFLICT(height) DO UPDATE SET hash = excluded.hash",
+                rusqlite::params![TIP, vec![hash; 32]],
+            )
+            .unwrap();
+    };
+    scanned(&db, 9);
+    let refused = db
+        .sync_pq_transparent_account(
+            &mut client,
+            account,
+            crate::wallet::pq_transparent::one_confirmation(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert!(index.lock().unwrap().history_ends.is_empty());
+
+    // Once the wallet holds the index's block, discovery completes at it.
+    scanned(&db, 7);
+    assert_eq!(complete(&mut db, &mut client, account).await, block(TIP, 7));
+}
+
+#[tokio::test]
+async fn discovery_reports_an_index_behind_the_wallet_as_a_tip_mismatch() {
+    // The index is still at block 19 and the wallet is at block 20. The index's answer that
+    // block 20 is above its tip reaches the caller as the retryable tip mismatch, both before
+    // and after the wallet has scanned block 20.
+    let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
+    {
+        let mut index = index.lock().unwrap();
+        index.tip = block(TIP - 1, 6);
+        index.chain = BTreeMap::from([(u64::from(TIP - 1), 6)]);
+    }
+    for scanned in [false, true] {
+        if scanned {
+            db.conn
+                .execute(
+                    "INSERT INTO blocks (height, hash, time, sapling_tree) VALUES (?1, ?2, 0, x'')",
+                    rusqlite::params![TIP, vec![7u8; 32]],
+                )
+                .unwrap();
+        }
+        let refused = db
+            .sync_pq_transparent_account(
+                &mut client,
+                account,
+                crate::wallet::pq_transparent::one_confirmation(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            refused.message(),
+            "wallet and address index are at different tips"
+        );
+    }
+    assert!(index.lock().unwrap().history_ends.is_empty());
+}
+
+#[tokio::test]
+async fn discovery_keeps_finished_rounds_when_cancelled() {
+    // A used account has 20 keys, and discovery reads them in rounds of 16. Reads from the
+    // 17th on never answer, so the call is cancelled in its second round, after the first
+    // round committed.
+    const ROUND: usize = 16;
+    let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
+    let network = network();
+    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    let mut pool = load_pool(&db.conn, id, network.network_type()).unwrap();
+    pool.record_settled(PqKeyIndex::try_from(9).unwrap());
+    store_pool(&db.conn, id, pool).unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
+    let used = PqKeyIndex::try_from(10).unwrap()..PqKeyIndex::try_from(20).unwrap();
+    db.provision_pq_transparent_keys(account, &mut signer, used)
+        .unwrap();
+    index.lock().unwrap().stall_from = ROUND + 1;
+
+    let sync = db.sync_pq_transparent_account(
+        &mut client,
+        account,
+        crate::wallet::pq_transparent::one_confirmation(),
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), sync)
+            .await
+            .is_err()
+    );
+    let read: usize = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM pq_transparent_keys WHERE account_id=?1 AND scanned_height=?2",
+            rusqlite::params![id, TIP],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(read, ROUND);
+}
+
+#[tokio::test]
+async fn discovery_checks_the_index_before_taking_its_tip_block() {
+    // The wallet has not scanned block 20, so discovery completes at the index's block.
+    let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
+    let network = network();
+    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    assert_eq!(complete(&mut db, &mut client, account).await, block(TIP, 7));
+
+    // A server that isn't a PQ index, with another block 20, is refused before its block
+    // replaces the scan's target, so the finished discovery still stands.
+    {
+        let mut index = index.lock().unwrap();
+        index.pq_support = false;
+        index.chain.insert(u64::from(TIP), 9);
+    }
+    assert!(
+        db.sync_pq_transparent_account(
+            &mut client,
+            account,
+            crate::wallet::pq_transparent::one_confirmation(),
+        )
+        .await
+        .is_err()
+    );
+    let target = BlockHeight::from(TIP + 1);
+    assert!(checked_discovery(&db.conn, id, &network, target, &block(TIP, 7)).is_ok());
 }
 
 /// Syncs `account` and returns the tip discovery completed at.
