@@ -15,7 +15,7 @@ the wallet out.
 | --- | --- | --- |
 | Bonsai (zips#25) | The hash-based signature scheme: key generation, signing, verifying, two key profiles | Everything above one key |
 | Post-Quantum Transparent Protocol (zcash/zips#1518; earlier valargroup/zips#26) | The 42-byte PQ output, the script it commits to, spending rules, fees, the Unified Address receiver (typecode `0x04`), and a list of receivers inside a Unified Incoming Viewing Key | Key derivation, generating addresses ahead of time, scanning on restore, the wallet-to-signer protocol, full viewing keys |
-| PQ key derivation (zips#27) | How one key is derived from the seed, account, index, scheme, profile and network | How many keys to prepare, which index to hand out, how to find payments |
+| PQ key derivation (zips#27; its tag now follows zcash/zips#1521, "Post-Quantum Transparent Key and Address Derivation") | How one key is derived from the seed, coin type, account, index, scheme and profile. The last path element carries the 2-byte tag `[scheme, mode]`, with no derivation version and no network byte | How many keys to prepare, which index to hand out, how to find payments |
 
 The specifications answer "what is a valid PQ payment" and "which key sits at index
 *n*". This document answers "which address does the wallet show next", "how does a
@@ -72,7 +72,7 @@ flowchart LR
 | Part | Code | Owns |
 | --- | --- | --- |
 | Signer | `zakura/pq-keys/src/signer.rs` (`PqSigner`, `SeedPqSigner`); Keystone firmware for hardware | The seed and every secret. Returns public keys for a range of indices, and signatures for a list of requests. Keeps no state, including no signature count. |
-| Key layer | `zakura/pq-keys` (`derive_pq_key_material`, `PqKeyPolicy`, `PqPoolState`) | The derivation path, the key policy (scheme, profile, derivation version, window), and the rule for which index to hand out next. No I/O. |
+| Key layer | `zakura/pq-keys` (`derive_pq_key_material`, `PqKeyPolicy`, `PqPoolState`) | The derivation path, the key policy (scheme, profile, window), and the rule for which index to hand out next. No I/O. |
 | Wallet store | `librustzcash/zcash_client_sqlite/src/wallet/pq_transparent*` | Public keys and their commitments, the pool state per account, payments seen on chain, spendable coins, and saved signing requests. Payment reservations apply to both kinds of transparent coin (see Storage below). |
 | Discovery | `librustzcash/zcash_client_backend/src/pq_transparent/history.rs` | Asking the indexer (lightwalletd or ztreamer with PQ support) for the full history of each watched address, and checking it is consistent at one block. |
 | Payment builder | `librustzcash/zcash_client_backend/src/pq_transparent/payment.rs`, `librustzcash/pczt/src/v3` | The fee quote, change, and the signing request (a PCZT version 3 with a PQ section) that a software or hardware signer can sign. |
@@ -88,7 +88,7 @@ and their transactions are planned to move into the ordinary transparent tables.
 What each table holds today:
 
 - **Key pools** (`pq_transparent_key_pools`): one row per account with the key policy
-  (scheme, profile, derivation version, window), the pool state that decides which index
+  (scheme, profile, window), the pool state that decides which index
   to hand out next, whether discovery must complete before the wallet issues an address
   offline, and the block the last completed discovery reached.
 - **Keys** (`pq_transparent_keys`): every public key the signer provisioned, its
@@ -235,8 +235,9 @@ wallet asks for discovery again and that discovery rewrites them.
 5. **Spend.** The wallet selects coins, reserves them, holds the next fresh index of the
    same sequence for change, builds the signing request and sends it to the signer. The
    change index counts as issued once the signed payment is stored. Each
-   input names its key by origin (seed fingerprint, account, key index, profile,
-   derivation version), so the signer re-derives that key, signs, and drops it.
+   input names its key by origin (seed fingerprint, account, key index, profile, and a
+   derivation version field that is always 1 and selects nothing), so the signer
+   re-derives that key, signs, and drops it.
 6. **Restore.** A wallet restored from the seed provisions the first W keys, watches them,
    and moves its window as it finds settled payments, provisioning more as it goes.
    Change is found the same way, since it uses the same sequence. The restored wallet
@@ -258,7 +259,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
    addresses the wallet already showed.
 4. **The policy fixes W at 10.** New accounts and seed restores both start with indices 0–9. When reopening a saved account, pass its highest used and settled indices and its issued and provisioned ends to `PqPoolState::from_parts`. Save the state before showing a receiver.
 5. **W does not change any key.** zips#27 keeps the window out of the derivation path.
-6. **NU8 activation controls availability on each network.** At the proposed mining height, the wallet checks the configured network's NU8 schedule before issuing a receiver, constructing a signing request, or sending a payment. The network also binds key derivation, address encoding and signing. The context string and ZIP number are provisional; changing either changes every key.
+6. **NU8 activation controls availability on each network.** At the proposed mining height, the wallet checks the configured network's NU8 schedule before issuing a receiver, constructing a signing request, or sending a payment. The network also binds key derivation (through its coin type only, so Testnet and Regtest share keys and Mainnet keys are separate), address encoding and signing. The context string and ZIP number are provisional; changing either changes every key.
 7. **Funds never drop to ECDSA.** Change from a payment that spends PQ coins goes to a
    fresh PQ address of the same account. Change from a payment that spends Ironwood notes
    goes back to the account's internal Ironwood address.
@@ -334,6 +335,7 @@ for PQ addresses.
 | --- | --- | --- | --- |
 | Derivation context | `Zcash PQ transparent keys` and an assigned ZIP number (zips#27) | `Zakura PQ transparent keys PROVISIONAL` and placeholder number `0xFFFF` | Switch once the number is assigned. Every key changes, so prototype receivers are lost unless restored with the old parameters. |
 | Viewing key list | Defined (zcash/zips#1518) | Not built: Common keeps PQ receivers out of viewing keys while Common 794 is parked, and the wallet has no export | Build the export described above once Common parses the item. |
+| Derivation version | None: the tag is `[scheme, mode]` (zcash/zips#1521) | The derivation has none. Common's signing-request key origin still carries a `derivation_version` field, always 1, and `pq_transparent_key_pools.derivation_version` stores 1 (that migration shipped in zakura-client-sqlite 0.2.0-alpha.1) | Drop the field from Common's key origin once the scope change (Common PR 850) lands, and decide whether to drop the column in place or with a new migration. |
 | Bonsai version | 0.3.0 (`zpq-blake2-160`) | The software wallet uses BLAKE2. The Keystone prototype used SHA-2. | Update the firmware before comparing recovery vectors. The same seed produces different keys and receivers under SHA-2 and BLAKE2. |
 
 See [the software wallet follow-up plan](pq-transparent-software-wallet-followups.md)

@@ -9,10 +9,7 @@ use zip32::AccountId;
 
 use crate::bonsai;
 use crate::derivation::{DerivationError, derive_pq_key_material};
-use crate::policy::{
-    DERIVATION_VERSION_1, PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqProfile, PqPublicKeyRecord,
-    PqScheme,
-};
+use crate::policy::{PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqProfile, PqPublicKeyRecord, PqScheme};
 
 /// What a signer supports. A wallet checks this before it enables a policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,8 +20,6 @@ pub struct PqSignerCapabilities {
     pub schemes: Vec<PqScheme>,
     /// Supported profiles.
     pub profiles: Vec<PqProfile>,
-    /// Supported derivation versions.
-    pub derivation_versions: Vec<u8>,
     /// The most public keys one `keygen_public` call returns, if limited.
     pub max_keygen_batch: Option<NonZeroUsize>,
     /// The most requests one `sign` call accepts, if limited.
@@ -34,11 +29,7 @@ pub struct PqSignerCapabilities {
 impl PqSignerCapabilities {
     /// Returns whether the signer can derive and sign with keys under `policy`.
     pub fn supports(&self, policy: &PqKeyPolicy) -> bool {
-        self.schemes.contains(&policy.scheme)
-            && self.profiles.contains(&policy.profile)
-            && self
-                .derivation_versions
-                .contains(&policy.derivation_version)
+        self.schemes.contains(&policy.scheme) && self.profiles.contains(&policy.profile)
     }
 }
 
@@ -276,7 +267,6 @@ impl PqSigner for SeedPqSigner<'_> {
             network: self.network,
             schemes: vec![PqScheme::Bonsai],
             profiles: vec![PqProfile::Regular, PqProfile::HighVolume],
-            derivation_versions: vec![DERIVATION_VERSION_1],
             max_keygen_batch: Some(Self::MAX_KEYGEN_BATCH),
             max_sign_batch: None,
         }
@@ -498,16 +488,6 @@ mod tests {
         assert_eq!(
             signer.sign(&[long_ctx]),
             Err(PqSignerError::ContextTooLong(256))
-        );
-        let mut v2 = good.clone();
-        v2.origin.policy.derivation_version = 2;
-        assert_eq!(
-            signer.sign(&[v2.clone()]),
-            Err(PqSignerError::UnsupportedPolicy(v2.origin.policy))
-        );
-        assert_eq!(
-            signer.keygen_public(account(0), v2.origin.policy, range(0, 1)),
-            Err(PqSignerError::UnsupportedPolicy(v2.origin.policy))
         );
         #[allow(clippy::reversed_empty_ranges)]
         let reversed = range(3, 1);

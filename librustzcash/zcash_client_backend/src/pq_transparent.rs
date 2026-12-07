@@ -26,7 +26,7 @@ pub struct PqTransparentReceiver {
 pub enum PqTransparentError {
     /// The network or target height has no active PQ transparent output rules.
     Inactive,
-    /// The provisioned key belongs to a different network, profile, or derivation version.
+    /// The provisioned key belongs to a different network, scheme or profile.
     KeyPolicy,
 }
 

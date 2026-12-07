@@ -581,7 +581,10 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                  wire: &zcash_primitives::transaction::pq::pczt::KeyOrigin| {
                     assert_eq!(wire.seed_fingerprint(), &fingerprint.to_bytes());
                     assert_eq!(wire.profile(), policy.profile.code());
-                    assert_eq!(wire.derivation_version(), policy.derivation_version);
+                    assert_eq!(
+                        wire.derivation_version(),
+                        super::selection::SIGNING_REQUEST_DERIVATION_VERSION
+                    );
                     let index = PqKeyIndex::new(wire.key_index()).unwrap();
                     signer
                         .keygen_public(
