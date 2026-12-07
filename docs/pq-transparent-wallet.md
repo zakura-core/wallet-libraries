@@ -209,15 +209,15 @@ funding transaction and carries existing coins over. Where stored copies disagre
 coin's funding transaction was never stored, it clears the affected keys' coverage, so the
 wallet asks for discovery again and that discovery rewrites them.
 
-The key path reset migration changes no table. Keys stored before the derivation path had
-its scope level sit on a path the signer no longer derives, and the signing requests saved
-with them name no scope, so nothing stored can be carried over: the migration deletes
-every stored PQ key, coin and saved payment, and releases the coins and Ironwood notes
-those payments held. Each account keeps its key pool with every counter back at its start
-and discovery required. The wallet then provisions the window again from the seed, and
-discovery finds what the new keys were paid before the account issues an address. Coins
-paid to keys of the old path are not found by this version, and previously shared copies of an address
-can still receive payments to the old key. The wallet removes the PQ receiver from saved
+The key path reset migration leaves the schema unchanged. It removes the old PQ keys,
+local coin records and signing requests. Unsigned payments release their inputs immediately.
+Signed transactions may still be mined, so the wallet keeps their reservations and note
+locks through the rewind window after expiry. It clears their signing requests to prevent
+signing or broadcasting them again. Each account keeps its key pool, resets its counters
+and must complete discovery with the new keys before issuing an address.
+
+The new keys cannot recover coins sent to the old path. Previously shared addresses can
+still receive payments to the old key. The wallet removes the PQ receiver from saved
 mixed addresses, keeping their Orchard receiver and the notes received at it. The
 derivation is provisional and nothing built on it is deployed; one published release
 (zakura-client-sqlite 0.2.0-alpha.1) stored such keys.

@@ -9,9 +9,8 @@
 //! from its seed, and must complete discovery before it issues an address, as a restored
 //! account does. No table changes shape.
 //!
-//! Saved payments are deleted with them. A saved signing request names its keys by an
-//! origin that had no scope, so it can no longer be read, and the coins it spends belonged
-//! to deleted keys. The Ironwood notes those payments held are released first.
+//! Discard obsolete signing requests. A signed payment can still be mined, so its
+//! reservations and note locks must survive until ordinary expiry cleanup releases them.
 use std::collections::HashSet;
 
 use rusqlite::Connection;
@@ -45,10 +44,8 @@ impl schemerz::Migration<Uuid> for Migration {
 /// The first half of the owner of an Ironwood note lock that a saved payment holds.
 const PAYMENT_LOCK_OWNER_PREFIX: &[u8; 16] = b"pq payment\0\0\0\0\0\0";
 
-/// Releases the Ironwood notes that saved payments hold. Once the payments are deleted
-/// nothing could cancel or sign them, and their notes would stay unspendable until the
-/// lock's height passed.
-fn release_payment_note_locks(conn: &Connection) -> rusqlite::Result<()> {
+/// Release only notes whose full owner identifies an unsigned payment about to be deleted.
+fn release_unsigned_note_locks(conn: &Connection) -> rusqlite::Result<()> {
     // Builds that never locked notes have no lock columns.
     let has_locks: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ironwood_received_notes')
@@ -59,7 +56,10 @@ fn release_payment_note_locks(conn: &Connection) -> rusqlite::Result<()> {
     if has_locks {
         conn.execute(
             "UPDATE ironwood_received_notes SET lock_owner = NULL, lock_expiry_height = NULL
-             WHERE substr(lock_owner, 1, 16) = ?1",
+             WHERE substr(lock_owner, 1, 16) = ?1
+               AND substr(lock_owner, 17) IN (
+                   SELECT id FROM pq_transparent_proposals WHERE signed_tx IS NULL
+               )",
             [&PAYMENT_LOCK_OWNER_PREFIX[..]],
         )?;
     }
@@ -100,11 +100,14 @@ impl RusqliteMigration for Migration {
 
     fn up(&self, conn: &rusqlite::Transaction) -> Result<(), Self::Error> {
         retire_pq_receivers(conn)?;
-        release_payment_note_locks(conn)?;
-        // Children go before parents, so the order also holds with foreign keys enforced.
+        release_unsigned_note_locks(conn)?;
+        // Keep signed rows for the usual expiry and rewind checks. An empty envelope
+        // retires the request from signing, broadcast and change-key selection.
         conn.execute_batch(
-            "DELETE FROM transparent_outpoint_reservations;
-            DELETE FROM pq_transparent_proposals;
+            "DELETE FROM transparent_outpoint_reservations
+             WHERE proposal_id IN (SELECT id FROM pq_transparent_proposals WHERE signed_tx IS NULL);
+            DELETE FROM pq_transparent_proposals WHERE signed_tx IS NULL;
+            UPDATE pq_transparent_proposals SET envelope = X'';
             DELETE FROM pq_transparent_receipts;
             DELETE FROM pq_transparent_transactions;
             DELETE FROM pq_transparent_keys;
@@ -186,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_from_the_old_path_and_everything_built_on_them_are_deleted() {
+    fn old_keys_coins_and_unsigned_payments_are_deleted() {
         let (file, conn) = wallet_with_keys_from_the_old_path();
         drop(conn);
         let mut db =
@@ -248,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn the_notes_a_deleted_payment_held_are_released() {
+    fn signed_inputs_stay_reserved_through_the_rewind_window() {
         let file = NamedTempFile::new().unwrap();
         let mut db =
             WalletDb::for_path(file.path(), Network::TestNetwork, test_clock(), test_rng())
@@ -259,10 +262,28 @@ mod tests {
             .unwrap();
         let conn = Connection::open(file.path()).unwrap();
         conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
-        // One note is held by a saved payment, the other by an ordinary proposal.
-        let mut payment_owner = PAYMENT_LOCK_OWNER_PREFIX.to_vec();
-        payment_owner.extend_from_slice(&[9; 16]);
-        for (action, owner) in [(0, payment_owner), (1, vec![5; 32])] {
+        let owner = |byte: u8| [PAYMENT_LOCK_OWNER_PREFIX.as_slice(), &[byte; 16]].concat();
+        // Separate payments hold an unsigned note, a signed note and a legacy coin.
+        for (id, signed) in [(9u8, false), (8, true), (7, true)] {
+            conn.execute(
+                "INSERT INTO pq_transparent_proposals (id, account_id, expiry_height, envelope, signed_tx)
+                 VALUES (?1, 1, 40, X'01', ?2)",
+                rusqlite::params![[id; 16], signed.then_some([1u8])],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO transparent_outpoint_reservations (txid, output_index, proposal_id)
+                      VALUES (zeroblob(32), 0, ?1)",
+            [[7u8; 16]],
+        )
+        .unwrap();
+        // The last owner shares the prefix but belongs to no saved payment.
+        for (action, owner) in [
+            (0, owner(9)),
+            (1, vec![5; 32]),
+            (2, owner(8)),
+            (3, owner(6)),
+        ] {
             conn.execute(
                 "INSERT INTO ironwood_received_notes
                      (transaction_id, action_index, account_id, diversifier, value, rho, rseed,
@@ -288,7 +309,38 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(locks, vec![(None, None), (Some(vec![5; 32]), Some(1040))]);
+        assert_eq!(
+            locks,
+            vec![
+                (None, None),
+                (Some(vec![5; 32]), Some(1040)),
+                (Some(owner(8)), Some(1040)),
+                (Some(owner(6)), Some(1040)),
+            ]
+        );
+        use crate::wallet::transparent_reservations::release_expired;
+        release_expired(&conn, 1040.into()).unwrap();
+        assert_eq!(count(&conn, "transparent_outpoint_reservations"), 1);
+        assert_eq!(count(&conn, "pq_transparent_proposals"), 2);
+        let active: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pq_transparent_proposals WHERE length(envelope) > 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(active, 0, "obsolete signing requests cannot be resumed");
+        release_expired(&conn, 1041.into()).unwrap();
+        assert_eq!(count(&conn, "transparent_outpoint_reservations"), 0);
+        assert_eq!(count(&conn, "pq_transparent_proposals"), 0);
+        let held: bool = conn
+            .query_row(
+                "SELECT lock_owner IS NOT NULL FROM ironwood_received_notes WHERE action_index = 2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!held);
     }
 
     #[test]

@@ -27,8 +27,9 @@ and this library adheres to Rust's notion of
 - PQ transparent keys are derived under the hardened scope level of the draft key
   derivation, between the account and the key index, at scope 0 for every key. The
   `pq_transparent_key_path_reset` migration deletes the PQ transparent keys, coins and
-  saved payments stored before that level existed, since the same seed no longer derives
-  those keys, and releases what the saved payments held. Each account keeps its key pool,
+  signing requests stored before that level existed. Unsigned payments release their inputs.
+  Signed payments keep their inputs reserved through the rewind window after expiry.
+  Each account keeps its key pool,
   emptied, and must provision again and complete discovery before it issues an address.
   Saved mixed addresses keep their Orchard receiver and drop the obsolete PQ receiver.
 - The wallet selects mature coins for a PQ transparent payment and sends change back to

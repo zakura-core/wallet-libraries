@@ -69,7 +69,7 @@ pub(super) fn held_indices<P: Parameters>(
 ) -> Result<BTreeSet<u32>, SqliteClientError> {
     let mut query = conn.prepare_cached(&format!(
         "SELECT p.envelope, p.expiry_height FROM pq_transparent_proposals AS p
-         WHERE p.account_id = :account AND ({})",
+         WHERE p.account_id = :account AND length(p.envelope) > 0 AND ({})",
         wallet::transparent_reservations::active_reservation()
     ))?;
     let mut rows = query.query(rusqlite::named_params![
