@@ -880,6 +880,7 @@ pub(crate) mod tests {
             ids::PQ_TRANSPARENT_PAYMENTS,
             ids::PQ_TRANSPARENT_SCHEMA_REPAIR,
             ids::PQ_TRANSPARENT_COIN_STORAGE,
+            ids::PQ_TRANSPARENT_KEY_PATH_RESET,
             ids::DROP_ZIP318_POOL_MIGRATION,
             ids::ENSURE_DEFAULT_TRANSPARENT_ADDRESS,
             ids::ENSURE_ORCHARD_UA_RECEIVER,
