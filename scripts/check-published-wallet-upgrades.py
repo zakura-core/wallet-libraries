@@ -70,6 +70,8 @@ SCANNED = 10
 # The published writer whose new accounts get a PQ transparent key pool, and the key tables
 # the upgrade must keep exactly as that release created them.
 PQ_WRITER = "0.2.0-alpha.1"
+# Source commit recorded in the published SQLite crate's .cargo_vcs_info.json.
+PQ_WRITER_REV = "58dfa534ff5992564192c6bc1037552303c9d8a0"
 PQ_KEY_TABLES = ("pq_transparent_key_pools", "pq_transparent_keys")
 # What the upgrade leaves in a published key pool besides its account, network and policy:
 # every counter back at its start and discovery required.
@@ -156,9 +158,13 @@ def consumer(root, version):
     elif version in COMMON:
         manifest += f'pczt = {{ package = "zakura-pczt", version = "={COMMON[version][1]}", features = ["io-finalizer"] }}\n'
     (dest / "Cargo.toml").write_text(manifest)
-    # Retain the writer's locked common dependency versions instead of floating to a
-    # newer minor release. Cargo adjusts only the legacy families absent from this lockfile.
-    (dest / "Cargo.lock").write_text(((tree or ROOT) / "Cargo.lock").read_text())
+    # The alpha writer needs its published Sapling and Orchard APIs. The current
+    # workspace locks Git sources, so it cannot pin the writer's registry crates.
+    if version == PQ_WRITER:
+        lock = subprocess.check_output(["git", "show", f"{PQ_WRITER_REV}:Cargo.lock"], cwd=ROOT)
+    else:
+        lock = ((tree or ROOT) / "Cargo.lock").read_bytes()
+    (dest / "Cargo.lock").write_bytes(lock)
     return dest
 
 
