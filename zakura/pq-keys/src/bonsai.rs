@@ -1,9 +1,5 @@
-//! Bonsai behind FIPS 205-shaped functions: `keygen_internal(sk_seed, sk_prf, pk_seed)`,
-//! `sign(sk, message, ctx)` and `verify(pk, message, sig, ctx)`.
-//!
-//! Replace the Bonsai calls here once Bonsai offers FIPS 205-shaped functions itself. The
-//! context layout matches Common's `zcash_transparent::pq::bonsai`
-//! in the v7 transparent bundle.
+//! Bonsai key generation and signing with the context layout used by Common's
+//! `zcash_transparent::pq::bonsai` in the v7 transparent bundle.
 
 use zpq_blake2_160::params::N;
 
@@ -18,22 +14,16 @@ pub(crate) struct SigningKey(zpq_blake2_160::SigningKey);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ContextTooLong;
 
-/// Builds a key from the three 20-byte inputs `sk_seed ‖ sk_prf ‖ pk_seed`.
+/// Builds a key from a 40-byte secret followed by a 20-byte public seed.
 pub(crate) fn keygen_internal(
     profile: PqProfile,
     material: &[u8; PQ_KEY_MATERIAL_BYTES],
 ) -> SigningKey {
-    let part = |i: usize| -> [u8; N] {
-        material[i * N..(i + 1) * N]
-            .try_into()
-            .expect("material holds three nodes")
-    };
-    // `from_seeds` zeroizes its copies of the two secret inputs.
-    SigningKey(zpq_blake2_160::SigningKey::from_seeds(
+    let (secret, public_seed) = material.split_at(2 * N);
+    SigningKey(zpq_blake2_160::SigningKey::from_seed(
         profile.bonsai_mode(),
-        part(0),
-        part(1),
-        part(2),
+        secret.try_into().expect("the first 2 * N bytes"),
+        public_seed.try_into().expect("the remaining N bytes"),
     ))
 }
 
@@ -70,7 +60,7 @@ fn context_message(message: &[u8], ctx: &[u8]) -> Result<Vec<u8>, ContextTooLong
 
 #[test]
 fn regular_key_matches_common_bonsai_vector() {
-    // Common uses the same public fixtures from the Bonsai 0.3.0 known-answer test.
+    // Common uses the same public fixtures from the Bonsai 0.4.0-rc.1 known-answer test.
     let key = keygen_internal(
         PqProfile::Regular,
         include_bytes!("test_vectors/bonsai_ledger.seed"),
