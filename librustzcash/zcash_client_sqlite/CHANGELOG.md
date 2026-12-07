@@ -93,10 +93,15 @@ and this library adheres to Rust's notion of
   (16). The request after that fails with `PqSigningError::ShareExhausted`, and the
   signer does not run. No path lowers the count, so revised, partially approved,
   cancelled, expired and unmined payments keep their charges. A wallet restored from its
-  seed is a new copy and starts each key at zero.
+  seed is a new copy and starts each key at zero. An account deleted and imported again
+  into the same database keeps its counts.
 - Migration `pq_transparent_signing_budget`, which adds
   `pq_transparent_keys.signatures_charged`. A wallet that 0.2.0-alpha.1 created starts
   each existing key at zero.
+- Migration `pq_transparent_retained_counts`, which adds the
+  `pq_transparent_retained_counts` table. Deleting an account moves the count of each key
+  that has signed there, keyed by public key and profile, and provisioning the key again
+  moves the count back.
 
 ### Changed
 - `pq_transparent_transactions` keeps one row per transaction ID, and only for
@@ -108,7 +113,7 @@ and this library adheres to Rust's notion of
   discovery is required before balances, payments and offline issuance until discovery
   runs again and writes the coins back.
 - `wallet::init::migrations::CURRENT_LEAF_MIGRATIONS` is now
-  `[pq_transparent_signing_budget, block_parent_hashes]`.
+  `[pq_transparent_retained_counts, block_parent_hashes]`.
 - `wallet::pq_transparent::IssuedReceiver` is now `#[non_exhaustive]` and has the new
   `HeldByPayments` variant (see Added), so a `match` on it needs a wildcard arm.
 - `PqTransparentBalance::value` is replaced by `spendable_value`, `locked_value` (coins a

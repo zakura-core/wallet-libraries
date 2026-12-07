@@ -442,6 +442,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     params![id, index, key.public_key.as_slice(), receiver.commitment().as_slice()])?;
                 if changed != 1 { return Err(PqTransparentWalletError::SignerMismatch.into()); }
             }
+            // A key of a deleted account with this seed keeps its count.
+            budget::restore_counts(conn, id)?;
             store_pool(conn, id, pool)
         })
     }

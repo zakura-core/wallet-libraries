@@ -2300,6 +2300,16 @@ pub(super) const TABLE_PQ_TRANSPARENT_KEYS: &str = "CREATE TABLE pq_transparent_
     PRIMARY KEY (account_id, key_index)
 )";
 
+/// Keeps the signature count of each PQ transparent key whose account was deleted, keyed by
+/// public key and profile, so that provisioning the key again in this database restores it.
+pub(super) const TABLE_PQ_TRANSPARENT_RETAINED_COUNTS: &str = "
+CREATE TABLE pq_transparent_retained_counts (
+    public_key BLOB NOT NULL CHECK(length(public_key) = 40),
+    profile INTEGER NOT NULL CHECK(profile IN (0, 1)),
+    signatures_charged INTEGER NOT NULL CHECK(signatures_charged > 0),
+    PRIMARY KEY (public_key, profile)
+)";
+
 pub(super) const TABLE_PQ_TRANSPARENT_RECEIPTS: &str = r#"CREATE TABLE "pq_transparent_receipts" (
     txid BLOB NOT NULL CHECK(length(txid) = 32) REFERENCES pq_transparent_transactions(txid),
     output_index INTEGER NOT NULL CHECK(output_index BETWEEN 0 AND 4294967295),

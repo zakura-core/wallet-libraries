@@ -14,8 +14,9 @@
 //! bounds a copy that malfunctions: each one adds at most one share to a key's total.
 //!
 //! This database is one copy. A wallet restored from its seed, imported again, or
-//! reinstalled without its database is a new copy, and it starts each key at zero. A
-//! database restored from a backup, or copied to a second device, is also a new copy. It
+//! reinstalled without its database is a new copy, and it starts each key at zero. An
+//! account deleted and imported again into this database stays the same copy and keeps its
+//! counts. A database restored from a backup, or copied to a second device, is a new copy. It
 //! starts at the backup's count. A rollback that the wallet does not detect costs at most
 //! one share, and only if the copy then malfunctions. An honest user signs no more payments
 //! because a count is lower, and a payment signed again with an unchanged transaction gives
@@ -26,7 +27,9 @@
 //! proposal, and a signature of a payment that the user approves only in part. A signature
 //! also counts when its payment is cancelled, expires, fails to broadcast, or is never
 //! mined. The count lives in `pq_transparent_keys.signatures_charged`, apart from any
-//! payment, and no code path lowers it.
+//! payment, and no code path lowers it. Deleting the account moves each count above zero to
+//! `pq_transparent_retained_counts`, keyed by public key and profile, and provisioning the
+//! key again moves it back.
 //!
 //! [`WalletDb::sign_pq_transparent_input`] charges the key and commits the charge before
 //! it calls the signer. A crash or a signer failure after the commit leaves the charge in
@@ -152,6 +155,46 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             Err(signatures) => Err(PqSigningError::SignatureCount(signatures.len())),
         }
     }
+}
+
+/// Keeps the count of each key of the account `account_uuid` that has signed, so that
+/// importing the account's seed into this database again lowers no count (budget-8). Call
+/// before deleting the account's keys.
+pub(super) fn retain_counts(conn: &Connection, account_uuid: &[u8]) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO pq_transparent_retained_counts (public_key, profile, signatures_charged)
+         SELECT k.public_key, p.profile, k.signatures_charged
+         FROM pq_transparent_keys k
+         JOIN pq_transparent_key_pools p ON p.account_id = k.account_id
+         JOIN accounts a ON a.id = k.account_id
+         WHERE a.uuid = ?1 AND k.signatures_charged > 0
+         ON CONFLICT (public_key, profile) DO UPDATE
+         SET signatures_charged = MAX(signatures_charged, excluded.signatures_charged)",
+        [account_uuid],
+    )?;
+    Ok(())
+}
+
+/// Moves the retained count of each of the account's keys back onto the key. Call after
+/// storing the account's keys.
+pub(super) fn restore_counts(conn: &Connection, account_id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE pq_transparent_keys
+         SET signatures_charged = MAX(pq_transparent_keys.signatures_charged, r.signatures_charged)
+         FROM pq_transparent_retained_counts r
+         JOIN pq_transparent_key_pools p ON p.profile = r.profile
+         WHERE pq_transparent_keys.account_id = ?1 AND p.account_id = ?1
+         AND r.public_key = pq_transparent_keys.public_key",
+        [account_id],
+    )?;
+    conn.execute(
+        "DELETE FROM pq_transparent_retained_counts WHERE (public_key, profile) IN (
+             SELECT k.public_key, p.profile FROM pq_transparent_keys k
+             JOIN pq_transparent_key_pools p ON p.account_id = k.account_id
+             WHERE k.account_id = ?1)",
+        [account_id],
+    )?;
+    Ok(())
 }
 
 /// Charges one signature to the provisioned key with `public_key` and commits the charge.

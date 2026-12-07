@@ -565,7 +565,8 @@ fn delete_unlinked_transactions(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// Deletes a deleted account's coins, keys and key pool, and every funding transaction no
-/// remaining coin refers to. Delete its saved payments first. A connection may not enforce
+/// remaining coin refers to. Each key that has signed leaves its count behind in
+/// `pq_transparent_retained_counts`. Delete its saved payments first. A connection may not enforce
 /// foreign keys, so this deletes children before parents instead of relying on cascades
 /// from `accounts`.
 pub(in crate::wallet) fn delete_account_rows(
@@ -578,6 +579,7 @@ pub(in crate::wallet) fn delete_account_rows(
         [account_uuid],
     )?;
     delete_unlinked_transactions(conn)?;
+    super::budget::retain_counts(conn, account_uuid)?;
     conn.execute(
         &format!("DELETE FROM pq_transparent_keys WHERE account_id IN {account}"),
         [account_uuid],

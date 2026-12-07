@@ -468,6 +468,157 @@ fn a_restored_copy_gets_a_fresh_share() {
     assert!(first_signer.calls.is_empty());
 }
 
+/// Deleting the account and importing its seed again into the same database keeps every
+/// count, because the database still holds them (budget-8). Key 0 counts on from its one
+/// signature, and key 1, at its share, stays refused. The fuzz reproducer
+/// `wallet_budget_real/seed_10` found the counts at zero after the import.
+#[test]
+fn deleting_and_importing_the_account_again_keeps_every_count() {
+    use zcash_client_backend::data_api::Account as _;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let (mut db, account, _, funding, tip) = wallet(&file, &seed, 1);
+    let mut signer = Observed::new(&seed, &file);
+    let (_, envelope) = propose(&mut db, account, &tip, 1);
+    sign(&mut db, &mut signer, &envelope, &funding, None).unwrap();
+    let share = PqProfile::Regular.copy_share();
+    set_charged(&db.conn, 1, share);
+    let keys = [public_key(&db.conn, 0), public_key(&db.conn, 1)];
+
+    db.delete_account(account).unwrap();
+    let birthday =
+        AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+    let (account, _) = db
+        .import_account_hd("Budget", &seed, zip32::AccountId::ZERO, &birthday, None)
+        .unwrap();
+    let mut provisioner = SeedPqSigner::new(&seed, &network(), 12.into()).unwrap();
+    let window = PqKeyIndex::ZERO..PqKeyIndex::new(PQ_KEY_WINDOW).unwrap();
+    db.provision_pq_transparent_keys(account.id(), &mut provisioner, window)
+        .unwrap();
+    assert_eq!([public_key(&db.conn, 0), public_key(&db.conn, 1)], keys);
+    assert_eq!(
+        (
+            charged(&db.conn, 0),
+            charged(&db.conn, 1),
+            charged(&db.conn, 2)
+        ),
+        (1, share, 0)
+    );
+
+    let network = network().network_type();
+    let copy_share = PqProfile::copy_share;
+    charge_signature::<PqSignerError>(&mut db.conn, network, &keys[0], copy_share).unwrap();
+    assert_eq!(charged(&db.conn, 0), 2);
+    assert!(matches!(
+        charge_signature::<PqSignerError>(&mut db.conn, network, &keys[1], copy_share),
+        Err(PqSigningError::ShareExhausted { charged, .. }) if charged == share
+    ));
+}
+
+/// Imports account `hd` of `seed` with the birthday that [`wallet`] uses.
+fn import(db: &mut Db, seed: &SecretVec<u8>, hd: u32) -> AccountUuid {
+    use zcash_client_backend::data_api::Account as _;
+    let birthday =
+        AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+    let hd = zip32::AccountId::try_from(hd).unwrap();
+    db.import_account_hd("Budget", seed, hd, &birthday, None)
+        .unwrap()
+        .0
+        .id()
+}
+
+/// Provisions the keys `start..end` of `account` from `seed`.
+fn provision(db: &mut Db, account: AccountUuid, seed: &SecretVec<u8>, start: u32, end: u32) {
+    let mut signer = SeedPqSigner::new(seed, &network(), 12.into()).unwrap();
+    let range = PqKeyIndex::new(start).unwrap()..PqKeyIndex::new(end).unwrap();
+    db.provision_pq_transparent_keys(account, &mut signer, range)
+        .unwrap();
+}
+
+/// The count of the provisioned key with `public_key`, in whichever account holds it.
+fn count_of(conn: &Connection, public_key: &[u8]) -> u64 {
+    conn.query_row(
+        "SELECT signatures_charged FROM pq_transparent_keys WHERE public_key = ?1",
+        [public_key],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// The number of counts that deleted accounts left behind.
+fn retained(conn: &Connection) -> u32 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM pq_transparent_retained_counts",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// A count stays retained until the key it belongs to is provisioned again, whatever
+/// happens in between (budget-8). Deleting the reimported account before it provisions any
+/// key, and closing the database, keep it. A refill that stores some keys restores only
+/// their counts, and a later refill restores the rest.
+#[test]
+fn a_retained_count_waits_until_its_key_is_provisioned_again() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let (mut db, account, _, _, _) = wallet(&file, &seed, 0);
+    let share = PqProfile::Regular.copy_share();
+    set_charged(&db.conn, 0, 3);
+    set_charged(&db.conn, 9, share);
+    let keys = [public_key(&db.conn, 0), public_key(&db.conn, 9)];
+    db.delete_account(account).unwrap();
+    let account = import(&mut db, &seed, 0);
+    db.delete_account(account).unwrap();
+    drop(db);
+
+    let mut db = reopen(&file);
+    assert_eq!(retained(&db.conn), 2);
+    let account = import(&mut db, &seed, 0);
+    provision(&mut db, account, &seed, 0, 5);
+    assert_eq!((count_of(&db.conn, &keys[0]), charged(&db.conn, 4)), (3, 0));
+    assert_eq!(retained(&db.conn), 1);
+    provision(&mut db, account, &seed, 5, PQ_KEY_WINDOW);
+    assert_eq!(count_of(&db.conn, &keys[1]), share);
+    assert_eq!(retained(&db.conn), 0);
+}
+
+/// A retained count belongs to one public key and profile. Another account of the same seed
+/// and an account of another seed derive other keys, so each starts at zero and leaves the
+/// count retained. Only the deleted account's own keys restore it.
+#[test]
+fn a_retained_count_stays_with_its_key() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let (mut db, account, _, _, _) = wallet(&file, &seed, 0);
+    set_charged(&db.conn, 0, 7);
+    let key = public_key(&db.conn, 0);
+    db.delete_account(account).unwrap();
+
+    let other_seed = SecretVec::new(vec![43; 32]);
+    for (seed, hd) in [(&seed, 1), (&other_seed, 0)] {
+        let other = import(&mut db, seed, hd);
+        provision(&mut db, other, seed, 0, 1);
+        let other_id = wallet::get_account_ref(&db.conn, other).unwrap().0;
+        let counts: u64 = db
+            .conn
+            .query_row(
+                "SELECT SUM(signatures_charged) FROM pq_transparent_keys WHERE account_id = ?1",
+                [other_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(counts, 0);
+        assert_eq!(retained(&db.conn), 1);
+    }
+
+    let account = import(&mut db, &seed, 0);
+    provision(&mut db, account, &seed, 0, 1);
+    assert_eq!(count_of(&db.conn, &key), 7);
+    assert_eq!(retained(&db.conn), 0);
+}
+
 /// Two handles request a key's last signature, and the second asks while the first holds its
 /// transaction between reading the charge and writing it. The second waits for the first
 /// commit and is refused, so only one signer call can follow.
