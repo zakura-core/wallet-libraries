@@ -506,6 +506,7 @@ mod tests {
     mod key_provisioning;
     mod legacy_reservations;
     mod payments;
+    mod reservations;
     mod signing_route;
 
     use super::*;
