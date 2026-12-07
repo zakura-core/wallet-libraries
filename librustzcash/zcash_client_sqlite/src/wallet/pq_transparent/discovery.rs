@@ -128,13 +128,16 @@ pub(super) fn balance<P: Parameters>(
     }))
 }
 
-/// Enables offline issuance only after checking the entire recovery window in this transaction.
+/// Settles the account's stored receipts at `tip`, then enables offline issuance only after
+/// checking the entire recovery window in this transaction.
 pub(super) fn finish_discovery<P: Parameters>(
     conn: &Connection,
     params: &P,
     id: i64,
+    tip: &BlockId,
     min_confirmations: u32,
 ) -> Result<PqTransparentSync, SqliteClientError> {
+    settle_receipts(conn, params, id, tip)?;
     if let Some(range) = load_pool(conn, id, params.network_type())?.replenish_request() {
         return Ok(PqTransparentSync::Provision(range));
     }
@@ -275,6 +278,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                             conn,
                             db.params,
                             id,
+                            &tip,
                             super::coins::min_confirmations(confirmations, false),
                         )
                     })
@@ -362,9 +366,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     }
 }
 
-/// Stores one key's `history` at `tip`, settles the key's receipts on the wallet's scanned
-/// chain and records the key's checkpoint. Called in a write transaction after `scan` was
-/// verified.
+/// Stores one key's `history` at `tip` and records the key's checkpoint. Called in a write
+/// transaction after `scan` was verified. [`finish_discovery`] settles the receipts.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn commit_key_history<P: Parameters>(
     conn: &Connection,
@@ -378,15 +381,72 @@ pub(super) fn commit_key_history<P: Parameters>(
 ) -> Result<(), SqliteClientError> {
     let idx = index.index();
     let mut pool = load_pool(conn, id, params.network_type())?;
-    for height in store_key_history(conn, id, idx, history, resumed)? {
+    if !store_key_history(conn, id, idx, history, resumed)?.is_empty() {
         pool.record_received(index);
-        // The index server supplies `tip`. Only the wallet's own scanned chain settles a receipt.
-        if pool.highest_settled() < Some(index) && super::settlement(conn, tip, height)?.is_ok() {
-            pool.record_settled(index);
-        }
     }
     store_pool(conn, id, pool)?;
     conn.execute("UPDATE pq_transparent_keys SET scanned_hash=?3,scanned_height=?4,scanned_start=?5 WHERE account_id=?1 AND key_index=?2", params![id,idx,&tip.hash,tip.height,u32::from(scan.start)])?;
+    Ok(())
+}
+
+/// Settles the highest key index with a stored receipt that [`super::settlement`] settles at
+/// `tip`. Discovery skips a key already read at `tip`, so this reads every stored receipt
+/// above the highest settled index, not only the ones the last reads returned. A receipt
+/// whose blocks the wallet scanned since its key was read therefore settles too.
+///
+/// One walk down from the tip to the deepest such receipt finds the lowest block that links
+/// to the tip. The highest index with a receipt at or above that block, and at least
+/// [`PQ_TRANSPARENT_SETTLEMENT_DEPTH`] blocks below the tip, settles. The check reads each
+/// block between the deepest receipt and the tip at most once, however many receipts there
+/// are.
+pub(super) fn settle_receipts<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    id: i64,
+    tip: &BlockId,
+) -> Result<(), SqliteClientError> {
+    let mut pool = load_pool(conn, id, params.network_type())?;
+    let above = pool
+        .highest_settled()
+        .map_or(-1, |index| i64::from(index.index()));
+    // The highest block that the tip buries deep enough to settle a receipt in it.
+    let Some(last) = u32::try_from(tip.height)
+        .ok()
+        .and_then(|top| top.checked_sub(PQ_TRANSPARENT_SETTLEMENT_DEPTH as u32))
+    else {
+        return Ok(());
+    };
+    let deepest: Option<u32> = conn.query_row(
+        "SELECT MIN(t.mined_height) FROM pq_transparent_receipts r
+         JOIN pq_transparent_transactions t ON t.txid = r.txid
+         WHERE r.account_id = ?1 AND r.key_index > ?2 AND t.mined_height <= ?3",
+        params![id, above, last],
+        |row| row.get(0),
+    )?;
+    let Some(deepest) = deepest else {
+        return Ok(());
+    };
+    // The index server supplies `tip`. Only the wallet's own scanned chain settles a receipt.
+    let floor = match super::settlement(conn, tip, BlockHeight::from_u32(deepest))? {
+        Ok(()) => deepest,
+        Err(unsettled) => match unsettled.linked_from() {
+            Some(floor) => floor,
+            None => return Ok(()),
+        },
+    };
+    let settled: Option<u32> = conn.query_row(
+        "SELECT MAX(r.key_index) FROM pq_transparent_receipts r
+         JOIN pq_transparent_transactions t ON t.txid = r.txid
+         WHERE r.account_id = ?1 AND r.key_index > ?2 AND t.mined_height BETWEEN ?3 AND ?4",
+        params![id, above, floor, last],
+        |row| row.get(0),
+    )?;
+    if let Some(index) = settled {
+        let index = PqKeyIndex::try_from(index).map_err(|_| invalid("invalid stored key index"))?;
+        pool.record_received(index);
+        pool.record_settled(index);
+        store_pool(conn, id, pool)?;
+    }
     Ok(())
 }
 

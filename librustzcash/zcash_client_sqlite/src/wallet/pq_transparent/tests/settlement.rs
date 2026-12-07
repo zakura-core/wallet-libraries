@@ -127,6 +127,7 @@ impl Wallet {
             false,
         )
         .unwrap();
+        discovery::settle_receipts(conn, &network, self.id, tip).unwrap();
         load_pool(conn, self.id, network.network_type()).unwrap()
     }
 
@@ -141,7 +142,7 @@ impl Wallet {
         )
         .unwrap();
         assert!(matches!(
-            discovery::finish_discovery(conn, &network(), self.id, 1).unwrap(),
+            discovery::finish_discovery(conn, &network(), self.id, tip, 1).unwrap(),
             PqTransparentSync::Complete(_)
         ));
     }
@@ -522,6 +523,96 @@ fn a_reorganization_above_the_settlement_depth_keeps_the_settlement() {
     assert_eq!(settled(&wallet), Some(PqKeyIndex::ZERO));
     wallet.rewind(CHAIN_A, MINED + DEPTH - 1);
     assert_eq!(settled(&wallet), None);
+}
+
+/// The fuzz reproducer `bug4_settlement1_stale_checkpoint_never_settles`: discovery reads
+/// every key at the tip before the wallet has scanned the blocks below it, so the payment
+/// stays unsettled and every key's checkpoint is at the tip. The wallet then scans those
+/// blocks, and discovery runs again at the same tip. It reads no key again and goes straight
+/// to completion, which must settle the stored payment and ask for the key that the larger
+/// window adds.
+#[test]
+fn completing_discovery_at_the_same_tip_settles_a_payment_scanned_since() {
+    let top = MINED + DEPTH;
+    let mut wallet = Wallet::new(top);
+    let conn = &wallet.db.conn;
+    let at_tip = tip(CHAIN_A, top);
+    scan_chain(conn, CHAIN_A, top, top);
+    assert_eq!(wallet.discover(&at_tip).highest_settled(), None);
+    let start = coverage::scan_start(conn, &network(), wallet.id).unwrap();
+    conn.execute(
+        "UPDATE pq_transparent_keys SET scanned_start = ?1, scanned_height = ?2, scanned_hash = ?3",
+        params![u32::from(start), at_tip.height, &at_tip.hash],
+    )
+    .unwrap();
+
+    scan_chain(conn, CHAIN_A, MINED, top - 1);
+    let window = PqKeyIndex::new(PQ_KEY_WINDOW).unwrap();
+    // Completing again before the refill changes nothing and asks for the same key.
+    for _ in 0..2 {
+        let completed =
+            discovery::finish_discovery(conn, &network(), wallet.id, &at_tip, 1).unwrap();
+        let pool = load_pool(conn, wallet.id, network().network_type()).unwrap();
+        assert_eq!(pool.highest_settled(), Some(PqKeyIndex::ZERO));
+        assert!(matches!(
+            completed,
+            PqTransparentSync::Provision(range) if range == (window..window.saturating_add(1))
+        ));
+    }
+
+    // Once the wallet stores the key and reads it at the tip, discovery completes.
+    wallet.provision(PQ_KEY_WINDOW + 1);
+    let conn = &wallet.db.conn;
+    conn.execute(
+        "UPDATE pq_transparent_keys SET scanned_start = ?1, scanned_height = ?2, scanned_hash = ?3",
+        params![u32::from(start), at_tip.height, &at_tip.hash],
+    )
+    .unwrap();
+    assert!(matches!(
+        discovery::finish_discovery(conn, &network(), wallet.id, &at_tip, 1).unwrap(),
+        PqTransparentSync::Complete(_)
+    ));
+    let pool = load_pool(conn, wallet.id, network().network_type()).unwrap();
+    assert_eq!(pool.highest_settled(), Some(PqKeyIndex::ZERO));
+}
+
+/// Completion settles the highest index with a payment that the tip's linked chain buries
+/// 1,000 blocks deep. The payments to indices 0, 1 and 2 stay unsettled while the block
+/// above index 2's payment names a foreign parent, and while index 2's block is missing. A
+/// missing block directly below index 2's block leaves that payment linked, so index 2
+/// settles. The payment to index 5 is too shallow throughout.
+#[test]
+fn completion_settles_the_highest_index_whose_payment_links_to_the_tip() {
+    let top = MINED + DEPTH + 50;
+    let paid = MINED + 40;
+    let wallet = Wallet::new(top);
+    let conn = &wallet.db.conn;
+    for (index, mined) in [(1, MINED + 30), (2, paid), (5, top - 10)] {
+        index_payment(conn, wallet.id, index, 1_000, mined.into(), false);
+    }
+    let at_tip = tip(CHAIN_A, top);
+    let settle = || {
+        discovery::settle_receipts(conn, &network(), wallet.id, &at_tip).unwrap();
+        load_pool(conn, wallet.id, network().network_type())
+            .unwrap()
+            .highest_settled()
+    };
+    let remove = |height: u32| {
+        conn.execute("DELETE FROM blocks WHERE height = ?1", [height])
+            .unwrap();
+    };
+    scan_chain(conn, CHAIN_A, MINED, top);
+    scan(conn, CHAIN_A, hash(CHAIN_B, paid), paid + 1, paid + 1);
+    assert_eq!(settle(), None);
+
+    scan_chain(conn, CHAIN_A, paid + 1, paid + 1);
+    remove(paid);
+    assert_eq!(settle(), None);
+
+    scan_chain(conn, CHAIN_A, paid, paid);
+    remove(paid - 1);
+    assert_eq!(settle(), Some(PqKeyIndex::new(2).unwrap()));
+    assert_eq!(settle(), Some(PqKeyIndex::new(2).unwrap()));
 }
 
 /// The audit's restore scenario. A spoofed tip settled a shallow payment and moved the

@@ -34,6 +34,20 @@ enum Unsettled {
     Unlinked(BlockHeight),
 }
 
+impl Unsettled {
+    /// The lowest height from which the wallet's scanned chain links to the tip, when the walk
+    /// down from the tip stopped at a missing or unlinked block. A receipt at or above it is
+    /// linked to the tip.
+    fn linked_from(self) -> Option<u32> {
+        match self {
+            // A missing tip is `TipNotScanned`, so the block above a missing block is linked.
+            Self::Unscanned(height) => Some(u32::from(height) + 1),
+            Self::Unlinked(height) => Some(height.into()),
+            Self::TooShallow | Self::TipNotScanned => None,
+        }
+    }
+}
+
 /// Settles a receipt mined at `mined` only on the wallet's own scanned chain. The discovery
 /// tip must be at least [`PQ_TRANSPARENT_SETTLEMENT_DEPTH`] blocks above the receipt's block,
 /// and the wallet must hold every block from the tip down to the receipt's block, each naming
@@ -1368,7 +1382,7 @@ mod tests {
         coverage::Scan::begin(&db.conn, &network, id, &tip).unwrap();
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
             WHERE account_id=?2 AND key_index<9", params![tip.hash, id]).unwrap();
-        assert!(discovery::finish_discovery(&db.conn, &network, id, 1).is_err());
+        assert!(discovery::finish_discovery(&db.conn, &network, id, &tip, 1).is_err());
         drop(db);
         let mut db = open();
         assert_eq!(
@@ -1379,7 +1393,7 @@ mod tests {
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
             WHERE account_id=?2 AND key_index=9", params![tip.hash, id]).unwrap();
         assert!(
-            matches!(discovery::finish_discovery(&db.conn, &network, id, 1).unwrap(),
+            matches!(discovery::finish_discovery(&db.conn, &network, id, &tip, 1).unwrap(),
             PqTransparentSync::Complete(balance) if balance.total().into_u64() == 75)
         );
         drop(db);

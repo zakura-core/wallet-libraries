@@ -236,7 +236,9 @@ wallet asks for discovery again and that discovery rewrites them.
    moves past it. Only settled payments move the window. A rewind below the top of a
    settled payment's 1,000 descendants withdraws the settlement, and the window moves back
    until discovery settles the payment again on the rescanned chain. Keys and receivers of
-   the larger window stay watched, and the wallet issues none of them meanwhile.
+   the larger window stay watched, and the wallet issues none of them meanwhile. Discovery
+   checks every stored payment when it completes, including payments of keys it did not
+   read again.
 5. **Spend.** The wallet selects coins, reserves them, holds the next fresh index of the
    same sequence for change, builds the signing request and sends it to the signer. The
    change index counts as issued once the signed payment is stored. Each

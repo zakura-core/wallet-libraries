@@ -159,6 +159,8 @@ and this library adheres to Rust's notion of
   settled payment's 1,000 descendants withdraws the settlement, so the window moves back
   until discovery settles the payment again. The server's tip height alone no longer settles a
   payment, so a wallet must scan blocks before its window moves past a payment.
+  Discovery checks every stored payment when it completes, so a payment whose blocks the
+  wallet scanned after discovery read its key settles without another read.
 - Cancelling or expiring a PQ transparent payment releases its inputs even on
   connections with SQLite foreign key enforcement disabled.
 - Deleting an account deletes its PQ transparent key pool, keys, coins, funding
