@@ -102,7 +102,8 @@ def workspace_source(package):
                 for key in ("version", "git", "rev", "branch", "tag", "registry")
                 if key in dependency
             }
-            if "version" in source:
+            # A pinned revision can provide a newer version than the workspace minimum.
+            if "version" in source and "rev" not in source:
                 source["version"] = "=" + source["version"].removeprefix("=")
             return ", ".join(
                 f"{key} = {json.dumps(value)}" for key, value in source.items()

@@ -47,6 +47,14 @@ class ConsumerDependenciesTests(unittest.TestCase):
             self.assertEqual(dependencies[alias]["git"], "https://github.com/zakura-core/common.git")
             self.assertEqual(dependencies[alias]["rev"], revision)
 
+    def test_pinned_revision_allows_a_newer_compatible_prerelease(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dependencies = self.consumer_dependencies(
+                Path(directory), "current",
+                'version = "7.0.0-alpha.2", git = "https://github.com/zakura-core/common.git", rev = "de283456"',
+            )
+        self.assertEqual(dependencies["transparent"]["version"], "7.0.0-alpha.2")
+
     def test_current_registry_consumer_does_not_double_the_exact_version_prefix(self):
         with tempfile.TemporaryDirectory() as directory:
             dependencies = self.consumer_dependencies(
