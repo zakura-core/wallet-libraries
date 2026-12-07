@@ -5,12 +5,12 @@
 
 use core::ops::Range;
 
-use zcash_protocol::consensus::NetworkType;
+use zcash_protocol::consensus::{NetworkConstants, NetworkType};
 use zip32::AccountId;
 
 use crate::policy::{
-    DERIVATION_VERSION_1, PQ_PUBLIC_KEY_BYTES, PQ_SIGNATURE_BYTES, PqKeyIndex, PqKeyOrigin,
-    PqKeyPolicy, PqProfile, PqPublicKeyRecord, PqScheme, network_code,
+    PQ_PUBLIC_KEY_BYTES, PQ_SIGNATURE_BYTES, PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqProfile,
+    PqPublicKeyRecord, PqScheme,
 };
 use crate::signer::{
     PqSignRequest, PqSignature, PqSigner, PqSignerCapabilities, PqSignerError, SeedPqSigner,
@@ -45,7 +45,6 @@ impl FakePqSigner {
             network,
             schemes: vec![PqScheme::Bonsai],
             profiles: vec![PqProfile::Regular, PqProfile::HighVolume],
-            derivation_versions: vec![DERIVATION_VERSION_1],
             max_keygen_batch: Some(SeedPqSigner::MAX_KEYGEN_BATCH),
             max_sign_batch: None,
         })
@@ -126,15 +125,15 @@ impl PqSigner for FakePqSigner {
 }
 
 /// A unique encoding of the origin fields that select a key. Like the real derivation, it
-/// leaves out the window.
-fn origin_bytes(origin: &PqKeyOrigin) -> [u8; 12] {
-    let mut bytes = [0; 12];
-    bytes[0] = network_code(origin.network);
-    bytes[1..5].copy_from_slice(&u32::from(origin.account).to_le_bytes());
-    bytes[5] = origin.policy.scheme.code();
-    bytes[6] = origin.policy.profile.code();
-    bytes[7] = origin.policy.derivation_version;
-    bytes[8..12].copy_from_slice(&origin.index.index().to_le_bytes());
+/// leaves out the window and takes the network only as its coin type, so Testnet and
+/// Regtest share placeholder keys.
+fn origin_bytes(origin: &PqKeyOrigin) -> [u8; 14] {
+    let mut bytes = [0; 14];
+    bytes[0..4].copy_from_slice(&origin.network.coin_type().to_le_bytes());
+    bytes[4..8].copy_from_slice(&u32::from(origin.account).to_le_bytes());
+    bytes[8] = origin.policy.scheme.code();
+    bytes[9] = origin.policy.profile.code();
+    bytes[10..14].copy_from_slice(&origin.index.index().to_le_bytes());
     bytes
 }
 
@@ -219,8 +218,6 @@ mod tests {
         )
         .unwrap();
         let mut fake = FakePqSigner::new(NetworkType::Test);
-        let mut v2 = origin(NetworkType::Test, 0, 0);
-        v2.policy.derivation_version = 2;
         let bad = [
             PqSignRequest {
                 origin: origin(NetworkType::Regtest, 0, 0),
@@ -232,17 +229,41 @@ mod tests {
                 message: vec![],
                 ctx: vec![0; 256],
             },
-            PqSignRequest {
-                origin: v2,
-                message: vec![],
-                ctx: vec![],
-            },
         ];
         for request in bad {
             let expected = real.sign(core::slice::from_ref(&request)).unwrap_err();
             assert_eq!(fake.sign(&[request]), Err(expected));
         }
         assert_eq!(fake.capabilities(), real.capabilities());
+    }
+
+    /// A signer refuses a profile it does not list, both for key generation and signing.
+    #[test]
+    fn refuses_an_unsupported_profile() {
+        let mut fake = FakePqSigner::with_capabilities(PqSignerCapabilities {
+            profiles: vec![PqProfile::Regular],
+            ..FakePqSigner::new(NetworkType::Test).capabilities()
+        });
+        let high_volume = PqKeyPolicy {
+            profile: PqProfile::HighVolume,
+            ..policy()
+        };
+        assert!(fake.capabilities().supports(&policy()));
+        assert!(!fake.capabilities().supports(&high_volume));
+        assert_eq!(
+            fake.keygen_public(AccountId::ZERO, high_volume, range(0, 1)),
+            Err(PqSignerError::UnsupportedPolicy(high_volume))
+        );
+        let mut request = PqSignRequest {
+            origin: origin(NetworkType::Test, 0, 0),
+            message: vec![],
+            ctx: vec![],
+        };
+        request.origin.policy = high_volume;
+        assert_eq!(
+            fake.sign(&[request]),
+            Err(PqSignerError::UnsupportedPolicy(high_volume))
+        );
     }
 
     #[test]

@@ -154,6 +154,11 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
 #[cfg(feature = "orchard")]
 pub const MAX_SHIELDED_COINS: usize = 20;
 
+/// The value of the `derivation_version` field that Common's PQ signing-request key origin
+/// still carries. The key derivation has no version and this number selects no key: the
+/// field is to be removed from Common's key origin, and until then every request carries 1.
+pub(super) const SIGNING_REQUEST_DERIVATION_VERSION: u8 = 1;
+
 /// The signing-key origin of the account's PQ transparent key at an index.
 fn key_origin(conn: &Connection, id: i64) -> Result<impl Fn(u32) -> KeyOrigin, SqliteClientError> {
     let (fingerprint, account): ([u8; 32], u32) = conn.query_row(
@@ -168,7 +173,7 @@ fn key_origin(conn: &Connection, id: i64) -> Result<impl Fn(u32) -> KeyOrigin, S
             account,
             index,
             policy.profile.code(),
-            policy.derivation_version,
+            SIGNING_REQUEST_DERIVATION_VERSION,
         )
     })
 }
