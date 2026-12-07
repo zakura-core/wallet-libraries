@@ -50,12 +50,13 @@ shape the design.
 
 ### Keys and provisioning
 
-- The device derives keys exactly as the software signer does (the zips#27 path with the
-  2-byte tag `[scheme, mode]` of zcash/zips#1521, Bonsai 0.3.0, regular profile). The tag
-  holds no derivation version and no network byte, so Testnet and Regtest give the same
+- The device derives keys exactly as the software signer does (the zcash/zips#1521 path
+  with its scope level and 2-byte tag `[scheme, mode]`, Bonsai 0.3.0, regular profile). The
+  tag holds no derivation version and no network byte, so Testnet and Regtest give the same
   keys, separated from Mainnet only by the coin type. The same seed gives the same
   addresses in software, on Ledger and on Keystone, so a seed moved between them restores
-  the same funds.
+  the same funds. Only scope 0, the external scope, is defined: a device derives and signs
+  for that scope and refuses any other value in a key origin.
 - **Pairing** reads the device's seed fingerprint and app version. The wallet binds the
   account to that fingerprint and refuses to sign or provision with a device holding
   another seed.
@@ -110,8 +111,8 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
    in the fork of Ledger's Zcash app, starting from the research app's commands, and
    share it with Ledger before building on it.
 2. **Ledger app on Regtest.** Build the fork with Ledger's developer Docker image on
-   Bonsai 0.3.0 and the zips#27 derivation with the `[scheme, mode]` tag and the
-   `Zcash PQ transparent keys` context string,
+   Bonsai 0.3.0 and the zcash/zips#1521 derivation with its scope level, the
+   `[scheme, mode]` tag and the `Zcash PQ transparent keys` context string,
    run it in the Speculos emulator in CI, and sideload it on a Nano S Plus and a Flex.
    Prove the keys match the software signer's vectors.
 3. **Wallet storage and provisioning.** Add the signer data in wallet-libraries and the
