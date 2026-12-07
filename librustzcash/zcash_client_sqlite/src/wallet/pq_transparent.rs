@@ -502,6 +502,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 mod tests {
     mod discovery_tip;
     mod fixture;
+    mod key_provisioning;
     mod legacy_reservations;
     mod signing_route;
 
