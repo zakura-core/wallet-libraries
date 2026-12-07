@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     ops::Range,
 };
-use tonic::{Status, transport::Channel};
+use tonic::{Code, Status, transport::Channel};
 use transparent::bundle::OutPoint;
 use zakura_pq_keys::PqKeyOrigin;
 use zcash_client_backend::data_api::{
@@ -193,6 +193,21 @@ fn dispatch_status(error: SqliteClientError) -> Status {
     Status::failed_precondition(error.to_string())
 }
 
+/// The error for an index that is not at the wallet's tip. Callers retry it once both have
+/// caught up.
+fn different_tips() -> Status {
+    Status::unavailable("wallet and address index are at different tips")
+}
+
+/// `status`, or [`different_tips`] when it says the index has no block at a requested height,
+/// as an index behind the wallet answers.
+fn tip_status(status: Status) -> Status {
+    match status.code() {
+        Code::OutOfRange | Code::NotFound => different_tips(),
+        _ => status,
+    }
+}
+
 /// A key's last read as stored: its start, height and hash.
 type Checkpoint = (Option<u32>, Option<u64>, Option<Vec<u8>>);
 
@@ -247,8 +262,6 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         confirmations: ConfirmationsPolicy,
     ) -> Result<PqTransparentSync, Status> {
         let wallet_error = |e: SqliteClientError| Status::failed_precondition(e.to_string());
-        let different_tips =
-            || Status::unavailable("wallet and address index are at different tips");
         let conn = self.conn.borrow_mut();
         let generation = require_public_discovery(conn, self.transparent_ledger_mode)
             .map_err(dispatch_status)?;
@@ -280,7 +293,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                         height: u32::from(height).into(),
                         hash: vec![],
                     })
-                    .await?
+                    .await
+                    .map_err(tip_status)?
                     .into_inner();
                 if block.height != u64::from(u32::from(height)) || block.hash.len() != 32 {
                     return Err(different_tips());
@@ -386,7 +400,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                         height: last.0,
                         hash: last.1.clone(),
                     };
-                    let links = index_chain_links(&mut client, &from, tip).await?;
+                    let links = index_chain_links(&mut client, &from, tip)
+                        .await
+                        .map_err(tip_status)?;
                     Ok::<_, Status>((last, links))
                 }
             }));
@@ -400,7 +416,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     async {
                         // A tip taken from the index is its block already.
                         if scanned.is_some() {
-                            indexed_block_matches(&mut tip_client, &tip).await
+                            indexed_block_matches(&mut tip_client, &tip)
+                                .await
+                                .map_err(tip_status)
                         } else {
                             Ok(true)
                         }

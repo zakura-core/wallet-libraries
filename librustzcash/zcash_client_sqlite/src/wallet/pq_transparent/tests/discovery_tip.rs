@@ -149,6 +149,10 @@ impl UnaryService<BlockId> for Block {
                 hash: vec![*hash; 32],
                 ..Default::default()
             })),
+            // As a light server answers for a height it hasn't reached.
+            None if height > index.tip.height => {
+                Err(Status::out_of_range("block is above the chain tip"))
+            }
             None => Err(Status::not_found("not served by this test")),
         };
         Box::pin(async { reply })
@@ -407,6 +411,43 @@ async fn discovery_refuses_an_index_without_the_wallets_tip_before_sending_a_rec
     // Once the wallet holds the index's block, discovery completes at it.
     scanned(&db, 7);
     assert_eq!(complete(&mut db, &mut client, account).await, block(TIP, 7));
+}
+
+#[tokio::test]
+async fn discovery_reports_an_index_behind_the_wallet_as_a_tip_mismatch() {
+    // The index is still at block 19 and the wallet is at block 20. The index's answer that
+    // block 20 is above its tip reaches the caller as the retryable tip mismatch, both before
+    // and after the wallet has scanned block 20.
+    let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
+    {
+        let mut index = index.lock().unwrap();
+        index.tip = block(TIP - 1, 6);
+        index.chain = BTreeMap::from([(u64::from(TIP - 1), 6)]);
+    }
+    for scanned in [false, true] {
+        if scanned {
+            db.conn
+                .execute(
+                    "INSERT INTO blocks (height, hash, time, sapling_tree) VALUES (?1, ?2, 0, x'')",
+                    rusqlite::params![TIP, vec![7u8; 32]],
+                )
+                .unwrap();
+        }
+        let refused = db
+            .sync_pq_transparent_account(
+                &mut client,
+                account,
+                crate::wallet::pq_transparent::one_confirmation(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            refused.message(),
+            "wallet and address index are at different tips"
+        );
+    }
+    assert!(index.lock().unwrap().history_ends.is_empty());
 }
 
 /// Syncs `account` and returns the tip discovery completed at.

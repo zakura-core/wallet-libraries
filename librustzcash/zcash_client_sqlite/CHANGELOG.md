@@ -10,7 +10,8 @@ and this library adheres to Rust's notion of
 - PQ transparent discovery reads up to 16 receivers at once over the caller's channel and
   commits each round of reads in one transaction. It reads at the wallet's chain tip, so a
   server that is already ahead of the wallet no longer fails it. A server that doesn't hold
-  the wallet's tip block fails it before any receiver is sent.
+  the wallet's tip block, including one that is behind it, fails it with the
+  retryable "different tips" error before any receiver is sent.
 
 - Shielded-only and Orchard-only address lookups now skip addresses that
   also admit a post-quantum transparent payment.
