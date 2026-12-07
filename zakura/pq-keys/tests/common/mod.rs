@@ -14,13 +14,15 @@ use zakura_pq_keys::{
 use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parameters};
 use zip32::AccountId;
 
-/// The context string of the earlier placeholder derivation, under which the Python oracle
-/// computed the vectors in `derivation_conformance.rs`.
+/// The context string and ZIP number of the earlier placeholder derivation, under which the
+/// Python oracle computed the vectors in `derivation_conformance.rs`.
 pub const EARLIER_PLACEHOLDER_CONTEXT: &[u8] = b"Zakura PQ transparent keys PROVISIONAL";
-/// The context string that decided rule D-12(1) adopts, and the stand-in for the ZIP number,
-/// which is not assigned yet.
+pub const EARLIER_PLACEHOLDER_ZIP_NUMBER: u16 = 0xFFFF;
+/// The context string that decided rule D-12(1) adopts.
 pub const DECIDED_CONTEXT: &[u8] = b"Zcash PQ transparent keys";
-pub const PLACEHOLDER_ZIP_NUMBER: u16 = 0xFFFF;
+/// The stand-in for the ZIP number, which is not assigned yet. Main moved it from 0xFFFF to
+/// 0xFFFE with Bonsai 0.4.0-rc.1, so that the two Bonsai revisions never share a public seed.
+pub const PLACEHOLDER_ZIP_NUMBER: u16 = 0xFFFE;
 
 /// Decodes a hex string.
 pub fn hex(s: &str) -> Vec<u8> {

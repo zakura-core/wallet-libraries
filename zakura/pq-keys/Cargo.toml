@@ -30,7 +30,7 @@ blake2b_simd = { workspace = true, optional = true }
 blake2b_simd.workspace = true
 proptest.workspace = true
 # The conformance tests count Bonsai's hash calls to observe every signer computation.
-zpq-blake2-160 = { version = "0.3.0", default-features = false, features = ["sign", "std", "trace"] }
+zpq-blake2-160 = { version = "0.4.0-rc.1", default-features = false, features = ["sign", "std", "trace"] }
 
 [[test]]
 name = "pool_model"

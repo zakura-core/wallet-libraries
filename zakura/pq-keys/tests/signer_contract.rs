@@ -92,9 +92,9 @@ where
     type_name::<R>()
 }
 
-fn constructor_return_type<F, A, B, C, D, R>(_: &F) -> &'static str
+fn constructor_return_type<F, A, B, C, R>(_: &F) -> &'static str
 where
-    F: Fn(A, B, C, D) -> R,
+    F: Fn(A, B, C) -> R,
 {
     type_name::<R>()
 }
@@ -103,15 +103,14 @@ where
 /// that the wallet makes returns a checked result, `Result<_, SignError>`, and so does key
 /// construction. The check runs at run time, so the rest of the suite still runs.
 ///
-/// Expected failure on main: zpq-blake2-160 0.3.0 `SigningKey::sign` returns the signature
-/// bytes unchecked, and `from_seeds` returns the key itself (wallet-libraries#478,
+/// Expected failure on main: zpq-blake2-160 0.4.0-rc.1 `SigningKey::sign` returns the
+/// signature bytes unchecked, and `from_seed` returns the key itself (wallet-libraries#478,
 /// valargroup/bonsai#23 and #42).
 #[test]
 fn the_bonsai_call_site_is_checked() {
     let sign = return_type::<_, &SigningKey, &[u8], _>(&SigningKey::sign);
-    let construct = constructor_return_type::<_, KeyMode, [u8; 20], [u8; 20], [u8; 20], _>(
-        &SigningKey::from_seeds,
-    );
+    let construct =
+        constructor_return_type::<_, KeyMode, [u8; 40], [u8; 20], _>(&SigningKey::from_seed);
     let checked =
         |name: &str| name.starts_with("core::result::Result<") && name.contains("SignError");
     assert!(
@@ -271,21 +270,24 @@ fn the_signer_refuses_a_seed_outside_32_to_252_bytes() {
     }
 }
 
-/// The reference crate's own key for `origin`: `from_seeds(mode, K1, K2, S)` on the derived
+/// The reference crate's own key for `origin`: `from_seed(mode, K, S)` on the derived
 /// material.
 fn direct_key(seed: &SecretVec<u8>, origin: &PqKeyOrigin) -> SigningKey {
     let material = derive_pq_key_material(seed, origin).unwrap();
     let m = material.expose_secret();
-    let part = |i: usize| -> [u8; 20] { m[i * 20..(i + 1) * 20].try_into().unwrap() };
     let mode = match origin.policy.profile {
         PqProfile::Regular => KeyMode::Regular,
         PqProfile::HighVolume => KeyMode::Custody,
     };
-    SigningKey::from_seeds(mode, part(0), part(1), part(2))
+    SigningKey::from_seed(
+        mode,
+        m[..40].try_into().unwrap(),
+        m[40..].try_into().unwrap(),
+    )
 }
 
 /// wallet-testing-14 (release-7, software half): the wallet signer's public key and
-/// signature equal the reference crate's `from_seeds` and `sign(len ‖ ctx ‖ msg)` byte for
+/// signature equal the reference crate's `from_seed` and `sign(len ‖ ctx ‖ msg)` byte for
 /// byte, and the public key starts with S.
 #[test]
 fn the_signer_equals_direct_bonsai() {
@@ -436,7 +438,9 @@ fn debug_output_shows_no_secret_byte() {
 /// erases itself on drop, as its `ZeroizeOnDrop` marker states. The check runs at run time.
 ///
 /// Expected failure on main: neither `PqKeyMaterial` (wallet-libraries#463 adds the marker)
-/// nor zpq-blake2-160 0.3.0 `SigningKey` (valargroup/bonsai#25) implements it (WB-15).
+/// nor zpq-blake2-160 0.4.0-rc.1 `SigningKey` implements it (WB-15). The 0.4.0-rc.1 key
+/// wipes its two secret seeds in `Drop` but does not state it with the marker
+/// (valargroup/bonsai#25).
 #[test]
 fn secret_holders_zeroize_on_drop() {
     let missing: Vec<&str> = [

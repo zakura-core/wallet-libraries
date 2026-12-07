@@ -103,7 +103,7 @@ fn the_clean_room_reference_matches_the_python_vectors() {
         assert_eq!(
             reference_material(
                 EARLIER_PLACEHOLDER_CONTEXT,
-                PLACEHOLDER_ZIP_NUMBER,
+                EARLIER_PLACEHOLDER_ZIP_NUMBER,
                 ascending_seed(seed_len).expose_secret(),
                 &origin,
                 zips45_tag,
