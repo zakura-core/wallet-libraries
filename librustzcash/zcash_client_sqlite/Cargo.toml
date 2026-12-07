@@ -241,5 +241,10 @@ pczt-tests = [
 name = "zcash_client_sqlite"
 bench = false
 
+# Scheduled measurements (wallet-testing-78), one process per sample.
+[[bench]]
+name = "pq_transparent_keys"
+harness = false
+
 [lints]
 workspace = true
