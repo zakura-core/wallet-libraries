@@ -334,11 +334,11 @@ pub enum PqTransparentWalletError {
     ChainChanged,
     /// The account's spendable coins or Ironwood notes do not cover the payment and its fee.
     InsufficientFunds,
-    /// The payment needs change and spends only legacy coins, and the account has no
-    /// spendable PQ transparent coin to add. Change goes back to a PQ transparent key the
-    /// payment spends from and never to a legacy address, so there is nowhere to put it.
-    /// Send the legacy coins' whole value instead. A payment that needs no change is not
-    /// affected.
+    /// The payment needs change and spends only legacy coins, no receiver of the account can
+    /// be issued to take it (the window is full of paid keys, or the signer must provide more
+    /// keys), and the account has no spendable PQ transparent coin to add. Change never goes
+    /// to a legacy address. Provision keys or wait for a received payment to settle, or send
+    /// the legacy coins' whole value.
     ChangeKeyUnavailable,
     /// No spendable coin is worth more than the fee of shielding it.
     NothingToShield,
@@ -410,7 +410,7 @@ impl fmt::Display for PqTransparentWalletError {
             Self::InsufficientFunds => write!(f, "insufficient spendable PQ transparent funds"),
             Self::ChangeKeyUnavailable => write!(
                 f,
-                "the payment needs change and spends no PQ transparent coin to take it"
+                "no PQ transparent receiver can be issued to take the change of legacy coins"
             ),
             Self::NothingToShield => write!(
                 f,

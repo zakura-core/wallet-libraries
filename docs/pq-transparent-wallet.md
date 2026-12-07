@@ -30,8 +30,9 @@ from any public data, unlike extended public keys for ECDSA, so the signer (the 
 seed signer or a hardware device) hands the wallet a batch of public keys before the
 wallet can show or watch those addresses. The wallet hands out addresses only inside a
 fixed window of 10 keys past the last settled payment, and a restored wallet watches the
-same window, so a restore from the seed finds every payment. Change takes no key of its
-own: it goes back to the address of a key the payment spends from. Spending builds a signing request that names each coin's key by its
+same window, so a restore from the seed finds every payment. Change goes back to the
+address of a key the payment spends from, or, for a payment of legacy coins alone, to the
+account's current receive address. Spending builds a signing request that names each coin's key by its
 origin, so the signer re-derives the key and signs without the wallet holding any
 secret.
 
@@ -114,9 +115,10 @@ What each table holds today:
   unsigned payment, or letting it expire, releases its coins. A signed payment holds its
   coins until its expiry is beyond the rewind window, since it may still be mined.
 
-Change never takes a key: it pays a key the payment spends from, which the chain already
-shows as paid (rule 7). A payment can still pay another of the account's own keys, for
-example a request a caller built to one of the account's addresses. While such a payment
+Change from PQ coins never takes a key: it pays a key the payment spends from, which the
+chain already shows as paid (rule 7). A payment can still pay another of the account's own
+keys: change from legacy coins alone, which pays the current receive address, or a request
+a caller built to one of the account's addresses. While such a payment
 is saved unsigned, the wallet reads that key from the saved signing request and does not
 issue it as a receive address. It becomes issued when the signed payment is stored.
 Cancelling or expiring the unsigned payment gives the key back. A signed payment keeps
@@ -231,12 +233,14 @@ wallet asks for discovery again and that discovery rewrites them.
    past it. Only settled payments move the window.
 5. **Spend.** The wallet selects coins, reserves them, builds the signing request and
    sends it to the signer. Change goes back to the address of the spent key with the
-   lowest key index, so spending issues no key and uses no slot of the window. Each
+   lowest key index, so spending PQ coins issues no key and uses no slot of the window.
+   A payment of legacy coins alone pays its change to the current receive address
+   instead (rule 7). Each
    input names its key by origin (seed fingerprint, account, key index, profile, and a
    derivation version field that is always 1 and selects nothing), so the signer
    re-derives that key, signs, and drops it. The change
-   output names the origin of the spent key it pays, so the signer recognises it as change
-   by re-deriving a key it is already signing with.
+   output names the origin of the key it pays, so the signer recognises it as change by
+   re-deriving that key: for PQ coins, a key it is already signing with.
 6. **Restore.** A wallet restored from the seed provisions the first W keys, watches them,
    and moves its window as it finds settled payments, provisioning more as it goes.
    Change is found the same way, since it pays a key the wallet already watches. The
@@ -264,8 +268,15 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
    the PQ address of the spent key with the lowest key index. The lowest index makes the
    choice depend only on the coins spent. Change from a payment that spends Ironwood notes
    goes back to the account's internal Ironwood address. A payment that spends only ECDSA
-   coins has no PQ key to take change, so it either sends their whole value or the wallet
-   adds a PQ coin; it never pays change to an ECDSA address.
+   coins has no PQ key of its own, so its change goes to the account's current external
+   receiver: the first issued key in the window with no payment, the one the receive
+   screen shows. Only when every issued key is paid does it take the next fresh key, under
+   the window rule, held by the saved payment until it is signed and issued then. Once the
+   change settles, that key counts as paid like any payment to it. The wallet prefers this
+   over adding a PQ coin to the payment, which would spend more coins and tie a PQ key to
+   the ECDSA ones; it adds a PQ coin only when the ECDSA coins do not cover the amount. Such
+   a payment is refused (`ChangeKeyUnavailable`) only when no receiver can be issued at all
+   and the account has no spendable PQ coin; change never goes to an ECDSA address.
 8. **A coin is in at most one unsigned payment.** Selecting coins reserves them in the
    same database transaction that saves the signing request, so a second payment cannot
    pick them while a hardware signer is still working.
@@ -283,7 +294,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 | # | Decision | Why | In the code today |
 | --- | --- | --- | --- |
 | 1 | **A payment settles after 1,000 descendants.** | A seed restore can rely on the receipt only after Zakura has finalized its block. | Discovery advances the issuance window at Zakura’s maximum reorganization depth. |
-| 2 | **Change goes back to a key the payment spends from.** No change keys and no change range. | Each Bonsai key costs about 10 s of key setup on a Ledger Nano S Plus, at first use and again on restore, and every fresh change key would use a slot of the small window of unsettled keys. Paying change back to a spent key needs no new key, no window slot and no reservation. A signer recognises it because it commits to a key it is already signing with, and a restored or watch-only wallet finds it at a receiver it already watches. The cost is privacy: the change output is visibly the sender's. Proposed for the initial launch on zcash/zips#1521. | Done: `spent_key_change` in `payment.rs` picks the spent key with the lowest key index, and the change output carries that key's origin. Selection reads no key pool, and storing the signed payment issues nothing. |
+| 2 | **Change goes back to a key the payment spends from.** No change keys and no change range. | Each Bonsai key costs about 10 s of key setup on a Ledger Nano S Plus, at first use and again on restore, and every fresh change key would use a slot of the small window of unsettled keys. Paying change back to a spent key needs no new key, no window slot and no reservation. A signer recognises it because it commits to a key it is already signing with, and a restored or watch-only wallet finds it at a receiver it already watches. The cost is privacy: the change output is visibly the sender's. A payment that spends no PQ coin pays change to the current external receiver instead (rule 7). Proposed for the initial launch on zcash/zips#1521. | Done: `spent_key_change` in `payment.rs` picks the spent key with the lowest key index, and the change output carries that key's origin. Selection reads no key pool for it, and storing the signed payment issues nothing. Legacy-only change uses `current_receiver` in `change.rs`. |
 | 3 | **This key policy uses a window of 10.** | Seed recovery always scans the same distance ahead. | Issuance and recovery use the same constant. |
 | 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |
 | 5 | **The default receive address is PQ plus Ironwood** once the account has Orchard-protocol keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. Ironwood has no receiver of its own: it uses the Orchard-protocol receiver (typecode `0x03`), and since NU6.3 a sender pays that receiver into Ironwood, because Orchard takes no deposits. zcash/zips#1518 and Common allow exactly this pair beside the PQ receiver. | Use `issue_pq_transparent_address` for the paired address and `issue_pq_transparent_receiver` for PQ-only issuance. Both use the same key window after NU8 activates. |
