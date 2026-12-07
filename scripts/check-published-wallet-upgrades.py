@@ -104,6 +104,35 @@ def workspace_source(package):
     raise SystemExit(f"no {package} dependency in the workspace manifest")
 
 
+def family_pins(common):
+    """Pins every Zakura Common crate of the workspace's family to the writer's family `common`.
+
+    The probe copies the workspace's lockfile, which holds the workspace's Common family. When
+    the writer's family shares the workspace's major version, caret requirements in the writer's
+    published crates select those locked versions, so the writer would build against two
+    families at once. A writer from another major version needs no pins.
+    """
+    family = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["dependencies"][
+        "zcash_primitives"
+    ]["version"].removeprefix("=")
+    if family.split(".")[0] != common.split(".")[0]:
+        return ""
+    lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
+    pinned = {"zakura-primitives", "zakura-protocol", "zakura-transparent"}
+    crates = sorted({
+        package["name"]
+        for package in lock["package"]
+        if package["name"].startswith("zakura-")
+        and package["version"] == family
+        and package.get("source", "").startswith("registry+")
+        and package["name"] not in pinned
+    })
+    return "".join(
+        f'family-{name} = {{ package = "{name}", version = "={common}", default-features = false }}\n'
+        for name in crates
+    )
+
+
 def published_version(writer):
     """The crate version of a published writer: 0.1.0 release candidates go by their suffix."""
     return writer if writer[0].isdigit() else f"0.1.0-{writer}"
@@ -148,6 +177,7 @@ def consumer(root, version):
         manifest += 'pczt = { package = "zakura-pczt", version = "=0.1.0-rc4", features = ["io-finalizer"] }\n'
     elif version in COMMON:
         manifest += f'pczt = {{ package = "zakura-pczt", version = "={COMMON[version][1]}", features = ["io-finalizer"] }}\n'
+        manifest += family_pins(COMMON[version][0])
     (dest / "Cargo.toml").write_text(manifest)
     # Retain the writer's locked common dependency versions instead of floating to a
     # newer minor release. Cargo adjusts only the legacy families absent from this lockfile.
