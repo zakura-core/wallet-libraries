@@ -31,8 +31,9 @@ and this library adheres to Rust's notion of
   then a fresh key. If the legacy funds fall short or no receiver can take change, the
   wallet tries adding a PQ transparent coin. Signed payments identify spent keys from
   verified funding outputs, so incorrect key origins cannot hide a new receiver. When
-  no receiver can be issued and no PQ coin is spendable, it is refused with
-  `PqTransparentWalletError::ChangeKeyUnavailable`. Like legacy transparent coins, a coin
+  a receiver would let the legacy payment succeed, the wallet reports
+  `PqTransparentWalletError::ChangeKeyUnavailable` even if spendable PQ transparent coins
+  cost too much to add. Like legacy transparent coins, a coin
   needs the untrusted confirmations of the caller's `ConfirmationsPolicy`, which selection,
   shielding, balance reads and discovery all take. The policy's zero-confirmation
   exception applies to PQ shielding only, so payments and the spendable balance keep the
