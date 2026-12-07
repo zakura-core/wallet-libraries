@@ -624,7 +624,7 @@ mod tests {
                 transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap(),
             ),
             public_key,
-            origin: KeyOrigin::new([1; 32], 2, 0, index, 0, 1),
+            origin: KeyOrigin::new([1; 32], 2, index, 0, 1),
         }
     }
 
@@ -664,7 +664,7 @@ mod tests {
             assert!(quote.change_value.is_positive());
             let parsed = Pczt::parse(&quote.pczt.serialize(), &net, 2.into()).unwrap();
             let section = parsed.pq_transparent();
-            let origin = |index| KeyOrigin::new([1; 32], 2, 0, index, 0, 1);
+            let origin = |index| KeyOrigin::new([1; 32], 2, index, 0, 1);
             let input_origins: Vec<_> = section
                 .inputs()
                 .iter()
@@ -740,7 +740,7 @@ mod tests {
             )
         };
         assert!(matches!(quote(None), Err(PaymentError::ChangeUnavailable)));
-        let origin = KeyOrigin::new([1; 32], 2, 0, 4, 0, 1);
+        let origin = KeyOrigin::new([1; 32], 2, 4, 0, 1);
         let change = Change::PqTransparent {
             receiver: PqTransparentReceiver::from_commitment(
                 net.network_type(),
@@ -815,7 +815,7 @@ mod tests {
                 transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap(),
             ),
             public_key,
-            origin: KeyOrigin::new([1; 32], 2, 0, 3, 0, 1),
+            origin: KeyOrigin::new([1; 32], 2, 3, 0, 1),
         };
         let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
         let public_key = secp256k1::PublicKey::from_secret_key(&key);

@@ -10,7 +10,7 @@ use crate::{
 use rusqlite::{Connection, params};
 use std::borrow::BorrowMut;
 use uuid::Uuid;
-use zakura_pq_keys::{PqKeyPolicy, PqKeyScope};
+use zakura_pq_keys::PqKeyPolicy;
 use zcash_client_backend::{
     data_api::wallet::ConfirmationsPolicy,
     pq_transparent::{
@@ -162,8 +162,7 @@ pub const MAX_SHIELDED_COINS: usize = 20;
 /// field is to be removed from Common's key origin, and until then every request carries 1.
 pub(super) const SIGNING_REQUEST_DERIVATION_VERSION: u8 = 1;
 
-/// The signing-key origin of the account's PQ transparent key at an index. Every key the
-/// wallet stores is in the external scope, the only one defined.
+/// The signing-key origin of the account's PQ transparent key at an index.
 fn key_origin(conn: &Connection, id: i64) -> Result<impl Fn(u32) -> KeyOrigin, SqliteClientError> {
     let (fingerprint, account): ([u8; 32], u32) = conn.query_row(
         "SELECT hd_seed_fingerprint, hd_account_index FROM accounts WHERE id = ?1",
@@ -175,7 +174,6 @@ fn key_origin(conn: &Connection, id: i64) -> Result<impl Fn(u32) -> KeyOrigin, S
         KeyOrigin::new(
             fingerprint,
             account,
-            PqKeyScope::External.code(),
             index,
             policy.profile.code(),
             SIGNING_REQUEST_DERIVATION_VERSION,
