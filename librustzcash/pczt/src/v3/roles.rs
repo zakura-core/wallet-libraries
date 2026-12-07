@@ -28,7 +28,7 @@ use super::{BonsaiSigningError, Error, Pczt, ironwood_wire, legacy, legacy_wire}
 struct Effects;
 impl Authorization for Effects {
     type TransparentAuth = bundle::EffectsOnly;
-    // A v3 request never carries a Sapling bundle.
+    // This signing request never carries a Sapling bundle.
     type SaplingAuth = <Authorized as Authorization>::SaplingAuth;
     type OrchardAuth = orchard::bundle::EffectsOnly;
 }
@@ -136,7 +136,7 @@ impl Pczt {
     /// and review the payment before signing.
     ///
     /// Every signature of a v7 transaction signs a digest of its own position (ZIP 248),
-    /// so a v3 request offers no digest shared by all its shielded signatures.
+    /// so a signing request offers no digest shared by all its shielded signatures.
     ///
     /// Returns [`Error::InvalidIndex`] if the request has no Ironwood action at `index`,
     /// including when it has no Ironwood bundle.

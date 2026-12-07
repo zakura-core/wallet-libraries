@@ -46,7 +46,7 @@ and this library adheres to Rust's notion of
   signatures from the Bonsai scheme, on any network where NU8 is active at the target
   height. No public network schedules NU8 yet, so in practice this means Regtest chains
   configured with an NU8 activation height. It turns a signer's public keys into
-  receivers, builds and checks payments to and from them as v3 PCZTs, and reads their
+  receivers, builds and checks payments to and from them as version 4 PCZTs, and reads their
   history from a light wallet server.
 - The light wallet protocol carries post-quantum outputs: `LightdInfo` says
   whether the server supports them, and `GetAddressUtxosReply.pq` describes such
