@@ -4919,6 +4919,7 @@ dependencies = [
  "blake2b_simd",
  "proptest",
  "secrecy",
+ "sha2 0.10.9",
  "zakura-protocol",
  "zeroize",
  "zip32 0.2.1",
