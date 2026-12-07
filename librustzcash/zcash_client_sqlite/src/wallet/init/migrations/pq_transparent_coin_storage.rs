@@ -332,7 +332,9 @@ mod tests {
             )
             .unwrap();
 
-        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        WalletMigrator::new()
+            .init_or_migrate_to(&mut db, &[MIGRATION_ID])
+            .unwrap();
 
         // One row per funding transaction, at the most recently searched key's height.
         let transactions: Vec<(Vec<u8>, u32, Vec<u8>)> = db
@@ -480,7 +482,9 @@ mod tests {
             .unwrap();
         let receipts_before = receipts(&db.conn);
 
-        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        WalletMigrator::new()
+            .init_or_migrate_to(&mut db, &[MIGRATION_ID])
+            .unwrap();
 
         assert_eq!(receipts(&db.conn), receipts_before);
         let transactions: Vec<(Vec<u8>, u32)> = db
@@ -559,7 +563,9 @@ mod tests {
             )
             .unwrap();
 
-        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        WalletMigrator::new()
+            .init_or_migrate_to(&mut db, &[MIGRATION_ID])
+            .unwrap();
 
         let pool: (Option<u32>, u32) = db
             .conn
@@ -630,10 +636,12 @@ mod tests {
         (db, account, id)
     }
 
-    /// After migrating to head, key 2 alone lost its search, so the account must complete
+    /// After this migration, key 2 alone lost its search, so the account must complete
     /// discovery again before it issues a receiver.
     fn assert_only_key_two_must_search_again(mut db: Db, account: crate::AccountUuid) {
-        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        WalletMigrator::new()
+            .init_or_migrate_to(&mut db, &[MIGRATION_ID])
+            .unwrap();
 
         assert_eq!(
             searched_keys(&db.conn),
