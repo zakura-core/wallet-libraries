@@ -1,7 +1,7 @@
 //! Requests that move value between post-quantum coins and the Ironwood pool.
 //!
 //! Each test builds a transaction with Common's builder, plays every role through the
-//! v3 request, and checks the extracted transaction the way a validator would: the
+//! signing request, and checks the extracted transaction the way a validator would: the
 //! Ironwood proof and signatures against the digests it computes from the final
 //! transaction, and the post-quantum spends against their coins.
 
@@ -83,7 +83,7 @@ fn ironwood_note(value: u64) -> (Note, MerklePath) {
 }
 
 /// A v7 transaction that pays `count` post-quantum coins of [`PQ_COIN`] to
-/// [`pq_lock`], funded by a legacy coin and built through a v3 request itself.
+/// [`pq_lock`], funded by a legacy coin and built through a signing request itself.
 fn fund_pq(count: usize) -> Transaction {
     let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
     let pk = secp256k1::PublicKey::from_secret_key(&key);
