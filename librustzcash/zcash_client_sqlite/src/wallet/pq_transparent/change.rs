@@ -1,8 +1,8 @@
 //! Keys of the account that saved payments pay: held while a payment is unsigned, issued
 //! once it is signed.
 //!
-//! The wallet's own change never takes such a key: it goes back to a key the payment spends
-//! from, which is already paid. A payment can still pay another receiver of the account,
+//! Change from PQ transparent coins never takes such a key: it goes back to a key the payment spends
+//! from, which is already paid. Legacy change and self-payments can pay another receiver,
 //! including one the wallet has not issued yet. Proposing it does not store that key as
 //! issued, so cancelling or expiring an unsigned payment gives the key back. While the
 //! payment is saved unsigned, the key is read from the saved signing request, and a receive
@@ -13,6 +13,7 @@ use super::*;
 use pczt::v3::Pczt;
 use std::collections::BTreeSet;
 use transparent::pq::ParameterSet;
+use zcash_primitives::transaction::v7::PqTxOut;
 
 /// The indices of the account's keys that the outputs of `payment` pay.
 fn own_outputs(
@@ -20,12 +21,27 @@ fn own_outputs(
     account: i64,
     payment: &Pczt,
 ) -> Result<BTreeSet<u32>, SqliteClientError> {
+    owned_key_indices(
+        conn,
+        account,
+        payment
+            .pq_transparent()
+            .outputs()
+            .iter()
+            .map(|output| output.txout()),
+    )
+}
+
+fn owned_key_indices<'a>(
+    conn: &Connection,
+    account: i64,
+    coins: impl Iterator<Item = &'a PqTxOut>,
+) -> Result<BTreeSet<u32>, SqliteClientError> {
     let mut lookup = conn.prepare_cached(
         "SELECT key_index FROM pq_transparent_keys WHERE account_id = ?1 AND commitment = ?2",
     )?;
     let mut indices = BTreeSet::new();
-    for output in payment.pq_transparent().outputs() {
-        let coin = output.txout();
+    for coin in coins {
         if coin.parameters() != ParameterSet::Bonsai {
             continue;
         }
@@ -80,12 +96,8 @@ pub(super) fn held_indices<P: Parameters>(
     Ok(held)
 }
 
-/// The key a payment of legacy coins alone pays its change to: the account's current external
-/// receiver. That is the issued key with the lowest index in the window that the chain shows
-/// no payment to. Only when every issued key in the window is paid does change take the next
-/// fresh key, under the window rule, skipping keys saved payments hold. That key is not stored
-/// as issued here: like any key a saved payment pays, it is held while the payment is unsigned
-/// and issued once it is signed. `None` when no receiver can be issued at all.
+/// Prefer the lowest unpaid issued key that no saved payment holds for legacy change.
+/// Otherwise try a fresh key. The draft holds it until signing, cancellation or expiry.
 pub(super) fn current_receiver<P: Parameters>(
     conn: &Connection,
     params: &P,
@@ -101,10 +113,12 @@ pub(super) fn current_receiver<P: Parameters>(
     if let Some(&last) = paid.last() {
         pool.record_received(last.try_into().map_err(invalid)?);
     }
-    if let Some(index) = (start.index()..pool.issued_end().index()).find(|i| !paid.contains(i)) {
+    let held = held_indices(conn, params, account, target)?;
+    if let Some(index) =
+        (start.index()..pool.issued_end().index()).find(|i| !paid.contains(i) && !held.contains(i))
+    {
         return Ok(Some(PqKeyIndex::try_from(index).map_err(invalid)?));
     }
-    let held = held_indices(conn, params, account, target)?;
     match issue_from_history(conn, account, &mut pool, &held)? {
         Ok(PqIssue::Fresh(index) | PqIssue::Reused(index)) => Ok(Some(index)),
         Ok(PqIssue::Empty)
@@ -118,7 +132,7 @@ pub(super) fn current_receiver<P: Parameters>(
 
 /// Refuses a payment that pays a key of the account that was never issued and that another
 /// saved payment already holds: if both payments were mined, the same fresh key would be
-/// paid twice. The wallet's own change never pays such a key.
+/// paid twice. Legacy change skips held keys during selection.
 pub(super) fn require_unshared_fresh_keys<P: Parameters>(
     conn: &Connection,
     params: &P,
@@ -191,12 +205,17 @@ pub(super) fn record_signed(
     account: i64,
     payment: &Pczt,
 ) -> Result<(), SqliteClientError> {
-    let spent: BTreeSet<u32> = payment
-        .pq_transparent()
-        .inputs()
-        .iter()
-        .filter_map(|input| input.key_origin().map(|origin| origin.key_index()))
-        .collect();
+    // Extraction verified these coins against their funding transactions. A caller's
+    // key origin can name a different index, even when the signature is valid.
+    let spent = owned_key_indices(
+        conn,
+        account,
+        payment
+            .pq_transparent()
+            .inputs()
+            .iter()
+            .map(|input| input.coin()),
+    )?;
     let Some(&last) = own_outputs(conn, account, payment)?
         .difference(&spent)
         .last()
@@ -384,13 +403,16 @@ mod tests {
 
         /// Proposes a payment of 100,000 zatoshis to another wallet's PQ transparent receiver
         /// from one legacy coin worth 1,000,000 zatoshis.
-        fn legacy_draft(&mut self) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
+        fn legacy_draft(
+            &mut self,
+            output_index: u32,
+        ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
             let tip = self.tip();
             let key = secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap();
             let public_key = secp256k1::PublicKey::from_secret_key(&key);
             let legacy = zcash_client_backend::pq_transparent::payment::SelectedCoin::Legacy {
                 public_key,
-                outpoint: transparent::bundle::OutPoint::new([9; 32], 0),
+                outpoint: transparent::bundle::OutPoint::new([9; 32], output_index),
                 coin: transparent::bundle::TxOut::new(
                     Zatoshis::const_from_u64(1_000_000),
                     transparent::address::TransparentAddress::from_pubkey(&public_key)
@@ -602,6 +624,62 @@ mod tests {
     }
 
     #[test]
+    fn signed_payment_uses_the_spent_coin_even_when_its_origin_names_the_recipient() {
+        use zcash_client_backend::pq_transparent::payment::{self, SelectedCoin};
+        use zcash_primitives::transaction::pq::pczt::KeyOrigin;
+
+        let mut wallet = Wallet::with_coins(&[4_000_000]);
+        let coin = wallet
+            .db
+            .spendable_pq_transparent_coins(
+                wallet.account,
+                13.into(),
+                crate::wallet::pq_transparent::one_confirmation(),
+            )
+            .unwrap()
+            .pop()
+            .unwrap();
+        // The caller labels the coin of key 0 with key 1. The signer looks up the
+        // actual signing key by public key, so the signature is still valid.
+        let input = SelectedCoin::PqTransparent {
+            outpoint: coin.outpoint,
+            coin: coin.output,
+            public_key: coin.key.public_key,
+            origin: KeyOrigin::new([1; 32], 0, 1, PqKeyPolicy::first_slice().profile.code(), 1),
+        };
+        let payment = payment::propose(
+            &network(),
+            13.into(),
+            &[input],
+            &Destination::PqTransparent(wallet.receiver(1)),
+            PaymentAmount::Max,
+            None,
+            &FeeRule::standard(),
+        )
+        .unwrap();
+        let id = wallet
+            .db
+            .reserve_pq_transparent_payment(wallet.account, &payment.pczt)
+            .unwrap();
+        wallet.sign_and_store(id, &payment);
+        assert_eq!(wallet.pool().issued_end().index(), 2);
+    }
+
+    #[test]
+    fn legacy_change_skips_a_held_key_after_receive_issuance_passes_it() {
+        let mut wallet = Wallet::with_coins(&[]);
+        let (id, first) = wallet.legacy_draft(0).unwrap();
+        assert_eq!(wallet.change_index(&first), 0);
+        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(1)));
+        let (_, second) = wallet.legacy_draft(1).unwrap();
+        assert_eq!(wallet.change_index(&second), 1);
+
+        assert!(wallet.db.cancel_pq_transparent_payment(id).unwrap());
+        let (_, third) = wallet.legacy_draft(2).unwrap();
+        assert_eq!(wallet.change_index(&third), 0);
+    }
+
+    #[test]
     fn two_saved_payments_cannot_pay_the_same_unissued_key() {
         let mut wallet = Wallet::with_coins(&[4_000_000, 4_000_000]);
         let recipient = Destination::PqTransparent(wallet.receiver(5));
@@ -689,9 +767,6 @@ mod tests {
         assert_eq!(wallet.change_index(&draft), 0);
     }
 
-    /// The change output tells the signer it is change: it carries the origin of a key the
-    /// payment spends from. Once mined it is a coin of that key, which was already paid, so
-    /// the window does not move and no new key counts as paid. It is spendable like any coin.
     /// Legacy coins alone pay change to the receiver the receive screen shows: the first
     /// issued key with no payment. Nothing is issued for it.
     #[test]
@@ -700,7 +775,7 @@ mod tests {
         assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(0)));
         assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(1)));
         let before = wallet.pool();
-        let (_, draft) = wallet.legacy_draft().unwrap();
+        let (_, draft) = wallet.legacy_draft(0).unwrap();
         assert!(draft.change_value.is_positive());
         assert_eq!(wallet.change_index(&draft), 0);
         assert_eq!(wallet.pool(), before);
@@ -712,7 +787,7 @@ mod tests {
     #[test]
     fn legacy_change_takes_a_fresh_key_only_when_every_issued_key_is_paid() {
         let mut wallet = Wallet::with_coins(&[]);
-        let (_, draft) = wallet.legacy_draft().unwrap();
+        let (_, draft) = wallet.legacy_draft(0).unwrap();
         assert_eq!(wallet.change_index(&draft), 0);
         assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(1)));
     }
@@ -723,7 +798,7 @@ mod tests {
     fn legacy_change_does_not_pull_in_a_pq_coin() {
         let mut wallet = Wallet::with_coins(&[4_000_000]);
         assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(1)));
-        let (_, draft) = wallet.legacy_draft().unwrap();
+        let (_, draft) = wallet.legacy_draft(0).unwrap();
         assert!(draft.pczt.pq_transparent().inputs().is_empty());
         assert_eq!(wallet.change_index(&draft), 1);
     }
@@ -740,7 +815,7 @@ mod tests {
         wallet.discovered_at(12);
         assert_eq!(wallet.issue(), IssuedReceiver::AwaitingSettlement);
         assert!(matches!(
-            wallet.legacy_draft(),
+            wallet.legacy_draft(0),
             Err(SqliteClientError::PqTransparent(
                 PqTransparentWalletError::ChangeKeyUnavailable
             ))

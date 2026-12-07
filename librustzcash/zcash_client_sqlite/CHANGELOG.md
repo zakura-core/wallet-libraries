@@ -27,9 +27,10 @@ and this library adheres to Rust's notion of
 - The wallet selects mature coins for a PQ transparent payment and sends change back to
   the spent PQ transparent key with the lowest key index, so a payment issues no key and
   a full key window does not stop it. The change is visibly the sender's. A payment from
-  legacy coins alone pays its change to the account's current external receiver, the
-  first issued key with no payment, and takes the next fresh key only when every issued
-  key is paid; it adds a PQ coin only when the legacy coins do not cover the amount. When
+  legacy coins alone prefers the first unpaid issued key that no saved payment holds,
+  then a fresh key. If the legacy funds fall short or no receiver can take change, the
+  wallet tries adding a PQ transparent coin. Signed payments identify spent keys from
+  verified funding outputs, so incorrect key origins cannot hide a new receiver. When
   no receiver can be issued and no PQ coin is spendable, it is refused with
   `PqTransparentWalletError::ChangeKeyUnavailable`. Like legacy transparent coins, a coin
   needs the untrusted confirmations of the caller's `ConfirmationsPolicy`, which selection,
