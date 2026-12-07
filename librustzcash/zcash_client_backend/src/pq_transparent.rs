@@ -110,7 +110,7 @@ impl PqTransparentReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zakura_pq_keys::{PqKeyIndex, PqKeyOrigin};
+    use zakura_pq_keys::{PqKeyIndex, PqKeyOrigin, PqKeyScope};
     use zcash_address::unified::pq_lookup;
     use zcash_primitives::transaction::v7::PqTxOut;
     use zcash_protocol::value::Zatoshis;
@@ -194,6 +194,7 @@ mod tests {
                 network: NetworkType::Regtest,
                 account: AccountId::ZERO,
                 policy: PqKeyPolicy::first_slice(),
+                scope: PqKeyScope::External,
                 index: PqKeyIndex::new(0).unwrap(),
             },
             public_key: hex::decode(

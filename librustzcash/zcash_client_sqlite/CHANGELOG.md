@@ -32,6 +32,14 @@ and this library adheres to Rust's notion of
 - Restored and pre-existing accounts complete PQ transparent discovery before issuing their first receive address. Apps that have just generated a seed can call `WalletDb::create_account_from_new_seed` to issue provisioned keys offline for its first account. Ordinary account creation requires discovery even with no recovery height.
 - Key provisioning checks the seed identity returned by the signer session.
 - Balance reads return a complete block with the spendable, locked and pending value, or `SyncRequired` when any receiver lacks coverage from the account birthday or activation.
+- PQ transparent keys are derived under the hardened scope level of the draft key
+  derivation, between the account and the key index, at scope 0 for every key. The
+  `pq_transparent_key_path_reset` migration deletes the PQ transparent keys, coins and
+  signing requests stored before that level existed. Unsigned payments release their inputs.
+  Signed payments keep their inputs reserved through the rewind window after expiry.
+  Each account keeps its key pool,
+  emptied, and must provision again and complete discovery before it issues an address.
+  Saved mixed addresses keep their Orchard receiver and drop the obsolete PQ receiver.
 - The wallet selects mature coins for a PQ transparent payment and sends change back to
   the spent PQ transparent key with the lowest key index, so a payment issues no key and
   a full key window does not stop it. The change is visibly the sender's. A payment from

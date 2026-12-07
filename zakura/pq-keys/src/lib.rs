@@ -32,7 +32,7 @@ pub use derivation::{
 };
 pub use policy::{
     InvalidPqKeyIndex, PQ_KEY_WINDOW, PQ_PUBLIC_KEY_BYTES, PQ_SIGNATURE_BYTES, PqKeyIndex,
-    PqKeyOrigin, PqKeyPolicy, PqProfile, PqPublicKeyRecord, PqScheme,
+    PqKeyOrigin, PqKeyPolicy, PqKeyScope, PqProfile, PqPublicKeyRecord, PqScheme,
 };
 pub use pool::{PqIssue, PqPoolError, PqPoolState};
 pub use signer::{

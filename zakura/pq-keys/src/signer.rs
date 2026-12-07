@@ -9,7 +9,9 @@ use zip32::AccountId;
 
 use crate::bonsai;
 use crate::derivation::{DerivationError, derive_pq_key_material};
-use crate::policy::{PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqProfile, PqPublicKeyRecord, PqScheme};
+use crate::policy::{
+    PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqKeyScope, PqProfile, PqPublicKeyRecord, PqScheme,
+};
 
 /// What a signer supports. A wallet checks this before it enables a policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,6 +170,7 @@ pub(crate) fn keygen_origins(
             network: capabilities.network,
             account,
             policy,
+            scope: PqKeyScope::External,
             index: PqKeyIndex::new(i).expect("below a valid index"),
         })
         .collect())

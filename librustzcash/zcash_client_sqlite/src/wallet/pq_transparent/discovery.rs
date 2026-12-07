@@ -370,6 +370,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     origin: PqKeyOrigin {
                         network: self.params.network_type(),
                         account: hd,
+                        scope: zakura_pq_keys::PqKeyScope::External,
                         policy,
                         index,
                     },

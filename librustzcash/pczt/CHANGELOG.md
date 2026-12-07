@@ -13,23 +13,26 @@ and this library adheres to Rust's notion of
   inputs and outputs, bound to the configured network when signing. Its
   roles create, sign, combine and extract such a transaction, preserving scripts already finalized by a device. The
   format requires zero transaction locktime and may change without notice.
+  The `v3` module and feature now use PCZT wire version 4. PQ key origins include
+  the scope between the account and key index. Wallets and signers must reject version 3
+  before decoding because the same bytes can describe different key profiles.
   Default builds include v3 with Halo2. Serialization-only consumers can disable
   default features. To use v3 with Sensei, disable defaults, enable `v3`, and
   select `backend-sensei` on the application's Common dependency.
-- `v3` requests may carry an Ironwood bundle, so a payment can shield PQ transparent coins into
+- Version 4 requests may carry an Ironwood bundle, so a payment can shield PQ transparent coins into
   Ironwood, pay a post-quantum address from Ironwood notes, or both. Sapling and Orchard
   bundles are refused. `Pczt::finalize_io`, `Pczt::prove` (with the `prover` feature),
   `Pczt::sign_ironwood` and `Pczt::apply_ironwood_signature` play the Ironwood roles,
   and `Pczt::extract` binds the bundle and checks its binding signature. Each signature
   signs the digest of its own position, which `Pczt::ironwood_sighash` gives a signer
-  that holds the key elsewhere; a v3 request has no digest shared by all its shielded
+  that holds the key elsewhere; a version 4 request has no digest shared by all its shielded
   signatures.
   Both Halo2 and Sensei support Ironwood parsing with `v3` alone. Signer review
   authenticates encrypted notes for nonzero outputs. Combining requests checks
   reconstructed commitments before accepting signatures from another copy.
 - `Pczt::ironwood_spend_nullifiers` identifies funded Ironwood inputs for wallet checks
   before broadcast, excluding zero-value padding.
-- `Pczt::spends_ironwood_notes` tells whether a `v3` request spends an Ironwood note that
+- `Pczt::spends_ironwood_notes` tells whether a version 4 request spends an Ironwood note that
   holds value, after checking each spend against its value commitment.
 
 ### Changed
@@ -37,7 +40,7 @@ and this library adheres to Rust's notion of
 - `roles::updater::Updater` accepts NU8 when setting anchors on a v6 transaction.
   Other transaction formats passed to this updater return
   `AnchorUpdateError::UnsupportedTransactionFormat`. This updater does not accept
-  the separate v3 PCZT type, including v3 payments with an Ironwood bundle.
+  the separate `v3::Pczt` type, including payments with an Ironwood bundle.
 
 ## [0.2.0-alpha.1] - 2026-12-05
 

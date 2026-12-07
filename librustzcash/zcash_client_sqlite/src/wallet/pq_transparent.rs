@@ -361,7 +361,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 return Err(PqTransparentWalletError::SignerMismatch.into());
             }
             let first = zakura_pq_keys::PqKeyOrigin {
-                account: hd, network: db.params.network_type(), policy, index: range.start,
+                account: hd, network: db.params.network_type(), policy,
+                scope: zakura_pq_keys::PqKeyScope::External, index: range.start,
             };
             initialize_key_pool(conn, crate::AccountRef(id), first.network, true)?;
             let mut pool = load_pool(conn, id, db.params.network_type())?;

@@ -81,7 +81,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
             let (account, saved): (i64, Vec<u8>) = conn.query_row(
-                "SELECT account_id, envelope FROM pq_transparent_proposals WHERE id=?1", [id],
+                "SELECT account_id, envelope FROM pq_transparent_proposals WHERE id=?1 AND length(envelope)>0", [id],
                 |row| Ok((row.get(0)?, row.get(1)?))
             ).optional()?.ok_or(PqTransparentWalletError::UnknownPayment)?;
             let decode = |bytes: &[u8]| Pczt::parse(bytes, db.params, target)
@@ -195,7 +195,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let (account, encoded, raw): (i64, Vec<u8>, Vec<u8>) = conn
                 .query_row(
                     "SELECT account_id,envelope,signed_tx FROM pq_transparent_proposals
-                 WHERE id=?1 AND signed_tx IS NOT NULL AND (expiry_height=0 OR expiry_height>=?2)",
+                 WHERE id=?1 AND length(envelope)>0 AND signed_tx IS NOT NULL AND (expiry_height=0 OR expiry_height>=?2)",
                     params![id, u32::from(target)],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )

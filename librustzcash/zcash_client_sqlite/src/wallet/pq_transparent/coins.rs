@@ -118,6 +118,7 @@ pub(super) fn load_spendable_coins<P: Parameters>(
                 account: zip32::AccountId::try_from(hd)
                     .map_err(|_| invalid("Invalid account index"))?,
                 policy: PqKeyPolicy::first_slice(),
+                scope: zakura_pq_keys::PqKeyScope::External,
                 index: PqKeyIndex::new(index_key).ok_or_else(|| invalid("Invalid key index"))?,
             },
         };

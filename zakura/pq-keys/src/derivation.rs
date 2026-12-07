@@ -72,13 +72,16 @@ impl std::error::Error for DerivationError {}
 /// zeroization (`registered::cryptovalue_from_subpath`):
 ///
 /// ```text
-/// m_ctx / zip_number' / coin_type' / account' / index'[tag]
+/// m_ctx / zip_number' / coin_type' / account' / scope' / index'[tag]
 /// tag = [scheme, profile]
 /// ```
 ///
 /// - `m_ctx` is the master key for [`PROVISIONAL_CONTEXT_STRING`].
 /// - `zip_number` is [`PROVISIONAL_ZIP_NUMBER`], a placeholder.
 /// - `coin_type` is the SLIP 44 coin type of the network (133 on Mainnet, 1 otherwise).
+/// - `scope` is 0, the external scope, the only one defined
+///   ([`PqKeyScope`](crate::PqKeyScope)). The level is hardened and sits in the path so that
+///   a later scope gets keys unrelated to these without changing any of them.
 /// - The tag on the last element is two bytes: the scheme number and the profile's mode
 ///   number ([`PqScheme::code`](crate::PqScheme::code) and
 ///   [`PqProfile::code`](crate::PqProfile::code)), as in the draft ZIP "Post-Quantum
@@ -91,10 +94,10 @@ impl std::error::Error for DerivationError {}
 ///
 /// The derivation returns the 64-byte cryptovalue at that path. Its first 60 bytes are the
 /// two Bonsai key-generation inputs, in order: `secret ‖ pk_seed`. The last
-/// 4 bytes are discarded. The window W does not enter the derivation, so changing W never
+/// 4 bytes are discarded. No window size enters the derivation, so changing one never
 /// changes a key.
 ///
-/// The output depends on the seed, coin type, account, scheme, profile and index of
+/// The output depends on the seed, coin type, account, scope, scheme, profile and index of
 /// `origin`, and on nothing else. Two origins that differ in any of those give unrelated
 /// material, so no two keys share the Bonsai public seed.
 pub fn derive_pq_key_material(
@@ -105,6 +108,7 @@ pub fn derive_pq_key_material(
         seed.expose_secret(),
         origin.network.coin_type(),
         origin.account.into(),
+        origin.scope.code().into(),
         origin.index.index(),
         &path_tag(origin),
     )
@@ -115,17 +119,19 @@ pub(crate) fn path_tag(origin: &PqKeyOrigin) -> [u8; 2] {
     [origin.policy.scheme.code(), origin.policy.profile.code()]
 }
 
-/// Derives at `zip' / coin_type' / account' / index'[tag]`.
+/// Derives at `zip' / coin_type' / account' / scope' / index'[tag]`.
 fn derive_at(
     seed: &[u8],
     coin_type: u32,
     account: u32,
+    scope: u32,
     index: u32,
     tag: &[u8],
 ) -> Result<PqKeyMaterial, DerivationError> {
     let path = [
         PathElement::new(ChildIndex::hardened(coin_type), &[]),
         PathElement::new(ChildIndex::hardened(account), &[]),
+        PathElement::new(ChildIndex::hardened(scope), &[]),
         PathElement::new(ChildIndex::hardened(index), tag),
     ];
     let mut cryptovalue = registered::cryptovalue_from_subpath(
@@ -154,7 +160,7 @@ pub(crate) mod tests {
     use zip32::AccountId;
 
     use super::*;
-    use crate::policy::{PqKeyIndex, PqKeyPolicy, PqProfile};
+    use crate::policy::{PqKeyIndex, PqKeyPolicy, PqKeyScope, PqProfile};
 
     pub(crate) fn test_seed(byte: u8) -> SecretVec<u8> {
         SecretVec::new((0..32).map(|i| byte ^ i).collect())
@@ -165,6 +171,7 @@ pub(crate) mod tests {
             network,
             account: AccountId::try_from(account).unwrap(),
             policy: PqKeyPolicy::first_slice(),
+            scope: PqKeyScope::External,
             index: PqKeyIndex::new(index).unwrap(),
         }
     }
@@ -183,8 +190,8 @@ pub(crate) mod tests {
 
     #[test]
     fn provisional_test_network_derivation_vector() {
-        // Public fixture: seed bytes 0..31, coin type 1, regular profile, account 3, index 9,
-        // tag [1, 0]. Testnet and Regtest both give it. The BLAKE2b-256 fingerprint covers
+        // Public fixture: seed bytes 0..31, coin type 1, regular profile, account 3, external
+        // scope, index 9, tag [1, 0]. Testnet and Regtest both give it. The BLAKE2b-256 fingerprint covers
         // both Bonsai inputs and was computed independently with Python's hashlib using
         // the path documented above.
         for network in [NetworkType::Test, NetworkType::Regtest] {
@@ -194,7 +201,7 @@ pub(crate) mod tests {
                 .hash(material.expose_secret());
             assert_eq!(
                 fingerprint.to_hex().as_str(),
-                "78e548e885a35776247818d749a8d98899f7cbb6b729fad2e798d89a75f6e673",
+                "bc2a3334b43ae006b7e4cb69a5fd61fb0186717f6878d5712c9a4781fb844ea5",
                 "{network:?}"
             );
         }
@@ -219,6 +226,31 @@ pub(crate) mod tests {
             for part in 0..3 {
                 let bytes = part * 20..(part + 1) * 20;
                 assert_ne!(main[bytes.clone()], test[bytes]);
+            }
+        }
+    }
+
+    /// The scope level is part of the path: the same index under another scope number gives
+    /// unrelated material, so a scope added later changes no external key and shares none.
+    #[test]
+    fn another_scope_number_gives_unrelated_material() {
+        let base = origin(NetworkType::Test, 1, 0);
+        let tag = path_tag(&base);
+        let seed = test_seed(7);
+        let at = |scope, index| {
+            *derive_at(seed.expose_secret(), 1, 1, scope, index, &tag)
+                .unwrap()
+                .expose_secret()
+        };
+        assert_eq!(at(0, 0), derive(&base));
+        let externals: Vec<_> = (0..8).map(|index| at(0, index)).collect();
+        let others: Vec<_> = (0..8).map(|index| at(1, index)).collect();
+        for external in &externals {
+            for other in &others {
+                for part in 0..3 {
+                    let bytes = part * 20..(part + 1) * 20;
+                    assert_ne!(external[bytes.clone()], other[bytes]);
+                }
             }
         }
     }
@@ -292,7 +324,7 @@ pub(crate) mod tests {
         assert_eq!(path_tag(&high_volume), [1, 1]);
         let seed = test_seed(7);
         let at = |tag: &[u8]| {
-            *derive_at(seed.expose_secret(), 133, 0, 0, tag)
+            *derive_at(seed.expose_secret(), 133, 0, 0, 0, tag)
                 .unwrap()
                 .expose_secret()
         };

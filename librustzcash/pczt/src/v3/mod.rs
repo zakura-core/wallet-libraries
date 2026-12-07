@@ -1,4 +1,4 @@
-//! PCZT v3 carries an immutable v7 payment that spends or pays post-quantum coins.
+//! PCZT wire version 4 carries an immutable v7 payment that spends or pays post-quantum coins.
 //! Beside its legacy and post-quantum transparent parts it may carry an Ironwood
 //! bundle, which shields coins into Ironwood or spends Ironwood notes. Sapling and
 //! Orchard bundles are refused: those pools are closed to new value, and their funds
@@ -30,7 +30,10 @@ use crate::{
     transparent as legacy_wire,
 };
 
-const VERSION: u32 = 3;
+// Version 3 omitted the scope byte. Both layouts can decode the same body
+// with different key origins, so reject the old header before decoding.
+const VERSION: u32 = 4;
+
 fn wire_network(network: NetworkType) -> u8 {
     match network {
         NetworkType::Main => 0,
@@ -201,7 +204,7 @@ impl Pczt {
         Ok(result)
     }
 
-    /// Serializes the request or the returned signatures with the v3 header.
+    /// Serializes the request or the returned signatures with the version 4 header.
     pub fn serialize(&self) -> Vec<u8> {
         #[derive(Serialize)]
         struct Borrowed<'a> {
