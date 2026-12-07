@@ -233,6 +233,47 @@ fn a_gap_or_broken_link_in_the_scanned_chain_refuses_settlement() {
     );
 }
 
+/// The walk checks every link from the tip down to the payment's block, including the links
+/// above the 1,000th descendant and the tip's own link, and no link below the payment's
+/// block. The payment's block names a parent that the wallet does not hold, and the block
+/// below it is missing, yet the payment settles once every link above it holds.
+#[test]
+fn every_link_from_the_tip_down_to_the_payment_counts_and_none_below() {
+    let top = MINED + DEPTH + 5;
+    let wallet = Wallet::new(top);
+    let conn = &wallet.db.conn;
+    let at_tip = tip(CHAIN_A, top);
+    scan(conn, CHAIN_B, hash(CHAIN_B, MINED - 1), MINED, MINED);
+    scan(conn, CHAIN_A, hash(CHAIN_B, MINED), MINED + 1, top);
+    assert_eq!(wallet.settlement(&at_tip), Ok(()));
+
+    let above = MINED + DEPTH + 2;
+    scan(conn, CHAIN_A, hash(CHAIN_B, above - 1), above, above);
+    assert_eq!(
+        wallet.settlement(&at_tip),
+        Err(Unsettled::Unlinked(above.into()))
+    );
+    scan_chain(conn, CHAIN_A, above, above);
+    conn.execute("DELETE FROM block_parents WHERE height = ?1", [top])
+        .unwrap();
+    assert_eq!(
+        wallet.settlement(&at_tip),
+        Err(Unsettled::Unlinked(top.into()))
+    );
+    assert_eq!(wallet.discover(&at_tip).highest_settled(), None);
+
+    // The wallet holds a block at the tip's height, but not the tip.
+    scan_chain(conn, CHAIN_A, top, top);
+    assert_eq!(
+        wallet.settlement(&tip(CHAIN_B, top)),
+        Err(Unsettled::TipNotScanned)
+    );
+    assert_eq!(
+        wallet.discover(&at_tip).highest_settled(),
+        Some(PqKeyIndex::ZERO)
+    );
+}
+
 /// A reorganization replaces descendants of the payment's block. Discovery at the new tip
 /// checks the new chain: it waits while the replacement is partly scanned or joins stale
 /// blocks, and settles once the new chain links back to the payment.
@@ -261,7 +302,7 @@ fn a_reorganization_that_replaces_descendants_reruns_the_check() {
     let new_tip = tip(CHAIN_B, top);
     assert_eq!(
         wallet.settlement(&new_tip),
-        Err(Unsettled::Unscanned(fork.into()))
+        Err(Unsettled::Unscanned((top - 6).into()))
     );
     assert_eq!(wallet.discover(&new_tip).highest_settled(), None);
 
@@ -275,6 +316,64 @@ fn a_reorganization_that_replaces_descendants_reruns_the_check() {
     assert_eq!(wallet.discover(&new_tip).highest_settled(), None);
 
     scan(conn, CHAIN_B, hash(CHAIN_A, fork - 1), fork, top - 6);
+    assert_eq!(wallet.settlement(&new_tip), Ok(()));
+    assert_eq!(
+        wallet.discover(&new_tip).highest_settled(),
+        Some(PqKeyIndex::ZERO)
+    );
+}
+
+/// The fuzz reproducer `bug1_settlement1_disconnected_tip_rewind`: a reorganization 608
+/// blocks deep, deeper than the pruning depth and shallower than the settlement depth. The
+/// wallet rewinds to the fork, and the rewind keeps the old chain's blocks up to its pruning
+/// floor. The wallet then scans the new chain's tip first. The old blocks still link the
+/// payment to 1,000 descendants, but nothing links them to the new tip, so the payment waits
+/// until the new chain is scanned down to the fork.
+#[test]
+fn old_blocks_that_a_rewind_keeps_do_not_link_to_the_new_tip() {
+    let top = MINED + DEPTH + 108;
+    let fork = MINED + 500;
+    let mut wallet = Wallet::new(top);
+    scan_chain(&wallet.db.conn, CHAIN_A, MINED, top);
+    // A rewind reads the tree sizes of the blocks it keeps. No block holds a note.
+    wallet
+        .db
+        .conn
+        .execute(
+            "UPDATE blocks SET sapling_commitment_tree_size = 0, orchard_commitment_tree_size = 0",
+            [],
+        )
+        .unwrap();
+    wallet
+        .db
+        .rewind_to_chain_state(
+            ChainState::empty((fork - 1).into(), BlockHash(hash(CHAIN_A, fork - 1))),
+            std::collections::HashSet::new(),
+        )
+        .unwrap();
+    let conn = &wallet.db.conn;
+    let floor: u32 = conn
+        .query_row("SELECT MAX(height) FROM blocks", [], |row| row.get(0))
+        .unwrap();
+    assert!(fork <= floor && floor < MINED + DEPTH + 100);
+    scan_chain(conn, CHAIN_B, top - 5, top);
+    let new_tip = tip(CHAIN_B, top);
+    assert_eq!(
+        wallet.settlement(&new_tip),
+        Err(Unsettled::Unscanned((top - 6).into()))
+    );
+    assert_eq!(wallet.discover(&new_tip).highest_settled(), None);
+
+    // The new chain scanned down to the floor names a parent that the wallet does not hold.
+    scan_chain(conn, CHAIN_B, floor + 1, top - 6);
+    assert_eq!(
+        wallet.settlement(&new_tip),
+        Err(Unsettled::Unlinked((floor + 1).into()))
+    );
+    assert_eq!(wallet.discover(&new_tip).highest_settled(), None);
+
+    scan(conn, CHAIN_B, hash(CHAIN_A, fork - 1), fork, floor);
+    scan_chain(conn, CHAIN_B, floor + 1, floor + 1);
     assert_eq!(wallet.settlement(&new_tip), Ok(()));
     assert_eq!(
         wallet.discover(&new_tip).highest_settled(),

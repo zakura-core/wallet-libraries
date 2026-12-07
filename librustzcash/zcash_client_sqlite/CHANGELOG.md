@@ -146,15 +146,16 @@ and this library adheres to Rust's notion of
   caller's request holds every key of the account it pays.
 - A new `block_parents` table stores the parent hash that each scanned block states.
   Blocks scanned before the upgrade have no parent hash, and the wallet does not scan them
-  again by itself. A PQ transparent payment whose 1,000 descendants include such a block
-  stays unsettled until the application truncates the wallet below that block and scans
+  again by itself. A PQ transparent payment whose descendants up to the tip include such a
+  block stays unsettled until the application truncates the wallet below that block and scans
   again.
 
 ### Fixed
 - PQ transparent discovery settles a payment, and moves the account's window, only on
-  the wallet's own scanned chain: the wallet must hold the payment's block and its next
-  1,000 descendants, each naming the block below it as its parent, and the block at the
-  tip that the index server reports. The server's tip height alone no longer settles a
+  the wallet's own scanned chain: the tip that the index server reports must be at least
+  1,000 blocks above the payment, and the wallet must hold every block from that tip down
+  to the payment's block, each naming the block below it as its parent. Blocks of a
+  replaced chain that a rewind keeps therefore settle nothing. The server's tip height alone no longer settles a
   payment, so a wallet must scan blocks before its window moves past a payment.
 - Cancelling or expiring a PQ transparent payment releases its inputs even on
   connections with SQLite foreign key enforcement disabled.

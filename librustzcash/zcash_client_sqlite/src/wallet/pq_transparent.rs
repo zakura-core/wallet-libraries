@@ -34,10 +34,12 @@ enum Unsettled {
     Unlinked(BlockHeight),
 }
 
-/// Settles a receipt mined at `mined` only on the wallet's own scanned chain. The wallet must
-/// hold the receipt's block and its next [`PQ_TRANSPARENT_SETTLEMENT_DEPTH`] descendants, each
-/// descendant must name the block below it as its parent, and the wallet must hold the
-/// discovery tip. The index server reports `tip`, so its height alone settles nothing.
+/// Settles a receipt mined at `mined` only on the wallet's own scanned chain. The discovery
+/// tip must be at least [`PQ_TRANSPARENT_SETTLEMENT_DEPTH`] blocks above the receipt's block,
+/// and the wallet must hold every block from the tip down to the receipt's block, each naming
+/// the block below it as its parent. The walk starts at the tip, so blocks that a rewind kept
+/// from a replaced chain cannot link the receipt to it. The index server reports `tip`, so its
+/// height alone settles nothing.
 ///
 /// The index server also states `mined`, and the scanned blocks do not show which block holds
 /// a PQ transparent receipt. A server that states a height deeper than the receipt's real one
@@ -49,39 +51,38 @@ fn settlement(
     mined: BlockHeight,
 ) -> Result<Result<(), Unsettled>, SqliteClientError> {
     let start = u32::from(mined);
-    let Some(end) = u64::from(start)
-        .checked_add(PQ_TRANSPARENT_SETTLEMENT_DEPTH)
-        .filter(|end| *end <= tip.height)
-        .and_then(|end| u32::try_from(end).ok())
-    else {
+    if tip.height.saturating_sub(u64::from(start)) < PQ_TRANSPARENT_SETTLEMENT_DEPTH {
         return Ok(Err(Unsettled::TooShallow));
-    };
-    let tip_hash = match BlockHeight::try_from(tip.height) {
-        Ok(height) => wallet::get_block_hash(conn, height)?,
-        Err(_) => None,
-    };
-    if !tip_hash.is_some_and(|hash| hash.0[..] == tip.hash[..]) {
-        return Ok(Err(Unsettled::TipNotScanned));
     }
+    let Ok(top) = u32::try_from(tip.height) else {
+        return Ok(Err(Unsettled::TipNotScanned));
+    };
     let mut query = conn.prepare_cached(
         "SELECT b.height, b.hash, p.prev_hash FROM blocks b
          LEFT JOIN block_parents p ON p.height = b.height
-         WHERE b.height BETWEEN ?1 AND ?2 ORDER BY b.height",
+         WHERE b.height BETWEEN ?1 AND ?2 ORDER BY b.height DESC",
     )?;
-    let mut rows = query.query(params![start, end])?;
-    let mut parent: Option<Vec<u8>> = None;
-    for height in start..=end {
+    let mut rows = query.query(params![start, top])?;
+    // The hash that the block at `height` must have: the tip's, and below the tip the parent
+    // that the block above names.
+    let mut expected = Some(tip.hash.clone());
+    for height in (start..=top).rev() {
         let row = match rows.next()? {
             Some(row) if row.get::<_, u32>(0)? == height => row,
+            _ if height == top => return Ok(Err(Unsettled::TipNotScanned)),
             _ => return Ok(Err(Unsettled::Unscanned(height.into()))),
         };
         let (hash, prev_hash): (Vec<u8>, Option<Vec<u8>>) = (row.get(1)?, row.get(2)?);
-        if parent.is_some() && prev_hash != parent {
-            return Ok(Err(Unsettled::Unlinked(height.into())));
+        if expected.as_ref() != Some(&hash) {
+            return Ok(Err(if height == top {
+                Unsettled::TipNotScanned
+            } else {
+                Unsettled::Unlinked((height + 1).into())
+            }));
         }
         // The wallet stores no block headers, so it checks no proof of work. A header check
         // would verify each linked block here.
-        parent = Some(hash);
+        expected = prev_hash;
     }
     Ok(Ok(()))
 }
