@@ -51,7 +51,7 @@ shape the design.
 ### Keys and provisioning
 
 - The device derives keys exactly as the software signer does (the zcash/zips#1521 path
-  with provisional ZIP number `0xFFFE`, its scope level and 2-byte tag `[scheme, mode]`,
+  with proposed ZIP number `333`, its scope level and 2-byte tag `[scheme, mode]`,
   Bonsai 0.4.0-rc.1, regular profile). The tag holds no derivation version and no network byte, so Testnet and Regtest give the same
   keys, separated from Mainnet only by the coin type. The same seed gives the same
   addresses in software, on Ledger and on Keystone, so a seed moved between them restores
