@@ -30,6 +30,7 @@ and this library adheres to Rust's notion of
   saved payments stored before that level existed, since the same seed no longer derives
   those keys, and releases what the saved payments held. Each account keeps its key pool,
   emptied, and must provision again and complete discovery before it issues an address.
+  Saved mixed addresses keep their Orchard receiver and drop the obsolete PQ receiver.
 - The wallet selects mature coins for a PQ transparent payment and sends change back to
   the spent PQ transparent key with the lowest key index, so a payment issues no key and
   a full key window does not stop it. The change is visibly the sender's. A payment from

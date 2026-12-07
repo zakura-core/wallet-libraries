@@ -216,8 +216,9 @@ every stored PQ key, coin and saved payment, and releases the coins and Ironwood
 those payments held. Each account keeps its key pool with every counter back at its start
 and discovery required. The wallet then provisions the window again from the seed, and
 discovery finds what the new keys were paid before the account issues an address. Coins
-paid to keys of the old path are not found by this version, and an address issued earlier
-keeps its Orchard-protocol receiver but its PQ receiver is no longer watched. The
+paid to keys of the old path are not found by this version, and previously shared copies of an address
+can still receive payments to the old key. The wallet removes the PQ receiver from saved
+mixed addresses, keeping their Orchard receiver and the notes received at it. The
 derivation is provisional and nothing built on it is deployed; one published release
 (zakura-client-sqlite 0.2.0-alpha.1) stored such keys.
 

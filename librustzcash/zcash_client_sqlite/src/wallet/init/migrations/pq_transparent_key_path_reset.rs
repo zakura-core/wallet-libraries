@@ -66,10 +66,40 @@ fn release_payment_note_locks(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The wallet saves mixed addresses separately from its PQ keys. Keep the row that
+/// shielded notes reference, but never offer the retired receiver to another payer.
+/// Decode the container directly so this also works in builds without Orchard support.
+fn retire_pq_receivers(conn: &Connection) -> Result<(), WalletMigrationError> {
+    use crate::wallet::encoding::ReceiverFlags;
+    use zcash_address::unified::{Address, Container, Encoding, Receiver, Uitem};
+
+    let pq = ReceiverFlags::PQ_TRANSPARENT.bits();
+    let mut select = conn.prepare("SELECT id, address FROM addresses WHERE receiver_flags & ?1")?;
+    let addresses = select
+        .query_map([pq], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut update = conn.prepare(
+        "UPDATE addresses SET address = ?1, receiver_flags = receiver_flags & ~?2 WHERE id = ?3",
+    )?;
+    for (id, encoded) in addresses {
+        let invalid =
+            |err| WalletMigrationError::CorruptedData(format!("Invalid address {id}: {err}"));
+        let (network, revision, address) = Address::decode(&encoded).map_err(invalid)?;
+        let mut items = address.items_as_parsed().to_vec();
+        items.retain(|item| !matches!(item, Uitem::Data(Receiver::PqTransparent(_))));
+        let retained = Address::try_from_items(revision, items).map_err(invalid)?;
+        update.execute(rusqlite::params![retained.encode(&network), pq, id])?;
+    }
+    Ok(())
+}
+
 impl RusqliteMigration for Migration {
     type Error = WalletMigrationError;
 
     fn up(&self, conn: &rusqlite::Transaction) -> Result<(), Self::Error> {
+        retire_pq_receivers(conn)?;
         release_payment_note_locks(conn)?;
         // Children go before parents, so the order also holds with foreign keys enforced.
         conn.execute_batch(
@@ -259,5 +289,74 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(locks, vec![(None, None), (Some(vec![5; 32]), Some(1040))]);
+    }
+
+    #[test]
+    fn retired_receivers_disappear_from_saved_addresses() {
+        use crate::wallet::{self, encoding::ReceiverFlags};
+        use secrecy::SecretVec;
+        use zcash_address::unified::{
+            Address, Container, Encoding, PqReceiver, PqScheme, Receiver, Revision, Uitem,
+        };
+        use zcash_client_backend::data_api::{
+            AccountBirthday, WalletRead, WalletWrite, chain::ChainState,
+        };
+        use zcash_keys::keys::UnifiedAddressRequest;
+        use zcash_primitives::block::BlockHash;
+        use zcash_protocol::consensus::NetworkType;
+
+        let file = NamedTempFile::new().unwrap();
+        let mut db =
+            WalletDb::for_path(file.path(), Network::TestNetwork, test_clock(), test_rng())
+                .unwrap();
+        WalletMigrator::new()
+            .init_or_migrate_to(&mut db, DEPENDENCIES)
+            .unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let (account, _) = db
+            .create_account("Existing", &SecretVec::new(vec![42; 32]), &birthday, None)
+            .unwrap();
+        let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+        let orchard = zcash_address::test_vectors::UNIFIED
+            .iter()
+            .find_map(|v| v.orchard_raw_addr)
+            .unwrap();
+        let mixed = Address::try_from_items(
+            Revision::R2,
+            vec![
+                Uitem::Data(Receiver::Orchard(orchard)),
+                Uitem::Data(Receiver::PqTransparent(PqReceiver::new(
+                    PqScheme::Bonsai,
+                    [7; 32],
+                ))),
+            ],
+        )
+        .unwrap()
+        .encode(&NetworkType::Test);
+        let flags = ReceiverFlags::ORCHARD | ReceiverFlags::PQ_TRANSPARENT;
+        db.conn.execute("INSERT INTO addresses (account_id,key_scope,diversifier_index_be,address,exposed_at_height,receiver_flags)
+            VALUES (?1,0,X'0000000000000000000011',?2,100,?3)", rusqlite::params![id, mixed, flags.bits()]).unwrap();
+        let row_id = db.conn.last_insert_rowid();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        let (encoded, flags): (String, i64) = db.conn.query_row(
+            "SELECT address, receiver_flags FROM addresses WHERE id=?1 AND exposed_at_height=100",
+            [row_id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(flags, ReceiverFlags::ORCHARD.bits());
+        let (network, _, saved) = Address::decode(&encoded).unwrap();
+        assert_eq!(network, NetworkType::Test);
+        assert_eq!(saved.items(), vec![Receiver::Orchard(orchard)]);
+        let latest = db
+            .get_last_generated_address_matching(account, UnifiedAddressRequest::ALLOW_ALL)
+            .unwrap()
+            .unwrap();
+        assert!(latest.pq_transparent().is_none());
+        assert!(db.list_addresses(account).unwrap().iter().all(|entry| {
+            entry
+                .address()
+                .to_zcash_address(&Network::TestNetwork)
+                .to_string()
+                != mixed
+        }));
     }
 }
