@@ -32,5 +32,9 @@ proptest.workspace = true
 # The conformance tests count Bonsai's hash calls to observe every signer computation.
 zpq-blake2-160 = { version = "0.3.0", default-features = false, features = ["sign", "std", "trace"] }
 
+[[test]]
+name = "pool_model"
+required-features = ["test-dependencies"]
+
 [lints]
 workspace = true
