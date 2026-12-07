@@ -15,6 +15,45 @@ pub const DERIVATION_VERSION_1: u8 = 1;
 /// Number of public keys watched ahead of the last settled payment for this key policy.
 pub const PQ_KEY_WINDOW: u32 = 10;
 
+/// The most signatures that all copies of one [`PqProfile::Regular`] key may make together:
+/// 2^21.
+///
+/// The pre-deployment audit left open whether the signature ZIP lowers this budget to
+/// 2^20.5 (decision D-15(b)). The wallet keeps the budget that the scheme states until
+/// that decision lands. A new value must be a multiple of [`PQ_SHARES_PER_BUDGET`].
+pub const PQ_REGULAR_SIGNING_BUDGET: u64 = 1 << 21;
+
+/// The most signatures that all copies of one [`PqProfile::HighVolume`] key may make
+/// together: 2^28.
+pub const PQ_HIGH_VOLUME_SIGNING_BUDGET: u64 = 1 << 28;
+
+/// The number of copy shares in one signing budget (decision WD-4 of the pre-deployment
+/// audit).
+///
+/// A copy is one wallet database, or one device, that counts its own signatures. Each copy
+/// may make [`PqProfile::copy_share`] signatures with each key: the signing budget divided
+/// by this value. A copy refuses to sign with a key once it has used that share.
+///
+/// Restoring the seed, importing it again, reinstalling a wallet that lost its database,
+/// and restoring or copying a wallet database each start a new copy with a new share. A
+/// hardware device that signs without the host wallet's count is a copy of its own.
+///
+/// This is not a limit on how many copies a user may make. A wallet signs only payments
+/// that its user approved, so copies split one user's signatures between their counts and
+/// never add to them. Honest use stays far below one share: 99.99% of Zcash transparent
+/// keys have signed at most 9,280 times over their whole life, and only 16 keys in Zcash's
+/// history ever reached 2^17, all at the volume of mining pools, exchanges and funds.
+///
+/// The share bounds a copy that malfunctions and signs far beyond its user's payments. Each
+/// such copy, and each rollback of its count during the malfunction, adds at most one
+/// share. Sixteen of them leave a key at its signing budget, where a Regular key holds
+/// 162.8 bits of security. 128 of them leave it at 2^24 signatures and 141.6 bits.
+pub const PQ_SHARES_PER_BUDGET: u64 = 16;
+
+// The shares add up to exactly each profile's signing budget.
+const _: () = assert!(PQ_REGULAR_SIGNING_BUDGET.is_multiple_of(PQ_SHARES_PER_BUDGET));
+const _: () = assert!(PQ_HIGH_VOLUME_SIGNING_BUDGET.is_multiple_of(PQ_SHARES_PER_BUDGET));
+
 /// The hash-based signature scheme of a PQ key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -67,6 +106,22 @@ impl PqProfile {
             1 => Some(Self::HighVolume),
             _ => None,
         }
+    }
+
+    /// The most signatures that all copies of one key of this profile may make together:
+    /// [`PQ_REGULAR_SIGNING_BUDGET`] or [`PQ_HIGH_VOLUME_SIGNING_BUDGET`].
+    pub const fn signing_budget(self) -> u64 {
+        match self {
+            Self::Regular => PQ_REGULAR_SIGNING_BUDGET,
+            Self::HighVolume => PQ_HIGH_VOLUME_SIGNING_BUDGET,
+        }
+    }
+
+    /// The most signatures that one copy may make with one key of this profile: the
+    /// signing budget divided by [`PQ_SHARES_PER_BUDGET`]. That is 131,072 (2^17) for a
+    /// Regular key and 16,777,216 (2^24) for a high-volume key.
+    pub const fn copy_share(self) -> u64 {
+        self.signing_budget() / PQ_SHARES_PER_BUDGET
     }
 
     pub(crate) const fn bonsai_mode(self) -> zpq_blake2_160::KeyMode {
@@ -211,6 +266,19 @@ mod tests {
             assert_eq!(profile.bonsai_mode() as u8, profile.code());
         }
         assert_eq!(PqProfile::from_code(2), None);
+    }
+
+    #[test]
+    fn each_profile_divides_its_budget_into_equal_integer_shares() {
+        assert_eq!(PQ_SHARES_PER_BUDGET, 16);
+        assert_eq!(PqProfile::Regular.copy_share(), 131_072);
+        assert_eq!(PqProfile::HighVolume.copy_share(), 16_777_216);
+        for profile in [PqProfile::Regular, PqProfile::HighVolume] {
+            assert_eq!(
+                profile.copy_share() * PQ_SHARES_PER_BUDGET,
+                profile.signing_budget()
+            );
+        }
     }
 
     #[test]

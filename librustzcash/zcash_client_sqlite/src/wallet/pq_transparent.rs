@@ -34,6 +34,8 @@ pub(crate) fn one_confirmation() -> zcash_client_backend::data_api::wallet::Conf
     )
 }
 
+mod budget;
+pub use budget::PqSigningError;
 mod change;
 mod coverage;
 mod discovery;
@@ -502,6 +504,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 mod tests {
     mod discovery_tip;
     mod legacy_reservations;
+    mod signing_budget;
 
     use super::*;
     use crate::{

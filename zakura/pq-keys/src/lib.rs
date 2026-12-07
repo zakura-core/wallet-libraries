@@ -31,9 +31,9 @@ pub use derivation::{
     PqKeyMaterial, derive_pq_key_material,
 };
 pub use policy::{
-    DERIVATION_VERSION_1, InvalidPqKeyIndex, PQ_KEY_WINDOW, PQ_PUBLIC_KEY_BYTES,
-    PQ_SIGNATURE_BYTES, PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqProfile, PqPublicKeyRecord,
-    PqScheme,
+    DERIVATION_VERSION_1, InvalidPqKeyIndex, PQ_HIGH_VOLUME_SIGNING_BUDGET, PQ_KEY_WINDOW,
+    PQ_PUBLIC_KEY_BYTES, PQ_REGULAR_SIGNING_BUDGET, PQ_SHARES_PER_BUDGET, PQ_SIGNATURE_BYTES,
+    PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqProfile, PqPublicKeyRecord, PqScheme,
 };
 pub use pool::{PqIssue, PqPoolError, PqPoolState};
 pub use signer::{

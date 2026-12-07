@@ -151,6 +151,9 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
   wallet software follows the configured NU8 activation height.
 - High-volume (custody) keys on a device, thresholds, or mixing PQ coins with shielded
   inputs.
-- A signature counter on the device (decision 4 of the architecture).
+- A signature counter on the device. The host wallet counts each signature it asks the
+  device for under the host's share (decision 4 of the architecture). A device that signs
+  a whole transaction on its own, as the Keystone flow does, is a copy of its own and
+  needs its own count and share.
 - Nano X support or Bluetooth tuning beyond measuring it.
 - A listing in Ledger Live.

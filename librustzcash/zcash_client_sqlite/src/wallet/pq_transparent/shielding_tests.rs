@@ -313,6 +313,29 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
         )
         .unwrap();
     assert_eq!(raw, stored_again);
+    // A process can exit before the caller sees the first acknowledgment. After the wallet
+    // reopens, the identical reply still succeeds and keeps the first bytes and every
+    // reservation, while the unsigned envelope still fails (BF-I08 in the pre-deployment
+    // audit).
+    drop(db);
+    let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+    assert!(
+        db.store_signed_pq_transparent_payment(id, &envelope, funding)
+            .is_err()
+    );
+    db.store_signed_pq_transparent_payment(id, &reply, funding)
+        .unwrap();
+    let after_reopen: (Vec<u8>, usize) = db
+        .conn
+        .query_row(
+            "SELECT signed_tx,
+              (SELECT count(*) FROM transparent_outpoint_reservations WHERE proposal_id=?1)
+             FROM pq_transparent_proposals WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(after_reopen, (raw.clone(), SHIELDED));
     let tx = Transaction::read(&raw[..], BranchId::Nu8).unwrap();
     let ufvks = HashMap::from([(account, ufvk)]);
     let plain = decrypt_transaction(&network, None, Some(11.into()), &tx, &ufvks);
