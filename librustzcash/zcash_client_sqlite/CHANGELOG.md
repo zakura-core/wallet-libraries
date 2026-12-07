@@ -11,7 +11,9 @@ and this library adheres to Rust's notion of
   commits each round of reads in one transaction. It reads at the wallet's chain tip, so a
   server that is already ahead of the wallet no longer fails it. A server that doesn't hold
   the wallet's tip block, including one that is behind it, fails it with the
-  retryable "different tips" error before any receiver is sent.
+  retryable "different tips" error before any receiver is sent. Discovery and the
+  broadcast check fail with `DEADLINE_EXCEEDED` when the server takes more than 20
+  seconds to answer a request, or a stream goes 30 seconds without its next message.
 
 - Shielded-only and Orchard-only address lookups now skip addresses that
   also admit a post-quantum transparent payment.

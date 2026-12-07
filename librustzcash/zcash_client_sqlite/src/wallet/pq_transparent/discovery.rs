@@ -17,7 +17,8 @@ use zcash_client_backend::data_api::{
 };
 use zcash_client_backend::{
     pq_transparent::history::{
-        IndexedHistory, check_index, index_chain_links, indexed_block_matches, receiver_history_at,
+        IndexedHistory, check_index, index_chain_links, index_response, indexed_block_matches,
+        receiver_history_at,
     },
     proto::service::{BlockId, compact_tx_streamer_client::CompactTxStreamerClient},
 };
@@ -294,14 +295,13 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 let ((), block) = try_join(
                     check_index(&mut info_client, self.params.network_type()),
                     async {
-                        block_client
-                            .get_block(BlockId {
-                                height: u32::from(height).into(),
-                                hash: vec![],
-                            })
-                            .await
-                            .map(|block| block.into_inner())
-                            .map_err(tip_status)
+                        index_response(block_client.get_block(BlockId {
+                            height: u32::from(height).into(),
+                            hash: vec![],
+                        }))
+                        .await
+                        .map(|block| block.into_inner())
+                        .map_err(tip_status)
                     },
                 )
                 .await?;
