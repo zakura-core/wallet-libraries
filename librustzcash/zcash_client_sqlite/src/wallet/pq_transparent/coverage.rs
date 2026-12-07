@@ -21,6 +21,20 @@ pub(in crate::wallet) fn invalidate_above(
         WHERE scanned_height>?1",
         [u32::from(rescan_floor)],
     )?;
+    // A settlement relied on the payment's block and its next 1,000 blocks. The wallet does
+    // not record which payment of the highest settled index settled it, so any payment of
+    // that index with one of those blocks above the floor withdraws the settlement. The
+    // window moves back, and discovery settles the account's payments again on the
+    // rescanned chain.
+    conn.execute(
+        "UPDATE pq_transparent_key_pools SET highest_settled=NULL WHERE EXISTS (
+            SELECT 1 FROM pq_transparent_receipts r
+            JOIN pq_transparent_transactions t ON t.txid=r.txid
+            WHERE r.account_id=pq_transparent_key_pools.account_id
+            AND r.key_index=pq_transparent_key_pools.highest_settled
+            AND t.mined_height+?2>?1)",
+        params![u32::from(rescan_floor), PQ_TRANSPARENT_SETTLEMENT_DEPTH],
+    )?;
     Ok(())
 }
 

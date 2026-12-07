@@ -155,7 +155,9 @@ and this library adheres to Rust's notion of
   the wallet's own scanned chain: the tip that the index server reports must be at least
   1,000 blocks above the payment, and the wallet must hold every block from that tip down
   to the payment's block, each naming the block below it as its parent. Blocks of a
-  replaced chain that a rewind keeps therefore settle nothing. The server's tip height alone no longer settles a
+  replaced chain that a rewind keeps therefore settle nothing. A rewind below the top of a
+  settled payment's 1,000 descendants withdraws the settlement, so the window moves back
+  until discovery settles the payment again. The server's tip height alone no longer settles a
   payment, so a wallet must scan blocks before its window moves past a payment.
 - Cancelling or expiring a PQ transparent payment releases its inputs even on
   connections with SQLite foreign key enforcement disabled.

@@ -8,7 +8,11 @@
 //! Only a settled payment moves the window. A payment is settled once it is deeper than
 //! any reorganization the node accepts (Zakura's `MAX_BLOCK_REORG_HEIGHT`), so the chain
 //! still holds it when a later restore looks. The backend decides when a payment is
-//! settled; this crate knows no heights. If an unsettled payment moved the window, the
+//! settled; this crate knows no heights. A reorganization that replaces blocks the backend
+//! relied on withdraws the settlement: the backend reloads the pool with a lower highest
+//! settled index, and the window moves back until the payment settles again. Keys and
+//! indices of the larger window stay, and the pool issues none of them while they lie at or
+//! beyond the window's end. If an unsettled payment moved the window, the
 //! wallet could issue an index past the window that the surviving chain supports. For
 //! example, with W = 2, an unsettled payment to index 1 would let the wallet issue index 3.
 //! If a reorganization or a conflicting spend then removed that payment and index 3 was
@@ -118,9 +122,10 @@ impl std::error::Error for PqPoolError {}
 
 /// The pool state of one account. [`PqPoolState::new`] is a new or restored account.
 ///
-/// Provisioned keys and locally issued receivers stay below the discovery end. Observing
-/// a payment from another seed copy can advance the issued end beyond it.
-/// No field ever decreases. Indices saturate at
+/// Provisioned keys and locally issued receivers stay below the discovery end, unless a
+/// withdrawn settlement moved it back. Observing a payment from another seed copy can
+/// advance the issued end beyond it. Only a withdrawn settlement lowers a field: the
+/// highest settled index. Indices saturate at
 /// [`PqKeyIndex::MAX`], which is therefore never issued. The pool never issues an index
 /// the chain shows as paid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,8 +175,11 @@ impl PqPoolState {
         // A receipt advances the issued end even if the local signer hasn't supplied
         // those keys yet. Issuing locally can only advance it through stored keys.
         let received_end = highest_used.map_or(PqKeyIndex::ZERO, |i| i.saturating_add(1));
+        // Keys are provisioned only below the discovery end. A withdrawn settlement can
+        // move that end back below the provisioned keys, but never below the window that
+        // the highest payment allows.
         if highest_settled > highest_used
-            || provisioned_end > pool.discovery_end()
+            || provisioned_end > received_end.saturating_add(PQ_KEY_WINDOW)
             || issued_end < received_end
             || issued_end > provisioned_end.max(received_end)
         {
@@ -185,7 +193,8 @@ impl PqPoolState {
         self.highest_used
     }
 
-    /// The highest index observed in a settled payment.
+    /// The highest index observed in a settled payment. It drops when a reorganization
+    /// withdraws a settlement.
     pub fn highest_settled(&self) -> Option<PqKeyIndex> {
         self.highest_settled
     }
@@ -247,7 +256,7 @@ impl PqPoolState {
     /// `is_paid` says whether the chain, as the wallet sees it now, holds a payment to an
     /// index. Use a consistent payment view through issuance. If the next fresh index
     /// is already paid, record the receipt and retry. For reuse the pool checks issued
-    /// indices with stored public keys newest first. If none is available and keys are
+    /// indices with stored public keys below the window's end, newest first. If none is available and keys are
     /// missing from the window, it returns [`PqIssue::Empty`] for provisioning. When
     /// the window is full and every issued index in it is paid, it returns
     /// [`PqPoolError::AwaitingSettlement`], or [`PqPoolError::Exhausted`] once the window
@@ -266,7 +275,8 @@ impl PqPoolState {
             Ok(PqIssue::Fresh(index))
         } else if self.issued_end >= end {
             let start = self.window_start();
-            let mut index = self.provisioned_end;
+            // A withdrawn settlement can leave keys at or beyond the window's end.
+            let mut index = self.provisioned_end.min(end);
             while index > start {
                 index = PqKeyIndex::new(index.index() - 1).expect("below MAX");
                 if !is_paid(index) {
@@ -412,6 +422,40 @@ mod tests {
             assert_eq!(restored.issue(none_paid), Ok(PqIssue::Fresh(i(n))));
         }
         assert_eq!(restored.issue(none_paid), Ok(PqIssue::Reused(i(14))));
+    }
+
+    /// A reorganization withdraws the settlement of index 0 after the pool provisioned and
+    /// issued index 10. The saved state with no settled index loads, and its window ends at
+    /// 10 again. Index 10 keeps its key and stays issued, and the pool issues nothing at or
+    /// beyond the window's end, not even by reuse.
+    #[test]
+    fn a_withdrawn_settlement_moves_the_window_back() {
+        let mut pool = PqPoolState::new();
+        replenish(&mut pool);
+        for n in 0..10 {
+            assert_eq!(pool.issue(none_paid), Ok(PqIssue::Fresh(i(n))));
+        }
+        pool.record_settled(i(0));
+        replenish(&mut pool);
+        assert_eq!(pool.issue(none_paid), Ok(PqIssue::Fresh(i(10))));
+        let mut withdrawn = PqPoolState::from_parts(
+            pool.highest_used(),
+            None,
+            pool.issued_end(),
+            pool.provisioned_end(),
+        )
+        .unwrap();
+        assert_eq!(withdrawn.discovery_end(), i(10));
+        assert_eq!(withdrawn.provisioned_end(), i(11));
+        assert_eq!(withdrawn.replenish_request(), None);
+        assert_eq!(withdrawn.issue(none_paid), Ok(PqIssue::Reused(i(9))));
+        withdrawn.record_settled(i(0));
+        assert_eq!(withdrawn, pool);
+        // No window that the payments allow ever reached index 11.
+        assert_eq!(
+            PqPoolState::from_parts(Some(i(0)), None, i(11), i(12)),
+            Err(PqPoolError::InvalidState)
+        );
     }
 
     #[test]
@@ -621,6 +665,9 @@ mod tests {
         Settled(u32),
         /// An unsettled payment to the `n`-th paid index (modulo the count) leaves the chain.
         Dropped(u32),
+        /// A reorganization withdraws the settlement: the backend saves the pool without a
+        /// highest settled index and loads it again.
+        Withdrawn,
     }
 
     fn op() -> impl Strategy<Value = Op> {
@@ -630,6 +677,7 @@ mod tests {
             (0u32..40).prop_map(Op::Received),
             (0u32..40).prop_map(Op::Settled),
             (0u32..40).prop_map(Op::Dropped),
+            Just(Op::Withdrawn),
         ]
     }
 
@@ -681,8 +729,12 @@ mod tests {
             }
             // `Received` offsets count from the first payment.
             let base = first.unwrap_or(0);
+            let mut withdrawn = false;
             for op in ops {
                 let before = pool;
+                // Discovery reads every stored key, including keys that a withdrawn
+                // settlement left at or beyond the window's end.
+                let watched_end = before.discovery_end().max(before.provisioned_end).index();
                 match op {
                     Op::Issue => match pool.issue(paid_in(&paid)) {
                         Ok(PqIssue::Fresh(n)) => {
@@ -720,12 +772,12 @@ mod tests {
                     Op::Replenish => replenish(&mut pool),
                     Op::Received(n) => {
                         // Discovery only reports indices it watches.
-                        let n = i((base + n).min(before.discovery_end().index() - 1));
+                        let n = i((base + n).min(watched_end - 1));
                         pool.record_received(n);
                         paid.insert(n);
                     }
                     Op::Settled(n) => {
-                        let n = i((base + n).min(before.discovery_end().index() - 1));
+                        let n = i((base + n).min(watched_end - 1));
                         pool.record_settled(n);
                         paid.insert(n);
                         settled.insert(n);
@@ -736,14 +788,31 @@ mod tests {
                             paid.remove(&unsettled[k as usize % unsettled.len()]);
                         }
                     }
+                    Op::Withdrawn => {
+                        pool = PqPoolState::from_parts(
+                            pool.highest_used(), None, pool.issued_end(), pool.provisioned_end(),
+                        )
+                        .expect("a withdrawn settlement loads");
+                        withdrawn = true;
+                    }
                 }
                 prop_assert!(pool.highest_used >= before.highest_used);
-                prop_assert!(pool.highest_settled >= before.highest_settled);
+                if !matches!(op, Op::Withdrawn) {
+                    prop_assert!(pool.highest_settled >= before.highest_settled);
+                }
                 prop_assert!(pool.highest_settled <= pool.highest_used);
                 prop_assert!(pool.issued_end >= before.issued_end);
                 prop_assert!(pool.provisioned_end >= before.provisioned_end);
-                prop_assert!(pool.issued_end <= pool.discovery_end());
-                prop_assert!(pool.provisioned_end <= pool.discovery_end());
+                // A withdrawn settlement moves the window's end back below keys and indices
+                // that the larger window added, but never below the window that the highest
+                // payment allows.
+                if !withdrawn {
+                    prop_assert!(pool.issued_end <= pool.discovery_end());
+                    prop_assert!(pool.provisioned_end <= pool.discovery_end());
+                }
+                let received_end =
+                    pool.highest_used.map_or(PqKeyIndex::ZERO, |h| h.saturating_add(1));
+                prop_assert!(pool.provisioned_end <= received_end.saturating_add(PQ_KEY_WINDOW));
                 prop_assert_eq!(
                     PqPoolState::from_parts(
                         pool.highest_used(), pool.highest_settled(),

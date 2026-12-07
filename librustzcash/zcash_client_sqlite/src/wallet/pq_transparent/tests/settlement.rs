@@ -26,6 +26,7 @@ type Db = WalletDb<Connection, LocalNetwork, FixedClock, TestRng>;
 struct Wallet {
     _file: NamedTempFile,
     db: Db,
+    account: AccountUuid,
     id: i64,
     payment: Vec<u8>,
 }
@@ -60,9 +61,45 @@ impl Wallet {
         Wallet {
             _file: file,
             db,
+            account,
             id,
             payment,
         }
+    }
+
+    /// Provisions keys up to `end`, as the wallet does once settlement moves the window.
+    fn provision(&mut self, end: u32) {
+        let seed = SecretVec::new(vec![42; 32]);
+        let target = wallet::chain_tip_height(&self.db.conn).unwrap().unwrap() + 1;
+        let mut signer = SeedPqSigner::new(&seed, &network(), target).unwrap();
+        let start = load_pool(&self.db.conn, self.id, network().network_type())
+            .unwrap()
+            .provisioned_end();
+        self.db
+            .provision_pq_transparent_keys(
+                self.account,
+                &mut signer,
+                start..PqKeyIndex::new(end).unwrap(),
+            )
+            .unwrap();
+    }
+
+    /// Rewinds the wallet to `height` of `chain`, as after a reorganization above it.
+    fn rewind(&mut self, chain: u8, height: u32) {
+        // A rewind reads the tree sizes of the blocks it keeps. No block holds a note.
+        self.db
+            .conn
+            .execute(
+                "UPDATE blocks SET sapling_commitment_tree_size = 0, orchard_commitment_tree_size = 0",
+                [],
+            )
+            .unwrap();
+        self.db
+            .rewind_to_chain_state(
+                ChainState::empty(height.into(), BlockHash(hash(chain, height))),
+                std::collections::HashSet::new(),
+            )
+            .unwrap();
     }
 
     /// Commits key 0's history at the index server's `tip`, as discovery does, and returns
@@ -91,6 +128,40 @@ impl Wallet {
         )
         .unwrap();
         load_pool(conn, self.id, network.network_type()).unwrap()
+    }
+
+    /// Completes discovery at `tip` as if every key had been read there, which lets the
+    /// wallet issue addresses.
+    fn complete(&self, tip: &BlockId) {
+        let conn = &self.db.conn;
+        let start = coverage::scan_start(conn, &network(), self.id).unwrap();
+        conn.execute(
+            "UPDATE pq_transparent_keys SET scanned_start = ?1, scanned_height = ?2, scanned_hash = ?3",
+            params![u32::from(start), tip.height, &tip.hash],
+        )
+        .unwrap();
+        assert!(matches!(
+            discovery::finish_discovery(conn, &network(), self.id, 1).unwrap(),
+            PqTransparentSync::Complete(_)
+        ));
+    }
+
+    /// The PQ-only address of key `index`.
+    fn address(&self, index: u32) -> String {
+        let commitment: [u8; 32] = self
+            .db
+            .conn
+            .query_row(
+                "SELECT commitment FROM pq_transparent_keys WHERE account_id = ?1 AND key_index = ?2",
+                params![self.id, index],
+                |row| row.get(0),
+            )
+            .unwrap();
+        pq_only_address(&network(), commitment)
+    }
+
+    fn issue(&mut self) -> IssuedReceiver {
+        self.db.issue_pq_transparent_receiver(self.account).unwrap()
     }
 
     /// The wallet's verdict on the payment at `tip`.
@@ -335,22 +406,7 @@ fn old_blocks_that_a_rewind_keeps_do_not_link_to_the_new_tip() {
     let fork = MINED + 500;
     let mut wallet = Wallet::new(top);
     scan_chain(&wallet.db.conn, CHAIN_A, MINED, top);
-    // A rewind reads the tree sizes of the blocks it keeps. No block holds a note.
-    wallet
-        .db
-        .conn
-        .execute(
-            "UPDATE blocks SET sapling_commitment_tree_size = 0, orchard_commitment_tree_size = 0",
-            [],
-        )
-        .unwrap();
-    wallet
-        .db
-        .rewind_to_chain_state(
-            ChainState::empty((fork - 1).into(), BlockHash(hash(CHAIN_A, fork - 1))),
-            std::collections::HashSet::new(),
-        )
-        .unwrap();
+    wallet.rewind(CHAIN_A, fork - 1);
     let conn = &wallet.db.conn;
     let floor: u32 = conn
         .query_row("SELECT MAX(height) FROM blocks", [], |row| row.get(0))
@@ -379,6 +435,93 @@ fn old_blocks_that_a_rewind_keeps_do_not_link_to_the_new_tip() {
         wallet.discover(&new_tip).highest_settled(),
         Some(PqKeyIndex::ZERO)
     );
+}
+
+/// The fuzz reproducer `bug2_settlement2_sticky_settled_reorg`: the payment settles at
+/// exactly 1,000 descendants, and the wallet provisions the key that the larger window adds.
+/// A reorganization then replaces the last nine descendants, and the wallet scans only the
+/// new chain's tip. The settlement no longer stands on the wallet's chain, so the rewind
+/// withdraws it and the window moves back. The extra key stays. The payment settles again
+/// once the wallet has scanned the new chain down to the fork.
+#[test]
+fn a_reorganization_within_the_settlement_depth_withdraws_the_settlement() {
+    let top = MINED + DEPTH;
+    let fork = top - 8;
+    let mut wallet = Wallet::new(top);
+    scan_chain(&wallet.db.conn, CHAIN_A, MINED, top);
+    let pool = wallet.discover(&tip(CHAIN_A, top));
+    assert_eq!(pool.highest_settled(), Some(PqKeyIndex::ZERO));
+    wallet.provision(PQ_KEY_WINDOW + 1);
+
+    wallet.rewind(CHAIN_A, fork - 1);
+    let conn = &wallet.db.conn;
+    scan_chain(conn, CHAIN_B, top - 5, top);
+    let new_tip = tip(CHAIN_B, top);
+    let pool = wallet.discover(&new_tip);
+    assert_eq!(pool.highest_settled(), None);
+    assert_eq!(pool.discovery_end().index(), PQ_KEY_WINDOW);
+    assert_eq!(pool.provisioned_end().index(), PQ_KEY_WINDOW + 1);
+
+    scan(conn, CHAIN_B, hash(CHAIN_A, fork - 1), fork, top - 6);
+    let pool = wallet.discover(&new_tip);
+    assert_eq!(pool.highest_settled(), Some(PqKeyIndex::ZERO));
+    assert_eq!(pool.discovery_end().index(), PQ_KEY_WINDOW + 1);
+}
+
+/// The wallet issued every index of the window that the settlement opened, up to index 10.
+/// A reorganization then withdraws the settlement, and discovery completes on the new chain
+/// before the payment settles again, so the window ends at index 10. The wallet reuses
+/// index 9 and issues nothing at or beyond the window's end (Window). Once the payment
+/// settles again, index 10 is back in the window.
+#[test]
+fn a_withdrawn_settlement_issues_nothing_beyond_the_window_it_leaves() {
+    let top = MINED + DEPTH;
+    let fork = top - 8;
+    let mut wallet = Wallet::new(top);
+    scan_chain(&wallet.db.conn, CHAIN_A, MINED, top);
+    wallet.discover(&tip(CHAIN_A, top));
+    wallet.provision(PQ_KEY_WINDOW + 1);
+    wallet.complete(&tip(CHAIN_A, top));
+    for index in 1..=PQ_KEY_WINDOW {
+        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(index)));
+    }
+
+    wallet.rewind(CHAIN_A, fork - 1);
+    scan_chain(&wallet.db.conn, CHAIN_B, top - 5, top);
+    let new_tip = tip(CHAIN_B, top);
+    assert_eq!(wallet.discover(&new_tip).highest_settled(), None);
+    wallet.complete(&new_tip);
+    for _ in 0..2 {
+        assert_eq!(wallet.issue(), IssuedReceiver::Reused(wallet.address(9)));
+    }
+
+    let conn = &wallet.db.conn;
+    scan(conn, CHAIN_B, hash(CHAIN_A, fork - 1), fork, top - 6);
+    assert_eq!(
+        wallet.discover(&new_tip).highest_settled(),
+        Some(PqKeyIndex::ZERO)
+    );
+    wallet.complete(&new_tip);
+    assert_eq!(wallet.issue(), IssuedReceiver::Reused(wallet.address(10)));
+}
+
+/// A rewind that keeps a settled payment's 1,000 descendants keeps its settlement. A rewind
+/// one block lower replaces the 1,000th descendant and withdraws it.
+#[test]
+fn a_reorganization_above_the_settlement_depth_keeps_the_settlement() {
+    let top = MINED + DEPTH + 20;
+    let mut wallet = Wallet::new(top);
+    scan_chain(&wallet.db.conn, CHAIN_A, MINED, top);
+    wallet.discover(&tip(CHAIN_A, top));
+    let settled = |wallet: &Wallet| {
+        load_pool(&wallet.db.conn, wallet.id, network().network_type())
+            .unwrap()
+            .highest_settled()
+    };
+    wallet.rewind(CHAIN_A, MINED + DEPTH);
+    assert_eq!(settled(&wallet), Some(PqKeyIndex::ZERO));
+    wallet.rewind(CHAIN_A, MINED + DEPTH - 1);
+    assert_eq!(settled(&wallet), None);
 }
 
 /// The audit's restore scenario. A spoofed tip settled a shallow payment and moved the

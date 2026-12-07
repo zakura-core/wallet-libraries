@@ -233,7 +233,10 @@ wallet asks for discovery again and that discovery rewrites them.
 4. **Settle.** A payment is settled once the tip that the index server reports is at
    least 1,000 blocks above it, and the wallet has scanned every block from that tip down
    to the payment's block, each naming the block below it as its parent. The window then
-   moves past it. Only settled payments move the window.
+   moves past it. Only settled payments move the window. A rewind below the top of a
+   settled payment's 1,000 descendants withdraws the settlement, and the window moves back
+   until discovery settles the payment again on the rescanned chain. Keys and receivers of
+   the larger window stay watched, and the wallet issues none of them meanwhile.
 5. **Spend.** The wallet selects coins, reserves them, holds the next fresh index of the
    same sequence for change, builds the signing request and sends it to the signer. The
    change index counts as issued once the signed payment is stored. Each
