@@ -14,7 +14,7 @@ use transparent::{
 };
 use uuid::Uuid;
 use zcash_client_backend::{
-    pq_transparent::history::check_index,
+    pq_transparent::history::{check_index, index_response},
     proto::service::{
         BlockId, ChainSpec, GetAddressUtxosArg, TxFilter,
         compact_tx_streamer_client::CompactTxStreamerClient,
@@ -157,8 +157,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         check_index(client, self.params.network_type())
             .await
             .map_err(index)?;
-        let tip = client
-            .get_latest_block(ChainSpec {})
+        let tip = index_response(client.get_latest_block(ChainSpec {}))
             .await
             .map_err(index)?
             .into_inner();
@@ -169,8 +168,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             })
             .await?;
         }
-        if client
-            .get_latest_block(ChainSpec {})
+        if index_response(client.get_latest_block(ChainSpec {}))
             .await
             .map_err(index)?
             .into_inner()
@@ -282,17 +280,16 @@ async fn verify_legacy_funding<P: Parameters>(
         );
     }
     check_dispatch()?;
-    let mut utxos = client
-        .get_address_utxos_stream(GetAddressUtxosArg {
-            addresses: addresses.into_iter().collect(),
-            start_height: 0,
-            max_entries: 0,
-        })
-        .await
-        .map_err(index)?
-        .into_inner();
+    let mut utxos = index_response(client.get_address_utxos_stream(GetAddressUtxosArg {
+        addresses: addresses.into_iter().collect(),
+        start_height: 0,
+        max_entries: 0,
+    }))
+    .await
+    .map_err(index)?
+    .into_inner();
     let mut recent_funding = BTreeMap::new();
-    while let Some(row) = utxos.message().await.map_err(index)? {
+    while let Some(row) = index_response(utxos.message()).await.map_err(index)? {
         let (Ok(hash), Ok(index)) = (row.txid.try_into(), u32::try_from(row.index)) else {
             return Err(PqTransparentWalletError::InvalidIndexData.into());
         };
@@ -318,14 +315,13 @@ async fn verify_legacy_funding<P: Parameters>(
         .map_err(|_| PqTransparentWalletError::InvalidIndexData)?;
     for (txid, height) in recent_funding {
         check_dispatch()?;
-        let found = client
-            .get_transaction(TxFilter {
-                hash: txid.as_ref().to_vec(),
-                ..Default::default()
-            })
-            .await
-            .map_err(index)?
-            .into_inner();
+        let found = index_response(client.get_transaction(TxFilter {
+            hash: txid.as_ref().to_vec(),
+            ..Default::default()
+        }))
+        .await
+        .map_err(index)?
+        .into_inner();
         if found.height != height
             || !coins::eligible_at(
                 &coins::read_funding(&found.data, txid.as_ref())?,
@@ -340,14 +336,13 @@ async fn verify_legacy_funding<P: Parameters>(
     if !missing.is_empty() {
         let id = Transaction::read(raw, BranchId::Nu8)?.txid();
         check_dispatch()?;
-        let mined = client
-            .get_transaction(TxFilter {
-                hash: id.as_ref().to_vec(),
-                ..Default::default()
-            })
-            .await
-            .map_err(index)?
-            .into_inner();
+        let mined = index_response(client.get_transaction(TxFilter {
+            hash: id.as_ref().to_vec(),
+            ..Default::default()
+        }))
+        .await
+        .map_err(index)?
+        .into_inner();
         if !(1..=tip.height).contains(&mined.height)
             || Transaction::read(mined.data.as_slice(), BranchId::Nu8)?.txid() != id
         {

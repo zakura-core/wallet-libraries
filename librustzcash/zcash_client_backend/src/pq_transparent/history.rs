@@ -1,6 +1,10 @@
 //! Fetch the full mined history of a receiver, including outputs that were later spent.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    time::Duration,
+};
 
 use tonic::{Status, transport::Channel};
 use transparent::bundle::OutPoint;
@@ -29,6 +33,21 @@ impl PqTransparentReceiver {
     }
 }
 
+/// How long the index has to answer a request, or to send the next message of a streamed
+/// answer. A long history that keeps arriving is never cut off.
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(20);
+
+/// Awaits one answer from the index, failing with DEADLINE_EXCEEDED after
+/// [`RESPONSE_DEADLINE`], so a connection that stops answering (a dropped Tor circuit, for
+/// example) fails the read instead of holding it open. Runs on Tokio with time enabled.
+pub async fn index_response<T>(
+    answer: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    tokio::time::timeout(RESPONSE_DEADLINE, answer)
+        .await
+        .unwrap_or_else(|_| Err(Status::deadline_exceeded("address index stopped answering")))
+}
+
 /// A coherent receiver history at the stated block.
 pub struct IndexedHistory {
     pub tip: BlockId,
@@ -47,7 +66,9 @@ pub async fn check_index(
     client: &mut CompactTxStreamerClient<Channel>,
     network: NetworkType,
 ) -> Result<(), Status> {
-    let info = client.get_lightd_info(Empty {}).await?.into_inner();
+    let info = index_response(client.get_lightd_info(Empty {}))
+        .await?
+        .into_inner();
     if info.pq_transparent_support {
         match (network, info.chain_name.as_str()) {
             (NetworkType::Main, "main" | "mainnet") | (NetworkType::Regtest, "regtest") => {
@@ -67,13 +88,12 @@ pub async fn check_index(
                 } else {
                     REGTEST
                 };
-                let block = client
-                    .get_block(BlockId {
-                        height: 1,
-                        hash: vec![],
-                    })
-                    .await?
-                    .into_inner();
+                let block = index_response(client.get_block(BlockId {
+                    height: 1,
+                    hash: vec![],
+                }))
+                .await?
+                .into_inner();
                 if block.height == 1 && block.prev_hash == genesis {
                     return Ok(());
                 }
@@ -143,12 +163,14 @@ pub async fn receiver_history_at<P: Parameters>(
     let start = u64::from(u32::from(start));
     let filter = address_filter(receiver, start, tip.height);
     check_dispatch()?;
-    let mut stream = client.get_taddress_transactions(filter).await?.into_inner();
+    let mut stream = index_response(client.get_taddress_transactions(filter))
+        .await?
+        .into_inner();
 
     let mut transactions = BTreeMap::new();
     let mut received = BTreeMap::new();
     let mut touched = BTreeSet::new();
-    while let Some(raw) = stream.message().await? {
+    while let Some(raw) = index_response(stream.message()).await? {
         let height = BlockHeight::try_from(raw.height)
             .map_err(|_| Status::data_loss("invalid transaction height"))?;
         if !(start..=tip.height).contains(&raw.height) {
@@ -213,13 +235,12 @@ pub async fn indexed_block_matches(
     client: &mut CompactTxStreamerClient<Channel>,
     block: &BlockId,
 ) -> Result<bool, Status> {
-    let indexed = client
-        .get_block(BlockId {
-            height: block.height,
-            hash: vec![],
-        })
-        .await?
-        .into_inner();
+    let indexed = index_response(client.get_block(BlockId {
+        height: block.height,
+        hash: vec![],
+    }))
+    .await?
+    .into_inner();
     Ok(indexed.height == block.height && indexed.hash == block.hash)
 }
 
@@ -242,16 +263,15 @@ pub async fn index_chain_links(
             hash: vec![],
         })
     };
-    let mut blocks = client
-        .get_block_range(BlockRange {
-            start: height(from.height + 1),
-            end: height(tip.height),
-            pool_types: vec![],
-        })
-        .await?
-        .into_inner();
+    let mut blocks = index_response(client.get_block_range(BlockRange {
+        start: height(from.height + 1),
+        end: height(tip.height),
+        pool_types: vec![],
+    }))
+    .await?
+    .into_inner();
     let (mut height, mut hash) = (from.height, from.hash.clone());
-    while let Some(block) = blocks.message().await? {
+    while let Some(block) = index_response(blocks.message()).await? {
         if block.height != height + 1 || block.prev_hash != hash {
             return Ok(false);
         }
@@ -318,6 +338,15 @@ mod tests {
             PqTransparentReceiver::from_commitment(NetworkType::Regtest, scheme, [3; 32]).address()
         };
         assert_ne!(address(PqScheme::Bonsai), address(PqScheme::Unknown(17)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_index_that_stops_answering_fails_the_read() {
+        let stalled = index_response(std::future::pending::<Result<(), Status>>());
+        assert_eq!(
+            stalled.await.unwrap_err().code(),
+            tonic::Code::DeadlineExceeded
+        );
     }
 
     #[test]
