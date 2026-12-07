@@ -4461,6 +4461,7 @@ dependencies = [
  "bitflags 2.13.2",
  "bs58",
  "document-features",
+ "futures-util",
  "group",
  "hex",
  "incrementalmerkletree 0.8.2",

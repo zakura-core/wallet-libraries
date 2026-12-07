@@ -88,9 +88,9 @@ pub async fn check_index(
 
 /// Reads the receiver's mined history over `start..=tip` with the transparent address RPC, as
 /// legacy transparent discovery does. `start` is the account birthday for a full read, or the
-/// block after the last read when resuming. The caller read `tip` from
-/// this server after [`check_index`], so that every receiver in one scan shares a tip and the
-/// server is checked once. The address service learns the receiver.
+/// block after the last read when resuming. The caller checks this server with
+/// [`check_index`] first and reads every receiver in one scan at the same `tip`, which may be
+/// below the server's latest block. The address service learns the receiver.
 ///
 /// `check_dispatch` runs immediately before the receiver is sent, so the caller can check
 /// that it is still authorized to disclose it. The caller must also cancel and join
@@ -209,7 +209,7 @@ pub async fn receiver_history_at<P: Parameters>(
 }
 
 /// Whether `block` is the index's block at its height.
-async fn indexed_block_matches(
+pub async fn indexed_block_matches(
     client: &mut CompactTxStreamerClient<Channel>,
     block: &BlockId,
 ) -> Result<bool, Status> {
