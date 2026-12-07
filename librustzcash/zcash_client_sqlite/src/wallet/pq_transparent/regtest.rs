@@ -1006,7 +1006,9 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let target = BlockHeight::from_u32(finalized + 1);
     let late =
         PqTransparentReceiver::from_provisioned_key(&network(), &extension[0], target).unwrap();
-    for expected in receivers.iter().skip(4).chain(std::iter::once(&late)) {
+    // Keys 0 and 1 were issued and key 1 was paid. Change went back to key 1, the key
+    // it spent from, so issuance continues at key 2.
+    for expected in receivers.iter().skip(2).chain(std::iter::once(&late)) {
         let issued = restored.issue_pq_transparent_receiver(account).unwrap();
         assert_eq!(issued, IssuedReceiver::Fresh(expected.address()));
     }
