@@ -169,6 +169,8 @@ and this library adheres to Rust's notion of
   payment, so a wallet must scan blocks before its window moves past a payment.
   Discovery checks every stored payment when it completes, so a payment whose blocks the
   wallet scanned after discovery read its key settles without another read.
+  Legacy change takes no index at or beyond the window's end, even when a withdrawn
+  settlement left issued keys there.
 - Cancelling or expiring a PQ transparent payment releases its inputs even on
   connections with SQLite foreign key enforcement disabled.
 - Deleting an account deletes its PQ transparent key pool, keys, coins, funding

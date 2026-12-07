@@ -96,8 +96,9 @@ pub(super) fn held_indices<P: Parameters>(
     Ok(held)
 }
 
-/// Prefer the lowest unpaid issued key that no saved payment holds for legacy change.
-/// Otherwise try a fresh key. The draft holds it until signing, cancellation or expiry.
+/// Prefer the lowest unpaid issued key in the window that no saved payment holds for
+/// legacy change. Otherwise try a fresh key. The draft holds it until signing,
+/// cancellation or expiry.
 pub(super) fn current_receiver<P: Parameters>(
     conn: &Connection,
     params: &P,
@@ -114,8 +115,11 @@ pub(super) fn current_receiver<P: Parameters>(
         pool.record_received(last.try_into().map_err(invalid)?);
     }
     let held = held_indices(conn, params, account, target)?;
+    // A withdrawn settlement can leave issued indices at or beyond the window's end, and a
+    // restore does not watch them until the payment settles again.
+    let end = pool.issued_end().min(pool.discovery_end());
     if let Some(index) =
-        (start.index()..pool.issued_end().index()).find(|i| !paid.contains(i) && !held.contains(i))
+        (start.index()..end.index()).find(|i| !paid.contains(i) && !held.contains(i))
     {
         return Ok(Some(PqKeyIndex::try_from(index).map_err(invalid)?));
     }
@@ -809,6 +813,47 @@ mod tests {
         let (_, draft) = wallet.legacy_draft(0).unwrap();
         assert!(draft.pczt.pq_transparent().inputs().is_empty());
         assert_eq!(wallet.change_index(&draft), 1);
+    }
+
+    /// A reorganization withdrew the settlement that let the wallet issue index 10, so the
+    /// window ends at index 10 again. Legacy change takes no index at or beyond the window's
+    /// end (Window). Every index below it is paid, so the payment adds a PQ transparent coin
+    /// and pays change back to its key, as with a full window.
+    #[test]
+    fn legacy_change_takes_no_index_beyond_a_window_that_moved_back() {
+        let mut wallet = Wallet::with_coins(&[4_000_000; 10]);
+        let id = wallet.id();
+        let settle = |db: &Db, settled: Option<u32>| {
+            db.conn
+                .execute(
+                    "UPDATE pq_transparent_key_pools
+                     SET highest_used = 9, highest_settled = ?2, issued_end = MAX(issued_end, 10)
+                     WHERE account_id = ?1",
+                    params![id, settled],
+                )
+                .unwrap();
+        };
+        settle(&wallet.db, Some(0));
+        let mut signer = SeedPqSigner::new(&wallet.seed, &network(), 12.into()).unwrap();
+        let last = PqKeyIndex::new(10).unwrap()..PqKeyIndex::new(11).unwrap();
+        let policy = PqKeyPolicy::first_slice();
+        let keys = signer
+            .keygen_public(zip32::AccountId::ZERO, policy, last.clone())
+            .unwrap();
+        wallet.keys.extend(keys);
+        wallet
+            .db
+            .provision_pq_transparent_keys(wallet.account, &mut signer, last)
+            .unwrap();
+        wallet.discovered_at(12);
+        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(10)));
+
+        // The rewind withdraws the settlement, as `invalidate_above` does.
+        settle(&wallet.db, None);
+        let (_, draft) = wallet.legacy_draft_with_value(0, 120_000).unwrap();
+        let spent = wallet.spent_indices(&draft);
+        assert_eq!(spent.len(), 1);
+        assert_eq!(wallet.change_index(&draft), spent[0]);
     }
 
     #[test]
