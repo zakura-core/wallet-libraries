@@ -1,7 +1,10 @@
 //! Helpers shared by the conformance tests of this crate: a clean-room ZIP 32 registered
-//! derivation and hex decoding.
+//! derivation, hex decoding and a lock that serializes the tests reading Bonsai's global hash
+//! counters.
 
 #![allow(dead_code)]
+
+use std::sync::{Mutex, MutexGuard};
 
 use secrecy::SecretVec;
 use zakura_pq_keys::{
@@ -171,3 +174,17 @@ impl Parameters for Scheduled {
 
 /// The wallet's target height for [`Scheduled`]: NU8 is active.
 pub const TARGET: u32 = 10;
+
+static BONSAI_COUNTERS: Mutex<()> = Mutex::new(());
+
+/// Serializes the tests of one binary that read Bonsai's process-wide hash counters.
+pub fn bonsai_counters() -> MutexGuard<'static, ()> {
+    BONSAI_COUNTERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Bonsai's hash calls since the last reset: every key setup and every signature shows here.
+pub fn bonsai_work() -> zpq_blake2_160::trace::Counts {
+    zpq_blake2_160::trace::counts()
+}

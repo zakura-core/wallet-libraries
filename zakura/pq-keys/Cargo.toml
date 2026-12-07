@@ -29,6 +29,8 @@ blake2b_simd = { workspace = true, optional = true }
 [dev-dependencies]
 blake2b_simd.workspace = true
 proptest.workspace = true
+# The conformance tests count Bonsai's hash calls to observe every signer computation.
+zpq-blake2-160 = { version = "0.3.0", default-features = false, features = ["sign", "std", "trace"] }
 
 [lints]
 workspace = true
