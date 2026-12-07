@@ -334,14 +334,12 @@ pub enum PqTransparentWalletError {
     ChainChanged,
     /// The account's spendable coins or Ironwood notes do not cover the payment and its fee.
     InsufficientFunds,
-    /// The payment needs change, and no fresh PQ transparent key is available for it: the
-    /// signer has not yet provided the keys of the current window, other saved payments
-    /// hold them, or every key was already issued. Provision more keys, cancel an unsigned
-    /// payment, or wait for a received payment to settle, then retry. A payment that needs
-    /// no change is not affected.
+    /// The payment needs change and spends only legacy coins, no receiver of the account can
+    /// be issued to take it (the window is full of paid keys, or the signer must provide more
+    /// keys), and adding PQ transparent coins cannot cover the resulting fees. Change never goes
+    /// to a legacy address. Provision keys or wait for a received payment to settle, or send
+    /// the legacy coins' whole value.
     ChangeKeyUnavailable,
-    /// Exact coin selection gave up after trying its maximum number of coin combinations.
-    SelectionLimit,
     /// No spendable coin is worth more than the fee of shielding it.
     NothingToShield,
     /// The account has no Orchard-protocol viewing key, so it has no Ironwood address to
@@ -410,12 +408,9 @@ impl fmt::Display for PqTransparentWalletError {
             Self::DiscoveryIncomplete => write!(f, "PQ transparent discovery is incomplete"),
             Self::ChainChanged => write!(f, "the chain or the wallet changed during the operation"),
             Self::InsufficientFunds => write!(f, "insufficient spendable PQ transparent funds"),
-            Self::ChangeKeyUnavailable => {
-                write!(f, "fresh PQ transparent change key unavailable")
-            }
-            Self::SelectionLimit => write!(
+            Self::ChangeKeyUnavailable => write!(
                 f,
-                "exact PQ transparent coin selection reached its search limit"
+                "no PQ transparent receiver can be issued to take the change of legacy coins"
             ),
             Self::NothingToShield => write!(
                 f,
