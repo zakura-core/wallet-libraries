@@ -25,14 +25,23 @@ and this library adheres to Rust's notion of
   payment can afford the change output before reporting missing change information.
 
 ### Added
+- `pq_transparent::history::index_response` fails an index request with
+  `DEADLINE_EXCEEDED` when the server takes more than 20 seconds to answer it, and
+  `index_message` does the same when a stream goes 30 seconds without its next message.
+  `check_index`, `receiver_history_at`, `indexed_block_matches` and `index_chain_links`
+  use them for every request, so a connection that stops answering fails the read
+  instead of holding it open. They need a Tokio runtime with time enabled, and
+  `lightwalletd-tonic-transport` now enables `tokio/time`.
 - `pq_transparent::history::receiver_history_at` reads a receiver's history at a tip the
-  caller passes, read once from the same server after `check_index`, so every receiver of
-  one scan shares a tip. It takes a `&PqTransparentReceiver` and a check that runs just
+  caller passes, after `check_index`, so every receiver of one scan shares a tip. The tip
+  may be below the server's latest block. It takes a `&PqTransparentReceiver` and a check that runs just
   before the receiver is sent. It reads from a start height the caller picks, so a caller
   can resume after its last read, and its spent map lists every coin a returned
   transaction spends, including coins received before the start.
 - `pq_transparent::history::index_chain_links` checks that the index links a block to a
   later tip, so a caller can resume a read after that block.
+- `pq_transparent::history::indexed_block_matches` checks that a block is the index's
+  block at its height.
 - `pq_transparent`: single-key PQ transparent receivers, whose coins are spent with
   signatures from the Bonsai scheme, on any network where NU8 is active at the target
   height. No public network schedules NU8 yet, so in practice this means Regtest chains

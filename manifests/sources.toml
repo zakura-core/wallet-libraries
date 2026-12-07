@@ -230,11 +230,12 @@ forbidden = [
   "pairing",
 ]
 
-# Common PR #850 carries the PQ signing scope. Pin direct dependencies so
-# downstream applications use the same types as the wallet.
+# Cargo ignores dependency workspaces' patches. Put the temporary Common
+# revision on direct dependencies so external applications inherit it too.
+# This revision carries the final ZIP 248 v7 version group ID.
 [common_git]
 git = "https://github.com/zakura-core/common.git"
-rev = "0d172f8f67bd71b69ea243dff331f40be4d14344"
+rev = "704335f4778d4054889c8dba18e9c24c8d1078fa"
 
 # The facade uses separate aliases to keep its optional dependencies and
 # feature defaults independent of the vendored crates.

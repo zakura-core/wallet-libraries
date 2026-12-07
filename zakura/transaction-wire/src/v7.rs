@@ -12,7 +12,7 @@ mod transparent;
 
 // Keep the normal dependency compatible with protocol releases predating these constants.
 pub(super) const VERSION: u32 = 7;
-pub(super) const GROUP_ID: u32 = 0xffff_fff7;
+pub(super) const GROUP_ID: u32 = 0x8787_a320;
 
 /// A PQ transparent input. Legacy and PQ coins share the same outpoint index space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
