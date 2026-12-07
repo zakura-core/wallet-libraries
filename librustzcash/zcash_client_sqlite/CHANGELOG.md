@@ -24,8 +24,11 @@ and this library adheres to Rust's notion of
 - Restored and pre-existing accounts complete PQ transparent discovery before issuing their first receive address. Apps that have just generated a seed can call `WalletDb::create_account_from_new_seed` to issue provisioned keys offline for its first account. Ordinary account creation requires discovery even with no recovery height.
 - Key provisioning checks the seed identity returned by the signer session.
 - Balance reads return a complete block with the spendable, locked and pending value, or `SyncRequired` when any receiver lacks coverage from the account birthday or activation.
-- The wallet selects mature coins for a PQ transparent payment and sends
-  change to a fresh key from the receiving sequence. Like legacy transparent coins, a coin
+- The wallet selects mature coins for a PQ transparent payment and sends change back to
+  the spent PQ transparent key with the lowest key index, so a payment issues no key and
+  a full key window does not stop it. The change is visibly the sender's. A payment from
+  legacy coins alone that needs change, with no PQ transparent coin to add, is refused
+  with `PqTransparentWalletError::ChangeKeyUnavailable`. Like legacy transparent coins, a coin
   needs the untrusted confirmations of the caller's `ConfirmationsPolicy`, which selection,
   shielding, balance reads and discovery all take. The policy's zero-confirmation
   exception applies to PQ shielding only, so payments and the spendable balance keep the
@@ -53,7 +56,7 @@ and this library adheres to Rust's notion of
   only the wallet's own selection can lock them.
 - `error::PqTransparentWalletError`, returned as `SqliteClientError::PqTransparent`: why
   the wallet refused a PQ transparent operation, such as insufficient funds, incomplete
-  discovery, no fresh change key, an expiry outside the allowed range, an input that is
+  discovery, nowhere to put change, an expiry outside the allowed range, an input that is
   spent or immature, a failed index request or a signer whose keys do not match.
   `PqTransparentWalletError::OutputKeyHeld` refuses a payment that pays a key of the
   account that was never issued and that another saved payment already pays, so a request
@@ -122,11 +125,11 @@ and this library adheres to Rust's notion of
   unsigned saved PQ transparent payments, releasing the outputs and Ironwood notes they
   hold, and counts those outputs in its result. Signed payments keep their outputs and
   notes held, since they may still be mined.
-- Proposing a PQ transparent payment no longer records its change key as issued. While the
-  payment is saved unsigned, the key is held: no other payment's change and no new receive
-  address takes it. Storing the signed payment records the key as issued, and the payment
-  keeps holding it, so it is not reused, while it holds its inputs. A payment saved from a
-  caller's request holds every key of the account it pays.
+- A saved PQ transparent payment that pays another key of the account does not record it as
+  issued while unsigned. The key is held: no new receive address takes it. Storing the
+  signed payment records the key as issued, and the payment keeps holding it, so it is not
+  reused, while it holds its inputs. Change pays a key the payment spends from and is left
+  out of this.
 
 ### Fixed
 - Cancelling or expiring a PQ transparent payment releases its inputs even on
@@ -144,15 +147,9 @@ and this library adheres to Rust's notion of
   `clear_locked_outputs` does not release. Before, the coin became selectable again while
   the signed payment could still be mined. A coin the wallet has not stored yet gets no
   lock, and the lock does not refuse a transaction a caller built to spend the coin.
-- Cancelling or expiring an unsigned PQ transparent payment gives its change key back.
-  Before, ten cancelled payments could leave no fresh change key until one of those unused
-  addresses was paid and that payment settled. One exception remains: a receive address
-  issued while unsigned payments are open takes the next key after theirs, and the keys
-  before it then count as issued. Cancelling those payments afterwards makes their keys
-  available for reuse as receive addresses, but not as fresh change keys.
 - An expired PQ transparent payment is deleted, and its Ironwood notes released, before a
-  receive address is issued, so a rewind cannot revive an expired draft whose change key
-  was given out as that address.
+  receive address is issued, so a rewind cannot revive an expired draft whose key was
+  given out as that address.
 - PQ transparent payment reservations apply to unindexed legacy inputs and survive
   a rewind that temporarily removes a funding output from discovery.
 

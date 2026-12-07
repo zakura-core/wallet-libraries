@@ -30,8 +30,8 @@ from any public data, unlike extended public keys for ECDSA, so the signer (the 
 seed signer or a hardware device) hands the wallet a batch of public keys before the
 wallet can show or watch those addresses. The wallet hands out addresses only inside a
 fixed window of 10 keys past the last settled payment, and a restored wallet watches the
-same window, so a restore from the seed finds every payment. Receiving and change share
-the sequence. Spending builds a signing request that names each coin's key by its
+same window, so a restore from the seed finds every payment. Change takes no key of its
+own: it goes back to the address of a key the payment spends from. Spending builds a signing request that names each coin's key by its
 origin, so the signer re-derives the key and signs without the wallet holding any
 secret.
 
@@ -114,20 +114,17 @@ What each table holds today:
   unsigned payment, or letting it expire, releases its coins. A signed payment holds its
   coins until its expiry is beyond the rewind window, since it may still be mined.
 
-The change key of a saved payment that is not yet signed is only held: the wallet reads it
-from the saved signing request, and neither change for another payment nor a new receive
-address takes it. It becomes issued when the signed payment is stored. Cancelling or
-expiring the unsigned payment gives the key back, with one exception: keys are issued in
-order, so a receive address issued while unsigned payments are open takes the next key
-after theirs and the keys before it count as issued from then on. If those payments are
-cancelled later, their keys can be reused as receive addresses but are no longer fresh
-change keys. A signed payment keeps every key of the
-account it pays held, so none is reused for a receive address, while it holds its coins.
-A request a caller built is read the same way, so a payment to one of the account's own
-keys holds that key too. Issuing a receive address first deletes expired payments, so a
-rewind cannot revive an expired draft whose change key was just given out. When saved
-payments hold the only unpaid keys left, issuance reports that
-(`IssuedReceiver::HeldByPayments`) rather than asking the caller to wait for settlement.
+Change never takes a key: it pays a key the payment spends from, which the chain already
+shows as paid (rule 7). A payment can still pay another of the account's own keys, for
+example a request a caller built to one of the account's addresses. While such a payment
+is saved unsigned, the wallet reads that key from the saved signing request and does not
+issue it as a receive address. It becomes issued when the signed payment is stored.
+Cancelling or expiring the unsigned payment gives the key back. A signed payment keeps
+every key of the account it pays held, so none is reused for a receive address, while it
+holds its coins. Issuing a receive address first deletes expired payments, so a rewind
+cannot revive an expired draft whose key was just given out. When saved payments hold the
+only unpaid keys left, issuance reports that (`IssuedReceiver::HeldByPayments`) rather
+than asking the caller to wait for settlement.
 
 Deleting a saved payment, whether by cancellation, expiry, `clear_locked_outputs`,
 account deletion or the repair migration, also releases the Ironwood notes it locked.
@@ -137,8 +134,8 @@ signer's reply is stored. An app must cancel a payment only if its request was n
 or the reply was discarded, and must never broadcast a reply the wallet has not stored. A
 reply kept outside the wallet can be mined until the payment's expiry height, and after a
 chain rewind even once the wallet has seen the tip pass that height. Cancelling, or the
-draft's expiry, has by then made its coins and its change key available to other payments
-and addresses.
+draft's expiry, has by then made its coins, and any key of the account it pays, available
+to other payments and addresses.
 
 Deleting an account deletes its saved payments, signed ones included. A signed payment may
 still be mined after that. If a caller funded it with a legacy coin of another account, that
@@ -232,15 +229,18 @@ wallet asks for discovery again and that discovery rewrites them.
 3. **Receive.** Discovery finds a payment to a watched address and records it.
 4. **Settle.** A payment is settled once it has 1,000 descendants. The window then moves
    past it. Only settled payments move the window.
-5. **Spend.** The wallet selects coins, reserves them, holds the next fresh index of the
-   same sequence for change, builds the signing request and sends it to the signer. The
-   change index counts as issued once the signed payment is stored. Each
+5. **Spend.** The wallet selects coins, reserves them, builds the signing request and
+   sends it to the signer. Change goes back to the address of the spent key with the
+   lowest key index, so spending issues no key and uses no slot of the window. Each
    input names its key by origin (seed fingerprint, account, key index, profile, and a
    derivation version field that is always 1 and selects nothing), so the signer
-   re-derives that key, signs, and drops it.
+   re-derives that key, signs, and drops it. The change
+   output names the origin of the spent key it pays, so the signer recognises it as change
+   by re-deriving a key it is already signing with.
 6. **Restore.** A wallet restored from the seed provisions the first W keys, watches them,
    and moves its window as it finds settled payments, provisioning more as it goes.
-   Change is found the same way, since it uses the same sequence. The restored wallet
+   Change is found the same way, since it pays a key the wallet already watches. The
+   restored wallet
    ends with the same pool state and the same keys as the original
    (`restore_finds_payment_beyond_first_issued_index` in `zakura/pq-keys/src/lib.rs`).
 
@@ -260,9 +260,12 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 4. **The policy fixes W at 10.** New accounts and seed restores both start with indices 0–9. When reopening a saved account, pass its highest used and settled indices and its issued and provisioned ends to `PqPoolState::from_parts`. Save the state before showing a receiver.
 5. **W does not change any key.** zips#27 keeps the window out of the derivation path.
 6. **NU8 activation controls availability on each network.** At the proposed mining height, the wallet checks the configured network's NU8 schedule before issuing a receiver, constructing a signing request, or sending a payment. The network also binds key derivation (through its coin type only, so Testnet and Regtest share keys and Mainnet keys are separate), address encoding and signing. The context string and ZIP number are provisional; changing either changes every key.
-7. **Funds never drop to ECDSA.** Change from a payment that spends PQ coins goes to a
-   fresh PQ address of the same account. Change from a payment that spends Ironwood notes
-   goes back to the account's internal Ironwood address.
+7. **Funds never drop to ECDSA.** Change from a payment that spends PQ coins goes back to
+   the PQ address of the spent key with the lowest key index. The lowest index makes the
+   choice depend only on the coins spent. Change from a payment that spends Ironwood notes
+   goes back to the account's internal Ironwood address. A payment that spends only ECDSA
+   coins has no PQ key to take change, so it either sends their whole value or the wallet
+   adds a PQ coin; it never pays change to an ECDSA address.
 8. **A coin is in at most one unsigned payment.** Selecting coins reserves them in the
    same database transaction that saves the signing request, so a second payment cannot
    pick them while a hardware signer is still working.
@@ -280,7 +283,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 | # | Decision | Why | In the code today |
 | --- | --- | --- | --- |
 | 1 | **A payment settles after 1,000 descendants.** | A seed restore can rely on the receipt only after Zakura has finalized its block. | Discovery advances the issuance window at Zakura’s maximum reorganization depth. |
-| 2 | **Receiving and change share one key sequence.** No separate change range. | Matches zips#27 (one sequence per profile, no change level), and restore needs no second scan. With 1,000-block settlement, ten payments with change before a receipt settles fill the window, which is acceptable for now. Revisit before Testnet users. | Done: change takes a fresh index from the shared pool, and there is no separate change range or table. |
+| 2 | **Change goes back to a key the payment spends from.** No change keys and no change range. | Each Bonsai key costs about 10 s of key setup on a Ledger Nano S Plus, at first use and again on restore, and every fresh change key would use a slot of the small window of unsettled keys. Paying change back to a spent key needs no new key, no window slot and no reservation. A signer recognises it because it commits to a key it is already signing with, and a restored or watch-only wallet finds it at a receiver it already watches. The cost is privacy: the change output is visibly the sender's. Proposed for the initial launch on zcash/zips#1521. | Done: `spent_key_change` in `payment.rs` picks the spent key with the lowest key index, and the change output carries that key's origin. Selection reads no key pool, and storing the signed payment issues nothing. |
 | 3 | **This key policy uses a window of 10.** | Seed recovery always scans the same distance ahead. | Issuance and recovery use the same constant. |
 | 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |
 | 5 | **The default receive address is PQ plus Ironwood** once the account has Orchard-protocol keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. Ironwood has no receiver of its own: it uses the Orchard-protocol receiver (typecode `0x03`), and since NU6.3 a sender pays that receiver into Ironwood, because Orchard takes no deposits. zcash/zips#1518 and Common allow exactly this pair beside the PQ receiver. | Use `issue_pq_transparent_address` for the paired address and `issue_pq_transparent_receiver` for PQ-only issuance. Both use the same key window after NU8 activates. |
@@ -307,8 +310,8 @@ append-only: entry *j* never changes once exported.
 
 The wallet exports entries in key-index order: entry *j* is the receiver of key *j*.
 Since keys are only ever appended, this satisfies the append-only rule. A watch-only
-wallet sees every payment to every exported receiver, change included, since change uses
-the same sequence.
+wallet sees every payment to every exported receiver, change included, since change pays
+a receiver the wallet spent from.
 
 To raise on zcash/zips#1518: the draft maps Unified Address index *j* to list entry *j*, while
 zips#27 makes the key index independent of the address index. A watch-only wallet that
