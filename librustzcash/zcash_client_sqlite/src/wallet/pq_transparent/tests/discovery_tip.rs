@@ -279,7 +279,9 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
 
     // Block 21 arrives after the first key is read. The scan still completes at block 20,
-    // with every key read there, after one capability check and one tip read.
+    // the wallet's tip, with every key read there after one capability check. The wallet has
+    // not scanned block 20, so the index's block at that height stands for it, and discovery
+    // never asks for the index's latest block.
     let PqTransparentSync::Complete(balance) = db
         .sync_pq_transparent_account(
             &mut client,
@@ -304,7 +306,7 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
                 .iter()
                 .all(|end| end.height == u64::from(TIP))
         );
-        assert_eq!((index.info_calls, index.tip_calls), (1, 1));
+        assert_eq!((index.info_calls, index.tip_calls), (1, 0));
     }
 
     // Spending needs discovery at the index's current tip, so a payment can't be sent on
@@ -317,7 +319,8 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
 #[tokio::test]
 async fn discovery_aborts_when_the_tip_is_replaced_mid_read() {
     let network = network();
-    // Block 20 is replaced while the second key is read.
+    // Block 20 is replaced once the second key's read reaches the index. The keys are read
+    // at once, so others may already be on their way.
     let (_file, mut db, account, _, index, mut client) =
         wallet_and_index(1, |read| (read == 2).then(|| block(TIP, 9))).await;
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
@@ -331,7 +334,7 @@ async fn discovery_aborts_when_the_tip_is_replaced_mid_read() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::Aborted);
-    assert_eq!(index.lock().unwrap().history_ends.len(), 2);
+    assert!(index.lock().unwrap().history_ends.len() >= 2);
     // The scan never completes on either chain, so no payment goes out on the mixed read.
     let target = BlockHeight::from(TIP + 1);
     for tip in [block(TIP, 7), block(TIP, 9)] {
@@ -358,6 +361,52 @@ async fn discovery_completes_for_an_account_born_after_the_tip() {
     };
     assert_eq!(balance.tip, block(TIP, 7));
     assert!(index.lock().unwrap().history_ends.is_empty());
+}
+
+#[tokio::test]
+async fn discovery_reads_at_the_wallet_tip_when_the_index_is_ahead() {
+    // The index already has block 21 when discovery starts, and the wallet is at block 20.
+    // Every key is read at block 20 instead of discovery refusing to start.
+    let (_file, mut db, account, window, index, mut client) = wallet_and_index(1, |_| None).await;
+    {
+        let mut index = index.lock().unwrap();
+        index.tip = block(TIP + 1, 8);
+        index.chain.insert(u64::from(TIP + 1), 8);
+    }
+    assert_eq!(complete(&mut db, &mut client, account).await, block(TIP, 7));
+    let ends = &index.lock().unwrap().history_ends;
+    assert_eq!(ends.len(), usize::try_from(window.end.index()).unwrap());
+    assert!(ends.iter().all(|end| end.height == u64::from(TIP)));
+}
+
+#[tokio::test]
+async fn discovery_refuses_an_index_without_the_wallets_tip_before_sending_a_receiver() {
+    // The wallet scanned block 20 with hash 9, but the index's block 20 has hash 7.
+    let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
+    let scanned = |db: &WalletDb<rusqlite::Connection, _, _, _>, hash: u8| {
+        db.conn
+            .execute(
+                "INSERT INTO blocks (height, hash, time, sapling_tree) VALUES (?1, ?2, 0, x'')
+                 ON CONFLICT(height) DO UPDATE SET hash = excluded.hash",
+                rusqlite::params![TIP, vec![hash; 32]],
+            )
+            .unwrap();
+    };
+    scanned(&db, 9);
+    let refused = db
+        .sync_pq_transparent_account(
+            &mut client,
+            account,
+            crate::wallet::pq_transparent::one_confirmation(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert!(index.lock().unwrap().history_ends.is_empty());
+
+    // Once the wallet holds the index's block, discovery completes at it.
+    scanned(&db, 7);
+    assert_eq!(complete(&mut db, &mut client, account).await, block(TIP, 7));
 }
 
 /// Syncs `account` and returns the tip discovery completed at.
