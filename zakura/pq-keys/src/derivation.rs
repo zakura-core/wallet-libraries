@@ -11,8 +11,10 @@ use zip32_kdf::{
 
 use crate::policy::PqKeyOrigin;
 
-/// PROVISIONAL: the ZIP 32 registered context string. Undecided.
-pub const PROVISIONAL_CONTEXT_STRING: &[u8] = b"Zakura PQ transparent keys PROVISIONAL";
+/// PROVISIONAL: the ZIP 32 registered context string: the 25 ASCII bytes
+/// `Zcash PQ transparent keys`, with no terminating zero byte. It matches the draft ZIP
+/// "Post-Quantum Transparent Key and Address Derivation", which still marks it provisional.
+pub const PROVISIONAL_CONTEXT_STRING: &[u8] = b"Zcash PQ transparent keys";
 
 /// PROVISIONAL: the ZIP number in the registered derivation path. A placeholder that no
 /// ZIP uses; the real number is undecided.
@@ -192,10 +194,17 @@ pub(crate) mod tests {
                 .hash(material.expose_secret());
             assert_eq!(
                 fingerprint.to_hex().as_str(),
-                "d866190bd2fbaa430327e1ca01dfbad6d645d38f32ea45a96aa9cd5beb2968dd",
+                "2c79632a3b9b2d92cf49626bc0d93f11d50486193f6d54469b6ad5d45f65995e",
                 "{network:?}"
             );
         }
+    }
+
+    /// The context string is the draft ZIP's 25 bytes, with no terminating zero byte.
+    #[test]
+    fn context_string_matches_the_draft() {
+        assert_eq!(PROVISIONAL_CONTEXT_STRING.len(), 25);
+        assert_eq!(PROVISIONAL_CONTEXT_STRING, b"Zcash PQ transparent keys");
     }
 
     /// The network enters the derivation only through the coin type: Testnet and Regtest
