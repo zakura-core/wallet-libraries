@@ -334,14 +334,12 @@ pub enum PqTransparentWalletError {
     ChainChanged,
     /// The account's spendable coins or Ironwood notes do not cover the payment and its fee.
     InsufficientFunds,
-    /// The payment needs change, and no fresh PQ transparent key is available for it: the
-    /// signer has not yet provided the keys of the current window, other saved payments
-    /// hold them, or every key was already issued. Provision more keys, cancel an unsigned
-    /// payment, or wait for a received payment to settle, then retry. A payment that needs
-    /// no change is not affected.
+    /// The payment needs change and spends only legacy coins, and the account has no
+    /// spendable PQ transparent coin to add. Change goes back to a PQ transparent key the
+    /// payment spends from and never to a legacy address, so there is nowhere to put it.
+    /// Send the legacy coins' whole value instead. A payment that needs no change is not
+    /// affected.
     ChangeKeyUnavailable,
-    /// Exact coin selection gave up after trying its maximum number of coin combinations.
-    SelectionLimit,
     /// No spendable coin is worth more than the fee of shielding it.
     NothingToShield,
     /// The account has no Orchard-protocol viewing key, so it has no Ironwood address to
@@ -410,12 +408,9 @@ impl fmt::Display for PqTransparentWalletError {
             Self::DiscoveryIncomplete => write!(f, "PQ transparent discovery is incomplete"),
             Self::ChainChanged => write!(f, "the chain or the wallet changed during the operation"),
             Self::InsufficientFunds => write!(f, "insufficient spendable PQ transparent funds"),
-            Self::ChangeKeyUnavailable => {
-                write!(f, "fresh PQ transparent change key unavailable")
-            }
-            Self::SelectionLimit => write!(
+            Self::ChangeKeyUnavailable => write!(
                 f,
-                "exact PQ transparent coin selection reached its search limit"
+                "the payment needs change and spends no PQ transparent coin to take it"
             ),
             Self::NothingToShield => write!(
                 f,
