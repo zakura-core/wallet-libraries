@@ -51,6 +51,9 @@ struct Index {
     history_ends: Vec<BlockId>,
     /// What `GetLightdInfo` reports.
     info: LightdInfo,
+    /// The mined transactions that each receiver address appears in, as the address
+    /// history RPC returns them: those that pay it and those that spend from it.
+    payments: Vec<(String, RawTransaction)>,
 }
 
 #[derive(Clone)]
@@ -197,15 +200,24 @@ impl ServerStreamingService<TransparentAddressBlockFilter> for History {
         let req = req.into_inner();
         let mut index = self.0.0.lock().unwrap();
         let range = req.range.unwrap();
-        index.history_starts.push(range.start.unwrap().height);
-        index.history_ends.push(range.end.unwrap());
+        let (start, end) = (range.start.unwrap().height, range.end.unwrap());
+        index.history_starts.push(start);
+        let history: Vec<_> = index
+            .payments
+            .iter()
+            .filter(|(address, tx)| {
+                *address == req.address && (start..=end.height).contains(&tx.height)
+            })
+            .map(|(_, tx)| Ok(tx.clone()))
+            .collect();
+        index.history_ends.push(end);
         if let Some(tip) = (index.change)(index.history_ends.len()) {
             index.chain.insert(tip.height, tip.hash[0]);
             index.tip = tip;
         }
         Box::pin(async {
             Ok(Response::new(
-                Box::pin(tokio_stream::empty()) as Self::ResponseStream
+                Box::pin(tokio_stream::iter(history)) as Self::ResponseStream
             ))
         })
     }
@@ -277,6 +289,7 @@ async fn serve(
         history_starts: vec![],
         history_ends: vec![],
         info,
+        payments: vec![],
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -559,4 +572,228 @@ async fn no_receiver_is_issued_while_the_index_cannot_report_payments() {
             "{case}: the wallet issued a receiver: {issued:?}"
         );
     }
+}
+
+/// A transaction mined at `height` that pays `value` to the receiver with `commitment`, as
+/// the index returns it. `tag` keeps transactions apart.
+fn pays(
+    commitment: [u8; 32],
+    value: u64,
+    height: u32,
+    tag: u32,
+) -> (zcash_primitives::transaction::Transaction, RawTransaction) {
+    use transparent::{
+        address::Script,
+        bundle::{Authorized, Bundle, OutPoint, TxIn},
+        pq::ParameterSet,
+    };
+    use zcash_primitives::transaction::{
+        TransactionData,
+        v7::{PqParts, PqTxOut, V7Fields},
+    };
+    let output = PqTxOut::new(
+        zcash_protocol::value::Zatoshis::from_u64(value).unwrap(),
+        ParameterSet::Bonsai,
+        commitment,
+    );
+    let tx = TransactionData::<zcash_primitives::transaction::Authorized>::from_parts_v7_with_pq(
+        zcash_protocol::consensus::BranchId::Nu8,
+        0,
+        height.into(),
+        Some(Bundle {
+            vin: vec![TxIn::from_parts(
+                OutPoint::new([1; 32], tag),
+                Script::default(),
+                u32::MAX,
+            )],
+            vout: vec![],
+            authorization: Authorized,
+        }),
+        None,
+        None,
+        None,
+        V7Fields::default(),
+        Some(PqParts::from_parts(vec![], vec![output])),
+    )
+    .unwrap()
+    .freeze()
+    .unwrap();
+    let raw = raw(&tx, height);
+    (tx, raw)
+}
+
+/// A transaction mined at `height` that spends the single PQ output of `funding`.
+fn spends(funding: &zcash_primitives::transaction::Transaction, height: u32) -> RawTransaction {
+    use transparent::{address::Script, bundle::OutPoint};
+    use zcash_primitives::transaction::{
+        TransactionData,
+        v7::{PqParts, PqTxIn, V7Fields},
+    };
+    // The funding transaction has no legacy output, so its PQ output is output 0.
+    let input = PqTxIn::from_parts(
+        OutPoint::new(*funding.txid().as_ref(), 0),
+        Script::default(),
+        u32::MAX,
+    );
+    let tx = TransactionData::<zcash_primitives::transaction::Authorized>::from_parts_v7_with_pq(
+        zcash_protocol::consensus::BranchId::Nu8,
+        0,
+        height.into(),
+        None,
+        None,
+        None,
+        None,
+        V7Fields::default(),
+        Some(PqParts::from_parts(vec![input], vec![])),
+    )
+    .unwrap()
+    .freeze()
+    .unwrap();
+    raw(&tx, height)
+}
+
+fn raw(tx: &zcash_primitives::transaction::Transaction, height: u32) -> RawTransaction {
+    let mut data = vec![];
+    tx.write(&mut data).unwrap();
+    RawTransaction {
+        data,
+        height: height.into(),
+    }
+}
+
+/// The receivers of the first `count` keys of the seed `[42; 32]`.
+fn receivers(seed: &SecretVec<u8>, count: u32) -> Vec<PqTransparentReceiver> {
+    let mut signer = SeedPqSigner::new(seed, &network(), 12.into()).unwrap();
+    signer
+        .keygen_public(
+            zip32::AccountId::ZERO,
+            PqKeyPolicy::first_slice(),
+            PqKeyIndex::ZERO..PqKeyIndex::new(count).unwrap(),
+        )
+        .unwrap()
+        .iter()
+        .map(|key| PqTransparentReceiver::from_provisioned_key(&network(), key, 12.into()).unwrap())
+        .collect()
+}
+
+/// Syncs `account` until discovery completes, provisioning each range it asks for. Returns
+/// the ranges provisioned and the final balance.
+async fn restore(
+    db: &mut WalletDb<rusqlite::Connection, LocalNetwork, FixedClock, TestRng>,
+    client: &mut CompactTxStreamerClient<tonic::transport::Channel>,
+    account: AccountUuid,
+    seed: &SecretVec<u8>,
+) -> (Vec<Range<PqKeyIndex>>, PqTransparentBalance) {
+    let mut signer = SeedPqSigner::new(seed, &network(), 12.into()).unwrap();
+    let mut provisioned = vec![];
+    loop {
+        match db
+            .sync_pq_transparent_account(
+                client,
+                account,
+                crate::wallet::pq_transparent::one_confirmation(),
+            )
+            .await
+            .unwrap()
+        {
+            PqTransparentSync::Provision(range) => {
+                db.provision_pq_transparent_keys(account, &mut signer, range.clone())
+                    .unwrap();
+                provisioned.push(range);
+            }
+            PqTransparentSync::Complete(balance) => return (provisioned, balance),
+        }
+    }
+}
+
+// wallet-testing-58: decided rule D-12(2) and WD-2 ("used" means ever received). Key 9 is
+// paid at block 12, and the coin is spent at block 13. Key 15 is paid at block 14. At block
+// 1,020 both payments have settled. A restore reads each receiver's history, spent outputs
+// included. Key 9's payment moves the window to 20, the wallet provisions keys 10 to 19,
+// and discovery finds key 15.
+#[tokio::test]
+async fn a_restore_finds_a_payment_past_a_spent_one() {
+    const SETTLED: u32 = 1_020;
+    let at = |n| PqKeyIndex::new(n).unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
+    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    let receivers = receivers(&seed, 20);
+    let (paid_9, raw_9) = pays(*receivers[9].commitment(), 1_000_000, 12, 1);
+    let (_, raw_15) = pays(*receivers[15].commitment(), 2_000_000, 14, 2);
+    {
+        let mut index = index.lock().unwrap();
+        index.tip = block(SETTLED, 7);
+        index.chain.insert(SETTLED.into(), 7);
+        index.payments = vec![
+            (receivers[9].address(), raw_9),
+            (receivers[9].address(), spends(&paid_9, 13)),
+            (receivers[15].address(), raw_15),
+        ];
+    }
+    db.update_chain_tip(SETTLED.into()).unwrap();
+    let (provisioned, balance) = restore(&mut db, &mut client, account, &seed).await;
+    assert_eq!(provisioned.first(), Some(&(at(10)..at(20))));
+    let pool = load_pool(&db.conn, id, network().network_type()).unwrap();
+    assert_eq!(pool.highest_used(), Some(at(15)));
+    assert_eq!(balance.total().into_u64(), 2_000_000);
+}
+
+// wallet-testing-59: zips#45 "Window" (a restore watches every index below the window's
+// end). The wallet issues receivers 0 to 2, and the user backs up its database. The wallet
+// then issues receivers 3 to 6, which are paid at blocks 21 to 24. A wallet restored from
+// the backup finds all four payments.
+#[tokio::test]
+async fn a_wallet_restored_from_an_older_backup_finds_later_receivers_payments() {
+    let seed = SecretVec::new(vec![42; 32]);
+    let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
+    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    assert_eq!(complete(&mut db, &mut client, account).await, block(TIP, 7));
+    let issue =
+        |db: &mut WalletDb<_, _, _, _>| match db.issue_pq_transparent_receiver(account).unwrap() {
+            IssuedReceiver::Fresh(address) => address,
+            other => panic!("expected a fresh receiver, got {other:?}"),
+        };
+    for _ in 0..3 {
+        issue(&mut db);
+    }
+    let backup = tempfile::NamedTempFile::new().unwrap();
+    std::fs::remove_file(backup.path()).unwrap();
+    db.conn
+        .execute("VACUUM INTO ?1", [backup.path().to_str().unwrap()])
+        .unwrap();
+    let later: Vec<String> = (0..4).map(|_| issue(&mut db)).collect();
+    let receivers = receivers(&seed, 10);
+    assert_eq!(
+        later,
+        receivers[3..7]
+            .iter()
+            .map(PqTransparentReceiver::address)
+            .collect::<Vec<_>>()
+    );
+    {
+        let mut index = index.lock().unwrap();
+        index.tip = block(TIP + 5, 8);
+        for height in TIP + 1..=TIP + 5 {
+            index.chain.insert(u64::from(height), 8);
+        }
+        index.payments = receivers[3..7]
+            .iter()
+            .zip(TIP + 1..)
+            .map(|(receiver, height)| {
+                let (_, raw) = pays(*receiver.commitment(), 1_000_000, height, height);
+                (receiver.address(), raw)
+            })
+            .collect();
+    }
+
+    let mut restored = WalletDb::for_path(backup.path(), network(), test_clock(), test_rng())
+        .unwrap()
+        .with_transparent_ledger_mode(TransparentLedgerMode::Public);
+    restored.update_chain_tip((TIP + 5).into()).unwrap();
+    let (provisioned, balance) = restore(&mut restored, &mut client, account, &seed).await;
+    assert!(provisioned.is_empty());
+    assert_eq!(balance.total().into_u64(), 4_000_000);
+    let pool = load_pool(&restored.conn, id, network().network_type()).unwrap();
+    assert_eq!(pool.highest_used(), PqKeyIndex::new(6));
 }
