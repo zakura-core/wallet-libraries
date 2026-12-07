@@ -500,6 +500,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
 #[cfg(test)]
 mod tests {
+    mod direct_builder;
     mod discovery_tip;
     mod fixture;
     mod issuance;
