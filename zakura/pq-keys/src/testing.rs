@@ -300,6 +300,8 @@ mod tests {
             ..FakePqSigner::new(NetworkType::Test).capabilities()
         });
         let mut pool = PqPoolState::new();
+        // A settled payment at index 2 puts four keys in the request: indices 0 to 3.
+        pool.record_settled(range(2, 3).start);
         let mut keys = vec![];
         while let Some(request) = pool.replenish_request() {
             let end = request
@@ -318,16 +320,7 @@ mod tests {
             .iter()
             .map(|c| c.indices.clone())
             .collect();
-        assert_eq!(
-            batches,
-            [
-                range(0, 2),
-                range(2, 4),
-                range(4, 6),
-                range(6, 8),
-                range(8, 10)
-            ]
-        );
-        assert_eq!(keys.len(), 10);
+        assert_eq!(batches, [range(0, 2), range(2, 4)]);
+        assert_eq!(keys.len(), 4);
     }
 }

@@ -220,8 +220,8 @@ pub struct SeedPqSigner<'a> {
 }
 
 impl<'a> SeedPqSigner<'a> {
-    /// The most public keys one [`PqSigner::keygen_public`] call derives: 1,000, which is
-    /// 100 times [`PQ_KEY_WINDOW`](crate::PQ_KEY_WINDOW). The
+    /// The most public keys one [`PqSigner::keygen_public`] call derives: 1,000, far more
+    /// than the [`PQ_KEY_WINDOW`](crate::PQ_KEY_WINDOW) a wallet asks for at once. The
     /// limit bounds what a call allocates before it derives the first key.
     pub const MAX_KEYGEN_BATCH: NonZeroUsize = NonZeroUsize::new(1000).expect("nonzero");
 

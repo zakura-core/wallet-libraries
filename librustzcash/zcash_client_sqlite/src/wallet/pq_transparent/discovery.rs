@@ -705,8 +705,9 @@ mod tests {
         let conn = &db.conn;
         conn.execute(
             "INSERT INTO pq_transparent_key_pools (account_id, network, scheme, profile,
-                 derivation_version, window_size, provisioned_end)
-             VALUES (?1, 2, 1, 0, 1, 10, 2)",
+                 derivation_version, window_size, highest_used, highest_settled, issued_end,
+                 provisioned_end)
+             VALUES (?1, 2, 1, 0, 1, 1, 0, 0, 1, 2)",
             [id],
         )
         .unwrap();
@@ -904,7 +905,7 @@ mod tests {
             .create_account("Kept", &other_seed, &birthday, None)
             .unwrap();
         db.update_chain_tip(12.into()).unwrap();
-        let keys = PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap();
+        let keys = PqKeyIndex::ZERO..PqKeyIndex::new(1).unwrap();
         for (account, seed) in [(deleted, &seed), (kept, &other_seed)] {
             let mut signer = SeedPqSigner::new(seed, &network, 12.into()).unwrap();
             db.provision_pq_transparent_keys(account, &mut signer, keys.clone())
@@ -998,7 +999,7 @@ mod tests {
             .create_account("Kept", &other_seed, &birthday, None)
             .unwrap();
         db.update_chain_tip(12.into()).unwrap();
-        let keys = PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap();
+        let keys = PqKeyIndex::ZERO..PqKeyIndex::new(1).unwrap();
         for (account, seed) in [(deleted, &seed), (kept, &other_seed)] {
             let mut signer = SeedPqSigner::new(seed, &network, 12.into()).unwrap();
             db.provision_pq_transparent_keys(account, &mut signer, keys.clone())
@@ -1116,15 +1117,16 @@ mod tests {
         db.provision_pq_transparent_keys(
             account,
             &mut signer,
-            PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap(),
+            PqKeyIndex::ZERO..PqKeyIndex::new(1).unwrap(),
         )
         .unwrap();
         let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
         let conn = &db.conn;
+        // Four coins at the account's one key.
         index_payment(conn, id, 0, 2_000_000, 12.into(), false);
-        let held = index_payment(conn, id, 1, 3_000_000, 12.into(), false);
-        index_payment(conn, id, 2, 4_000_000, 12.into(), true);
-        let spent = index_payment(conn, id, 3, 5_000_000, 12.into(), false);
+        let held = index_payment(conn, id, 0, 3_000_000, 12.into(), false);
+        index_payment(conn, id, 0, 4_000_000, 12.into(), true);
+        let spent = index_payment(conn, id, 0, 5_000_000, 12.into(), false);
         conn.execute(
             "UPDATE pq_transparent_receipts SET spent_by = ?1 WHERE txid = ?2",
             params![[8u8; 32], spent.as_ref()],
@@ -1210,7 +1212,7 @@ mod tests {
         );
     }
 
-    /// A new account with ten provisioned keys, searched at the wallet's tip of 12.
+    /// A new account with its one provisioned key, searched at the wallet's tip of 12.
     fn balance_wallet() -> (
         tempfile::NamedTempFile,
         WalletDb<
@@ -1239,7 +1241,7 @@ mod tests {
         db.provision_pq_transparent_keys(
             account,
             &mut signer,
-            PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap(),
+            PqKeyIndex::ZERO..PqKeyIndex::new(1).unwrap(),
         )
         .unwrap();
         let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
@@ -1279,7 +1281,7 @@ mod tests {
         // Each bucket holds the whole money supply, which is in range on its own.
         let all = zcash_protocol::value::MAX_MONEY;
         index_payment(&db.conn, id, 0, all, 12.into(), false);
-        index_payment(&db.conn, id, 1, all, 12.into(), true);
+        index_payment(&db.conn, id, 0, all, 12.into(), true);
         searched_at(&mut db, id, 12);
         assert!(matches!(
             db.pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation()),
@@ -1293,7 +1295,7 @@ mod tests {
 
         let (_file, mut db, account, id) = balance_wallet();
         let unsigned = index_payment(&db.conn, id, 0, 2_000_000, 12.into(), false);
-        let signed = index_payment(&db.conn, id, 1, 3_000_000, 12.into(), false);
+        let signed = index_payment(&db.conn, id, 0, 3_000_000, 12.into(), false);
         for (coin, signed_tx) in [(unsigned, None), (signed, Some(&[1u8][..]))] {
             let payment = uuid::Uuid::new_v4();
             db.conn

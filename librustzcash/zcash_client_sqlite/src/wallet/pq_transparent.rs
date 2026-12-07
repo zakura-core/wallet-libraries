@@ -123,7 +123,7 @@ fn load_pool(
         )?;
     if window != PQ_KEY_WINDOW {
         return Err(invalid(
-            "stored PQ transparent window does not match the ten-key policy",
+            "stored PQ transparent window does not match the key policy",
         ));
     }
     PqPoolState::from_parts(
@@ -856,6 +856,40 @@ mod tests {
         txid
     }
 
+    /// Stores the account's next key, `index`, the way a wallet with a window of one key
+    /// gets it: the payment to the key before it has settled, which moves the window. The
+    /// settled payment is written to the key pool only; no receipt is stored for it.
+    pub(super) fn provision_after_settlement<S: PqProvisioningSigner>(
+        db: &mut WalletDb<
+            rusqlite::Connection,
+            LocalNetwork,
+            crate::util::testing::FixedClock,
+            zcash_client_backend::data_api::testing::TestRng,
+        >,
+        account: AccountUuid,
+        signer: &mut S,
+        index: u32,
+    ) where
+        S::Error: std::fmt::Display,
+    {
+        let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+        assert_eq!(
+            db.conn
+                .execute(
+                    "UPDATE pq_transparent_key_pools
+                     SET highest_used = ?2, highest_settled = ?2, issued_end = ?3
+                     WHERE account_id = ?1 AND provisioned_end = ?3",
+                    params![id, index - 1, index],
+                )
+                .unwrap(),
+            1,
+            "the key before must be the last one stored"
+        );
+        let key = |n| PqKeyIndex::new(n).unwrap();
+        db.provision_pq_transparent_keys(account, signer, key(index)..key(index + 1))
+            .unwrap();
+    }
+
     #[test]
     fn restarted_wallet_issues_provisioned_pq_transparent_keys_and_rolls_back_a_bad_refill() {
         #[cfg(feature = "orchard")]
@@ -879,10 +913,10 @@ mod tests {
         let policy = PqKeyPolicy::first_slice();
         let index = |n| PqKeyIndex::new(n).unwrap();
         let batch = signer
-            .keygen_public(zip32::AccountId::ZERO, policy, index(0)..index(10))
+            .keygen_public(zip32::AccountId::ZERO, policy, index(0)..index(2))
             .unwrap();
         assert!(
-            db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
+            db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(1))
                 .is_err()
         );
         db.update_chain_tip(11.into()).unwrap();
@@ -892,8 +926,15 @@ mod tests {
         );
         assert_eq!(
             db.pq_transparent_refill_range(account).unwrap(),
-            Some(index(0)..index(10))
+            Some(index(0)..index(1))
         );
+        // One call stores at most the window, which is one key.
+        assert!(matches!(
+            db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(2)),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::InvalidProvisioningRange
+            ))
+        ));
         let other_seed = SecretVec::new(vec![43; 32]);
         let mut other = SeedPqSigner::new(&other_seed, &network, 12.into()).unwrap();
         assert!(
@@ -904,9 +945,17 @@ mod tests {
         db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(1))
             .unwrap();
         assert!(
-            db.provision_pq_transparent_keys(account, &mut other, index(1)..index(10))
+            db.provision_pq_transparent_keys(account, &mut other, index(0)..index(1))
                 .is_err()
         );
+        // The window holds no second key until a payment to the first settles.
+        assert!(matches!(
+            db.provision_pq_transparent_keys(account, &mut signer, index(1)..index(2)),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::InvalidProvisioningRange
+            ))
+        ));
+        assert_eq!(db.pq_transparent_refill_range(account).unwrap(), None);
         let addr = |n: usize| {
             PqTransparentReceiver::from_provisioned_key(&network, &batch[n], 12.into())
                 .unwrap()
@@ -961,20 +1010,10 @@ mod tests {
                 .iter()
                 .any(|entry| entry.address().to_zcash_address(&network).to_string() == address)
         );
-        assert_eq!(
-            db.issue_pq_transparent_receiver(account).unwrap(),
-            IssuedReceiver::RefillRequired
-        );
-        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
+        // Storing the same key again changes nothing.
+        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(1))
             .unwrap();
-        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
-            .unwrap();
-        for index in 1..10 {
-            assert_eq!(
-                db.issue_pq_transparent_receiver(account).unwrap(),
-                IssuedReceiver::Fresh(addr(index))
-            );
-        }
+        // The one key in the window is issued. Handing it out again needs discovery first.
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
             IssuedReceiver::SyncRequired
@@ -987,14 +1026,13 @@ mod tests {
             hash: vec![1; 32],
         };
         let scan = coverage::Scan::begin(&db.conn, &network, id, &tip).unwrap();
-        db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12,scanned_height=12,scanned_hash=?1 WHERE key_index<9",[&tip.hash]).unwrap();
         assert!(matches!(
             reader
                 .pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation())
                 .unwrap(),
             PqTransparentBalanceStatus::SyncRequired
         ));
-        db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12,scanned_height=12,scanned_hash=?1 WHERE key_index=9",[&tip.hash]).unwrap();
+        db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12,scanned_height=12,scanned_hash=?1 WHERE key_index=0",[&tip.hash]).unwrap();
         let PqTransparentBalanceStatus::Complete(balance) = reader
             .pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation())
             .unwrap()
@@ -1005,7 +1043,14 @@ mod tests {
         assert_eq!(balance.tip, tip);
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
-            IssuedReceiver::Reused(addr(9))
+            IssuedReceiver::Reused(addr(0))
+        );
+        // A settled payment to the first key moves the window, and the wallet stores and
+        // hands out the second key.
+        provision_after_settlement(&mut db, account, &mut signer, 1);
+        assert_eq!(
+            db.issue_pq_transparent_receiver(account).unwrap(),
+            IssuedReceiver::Fresh(addr(1))
         );
         let replacement = zcash_client_backend::proto::service::BlockId {
             height: 12,
@@ -1048,7 +1093,7 @@ mod tests {
             .unwrap();
         db.conn
             .execute(
-                "UPDATE pq_transparent_keys SET scanned_hash=?1 WHERE key_index<9",
+                "UPDATE pq_transparent_keys SET scanned_hash=?1 WHERE key_index=0",
                 [&replacement.hash],
             )
             .unwrap();
@@ -1060,10 +1105,11 @@ mod tests {
                 .unwrap(),
             PqTransparentBalanceStatus::SyncRequired
         ));
-        index_payment(&db.conn, id, 9, 75, 12.into(), false);
+        index_payment(&db.conn, id, 1, 75, 12.into(), false);
         db.conn
             .execute(
-                "UPDATE pq_transparent_keys SET scanned_hash=?1 WHERE key_index=9",
+                "UPDATE pq_transparent_keys
+                 SET scanned_start=12,scanned_height=12,scanned_hash=?1 WHERE key_index=1",
                 [&replacement.hash],
             )
             .unwrap();
@@ -1075,7 +1121,7 @@ mod tests {
         };
         assert_eq!(balance.tip, replacement);
         assert_eq!(balance.spendable_value.into_u64(), 75);
-        // Every key of the window has been issued, so no fresh key is left. A payment that
+        // The window's one key has been issued, so no fresh key is left. A payment that
         // needs change still goes through: its change goes back to the key it spends from.
         use zcash_client_backend::pq_transparent::payment::{Destination, PaymentAmount};
         use zcash_primitives::transaction::fees::zip317::FeeRule;
@@ -1089,8 +1135,8 @@ mod tests {
             .unwrap();
         let account_id = wallet::get_account_ref(&db.conn, account).unwrap().0;
         let largest = index_payment(&db.conn, account_id, 1, 4_000_000, 12.into(), false);
-        index_payment(&db.conn, account_id, 2, 2_000_000, 12.into(), false);
-        let immature = index_payment(&db.conn, account_id, 3, 3_000_000, 12.into(), true);
+        index_payment(&db.conn, account_id, 0, 2_000_000, 12.into(), false);
+        let immature = index_payment(&db.conn, account_id, 0, 3_000_000, 12.into(), true);
         let list = db
             .spendable_pq_transparent_coins(
                 account,
@@ -1266,7 +1312,7 @@ mod tests {
         db.update_chain_tip(12.into()).unwrap();
         let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
         let index = |n| PqKeyIndex::new(n).unwrap();
-        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
+        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(1))
             .unwrap();
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
@@ -1278,8 +1324,6 @@ mod tests {
             hash: vec![1; 32],
         };
         coverage::Scan::begin(&db.conn, &network, id, &tip).unwrap();
-        db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
-            WHERE account_id=?2 AND key_index<9", params![tip.hash, id]).unwrap();
         assert!(discovery::finish_discovery(&db.conn, &network, id, 1).is_err());
         drop(db);
         let mut db = open();
@@ -1287,30 +1331,49 @@ mod tests {
             db.issue_pq_transparent_receiver(account).unwrap(),
             IssuedReceiver::SyncRequired
         );
-        index_payment(&db.conn, id, 0, 75, 12.into(), false);
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
-            WHERE account_id=?2 AND key_index=9", params![tip.hash, id]).unwrap();
+            WHERE account_id=?2 AND key_index=0", params![tip.hash, id]).unwrap();
         assert!(
             matches!(discovery::finish_discovery(&db.conn, &network, id, 1).unwrap(),
-            PqTransparentSync::Complete(balance) if balance.total().into_u64() == 75)
+            PqTransparentSync::Complete(balance) if balance.total().into_u64() == 0)
         );
         drop(db);
 
-        // The saved recovery result permits offline issuance beyond the previously paid receiver.
+        // The saved recovery result permits offline issuance.
         let mut db = open();
         db.update_chain_tip(13.into()).unwrap();
-        let next = signer
+        let first = signer
             .keygen_public(
                 zip32::AccountId::ZERO,
                 PqKeyPolicy::first_slice(),
-                index(1)..index(2),
+                index(0)..index(1),
             )
             .unwrap();
         let receiver =
-            PqTransparentReceiver::from_provisioned_key(&network, &next[0], 13.into()).unwrap();
+            PqTransparentReceiver::from_provisioned_key(&network, &first[0], 13.into()).unwrap();
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
             IssuedReceiver::Fresh(receiver.address())
+        );
+        // A payment to the one key in the window, found by discovery at the new tip, leaves
+        // no address to hand out until the payment settles and the window moves to the
+        // next key.
+        index_payment(&db.conn, id, 0, 75, 12.into(), false);
+        let tip = BlockId {
+            height: 13,
+            hash: vec![2; 32],
+        };
+        let scan = coverage::Scan::begin(&db.conn, &network, id, &tip).unwrap();
+        db.conn
+            .execute(
+                "UPDATE pq_transparent_keys
+                 SET scanned_start=?3, scanned_height=13, scanned_hash=?1 WHERE account_id=?2",
+                params![tip.hash, id, u32::from(scan.start)],
+            )
+            .unwrap();
+        assert_eq!(
+            db.issue_pq_transparent_receiver(account).unwrap(),
+            IssuedReceiver::AwaitingSettlement
         );
         db.rewind_to_chain_state(
             ChainState::empty(11.into(), BlockHash([0; 32])),

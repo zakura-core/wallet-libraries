@@ -29,8 +29,9 @@ so the address is a function of the key alone. Bonsai public keys cannot be comp
 from any public data, unlike extended public keys for ECDSA, so the signer (the software
 seed signer or a hardware device) hands the wallet a batch of public keys before the
 wallet can show or watch those addresses. The wallet hands out addresses only inside a
-fixed window of 10 keys past the last settled payment, and a restored wallet watches the
-same window, so a restore from the seed finds every payment. Change goes back to the
+fixed window of 1 key past the last settled payment, so it holds one key at a time and
+derives nothing ahead of it. A restored wallet watches the same window, so a restore from
+the seed finds every payment. Change goes back to the
 address of a key the payment spends from, or, for a payment of legacy coins alone, to the
 account's first available receive address. The derivation path has a hardened scope
 level between the account and the key index. Only scope 0, the external scope, is
@@ -209,6 +210,15 @@ funding transaction and carries existing coins over. Where stored copies disagre
 coin's funding transaction was never stored, it clears the affected keys' coverage, so the
 wallet asks for discovery again and that discovery rewrites them.
 
+The key window migration follows the key path reset below. It lowers the window from 10
+keys to 1, which changes the pool table's check on the window size and nothing else in
+the schema. A pool filled under the window of 10 can hold keys and issued addresses beyond
+what the window of 1 allows, so the migration empties every pool the same way the key path
+reset does. Keys are derived as before, so discovery finds again the coins paid to the
+first key, and each settled payment it finds moves the window to the next key. It stops at
+the first key without a settled payment, so a coin paid to a later key, which the window
+of 10 could hand out, is not found until the keys before it have settled payments.
+
 The key path reset migration leaves the schema unchanged. It removes the old PQ keys,
 local coin records and signing requests. Unsigned payments release their inputs immediately.
 Signed transactions may still be mined, so the wallet keeps their reservations and note
@@ -241,6 +251,8 @@ derivation is provisional and nothing built on it is deployed; one published rel
    When the window is full, the pool reuses the newest locally stored receiver without
    a current payment. If more keys are needed, provision them and retry. If every
    receiver is paid, retry after settlement or after an unsettled payment disappears.
+   With a window of 1 that is the usual state after a payment arrives: the one key is
+   paid, and the wallet has no address to hand out until the payment settles.
    If saved payments hold the only unpaid receivers, retry once one is cancelled or
    settles.
    At the index limit a dropped payment can still free a receiver for reuse.
@@ -258,11 +270,12 @@ derivation is provisional and nothing built on it is deployed; one published rel
    output names the origin of the key it pays, so the signer recognises it as change by
    re-deriving that key: for PQ coins, a key it is already signing with.
 6. **Restore.** A wallet restored from the seed provisions the first W keys, watches them,
-   and moves its window as it finds settled payments, provisioning more as it goes.
+   and moves its window as it finds settled payments, provisioning more as it goes. With a
+   window of 1 that is one key per settled payment, each needing the signer.
    Change is found the same way, since it pays a key the wallet already watches. The
    restored wallet
    ends with the same pool state and the same keys as the original
-   (`restore_finds_payment_beyond_first_issued_index` in `zakura/pq-keys/src/lib.rs`).
+   (`restore_finds_the_payment_and_derives_the_same_next_key` in `zakura/pq-keys/src/lib.rs`).
 
 ## Rules the wallet keeps
 
@@ -277,7 +290,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 3. **Only settled payments move the window.** A payment that is later reorganized away
    must not have moved the window, or a restore from the new chain would stop short of
    addresses the wallet already showed.
-4. **The policy fixes W at 10.** New accounts and seed restores both start with indices 0–9. When reopening a saved account, pass its highest used and settled indices and its issued and provisioned ends to `PqPoolState::from_parts`. Save the state before showing a receiver.
+4. **The policy fixes W at 1.** New accounts and seed restores both start with index 0 alone. When reopening a saved account, pass its highest used and settled indices and its issued and provisioned ends to `PqPoolState::from_parts`. Save the state before showing a receiver.
 5. **W does not change any key.** The window is outside the derivation path. The scope level is inside it, fixed at 0.
 6. **NU8 activation controls availability on each network.** At the proposed mining height, the wallet checks the configured network's NU8 schedule before issuing a receiver, constructing a signing request, or sending a payment. The network also binds key derivation (through its coin type only, so Testnet and Regtest share keys and Mainnet keys are separate), address encoding and signing. The context string and ZIP number are provisional; changing either changes every key.
 7. **Funds never drop to ECDSA.** Change from a payment that spends PQ coins goes back to
@@ -315,9 +328,9 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 
 | # | Decision | Why | In the code today |
 | --- | --- | --- | --- |
-| 1 | **A payment settles after 1,000 descendants.** | A seed restore can rely on the receipt only after Zakura has finalized its block. | Discovery advances the issuance window at Zakura’s maximum reorganization depth. |
-| 2 | **Change goes back to a key the payment spends from.** No change keys and no change range. The derivation path has a scope level, and only scope 0 (external) is defined. | Each Bonsai key costs about 10 s of key setup on a Ledger Nano S Plus, at first use and again on restore, and every fresh change key would use a slot of the small window of unsettled keys. Paying change back to a spent key needs no new key, no window slot and no reservation. A signer recognises it because it commits to a key it is already signing with, and a restored or watch-only wallet finds it at a receiver it already watches. The cost is privacy: the change output is visibly the sender's. A payment that spends no PQ coin pays change to an available external receiver instead (rule 7). The scope level is in the path now so that a change scope can be added later without changing any key. Proposed for the initial launch on zcash/zips#1521. | Done: every key is derived at scope 0 and the signing request names the scope. `spent_key_change` in `payment.rs` picks the spent key with the lowest key index, and the change output carries that key's origin. Selection reads no key pool for it, and storing the signed payment issues nothing. Legacy-only change uses `current_receiver` in `change.rs`. |
-| 3 | **This key policy uses a window of 10.** | Seed recovery always scans the same distance ahead. | Issuance and recovery use the same constant. |
+| 1 | **A payment settles after 1,000 descendants.** | A seed restore can rely on the receipt only after Zakura has finalized its block. The draft (zcash/zips#1521) proposes 100; 1,000, the node's reorganization limit, is the value proposed in review of the draft. | Discovery advances the issuance window at Zakura’s maximum reorganization depth. `PQ_TRANSPARENT_SETTLEMENT_DEPTH` is 1,000 and the rule is `tip - mined >= 1,000`, blocks on top of the payment's block. The draft counts the payment's own block as a confirmation, so its count is one higher for the same depth. |
+| 2 | **Change goes back to a key the payment spends from.** No change keys and no change range. The derivation path has a scope level, and only scope 0 (external) is defined. | Each Bonsai key costs about 10 s of key setup on a Ledger Nano S Plus, at first use and again on restore, and every fresh change key would use a slot of the small window of unsettled keys. Paying change back to a spent key needs no new key, no window slot and no reservation. A signer recognises it because it commits to a key it is already signing with, and a restored or watch-only wallet finds it at a receiver it already watches. The cost is privacy: the change output is visibly the sender's. A payment that spends no PQ coin pays change to an available external receiver instead (rule 7). With a window of 1, a payment of legacy coins alone still needs the window's one key for its change: it is refused while that key is paid or held by another saved payment, and while it is saved the wallet hands out no receive address. The scope level is in the path now so that a change scope can be added later without changing any key. Proposed for the initial launch on zcash/zips#1521. | Done: every key is derived at scope 0 and the signing request names the scope. `spent_key_change` in `payment.rs` picks the spent key with the lowest key index, and the change output carries that key's origin. Selection reads no key pool for it, and storing the signed payment issues nothing. Legacy-only change uses `current_receiver` in `change.rs`. |
+| 3 | **This key policy uses a window of 1.** | The wallet derives one key and nothing ahead of it, so a hardware signer derives a single key at pairing, and seed recovery always scans the same distance ahead. The cost: once the window's key is paid, the wallet has no address to hand out until that payment settles, 1,000 blocks later, and a restore finds used keys one settled payment at a time. The draft (zcash/zips#1521) proposes 10; 1 is the value proposed in review of the draft. | `PQ_KEY_WINDOW` is 1. Issuance and recovery use the same constant, and one provisioning call stores at most that many keys. |
 | 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |
 | 5 | **The default receive address is PQ plus Ironwood** once the account has Orchard-protocol keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. Ironwood has no receiver of its own: it uses the Orchard-protocol receiver (typecode `0x03`), and since NU6.3 a sender pays that receiver into Ironwood, because Orchard takes no deposits. zcash/zips#1518 and Common allow exactly this pair beside the PQ receiver. | Use `issue_pq_transparent_address` for the paired address and `issue_pq_transparent_receiver` for PQ-only issuance. Both use the same key window after NU8 activates. |
 
@@ -371,6 +384,7 @@ for PQ addresses.
 | --- | --- | --- | --- |
 | Derivation context | `Zcash PQ transparent keys` and an assigned ZIP number (zcash/zips#1521; earlier zips#27) | The same context string, still provisional, and placeholder number `0xFFFE` | Switch once the number is assigned. Every key changes, so prototype receivers are lost unless restored with the old parameters. |
 | Viewing key list | Defined (zcash/zips#1518) | Not built: Common keeps PQ receivers out of viewing keys while Common 794 is parked, and the wallet has no export | Build the export described above once Common parses the item. |
+| Window and settlement depth | Window of 10 external keys and a settlement depth of 100 blocks, both provisional (zcash/zips#1521) | Window of 1 and 1,000 blocks on top of the payment's block | Proposed upstream in review of the draft. Align with whatever the draft settles on; neither value changes a key. |
 | Derivation version | None: the tag is `[scheme, mode]` (zcash/zips#1521) | The derivation has none. Common's signing-request key origin still carries a `derivation_version` field, always 1, and `pq_transparent_key_pools.derivation_version` stores 1 (that migration shipped in zakura-client-sqlite 0.2.0-alpha.1) | Drop the field from Common's key origin once the scope change (Common PR 850) lands, and decide whether to drop the column in place or with a new migration. |
 | Bonsai version | 0.4.0-rc.1 (`zpq-blake2-160`) | Each revision needs its own public seed. The previous prototype used Bonsai 0.3.0 and ZIP number `0xFFFF`. | Use the previous implementation and path to restore old keys or verify old signatures. Match firmware to the new recovery vectors before issuing receivers. |
 

@@ -95,16 +95,16 @@ fn retire_pq_receivers(conn: &Connection) -> Result<(), WalletMigrationError> {
     Ok(())
 }
 
-impl RusqliteMigration for Migration {
-    type Error = WalletMigrationError;
-
-    fn up(&self, conn: &rusqlite::Transaction) -> Result<(), Self::Error> {
-        retire_pq_receivers(conn)?;
-        release_unsigned_note_locks(conn)?;
-        // Keep signed rows for the usual expiry and rewind checks. An empty envelope
-        // retires the request from signing, broadcast and change-key selection.
-        conn.execute_batch(
-            "DELETE FROM transparent_outpoint_reservations
+/// Retires every stored PQ transparent key: deletes the keys, their coins and the saved
+/// payments that were never signed, releases what those payments held, and leaves each
+/// account its key pool with every counter back at its start and discovery required.
+pub(super) fn reset_keys(conn: &Connection) -> Result<(), WalletMigrationError> {
+    retire_pq_receivers(conn)?;
+    release_unsigned_note_locks(conn)?;
+    // Keep signed rows for the usual expiry and rewind checks. An empty envelope
+    // retires the request from signing, broadcast and change-key selection.
+    conn.execute_batch(
+        "DELETE FROM transparent_outpoint_reservations
              WHERE proposal_id IN (SELECT id FROM pq_transparent_proposals WHERE signed_tx IS NULL);
             DELETE FROM pq_transparent_proposals WHERE signed_tx IS NULL;
             UPDATE pq_transparent_proposals SET envelope = X'';
@@ -116,7 +116,15 @@ impl RusqliteMigration for Migration {
                 target_height = NULL, target_hash = NULL,
                 highest_used = NULL, highest_settled = NULL,
                 issued_end = 0, provisioned_end = 0;",
-        )?;
+    )?;
+    Ok(())
+}
+
+impl RusqliteMigration for Migration {
+    type Error = WalletMigrationError;
+
+    fn up(&self, conn: &rusqlite::Transaction) -> Result<(), Self::Error> {
+        reset_keys(conn)?;
         Ok(())
     }
 

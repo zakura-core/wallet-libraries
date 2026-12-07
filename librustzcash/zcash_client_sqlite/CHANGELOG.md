@@ -32,6 +32,15 @@ and this library adheres to Rust's notion of
   Each account keeps its key pool,
   emptied, and must provision again and complete discovery before it issues an address.
   Saved mixed addresses keep their Orchard receiver and drop the obsolete PQ receiver.
+- The key window is 1 key instead of 10, and one provisioning call stores one key. An
+  account holds one key at a time: once it is paid, `issue_pq_transparent_receiver` and
+  `issue_pq_transparent_address` return `IssuedReceiver::AwaitingSettlement` until the
+  payment settles, and they return `IssuedReceiver::HeldByPayments` while a saved payment
+  pays that key. A payment of legacy coins alone that needs change fails with
+  `ChangeKeyUnavailable` in either state. The `pq_transparent_key_window` migration
+  changes the key pool table's check on the window size and empties every key pool the
+  same way, since a pool filled under the window of 10 can hold keys and issued addresses
+  beyond what the window of 1 allows.
 - The wallet selects mature coins for a PQ transparent payment and sends change back to
   the spent PQ transparent key with the lowest key index, so a payment issues no key and
   a full key window does not stop it. The change is visibly the sender's. A payment from

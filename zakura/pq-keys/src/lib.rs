@@ -71,10 +71,11 @@ mod tests {
         }
     }
 
-    /// End to end with the real signer: the original wallet issues 0–3 and receives at 3;
-    /// a wallet restored from the seed alone finds 3 and derives the same next keys.
+    /// End to end with the real signer: the original wallet issues index 0 and receives at
+    /// it; a wallet restored from the seed alone finds that payment and derives the same
+    /// next key.
     #[test]
-    fn restore_finds_payment_beyond_first_issued_index() {
+    fn restore_finds_the_payment_and_derives_the_same_next_key() {
         let policy = PqKeyPolicy::first_slice();
         let account = AccountId::ZERO;
         let seed = SecretVec::new(vec![42; 32]);
@@ -95,14 +96,12 @@ mod tests {
             }
         };
         provision(&mut original, &mut original_keys);
-        for n in 0..4 {
-            assert_eq!(
-                original.issue(|_| false),
-                Ok(PqIssue::Fresh(PqKeyIndex::new(n).unwrap()))
-            );
-        }
-        let paid = original_keys[3].public_key;
-        original.record_settled(PqKeyIndex::new(3).unwrap());
+        assert_eq!(
+            original.issue(|_| false),
+            Ok(PqIssue::Fresh(PqKeyIndex::ZERO))
+        );
+        let paid = original_keys[0].public_key;
+        original.record_settled(PqKeyIndex::ZERO);
         provision(&mut original, &mut original_keys);
 
         // Restore: discovery matches the paid key against the watched public keys. The
@@ -119,6 +118,6 @@ mod tests {
 
         assert_eq!(restored, original);
         assert_eq!(restored_keys, original_keys);
-        assert_eq!(restored_keys.len(), 14);
+        assert_eq!(restored_keys.len(), 2);
     }
 }
