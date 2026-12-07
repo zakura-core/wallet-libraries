@@ -1,14 +1,11 @@
-//! Conformance of the PQ key derivation with ZIP 32 registered derivation and zips#45
-//! "Derivation" (wallet-testing-1, 2, 4 and 5).
+//! Conformance of the PQ key derivation with ZIP 32 registered derivation and zcash/zips#1521
+//! "Key derivation" (wallet-testing-1, 2, 4 and 5).
 //!
-//! The expected key material comes from the clean-room Rust derivation in `common/mod.rs`,
-//! written from the ZIP 32 text without the `zip32` crate. A Python oracle that implements
-//! the same text checks the clean-room derivation.
-//!
-//! The derivation tag is in conflict: zips#45 specifies `[version, scheme, profile, network]`,
-//! and the crate follows zcash/zips#1521's `[scheme, mode]` without that draft's scope level.
-//! Until one draft governs, the tests run the reference with the crate's path and tag and the
-//! decided context string, and they do not check the tag or the Testnet and Regtest split.
+//! zcash/zips#1521 governs the derivation. The expected key material comes from the
+//! clean-room Rust derivation in `common/mod.rs`, written from the ZIP 32 text and the draft
+//! without the `zip32` crate: `m_ctx / ZipNumber' / coin_type' / account' / scope' /
+//! index'[scheme, mode]`. The crate derives the keys a wallet gives out, so the tests compare
+//! it with scope 0. `zip1521_conformance.rs` holds the recorded vectors.
 
 mod common;
 
@@ -16,7 +13,7 @@ use common::*;
 use proptest::prelude::*;
 use secrecy::{ExposeSecret, SecretVec};
 use zakura_pq_keys::{
-    DerivationError, PqKeyIndex, PqKeyOrigin, PqProfile, PqSigner, SeedPqSigner,
+    DerivationError, PqKeyIndex, PqKeyOrigin, PqProfile, PqScheme, PqSigner, SeedPqSigner,
     derive_pq_key_material,
 };
 use zcash_protocol::consensus::NetworkType;
@@ -30,6 +27,7 @@ const LAST: u32 = (1 << 31) - 1;
 /// 32-byte seed, and the terminal account and index with a 252-byte seed. The material
 /// column (K ‖ S, 60 bytes) was computed by an independent Python implementation of ZIP 32
 /// registered derivation under the earlier placeholder context and zips#45's four-byte tag.
+/// That layout no longer governs, but the vectors still check the clean-room ZIP 32 steps.
 const VECTORS: [(NetworkType, PqProfile, u32, u32, usize, &str); 7] = [
     (
         NetworkType::Main,
@@ -94,8 +92,8 @@ fn ascending_seed(len: usize) -> SecretVec<u8> {
     SecretVec::new((0..len).map(|i| i as u8).collect())
 }
 
-/// The clean-room derivation reproduces the Python oracle's seven vectors, so the reference
-/// does not rest on one implementation alone.
+/// The clean-room derivation reproduces the Python oracle's seven vectors, so its ZIP 32
+/// steps do not rest on one implementation alone.
 #[test]
 fn the_clean_room_reference_matches_the_python_vectors() {
     for (network, profile, account, index, seed_len, material) in VECTORS {
@@ -116,8 +114,8 @@ fn the_clean_room_reference_matches_the_python_vectors() {
 }
 
 /// wallet-testing-1 (key-1): for the seven vector origins, the crate returns the K (40 bytes)
-/// and S (20 bytes) that the clean-room derivation computes with the decided context string,
-/// every time it is asked.
+/// and S (20 bytes) that the clean-room zcash/zips#1521 derivation computes in scope 0, every
+/// time it is asked.
 #[test]
 fn derivation_matches_the_reference_at_the_vector_origins() {
     for (network, profile, account, index, seed_len, _) in VECTORS {
@@ -126,13 +124,7 @@ fn derivation_matches_the_reference_at_the_vector_origins() {
         let Some(first) = derive_unless_mainnet_refused(&seed, &origin) else {
             continue;
         };
-        let expected = reference_material(
-            DECIDED_CONTEXT,
-            PLACEHOLDER_ZIP_NUMBER,
-            seed.expose_secret(),
-            &origin,
-            crate_tag,
-        );
+        let expected = zip1521_material(seed.expose_secret(), &origin, EXTERNAL);
         assert_eq!(first, expected, "{origin:?}");
         // The same inputs give the same bytes on a second call.
         assert_eq!(derive(&seed, &origin).unwrap(), first);
@@ -140,8 +132,8 @@ fn derivation_matches_the_reference_at_the_vector_origins() {
 }
 
 /// wallet-testing-2 (key-1), hash-independent half: the first 20 bytes of each generated
-/// public key equal the reference S, so the signer's public seed is the derived one. The
-/// 40-byte public key column waits for the BLAKE2 clean-room Bonsai reference.
+/// public key equal the reference S in scope 0, so the signer's public seed is the derived
+/// one. `zip1521_conformance.rs` checks the whole public key.
 ///
 /// Origins are the Regular vector origins that `keygen_public` can reach. High-volume key
 /// setup builds 65,536 leaves, and no range reaches index 2^31 − 1.
@@ -153,7 +145,7 @@ fn public_key_starts_with_the_derived_public_seed() {
         }
         let seed = ascending_seed(seed_len);
         let Ok(mut signer) = SeedPqSigner::new(&seed, &Scheduled(network), TARGET.into()) else {
-            // zips#45 key-4: a signer under placeholder constants refuses Mainnet (#463).
+            // zcash/zips#1521 "Provisional constants": a signer refuses Mainnet (#463).
             assert_eq!(network, NetworkType::Main);
             continue;
         };
@@ -166,13 +158,7 @@ fn public_key_starts_with_the_derived_public_seed() {
             )
             .unwrap()
             .remove(0);
-        let s = reference_material(
-            DECIDED_CONTEXT,
-            PLACEHOLDER_ZIP_NUMBER,
-            seed.expose_secret(),
-            &record.origin,
-            crate_tag,
-        );
+        let s = zip1521_material(seed.expose_secret(), &record.origin, EXTERNAL);
         assert_eq!(record.public_key[..20], s[40..60], "{network:?}");
     }
 }
@@ -208,8 +194,8 @@ fn parts(material: &[u8; 60]) -> [&[u8]; 3] {
 }
 
 /// Changes exactly one field of `origin` that selects a key. A network change crosses
-/// between Mainnet and a test network: whether Testnet and Regtest keys differ is part of the
-/// tag conflict.
+/// between Mainnet and a test network, because zcash/zips#1521 gives Testnet and Regtest the
+/// same keys.
 fn change_one_field(origin: PqKeyOrigin, field: u8, value: u32) -> PqKeyOrigin {
     let mut changed = origin;
     match field {
@@ -286,21 +272,13 @@ proptest! {
         );
     }
 
-    /// wallet-testing-1 (key-1), random origins: the crate equals the clean-room derivation.
+    /// wallet-testing-1 (key-1), random origins: the crate equals the clean-room
+    /// zcash/zips#1521 derivation in scope 0.
     #[test]
     fn derivation_matches_the_clean_room_reference(seed in any_seed(), origin in any_origin()) {
         let secret = SecretVec::new(seed.clone());
         if let Some(material) = derive_unless_mainnet_refused(&secret, &origin) {
-            prop_assert_eq!(
-                material,
-                reference_material(
-                    DECIDED_CONTEXT,
-                    PLACEHOLDER_ZIP_NUMBER,
-                    &seed,
-                    &origin,
-                    crate_tag,
-                )
-            );
+            prop_assert_eq!(material, zip1521_material(&seed, &origin, EXTERNAL));
         }
     }
 
@@ -320,10 +298,10 @@ proptest! {
 }
 
 /// wallet-testing-5 (key-3): the bounds that derivation accepts, and the values that no
-/// origin can hold. zips#45: "A wallet MUST refuse a seed shorter than 32 or longer than 252
-/// bytes, an account or index of 2^31 or more, and a tag byte that the table above does not
-/// list or that the wallet does not implement." The crate's origins hold no version, so no
-/// version byte can be refused.
+/// origin can hold. zcash/zips#1521 "Key derivation": a signer MUST refuse a seed shorter than
+/// 32 or longer than 252 bytes, an account or key index of 2^31 or more, and a key-origin field
+/// whose value the "Key origin" table does not list. The draft's tag holds no version byte, so
+/// no version can be refused.
 #[test]
 fn derivation_bounds() {
     let accepted = |len: usize, account: u32, index: u32| {
@@ -351,4 +329,17 @@ fn derivation_bounds() {
         PqKeyIndex::MAX,
         "saturation stays below 2^31"
     );
+    // The table lists scheme 1 and modes 0 and 1. No other byte parses into an origin.
+    for code in 0..=u8::MAX {
+        assert_eq!(
+            PqScheme::from_code(code).is_some(),
+            code == 1,
+            "scheme {code}"
+        );
+        assert_eq!(
+            PqProfile::from_code(code).is_some(),
+            code <= 1,
+            "mode {code}"
+        );
+    }
 }

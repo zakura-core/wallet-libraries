@@ -18,11 +18,18 @@ use zip32::AccountId;
 /// Python oracle computed the vectors in `derivation_conformance.rs`.
 pub const EARLIER_PLACEHOLDER_CONTEXT: &[u8] = b"Zakura PQ transparent keys PROVISIONAL";
 pub const EARLIER_PLACEHOLDER_ZIP_NUMBER: u16 = 0xFFFF;
-/// The context string that decided rule D-12(1) adopts.
+/// The context string of zcash/zips#1521, which decided rule D-12(1) also adopts.
 pub const DECIDED_CONTEXT: &[u8] = b"Zcash PQ transparent keys";
-/// The stand-in for the ZIP number, which is not assigned yet. Main moved it from 0xFFFF to
-/// 0xFFFE with Bonsai 0.4.0-rc.1, so that the two Bonsai revisions never share a public seed.
+/// The stand-in for the ZIP number, which zcash/zips#1521 does not assign yet. Main moved it
+/// from 0xFFFF to 0xFFFE with Bonsai 0.4.0-rc.1, so that the two Bonsai revisions never
+/// share a public seed.
 pub const PLACEHOLDER_ZIP_NUMBER: u16 = 0xFFFE;
+/// The head of zcash/zips#1521, the draft that governs the derivation, that the tests follow.
+pub const ZIP_1521_HEAD: &str = "9f54163eef932ee7da6e61aef33da83c72554e2b";
+/// zcash/zips#1521 scope 0, for the receivers that a wallet gives out.
+pub const EXTERNAL: u32 = 0;
+/// zcash/zips#1521 scope 1, for the receivers that a wallet pays change to.
+pub const INTERNAL: u32 = 1;
 
 /// Decodes a hex string.
 pub fn hex(s: &str) -> Vec<u8> {
@@ -88,9 +95,27 @@ fn registered_child(parent: &[u8; 64], index: u32, lead: u8, tag: &[u8]) -> [u8;
 
 const HARDENED: u32 = 1 << 31;
 
-/// Clean-room derivation of zips#45 "Derivation", written from the ZIP 32 text only:
-/// `m_ctx / zip_number' / coin_type' / account' / index'[tag]`, with the full-width
-/// cryptovalue (lead byte 1) at the last element. Returns all 64 bytes: K ‖ S ‖ discard.
+/// Clean-room registered derivation, written from the ZIP 32 text only:
+/// `m_ctx / zip_number' / path' / index'[tag]`, with every element hardened and the
+/// full-width cryptovalue (lead byte 1) at the last element. Returns all 64 bytes.
+pub fn registered_cryptovalue(
+    context: &[u8],
+    zip_number: u16,
+    seed: &[u8],
+    path: &[u32],
+    index: u32,
+    tag: &[u8],
+) -> [u8; 64] {
+    let mut key = registered_master(context, seed);
+    key = registered_child(&key, u32::from(zip_number) + HARDENED, 0, &[]);
+    for element in path {
+        key = registered_child(&key, element + HARDENED, 0, &[]);
+    }
+    registered_child(&key, index + HARDENED, 1, tag)
+}
+
+/// Clean-room derivation of zips#45 "Derivation":
+/// `m_ctx / zip_number' / coin_type' / account' / index'[tag]`. Returns K ‖ S ‖ discard.
 pub fn reference_cryptovalue(
     context: &[u8],
     zip_number: u16,
@@ -100,11 +125,44 @@ pub fn reference_cryptovalue(
     index: u32,
     tag: &[u8],
 ) -> [u8; 64] {
-    let mut key = registered_master(context, seed);
-    for element in [u32::from(zip_number), coin_type, account] {
-        key = registered_child(&key, element + HARDENED, 0, &[]);
-    }
-    registered_child(&key, index + HARDENED, 1, tag)
+    registered_cryptovalue(context, zip_number, seed, &[coin_type, account], index, tag)
+}
+
+/// The K ‖ S of zcash/zips#1521 "Key derivation" for `origin` in `scope`:
+/// `m_ctx / ZipNumber' / coin_type' / account' / scope' / index'[scheme, mode]`, under the
+/// draft's context string and the placeholder ZIP number.
+pub fn zip1521_material(
+    seed: &[u8],
+    origin: &PqKeyOrigin,
+    scope: u32,
+) -> [u8; PQ_KEY_MATERIAL_BYTES] {
+    zip1521_material_with(seed, origin, Some(scope), &zip1521_tag(origin))
+}
+
+/// [`zip1521_material`] with a chosen tag, and without the scope level when `scope` is
+/// `None`: the negative controls of the vectors.
+pub fn zip1521_material_with(
+    seed: &[u8],
+    origin: &PqKeyOrigin,
+    scope: Option<u32>,
+    tag: &[u8],
+) -> [u8; PQ_KEY_MATERIAL_BYTES] {
+    let mut path = vec![coin_type(origin.network), u32::from(origin.account)];
+    path.extend(scope);
+    let value = registered_cryptovalue(
+        DECIDED_CONTEXT,
+        PLACEHOLDER_ZIP_NUMBER,
+        seed,
+        &path,
+        origin.index.index(),
+        tag,
+    );
+    value[..PQ_KEY_MATERIAL_BYTES].try_into().expect("60 bytes")
+}
+
+/// The two-byte tag `[scheme, mode]` of zcash/zips#1521, scheme first.
+pub fn zip1521_tag(origin: &PqKeyOrigin) -> Vec<u8> {
+    vec![origin.policy.scheme.code(), origin.policy.profile.code()]
 }
 
 /// The four-byte tag `[version, scheme, profile, network]` of zips#45 "Derivation", with
@@ -116,12 +174,6 @@ pub fn zips45_tag(origin: &PqKeyOrigin) -> Vec<u8> {
         origin.policy.profile.code(),
         network_byte(origin.network),
     ]
-}
-
-/// The two-byte tag `[scheme, mode]` of the crate's documented path
-/// `zip' / coin_type' / account' / index'[tag]`.
-pub fn crate_tag(origin: &PqKeyOrigin) -> Vec<u8> {
-    vec![origin.policy.scheme.code(), origin.policy.profile.code()]
 }
 
 /// The reference K ‖ S of `origin` under `context`, `zip_number` and the tag that `tag`
@@ -147,8 +199,8 @@ pub fn reference_material(
 }
 
 /// Derives with the crate. Returns `None` only for a Mainnet origin that the crate refuses:
-/// zips#45 key-4 requires that refusal while the constants are placeholders, and the Mainnet
-/// guard is wallet-libraries#463's. Any other error fails the test.
+/// zcash/zips#1521 "Provisional constants" requires that refusal while the constants are
+/// provisional, and wallet-libraries#463 adds the guard. Any other error fails the test.
 pub fn derive_unless_mainnet_refused(
     seed: &SecretVec<u8>,
     origin: &PqKeyOrigin,
