@@ -50,9 +50,13 @@ shape the design.
 
 ### Keys and provisioning
 
-- The device derives keys exactly as the software signer does (zips#27, Bonsai 0.3.0,
-  regular profile). The same seed gives the same addresses in software, on Ledger and on
-  Keystone, so a seed moved between them restores the same funds.
+- The device derives keys exactly as the software signer does (the zips#27 path with
+  provisional ZIP number `0xFFFE` and the
+  2-byte tag `[scheme, mode]` of zcash/zips#1521, Bonsai 0.4.0-rc.1, regular profile). The tag
+  holds no derivation version and no network byte, so Testnet and Regtest give the same
+  keys, separated from Mainnet only by the coin type. The same seed gives the same
+  addresses in software, on Ledger and on Keystone, so a seed moved between them restores
+  the same funds.
 - **Pairing** reads the device's seed fingerprint and app version. The wallet binds the
   account to that fingerprint and refuses to sign or provision with a device holding
   another seed.
@@ -107,7 +111,8 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
    in the fork of Ledger's Zcash app, starting from the research app's commands, and
    share it with Ledger before building on it.
 2. **Ledger app on Regtest.** Build the fork with Ledger's developer Docker image on
-   Bonsai 0.3.0 and the zips#27 derivation,
+   Bonsai 0.4.0-rc.1 and the zips#27 derivation with the `[scheme, mode]` tag and the
+   `Zcash PQ transparent keys` context string,
    run it in the Speculos emulator in CI, and sideload it on a Nano S Plus and a Flex.
    Prove the keys match the software signer's vectors.
 3. **Wallet storage and provisioning.** Add the signer data in wallet-libraries and the
@@ -115,7 +120,9 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
 4. **Vizor.** Pairing, provisioning and signing screens over USB, then Bluetooth.
 5. **Live Regtest.** Fund, spend and restore with a physical Ledger, and time provisioning
    and signing over USB and Bluetooth.
-6. **Keystone.** Move its firmware branch to Bonsai 0.3.0, carry provisioning batches and
+6. **Keystone.** Move its firmware branch to Bonsai 0.4.0-rc.1, the `[scheme, mode]` tag and the
+   `Zcash PQ transparent keys` context string,
+   carry provisioning batches and
    the PCZT version 3 over QR codes, and run the same Regtest proof. Its Regtest branch
    computes each whole key on the device as it signs, so it needs neither the stored
    leaves nor the tag; time that against the Ledger approach before settling it.

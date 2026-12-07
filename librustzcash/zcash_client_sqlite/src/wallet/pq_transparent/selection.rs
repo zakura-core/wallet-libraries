@@ -1,8 +1,7 @@
-//! Select indexed wallet coins and reserve them for a payment whose change takes a fresh key.
+//! Select indexed wallet coins and reserve them for a payment. Change goes back to the receiver
+//! of a key the payment spends from, so selection never issues a key.
 //! Shielding moves every spendable PQ transparent coin into the account's Ironwood pool.
-use super::{
-    active_target, change, checked_discovery, coins, invalid, issue_from_history, proposals,
-};
+use super::{active_target, change, checked_discovery, coins, proposals};
 use crate::{
     AccountUuid, WalletDb,
     error::{PqTransparentWalletError, SqliteClientError},
@@ -11,7 +10,7 @@ use crate::{
 use rusqlite::{Connection, params};
 use std::borrow::BorrowMut;
 use uuid::Uuid;
-use zakura_pq_keys::{PqIssue, PqKeyPolicy, PqPoolError};
+use zakura_pq_keys::PqKeyPolicy;
 use zcash_client_backend::{
     data_api::wallet::ConfirmationsPolicy,
     pq_transparent::{
@@ -28,7 +27,11 @@ use zcash_protocol::consensus::{BlockHeight, Parameters};
 impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, R> {
     /// Selects PQ transparent receipts with the confirmations `confirmations` requires of
     /// transparent coins, at the supplied indexed tip. Legacy coins chosen by the wallet's
-    /// transparent selector may also contribute. Any change goes to a fresh PQ transparent key.
+    /// transparent selector may also contribute. Any change goes back to the receiver of the
+    /// spent PQ transparent key with the lowest key index. A payment of legacy coins alone
+    /// uses an unpaid, unreserved receiver for change. For an exact payment to a PQ
+    /// transparent recipient, the wallet also tries adding a PQ transparent coin if
+    /// legacy funds fall short or no receiver is available for change.
     pub fn propose_pq_transparent_spend(
         &mut self,
         account: AccountUuid,
@@ -154,6 +157,11 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
 #[cfg(feature = "orchard")]
 pub const MAX_SHIELDED_COINS: usize = 20;
 
+/// The value of the `derivation_version` field that Common's PQ signing-request key origin
+/// still carries. The key derivation has no version and this number selects no key: the
+/// field is to be removed from Common's key origin, and until then every request carries 1.
+pub(super) const SIGNING_REQUEST_DERIVATION_VERSION: u8 = 1;
+
 /// The signing-key origin of the account's PQ transparent key at an index.
 fn key_origin(conn: &Connection, id: i64) -> Result<impl Fn(u32) -> KeyOrigin, SqliteClientError> {
     let (fingerprint, account): ([u8; 32], u32) = conn.query_row(
@@ -168,7 +176,7 @@ fn key_origin(conn: &Connection, id: i64) -> Result<impl Fn(u32) -> KeyOrigin, S
             account,
             index,
             policy.profile.code(),
-            policy.derivation_version,
+            SIGNING_REQUEST_DERIVATION_VERSION,
         )
     })
 }
@@ -210,53 +218,40 @@ fn select_and_reserve<P: Parameters + Clone>(
     min_confirmations: u32,
     rule: &FeeRule,
 ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
-    let mut pool = checked_discovery(conn, id, params, target, indexed_tip)?;
-    let origin = key_origin(conn, id)?;
+    let pool = checked_discovery(conn, id, params, target, indexed_tip)?;
     let coins = spendable_coins(conn, params, id, target, min_confirmations)?;
-    // Change takes only a fresh index, so no issued index is offered again here. The pool is
-    // not stored: the index stays held while the saved payment is unsigned, and is issued
-    // only when the signed payment is stored.
-    let held = change::held_indices(conn, params, id, target)?;
-    let change = match issue_from_history(conn, id, &mut pool, &held)? {
-        Ok(PqIssue::Fresh(index)) => {
-            let commitment = conn.query_row(
-                "SELECT commitment FROM pq_transparent_keys WHERE account_id=?1 AND key_index=?2",
-                params![id, index.index()],
-                |row| row.get(0),
-            )?;
-            Some(Change::PqTransparent {
-                receiver: PqTransparentReceiver::from_commitment(
-                    params.network_type(),
-                    zcash_address::unified::PqScheme::Bonsai,
-                    commitment,
-                ),
-                origin: origin(index.index()),
-            })
-        }
-        Ok(PqIssue::Empty | PqIssue::Reused(_))
-        | Err(PqPoolError::AwaitingSettlement | PqPoolError::Exhausted) => None,
-        Err(error) => return Err(invalid(error)),
-    };
-    let quote = |inputs: &[SelectedCoin]| {
-        payment::propose(
-            params,
-            target,
-            inputs,
-            recipient,
-            amount,
-            change.as_ref(),
-            rule,
-        )
+    // Change goes back to a key the selected PQ transparent coins spend from, chosen by
+    // `payment::propose`: the key pool is not read, so a full window never blocks change.
+    let quote = |inputs: &[SelectedCoin], change: Option<&Change>| {
+        payment::propose(params, target, inputs, recipient, amount, change, rule)
     };
     // Quote the caller's legacy inputs first. A legacy-only payment to a legacy
     // recipient belongs to the ordinary selector unless a PQ transparent output is created.
-    let mut needs_change = false;
+    // Prefer an available receiver over linking a PQ transparent coin to the legacy inputs.
+    let mut missing_receiver = false;
     let mut best = if !inputs.is_empty() && matches!(recipient, Destination::PqTransparent(_)) {
-        match quote(inputs) {
+        let origin = key_origin(conn, id)?;
+        let change = match change::current_receiver(conn, params, id, target, &pool)? {
+            Some(index) => Some(Change::PqTransparent {
+                receiver: PqTransparentReceiver::from_commitment(
+                    params.network_type(),
+                    zcash_address::unified::PqScheme::Bonsai,
+                    conn.query_row(
+                        "SELECT commitment FROM pq_transparent_keys
+                         WHERE account_id = ?1 AND key_index = ?2",
+                        params![id, index.index()],
+                        |row| row.get(0),
+                    )?,
+                ),
+                origin: origin(index.index()),
+            }),
+            None => None,
+        };
+        match quote(inputs, change.as_ref()) {
             Ok(proposal) => Some(proposal),
             Err(PaymentError::InsufficientFunds) => None,
             Err(PaymentError::ChangeUnavailable) => {
-                needs_change = true;
+                missing_receiver = true;
                 None
             }
             Err(error) => return Err(PqTransparentWalletError::Payment(error).into()),
@@ -264,18 +259,16 @@ fn select_and_reserve<P: Parameters + Clone>(
     } else {
         None
     };
-    let legacy_count = inputs.len();
-    let try_combinations = change.is_none() && matches!(amount, PaymentAmount::Exact(_));
-    let mut candidates = Vec::new();
+    // Legacy coins that need change and have no receiver to take it can still add a PQ coin,
+    // whose key then takes the change.
+    // A spendable coin may cost more in fees than it contributes. Keep the legacy
+    // quote error if no mixed payment succeeds.
     for coin in coins {
         if best.is_some() && matches!(amount, PaymentAmount::Exact(_)) {
             break;
         }
-        if try_combinations {
-            candidates.push(coin.clone());
-        }
         inputs.push(coin);
-        match quote(inputs) {
+        match quote(inputs, None) {
             Ok(next) => {
                 if best
                     .as_ref()
@@ -285,19 +278,10 @@ fn select_and_reserve<P: Parameters + Clone>(
                 }
             }
             Err(PaymentError::InsufficientFunds) => {}
-            Err(PaymentError::ChangeUnavailable) => {
-                // This coin overshoots. Keep the smaller running total and try the next coin.
-                inputs.pop();
-                needs_change = true;
-            }
             Err(error) => return Err(PqTransparentWalletError::Payment(error).into()),
         }
     }
-    if best.is_none() && needs_change && try_combinations {
-        inputs.truncate(legacy_count);
-        best = exact_combinations(inputs, &candidates, quote)?;
-    }
-    let quote = best.ok_or(if needs_change {
+    let quote = best.ok_or(if missing_receiver {
         PqTransparentWalletError::ChangeKeyUnavailable
     } else {
         PqTransparentWalletError::InsufficientFunds
@@ -312,41 +296,4 @@ fn select_and_reserve<P: Parameters + Clone>(
         &[],
     )?;
     Ok((proposal, quote))
-}
-
-/// The largest-first pass covers individual receipts. If it cannot make an exact
-/// payment, try smaller groups first. Cap the search before excessive work inside
-/// the reservation transaction and distinguish that outcome from insufficient funds.
-fn exact_combinations(
-    inputs: &mut Vec<SelectedCoin>,
-    candidates: &[SelectedCoin],
-    quote: impl Fn(&[SelectedCoin]) -> Result<QuotedPayment, PaymentError>,
-) -> Result<Option<QuotedPayment>, SqliteClientError> {
-    let legacy_count = inputs.len();
-    let mut remaining = 4096;
-    for count in 2..=candidates.len() {
-        let mut positions: Vec<_> = (0..count).collect();
-        loop {
-            if remaining == 0 {
-                return Err(PqTransparentWalletError::SelectionLimit.into());
-            }
-            remaining -= 1;
-            inputs.truncate(legacy_count);
-            inputs.extend(positions.iter().map(|&index| candidates[index].clone()));
-            match quote(inputs) {
-                Ok(payment) => return Ok(Some(payment)),
-                Err(PaymentError::InsufficientFunds | PaymentError::ChangeUnavailable) => {}
-                Err(error) => return Err(PqTransparentWalletError::Payment(error).into()),
-            }
-            // Advance to the next combination of this length in lexicographic order.
-            let Some(i) = (0..count).rfind(|&i| positions[i] < candidates.len() - count + i) else {
-                break;
-            };
-            positions[i] += 1;
-            for j in i + 1..count {
-                positions[j] = positions[j - 1] + 1;
-            }
-        }
-    }
-    Ok(None)
 }

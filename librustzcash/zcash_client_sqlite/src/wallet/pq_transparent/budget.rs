@@ -212,7 +212,7 @@ pub(super) fn charge_signature<E>(
     let key = tx
         .query_row(
             "SELECT k.account_id, k.key_index, a.hd_account_index,
-                    p.scheme, p.profile, p.derivation_version, k.signatures_charged
+                    p.scheme, p.profile, k.signatures_charged
              FROM pq_transparent_keys k
              JOIN pq_transparent_key_pools p ON p.account_id = k.account_id
              JOIN accounts a ON a.id = k.account_id
@@ -225,14 +225,12 @@ pub(super) fn charge_signature<E>(
                     row.get::<_, u32>(2)?,
                     row.get::<_, u8>(3)?,
                     row.get::<_, u8>(4)?,
-                    row.get::<_, u8>(5)?,
-                    row.get::<_, u64>(6)?,
+                    row.get::<_, u64>(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((account_id, key_index, account, scheme, profile, derivation_version, charged)) = key
-    else {
+    let Some((account_id, key_index, account, scheme, profile, charged)) = key else {
         return Err(PqSigningError::UnknownKey);
     };
     let policy = PqKeyPolicy {
@@ -240,7 +238,6 @@ pub(super) fn charge_signature<E>(
             .ok_or_else(|| PqSigningError::Wallet(invalid("unknown PQ key scheme")))?,
         profile: PqProfile::from_code(profile)
             .ok_or_else(|| PqSigningError::Wallet(invalid("unknown PQ key profile")))?,
-        derivation_version,
     };
     let origin = PqKeyOrigin {
         network,

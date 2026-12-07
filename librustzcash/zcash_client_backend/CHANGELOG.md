@@ -13,7 +13,15 @@ and this library adheres to Rust's notion of
 - Receiver history takes a `PqTransparentReceiver` and reads it with `GetTaddressTransactions` on its single-receiver address, as legacy transparent discovery does. Servers need `pqTransparentSupport`.
 - Legacy payment destinations retain the network on which they were decoded.
 - Mixed Orchard and PQ transparent addresses select a receiver supported by the wallet backend build.
-- PQ transparent signing requests carry the derivation origins of wallet inputs and fresh change.
+- PQ transparent signing requests carry the derivation origins of wallet inputs and change.
+- `pq_transparent::payment::propose` pays the change of a payment that spends PQ
+  transparent coins back to the receiver of the spent key with the lowest key index, with
+  that key's origin, and refuses a caller-supplied change for such a payment with
+  `PaymentError::PqTransparentChangeRequired`. `pq_transparent::payment::spent_key_change`
+  names that receiver. `payment::Change::PqTransparent` is accepted only for a payment
+  that spends no PQ transparent coin, and its output carries the given key origin.
+  For legacy inputs paying a PQ transparent receiver, the builder checks that the
+  payment can afford the change output before reporting missing change information.
 
 ### Added
 - `pq_transparent::history::receiver_history_at` reads a receiver's history at a tip the

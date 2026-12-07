@@ -581,7 +581,10 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                  wire: &zcash_primitives::transaction::pq::pczt::KeyOrigin| {
                     assert_eq!(wire.seed_fingerprint(), &fingerprint.to_bytes());
                     assert_eq!(wire.profile(), policy.profile.code());
-                    assert_eq!(wire.derivation_version(), policy.derivation_version);
+                    assert_eq!(
+                        wire.derivation_version(),
+                        super::selection::SIGNING_REQUEST_DERIVATION_VERSION
+                    );
                     let index = PqKeyIndex::new(wire.key_index()).unwrap();
                     signer
                         .keygen_public(
@@ -1003,7 +1006,9 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let target = BlockHeight::from_u32(finalized + 1);
     let late =
         PqTransparentReceiver::from_provisioned_key(&network(), &extension[0], target).unwrap();
-    for expected in receivers.iter().skip(4).chain(std::iter::once(&late)) {
+    // Keys 0 and 1 were issued and key 1 was paid. Change went back to key 1, the key
+    // it spent from, so issuance continues at key 2.
+    for expected in receivers.iter().skip(2).chain(std::iter::once(&late)) {
         let issued = restored.issue_pq_transparent_receiver(account).unwrap();
         assert_eq!(issued, IssuedReceiver::Fresh(expected.address()));
     }

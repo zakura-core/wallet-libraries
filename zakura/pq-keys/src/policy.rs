@@ -9,9 +9,6 @@ pub const PQ_PUBLIC_KEY_BYTES: usize = zpq_blake2_160::PUBLIC_KEY_BYTES;
 /// Bytes in one PQ signature, without any sighash-type byte.
 pub const PQ_SIGNATURE_BYTES: usize = zpq_blake2_160::SIGNATURE_BYTES;
 
-/// The only derivation version this crate implements.
-pub const DERIVATION_VERSION_1: u8 = 1;
-
 /// Number of public keys watched ahead of the last settled payment for this key policy.
 pub const PQ_KEY_WINDOW: u32 = 10;
 
@@ -63,7 +60,7 @@ pub enum PqScheme {
 }
 
 impl PqScheme {
-    /// The byte that the key derivation binds for this scheme.
+    /// The scheme number: the first byte of the key derivation's tag.
     pub const fn code(self) -> u8 {
         match self {
             Self::Bonsai => 1,
@@ -90,8 +87,8 @@ pub enum PqProfile {
 }
 
 impl PqProfile {
-    /// The byte that the key derivation binds for this profile. It equals the Bonsai mode
-    /// byte.
+    /// The mode number: the second byte of the key derivation's tag. It equals the Bonsai
+    /// mode byte.
     pub const fn code(self) -> u8 {
         match self {
             Self::Regular => 0,
@@ -132,16 +129,6 @@ impl PqProfile {
     }
 }
 
-/// The byte that the key derivation binds for a network. Testnet and Regtest share
-/// ZIP 32 coin type 1, so the coin type alone does not separate them.
-pub(crate) const fn network_code(network: NetworkType) -> u8 {
-    match network {
-        NetworkType::Main => 0,
-        NetworkType::Test => 1,
-        NetworkType::Regtest => 2,
-    }
-}
-
 /// Everything besides the seed, network, account and index that selects a key. A wallet
 /// stores one policy per account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -150,17 +137,14 @@ pub struct PqKeyPolicy {
     pub scheme: PqScheme,
     /// The key profile. The first slice uses [`PqProfile::Regular`] only.
     pub profile: PqProfile,
-    /// The derivation version. [`DERIVATION_VERSION_1`] only.
-    pub derivation_version: u8,
 }
 
 impl PqKeyPolicy {
-    /// The first-slice policy: Bonsai, regular profile, derivation version 1.
+    /// The first-slice policy: Bonsai, regular profile.
     pub const fn first_slice() -> Self {
         Self {
             scheme: PqScheme::Bonsai,
             profile: PqProfile::Regular,
-            derivation_version: DERIVATION_VERSION_1,
         }
     }
 }

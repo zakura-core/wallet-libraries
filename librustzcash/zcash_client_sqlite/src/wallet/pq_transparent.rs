@@ -1148,8 +1148,8 @@ mod tests {
         };
         assert_eq!(balance.tip, replacement);
         assert_eq!(balance.spendable_value.into_u64(), 75);
-        // Both receipts are in an exhausted window. The larger one needs change;
-        // the smaller one alone pays this invoice and the exact single-input fee.
+        // Every key of the window has been issued, so no fresh key is left. A payment that
+        // needs change still goes through: its change goes back to the key it spends from.
         use zcash_client_backend::pq_transparent::payment::{Destination, PaymentAmount};
         use zcash_primitives::transaction::fees::zip317::FeeRule;
         use zcash_protocol::value::Zatoshis;
@@ -1161,8 +1161,8 @@ mod tests {
             )
             .unwrap();
         let account_id = wallet::get_account_ref(&db.conn, account).unwrap().0;
-        index_payment(&db.conn, account_id, 1, 4_000_000, 12.into(), false);
-        let exact = index_payment(&db.conn, account_id, 2, 2_000_000, 12.into(), false);
+        let largest = index_payment(&db.conn, account_id, 1, 4_000_000, 12.into(), false);
+        index_payment(&db.conn, account_id, 2, 2_000_000, 12.into(), false);
         let immature = index_payment(&db.conn, account_id, 3, 3_000_000, 12.into(), true);
         let list = db
             .spendable_pq_transparent_coins(
@@ -1181,8 +1181,9 @@ mod tests {
             network: network.network_type(),
             address: transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
         };
-        assert!(matches!(
-            db.propose_pq_transparent_spend(
+        let pool_before = load_pool(&db.conn, account_id, network.network_type()).unwrap();
+        let (reservation, quote) = db
+            .propose_pq_transparent_spend(
                 account,
                 &tip,
                 vec![],
@@ -1190,35 +1191,33 @@ mod tests {
                 PaymentAmount::Exact(Zatoshis::const_from_u64(3_000_000 - 53 * 5_000)),
                 crate::wallet::pq_transparent::one_confirmation(),
                 &FeeRule::standard(),
-            ),
-            Err(SqliteClientError::PqTransparent(
-                PqTransparentWalletError::ChangeKeyUnavailable
-            ))
-        ));
-        let (reservation, quote) = db
-            .propose_pq_transparent_spend(
-                account,
-                &tip,
-                vec![],
-                &Destination::Legacy {
-                    network: network.network_type(),
-                    address: transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
-                },
-                PaymentAmount::Exact(Zatoshis::const_from_u64(2_000_000 - 53 * 5_000)),
-                crate::wallet::pq_transparent::one_confirmation(),
-                &FeeRule::standard(),
             )
             .unwrap();
-        assert_eq!(quote.change_value, Zatoshis::ZERO);
-        let inputs = quote.pczt.pq_transparent().inputs();
-        assert_eq!(inputs.len(), 1);
-        assert_eq!(inputs[0].prevout_txid(), &exact);
+        assert!(quote.change_value.is_positive());
+        let section = quote.pczt.pq_transparent();
+        assert_eq!(section.inputs().len(), 1);
+        assert_eq!(section.inputs()[0].prevout_txid(), &largest);
+        let change = &section.outputs()[0];
+        assert_eq!(change.key_origin().map(|o| o.key_index()), Some(1));
+        let key_1: [u8; 32] = db
+            .conn
+            .query_row(
+                "SELECT commitment FROM pq_transparent_keys WHERE account_id=?1 AND key_index=1",
+                [account_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(change.txout().commitment(), &key_1);
+        assert_eq!(
+            load_pool(&db.conn, account_id, network.network_type()).unwrap(),
+            pool_before
+        );
         // A second request cannot hold the same outpoint. Cancelling releases it for selection.
         let target = active_target(&db.conn, &network).unwrap();
         let unreserved = |db: &WalletDb<rusqlite::Connection, _, _, _>| {
             wallet::transparent_reservations::output_is_unreserved(
                 &db.conn,
-                &transparent::bundle::OutPoint::new(*exact.as_ref(), 0),
+                &transparent::bundle::OutPoint::new(*largest.as_ref(), 0),
                 target,
             )
             .unwrap()
@@ -1230,34 +1229,6 @@ mod tests {
         );
         assert!(db.cancel_pq_transparent_payment(reservation).unwrap());
         assert!(unreserved(&db));
-        // The largest receipt now falls short, but adding either smaller receipt
-        // would overshoot. The two smaller ones together pay the exact invoice.
-        let other = index_payment(&db.conn, account_id, 4, 3_000_000, 12.into(), false);
-        let recipient = Destination::Legacy {
-            network: network.network_type(),
-            address: transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
-        };
-        let rule = FeeRule::standard();
-        let (_, pair) = db
-            .propose_pq_transparent_spend(
-                account,
-                &tip,
-                vec![],
-                &recipient,
-                PaymentAmount::Exact(Zatoshis::const_from_u64(5_000_000 - 106 * 5_000)),
-                crate::wallet::pq_transparent::one_confirmation(),
-                &rule,
-            )
-            .unwrap();
-        let picked: Vec<_> = pair
-            .pczt
-            .pq_transparent()
-            .inputs()
-            .iter()
-            .map(|i| *i.prevout_txid().as_ref())
-            .collect();
-        assert_eq!(picked, vec![*other.as_ref(), *exact.as_ref()]);
-        assert_eq!(pair.change_value, Zatoshis::ZERO);
 
         // PQ discovery reached block 12 before the local block scanner ran.
         let rewind = |height| ChainState::empty(BlockHeight::from_u32(height), BlockHash([0; 32]));
