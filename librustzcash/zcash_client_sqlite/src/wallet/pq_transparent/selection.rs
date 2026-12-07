@@ -29,8 +29,9 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
     /// transparent coins, at the supplied indexed tip. Legacy coins chosen by the wallet's
     /// transparent selector may also contribute. Any change goes back to the receiver of the
     /// spent PQ transparent key with the lowest key index. A payment of legacy coins alone
-    /// pays its change to the account's current external receiver instead, and adds a PQ
-    /// coin only when the legacy coins do not cover the amount.
+    /// uses an unpaid, unreserved receiver for change. For an exact payment to a PQ
+    /// transparent recipient, the wallet also tries adding a PQ transparent coin if
+    /// legacy funds fall short or no receiver is available for change.
     pub fn propose_pq_transparent_spend(
         &mut self,
         account: AccountUuid,
@@ -226,11 +227,7 @@ fn select_and_reserve<P: Parameters + Clone>(
     };
     // Quote the caller's legacy inputs first. A legacy-only payment to a legacy
     // recipient belongs to the ordinary selector unless a PQ transparent output is created.
-    // Legacy coins alone have no PQ transparent key of their own and change never goes to a
-    // legacy address, so their change goes to the account's current external receiver: the
-    // key the receive screen shows. This is preferred over adding a PQ coin, which would
-    // spend more coins and link a PQ key to the legacy ones; a PQ coin is added only when
-    // the legacy coins do not cover the amount.
+    // Prefer an available receiver over linking a PQ transparent coin to the legacy inputs.
     let mut needs_change = false;
     let mut best = if !inputs.is_empty() && matches!(recipient, Destination::PqTransparent(_)) {
         let origin = key_origin(conn, id)?;
