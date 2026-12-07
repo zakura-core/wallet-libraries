@@ -4,17 +4,23 @@
 //! A key's signing budget bounds the signatures that all copies of one public key make
 //! together ([`PqProfile::signing_budget`]). Each copy of a seed may make a fixed share of
 //! that budget with each key, [`PqProfile::copy_share`]: the budget divided by
-//! [`PQ_MAX_SIGNING_COPIES`](zakura_pq_keys::PQ_MAX_SIGNING_COPIES). The budget counts
-//! signatures, not which signatures, so the copies need no coordination. If at most
-//! `PQ_MAX_SIGNING_COPIES` copies of a seed ever sign, each key stays within its budget
-//! (decision WD-4 of the pre-deployment audit).
+//! [`PQ_SHARES_PER_BUDGET`](zakura_pq_keys::PQ_SHARES_PER_BUDGET). The budget counts
+//! signatures, not which signatures, so the copies need no coordination (decision WD-4 of
+//! the pre-deployment audit).
+//!
+//! The share does not limit how many copies a user may make. The wallet signs only
+//! payments that its user approved, so copies split the user's signatures between their
+//! counts and never add to them, and honest use stays far below one share. The share
+//! bounds a copy that malfunctions: each one adds at most one share to a key's total.
 //!
 //! This database is one copy. A wallet restored from its seed, imported again, or
 //! reinstalled without its database is a new copy, and it starts each key at zero. A
 //! database restored from a backup, or copied to a second device, is also a new copy. It
-//! starts at the backup's count, which only lowers what it may sign. The wallet cannot
-//! count the copies, so its users must keep a seed to at most `PQ_MAX_SIGNING_COPIES`
-//! signing copies over the seed's life.
+//! starts at the backup's count. A rollback that the wallet does not detect costs at most
+//! one share, and only if the copy then malfunctions. An honest user signs no more payments
+//! because a count is lower, and a payment signed again with an unchanged transaction gives
+//! the same bytes, because Bonsai signs deterministically. The wallet therefore does not
+//! try to detect rollbacks.
 //!
 //! Every signature counts, including a second signature of the same coin under a revised
 //! proposal, and a signature of a payment that the user approves only in part. A signature
@@ -202,8 +208,8 @@ pub(super) fn charge_signature<E>(
     };
     // Invariant: this copy never makes more signatures with a key than its share, and the
     // charge for a signature commits before the signer can compute it (BF-S06 and WD-4 in
-    // the pre-deployment audit). With at most PQ_MAX_SIGNING_COPIES copies, every key stays
-    // within its signing budget.
+    // the pre-deployment audit). Each malfunctioning copy then adds at most one share to a
+    // key's total.
     let share = share(policy.profile);
     if charged >= share {
         return Err(PqSigningError::ShareExhausted { charged, share });

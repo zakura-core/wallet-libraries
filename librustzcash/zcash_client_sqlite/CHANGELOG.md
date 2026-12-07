@@ -89,7 +89,7 @@ and this library adheres to Rust's notion of
   `zakura_pq_keys::PqSigner`. It first charges the input's key one signature in
   `pq_transparent_keys.signatures_charged` and commits the charge. The count belongs to
   this copy of the wallet. A copy may make `PqProfile::copy_share` signatures with each
-  key: the profile's signing budget divided by `zakura_pq_keys::PQ_MAX_SIGNING_COPIES`
+  key: the profile's signing budget divided by `zakura_pq_keys::PQ_SHARES_PER_BUDGET`
   (16). The request after that fails with `PqSigningError::ShareExhausted`, and the
   signer does not run. No path lowers the count, so revised, partially approved,
   cancelled, expired and unmined payments keep their charges. A wallet restored from its
