@@ -49,6 +49,8 @@ struct Index {
     /// The first height of each history read.
     history_starts: Vec<u64>,
     history_ends: Vec<BlockId>,
+    /// What `GetLightdInfo` reports.
+    info: LightdInfo,
 }
 
 #[derive(Clone)]
@@ -109,14 +111,10 @@ impl UnaryService<Empty> for Info {
     type Future = BoxFuture<Response<LightdInfo>, Status>;
 
     fn call(&mut self, _: Request<Empty>) -> Self::Future {
-        self.0.0.lock().unwrap().info_calls += 1;
-        Box::pin(async {
-            Ok(Response::new(LightdInfo {
-                chain_name: "regtest".into(),
-                pq_transparent_support: true,
-                ..Default::default()
-            }))
-        })
+        let mut index = self.0.0.lock().unwrap();
+        index.info_calls += 1;
+        let info = index.info.clone();
+        Box::pin(async { Ok(Response::new(info)) })
     }
 }
 
@@ -247,15 +245,38 @@ async fn wallet_and_index(
     db.provision_pq_transparent_keys(account, &mut signer, window.clone())
         .unwrap();
 
+    let (index, client) = serve(change, supported_regtest()).await;
+    (file, db, account, window, index, client)
+}
+
+/// What a regtest index server with PQ transparent support reports.
+fn supported_regtest() -> LightdInfo {
+    LightdInfo {
+        chain_name: "regtest".into(),
+        pq_transparent_support: true,
+        ..Default::default()
+    }
+}
+
+/// Starts an index server at block `TIP` that reports `info`, and connects to it. The
+/// server also serves a block at height 1 whose parent is not the regtest genesis block.
+async fn serve(
+    change: fn(usize) -> Option<BlockId>,
+    info: LightdInfo,
+) -> (
+    Arc<Mutex<Index>>,
+    CompactTxStreamerClient<tonic::transport::Channel>,
+) {
     let index = Arc::new(Mutex::new(Index {
         tip: block(TIP, 7),
         change,
-        chain: BTreeMap::from([(u64::from(TIP), 7)]),
+        chain: BTreeMap::from([(1, 3), (u64::from(TIP), 7)]),
         info_calls: 0,
         tip_calls: 0,
         range_starts: vec![],
         history_starts: vec![],
         history_ends: vec![],
+        info,
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -266,8 +287,7 @@ async fn wallet_and_index(
     let client = CompactTxStreamerClient::connect(format!("http://{addr}"))
         .await
         .unwrap();
-
-    (file, db, account, window, index, client)
+    (index, client)
 }
 
 #[tokio::test]
@@ -430,4 +450,113 @@ async fn discovery_reads_from_the_birthday_when_the_last_read_block_was_replaced
     assert_eq!(resumed, full);
     assert!(full.iter().all(|&start| start < u64::from(TIP)));
     assert_eq!(range_checks, 1);
+}
+
+/// Index servers that cannot report payments to PQ receivers on this wallet's chain.
+fn unsuitable_servers() -> [(&'static str, LightdInfo); 3] {
+    [
+        (
+            "no PQ transparent support",
+            LightdInfo {
+                pq_transparent_support: false,
+                ..supported_regtest()
+            },
+        ),
+        (
+            "another chain",
+            LightdInfo {
+                chain_name: "main".into(),
+                ..supported_regtest()
+            },
+        ),
+        (
+            "a testnet chain without the regtest genesis block",
+            LightdInfo {
+                chain_name: "test".into(),
+                ..supported_regtest()
+            },
+        ),
+    ]
+}
+
+// wallet-testing-55: zips#45 settlement-5 and PROP-042 (an explicit error, never an empty
+// history read as no payments). Discovery against an index server that cannot report PQ
+// payments on the wallet's chain, or with the ledger mode unset or private, fails closed
+// and sends no address-history request.
+#[tokio::test]
+async fn discovery_fails_closed_without_a_suitable_index() {
+    let (_file, mut db, account, _, _, _) = wallet_and_index(1, |_| None).await;
+    for (case, info) in unsuitable_servers() {
+        let (index, mut client) = serve(|_| None, info).await;
+        let refused = db
+            .sync_pq_transparent_account(
+                &mut client,
+                account,
+                crate::wallet::pq_transparent::one_confirmation(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{case}");
+        assert!(index.lock().unwrap().history_ends.is_empty(), "{case}");
+    }
+    for mode in [None, Some(TransparentLedgerMode::PrivateRequired)] {
+        let (index, mut client) = serve(|_| None, supported_regtest()).await;
+        db.transparent_ledger_mode = mode;
+        assert!(
+            db.sync_pq_transparent_account(
+                &mut client,
+                account,
+                crate::wallet::pq_transparent::one_confirmation(),
+            )
+            .await
+            .is_err(),
+            "{mode:?}"
+        );
+        assert!(index.lock().unwrap().history_ends.is_empty(), "{mode:?}");
+    }
+}
+
+// wallet-testing-54: zips#45 "Window" ("MUST NOT issue a PQ receiver while its server
+// cannot report payments to it") and settlement-5. After discovery finds that its index
+// server cannot report PQ payments, a new-seed account issues no receiver.
+#[tokio::test]
+async fn no_receiver_is_issued_while_the_index_cannot_report_payments() {
+    let network = network();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng())
+        .unwrap()
+        .with_transparent_ledger_mode(TransparentLedgerMode::Public);
+    WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let birthday =
+        AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+    let (account, _) = db
+        .create_account_from_new_seed("New", &seed, &birthday, None)
+        .unwrap();
+    db.update_chain_tip(TIP.into()).unwrap();
+    let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
+    let window = PqKeyIndex::ZERO..PqPoolState::new().discovery_end();
+    db.provision_pq_transparent_keys(account, &mut signer, window)
+        .unwrap();
+    for (case, info) in unsuitable_servers() {
+        let (_, mut client) = serve(|_| None, info).await;
+        assert!(
+            db.sync_pq_transparent_account(
+                &mut client,
+                account,
+                crate::wallet::pq_transparent::one_confirmation(),
+            )
+            .await
+            .is_err(),
+            "{case}"
+        );
+        let issued = db.issue_pq_transparent_receiver(account);
+        assert!(
+            !matches!(
+                issued,
+                Ok(IssuedReceiver::Fresh(_) | IssuedReceiver::Reused(_))
+            ),
+            "{case}: the wallet issued a receiver: {issued:?}"
+        );
+    }
 }
