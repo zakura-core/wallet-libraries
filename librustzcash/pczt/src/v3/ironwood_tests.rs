@@ -272,8 +272,9 @@ fn sign_pq(request: &mut Pczt, funding: &[Transaction]) {
         .unwrap();
 }
 
-/// Recompute the digests from the final transaction independently of the request.
-fn assert_ironwood_verifies(tx: &Transaction) {
+/// Recompute the digests from the final transaction and the coins it spends in
+/// `funding`, independently of the request.
+fn assert_ironwood_verifies(tx: &Transaction, funding: &Transaction) {
     struct Verified;
     impl Authorization for Verified {
         type TransparentAuth = transparent::bundle::EffectsOnly;
@@ -290,8 +291,11 @@ fn assert_ironwood_verifies(tx: &Transaction) {
         |bundle| bundle,
         |pq| pq.map(|parts| parts.map_script_sigs(|_| ())),
     );
+    // The payments spend the funding transaction's first PQ coins, in order.
+    let spent = tx.pq_parts().map_or(0, |pq| pq.inputs().len());
+    let coins = &funding.pq_parts().unwrap().outputs()[..spent];
     let bundle = tx.ironwood_bundle().unwrap();
-    let digests = V7SignatureHashes::new(&effects)
+    let digests = V7SignatureHashes::new(&effects, coins)
         .unwrap()
         .shielded_sighashes(ShieldedBundleType::Ironwood)
         .unwrap();
@@ -334,7 +338,7 @@ fn round_trip(shape: Shape) -> Transaction {
     assert_eq!(request.fee().unwrap(), quoted);
     let tx = request.extract(&funding).unwrap();
 
-    assert_ironwood_verifies(&tx);
+    assert_ironwood_verifies(&tx, &funding[0]);
     if shape.ironwood_output {
         let ivk = FullViewingKey::from(&SpendingKey::from_bytes([0; 32]).unwrap())
             .to_ivk(Scope::External);
@@ -376,7 +380,7 @@ fn a_saved_quote_combines_with_its_signed_reply() {
             .finalize()
             .unwrap();
         let tx = request.extract(&funding).unwrap();
-        assert_ironwood_verifies(&tx);
+        assert_ironwood_verifies(&tx, &funding[0]);
     }
 }
 
@@ -435,7 +439,7 @@ fn split_signers_combine_their_halves() {
         .unwrap();
     let combined = combined.finalize().unwrap();
     let tx = combined.extract(&funding).unwrap();
-    assert_ironwood_verifies(&tx);
+    assert_ironwood_verifies(&tx, &funding[0]);
 
     // A half with the same post-quantum part but a different Ironwood output, or that
     // moves a different amount through Ironwood, does not combine.
@@ -663,7 +667,7 @@ fn applies_an_external_signature_only_over_its_own_digest() {
         .unwrap();
     let request = request.finalize().unwrap();
     let tx = request.extract(&funding).unwrap();
-    assert_ironwood_verifies(&tx);
+    assert_ironwood_verifies(&tx, &funding[0]);
 }
 
 #[test]
