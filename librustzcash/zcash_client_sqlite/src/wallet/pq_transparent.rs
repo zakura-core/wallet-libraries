@@ -504,6 +504,7 @@ mod tests {
     mod fixture;
     mod key_provisioning;
     mod legacy_reservations;
+    mod payments;
     mod signing_route;
 
     use super::*;
