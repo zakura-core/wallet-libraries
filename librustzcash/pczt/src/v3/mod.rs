@@ -60,6 +60,9 @@ pub enum Error {
     InvalidIronwood,
     /// The request has no Ironwood action at the given position.
     InvalidIndex,
+    /// A PQ transparent input or output names a key origin whose account or key index is not
+    /// below 2^31.
+    InvalidKeyOrigin,
 }
 
 /// Failure preparing the proposal or signing PQ transparent inputs with Bonsai.
@@ -274,6 +277,16 @@ impl Pczt {
             if !outpoints.insert((*input.prevout_txid().as_ref(), input.prevout_index())) {
                 return Err(Error::DuplicateInput);
             }
+        }
+        // ZIP 32 hardens the account and the key index, so each is below 2^31. A signer
+        // would otherwise receive an origin that it cannot derive a key for.
+        let inputs = self.pq.inputs().iter().map(|input| input.key_origin());
+        let origins = inputs.chain(self.pq.outputs().iter().map(|output| output.key_origin()));
+        if origins
+            .flatten()
+            .any(|origin| origin.account() >= 1 << 31 || origin.key_index() >= 1 << 31)
+        {
+            return Err(Error::InvalidKeyOrigin);
         }
         if outpoints.is_empty() && !shielded {
             return Err(Error::InvalidAmounts);

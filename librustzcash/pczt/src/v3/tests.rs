@@ -10,6 +10,7 @@ use zcash_primitives::transaction::{
     Authorized, Transaction, TransactionData,
     builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317,
+    v7,
 };
 use zcash_protocol::{consensus::Network, local_consensus::LocalNetwork};
 
@@ -370,4 +371,75 @@ fn expiry_height_respects_the_non_coinbase_limit() {
         Pczt::from_parts(parts, 12.into()),
         Err(Error::InvalidExpiryHeight)
     ));
+}
+
+/// A payment from one PQ coin to one PQ output.
+fn pq_payment() -> PcztParts<LocalNetwork> {
+    let key = bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &[2; bonsai::SEED_BYTES]);
+    let lock = single_key::commitment(ParameterSet::Bonsai, &key.public_key()).unwrap();
+    let coin = v7::PqTxOut::new(
+        Zatoshis::const_from_u64(1_000_000),
+        ParameterSet::Bonsai,
+        lock,
+    );
+    let payment = |output_value| {
+        let mut builder = builder();
+        builder
+            .add_transparent_pq_input_external::<Infallible>(
+                &key.public_key(),
+                OutPoint::new([4; 32], 0),
+                coin,
+            )
+            .unwrap();
+        builder
+            .add_transparent_pq_output::<Infallible>(ParameterSet::Bonsai, &[3; 32], output_value)
+            .unwrap();
+        builder
+    };
+    let rule = zip317::FeeRule::standard();
+    let fee = payment(Zatoshis::const_from_u64(1)).get_fee(&rule).unwrap();
+    payment((coin.value() - fee).unwrap())
+        .build_for_pczt(ChaCha20Rng::seed_from_u64(3), &rule)
+        .unwrap()
+        .pczt_parts
+}
+
+/// ZIP 32 hardens the account and the key index, so a key origin names each below 2^31.
+/// A request that names a larger one is refused, whether a wallet builds it in memory or
+/// parses it.
+#[test]
+fn a_key_origin_beyond_the_hardened_range_is_refused() {
+    const HARDENED: u32 = 1 << 31;
+    let origin = |account, key_index| section::KeyOrigin::new([5; 32], account, key_index, 0, 1);
+    let with_origin = |input: bool, origin: section::KeyOrigin| {
+        let mut parts = pq_payment();
+        let section = parts.pq_transparent.as_mut().unwrap();
+        if input {
+            section.inputs_mut()[0].set_key_origin(origin);
+        } else {
+            section.outputs_mut()[0].set_key_origin(origin);
+        }
+        Pczt::from_parts(parts, 12.into())
+    };
+    for input in [true, false] {
+        let request = with_origin(input, origin(HARDENED - 1, HARDENED - 1)).unwrap();
+        Pczt::parse(&request.serialize(), &network(), 12.into()).unwrap();
+        for (account, key_index) in [(HARDENED, 0), (0, HARDENED), (u32::MAX, u32::MAX)] {
+            assert!(matches!(
+                with_origin(input, origin(account, key_index)),
+                Err(Error::InvalidKeyOrigin)
+            ));
+            // A request whose origin changed after it was checked fails to parse.
+            let mut request = with_origin(input, origin(0, 0)).unwrap();
+            if input {
+                request.pq.inputs_mut()[0].set_key_origin(origin(account, key_index));
+            } else {
+                request.pq.outputs_mut()[0].set_key_origin(origin(account, key_index));
+            }
+            assert!(matches!(
+                Pczt::parse(&request.serialize(), &network(), 12.into()),
+                Err(Error::InvalidKeyOrigin)
+            ));
+        }
+    }
 }
