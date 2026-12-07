@@ -288,6 +288,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     network: self.params.network_type(),
                     account: hd,
                     policy,
+                    scope: zakura_pq_keys::PqKeyScope::External,
                     index,
                 },
             };

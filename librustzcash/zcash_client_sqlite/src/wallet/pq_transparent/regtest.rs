@@ -585,6 +585,11 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                         wire.derivation_version(),
                         super::selection::SIGNING_REQUEST_DERIVATION_VERSION
                     );
+                    // The signer derives external keys only, so it signs for no other scope.
+                    assert_eq!(
+                        zakura_pq_keys::PqKeyScope::from_code(wire.scope()),
+                        Some(zakura_pq_keys::PqKeyScope::External)
+                    );
                     let index = PqKeyIndex::new(wire.key_index()).unwrap();
                     signer
                         .keygen_public(

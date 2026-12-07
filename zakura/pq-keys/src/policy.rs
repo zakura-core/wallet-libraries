@@ -12,6 +12,38 @@ pub const PQ_SIGNATURE_BYTES: usize = zpq_blake2_160::SIGNATURE_BYTES;
 /// Number of public keys watched ahead of the last settled payment for this key policy.
 pub const PQ_KEY_WINDOW: u32 = 10;
 
+/// The scope of a key: the hardened level of the derivation path between the account and
+/// the key index.
+///
+/// Only the external scope is defined. Its keys are the ones whose receivers the wallet
+/// gives out, and the wallet's own change is paid to them too. The level is in the path so
+/// that a later scope, such as one for change, gets keys of its own without changing any
+/// external key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PqKeyScope {
+    /// Keys whose receivers the wallet gives out.
+    External,
+}
+
+impl PqKeyScope {
+    /// The number that the key derivation uses as the hardened scope level, and that a
+    /// signing request carries: 0 for external.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::External => 0,
+        }
+    }
+
+    /// Parses a scope number, as carried by a signing request. Every value other than 0 is
+    /// refused.
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::External),
+            _ => None,
+        }
+    }
+}
+
 /// The hash-based signature scheme of a PQ key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -74,8 +106,8 @@ impl PqProfile {
     }
 }
 
-/// Everything besides the seed, network, account and index that selects a key. A wallet
-/// stores one policy per account.
+/// Everything besides the seed, network, account, scope and index that selects a key. A
+/// wallet stores one policy per account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PqKeyPolicy {
     /// The signature scheme. Bonsai only.
@@ -94,7 +126,7 @@ impl PqKeyPolicy {
     }
 }
 
-/// The index of a PQ key within one account and policy. Each account has its own
+/// The index of a PQ key within one account, policy and scope. Each account has its own
 /// sequence, independent of the unified-address diversifier index. Values are below 2^31
 /// because ZIP 32 derives them as hardened children.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -166,7 +198,9 @@ pub struct PqKeyOrigin {
     pub account: AccountId,
     /// The account's key policy.
     pub policy: PqKeyPolicy,
-    /// The key's index in the account's sequence.
+    /// The key's scope. Only the external scope is defined.
+    pub scope: PqKeyScope,
+    /// The key's index in the sequence of its account and scope.
     pub index: PqKeyIndex,
 }
 
@@ -195,6 +229,15 @@ mod tests {
             assert_eq!(profile.bonsai_mode() as u8, profile.code());
         }
         assert_eq!(PqProfile::from_code(2), None);
+    }
+
+    #[test]
+    fn only_the_external_scope_is_accepted() {
+        assert_eq!(PqKeyScope::External.code(), 0);
+        assert_eq!(PqKeyScope::from_code(0), Some(PqKeyScope::External));
+        for code in 1..=u8::MAX {
+            assert_eq!(PqKeyScope::from_code(code), None);
+        }
     }
 
     #[test]

@@ -14,6 +14,7 @@ and this library adheres to Rust's notion of
 - Legacy payment destinations retain the network on which they were decoded.
 - Mixed Orchard and PQ transparent addresses select a receiver supported by the wallet backend build.
 - PQ transparent signing requests carry the derivation origins of wallet inputs and change.
+  An origin names the scope of its key, which is 0, the only scope defined.
 - `pq_transparent::payment::propose` pays the change of a payment that spends PQ
   transparent coins back to the receiver of the spent key with the lowest key index, with
   that key's origin, and refuses a caller-supplied change for such a payment with

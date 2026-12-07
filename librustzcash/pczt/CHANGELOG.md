@@ -13,6 +13,8 @@ and this library adheres to Rust's notion of
   inputs and outputs, bound to the configured network when signing. Its
   roles create, sign, combine and extract such a transaction, preserving scripts already finalized by a device. The
   format requires zero transaction locktime and may change without notice.
+  A PQ transparent key origin carries the scope of its key between the account and the key
+  index, so requests written before the scope level no longer parse.
   Default builds include v3 with Halo2. Serialization-only consumers can disable
   default features. To use v3 with Sensei, disable defaults, enable `v3`, and
   select `backend-sensei` on the application's Common dependency.

@@ -44,6 +44,9 @@ struct Output {
 struct KeyOrigin {
     seed_fingerprint: [u8; 32],
     account: u32,
+    /// The hardened path level between the account and the key index. 0, for a key the
+    /// wallet gives out, is the only scope defined.
+    scope: u8,
     key_index: u32,
     profile: u8,
     derivation_version: u8,
@@ -54,6 +57,7 @@ impl From<&pczt::KeyOrigin> for KeyOrigin {
         Self {
             seed_fingerprint: *origin.seed_fingerprint(),
             account: origin.account(),
+            scope: origin.scope(),
             key_index: origin.key_index(),
             profile: origin.profile(),
             derivation_version: origin.derivation_version(),
@@ -66,6 +70,7 @@ impl From<KeyOrigin> for pczt::KeyOrigin {
         Self::new(
             origin.seed_fingerprint,
             origin.account,
+            origin.scope,
             origin.key_index,
             origin.profile,
             origin.derivation_version,
