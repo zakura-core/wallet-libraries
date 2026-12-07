@@ -369,10 +369,10 @@ for PQ addresses.
 
 | Topic | Specification | Code today | What has to happen |
 | --- | --- | --- | --- |
-| Derivation context | `Zcash PQ transparent keys` and an assigned ZIP number (zcash/zips#1521; earlier zips#27) | The same context string, still provisional, and placeholder number `0xFFFF` | Switch once the number is assigned. Every key changes, so prototype receivers are lost unless restored with the old parameters. |
+| Derivation context | `Zcash PQ transparent keys` and an assigned ZIP number (zcash/zips#1521; earlier zips#27) | The same context string, still provisional, and placeholder number `0xFFFE` | Switch once the number is assigned. Every key changes, so prototype receivers are lost unless restored with the old parameters. |
 | Viewing key list | Defined (zcash/zips#1518) | Not built: Common keeps PQ receivers out of viewing keys while Common 794 is parked, and the wallet has no export | Build the export described above once Common parses the item. |
 | Derivation version | None: the tag is `[scheme, mode]` (zcash/zips#1521) | The derivation has none. Common's signing-request key origin still carries a `derivation_version` field, always 1, and `pq_transparent_key_pools.derivation_version` stores 1 (that migration shipped in zakura-client-sqlite 0.2.0-alpha.1) | Drop the field from Common's key origin once the scope change (Common PR 850) lands, and decide whether to drop the column in place or with a new migration. |
-| Bonsai version | 0.3.0 (`zpq-blake2-160`) | The software wallet uses BLAKE2. The Keystone prototype used SHA-2. | Update the firmware before comparing recovery vectors. The same seed produces different keys and receivers under SHA-2 and BLAKE2. |
+| Bonsai version | 0.4.0-rc.1 (`zpq-blake2-160`) | Each revision needs its own public seed. The previous prototype used Bonsai 0.3.0 and ZIP number `0xFFFF`. | Use the previous implementation and path to restore old keys or verify old signatures. Match firmware to the new recovery vectors before issuing receivers. |
 
 See [the software wallet follow-up plan](pq-transparent-software-wallet-followups.md)
 for remaining work on shielding and unshielding.
