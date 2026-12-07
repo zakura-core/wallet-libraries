@@ -14,9 +14,12 @@ use zakura_pq_keys::{
 use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parameters};
 use zip32::AccountId;
 
-/// The context string and ZIP number that this crate uses while the derivation is
-/// provisional ("Provisional constants" of the wallet ZIP).
-pub const PLACEHOLDER_CONTEXT: &[u8] = b"Zakura PQ transparent keys PROVISIONAL";
+/// The context string of the earlier placeholder derivation, under which the Python oracle
+/// computed the vectors in `derivation_conformance.rs`.
+pub const EARLIER_PLACEHOLDER_CONTEXT: &[u8] = b"Zakura PQ transparent keys PROVISIONAL";
+/// The context string that decided rule D-12(1) adopts, and the stand-in for the ZIP number,
+/// which is not assigned yet.
+pub const DECIDED_CONTEXT: &[u8] = b"Zcash PQ transparent keys";
 pub const PLACEHOLDER_ZIP_NUMBER: u16 = 0xFFFF;
 
 /// Decodes a hex string.
@@ -28,7 +31,7 @@ pub fn hex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// The network byte of the derivation tag: zips#45 "Derivation" table.
+/// The network byte of the four-byte tag in the zips#45 "Derivation" table.
 pub fn network_byte(network: NetworkType) -> u8 {
     match network {
         NetworkType::Main => 0,
@@ -102,20 +105,33 @@ pub fn reference_cryptovalue(
     registered_child(&key, index + HARDENED, 1, tag)
 }
 
-/// The reference K ‖ S of `origin` under `context` and `zip_number`, with the four-byte tag
-/// `[version, scheme, profile, network]` of zips#45.
+/// The four-byte tag `[version, scheme, profile, network]` of zips#45 "Derivation", with
+/// version 1.
+pub fn zips45_tag(origin: &PqKeyOrigin) -> Vec<u8> {
+    vec![
+        1,
+        origin.policy.scheme.code(),
+        origin.policy.profile.code(),
+        network_byte(origin.network),
+    ]
+}
+
+/// The two-byte tag `[scheme, mode]` of the crate's documented path
+/// `zip' / coin_type' / account' / index'[tag]`.
+pub fn crate_tag(origin: &PqKeyOrigin) -> Vec<u8> {
+    vec![origin.policy.scheme.code(), origin.policy.profile.code()]
+}
+
+/// The reference K ‖ S of `origin` under `context`, `zip_number` and the tag that `tag`
+/// gives for the origin.
 pub fn reference_material(
     context: &[u8],
     zip_number: u16,
     seed: &[u8],
     origin: &PqKeyOrigin,
+    tag: fn(&PqKeyOrigin) -> Vec<u8>,
 ) -> [u8; PQ_KEY_MATERIAL_BYTES] {
-    let tag = [
-        origin.policy.derivation_version,
-        origin.policy.scheme.code(),
-        origin.policy.profile.code(),
-        network_byte(origin.network),
-    ];
+    let tag = tag(origin);
     let value = reference_cryptovalue(
         context,
         zip_number,

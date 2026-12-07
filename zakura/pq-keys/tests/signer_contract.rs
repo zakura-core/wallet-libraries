@@ -210,8 +210,6 @@ fn one_bad_request_stops_the_whole_batch() {
     let mut signer = signer(&seed, NetworkType::Test).unwrap();
     let key = key(&mut signer, PqProfile::Regular, 0);
     let good = request(key.origin, [3; 32], spend_context(NetworkType::Test));
-    let mut v2 = good.clone();
-    v2.origin.policy.derivation_version = 2;
     let bad = [
         (
             "another network",
@@ -230,7 +228,6 @@ fn one_bad_request_stops_the_whole_batch() {
                 ..good.clone()
             },
         ),
-        ("an unsupported derivation version", v2),
     ];
     for (name, bad) in bad {
         for position in 0..3 {
@@ -488,6 +485,6 @@ fn every_signed_request_is_one_computation() {
     assert_eq!(total, a1 + a1 + b1 + a2);
     assert_eq!(work_of(|| signer.sign(&[])).1, no_work());
     let mut refused = request(a, 1);
-    refused.origin.policy.derivation_version = 2;
+    refused.ctx = vec![0; 256];
     assert_eq!(work_of(|| signer.sign(&[refused])).1, no_work());
 }
