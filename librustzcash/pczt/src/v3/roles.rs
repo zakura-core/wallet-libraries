@@ -289,8 +289,8 @@ impl Pczt {
     ) -> Result<(), LegacySigningError<E>> {
         let proposal = LegacySigningError::Proposal;
         let effects = self.effects().map_err(proposal)?;
-        let hashes =
-            V7SignatureHashes::new(&effects).map_err(|_| proposal(Error::EffectsMismatch))?;
+        let hashes = V7SignatureHashes::new(&effects, &self.pq.coins())
+            .map_err(|_| proposal(Error::EffectsMismatch))?;
         for (index, pubkey) in inputs {
             let input = self
                 .legacy
@@ -333,10 +333,9 @@ impl Pczt {
 
     /// Like [`Pczt::sign_bonsai`], for a signer that doesn't hold the funding transactions,
     /// such as a hardware wallet. It doesn't need them: every digest commits to the amount
-    /// and script of each legacy input's coin, and a Bonsai signature's digest also commits
-    /// to every coin the PQ transparent inputs spend, so a signature over a misstated coin
-    /// doesn't verify against the real one. [`Pczt::extract`] checks the funding
-    /// transactions.
+    /// and script of each legacy input's coin and to every coin the PQ transparent inputs
+    /// spend, so a signature over a misstated coin doesn't verify against the real one.
+    /// [`Pczt::extract`] checks the funding transactions.
     pub fn sign_bonsai_without_funding<E>(
         &mut self,
         sign: impl FnMut(&PqSigningRequest) -> Result<Option<Vec<u8>>, E>,

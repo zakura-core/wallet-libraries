@@ -32,8 +32,8 @@ already signs. Ledger follows.
   through `Pczt::sign_legacy_external`. It reads the request with `Pczt::parse_on_device`,
   which takes the network from the request and needs no mining height, and it doesn't
   need the funding transactions. Every v7 signature commits to the amount and script of
-  each legacy coin spent, and a Bonsai signature to every PQ transparent coin spent, as
-  ZIP 244 does for v5, so a misstated coin only yields a signature that doesn't verify.
+  each legacy coin spent and to every PQ transparent coin spent, as ZIP 244 does for v5,
+  so a misstated coin only yields a signature that doesn't verify.
 
 ## What the Ledger work has to solve
 
