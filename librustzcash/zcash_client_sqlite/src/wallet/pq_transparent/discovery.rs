@@ -1,6 +1,12 @@
 //! Resume indexed account discovery at the first public key without a matching tip.
 use super::*;
-use std::{collections::HashMap, ops::Range};
+use std::{
+    collections::HashMap,
+    future::{Future, poll_fn},
+    ops::Range,
+    pin::Pin,
+    task::Poll,
+};
 use tonic::{Status, transport::Channel};
 use transparent::bundle::OutPoint;
 use zakura_pq_keys::PqKeyOrigin;
@@ -8,7 +14,9 @@ use zcash_client_backend::data_api::{
     transparent_ledger::TransparentLedgerMode, wallet::ConfirmationsPolicy,
 };
 use zcash_client_backend::{
-    pq_transparent::history::{IndexedHistory, index_chain_links, receiver_history_at},
+    pq_transparent::history::{
+        IndexedHistory, index_chain_links, indexed_block_matches, receiver_history_at_unchecked,
+    },
     proto::service::{BlockId, ChainSpec, compact_tx_streamer_client::CompactTxStreamerClient},
 };
 use zcash_protocol::value::Zatoshis;
@@ -251,22 +259,33 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         // Keys last read at the same block share one check that `tip` descends from it.
         let mut on_chain = HashMap::<(u64, Vec<u8>), bool>::new();
         loop {
-            let conn = self.conn.borrow_mut();
-            #[allow(clippy::type_complexity)]
-            let key: Option<(u32, [u8; 40], Option<u32>, Option<u64>, Option<Vec<u8>>)> = conn
-                .query_row(
-                    "SELECT key_index,public_key,scanned_start,scanned_height,scanned_hash
-                     FROM pq_transparent_keys WHERE account_id=?1
-                     AND (scanned_hash IS NOT ?2 OR scanned_height IS NOT ?3 OR scanned_start IS NOT ?4)
-                     ORDER BY key_index LIMIT 1",
-                    params![id, &tip.hash, tip.height, u32::from(scan.start)],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .optional()
-                .map_err(db_error)?;
+            let keys: Vec<(u32, [u8; 40], Option<u32>, Option<u64>, Option<Vec<u8>>)> = {
+                let conn = self.conn.borrow_mut();
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT key_index,public_key,scanned_start,scanned_height,scanned_hash
+                         FROM pq_transparent_keys WHERE account_id=?1
+                         AND (scanned_hash IS NOT ?2 OR scanned_height IS NOT ?3 OR scanned_start IS NOT ?4)
+                         ORDER BY key_index LIMIT ?5",
+                    )
+                    .map_err(db_error)?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            id,
+                            &tip.hash,
+                            tip.height,
+                            u32::from(scan.start),
+                            DISCOVERY_BATCH_SIZE as i64
+                        ],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .map_err(db_error)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(db_error)?
+            };
             // Every key was read at `tip`, so the result stands for `tip` even if the chain has
             // moved on since. Payments check the indexed tip again before broadcast.
-            let Some((idx, public_key, scanned_start, scanned_height, scanned_hash)) = key else {
+            if keys.is_empty() {
                 return self
                     .transactionally(|db| {
                         let conn = db.conn.0;
@@ -279,84 +298,166 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                         )
                     })
                     .map_err(wallet_error);
-            };
-            let index = PqKeyIndex::try_from(idx)
-                .map_err(|_| Status::data_loss("invalid stored key index"))?;
-            let key = PqPublicKeyRecord {
-                public_key,
-                origin: PqKeyOrigin {
-                    network: self.params.network_type(),
-                    account: hd,
-                    policy,
+            }
+            struct BatchItem {
+                idx: u32,
+                index: PqKeyIndex,
+                receiver: PqTransparentReceiver,
+                start: BlockHeight,
+                checkpoint: (Option<u32>, Option<u64>, Option<Vec<u8>>),
+                resumed: bool,
+            }
+            let mut batch = Vec::with_capacity(keys.len());
+            for (idx, public_key, scanned_start, scanned_height, scanned_hash) in keys {
+                let index = PqKeyIndex::try_from(idx)
+                    .map_err(|_| Status::data_loss("invalid stored key index"))?;
+                let key = PqPublicKeyRecord {
+                    public_key,
+                    origin: PqKeyOrigin {
+                        network: self.params.network_type(),
+                        account: hd,
+                        policy,
+                        index,
+                    },
+                };
+                let receiver =
+                    PqTransparentReceiver::from_provisioned_key(&self.params, &key, target)
+                        .map_err(|_| Status::data_loss("invalid provisioned key"))?;
+                // A key read at an ancestor of `tip` missed only the blocks after it. Further back
+                // than `RESUME_LIMIT`, reading the linking blocks costs more than it saves.
+                let checkpoint = (scanned_start, scanned_height, scanned_hash.clone());
+                let resume_after = match (scanned_start, scanned_height, scanned_hash) {
+                    (Some(start), Some(height), Some(hash))
+                        if start == u32::from(scan.start)
+                            && height < tip.height
+                            && tip.height - height <= RESUME_LIMIT =>
+                    {
+                        let last = (height, hash);
+                        let links = match on_chain.get(&last) {
+                            Some(links) => *links,
+                            None => {
+                                let block = BlockId {
+                                    height: last.0,
+                                    hash: last.1.clone(),
+                                };
+                                let links = index_chain_links(client, &block, &tip).await?;
+                                on_chain.insert(last, links);
+                                links
+                            }
+                        };
+                        links.then_some(height)
+                    }
+                    _ => None,
+                };
+                let start = match resume_after {
+                    // `height` is below `tip`, whose successor `target` is a block height. A read
+                    // that ended before the birthday resumes at the birthday, as a full read starts.
+                    Some(height) => u32::try_from(height + 1)
+                        .map(|next| BlockHeight::from_u32(next).max(scan.start))
+                        .map_err(|_| Status::data_loss("invalid key checkpoint"))?,
+                    None => scan.start,
+                };
+                batch.push(BatchItem {
+                    idx,
                     index,
-                },
-            };
-            let receiver = PqTransparentReceiver::from_provisioned_key(&self.params, &key, target)
-                .map_err(|_| Status::data_loss("invalid provisioned key"))?;
-            // A key read at an ancestor of `tip` missed only the blocks after it. Further back
-            // than `RESUME_LIMIT`, reading the linking blocks costs more than it saves.
-            let checkpoint = (scanned_start, scanned_height, scanned_hash.clone());
-            let resume_after = match (scanned_start, scanned_height, scanned_hash) {
-                (Some(start), Some(height), Some(hash))
-                    if start == u32::from(scan.start)
-                        && height < tip.height
-                        && tip.height - height <= RESUME_LIMIT =>
-                {
-                    let last = (height, hash);
-                    let links = match on_chain.get(&last) {
-                        Some(links) => *links,
-                        None => {
-                            let block = BlockId {
-                                height: last.0,
-                                hash: last.1.clone(),
-                            };
-                            let links = index_chain_links(client, &block, &tip).await?;
-                            on_chain.insert(last, links);
-                            links
+                    receiver,
+                    start,
+                    checkpoint,
+                    resumed: resume_after.is_some(),
+                });
+            }
+            // Check dispatch authorization immediately before pipelining the batch over HTTP/2.
+            check_public_dispatch(self.conn.borrow(), generation).map_err(dispatch_status)?;
+            let params_ref = &self.params;
+            let histories = try_join_all(batch.iter().map(|item| {
+                let mut key_client = client.clone();
+                let tip = tip.clone();
+                async move {
+                    receiver_history_at_unchecked(
+                        params_ref,
+                        &mut key_client,
+                        &item.receiver,
+                        item.start,
+                        tip,
+                        || Ok(()),
+                    )
+                    .await
+                }
+            }))
+            .await?;
+            if !indexed_block_matches(client, &tip).await? {
+                return Err(Status::aborted(
+                    "chain changed during receiver history read",
+                ));
+            }
+            self.transactionally(|db| -> Result<_, SqliteClientError> {
+                let conn = db.conn.0;
+                scan.verify(conn, db.params, id, &tip)?;
+                let mut pool = load_pool(conn, id, db.params.network_type())?;
+                for (item, history) in batch.iter().zip(histories.iter()) {
+                    // Another handle may have stored this key since it was selected. Its read
+                    // stands, and the loop selects the key again if it still needs one.
+                    let current: (Option<u32>, Option<u64>, Option<Vec<u8>>) = conn.query_row(
+                        "SELECT scanned_start,scanned_height,scanned_hash FROM pq_transparent_keys
+                         WHERE account_id=?1 AND key_index=?2",
+                        params![id, item.idx],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?;
+                    if current != item.checkpoint {
+                        continue;
+                    }
+                    for height in store_key_history(conn, id, item.idx, history, item.resumed)? {
+                        pool.record_received(item.index);
+                        if super::receipt_is_final(tip.height, height) {
+                            pool.record_settled(item.index);
                         }
-                    };
-                    links.then_some(height)
+                    }
+                    conn.execute(
+                        "UPDATE pq_transparent_keys SET scanned_hash=?3,scanned_height=?4,scanned_start=?5 WHERE account_id=?1 AND key_index=?2",
+                        params![id, item.idx, &tip.hash, tip.height, u32::from(scan.start)],
+                    )?;
                 }
-                _ => None,
-            };
-            let start = match resume_after {
-                // `height` is below `tip`, whose successor `target` is a block height. A read
-                // that ended before the birthday resumes at the birthday, as a full read starts.
-                Some(height) => u32::try_from(height + 1)
-                    .map(|next| BlockHeight::from_u32(next).max(scan.start))
-                    .map_err(|_| Status::data_loss("invalid key checkpoint"))?,
-                None => scan.start,
-            };
-            let history =
-                receiver_history_at(&self.params, client, &receiver, start, tip.clone(), || {
-                    check_public_dispatch(self.conn.borrow(), generation).map_err(dispatch_status)
-                })
-                .await?;
-            self.transactionally(|db| -> Result<_,SqliteClientError> {
-                let conn=db.conn.0;
-                scan.verify(conn,db.params,id,&tip)?;
-                // Another handle may have stored this key since it was selected. Its read
-                // stands, and the loop selects the key again if it still needs one.
-                let current: (Option<u32>, Option<u64>, Option<Vec<u8>>) = conn.query_row(
-                    "SELECT scanned_start,scanned_height,scanned_hash FROM pq_transparent_keys
-                     WHERE account_id=?1 AND key_index=?2",
-                    params![id, idx],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )?;
-                if current != checkpoint {
-                    return Ok(());
-                }
-                let mut pool = load_pool(conn,id,db.params.network_type())?;
-                for height in store_key_history(conn, id, idx, &history, resume_after.is_some())? {
-                    pool.record_received(index);
-                    if super::receipt_is_final(tip.height, height) { pool.record_settled(index); }
-                }
-                store_pool(conn,id,pool)?;
-                conn.execute("UPDATE pq_transparent_keys SET scanned_hash=?3,scanned_height=?4,scanned_start=?5 WHERE account_id=?1 AND key_index=?2", params![id,idx,&tip.hash,tip.height,u32::from(scan.start)])?;
+                store_pool(conn, id, pool)?;
                 Ok(())
-            }).map_err(wallet_error)?;
+            })
+            .map_err(wallet_error)?;
         }
     }
+}
+
+/// Number of PQ receivers queried concurrently per HTTP/2 batch during discovery.
+const DISCOVERY_BATCH_SIZE: usize = 10;
+
+/// Drives all futures concurrently until all resolve `Ok` or the first returns `Err`.
+async fn try_join_all<T, E, F>(futs: impl IntoIterator<Item = F>) -> Result<Vec<T>, E>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    let mut futs: Vec<Option<Pin<Box<F>>>> = futs.into_iter().map(|f| Some(Box::pin(f))).collect();
+    let mut results: Vec<Option<T>> = (0..futs.len()).map(|_| None).collect();
+    let mut remaining = futs.len();
+    poll_fn(|cx| {
+        for (slot, out) in futs.iter_mut().zip(results.iter_mut()) {
+            if let Some(fut) = slot.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(Ok(val)) => {
+                        *out = Some(val);
+                        *slot = None;
+                        remaining -= 1;
+                    }
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => {}
+                }
+            }
+        }
+        if remaining == 0 {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await?;
+    Ok(results.into_iter().map(|v| v.unwrap()).collect())
 }
 
 /// How many blocks a key's last read may be behind the tip and still resume. Each resumed

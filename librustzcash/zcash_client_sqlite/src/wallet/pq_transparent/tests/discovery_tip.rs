@@ -44,6 +44,10 @@ struct Index {
     chain: BTreeMap<u64, u8>,
     info_calls: usize,
     tip_calls: usize,
+    block_calls: usize,
+    /// Optional barrier that each `GetTaddressTransactions` call waits on before replying,
+    /// proving requests in a batch are in flight concurrently.
+    history_barrier: Option<Arc<tokio::sync::Barrier>>,
     /// The first height of each `GetBlockRange` request.
     range_starts: Vec<u64>,
     /// The first height of each history read.
@@ -141,7 +145,8 @@ impl UnaryService<BlockId> for Block {
     type Future = BoxFuture<Response<CompactBlock>, Status>;
 
     fn call(&mut self, req: Request<BlockId>) -> Self::Future {
-        let index = self.0.0.lock().unwrap();
+        let mut index = self.0.0.lock().unwrap();
+        index.block_calls += 1;
         let height = req.into_inner().height;
         let reply = match index.chain.get(&height) {
             Some(hash) => Ok(Response::new(CompactBlock {
@@ -205,7 +210,11 @@ impl ServerStreamingService<TransparentAddressBlockFilter> for History {
             index.chain.insert(tip.height, tip.hash[0]);
             index.tip = tip;
         }
-        Box::pin(async {
+        let barrier = index.history_barrier.clone();
+        Box::pin(async move {
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+            }
             Ok(Response::new(
                 Box::pin(tokio_stream::empty()) as Self::ResponseStream
             ))
@@ -253,6 +262,8 @@ async fn wallet_and_index(
         chain: BTreeMap::from([(u64::from(TIP), 7)]),
         info_calls: 0,
         tip_calls: 0,
+        block_calls: 0,
+        history_barrier: None,
         range_starts: vec![],
         history_starts: vec![],
         history_ends: vec![],
@@ -318,7 +329,7 @@ async fn discovery_keeps_a_finished_scan_when_a_block_arrives_mid_scan() {
 async fn discovery_aborts_when_the_tip_is_replaced_mid_read() {
     let network = network();
     // Block 20 is replaced while the second key is read.
-    let (_file, mut db, account, _, index, mut client) =
+    let (_file, mut db, account, window, index, mut client) =
         wallet_and_index(1, |read| (read == 2).then(|| block(TIP, 9))).await;
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
 
@@ -331,7 +342,10 @@ async fn discovery_aborts_when_the_tip_is_replaced_mid_read() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::Aborted);
-    assert_eq!(index.lock().unwrap().history_ends.len(), 2);
+    let index = index.lock().unwrap();
+    assert!(index.history_ends.len() <= usize::try_from(window.end.index()).unwrap());
+    assert_eq!(index.block_calls, 1);
+    drop(index);
     // The scan never completes on either chain, so no payment goes out on the mixed read.
     let target = BlockHeight::from(TIP + 1);
     for tip in [block(TIP, 7), block(TIP, 9)] {
@@ -430,4 +444,24 @@ async fn discovery_reads_from_the_birthday_when_the_last_read_block_was_replaced
     assert_eq!(resumed, full);
     assert!(full.iter().all(|&start| start < u64::from(TIP)));
     assert_eq!(range_checks, 1);
+}
+
+#[tokio::test]
+async fn discovery_pipelines_receivers_and_verifies_tip_once_per_batch() {
+    let (_file, mut db, account, window, index, mut client) = wallet_and_index(1, |_| None).await;
+    let key_count = usize::try_from(window.end.index()).unwrap();
+    // Every key in the initial window must arrive concurrently before any reply completes.
+    index.lock().unwrap().history_barrier = Some(Arc::new(tokio::sync::Barrier::new(key_count)));
+
+    let tip = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        complete(&mut db, &mut client, account),
+    )
+    .await
+    .expect("all receivers in the batch should be pipelined concurrently");
+    assert_eq!(tip, block(TIP, 7));
+
+    let index = index.lock().unwrap();
+    assert_eq!(index.history_ends.len(), key_count);
+    assert_eq!(index.block_calls, 1);
 }

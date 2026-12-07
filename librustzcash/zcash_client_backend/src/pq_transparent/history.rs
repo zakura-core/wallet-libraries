@@ -108,6 +108,27 @@ pub async fn receiver_history_at<P: Parameters>(
     tip: BlockId,
     check_dispatch: impl FnOnce() -> Result<(), Status>,
 ) -> Result<IndexedHistory, Status> {
+    let history =
+        receiver_history_at_unchecked(params, client, receiver, start, tip.clone(), check_dispatch)
+            .await?;
+    if !indexed_block_matches(client, &tip).await? {
+        return Err(Status::aborted(
+            "chain changed during receiver history read",
+        ));
+    }
+    Ok(history)
+}
+
+/// Same as [`receiver_history_at`], without the trailing [`indexed_block_matches`] RPC so
+/// callers that pipeline multiple receivers at one `tip` can verify `tip` once per batch.
+pub async fn receiver_history_at_unchecked<P: Parameters>(
+    params: &P,
+    client: &mut CompactTxStreamerClient<Channel>,
+    receiver: &PqTransparentReceiver,
+    start: BlockHeight,
+    tip: BlockId,
+    check_dispatch: impl FnOnce() -> Result<(), Status>,
+) -> Result<IndexedHistory, Status> {
     let activation = params
         .activation_height(NetworkUpgrade::Nu8)
         .ok_or_else(|| Status::failed_precondition("NU8 has no activation height"))?;
@@ -178,12 +199,6 @@ pub async fn receiver_history_at<P: Parameters>(
             return Err(Status::data_loss("transaction indexed at two heights"));
         }
     }
-    if !indexed_block_matches(client, &tip).await? {
-        return Err(Status::aborted(
-            "chain changed during receiver history read",
-        ));
-    }
-
     let mut spent = BTreeMap::new();
     for (id, (_, tx)) in &transactions {
         if let Some(parts) = tx.pq_parts() {
@@ -209,7 +224,7 @@ pub async fn receiver_history_at<P: Parameters>(
 }
 
 /// Whether `block` is the index's block at its height.
-async fn indexed_block_matches(
+pub async fn indexed_block_matches(
     client: &mut CompactTxStreamerClient<Channel>,
     block: &BlockId,
 ) -> Result<bool, Status> {
