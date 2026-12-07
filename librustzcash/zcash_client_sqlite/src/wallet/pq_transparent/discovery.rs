@@ -288,15 +288,23 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 height: u32::from(height).into(),
                 hash: hash.0.to_vec(),
             },
+            // `Scan::begin` records this block as the target, so the index is checked first.
             None => {
-                let block = client
-                    .get_block(BlockId {
-                        height: u32::from(height).into(),
-                        hash: vec![],
-                    })
-                    .await
-                    .map_err(tip_status)?
-                    .into_inner();
+                let (mut info_client, mut block_client) = (client.clone(), client.clone());
+                let ((), block) = try_join(
+                    check_index(&mut info_client, self.params.network_type()),
+                    async {
+                        block_client
+                            .get_block(BlockId {
+                                height: u32::from(height).into(),
+                                hash: vec![],
+                            })
+                            .await
+                            .map(|block| block.into_inner())
+                            .map_err(tip_status)
+                    },
+                )
+                .await?;
                 if block.height != u64::from(u32::from(height)) || block.hash.len() != 32 {
                     return Err(different_tips());
                 }
@@ -330,7 +338,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         let min_confirmations = super::coins::min_confirmations(confirmations, false);
         // Keys last read at the same block share one check that `tip` descends from it.
         let mut on_chain = HashMap::<(u64, Vec<u8>), bool>::new();
-        let mut index_checked = false;
+        // An index whose block stands for the tip was checked before the scan began.
+        let mut index_checked = scanned.is_none();
         loop {
             let conn: &Connection = self.conn.borrow();
             let mut keys = vec![];
@@ -416,14 +425,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 let ((), holds_tip) = try_join(
                     check_index(&mut info_client, self.params.network_type()),
                     async {
-                        // A tip taken from the index is its block already.
-                        if scanned.is_some() {
-                            indexed_block_matches(&mut tip_client, &tip)
-                                .await
-                                .map_err(tip_status)
-                        } else {
-                            Ok(true)
-                        }
+                        indexed_block_matches(&mut tip_client, &tip)
+                            .await
+                            .map_err(tip_status)
                     },
                 )
                 .await?;

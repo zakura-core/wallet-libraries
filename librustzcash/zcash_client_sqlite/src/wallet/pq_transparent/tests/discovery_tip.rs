@@ -42,6 +42,8 @@ struct Index {
     change: fn(usize) -> Option<BlockId>,
     /// The history read, counted from 1, from which reads never answer.
     stall_from: usize,
+    /// Whether `GetLightdInfo` reports a PQ transparent index.
+    pq_support: bool,
     /// The hash byte of each block `GetBlock` serves, by height.
     chain: BTreeMap<u64, u8>,
     info_calls: usize,
@@ -111,11 +113,13 @@ impl UnaryService<Empty> for Info {
     type Future = BoxFuture<Response<LightdInfo>, Status>;
 
     fn call(&mut self, _: Request<Empty>) -> Self::Future {
-        self.0.0.lock().unwrap().info_calls += 1;
-        Box::pin(async {
+        let mut index = self.0.0.lock().unwrap();
+        index.info_calls += 1;
+        let pq_transparent_support = index.pq_support;
+        Box::pin(async move {
             Ok(Response::new(LightdInfo {
                 chain_name: "regtest".into(),
-                pq_transparent_support: true,
+                pq_transparent_support,
                 ..Default::default()
             }))
         })
@@ -258,6 +262,7 @@ async fn wallet_and_index(
         tip: block(TIP, 7),
         change,
         stall_from: usize::MAX,
+        pq_support: true,
         chain: BTreeMap::from([(u64::from(TIP), 7)]),
         info_calls: 0,
         tip_calls: 0,
@@ -492,6 +497,34 @@ async fn discovery_keeps_finished_rounds_when_cancelled() {
         )
         .unwrap();
     assert_eq!(read, ROUND);
+}
+
+#[tokio::test]
+async fn discovery_checks_the_index_before_taking_its_tip_block() {
+    // The wallet has not scanned block 20, so discovery completes at the index's block.
+    let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
+    let network = network();
+    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    assert_eq!(complete(&mut db, &mut client, account).await, block(TIP, 7));
+
+    // A server that isn't a PQ index, with another block 20, is refused before its block
+    // replaces the scan's target, so the finished discovery still stands.
+    {
+        let mut index = index.lock().unwrap();
+        index.pq_support = false;
+        index.chain.insert(u64::from(TIP), 9);
+    }
+    assert!(
+        db.sync_pq_transparent_account(
+            &mut client,
+            account,
+            crate::wallet::pq_transparent::one_confirmation(),
+        )
+        .await
+        .is_err()
+    );
+    let target = BlockHeight::from(TIP + 1);
+    assert!(checked_discovery(&db.conn, id, &network, target, &block(TIP, 7)).is_ok());
 }
 
 /// Syncs `account` and returns the tip discovery completed at.
