@@ -1117,3 +1117,316 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     assert_eq!(corrected.tip, empty.tip);
     assert_eq!(corrected.total(), balance.total());
 }
+
+/// Finds `count` distinct mature coinbase coins of the Regtest miner below `start`.
+#[cfg(feature = "pczt-tests")]
+fn mature_miner_coins(node: &Node, start: u32, count: usize) -> Vec<(Transaction, usize)> {
+    let rows = node.rpc("getaddressutxos", json!([{"addresses":[MINER]}]));
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r["height"]
+                .as_u64()
+                .is_some_and(|h| h > 0 && h + 100 <= u64::from(start))
+        })
+        .take(count)
+        .map(|row| {
+            let block = node.block(row["height"].as_u64().unwrap() as u32);
+            let tx = block
+                .vtx()
+                .iter()
+                .find(|tx| tx.txid().to_string() == row["txid"].as_str().unwrap())
+                .unwrap()
+                .clone();
+            (tx, row["outputIndex"].as_u64().unwrap() as usize)
+        })
+        .collect()
+}
+
+/// wallet-testing-79 (WT-12, TEST-050): zips#45 "Window" and "Settlement" on a live
+/// Regtest node, with fees hand-derived as in wallet-testing-67.
+///
+/// One transaction pays 20 receipts to keys 0 to 9 except key 3. After 1,000 descendants
+/// they settle, the window moves to 20, and a second transaction pays key 10. A wallet
+/// restored from the seed finds all 21 receipts across the gap at key 3. It then shields
+/// 20 of them, the most one payment spends, and then the last one. Each shielding pays
+/// `marginal × (2 + ⌈7,904·n / 150⌉)` for n inputs.
+///
+/// Manual: it needs a disposable activated Zakura Regtest node and its ztreamer, as the
+/// test above does, and the PCZT prover to shield. Run it with
+///
+/// ```text
+/// PQ_TRANSPARENT_REGTEST_RPC_PORT=<rpc port> PQ_TRANSPARENT_REGTEST_GRPC_PORT=<grpc port> \
+///   python3 scripts/dev.py test --config pczt-wallet -p zakura-client-sqlite --ignored \
+///   restores_past_a_gap_and_shields_twenty_one_receipts
+/// ```
+#[cfg(feature = "pczt-tests")]
+#[tokio::test]
+#[ignore = "manual: requires a disposable activated Zakura Regtest and its ztreamer"]
+async fn restores_past_a_gap_and_shields_twenty_one_receipts() {
+    use orchard::circuit::{OrchardCircuitVersion, ProvingKey};
+    use transparent::pq::ParameterSet;
+    use zcash_client_backend::pq_transparent::payment::{
+        self, Destination, PaymentAmount, SelectedCoin,
+    };
+    use zcash_primitives::transaction::builder::{BuildConfig, Builder, BundlePadding};
+    use zcash_protocol::consensus::BranchId;
+
+    let node = Node(port("PQ_TRANSPARENT_REGTEST_RPC_PORT"));
+    assert_eq!(node.rpc("getblockhash", json!([0])), GENESIS);
+    let channel = Endpoint::new(format!(
+        "http://127.0.0.1:{}",
+        port("PQ_TRANSPARENT_REGTEST_GRPC_PORT")
+    ))
+    .unwrap()
+    .timeout(Duration::from_secs(15))
+    .connect()
+    .await
+    .unwrap();
+    let mut client = CompactTxStreamerClient::new(channel);
+    let start = node.height();
+    assert!(network().is_nu_active(
+        zcash_protocol::consensus::NetworkUpgrade::Nu8,
+        (start + 1).into(),
+    ));
+    // A seed of its own on each repeat against this chain, apart from the test above.
+    let mut seed = vec![79; 32];
+    seed[..4].copy_from_slice(&start.to_le_bytes());
+    let seed = SecretVec::new(seed);
+    let policy = PqKeyPolicy::first_slice();
+    let mut signer = SeedPqSigner::new(&seed, &network(), (start + 1).into()).unwrap();
+    let keys = signer
+        .keygen_public(
+            zip32::AccountId::ZERO,
+            policy,
+            PqKeyIndex::ZERO..PqKeyIndex::new(20).unwrap(),
+        )
+        .unwrap();
+    let receiver = |n: usize| {
+        PqTransparentReceiver::from_provisioned_key(&network(), &keys[n], (start + 1).into())
+            .unwrap()
+    };
+    let birthday = AccountBirthday::from_parts(
+        ChainState::empty((start - 1).into(), node.block(start - 1).header().hash()),
+        None,
+    );
+    let restore = |file: &tempfile::NamedTempFile| {
+        let mut db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng())
+            .unwrap()
+            .with_transparent_ledger_mode(TransparentLedgerMode::Public);
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        db.update_chain_tip(node.height().into()).unwrap();
+        let (account, _) = db
+            .create_account("PQ transparent Regtest window", &seed, &birthday, None)
+            .unwrap();
+        (db, account)
+    };
+    let marginal = node.rpc("getstandardfee", json!([]))["standard_fee"]
+        .as_u64()
+        .unwrap();
+    let amount = |n| Zatoshis::from_u64(n).unwrap();
+    let rule = zip317::FeeRule::non_standard(
+        amount(marginal),
+        zip317::GRACE_ACTIONS,
+        zip317::P2PKH_STANDARD_INPUT_SIZE,
+        zip317::P2PKH_STANDARD_OUTPUT_SIZE,
+    )
+    .unwrap();
+    let mut scalar = [0; 32];
+    scalar[31] = 1;
+    let legacy_key = secp256k1::SecretKey::from_secret_bytes(scalar).unwrap();
+    let pk = secp256k1::PublicKey::from_secret_key(&legacy_key);
+    let legacy = TransparentAddress::from_pubkey(&pk);
+    let coins = mature_miner_coins(&node, start, 2);
+    assert_eq!(coins.len(), 2, "two mature Regtest miner coins");
+
+    // One transaction pays two receipts to each of keys 0 to 9 except key 3, and two more
+    // to key 9: 20 receipts of 1,000,000 zatoshis. The rest returns to the miner's address.
+    const RECEIPT: u64 = 1_000_000;
+    let paid_keys: Vec<usize> = (0..10)
+        .filter(|&n| n != 3)
+        .flat_map(|n| [n, n])
+        .chain([9, 9])
+        .collect();
+    assert_eq!(paid_keys.len(), 20);
+    let target = BlockHeight::from_u32(node.height() + 1);
+    let (coinbase, index) = &coins[0];
+    let coin = coinbase.transparent_bundle().unwrap().vout[*index].clone();
+    let funding_builder = |rest: Zatoshis| {
+        let mut builder = Builder::new(
+            network(),
+            target,
+            BuildConfig::Standard {
+                sapling_anchor: None,
+                orchard_anchor: None,
+                ironwood_anchor: None,
+                orchard_padding: BundlePadding::DEFAULT,
+                ironwood_padding: BundlePadding::DEFAULT,
+            },
+        );
+        builder
+            .add_transparent_p2pkh_input(
+                pk,
+                OutPoint::new(*coinbase.txid().as_ref(), *index as u32),
+                coin.clone(),
+            )
+            .unwrap();
+        for &n in &paid_keys {
+            builder
+                .add_transparent_pq_output::<core::convert::Infallible>(
+                    ParameterSet::Bonsai,
+                    receiver(n).commitment(),
+                    amount(RECEIPT),
+                )
+                .unwrap();
+        }
+        builder.add_transparent_output(&legacy, rest).unwrap();
+        builder
+    };
+    let fee = funding_builder(amount(1))
+        .get_fee(&rule)
+        .unwrap()
+        .into_u64();
+    let rest = coin.value().into_u64() - 20 * RECEIPT - fee;
+    let parts = funding_builder(amount(rest))
+        .build_for_pczt(test_rng(), &rule)
+        .unwrap()
+        .pczt_parts;
+    let mut request = Pczt::from_parts(parts, target).unwrap();
+    let spent = std::slice::from_ref(coinbase);
+    request.sign_legacy(0, &legacy_key, spent).unwrap();
+    let funding = request.finalize().unwrap().extract(spent).unwrap();
+    let mut raw = vec![];
+    funding.write(&mut raw).unwrap();
+    node.mine(&mut client, &funding, raw, target).await;
+
+    // The receipts settle 1,000 blocks later, and the window moves to key 20.
+    let settled = u32::from(target) + 1_000;
+    while node.height() < settled {
+        node.rpc("generate", json!([(settled - node.height()).min(50)]));
+    }
+    wait_for_index(&mut client, settled).await;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let (mut db, account) = restore(&file);
+    restore_from_seed(&mut db, &mut client, account, &seed).await;
+    assert_eq!(db.pq_transparent_refill_range(account).unwrap(), None);
+    let window_end: u32 = db
+        .conn
+        .query_row(
+            "SELECT provisioned_end FROM pq_transparent_key_pools",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(window_end, 20);
+
+    // The second miner coin pays key 10, the first key past the initial window.
+    let target = BlockHeight::from_u32(node.height() + 1);
+    let (coinbase, index) = &coins[1];
+    let late = payment::propose(
+        &network(),
+        target,
+        &[SelectedCoin::Legacy {
+            public_key: pk,
+            outpoint: OutPoint::new(*coinbase.txid().as_ref(), *index as u32),
+            coin: coinbase.transparent_bundle().unwrap().vout[*index].clone(),
+        }],
+        &Destination::PqTransparent(receiver(10)),
+        PaymentAmount::Max,
+        None,
+        &rule,
+    )
+    .unwrap();
+    let late_value = late.recipient_value.into_u64();
+    let mut request = late.pczt;
+    let spent = std::slice::from_ref(coinbase);
+    request.sign_legacy(0, &legacy_key, spent).unwrap();
+    let key_10 = request.finalize().unwrap().extract(spent).unwrap();
+    let mut raw = vec![];
+    key_10.write(&mut raw).unwrap();
+    node.mine(&mut client, &key_10, raw, target).await;
+
+    // A wallet restored from the seed finds every receipt, across the gap at key 3.
+    let restored_file = tempfile::NamedTempFile::new().unwrap();
+    let (mut restored, account) = restore(&restored_file);
+    let balance = restore_from_seed(&mut restored, &mut client, account, &seed).await;
+    assert_eq!(balance.total().into_u64(), 20 * RECEIPT + late_value);
+    let receipts_at = |n: u32| -> u32 {
+        restored
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pq_transparent_receipts WHERE key_index = ?1",
+                [n],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(receipts_at(3), 0);
+    assert_eq!(receipts_at(9), 4);
+    assert_eq!(receipts_at(10), 1);
+
+    // Shield 20 receipts, then the last one.
+    let pk_ironwood = ProvingKey::build(OrchardCircuitVersion::PostNu6_3).unwrap();
+    let funding = [funding, key_10];
+    for expected in [20u64, 1] {
+        let tip = client
+            .get_latest_block(ChainSpec {})
+            .await
+            .unwrap()
+            .into_inner();
+        let target = BlockHeight::from_u32(node.height() + 1);
+        let (id, quote) = restored
+            .propose_pq_transparent_shielding(
+                account,
+                &tip,
+                crate::wallet::pq_transparent::one_confirmation(),
+                &rule,
+            )
+            .unwrap();
+        assert_eq!(quote.pczt.pq_transparent().inputs().len() as u64, expected);
+        assert_eq!(
+            quote.pczt.fee().unwrap().into_u64(),
+            marginal * (2 + (7_904 * expected).div_ceil(150)),
+            "{expected} inputs"
+        );
+        let mut signed = quote.pczt;
+        signed.finalize_io().unwrap();
+        signed.prove(&pk_ironwood).unwrap();
+        signed
+            .sign_bonsai(&funding, |request| {
+                let key = keys
+                    .iter()
+                    .find(|key| key.public_key.as_slice() == request.public_key())
+                    .expect("the wallet spends only its own coins");
+                let signatures = signer.sign(&[PqSignRequest {
+                    origin: key.origin,
+                    message: request.digest().to_vec(),
+                    ctx: request.signing_context().into(),
+                }])?;
+                Ok::<_, zakura_pq_keys::PqSignerError>(Some(
+                    signatures.into_iter().next().unwrap().0,
+                ))
+            })
+            .unwrap();
+        restored
+            .store_signed_pq_transparent_payment(id, &signed.serialize(), &funding)
+            .unwrap();
+        let raw = restored
+            .pq_transparent_payment_for_broadcast(id, &mut client)
+            .await
+            .unwrap();
+        let tx = Transaction::read(&raw[..], BranchId::Nu8).unwrap();
+        node.mine(&mut client, &tx, raw, target).await;
+        restored.update_chain_tip(target).unwrap();
+        restore_from_seed(&mut restored, &mut client, account, &seed).await;
+    }
+    let tip = client
+        .get_latest_block(ChainSpec {})
+        .await
+        .unwrap()
+        .into_inner();
+    let balance = restore_from_seed(&mut restored, &mut client, account, &seed).await;
+    assert_eq!(balance.tip, tip);
+    assert_eq!(balance.total(), Zatoshis::ZERO);
+}
