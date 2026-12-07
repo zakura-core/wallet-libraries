@@ -95,8 +95,11 @@ impl PqKeyPolicy {
 }
 
 /// The index of a PQ key within one account and policy. Each account has its own
-/// sequence, independent of the unified-address diversifier index. Values are below 2^31
-/// because ZIP 32 derives them as hardened children.
+/// sequence. The unified address that carries external key *j* is the address at
+/// diversifier index *j* (zcash/zips#1521), because a watch-only wallet, which gets PQ
+/// receivers only as an exported list, rebuilds address *j* by pairing shielded receiver
+/// *j* with list entry *j*. Values are below 2^31 because ZIP 32 derives them as hardened
+/// children.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PqKeyIndex(u32);
 
