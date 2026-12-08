@@ -75,7 +75,9 @@ impl PqWatchedKeys {
         if origin.seed_fingerprint() != &self.seed_fingerprint {
             return None;
         }
-        let key = self.keys.get(&(origin.account(), origin.scope(), origin.key_index()))?;
+        let key = self
+            .keys
+            .get(&(origin.account(), origin.scope(), origin.key_index()))?;
         let policy = key.origin.policy;
         let scheme = match parameters {
             ParameterSet::Bonsai => PqScheme::Bonsai,
@@ -84,7 +86,7 @@ impl PqWatchedKeys {
             && key.origin.scope.code() == origin.scope()
             && policy.profile.code() == origin.profile()
             && origin.derivation_version() == ORIGIN_DERIVATION_VERSION)
-        .then_some(key)
+            .then_some(key)
     }
 
     /// The public key of the watched key at `origin`, or `None`. This is the key material

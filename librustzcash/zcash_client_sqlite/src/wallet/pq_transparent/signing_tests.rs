@@ -451,7 +451,7 @@ fn a_substituted_shielding_recipient_gets_no_signature() {
             crate::wallet::pq_transparent::one_confirmation(),
             &FeeRule::standard(),
         )
-            .unwrap()
+        .unwrap()
     });
     let keys = wallet
         .db
