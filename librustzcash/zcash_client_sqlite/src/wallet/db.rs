@@ -278,14 +278,6 @@ CREATE TABLE blocks (
     ironwood_commitment_tree_size INTEGER,
     ironwood_action_count INTEGER)";
 
-/// Stores the parent hash that each scanned block states, keyed by the height of the block in
-/// [`TABLE_BLOCKS`]. PQ transparent settlement checks that the scanned blocks link.
-pub(super) const TABLE_BLOCK_PARENTS: &str = "
-CREATE TABLE block_parents (
-    height INTEGER PRIMARY KEY,
-    prev_hash BLOB NOT NULL
-)";
-
 /// Stores the wallet's transactions.
 ///
 /// Any transactions that the wallet observes as being associated with one of the accounts in
@@ -2267,62 +2259,50 @@ pub(super) const TABLE_IRONWOOD_ONE_TIME_RECOVERY: &str = "CREATE TABLE ironwood
                 CHECK ((filter_height IS NULL) = (filter_hash IS NULL))
             )";
 
-pub(super) const TABLE_PQ_TRANSPARENT_KEY_POOLS: &str = "CREATE TABLE pq_transparent_key_pools (
+pub(super) const TABLE_PQ_TRANSPARENT_ACCOUNTS: &str = "CREATE TABLE pq_transparent_accounts (
     account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
     network INTEGER NOT NULL CHECK(network IN (0, 1, 2)),
-    scheme INTEGER NOT NULL CHECK(scheme = 1),
-    profile INTEGER NOT NULL CHECK(profile = 0),
-    derivation_version INTEGER NOT NULL CHECK(derivation_version = 1),
-    window_size INTEGER NOT NULL CHECK(window_size = 10),
+    scheme INTEGER NOT NULL,
+    profile INTEGER NOT NULL,
+    derivation_version INTEGER NOT NULL,
     initial_scan_required INTEGER NOT NULL DEFAULT 1 CHECK(initial_scan_required IN (0, 1)),
     scan_generation INTEGER NOT NULL DEFAULT 0,
     target_height INTEGER,
     target_hash BLOB CHECK(length(target_hash) = 32),
-    highest_used INTEGER CHECK(highest_used BETWEEN 0 AND 2147483646),
-    highest_settled INTEGER CHECK(highest_settled BETWEEN 0 AND 2147483646),
-    issued_end INTEGER NOT NULL DEFAULT 0 CHECK(issued_end BETWEEN 0 AND 2147483647),
-    provisioned_end INTEGER NOT NULL DEFAULT 0 CHECK(provisioned_end BETWEEN 0 AND 2147483647),
-    CHECK (highest_settled IS NULL OR (highest_used IS NOT NULL AND highest_settled <= highest_used)),
-    CHECK (issued_end <= provisioned_end)
+    CHECK ((target_height IS NULL) = (target_hash IS NULL))
 )";
 
 pub(super) const TABLE_PQ_TRANSPARENT_KEYS: &str = "CREATE TABLE pq_transparent_keys (
-    account_id INTEGER NOT NULL REFERENCES pq_transparent_key_pools(account_id) ON DELETE CASCADE,
+    account_id INTEGER NOT NULL REFERENCES pq_transparent_accounts(account_id) ON DELETE CASCADE,
+    scope INTEGER NOT NULL CHECK(scope IN (0, 1)),
     key_index INTEGER NOT NULL CHECK(key_index BETWEEN 0 AND 2147483646),
     public_key BLOB NOT NULL CHECK(length(public_key) = 40),
     commitment BLOB NOT NULL UNIQUE CHECK(length(commitment) = 32),
+    issued INTEGER NOT NULL DEFAULT 0 CHECK(issued IN (0, 1)),
+    settled INTEGER NOT NULL DEFAULT 0 CHECK(settled IN (0, 1)),
     scanned_start INTEGER CHECK(scanned_start >= 0),
     scanned_height INTEGER CHECK(scanned_height >= 0),
     scanned_hash BLOB CHECK(length(scanned_hash) = 32),
-    signatures_charged INTEGER NOT NULL DEFAULT 0 CHECK(signatures_charged >= 0),
     CHECK ((scanned_start IS NULL) = (scanned_height IS NULL)),
     CHECK ((scanned_height IS NULL) = (scanned_hash IS NULL)),
-    PRIMARY KEY (account_id, key_index)
+    PRIMARY KEY (account_id, scope, key_index),
+    CHECK (settled <= issued)
 )";
 
-/// Keeps the signature count of each PQ transparent key whose account was deleted, keyed by
-/// public key and profile, so that provisioning the key again in this database restores it.
-pub(super) const TABLE_PQ_TRANSPARENT_RETAINED_COUNTS: &str = "
-CREATE TABLE pq_transparent_retained_counts (
-    public_key BLOB NOT NULL CHECK(length(public_key) = 40),
-    profile INTEGER NOT NULL CHECK(profile IN (0, 1)),
-    signatures_charged INTEGER NOT NULL CHECK(signatures_charged > 0),
-    PRIMARY KEY (public_key, profile)
-)";
-
-pub(super) const TABLE_PQ_TRANSPARENT_RECEIPTS: &str = r#"CREATE TABLE "pq_transparent_receipts" (
+pub(super) const TABLE_PQ_TRANSPARENT_RECEIPTS: &str = r#"CREATE TABLE pq_transparent_receipts (
     txid BLOB NOT NULL CHECK(length(txid) = 32) REFERENCES pq_transparent_transactions(txid),
     output_index INTEGER NOT NULL CHECK(output_index BETWEEN 0 AND 4294967295),
     account_id INTEGER NOT NULL,
+    scope INTEGER NOT NULL,
     key_index INTEGER NOT NULL,
     value_zat INTEGER NOT NULL CHECK(value_zat >= 0),
     spent_by BLOB CHECK(length(spent_by) = 32),
     PRIMARY KEY(txid, output_index),
-    FOREIGN KEY(account_id, key_index) REFERENCES pq_transparent_keys(account_id, key_index) ON DELETE CASCADE
+    FOREIGN KEY(account_id, scope, key_index) REFERENCES pq_transparent_keys(account_id, scope, key_index) ON DELETE CASCADE
 )"#;
 pub(super) const INDEX_PQ_TRANSPARENT_RECEIPTS_ACCOUNT_KEY: &str =
     "CREATE INDEX idx_pq_transparent_receipts_account_key
-    ON pq_transparent_receipts (account_id, key_index, spent_by)";
+    ON pq_transparent_receipts (account_id, scope, key_index, spent_by)";
 
 /// One copy of each transaction that funds a PQ transparent coin.
 pub(super) const TABLE_PQ_TRANSPARENT_TRANSACTIONS: &str = r#"CREATE TABLE "pq_transparent_transactions" (

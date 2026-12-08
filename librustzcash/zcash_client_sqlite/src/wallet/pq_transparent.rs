@@ -4,8 +4,8 @@ use std::borrow::BorrowMut;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use zakura_pq_keys::{
-    PQ_KEY_WINDOW, PqIssue, PqKeyIndex, PqKeyPolicy, PqPoolState, PqProvisioningSigner,
-    PqPublicKeyRecord,
+    PQ_KEY_WINDOW, PqKeyIndex, PqKeyPolicy, PqProvisioningSigner, PqPublicKeyRecord,
+    external_discovery_end,
 };
 use zcash_client_backend::pq_transparent::{PqTransparentReceiver, check_activation};
 use zcash_protocol::consensus::{BlockHeight, NetworkType, Parameters};
@@ -20,85 +20,8 @@ use crate::{
 /// Matches `zakura_chain::parameters::constants::MAX_BLOCK_REORG_HEIGHT`.
 pub const PQ_TRANSPARENT_SETTLEMENT_DEPTH: u64 = 1_000;
 
-/// Why discovery leaves a receipt unsettled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Unsettled {
-    /// The discovery tip is fewer than [`PQ_TRANSPARENT_SETTLEMENT_DEPTH`] blocks above the
-    /// receipt's block.
-    TooShallow,
-    /// The wallet has not scanned the discovery tip, or holds another block at its height.
-    TipNotScanned,
-    /// The wallet has not scanned the block at this height.
-    Unscanned(BlockHeight),
-    /// The scanned block at this height does not name the scanned block below it as its parent.
-    Unlinked(BlockHeight),
-}
-
-impl Unsettled {
-    /// The lowest height from which the wallet's scanned chain links to the tip, when the walk
-    /// down from the tip stopped at a missing or unlinked block. A receipt at or above it is
-    /// linked to the tip.
-    fn linked_from(self) -> Option<u32> {
-        match self {
-            // A missing tip is `TipNotScanned`, so the block above a missing block is linked.
-            Self::Unscanned(height) => Some(u32::from(height) + 1),
-            Self::Unlinked(height) => Some(height.into()),
-            Self::TooShallow | Self::TipNotScanned => None,
-        }
-    }
-}
-
-/// Settles a receipt mined at `mined` only on the wallet's own scanned chain. The discovery
-/// tip must be at least [`PQ_TRANSPARENT_SETTLEMENT_DEPTH`] blocks above the receipt's block,
-/// and the wallet must hold every block from the tip down to the receipt's block, each naming
-/// the block below it as its parent. The walk starts at the tip, so blocks that a rewind kept
-/// from a replaced chain cannot link the receipt to it. The index server reports `tip`, so its
-/// height alone settles nothing.
-///
-/// The index server also states `mined`, and the scanned blocks do not show which block holds
-/// a PQ transparent receipt. A server that states a height deeper than the receipt's real one
-/// therefore still settles a shallow receipt. Binding the receipt to its block needs the full
-/// block or an inclusion proof.
-fn settlement(
-    conn: &Connection,
-    tip: &zcash_client_backend::proto::service::BlockId,
-    mined: BlockHeight,
-) -> Result<Result<(), Unsettled>, SqliteClientError> {
-    let start = u32::from(mined);
-    if tip.height.saturating_sub(u64::from(start)) < PQ_TRANSPARENT_SETTLEMENT_DEPTH {
-        return Ok(Err(Unsettled::TooShallow));
-    }
-    let Ok(top) = u32::try_from(tip.height) else {
-        return Ok(Err(Unsettled::TipNotScanned));
-    };
-    let mut query = conn.prepare_cached(
-        "SELECT b.height, b.hash, p.prev_hash FROM blocks b
-         LEFT JOIN block_parents p ON p.height = b.height
-         WHERE b.height BETWEEN ?1 AND ?2 ORDER BY b.height DESC",
-    )?;
-    let mut rows = query.query(params![start, top])?;
-    // The hash that the block at `height` must have: the tip's, and below the tip the parent
-    // that the block above names.
-    let mut expected = Some(tip.hash.clone());
-    for height in (start..=top).rev() {
-        let row = match rows.next()? {
-            Some(row) if row.get::<_, u32>(0)? == height => row,
-            _ if height == top => return Ok(Err(Unsettled::TipNotScanned)),
-            _ => return Ok(Err(Unsettled::Unscanned(height.into()))),
-        };
-        let (hash, prev_hash): (Vec<u8>, Option<Vec<u8>>) = (row.get(1)?, row.get(2)?);
-        if expected.as_ref() != Some(&hash) {
-            return Ok(Err(if height == top {
-                Unsettled::TipNotScanned
-            } else {
-                Unsettled::Unlinked((height + 1).into())
-            }));
-        }
-        // The wallet stores no block headers, so it checks no proof of work. A header check
-        // would verify each linked block here.
-        expected = prev_hash;
-    }
-    Ok(Ok(()))
+fn receipt_is_final(tip: u64, mined: BlockHeight) -> bool {
+    tip.saturating_sub(u64::from(u32::from(mined))) >= PQ_TRANSPARENT_SETTLEMENT_DEPTH
 }
 
 /// The policy most tests use: a PQ coin is spendable at one confirmation.
@@ -111,8 +34,6 @@ pub(crate) fn one_confirmation() -> zcash_client_backend::data_api::wallet::Conf
     )
 }
 
-mod budget;
-pub use budget::PqSigningError;
 mod change;
 mod coverage;
 mod discovery;
@@ -128,24 +49,22 @@ mod selection;
 #[cfg(feature = "orchard")]
 pub use selection::MAX_SHIELDED_COINS;
 
-/// The result of requesting a receive address from the provisioned window.
+/// The result of requesting a receive address.
+///
+/// Under ZIP 333's initial restrictions an account has one PQ receiver to give out, the
+/// receiver of key index 0. The first request issues it and every later one shows it again.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IssuedReceiver {
     /// The wallet committed this newly issued receiver to the database.
     Fresh(String),
-    /// No unused PQ index remains. This reuses an unpaid PQ receiver, which may be paired
-    /// with a newly issued Orchard receiver.
+    /// The account's PQ receiver is already issued. ZIP 333 lets the wallet show it again
+    /// only after telling its user that payments to it are publicly linked, and the user
+    /// agreeing. The address may pair it with a newly issued Orchard receiver.
     Reused(String),
-    /// The signer must provide more public keys before the wallet can issue.
+    /// The signer must provide the public key of index 0 before the wallet can issue.
     RefillRequired,
-    /// A previously received payment must settle before another address can be issued.
-    AwaitingSettlement,
-    /// Saved payments pay every unpaid index that remains. Cancelling an unsigned payment
-    /// frees its index; a signed one frees it once mined and settled, or once its expiry is
-    /// beyond the rewind window.
-    HeldByPayments,
-    /// Finish initial recovery or refresh history before reusing an address.
+    /// Finish initial recovery before issuing an address.
     SyncRequired,
 }
 
@@ -173,50 +92,85 @@ fn network_id(network: NetworkType) -> u8 {
 }
 
 /// Only an explicitly newly created account can start issuing before its first full scan.
-fn initialize_key_pool(
+fn initialize_pq_account(
     conn: &Connection,
     account: crate::AccountRef,
     network: NetworkType,
     initial_scan_required: bool,
 ) -> Result<(), SqliteClientError> {
     conn.execute(
-        "INSERT INTO pq_transparent_key_pools
-         (account_id, network, scheme, profile, derivation_version, window_size, initial_scan_required)
-         VALUES (?1, ?2, 1, 0, 1, ?3, ?4) ON CONFLICT(account_id) DO NOTHING",
-        params![account.0, network_id(network), PQ_KEY_WINDOW, initial_scan_required],
+        "INSERT INTO pq_transparent_accounts
+         (account_id, network, scheme, profile, derivation_version, initial_scan_required)
+         VALUES (?1, ?2, 1, 0, 1, ?3) ON CONFLICT(account_id) DO NOTHING",
+        params![account.0, network_id(network), initial_scan_required],
     )?;
     Ok(())
 }
 
-fn load_pool(
+/// Reject an incompatible wallet before using any stored key or sending a receiver.
+fn validate_account(
     conn: &Connection,
-    account: i64,
+    id: i64,
     network: NetworkType,
-) -> Result<PqPoolState, SqliteClientError> {
-    let (used, settled, issued, provisioned, window): (Option<u32>, Option<u32>, u32, u32, u32) =
-        conn.query_row(
-            "SELECT highest_used, highest_settled, issued_end, provisioned_end, window_size
-             FROM pq_transparent_key_pools WHERE account_id = ?1 AND network = ?2",
-            params![account, network_id(network)],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
-    if window != PQ_KEY_WINDOW {
+) -> Result<(), SqliteClientError> {
+    let valid: bool = conn.query_row(
+        "SELECT network=?2 AND scheme=1 AND profile=0 AND derivation_version=1
+         AND NOT EXISTS (SELECT 1 FROM pq_transparent_keys WHERE account_id=?1 AND scope>0)
+         AND NOT EXISTS (SELECT 1 FROM pq_transparent_receipts WHERE account_id=?1 AND scope>0)
+         FROM pq_transparent_accounts WHERE account_id=?1",
+        params![id, network_id(network)],
+        |row| row.get(0),
+    )?;
+    if !valid {
         return Err(invalid(
-            "stored PQ transparent window does not match the ten-key policy",
+            "unsupported PQ transparent account policy, network or scope",
         ));
     }
-    PqPoolState::from_parts(
-        used.map(PqKeyIndex::try_from)
-            .transpose()
-            .map_err(invalid)?,
-        settled
-            .map(PqKeyIndex::try_from)
-            .transpose()
-            .map_err(invalid)?,
-        issued.try_into().map_err(invalid)?,
-        provisioned.try_into().map_err(invalid)?,
-    )
-    .map_err(invalid)
+    Ok(())
+}
+
+/// The stored prefix and the ZIP 333 range that must be scanned.
+#[derive(Debug, PartialEq, Eq)]
+struct WatchedKeys {
+    stored_end: PqKeyIndex,
+    watch_end: PqKeyIndex,
+}
+
+impl WatchedKeys {
+    fn refill(&self) -> Option<std::ops::Range<PqKeyIndex>> {
+        (self.stored_end < self.watch_end).then_some(self.stored_end..self.watch_end)
+    }
+}
+
+fn watched_keys(
+    conn: &Connection,
+    id: i64,
+    network: NetworkType,
+) -> Result<WatchedKeys, SqliteClientError> {
+    validate_account(conn, id, network)?;
+    let mut query = conn.prepare_cached(
+        "SELECT key_index, settled FROM pq_transparent_keys
+         WHERE account_id=?1 AND scope=0 ORDER BY key_index",
+    )?;
+    let mut rows = query.query([id])?;
+    let mut settled = Vec::new();
+    while let Some(row) = rows.next()? {
+        if row.get::<_, usize>(0)? != settled.len() {
+            return Err(invalid("gap in stored PQ transparent keys"));
+        }
+        settled.push(row.get::<_, bool>(1)?);
+    }
+    let stored_end = PqKeyIndex::try_from(settled.len() as u32).map_err(invalid)?;
+    let watch_end = external_discovery_end(settled);
+    if stored_end > watch_end {
+        return Err(invalid(
+            "stored PQ transparent keys exceed the recovery window",
+        ));
+    }
+    Ok(WatchedKeys {
+        stored_end,
+        watch_end,
+    })
 }
 
 /// Verify all keys in the account's recoverable range have been checked at this exact block.
@@ -226,66 +180,12 @@ fn checked_discovery<P: Parameters>(
     params: &P,
     target: BlockHeight,
     tip: &zcash_client_backend::proto::service::BlockId,
-) -> Result<PqPoolState, SqliteClientError> {
+) -> Result<(), SqliteClientError> {
     if tip.height.checked_add(1) != Some(u64::from(u32::from(target)))
         || coverage::complete_tip(conn, params, id)?.as_ref() != Some(tip)
     {
         return Err(PqTransparentWalletError::DiscoveryIncomplete.into());
     }
-    load_pool(conn, id, params.network_type())
-}
-
-/// The key indices from `from` up that the chain, as last discovered, shows as paid.
-/// Discovery replaces a key's receipts with what the chain holds, so a payment that left
-/// the chain is no longer listed.
-fn paid_indices(
-    conn: &Connection,
-    account: i64,
-    from: PqKeyIndex,
-) -> Result<std::collections::BTreeSet<u32>, SqliteClientError> {
-    let mut query = conn.prepare_cached(
-        "SELECT DISTINCT key_index FROM pq_transparent_receipts WHERE account_id = ?1 AND key_index >= ?2",
-    )?;
-    let rows = query.query_map(params![account, from.index()], |row| row.get(0))?;
-    Ok(rows.collect::<Result<_, _>>()?)
-}
-
-/// Read receipts and allocate against that view inside the caller's transaction, never
-/// offering an index `held` by a saved payment.
-fn issue_from_history(
-    conn: &Connection,
-    id: i64,
-    pool: &mut PqPoolState,
-    held: &std::collections::BTreeSet<u32>,
-) -> Result<Result<PqIssue, zakura_pq_keys::PqPoolError>, SqliteClientError> {
-    let start = pool
-        .highest_settled()
-        .map_or(PqKeyIndex::ZERO, |i| i.saturating_add(1));
-    let paid = paid_indices(conn, id, start)?;
-    // Another copy of this account may have received at a later index.
-    if let Some(&last) = paid.last() {
-        pool.record_received(last.try_into().map_err(invalid)?);
-    }
-    change::skip_held(pool, held)?;
-    Ok(pool.issue(|index| paid.contains(&index.index()) || held.contains(&index.index())))
-}
-
-fn store_pool(
-    conn: &Connection,
-    account: i64,
-    state: PqPoolState,
-) -> Result<(), SqliteClientError> {
-    conn.execute(
-        "UPDATE pq_transparent_key_pools SET highest_used = ?2, highest_settled = ?3,
-        issued_end = ?4, provisioned_end = ?5 WHERE account_id = ?1",
-        params![
-            account,
-            state.highest_used().map(u32::from),
-            state.highest_settled().map(u32::from),
-            state.issued_end().index(),
-            state.provisioned_end().index()
-        ],
-    )?;
     Ok(())
 }
 
@@ -299,6 +199,10 @@ fn active_target<P: Parameters>(
         .map(BlockHeight::from_u32)
         .ok_or_else(|| invalid("wallet height overflow"))?;
     check_activation(params, target).map_err(|_| PqTransparentWalletError::Inactive)?;
+    // ZIP 333: no Mainnet receiver while its context string is provisional.
+    if params.network_type() == NetworkType::Main {
+        return Err(PqTransparentWalletError::ProvisionalMainnet.into());
+    }
     Ok(target)
 }
 
@@ -332,7 +236,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL: crate::util::Clock, R: rand_co
             if existing_accounts.contains(&account.id()) {
                 return Err(SqliteClientError::AccountCollision(account.id()));
             }
-            initialize_key_pool(
+            initialize_pq_account(
                 db.conn.0,
                 account.internal_id(),
                 db.params.network_type(),
@@ -349,7 +253,7 @@ impl<C: std::borrow::Borrow<Connection>, P, CL, R> WalletDb<C, P, CL, R> {
         let conn = self.conn.borrow();
         let id = wallet::get_account_ref(conn, account)?.0;
         Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pq_transparent_keys WHERE account_id=?1)",
+            "SELECT EXISTS(SELECT 1 FROM pq_transparent_keys WHERE account_id=?1 AND scope=0)",
             [id],
             |row| row.get(0),
         )?)
@@ -386,16 +290,15 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         active_target(conn, &self.params)?;
         let id = wallet::get_account_ref(conn, account)?.0;
         let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pq_transparent_key_pools WHERE account_id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM pq_transparent_accounts WHERE account_id = ?1)",
             [id],
             |row| row.get(0),
         )?;
-        let pool = if exists {
-            load_pool(conn, id, self.params.network_type())?
+        if exists {
+            Ok(watched_keys(conn, id, self.params.network_type())?.refill())
         } else {
-            PqPoolState::new()
-        };
-        Ok(pool.replenish_request())
+            Ok(Some(PqKeyIndex::ZERO..external_discovery_end([])))
+        }
     }
 
     /// Obtains a batch from the selected signer session without holding a database lock.
@@ -440,26 +343,27 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 return Err(PqTransparentWalletError::SignerMismatch.into());
             }
             let first = zakura_pq_keys::PqKeyOrigin {
-                account: hd, network: db.params.network_type(), policy, index: range.start,
+                account: hd, network: db.params.network_type(), policy,
+                scope: zakura_pq_keys::PqKeyScope::External, index: range.start,
             };
-            initialize_key_pool(conn, crate::AccountRef(id), first.network, true)?;
-            let mut pool = load_pool(conn, id, db.params.network_type())?;
-            pool.record_provisioned(range.clone()).map_err(|_| PqTransparentWalletError::InvalidProvisioningRange)?;
+            initialize_pq_account(conn, crate::AccountRef(id), first.network, true)?;
+            let watched = watched_keys(conn, id, db.params.network_type())?;
+            if range.start > watched.stored_end || range.end > watched.watch_end {
+                return Err(PqTransparentWalletError::InvalidProvisioningRange.into());
+            }
             for (key, index) in keys.iter().zip(range.start.index()..range.end.index()) {
                 if key.origin != (zakura_pq_keys::PqKeyOrigin { index: PqKeyIndex::new(index).expect("validated range"), ..first }) {
                     return Err(PqTransparentWalletError::SignerMismatch.into());
                 }
                 let receiver = PqTransparentReceiver::from_provisioned_key(db.params, key, target)
                     .map_err(|_| PqTransparentWalletError::SignerMismatch)?;
-                let changed = conn.execute("INSERT INTO pq_transparent_keys (account_id, key_index, public_key, commitment) VALUES (?1, ?2, ?3, ?4)
-                    ON CONFLICT(account_id, key_index) DO UPDATE SET public_key = excluded.public_key
+                let changed = conn.execute("INSERT INTO pq_transparent_keys (account_id, scope, key_index, public_key, commitment) VALUES (?1, 0, ?2, ?3, ?4)
+                    ON CONFLICT(account_id, scope, key_index) DO UPDATE SET public_key = excluded.public_key
                     WHERE pq_transparent_keys.public_key = excluded.public_key AND pq_transparent_keys.commitment = excluded.commitment",
                     params![id, index, key.public_key.as_slice(), receiver.commitment().as_slice()])?;
                 if changed != 1 { return Err(PqTransparentWalletError::SignerMismatch.into()); }
             }
-            // A key of a deleted account with this seed keeps its count.
-            budget::restore_counts(conn, id)?;
-            store_pool(conn, id, pool)
+            Ok(())
         })
     }
 
@@ -531,10 +435,10 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     ) -> Result<IssuedReceiver, SqliteClientError> {
         self.transactionally(|db| {
             let conn = db.conn.0;
-            let target = active_target(conn, db.params)?;
+            active_target(conn, db.params)?;
             let id = wallet::get_account_ref(conn, account)?.0;
             let initial_scan_required = conn.query_row(
-                "SELECT initial_scan_required FROM pq_transparent_key_pools WHERE account_id = ?1",
+                "SELECT initial_scan_required FROM pq_transparent_accounts WHERE account_id = ?1",
                 [id], |row| row.get::<_, bool>(0),
             ).optional()?;
             match initial_scan_required {
@@ -542,35 +446,27 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 Some(true) => return Ok(IssuedReceiver::SyncRequired),
                 Some(false) => {}
             }
-            let mut pool = load_pool(conn, id, db.params.network_type())?;
-            // Delete expired payments first, so a rewind cannot revive one whose change key
-            // is issued here meanwhile.
-            wallet::transparent_reservations::release_expired(conn, target)?;
-            let held = change::held_indices(conn, db.params, id, target)?;
-            let issue = match issue_from_history(conn, id, &mut pool, &held)? {
-                Ok(issue) => issue,
-                Err(zakura_pq_keys::PqPoolError::AwaitingSettlement) => {
-                    return change::blocked_issuance(conn, db.params, id, &held);
-                }
-                Err(zakura_pq_keys::PqPoolError::Exhausted) => {
-                    return Err(PqTransparentWalletError::KeysExhausted.into());
-                }
-                Err(error) => return Err(invalid(error)),
-            };
-            let (PqIssue::Fresh(index) | PqIssue::Reused(index)) = issue else {
+            validate_account(conn, id, db.params.network_type())?;
+            let key: Option<([u8; 32], bool)> = conn
+                .query_row(
+                    "SELECT commitment, issued FROM pq_transparent_keys
+                 WHERE account_id=?1 AND scope=0 AND key_index=0",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((commitment, issued)) = key else {
                 return Ok(IssuedReceiver::RefillRequired);
             };
-            if matches!(issue, PqIssue::Reused(_)) && coverage::complete_tip(conn, db.params, id)?.is_none() {
-                return Ok(IssuedReceiver::SyncRequired);
+            if !issued {
+                conn.execute(
+                    "UPDATE pq_transparent_keys SET issued=1
+                              WHERE account_id=?1 AND scope=0 AND key_index=0",
+                    [id],
+                )?;
             }
-            let commitment: [u8; 32] = conn.query_row(
-                "SELECT commitment FROM pq_transparent_keys WHERE account_id = ?1 AND key_index = ?2",
-                params![id, index.index()],
-                |row| row.get(0),
-            )?;
-            store_pool(conn, id, pool)?;
             let address = encode(db, commitment)?;
-            Ok(if matches!(issue, PqIssue::Fresh(_)) {
+            Ok(if !issued {
                 IssuedReceiver::Fresh(address)
             } else {
                 IssuedReceiver::Reused(address)
@@ -583,8 +479,6 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 mod tests {
     mod discovery_tip;
     mod legacy_reservations;
-    mod settlement;
-    mod signing_budget;
 
     use super::*;
     use crate::{
@@ -830,6 +724,15 @@ mod tests {
         assert!(availability(&signed, 20).is_ok());
     }
 
+    #[test]
+    fn only_finalized_receipts_extend_seed_discovery() {
+        let mined = BlockHeight::from_u32(12);
+        for descendants in [0, 100, 101, 999] {
+            assert!(!receipt_is_final(12 + descendants, mined));
+        }
+        assert!(receipt_is_final(1012, mined));
+    }
+
     pub(super) fn network() -> LocalNetwork {
         let first = Some(1.into());
         LocalNetwork {
@@ -849,6 +752,43 @@ mod tests {
     }
 
     /// Records an indexed PQ output with a decodable v7 funding transaction and its real outpoint.
+    /// Provisions keys `0..end` the way a wallet reaches them under the one-key window:
+    /// another copy of the seed was paid at each key below `end - 1` and each payment
+    /// settled, so the window grew one key at a time. Keys `0..end - 1` count as issued.
+    pub(super) fn provision_through<C, P, CL, R, S>(
+        db: &mut WalletDb<C, P, CL, R>,
+        account: AccountUuid,
+        signer: &mut S,
+        end: u32,
+    ) where
+        C: BorrowMut<Connection>,
+        P: Parameters,
+        S: PqProvisioningSigner,
+        S::Error: std::fmt::Display,
+    {
+        let id = |db: &WalletDb<C, P, CL, R>| {
+            wallet::get_account_ref(db.conn.borrow(), account)
+                .unwrap()
+                .0
+        };
+        for index in 0..end {
+            if index > 0 {
+                let id = id(db);
+                db.conn
+                    .borrow()
+                    .execute(
+                        "UPDATE pq_transparent_keys SET issued=1, settled=1
+                         WHERE account_id=?1 AND scope=0 AND key_index=?2",
+                        params![id, index - 1],
+                    )
+                    .unwrap();
+            }
+            let key = |n| PqKeyIndex::new(n).unwrap();
+            db.provision_pq_transparent_keys(account, signer, key(index)..key(index + 1))
+                .unwrap();
+        }
+    }
+
     pub(super) fn index_payment(
         conn: &Connection,
         account: i64,
@@ -921,11 +861,12 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO pq_transparent_receipts (account_id,key_index,txid,output_index,value_zat)
-            VALUES (?1,?2,?3,0,?4)",
+            "INSERT INTO pq_transparent_receipts (account_id,scope,key_index,txid,output_index,value_zat)
+            VALUES (?1,0,?2,?3,0,?4)",
             params![account, key_index, txid.as_ref(), value],
         )
         .unwrap();
+        conn.execute("UPDATE pq_transparent_keys SET issued=1 WHERE account_id=?1 AND scope=0 AND key_index=?2", params![account,key_index]).unwrap();
         txid
     }
 
@@ -955,7 +896,7 @@ mod tests {
             .keygen_public(zip32::AccountId::ZERO, policy, index(0)..index(10))
             .unwrap();
         assert!(
-            db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
+            db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(1))
                 .is_err()
         );
         db.update_chain_tip(11.into()).unwrap();
@@ -965,7 +906,7 @@ mod tests {
         );
         assert_eq!(
             db.pq_transparent_refill_range(account).unwrap(),
-            Some(index(0)..index(10))
+            Some(index(0)..index(1))
         );
         let other_seed = SecretVec::new(vec![43; 32]);
         let mut other = SeedPqSigner::new(&other_seed, &network, 12.into()).unwrap();
@@ -1034,23 +975,41 @@ mod tests {
                 .iter()
                 .any(|entry| entry.address().to_zcash_address(&network).to_string() == address)
         );
+        db.conn
+            .execute("UPDATE pq_transparent_keys SET key_index=1", [])
+            .unwrap();
+        assert!(db.pq_transparent_refill_range(account).is_err());
+        db.conn
+            .execute("UPDATE pq_transparent_keys SET key_index=0", [])
+            .unwrap();
+        // Invalid stored account policy and disabled scope must fail before issuance.
+        db.conn
+            .execute("UPDATE pq_transparent_accounts SET profile=7", [])
+            .unwrap();
+        assert!(db.issue_pq_transparent_receiver(account).is_err());
+        db.conn
+            .execute("UPDATE pq_transparent_accounts SET profile=0", [])
+            .unwrap();
+        db.conn
+            .execute("UPDATE pq_transparent_keys SET scope=1", [])
+            .unwrap();
+        assert!(db.issue_pq_transparent_receiver(account).is_err());
+        assert!(db.pq_transparent_refill_range(account).is_err());
+        db.conn
+            .execute("UPDATE pq_transparent_keys SET scope=0", [])
+            .unwrap();
+        // Key 0 is issued, so it is shown again.
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
-            IssuedReceiver::RefillRequired
+            IssuedReceiver::Reused(addr(0))
         );
-        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
+        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(1))
             .unwrap();
-        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
-            .unwrap();
-        for index in 1..10 {
-            assert_eq!(
-                db.issue_pq_transparent_receiver(account).unwrap(),
-                IssuedReceiver::Fresh(addr(index))
-            );
-        }
+        provision_through(&mut db, account, &mut signer, 10);
+        // A wider watched window still issues nothing but key 0.
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
-            IssuedReceiver::SyncRequired
+            IssuedReceiver::Reused(addr(0))
         );
         db.update_chain_tip(12.into()).unwrap();
         let mut reader = open();
@@ -1078,7 +1037,7 @@ mod tests {
         assert_eq!(balance.tip, tip);
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
-            IssuedReceiver::Reused(addr(9))
+            IssuedReceiver::Reused(addr(0))
         );
         let replacement = zcash_client_backend::proto::service::BlockId {
             height: 12,
@@ -1106,8 +1065,8 @@ mod tests {
             db.conn
                 .execute(
                     "INSERT INTO pq_transparent_receipts
-                (txid,output_index,account_id,key_index,value_zat)
-                VALUES (?1,0,?2,?3,?4)",
+                (txid,output_index,account_id,scope,key_index,value_zat)
+                VALUES (?1,0,?2,0,?3,?4)",
                     params![[point; 32], id, key, amount],
                 )
                 .unwrap();
@@ -1181,7 +1140,7 @@ mod tests {
             network: network.network_type(),
             address: transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
         };
-        let pool_before = load_pool(&db.conn, account_id, network.network_type()).unwrap();
+        let watched_before = watched_keys(&db.conn, account_id, network.network_type()).unwrap();
         let (reservation, quote) = db
             .propose_pq_transparent_spend(
                 account,
@@ -1209,8 +1168,8 @@ mod tests {
             .unwrap();
         assert_eq!(change.txout().commitment(), &key_1);
         assert_eq!(
-            load_pool(&db.conn, account_id, network.network_type()).unwrap(),
-            pool_before
+            watched_keys(&db.conn, account_id, network.network_type()).unwrap(),
+            watched_before
         );
         // A second request cannot hold the same outpoint. Cancelling releases it for selection.
         let target = active_target(&db.conn, &network).unwrap();
@@ -1339,8 +1298,7 @@ mod tests {
         db.update_chain_tip(12.into()).unwrap();
         let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
         let index = |n| PqKeyIndex::new(n).unwrap();
-        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
-            .unwrap();
+        provision_through(&mut db, account, &mut signer, 10);
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
             IssuedReceiver::SyncRequired
@@ -1353,7 +1311,7 @@ mod tests {
         coverage::Scan::begin(&db.conn, &network, id, &tip).unwrap();
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
             WHERE account_id=?2 AND key_index<9", params![tip.hash, id]).unwrap();
-        assert!(discovery::finish_discovery(&db.conn, &network, id, &tip, 1).is_err());
+        assert!(discovery::finish_discovery(&db.conn, &network, id, 1).is_err());
         drop(db);
         let mut db = open();
         assert_eq!(
@@ -1364,26 +1322,26 @@ mod tests {
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
             WHERE account_id=?2 AND key_index=9", params![tip.hash, id]).unwrap();
         assert!(
-            matches!(discovery::finish_discovery(&db.conn, &network, id, &tip, 1).unwrap(),
+            matches!(discovery::finish_discovery(&db.conn, &network, id, 1).unwrap(),
             PqTransparentSync::Complete(balance) if balance.total().into_u64() == 75)
         );
         drop(db);
 
-        // The saved recovery result permits offline issuance beyond the previously paid receiver.
+        // The saved recovery result permits showing the account's receiver again offline.
         let mut db = open();
         db.update_chain_tip(13.into()).unwrap();
         let next = signer
             .keygen_public(
                 zip32::AccountId::ZERO,
                 PqKeyPolicy::first_slice(),
-                index(1)..index(2),
+                index(0)..index(1),
             )
             .unwrap();
         let receiver =
             PqTransparentReceiver::from_provisioned_key(&network, &next[0], 13.into()).unwrap();
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
-            IssuedReceiver::Fresh(receiver.address())
+            IssuedReceiver::Reused(receiver.address())
         );
         db.rewind_to_chain_state(
             ChainState::empty(11.into(), BlockHash([0; 32])),

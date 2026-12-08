@@ -17,7 +17,6 @@ mod add_transparent_value_index;
 mod add_utxo_account;
 mod addresses_account_scope_child_index;
 mod addresses_table;
-mod block_parent_hashes;
 mod drop_zip318_pool_migration;
 mod ensure_default_transparent_address;
 mod ensure_orchard_ua_receiver;
@@ -49,11 +48,10 @@ mod orchard_note_version;
 mod orchard_received_notes;
 mod orchard_shardtree;
 mod pq_transparent_coin_storage;
+mod pq_transparent_key_path_reset;
 mod pq_transparent_keys;
 mod pq_transparent_payments;
-mod pq_transparent_retained_counts;
 mod pq_transparent_schema_repair;
-mod pq_transparent_signing_budget;
 mod received_notes_nullable_nf;
 mod receiving_key_scopes;
 mod sapling_memo_consistency;
@@ -152,7 +150,6 @@ pub mod ids {
         add_utxo_account::MIGRATION_ID as ADD_UTXO_ACCOUNT,
         addresses_account_scope_child_index::MIGRATION_ID as ADDRESSES_ACCOUNT_SCOPE_CHILD_INDEX,
         addresses_table::MIGRATION_ID as ADDRESSES_TABLE,
-        block_parent_hashes::MIGRATION_ID as BLOCK_PARENT_HASHES,
         drop_zip318_pool_migration::MIGRATION_ID as DROP_ZIP318_POOL_MIGRATION,
         ensure_default_transparent_address::MIGRATION_ID as ENSURE_DEFAULT_TRANSPARENT_ADDRESS,
         ensure_orchard_ua_receiver::MIGRATION_ID as ENSURE_ORCHARD_UA_RECEIVER,
@@ -181,11 +178,10 @@ pub mod ids {
         orchard_received_notes::MIGRATION_ID as ORCHARD_RECEIVED_NOTES,
         orchard_shardtree::MIGRATION_ID as ORCHARD_SHARDTREE,
         pq_transparent_coin_storage::MIGRATION_ID as PQ_TRANSPARENT_COIN_STORAGE,
+        pq_transparent_key_path_reset::MIGRATION_ID as PQ_TRANSPARENT_KEY_PATH_RESET,
         pq_transparent_keys::MIGRATION_ID as PQ_TRANSPARENT_KEYS,
         pq_transparent_payments::MIGRATION_ID as PQ_TRANSPARENT_PAYMENTS,
-        pq_transparent_retained_counts::MIGRATION_ID as PQ_TRANSPARENT_RETAINED_COUNTS,
         pq_transparent_schema_repair::MIGRATION_ID as PQ_TRANSPARENT_SCHEMA_REPAIR,
-        pq_transparent_signing_budget::MIGRATION_ID as PQ_TRANSPARENT_SIGNING_BUDGET,
         received_notes_nullable_nf::MIGRATION_ID as RECEIVED_NOTES_NULLABLE_NF,
         receiving_key_scopes::MIGRATION_ID as RECEIVING_KEY_SCOPES,
         sapling_memo_consistency::MIGRATION_ID as SAPLING_MEMO_CONSISTENCY,
@@ -447,9 +443,7 @@ pub(super) fn all_migrations<
             params: params.clone(),
         }),
         Box::new(pq_transparent_coin_storage::Migration),
-        Box::new(pq_transparent_signing_budget::Migration),
-        Box::new(pq_transparent_retained_counts::Migration),
-        Box::new(block_parent_hashes::Migration),
+        Box::new(pq_transparent_key_path_reset::Migration),
         Box::new(orchard_ironwood_migration_tables::Migration),
         Box::new(tree_retained_checkpoints::Migration),
         Box::new(note_locking::Migration),
@@ -701,23 +695,15 @@ pub const V_ZAKURA_0_2_0_ALPHA_1: &[Uuid] = &[pq_transparent_keys::MIGRATION_ID]
 /// The migration that creates the transparent ledger schema.
 pub(crate) const TRANSPARENT_LEDGER_SCHEMA_ID: Uuid = transparent_ledger_schema::MIGRATION_ID;
 
-/// Whether the PQ transparent key pool and key tables exist in the shape current code reads.
-///
-/// Earlier builds recorded the migration that creates them while creating other tables, so the
-/// migration record alone does not show they exist. Until the repair migration has run, only
-/// the exact published tables count.
+/// Current scoped keys are available only after the key-path reset.
 pub(crate) fn has_pq_transparent_keys_schema(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<bool> {
-    use pq_transparent_schema_repair::{KEY_POOLS, KEYS, stored_as_published};
-    Ok(
-        is_applied(conn, pq_transparent_schema_repair::MIGRATION_ID)?
-            || stored_as_published(conn, &[KEY_POOLS, KEYS])?,
-    )
+    is_applied(conn, pq_transparent_key_path_reset::MIGRATION_ID)
 }
 
 /// Whether the saved payment and durable transparent reservation tables exist in the shape
-/// current code reads, under the same rule as [`has_pq_transparent_keys_schema`].
+/// current code reads, including the exact published schema before repair.
 pub(crate) fn has_transparent_reservations_schema(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<bool> {
@@ -772,10 +758,7 @@ pub(crate) fn forget_txid_enhancement(conn: &rusqlite::Connection) {
 }
 
 /// Leaf migrations as of the current repository state.
-pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[
-    pq_transparent_retained_counts::MIGRATION_ID,
-    block_parent_hashes::MIGRATION_ID,
-];
+pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_key_path_reset::MIGRATION_ID];
 
 pub(super) fn verify_network_compatibility<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
@@ -885,13 +868,11 @@ pub(crate) mod tests {
             ids::ADD_UTXO_ACCOUNT,
             ids::ADDRESSES_ACCOUNT_SCOPE_CHILD_INDEX,
             ids::ADDRESSES_TABLE,
-            ids::BLOCK_PARENT_HASHES,
             ids::PQ_TRANSPARENT_KEYS,
             ids::PQ_TRANSPARENT_PAYMENTS,
             ids::PQ_TRANSPARENT_SCHEMA_REPAIR,
             ids::PQ_TRANSPARENT_COIN_STORAGE,
-            ids::PQ_TRANSPARENT_SIGNING_BUDGET,
-            ids::PQ_TRANSPARENT_RETAINED_COUNTS,
+            ids::PQ_TRANSPARENT_KEY_PATH_RESET,
             ids::DROP_ZIP318_POOL_MIGRATION,
             ids::ENSURE_DEFAULT_TRANSPARENT_ADDRESS,
             ids::ENSURE_ORCHARD_UA_RECEIVER,

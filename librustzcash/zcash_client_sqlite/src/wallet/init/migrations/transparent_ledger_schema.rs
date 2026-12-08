@@ -243,17 +243,14 @@ mod tests {
                 .is_empty()
         );
         // Transparent txid enhancement tables start empty for a wallet without ledger-origin or
-        // route-2 transactions, discovery for a wallet that has started none, retained signature
-        // counts for a wallet that has deleted no signing account, and the spend journal and
-        // block parents for a wallet that has scanned nothing since. Discovery replaced the
-        // empty restore sweep and retention tables, unless an interrupted upgrade stopped before
-        // it.
+        // route-2 transactions, discovery for a wallet that has started none, and the spend
+        // journal for a wallet that has scanned nothing since. Discovery replaced the empty
+        // restore sweep and retention tables, unless an interrupted upgrade stopped before it.
         for table in [
-            "block_parents",
             "pq_transparent_key_pools",
+            "pq_transparent_accounts",
             "pq_transparent_keys",
             "pq_transparent_proposals",
-            "pq_transparent_retained_counts",
             "transparent_outpoint_reservations",
             "pq_transparent_receipts",
             "pq_transparent_transactions",

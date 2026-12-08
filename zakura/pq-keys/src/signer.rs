@@ -9,7 +9,9 @@ use zip32::AccountId;
 
 use crate::bonsai;
 use crate::derivation::{DerivationError, derive_pq_key_material};
-use crate::policy::{PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqProfile, PqPublicKeyRecord, PqScheme};
+use crate::policy::{
+    PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqKeyScope, PqProfile, PqPublicKeyRecord, PqScheme,
+};
 
 /// What a signer supports. A wallet checks this before it enables a policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,6 +170,7 @@ pub(crate) fn keygen_origins(
             network: capabilities.network,
             account,
             policy,
+            scope: PqKeyScope::External,
             index: PqKeyIndex::new(i).expect("below a valid index"),
         })
         .collect())
@@ -186,6 +189,9 @@ pub(crate) fn check_sign_requests(
     }
     for request in requests {
         let origin = &request.origin;
+        if origin.scope != PqKeyScope::External {
+            return Err(PqSignerError::Derivation(DerivationError::InternalScope));
+        }
         if origin.network != capabilities.network {
             return Err(PqSignerError::NetworkMismatch {
                 signer: capabilities.network,
@@ -218,18 +224,23 @@ pub struct SeedPqSigner<'a> {
 }
 
 impl<'a> SeedPqSigner<'a> {
-    /// The most public keys one [`PqSigner::keygen_public`] call derives: 1,000, which is
-    /// 100 times [`PQ_KEY_WINDOW`](crate::PQ_KEY_WINDOW). The
-    /// limit bounds what a call allocates before it derives the first key.
+    /// The most public keys one [`PqSigner::keygen_public`] call derives: 1,000. The limit
+    /// bounds what a call allocates before it derives the first key.
     pub const MAX_KEYGEN_BATCH: NonZeroUsize = NonZeroUsize::new(1000).expect("nonzero");
 
     /// Opens a signer for the wallet network when NU8 is active at the supplied height.
+    /// Refuses Mainnet while ZIP 333's context string is provisional.
     /// The seed must have a ZIP 32 length of 32 to 252 bytes.
     pub fn new<P: Parameters>(
         seed: &'a SecretVec<u8>,
         params: &P,
         target: BlockHeight,
     ) -> Result<Self, PqSignerError> {
+        if params.network_type() == NetworkType::Main {
+            return Err(PqSignerError::Derivation(
+                DerivationError::ProvisionalMainnet,
+            ));
+        }
         if !params.is_nu_active(NetworkUpgrade::Nu8, target) {
             return Err(PqSignerError::Nu8Inactive);
         }
@@ -476,6 +487,12 @@ mod tests {
             message: vec![1],
             ctx: vec![],
         };
+        let mut internal = good.clone();
+        internal.origin.scope = PqKeyScope::Internal;
+        assert_eq!(
+            signer.sign(&[good.clone(), internal]),
+            Err(PqSignerError::Derivation(DerivationError::InternalScope))
+        );
         let wrong_network = PqSignRequest {
             origin: origin(NetworkType::Regtest, 0, 0),
             ..good.clone()
@@ -506,7 +523,17 @@ mod tests {
     #[test]
     fn signer_uses_each_networks_nu8_height() {
         let seed = test_seed(5);
-        for network in [NetworkType::Main, NetworkType::Test, NetworkType::Regtest] {
+        assert!(matches!(
+            SeedPqSigner::new(
+                &seed,
+                &crate::tests::Scheduled(NetworkType::Main),
+                10.into()
+            ),
+            Err(PqSignerError::Derivation(
+                DerivationError::ProvisionalMainnet
+            ))
+        ));
+        for network in [NetworkType::Test, NetworkType::Regtest] {
             let params = crate::tests::Scheduled(network);
             assert!(matches!(
                 SeedPqSigner::new(&seed, &params, 9.into()),

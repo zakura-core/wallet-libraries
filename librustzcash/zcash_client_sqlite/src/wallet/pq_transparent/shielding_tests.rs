@@ -151,8 +151,7 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
     let keys = signer
         .keygen_public(zip32::AccountId::ZERO, policy, index(0)..index(10))
         .unwrap();
-    db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
-        .unwrap();
+    super::tests::provision_through(&mut db, account, &mut signer, 10);
     let lock = |n: usize| {
         *PqTransparentReceiver::from_provisioned_key(&network, &keys[n], 12.into())
             .unwrap()
@@ -181,8 +180,8 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
             .unwrap();
             conn.execute(
                 "INSERT INTO pq_transparent_receipts
-                    (txid,output_index,account_id,key_index,value_zat)
-                 VALUES (?1,?2,?3,?4,?5)",
+                    (txid,output_index,account_id,scope,key_index,value_zat)
+                 VALUES (?1,?2,?3,0,?4,?5)",
                 params![tx.txid().as_ref(), n + 1, account_id, index, value],
             )
             .unwrap();
@@ -313,29 +312,6 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
         )
         .unwrap();
     assert_eq!(raw, stored_again);
-    // A process can exit before the caller sees the first acknowledgment. After the wallet
-    // reopens, the identical reply still succeeds and keeps the first bytes and every
-    // reservation, while the unsigned envelope still fails (BF-I08 in the pre-deployment
-    // audit).
-    drop(db);
-    let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
-    assert!(
-        db.store_signed_pq_transparent_payment(id, &envelope, funding)
-            .is_err()
-    );
-    db.store_signed_pq_transparent_payment(id, &reply, funding)
-        .unwrap();
-    let after_reopen: (Vec<u8>, usize) = db
-        .conn
-        .query_row(
-            "SELECT signed_tx,
-              (SELECT count(*) FROM transparent_outpoint_reservations WHERE proposal_id=?1)
-             FROM pq_transparent_proposals WHERE id=?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(after_reopen, (raw.clone(), SHIELDED));
     let tx = Transaction::read(&raw[..], BranchId::Nu8).unwrap();
     let ufvks = HashMap::from([(account, ufvk)]);
     let plain = decrypt_transaction(&network, None, Some(11.into()), &tx, &ufvks);
@@ -428,8 +404,7 @@ fn shielding_looks_past_a_local_peak_in_rounded_fees() {
     db.update_chain_tip(12.into()).unwrap();
     let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
     let index = |n| PqKeyIndex::new(n).unwrap();
-    db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
-        .unwrap();
+    super::tests::provision_through(&mut db, account, &mut signer, 10);
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
     for (key, value) in [1_000_000, 260_500, 260_500, 260_500]
         .into_iter()

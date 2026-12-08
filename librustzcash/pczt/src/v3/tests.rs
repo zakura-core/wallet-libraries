@@ -272,6 +272,41 @@ fn two_input_payment() -> (PcztParts<LocalNetwork>, Transaction, secp256k1::Secr
 }
 
 #[test]
+fn rejects_unscoped_v3_even_when_the_body_is_valid_with_a_different_profile() {
+    let (parts, _, _) = two_input_payment();
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    let output = &mut request.pq.outputs_mut()[0];
+    output.set_key_origin(section::KeyOrigin::new([7; 32], 3, 0, 1, 1));
+    output.set_proprietary(format!("a{}", "b".repeat(96)), vec![]);
+    let scoped = request.serialize();
+
+    // The old output had index 0, regular profile 0, version 1 and one map entry.
+    // Its index doubles as scope 0. The old map count becomes the new version,
+    // and its 97-byte value length doubles as the first 'a' in the new map key.
+    let mut value = vec![b'b'; 96];
+    value.push(0);
+    let old_origin = ([7u8; 32], 3u32, 0u32, 0u8, 1u8);
+    let old_map = alloc::collections::BTreeMap::from([("a", value)]);
+    let old_tail = postcard::to_allocvec(&(Some(old_origin), old_map, None::<()>)).unwrap();
+    // The only PQ output ends with its origin and map, followed by absent Ironwood.
+    assert!(scoped.ends_with(&old_tail));
+    let mut old = serialize_header(MAGIC_BYTES, 3);
+    old.extend_from_slice(&scoped[crate::VERSIONED_HEADER_LEN..scoped.len() - old_tail.len()]);
+    old.extend_from_slice(&old_tail);
+    assert!(matches!(
+        Pczt::parse(&old, &network(), 12.into()),
+        Err(Error::InvalidVersion)
+    ));
+
+    assert_eq!(
+        &scoped[..crate::VERSIONED_HEADER_LEN],
+        b"PCZT\x04\x00\x00\x00"
+    );
+    let parsed = Pczt::parse(&scoped, &network(), 12.into()).unwrap();
+    assert_eq!(parsed.serialize(), scoped);
+}
+
+#[test]
 fn preserves_device_script_and_finishes_the_other_legacy_input() {
     let (parts, funding, key) = two_input_payment();
     let mut request = Pczt::from_parts(parts, 12.into()).unwrap();

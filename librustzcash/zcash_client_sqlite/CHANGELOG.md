@@ -7,6 +7,14 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- PQ transparent discovery reads up to 16 receivers at once over the caller's channel and
+  commits each round of reads in one transaction. It reads at the wallet's chain tip, so a
+  server that is already ahead of the wallet no longer fails it. A server that doesn't hold
+  the wallet's tip block, including one that is behind it, fails it with the
+  retryable "different tips" error before any receiver is sent. Discovery and the
+  broadcast check fail with `DEADLINE_EXCEEDED` when the server takes more than 20
+  seconds to answer a request, or a stream goes 30 seconds without its next message.
+
 - Shielded-only and Orchard-only address lookups now skip addresses that
   also admit a post-quantum transparent payment.
 
@@ -17,21 +25,35 @@ and this library adheres to Rust's notion of
 ### Added
 - `wallet::pq_transparent`, available at NU8 activation: stores a
   wallet's PQ transparent (post-quantum transparent) keys and the coins they receive on
-  NU8-active networks, hands out receive addresses from the provisioned
-  window, and finds payments to them. A payment settles, and moves the
-  account's window, after 1,000 descendants put it beyond the node reorganization limit.
+  NU8-active networks, hands out the receiver of key 0, and finds payments to the
+  watched window of one key past the last settled payment (zcash/zips#1521, W = 1).
+  Issuance returns `IssuedReceiver::Fresh` once and `IssuedReceiver::Reused` after
+  that; show a reused receiver only with the user's consent. A payment settles, and
+  moves the account's window, after 1,000 descendants put it beyond the node
+  reorganization limit. While the ZIP's context string is provisional, Mainnet is
+  refused with `PqTransparentWalletError::ProvisionalMainnet`. The reset preserves account identity and stores
+  issuance and settlement per scoped key. Rust computes the watched range from the
+  first unsettled external key. Development wallets that ran the earlier reset
+  require recreation.
 - Accounts created before the PQ key-pool migration start recovery when first provisioned after upgrade.
 - Restored and pre-existing accounts complete PQ transparent discovery before issuing their first receive address. Apps that have just generated a seed can call `WalletDb::create_account_from_new_seed` to issue provisioned keys offline for its first account. Ordinary account creation requires discovery even with no recovery height.
 - Key provisioning checks the seed identity returned by the signer session.
 - Balance reads return a complete block with the spendable, locked and pending value, or `SyncRequired` when any receiver lacks coverage from the account birthday or activation.
+- PQ transparent keys now use the proposed ZIP number 333 in place of `0xFFFE` and
+  a hardened scope level between the account and the key index. All keys use scope 0. The
+  `pq_transparent_key_path_reset` migration deletes the PQ transparent keys, coins and
+  signing requests stored before that level existed. Unsigned payments release their inputs.
+  Signed payments keep their inputs reserved through the rewind window after expiry.
+  Each account keeps its key pool,
+  emptied, and must provision again and complete discovery before it issues an address.
+  Saved mixed addresses keep their Orchard receiver and drop the obsolete PQ receiver.
 - The wallet selects mature coins for a PQ transparent payment and sends change back to
-  the spent PQ transparent key with the lowest key index, so a payment issues no key and
-  a full key window does not stop it. The change is visibly the sender's. A payment from
-  legacy coins alone prefers the first unpaid issued key that no saved payment holds,
-  then a fresh key. If the legacy funds fall short or no receiver can take change, the
-  wallet tries adding a PQ transparent coin. Signed payments identify spent keys from
+  the spent PQ transparent key with the lowest key index, so a payment issues no key.
+  The change is visibly the sender's. A payment from legacy coins alone has no PQ change
+  (zcash/zips#1521 allows change only at the key of a spent PQ coin). If the legacy funds
+  fall short or would leave change, the wallet tries adding a PQ transparent coin. Signed payments identify spent keys from
   verified funding outputs, so incorrect key origins cannot hide a new receiver. When
-  a receiver would let the legacy payment succeed, the wallet reports
+  change is all that stops the legacy payment, the wallet reports
   `PqTransparentWalletError::ChangeKeyUnavailable` even if spendable PQ transparent coins
   cost too much to add. Like legacy transparent coins, a coin
   needs the untrusted confirmations of the caller's `ConfirmationsPolicy`, which selection,
@@ -93,23 +115,6 @@ and this library adheres to Rust's notion of
   transparent addresses offline without ever completing discovery must complete it first.
 - Migration `pq_transparent_coin_storage`, which reshapes the PQ transparent coin tables
   (see Changed).
-- `WalletDb::sign_pq_transparent_input` answers one request of Common's PQ Signer with a
-  `zakura_pq_keys::PqSigner`. It first charges the input's key one signature in
-  `pq_transparent_keys.signatures_charged` and commits the charge. The count belongs to
-  this copy of the wallet. A copy may make `PqProfile::copy_share` signatures with each
-  key: the profile's signing budget divided by `zakura_pq_keys::PQ_SHARES_PER_BUDGET`
-  (16). The request after that fails with `PqSigningError::ShareExhausted`, and the
-  signer does not run. No path lowers the count, so revised, partially approved,
-  cancelled, expired and unmined payments keep their charges. A wallet restored from its
-  seed is a new copy and starts each key at zero. An account deleted and imported again
-  into the same database keeps its counts.
-- Migration `pq_transparent_signing_budget`, which adds
-  `pq_transparent_keys.signatures_charged`. A wallet that 0.2.0-alpha.1 created starts
-  each existing key at zero.
-- Migration `pq_transparent_retained_counts`, which adds the
-  `pq_transparent_retained_counts` table. Deleting an account moves the count of each key
-  that has signed there, keyed by public key and profile, and provisioning the key again
-  moves the count back.
 
 ### Changed
 - `pq_transparent_transactions` keeps one row per transaction ID, and only for
@@ -121,7 +126,7 @@ and this library adheres to Rust's notion of
   discovery is required before balances, payments and offline issuance until discovery
   runs again and writes the coins back.
 - `wallet::init::migrations::CURRENT_LEAF_MIGRATIONS` is now
-  `[pq_transparent_retained_counts, block_parent_hashes]`.
+  `[pq_transparent_coin_storage]`.
 - `wallet::pq_transparent::IssuedReceiver` is now `#[non_exhaustive]` and has the new
   `HeldByPayments` variant (see Added), so a `match` on it needs a wildcard arm.
 - `PqTransparentBalance::value` is replaced by `spendable_value`, `locked_value` (coins a
@@ -152,25 +157,8 @@ and this library adheres to Rust's notion of
   signed payment records the key as issued, and the payment keeps holding it, so it is not
   reused, while it holds its inputs. This includes a fresh key that legacy-only change
   takes. Change from PQ coins pays a key the payment spends from and is left out of this.
-- A new `block_parents` table stores the parent hash that each scanned block states.
-  Blocks scanned before the upgrade have no parent hash, and the wallet does not scan them
-  again by itself. A PQ transparent payment whose descendants up to the tip include such a
-  block stays unsettled until the application truncates the wallet below that block and scans
-  again.
 
 ### Fixed
-- PQ transparent discovery settles a payment, and moves the account's window, only on
-  the wallet's own scanned chain: the tip that the index server reports must be at least
-  1,000 blocks above the payment, and the wallet must hold every block from that tip down
-  to the payment's block, each naming the block below it as its parent. Blocks of a
-  replaced chain that a rewind keeps therefore settle nothing. A rewind below the top of a
-  settled payment's 1,000 descendants withdraws the settlement, so the window moves back
-  until discovery settles the payment again. The server's tip height alone no longer settles a
-  payment, so a wallet must scan blocks before its window moves past a payment.
-  Discovery checks every stored payment when it completes, so a payment whose blocks the
-  wallet scanned after discovery read its key settles without another read.
-  Legacy change takes no index at or beyond the window's end, even when a withdrawn
-  settlement left issued keys there.
 - Cancelling or expiring a PQ transparent payment releases its inputs even on
   connections with SQLite foreign key enforcement disabled.
 - Deleting an account deletes its PQ transparent key pool, keys, coins, funding

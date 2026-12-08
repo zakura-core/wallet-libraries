@@ -715,7 +715,6 @@ where
     Ok(ScannedBlock::from_parts(
         height,
         cur_hash,
-        header.prev_block,
         header.time,
         wtxs,
         ScannedBundles::new(

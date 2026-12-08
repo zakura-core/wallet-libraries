@@ -1,14 +1,12 @@
 //! Keys of the account that saved payments pay: held while a payment is unsigned, issued
 //! once it is signed.
 //!
-//! Change from PQ transparent coins never takes such a key: it goes back to a key the payment spends
-//! from, which is already paid. Legacy change and self-payments can pay another receiver,
-//! including one the wallet has not issued yet. Proposing it does not store that key as
-//! issued, so cancelling or expiring an unsigned payment gives the key back. While the
-//! payment is saved unsigned, the key is read from the saved signing request, and a receive
-//! address does not take it. A signed payment's keys are issued, and stay held for as long
-//! as the payment holds its inputs, so a full window never hands them out again as a reused
-//! address.
+//! Change from PQ transparent coins never takes such a key: it goes back to a key the payment
+//! spends from, which is already paid, and a payment of legacy coins alone pays no PQ
+//! transparent change (ZIP 333). A caller's own request can still pay another receiver of
+//! the account, including one the wallet has not issued. While the payment is saved
+//! unsigned, that key is read from the saved signing request; once the payment is signed,
+//! the key is recorded as issued.
 use super::*;
 use pczt::v3::Pczt;
 use std::collections::BTreeSet;
@@ -38,7 +36,7 @@ fn owned_key_indices<'a>(
     coins: impl Iterator<Item = &'a PqTxOut>,
 ) -> Result<BTreeSet<u32>, SqliteClientError> {
     let mut lookup = conn.prepare_cached(
-        "SELECT key_index FROM pq_transparent_keys WHERE account_id = ?1 AND commitment = ?2",
+        "SELECT key_index FROM pq_transparent_keys WHERE account_id = ?1 AND scope=0 AND commitment = ?2",
     )?;
     let mut indices = BTreeSet::new();
     for coin in coins {
@@ -69,7 +67,7 @@ pub(super) fn held_indices<P: Parameters>(
 ) -> Result<BTreeSet<u32>, SqliteClientError> {
     let mut query = conn.prepare_cached(&format!(
         "SELECT p.envelope, p.expiry_height FROM pq_transparent_proposals AS p
-         WHERE p.account_id = :account AND ({})",
+         WHERE p.account_id = :account AND length(p.envelope) > 0 AND ({})",
         wallet::transparent_reservations::active_reservation()
     ))?;
     let mut rows = query.query(rusqlite::named_params![
@@ -96,47 +94,9 @@ pub(super) fn held_indices<P: Parameters>(
     Ok(held)
 }
 
-/// Prefer the lowest unpaid issued key in the window that no saved payment holds for
-/// legacy change. Otherwise try a fresh key. The draft holds it until signing,
-/// cancellation or expiry.
-pub(super) fn current_receiver<P: Parameters>(
-    conn: &Connection,
-    params: &P,
-    account: i64,
-    target: BlockHeight,
-    pool: &PqPoolState,
-) -> Result<Option<PqKeyIndex>, SqliteClientError> {
-    let mut pool = *pool;
-    let start = pool
-        .highest_settled()
-        .map_or(PqKeyIndex::ZERO, |i| i.saturating_add(1));
-    let paid = paid_indices(conn, account, start)?;
-    if let Some(&last) = paid.last() {
-        pool.record_received(last.try_into().map_err(invalid)?);
-    }
-    let held = held_indices(conn, params, account, target)?;
-    // A withdrawn settlement can leave issued indices at or beyond the window's end, and a
-    // restore does not watch them until the payment settles again.
-    let end = pool.issued_end().min(pool.discovery_end());
-    if let Some(index) =
-        (start.index()..end.index()).find(|i| !paid.contains(i) && !held.contains(i))
-    {
-        return Ok(Some(PqKeyIndex::try_from(index).map_err(invalid)?));
-    }
-    match issue_from_history(conn, account, &mut pool, &held)? {
-        Ok(PqIssue::Fresh(index) | PqIssue::Reused(index)) => Ok(Some(index)),
-        Ok(PqIssue::Empty)
-        | Err(
-            zakura_pq_keys::PqPoolError::AwaitingSettlement
-            | zakura_pq_keys::PqPoolError::Exhausted,
-        ) => Ok(None),
-        Err(error) => Err(invalid(error)),
-    }
-}
-
 /// Refuses a payment that pays a key of the account that was never issued and that another
 /// saved payment already holds: if both payments were mined, the same fresh key would be
-/// paid twice. Legacy change skips held keys during selection.
+/// paid twice.
 pub(super) fn require_unshared_fresh_keys<P: Parameters>(
     conn: &Connection,
     params: &P,
@@ -148,53 +108,15 @@ pub(super) fn require_unshared_fresh_keys<P: Parameters>(
     if own.is_empty() {
         return Ok(());
     }
-    let issued_end = load_pool(conn, account, params.network_type())?
-        .issued_end()
-        .index();
+    validate_account(conn, account, params.network_type())?;
     let held = held_indices(conn, params, account, target)?;
-    if own
-        .iter()
-        .any(|index| *index >= issued_end && held.contains(index))
-    {
-        return Err(PqTransparentWalletError::OutputKeyHeld.into());
-    }
-    Ok(())
-}
-
-/// What issuance reports when no index is free at `target`: discovery is out of date, saved
-/// payments hold the only unpaid indices left, or a received payment must settle first.
-pub(super) fn blocked_issuance<P: Parameters>(
-    conn: &Connection,
-    params: &P,
-    account: i64,
-    held: &BTreeSet<u32>,
-) -> Result<IssuedReceiver, SqliteClientError> {
-    if coverage::complete_tip(conn, params, account)?.is_none() {
-        return Ok(IssuedReceiver::SyncRequired);
-    }
-    // Without the holds, would an index be free? Only the in-memory pool changes here.
-    let mut pool = load_pool(conn, account, params.network_type())?;
-    if !held.is_empty() && issue_from_history(conn, account, &mut pool, &BTreeSet::new())?.is_ok() {
-        return Ok(IssuedReceiver::HeldByPayments);
-    }
-    Ok(IssuedReceiver::AwaitingSettlement)
-}
-
-/// Moves the issued end of an in-memory pool past held indices, so the pool cannot issue
-/// one of them as fresh. A caller that stores the pool afterwards consumes those indices.
-pub(super) fn skip_held(
-    pool: &mut PqPoolState,
-    held: &BTreeSet<u32>,
-) -> Result<(), SqliteClientError> {
-    let end = pool.discovery_end().min(pool.provisioned_end());
-    while pool.issued_end() < end && held.contains(&pool.issued_end().index()) {
-        *pool = PqPoolState::from_parts(
-            pool.highest_used(),
-            pool.highest_settled(),
-            pool.issued_end().saturating_add(1),
-            pool.provisioned_end(),
-        )
-        .map_err(invalid)?;
+    for index in own.intersection(&held) {
+        let issued: bool = conn.query_row(
+            "SELECT issued FROM pq_transparent_keys WHERE account_id=?1 AND scope=0 AND key_index=?2",
+            params![account, index], |row| row.get(0))?;
+        if !issued {
+            return Err(PqTransparentWalletError::OutputKeyHeld.into());
+        }
     }
     Ok(())
 }
@@ -202,7 +124,7 @@ pub(super) fn skip_held(
 /// Records the keys of the account that a payment being stored as signed pays as issued, so
 /// they are never issued again even if the payment is never mined. Change pays a key the
 /// payment spends from, which the chain already shows as paid, so it is left out: change
-/// never moves the pool.
+/// does not expose a new key.
 pub(super) fn record_signed(
     conn: &Connection,
     network: NetworkType,
@@ -220,25 +142,16 @@ pub(super) fn record_signed(
             .iter()
             .map(|input| input.coin()),
     )?;
-    let Some(&last) = own_outputs(conn, account, payment)?
-        .difference(&spent)
-        .last()
-    else {
-        return Ok(());
-    };
-    let pool = load_pool(conn, account, network)?;
-    let issued_end = PqKeyIndex::try_from(last)
-        .map_err(invalid)?
-        .saturating_add(1)
-        .max(pool.issued_end());
-    let pool = PqPoolState::from_parts(
-        pool.highest_used(),
-        pool.highest_settled(),
-        issued_end,
-        pool.provisioned_end(),
-    )
-    .map_err(invalid)?;
-    store_pool(conn, account, pool)
+    let own = own_outputs(conn, account, payment)?;
+    for index in own.difference(&spent) {
+        validate_account(conn, account, network)?;
+        conn.execute(
+            "UPDATE pq_transparent_keys SET issued=1
+                      WHERE account_id=?1 AND scope=0 AND key_index=?2",
+            params![account, index],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -290,18 +203,18 @@ mod tests {
                 .create_account_from_new_seed("Change", &seed, &birthday, None)
                 .unwrap();
             db.update_chain_tip(12.into()).unwrap();
+            let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+            // Another copy of the seed was paid at keys 0 to 8 and the payments settled, so
+            // the window reaches key 9 and keys 0 to 8 count as issued. Key 9 is not issued.
             let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
-            let window = PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap();
             let keys = signer
                 .keygen_public(
                     zip32::AccountId::ZERO,
                     PqKeyPolicy::first_slice(),
-                    window.clone(),
+                    PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap(),
                 )
                 .unwrap();
-            db.provision_pq_transparent_keys(account, &mut signer, window)
-                .unwrap();
-            let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+            super::super::tests::provision_through(&mut db, account, &mut signer, 10);
             let funding = values
                 .iter()
                 .enumerate()
@@ -459,8 +372,18 @@ mod tests {
                 .collect()
         }
 
-        fn pool(&self) -> PqPoolState {
-            load_pool(&self.db.conn, self.id(), network().network_type()).unwrap()
+        fn key_flags(&self) -> Vec<(bool, bool)> {
+            self.db
+                .conn
+                .prepare(
+                    "SELECT issued, settled FROM pq_transparent_keys
+                WHERE account_id=?1 AND scope=0 ORDER BY key_index",
+                )
+                .unwrap()
+                .query_map([self.id()], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
         }
 
         fn address(&self, index: u32) -> String {
@@ -560,7 +483,7 @@ mod tests {
     #[test]
     fn a_saved_request_that_cannot_be_read_holds_no_key() {
         let mut wallet = Wallet::with_coins(&[4_000_000, 4_000_000]);
-        let recipient = Destination::PqTransparent(wallet.receiver(5));
+        let recipient = Destination::PqTransparent(wallet.receiver(9));
         let amount = || PaymentAmount::Exact(Zatoshis::const_from_u64(1_000_000));
         wallet.propose(&recipient, amount());
         wallet
@@ -574,30 +497,14 @@ mod tests {
     }
 
     #[test]
-    fn a_signed_payment_holds_its_keys_from_reuse_while_it_holds_its_inputs() {
-        let mut wallet = Wallet::with_coins(&[4_000_000]);
-        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(1)));
-        let recipient = Destination::PqTransparent(wallet.receiver(1));
-        let (id, payment) = wallet.propose(&recipient, PaymentAmount::Max);
-        wallet.sign_and_store(id, &payment);
-        // Every other key of the window is paid, so key 1 is the only one left to reuse,
-        // and the signed payment still holds it.
-        let account = wallet.id();
-        for key in 2..10 {
-            index_payment(&wallet.db.conn, account, key, 1_000, 12.into(), false);
-        }
-        wallet.discovered_at(12);
-        assert_eq!(wallet.issue(), IssuedReceiver::HeldByPayments);
-    }
-
-    #[test]
     fn storing_the_same_signed_reply_twice_issues_no_key() {
         let mut wallet = Wallet::with_coins(&[4_000_000]);
+        let before = wallet.key_flags();
         let (id, draft) = wallet.draft();
         let signed = wallet.sign(&draft);
         wallet.store(id, &signed).unwrap();
         wallet.store(id, &signed).unwrap();
-        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(1)));
+        assert_eq!(wallet.key_flags(), before);
     }
 
     #[test]
@@ -607,16 +514,17 @@ mod tests {
             network: network().network_type(),
             address: transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
         };
+        let before = wallet.key_flags();
         let (id, payment) = wallet.propose(&recipient, PaymentAmount::Max);
         assert!(payment.pczt.pq_transparent().outputs().is_empty());
         wallet.sign_and_store(id, &payment);
-        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(1)));
+        assert_eq!(wallet.key_flags(), before);
     }
 
     #[test]
     fn a_caller_request_paying_an_unissued_key_of_the_account_holds_it() {
         let mut wallet = Wallet::with_coins(&[4_000_000]);
-        let recipient = Destination::PqTransparent(wallet.receiver(5));
+        let recipient = Destination::PqTransparent(wallet.receiver(9));
         let (proposed, payment) = wallet.propose(
             &recipient,
             PaymentAmount::Exact(Zatoshis::const_from_u64(1_000_000)),
@@ -626,13 +534,11 @@ mod tests {
             .db
             .reserve_pq_transparent_payment(wallet.account, &payment.pczt)
             .unwrap();
-        // The request pays change to the spent key 0 and the payment to key 5: issuance
-        // skips 5.
-        for index in [1, 2, 3, 4, 6] {
-            assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(index)));
-        }
+        // The request pays change to the spent key 0 and the payment to key 9. Signing
+        // records key 9 as issued.
+        assert!(!wallet.key_flags()[9].0);
         wallet.sign_and_store(id, &payment);
-        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(7)));
+        assert!(wallet.key_flags()[9].0);
     }
 
     #[test]
@@ -651,19 +557,19 @@ mod tests {
             .unwrap()
             .pop()
             .unwrap();
-        // The caller labels the coin of key 0 with key 1. The signer looks up the
+        // The caller labels the coin of key 0 with key 9. The signer looks up the
         // actual signing key by public key, so the signature is still valid.
         let input = SelectedCoin::PqTransparent {
             outpoint: coin.outpoint,
             coin: coin.output,
             public_key: coin.key.public_key,
-            origin: KeyOrigin::new([1; 32], 0, 1, PqKeyPolicy::first_slice().profile.code(), 1),
+            origin: KeyOrigin::new([1; 32], 0, 9, PqKeyPolicy::first_slice().profile.code(), 1),
         };
         let payment = payment::propose(
             &network(),
             13.into(),
             &[input],
-            &Destination::PqTransparent(wallet.receiver(1)),
+            &Destination::PqTransparent(wallet.receiver(9)),
             PaymentAmount::Max,
             None,
             &FeeRule::standard(),
@@ -674,27 +580,13 @@ mod tests {
             .reserve_pq_transparent_payment(wallet.account, &payment.pczt)
             .unwrap();
         wallet.sign_and_store(id, &payment);
-        assert_eq!(wallet.pool().issued_end().index(), 2);
-    }
-
-    #[test]
-    fn legacy_change_skips_a_held_key_after_receive_issuance_passes_it() {
-        let mut wallet = Wallet::with_coins(&[]);
-        let (id, first) = wallet.legacy_draft(0).unwrap();
-        assert_eq!(wallet.change_index(&first), 0);
-        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(1)));
-        let (_, second) = wallet.legacy_draft(1).unwrap();
-        assert_eq!(wallet.change_index(&second), 1);
-
-        assert!(wallet.db.cancel_pq_transparent_payment(id).unwrap());
-        let (_, third) = wallet.legacy_draft(2).unwrap();
-        assert_eq!(wallet.change_index(&third), 0);
+        assert!(wallet.key_flags()[9].0);
     }
 
     #[test]
     fn two_saved_payments_cannot_pay_the_same_unissued_key() {
         let mut wallet = Wallet::with_coins(&[4_000_000, 4_000_000]);
-        let recipient = Destination::PqTransparent(wallet.receiver(5));
+        let recipient = Destination::PqTransparent(wallet.receiver(9));
         let amount = || PaymentAmount::Exact(Zatoshis::const_from_u64(1_000_000));
         let (first, _) = wallet.propose(&recipient, amount());
 
@@ -726,10 +618,7 @@ mod tests {
     #[test]
     fn saved_payments_may_pay_the_same_issued_key() {
         let mut wallet = Wallet::with_coins(&[4_000_000, 4_000_000]);
-        let IssuedReceiver::Fresh(_) = wallet.issue() else {
-            panic!("the first receive address is fresh");
-        };
-        // Key 1 was just issued as a receive address, so any number of payments may pay it.
+        // Key 1 is issued, so any number of payments may pay it.
         let recipient = Destination::PqTransparent(wallet.receiver(1));
         let amount = || PaymentAmount::Exact(Zatoshis::const_from_u64(1_000_000));
         wallet.propose(&recipient, amount());
@@ -756,124 +645,46 @@ mod tests {
     #[test]
     fn change_issues_no_key_and_leaves_the_window_as_it_was() {
         let mut wallet = Wallet::with_coins(&[4_000_000]);
-        let before = wallet.pool();
+        let before = wallet.key_flags();
         let (id, draft) = wallet.draft();
-        assert_eq!(wallet.pool(), before);
+        assert_eq!(wallet.key_flags(), before);
         wallet.sign_and_store(id, &draft);
-        assert_eq!(wallet.pool(), before);
-        // The first fresh receive address is still the one after the spent key.
-        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(1)));
+        assert_eq!(wallet.key_flags(), before);
     }
 
+    /// ZIP 333: change goes to a PQ transparent receiver only if the payment spends a PQ
+    /// transparent coin of the account. With none spendable, legacy coins that need change
+    /// are refused rather than paying change to a legacy address or to a key they don't spend.
     #[test]
-    fn change_is_found_when_the_window_is_full() {
-        let mut wallet = Wallet::with_coins(&[4_000_000]);
-        let account = wallet.id();
-        for key in 1..10 {
-            index_payment(&wallet.db.conn, account, key, 1_000, 12.into(), false);
-        }
-        wallet.discovered_at(12);
-        assert_eq!(wallet.issue(), IssuedReceiver::AwaitingSettlement);
-        let (_, draft) = wallet.draft();
-        assert_eq!(wallet.spent_indices(&draft), [0]);
-        assert_eq!(wallet.change_index(&draft), 0);
-    }
-
-    /// Legacy coins alone pay change to the receiver the receive screen shows: the first
-    /// issued key with no payment. Nothing is issued for it.
-    #[test]
-    fn legacy_change_goes_to_the_shown_receiver_and_issues_nothing() {
+    fn legacy_coins_alone_pay_no_pq_change() {
         let mut wallet = Wallet::with_coins(&[]);
-        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(0)));
-        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(1)));
-        let before = wallet.pool();
-        let (_, draft) = wallet.legacy_draft(0).unwrap();
-        assert!(draft.change_value.is_positive());
-        assert_eq!(wallet.change_index(&draft), 0);
-        assert_eq!(wallet.pool(), before);
-        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(2)));
+        let before = wallet.key_flags();
+        assert!(matches!(
+            wallet.legacy_draft(0),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::ChangeKeyUnavailable
+            ))
+        ));
+        assert_eq!(wallet.key_flags(), before);
+        assert_eq!(wallet.saved_payments(), 0);
     }
 
-    /// With no unpaid issued key, legacy change takes the next fresh key. The saved payment
-    /// holds it, so the receive screen moves on to the key after.
+    /// Legacy coins that need change add a PQ transparent coin, whose key takes the change.
     #[test]
-    fn legacy_change_takes_a_fresh_key_only_when_every_issued_key_is_paid() {
-        let mut wallet = Wallet::with_coins(&[]);
-        let (_, draft) = wallet.legacy_draft(0).unwrap();
-        assert_eq!(wallet.change_index(&draft), 0);
-        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(1)));
-    }
-
-    /// A spendable PQ coin is not added when the legacy coins cover the payment: their change
-    /// goes to the shown receiver instead.
-    #[test]
-    fn legacy_change_does_not_pull_in_a_pq_coin() {
+    fn legacy_change_goes_to_the_key_of_an_added_pq_coin() {
         let mut wallet = Wallet::with_coins(&[4_000_000]);
-        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(1)));
-        let (_, draft) = wallet.legacy_draft(0).unwrap();
-        assert!(draft.pczt.pq_transparent().inputs().is_empty());
-        assert_eq!(wallet.change_index(&draft), 1);
-    }
-
-    /// A reorganization withdrew the settlement that let the wallet issue index 10, so the
-    /// window ends at index 10 again. Legacy change takes no index at or beyond the window's
-    /// end (Window). Every index below it is paid, so the payment adds a PQ transparent coin
-    /// and pays change back to its key, as with a full window.
-    #[test]
-    fn legacy_change_takes_no_index_beyond_a_window_that_moved_back() {
-        let mut wallet = Wallet::with_coins(&[4_000_000; 10]);
-        let id = wallet.id();
-        let settle = |db: &Db, settled: Option<u32>| {
-            db.conn
-                .execute(
-                    "UPDATE pq_transparent_key_pools
-                     SET highest_used = 9, highest_settled = ?2, issued_end = MAX(issued_end, 10)
-                     WHERE account_id = ?1",
-                    params![id, settled],
-                )
-                .unwrap();
-        };
-        settle(&wallet.db, Some(0));
-        let mut signer = SeedPqSigner::new(&wallet.seed, &network(), 12.into()).unwrap();
-        let last = PqKeyIndex::new(10).unwrap()..PqKeyIndex::new(11).unwrap();
-        let policy = PqKeyPolicy::first_slice();
-        let keys = signer
-            .keygen_public(zip32::AccountId::ZERO, policy, last.clone())
-            .unwrap();
-        wallet.keys.extend(keys);
-        wallet
-            .db
-            .provision_pq_transparent_keys(wallet.account, &mut signer, last)
-            .unwrap();
-        wallet.discovered_at(12);
-        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(10)));
-
-        // The rewind withdraws the settlement, as `invalidate_above` does.
-        settle(&wallet.db, None);
-        let (_, draft) = wallet.legacy_draft_with_value(0, 120_000).unwrap();
-        let spent = wallet.spent_indices(&draft);
-        assert_eq!(spent.len(), 1);
-        assert_eq!(wallet.change_index(&draft), spent[0]);
-    }
-
-    #[test]
-    fn legacy_fallback_uses_a_spent_key_when_the_window_is_full() {
-        let mut wallet = Wallet::with_coins(&[4_000_000; 10]);
-        assert_eq!(wallet.issue(), IssuedReceiver::AwaitingSettlement);
-        let before = wallet.pool();
+        let before = wallet.key_flags();
         let (_, draft) = wallet.legacy_draft_with_value(0, 120_000).unwrap();
         assert_eq!(draft.pczt.transparent().inputs().len(), 1);
-        let spent = wallet.spent_indices(&draft);
-        assert_eq!(spent.len(), 1);
+        assert_eq!(wallet.spent_indices(&draft), [0]);
         assert!(draft.change_value.is_positive());
-        assert_eq!(wallet.change_index(&draft), spent[0]);
-        assert_eq!(wallet.pool(), before);
+        assert_eq!(wallet.change_index(&draft), 0);
+        assert_eq!(wallet.key_flags(), before);
     }
 
     #[test]
-    fn legacy_fallback_reports_a_blocked_receiver_when_mixed_fees_are_too_high() {
-        let mut wallet = Wallet::with_coins(&[1_000; 10]);
-        assert_eq!(wallet.issue(), IssuedReceiver::AwaitingSettlement);
+    fn legacy_change_is_refused_when_mixed_fees_are_too_high() {
+        let mut wallet = Wallet::with_coins(&[1_000, 1_001, 1_002]);
         assert!(matches!(
             wallet.legacy_draft_with_value(0, 120_000),
             Err(SqliteClientError::PqTransparent(
@@ -888,42 +699,15 @@ mod tests {
             ))
         ));
         assert_eq!(wallet.saved_payments(), 0);
-
-        // With a free receiver the same legacy coin covers the payment and change.
-        let mut available = Wallet::with_coins(&[1_000]);
-        let (_, draft) = available.legacy_draft_with_value(0, 120_000).unwrap();
-        assert!(draft.pczt.pq_transparent().inputs().is_empty());
-        assert_eq!(draft.change_value.into_u64(), 5_000);
-    }
-
-    /// When the window is full of paid keys and no PQ coin is spendable, legacy change has
-    /// nowhere to go, and the payment is refused rather than paying change to a legacy address.
-    #[test]
-    fn legacy_change_is_refused_only_when_no_receiver_can_be_issued() {
-        let mut wallet = Wallet::with_coins(&[]);
-        let account = wallet.id();
-        for key in 0..10 {
-            index_payment(&wallet.db.conn, account, key, 1_000, 12.into(), true);
-        }
-        wallet.discovered_at(12);
-        assert_eq!(wallet.issue(), IssuedReceiver::AwaitingSettlement);
-        assert!(matches!(
-            wallet.legacy_draft(0),
-            Err(SqliteClientError::PqTransparent(
-                PqTransparentWalletError::ChangeKeyUnavailable
-            ))
-        ));
     }
 
     #[test]
     fn mined_change_is_a_coin_of_its_spent_key_and_moves_nothing() {
         let mut wallet = Wallet::with_coins(&[4_000_000]);
-        // Issuing records the coin of key 0 in the pool.
-        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(1)));
         let (id, draft) = wallet.draft();
         assert_eq!(wallet.change_index(&draft), 0);
         wallet.sign_and_store(id, &draft);
-        let before = wallet.pool();
+        let before = wallet.key_flags();
         let account = wallet.id();
         index_payment(
             &wallet.db.conn,
@@ -935,11 +719,9 @@ mod tests {
         );
         wallet.db.update_chain_tip(14.into()).unwrap();
         wallet.discovered_at(14);
-        assert_eq!(wallet.issue(), IssuedReceiver::Fresh(wallet.address(2)));
-        let after = wallet.pool();
-        assert_eq!(after.highest_used(), before.highest_used());
-        assert_eq!(after.highest_settled(), before.highest_settled());
-        assert_eq!(after.discovery_end(), before.discovery_end());
+        assert_eq!(wallet.issue(), IssuedReceiver::Reused(wallet.address(0)));
+        let after = wallet.key_flags();
+        assert_eq!(after, before);
         let coins = wallet
             .db
             .spendable_pq_transparent_coins(

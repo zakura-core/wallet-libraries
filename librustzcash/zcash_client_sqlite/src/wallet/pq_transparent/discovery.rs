@@ -1,15 +1,26 @@
 //! Resume indexed account discovery at the first public key without a matching tip.
 use super::*;
-use std::{collections::HashMap, ops::Range};
-use tonic::{Status, transport::Channel};
+use futures_util::{
+    StreamExt,
+    future::{try_join, try_join_all},
+    stream,
+};
+use std::{
+    collections::{BTreeSet, HashMap},
+    ops::Range,
+};
+use tonic::{Code, Status, transport::Channel};
 use transparent::bundle::OutPoint;
 use zakura_pq_keys::PqKeyOrigin;
 use zcash_client_backend::data_api::{
     transparent_ledger::TransparentLedgerMode, wallet::ConfirmationsPolicy,
 };
 use zcash_client_backend::{
-    pq_transparent::history::{IndexedHistory, index_chain_links, receiver_history_at},
-    proto::service::{BlockId, ChainSpec, compact_tx_streamer_client::CompactTxStreamerClient},
+    pq_transparent::history::{
+        IndexedHistory, check_index, index_chain_links, index_response, indexed_block_matches,
+        receiver_history_at,
+    },
+    proto::service::{BlockId, compact_tx_streamer_client::CompactTxStreamerClient},
 };
 use zcash_protocol::value::Zatoshis;
 
@@ -91,7 +102,7 @@ pub(super) fn balance<P: Parameters>(
     let mut query = conn.prepare_cached(&format!(
         "SELECT r.txid, r.value_zat, t.raw, t.mined_height, NOT ({available})
          FROM pq_transparent_receipts r JOIN pq_transparent_transactions t ON t.txid = r.txid
-         WHERE r.account_id = :account AND r.spent_by IS NULL"
+         WHERE r.account_id = :account AND r.scope=0 AND r.spent_by IS NULL"
     ))?;
     let mut rows = query.query(rusqlite::named_params![
         ":account": id,
@@ -128,23 +139,20 @@ pub(super) fn balance<P: Parameters>(
     }))
 }
 
-/// Settles the account's stored receipts at `tip`, then enables offline issuance only after
-/// checking the entire recovery window in this transaction.
+/// Enables offline issuance only after checking the entire recovery window in this transaction.
 pub(super) fn finish_discovery<P: Parameters>(
     conn: &Connection,
     params: &P,
     id: i64,
-    tip: &BlockId,
     min_confirmations: u32,
 ) -> Result<PqTransparentSync, SqliteClientError> {
-    settle_receipts(conn, params, id, tip)?;
-    if let Some(range) = load_pool(conn, id, params.network_type())?.replenish_request() {
+    if let Some(range) = watched_keys(conn, id, params.network_type())?.refill() {
         return Ok(PqTransparentSync::Provision(range));
     }
     match balance(conn, params, id, min_confirmations)? {
         PqTransparentBalanceStatus::Complete(balance) => {
             conn.execute(
-                "UPDATE pq_transparent_key_pools SET initial_scan_required=0
+                "UPDATE pq_transparent_accounts SET initial_scan_required=0
                  WHERE account_id=?1 AND initial_scan_required=1",
                 [id],
             )?;
@@ -186,12 +194,64 @@ fn dispatch_status(error: SqliteClientError) -> Status {
     Status::failed_precondition(error.to_string())
 }
 
+/// The error for an index that is not at the wallet's tip. Callers retry it once both have
+/// caught up.
+fn different_tips() -> Status {
+    Status::unavailable("wallet and address index are at different tips")
+}
+
+/// `status`, or [`different_tips`] when it says the index has no block at a requested height,
+/// as an index behind the wallet answers.
+fn tip_status(status: Status) -> Status {
+    match status.code() {
+        Code::OutOfRange | Code::NotFound => different_tips(),
+        _ => status,
+    }
+}
+
+/// A key's last read as stored: its start, height and hash.
+type Checkpoint = (Option<u32>, Option<u64>, Option<Vec<u8>>);
+
+/// Selects an account's keys that have not been read at a scan's tip and start.
+const UNREAD_AT_TIP: &str = "account_id=?1 AND scope=0
+    AND (scanned_hash IS NOT ?2 OR scanned_height IS NOT ?3 OR scanned_start IS NOT ?4)";
+
+/// A key discovery still has to read at the scan's tip.
+struct UnreadKey {
+    idx: u32,
+    receiver: PqTransparentReceiver,
+    checkpoint: Checkpoint,
+}
+
+impl UnreadKey {
+    /// The block the key was last read at, if a read after it can resume there: the read
+    /// started where this scan starts, and is below `tip` by at most [`RESUME_LIMIT`] blocks.
+    fn resumable(&self, start: BlockHeight, tip: &BlockId) -> Option<(u64, Vec<u8>)> {
+        match &self.checkpoint {
+            (Some(scanned_start), Some(height), Some(hash))
+                if *scanned_start == u32::from(start)
+                    && *height < tip.height
+                    && tip.height - height <= RESUME_LIMIT =>
+            {
+                Some((*height, hash.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
-    /// Queries the configured service for receiver histories, committing each key's results
-    /// and checkpoint atomically. Disconnects resume at the first unfinished key. A key whose
-    /// last read is still on the index's chain is read only from the block after it, as
-    /// legacy transparent discovery resumes; any other key is read again from the birthday.
-    /// An unpaid window must also be provisioned and checked to complete seed recovery.
+    /// Queries the configured service for receiver histories at the wallet's chain tip. Rounds
+    /// of up to [`MAX_CONCURRENT_READS`] keys are read at once over `client`'s channel, and each
+    /// round's results commit, with every key's checkpoint, in one transaction. A failed read
+    /// keeps the keys already read, a cancelled call keeps the rounds already committed, and
+    /// the next call resumes with the rest. A key whose last read
+    /// is still on the index's chain is read only from the block after it, as legacy
+    /// transparent discovery resumes; any other key is read again from the birthday. An
+    /// unpaid window must also be provisioned and checked to complete seed recovery.
+    ///
+    /// The index may be ahead of the wallet, since every read ends at the wallet's tip. The
+    /// index must hold that block, or discovery fails before sending any receiver.
     ///
     /// This sends every provisioned PQ transparent address to the service, so it runs only
     /// when the handle's transparent ledger mode keeps public discovery: it refuses before
@@ -219,27 +279,51 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             .map_err(db_error)?;
         let hd = zip32::AccountId::try_from(hd)
             .map_err(|_| Status::data_loss("invalid account derivation index"))?;
-        zcash_client_backend::pq_transparent::history::check_index(
-            client,
-            self.params.network_type(),
-        )
-        .await?;
-        let tip = client.get_latest_block(ChainSpec {}).await?.into_inner();
-        if tip.hash.len() != 32 || tip.height.checked_add(1) != Some(u64::from(u32::from(target))) {
-            return Err(Status::unavailable(
-                "wallet and address index are at different tips",
-            ));
-        }
+        // Every key is read at the wallet's tip. Before the wallet has scanned that block, the
+        // index's block at its height stands for it, as `Scan::begin` allows.
+        let height = BlockHeight::from_u32(u32::from(target) - 1);
+        let scanned = wallet::get_block_hash(conn, height).map_err(db_error)?;
+        let tip = match &scanned {
+            Some(hash) => BlockId {
+                height: u32::from(height).into(),
+                hash: hash.0.to_vec(),
+            },
+            // `Scan::begin` records this block as the target, so the index is checked first.
+            None => {
+                let (mut info_client, mut block_client) = (client.clone(), client.clone());
+                let ((), block) = try_join(
+                    check_index(&mut info_client, self.params.network_type()),
+                    async {
+                        index_response(block_client.get_block(BlockId {
+                            height: u32::from(height).into(),
+                            hash: vec![],
+                        }))
+                        .await
+                        .map(|block| block.into_inner())
+                        .map_err(tip_status)
+                    },
+                )
+                .await?;
+                if block.height != u64::from(u32::from(height)) || block.hash.len() != 32 {
+                    return Err(different_tips());
+                }
+                BlockId {
+                    height: block.height,
+                    hash: block.hash,
+                }
+            }
+        };
         let policy = PqKeyPolicy::first_slice();
         let scan = self
             .transactionally(|db| -> Result<_, SqliteClientError> {
                 let conn = db.conn.0;
                 let exists: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pq_transparent_key_pools WHERE account_id=?1)",
+                    "SELECT EXISTS(SELECT 1 FROM pq_transparent_accounts WHERE account_id=?1)",
                     [id],
                     |r| r.get(0),
                 )?;
                 if exists {
+                    watched_keys(conn, id, db.params.network_type())?;
                     Ok(Some(coverage::Scan::begin(conn, db.params, id, &tip)?))
                 } else {
                     Ok(None)
@@ -248,207 +332,215 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             .map_err(wallet_error)?;
         let Some(scan) = scan else {
             return Ok(PqTransparentSync::Provision(
-                PqKeyIndex::ZERO..PqPoolState::new().discovery_end(),
+                PqKeyIndex::ZERO..external_discovery_end([]),
             ));
         };
+        let min_confirmations = super::coins::min_confirmations(confirmations, false);
         // Keys last read at the same block share one check that `tip` descends from it.
         let mut on_chain = HashMap::<(u64, Vec<u8>), bool>::new();
+        // An index whose block stands for the tip was checked before the scan began.
+        let mut index_checked = scanned.is_none();
         loop {
-            let conn = self.conn.borrow_mut();
-            #[allow(clippy::type_complexity)]
-            let key: Option<(u32, [u8; 40], Option<u32>, Option<u64>, Option<Vec<u8>>)> = conn
-                .query_row(
+            let conn: &Connection = self.conn.borrow();
+            let mut keys = vec![];
+            for row in conn
+                .prepare_cached(&format!(
                     "SELECT key_index,public_key,scanned_start,scanned_height,scanned_hash
-                     FROM pq_transparent_keys WHERE account_id=?1
-                     AND (scanned_hash IS NOT ?2 OR scanned_height IS NOT ?3 OR scanned_start IS NOT ?4)
-                     ORDER BY key_index LIMIT 1",
+                     FROM pq_transparent_keys WHERE {UNREAD_AT_TIP}
+                     ORDER BY key_index LIMIT {MAX_CONCURRENT_READS}"
+                ))
+                .map_err(db_error)?
+                .query_map(
                     params![id, &tip.hash, tip.height, u32::from(scan.start)],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| {
+                        Ok((
+                            r.get::<_, u32>(0)?,
+                            r.get::<_, [u8; 40]>(1)?,
+                            (r.get(2)?, r.get(3)?, r.get(4)?),
+                        ))
+                    },
                 )
-                .optional()
-                .map_err(db_error)?;
+                .map_err(db_error)?
+            {
+                let (idx, public_key, checkpoint) = row.map_err(db_error)?;
+                let index = PqKeyIndex::try_from(idx)
+                    .map_err(|_| Status::data_loss("invalid stored key index"))?;
+                let key = PqPublicKeyRecord {
+                    public_key,
+                    origin: PqKeyOrigin {
+                        network: self.params.network_type(),
+                        account: hd,
+                        scope: zakura_pq_keys::PqKeyScope::External,
+                        policy,
+                        index,
+                    },
+                };
+                let receiver =
+                    PqTransparentReceiver::from_provisioned_key(&self.params, &key, target)
+                        .map_err(|_| Status::data_loss("invalid provisioned key"))?;
+                keys.push(UnreadKey {
+                    idx,
+                    receiver,
+                    checkpoint,
+                });
+            }
             // Every key was read at `tip`, so the result stands for `tip` even if the chain has
             // moved on since. Payments check the indexed tip again before broadcast.
-            let Some((idx, public_key, scanned_start, scanned_height, scanned_hash)) = key else {
+            if keys.is_empty() {
                 return self
                     .transactionally(|db| {
                         let conn = db.conn.0;
                         scan.verify(conn, db.params, id, &tip)?;
-                        finish_discovery(
-                            conn,
-                            db.params,
-                            id,
-                            &tip,
-                            super::coins::min_confirmations(confirmations, false),
-                        )
+                        finish_discovery(conn, db.params, id, min_confirmations)
                     })
                     .map_err(wallet_error);
-            };
-            let index = PqKeyIndex::try_from(idx)
-                .map_err(|_| Status::data_loss("invalid stored key index"))?;
-            let key = PqPublicKeyRecord {
-                public_key,
-                origin: PqKeyOrigin {
-                    network: self.params.network_type(),
-                    account: hd,
-                    policy,
-                    index,
-                },
-            };
-            let receiver = PqTransparentReceiver::from_provisioned_key(&self.params, &key, target)
-                .map_err(|_| Status::data_loss("invalid provisioned key"))?;
-            // A key read at an ancestor of `tip` missed only the blocks after it. Further back
-            // than `RESUME_LIMIT`, reading the linking blocks costs more than it saves.
-            let checkpoint = (scanned_start, scanned_height, scanned_hash.clone());
-            let resume_after = match (scanned_start, scanned_height, scanned_hash) {
-                (Some(start), Some(height), Some(hash))
-                    if start == u32::from(scan.start)
-                        && height < tip.height
-                        && tip.height - height <= RESUME_LIMIT =>
-                {
-                    let last = (height, hash);
-                    let links = match on_chain.get(&last) {
-                        Some(links) => *links,
-                        None => {
-                            let block = BlockId {
-                                height: last.0,
-                                hash: last.1.clone(),
-                            };
-                            let links = index_chain_links(client, &block, &tip).await?;
-                            on_chain.insert(last, links);
-                            links
-                        }
+            }
+
+            // None of these requests sends a receiver, so they go out together. The index is
+            // checked before any receiver is sent.
+            let unchecked = keys
+                .iter()
+                .filter_map(|key| key.resumable(scan.start, &tip))
+                .filter(|last| !on_chain.contains_key(last))
+                .collect::<BTreeSet<_>>();
+            let links = try_join_all(unchecked.into_iter().map(|last| {
+                let mut client = client.clone();
+                let tip = &tip;
+                async move {
+                    let from = BlockId {
+                        height: last.0,
+                        hash: last.1.clone(),
                     };
-                    links.then_some(height)
+                    let links = index_chain_links(&mut client, &from, tip)
+                        .await
+                        .map_err(tip_status)?;
+                    Ok::<_, Status>((last, links))
                 }
-                _ => None,
-            };
-            let start = match resume_after {
-                // `height` is below `tip`, whose successor `target` is a block height. A read
-                // that ended before the birthday resumes at the birthday, as a full read starts.
-                Some(height) => u32::try_from(height + 1)
-                    .map(|next| BlockHeight::from_u32(next).max(scan.start))
-                    .map_err(|_| Status::data_loss("invalid key checkpoint"))?,
-                None => scan.start,
-            };
-            let history =
-                receiver_history_at(&self.params, client, &receiver, start, tip.clone(), || {
-                    check_public_dispatch(self.conn.borrow(), generation).map_err(dispatch_status)
-                })
-                .await?;
-            self.transactionally(|db| -> Result<_, SqliteClientError> {
-                let conn = db.conn.0;
-                scan.verify(conn, db.params, id, &tip)?;
-                // Another handle may have stored this key since it was selected. Its read
-                // stands, and the loop selects the key again if it still needs one.
-                let current: (Option<u32>, Option<u64>, Option<Vec<u8>>) = conn.query_row(
-                    "SELECT scanned_start,scanned_height,scanned_hash FROM pq_transparent_keys
-                     WHERE account_id=?1 AND key_index=?2",
-                    params![id, idx],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )?;
-                if current != checkpoint {
+            }));
+            let index = async {
+                if index_checked {
                     return Ok(());
                 }
-                commit_key_history(
-                    conn,
-                    db.params,
-                    id,
-                    index,
-                    &scan,
-                    &tip,
-                    &history,
-                    resume_after.is_some(),
+                let (mut info_client, mut tip_client) = (client.clone(), client.clone());
+                let ((), holds_tip) = try_join(
+                    check_index(&mut info_client, self.params.network_type()),
+                    async {
+                        indexed_block_matches(&mut tip_client, &tip)
+                            .await
+                            .map_err(tip_status)
+                    },
                 )
-            })
-            .map_err(wallet_error)?;
+                .await?;
+                if holds_tip {
+                    Ok(())
+                } else {
+                    Err(different_tips())
+                }
+            };
+            let ((), links) = try_join(index, links).await?;
+            on_chain.extend(links);
+            index_checked = true;
+
+            let mut reads = vec![];
+            for key in keys {
+                // A key read at an ancestor of `tip` missed only the blocks after it.
+                let resume_after = key
+                    .resumable(scan.start, &tip)
+                    .filter(|last| on_chain[last])
+                    .map(|(height, _)| height);
+                let start = match resume_after {
+                    // `height` is below `tip`, whose successor `target` is a block height. A
+                    // read that ended before the birthday resumes at the birthday, as a full
+                    // read starts.
+                    Some(height) => u32::try_from(height + 1)
+                        .map(|next| BlockHeight::from_u32(next).max(scan.start))
+                        .map_err(|_| Status::data_loss("invalid key checkpoint"))?,
+                    None => scan.start,
+                };
+                reads.push((key, start, resume_after.is_some()));
+            }
+            let params = &self.params;
+            let mut reads = stream::iter(reads)
+                .map(|(key, start, resumed)| {
+                    let mut client = client.clone();
+                    let tip = tip.clone();
+                    async move {
+                        let history = receiver_history_at(
+                            params,
+                            &mut client,
+                            &key.receiver,
+                            start,
+                            tip,
+                            || check_public_dispatch(conn, generation).map_err(dispatch_status),
+                        )
+                        .await?;
+                        Ok::<_, Status>((key, resumed, history))
+                    }
+                })
+                .buffer_unordered(MAX_CONCURRENT_READS);
+            let (mut read, mut failure) = (vec![], None);
+            while let Some(result) = reads.next().await {
+                match result {
+                    Ok(done) => read.push(done),
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+            }
+            // Dropping the stream cancels the reads still in flight.
+            drop(reads);
+            // Store in key order, as one read at a time would.
+            read.sort_by_key(|(key, ..)| key.idx);
+
+            let finished = self.transactionally(|db| -> Result<_, SqliteClientError> {
+                let conn = db.conn.0;
+                scan.verify(conn, db.params, id, &tip)?;
+                for (key, resumed, history) in &read {
+                    // Another handle may have stored this key since it was selected. Its read
+                    // stands, and the next round selects the key again if it still needs one.
+                    let current: Checkpoint = conn.query_row(
+                        "SELECT scanned_start,scanned_height,scanned_hash FROM pq_transparent_keys
+                         WHERE account_id=?1 AND scope=0 AND key_index=?2",
+                        params![id, key.idx],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?;
+                    if current != key.checkpoint {
+                        continue;
+                    }
+                    let heights = store_key_history(conn, id, key.idx, history, *resumed)?;
+                    let received = !heights.is_empty();
+                    let settled = heights.into_iter().any(|height| super::receipt_is_final(tip.height, height));
+                    conn.execute(
+                        "UPDATE pq_transparent_keys SET scanned_hash=?3,scanned_height=?4,scanned_start=?5,
+                             issued=issued OR ?6, settled=settled OR ?7
+                         WHERE account_id=?1 AND scope=0 AND key_index=?2",
+                        params![id, key.idx, &tip.hash, tip.height, u32::from(scan.start), received, settled],
+                    )?;
+                }
+                let unread: bool = conn.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM pq_transparent_keys WHERE {UNREAD_AT_TIP})"),
+                    params![id, &tip.hash, tip.height, u32::from(scan.start)],
+                    |r| r.get(0),
+                )?;
+                if failure.is_some() || unread {
+                    Ok(None)
+                } else {
+                    finish_discovery(conn, db.params, id, min_confirmations).map(Some)
+                }
+            });
+            if let Some(e) = failure {
+                return Err(e);
+            }
+            if let Some(done) = finished.map_err(wallet_error)? {
+                return Ok(done);
+            }
         }
     }
 }
 
-/// Stores one key's `history` at `tip` and records the key's checkpoint. Called in a write
-/// transaction after `scan` was verified. [`finish_discovery`] settles the receipts.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn commit_key_history<P: Parameters>(
-    conn: &Connection,
-    params: &P,
-    id: i64,
-    index: PqKeyIndex,
-    scan: &coverage::Scan,
-    tip: &BlockId,
-    history: &IndexedHistory,
-    resumed: bool,
-) -> Result<(), SqliteClientError> {
-    let idx = index.index();
-    let mut pool = load_pool(conn, id, params.network_type())?;
-    if !store_key_history(conn, id, idx, history, resumed)?.is_empty() {
-        pool.record_received(index);
-    }
-    store_pool(conn, id, pool)?;
-    conn.execute("UPDATE pq_transparent_keys SET scanned_hash=?3,scanned_height=?4,scanned_start=?5 WHERE account_id=?1 AND key_index=?2", params![id,idx,&tip.hash,tip.height,u32::from(scan.start)])?;
-    Ok(())
-}
-
-/// Settles the highest key index with a stored receipt that [`super::settlement`] settles at
-/// `tip`. Discovery skips a key already read at `tip`, so this reads every stored receipt
-/// above the highest settled index, not only the ones the last reads returned. A receipt
-/// whose blocks the wallet scanned since its key was read therefore settles too.
-///
-/// One walk down from the tip to the deepest such receipt finds the lowest block that links
-/// to the tip. The highest index with a receipt at or above that block, and at least
-/// [`PQ_TRANSPARENT_SETTLEMENT_DEPTH`] blocks below the tip, settles. The check reads each
-/// block between the deepest receipt and the tip at most once, however many receipts there
-/// are.
-pub(super) fn settle_receipts<P: Parameters>(
-    conn: &Connection,
-    params: &P,
-    id: i64,
-    tip: &BlockId,
-) -> Result<(), SqliteClientError> {
-    let mut pool = load_pool(conn, id, params.network_type())?;
-    let above = pool
-        .highest_settled()
-        .map_or(-1, |index| i64::from(index.index()));
-    // The highest block that the tip buries deep enough to settle a receipt in it.
-    let Some(last) = u32::try_from(tip.height)
-        .ok()
-        .and_then(|top| top.checked_sub(PQ_TRANSPARENT_SETTLEMENT_DEPTH as u32))
-    else {
-        return Ok(());
-    };
-    let deepest: Option<u32> = conn.query_row(
-        "SELECT MIN(t.mined_height) FROM pq_transparent_receipts r
-         JOIN pq_transparent_transactions t ON t.txid = r.txid
-         WHERE r.account_id = ?1 AND r.key_index > ?2 AND t.mined_height <= ?3",
-        params![id, above, last],
-        |row| row.get(0),
-    )?;
-    let Some(deepest) = deepest else {
-        return Ok(());
-    };
-    // The index server supplies `tip`. Only the wallet's own scanned chain settles a receipt.
-    let floor = match super::settlement(conn, tip, BlockHeight::from_u32(deepest))? {
-        Ok(()) => deepest,
-        Err(unsettled) => match unsettled.linked_from() {
-            Some(floor) => floor,
-            None => return Ok(()),
-        },
-    };
-    let settled: Option<u32> = conn.query_row(
-        "SELECT MAX(r.key_index) FROM pq_transparent_receipts r
-         JOIN pq_transparent_transactions t ON t.txid = r.txid
-         WHERE r.account_id = ?1 AND r.key_index > ?2 AND t.mined_height BETWEEN ?3 AND ?4",
-        params![id, above, floor, last],
-        |row| row.get(0),
-    )?;
-    if let Some(index) = settled {
-        let index = PqKeyIndex::try_from(index).map_err(|_| invalid("invalid stored key index"))?;
-        pool.record_received(index);
-        pool.record_settled(index);
-        store_pool(conn, id, pool)?;
-    }
-    Ok(())
-}
+/// How many receiver histories one discovery round reads at once and commits together. A cancelled call loses at most one round.
+const MAX_CONCURRENT_READS: usize = 16;
 
 /// How many blocks a key's last read may be behind the tip and still resume. Each resumed
 /// scan reads that many compact blocks once to check they link to the tip.
@@ -476,7 +568,7 @@ fn store_key_history(
         let stored = conn
             .prepare(
                 "SELECT txid, output_index FROM pq_transparent_receipts
-                 WHERE account_id=?1 AND key_index=?2",
+                 WHERE account_id=?1 AND scope=0 AND key_index=?2",
             )?
             .query_map(params![id, idx], |r| {
                 Ok(OutPoint::new(r.get::<_, [u8; 32]>(0)?, r.get(1)?))
@@ -510,7 +602,7 @@ fn store_key_history(
             // this tip that found it elsewhere means the index contradicts itself.
             let read_at_tip: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pq_transparent_receipts r
-                 JOIN pq_transparent_keys k ON k.account_id = r.account_id AND k.key_index = r.key_index
+                 JOIN pq_transparent_keys k ON k.account_id = r.account_id AND k.scope = r.scope AND k.key_index = r.key_index
                  WHERE r.txid = ?1 AND k.scanned_height = ?2 AND k.scanned_hash = ?3)",
                 params![point.hash(), history.tip.height, &history.tip.hash],
                 |r| r.get(0),
@@ -531,13 +623,14 @@ fn store_key_history(
         // coin of another key or account is invalid index data either way.
         let stored = conn.execute(
             if resumed {
-                "INSERT INTO pq_transparent_receipts(txid,output_index,account_id,key_index,value_zat,spent_by)
-                 VALUES (?1,?2,?3,?4,?5,NULL) ON CONFLICT(txid,output_index) DO NOTHING"
+                "INSERT INTO pq_transparent_receipts(txid,output_index,account_id,scope,key_index,value_zat,spent_by)
+                 VALUES (?1,?2,?3,0,?4,?5,NULL) ON CONFLICT(txid,output_index) DO NOTHING"
             } else {
-                "INSERT INTO pq_transparent_receipts(txid,output_index,account_id,key_index,value_zat,spent_by)
-                 VALUES (?1,?2,?3,?4,?5,NULL)
+                "INSERT INTO pq_transparent_receipts(txid,output_index,account_id,scope,key_index,value_zat,spent_by)
+                 VALUES (?1,?2,?3,0,?4,?5,NULL)
                  ON CONFLICT(txid,output_index) DO UPDATE SET value_zat=excluded.value_zat, spent_by=NULL
                  WHERE pq_transparent_receipts.account_id=excluded.account_id
+                 AND pq_transparent_receipts.scope=excluded.scope
                  AND pq_transparent_receipts.key_index=excluded.key_index"
             },
             params![point.hash(), point.n(), id, idx, coin.value().into_u64()],
@@ -550,7 +643,7 @@ fn store_key_history(
         let recorded: Option<Option<[u8; 32]>> = conn
             .query_row(
                 "SELECT spent_by FROM pq_transparent_receipts
-                 WHERE txid=?1 AND output_index=?2 AND account_id=?3 AND key_index=?4",
+                 WHERE txid=?1 AND output_index=?2 AND account_id=?3 AND scope=0 AND key_index=?4",
                 params![point.hash(), point.n(), id, idx],
                 |r| r.get(0),
             )
@@ -576,7 +669,7 @@ fn store_key_history(
         .prepare(
             "SELECT t.mined_height FROM pq_transparent_receipts r
              JOIN pq_transparent_transactions t ON t.txid = r.txid
-             WHERE r.account_id=?1 AND r.key_index=?2 ORDER BY t.mined_height",
+             WHERE r.account_id=?1 AND r.scope=0 AND r.key_index=?2 ORDER BY t.mined_height",
         )?
         .query_map(params![id, idx], |r| {
             r.get::<_, u32>(0).map(BlockHeight::from)
@@ -595,12 +688,12 @@ fn forget_other_reads(
     txid: &[u8; 32],
     tip: &BlockId,
 ) -> rusqlite::Result<()> {
-    let readers = "SELECT r.account_id, r.key_index FROM pq_transparent_receipts r
-        JOIN pq_transparent_keys k ON k.account_id = r.account_id AND k.key_index = r.key_index
+    let readers = "SELECT r.account_id, r.scope, r.key_index FROM pq_transparent_receipts r
+        JOIN pq_transparent_keys k ON k.account_id = r.account_id AND k.scope = r.scope AND k.key_index = r.key_index
         WHERE r.txid = ?1 AND (k.scanned_height IS NOT ?2 OR k.scanned_hash IS NOT ?3)";
     conn.execute(
         &format!(
-            "UPDATE pq_transparent_key_pools SET scan_generation = scan_generation + 1
+            "UPDATE pq_transparent_accounts SET scan_generation = scan_generation + 1
              WHERE account_id <> ?4 AND account_id IN (SELECT account_id FROM ({readers}))"
         ),
         params![txid, tip.height, &tip.hash, id],
@@ -608,7 +701,7 @@ fn forget_other_reads(
     conn.execute(
         &format!(
             "UPDATE pq_transparent_keys SET scanned_start = NULL, scanned_height = NULL,
-             scanned_hash = NULL WHERE (account_id, key_index) IN ({readers})"
+             scanned_hash = NULL WHERE (account_id, scope, key_index) IN ({readers})"
         ),
         params![txid, tip.height, &tip.hash],
     )?;
@@ -624,9 +717,8 @@ fn delete_unlinked_transactions(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Deletes a deleted account's coins, keys and key pool, and every funding transaction no
-/// remaining coin refers to. Each key that has signed leaves its count behind in
-/// `pq_transparent_retained_counts`. Delete its saved payments first. A connection may not enforce
+/// Deletes a deleted account's coins, keys and scan state, and every funding transaction no
+/// remaining coin refers to. Delete its saved payments first. A connection may not enforce
 /// foreign keys, so this deletes children before parents instead of relying on cascades
 /// from `accounts`.
 pub(in crate::wallet) fn delete_account_rows(
@@ -639,13 +731,12 @@ pub(in crate::wallet) fn delete_account_rows(
         [account_uuid],
     )?;
     delete_unlinked_transactions(conn)?;
-    super::budget::retain_counts(conn, account_uuid)?;
     conn.execute(
         &format!("DELETE FROM pq_transparent_keys WHERE account_id IN {account}"),
         [account_uuid],
     )?;
     conn.execute(
-        &format!("DELETE FROM pq_transparent_key_pools WHERE account_id IN {account}"),
+        &format!("DELETE FROM pq_transparent_accounts WHERE account_id IN {account}"),
         [account_uuid],
     )?;
     Ok(())
@@ -796,16 +887,16 @@ mod tests {
         let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
         let conn = &db.conn;
         conn.execute(
-            "INSERT INTO pq_transparent_key_pools (account_id, network, scheme, profile,
-                 derivation_version, window_size, provisioned_end)
-             VALUES (?1, 2, 1, 0, 1, 10, 2)",
+            "INSERT INTO pq_transparent_accounts (account_id, network, scheme, profile,
+                 derivation_version)
+             VALUES (?1, 2, 1, 0, 1)",
             [id],
         )
         .unwrap();
         for key in 0..2u8 {
             conn.execute(
-                "INSERT INTO pq_transparent_keys (account_id, key_index, public_key, commitment)
-                 VALUES (?1, ?2, zeroblob(40), ?3)",
+                "INSERT INTO pq_transparent_keys (account_id, scope, key_index, public_key, commitment, issued, settled)
+                 VALUES (?1, 0, ?2, zeroblob(40), ?3, ?2=0, ?2=0)",
                 params![id, key, [key; 32]],
             )
             .unwrap();
@@ -996,11 +1087,9 @@ mod tests {
             .create_account("Kept", &other_seed, &birthday, None)
             .unwrap();
         db.update_chain_tip(12.into()).unwrap();
-        let keys = PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap();
         for (account, seed) in [(deleted, &seed), (kept, &other_seed)] {
             let mut signer = SeedPqSigner::new(seed, &network, 12.into()).unwrap();
-            db.provision_pq_transparent_keys(account, &mut signer, keys.clone())
-                .unwrap();
+            super::super::tests::provision_through(&mut db, account, &mut signer, 1);
         }
         assert!(matches!(
             db.issue_pq_transparent_address(deleted).unwrap(),
@@ -1038,7 +1127,7 @@ mod tests {
             conn.query_row(sql, [account], |row| row.get(0)).unwrap()
         };
         for table in [
-            "pq_transparent_key_pools",
+            "pq_transparent_accounts",
             "pq_transparent_keys",
             "pq_transparent_receipts",
             "pq_transparent_proposals",
@@ -1090,11 +1179,9 @@ mod tests {
             .create_account("Kept", &other_seed, &birthday, None)
             .unwrap();
         db.update_chain_tip(12.into()).unwrap();
-        let keys = PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap();
         for (account, seed) in [(deleted, &seed), (kept, &other_seed)] {
             let mut signer = SeedPqSigner::new(seed, &network, 12.into()).unwrap();
-            db.provision_pq_transparent_keys(account, &mut signer, keys.clone())
-                .unwrap();
+            super::super::tests::provision_through(&mut db, account, &mut signer, 10);
         }
         let deleted_id = wallet::get_account_ref(&db.conn, deleted).unwrap().0;
         let kept_id = wallet::get_account_ref(&db.conn, kept).unwrap().0;
@@ -1111,8 +1198,8 @@ mod tests {
         .unwrap();
         for (output, account) in [(0, deleted_id), (1, kept_id)] {
             conn.execute(
-                "INSERT INTO pq_transparent_receipts (txid, output_index, account_id, key_index, value_zat)
-                 VALUES (?1, ?2, ?3, 1, 500)",
+                "INSERT INTO pq_transparent_receipts (txid, output_index, account_id, scope, key_index, value_zat)
+                 VALUES (?1, ?2, ?3, 0, 1, 500)",
                 params![[9u8; 32], output, account],
             )
             .unwrap();
@@ -1146,7 +1233,7 @@ mod tests {
             conn.query_row(sql, [account], |row| row.get(0)).unwrap()
         };
         for table in [
-            "pq_transparent_key_pools",
+            "pq_transparent_accounts",
             "pq_transparent_keys",
             "pq_transparent_receipts",
             "pq_transparent_proposals",
@@ -1183,8 +1270,7 @@ mod tests {
         .unwrap();
         let (again, _) = db.create_account("Again", &seed, &birthday, None).unwrap();
         let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
-        db.provision_pq_transparent_keys(again, &mut signer, keys)
-            .unwrap();
+        super::super::tests::provision_through(&mut db, again, &mut signer, 10);
         assert!(db.has_pq_transparent_keys(again).unwrap());
     }
 
@@ -1205,12 +1291,7 @@ mod tests {
             .unwrap();
         db.update_chain_tip(12.into()).unwrap();
         let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
-        db.provision_pq_transparent_keys(
-            account,
-            &mut signer,
-            PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap(),
-        )
-        .unwrap();
+        super::super::tests::provision_through(&mut db, account, &mut signer, 10);
         let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
         let conn = &db.conn;
         index_payment(conn, id, 0, 2_000_000, 12.into(), false);
@@ -1328,12 +1409,7 @@ mod tests {
             .unwrap();
         db.update_chain_tip(12.into()).unwrap();
         let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
-        db.provision_pq_transparent_keys(
-            account,
-            &mut signer,
-            PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap(),
-        )
-        .unwrap();
+        super::super::tests::provision_through(&mut db, account, &mut signer, 10);
         let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
         (file, db, account, id)
     }
