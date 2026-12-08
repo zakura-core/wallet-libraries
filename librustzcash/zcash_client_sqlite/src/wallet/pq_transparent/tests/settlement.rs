@@ -96,16 +96,7 @@ impl Wallet {
             spent: BTreeMap::new(),
         };
         scan.verify(conn, &network, self.id, tip).unwrap();
-        discovery::commit_key_read(
-            conn,
-            self.id,
-            0,
-            &history,
-            false,
-            tip,
-            scan.start,
-        )
-        .unwrap();
+        discovery::commit_key_read(conn, self.id, 0, &history, false, tip, scan.start).unwrap();
         let settled: Vec<bool> = conn
             .prepare("SELECT settled FROM pq_transparent_keys WHERE scope=0 ORDER BY key_index")
             .unwrap()

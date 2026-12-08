@@ -511,7 +511,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     commit_key_read(conn, id, key.idx, history, *resumed, &tip, scan.start)?;
                 }
                 let unread: bool = conn.query_row(
-                    &format!("SELECT EXISTS(SELECT 1 FROM pq_transparent_keys WHERE {UNREAD_AT_TIP})"),
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM pq_transparent_keys WHERE {UNREAD_AT_TIP})"
+                    ),
                     params![id, &tip.hash, tip.height, u32::from(scan.start)],
                     |r| r.get(0),
                 )?;
@@ -557,7 +559,15 @@ pub(super) fn commit_key_read(
         "UPDATE pq_transparent_keys SET scanned_hash=?3,scanned_height=?4,scanned_start=?5,
              issued=issued OR ?6, settled=settled OR ?7
          WHERE account_id=?1 AND scope=0 AND key_index=?2",
-        params![id, idx, &tip.hash, tip.height, u32::from(scan_start), received, settled],
+        params![
+            id,
+            idx,
+            &tip.hash,
+            tip.height,
+            u32::from(scan_start),
+            received,
+            settled
+        ],
     )?;
     Ok(())
 }
