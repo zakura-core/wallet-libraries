@@ -68,14 +68,14 @@ ONE_TIME_KEPT = {
 # rc9.2's scan priority code for a scanned range.
 SCANNED = 10
 # The published writer whose new accounts get a PQ transparent key pool. The upgrade keeps
-# the key table exactly as that release created it, and rebuilds the pool table to require
-# the one-key window of ZIP 333.
+# the key table exactly as that release created it, rebuilds the pool table, and sets each
+# pool to the one-key window of ZIP 333.
 PQ_WRITER = "0.2.0-alpha.1"
 # Source commit recorded in the published SQLite crate's .cargo_vcs_info.json.
 PQ_WRITER_REV = "58dfa534ff5992564192c6bc1037552303c9d8a0"
 PQ_KEY_TABLES = ("pq_transparent_key_pools", "pq_transparent_keys")
 PQ_KEPT_TABLE = "pq_transparent_keys"
-PQ_POOL_WINDOW_CHECK = "CHECK(window_size = 1)"
+PQ_POOL_WINDOW_CHECK = "CHECK(window_size BETWEEN 1 AND 2147483647)"
 # What the upgrade leaves in a published key pool besides its account, network and policy:
 # every counter back at its start, the window at 1 and discovery required.
 PQ_POOL_AFTER_UPGRADE = {
@@ -322,7 +322,7 @@ def main():
                     assert pools == [{**pool, **PQ_POOL_AFTER_UPGRADE, "scan_generation": pool["scan_generation"] + 1}
                                      for pool in pq_before[0]], pools
                     assert sql[PQ_KEPT_TABLE] == pq_before[1][PQ_KEPT_TABLE], f"{version}: the upgrade changed the PQ transparent key table"
-                    assert PQ_POOL_WINDOW_CHECK in sql["pq_transparent_key_pools"][0], f"{version}: the pool table does not require a window of 1"
+                    assert PQ_POOL_WINDOW_CHECK in sql["pq_transparent_key_pools"][0], f"{version}: the pool table does not bound its window"
                     assert conn.execute("SELECT count(*) FROM pq_transparent_keys").fetchone()[0] == 0
             assert snapshot(db) == after_upgrade
             assert_no_private_work(db, version, kept)
