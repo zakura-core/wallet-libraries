@@ -67,18 +67,12 @@ ONE_TIME_KEPT = {
 }
 # rc9.2's scan priority code for a scanned range.
 SCANNED = 10
-# The published writer whose new accounts get a PQ transparent key pool, and the key tables
-# the upgrade must keep exactly as that release created them.
+# The published writer whose new accounts get a PQ transparent key pool, which
+# the unreleased reset replaces with account and scoped key rows.
 PQ_WRITER = "0.2.0-alpha.1"
 # Source commit recorded in the published SQLite crate's .cargo_vcs_info.json.
 PQ_WRITER_REV = "58dfa534ff5992564192c6bc1037552303c9d8a0"
-PQ_KEY_TABLES = ("pq_transparent_key_pools", "pq_transparent_keys")
-# What the upgrade leaves in a published key pool besides its account, network and policy:
-# every counter back at its start and discovery required.
-PQ_POOL_AFTER_UPGRADE = {
-    "initial_scan_required": 1, "target_height": None, "target_hash": None,
-    "highest_used": None, "highest_settled": None, "issued_end": 0, "provisioned_end": 0,
-}
+PQ_IDENTITY = ("account_id", "network", "scheme", "profile", "derivation_version")
 
 
 def source_tree(root, rev):
@@ -226,13 +220,37 @@ def has_column(conn, relation, column):
     return column in columns(conn, relation)
 
 
-def pq_key_state(conn):
-    """The PQ transparent key pools, column by column, and the stored SQL of the key tables."""
-    names = columns(conn, "pq_transparent_key_pools")
-    pools = [dict(zip(names, row)) for row in conn.execute("SELECT * FROM pq_transparent_key_pools ORDER BY account_id")]
-    sql = {table: conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
-           for table in PQ_KEY_TABLES}
-    return pools, sql
+def pq_accounts(conn, table):
+    """Return account rows keyed by column name across the key-path reset."""
+    names = columns(conn, table)
+    return [dict(zip(names, row)) for row in conn.execute(f"SELECT * FROM {table} ORDER BY account_id")]
+
+
+def verify_scoped_keys(conn, previous):
+    expected = [
+        {
+            **{name: pool[name] for name in PQ_IDENTITY},
+            "initial_scan_required": 1,
+            "scan_generation": pool["scan_generation"] + 1,
+            "target_height": None,
+            "target_hash": None,
+        }
+        for pool in previous
+    ]
+    accounts = pq_accounts(conn, "pq_transparent_accounts")
+    assert accounts == expected, accounts
+    assert not columns(conn, "pq_transparent_key_pools")
+    for table in ("pq_transparent_keys", "pq_transparent_receipts"):
+        assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+    key_columns = conn.execute("PRAGMA table_info(pq_transparent_keys)").fetchall()
+    assert {row[1]: row[5] for row in key_columns if row[5]} == {
+        "account_id": 1, "scope": 2, "key_index": 3,
+    }
+    assert {"issued", "settled"} <= {row[1] for row in key_columns}
+    references = conn.execute("PRAGMA foreign_key_list(pq_transparent_receipts)").fetchall()
+    assert [(row[3], row[4]) for row in references if row[2] == "pq_transparent_keys"] == [
+        ("account_id", "account_id"), ("scope", "scope"), ("key_index", "key_index"),
+    ]
 
 
 def snapshot(path):
@@ -293,8 +311,8 @@ def main():
                 if version == PQ_WRITER:
                     # That release let a new account issue PQ transparent addresses offline
                     # before any discovery.
-                    pq_before = pq_key_state(conn)
-                    pools = pq_before[0]
+                    pq_before = pq_accounts(conn, "pq_transparent_key_pools")
+                    pools = pq_before
                     assert [(pool["account_id"], pool["initial_scan_required"]) for pool in pools] == [(accounts[0][0], 0)], pools
             run("current", "init", db)
             after_upgrade = snapshot(db)
@@ -309,20 +327,11 @@ def main():
                 assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
                 assert conn.execute("SELECT count(*) FROM tpir_coverage").fetchone()[0] == 0
                 if pq_before is not None:
-                    # That release derived its keys without the scope level, so the same
-                    # seed no longer derives them. The upgrade keeps the published key
-                    # tables and each account's key pool, emptied, and deletes the keys:
-                    # the account provisions again and must complete discovery before it
-                    # issues an address.
-                    pools, sql = pq_key_state(conn)
-                    assert pools == [{**pool, **PQ_POOL_AFTER_UPGRADE, "scan_generation": pool["scan_generation"] + 1}
-                                     for pool in pq_before[0]], pools
-                    assert sql == pq_before[1], f"{version}: the upgrade changed the PQ transparent key tables"
-                    assert conn.execute("SELECT count(*) FROM pq_transparent_keys").fetchone()[0] == 0
+                    verify_scoped_keys(conn, pq_before)
             assert snapshot(db) == after_upgrade
             assert_no_private_work(db, version, kept)
             one_time = "; one-time keys and operations kept, abandoned progress dropped, recovery disabled" if kept else ""
-            pq = "; PQ transparent key tables kept, key pool emptied, keys derived without a scope level deleted, discovery required before issuance" if pq_before else ""
+            pq = "; PQ transparent account identities preserved, keys derived without a scope level deleted, discovery required before issuance" if pq_before else ""
             print(f"PASS {version}: ingestion before upgrade; current upgrade preserved accounts, transactions, classification values and UTXOs; legacy provenance grants no coverage; the unconditional migrations queued no private work; repeat initialization preserved journal{one_time}{pq}", flush=True)
             # The writer, now a prior reader, opens the upgraded database. A build that checks
             # for unknown migrations refuses it and changes nothing; rc5 and rc7 predate that

@@ -64,7 +64,8 @@ impl PqTransparentReceiver {
         target: BlockHeight,
     ) -> Result<Self, PqTransparentError> {
         check_activation(params, target)?;
-        if key.origin.network != params.network_type()
+        if key.origin.scope != zakura_pq_keys::PqKeyScope::External
+            || key.origin.network != params.network_type()
             || key.origin.policy != PqKeyPolicy::first_slice()
         {
             return Err(PqTransparentError::KeyPolicy);
@@ -204,6 +205,16 @@ mod tests {
             .try_into()
             .unwrap(),
         };
+        let mut internal = key;
+        internal.origin.scope = PqKeyScope::Internal;
+        assert!(matches!(
+            PqTransparentReceiver::from_provisioned_key(
+                &Chain(NetworkType::Regtest, Some(height)),
+                &internal,
+                height
+            ),
+            Err(PqTransparentError::KeyPolicy)
+        ));
         let receiver = PqTransparentReceiver::from_provisioned_key(
             &Chain(NetworkType::Regtest, Some(height)),
             &key,

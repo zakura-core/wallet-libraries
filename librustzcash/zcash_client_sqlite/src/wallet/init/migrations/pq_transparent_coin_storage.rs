@@ -414,6 +414,8 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        // Exercise the current issuance API after upgrading the historical fixture.
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
         db.update_chain_tip(30.into()).unwrap();
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
@@ -650,6 +652,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pool, (true, None));
+        // Exercise the current issuance API after upgrading the historical fixture.
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
         db.update_chain_tip(30.into()).unwrap();
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),

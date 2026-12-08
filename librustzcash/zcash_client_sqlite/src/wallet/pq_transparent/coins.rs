@@ -71,10 +71,10 @@ pub(super) fn load_spendable_coins<P: Parameters>(
     min_confirmations: u32,
 ) -> Result<Vec<SpendablePqTransparentCoin>, SqliteClientError> {
     let available = wallet::transparent_reservations::unreserved_output("r.txid", "r.output_index");
-    let mut query = conn.prepare_cached(&format!("SELECT r.txid,r.output_index,r.value_zat,k.public_key,k.commitment,k.key_index,t.raw,p.window_size,t.mined_height,a.hd_account_index
+    let mut query = conn.prepare_cached(&format!("SELECT r.txid,r.output_index,r.value_zat,k.public_key,k.commitment,k.key_index,t.raw,k.scope,t.mined_height,a.hd_account_index
         FROM pq_transparent_receipts r JOIN accounts a ON a.id=r.account_id
-        JOIN pq_transparent_keys k ON (k.account_id,k.key_index)=(r.account_id,r.key_index)
-        JOIN pq_transparent_key_pools p ON p.account_id=a.id
+        JOIN pq_transparent_keys k ON (k.account_id,k.scope,k.key_index)=(r.account_id,r.scope,r.key_index)
+        JOIN pq_transparent_accounts p ON p.account_id=a.id
         JOIN pq_transparent_transactions t ON t.txid=r.txid
         WHERE r.account_id=:account AND p.network=:network AND r.spent_by IS NULL AND t.mined_height<:target_height
         AND {available}
@@ -93,12 +93,8 @@ pub(super) fn load_spendable_coins<P: Parameters>(
         let commitment: [u8; 32] = row.get(4)?;
         let index_key: u32 = row.get(5)?;
         let raw: Vec<u8> = row.get(6)?;
-        let window: u32 = row.get(7)?;
-        if window != PQ_KEY_WINDOW {
-            return Err(invalid(
-                "stored PQ transparent window does not match the active key policy",
-            ));
-        }
+        let scope = zakura_pq_keys::PqKeyScope::from_code(row.get(7)?)
+            .ok_or_else(|| invalid("unsupported PQ transparent key scope"))?;
         let mined: u32 = row.get(8)?;
         let hd: u32 = row.get(9)?;
         let funding = read_funding(&raw, &txid)?;
@@ -118,7 +114,7 @@ pub(super) fn load_spendable_coins<P: Parameters>(
                 account: zip32::AccountId::try_from(hd)
                     .map_err(|_| invalid("Invalid account index"))?,
                 policy: PqKeyPolicy::first_slice(),
-                scope: zakura_pq_keys::PqKeyScope::External,
+                scope,
                 index: PqKeyIndex::new(index_key).ok_or_else(|| invalid("Invalid key index"))?,
             },
         };

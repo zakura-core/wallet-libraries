@@ -102,7 +102,7 @@ pub(super) fn balance<P: Parameters>(
     let mut query = conn.prepare_cached(&format!(
         "SELECT r.txid, r.value_zat, t.raw, t.mined_height, NOT ({available})
          FROM pq_transparent_receipts r JOIN pq_transparent_transactions t ON t.txid = r.txid
-         WHERE r.account_id = :account AND r.spent_by IS NULL"
+         WHERE r.account_id = :account AND r.scope=0 AND r.spent_by IS NULL"
     ))?;
     let mut rows = query.query(rusqlite::named_params![
         ":account": id,
@@ -146,13 +146,13 @@ pub(super) fn finish_discovery<P: Parameters>(
     id: i64,
     min_confirmations: u32,
 ) -> Result<PqTransparentSync, SqliteClientError> {
-    if let Some(range) = load_pool(conn, id, params.network_type())?.replenish_request() {
+    if let Some(range) = watched_keys(conn, id, params.network_type())?.refill() {
         return Ok(PqTransparentSync::Provision(range));
     }
     match balance(conn, params, id, min_confirmations)? {
         PqTransparentBalanceStatus::Complete(balance) => {
             conn.execute(
-                "UPDATE pq_transparent_key_pools SET initial_scan_required=0
+                "UPDATE pq_transparent_accounts SET initial_scan_required=0
                  WHERE account_id=?1 AND initial_scan_required=1",
                 [id],
             )?;
@@ -213,13 +213,12 @@ fn tip_status(status: Status) -> Status {
 type Checkpoint = (Option<u32>, Option<u64>, Option<Vec<u8>>);
 
 /// Selects an account's keys that have not been read at a scan's tip and start.
-const UNREAD_AT_TIP: &str = "account_id=?1
+const UNREAD_AT_TIP: &str = "account_id=?1 AND scope=0
     AND (scanned_hash IS NOT ?2 OR scanned_height IS NOT ?3 OR scanned_start IS NOT ?4)";
 
 /// A key discovery still has to read at the scan's tip.
 struct UnreadKey {
     idx: u32,
-    index: PqKeyIndex,
     receiver: PqTransparentReceiver,
     checkpoint: Checkpoint,
 }
@@ -319,11 +318,12 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             .transactionally(|db| -> Result<_, SqliteClientError> {
                 let conn = db.conn.0;
                 let exists: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pq_transparent_key_pools WHERE account_id=?1)",
+                    "SELECT EXISTS(SELECT 1 FROM pq_transparent_accounts WHERE account_id=?1)",
                     [id],
                     |r| r.get(0),
                 )?;
                 if exists {
+                    watched_keys(conn, id, db.params.network_type())?;
                     Ok(Some(coverage::Scan::begin(conn, db.params, id, &tip)?))
                 } else {
                     Ok(None)
@@ -332,7 +332,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             .map_err(wallet_error)?;
         let Some(scan) = scan else {
             return Ok(PqTransparentSync::Provision(
-                PqKeyIndex::ZERO..PqPoolState::new().discovery_end(),
+                PqKeyIndex::ZERO..external_discovery_end([]),
             ));
         };
         let min_confirmations = super::coins::min_confirmations(confirmations, false);
@@ -380,7 +380,6 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                         .map_err(|_| Status::data_loss("invalid provisioned key"))?;
                 keys.push(UnreadKey {
                     idx,
-                    index,
                     receiver,
                     checkpoint,
                 });
@@ -497,32 +496,28 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let finished = self.transactionally(|db| -> Result<_, SqliteClientError> {
                 let conn = db.conn.0;
                 scan.verify(conn, db.params, id, &tip)?;
-                let mut pool = load_pool(conn, id, db.params.network_type())?;
                 for (key, resumed, history) in &read {
                     // Another handle may have stored this key since it was selected. Its read
                     // stands, and the next round selects the key again if it still needs one.
                     let current: Checkpoint = conn.query_row(
                         "SELECT scanned_start,scanned_height,scanned_hash FROM pq_transparent_keys
-                         WHERE account_id=?1 AND key_index=?2",
+                         WHERE account_id=?1 AND scope=0 AND key_index=?2",
                         params![id, key.idx],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )?;
                     if current != key.checkpoint {
                         continue;
                     }
-                    for height in store_key_history(conn, id, key.idx, history, *resumed)? {
-                        pool.record_received(key.index);
-                        if super::receipt_is_final(tip.height, height) {
-                            pool.record_settled(key.index);
-                        }
-                    }
+                    let heights = store_key_history(conn, id, key.idx, history, *resumed)?;
+                    let received = !heights.is_empty();
+                    let settled = heights.into_iter().any(|height| super::receipt_is_final(tip.height, height));
                     conn.execute(
-                        "UPDATE pq_transparent_keys SET scanned_hash=?3,scanned_height=?4,scanned_start=?5
-                         WHERE account_id=?1 AND key_index=?2",
-                        params![id, key.idx, &tip.hash, tip.height, u32::from(scan.start)],
+                        "UPDATE pq_transparent_keys SET scanned_hash=?3,scanned_height=?4,scanned_start=?5,
+                             issued=issued OR ?6, settled=settled OR ?7
+                         WHERE account_id=?1 AND scope=0 AND key_index=?2",
+                        params![id, key.idx, &tip.hash, tip.height, u32::from(scan.start), received, settled],
                     )?;
                 }
-                store_pool(conn, id, pool)?;
                 let unread: bool = conn.query_row(
                     &format!("SELECT EXISTS(SELECT 1 FROM pq_transparent_keys WHERE {UNREAD_AT_TIP})"),
                     params![id, &tip.hash, tip.height, u32::from(scan.start)],
@@ -544,9 +539,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     }
 }
 
-/// How many receiver histories one discovery round reads at once and commits together. One
-/// round covers a new account's window of ten keys, and a cancelled call loses at most one
-/// round.
+/// How many receiver histories one discovery round reads at once and commits together. A cancelled call loses at most one round.
 const MAX_CONCURRENT_READS: usize = 16;
 
 /// How many blocks a key's last read may be behind the tip and still resume. Each resumed
@@ -575,7 +568,7 @@ fn store_key_history(
         let stored = conn
             .prepare(
                 "SELECT txid, output_index FROM pq_transparent_receipts
-                 WHERE account_id=?1 AND key_index=?2",
+                 WHERE account_id=?1 AND scope=0 AND key_index=?2",
             )?
             .query_map(params![id, idx], |r| {
                 Ok(OutPoint::new(r.get::<_, [u8; 32]>(0)?, r.get(1)?))
@@ -609,7 +602,7 @@ fn store_key_history(
             // this tip that found it elsewhere means the index contradicts itself.
             let read_at_tip: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pq_transparent_receipts r
-                 JOIN pq_transparent_keys k ON k.account_id = r.account_id AND k.key_index = r.key_index
+                 JOIN pq_transparent_keys k ON k.account_id = r.account_id AND k.scope = r.scope AND k.key_index = r.key_index
                  WHERE r.txid = ?1 AND k.scanned_height = ?2 AND k.scanned_hash = ?3)",
                 params![point.hash(), history.tip.height, &history.tip.hash],
                 |r| r.get(0),
@@ -630,13 +623,14 @@ fn store_key_history(
         // coin of another key or account is invalid index data either way.
         let stored = conn.execute(
             if resumed {
-                "INSERT INTO pq_transparent_receipts(txid,output_index,account_id,key_index,value_zat,spent_by)
-                 VALUES (?1,?2,?3,?4,?5,NULL) ON CONFLICT(txid,output_index) DO NOTHING"
+                "INSERT INTO pq_transparent_receipts(txid,output_index,account_id,scope,key_index,value_zat,spent_by)
+                 VALUES (?1,?2,?3,0,?4,?5,NULL) ON CONFLICT(txid,output_index) DO NOTHING"
             } else {
-                "INSERT INTO pq_transparent_receipts(txid,output_index,account_id,key_index,value_zat,spent_by)
-                 VALUES (?1,?2,?3,?4,?5,NULL)
+                "INSERT INTO pq_transparent_receipts(txid,output_index,account_id,scope,key_index,value_zat,spent_by)
+                 VALUES (?1,?2,?3,0,?4,?5,NULL)
                  ON CONFLICT(txid,output_index) DO UPDATE SET value_zat=excluded.value_zat, spent_by=NULL
                  WHERE pq_transparent_receipts.account_id=excluded.account_id
+                 AND pq_transparent_receipts.scope=excluded.scope
                  AND pq_transparent_receipts.key_index=excluded.key_index"
             },
             params![point.hash(), point.n(), id, idx, coin.value().into_u64()],
@@ -649,7 +643,7 @@ fn store_key_history(
         let recorded: Option<Option<[u8; 32]>> = conn
             .query_row(
                 "SELECT spent_by FROM pq_transparent_receipts
-                 WHERE txid=?1 AND output_index=?2 AND account_id=?3 AND key_index=?4",
+                 WHERE txid=?1 AND output_index=?2 AND account_id=?3 AND scope=0 AND key_index=?4",
                 params![point.hash(), point.n(), id, idx],
                 |r| r.get(0),
             )
@@ -675,7 +669,7 @@ fn store_key_history(
         .prepare(
             "SELECT t.mined_height FROM pq_transparent_receipts r
              JOIN pq_transparent_transactions t ON t.txid = r.txid
-             WHERE r.account_id=?1 AND r.key_index=?2 ORDER BY t.mined_height",
+             WHERE r.account_id=?1 AND r.scope=0 AND r.key_index=?2 ORDER BY t.mined_height",
         )?
         .query_map(params![id, idx], |r| {
             r.get::<_, u32>(0).map(BlockHeight::from)
@@ -694,12 +688,12 @@ fn forget_other_reads(
     txid: &[u8; 32],
     tip: &BlockId,
 ) -> rusqlite::Result<()> {
-    let readers = "SELECT r.account_id, r.key_index FROM pq_transparent_receipts r
-        JOIN pq_transparent_keys k ON k.account_id = r.account_id AND k.key_index = r.key_index
+    let readers = "SELECT r.account_id, r.scope, r.key_index FROM pq_transparent_receipts r
+        JOIN pq_transparent_keys k ON k.account_id = r.account_id AND k.scope = r.scope AND k.key_index = r.key_index
         WHERE r.txid = ?1 AND (k.scanned_height IS NOT ?2 OR k.scanned_hash IS NOT ?3)";
     conn.execute(
         &format!(
-            "UPDATE pq_transparent_key_pools SET scan_generation = scan_generation + 1
+            "UPDATE pq_transparent_accounts SET scan_generation = scan_generation + 1
              WHERE account_id <> ?4 AND account_id IN (SELECT account_id FROM ({readers}))"
         ),
         params![txid, tip.height, &tip.hash, id],
@@ -707,7 +701,7 @@ fn forget_other_reads(
     conn.execute(
         &format!(
             "UPDATE pq_transparent_keys SET scanned_start = NULL, scanned_height = NULL,
-             scanned_hash = NULL WHERE (account_id, key_index) IN ({readers})"
+             scanned_hash = NULL WHERE (account_id, scope, key_index) IN ({readers})"
         ),
         params![txid, tip.height, &tip.hash],
     )?;
@@ -723,7 +717,7 @@ fn delete_unlinked_transactions(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Deletes a deleted account's coins, keys and key pool, and every funding transaction no
+/// Deletes a deleted account's coins, keys and scan state, and every funding transaction no
 /// remaining coin refers to. Delete its saved payments first. A connection may not enforce
 /// foreign keys, so this deletes children before parents instead of relying on cascades
 /// from `accounts`.
@@ -742,7 +736,7 @@ pub(in crate::wallet) fn delete_account_rows(
         [account_uuid],
     )?;
     conn.execute(
-        &format!("DELETE FROM pq_transparent_key_pools WHERE account_id IN {account}"),
+        &format!("DELETE FROM pq_transparent_accounts WHERE account_id IN {account}"),
         [account_uuid],
     )?;
     Ok(())
@@ -893,17 +887,16 @@ mod tests {
         let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
         let conn = &db.conn;
         conn.execute(
-            "INSERT INTO pq_transparent_key_pools (account_id, network, scheme, profile,
-                 derivation_version, window_size, provisioned_end, highest_used,
-                 highest_settled, issued_end)
-             VALUES (?1, 2, 1, 0, 1, 1, 2, 0, 0, 1)",
+            "INSERT INTO pq_transparent_accounts (account_id, network, scheme, profile,
+                 derivation_version)
+             VALUES (?1, 2, 1, 0, 1)",
             [id],
         )
         .unwrap();
         for key in 0..2u8 {
             conn.execute(
-                "INSERT INTO pq_transparent_keys (account_id, key_index, public_key, commitment)
-                 VALUES (?1, ?2, zeroblob(40), ?3)",
+                "INSERT INTO pq_transparent_keys (account_id, scope, key_index, public_key, commitment, issued, settled)
+                 VALUES (?1, 0, ?2, zeroblob(40), ?3, ?2=0, ?2=0)",
                 params![id, key, [key; 32]],
             )
             .unwrap();
@@ -1134,7 +1127,7 @@ mod tests {
             conn.query_row(sql, [account], |row| row.get(0)).unwrap()
         };
         for table in [
-            "pq_transparent_key_pools",
+            "pq_transparent_accounts",
             "pq_transparent_keys",
             "pq_transparent_receipts",
             "pq_transparent_proposals",
@@ -1205,8 +1198,8 @@ mod tests {
         .unwrap();
         for (output, account) in [(0, deleted_id), (1, kept_id)] {
             conn.execute(
-                "INSERT INTO pq_transparent_receipts (txid, output_index, account_id, key_index, value_zat)
-                 VALUES (?1, ?2, ?3, 1, 500)",
+                "INSERT INTO pq_transparent_receipts (txid, output_index, account_id, scope, key_index, value_zat)
+                 VALUES (?1, ?2, ?3, 0, 1, 500)",
                 params![[9u8; 32], output, account],
             )
             .unwrap();
@@ -1240,7 +1233,7 @@ mod tests {
             conn.query_row(sql, [account], |row| row.get(0)).unwrap()
         };
         for table in [
-            "pq_transparent_key_pools",
+            "pq_transparent_accounts",
             "pq_transparent_keys",
             "pq_transparent_receipts",
             "pq_transparent_proposals",
