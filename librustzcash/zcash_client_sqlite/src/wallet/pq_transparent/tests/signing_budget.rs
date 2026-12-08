@@ -138,6 +138,36 @@ fn wallet(
     db.provision_pq_transparent_keys(account, &mut signer, window)
         .unwrap();
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    // The window is one key, so the wallet provisions only key 0. These tests charge several
+    // keys, so store keys 1 and up as a wallet that found a settled payment at key 0 would.
+    db.conn
+        .execute(
+            "UPDATE pq_transparent_keys SET issued = 1, settled = 1
+             WHERE account_id = ?1 AND scope = 0 AND key_index = 0",
+            [id],
+        )
+        .unwrap();
+    let policy = PqKeyPolicy::first_slice();
+    let hd = zip32::AccountId::try_from(0).unwrap();
+    for key in 1..coins.max(2) {
+        let record = signer
+            .keygen_public(
+                hd,
+                policy,
+                PqKeyIndex::new(key).unwrap()..PqKeyIndex::new(key + 1).unwrap(),
+            )
+            .unwrap()
+            .remove(0);
+        let receiver =
+            PqTransparentReceiver::from_provisioned_key(&network(), &record, 12.into()).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO pq_transparent_keys (account_id, scope, key_index, public_key, commitment)
+                 VALUES (?1, 0, ?2, ?3, ?4)",
+                params![id, key, record.public_key.as_slice(), receiver.commitment().as_slice()],
+            )
+            .unwrap();
+    }
     let funding = (0..coins)
         .map(|key| {
             let txid = index_payment(&db.conn, id, key, 1_000_000, 11.into(), false);

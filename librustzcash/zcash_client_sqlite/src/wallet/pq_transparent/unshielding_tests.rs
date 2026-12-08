@@ -93,8 +93,7 @@ fn funded_with_notes(count: usize, value: u64) -> (State, Vec<PqPublicKeyRecord>
         )
         .unwrap();
     let db = st.wallet_mut().db_mut();
-    db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
-        .unwrap();
+    super::tests::provision_through(db, account, &mut signer, 10);
     let hash = wallet::get_block_hash(&db.conn, tip).unwrap().unwrap();
     let indexed = BlockId {
         height: u32::from(tip).into(),

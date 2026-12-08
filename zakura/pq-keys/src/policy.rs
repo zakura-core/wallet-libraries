@@ -9,11 +9,41 @@ pub const PQ_PUBLIC_KEY_BYTES: usize = zpq_blake2_160::PUBLIC_KEY_BYTES;
 /// Bytes in one PQ signature, without any sighash-type byte.
 pub const PQ_SIGNATURE_BYTES: usize = zpq_blake2_160::SIGNATURE_BYTES;
 
-/// The only derivation version this crate implements.
-pub const DERIVATION_VERSION_1: u8 = 1;
+/// Number of key indices watched past the last settled payment: ZIP 333's external window
+/// under its initial restrictions, W = 1.
+pub const PQ_KEY_WINDOW: u32 = 1;
 
-/// Number of public keys watched ahead of the last settled payment for this key policy.
-pub const PQ_KEY_WINDOW: u32 = 10;
+/// The scope of a key: the hardened level of the derivation path between the account and
+/// the key index.
+///
+/// ZIP 333 defines both paths. Only external keys are enabled at launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PqKeyScope {
+    /// Keys whose receivers the wallet gives out.
+    External,
+    /// Reserved for future change keys. Disabled under the initial restrictions.
+    Internal,
+}
+
+impl PqKeyScope {
+    /// The number that the key derivation uses as the hardened scope level, and that a
+    /// signing request carries: 0 for external, 1 for internal.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::External => 0,
+            Self::Internal => 1,
+        }
+    }
+
+    /// Parses a scope number, as carried by a signing request. Every value other than 0 is
+    /// refused.
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::External),
+            _ => None,
+        }
+    }
+}
 
 /// The most signatures that all copies of one [`PqProfile::Regular`] key may make together:
 /// 2^21.
@@ -63,7 +93,7 @@ pub enum PqScheme {
 }
 
 impl PqScheme {
-    /// The byte that the key derivation binds for this scheme.
+    /// The scheme number: the first byte of the key derivation's tag.
     pub const fn code(self) -> u8 {
         match self {
             Self::Bonsai => 1,
@@ -90,8 +120,8 @@ pub enum PqProfile {
 }
 
 impl PqProfile {
-    /// The byte that the key derivation binds for this profile. It equals the Bonsai mode
-    /// byte.
+    /// The mode number: the second byte of the key derivation's tag. It equals the Bonsai
+    /// mode byte.
     pub const fn code(self) -> u8 {
         match self {
             Self::Regular => 0,
@@ -132,40 +162,27 @@ impl PqProfile {
     }
 }
 
-/// The byte that the key derivation binds for a network. Testnet and Regtest share
-/// ZIP 32 coin type 1, so the coin type alone does not separate them.
-pub(crate) const fn network_code(network: NetworkType) -> u8 {
-    match network {
-        NetworkType::Main => 0,
-        NetworkType::Test => 1,
-        NetworkType::Regtest => 2,
-    }
-}
-
-/// Everything besides the seed, network, account and index that selects a key. A wallet
-/// stores one policy per account.
+/// Everything besides the seed, network, account, scope and index that selects a key. A
+/// wallet stores one policy per account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PqKeyPolicy {
     /// The signature scheme. Bonsai only.
     pub scheme: PqScheme,
     /// The key profile. The first slice uses [`PqProfile::Regular`] only.
     pub profile: PqProfile,
-    /// The derivation version. [`DERIVATION_VERSION_1`] only.
-    pub derivation_version: u8,
 }
 
 impl PqKeyPolicy {
-    /// The first-slice policy: Bonsai, regular profile, derivation version 1.
+    /// The first-slice policy: Bonsai, regular profile.
     pub const fn first_slice() -> Self {
         Self {
             scheme: PqScheme::Bonsai,
             profile: PqProfile::Regular,
-            derivation_version: DERIVATION_VERSION_1,
         }
     }
 }
 
-/// The index of a PQ key within one account and policy. Each account has its own
+/// The index of a PQ key within one account, policy and scope. Each account has its own
 /// sequence, independent of the unified-address diversifier index. Values are below 2^31
 /// because ZIP 32 derives them as hardened children.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -237,7 +254,9 @@ pub struct PqKeyOrigin {
     pub account: AccountId,
     /// The account's key policy.
     pub policy: PqKeyPolicy,
-    /// The key's index in the account's sequence.
+    /// The key's scope. Only external keys may be derived.
+    pub scope: PqKeyScope,
+    /// The key's index in the sequence of its account and scope.
     pub index: PqKeyIndex,
 }
 
@@ -278,6 +297,16 @@ mod tests {
                 profile.copy_share() * PQ_SHARES_PER_BUDGET,
                 profile.signing_budget()
             );
+        }
+    }
+
+    #[test]
+    fn only_the_external_scope_is_accepted() {
+        assert_eq!(PqKeyScope::External.code(), 0);
+        assert_eq!(PqKeyScope::Internal.code(), 1);
+        assert_eq!(PqKeyScope::from_code(0), Some(PqKeyScope::External));
+        for code in 1..=u8::MAX {
+            assert_eq!(PqKeyScope::from_code(code), None);
         }
     }
 

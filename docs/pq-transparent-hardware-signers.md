@@ -8,7 +8,7 @@ payment the user has reviewed on its screen. Vizor will support Ledger and Keyst
 ## Where things stand
 
 - **The wallet side is built for any signer.** The key pool asks for public keys in
-  batches, a payment becomes a signing request (a PCZT version 3) that names each key by
+  batches, a payment becomes a signing request (a PCZT version 4) that names each key by
   its origin, and coins stay reserved while a device is working. Only the software
   signer exists.
 - **Bonsai runs on a real Ledger, in a research app.** The Bonsai repository's Ledger
@@ -33,8 +33,9 @@ Bonsai differs from the ECDSA keys the Zcash app signs with today in four ways t
 shape the design.
 
 1. **The wallet cannot compute public keys.** There is no extended public key, so the
-   device derives every key, and each one costs a key setup of about 11 s. Provisioning
-   the window of W = 10 keys takes about two minutes, and a restore at least as long.
+   device derives every key, and each one costs a key setup of about 11 s. The window is
+   one key (W = 1), so pairing costs one setup, and a restore costs one more for each
+   later key it finds paid.
 2. **Signing needs data the device cannot hold.** A Bonsai signature walks the key's
    top tree (512 leaves, about 10 KB of public data per key). The research app sends the
    leaves out during setup and keeps only the tree's root, so the wallet must store the
@@ -50,9 +51,13 @@ shape the design.
 
 ### Keys and provisioning
 
-- The device derives keys exactly as the software signer does (zips#27, Bonsai 0.3.0,
-  regular profile). The same seed gives the same addresses in software, on Ledger and on
-  Keystone, so a seed moved between them restores the same funds.
+- The device derives keys exactly as the software signer does (the zcash/zips#1521 path
+  with proposed ZIP number `333`, its scope level and 2-byte tag `[scheme, mode]`,
+  Bonsai 0.4.0-rc.1, regular profile). The tag holds no derivation version and no network byte, so Testnet and Regtest give the same
+  keys, separated from Mainnet only by the coin type. The same seed gives the same
+  addresses in software, on Ledger and on Keystone, so a seed moved between them restores
+  the same funds. Only scope 0, the external scope, is defined: a device derives and signs
+  for that scope and refuses any other value in a key origin.
 - **Pairing** reads the device's seed fingerprint and app version. The wallet binds the
   account to that fingerprint and refuses to sign or provision with a device holding
   another seed.
@@ -64,22 +69,25 @@ shape the design.
   tree, so a key costs one setup in its life, not one per payment. The tag key comes from
   the seed, so tags survive app restarts and a restore re-creates them. A tag proves only
   that this device computed that root, so the wallet learns nothing secret from it.
-- The wallet provisions ahead whenever the device is connected: the whole window at
-  pairing (with a progress screen), and the next keys after a payment settles. If no
-  fresh address is left while the device is away, Vizor asks the user to connect it.
-  It never reuses an address to cover the gap.
+- The wallet provisions key 0 at pairing and the next key after a payment to the highest
+  watched key settles, whenever the device is connected. It issues only key 0 and shows
+  it again on later requests once the user agrees, so receiving never waits for the
+  device.
 - W stays fixed by the key policy (decision 3 of the architecture). A Ledger account
   uses the same W as a software one, so either can restore the other.
 
 ### Signing a payment
 
-1. The wallet builds the PCZT version 3 as it does for the software signer, and attaches
-   for each input key its stored leaves and tag.
+1. The wallet builds the PCZT version 4 as it does for the software signer, and attaches
+   for each input key its stored leaves and tag. The device must reject version 3 before
+   decoding the body. Its unscoped key origins can look like scoped keys of another profile.
 2. Vizor streams the transaction to the device in sections, as it does for the Zcash app
    today: header, PQ inputs, outputs.
 3. The device computes the v7 signature digest from what it received. It checks each
-   change output by its key origin and the tag sent with it (no key setup), and hides it
-   from the review. It shows every other recipient, the amounts and the fee.
+   output that pays one of the account's keys by its key origin and the tag sent with it
+   (no key setup). Those origins are in scope 0, which zcash/zips#1521 does not let a
+   signer present as change, so the device shows such an output as a payment to the
+   user's own address. It shows every other recipient, the amounts and the fee.
 4. After the user approves, the wallet asks for each input's signature. For each input
    it sends the top-tree path and tag; the device checks both against the key origin,
    signs, and returns the signature in pieces.
@@ -107,7 +115,8 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
    in the fork of Ledger's Zcash app, starting from the research app's commands, and
    share it with Ledger before building on it.
 2. **Ledger app on Regtest.** Build the fork with Ledger's developer Docker image on
-   Bonsai 0.3.0 and the zips#27 derivation,
+   Bonsai 0.4.0-rc.1 and the zcash/zips#1521 derivation with its scope level, the
+   `[scheme, mode]` tag and the `Zcash PQ transparent keys` context string,
    run it in the Speculos emulator in CI, and sideload it on a Nano S Plus and a Flex.
    Prove the keys match the software signer's vectors.
 3. **Wallet storage and provisioning.** Add the signer data in wallet-libraries and the
@@ -115,8 +124,10 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
 4. **Vizor.** Pairing, provisioning and signing screens over USB, then Bluetooth.
 5. **Live Regtest.** Fund, spend and restore with a physical Ledger, and time provisioning
    and signing over USB and Bluetooth.
-6. **Keystone.** Move its firmware branch to Bonsai 0.3.0, carry provisioning batches and
-   the PCZT version 3 over QR codes, and run the same Regtest proof. Its Regtest branch
+6. **Keystone.** Move its firmware branch to Bonsai 0.4.0-rc.1, the `[scheme, mode]` tag and the
+   `Zcash PQ transparent keys` context string,
+   carry provisioning batches and
+   the PCZT version 4 over QR codes, and run the same Regtest proof. Its Regtest branch
    computes each whole key on the device as it signs, so it needs neither the stored
    leaves nor the tag; time that against the Ledger approach before settling it.
 

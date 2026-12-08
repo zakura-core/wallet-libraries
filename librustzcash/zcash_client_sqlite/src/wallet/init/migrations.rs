@@ -48,6 +48,7 @@ mod orchard_note_version;
 mod orchard_received_notes;
 mod orchard_shardtree;
 mod pq_transparent_coin_storage;
+mod pq_transparent_key_path_reset;
 mod pq_transparent_keys;
 mod pq_transparent_payments;
 mod pq_transparent_schema_repair;
@@ -178,6 +179,7 @@ pub mod ids {
         orchard_received_notes::MIGRATION_ID as ORCHARD_RECEIVED_NOTES,
         orchard_shardtree::MIGRATION_ID as ORCHARD_SHARDTREE,
         pq_transparent_coin_storage::MIGRATION_ID as PQ_TRANSPARENT_COIN_STORAGE,
+        pq_transparent_key_path_reset::MIGRATION_ID as PQ_TRANSPARENT_KEY_PATH_RESET,
         pq_transparent_keys::MIGRATION_ID as PQ_TRANSPARENT_KEYS,
         pq_transparent_payments::MIGRATION_ID as PQ_TRANSPARENT_PAYMENTS,
         pq_transparent_schema_repair::MIGRATION_ID as PQ_TRANSPARENT_SCHEMA_REPAIR,
@@ -443,6 +445,7 @@ pub(super) fn all_migrations<
             params: params.clone(),
         }),
         Box::new(pq_transparent_coin_storage::Migration),
+        Box::new(pq_transparent_key_path_reset::Migration),
         Box::new(pq_transparent_signing_budget::Migration),
         Box::new(orchard_ironwood_migration_tables::Migration),
         Box::new(tree_retained_checkpoints::Migration),
@@ -695,23 +698,15 @@ pub const V_ZAKURA_0_2_0_ALPHA_1: &[Uuid] = &[pq_transparent_keys::MIGRATION_ID]
 /// The migration that creates the transparent ledger schema.
 pub(crate) const TRANSPARENT_LEDGER_SCHEMA_ID: Uuid = transparent_ledger_schema::MIGRATION_ID;
 
-/// Whether the PQ transparent key pool and key tables exist in the shape current code reads.
-///
-/// Earlier builds recorded the migration that creates them while creating other tables, so the
-/// migration record alone does not show they exist. Until the repair migration has run, only
-/// the exact published tables count.
+/// Current scoped keys are available only after the key-path reset.
 pub(crate) fn has_pq_transparent_keys_schema(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<bool> {
-    use pq_transparent_schema_repair::{KEY_POOLS, KEYS, stored_as_published};
-    Ok(
-        is_applied(conn, pq_transparent_schema_repair::MIGRATION_ID)?
-            || stored_as_published(conn, &[KEY_POOLS, KEYS])?,
-    )
+    is_applied(conn, pq_transparent_key_path_reset::MIGRATION_ID)
 }
 
 /// Whether the saved payment and durable transparent reservation tables exist in the shape
-/// current code reads, under the same rule as [`has_pq_transparent_keys_schema`].
+/// current code reads, including the exact published schema before repair.
 pub(crate) fn has_transparent_reservations_schema(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<bool> {
@@ -880,6 +875,7 @@ pub(crate) mod tests {
             ids::PQ_TRANSPARENT_PAYMENTS,
             ids::PQ_TRANSPARENT_SCHEMA_REPAIR,
             ids::PQ_TRANSPARENT_COIN_STORAGE,
+            ids::PQ_TRANSPARENT_KEY_PATH_RESET,
             ids::PQ_TRANSPARENT_SIGNING_BUDGET,
             ids::DROP_ZIP318_POOL_MIGRATION,
             ids::ENSURE_DEFAULT_TRANSPARENT_ADDRESS,

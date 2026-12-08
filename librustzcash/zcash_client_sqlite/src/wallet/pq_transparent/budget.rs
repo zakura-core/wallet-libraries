@@ -50,7 +50,8 @@ use std::{borrow::BorrowMut, fmt};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use zakura_pq_keys::{
-    PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqProfile, PqScheme, PqSignRequest, PqSigner,
+    PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqKeyScope, PqProfile, PqScheme, PqSignRequest,
+    PqSigner,
 };
 use zcash_primitives::transaction::builder::PqSigningRequest;
 use zcash_protocol::consensus::{NetworkType, Parameters};
@@ -168,19 +169,19 @@ pub(super) fn charge_signature<E>(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let key = tx
         .query_row(
-            "SELECT k.account_id, k.key_index, a.hd_account_index,
-                    p.scheme, p.profile, p.derivation_version, k.signatures_charged
+            "SELECT k.account_id, k.scope, k.key_index, a.hd_account_index,
+                    p.scheme, p.profile, k.signatures_charged
              FROM pq_transparent_keys k
-             JOIN pq_transparent_key_pools p ON p.account_id = k.account_id
+             JOIN pq_transparent_accounts p ON p.account_id = k.account_id
              JOIN accounts a ON a.id = k.account_id
              WHERE k.public_key = ?1 AND p.network = ?2",
             params![public_key, network_id(network)],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
-                    row.get::<_, u32>(1)?,
+                    row.get::<_, u8>(1)?,
                     row.get::<_, u32>(2)?,
-                    row.get::<_, u8>(3)?,
+                    row.get::<_, u32>(3)?,
                     row.get::<_, u8>(4)?,
                     row.get::<_, u8>(5)?,
                     row.get::<_, u64>(6)?,
@@ -188,8 +189,7 @@ pub(super) fn charge_signature<E>(
             },
         )
         .optional()?;
-    let Some((account_id, key_index, account, scheme, profile, derivation_version, charged)) = key
-    else {
+    let Some((account_id, scope, key_index, account, scheme, profile, charged)) = key else {
         return Err(PqSigningError::UnknownKey);
     };
     let policy = PqKeyPolicy {
@@ -197,13 +197,14 @@ pub(super) fn charge_signature<E>(
             .ok_or_else(|| PqSigningError::Wallet(invalid("unknown PQ key scheme")))?,
         profile: PqProfile::from_code(profile)
             .ok_or_else(|| PqSigningError::Wallet(invalid("unknown PQ key profile")))?,
-        derivation_version,
     };
     let origin = PqKeyOrigin {
         network,
         account: zip32::AccountId::try_from(account)
             .map_err(|_| PqSigningError::Wallet(invalid("invalid HD account index")))?,
         policy,
+        scope: PqKeyScope::from_code(scope)
+            .ok_or_else(|| PqSigningError::Wallet(invalid("unsupported PQ key scope")))?,
         index: PqKeyIndex::try_from(key_index).map_err(|e| PqSigningError::Wallet(invalid(e)))?,
     };
     // Invariant: this copy never makes more signatures with a key than its share, and the
@@ -215,9 +216,9 @@ pub(super) fn charge_signature<E>(
         return Err(PqSigningError::ShareExhausted { charged, share });
     }
     tx.execute(
-        "UPDATE pq_transparent_keys SET signatures_charged = ?3
-         WHERE account_id = ?1 AND key_index = ?2",
-        params![account_id, key_index, charged + 1],
+        "UPDATE pq_transparent_keys SET signatures_charged = ?4
+         WHERE account_id = ?1 AND scope = ?2 AND key_index = ?3",
+        params![account_id, scope, key_index, charged + 1],
     )?;
     tx.commit()?;
     Ok(origin)

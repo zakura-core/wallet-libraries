@@ -58,6 +58,8 @@ use {
 pub mod roles;
 
 /// NU8 v7 signing requests with post-quantum transparent coins and optional Ironwood notes.
+///
+/// The module and feature retain the name `v3`. Scoped key origins require wire version 4.
 #[cfg(feature = "v3")]
 pub mod v3;
 

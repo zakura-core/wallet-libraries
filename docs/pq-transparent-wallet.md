@@ -7,15 +7,15 @@ the code already follows.
 
 ## Where the specifications stop
 
-Three draft ZIPs cover the protocol. The protocol draft lives upstream in zcash/zips#1518;
-the Bonsai and key derivation drafts are in valargroup/zips. Each one explicitly leaves
-the wallet out.
+Three draft ZIPs cover the protocol. The protocol draft lives upstream in zcash/zips#1518
+and the key derivation draft in zcash/zips#1521 (earlier valargroup/zips#27); the Bonsai
+draft is in valargroup/zips. Each one explicitly leaves the wallet out.
 
 | Draft | Defines | Leaves to the wallet |
 | --- | --- | --- |
 | Bonsai (zips#25) | The hash-based signature scheme: key generation, signing, verifying, two key profiles | Everything above one key |
 | Post-Quantum Transparent Protocol (zcash/zips#1518; earlier valargroup/zips#26) | The 42-byte PQ output, the script it commits to, spending rules, fees, the Unified Address receiver (typecode `0x04`), and a list of receivers inside a Unified Incoming Viewing Key | Key derivation, generating addresses ahead of time, scanning on restore, the wallet-to-signer protocol, full viewing keys |
-| PQ key derivation (zips#27) | How one key is derived from the seed, account, index, scheme, profile and network | How many keys to prepare, which index to hand out, how to find payments |
+| PQ key derivation (zcash/zips#1521, "Post-Quantum Transparent Key and Address Derivation"; earlier zips#27) | How one key is derived from the seed, coin type, account, scope, index, scheme and profile. The last path element carries the 2-byte tag `[scheme, mode]`, with no derivation version and no network byte | How many keys to prepare, which index to hand out, how to find payments |
 
 The specifications answer "what is a valid PQ payment" and "which key sits at index
 *n*". This document answers "which address does the wallet show next", "how does a
@@ -28,23 +28,29 @@ address: the address commits to a fixed script that checks one signature from th
 so the address is a function of the key alone. Bonsai public keys cannot be computed
 from any public data, unlike extended public keys for ECDSA, so the signer (the software
 seed signer or a hardware device) hands the wallet a batch of public keys before the
-wallet can show or watch those addresses. The wallet hands out addresses only inside a
-fixed window of 10 keys past the last settled payment, and a restored wallet watches the
-same window, so a restore from the seed finds every payment. Receiving and change share
-the sequence. Spending builds a signing request that names each coin's key by its
-origin, so the signer re-derives the key and signs without the wallet holding any
-secret.
+wallet can show or watch those addresses. The wallet issues one address per account, the
+receiver of key 0, and shows that receiver again on later requests. zcash/zips#1521
+recommends issuing only key 0 at first. The wallet watches through the first external key without a settled
+payment (W = 1), and a restored wallet watches the same window. So a restore
+from the seed finds every payment, including a payment that another copy of the wallet
+received at a later key. Change goes back to the address of a key the payment spends
+from. A payment of legacy coins alone has no PQ change. The derivation path has a hardened scope
+level between the account and the key index. Only scope 0, the external scope, is
+enabled, and every key is derived there. The level is in the path so that a later scope,
+such as one for change, gets keys of its own without changing any existing key. The
+signing request names each coin's key by its origin, so the signer re-derives the key and
+signs without the wallet holding any secret.
 
 ## Parts and what each owns
 
 ```mermaid
 flowchart LR
   subgraph Signer["Signer (seed or hardware)"]
-    S1["derive key n from seed<br/>(zips#27)"]
+    S1["derive key n from seed<br/>(zips#1521)"]
     S2["sign a spend"]
   end
   subgraph Keys["Key layer: zakura-pq-keys"]
-    P["key pool: window W,<br/>which index to hand out"]
+    P["ZIP 333 discovery range"]
   end
   subgraph Store["Wallet store: zcash_client_sqlite"]
     T1["public keys + commitments"]
@@ -54,7 +60,7 @@ flowchart LR
     D["per-address history<br/>from the indexer"]
   end
   subgraph Pay["Payment builder: zcash_client_backend + pczt"]
-    B["quote, fee, change,<br/>signing request (PCZT v3)"]
+    B["quote, fee, change,<br/>signing request (PCZT v4)"]
   end
   Common["Common: output encoding,<br/>addresses, signature digest<br/>(zcash/zips#1518)"]
 
@@ -72,10 +78,10 @@ flowchart LR
 | Part | Code | Owns |
 | --- | --- | --- |
 | Signer | `zakura/pq-keys/src/signer.rs` (`PqSigner`, `SeedPqSigner`); Keystone firmware for hardware | The seed and every secret. Returns public keys for a range of indices, and signatures for a list of requests. Keeps no state, including no signature count. |
-| Key layer | `zakura/pq-keys` (`derive_pq_key_material`, `PqKeyPolicy`, `PqPoolState`) | The derivation path, the key policy (scheme, profile, derivation version, window), and the rule for which index to hand out next. No I/O. |
-| Wallet store | `librustzcash/zcash_client_sqlite/src/wallet/pq_transparent*` | Public keys and their commitments, the signatures charged to each key, the pool state per account, payments seen on chain, spendable coins, and saved signing requests. Payment reservations apply to both kinds of transparent coin (see Storage below). |
+| Key layer | `zakura/pq-keys` (`derive_pq_key_material`, `PqKeyPolicy`, `PqKeyScope`, `external_discovery_end`) | The derivation path with its scope level, the key policy (scheme, profile, window), and the rule for which keys to watch. No I/O. |
+| Wallet store | `librustzcash/zcash_client_sqlite/src/wallet/pq_transparent*` | Public keys and their commitments, per-key issuance and settlement, the signatures charged to each key, payments seen on chain, spendable coins, and saved signing requests. Payment reservations apply to both kinds of transparent coin (see Storage below). |
 | Discovery | `librustzcash/zcash_client_backend/src/pq_transparent/history.rs` | Asking the indexer (lightwalletd or ztreamer with PQ support) for the full history of each watched address, and checking it is consistent at one block. |
-| Payment builder | `librustzcash/zcash_client_backend/src/pq_transparent/payment.rs`, `librustzcash/pczt/src/v3` | The fee quote, change, and the signing request (a PCZT version 3 with a PQ section) that a software or hardware signer can sign. |
+| Payment builder | `librustzcash/zcash_client_backend/src/pq_transparent/payment.rs`, `librustzcash/pczt/src/v3` | The fee quote, change, and the signing request (a PCZT version 4 with a PQ section) that a software or hardware signer can sign. |
 | Common | The revision pinned in [`manifests/sources.toml`](../manifests/sources.toml) | The output and address encodings, the signature digest and signing context, the transaction builder. This is zcash/zips#1518 territory. |
 
 ## Storage: what is PQ-specific and what is shared
@@ -87,21 +93,21 @@ and their transactions are planned to move into the ordinary transparent tables.
 
 What each table holds today:
 
-- **Key pools** (`pq_transparent_key_pools`): one row per account with the key policy
-  (scheme, profile, derivation version, window), the pool state that decides which index
-  to hand out next, whether discovery must complete before the wallet issues an address
-  offline, and the block the last completed discovery reached.
-- **Keys** (`pq_transparent_keys`): every public key the signer provisioned, its
-  commitment, and how far its history has been searched (its discovery coverage). A PQ
-  key cannot be derived from a viewing key, so the signer hands over each one, and the
-  window rules above have no legacy counterpart.
+- **Accounts** (`pq_transparent_accounts`): network, scheme, profile, derivation version,
+  initial recovery requirement, scan generation and target block.
+- **Keys** (`pq_transparent_keys`): one row per account, scope and index. Each row stores
+  the signer-provided public key, its commitment, whether it has been issued, whether
+  a payment to it has settled, the blocks scanned, and the signatures this copy charged to
+  it. Only external scope is enabled.
+  The wallet always offers index 0. It watches through the first unsettled index,
+  including that index, and asks the signer for any missing public key.
 - **Funding transactions** (`pq_transparent_transactions`): one row per transaction ID,
   holding the raw transaction and the height it was mined at. Only transactions that pay
   one of the wallet's coins are kept; a transaction that only spends from a key is not
   stored. A coin's mined height is read from its funding transaction, so it is stored
   once however many of the wallet's keys the transaction pays.
 - **Coins** (`pq_transparent_receipts`): one row per received output, with its account,
-  key index, value, the funding transaction it belongs to, and the transaction that spent
+  scope, key index, value, the funding transaction it belongs to, and the transaction that spent
   it, if any. When discovery searches a key again, it replaces that key's coins and then
   deletes every funding transaction no coin refers to any more.
 - **Saved payments** (`pq_transparent_proposals`): the signing request of each payment the
@@ -114,20 +120,13 @@ What each table holds today:
   unsigned payment, or letting it expire, releases its coins. A signed payment holds its
   coins until its expiry is beyond the rewind window, since it may still be mined.
 
-The change key of a saved payment that is not yet signed is only held: the wallet reads it
-from the saved signing request, and neither change for another payment nor a new receive
-address takes it. It becomes issued when the signed payment is stored. Cancelling or
-expiring the unsigned payment gives the key back, with one exception: keys are issued in
-order, so a receive address issued while unsigned payments are open takes the next key
-after theirs and the keys before it count as issued from then on. If those payments are
-cancelled later, their keys can be reused as receive addresses but are no longer fresh
-change keys. A signed payment keeps every key of the
-account it pays held, so none is reused for a receive address, while it holds its coins.
-A request a caller built is read the same way, so a payment to one of the account's own
-keys holds that key too. Issuing a receive address first deletes expired payments, so a
-rewind cannot revive an expired draft whose change key was just given out. When saved
-payments hold the only unpaid keys left, issuance reports that
-(`IssuedReceiver::HeldByPayments`) rather than asking the caller to wait for settlement.
+Change from PQ coins never takes a key: it pays a key the payment spends from, which the
+chain already shows as paid (rule 7). A payment can still pay another of the account's own
+keys when a caller builds a request to one of the account's addresses. While such a
+payment is saved unsigned, the wallet reads that key from the saved signing request. The
+key becomes issued when the signed payment is stored, and cancelling or expiring the
+unsigned payment gives it back. Issuance always returns key 0, so these holds never change
+which receiver the wallet shows.
 
 Deleting a saved payment, whether by cancellation, expiry, `clear_locked_outputs`,
 account deletion or the repair migration, also releases the Ironwood notes it locked.
@@ -137,8 +136,8 @@ signer's reply is stored. An app must cancel a payment only if its request was n
 or the reply was discarded, and must never broadcast a reply the wallet has not stored. A
 reply kept outside the wallet can be mined until the payment's expiry height, and after a
 chain rewind even once the wallet has seen the tip pass that height. Cancelling, or the
-draft's expiry, has by then made its coins and its change key available to other payments
-and addresses.
+draft's expiry, has by then made its coins, and any key of the account it pays, available
+to other payments and addresses.
 
 Deleting an account deletes its saved payments, signed ones included. A signed payment may
 still be mined after that. If a caller funded it with a legacy coin of another account, that
@@ -189,9 +188,9 @@ transaction's PQ parts.
 ### Migrations
 
 `pq_transparent_keys` shipped in zakura-client-sqlite 0.2.0-alpha.1. The migrations
-`pq_transparent_payments`, `pq_transparent_schema_repair` and
-`pq_transparent_coin_storage` are frozen once merged: a later schema change is a new
-migration. The repair migration compares each stored table with what `pq_transparent_keys`
+`pq_transparent_payments`, `pq_transparent_schema_repair`,
+`pq_transparent_coin_storage` and `pq_transparent_key_path_reset` are frozen once merged:
+a later schema change is a new migration. The repair migration compares each stored table with what `pq_transparent_keys`
 and `pq_transparent_payments` create. Where the key, coin or transaction tables differ, it
 resets every PQ table; where only the saved payment tables differ, including saved payments
 without the Ironwood anchor columns, it resets only those. Only development builds wrote
@@ -207,42 +206,62 @@ funding transaction and carries existing coins over. Where stored copies disagre
 coin's funding transaction was never stored, it clears the affected keys' coverage, so the
 wallet asks for discovery again and that discovery rewrites them.
 
+The key path reset migration leaves the schema unchanged. It removes the old PQ keys,
+local coin records and signing requests. Unsigned payments release their inputs immediately.
+Signed transactions may still be mined, so the wallet keeps their reservations and note
+locks through the rewind window after expiry. It clears their signing requests to prevent
+signing or broadcasting them again. Each account keeps its key policy, discards its old scan target
+and must complete discovery with the new keys before issuing an address.
+
+The reset runs once. Development wallets that already applied a previous version of this reset need a fresh database. A development wallet that already ran it with scope 0 and
+ZIP number `0xFFFE` needs a fresh database restored from the seed for the proposed
+ZIP number `333`. Keep the old wallet and matching signer to spend any old coins.
+
+The new keys cannot recover coins sent to the old path. Previously shared addresses can
+still receive payments to the old key. The wallet removes the PQ receiver from saved
+mixed addresses, keeping their Orchard receiver and the notes received at it. The
+derivation is provisional and nothing built on it is deployed; one published release
+(zakura-client-sqlite 0.2.0-alpha.1) stored such keys.
+
 ## Key lifecycle
 
 1. **Provision.** The wallet asks the signer for public keys of the next indices it may
-   need (`replenish_request`). The signer derives each key from the seed (zips#27) and
+   need (`replenish_request`). The signer derives each key from the seed (zcash/zips#1521) and
    returns only the 40-byte public key. The wallet stores the key and its commitment,
    the SHA-256 hash of the single-key script `0x28 ‖ pk ‖ 0xba` (zcash/zips#1518, "Single-key
    body"). This is the expensive step: about 512 Bonsai leaves per regular key, and about
    20 seconds per key on a Nano S Plus.
-2. **Issue.** When the user asks to receive, the pool hands out the next unused index
-   inside the window. When an app has just generated a seed, it can use
+2. **Issue.** When the user asks to receive, the wallet hands out key 0
+   (`IssuedReceiver::Fresh`) the first time and the same receiver after that
+   (`IssuedReceiver::Reused`). Show a reused receiver only after the user agrees: every
+   payment to it is publicly linked to the earlier ones. When an app has just generated a seed, it can use
    `create_account_from_new_seed` for the first account and issue stored keys offline.
    Ordinary account creation, imports, and accounts that predate PQ tracking first
    complete discovery of the recoverable window, even with no recovery height. The wallet saves that completion so offline issuance works after reopening.
    A rewind that invalidates coverage or lowers the account birthday requires discovery again.
-   Use one consistent view of current payments while issuing.
-   If the next fresh index already has a payment, record the receipt and retry.
-   When the window is full, the pool reuses the newest locally stored receiver without
-   a current payment. If more keys are needed, provision them and retry. If every
-   receiver is paid, retry after settlement or after an unsettled payment disappears.
-   If saved payments hold the only unpaid receivers, retry once one is cancelled or
-   settles.
-   At the index limit a dropped payment can still free a receiver for reuse.
+   If key 0 is not provisioned yet, provision it and retry (`RefillRequired`).
 3. **Receive.** Discovery finds a payment to a watched address and records it.
-4. **Settle.** A payment is settled once it has 1,000 descendants. The window then moves
-   past it. Only settled payments move the window.
-5. **Spend.** The wallet selects coins, reserves them, holds the next fresh index of the
-   same sequence for change, builds the signing request and sends it to the signer. The
-   change index counts as issued once the signed payment is stored. Each
-   input names its key by origin (seed fingerprint, account, key index, profile,
-   derivation version), so the signer re-derives that key, signs, and drops it.
+4. **Settle.** A payment is settled once it has 1,000 descendants. The watched window
+   then moves past it. Only settled payments move the window. Issuance does not move:
+   it stays at key 0.
+5. **Spend.** The wallet selects coins, reserves them, builds the signing request and
+   sends it to the signer. Change goes back to the address of the spent key with the
+   lowest key index, so spending PQ coins issues no key.
+   A payment of legacy coins alone has no PQ change (rule 7). Each input names its key by origin (seed fingerprint, account,
+   scope, key index, profile, and a derivation version field that is always 1 and selects nothing), so the signer
+   re-derives that key, signs, and drops it. The scope is always 0, and a signer refuses
+   any other value. The change
+   output names the origin of the key it pays, a key the signer is already signing with.
+   That origin is in scope 0, and zcash/zips#1521 lets a signer present an output as
+   change only when its origin is in scope 1, so the signer shows this output as a
+   payment to the user's own address rather than as change.
    `WalletDb::sign_pq_transparent_input` charges the key one signature of this copy's
    share before the signer signs each input.
 6. **Restore.** A wallet restored from the seed provisions the first W keys, watches them,
    and moves its window as it finds settled payments, provisioning more as it goes.
-   Change is found the same way, since it uses the same sequence. The restored wallet
-   ends with the same pool state and the same keys as the original
+   Change is found the same way, since it pays a key the wallet already watches. The
+   restored wallet
+   watches the same keys as the original
    (`restore_finds_payment_beyond_first_issued_index` in `zakura/pq-keys/src/lib.rs`).
 
 ## Rules the wallet keeps
@@ -252,18 +271,31 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 1. **One key, one script, one address.** A wallet-derived address always commits to the
    single-key script of its key (zcash/zips#1518 makes this a MUST). The wallet never commits to
    a script it does not store separately.
-2. **The window is the restore guarantee.** The wallet never hands out an index at or
-   beyond `(highest settled index + 1) + W`. A restore watches exactly that range, so any
-   address the wallet ever showed is inside what a restore scans.
+2. **The window is the restore guarantee.** Starting at external index 0, recovery
+   watches every key through the first one without a settled payment. A settlement
+   beyond that gap cannot extend the range. Issuance always selects key 0.
 3. **Only settled payments move the window.** A payment that is later reorganized away
    must not have moved the window, or a restore from the new chain would stop short of
    addresses the wallet already showed.
-4. **The policy fixes W at 10.** New accounts and seed restores both start with indices 0–9. When reopening a saved account, pass its highest used and settled indices and its issued and provisioned ends to `PqPoolState::from_parts`. Save the state before showing a receiver.
-5. **W does not change any key.** zips#27 keeps the window out of the derivation path.
-6. **NU8 activation controls availability on each network.** At the proposed mining height, the wallet checks the configured network's NU8 schedule before issuing a receiver, constructing a signing request, or sending a payment. The network also binds key derivation, address encoding and signing. The context string and ZIP number are provisional; changing either changes every key.
-7. **Funds never drop to ECDSA.** Change from a payment that spends PQ coins goes to a
-   fresh PQ address of the same account. Change from a payment that spends Ironwood notes
-   goes back to the account's internal Ironwood address.
+4. **The policy fixes W at 1**, as zcash/zips#1521 requires for the external scope. New accounts and seed restores both start with index 0. When reopening an account, read settlement flags in index order. Stop advancing at the first unsettled key. Save issuance before showing a receiver.
+5. **W does not change any key.** The window is outside the derivation path. The scope level is inside it, fixed at 0.
+6. **NU8 activation controls availability on each network.** At the proposed mining height, the wallet checks the configured network's NU8 schedule before issuing a receiver, constructing a signing request, or sending a payment. The network also binds key derivation (through its coin type only, so Testnet and Regtest share keys and Mainnet keys are separate), address encoding and signing. The context string and ZIP number are provisional; changing either changes every key. While they are provisional, the wallet refuses Mainnet: it derives no Mainnet key and issues no Mainnet receiver (`ProvisionalMainnet`).
+7. **Funds never drop to ECDSA.** Change from a payment that spends PQ coins goes back to
+   the PQ address of the spent key with the lowest key index. The lowest index makes the
+   choice depend only on the coins spent. Change from a payment that spends Ironwood notes
+   goes back to the account's internal Ironwood address. A payment that spends only ECDSA
+   coins has no PQ address for change: zcash/zips#1521 allows change to a PQ receiver
+   only at an issued key of a PQ coin the payment spends. When storing a signed payment, the wallet identifies spent keys
+   by matching verified funding commitments to the account's keys. It records other
+   wallet-owned outputs as issued even if the caller supplied an incorrect input key index.
+
+   For an exact payment to a PQ transparent recipient, the wallet tries adding a PQ
+   transparent coin if the ECDSA coins fall short or would leave change, and pays change
+   to that coin's key. This links the two kinds of inputs on-chain. If all mixed payments
+   fail for lack of funds, the wallet returns `ChangeKeyUnavailable` when the ECDSA coins
+   alone would pay the amount, fees and positive change. A PQ transparent coin can be spendable
+   yet cost more in fees than it contributes. If the ECDSA coins cannot cover the extra
+   output either, the wallet returns `InsufficientFunds`.
 8. **A coin is in at most one unsigned payment.** Selecting coins reserves them in the
    same database transaction that saves the signing request, so a second payment cannot
    pick them while a hardware signer is still working.
@@ -281,10 +313,10 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 | # | Decision | Why | In the code today |
 | --- | --- | --- | --- |
 | 1 | **A payment settles after 1,000 descendants.** | A seed restore can rely on the receipt only after Zakura has finalized its block. | Discovery advances the issuance window at Zakura’s maximum reorganization depth. |
-| 2 | **Receiving and change share one key sequence.** No separate change range. | Matches zips#27 (one sequence per profile, no change level), and restore needs no second scan. With 1,000-block settlement, ten payments with change before a receipt settles fill the window, which is acceptable for now. Revisit before Testnet users. | Done: change takes a fresh index from the shared pool, and there is no separate change range or table. |
-| 3 | **This key policy uses a window of 10.** | Seed recovery always scans the same distance ahead. | Issuance and recovery use the same constant. |
-| 4 | **Each copy of a seed counts its own signatures and makes at most a fixed share of each key's budget.** | A revised proposal signs one coin twice. A payment approved in part, cancelled or expired leaves signatures that no stored payment records. Only a count kept apart from payments bounds a key's signatures (BF-S06 in the pre-deployment audit). A restored copy cannot learn what other copies signed. The budget counts signatures, not which signatures, so equal shares need no coordination (WD-4). The wallet signs only approved payments, so copies split a user's signatures rather than add to them: 99.99% of Zcash keys have signed at most 9,280 times, far below one share. The share bounds a copy that malfunctions, and each such copy, or rollback during one, adds at most one share; sixteen leave a key at its budget. | `WalletDb::sign_pq_transparent_input` charges the key in `pq_transparent_keys.signatures_charged` and commits the charge before the signer runs. It refuses a signature beyond the copy's share, `PqProfile::copy_share`: the budget divided by `PQ_SHARES_PER_BUDGET` (16), which is 131,072 for a Regular key and 16,777,216 for a high-volume key. A crash after the commit leaves the charge. A seed restore, a reinstall without the database, and a restored or copied database each start a new copy. Still open: whether the Regular budget drops to 2^20.5, a count on devices that sign on their own, and a shared counter for servers that need a key's whole budget. |
-| 5 | **The default receive address is PQ plus Ironwood** once the account has Orchard-protocol keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. Ironwood has no receiver of its own: it uses the Orchard-protocol receiver (typecode `0x03`), and since NU6.3 a sender pays that receiver into Ironwood, because Orchard takes no deposits. zcash/zips#1518 and Common allow exactly this pair beside the PQ receiver. | Use `issue_pq_transparent_address` for the paired address and `issue_pq_transparent_receiver` for PQ-only issuance. Both use the same key window after NU8 activates. |
+| 2 | **Change goes back to a key the payment spends from.** No change keys and no change range. The derivation path has a scope level, and only scope 0 (external) is enabled. | Each Bonsai key costs about 10 s of key setup on a Ledger Nano S Plus, at first use and again on restore, and every fresh change key would use a slot of the small window of unsettled keys. Paying change back to a spent key needs no new key, no window slot and no reservation. A signer can check it because it commits to a key the signer is already signing with, and a restored or watch-only wallet finds it at a receiver it already watches. The cost is privacy: the change output is visibly the sender's. A payment that spends no PQ coin has no PQ change (rule 7). The scope level is in the path now so that a change scope can be added later without changing any key. Proposed for the initial launch on zcash/zips#1521. | Done: every key is derived at scope 0 and the signing request names the scope. `spent_key_change` in `payment.rs` picks the spent key with the lowest key index, and the change output carries that key's origin. Selection uses the spent key directly, and storing the signed payment issues nothing. |
+| 3 | **This key policy uses a window of 1 and issues only key 0.** | zcash/zips#1521 sets W = 1 for the external scope and recommends issuing only key 0 at first. Launch supports one external wallet per seed, so the wallet never needs a second address, and a restore still finds a payment that another copy received at a later key. | `external_discovery_end` stops at the first unsettled key. Issuance reads external key 0 directly. |
+| 4 | **Each copy of a seed counts its own signatures and makes at most a fixed share of each key's budget.** | A revised proposal signs one coin twice. A payment approved in part, cancelled or expired leaves signatures that no stored payment records. Only a count kept apart from payments bounds a key's signatures (BF-S06 in the pre-deployment audit). A restored copy cannot learn what other copies signed. The budget counts signatures, not which signatures, so equal shares need no coordination (WD-4). The wallet signs only approved payments, so copies split a user's signatures rather than add to them: 99.99% of Zcash keys have signed at most 9,280 times, far below one share. The share bounds a copy that malfunctions, and each such copy, or rollback during one, adds at most one share; sixteen leave a key at its budget. | `WalletDb::sign_pq_transparent_input` charges the scoped key in `pq_transparent_keys.signatures_charged` (one count per account, scope and key index) and commits the charge before the signer runs. It refuses a signature beyond the copy's share, `PqProfile::copy_share`: the budget divided by `PQ_SHARES_PER_BUDGET` (16), which is 131,072 for a Regular key and 16,777,216 for a high-volume key. A crash after the commit leaves the charge. A seed restore, a reinstall without the database, and a restored or copied database each start a new copy. Still open: whether the Regular budget drops to 2^20.5, a count on devices that sign on their own, and a shared counter for servers that need a key's whole budget. |
+| 5 | **The default receive address is PQ plus Ironwood** once the account has Orchard-protocol keys; PQ-only stays available. | A sender without PQ support pays a shielded output instead of failing. Ironwood has no receiver of its own: it uses the Orchard-protocol receiver (typecode `0x03`), and since NU6.3 a sender pays that receiver into Ironwood, because Orchard takes no deposits. zcash/zips#1518 and Common allow exactly this pair beside the PQ receiver. | Use `issue_pq_transparent_address` for the paired address and `issue_pq_transparent_receiver` for PQ-only issuance. Both issue key 0 after NU8 activates. |
 
 ## Address shape
 
@@ -296,8 +328,7 @@ the PQ receiver (zcash/zips#1518), so a sender that cannot pay PQ never falls ba
 ECDSA address.
 
 The PQ key index and the Orchard-protocol diversifier index are independent (zips#27).
-Reusing an unpaid PQ receiver, as the pool does when the window is full, may pair it with
-a new diversifier.
+Showing key 0 again may pair it with a new diversifier.
 
 ## Watch-only wallets
 
@@ -308,8 +339,8 @@ append-only: entry *j* never changes once exported.
 
 The wallet exports entries in key-index order: entry *j* is the receiver of key *j*.
 Since keys are only ever appended, this satisfies the append-only rule. A watch-only
-wallet sees every payment to every exported receiver, change included, since change uses
-the same sequence.
+wallet sees every payment to every exported receiver, change included, since change pays
+a receiver the wallet spent from.
 
 To raise on zcash/zips#1518: the draft maps Unified Address index *j* to list entry *j*, while
 zips#27 makes the key index independent of the address index. A watch-only wallet that
@@ -334,9 +365,10 @@ for PQ addresses.
 
 | Topic | Specification | Code today | What has to happen |
 | --- | --- | --- | --- |
-| Derivation context | `Zcash PQ transparent keys` and an assigned ZIP number (zips#27) | `Zakura PQ transparent keys PROVISIONAL` and placeholder number `0xFFFF` | Switch once the number is assigned. Every key changes, so prototype receivers are lost unless restored with the old parameters. |
+| Derivation context | `Zcash PQ transparent keys` and an assigned ZIP number (zcash/zips#1521; earlier zips#27) | The same provisional context string and proposed ZIP number `333` | Firmware must use the same number. Recovering receivers created under `0xFFFE` requires the original derivation path. |
 | Viewing key list | Defined (zcash/zips#1518) | Not built: Common keeps PQ receivers out of viewing keys while Common 794 is parked, and the wallet has no export | Build the export described above once Common parses the item. |
-| Bonsai version | 0.3.0 (`zpq-blake2-160`) | The software wallet uses BLAKE2. The Keystone prototype used SHA-2. | Update the firmware before comparing recovery vectors. The same seed produces different keys and receivers under SHA-2 and BLAKE2. |
+| Derivation version | None: the tag is `[scheme, mode]` (zcash/zips#1521) | The derivation has none. Common's signing-request key origin still carries a `derivation_version` field, always 1, and `pq_transparent_accounts.derivation_version` stores 1 | Drop the field from Common's key origin once the scope change (Common PR 850) lands, and decide whether to drop the column in place or with a new migration. |
+| Bonsai version | 0.4.0-rc.1 (`zpq-blake2-160`) | Each revision needs its own public seed. The previous prototype used Bonsai 0.3.0 and ZIP number `0xFFFF`. | Use the previous implementation and path to restore old keys or verify old signatures. Match firmware to the new recovery vectors before issuing receivers. |
 
 See [the software wallet follow-up plan](pq-transparent-software-wallet-followups.md)
 for remaining work on shielding and unshielding.

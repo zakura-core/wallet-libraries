@@ -26,7 +26,7 @@ pub struct PqTransparentReceiver {
 pub enum PqTransparentError {
     /// The network or target height has no active PQ transparent output rules.
     Inactive,
-    /// The provisioned key belongs to a different network, profile, or derivation version.
+    /// The provisioned key belongs to a different network, scheme or profile.
     KeyPolicy,
 }
 
@@ -64,7 +64,8 @@ impl PqTransparentReceiver {
         target: BlockHeight,
     ) -> Result<Self, PqTransparentError> {
         check_activation(params, target)?;
-        if key.origin.network != params.network_type()
+        if key.origin.scope != zakura_pq_keys::PqKeyScope::External
+            || key.origin.network != params.network_type()
             || key.origin.policy != PqKeyPolicy::first_slice()
         {
             return Err(PqTransparentError::KeyPolicy);
@@ -110,7 +111,7 @@ impl PqTransparentReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zakura_pq_keys::{PqKeyIndex, PqKeyOrigin};
+    use zakura_pq_keys::{PqKeyIndex, PqKeyOrigin, PqKeyScope};
     use zcash_address::unified::pq_lookup;
     use zcash_primitives::transaction::v7::PqTxOut;
     use zcash_protocol::value::Zatoshis;
@@ -194,6 +195,7 @@ mod tests {
                 network: NetworkType::Regtest,
                 account: AccountId::ZERO,
                 policy: PqKeyPolicy::first_slice(),
+                scope: PqKeyScope::External,
                 index: PqKeyIndex::new(0).unwrap(),
             },
             public_key: hex::decode(
@@ -203,6 +205,16 @@ mod tests {
             .try_into()
             .unwrap(),
         };
+        let mut internal = key;
+        internal.origin.scope = PqKeyScope::Internal;
+        assert!(matches!(
+            PqTransparentReceiver::from_provisioned_key(
+                &Chain(NetworkType::Regtest, Some(height)),
+                &internal,
+                height
+            ),
+            Err(PqTransparentError::KeyPolicy)
+        ));
         let receiver = PqTransparentReceiver::from_provisioned_key(
             &Chain(NetworkType::Regtest, Some(height)),
             &key,
