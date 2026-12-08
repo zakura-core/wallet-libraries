@@ -20,9 +20,25 @@ const DEPTH: u32 = PQ_TRANSPARENT_SETTLEMENT_DEPTH as u32;
 const CHAIN_A: u8 = 0xa;
 const CHAIN_B: u8 = 0xb;
 
+/// What discovery stores about the account's keys after a read.
+struct Pool {
+    highest_settled: Option<PqKeyIndex>,
+    discovery_end: PqKeyIndex,
+}
+
+impl Pool {
+    fn highest_settled(&self) -> Option<PqKeyIndex> {
+        self.highest_settled
+    }
+
+    fn discovery_end(&self) -> PqKeyIndex {
+        self.discovery_end
+    }
+}
+
 type Db = WalletDb<Connection, LocalNetwork, FixedClock, TestRng>;
 
-/// One account with keys 0–9 and a 10 ZEC payment to key 0 at [`MINED`].
+/// One account with key 0 and a 10 ZEC payment to it at [`MINED`].
 struct Wallet {
     _file: NamedTempFile,
     db: Db,
@@ -45,7 +61,7 @@ impl Wallet {
         db.update_chain_tip(chain_tip.into()).unwrap();
         let mut signer = SeedPqSigner::new(&seed, &network, (chain_tip + 1).into()).unwrap();
         let index = |n| PqKeyIndex::new(n).unwrap();
-        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
+        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(1))
             .unwrap();
         let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
         let txid = index_payment(&db.conn, id, 0, 1_000_000_000, MINED.into(), false);
@@ -66,8 +82,8 @@ impl Wallet {
     }
 
     /// Commits key 0's history at the index server's `tip`, as discovery does, and returns
-    /// the account's key pool afterwards.
-    fn discover(&self, tip: &BlockId) -> PqPoolState {
+    /// the account's settled keys and watched window afterwards.
+    fn discover(&self, tip: &BlockId) -> Pool {
         let network = network();
         let conn = &self.db.conn;
         let scan = coverage::Scan::begin(conn, &network, self.id, tip).unwrap();
@@ -79,17 +95,31 @@ impl Wallet {
             transactions: BTreeMap::from([(tx.txid(), (MINED.into(), tx))]),
             spent: BTreeMap::new(),
         };
-        discovery::commit_key_history(
+        scan.verify(conn, &network, self.id, tip).unwrap();
+        discovery::commit_key_read(
             conn,
-            &network,
             self.id,
-            PqKeyIndex::ZERO,
-            &scan,
-            tip,
+            0,
             &history,
+            false,
+            tip,
+            scan.start,
         )
         .unwrap();
-        load_pool(conn, self.id, network.network_type()).unwrap()
+        let settled: Vec<bool> = conn
+            .prepare("SELECT settled FROM pq_transparent_keys WHERE scope=0 ORDER BY key_index")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Pool {
+            highest_settled: settled
+                .iter()
+                .rposition(|settled| *settled)
+                .map(|index| PqKeyIndex::new(index as u32).unwrap()),
+            discovery_end: zakura_pq_keys::external_discovery_end(settled),
+        }
     }
 
     /// The wallet's verdict on the payment at `tip`.

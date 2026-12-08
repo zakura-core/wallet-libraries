@@ -16,9 +16,9 @@ Hardware wallets have [their own plan](pq-transparent-hardware-signers.md).
 - **The first slice is on main.** The wallet can provision Bonsai keys, find payments
   to them through lightwalletd in public mode, and spend them in a transparent-only
   transaction after NU8 activates on the configured network. The funded test runs
-  on Regtest. Signing goes through PCZT version 3, the signing request
+  on Regtest. Signing goes through PCZT version 4, the signing request
   format a hardware wallet will also use.
-- **The signing request supports Ironwood.** PCZT version 3 can carry Ironwood
+- **The signing request supports Ironwood.** PCZT version 4 can carry Ironwood
   alongside legacy and PQ transparent parts in a version 7 transaction. Wallet
   shielding and unshielding use that format.
 - **Orchard is closed to deposits.** Since NU6.3, consensus refuses any transaction that
@@ -48,11 +48,11 @@ compact blocks with no PQ data.
 
 | Layer | What to cover |
 | --- | --- |
-| Spend layer | Selection refuses a stale tip or unfinished discovery; spends the largest coins first; adds no change on an exact match; refuses or skips change when no fresh key is free (window waiting on settlement, exhausted, or reusing a receiver). Reservations: a signed payment whose bytes or authorization do not match is refused; an expired payment is not broadcast; a signed payment cannot be cancelled; expired reservations are released. Spendable coins, and the rule that keeps legacy coins reserved by a PQ transparent payment out of ordinary spending. |
+| Spend layer | Selection refuses a stale tip or unfinished discovery; spends the largest coins first; adds no change on an exact match; refuses a payment of legacy coins alone that would need PQ change. Reservations: a signed payment whose bytes or authorization do not match is refused; an expired payment is not broadcast; a signed payment cannot be cancelled; expired reservations are released. Spendable coins, and the rule that keeps legacy coins reserved by a PQ transparent payment out of ordinary spending. |
 | Payment builder | A duplicate input, missing PQ change, and sends near the full balance. Which receiver wins when an address carries several. The ordinary path's refusal of PQ-only addresses. |
-| PCZT version 3 | Expiry; conflicting halves in a combine; PQ-only and legacy-only payments; a Bonsai signature from the wrong key; a spent coin whose value or script differs from the request. |
+| PCZT version 4 | Expiry; conflicting halves in a combine; PQ-only and legacy-only payments; a Bonsai signature from the wrong key; a spent coin whose value or script differs from the request. |
 | Discovery | Put the lightwalletd calls behind a small trait so discovery runs offline. Cover settlement at the configured finality depth, stopping when the tip moves, resuming after a disconnect, and a reorganization deeper than one block. |
-| Migrations | The constraints on the PQ transparent key and payment tables. |
+| Migrations | The constraints on the PQ transparent key and payment tables. Upgrades from zakura-client-sqlite 0.2.0-alpha.1 and from the table shapes of earlier development builds, and carrying coins over into one stored funding transaction per transaction ID, are covered by the schema repair and coin storage migration tests and the published-wallet upgrade check. |
 
 **The live Regtest test** gets a script in `scripts/` that starts a throwaway Zakura
 Regtest node and its indexer (ztreamer) with the test's genesis, NU8 at height 103 and a
@@ -74,10 +74,10 @@ Wallet-libraries pins a Common revision that supports shielded bundles in versio
 transactions and defines the per-action signature digests. Software and hardware
 signers use those same digests for Ironwood spends.
 
-### PCZT version 3
+### PCZT version 4
 
 The signing request carries an Ironwood bundle (decision 2) so software and hardware
-wallets share one format. Version 3 reuses the version 2 format's Orchard-protocol
+wallets share one format. Version 4 reuses the version 2 format's Orchard-protocol
 bundle type for Ironwood and rejects Sapling and Orchard bundles. It can create
 proofs and sign Ironwood spends, and computes the fee and value balance across the
 transparent and Ironwood parts.
@@ -120,9 +120,11 @@ address; that work is planned in Vizor.
    legacy script can be crafted to show up as a PQ payment. A spend of a PQ coin carries
    the same key for the coin it spends.
 4. **Publish PQ events** from the wallet-pir publisher: receipts and spends.
-5. **Watch PQ keys privately.** The client adds the Bonsai key window to the addresses it
-   watches, stores what it finds in the PQ transparent tables rather than the legacy ones, and
-   moves the window by the key pool's rule: only settled payments move it.
+5. **Watch PQ keys privately.** The client adds the PQ transparent key window to the
+   addresses it watches, stores what it finds wherever PQ coins live at that point (the
+   PQ transparent coin tables today, the ordinary transparent tables after the move the
+   [architecture](pq-transparent-wallet.md#storage-what-is-pq-specific-and-what-is-shared)
+   plans), and moves the window by the key pool's rule: only settled payments move it.
 6. **Prove it on Regtest.** Run the publisher and a PIR server locally against the node
    from the test script. Fund, spend and restore an account with private mode on, and
    check that lightwalletd never sees a PQ address.
@@ -134,10 +136,10 @@ This plan validates PQ shielding, unshielding, and private retrieval on Regtest.
 | # | Decision | Why |
 | --- | --- | --- |
 | 1 | Shield PQ funds into Ironwood. | Orchard takes no deposits since NU6.3, and legacy shielding already goes to Ironwood. |
-| 2 | Carry shielded bundles in the PCZT version 3, built by Common's PCZT builder. | The software wallet and hardware wallets sign through one path, and reservations keep working on the stored request. |
+| 2 | Carry shielded bundles in the PCZT version 4, built by Common's PCZT builder. | The software wallet and hardware wallets sign through one path, and reservations keep working on the stored request. |
 | 3 | Look PQ outputs up in the same PIR tables as legacy scripts, with their own tag domain. | One set of filters and pages to publish, and the key fits the existing size limit. |
 | 4 | The live Regtest test gets a local launch script, not a CI job. | It needs a node and an indexer; run it by hand before merging the stack and the steps above. |
-| 5 | Change goes to Ironwood when a payment spends Ironwood notes, and to a fresh Bonsai key when it spends PQ transparent coins. | Shielded change stays private and does not use a key from the window. |
+| 5 | Change goes to Ironwood when a payment spends Ironwood notes, and back to a spent Bonsai key when it spends PQ transparent coins. | Shielded change stays private, and PQ change needs no new key. |
 | 6 | The default receive address is PQ plus Ironwood (architecture decision 5). | Ironwood has no receiver of its own: it uses the Orchard-protocol receiver, which a sender pays into Ironwood since NU6.3. zcash/zips#1518 and Common already allow that receiver beside a PQ receiver, so no specification change is needed. |
 | 7 | PQ payments spend and pay Ironwood only, never Sapling or Orchard. | Sapling is closed to deposits at NU8 and Orchard since NU6.3, and both pools' funds already have a migration path into Ironwood. One shielded pool keeps the signing request and coin selection small, and a Sapling signing request cannot be built inside the ZIP 212 grace period that a fresh Regtest chain sits in. |
 | 8 | A payment never mixes shielded and transparent inputs: it spends Ironwood notes, or transparent coins (PQ, legacy, or both), never notes and coins together. There is no wallet step that moves legacy coins into PQ coins. | Existing wallets do not mix them either: they spend shielded notes only and move transparent coins through a separate shielding step. PQ and legacy coins are both public, so spending them together reveals nothing. |

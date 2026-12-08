@@ -1323,6 +1323,60 @@ pub(crate) fn put_shard_roots<
     Ok(())
 }
 
+// Repair only needs to know which sibling nodes are missing. Shardtree's
+// witness traversal uses positions, retention flags and node presence for
+// that decision. It never compares the resulting path with a root. Decode
+// each stored node with its pool's parser, but discard the value and avoid
+// hashing subtrees whose roots would immediately be discarded too.
+#[derive(Clone, Debug, PartialEq)]
+struct Present<H>(PhantomData<H>);
+
+impl<H: fmt::Debug> Hashable for Present<H> {
+    fn empty_leaf() -> Self {
+        Self(PhantomData)
+    }
+
+    fn combine(_: Level, _: &Self, _: &Self) -> Self {
+        Self(PhantomData)
+    }
+
+    fn empty_root(_: Level) -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<H: HashSer> HashSer for Present<H> {
+    fn read<R: io::Read>(reader: R) -> io::Result<Self> {
+        H::read(reader).map(|_| Self(PhantomData))
+    }
+
+    fn write<W: io::Write>(&self, _: W) -> io::Result<()> {
+        Err(io::Error::other(
+            "witness availability markers cannot be stored",
+        ))
+    }
+}
+
+// Keep paths made of presence markers local to this function. Only the
+// ordinary tree can produce a path usable by a spender.
+fn witness_available<'a, H: HashSer + Hashable + Clone + PartialEq, const D: u8, const S: u8>(
+    tree: &shardtree::ShardTree<SqliteShardStore<&'a rusqlite::Transaction<'a>, H, S>, D, S>,
+    position: Position,
+) -> Result<bool, ShardTreeError<Error>> {
+    let store = tree.store();
+    let inspection = shardtree::ShardTree::<_, D, S>::new(
+        SqliteShardStore::<_, Present<H>, S> {
+            conn: store.conn,
+            table_prefix: store.table_prefix,
+            _hash_type: PhantomData,
+        },
+        tree.max_checkpoints(),
+    );
+    inspection
+        .witness_at_checkpoint_depth(position, 0)
+        .map(|path| path.is_some())
+}
+
 pub(crate) fn check_witnesses(
     nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,
     conn: &rusqlite::Transaction<'_>,
@@ -1340,7 +1394,7 @@ pub(crate) fn check_witnesses(
     let mut sapling_incomplete = vec![];
     let sapling_tree = sapling_tree(conn)?;
     for m in unspent_sapling_note_meta.iter() {
-        match sapling_tree.witness_at_checkpoint_depth(m.commitment_tree_position(), 0) {
+        match witness_available(&sapling_tree, m.commitment_tree_position()) {
             Ok(_) => {}
             Err(ShardTreeError::Query(QueryError::TreeIncomplete(mut addrs))) => {
                 sapling_incomplete.append(&mut addrs);
@@ -1367,7 +1421,7 @@ pub(crate) fn check_witnesses(
         let mut orchard_incomplete = vec![];
         let orchard_tree = orchard_tree(conn)?;
         for m in unspent_orchard_note_meta.iter() {
-            match orchard_tree.witness_at_checkpoint_depth(m.commitment_tree_position(), 0) {
+            match witness_available(&orchard_tree, m.commitment_tree_position()) {
                 Ok(_) => {}
                 Err(ShardTreeError::Query(QueryError::TreeIncomplete(mut addrs))) => {
                     orchard_incomplete.append(&mut addrs);
@@ -1393,7 +1447,7 @@ pub(crate) fn check_witnesses(
         let mut ironwood_incomplete = vec![];
         let ironwood_tree = ironwood_tree(conn)?;
         for m in unspent_ironwood_note_meta.iter() {
-            match ironwood_tree.witness_at_checkpoint_depth(m.commitment_tree_position(), 0) {
+            match witness_available(&ironwood_tree, m.commitment_tree_position()) {
                 Ok(_) => {}
                 Err(ShardTreeError::Query(QueryError::TreeIncomplete(mut addrs))) => {
                     ironwood_incomplete.append(&mut addrs);
@@ -1675,6 +1729,59 @@ mod tests {
             SqliteShardStore::<_, String, 3>::from_connection(db_data.conn, T::TABLES_PREFIX)
                 .unwrap();
         ShardTree::new(store, m)
+    }
+
+    #[test]
+    fn witness_availability_matches_full_paths_after_rewind_and_missing_shard() {
+        use incrementalmerkletree::Hashable;
+        let mut conn = new_tree::<SaplingPoolTester>(10).into_store().conn;
+        let tx = conn.transaction().unwrap();
+        let store = SqliteShardStore::<_, sapling::Node, 3>::from_connection(
+            &tx,
+            crate::SAPLING_TABLES_PREFIX,
+        )
+        .unwrap();
+        let mut tree = ShardTree::<_, 4, 3>::new(store, 10);
+        let compare = |tree: &ShardTree<
+            SqliteShardStore<&rusqlite::Transaction<'_>, sapling::Node, 3>,
+            4,
+            3,
+        >,
+                       i: u64| {
+            let pos = Position::from(i);
+            let full = tree
+                .witness_at_checkpoint_depth(pos, 0)
+                .map(|w| w.is_some());
+            let available = super::witness_available(tree, pos);
+            assert_eq!(format!("{available:?}"), format!("{full:?}"));
+            available
+        };
+        assert!(!compare(&tree, 0).unwrap());
+        for i in 0..12u32 {
+            tree.append(
+                sapling::Node::empty_leaf(),
+                Retention::Checkpoint {
+                    id: BlockHeight::from(100 + i),
+                    marking: Marking::Marked,
+                },
+            )
+            .unwrap();
+        }
+        for i in 0..12 {
+            assert!(compare(&tree, i).unwrap());
+        }
+        tree.truncate_to_checkpoint(&BlockHeight::from(109))
+            .unwrap();
+        assert!(compare(&tree, 9).unwrap());
+        assert!(compare(&tree, 10).is_err());
+        tx.execute("DELETE FROM sapling_tree_shards WHERE shard_index = 0", [])
+            .unwrap();
+        assert!(matches!(
+            compare(&tree, 0),
+            Err(ShardTreeError::Query(
+                shardtree::error::QueryError::TreeIncomplete(_)
+            ))
+        ));
     }
 
     fn check_retained_checkpoints(

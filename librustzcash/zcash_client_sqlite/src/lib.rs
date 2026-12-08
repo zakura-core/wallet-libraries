@@ -3014,7 +3014,7 @@ where
     }
 
     fn get_locked_outputs(&self, account: Self::AccountId) -> Result<Vec<OutputRef>, Self::Error> {
-        wallet::locking::get_locked_outputs(self.conn.borrow(), account)
+        wallet::locking::get_locked_outputs(self.conn.borrow(), &self.params, account)
     }
 }
 
@@ -3394,7 +3394,7 @@ where
     }
 
     fn get_locked_outputs(&self, account: Self::AccountId) -> Result<Vec<OutputRef>, Self::Error> {
-        wallet::locking::get_locked_outputs(self.conn.0, account)
+        wallet::locking::get_locked_outputs(self.conn.0, &self.params, account)
     }
 }
 

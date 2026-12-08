@@ -11,13 +11,13 @@ use std::collections::HashSet;
 use schemerz_rusqlite::RusqliteMigration;
 use uuid::Uuid;
 
-use super::pq_transparent_payments;
+use super::pq_transparent_key_path_reset;
 use crate::wallet::init::WalletMigrationError;
 
 /// Identifies the migration that stores the parent hash of each scanned block.
 pub const MIGRATION_ID: Uuid = Uuid::from_u128(0xbca36cea_c14a_4ab3_9514_4025cf217bca);
 
-const DEPENDENCIES: &[Uuid] = &[pq_transparent_payments::MIGRATION_ID];
+const DEPENDENCIES: &[Uuid] = &[pq_transparent_key_path_reset::MIGRATION_ID];
 
 pub(super) struct Migration;
 

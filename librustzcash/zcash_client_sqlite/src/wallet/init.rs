@@ -210,6 +210,9 @@ fn sqlite_client_error_to_wallet_migration_error(e: SqliteClientError) -> Wallet
         | SqliteClientError::TransparentActivationBlocked(_) => {
             unreachable!("migrations do not recover or activate transparent ledgers")
         }
+        SqliteClientError::PqTransparent(e) => {
+            unreachable!("migrations do not make PQ transparent payments: {e}")
+        }
         SqliteClientError::CorruptedData(e) => WalletMigrationError::CorruptedData(e),
         SqliteClientError::Protobuf(e) => WalletMigrationError::CorruptedData(e.to_string()),
         SqliteClientError::InvalidNote => {
@@ -1034,7 +1037,7 @@ mod tests {
             db::TABLE_ORCHARD_TREE_CHECKPOINTS,
             db::TABLE_ORCHARD_TREE_RETAINED_CHECKPOINTS,
             db::TABLE_ORCHARD_TREE_SHARDS,
-            db::TABLE_PQ_TRANSPARENT_KEY_POOLS,
+            db::TABLE_PQ_TRANSPARENT_ACCOUNTS,
             db::TABLE_PQ_TRANSPARENT_KEYS,
             db::TABLE_PQ_TRANSPARENT_PROPOSALS,
             db::TABLE_PQ_TRANSPARENT_RECEIPTS,
@@ -1119,6 +1122,7 @@ mod tests {
             db::INDEX_ORCHARD_RECEIVED_NOTES_ADDRESS,
             db::INDEX_ORCHARD_RECEIVED_NOTES_TX,
             db::INDEX_ORCHARD_RECEIVED_NOTES_WITNESS_STABILIZED,
+            db::INDEX_PQ_TRANSPARENT_RECEIPTS_ACCOUNT_KEY,
             db::INDEX_SAPLING_RNS_NOTE,
             db::INDEX_SAPLING_RNS_TX,
             db::INDEX_SAPLING_RECEIVED_NOTES_ACCOUNT,

@@ -121,15 +121,6 @@ message LightdInfo {
     // Unified Addresses holding a single post-quantum transparent receiver and
     // populate `GetAddressUtxosReply.pq`.
     bool pqTransparentSupport = 19;
-    // True when GetPqReceiverHistory accepts a height and hash for a complete snapshot.
-    bool pqReceiverHistorySupport = 20;
-}
-
-// Identifies a transparent PQ lock independently of the address string used to share it.
-// The server's network is verified by the caller before it discloses the receiver.
-message PqReceiverHistoryRequest {
-    PqOutputData receiver = 1;
-    BlockRange range = 2;
 }
 
 // TransparentAddressBlockFilter restricts the results of the GRPC methods that
@@ -221,7 +212,7 @@ message SubtreeRoot {
 message PqOutputData {
     // One-byte output format (`0` for format 0: SHA-256 commitment).
     uint32 format = 1;
-    // One-byte signature scheme within `format` (`1` for Bonsai / ZPQ-SHA2-160).
+    // One-byte signature scheme within `format` (`1` for Bonsai / ZPQ-B2SB-160).
     uint32 scheme = 2;
     // Commitment to the spending script body (32-byte SHA-256 hash for format 0).
     bytes commitment = 3;
@@ -323,13 +314,6 @@ service CompactTxStreamer {
     // Return the transactions corresponding to the given t-address within the given block range.
     // Mempool transactions are not included in the results.
     rpc GetTaddressTransactions(TransparentAddressBlockFilter) returns (stream RawTransaction) {}
-
-    // Returns PQ transparent receipts created in the inclusive range and transactions spending
-    // those receipts through its end. start is a height and end names both height and
-    // 32-byte block hash in protocol order. Successful end-of-stream certifies that
-    // every row, including an empty result, belongs to that chain snapshot. Clients
-    // discard partial results on error. A changed chain returns ABORTED.
-    rpc GetPqReceiverHistory(PqReceiverHistoryRequest) returns (stream RawTransaction) {}
 
     rpc GetTaddressBalance(AddressList) returns (Balance) {}
     rpc GetTaddressBalanceStream(stream Address) returns (Balance) {}

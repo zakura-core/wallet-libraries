@@ -5,23 +5,23 @@ use zcash_transaction_wire::{DecodeError, TransactionView, TxVersion};
 const VECTORS: &[(&str, &str)] = &[
     (
         include_str!("fixtures/v7/shielded.hex"),
-        "7f83bc0fdd3653a67cf8c9a31252fb6ddfad53de306ac3f2b9f50652ec5643d0",
+        "b4b5170da6cc5b5d6a52b71749beb62823cc5f32051dff76d268e65040473c72",
     ),
     (
         include_str!("fixtures/v7/removal.hex"),
-        "63ce0febde2737d1e6355376bdd435cae07cda7c3a937c4517345a7825d5ca91",
+        "a091ed255c2a01b03fa467e4e9fe9cb87bf4668721a810beddeeea1e98e53406",
     ),
     (
         include_str!("fixtures/v7/mixed.hex"),
-        "4eb71881588a9d7edd4d04187956a089b233be45df237ed91bd45a24cadbbb04",
+        "bf2c40320aa50fbe578818378378c6a59cdc23f5051b77bb119f3d5b08b7227c",
     ),
     (
         include_str!("fixtures/v7/pq_only.hex"),
-        "f5682e9d5bcf7739efd0d1ecc73d29a485b98c17b631c943c3a48b649f01d78c",
+        "d765acc70476c25586e2abb1a03674ad656112465515558bb320f6df3996093d",
     ),
     (
         include_str!("fixtures/v7/coinbase.hex"),
-        "6265f3c82263245dc174eca06900990e712e55f31cbb06e0f9bbd83d77bc5ce8",
+        "c59326e8091f823136ca0e2032f0813a5cd8a492da134835c1e646b175476602",
     ),
 ];
 #[test]
@@ -88,7 +88,7 @@ fn shielded_fields_coinbase_and_monetary_removals_are_visible() {
 }
 #[test]
 fn maps_are_canonical_and_unrecognized_bundles_are_explicit() {
-    let header = hex::decode("07000080f7ffffff9230e14200000000").unwrap();
+    let header = hex::decode("0700008020a387879230e14200000000").unwrap();
     for maps in [
         "01060000000000000000000000",
         "000001000000",

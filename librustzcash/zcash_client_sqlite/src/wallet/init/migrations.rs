@@ -48,8 +48,11 @@ mod orchard_ironwood_migration_unsatisfiability;
 mod orchard_note_version;
 mod orchard_received_notes;
 mod orchard_shardtree;
+mod pq_transparent_coin_storage;
+mod pq_transparent_key_path_reset;
 mod pq_transparent_keys;
 mod pq_transparent_payments;
+mod pq_transparent_schema_repair;
 mod received_notes_nullable_nf;
 mod receiving_key_scopes;
 mod sapling_memo_consistency;
@@ -176,8 +179,11 @@ pub mod ids {
         orchard_note_version::MIGRATION_ID as ORCHARD_NOTE_VERSION,
         orchard_received_notes::MIGRATION_ID as ORCHARD_RECEIVED_NOTES,
         orchard_shardtree::MIGRATION_ID as ORCHARD_SHARDTREE,
+        pq_transparent_coin_storage::MIGRATION_ID as PQ_TRANSPARENT_COIN_STORAGE,
+        pq_transparent_key_path_reset::MIGRATION_ID as PQ_TRANSPARENT_KEY_PATH_RESET,
         pq_transparent_keys::MIGRATION_ID as PQ_TRANSPARENT_KEYS,
         pq_transparent_payments::MIGRATION_ID as PQ_TRANSPARENT_PAYMENTS,
+        pq_transparent_schema_repair::MIGRATION_ID as PQ_TRANSPARENT_SCHEMA_REPAIR,
         received_notes_nullable_nf::MIGRATION_ID as RECEIVED_NOTES_NULLABLE_NF,
         receiving_key_scopes::MIGRATION_ID as RECEIVING_KEY_SCOPES,
         sapling_memo_consistency::MIGRATION_ID as SAPLING_MEMO_CONSISTENCY,
@@ -435,6 +441,11 @@ pub(super) fn all_migrations<
         Box::new(addresses_account_scope_child_index::Migration),
         Box::new(pq_transparent_keys::Migration),
         Box::new(pq_transparent_payments::Migration),
+        Box::new(pq_transparent_schema_repair::Migration {
+            params: params.clone(),
+        }),
+        Box::new(pq_transparent_coin_storage::Migration),
+        Box::new(pq_transparent_key_path_reset::Migration),
         Box::new(block_parent_hashes::Migration),
         Box::new(orchard_ironwood_migration_tables::Migration),
         Box::new(tree_retained_checkpoints::Migration),
@@ -499,6 +510,7 @@ const PUBLIC_MIGRATION_STATES: &[&[Uuid]] = &[
     V_0_22_0_RC2,
     V_ZAKURA_0_1_0_RC5,
     V_ZAKURA_0_1_0_RC7,
+    V_ZAKURA_0_2_0_ALPHA_1,
 ];
 
 /// Leaf migrations in the 0.4.0 release.
@@ -680,29 +692,34 @@ pub const V_ZAKURA_0_1_0_RC7: &[Uuid] = &[
     add_transparent_value_index::MIGRATION_ID,
 ];
 
+/// Leaf migrations in the published zakura-client-sqlite 0.2.0-alpha.1 release.
+pub const V_ZAKURA_0_2_0_ALPHA_1: &[Uuid] = &[pq_transparent_keys::MIGRATION_ID];
+
 /// The migration that creates the transparent ledger schema.
 pub(crate) const TRANSPARENT_LEDGER_SCHEMA_ID: Uuid = transparent_ledger_schema::MIGRATION_ID;
 
-/// Whether this wallet has applied the migration that introduced PQ receiver tracking.
+/// Current scoped keys are available only after the key-path reset.
 pub(crate) fn has_pq_transparent_keys_schema(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM schemer_migrations WHERE id = ?1)",
-        [pq_transparent_keys::MIGRATION_ID.as_bytes().as_slice()],
-        |row| row.get(0),
-    )
+    is_applied(conn, pq_transparent_key_path_reset::MIGRATION_ID)
 }
 
-/// Whether the wallet has applied the migration for durable transparent reservations.
+/// Whether the saved payment and durable transparent reservation tables exist in the shape
+/// current code reads, including the exact published schema before repair.
 pub(crate) fn has_transparent_reservations_schema(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<bool> {
+    use pq_transparent_schema_repair::{PROPOSALS, RESERVATIONS, stored_as_published};
+    Ok(
+        is_applied(conn, pq_transparent_schema_repair::MIGRATION_ID)?
+            || stored_as_published(conn, &[PROPOSALS, RESERVATIONS])?,
+    )
+}
+
+fn is_applied(conn: &rusqlite::Connection, migration: Uuid) -> rusqlite::Result<bool> {
     conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM schemer_migrations WHERE id = ?1)")?
-        .query_row(
-            [pq_transparent_payments::MIGRATION_ID.as_bytes().as_slice()],
-            |row| row.get(0),
-        )
+        .query_row([migration.as_bytes().as_slice()], |row| row.get(0))
 }
 
 /// Test support: forgets that `ironwood_transparent_output_shape` and every migration after it
@@ -854,9 +871,12 @@ pub(crate) mod tests {
             ids::ADD_UTXO_ACCOUNT,
             ids::ADDRESSES_ACCOUNT_SCOPE_CHILD_INDEX,
             ids::ADDRESSES_TABLE,
-            ids::BLOCK_PARENT_HASHES,
             ids::PQ_TRANSPARENT_KEYS,
             ids::PQ_TRANSPARENT_PAYMENTS,
+            ids::PQ_TRANSPARENT_SCHEMA_REPAIR,
+            ids::PQ_TRANSPARENT_COIN_STORAGE,
+            ids::PQ_TRANSPARENT_KEY_PATH_RESET,
+            ids::BLOCK_PARENT_HASHES,
             ids::DROP_ZIP318_POOL_MIGRATION,
             ids::ENSURE_DEFAULT_TRANSPARENT_ADDRESS,
             ids::ENSURE_ORCHARD_UA_RECEIVER,
