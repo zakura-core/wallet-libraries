@@ -1,8 +1,9 @@
 //! Compute signing digests and extract against the original funding transactions.
 //!
 //! Every signature of a v7 transaction signs its own digest (ZIP 248). Each role
-//! derives the digests it needs from the transaction's effects alone, which proofs and
-//! signatures do not change, so the roles can run in any order a signer needs.
+//! derives the digests it needs from the transaction's effects and the PQ coins it
+//! spends, which proofs and signatures do not change, so the roles can run in any order
+//! a signer needs.
 
 use alloc::{collections::BTreeMap, vec::Vec};
 use orchard::{keys::SpendAuthorizingKey, primitives::redpallas};
@@ -32,7 +33,7 @@ use super::{
 struct Effects;
 impl Authorization for Effects {
     type TransparentAuth = bundle::EffectsOnly;
-    // A v3 request never carries a Sapling bundle.
+    // This signing request never carries a Sapling bundle.
     type SaplingAuth = <Authorized as Authorization>::SaplingAuth;
     type OrchardAuth = orchard::bundle::EffectsOnly;
 }
@@ -99,7 +100,7 @@ impl Pczt {
             return Ok(None);
         }
         let effects = self.effects()?;
-        V7SignatureHashes::new(&effects)
+        V7SignatureHashes::new(&effects, &self.pq.coins())
             .and_then(|hashes| hashes.shielded_sighashes(ShieldedBundleType::Ironwood))
             .map(Some)
             .map_err(|_| Error::EffectsMismatch)
@@ -153,7 +154,7 @@ impl Pczt {
     /// and review the payment before signing.
     ///
     /// Every signature of a v7 transaction signs a digest of its own position (ZIP 248),
-    /// so a v3 request offers no digest shared by all its shielded signatures.
+    /// so a signing request offers no digest shared by all its shielded signatures.
     ///
     /// Returns [`Error::InvalidIndex`] if the request has no Ironwood action at `index`,
     /// including when it has no Ironwood bundle.
@@ -251,7 +252,8 @@ impl Pczt {
     ) -> Result<(), Error> {
         self.verify_spent_coins(funding)?;
         let tx = self.effects()?;
-        let hashes = V7SignatureHashes::new(&tx).map_err(|_| Error::EffectsMismatch)?;
+        let hashes =
+            V7SignatureHashes::new(&tx, &self.pq.coins()).map_err(|_| Error::EffectsMismatch)?;
         for (index, key) in inputs {
             let input = self
                 .legacy
@@ -412,7 +414,8 @@ impl Pczt {
             }
         }
         let effects = self.effects()?;
-        let hashes = V7SignatureHashes::new(&effects).map_err(|_| Error::EffectsMismatch)?;
+        let hashes =
+            V7SignatureHashes::new(&effects, &pq_coins).map_err(|_| Error::EffectsMismatch)?;
         if let Some(bundle) = tx.transparent_bundle() {
             for (index, input) in bundle.vin.iter().enumerate() {
                 let source = &self.legacy.inputs()[index];

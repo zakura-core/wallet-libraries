@@ -26,18 +26,23 @@ use zip32::fingerprint::SeedFingerprint;
 
 use super::payment::QuotedPayment;
 
+/// The derivation version field of Common's key origin. The derivation has no version, so
+/// the field is always 1 and selects nothing.
+const ORIGIN_DERIVATION_VERSION: u8 = 1;
+
 /// The PQ transparent keys that a wallet watches: the key material of its checked Signer.
 ///
 /// The keys come from the signer or from the wallet's own records, never from a request.
 /// A key origin in a request resolves to a key only if it names this seed, and an account
-/// and index whose watched key has the origin's profile and derivation version. Any other
+/// scope and index whose watched key has the origin's profile, and the origin's derivation
+/// version field is 1. Any other
 /// origin, such as an index outside the watched window, resolves to nothing, so an output
 /// labelled with it is a payment, not change.
 #[derive(Clone, Debug)]
 pub struct PqWatchedKeys {
     seed_fingerprint: [u8; 32],
-    /// The watched keys by account and key index.
-    keys: BTreeMap<(u32, u32), PqPublicKeyRecord>,
+    /// The watched keys by account, scope and key index.
+    keys: BTreeMap<(u32, u8, u32), PqPublicKeyRecord>,
 }
 
 impl PqWatchedKeys {
@@ -52,7 +57,11 @@ impl PqWatchedKeys {
                 .into_iter()
                 .map(|key| {
                     (
-                        (u32::from(key.origin.account), key.origin.index.index()),
+                        (
+                            u32::from(key.origin.account),
+                            key.origin.scope.code(),
+                            key.origin.index.index(),
+                        ),
                         key,
                     )
                 })
@@ -66,14 +75,15 @@ impl PqWatchedKeys {
         if origin.seed_fingerprint() != &self.seed_fingerprint {
             return None;
         }
-        let key = self.keys.get(&(origin.account(), origin.key_index()))?;
+        let key = self.keys.get(&(origin.account(), origin.scope(), origin.key_index()))?;
         let policy = key.origin.policy;
         let scheme = match parameters {
             ParameterSet::Bonsai => PqScheme::Bonsai,
         };
         (policy.scheme == scheme
+            && key.origin.scope.code() == origin.scope()
             && policy.profile.code() == origin.profile()
-            && policy.derivation_version == origin.derivation_version())
+            && origin.derivation_version() == ORIGIN_DERIVATION_VERSION)
         .then_some(key)
     }
 
@@ -120,7 +130,7 @@ impl QuotedPayment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy};
+    use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqKeyScope};
     use zcash_protocol::consensus::NetworkType;
     use zip32::AccountId;
 
@@ -131,6 +141,7 @@ mod tests {
                 network: NetworkType::Regtest,
                 account: AccountId::ZERO,
                 policy: PqKeyPolicy::first_slice(),
+                scope: PqKeyScope::External,
                 index: PqKeyIndex::new(index).unwrap(),
             },
             public_key: [index as u8; 40],
@@ -138,7 +149,7 @@ mod tests {
         let keys = PqWatchedKeys::new(SeedFingerprint::from_bytes([1; 32]), [key(0), key(1)]);
         let resolve = |seed, account, index, profile, version| {
             keys.public_key(
-                &KeyOrigin::new(seed, account, index, profile, version),
+                &KeyOrigin::new(seed, account, 0, index, profile, version),
                 ParameterSet::Bonsai,
             )
         };

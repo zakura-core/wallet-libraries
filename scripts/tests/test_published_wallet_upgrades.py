@@ -47,6 +47,14 @@ class ConsumerDependenciesTests(unittest.TestCase):
             self.assertEqual(dependencies[alias]["git"], "https://github.com/zakura-core/common.git")
             self.assertEqual(dependencies[alias]["rev"], revision)
 
+    def test_pinned_revision_allows_a_newer_compatible_prerelease(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dependencies = self.consumer_dependencies(
+                Path(directory), "current",
+                'version = "7.0.0-alpha.2", git = "https://github.com/zakura-core/common.git", rev = "de283456"',
+            )
+        self.assertEqual(dependencies["transparent"]["version"], "7.0.0-alpha.2")
+
     def test_current_registry_consumer_does_not_double_the_exact_version_prefix(self):
         with tempfile.TemporaryDirectory() as directory:
             dependencies = self.consumer_dependencies(
@@ -64,6 +72,18 @@ class ConsumerDependenciesTests(unittest.TestCase):
                 )
             for alias in ("zcash_primitives", "zcash_protocol", "transparent"):
                 self.assertEqual(dependencies[alias]["version"], "=4.0.0-rc0")
+
+    def test_alpha_writer_uses_the_lockfile_from_its_release(self):
+        release_lock = b'version = 4\n# published alpha dependencies\n'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(upgrades.subprocess, "check_output", return_value=release_lock) as git:
+                self.consumer_dependencies(root, upgrades.PQ_WRITER, 'version = "7.0.0-alpha.4"')
+            lock = root / "consumers" / upgrades.PQ_WRITER / "Cargo.lock"
+            self.assertEqual(lock.read_bytes(), release_lock)
+            git.assert_called_once_with(
+                ["git", "show", f"{upgrades.PQ_WRITER_REV}:Cargo.lock"], cwd=root / "workspace"
+            )
 
     def test_published_writer_keeps_its_original_registry_family(self):
         with tempfile.TemporaryDirectory() as directory:

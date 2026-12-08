@@ -63,7 +63,7 @@ struct Quoted {
     envelope: Vec<u8>,
 }
 
-/// The wallet's payment from its one coin to another wallet, with change to a fresh key.
+/// The wallet's payment from its one coin to another wallet, with change to the spent key.
 fn quoted() -> Quoted {
     quoted_with(|db, account, tip| {
         let recipient = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
@@ -77,6 +77,7 @@ fn quoted() -> Quoted {
             vec![],
             &recipient,
             PaymentAmount::Exact(Zatoshis::const_from_u64(PAYMENT)),
+            crate::wallet::pq_transparent::one_confirmation(),
             &FeeRule::standard(),
         )
         .unwrap()
@@ -100,9 +101,8 @@ fn quoted_with(
         .unwrap();
     db.update_chain_tip(11.into()).unwrap();
     let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
-    let index = |n| PqKeyIndex::new(n).unwrap();
-    db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
-        .unwrap();
+    // Key 0 is settled, so the window watches keys 0 to 2.
+    super::tests::provision_through(&mut db, account, &mut signer, 3);
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
     let txid = super::tests::index_payment(&db.conn, id, 0, COIN, 11.into(), false);
     let raw: Vec<u8> = db
@@ -239,7 +239,7 @@ fn change(outputs: &[section::Output]) -> (u64, section::KeyOrigin) {
 const HOST: [u8; 32] = [0xaa; 32];
 
 #[test]
-fn genuine_change_to_a_fresh_key_signs_and_extracts() {
+fn genuine_change_to_the_spent_key_signs_and_extracts() {
     let mut wallet = quoted();
     // The host re-encodes the request unchanged, so the edits below change only outputs.
     assert_eq!(host_edit(&wallet.envelope, <[_]>::to_vec), wallet.envelope);
@@ -250,8 +250,12 @@ fn genuine_change_to_a_fresh_key_signs_and_extracts() {
         COIN - PAYMENT - wallet.quote.fee.into_u64(),
         "change takes the rest"
     );
-    // The change key is fresh: discovery recorded the payment to key 0.
-    assert_ne!(label.key_index(), 0);
+    // Change pays the spent key, which is the lowest key of the coins spent.
+    assert_eq!(label.key_index(), 0);
+    assert_eq!(
+        Some(&label),
+        wallet.quote.pczt.pq_transparent().inputs()[0].key_origin()
+    );
     let keys = wallet
         .db
         .pq_transparent_watched_keys(wallet.account)
@@ -307,13 +311,35 @@ fn a_substituted_change_commitment_under_the_kept_label_gets_no_signature() {
 #[test]
 fn change_must_pay_the_exact_watched_key_in_its_label() {
     let wallet = quoted();
-    let input = &wallet.quote.pczt.pq_transparent().inputs()[0];
+    let keys = wallet
+        .db
+        .pq_transparent_watched_keys(wallet.account)
+        .unwrap();
+    // Another watched key than the one that the label names.
+    let (_, label) = change(wallet.quote.pczt.pq_transparent().outputs());
+    let other = keys
+        .key(
+            &section::KeyOrigin::new(
+                *label.seed_fingerprint(),
+                label.account(),
+                label.scope(),
+                1,
+                label.profile(),
+                label.derivation_version(),
+            ),
+            transparent::pq::ParameterSet::Bonsai,
+        )
+        .expect("the window watches key 1");
+    let other_commitment = transparent::pq::single_key::commitment(
+        transparent::pq::ParameterSet::Bonsai,
+        &other.public_key,
+    )
+    .unwrap();
     let forged = host_edit(&wallet.envelope, |outputs| {
         let (value, label) = change(outputs);
-        assert_ne!(Some(&label), input.key_origin());
         vec![
             outputs[0].clone(),
-            output(value, *input.coin().commitment(), Some(&label)),
+            output(value, other_commitment, Some(&label)),
         ]
     });
     let (request, result, signatures) = sign(&wallet, &forged);
@@ -358,7 +384,7 @@ fn change_labelled_with_an_unwatched_key_gets_no_signature() {
         profile: PqProfile::HighVolume,
         ..first_slice
     };
-    // Index 10 is the first index past the provisioned window. The high-volume key has the
+    // Index 10 is past the watched window. The high-volume key has the
     // change key's index and another profile.
     for (policy, index) in [(first_slice, 10), (high_volume, label.key_index())] {
         let index = PqKeyIndex::new(index).unwrap();
@@ -377,9 +403,10 @@ fn change_labelled_with_an_unwatched_key_gets_no_signature() {
         let origin = section::KeyOrigin::new(
             *label.seed_fingerprint(),
             label.account(),
+            label.scope(),
             index.index(),
             policy.profile.code(),
-            policy.derivation_version,
+            1,
         );
         let edited = host_edit(&wallet.envelope, |outputs| {
             let (value, _) = change(outputs);
@@ -418,7 +445,12 @@ fn a_substituted_shielding_recipient_gets_no_signature() {
     use zcash_client_backend::pq_transparent::payment::{self, SelectedCoin};
 
     let wallet = quoted_with(|db, account, tip| {
-        db.propose_pq_transparent_shielding(account, tip, &FeeRule::standard())
+        db.propose_pq_transparent_shielding(
+            account,
+            tip,
+            crate::wallet::pq_transparent::one_confirmation(),
+            &FeeRule::standard(),
+        )
             .unwrap()
     });
     let keys = wallet

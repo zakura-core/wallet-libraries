@@ -32,7 +32,11 @@ use zcash_protocol::{
 };
 
 use super::{active_target, checked_discovery, invalid, proposals};
-use crate::{AccountUuid, WalletDb, error::SqliteClientError, wallet};
+use crate::{
+    AccountUuid, WalletDb,
+    error::{PqTransparentWalletError, SqliteClientError},
+    wallet,
+};
 
 impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, R> {
     /// Pays a post-quantum address from the account's spendable Ironwood notes, largest
@@ -54,9 +58,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
         rule: &FeeRule,
     ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
         if !matches!(recipient, Destination::PqTransparent(_)) {
-            return Err(invalid(
-                "Ironwood notes pay only a post-quantum address here",
-            ));
+            return Err(PqTransparentWalletError::Payment(PaymentError::InvalidOutput).into());
         }
         self.transactionally(|db| {
             let conn = db.conn.0;
@@ -68,7 +70,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
             let (coins, mut outputs, anchor_height) =
                 spendable_notes(conn, db.params, account, target, confirmations, &fvk)?;
             if coins.is_empty() {
-                return Err(invalid("no spendable Ironwood notes"));
+                return Err(PqTransparentWalletError::InsufficientFunds.into());
             }
             let change = Change::Ironwood {
                 network: db.params.network_type(),
@@ -109,11 +111,11 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                             }
                             Err(PaymentError::InsufficientFunds) => {}
                             Err(error) => {
-                                return Err(invalid(format!("Ironwood payment: {error:?}")));
+                                return Err(PqTransparentWalletError::Payment(error).into());
                             }
                         }
                     }
-                    found.ok_or_else(|| invalid("insufficient spendable Ironwood funds"))?
+                    found.ok_or(PqTransparentWalletError::InsufficientFunds)?
                 }
                 // Spend every note, then leave out the smallest while that pays more.
                 PaymentAmount::Max => {
@@ -131,11 +133,11 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                             Err(PaymentError::InsufficientFunds) if best.is_some() => break,
                             Err(PaymentError::InsufficientFunds) => {}
                             Err(error) => {
-                                return Err(invalid(format!("Ironwood payment: {error:?}")));
+                                return Err(PqTransparentWalletError::Payment(error).into());
                             }
                         }
                     }
-                    best.ok_or_else(|| invalid("no Ironwood notes hold more than their fee"))?
+                    best.ok_or(PqTransparentWalletError::InsufficientFunds)?
                 }
             };
             outputs.truncate(used);
@@ -171,7 +173,7 @@ pub(super) fn internal_fvk<P: Parameters>(
 ) -> Result<FullViewingKey, SqliteClientError> {
     wallet::get_account(conn, params, account)?
         .and_then(|account| account.ufvk().and_then(|ufvk| ufvk.orchard().cloned()))
-        .ok_or_else(|| invalid("the account has no Orchard-protocol viewing key"))
+        .ok_or_else(|| PqTransparentWalletError::NoShieldingAddress.into())
 }
 
 /// The account's unlocked spendable Ironwood notes, largest first, each with its path to
@@ -204,7 +206,7 @@ fn spendable_notes<P: Parameters>(
     // confirmation depth, which may lie below it while scanning catches up.
     let Some(anchor_height) = wallet::get_anchor_height(conn, target, confirmations.trusted())?
     else {
-        return Err(invalid("no spendable Ironwood notes"));
+        return Err(PqTransparentWalletError::InsufficientFunds.into());
     };
     let mut tree = crate::ironwood_tree(conn).map_err(SqliteClientError::CommitmentTree)?;
     let mut coins = Vec::with_capacity(notes.len());
@@ -282,7 +284,7 @@ pub(super) fn check_ironwood_spends<P: Parameters>(
             |row| row.get(0),
         )?;
         if taken {
-            return Err(invalid("an Ironwood note of this payment is already spent"));
+            return Err(PqTransparentWalletError::InputUnavailable.into());
         }
         let ours: bool = held.query_row(
             named_params![
@@ -292,9 +294,7 @@ pub(super) fn check_ironwood_spends<P: Parameters>(
             |row| row.get(0),
         )?;
         if !ours {
-            return Err(invalid(
-                "Ironwood funding is missing or no longer held by this payment",
-            ));
+            return Err(PqTransparentWalletError::InputUnavailable.into());
         }
     }
     // Match the signed anchor against retained checkpoints on the current chain.
@@ -329,9 +329,8 @@ pub(super) fn check_ironwood_spends<P: Parameters>(
         )?;
     }
     if !anchored {
-        return Err(invalid(
-            "Ironwood payment anchor is no longer on the wallet chain",
-        ));
+        // The notes' anchor left the chain, so the signed spend can never be mined.
+        return Err(PqTransparentWalletError::InputUnavailable.into());
     }
     if record {
         let fee = proposal

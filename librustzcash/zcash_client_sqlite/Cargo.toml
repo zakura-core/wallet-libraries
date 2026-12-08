@@ -27,6 +27,7 @@ features = [
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 sha2.workspace = true
 tonic = { workspace = true, features = ["transport"] }
 zakura-pq-keys = { path = "../../zakura/pq-keys", version = "=0.0.1" }
@@ -114,6 +115,7 @@ rand_core.workspace = true
 rand_distr.workspace = true
 secp256k1.workspace = true
 tempfile = "3.5.0"
+tonic-prost.workspace = true
 zcash_keys = { workspace = true, features = ["test-dependencies"] }
 zcash_note_encryption.workspace = true
 zcash_proofs.workspace = true

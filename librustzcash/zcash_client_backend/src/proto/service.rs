@@ -150,18 +150,6 @@ pub struct LightdInfo {
     /// populate `GetAddressUtxosReply.pq`.
     #[prost(bool, tag = "19")]
     pub pq_transparent_support: bool,
-    /// True when GetPqReceiverHistory accepts a height and hash for a complete snapshot.
-    #[prost(bool, tag = "20")]
-    pub pq_receiver_history_support: bool,
-}
-/// Identifies a transparent PQ lock independently of the address string used to share it.
-/// The server's network is verified by the caller before it discloses the receiver.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct PqReceiverHistoryRequest {
-    #[prost(message, optional, tag = "1")]
-    pub receiver: ::core::option::Option<PqOutputData>,
-    #[prost(message, optional, tag = "2")]
-    pub range: ::core::option::Option<BlockRange>,
 }
 /// TransparentAddressBlockFilter restricts the results of the GRPC methods that
 /// use it to the transactions that involve the given address and were mined in
@@ -286,7 +274,7 @@ pub struct PqOutputData {
     /// One-byte output format (`0` for format 0: SHA-256 commitment).
     #[prost(uint32, tag = "1")]
     pub format: u32,
-    /// One-byte signature scheme within `format` (`1` for Bonsai / ZPQ-SHA2-160).
+    /// One-byte signature scheme within `format` (`1` for Bonsai / ZPQ-B2SB-160).
     #[prost(uint32, tag = "2")]
     pub scheme: u32,
     /// Commitment to the spending script body (32-byte SHA-256 hash for format 0).
@@ -781,40 +769,6 @@ pub mod compact_tx_streamer_client {
                     GrpcMethod::new(
                         "cash.z.wallet.sdk.rpc.CompactTxStreamer",
                         "GetTaddressTransactions",
-                    ),
-                );
-            self.inner.server_streaming(req, path, codec).await
-        }
-        /// Returns PQ transparent receipts created in the inclusive range and transactions spending
-        /// those receipts through its end. start is a height and end names both height and
-        /// 32-byte block hash in protocol order. Successful end-of-stream certifies that
-        /// every row, including an empty result, belongs to that chain snapshot. Clients
-        /// discard partial results on error. A changed chain returns ABORTED.
-        pub async fn get_pq_receiver_history(
-            &mut self,
-            request: impl tonic::IntoRequest<super::PqReceiverHistoryRequest>,
-        ) -> std::result::Result<
-            tonic::Response<tonic::codec::Streaming<super::RawTransaction>>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic_prost::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetPqReceiverHistory",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "cash.z.wallet.sdk.rpc.CompactTxStreamer",
-                        "GetPqReceiverHistory",
                     ),
                 );
             self.inner.server_streaming(req, path, codec).await

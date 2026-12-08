@@ -248,6 +248,7 @@ mod tests {
         // restore sweep and retention tables, unless an interrupted upgrade stopped before it.
         for table in [
             "pq_transparent_key_pools",
+            "pq_transparent_accounts",
             "pq_transparent_keys",
             "pq_transparent_proposals",
             "transparent_outpoint_reservations",

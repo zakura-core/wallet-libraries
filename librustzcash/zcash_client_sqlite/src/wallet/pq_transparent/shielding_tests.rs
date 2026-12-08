@@ -151,8 +151,7 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
     let keys = signer
         .keygen_public(zip32::AccountId::ZERO, policy, index(0)..index(10))
         .unwrap();
-    db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
-        .unwrap();
+    super::tests::provision_through(&mut db, account, &mut signer, 10);
     let lock = |n: usize| {
         *PqTransparentReceiver::from_provisioned_key(&network, &keys[n], 12.into())
             .unwrap()
@@ -174,14 +173,15 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
         for (n, &value) in values.iter().enumerate() {
             let index = n % keys.len();
             conn.execute(
-                "INSERT INTO pq_transparent_transactions(account_id,key_index,txid,mined_height,raw)
-                 VALUES (?1,?2,?3,11,?4) ON CONFLICT(account_id,key_index,txid) DO NOTHING",
-                params![account_id, index, tx.txid().as_ref(), &raw],
-            ).unwrap();
+                "INSERT INTO pq_transparent_transactions(txid,mined_height,raw)
+                 VALUES (?1,11,?2) ON CONFLICT(txid) DO NOTHING",
+                params![tx.txid().as_ref(), &raw],
+            )
+            .unwrap();
             conn.execute(
                 "INSERT INTO pq_transparent_receipts
-                    (txid,output_index,account_id,key_index,value_zat,mined_height)
-                 VALUES (?1,?2,?3,?4,?5,11)",
+                    (txid,output_index,account_id,scope,key_index,value_zat)
+                 VALUES (?1,?2,?3,0,?4,?5)",
                 params![tx.txid().as_ref(), n + 1, account_id, index, value],
             )
             .unwrap();
@@ -208,8 +208,13 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
         hash: vec![7; 32],
     };
     assert!(
-        db.propose_pq_transparent_shielding(account, &incomplete_tip, &FeeRule::standard())
-            .is_err()
+        db.propose_pq_transparent_shielding(
+            account,
+            &incomplete_tip,
+            crate::wallet::pq_transparent::one_confirmation(),
+            &FeeRule::standard()
+        )
+        .is_err()
     );
     let tip = scanned(&db, 11);
     let rule = FeeRule::standard();
@@ -218,7 +223,12 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
     // account's internal address receives, and leaves out the coin worth less than its
     // fee.
     let (id, quote) = db
-        .propose_pq_transparent_shielding(account, &tip, &rule)
+        .propose_pq_transparent_shielding(
+            account,
+            &tip,
+            crate::wallet::pq_transparent::one_confirmation(),
+            &rule,
+        )
         .unwrap();
     let ufvk = db
         .get_account(account)
@@ -241,9 +251,15 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
     // The reserved coins cannot be shielded twice, and the coin left over is not worth
     // shielding on its own.
     assert!(matches!(
-        db.propose_pq_transparent_shielding(account, &tip, &rule),
-        Err(SqliteClientError::CorruptedData(message))
-            if message == "no PQ transparent coins hold more than their fee to shield"
+        db.propose_pq_transparent_shielding(
+            account,
+            &tip,
+            crate::wallet::pq_transparent::one_confirmation(),
+            &rule
+        ),
+        Err(SqliteClientError::PqTransparent(
+            crate::error::PqTransparentWalletError::NothingToShield
+        ))
     ));
 
     // The signer finalizes the Ironwood bundle, proves it, and signs every coin.
@@ -319,8 +335,13 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
     db.update_chain_tip(expiry.into()).unwrap();
     let tip = scanned(&db, expiry.into());
     assert!(
-        db.propose_pq_transparent_shielding(account, &tip, &rule)
-            .is_err()
+        db.propose_pq_transparent_shielding(
+            account,
+            &tip,
+            crate::wallet::pq_transparent::one_confirmation(),
+            &rule
+        )
+        .is_err()
     );
 
     // Once expiry is beyond the rewind window, the wallet can use the coins again.
@@ -329,7 +350,12 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
         .unwrap();
     let tip = scanned(&db, settled);
     let (_, again) = db
-        .propose_pq_transparent_shielding(account, &tip, &rule)
+        .propose_pq_transparent_shielding(
+            account,
+            &tip,
+            crate::wallet::pq_transparent::one_confirmation(),
+            &rule,
+        )
         .unwrap();
     assert_eq!(again.pczt.pq_transparent().inputs().len(), SHIELDED);
 
@@ -339,7 +365,12 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
     let values: Vec<_> = (0..extra).map(|n| 1_000_000 + n as u64 * 1_000).collect();
     save_funding(&db.conn, &values);
     let (_, capped) = db
-        .propose_pq_transparent_shielding(account, &tip, &rule)
+        .propose_pq_transparent_shielding(
+            account,
+            &tip,
+            crate::wallet::pq_transparent::one_confirmation(),
+            &rule,
+        )
         .unwrap();
     let mut spent: Vec<u64> = capped
         .pczt
@@ -381,8 +412,7 @@ fn shielding_looks_past_a_local_peak_in_rounded_fees() {
     db.update_chain_tip(12.into()).unwrap();
     let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
     let index = |n| PqKeyIndex::new(n).unwrap();
-    db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
-        .unwrap();
+    super::tests::provision_through(&mut db, account, &mut signer, 10);
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
     for (key, value) in [1_000_000, 260_500, 260_500, 260_500]
         .into_iter()
@@ -402,7 +432,12 @@ fn shielding_looks_past_a_local_peak_in_rounded_fees() {
 
     // Four inputs shield 716,500, more than three (716,000), but one beats both.
     let (_, quote) = db
-        .propose_pq_transparent_shielding(account, &tip, &FeeRule::standard())
+        .propose_pq_transparent_shielding(
+            account,
+            &tip,
+            crate::wallet::pq_transparent::one_confirmation(),
+            &FeeRule::standard(),
+        )
         .unwrap();
     assert_eq!(quote.pczt.pq_transparent().inputs().len(), 1);
     assert_eq!(quote.recipient_value.into_u64(), 725_000);

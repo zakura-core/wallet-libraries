@@ -93,8 +93,7 @@ fn funded_with_notes(count: usize, value: u64) -> (State, Vec<PqPublicKeyRecord>
         )
         .unwrap();
     let db = st.wallet_mut().db_mut();
-    db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
-        .unwrap();
+    super::tests::provision_through(db, account, &mut signer, 10);
     let hash = wallet::get_block_hash(&db.conn, tip).unwrap().unwrap();
     let indexed = BlockId {
         height: u32::from(tip).into(),
@@ -225,7 +224,9 @@ fn a_payment_locks_its_notes_until_it_is_cancelled() {
     assert_eq!(spendable(&st), Zatoshis::ZERO);
     assert!(matches!(
         propose(&mut st, &tip, &to),
-        Err(SqliteClientError::CorruptedData(message)) if message == "no spendable Ironwood notes"
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::InsufficientFunds
+        ))
     ));
 
     // Cancelling releases it.
@@ -252,8 +253,9 @@ fn an_external_request_cannot_spend_notes_without_locking_them() {
     let account = db.get_account_ids().unwrap()[0];
     assert!(matches!(
         db.reserve_pq_transparent_payment(account, &quote.pczt),
-        Err(SqliteClientError::CorruptedData(message))
-            if message == "a payment that spends Ironwood notes must lock exactly the notes it selected"
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::SpendsShieldedNotes
+        ))
     ));
     assert_eq!(locks(&db.conn), vec![(None, None)]);
 }
@@ -302,7 +304,9 @@ fn broadcast_records_change_and_keeps_signed_notes_locked_through_rewinds() {
     invalid_reply[offset] ^= 1;
     assert!(matches!(
         db.store_signed_pq_transparent_payment(id, &invalid_reply, &[]),
-        Err(SqliteClientError::CorruptedData(message)) if message == "invalid Ironwood spend proof"
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::UnauthorizedReply
+        ))
     ));
     db.store_signed_pq_transparent_payment(id, &signed.serialize(), &[])
         .unwrap();
@@ -344,8 +348,20 @@ fn broadcast_records_change_and_keeps_signed_notes_locked_through_rewinds() {
             .unwrap();
         assert!(
             matches!(
-                notes::check_ironwood_spends(&snapshot, &network, target, &tx, &quote.pczt, id, account, &db.transparent_pir_session, true),
-                Err(SqliteClientError::CorruptedData(message)) if message.starts_with("Ironwood")
+                notes::check_ironwood_spends(
+                    &snapshot,
+                    &network,
+                    target,
+                    &tx,
+                    &quote.pczt,
+                    id,
+                    account,
+                    &db.transparent_pir_session,
+                    true
+                ),
+                Err(SqliteClientError::PqTransparent(
+                    PqTransparentWalletError::InputUnavailable
+                ))
             ),
             "{change}"
         );
@@ -393,7 +409,9 @@ fn broadcast_records_change_and_keeps_signed_notes_locked_through_rewinds() {
     assert_eq!(spendable(&st), Zatoshis::ZERO);
     assert!(matches!(
         propose(&mut st, &tip, &to),
-        Err(SqliteClientError::CorruptedData(message)) if message == "no spendable Ironwood notes"
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::InsufficientFunds
+        ))
     ));
 
     // The transaction decrypts as a payment from the account, with its change received
@@ -480,8 +498,9 @@ fn another_spend_of_the_note_blocks_broadcast() {
         .unwrap();
     assert!(matches!(
         db.broadcast_candidate(id, &tip, true),
-        Err(SqliteClientError::CorruptedData(message))
-            if message == "an Ironwood note of this payment is already spent"
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::InputUnavailable
+        ))
     ));
 }
 
@@ -491,9 +510,9 @@ fn tip_target(tip: &BlockId) -> BlockHeight {
 
 #[test]
 fn oversized_ironwood_payment_leaves_excess_notes_available() {
-    // NU8 permits 264 Ironwood actions. The extra note would cover the
-    // oversized request and its fee if the wallet ignored that limit.
-    let limit = 264;
+    // The extra note would cover the oversized request and its fee if the
+    // wallet ignored NU8's Ironwood action limit.
+    let limit = zcash_protocol::consensus::NU8_ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT;
     let value = 10_000_000;
     let (mut st, keys, tip) = funded_with_notes(limit + 1, value);
     let to = recipient(&st, &keys);
@@ -511,8 +530,13 @@ fn oversized_ironwood_payment_leaves_excess_notes_available() {
     };
     let total = value * limit as u64;
     assert!(matches!(
-        pay(db, PaymentAmount::Exact(Zatoshis::from_u64(total + 1).unwrap())),
-        Err(SqliteClientError::CorruptedData(message)) if message == "insufficient spendable Ironwood funds"
+        pay(
+            db,
+            PaymentAmount::Exact(Zatoshis::from_u64(total + 1).unwrap())
+        ),
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::InsufficientFunds
+        ))
     ));
     assert_eq!(locks(&db.conn), vec![(None, None); limit + 1]);
     let (id, quote) = pay(db, PaymentAmount::Max).unwrap();

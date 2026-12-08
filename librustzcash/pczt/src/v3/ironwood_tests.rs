@@ -1,7 +1,7 @@
 //! Requests that move value between post-quantum coins and the Ironwood pool.
 //!
 //! Each test builds a transaction with Common's builder, plays every role through the
-//! v3 request, and checks the extracted transaction the way a validator would: the
+//! signing request, and checks the extracted transaction the way a validator would: the
 //! Ironwood proof and signatures against the digests it computes from the final
 //! transaction, and the post-quantum spends against their coins.
 
@@ -83,7 +83,7 @@ fn ironwood_note(value: u64) -> (Note, MerklePath) {
 }
 
 /// A v7 transaction that pays `count` post-quantum coins of [`PQ_COIN`] to
-/// [`pq_lock`], funded by a legacy coin and built through a v3 request itself.
+/// [`pq_lock`], funded by a legacy coin and built through a signing request itself.
 fn fund_pq(count: usize) -> Transaction {
     let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
     let pk = secp256k1::PublicKey::from_secret_key(&key);
@@ -278,8 +278,9 @@ fn sign_pq(request: &mut Pczt, funding: &[Transaction]) {
         .unwrap();
 }
 
-/// Recompute the digests from the final transaction independently of the request.
-fn assert_ironwood_verifies(tx: &Transaction) {
+/// Recompute the digests from the final transaction and the coins it spends in
+/// `funding`, independently of the request.
+fn assert_ironwood_verifies(tx: &Transaction, funding: &Transaction) {
     struct Verified;
     impl Authorization for Verified {
         type TransparentAuth = transparent::bundle::EffectsOnly;
@@ -296,8 +297,11 @@ fn assert_ironwood_verifies(tx: &Transaction) {
         |bundle| bundle,
         |pq| pq.map(|parts| parts.map_script_sigs(|_| ())),
     );
+    // The payments spend the funding transaction's first PQ coins, in order.
+    let spent = tx.pq_parts().map_or(0, |pq| pq.inputs().len());
+    let coins = &funding.pq_parts().unwrap().outputs()[..spent];
     let bundle = tx.ironwood_bundle().unwrap();
-    let digests = V7SignatureHashes::new(&effects)
+    let digests = V7SignatureHashes::new(&effects, coins)
         .unwrap()
         .shielded_sighashes(ShieldedBundleType::Ironwood)
         .unwrap();
@@ -343,7 +347,7 @@ fn round_trip(shape: Shape) -> Transaction {
     // No role changes the transaction that the quote identifies.
     assert_eq!(tx.txid(), quoted_txid);
 
-    assert_ironwood_verifies(&tx);
+    assert_ironwood_verifies(&tx, &funding[0]);
     if shape.ironwood_output {
         let ivk = FullViewingKey::from(&SpendingKey::from_bytes([0; 32]).unwrap())
             .to_ivk(Scope::External);
@@ -385,7 +389,7 @@ fn a_saved_quote_combines_with_its_signed_reply() {
             .finalize()
             .unwrap();
         let tx = request.extract(&funding).unwrap();
-        assert_ironwood_verifies(&tx);
+        assert_ironwood_verifies(&tx, &funding[0]);
     }
 }
 
@@ -444,7 +448,7 @@ fn split_signers_combine_their_halves() {
         .unwrap();
     let combined = combined.finalize().unwrap();
     let tx = combined.extract(&funding).unwrap();
-    assert_ironwood_verifies(&tx);
+    assert_ironwood_verifies(&tx, &funding[0]);
 
     // A half with the same post-quantum part but a different Ironwood output, or that
     // moves a different amount through Ironwood, does not combine.
@@ -672,7 +676,7 @@ fn applies_an_external_signature_only_over_its_own_digest() {
         .unwrap();
     let request = request.finalize().unwrap();
     let tx = request.extract(&funding).unwrap();
-    assert_ironwood_verifies(&tx);
+    assert_ironwood_verifies(&tx, &funding[0]);
 }
 
 #[test]

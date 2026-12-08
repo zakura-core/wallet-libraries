@@ -7,14 +7,14 @@ use std::{
     borrow::BorrowMut,
     collections::{BTreeMap, BTreeSet},
 };
-use tonic::transport::Channel;
+use tonic::{Status, transport::Channel};
 use transparent::{
     address::{Script, TransparentAddress},
     bundle::OutPoint,
 };
 use uuid::Uuid;
 use zcash_client_backend::{
-    pq_transparent::history::check_index,
+    pq_transparent::history::{check_index, index_message, index_response},
     proto::service::{
         BlockId, ChainSpec, GetAddressUtxosArg, TxFilter,
         compact_tx_streamer_client::CompactTxStreamerClient,
@@ -30,7 +30,7 @@ use zcash_protocol::{TxId, consensus::BranchId};
 use super::{active_target, checked_discovery, coins, invalid};
 use crate::{
     AccountUuid, WalletDb,
-    error::{RefusalReason, SqliteClientError},
+    error::{PqTransparentWalletError, RefusalReason, SqliteClientError},
     wallet,
 };
 
@@ -40,7 +40,7 @@ fn spends_ironwood_notes(proposal: &Pczt) -> Result<bool, SqliteClientError> {
         .spends_ironwood_notes()
         .map_err(|_| invalid("invalid Ironwood bundle"))?;
     if spends && !cfg!(feature = "orchard") {
-        return Err(invalid("Ironwood spending requires the orchard feature"));
+        return Err(PqTransparentWalletError::IronwoodUnsupported.into());
     }
     Ok(spends)
 }
@@ -59,11 +59,11 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
             let checked = Pczt::parse(&encoded, db.params, target)
-                .map_err(|_| invalid("inactive or invalid PQ transparent proposal"))?;
+                .map_err(|_| PqTransparentWalletError::InvalidSigningRequest)?;
             check_reservation_expiry(db.params, target, checked.expiry_height())?;
             let account = wallet::get_account_ref(conn, account)?.0;
             if super::coverage::complete_tip(conn, db.params, account)?.is_none() {
-                return Err(invalid("PQ transparent discovery is incomplete"));
+                return Err(PqTransparentWalletError::DiscoveryIncomplete.into());
             }
             reserve(conn, db.params, account, target, &checked, &encoded, &[])
         })
@@ -80,26 +80,36 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         self.transactionally(|db| {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
-            let saved: Vec<u8> = conn.query_row(
-                "SELECT envelope FROM pq_transparent_proposals WHERE id=?1", [id], |row| row.get(0)
-            )?;
+            let (account, saved): (i64, Vec<u8>) = conn.query_row(
+                "SELECT account_id, envelope FROM pq_transparent_proposals WHERE id=?1 AND length(envelope)>0", [id],
+                |row| Ok((row.get(0)?, row.get(1)?))
+            ).optional()?.ok_or(PqTransparentWalletError::UnknownPayment)?;
             let decode = |bytes: &[u8]| Pczt::parse(bytes, db.params, target)
-                .map_err(|_| invalid("inactive or invalid PQ transparent signing envelope"));
-            let proposal = decode(&saved)?;
+                .map_err(|_| SqliteClientError::from(PqTransparentWalletError::InvalidSigningRequest));
+            // The saved request was checked when it was reserved, so a failure to read it
+            // again is damage, except that it may have expired since.
+            let saved_request = |bytes: &[u8]| Pczt::parse(bytes, db.params, target)
+                .map_err(|error| match error {
+                    pczt::v3::Error::Inactive => {
+                        SqliteClientError::from(PqTransparentWalletError::InvalidSigningRequest)
+                    }
+                    _ => invalid("invalid saved PQ transparent signing request"),
+                });
+            let proposal = saved_request(&saved)?;
             let spends_notes = spends_ironwood_notes(&proposal)?;
             #[cfg(feature = "orchard")]
             let note_count = if spends_notes { proposal.ironwood_spend_nullifiers().map_err(|_| invalid("invalid Ironwood spends"))?.len() } else { 0 };
             let tx = proposal.combine(decode(signed_envelope)?)
                 .and_then(Pczt::finalize)
                 .and_then(|signed| signed.extract(funding))
-                .map_err(|_| invalid("PQ transparent reply did not authorize the saved payment and coins"))?;
+                .map_err(|_| PqTransparentWalletError::UnauthorizedReply)?;
             if spends_notes {
                 #[cfg(feature = "orchard")]
                 {
                     // Extraction verifies signatures but leaves proof verification to the wallet.
-                    let bundle = tx.ironwood_bundle().ok_or_else(|| invalid("missing Ironwood spend"))?;
+                    let bundle = tx.ironwood_bundle().ok_or(PqTransparentWalletError::UnauthorizedReply)?;
                     let vk = orchard::circuit::VerifyingKey::build(bundle.bundle_version().circuit_version());
-                    bundle.verify_proof(&vk).map_err(|_| invalid("invalid Ironwood spend proof"))?;
+                    bundle.verify_proof(&vk).map_err(|_| PqTransparentWalletError::UnauthorizedReply)?;
                     // A rewind can revive a signed transaction after its nominal expiry.
                     let until = u64::from(u32::from(tx.expiry_height()))
                         .saturating_add(super::PQ_TRANSPARENT_SETTLEMENT_DEPTH)
@@ -109,7 +119,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                         params![until, lock_owner(id).as_bytes()],
                     )?;
                     if held != note_count {
-                        return Err(invalid("Ironwood payment no longer holds its funding notes"));
+                        return Err(PqTransparentWalletError::InputUnavailable.into());
                     }
                 }
             }
@@ -124,9 +134,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                  WHERE id=?1 AND (signed_tx IS NULL OR signed_tx=?2 OR signed_reply_digest=?3)",
                 params![id, raw, &digest[..]],
             )? != 1 {
-                return Err(invalid("this payment already has different signed bytes"));
+                return Err(PqTransparentWalletError::AlreadySigned.into());
             }
-            Ok(())
+            super::change::record_signed(conn, db.params.network_type(), account, &saved_request(&saved)?)
         })
     }
 
@@ -143,35 +153,31 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         let generation = super::discovery::require_public_discovery(
             self.conn.borrow(),
             self.transparent_ledger_mode,
-        )
-        .map_err(|status| invalid(status.message()))?;
+        )?;
         check_index(client, self.params.network_type())
             .await
-            .map_err(invalid)?;
-        let tip = client
-            .get_latest_block(ChainSpec {})
+            .map_err(index)?;
+        let tip = index_response(client.get_latest_block(ChainSpec {}))
             .await
-            .map_err(invalid)?
+            .map_err(index)?
             .into_inner();
         let (proposal, raw) = self.broadcast_candidate(id, &tip, false)?;
         if !proposal.transparent().inputs().is_empty() {
             verify_legacy_funding(&self.params, client, &tip, &proposal, &raw, || {
                 super::discovery::check_public_dispatch(self.conn.borrow(), generation)
-                    .map_err(invalid)
             })
             .await?;
         }
-        if client
-            .get_latest_block(ChainSpec {})
+        if index_response(client.get_latest_block(ChainSpec {}))
             .await
-            .map_err(invalid)?
+            .map_err(index)?
             .into_inner()
             != tip
         {
-            return Err(invalid("indexed block changed before broadcast"));
+            return Err(PqTransparentWalletError::ChainChanged.into());
         }
         // Another wallet handle may have updated the account while the RPCs were in flight.
-        super::discovery::check_public_dispatch(self.conn.borrow(), generation).map_err(invalid)?;
+        super::discovery::check_public_dispatch(self.conn.borrow(), generation)?;
         // Record the spend and pending change only after the network checks pass.
         let (_, current) = self.broadcast_candidate(id, &tip, true)?;
         Ok(current)
@@ -186,12 +192,15 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         self.transactionally(|db| {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
-            let (account, encoded, raw): (i64, Vec<u8>, Vec<u8>) = conn.query_row(
-                "SELECT account_id,envelope,signed_tx FROM pq_transparent_proposals
-                 WHERE id=?1 AND signed_tx IS NOT NULL AND (expiry_height=0 OR expiry_height>=?2)",
-                params![id, u32::from(target)],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
+            let (account, encoded, raw): (i64, Vec<u8>, Vec<u8>) = conn
+                .query_row(
+                    "SELECT account_id,envelope,signed_tx FROM pq_transparent_proposals
+                 WHERE id=?1 AND length(envelope)>0 AND signed_tx IS NOT NULL AND (expiry_height=0 OR expiry_height>=?2)",
+                    params![id, u32::from(target)],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?
+                .ok_or(PqTransparentWalletError::UnknownPayment)?;
             checked_discovery(conn, account, db.params, target, tip)?;
             let proposal = Pczt::parse(&encoded, db.params, target)
                 .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
@@ -220,6 +229,15 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
     /// Cancels an unsigned payment and releases its transparent outpoints and Ironwood notes.
     /// A signed payment keeps its inputs reserved through the rewind window.
+    ///
+    /// The wallet counts a payment as signed only once
+    /// [`Self::store_signed_pq_transparent_payment`] has stored the signer's reply. Cancel a
+    /// payment only if its signing request was never signed or the signed reply was discarded,
+    /// and never broadcast a reply the wallet has not stored. A reply kept outside the wallet
+    /// can be mined until the payment's expiry height, and after a chain rewind even once the
+    /// wallet has seen the tip pass that height. Broadcast, it would spend coins and pay a
+    /// change key that cancelling, or the draft's expiry, made available to other payments and
+    /// receive addresses.
     pub fn cancel_pq_transparent_payment(&mut self, id: Uuid) -> Result<bool, SqliteClientError> {
         self.transactionally(|db| {
             let cancelled = wallet::transparent_reservations::cancel_unsigned(db.conn.0, id)?;
@@ -229,6 +247,10 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             Ok(cancelled)
         })
     }
+}
+
+fn index(status: Status) -> SqliteClientError {
+    PqTransparentWalletError::Index(status).into()
 }
 
 /// Legacy funding can come from outside the account. Check its outpoints directly on
@@ -245,7 +267,7 @@ async fn verify_legacy_funding<P: Parameters>(
     let mut missing = BTreeMap::new();
     for input in proposal.transparent().inputs() {
         let addr = TransparentAddress::from_script_from_chain(input.script_pubkey())
-            .ok_or_else(|| invalid("unsupported legacy funding script"))?;
+            .ok_or_else(|| invalid("unsupported legacy funding script in a saved payment"))?;
         addresses.insert(zcash_keys::encoding::encode_transparent_address_p(
             params, &addr,
         ));
@@ -258,19 +280,18 @@ async fn verify_legacy_funding<P: Parameters>(
         );
     }
     check_dispatch()?;
-    let mut utxos = client
-        .get_address_utxos_stream(GetAddressUtxosArg {
-            addresses: addresses.into_iter().collect(),
-            start_height: 0,
-            max_entries: 0,
-        })
-        .await
-        .map_err(invalid)?
-        .into_inner();
+    let mut utxos = index_response(client.get_address_utxos_stream(GetAddressUtxosArg {
+        addresses: addresses.into_iter().collect(),
+        start_height: 0,
+        max_entries: 0,
+    }))
+    .await
+    .map_err(index)?
+    .into_inner();
     let mut recent_funding = BTreeMap::new();
-    while let Some(row) = utxos.message().await.map_err(invalid)? {
+    while let Some(row) = index_message(utxos.message()).await.map_err(index)? {
         let (Ok(hash), Ok(index)) = (row.txid.try_into(), u32::try_from(row.index)) else {
-            return Err(invalid("invalid indexed outpoint"));
+            return Err(PqTransparentWalletError::InvalidIndexData.into());
         };
         let key = (TxId::from_bytes(hash), index);
         if let Some((value, script)) = missing.get(&key) {
@@ -280,7 +301,7 @@ async fn verify_legacy_funding<P: Parameters>(
                 || u64::try_from(row.value_zat).ok() != Some(*value)
                 || *script != row.script
             {
-                return Err(invalid("legacy funding differs from the authorized coin"));
+                return Err(PqTransparentWalletError::InputUnavailable.into());
             }
             // The UTXO response has no coinbase bit. For recent outputs only, read
             // the funding transaction to distinguish immature coinbase from ordinary funding.
@@ -290,44 +311,42 @@ async fn verify_legacy_funding<P: Parameters>(
             missing.remove(&key);
         }
     }
-    let target = BlockHeight::try_from(tip.height + 1).map_err(invalid)?;
+    let target = BlockHeight::try_from(tip.height + 1)
+        .map_err(|_| PqTransparentWalletError::InvalidIndexData)?;
     for (txid, height) in recent_funding {
         check_dispatch()?;
-        let found = client
-            .get_transaction(TxFilter {
-                hash: txid.as_ref().to_vec(),
-                ..Default::default()
-            })
-            .await
-            .map_err(invalid)?
-            .into_inner();
+        let found = index_response(client.get_transaction(TxFilter {
+            hash: txid.as_ref().to_vec(),
+            ..Default::default()
+        }))
+        .await
+        .map_err(index)?
+        .into_inner();
         if found.height != height
             || !coins::eligible_at(
                 &coins::read_funding(&found.data, txid.as_ref())?,
-                u32::try_from(height).map_err(invalid)?,
+                u32::try_from(height).map_err(|_| PqTransparentWalletError::InvalidIndexData)?,
                 target,
+                0,
             )
         {
-            return Err(invalid("legacy funding is not mature and confirmed"));
+            return Err(PqTransparentWalletError::InputImmature.into());
         }
     }
     if !missing.is_empty() {
         let id = Transaction::read(raw, BranchId::Nu8)?.txid();
         check_dispatch()?;
-        let mined = client
-            .get_transaction(TxFilter {
-                hash: id.as_ref().to_vec(),
-                ..Default::default()
-            })
-            .await
-            .map_err(invalid)?
-            .into_inner();
+        let mined = index_response(client.get_transaction(TxFilter {
+            hash: id.as_ref().to_vec(),
+            ..Default::default()
+        }))
+        .await
+        .map_err(index)?
+        .into_inner();
         if !(1..=tip.height).contains(&mined.height)
             || Transaction::read(mined.data.as_slice(), BranchId::Nu8)?.txid() != id
         {
-            return Err(invalid(
-                "legacy funding is unavailable and this payment is not mined",
-            ));
+            return Err(PqTransparentWalletError::InputUnavailable.into());
         }
     }
     Ok(())
@@ -343,10 +362,7 @@ pub(super) fn check_reservation_expiry<P: Parameters>(
 ) -> Result<(), SqliteClientError> {
     let latest = target + default_tx_expiry_delta(params, target);
     if u32::from(expiry) == 0 || expiry > latest {
-        return Err(invalid(format!(
-            "a PQ transparent payment must expire by height {}, so its coins cannot stay reserved indefinitely",
-            u32::from(latest)
-        )));
+        return Err(PqTransparentWalletError::ExpiryOutOfRange { latest }.into());
     }
     Ok(())
 }
@@ -365,28 +381,29 @@ pub(super) fn reserve<P: Parameters>(
 ) -> Result<Uuid, SqliteClientError> {
     let expiry = u32::from(checked.expiry_height());
     if expiry == 0 {
-        return Err(invalid(
-            "a PQ transparent payment must expire, so its coins are not locked for good",
-        ));
+        return Err(PqTransparentWalletError::ExpiryOutOfRange {
+            latest: target + default_tx_expiry_delta(params, target),
+        }
+        .into());
     }
     let spends_notes = checked
         .spends_ironwood_notes()
-        .map_err(|_| invalid("invalid Ironwood bundle in a PQ transparent proposal"))?;
+        .map_err(|_| PqTransparentWalletError::InvalidSigningRequest)?;
     let spends_coins =
         !checked.transparent().inputs().is_empty() || !checked.pq_transparent().inputs().is_empty();
-    if spends_notes && spends_coins {
-        return Err(invalid(
-            "a payment spends Ironwood notes or transparent coins, never both",
-        ));
+    // Only notes the wallet selected, and so can lock, may be spent, and never together
+    // with transparent coins.
+    if spends_notes && (spends_coins || notes.is_empty()) {
+        return Err(PqTransparentWalletError::SpendsShieldedNotes.into());
     }
-    // Only notes the wallet selected, and so can lock, may be spent.
-    if spends_notes == notes.is_empty() {
+    if !spends_notes && !notes.is_empty() {
         return Err(invalid(
-            "a payment that spends Ironwood notes must lock exactly the notes it selected",
+            "a payment that locks Ironwood notes must spend exactly those notes",
         ));
     }
     wallet::transparent_reservations::release_expired(conn, target)?;
     check_funding(conn, params, account, target, checked, None)?;
+    super::change::require_unshared_fresh_keys(conn, params, account, target, checked)?;
     let id = Uuid::new_v4();
     conn.execute(
         "INSERT INTO pq_transparent_proposals (id,account_id,expiry_height,envelope) VALUES (?1,?2,?3,?4)",
@@ -397,7 +414,7 @@ pub(super) fn reserve<P: Parameters>(
             .map_err(|error| match error {
                 crate::error::LockError::Storage(error) => SqliteClientError::from(error),
                 crate::error::LockError::LockFailure(_) => {
-                    invalid("an Ironwood note of this payment is locked by another payment")
+                    PqTransparentWalletError::InputUnavailable.into()
                 }
             })?;
     }
@@ -425,17 +442,23 @@ pub(super) fn reserve<P: Parameters>(
     Ok(id)
 }
 
+/// What the owner of every lock held for a saved payment starts with.
+pub(in crate::wallet) const LOCK_OWNER_PREFIX: &[u8; 16] = b"pq payment\0\0\0\0\0\0";
+
 /// The owner of the note locks that the payment with this id holds. It is derived from
 /// the id so that cancelling the payment releases exactly its notes.
-pub(super) fn lock_owner(id: Uuid) -> zcash_client_backend::wallet::LockOwner {
+pub(in crate::wallet) fn lock_owner(id: Uuid) -> zcash_client_backend::wallet::LockOwner {
     let mut bytes = [0; 32];
-    bytes[..16].copy_from_slice(b"pq payment\0\0\0\0\0\0");
+    bytes[..16].copy_from_slice(LOCK_OWNER_PREFIX);
     bytes[16..].copy_from_slice(id.as_bytes());
     zcash_client_backend::wallet::LockOwner::new(bytes)
 }
 
-/// Releases the notes a payment locked, on cancellation.
-pub(super) fn release_notes(conn: &Connection, owner: LockOwner) -> rusqlite::Result<()> {
+/// Releases the notes a payment locked, when it is cancelled or otherwise deleted.
+pub(in crate::wallet) fn release_notes(
+    conn: &Connection,
+    owner: LockOwner,
+) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE ironwood_received_notes SET lock_expiry_height = NULL, lock_owner = NULL
          WHERE lock_owner = ?1",
@@ -488,10 +511,16 @@ pub(in crate::wallet) fn check_legacy_conflict<P: Parameters>(
             RefusalReason::CompetingSpend,
         ));
     }
-    let locked: bool = conn.prepare_cached("SELECT EXISTS (
-        SELECT 1 FROM transparent_received_outputs u JOIN transactions t ON t.id_tx = u.transaction_id
-        WHERE t.txid=?1 AND u.output_index=?2 AND u.lock_expiry_height>=?3
-    )")?.query_row(params![outpoint.txid().as_ref(), outpoint.n(), u32::from(target)], |row| row.get(0))?;
+    let mut lock_expiries = conn.prepare_cached(
+        "SELECT u.lock_expiry_height FROM transparent_received_outputs u
+        JOIN transactions t ON t.id_tx = u.transaction_id
+        WHERE t.txid=?1 AND u.output_index=?2",
+    )?;
+    let mut rows = lock_expiries.query(params![outpoint.txid().as_ref(), outpoint.n()])?;
+    let mut locked = false;
+    while let Some(row) = rows.next()? {
+        locked |= wallet::locking::is_locked_at(row.get(0)?, target.into());
+    }
     if locked {
         return Err(wallet::transparent_ledger::refused(
             RefusalReason::CompetingSpend,
@@ -508,9 +537,9 @@ pub(super) fn check_pq_funding(
     target: BlockHeight,
     retry: Option<TxId>,
 ) -> Result<(), SqliteClientError> {
-    let mut query = conn.prepare_cached("SELECT t.raw, r.mined_height FROM pq_transparent_receipts r
-        JOIN pq_transparent_transactions t USING (account_id,key_index,txid)
-        WHERE r.account_id=?1 AND r.txid=?2 AND r.output_index=?3 AND (r.spent_by IS NULL OR r.spent_by=?4)")?;
+    let mut query = conn.prepare_cached("SELECT t.raw, t.mined_height FROM pq_transparent_receipts r
+        JOIN pq_transparent_transactions t ON t.txid=r.txid
+        WHERE r.account_id=?1 AND r.scope=0 AND r.txid=?2 AND r.output_index=?3 AND (r.spent_by IS NULL OR r.spent_by=?4)")?;
     let retry = retry.map(|txid| *txid.as_ref());
     let funding: Option<(Vec<u8>, u32)> = query
         .query_row(params![account, txid.as_ref(), index, retry], |row| {
@@ -518,14 +547,12 @@ pub(super) fn check_pq_funding(
         })
         .optional()?;
     let Some((raw, mined)) = funding else {
-        return Err(invalid(
-            "PQ transparent payment input is no longer available",
-        ));
+        return Err(PqTransparentWalletError::InputUnavailable.into());
     };
-    if !coins::eligible_at(&coins::read_funding(&raw, txid.as_ref())?, mined, target) {
-        return Err(invalid(
-            "PQ transparent payment input is not mature and confirmed",
-        ));
+    // Selection applied the confirmations policy. Here the coin only has to still be mined
+    // and mature.
+    if !coins::eligible_at(&coins::read_funding(&raw, txid.as_ref())?, mined, target, 0) {
+        return Err(PqTransparentWalletError::InputImmature.into());
     }
     Ok(())
 }
