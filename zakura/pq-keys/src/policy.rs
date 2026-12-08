@@ -9,8 +9,9 @@ pub const PQ_PUBLIC_KEY_BYTES: usize = zpq_blake2_160::PUBLIC_KEY_BYTES;
 /// Bytes in one PQ signature, without any sighash-type byte.
 pub const PQ_SIGNATURE_BYTES: usize = zpq_blake2_160::SIGNATURE_BYTES;
 
-/// Number of public keys watched ahead of the last settled payment for this key policy.
-pub const PQ_KEY_WINDOW: u32 = 10;
+/// Number of key indices watched past the last settled payment: ZIP 333's external window
+/// under its initial restrictions, W = 1.
+pub const PQ_KEY_WINDOW: u32 = 1;
 
 /// The scope of a key: the hardened level of the derivation path between the account and
 /// the key index.

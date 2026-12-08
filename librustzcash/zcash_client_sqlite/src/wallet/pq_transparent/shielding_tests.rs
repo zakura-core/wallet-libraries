@@ -151,8 +151,7 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
     let keys = signer
         .keygen_public(zip32::AccountId::ZERO, policy, index(0)..index(10))
         .unwrap();
-    db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
-        .unwrap();
+    super::tests::provision_through(&mut db, account, &mut signer, 10);
     let lock = |n: usize| {
         *PqTransparentReceiver::from_provisioned_key(&network, &keys[n], 12.into())
             .unwrap()
@@ -405,8 +404,7 @@ fn shielding_looks_past_a_local_peak_in_rounded_fees() {
     db.update_chain_tip(12.into()).unwrap();
     let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
     let index = |n| PqKeyIndex::new(n).unwrap();
-    db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
-        .unwrap();
+    super::tests::provision_through(&mut db, account, &mut signer, 10);
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
     for (key, value) in [1_000_000, 260_500, 260_500, 260_500]
         .into_iter()

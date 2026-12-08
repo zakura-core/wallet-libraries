@@ -1,7 +1,7 @@
 //! Seed-to-key-material derivation. See [`derive_pq_key_material`].
 
 use secrecy::{ExposeSecret, SecretVec};
-use zcash_protocol::consensus::NetworkConstants;
+use zcash_protocol::consensus::{NetworkConstants, NetworkType};
 use zeroize::{Zeroize, Zeroizing};
 use zip32::registered::DerivationError as Zip32Error;
 use zip32_kdf::{
@@ -46,12 +46,18 @@ impl core::fmt::Debug for PqKeyMaterial {
 pub enum DerivationError {
     /// ZIP 32 rejected an input; for a seed, it must hold 32 to 252 bytes.
     Zip32(Zip32Error),
+    /// ZIP 333 forbids Mainnet keys while its context string is provisional.
+    ProvisionalMainnet,
 }
 
 impl core::fmt::Display for DerivationError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Zip32(e) => write!(f, "ZIP 32 registered derivation failed: {e}"),
+            Self::ProvisionalMainnet => write!(
+                f,
+                "no Mainnet PQ key is derived while the ZIP 333 context string is provisional"
+            ),
         }
     }
 }
@@ -104,6 +110,9 @@ pub fn derive_pq_key_material(
     seed: &SecretVec<u8>,
     origin: &PqKeyOrigin,
 ) -> Result<PqKeyMaterial, DerivationError> {
+    if origin.network == NetworkType::Main {
+        return Err(DerivationError::ProvisionalMainnet);
+    }
     derive_at(
         seed.expose_secret(),
         origin.network.coin_type(),
@@ -156,7 +165,6 @@ fn derive_at(
 #[cfg(test)]
 pub(crate) mod tests {
 
-    use zcash_protocol::consensus::NetworkType;
     use zip32::AccountId;
 
     use super::*;
@@ -182,9 +190,18 @@ pub(crate) mod tests {
             .expose_secret()
     }
 
+    /// ZIP 333: while the context string is provisional, no Mainnet key is derived.
+    #[test]
+    fn refuses_mainnet_while_the_context_string_is_provisional() {
+        assert!(matches!(
+            derive_pq_key_material(&test_seed(7), &origin(NetworkType::Main, 0, 0)),
+            Err(DerivationError::ProvisionalMainnet)
+        ));
+    }
+
     #[test]
     fn deterministic() {
-        let o = origin(NetworkType::Main, 3, 9);
+        let o = origin(NetworkType::Test, 3, 9);
         assert_eq!(derive(&o), derive(&o));
     }
 
@@ -215,13 +232,23 @@ pub(crate) mod tests {
     }
 
     /// The network enters the derivation only through the coin type: Testnet and Regtest
-    /// share coin type 1 and so every key, while a Mainnet key is unrelated to both.
+    /// share coin type 1 and so every key, while the Mainnet subtree (coin type 133) is
+    /// unrelated to both.
     #[test]
     fn test_networks_share_keys_and_mainnet_differs() {
         for (account, index) in [(0, 0), (1, 4), (3, 9)] {
             let test = derive(&origin(NetworkType::Test, account, index));
             let regtest = derive(&origin(NetworkType::Regtest, account, index));
-            let main = derive(&origin(NetworkType::Main, account, index));
+            let main = *derive_at(
+                test_seed(7).expose_secret(),
+                133,
+                account,
+                0,
+                index,
+                &path_tag(&origin(NetworkType::Test, account, index)),
+            )
+            .unwrap()
+            .expose_secret();
             assert_eq!(test, regtest);
             for part in 0..3 {
                 let bytes = part * 20..(part + 1) * 20;
@@ -258,14 +285,14 @@ pub(crate) mod tests {
     #[test]
     fn debug_redacts_material() {
         let material =
-            derive_pq_key_material(&test_seed(1), &origin(NetworkType::Main, 0, 0)).unwrap();
+            derive_pq_key_material(&test_seed(1), &origin(NetworkType::Test, 0, 0)).unwrap();
         let shown = format!("{material:?}");
         assert_eq!(shown, "PqKeyMaterial(<redacted>)");
     }
 
     #[test]
     fn seed_changes_material() {
-        let o = origin(NetworkType::Main, 0, 0);
+        let o = origin(NetworkType::Test, 0, 0);
         let a = derive_pq_key_material(&test_seed(1), &o).unwrap();
         let b = derive_pq_key_material(&test_seed(2), &o).unwrap();
         assert_ne!(a.expose_secret(), b.expose_secret());
@@ -277,13 +304,9 @@ pub(crate) mod tests {
     fn each_origin_field_changes_material() {
         let base = origin(NetworkType::Test, 1, 4);
         let mut variants = vec![PqKeyOrigin {
-            network: NetworkType::Main,
-            ..base
-        }];
-        variants.push(PqKeyOrigin {
             account: AccountId::try_from(2).unwrap(),
             ..base
-        });
+        }];
         variants.push(PqKeyOrigin {
             index: PqKeyIndex::new(5).unwrap(),
             ..base
@@ -311,7 +334,7 @@ pub(crate) mod tests {
     /// through the tag: changing either tag byte changes both Bonsai inputs.
     #[test]
     fn scheme_and_mode_bytes_change_material() {
-        let base = origin(NetworkType::Main, 0, 0);
+        let base = origin(NetworkType::Test, 0, 0);
         let tag = path_tag(&base);
         assert_eq!(tag, [1, 0]);
         let high_volume = PqKeyOrigin {
@@ -324,7 +347,7 @@ pub(crate) mod tests {
         assert_eq!(path_tag(&high_volume), [1, 1]);
         let seed = test_seed(7);
         let at = |tag: &[u8]| {
-            *derive_at(seed.expose_secret(), 133, 0, 0, 0, tag)
+            *derive_at(seed.expose_secret(), 1, 0, 0, 0, tag)
                 .unwrap()
                 .expose_secret()
         };
@@ -347,7 +370,7 @@ pub(crate) mod tests {
 
     #[test]
     fn rejects_short_seed() {
-        let o = origin(NetworkType::Main, 0, 0);
+        let o = origin(NetworkType::Test, 0, 0);
         assert_eq!(
             derive_pq_key_material(&SecretVec::new(vec![0; 31]), &o).map(|_| ()),
             Err(DerivationError::Zip32(Zip32Error::SeedInvalid))

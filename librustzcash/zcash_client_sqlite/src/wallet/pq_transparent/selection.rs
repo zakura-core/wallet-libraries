@@ -1,23 +1,20 @@
 //! Select indexed wallet coins and reserve them for a payment. Change goes back to the receiver
 //! of a key the payment spends from, so selection never issues a key.
 //! Shielding moves every spendable PQ transparent coin into the account's Ironwood pool.
-use super::{active_target, change, checked_discovery, coins, proposals};
+use super::{active_target, checked_discovery, coins, proposals};
 use crate::{
     AccountUuid, WalletDb,
     error::{PqTransparentWalletError, SqliteClientError},
     wallet,
 };
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use std::borrow::BorrowMut;
 use uuid::Uuid;
 use zakura_pq_keys::PqKeyPolicy;
 use zcash_client_backend::{
     data_api::wallet::ConfirmationsPolicy,
-    pq_transparent::{
-        PqTransparentReceiver,
-        payment::{
-            self, Change, Destination, PaymentAmount, PaymentError, QuotedPayment, SelectedCoin,
-        },
+    pq_transparent::payment::{
+        self, Destination, PaymentAmount, PaymentError, QuotedPayment, SelectedCoin,
     },
     proto::service::BlockId,
 };
@@ -29,9 +26,9 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
     /// transparent coins, at the supplied indexed tip. Legacy coins chosen by the wallet's
     /// transparent selector may also contribute. Any change goes back to the receiver of the
     /// spent PQ transparent key with the lowest key index. A payment of legacy coins alone
-    /// uses an unpaid, unreserved receiver for change. For an exact payment to a PQ
-    /// transparent recipient, the wallet also tries adding a PQ transparent coin if
-    /// legacy funds fall short or no receiver is available for change.
+    /// pays no change, as ZIP 333 requires. For an exact payment to a PQ transparent
+    /// recipient, the wallet also tries adding a PQ transparent coin if legacy funds fall
+    /// short or need change.
     pub fn propose_pq_transparent_spend(
         &mut self,
         account: AccountUuid,
@@ -218,36 +215,20 @@ fn select_and_reserve<P: Parameters + Clone>(
     min_confirmations: u32,
     rule: &FeeRule,
 ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
-    let pool = checked_discovery(conn, id, params, target, indexed_tip)?;
+    checked_discovery(conn, id, params, target, indexed_tip)?;
     let coins = spendable_coins(conn, params, id, target, min_confirmations)?;
     // Change goes back to a key the selected PQ transparent coins spend from, chosen by
-    // `payment::propose`: the key pool is not read, so a full window never blocks change.
-    let quote = |inputs: &[SelectedCoin], change: Option<&Change>| {
-        payment::propose(params, target, inputs, recipient, amount, change, rule)
+    // `payment::propose`: the key pool is not read, so issuance never blocks change.
+    let quote = |inputs: &[SelectedCoin]| {
+        payment::propose(params, target, inputs, recipient, amount, None, rule)
     };
     // Quote the caller's legacy inputs first. A legacy-only payment to a legacy
     // recipient belongs to the ordinary selector unless a PQ transparent output is created.
-    // Prefer an available receiver over linking a PQ transparent coin to the legacy inputs.
+    // ZIP 333 lets change go to a PQ transparent receiver only if the payment spends a PQ
+    // transparent coin of the account, so legacy coins alone succeed only without change.
     let mut missing_receiver = false;
     let mut best = if !inputs.is_empty() && matches!(recipient, Destination::PqTransparent(_)) {
-        let origin = key_origin(conn, id)?;
-        let change = match change::current_receiver(conn, params, id, target, &pool)? {
-            Some(index) => Some(Change::PqTransparent {
-                receiver: PqTransparentReceiver::from_commitment(
-                    params.network_type(),
-                    zcash_address::unified::PqScheme::Bonsai,
-                    conn.query_row(
-                        "SELECT commitment FROM pq_transparent_keys
-                         WHERE account_id = ?1 AND key_index = ?2",
-                        params![id, index.index()],
-                        |row| row.get(0),
-                    )?,
-                ),
-                origin: origin(index.index()),
-            }),
-            None => None,
-        };
-        match quote(inputs, change.as_ref()) {
+        match quote(inputs) {
             Ok(proposal) => Some(proposal),
             Err(PaymentError::InsufficientFunds) => None,
             Err(PaymentError::ChangeUnavailable) => {
@@ -259,8 +240,7 @@ fn select_and_reserve<P: Parameters + Clone>(
     } else {
         None
     };
-    // Legacy coins that need change and have no receiver to take it can still add a PQ coin,
-    // whose key then takes the change.
+    // Legacy coins that need change can still add a PQ coin, whose key then takes it.
     // A spendable coin may cost more in fees than it contributes. Keep the legacy
     // quote error if no mixed payment succeeds.
     for coin in coins {
@@ -268,7 +248,7 @@ fn select_and_reserve<P: Parameters + Clone>(
             break;
         }
         inputs.push(coin);
-        match quote(inputs, None) {
+        match quote(inputs) {
             Ok(next) => {
                 if best
                     .as_ref()

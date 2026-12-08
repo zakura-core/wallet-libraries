@@ -894,8 +894,9 @@ mod tests {
         let conn = &db.conn;
         conn.execute(
             "INSERT INTO pq_transparent_key_pools (account_id, network, scheme, profile,
-                 derivation_version, window_size, provisioned_end)
-             VALUES (?1, 2, 1, 0, 1, 10, 2)",
+                 derivation_version, window_size, provisioned_end, highest_used,
+                 highest_settled, issued_end)
+             VALUES (?1, 2, 1, 0, 1, 1, 2, 0, 0, 1)",
             [id],
         )
         .unwrap();
@@ -1093,11 +1094,9 @@ mod tests {
             .create_account("Kept", &other_seed, &birthday, None)
             .unwrap();
         db.update_chain_tip(12.into()).unwrap();
-        let keys = PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap();
         for (account, seed) in [(deleted, &seed), (kept, &other_seed)] {
             let mut signer = SeedPqSigner::new(seed, &network, 12.into()).unwrap();
-            db.provision_pq_transparent_keys(account, &mut signer, keys.clone())
-                .unwrap();
+            super::super::tests::provision_through(&mut db, account, &mut signer, 1);
         }
         assert!(matches!(
             db.issue_pq_transparent_address(deleted).unwrap(),
@@ -1187,11 +1186,9 @@ mod tests {
             .create_account("Kept", &other_seed, &birthday, None)
             .unwrap();
         db.update_chain_tip(12.into()).unwrap();
-        let keys = PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap();
         for (account, seed) in [(deleted, &seed), (kept, &other_seed)] {
             let mut signer = SeedPqSigner::new(seed, &network, 12.into()).unwrap();
-            db.provision_pq_transparent_keys(account, &mut signer, keys.clone())
-                .unwrap();
+            super::super::tests::provision_through(&mut db, account, &mut signer, 10);
         }
         let deleted_id = wallet::get_account_ref(&db.conn, deleted).unwrap().0;
         let kept_id = wallet::get_account_ref(&db.conn, kept).unwrap().0;
@@ -1280,8 +1277,7 @@ mod tests {
         .unwrap();
         let (again, _) = db.create_account("Again", &seed, &birthday, None).unwrap();
         let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
-        db.provision_pq_transparent_keys(again, &mut signer, keys)
-            .unwrap();
+        super::super::tests::provision_through(&mut db, again, &mut signer, 10);
         assert!(db.has_pq_transparent_keys(again).unwrap());
     }
 
@@ -1302,12 +1298,7 @@ mod tests {
             .unwrap();
         db.update_chain_tip(12.into()).unwrap();
         let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
-        db.provision_pq_transparent_keys(
-            account,
-            &mut signer,
-            PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap(),
-        )
-        .unwrap();
+        super::super::tests::provision_through(&mut db, account, &mut signer, 10);
         let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
         let conn = &db.conn;
         index_payment(conn, id, 0, 2_000_000, 12.into(), false);
@@ -1425,12 +1416,7 @@ mod tests {
             .unwrap();
         db.update_chain_tip(12.into()).unwrap();
         let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
-        db.provision_pq_transparent_keys(
-            account,
-            &mut signer,
-            PqKeyIndex::ZERO..PqKeyIndex::new(10).unwrap(),
-        )
-        .unwrap();
+        super::super::tests::provision_through(&mut db, account, &mut signer, 10);
         let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
         (file, db, account, id)
     }
