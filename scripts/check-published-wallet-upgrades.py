@@ -231,7 +231,8 @@ def verify_scoped_keys(conn, previous):
         {
             **{name: pool[name] for name in PQ_IDENTITY},
             "initial_scan_required": 1,
-            "scan_generation": pool["scan_generation"] + 1,
+            # The key-path reset and the Bonsai pruning-size reset each restart discovery.
+            "scan_generation": pool["scan_generation"] + 2,
             "target_height": None,
             "target_hash": None,
         }
