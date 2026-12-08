@@ -218,7 +218,7 @@ fn select_and_reserve<P: Parameters + Clone>(
     checked_discovery(conn, id, params, target, indexed_tip)?;
     let coins = spendable_coins(conn, params, id, target, min_confirmations)?;
     // Change goes back to a key the selected PQ transparent coins spend from, chosen by
-    // `payment::propose`: the key pool is not read, so issuance never blocks change.
+    // `payment::propose`: issuance never blocks change.
     let quote = |inputs: &[SelectedCoin]| {
         payment::propose(params, target, inputs, recipient, amount, None, rule)
     };

@@ -254,7 +254,7 @@ async fn wallet_and_index(
         .unwrap();
     db.update_chain_tip(TIP.into()).unwrap();
     let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
-    let window = PqKeyIndex::ZERO..PqPoolState::new().discovery_end();
+    let window = PqKeyIndex::ZERO..external_discovery_end([]);
     db.provision_pq_transparent_keys(account, &mut signer, window.clone())
         .unwrap();
 

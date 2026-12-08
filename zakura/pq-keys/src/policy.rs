@@ -16,22 +16,22 @@ pub const PQ_KEY_WINDOW: u32 = 1;
 /// The scope of a key: the hardened level of the derivation path between the account and
 /// the key index.
 ///
-/// Only the external scope is defined. Its keys are the ones whose receivers the wallet
-/// gives out, and the wallet's own change is paid to them too. The level is in the path so
-/// that a later scope, such as one for change, gets keys of its own without changing any
-/// external key.
+/// ZIP 333 defines both paths. Only external keys are enabled at launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PqKeyScope {
     /// Keys whose receivers the wallet gives out.
     External,
+    /// Reserved for future change keys. Disabled under the initial restrictions.
+    Internal,
 }
 
 impl PqKeyScope {
     /// The number that the key derivation uses as the hardened scope level, and that a
-    /// signing request carries: 0 for external.
+    /// signing request carries: 0 for external, 1 for internal.
     pub const fn code(self) -> u8 {
         match self {
             Self::External => 0,
+            Self::Internal => 1,
         }
     }
 
@@ -199,7 +199,7 @@ pub struct PqKeyOrigin {
     pub account: AccountId,
     /// The account's key policy.
     pub policy: PqKeyPolicy,
-    /// The key's scope. Only the external scope is defined.
+    /// The key's scope. Only external keys may be derived.
     pub scope: PqKeyScope,
     /// The key's index in the sequence of its account and scope.
     pub index: PqKeyIndex,
@@ -235,6 +235,7 @@ mod tests {
     #[test]
     fn only_the_external_scope_is_accepted() {
         assert_eq!(PqKeyScope::External.code(), 0);
+        assert_eq!(PqKeyScope::Internal.code(), 1);
         assert_eq!(PqKeyScope::from_code(0), Some(PqKeyScope::External));
         for code in 1..=u8::MAX {
             assert_eq!(PqKeyScope::from_code(code), None);

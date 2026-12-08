@@ -9,9 +9,8 @@
 //! from its seed, and must complete discovery before it issues an address, as a restored
 //! account does.
 //!
-//! The same reset moves every key pool to ZIP 333's external window of one key (W = 1, under
-//! its initial restrictions). No key survives the reset, so no account loses a key it
-//! watched. A CHECK constraint cannot change in place, so the key pool table is rebuilt.
+//! Keep the account identity and scan generation. Scoped keys now carry their own
+//! issuance and settlement facts, so discovery can reconstruct the ZIP 333 window.
 //!
 //! Discard obsolete signing requests. A signed payment can still be mined, so its
 //! reservations and note locks must survive until ordinary expiry cleanup releases them.
@@ -99,40 +98,6 @@ fn retire_pq_receivers(conn: &Connection) -> Result<(), WalletMigrationError> {
     Ok(())
 }
 
-/// Rebuilds `pq_transparent_key_pools` with `window_size = 1`, keeping every row. Run after
-/// the reset, so every pool is back at its start and no stored key refers to it.
-fn rebuild_key_pools_with_one_key_window(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "PRAGMA legacy_alter_table = ON;
-        CREATE TABLE pq_transparent_key_pools_new (
-    account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-    network INTEGER NOT NULL CHECK(network IN (0, 1, 2)),
-    scheme INTEGER NOT NULL CHECK(scheme = 1),
-    profile INTEGER NOT NULL CHECK(profile = 0),
-    derivation_version INTEGER NOT NULL CHECK(derivation_version = 1),
-    window_size INTEGER NOT NULL CHECK(window_size BETWEEN 1 AND 2147483647),
-    initial_scan_required INTEGER NOT NULL DEFAULT 1 CHECK(initial_scan_required IN (0, 1)),
-    scan_generation INTEGER NOT NULL DEFAULT 0,
-    target_height INTEGER,
-    target_hash BLOB CHECK(length(target_hash) = 32),
-    highest_used INTEGER CHECK(highest_used BETWEEN 0 AND 2147483646),
-    highest_settled INTEGER CHECK(highest_settled BETWEEN 0 AND 2147483646),
-    issued_end INTEGER NOT NULL DEFAULT 0 CHECK(issued_end BETWEEN 0 AND 2147483647),
-    provisioned_end INTEGER NOT NULL DEFAULT 0 CHECK(provisioned_end BETWEEN 0 AND 2147483647),
-    CHECK (highest_settled IS NULL OR (highest_used IS NOT NULL AND highest_settled <= highest_used)),
-    CHECK (issued_end <= provisioned_end)
-);
-        INSERT INTO pq_transparent_key_pools_new
-        SELECT account_id, network, scheme, profile, derivation_version, 1,
-               initial_scan_required, scan_generation, target_height, target_hash,
-               highest_used, highest_settled, issued_end, provisioned_end
-        FROM pq_transparent_key_pools;
-        DROP TABLE pq_transparent_key_pools;
-        ALTER TABLE pq_transparent_key_pools_new RENAME TO pq_transparent_key_pools;
-        PRAGMA legacy_alter_table = OFF;",
-    )
-}
-
 impl RusqliteMigration for Migration {
     type Error = WalletMigrationError;
 
@@ -146,16 +111,64 @@ impl RusqliteMigration for Migration {
              WHERE proposal_id IN (SELECT id FROM pq_transparent_proposals WHERE signed_tx IS NULL);
             DELETE FROM pq_transparent_proposals WHERE signed_tx IS NULL;
             UPDATE pq_transparent_proposals SET envelope = X'';
-            DELETE FROM pq_transparent_receipts;
+            DROP TABLE pq_transparent_receipts;
             DELETE FROM pq_transparent_transactions;
-            DELETE FROM pq_transparent_keys;
-            UPDATE pq_transparent_key_pools SET
-                initial_scan_required = 1, scan_generation = scan_generation + 1,
-                target_height = NULL, target_hash = NULL,
-                highest_used = NULL, highest_settled = NULL,
-                issued_end = 0, provisioned_end = 0;",
+            DROP TABLE pq_transparent_keys;",
         )?;
-        rebuild_key_pools_with_one_key_window(conn)?;
+        conn.execute_batch(
+            "CREATE TABLE pq_transparent_accounts (
+    account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    network INTEGER NOT NULL CHECK(network IN (0, 1, 2)),
+    scheme INTEGER NOT NULL,
+    profile INTEGER NOT NULL,
+    derivation_version INTEGER NOT NULL,
+    initial_scan_required INTEGER NOT NULL DEFAULT 1 CHECK(initial_scan_required IN (0, 1)),
+    scan_generation INTEGER NOT NULL DEFAULT 0,
+    target_height INTEGER,
+    target_hash BLOB CHECK(length(target_hash) = 32),
+    CHECK ((target_height IS NULL) = (target_hash IS NULL))
+)",
+        )?;
+        conn.execute_batch(
+            "INSERT INTO pq_transparent_accounts
+             (account_id, network, scheme, profile, derivation_version, scan_generation)
+             SELECT account_id, network, scheme, profile, derivation_version, scan_generation + 1
+             FROM pq_transparent_key_pools;
+             DROP TABLE pq_transparent_key_pools;",
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE pq_transparent_keys (
+    account_id INTEGER NOT NULL REFERENCES pq_transparent_accounts(account_id) ON DELETE CASCADE,
+    scope INTEGER NOT NULL CHECK(scope IN (0, 1)),
+    key_index INTEGER NOT NULL CHECK(key_index BETWEEN 0 AND 2147483646),
+    public_key BLOB NOT NULL CHECK(length(public_key) = 40),
+    commitment BLOB NOT NULL UNIQUE CHECK(length(commitment) = 32),
+    issued INTEGER NOT NULL DEFAULT 0 CHECK(issued IN (0, 1)),
+    settled INTEGER NOT NULL DEFAULT 0 CHECK(settled IN (0, 1)),
+    scanned_start INTEGER CHECK(scanned_start >= 0),
+    scanned_height INTEGER CHECK(scanned_height >= 0),
+    scanned_hash BLOB CHECK(length(scanned_hash) = 32),
+    CHECK ((scanned_start IS NULL) = (scanned_height IS NULL)),
+    CHECK ((scanned_height IS NULL) = (scanned_hash IS NULL)),
+    PRIMARY KEY (account_id, scope, key_index),
+    CHECK (settled <= issued)
+)",
+        )?;
+        conn.execute_batch(r#"CREATE TABLE pq_transparent_receipts (
+    txid BLOB NOT NULL CHECK(length(txid) = 32) REFERENCES pq_transparent_transactions(txid),
+    output_index INTEGER NOT NULL CHECK(output_index BETWEEN 0 AND 4294967295),
+    account_id INTEGER NOT NULL,
+    scope INTEGER NOT NULL,
+    key_index INTEGER NOT NULL,
+    value_zat INTEGER NOT NULL CHECK(value_zat >= 0),
+    spent_by BLOB CHECK(length(spent_by) = 32),
+    PRIMARY KEY(txid, output_index),
+    FOREIGN KEY(account_id, scope, key_index) REFERENCES pq_transparent_keys(account_id, scope, key_index) ON DELETE CASCADE
+)"#)?;
+        conn.execute_batch(
+            "CREATE INDEX idx_pq_transparent_receipts_account_key
+    ON pq_transparent_receipts (account_id, scope, key_index, spent_by)",
+        )?;
         Ok(())
     }
 
@@ -228,44 +241,6 @@ mod tests {
     }
 
     #[test]
-    fn reset_sets_the_initial_window_and_allows_future_window_sizes() {
-        let (file, conn) = wallet_with_keys_from_the_old_path();
-        drop(conn);
-        let mut db =
-            WalletDb::for_path(file.path(), Network::TestNetwork, test_clock(), test_rng())
-                .unwrap();
-        WalletMigrator::new()
-            .ignore_seed_relevance()
-            .init_or_migrate_to(&mut db, &[MIGRATION_ID])
-            .unwrap();
-        let conn = Connection::open(file.path()).unwrap();
-        let window: u32 = conn
-            .query_row(
-                "SELECT window_size FROM pq_transparent_key_pools",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(window, 1);
-
-        let update = |size: i64| {
-            conn.execute(
-                "UPDATE pq_transparent_key_pools SET window_size = ?1",
-                [size],
-            )
-        };
-        for size in [10, 2_147_483_647] {
-            assert_eq!(update(size).unwrap(), 1);
-        }
-        for size in [0, 2_147_483_648] {
-            assert_eq!(
-                update(size).unwrap_err().sqlite_error_code(),
-                Some(rusqlite::ErrorCode::ConstraintViolation)
-            );
-        }
-    }
-
-    #[test]
     fn old_keys_coins_and_unsigned_payments_are_deleted() {
         let (file, conn) = wallet_with_keys_from_the_old_path();
         drop(conn);
@@ -289,42 +264,38 @@ mod tests {
         // The account keeps its pool on the same network, with nothing issued or stored, and
         // must complete discovery before it issues an address. A scan that was under way
         // when the wallet closed no longer counts.
-        #[allow(clippy::type_complexity)]
-        let pools: Vec<(
-            i64,
-            u8,
-            bool,
-            i64,
-            Option<u32>,
-            Option<u32>,
-            Option<u32>,
-            u32,
-            u32,
-        )> = conn
-            .prepare(
-                "SELECT account_id, network, initial_scan_required, scan_generation,
-                        target_height, highest_used, highest_settled, issued_end,
-                        provisioned_end
-                 FROM pq_transparent_key_pools",
-            )
-            .unwrap()
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                ))
-            })
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(pools, vec![(1, 1, true, 4, None, None, None, 0, 0)]);
+        assert_eq!(count(&conn, "pq_transparent_accounts"), 1);
+        let reset: bool = conn.query_row(
+            "SELECT account_id=1 AND network=1 AND scheme=1 AND profile=0 AND derivation_version=1
+                AND initial_scan_required=1 AND scan_generation=4
+                AND target_height IS NULL AND target_hash IS NULL
+             FROM pq_transparent_accounts", [], |row| row.get(0)).unwrap();
+        assert!(reset);
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+            INSERT INTO pq_transparent_keys(account_id,scope,key_index,public_key,commitment)
+            VALUES (1,0,0,zeroblob(40),zeroblob(32));",
+        )
+        .unwrap();
+        assert!(
+            conn.execute("UPDATE pq_transparent_keys SET settled=1", [])
+                .is_err()
+        );
+        conn.execute(
+            "INSERT INTO pq_transparent_transactions VALUES (zeroblob(32),5,X'00')",
+            [],
+        )
+        .unwrap();
+        let insert = |scope: u8| {
+            conn.execute(
+            "INSERT INTO pq_transparent_receipts(txid,output_index,account_id,scope,key_index,value_zat)
+             VALUES (zeroblob(32),0,1,?1,0,1000)", [scope])
+        };
+        assert_eq!(
+            insert(1).unwrap_err().sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+        assert_eq!(insert(0).unwrap(), 1);
     }
 
     #[test]

@@ -48,12 +48,15 @@ pub enum DerivationError {
     Zip32(Zip32Error),
     /// ZIP 333 forbids Mainnet keys while its context string is provisional.
     ProvisionalMainnet,
+    /// Internal derivation is disabled under ZIP 333.
+    InternalScope,
 }
 
 impl core::fmt::Display for DerivationError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Zip32(e) => write!(f, "ZIP 32 registered derivation failed: {e}"),
+            Self::InternalScope => f.write_str("ZIP 333 permits only external keys at launch"),
             Self::ProvisionalMainnet => write!(
                 f,
                 "no Mainnet PQ key is derived while the ZIP 333 context string is provisional"
@@ -85,7 +88,7 @@ impl std::error::Error for DerivationError {}
 /// - `m_ctx` is the master key for [`PROVISIONAL_CONTEXT_STRING`].
 /// - `zip_number` is [`PROVISIONAL_ZIP_NUMBER`], currently proposed as 333.
 /// - `coin_type` is the SLIP 44 coin type of the network (133 on Mainnet, 1 otherwise).
-/// - `scope` is 0, the external scope, the only one defined
+/// - `scope` is 0, the external scope, the only one enabled
 ///   ([`PqKeyScope`](crate::PqKeyScope)). The level is hardened and sits in the path so that
 ///   a later scope gets keys unrelated to these without changing any of them.
 /// - The tag on the last element is two bytes: the scheme number and the profile's mode
@@ -110,6 +113,9 @@ pub fn derive_pq_key_material(
     seed: &SecretVec<u8>,
     origin: &PqKeyOrigin,
 ) -> Result<PqKeyMaterial, DerivationError> {
+    if origin.scope != crate::PqKeyScope::External {
+        return Err(DerivationError::InternalScope);
+    }
     if origin.network == NetworkType::Main {
         return Err(DerivationError::ProvisionalMainnet);
     }
@@ -196,6 +202,16 @@ pub(crate) mod tests {
         assert!(matches!(
             derive_pq_key_material(&test_seed(7), &origin(NetworkType::Main, 0, 0)),
             Err(DerivationError::ProvisionalMainnet)
+        ));
+    }
+
+    #[test]
+    fn internal_derivation_is_disabled() {
+        let mut key = origin(NetworkType::Test, 0, 0);
+        key.scope = PqKeyScope::Internal;
+        assert!(matches!(
+            derive_pq_key_material(&test_seed(7), &key),
+            Err(DerivationError::InternalScope)
         ));
     }
 

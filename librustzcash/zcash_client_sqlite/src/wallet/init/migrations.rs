@@ -695,23 +695,15 @@ pub const V_ZAKURA_0_2_0_ALPHA_1: &[Uuid] = &[pq_transparent_keys::MIGRATION_ID]
 /// The migration that creates the transparent ledger schema.
 pub(crate) const TRANSPARENT_LEDGER_SCHEMA_ID: Uuid = transparent_ledger_schema::MIGRATION_ID;
 
-/// Whether the PQ transparent key pool and key tables exist in the shape current code reads.
-///
-/// Earlier builds recorded the migration that creates them while creating other tables, so the
-/// migration record alone does not show they exist. Until the repair migration has run, only
-/// the exact published tables count.
+/// Current scoped keys are available only after the key-path reset.
 pub(crate) fn has_pq_transparent_keys_schema(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<bool> {
-    use pq_transparent_schema_repair::{KEY_POOLS, KEYS, stored_as_published};
-    Ok(
-        is_applied(conn, pq_transparent_schema_repair::MIGRATION_ID)?
-            || stored_as_published(conn, &[KEY_POOLS, KEYS])?,
-    )
+    is_applied(conn, pq_transparent_key_path_reset::MIGRATION_ID)
 }
 
 /// Whether the saved payment and durable transparent reservation tables exist in the shape
-/// current code reads, under the same rule as [`has_pq_transparent_keys_schema`].
+/// current code reads, including the exact published schema before repair.
 pub(crate) fn has_transparent_reservations_schema(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<bool> {

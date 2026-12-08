@@ -57,6 +57,7 @@
       "name": "sqlite-schema",
       "paths": [
         "librustzcash/zcash_client_sqlite/src/wallet/db.rs",
+        "librustzcash/zcash_client_sqlite/src/wallet/init.rs",
         "librustzcash/zcash_client_sqlite/src/wallet/init/**"
       ],
       "argv": [

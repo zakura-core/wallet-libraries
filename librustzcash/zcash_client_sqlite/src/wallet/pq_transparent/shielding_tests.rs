@@ -180,8 +180,8 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
             .unwrap();
             conn.execute(
                 "INSERT INTO pq_transparent_receipts
-                    (txid,output_index,account_id,key_index,value_zat)
-                 VALUES (?1,?2,?3,?4,?5)",
+                    (txid,output_index,account_id,scope,key_index,value_zat)
+                 VALUES (?1,?2,?3,0,?4,?5)",
                 params![tx.txid().as_ref(), n + 1, account_id, index, value],
             )
             .unwrap();

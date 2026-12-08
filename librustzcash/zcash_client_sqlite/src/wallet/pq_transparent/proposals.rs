@@ -539,7 +539,7 @@ pub(super) fn check_pq_funding(
 ) -> Result<(), SqliteClientError> {
     let mut query = conn.prepare_cached("SELECT t.raw, t.mined_height FROM pq_transparent_receipts r
         JOIN pq_transparent_transactions t ON t.txid=r.txid
-        WHERE r.account_id=?1 AND r.txid=?2 AND r.output_index=?3 AND (r.spent_by IS NULL OR r.spent_by=?4)")?;
+        WHERE r.account_id=?1 AND r.scope=0 AND r.txid=?2 AND r.output_index=?3 AND (r.spent_by IS NULL OR r.spent_by=?4)")?;
     let retry = retry.map(|txid| *txid.as_ref());
     let funding: Option<(Vec<u8>, u32)> = query
         .query_row(params![account, txid.as_ref(), index, retry], |row| {

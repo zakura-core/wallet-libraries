@@ -189,6 +189,9 @@ pub(crate) fn check_sign_requests(
     }
     for request in requests {
         let origin = &request.origin;
+        if origin.scope != PqKeyScope::External {
+            return Err(PqSignerError::Derivation(DerivationError::InternalScope));
+        }
         if origin.network != capabilities.network {
             return Err(PqSignerError::NetworkMismatch {
                 signer: capabilities.network,
@@ -478,6 +481,12 @@ mod tests {
             message: vec![1],
             ctx: vec![],
         };
+        let mut internal = good.clone();
+        internal.origin.scope = PqKeyScope::Internal;
+        assert_eq!(
+            signer.sign(&[good.clone(), internal]),
+            Err(PqSignerError::Derivation(DerivationError::InternalScope))
+        );
         let wrong_network = PqSignRequest {
             origin: origin(NetworkType::Regtest, 0, 0),
             ..good.clone()

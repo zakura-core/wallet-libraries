@@ -6,8 +6,7 @@
 //!   wallet seed. **PROVISIONAL:** its path, context string and ZIP number are undecided.
 //! - [`PqSigner`] is the interface software and hardware signers implement, shaped like the
 //!   FIPS 205 `keygen`/`sign` functions. [`SeedPqSigner`] is the software signer.
-//! - [`PqPoolState`] decides how far recovery watches, with ZIP 333's window W = 1, and
-//!   issues only key index 0.
+//! - [`external_discovery_end`] computes the ZIP 333 watch range from settled payments.
 //!
 //! Common defines the receiver encoding, commitments, scripts, transaction builder and fees.
 //!
@@ -19,8 +18,8 @@
 
 mod bonsai;
 mod derivation;
+mod discovery;
 mod policy;
-mod pool;
 mod signer;
 
 #[cfg(any(test, feature = "test-dependencies"))]
@@ -30,11 +29,11 @@ pub use derivation::{
     DerivationError, PQ_KEY_MATERIAL_BYTES, PROVISIONAL_CONTEXT_STRING, PROVISIONAL_ZIP_NUMBER,
     PqKeyMaterial, derive_pq_key_material,
 };
+pub use discovery::external_discovery_end;
 pub use policy::{
     InvalidPqKeyIndex, PQ_KEY_WINDOW, PQ_PUBLIC_KEY_BYTES, PQ_SIGNATURE_BYTES, PqKeyIndex,
     PqKeyOrigin, PqKeyPolicy, PqKeyScope, PqProfile, PqPublicKeyRecord, PqScheme,
 };
-pub use pool::{PqIssue, PqPoolError, PqPoolState};
 pub use signer::{
     PqProvisioningSigner, PqSignRequest, PqSignature, PqSigner, PqSignerCapabilities,
     PqSignerError, SeedPqSigner,
@@ -83,42 +82,19 @@ mod tests {
 
         let mut signer =
             SeedPqSigner::new(&seed, &crate::tests::Scheduled(network), 10.into()).unwrap();
-        let mut original = PqPoolState::new();
-        let mut original_keys = vec![];
-        let mut provision = |pool: &mut PqPoolState, keys: &mut Vec<PqPublicKeyRecord>| {
-            while let Some(range) = pool.replenish_request() {
-                keys.extend(
-                    signer
-                        .keygen_public(account, policy, range.clone())
-                        .unwrap(),
-                );
-                pool.record_provisioned(range).unwrap();
-            }
-        };
-        provision(&mut original, &mut original_keys);
-        assert_eq!(original.issue(), PqIssue::Fresh(PqKeyIndex::ZERO));
-        original.record_settled(PqKeyIndex::ZERO);
-        provision(&mut original, &mut original_keys);
-        // Another copy of the seed issued index 1, and a payment to it settled.
-        let paid = original_keys[1].public_key;
-        original.record_settled(PqKeyIndex::new(1).unwrap());
-        provision(&mut original, &mut original_keys);
-
-        // Restore: discovery matches each paid key against the watched public keys, and
-        // watches one more index after each settled payment it finds.
-        let mut restored = PqPoolState::new();
+        let original_keys = signer
+            .keygen_public(
+                account,
+                policy,
+                PqKeyIndex::ZERO..PqKeyIndex::new(3).unwrap(),
+            )
+            .unwrap();
         let mut restored_keys = vec![];
-        provision(&mut restored, &mut restored_keys);
-        restored.record_settled(restored_keys[0].origin.index);
-        provision(&mut restored, &mut restored_keys);
-        let found = restored_keys
-            .iter()
-            .find(|r| r.public_key == paid)
-            .expect("payment inside the window");
-        restored.record_settled(found.origin.index);
-        provision(&mut restored, &mut restored_keys);
-
-        assert_eq!(restored, original);
+        for settled in 0..=2 {
+            let start = PqKeyIndex::new(settled).unwrap();
+            let end = external_discovery_end((0..settled).map(|_| true));
+            restored_keys.extend(signer.keygen_public(account, policy, start..end).unwrap());
+        }
         assert_eq!(restored_keys, original_keys);
         assert_eq!(restored_keys.len(), 3);
     }
