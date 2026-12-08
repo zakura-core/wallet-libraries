@@ -6,8 +6,8 @@
 //!   wallet seed. **PROVISIONAL:** its path, context string and ZIP number are undecided.
 //! - [`PqSigner`] is the interface software and hardware signers implement, shaped like the
 //!   FIPS 205 `keygen`/`sign` functions. [`SeedPqSigner`] is the software signer.
-//! - [`PqPoolState`] decides which key index to issue and how far recovery watches, with one
-//!   window W for both.
+//! - [`PqPoolState`] decides how far recovery watches, with ZIP 333's window W = 1, and
+//!   issues only key index 0.
 //!
 //! Common defines the receiver encoding, commitments, scripts, transaction builder and fees.
 //!
@@ -71,8 +71,9 @@ mod tests {
         }
     }
 
-    /// End to end with the real signer: the original wallet issues 0–3 and receives at 3;
-    /// a wallet restored from the seed alone finds 3 and derives the same next keys.
+    /// End to end with the real signer: the original wallet issues index 0 and is paid
+    /// there, then another copy of the seed is paid at index 1. A wallet restored from the
+    /// seed alone finds both and derives the same keys.
     #[test]
     fn restore_finds_payment_beyond_first_issued_index() {
         let policy = PqKeyPolicy::first_slice();
@@ -95,20 +96,20 @@ mod tests {
             }
         };
         provision(&mut original, &mut original_keys);
-        for n in 0..4 {
-            assert_eq!(
-                original.issue(|_| false),
-                Ok(PqIssue::Fresh(PqKeyIndex::new(n).unwrap()))
-            );
-        }
-        let paid = original_keys[3].public_key;
-        original.record_settled(PqKeyIndex::new(3).unwrap());
+        assert_eq!(original.issue(), PqIssue::Fresh(PqKeyIndex::ZERO));
+        original.record_settled(PqKeyIndex::ZERO);
+        provision(&mut original, &mut original_keys);
+        // Another copy of the seed issued index 1, and a payment to it settled.
+        let paid = original_keys[1].public_key;
+        original.record_settled(PqKeyIndex::new(1).unwrap());
         provision(&mut original, &mut original_keys);
 
-        // Restore: discovery matches the paid key against the watched public keys. The
-        // payment settled before the restore, as every payment that moved the window did.
+        // Restore: discovery matches each paid key against the watched public keys, and
+        // watches one more index after each settled payment it finds.
         let mut restored = PqPoolState::new();
         let mut restored_keys = vec![];
+        provision(&mut restored, &mut restored_keys);
+        restored.record_settled(restored_keys[0].origin.index);
         provision(&mut restored, &mut restored_keys);
         let found = restored_keys
             .iter()
@@ -119,6 +120,6 @@ mod tests {
 
         assert_eq!(restored, original);
         assert_eq!(restored_keys, original_keys);
-        assert_eq!(restored_keys.len(), 14);
+        assert_eq!(restored_keys.len(), 3);
     }
 }

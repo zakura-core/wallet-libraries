@@ -19,8 +19,8 @@ and this library adheres to Rust's notion of
   transparent coins back to the receiver of the spent key with the lowest key index, with
   that key's origin, and refuses a caller-supplied change for such a payment with
   `PaymentError::PqTransparentChangeRequired`. `pq_transparent::payment::spent_key_change`
-  names that receiver. `payment::Change::PqTransparent` is accepted only for a payment
-  that spends no PQ transparent coin, and its output carries the given key origin.
+  names that receiver. A payment that spends no PQ transparent coin takes no PQ
+  transparent change.
   For legacy inputs paying a PQ transparent receiver, the builder checks that the
   payment can afford the change output before reporting missing change information.
 

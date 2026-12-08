@@ -96,7 +96,7 @@ pub(super) fn load_spendable_coins<P: Parameters>(
         let window: u32 = row.get(7)?;
         if window != PQ_KEY_WINDOW {
             return Err(invalid(
-                "stored PQ transparent window does not match the ten-key policy",
+                "stored PQ transparent window does not match the active key policy",
             ));
         }
         let mined: u32 = row.get(8)?;

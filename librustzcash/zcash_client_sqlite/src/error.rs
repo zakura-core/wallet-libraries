@@ -327,6 +327,9 @@ pub enum SqliteClientError {
 pub enum PqTransparentWalletError {
     /// NU8 is not active at the wallet's target height or the requested height.
     Inactive,
+    /// PQ transparent keys are not used on Mainnet while ZIP 333's context string is
+    /// provisional.
+    ProvisionalMainnet,
     /// Discovery has not checked every key of the account at the wallet's tip. Run
     /// discovery, then retry.
     DiscoveryIncomplete,
@@ -334,11 +337,10 @@ pub enum PqTransparentWalletError {
     ChainChanged,
     /// The account's spendable coins or Ironwood notes do not cover the payment and its fee.
     InsufficientFunds,
-    /// The payment needs change and spends only legacy coins, no receiver of the account can
-    /// be issued to take it (the window is full of paid keys, or the signer must provide more
-    /// keys), and adding PQ transparent coins cannot cover the resulting fees. Change never goes
-    /// to a legacy address. Provision keys or wait for a received payment to settle, or send
-    /// the legacy coins' whole value.
+    /// The payment needs change and spends only legacy coins, and adding PQ transparent coins
+    /// cannot cover it. ZIP 333 lets change go to a PQ transparent receiver only when the
+    /// payment spends a PQ transparent coin of the account, and change never goes to a legacy
+    /// address. Send the legacy coins' whole value instead.
     ChangeKeyUnavailable,
     /// No spendable coin is worth more than the fee of shielding it.
     NothingToShield,
@@ -397,20 +399,22 @@ pub enum PqTransparentWalletError {
     SignerMismatch,
     /// The signer failed to supply keys.
     Signer(String),
-    /// Every PQ transparent key index of the account is used.
-    KeysExhausted,
 }
 
 impl fmt::Display for PqTransparentWalletError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::Inactive => write!(f, "NU8 is not active at the target height"),
+            Self::ProvisionalMainnet => write!(
+                f,
+                "PQ transparent keys are unavailable on Mainnet while the ZIP 333 context string is provisional"
+            ),
             Self::DiscoveryIncomplete => write!(f, "PQ transparent discovery is incomplete"),
             Self::ChainChanged => write!(f, "the chain or the wallet changed during the operation"),
             Self::InsufficientFunds => write!(f, "insufficient spendable PQ transparent funds"),
             Self::ChangeKeyUnavailable => write!(
                 f,
-                "no PQ transparent receiver can be issued to take the change of legacy coins"
+                "legacy coins alone cannot pay change to a PQ transparent receiver"
             ),
             Self::NothingToShield => write!(
                 f,
@@ -470,7 +474,6 @@ impl fmt::Display for PqTransparentWalletError {
                 "the signer's PQ transparent keys do not match this account"
             ),
             Self::Signer(error) => write!(f, "PQ transparent signer: {error}"),
-            Self::KeysExhausted => write!(f, "no unpaid PQ transparent key index remains"),
         }
     }
 }

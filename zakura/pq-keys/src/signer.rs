@@ -220,17 +220,22 @@ pub struct SeedPqSigner<'a> {
 }
 
 impl<'a> SeedPqSigner<'a> {
-    /// The most public keys one [`PqSigner::keygen_public`] call derives: 1,000, which is
-    /// 100 times [`PQ_KEY_WINDOW`](crate::PQ_KEY_WINDOW). The
-    /// limit bounds what a call allocates before it derives the first key.
+    /// The most public keys one [`PqSigner::keygen_public`] call derives: 1,000. The limit
+    /// bounds what a call allocates before it derives the first key.
     pub const MAX_KEYGEN_BATCH: NonZeroUsize = NonZeroUsize::new(1000).expect("nonzero");
 
     /// Opens a signer for the wallet network when NU8 is active at the supplied height.
+    /// Refuses Mainnet while ZIP 333's context string is provisional.
     pub fn new<P: Parameters>(
         seed: &'a SecretVec<u8>,
         params: &P,
         target: BlockHeight,
     ) -> Result<Self, PqSignerError> {
+        if params.network_type() == NetworkType::Main {
+            return Err(PqSignerError::Derivation(
+                DerivationError::ProvisionalMainnet,
+            ));
+        }
         if !params.is_nu_active(NetworkUpgrade::Nu8, target) {
             return Err(PqSignerError::Nu8Inactive);
         }
@@ -503,7 +508,17 @@ mod tests {
     #[test]
     fn signer_uses_each_networks_nu8_height() {
         let seed = test_seed(5);
-        for network in [NetworkType::Main, NetworkType::Test, NetworkType::Regtest] {
+        assert!(matches!(
+            SeedPqSigner::new(
+                &seed,
+                &crate::tests::Scheduled(NetworkType::Main),
+                10.into()
+            ),
+            Err(PqSignerError::Derivation(
+                DerivationError::ProvisionalMainnet
+            ))
+        ));
+        for network in [NetworkType::Test, NetworkType::Regtest] {
             let params = crate::tests::Scheduled(network);
             assert!(matches!(
                 SeedPqSigner::new(&seed, &params, 9.into()),

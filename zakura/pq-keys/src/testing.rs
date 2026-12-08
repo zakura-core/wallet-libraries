@@ -299,7 +299,9 @@ mod tests {
             max_keygen_batch: Some(max),
             ..FakePqSigner::new(NetworkType::Test).capabilities()
         });
+        // A restore that found a settled payment at index 4 watches indices 0 to 5.
         let mut pool = PqPoolState::new();
+        pool.record_settled(PqKeyIndex::new(4).unwrap());
         let mut keys = vec![];
         while let Some(request) = pool.replenish_request() {
             let end = request
@@ -318,16 +320,7 @@ mod tests {
             .iter()
             .map(|c| c.indices.clone())
             .collect();
-        assert_eq!(
-            batches,
-            [
-                range(0, 2),
-                range(2, 4),
-                range(4, 6),
-                range(6, 8),
-                range(8, 10)
-            ]
-        );
-        assert_eq!(keys.len(), 10);
+        assert_eq!(batches, [range(0, 2), range(2, 4), range(4, 6)]);
+        assert_eq!(keys.len(), 6);
     }
 }

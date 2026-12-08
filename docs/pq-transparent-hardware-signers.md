@@ -33,8 +33,9 @@ Bonsai differs from the ECDSA keys the Zcash app signs with today in four ways t
 shape the design.
 
 1. **The wallet cannot compute public keys.** There is no extended public key, so the
-   device derives every key, and each one costs a key setup of about 11 s. Provisioning
-   the window of W = 10 keys takes about two minutes, and a restore at least as long.
+   device derives every key, and each one costs a key setup of about 11 s. The window is
+   one key (W = 1), so pairing costs one setup, and a restore costs one more for each
+   later key it finds paid.
 2. **Signing needs data the device cannot hold.** A Bonsai signature walks the key's
    top tree (512 leaves, about 10 KB of public data per key). The research app sends the
    leaves out during setup and keeps only the tree's root, so the wallet must store the
@@ -68,10 +69,10 @@ shape the design.
   tree, so a key costs one setup in its life, not one per payment. The tag key comes from
   the seed, so tags survive app restarts and a restore re-creates them. A tag proves only
   that this device computed that root, so the wallet learns nothing secret from it.
-- The wallet provisions ahead whenever the device is connected: the whole window at
-  pairing (with a progress screen), and the next keys after a payment settles. If no
-  fresh address is left while the device is away, Vizor asks the user to connect it.
-  It never reuses an address to cover the gap.
+- The wallet provisions key 0 at pairing and the next key after a payment to the highest
+  watched key settles, whenever the device is connected. It issues only key 0 and shows
+  it again on later requests once the user agrees, so receiving never waits for the
+  device.
 - W stays fixed by the key policy (decision 3 of the architecture). A Ledger account
   uses the same W as a software one, so either can restore the other.
 
@@ -83,8 +84,10 @@ shape the design.
 2. Vizor streams the transaction to the device in sections, as it does for the Zcash app
    today: header, PQ inputs, outputs.
 3. The device computes the v7 signature digest from what it received. It checks each
-   change output by its key origin and the tag sent with it (no key setup), and hides it
-   from the review. It shows every other recipient, the amounts and the fee.
+   output that pays one of the account's keys by its key origin and the tag sent with it
+   (no key setup). Those origins are in scope 0, which zcash/zips#1521 does not let a
+   signer present as change, so the device shows such an output as a payment to the
+   user's own address. It shows every other recipient, the amounts and the fee.
 4. After the user approves, the wallet asks for each input's signature. For each input
    it sends the top-tree path and tag; the device checks both against the key origin,
    signs, and returns the signature in pieces.

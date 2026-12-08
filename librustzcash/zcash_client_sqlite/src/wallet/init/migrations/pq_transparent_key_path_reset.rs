@@ -7,7 +7,11 @@
 //! deployed, so the stored keys and their coins are deleted rather than converted. An
 //! account keeps its key pool with every counter back at its start, is provisioned again
 //! from its seed, and must complete discovery before it issues an address, as a restored
-//! account does. No table changes shape.
+//! account does.
+//!
+//! The same reset moves every key pool to ZIP 333's external window of one key (W = 1, under
+//! its initial restrictions). No key survives the reset, so no account loses a key it
+//! watched. A CHECK constraint cannot change in place, so the key pool table is rebuilt.
 //!
 //! Discard obsolete signing requests. A signed payment can still be mined, so its
 //! reservations and note locks must survive until ordinary expiry cleanup releases them.
@@ -95,6 +99,40 @@ fn retire_pq_receivers(conn: &Connection) -> Result<(), WalletMigrationError> {
     Ok(())
 }
 
+/// Rebuilds `pq_transparent_key_pools` with `window_size = 1`, keeping every row. Run after
+/// the reset, so every pool is back at its start and no stored key refers to it.
+fn rebuild_key_pools_with_one_key_window(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "PRAGMA legacy_alter_table = ON;
+        CREATE TABLE pq_transparent_key_pools_new (
+    account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    network INTEGER NOT NULL CHECK(network IN (0, 1, 2)),
+    scheme INTEGER NOT NULL CHECK(scheme = 1),
+    profile INTEGER NOT NULL CHECK(profile = 0),
+    derivation_version INTEGER NOT NULL CHECK(derivation_version = 1),
+    window_size INTEGER NOT NULL CHECK(window_size BETWEEN 1 AND 2147483647),
+    initial_scan_required INTEGER NOT NULL DEFAULT 1 CHECK(initial_scan_required IN (0, 1)),
+    scan_generation INTEGER NOT NULL DEFAULT 0,
+    target_height INTEGER,
+    target_hash BLOB CHECK(length(target_hash) = 32),
+    highest_used INTEGER CHECK(highest_used BETWEEN 0 AND 2147483646),
+    highest_settled INTEGER CHECK(highest_settled BETWEEN 0 AND 2147483646),
+    issued_end INTEGER NOT NULL DEFAULT 0 CHECK(issued_end BETWEEN 0 AND 2147483647),
+    provisioned_end INTEGER NOT NULL DEFAULT 0 CHECK(provisioned_end BETWEEN 0 AND 2147483647),
+    CHECK (highest_settled IS NULL OR (highest_used IS NOT NULL AND highest_settled <= highest_used)),
+    CHECK (issued_end <= provisioned_end)
+);
+        INSERT INTO pq_transparent_key_pools_new
+        SELECT account_id, network, scheme, profile, derivation_version, 1,
+               initial_scan_required, scan_generation, target_height, target_hash,
+               highest_used, highest_settled, issued_end, provisioned_end
+        FROM pq_transparent_key_pools;
+        DROP TABLE pq_transparent_key_pools;
+        ALTER TABLE pq_transparent_key_pools_new RENAME TO pq_transparent_key_pools;
+        PRAGMA legacy_alter_table = OFF;",
+    )
+}
+
 impl RusqliteMigration for Migration {
     type Error = WalletMigrationError;
 
@@ -117,6 +155,7 @@ impl RusqliteMigration for Migration {
                 highest_used = NULL, highest_settled = NULL,
                 issued_end = 0, provisioned_end = 0;",
         )?;
+        rebuild_key_pools_with_one_key_window(conn)?;
         Ok(())
     }
 
@@ -186,6 +225,44 @@ mod tests {
             row.get(0)
         })
         .unwrap()
+    }
+
+    #[test]
+    fn reset_sets_the_initial_window_and_allows_future_window_sizes() {
+        let (file, conn) = wallet_with_keys_from_the_old_path();
+        drop(conn);
+        let mut db =
+            WalletDb::for_path(file.path(), Network::TestNetwork, test_clock(), test_rng())
+                .unwrap();
+        WalletMigrator::new()
+            .ignore_seed_relevance()
+            .init_or_migrate_to(&mut db, &[MIGRATION_ID])
+            .unwrap();
+        let conn = Connection::open(file.path()).unwrap();
+        let window: u32 = conn
+            .query_row(
+                "SELECT window_size FROM pq_transparent_key_pools",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(window, 1);
+
+        let update = |size: i64| {
+            conn.execute(
+                "UPDATE pq_transparent_key_pools SET window_size = ?1",
+                [size],
+            )
+        };
+        for size in [10, 2_147_483_647] {
+            assert_eq!(update(size).unwrap(), 1);
+        }
+        for size in [0, 2_147_483_648] {
+            assert_eq!(
+                update(size).unwrap_err().sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ConstraintViolation)
+            );
+        }
     }
 
     #[test]

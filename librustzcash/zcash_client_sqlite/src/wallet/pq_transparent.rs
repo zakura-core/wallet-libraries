@@ -49,24 +49,22 @@ mod selection;
 #[cfg(feature = "orchard")]
 pub use selection::MAX_SHIELDED_COINS;
 
-/// The result of requesting a receive address from the provisioned window.
+/// The result of requesting a receive address.
+///
+/// Under ZIP 333's initial restrictions an account has one PQ receiver to give out, the
+/// receiver of key index 0. The first request issues it and every later one shows it again.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IssuedReceiver {
     /// The wallet committed this newly issued receiver to the database.
     Fresh(String),
-    /// No unused PQ index remains. This reuses an unpaid PQ receiver, which may be paired
-    /// with a newly issued Orchard receiver.
+    /// The account's PQ receiver is already issued. ZIP 333 lets the wallet show it again
+    /// only after telling its user that payments to it are publicly linked, and the user
+    /// agreeing. The address may pair it with a newly issued Orchard receiver.
     Reused(String),
-    /// The signer must provide more public keys before the wallet can issue.
+    /// The signer must provide the public key of index 0 before the wallet can issue.
     RefillRequired,
-    /// A previously received payment must settle before another address can be issued.
-    AwaitingSettlement,
-    /// Saved payments pay every unpaid index that remains. Cancelling an unsigned payment
-    /// frees its index; a signed one frees it once mined and settled, or once its expiry is
-    /// beyond the rewind window.
-    HeldByPayments,
-    /// Finish initial recovery or refresh history before reusing an address.
+    /// Finish initial recovery before issuing an address.
     SyncRequired,
 }
 
@@ -123,7 +121,7 @@ fn load_pool(
         )?;
     if window != PQ_KEY_WINDOW {
         return Err(invalid(
-            "stored PQ transparent window does not match the ten-key policy",
+            "stored PQ transparent window does not match the active key policy",
         ));
     }
     PqPoolState::from_parts(
@@ -171,14 +169,13 @@ fn paid_indices(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Read receipts and allocate against that view inside the caller's transaction, never
-/// offering an index `held` by a saved payment.
+/// Records receipts the pool has not seen yet, then picks the receiver against that view
+/// inside the caller's transaction.
 fn issue_from_history(
     conn: &Connection,
     id: i64,
     pool: &mut PqPoolState,
-    held: &std::collections::BTreeSet<u32>,
-) -> Result<Result<PqIssue, zakura_pq_keys::PqPoolError>, SqliteClientError> {
+) -> Result<PqIssue, SqliteClientError> {
     let start = pool
         .highest_settled()
         .map_or(PqKeyIndex::ZERO, |i| i.saturating_add(1));
@@ -187,8 +184,7 @@ fn issue_from_history(
     if let Some(&last) = paid.last() {
         pool.record_received(last.try_into().map_err(invalid)?);
     }
-    change::skip_held(pool, held)?;
-    Ok(pool.issue(|index| paid.contains(&index.index()) || held.contains(&index.index())))
+    Ok(pool.issue())
 }
 
 fn store_pool(
@@ -220,6 +216,10 @@ fn active_target<P: Parameters>(
         .map(BlockHeight::from_u32)
         .ok_or_else(|| invalid("wallet height overflow"))?;
     check_activation(params, target).map_err(|_| PqTransparentWalletError::Inactive)?;
+    // ZIP 333: no Mainnet receiver while its context string is provisional.
+    if params.network_type() == NetworkType::Main {
+        return Err(PqTransparentWalletError::ProvisionalMainnet.into());
+    }
     Ok(target)
 }
 
@@ -451,7 +451,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     ) -> Result<IssuedReceiver, SqliteClientError> {
         self.transactionally(|db| {
             let conn = db.conn.0;
-            let target = active_target(conn, db.params)?;
+            active_target(conn, db.params)?;
             let id = wallet::get_account_ref(conn, account)?.0;
             let initial_scan_required = conn.query_row(
                 "SELECT initial_scan_required FROM pq_transparent_key_pools WHERE account_id = ?1",
@@ -463,26 +463,10 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 Some(false) => {}
             }
             let mut pool = load_pool(conn, id, db.params.network_type())?;
-            // Delete expired payments first, so a rewind cannot revive one whose change key
-            // is issued here meanwhile.
-            wallet::transparent_reservations::release_expired(conn, target)?;
-            let held = change::held_indices(conn, db.params, id, target)?;
-            let issue = match issue_from_history(conn, id, &mut pool, &held)? {
-                Ok(issue) => issue,
-                Err(zakura_pq_keys::PqPoolError::AwaitingSettlement) => {
-                    return change::blocked_issuance(conn, db.params, id, &held);
-                }
-                Err(zakura_pq_keys::PqPoolError::Exhausted) => {
-                    return Err(PqTransparentWalletError::KeysExhausted.into());
-                }
-                Err(error) => return Err(invalid(error)),
-            };
+            let issue = issue_from_history(conn, id, &mut pool)?;
             let (PqIssue::Fresh(index) | PqIssue::Reused(index)) = issue else {
                 return Ok(IssuedReceiver::RefillRequired);
             };
-            if matches!(issue, PqIssue::Reused(_)) && coverage::complete_tip(conn, db.params, id)?.is_none() {
-                return Ok(IssuedReceiver::SyncRequired);
-            }
             let commitment: [u8; 32] = conn.query_row(
                 "SELECT commitment FROM pq_transparent_keys WHERE account_id = ?1 AND key_index = ?2",
                 params![id, index.index()],
@@ -776,6 +760,44 @@ mod tests {
     }
 
     /// Records an indexed PQ output with a decodable v7 funding transaction and its real outpoint.
+    /// Provisions keys `0..end` the way a wallet reaches them under the one-key window:
+    /// another copy of the seed was paid at each key below `end - 1` and each payment
+    /// settled, so the window grew one key at a time. Keys `0..end - 1` count as issued.
+    pub(super) fn provision_through<C, P, CL, R, S>(
+        db: &mut WalletDb<C, P, CL, R>,
+        account: AccountUuid,
+        signer: &mut S,
+        end: u32,
+    ) where
+        C: BorrowMut<Connection>,
+        P: Parameters,
+        S: PqProvisioningSigner,
+        S::Error: std::fmt::Display,
+    {
+        let id = |db: &WalletDb<C, P, CL, R>| {
+            wallet::get_account_ref(db.conn.borrow(), account)
+                .unwrap()
+                .0
+        };
+        for index in 0..end {
+            if index > 0 {
+                let id = id(db);
+                db.conn
+                    .borrow()
+                    .execute(
+                        "UPDATE pq_transparent_key_pools SET highest_used = ?2,
+                         highest_settled = ?2, issued_end = MAX(issued_end, ?3)
+                         WHERE account_id = ?1",
+                        params![id, index - 1, index],
+                    )
+                    .unwrap();
+            }
+            let key = |n| PqKeyIndex::new(n).unwrap();
+            db.provision_pq_transparent_keys(account, signer, key(index)..key(index + 1))
+                .unwrap();
+        }
+    }
+
     pub(super) fn index_payment(
         conn: &Connection,
         account: i64,
@@ -882,7 +904,7 @@ mod tests {
             .keygen_public(zip32::AccountId::ZERO, policy, index(0)..index(10))
             .unwrap();
         assert!(
-            db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
+            db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(1))
                 .is_err()
         );
         db.update_chain_tip(11.into()).unwrap();
@@ -892,7 +914,7 @@ mod tests {
         );
         assert_eq!(
             db.pq_transparent_refill_range(account).unwrap(),
-            Some(index(0)..index(10))
+            Some(index(0)..index(1))
         );
         let other_seed = SecretVec::new(vec![43; 32]);
         let mut other = SeedPqSigner::new(&other_seed, &network, 12.into()).unwrap();
@@ -961,23 +983,18 @@ mod tests {
                 .iter()
                 .any(|entry| entry.address().to_zcash_address(&network).to_string() == address)
         );
+        // Key 0 is issued, so it is shown again.
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
-            IssuedReceiver::RefillRequired
+            IssuedReceiver::Reused(addr(0))
         );
-        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
+        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(1))
             .unwrap();
-        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
-            .unwrap();
-        for index in 1..10 {
-            assert_eq!(
-                db.issue_pq_transparent_receiver(account).unwrap(),
-                IssuedReceiver::Fresh(addr(index))
-            );
-        }
+        provision_through(&mut db, account, &mut signer, 10);
+        // A wider watched window still issues nothing but key 0.
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
-            IssuedReceiver::SyncRequired
+            IssuedReceiver::Reused(addr(0))
         );
         db.update_chain_tip(12.into()).unwrap();
         let mut reader = open();
@@ -1005,7 +1022,7 @@ mod tests {
         assert_eq!(balance.tip, tip);
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
-            IssuedReceiver::Reused(addr(9))
+            IssuedReceiver::Reused(addr(0))
         );
         let replacement = zcash_client_backend::proto::service::BlockId {
             height: 12,
@@ -1266,8 +1283,7 @@ mod tests {
         db.update_chain_tip(12.into()).unwrap();
         let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
         let index = |n| PqKeyIndex::new(n).unwrap();
-        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
-            .unwrap();
+        provision_through(&mut db, account, &mut signer, 10);
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
             IssuedReceiver::SyncRequired
@@ -1296,21 +1312,21 @@ mod tests {
         );
         drop(db);
 
-        // The saved recovery result permits offline issuance beyond the previously paid receiver.
+        // The saved recovery result permits showing the account's receiver again offline.
         let mut db = open();
         db.update_chain_tip(13.into()).unwrap();
         let next = signer
             .keygen_public(
                 zip32::AccountId::ZERO,
                 PqKeyPolicy::first_slice(),
-                index(1)..index(2),
+                index(0)..index(1),
             )
             .unwrap();
         let receiver =
             PqTransparentReceiver::from_provisioned_key(&network, &next[0], 13.into()).unwrap();
         assert_eq!(
             db.issue_pq_transparent_receiver(account).unwrap(),
-            IssuedReceiver::Fresh(receiver.address())
+            IssuedReceiver::Reused(receiver.address())
         );
         db.rewind_to_chain_state(
             ChainState::empty(11.into(), BlockHash([0; 32])),
