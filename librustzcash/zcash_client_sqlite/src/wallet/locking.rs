@@ -26,8 +26,13 @@ use zcash_protocol::{PoolType, ShieldedPool, consensus::BlockHeight};
 
 use crate::{AccountUuid, TxRef, error::SqliteClientError, wallet::chain_tip_height};
 
-pub(crate) fn get_locked_outputs(
+/// Returns the outputs of `account` that carry an active lock, and the transparent outputs
+/// a saved payment holds. A transparent output the wallet already records as spent (because
+/// the payment that held it was mined, say) is not listed, whether a saved payment holds it
+/// or a lock was left on it: it is no longer the account's to lock.
+pub(crate) fn get_locked_outputs<P: zcash_protocol::consensus::Parameters>(
     conn: &rusqlite::Connection,
+    params: &P,
     account: AccountUuid,
 ) -> Result<Vec<OutputRef>, SqliteClientError> {
     let chain_tip = chain_tip_height(conn)?
@@ -37,6 +42,19 @@ pub(crate) fn get_locked_outputs(
     let mut result = Vec::new();
 
     let available = super::transparent_reservations::legacy_unreserved_output(conn)?;
+    // The unspent condition of the transparent balance (`transparent::spent_utxos_clause`),
+    // which builds without transparent inputs too.
+    let held = format!("NOT ({available})");
+    let unspent = format!(
+        "u.id NOT IN (
+             SELECT s.transparent_received_output_id FROM transparent_received_output_spends s
+             JOIN transactions stx ON stx.id_tx = s.transaction_id
+             WHERE {})",
+        super::common::tx_unexpired_condition_at(
+            params.activation_height(zcash_protocol::consensus::NetworkUpgrade::Nu7),
+            "stx"
+        )
+    );
     for pool in [
         PoolType::SAPLING,
         PoolType::ORCHARD,
@@ -44,17 +62,18 @@ pub(crate) fn get_locked_outputs(
         PoolType::TRANSPARENT,
     ] {
         let (table, index_col) = received_outputs_table(pool);
-        let unlocked = if pool == PoolType::TRANSPARENT {
-            available.as_str()
+        let (held, unspent) = if pool == PoolType::TRANSPARENT {
+            (held.as_str(), unspent.as_str())
         } else {
-            "1"
+            ("0", "1")
         };
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT t.txid, u.{index_col}
              FROM {table} u
              JOIN transactions t ON t.id_tx = u.transaction_id
              JOIN accounts a ON a.id = u.account_id
-             WHERE (u.lock_expiry_height >= :target_height OR NOT ({unlocked}))
+             WHERE (u.lock_expiry_height >= :target_height OR ({held}))
+             AND ({unspent})
              AND a.uuid = :account_uuid"
         ))?;
         let rows = stmt.query_map(
@@ -168,7 +187,13 @@ pub(crate) fn unlock_output(
 }
 
 /// Unlocks every currently-locked output belonging to the given account, across all pools,
-/// regardless of lock expiry height. Returns the total number of outputs unlocked.
+/// regardless of lock expiry height, and cancels the account's unsigned saved PQ transparent
+/// payments, releasing the outputs and Ironwood notes they hold. Signed payments keep their
+/// outputs and notes held, since they may still be mined, and so does a transparent output
+/// that a deleted account's signed payment spends. An output of this account that another
+/// account's unsigned payment holds also stays held: cancel that payment, or clear the
+/// other account. Returns the number of locks cleared plus the number of outputs the
+/// cancelled payments held.
 ///
 /// This is the storage-layer implementation of [`OutputLockStore::clear_locked_outputs`], and is
 /// intended as a recovery mechanism for callers that have lost track of their in-flight proposals.
@@ -178,6 +203,49 @@ pub(crate) fn clear_locked_outputs(
     conn: &rusqlite::Transaction,
     account: AccountUuid,
 ) -> Result<usize, SqliteClientError> {
+    // The locks of the account's signed payments, which stay held.
+    let signed: Vec<Value> = conn
+        .prepare(
+            "SELECT p.id FROM pq_transparent_proposals p JOIN accounts a ON a.id = p.account_id
+             WHERE a.uuid = :account_uuid AND p.signed_tx IS NOT NULL",
+        )?
+        .query_map(named_params![":account_uuid": account.0], |row| {
+            row.get::<_, uuid::Uuid>(0)
+        })?
+        .map(|id| {
+            id.map(|id| {
+                Value::Blob(
+                    super::pq_transparent::proposals::lock_owner(id)
+                        .as_bytes()
+                        .to_vec(),
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    // A transparent output is locked for a saved payment only when account deletion handed
+    // a signed payment's hold over to it. That payment may still be mined too, until the
+    // lock expires. Without a known chain tip, no such lock counts as expired.
+    let chain_tip = chain_tip_height(conn)?.map(u32::from);
+    let handed_over: Vec<Vec<u8>> = conn
+        .prepare(
+            "SELECT DISTINCT u.lock_owner FROM transparent_received_outputs u
+             JOIN accounts a ON a.id = u.account_id
+             WHERE a.uuid = :account_uuid AND u.lock_owner IS NOT NULL
+               AND u.lock_expiry_height > COALESCE(:chain_tip, 0)",
+        )?
+        .query_map(
+            named_params![":account_uuid": account.0, ":chain_tip": chain_tip],
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?;
+    let mut signed: Vec<Value> = signed;
+    signed.extend(
+        handed_over
+            .into_iter()
+            .filter(|owner| owner.starts_with(super::pq_transparent::proposals::LOCK_OWNER_PREFIX))
+            .map(Value::Blob),
+    );
+    let signed = Rc::new(signed);
     let mut rows_updated = 0;
     for table in [
         "sapling_received_notes",
@@ -189,11 +257,14 @@ pub(crate) fn clear_locked_outputs(
             &format!(
                 "UPDATE {table} SET lock_expiry_height = NULL, lock_owner = NULL
                  WHERE lock_expiry_height IS NOT NULL
-                   AND account_id = (SELECT id FROM accounts WHERE uuid = :account_uuid)"
+                   AND account_id = (SELECT id FROM accounts WHERE uuid = :account_uuid)
+                   AND (lock_owner IS NULL OR lock_owner NOT IN rarray(:signed))"
             ),
-            named_params![":account_uuid": account.0],
+            named_params![":account_uuid": account.0, ":signed": signed.clone()],
         )?;
     }
+    rows_updated +=
+        super::transparent_reservations::cancel_account_unsigned(conn, account.0.as_bytes())?;
 
     Ok(rows_updated)
 }

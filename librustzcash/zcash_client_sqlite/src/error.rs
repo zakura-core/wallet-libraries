@@ -92,6 +92,10 @@ pub enum SqliteClientError {
     #[cfg(feature = "orchard")]
     InvalidOneTimeIvkInput(&'static str),
 
+    /// The wallet refused a PQ transparent operation. The refusal is an ordinary outcome
+    /// the caller can act on, not damage to the wallet's data.
+    PqTransparent(PqTransparentWalletError),
+
     /// Decoding of a stored value from its serialized form has failed.
     CorruptedData(String),
 
@@ -314,6 +318,172 @@ pub enum SqliteClientError {
     BackendError(BackendError),
 }
 
+/// Why the wallet refused a PQ transparent operation.
+///
+/// Damaged or inconsistent stored data is reported as [`SqliteClientError::CorruptedData`]
+/// instead.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum PqTransparentWalletError {
+    /// NU8 is not active at the wallet's target height or the requested height.
+    Inactive,
+    /// PQ transparent keys are not used on Mainnet while ZIP 333's context string is
+    /// provisional.
+    ProvisionalMainnet,
+    /// Discovery has not checked every key of the account at the wallet's tip. Run
+    /// discovery, then retry.
+    DiscoveryIncomplete,
+    /// The chain, the index or another wallet handle moved while the operation ran. Retry.
+    ChainChanged,
+    /// The account's spendable coins or Ironwood notes do not cover the payment and its fee.
+    InsufficientFunds,
+    /// The payment needs change and spends only legacy coins, and adding PQ transparent coins
+    /// cannot cover it. ZIP 333 lets change go to a PQ transparent receiver only when the
+    /// payment spends a PQ transparent coin of the account, and change never goes to a legacy
+    /// address. Send the legacy coins' whole value instead.
+    ChangeKeyUnavailable,
+    /// No spendable coin is worth more than the fee of shielding it.
+    NothingToShield,
+    /// The account has no Orchard-protocol viewing key, so it has no Ironwood address to
+    /// shield into and no Ironwood notes to spend.
+    NoShieldingAddress,
+    /// The payment could not be quoted or built.
+    Payment(zcash_client_backend::pq_transparent::payment::PaymentError),
+    /// The signing request or signer reply cannot be read for this wallet's network and
+    /// target height.
+    InvalidSigningRequest,
+    /// A saved payment must expire, no later than `latest`, so the coins it holds are
+    /// released if it is never mined.
+    ExpiryOutOfRange {
+        /// The latest expiry height accepted at the wallet's target height.
+        latest: BlockHeight,
+    },
+    /// A caller-built PQ transparent payment spends Ironwood notes. Only a payment the
+    /// wallet builds from its own notes may spend them, and never together with
+    /// transparent coins.
+    SpendsShieldedNotes,
+    /// A saved PQ transparent payment spends Ironwood notes, which this build cannot handle
+    /// because it lacks the `orchard` feature. A build with that feature saved the payment
+    /// in the same wallet file.
+    IronwoodUnsupported,
+    /// The signer's reply does not authorize the saved payment and its coins.
+    UnauthorizedReply,
+    /// The payment was already stored with different signed bytes.
+    AlreadySigned,
+    /// No saved payment has this identifier; for a broadcast, none that is signed and
+    /// unexpired.
+    UnknownPayment,
+    /// An input of the payment is spent, missing from the chain, or differs from the coin
+    /// the payment authorizes.
+    InputUnavailable,
+    /// An input of the payment is not yet confirmed, or is immature coinbase.
+    InputImmature,
+    /// The payment pays a key of the account that was never issued and that another saved
+    /// payment already pays. Two saved payments never share such a key, since only one of
+    /// them may ever be mined. Cancel the other payment, or pay an issued address.
+    OutputKeyHeld,
+    /// The index returned data inconsistent with the wallet's request.
+    InvalidIndexData,
+    /// A request to the index failed. Retrying may succeed.
+    Index(tonic::Status),
+    /// The transparent ledger mode requires private retrieval, or is not configured to
+    /// allow public discovery, so the wallet does not send PQ transparent addresses or
+    /// payments to the index. A change of mode during the operation is reported as
+    /// [`SqliteClientError::StaleTransparentPolicy`] instead.
+    PrivateRetrievalRequired,
+    /// The key range to provision is empty, too long, or not where the account's keys
+    /// end. Request the range again.
+    InvalidProvisioningRange,
+    /// The signer's keys belong to another seed, account or index, or differ from keys it
+    /// supplied before.
+    SignerMismatch,
+    /// The signer failed to supply keys.
+    Signer(String),
+}
+
+impl fmt::Display for PqTransparentWalletError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Inactive => write!(f, "NU8 is not active at the target height"),
+            Self::ProvisionalMainnet => write!(
+                f,
+                "PQ transparent keys are unavailable on Mainnet while the ZIP 333 context string is provisional"
+            ),
+            Self::DiscoveryIncomplete => write!(f, "PQ transparent discovery is incomplete"),
+            Self::ChainChanged => write!(f, "the chain or the wallet changed during the operation"),
+            Self::InsufficientFunds => write!(f, "insufficient spendable PQ transparent funds"),
+            Self::ChangeKeyUnavailable => write!(
+                f,
+                "legacy coins alone cannot pay change to a PQ transparent receiver"
+            ),
+            Self::NothingToShield => write!(
+                f,
+                "no PQ transparent coins hold more than their fee to shield"
+            ),
+            Self::NoShieldingAddress => {
+                write!(f, "the account has no Orchard-protocol viewing key")
+            }
+            Self::Payment(error) => write!(f, "PQ transparent payment: {error:?}"),
+            Self::InvalidSigningRequest => {
+                write!(f, "inactive or invalid PQ transparent signing request")
+            }
+            Self::ExpiryOutOfRange { latest } => write!(
+                f,
+                "a PQ transparent payment must expire by height {latest}, so its coins cannot stay reserved indefinitely"
+            ),
+            Self::SpendsShieldedNotes => write!(
+                f,
+                "only a payment the wallet builds from its own notes may spend Ironwood notes"
+            ),
+            Self::IronwoodUnsupported => write!(
+                f,
+                "this build cannot handle a PQ transparent payment that spends Ironwood notes"
+            ),
+            Self::UnauthorizedReply => write!(
+                f,
+                "PQ transparent reply did not authorize the saved payment and coins"
+            ),
+            Self::AlreadySigned => {
+                write!(f, "this payment already has different signed bytes")
+            }
+            Self::UnknownPayment => write!(f, "no such saved PQ transparent payment"),
+            Self::InputUnavailable => {
+                write!(f, "PQ transparent payment input is no longer available")
+            }
+            Self::InputImmature => {
+                write!(
+                    f,
+                    "PQ transparent payment input is not mature and confirmed"
+                )
+            }
+            Self::OutputKeyHeld => write!(
+                f,
+                "another saved payment already pays this unissued PQ transparent key"
+            ),
+            Self::InvalidIndexData => write!(f, "the index returned inconsistent data"),
+            Self::Index(status) => write!(f, "index request failed: {}", status.message()),
+            Self::PrivateRetrievalRequired => write!(
+                f,
+                "private retrieval is required, so PQ transparent addresses are not sent to the index"
+            ),
+            Self::InvalidProvisioningRange => {
+                write!(f, "invalid PQ transparent provisioning range")
+            }
+            Self::SignerMismatch => write!(
+                f,
+                "the signer's PQ transparent keys do not match this account"
+            ),
+            Self::Signer(error) => write!(f, "PQ transparent signer: {error}"),
+        }
+    }
+}
+
+impl From<PqTransparentWalletError> for SqliteClientError {
+    fn from(error: PqTransparentWalletError) -> Self {
+        SqliteClientError::PqTransparent(error)
+    }
+}
+
 /// Why transparent authority refused to admit inputs: whether waiting for private recovery can
 /// change the answer, and if not, why.
 ///
@@ -528,6 +698,7 @@ impl fmt::Display for SqliteClientError {
             SqliteClientError::CorruptedData(reason) => {
                 write!(f, "Data DB is corrupted: {reason}")
             }
+            SqliteClientError::PqTransparent(e) => write!(f, "{e}"),
             SqliteClientError::Protobuf(e) => {
                 write!(f, "Failed to parse protobuf-encoded record: {e}")
             }

@@ -12,7 +12,7 @@ pub(in crate::wallet) fn invalidate_above(
         return Ok(());
     }
     conn.execute(
-        "UPDATE pq_transparent_key_pools SET scan_generation=scan_generation+1, initial_scan_required=1,
+        "UPDATE pq_transparent_accounts SET scan_generation=scan_generation+1, initial_scan_required=1,
         target_height=NULL,target_hash=NULL WHERE target_height>?1",
         [u32::from(rescan_floor)],
     )?;
@@ -34,7 +34,7 @@ pub(in crate::wallet) fn invalidate_birthday(
     }
     let id = wallet::get_account_ref(conn, account)?.0;
     conn.execute(
-        "UPDATE pq_transparent_key_pools SET scan_generation=scan_generation+1,
+        "UPDATE pq_transparent_accounts SET scan_generation=scan_generation+1,
          initial_scan_required=1, target_height=NULL, target_hash=NULL WHERE account_id=?1",
         [id],
     )?;
@@ -58,7 +58,7 @@ pub(super) fn scan_start<P: Parameters>(
     )?;
     let activation = params
         .activation_height(NetworkUpgrade::Nu8)
-        .ok_or_else(|| invalid("NU8 is unscheduled"))?;
+        .ok_or(PqTransparentWalletError::Inactive)?;
     Ok(BlockHeight::from(birthday).max(activation))
 }
 
@@ -85,12 +85,12 @@ impl Scan {
         tip: &BlockId,
     ) -> Result<Self, SqliteClientError> {
         if !wallet_matches(conn, tip)? {
-            return Err(invalid("wallet and index disagree on the current block"));
+            return Err(PqTransparentWalletError::ChainChanged.into());
         }
-        conn.execute("UPDATE pq_transparent_key_pools SET target_height=?2, target_hash=?3, scan_generation=scan_generation+1
+        conn.execute("UPDATE pq_transparent_accounts SET target_height=?2, target_hash=?3, scan_generation=scan_generation+1
             WHERE account_id=?1 AND (target_height IS NOT ?2 OR target_hash IS NOT ?3)",params![id,tip.height,&tip.hash])?;
         let generation = conn.query_row(
-            "SELECT scan_generation FROM pq_transparent_key_pools WHERE account_id=?1",
+            "SELECT scan_generation FROM pq_transparent_accounts WHERE account_id=?1",
             [id],
             |r| r.get(0),
         )?;
@@ -109,7 +109,7 @@ impl Scan {
         tip: &BlockId,
     ) -> Result<(), SqliteClientError> {
         let current: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pq_transparent_key_pools
+            "SELECT EXISTS(SELECT 1 FROM pq_transparent_accounts
             WHERE account_id=?1 AND scan_generation=?2 AND target_height=?3 AND target_hash=?4)",
             params![id, self.generation, tip.height, &tip.hash],
             |r| r.get(0),
@@ -117,7 +117,7 @@ impl Scan {
         if current && wallet_matches(conn, tip)? && scan_start(conn, params, id)? == self.start {
             Ok(())
         } else {
-            Err(invalid("wallet scan changed during discovery"))
+            Err(PqTransparentWalletError::ChainChanged.into())
         }
     }
 }
@@ -130,7 +130,7 @@ pub(super) fn complete_tip<P: Parameters>(
 ) -> Result<Option<BlockId>, SqliteClientError> {
     let tip = conn
         .query_row(
-            "SELECT target_height,target_hash FROM pq_transparent_key_pools
+            "SELECT target_height,target_hash FROM pq_transparent_accounts
         WHERE account_id=?1 AND target_hash IS NOT NULL",
             [id],
             |r| {
@@ -147,22 +147,22 @@ pub(super) fn complete_tip<P: Parameters>(
     if !wallet_matches(conn, &tip)? {
         return Ok(None);
     }
-    let pool = load_pool(conn, id, params.network_type())?;
-    if pool.replenish_request().is_some() {
+    let watched = watched_keys(conn, id, params.network_type())?;
+    if watched.refill().is_some() {
         return Ok(None);
     }
     let start = scan_start(conn, params, id)?;
     let count: u32 = conn.query_row(
-        "SELECT COUNT(*) FROM pq_transparent_keys WHERE account_id=?1 AND key_index<?2
+        "SELECT COUNT(*) FROM pq_transparent_keys WHERE account_id=?1 AND scope=0 AND key_index<?2
         AND scanned_start=?3 AND scanned_height=?4 AND scanned_hash=?5",
         params![
             id,
-            pool.discovery_end().index(),
+            watched.watch_end.index(),
             u32::from(start),
             tip.height,
             &tip.hash
         ],
         |r| r.get(0),
     )?;
-    Ok((count == pool.discovery_end().index()).then_some(tip))
+    Ok((count == watched.watch_end.index()).then_some(tip))
 }

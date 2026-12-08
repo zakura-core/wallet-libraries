@@ -8,10 +8,9 @@ use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parame
 use zip32::AccountId;
 
 use crate::bonsai;
-use crate::derivation::{DerivationError, check_network, derive_pq_key_material};
+use crate::derivation::{DerivationError, derive_pq_key_material};
 use crate::policy::{
-    DERIVATION_VERSION_1, PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqProfile, PqPublicKeyRecord,
-    PqScheme,
+    PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqKeyScope, PqProfile, PqPublicKeyRecord, PqScheme,
 };
 
 /// What a signer supports. A wallet checks this before it enables a policy.
@@ -23,8 +22,6 @@ pub struct PqSignerCapabilities {
     pub schemes: Vec<PqScheme>,
     /// Supported profiles.
     pub profiles: Vec<PqProfile>,
-    /// Supported derivation versions.
-    pub derivation_versions: Vec<u8>,
     /// The most public keys one `keygen_public` call returns, if limited.
     pub max_keygen_batch: Option<NonZeroUsize>,
     /// The most requests one `sign_spend` call accepts, if limited.
@@ -34,11 +31,7 @@ pub struct PqSignerCapabilities {
 impl PqSignerCapabilities {
     /// Returns whether the signer can derive and sign with keys under `policy`.
     pub fn supports(&self, policy: &PqKeyPolicy) -> bool {
-        self.schemes.contains(&policy.scheme)
-            && self.profiles.contains(&policy.profile)
-            && self
-                .derivation_versions
-                .contains(&policy.derivation_version)
+        self.schemes.contains(&policy.scheme) && self.profiles.contains(&policy.profile)
     }
 }
 
@@ -201,6 +194,7 @@ pub(crate) fn keygen_origins(
             network: capabilities.network,
             account,
             policy,
+            scope: PqKeyScope::External,
             index: PqKeyIndex::new(i).expect("below a valid index"),
         })
         .collect())
@@ -219,6 +213,9 @@ pub(crate) fn check_sign_requests(
     }
     for request in requests {
         let origin = &request.origin;
+        if origin.scope != PqKeyScope::External {
+            return Err(PqSignerError::Derivation(DerivationError::InternalScope));
+        }
         if origin.network != capabilities.network {
             return Err(PqSignerError::NetworkMismatch {
                 signer: capabilities.network,
@@ -242,10 +239,9 @@ pub(crate) fn check_sign_requests(
 ///
 /// **PROVISIONAL:** it derives keys with [`derive_pq_key_material`], whose path, context
 /// string and ZIP number are undecided. A change to the derivation changes the
-/// addresses recovered from a seed. Until they are final, [`SeedPqSigner::new`] refuses
-/// Mainnet. Construct the signer at the wallet's target height.
+/// addresses recovered from a seed. Construct the signer at the wallet's target height.
 ///
-/// Key setup dominates its cost: about 512 Bonsai leaves per regular key and 65,536 per
+////// Key setup dominates its cost: about 512 Bonsai leaves per regular key and 65,536 per
 /// high-volume key, for every `keygen_public` index and every distinct signing key.
 pub struct SeedPqSigner<'a> {
     seed: &'a SecretVec<u8>,
@@ -253,24 +249,22 @@ pub struct SeedPqSigner<'a> {
 }
 
 impl<'a> SeedPqSigner<'a> {
-    /// The most public keys one [`PqSigner::keygen_public`] call derives: 1,000, which is
-    /// 100 times [`PQ_KEY_WINDOW`](crate::PQ_KEY_WINDOW). The
-    /// limit bounds what a call allocates before it derives the first key.
+    /// The most public keys one [`PqSigner::keygen_public`] call derives: 1,000. The limit
+    /// bounds what a call allocates before it derives the first key.
     pub const MAX_KEYGEN_BATCH: NonZeroUsize = NonZeroUsize::new(1000).expect("nonzero");
 
     /// Opens a signer for the wallet network when NU8 is active at the supplied height.
-    /// Refuses Mainnet with [`DerivationError::ProvisionalOnMainnet`] whatever its NU8
-    /// height.
+    /// Refuses Mainnet while ZIP 333's context string is provisional.
     pub fn new<P: Parameters>(
         seed: &'a SecretVec<u8>,
         params: &P,
         target: BlockHeight,
     ) -> Result<Self, PqSignerError> {
-        // Invariant: no Mainnet key comes from the provisional derivation, even after NU8
-        // gets a Mainnet height. The derivation refuses Mainnet too; refusing here first
-        // keeps the activation table from deciding. The change that lands the final
-        // derivation constants (BF-C18 in the pre-deployment audit) deletes this call.
-        check_network(params.network_type())?;
+        if params.network_type() == NetworkType::Main {
+            return Err(PqSignerError::Derivation(
+                DerivationError::ProvisionalMainnet,
+            ));
+        }
         if !params.is_nu_active(NetworkUpgrade::Nu8, target) {
             return Err(PqSignerError::Nu8Inactive);
         }
@@ -334,7 +328,6 @@ impl PqSigner for SeedPqSigner<'_> {
             network: self.network,
             schemes: vec![PqScheme::Bonsai],
             profiles: vec![PqProfile::Regular, PqProfile::HighVolume],
-            derivation_versions: vec![DERIVATION_VERSION_1],
             max_keygen_batch: Some(Self::MAX_KEYGEN_BATCH),
             max_sign_batch: None,
         }
@@ -583,6 +576,12 @@ pub(crate) mod tests {
         )
         .unwrap();
         let good = spend(origin(NetworkType::Test, 0, 0), [1; 32]);
+        let mut internal = good.clone();
+        internal.origin.scope = PqKeyScope::Internal;
+        assert_eq!(
+            signer.sign_spend(&[good.clone(), internal]),
+            Err(PqSignerError::Derivation(DerivationError::InternalScope))
+        );
         let wrong_network = spend(origin(NetworkType::Regtest, 0, 0), [1; 32]);
         assert_eq!(
             signer.sign_spend(&[good.clone(), wrong_network]),
@@ -603,16 +602,6 @@ pub(crate) mod tests {
             signer.sign_raw(&good.origin, &[1], &[0; 256]),
             Err(PqSignerError::ContextTooLong(256))
         );
-        let mut v2 = good.clone();
-        v2.origin.policy.derivation_version = 2;
-        assert_eq!(
-            signer.sign_spend(&[v2.clone()]),
-            Err(PqSignerError::UnsupportedPolicy(v2.origin.policy))
-        );
-        assert_eq!(
-            signer.keygen_public(account(0), v2.origin.policy, range(0, 1)),
-            Err(PqSignerError::UnsupportedPolicy(v2.origin.policy))
-        );
         #[allow(clippy::reversed_empty_ranges)]
         let reversed = range(3, 1);
         assert_eq!(
@@ -624,6 +613,16 @@ pub(crate) mod tests {
     #[test]
     fn signer_uses_each_networks_nu8_height() {
         let seed = test_seed(5);
+        assert!(matches!(
+            SeedPqSigner::new(
+                &seed,
+                &crate::tests::Scheduled(NetworkType::Main),
+                10.into()
+            ),
+            Err(PqSignerError::Derivation(
+                DerivationError::ProvisionalMainnet
+            ))
+        ));
         for network in [NetworkType::Test, NetworkType::Regtest] {
             let params = crate::tests::Scheduled(network);
             assert!(matches!(
@@ -635,24 +634,6 @@ pub(crate) mod tests {
                 .keygen_public(account(0), policy(), range(0, 1))
                 .unwrap();
             assert_eq!(keys[0].origin.network, network);
-        }
-    }
-
-    /// With NU8 scheduled on Mainnet, the seed signer still refuses Mainnet before, at and
-    /// after activation, because the derivation is provisional. Delete this test with the
-    /// check in `SeedPqSigner::new` when the final derivation constants land.
-    #[test]
-    fn refuses_mainnet_while_the_derivation_is_provisional() {
-        let seed = test_seed(5);
-        let params = crate::tests::Scheduled(NetworkType::Main);
-        assert!(params.is_nu_active(NetworkUpgrade::Nu8, 10.into()));
-        for target in [9, 10, 1_000_000] {
-            assert!(matches!(
-                SeedPqSigner::new(&seed, &params, target.into()),
-                Err(PqSignerError::Derivation(
-                    DerivationError::ProvisionalOnMainnet
-                ))
-            ));
         }
     }
 

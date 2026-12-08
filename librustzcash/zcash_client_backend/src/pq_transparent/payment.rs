@@ -6,6 +6,7 @@ use pczt::v3::Pczt;
 use transparent::{
     address::TransparentAddress,
     bundle::{OutPoint, TxOut},
+    pq::ParameterSet,
 };
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding},
@@ -100,16 +101,14 @@ pub enum Destination {
     },
 }
 
-/// Wallet-owned change. A signer must rederive the supplied Bonsai origin and verify
-/// the output commitment before displaying it as change.
+/// Wallet-owned change that the caller chooses for a payment that spends no PQ transparent
+/// coin. A payment that spends one takes no caller change: [`propose`] pays it back to a key
+/// the payment spends from. ZIP 333 allows change to a PQ transparent receiver only in that
+/// case, so no caller change is PQ transparent.
 pub enum Change {
     Legacy {
         network: NetworkType,
         address: TransparentAddress,
-    },
-    PqTransparent {
-        receiver: PqTransparentReceiver,
-        origin: KeyOrigin,
     },
     /// The wallet's internal Ironwood address, required whenever the payment spends an
     /// Ironwood note.
@@ -127,7 +126,6 @@ impl Change {
                 network: *network,
                 address: *address,
             },
-            Self::PqTransparent { receiver, .. } => Destination::PqTransparent(*receiver),
             Self::Ironwood {
                 network,
                 address,
@@ -169,6 +167,8 @@ pub enum PaymentError {
     ChangeUnavailable,
     UnsupportedAddressExpiry,
     InsufficientFunds,
+    /// The payment spends PQ transparent coins and needs change, and the caller supplied a
+    /// change destination too. Such change always goes back to a key the payment spends from.
     PqTransparentChangeRequired,
     IronwoodChangeRequired,
     Build,
@@ -255,8 +255,10 @@ impl Destination {
 
 /// Uses the configured marginal fee, the selected spent coins, and the encoded sizes of the
 /// final outputs. Change goes to the wallet's internal Ironwood address when the payment
-/// spends Ironwood notes, and otherwise to a fresh PQ transparent receiver when it spends a
-/// PQ transparent coin. A payment never spends notes and transparent coins together.
+/// spends Ironwood notes. When it spends a PQ transparent coin, change goes back to the
+/// receiver of the spent key with the lowest key index (see [`spent_key_change`]) and the
+/// caller passes no `change`. A payment of legacy coins alone takes the caller's `change`.
+/// A payment never spends notes and transparent coins together.
 pub fn propose<P: Parameters + Clone>(
     params: &P,
 
@@ -303,10 +305,12 @@ pub fn propose<P: Parameters + Clone>(
             || matches!(change, Some(Change::Ironwood { .. })))
         .then(orchard::Anchor::empty_tree),
     };
-    let spends_pq_transparent = inputs
-        .iter()
-        .any(|c| matches!(c, SelectedCoin::PqTransparent { .. }));
-    let build = |value, remainder: Option<(&Change, Zatoshis)>| {
+    let spent_key = spent_key_change(params.network_type(), inputs)?;
+    let change_to = match (&spent_key, change) {
+        (Some((receiver, _)), _) => Some(Destination::PqTransparent(*receiver)),
+        (None, change) => change.map(Change::destination),
+    };
+    let build = |value, remainder: Option<(&Destination, Zatoshis)>| {
         let mut b = Builder::new(
             params.clone(),
             target,
@@ -346,7 +350,7 @@ pub fn propose<P: Parameters + Clone>(
         }
         recipient.add(&mut b, value)?;
         if let Some((to, amt)) = remainder {
-            to.destination().add(&mut b, amt)?;
+            to.add(&mut b, amt)?;
         }
         Ok::<_, PaymentError>(b)
     };
@@ -365,20 +369,30 @@ pub fn propose<P: Parameters + Clone>(
     let (fee, remainder) = if value == max {
         (base_fee, None)
     } else {
-        let to = change.ok_or(PaymentError::ChangeUnavailable)?;
-        if spends_notes && !matches!(to, Change::Ironwood { .. }) {
-            return Err(PaymentError::IronwoodChangeRequired);
-        }
-        if spends_pq_transparent && !matches!(to, Change::PqTransparent { .. }) {
+        if spent_key.is_some() && change.is_some() {
             return Err(PaymentError::PqTransparentChangeRequired);
         }
-        let fee = build(value, Some((to, one)))?
+        // A legacy payment to a PQ transparent receiver may have no available change
+        // address. Price a second output of the same size before reporting that a new
+        // receiver would help. Only the fee estimate may reuse the recipient.
+        let fee_destination = match change_to.as_ref() {
+            Some(to) => to,
+            None if !spends_notes && matches!(recipient, Destination::PqTransparent(_)) => {
+                recipient
+            }
+            None => return Err(PaymentError::ChangeUnavailable),
+        };
+        if spends_notes && !matches!(change, Some(Change::Ironwood { .. })) {
+            return Err(PaymentError::IronwoodChangeRequired);
+        }
+        let fee = build(value, Some((fee_destination, one)))?
             .get_fee(rule)
             .map_err(|_| PaymentError::Build)?;
         let remainder = (available - value)
             .and_then(|v| v - fee)
             .filter(|v| v.is_positive())
             .ok_or(PaymentError::InsufficientFunds)?;
+        let to = change_to.as_ref().ok_or(PaymentError::ChangeUnavailable)?;
         (fee, Some((to, remainder)))
     };
     let mut parts = build(value, remainder)?
@@ -401,8 +415,11 @@ pub fn propose<P: Parameters + Clone>(
                 input.set_key_origin(origin.clone());
             }
         }
-        if let Some((Change::PqTransparent { receiver, origin }, _)) = remainder {
-            // Change is added after the recipient, including when both are PQ transparent outputs.
+        if let (Some((receiver, origin)), Some(_)) = (&spent_key, remainder) {
+            // Change is added after the recipient, including when both are PQ transparent
+            // outputs. It carries the origin of the spent key it pays. That origin has scope 0,
+            // so under ZIP 333 a signer still shows the output to its user as an ordinary
+            // output: only a scope 1 origin lets a signer present an output as change.
             let output = section
                 .outputs_mut()
                 .last_mut()
@@ -423,6 +440,39 @@ pub fn propose<P: Parameters + Clone>(
         fee,
         pczt,
     })
+}
+
+/// Where a payment that spends PQ transparent coins pays its change: back to the receiver of
+/// the spent key with the lowest key index, with that key's origin. `None` when the payment
+/// spends no PQ transparent coin.
+///
+/// The change needs no new key: nothing is issued, no slot of the account's key window is
+/// used, and a restored or watch-only wallet finds it at a receiver it already watches.
+/// The lowest index makes the choice depend only on the inputs. The cost is privacy: the
+/// change output is visibly the sender's, since it pays a receiver the payment spends from.
+pub fn spent_key_change(
+    network: NetworkType,
+    inputs: &[SelectedCoin],
+) -> Result<Option<(PqTransparentReceiver, KeyOrigin)>, PaymentError> {
+    let Some((coin, origin)) = inputs
+        .iter()
+        .filter_map(|input| match input {
+            SelectedCoin::PqTransparent { coin, origin, .. } => Some((coin, origin)),
+            _ => None,
+        })
+        .min_by_key(|(_, origin)| origin.key_index())
+    else {
+        return Ok(None);
+    };
+    let scheme = if coin.parameters() == ParameterSet::Bonsai {
+        zcash_address::unified::PqScheme::Bonsai
+    } else {
+        return Err(PaymentError::InvalidInput);
+    };
+    Ok(Some((
+        PqTransparentReceiver::from_commitment(network, scheme, *coin.commitment()),
+        origin.clone(),
+    )))
 }
 
 #[cfg(test)]
@@ -551,48 +601,140 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn exported_proposal_identifies_the_input_and_only_the_change_output() {
-        let net = activated_network();
-        let public_key = [7; 40];
-        let commitment =
-            transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap();
-        let value = Zatoshis::const_from_u64(4_000_000);
-        let origin = |index| KeyOrigin::new([1; 32], 2, index, 0, 1);
-        let coin = SelectedCoin::PqTransparent {
-            outpoint: OutPoint::new([1; 32], 0),
-            coin: PqTxOut::new(value, ParameterSet::Bonsai, commitment),
+    /// A PQ transparent coin of a fixed test key at `index`, worth `value`.
+    fn pq_coin(index: u32, value: u64) -> SelectedCoin {
+        let public_key = [index as u8 + 7; 40];
+        SelectedCoin::PqTransparent {
+            outpoint: OutPoint::new([index as u8 + 1; 32], 0),
+            coin: PqTxOut::new(
+                Zatoshis::const_from_u64(value),
+                ParameterSet::Bonsai,
+                transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap(),
+            ),
             public_key,
-            origin: origin(3),
+            origin: KeyOrigin::new([1; 32], 2, index, 0, 1),
+        }
+    }
+
+    fn commitment_of(coin: &SelectedCoin) -> [u8; 32] {
+        match coin {
+            SelectedCoin::PqTransparent { coin, .. } => *coin.commitment(),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Change goes back to the receiver of the spent key with the lowest index, whatever the
+    /// input order, and only the change output carries a key origin: the one of that key.
+    #[test]
+    fn change_returns_to_the_lowest_spent_key_with_its_origin() {
+        let net = activated_network();
+        let low = pq_coin(3, 2_000_000);
+        let high = pq_coin(5, 2_000_000);
+        let recipient = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+            net.network_type(),
+            PqScheme::Bonsai,
+            [9; 32],
+        ));
+        for inputs in [
+            vec![high.clone(), low.clone()],
+            vec![low.clone(), high.clone()],
+        ] {
+            let quote = propose(
+                &net,
+                2.into(),
+                &inputs,
+                &recipient,
+                PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+                None,
+                &FeeRule::standard(),
+            )
+            .unwrap();
+            assert!(quote.change_value.is_positive());
+            let parsed = Pczt::parse(&quote.pczt.serialize(), &net, 2.into()).unwrap();
+            let section = parsed.pq_transparent();
+            let origin = |index| KeyOrigin::new([1; 32], 2, index, 0, 1);
+            let input_origins: Vec<_> = section
+                .inputs()
+                .iter()
+                .map(|input| input.key_origin().cloned())
+                .collect();
+            assert!(input_origins.contains(&Some(origin(3))));
+            assert!(input_origins.contains(&Some(origin(5))));
+            assert_eq!(section.outputs()[0].key_origin(), None);
+            assert_eq!(section.outputs()[1].key_origin(), Some(&origin(3)));
+            assert_eq!(
+                section.outputs()[1].txout().commitment(),
+                &commitment_of(&low)
+            );
+        }
+    }
+
+    /// A payment that spends PQ transparent coins takes no change destination from the caller.
+    #[test]
+    fn spending_pq_coins_refuses_a_caller_chosen_change() {
+        let net = activated_network();
+        let change = Change::Legacy {
+            network: net.network_type(),
+            address: TransparentAddress::PublicKeyHash([3; 20]),
         };
-        let receiver =
-            PqTransparentReceiver::from_commitment(net.network_type(), PqScheme::Bonsai, [9; 32]);
-        let change = Change::PqTransparent {
-            receiver,
-            origin: origin(4),
+        let recipient = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+            net.network_type(),
+            PqScheme::Bonsai,
+            [9; 32],
+        ));
+        assert!(matches!(
+            propose(
+                &net,
+                2.into(),
+                &[pq_coin(3, 4_000_000)],
+                &recipient,
+                PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+                Some(&change),
+                &FeeRule::standard(),
+            ),
+            Err(PaymentError::PqTransparentChangeRequired)
+        ));
+    }
+
+    /// Legacy coins alone paying a PQ transparent recipient need change from the caller:
+    /// no PQ transparent receiver of the wallet may take it.
+    #[test]
+    fn legacy_coins_alone_need_the_callers_change() {
+        let net = activated_network();
+        let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+        let public_key = secp256k1::PublicKey::from_secret_key(&key);
+        let legacy = SelectedCoin::Legacy {
+            outpoint: OutPoint::new([2; 32], 0),
+            coin: TxOut::new(
+                Zatoshis::const_from_u64(4_000_000),
+                TransparentAddress::from_pubkey(&public_key).script().into(),
+            ),
+            public_key,
         };
-        let quote = propose(
-            &net,
-            2.into(),
-            &[coin],
-            &Destination::PqTransparent(receiver),
-            PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
-            Some(&change),
-            &FeeRule::standard(),
-        )
-        .unwrap();
-        let parsed = Pczt::parse(&quote.pczt.serialize(), &net, 2.into()).unwrap();
-        let section = parsed.pq_transparent();
-        assert_eq!(section.inputs()[0].key_origin(), Some(&origin(3)));
-        assert_eq!(section.outputs()[0].key_origin(), None);
-        assert_eq!(section.outputs()[1].key_origin(), Some(&origin(4)));
+        let recipient = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+            net.network_type(),
+            PqScheme::Bonsai,
+            [9; 32],
+        ));
+        let quote = |change| {
+            propose(
+                &net,
+                2.into(),
+                std::slice::from_ref(&legacy),
+                &recipient,
+                PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+                change,
+                &FeeRule::standard(),
+            )
+        };
+        assert!(matches!(quote(None), Err(PaymentError::ChangeUnavailable)));
     }
 
     /// An Ironwood note of a fixed test key, with a placeholder path. Mixing is refused
     /// before the note or its path is used.
     fn ironwood_coin() -> SelectedCoin {
         use orchard::{
-            keys::{FullViewingKey, Scope, SpendingKey},
+            keys::{Diversifier, FullViewingKey, Scope, SpendingKey},
             note::{NoteVersion, RandomSeed, Rho},
             tree::{MerkleHashOrchard, MerklePath},
             value::NoteValue,
@@ -603,7 +745,7 @@ mod tests {
             .find_map(|n| Option::from(RandomSeed::from_bytes([n; 32], &rho)))
             .unwrap();
         let note = orchard::Note::from_parts(
-            fvk.address_at(0u32, Scope::External),
+            fvk.address(Diversifier::from_bytes([0; 11]), Scope::External),
             NoteValue::from_raw(1_000_000),
             rho,
             rseed,
