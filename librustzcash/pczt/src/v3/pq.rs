@@ -53,8 +53,8 @@ struct KeyOrigin {
     derivation_version: u8,
 }
 
-// Common's in-memory origin has no scope field. Check the wire byte before
-// converting it so a request for a different key cannot become an external one.
+// Only the external scope is defined, so a request naming any other scope is refused
+// rather than handed to a signer that cannot derive its key.
 const EXTERNAL_SCOPE: u8 = 0;
 
 fn external_scope<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u8, D::Error> {
@@ -69,7 +69,7 @@ impl From<&pczt::KeyOrigin> for KeyOrigin {
         Self {
             seed_fingerprint: *origin.seed_fingerprint(),
             account: origin.account(),
-            scope: EXTERNAL_SCOPE,
+            scope: origin.scope(),
             key_index: origin.key_index(),
             profile: origin.profile(),
             derivation_version: origin.derivation_version(),
@@ -82,6 +82,7 @@ impl From<KeyOrigin> for pczt::KeyOrigin {
         Self::new(
             origin.seed_fingerprint,
             origin.account,
+            origin.scope,
             origin.key_index,
             origin.profile,
             origin.derivation_version,
@@ -172,7 +173,7 @@ mod tests {
 
     #[test]
     fn key_origin_accepts_only_external_scope_between_account_and_index() {
-        let origin = pczt::KeyOrigin::new([7; 32], 3, 9, 0, 1);
+        let origin = pczt::KeyOrigin::new([7; 32], 3, 0, 9, 0, 1);
         let mut bytes = postcard::to_allocvec(&KeyOrigin::from(&origin)).unwrap();
         assert_eq!(&bytes[32..], &[3, 0, 9, 0, 1]);
         let decoded = postcard::from_bytes::<KeyOrigin>(&bytes).unwrap();

@@ -275,7 +275,7 @@ fn rejects_unscoped_v3_even_when_the_body_is_valid_with_a_different_profile() {
     let (parts, _, _) = two_input_payment();
     let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
     let output = &mut request.pq.outputs_mut()[0];
-    output.set_key_origin(section::KeyOrigin::new([7; 32], 3, 0, 1, 1));
+    output.set_key_origin(section::KeyOrigin::new([7; 32], 3, 0, 0, 1, 1));
     output.set_proprietary(format!("a{}", "b".repeat(96)), vec![]);
     let scoped = request.serialize();
 
