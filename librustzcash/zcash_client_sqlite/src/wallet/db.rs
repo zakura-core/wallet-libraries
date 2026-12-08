@@ -2265,7 +2265,7 @@ pub(super) const TABLE_PQ_TRANSPARENT_KEY_POOLS: &str = "CREATE TABLE \"pq_trans
     scheme INTEGER NOT NULL CHECK(scheme = 1),
     profile INTEGER NOT NULL CHECK(profile = 0),
     derivation_version INTEGER NOT NULL CHECK(derivation_version = 1),
-    window_size INTEGER NOT NULL CHECK(window_size = 1),
+    window_size INTEGER NOT NULL CHECK(window_size BETWEEN 1 AND 2147483647),
     initial_scan_required INTEGER NOT NULL DEFAULT 1 CHECK(initial_scan_required IN (0, 1)),
     scan_generation INTEGER NOT NULL DEFAULT 0,
     target_height INTEGER,

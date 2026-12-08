@@ -31,8 +31,9 @@ and this library adheres to Rust's notion of
   that; show a reused receiver only with the user's consent. A payment settles, and
   moves the account's window, after 1,000 descendants put it beyond the node
   reorganization limit. While the ZIP's context string is provisional, Mainnet is
-  refused with `PqTransparentWalletError::ProvisionalMainnet`. The key pool table checks
-  `window_size = 1`.
+  refused with `PqTransparentWalletError::ProvisionalMainnet`. SQLite accepts window
+  sizes from 1 through 2,147,483,647. The wallet checks the stored size against the
+  active key policy.
 - Accounts created before the PQ key-pool migration start recovery when first provisioned after upgrade.
 - Restored and pre-existing accounts complete PQ transparent discovery before issuing their first receive address. Apps that have just generated a seed can call `WalletDb::create_account_from_new_seed` to issue provisioned keys offline for its first account. Ordinary account creation requires discovery even with no recovery height.
 - Key provisioning checks the seed identity returned by the signer session.

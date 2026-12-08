@@ -121,7 +121,7 @@ fn load_pool(
         )?;
     if window != PQ_KEY_WINDOW {
         return Err(invalid(
-            "stored PQ transparent window does not match the one-key policy",
+            "stored PQ transparent window does not match the active key policy",
         ));
     }
     PqPoolState::from_parts(

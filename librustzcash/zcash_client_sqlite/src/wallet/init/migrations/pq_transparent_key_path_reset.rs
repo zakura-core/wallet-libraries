@@ -110,7 +110,7 @@ fn rebuild_key_pools_with_one_key_window(conn: &Connection) -> rusqlite::Result<
     scheme INTEGER NOT NULL CHECK(scheme = 1),
     profile INTEGER NOT NULL CHECK(profile = 0),
     derivation_version INTEGER NOT NULL CHECK(derivation_version = 1),
-    window_size INTEGER NOT NULL CHECK(window_size = 1),
+    window_size INTEGER NOT NULL CHECK(window_size BETWEEN 1 AND 2147483647),
     initial_scan_required INTEGER NOT NULL DEFAULT 1 CHECK(initial_scan_required IN (0, 1)),
     scan_generation INTEGER NOT NULL DEFAULT 0,
     target_height INTEGER,
@@ -225,6 +225,44 @@ mod tests {
             row.get(0)
         })
         .unwrap()
+    }
+
+    #[test]
+    fn reset_sets_the_initial_window_and_allows_future_window_sizes() {
+        let (file, conn) = wallet_with_keys_from_the_old_path();
+        drop(conn);
+        let mut db =
+            WalletDb::for_path(file.path(), Network::TestNetwork, test_clock(), test_rng())
+                .unwrap();
+        WalletMigrator::new()
+            .ignore_seed_relevance()
+            .init_or_migrate_to(&mut db, &[MIGRATION_ID])
+            .unwrap();
+        let conn = Connection::open(file.path()).unwrap();
+        let window: u32 = conn
+            .query_row(
+                "SELECT window_size FROM pq_transparent_key_pools",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(window, 1);
+
+        let update = |size: i64| {
+            conn.execute(
+                "UPDATE pq_transparent_key_pools SET window_size = ?1",
+                [size],
+            )
+        };
+        for size in [10, 2_147_483_647] {
+            assert_eq!(update(size).unwrap(), 1);
+        }
+        for size in [0, 2_147_483_648] {
+            assert_eq!(
+                update(size).unwrap_err().sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ConstraintViolation)
+            );
+        }
     }
 
     #[test]
