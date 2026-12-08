@@ -140,8 +140,8 @@ Planned, not done yet:
    same sequence for change, builds the signing request and sends it to the signer. Each
    input names its key by origin (seed fingerprint, account, key index, profile,
    derivation version), so the signer re-derives that key, signs, and drops it. The
-   wallet signs only through Common's checked Signer, with its watched keys as key
-   material. The checked Signer accepts an output as change only if the output pays the
+   wallet checks the funding coins and calls Common to validate the transaction before
+   looking up watched keys. It accepts an output as change only if the output pays the
    watched key that its origin names. The software signer approves a request
    automatically only when the request is the transaction the wallet quoted. Any other
    request needs the user's explicit approval of every output it pays.

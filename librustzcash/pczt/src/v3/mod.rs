@@ -22,6 +22,8 @@ use zcash_protocol::{
 mod ironwood_tests;
 mod pq;
 mod roles;
+mod signer;
+pub use signer::{CheckedSigner, SignerReview};
 #[cfg(test)]
 mod tests;
 
@@ -67,9 +69,14 @@ pub enum Error {
 pub enum BonsaiSigningError<E> {
     /// The proposal does not match its funding transactions or its own fields.
     Proposal(Error),
-    /// Common's checked Signer refused the PQ transparent inputs and outputs, or the key
-    /// material failed.
+    /// Common rejected the transaction during signing preparation.
     Signing(section::SignerError<E>),
+    /// The wallet could not resolve a key origin.
+    KeyLookup(E),
+    /// The input does not spend the single-key coin at its watched origin.
+    KeyOriginMismatch(usize),
+    /// The output does not pay the key at its watched origin.
+    ForgedChange(usize),
 }
 
 #[derive(Serialize, Deserialize)]

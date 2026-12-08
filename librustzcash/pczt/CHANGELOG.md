@@ -31,8 +31,8 @@ and this library adheres to Rust's notion of
   before broadcast, excluding zero-value padding.
 - `Pczt::spends_ironwood_notes` tells whether a `v3` request spends an Ironwood note that
   holds value, after checking each spend against its value commitment.
-- `v3` signs PQ transparent inputs only through Common's checked Signer.
-  `Pczt::checked_bonsai_signer` takes the signer's key material and refuses a request
+- Common validates the transaction before the wallet reviews its PQ transparent inputs.
+  `v3::Pczt::checked_bonsai_signer` takes the signer's key material and refuses a request
   with an output that names one of the signer's key origins and pays another key, before
   any signature. It returns the review that the signer shows, and a handle that signs only
   the signer's own inputs.

@@ -215,7 +215,7 @@ fn check_mixed_spend(params: ScheduledNetwork) {
         pczt: &'a mut Pczt,
         funding: &[Transaction],
         key: &bonsai::SigningKey,
-    ) -> section::CheckedSigner<'a> {
+    ) -> CheckedSigner<'a> {
         pczt.checked_bonsai_signer(funding, watched(key.public_key()))
             .unwrap()
     }
@@ -355,6 +355,17 @@ fn the_signer_signs_genuine_change_and_refuses_a_moved_change_label() {
             ))
         })
         .unwrap();
+    // A previous signature still counts toward the wallet's contribution.
+    let checked = request
+        .checked_bonsai_signer(&funding, watched(pq_key.public_key()))
+        .unwrap();
+    assert_eq!(
+        checked.review().owned_inputs(),
+        funding[0].pq_parts().unwrap().outputs()
+    );
+    checked
+        .sign::<Infallible>(|_| panic!("input already signed"))
+        .unwrap();
     let tx = request.finalize().unwrap().extract(&funding).unwrap();
     assert_eq!(tx.txid(), txid);
 
@@ -368,12 +379,7 @@ fn the_signer_signs_genuine_change_and_refuses_a_moved_change_label() {
                 Ok::<_, Infallible>(None)
             })
         });
-    assert!(matches!(
-        refused,
-        Err(BonsaiSigningError::Signing(
-            section::SignerError::ForgedChange(0)
-        ))
-    ));
+    assert!(matches!(refused, Err(BonsaiSigningError::ForgedChange(0))));
     assert_eq!(asked, 0);
     assert!(request.pq.inputs()[0].signature().is_none());
 }
@@ -508,5 +514,76 @@ fn expiry_height_respects_the_non_coinbase_limit() {
     assert!(matches!(
         Pczt::from_parts(parts, 12.into()),
         Err(Error::InvalidExpiryHeight)
+    ));
+}
+
+#[test]
+fn the_wallet_signs_only_inputs_that_spend_a_watched_key() {
+    let (mut request, funding, _) = labelled_spend(1);
+    let funding = [funding];
+    let checked = request
+        .checked_bonsai_signer(&funding, |_, _| Ok::<_, Infallible>(None))
+        .unwrap();
+    assert!(checked.review().owned_inputs().is_empty());
+    assert!(checked.review().change().is_empty());
+    assert_eq!(checked.review().payments().len(), 2);
+    checked
+        .sign::<Infallible>(|_| panic!("foreign input"))
+        .unwrap();
+
+    let result = request.checked_bonsai_signer(&funding, watched([7; bonsai::PUBLIC_KEY_BYTES]));
+    assert!(matches!(
+        result,
+        Err(BonsaiSigningError::KeyOriginMismatch(0))
+    ));
+}
+
+#[test]
+fn the_wallet_rejects_change_that_another_key_can_spend() {
+    let (mut request, funding, key) = labelled_spend(1);
+    let other = bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &[66; bonsai::SEED_BYTES]);
+    let mut body = vec![bonsai::PUBLIC_KEY_BYTES as u8];
+    body.extend(key.public_key());
+    body.extend([
+        zcash_script::pq::OP_CHECKPQSIG,
+        bonsai::PUBLIC_KEY_BYTES as u8,
+    ]);
+    body.extend(other.public_key());
+    body.extend([zcash_script::pq::OP_CHECKPQSIGADD, 0x51, 0x9c]);
+    let change = &request.pq.outputs()[1];
+    let replacement = section::Output::parse(
+        change.txout().value().into_u64(),
+        change.txout().format(),
+        change.txout().scheme(),
+        transparent::util::sha256::hash(&body),
+        change.key_origin().cloned(),
+        Default::default(),
+    )
+    .unwrap();
+    request.pq.outputs_mut()[1] = replacement;
+    assert!(matches!(
+        request.checked_bonsai_signer(&[funding], watched(key.public_key())),
+        Err(BonsaiSigningError::ForgedChange(1))
+    ));
+}
+
+#[test]
+fn the_wallet_validates_existing_signatures_before_looking_up_keys() {
+    let (mut request, funding, key) = labelled_spend(1);
+    let funding = [funding];
+    request
+        .checked_bonsai_signer(&funding, watched(key.public_key()))
+        .unwrap()
+        .sign::<Infallible>(|req| Ok(Some(key.sign(req.digest(), req.signing_context()).unwrap())))
+        .unwrap();
+    request.pq.outputs_mut().swap(0, 1);
+    let result = request.checked_bonsai_signer::<Infallible>(&funding, |_, _| {
+        panic!("key lookup before validation")
+    });
+    assert!(matches!(
+        result,
+        Err(BonsaiSigningError::Signing(
+            section::SignerError::InvalidExistingSignature(0)
+        ))
     ));
 }

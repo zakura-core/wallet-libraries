@@ -5,7 +5,7 @@
 pub mod history;
 /// Transparent-only NU8 payment proposals.
 pub mod payment;
-/// The wallet's key material and approval rule for Common's checked PQ Signer.
+/// Watched keys and quote approval for PQ transparent payments.
 pub mod signing;
 
 use transparent::{

@@ -1,13 +1,11 @@
-//! The wallet's half of Common's checked PQ transparent Signer: the key material that
-//! decides which inputs and outputs are the wallet's own, and the rule that approves a
-//! request without asking the user.
+//! The wallet identifies owned inputs and change from watched keys.
 //!
 //! A wallet signs a v3 request in three steps:
 //!
 //! 1. [`pczt::v3::Pczt::checked_bonsai_signer`] with [`PqWatchedKeys::public_key`] as its
-//!    key material. Before any signature, Common refuses an output labelled with a watched
-//!    key origin unless it pays that key. It also refuses any input that would make the
-//!    transaction invalid.
+//!    key material. Before any signature, the wallet refuses an output labelled with a watched
+//!    key origin unless it pays that key. Common validates the transaction before the
+//!    wallet looks up keys.
 //! 2. Approval. A software signer approves a request automatically only when
 //!    [`QuotedPayment::matches_request`] holds: the request is the transaction that the
 //!    wallet quoted and the user approved. Every other request needs the user's explicit

@@ -1,8 +1,5 @@
-//! The wallet's signing path for a PQ transparent payment: Common's checked Signer with the
-//! account's watched keys as its key material, the quote as its approval rule, and the seed
-//! signer. A host that substitutes or splits the change, labels change with a key the wallet
-//! does not watch, or redirects a shielding gets no signature (BF-S02 in the pre-deployment
-//! audit).
+//! The wallet reviews PQ transparent payments against its watched keys and the approved quote.
+//! These tests count calls to the seed signer when a host changes the payment.
 
 use super::*;
 use crate::{
@@ -145,7 +142,7 @@ fn quoted_with(
 /// Why the wallet's signer made no signature.
 #[derive(Debug)]
 enum Refusal {
-    /// Common's checked Signer refused the request.
+    /// The wallet's checked Signer refused the request.
     Checked(BonsaiSigningError<Infallible>),
     /// The request is not the transaction that the wallet quoted.
     Quote,
@@ -161,8 +158,7 @@ fn sign(wallet: &Quoted, envelope: &[u8]) -> (Pczt, Result<(), Refusal>, usize) 
         .unwrap();
     let mut signer = SeedPqSigner::new(&wallet.seed, &network(), 12.into()).unwrap();
     let mut signatures = 0;
-    // The checked Signer borrows the request, so the approval rule runs first. Common's
-    // refusal still takes precedence, so each test records which side refused.
+    // Compare the quote before the checked signer borrows the request.
     let approved = wallet.quote.matches_request(&request);
     let result = request
         .checked_bonsai_signer(&wallet.funding, |origin, parameters| {
@@ -303,9 +299,27 @@ fn a_substituted_change_commitment_under_the_kept_label_gets_no_signature() {
     let (request, result, signatures) = sign(&wallet, &forged);
     assert!(matches!(
         result,
-        Err(Refusal::Checked(BonsaiSigningError::Signing(
-            section::SignerError::ForgedChange(1)
-        )))
+        Err(Refusal::Checked(BonsaiSigningError::ForgedChange(1)))
+    ));
+    assert_unsigned(&request, signatures);
+}
+
+#[test]
+fn change_must_pay_the_exact_watched_key_in_its_label() {
+    let wallet = quoted();
+    let input = &wallet.quote.pczt.pq_transparent().inputs()[0];
+    let forged = host_edit(&wallet.envelope, |outputs| {
+        let (value, label) = change(outputs);
+        assert_ne!(Some(&label), input.key_origin());
+        vec![
+            outputs[0].clone(),
+            output(value, *input.coin().commitment(), Some(&label)),
+        ]
+    });
+    let (request, result, signatures) = sign(&wallet, &forged);
+    assert!(matches!(
+        result,
+        Err(Refusal::Checked(BonsaiSigningError::ForgedChange(1)))
     ));
     assert_unsigned(&request, signatures);
 }
@@ -325,9 +339,7 @@ fn a_split_change_gets_no_signature() {
     let (request, result, signatures) = sign(&wallet, &forged);
     assert!(matches!(
         result,
-        Err(Refusal::Checked(BonsaiSigningError::Signing(
-            section::SignerError::ForgedChange(2)
-        )))
+        Err(Refusal::Checked(BonsaiSigningError::ForgedChange(2)))
     ));
     assert_unsigned(&request, signatures);
 }
@@ -379,7 +391,7 @@ fn change_labelled_with_an_unwatched_key_gets_no_signature() {
     }
 }
 
-/// The host replaces the change with its own output and drops the label. Common's checked
+/// The host replaces the change with its own output and drops the label. The wallet's checked
 /// Signer cannot tell that output from a payment, so it accepts the request. The wallet's
 /// approval rule refuses it, because the request is not the quoted transaction.
 #[test]
@@ -396,9 +408,8 @@ fn an_unlabelled_substitute_for_the_change_gets_no_signature() {
 
 /// The wallet quotes a shielding of its coin into its own Ironwood address. The host builds
 /// a request that spends the same coin, with the same labels and fee, into the host's
-/// Ironwood address. The request has no PQ or legacy output, so Common's checked Signer
-/// accepts it and its review shows only the fee. Only the Ironwood output differs from the
-/// quote.
+/// Ironwood address. The request has no PQ or legacy output, so the wallet's checked Signer
+/// shows the owned input and fee. Only the Ironwood output differs from the quote.
 #[cfg(feature = "orchard")]
 #[test]
 fn a_substituted_shielding_recipient_gets_no_signature() {
