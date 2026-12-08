@@ -81,6 +81,29 @@
         "--config",
         "pq-keys"
       ]
+    },
+    {
+      "name": "workspace-manifest",
+      "paths": [
+        "manifests/**"
+      ],
+      "argv": [
+        "sh",
+        "-c",
+        "python3 scripts/generate-workspace.py . && git diff --exit-code -- Cargo.toml '*/Cargo.toml'"
+      ]
+    },
+    {
+      "name": "preflight-config",
+      "paths": [
+        ".github/preflight.json"
+      ],
+      "argv": [
+        "python3",
+        "-m",
+        "json.tool",
+        ".github/preflight.json"
+      ]
     }
   ]
 }
