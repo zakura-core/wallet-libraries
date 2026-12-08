@@ -232,10 +232,11 @@ forbidden = [
 
 # Cargo ignores dependency workspaces' patches. Put the temporary Common
 # revision on direct dependencies so external applications inherit it too.
-# This revision carries the NU8 Testnet height and the PQ script limits.
+# This revision carries the NU8 Testnet height, the PQ script limits and the
+# Bonsai pruning size in key derivation.
 [common_git]
 git = "https://github.com/zakura-core/common.git"
-rev = "2fa25a91a675030609b2b9351dd604a5f6adcf87"
+rev = "8729fbede5fa638a4f9832e7887647b662d416e1"
 
 # The facade uses separate aliases to keep its optional dependencies and
 # feature defaults independent of the vendored crates.

@@ -48,7 +48,7 @@ impl schemerz::Migration<Uuid> for Migration {
 const PAYMENT_LOCK_OWNER_PREFIX: &[u8; 16] = b"pq payment\0\0\0\0\0\0";
 
 /// Release only notes whose full owner identifies an unsigned payment about to be deleted.
-fn release_unsigned_note_locks(conn: &Connection) -> rusqlite::Result<()> {
+pub(super) fn release_unsigned_note_locks(conn: &Connection) -> rusqlite::Result<()> {
     // Builds that never locked notes have no lock columns.
     let has_locks: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ironwood_received_notes')
@@ -72,7 +72,7 @@ fn release_unsigned_note_locks(conn: &Connection) -> rusqlite::Result<()> {
 /// The wallet saves mixed addresses separately from its PQ keys. Keep the row that
 /// shielded notes reference, but never offer the retired receiver to another payer.
 /// Decode the container directly so this also works in builds without Orchard support.
-fn retire_pq_receivers(conn: &Connection) -> Result<(), WalletMigrationError> {
+pub(super) fn retire_pq_receivers(conn: &Connection) -> Result<(), WalletMigrationError> {
     use crate::wallet::encoding::ReceiverFlags;
     use zcash_address::unified::{Address, Container, Encoding, Receiver, Uitem};
 

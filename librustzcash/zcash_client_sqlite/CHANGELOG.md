@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- Opening a wallet deletes its stored PQ transparent keys, their coins and unsigned saved
+  payments, because Bonsai now records a pruning size in each key's derivation and the same
+  seed derives different keys. Each account keeps its mode and must complete discovery
+  again before it issues an address, as a restored account does. Signed payments stay
+  until they expire, but can no longer be resumed.
+
 - PQ transparent discovery reads up to 16 receivers at once over the caller's channel and
   commits each round of reads in one transaction. It reads at the wallet's chain tip, so a
   server that is already ahead of the wallet no longer fails it. A server that doesn't hold

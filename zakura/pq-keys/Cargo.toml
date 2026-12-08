@@ -21,7 +21,9 @@ zeroize.workspace = true
 # derivation implementation in 0.3 can wipe intermediate extended keys on drop.
 zip32.workspace = true
 zip32-kdf = { package = "zip32", version = "0.3", default-features = false, features = ["zeroize"] }
-zpq-blake2-160 = { version = "0.4.0-rc.1", default-features = false, features = ["sign", "std"] }
+# Pinned to the Bonsai commit that records the pruning size in key derivation, the same
+# commit Common uses, until zpq-blake2-160 0.4.0-rc.2 is published.
+zpq-blake2-160 = { git = "https://github.com/valargroup/bonsai", rev = "d4cdb9f2cf2027e746bfb42a3293c6653d6f5804", default-features = false, features = ["sign", "std"] }
 
 # test-dependencies
 blake2b_simd = { workspace = true, optional = true }

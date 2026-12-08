@@ -51,6 +51,7 @@ mod pq_transparent_coin_storage;
 mod pq_transparent_key_path_reset;
 mod pq_transparent_keys;
 mod pq_transparent_payments;
+mod pq_transparent_pruning_size_reset;
 mod pq_transparent_schema_repair;
 mod received_notes_nullable_nf;
 mod receiving_key_scopes;
@@ -181,6 +182,7 @@ pub mod ids {
         pq_transparent_key_path_reset::MIGRATION_ID as PQ_TRANSPARENT_KEY_PATH_RESET,
         pq_transparent_keys::MIGRATION_ID as PQ_TRANSPARENT_KEYS,
         pq_transparent_payments::MIGRATION_ID as PQ_TRANSPARENT_PAYMENTS,
+        pq_transparent_pruning_size_reset::MIGRATION_ID as PQ_TRANSPARENT_PRUNING_SIZE_RESET,
         pq_transparent_schema_repair::MIGRATION_ID as PQ_TRANSPARENT_SCHEMA_REPAIR,
         received_notes_nullable_nf::MIGRATION_ID as RECEIVED_NOTES_NULLABLE_NF,
         receiving_key_scopes::MIGRATION_ID as RECEIVING_KEY_SCOPES,
@@ -444,6 +446,7 @@ pub(super) fn all_migrations<
         }),
         Box::new(pq_transparent_coin_storage::Migration),
         Box::new(pq_transparent_key_path_reset::Migration),
+        Box::new(pq_transparent_pruning_size_reset::Migration),
         Box::new(orchard_ironwood_migration_tables::Migration),
         Box::new(tree_retained_checkpoints::Migration),
         Box::new(note_locking::Migration),
@@ -758,7 +761,7 @@ pub(crate) fn forget_txid_enhancement(conn: &rusqlite::Connection) {
 }
 
 /// Leaf migrations as of the current repository state.
-pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_key_path_reset::MIGRATION_ID];
+pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_pruning_size_reset::MIGRATION_ID];
 
 pub(super) fn verify_network_compatibility<P: consensus::Parameters>(
     conn: &rusqlite::Connection,

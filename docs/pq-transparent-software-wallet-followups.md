@@ -152,5 +152,5 @@ This plan validates PQ shielding, unshielding, and private retrieval on Regtest.
 - Sapling or Orchard spends in PQ payments.
 - Deploying PQ PIR to staging or production.
 - A CI job for the live Regtest test.
-- High-volume (custody) keys and threshold scripts.
+- High-volume keys and threshold scripts.
 - Private lookup of PQ transaction details for display.

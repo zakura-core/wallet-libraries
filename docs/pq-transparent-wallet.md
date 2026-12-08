@@ -365,7 +365,7 @@ for PQ addresses.
 | Derivation context | `Zcash PQ transparent keys` and an assigned ZIP number (zcash/zips#1521; earlier zips#27) | The same provisional context string and proposed ZIP number `333` | Firmware must use the same number. Recovering receivers created under `0xFFFE` requires the original derivation path. |
 | Viewing key list | Defined (zcash/zips#1518) | Not built: Common keeps PQ receivers out of viewing keys while Common 794 is parked, and the wallet has no export | Build the export described above once Common parses the item. |
 | Derivation version | None: the tag is `[scheme, mode]` (zcash/zips#1521) | The derivation has none. Common's signing-request key origin still carries a `derivation_version` field, always 1, and `pq_transparent_accounts.derivation_version` stores 1 | Drop the field from Common's key origin once the scope change (Common PR 850) lands, and decide whether to drop the column in place or with a new migration. |
-| Bonsai version | 0.4.0-rc.1 (`zpq-blake2-160`) | Each revision needs its own public seed. The previous prototype used Bonsai 0.3.0 and ZIP number `0xFFFF`. | Use the previous implementation and path to restore old keys or verify old signatures. Match firmware to the new recovery vectors before issuing receivers. |
+| Bonsai version | 0.4.0-rc.2 (`zpq-blake2-160`) | Each revision needs its own public seed. 0.4.0-rc.1 hashed the mode number into each key where 0.4.0-rc.2 hashes the pruning size, so its keys differ. The previous prototype used Bonsai 0.3.0 and ZIP number `0xFFFF`. | Use the previous implementation and path to restore old keys or verify old signatures. Match firmware to the new recovery vectors before issuing receivers. |
 
 See [the software wallet follow-up plan](pq-transparent-software-wallet-followups.md)
 for remaining work on shielding and unshielding.
@@ -375,7 +375,7 @@ for remaining work on shielding and unshielding.
 - Payments that spend Ironwood notes and transparent coins together (rule 9).
 - A wallet step that moves ECDSA coins into PQ coins. A PQ payment may spend ECDSA coins
   beside PQ coins, but nothing migrates them on its own.
-- High-volume (custody) profile keys. The first slice uses the regular profile only.
+- High-volume profile keys. The first slice uses the regular profile only.
 - Scripts other than the single-key script, such as thresholds.
 - Hardware wallets: how Ledger and Keystone provision keys and sign. See
   [the hardware signer plan](pq-transparent-hardware-signers.md).

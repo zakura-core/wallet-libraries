@@ -74,15 +74,15 @@ impl PqScheme {
 /// wallet must keep the profile to restore a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PqProfile {
-    /// The pruned key (Bonsai "regular" mode): fast setup, 2^21-signature budget.
+    /// The pruned key (Bonsai pruning size 9): fast setup, 2^21-signature budget.
     Regular,
-    /// The full key (Bonsai "custody" mode): slow setup, 2^28-signature budget.
+    /// The full key (Bonsai pruning size 16): slow setup, 2^28-signature budget.
     HighVolume,
 }
 
 impl PqProfile {
-    /// The mode number: the second byte of the key derivation's tag. It equals the Bonsai
-    /// mode byte.
+    /// The mode number: the second byte of the key derivation's tag. Bonsai records the
+    /// pruning size instead (9 or 16), so the two differ.
     pub const fn code(self) -> u8 {
         match self {
             Self::Regular => 0,
@@ -99,10 +99,13 @@ impl PqProfile {
         }
     }
 
-    pub(crate) const fn bonsai_mode(self) -> zpq_blake2_160::KeyMode {
+    /// The Bonsai pruning size this mode's keys are built with: how much of the top tree
+    /// the signer builds. Regular keys build a 512-leaf slice (size 9); high-volume keys
+    /// build every tree in full (size 16).
+    pub(crate) const fn pruning_size(self) -> zpq_blake2_160::PruningSize {
         match self {
-            Self::Regular => zpq_blake2_160::KeyMode::Regular,
-            Self::HighVolume => zpq_blake2_160::KeyMode::Custody,
+            Self::Regular => zpq_blake2_160::PruningSize::REGULAR,
+            Self::HighVolume => zpq_blake2_160::PruningSize::HIGH_VOLUME,
         }
     }
 }
@@ -227,9 +230,14 @@ mod tests {
         assert_eq!(PqScheme::from_code(0), None);
         for profile in [PqProfile::Regular, PqProfile::HighVolume] {
             assert_eq!(PqProfile::from_code(profile.code()), Some(profile));
-            assert_eq!(profile.bonsai_mode() as u8, profile.code());
         }
         assert_eq!(PqProfile::from_code(2), None);
+    }
+
+    #[test]
+    fn modes_map_to_the_recommended_pruning_sizes() {
+        assert_eq!(PqProfile::Regular.pruning_size().get(), 9);
+        assert_eq!(PqProfile::HighVolume.pruning_size().get(), 16);
     }
 
     #[test]
