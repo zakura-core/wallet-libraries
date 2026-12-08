@@ -131,9 +131,22 @@ pub trait PqSigner {
     fn sign(&mut self, requests: &[PqSignRequest]) -> Result<Vec<PqSignature>, Self::Error>;
 }
 
+/// Public keys and derivation parameters reported by the same signer session.
+pub struct PqProvisionedKeys {
+    /// ZIP 32 fingerprint of the seed used to derive the keys.
+    pub seed: zip32::fingerprint::SeedFingerprint,
+    /// ZIP 32 registered subtree number used by the signer.
+    pub zip_number: u16,
+    /// ZIP 32 context bytes used by the signer.
+    pub context: Vec<u8>,
+    /// Public keys in the requested index order.
+    pub keys: Vec<PqPublicKeyRecord>,
+}
+
 /// A signer session that identifies the seed that actually generated a batch of public keys.
-/// Hardware adapters must obtain the ZIP 32 seed fingerprint and keys from the same
-/// authenticated pairing. A host-supplied account label cannot identify the device seed.
+/// Hardware adapters must obtain the seed fingerprint, derivation parameters and keys
+/// from the same authenticated pairing. Return an error if the device omits its parameters.
+/// Copying the wallet's expected values into the response defeats the compatibility check.
 pub trait PqProvisioningSigner: PqSigner {
     /// Derives the requested contiguous range and returns its signer-verified seed identity.
     fn provision_keys(
@@ -141,7 +154,7 @@ pub trait PqProvisioningSigner: PqSigner {
         account: AccountId,
         policy: PqKeyPolicy,
         indices: Range<PqKeyIndex>,
-    ) -> Result<(zip32::fingerprint::SeedFingerprint, Vec<PqPublicKeyRecord>), Self::Error>;
+    ) -> Result<PqProvisionedKeys, Self::Error>;
 }
 
 /// Checks a keygen call against `capabilities`, including the batch limit, before it
@@ -263,10 +276,15 @@ impl PqProvisioningSigner for SeedPqSigner<'_> {
         account: AccountId,
         policy: PqKeyPolicy,
         indices: Range<PqKeyIndex>,
-    ) -> Result<(zip32::fingerprint::SeedFingerprint, Vec<PqPublicKeyRecord>), PqSignerError> {
+    ) -> Result<PqProvisionedKeys, PqSignerError> {
         let fingerprint = zip32::fingerprint::SeedFingerprint::from_seed(self.seed.expose_secret())
             .ok_or(PqSignerError::InvalidSeedLength)?;
-        Ok((fingerprint, self.keygen_public(account, policy, indices)?))
+        Ok(PqProvisionedKeys {
+            seed: fingerprint,
+            zip_number: crate::PROVISIONAL_ZIP_NUMBER,
+            context: crate::PROVISIONAL_CONTEXT_STRING.to_vec(),
+            keys: self.keygen_public(account, policy, indices)?,
+        })
     }
 }
 

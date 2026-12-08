@@ -397,6 +397,8 @@ pub enum PqTransparentWalletError {
     /// The signer's keys belong to another seed, account or index, or differ from keys it
     /// supplied before.
     SignerMismatch,
+    /// The signer uses a different ZIP 32 subtree number or derivation context.
+    IncompatibleDerivation,
     /// The signer failed to supply keys.
     Signer(String),
 }
@@ -472,6 +474,10 @@ impl fmt::Display for PqTransparentWalletError {
             Self::SignerMismatch => write!(
                 f,
                 "the signer's PQ transparent keys do not match this account"
+            ),
+            Self::IncompatibleDerivation => write!(
+                f,
+                "the signer and wallet use different PQ transparent key derivations"
             ),
             Self::Signer(error) => write!(f, "PQ transparent signer: {error}"),
         }

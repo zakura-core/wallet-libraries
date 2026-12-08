@@ -35,8 +35,8 @@ pub use policy::{
     PqKeyOrigin, PqKeyPolicy, PqKeyScope, PqProfile, PqPublicKeyRecord, PqScheme,
 };
 pub use signer::{
-    PqProvisioningSigner, PqSignRequest, PqSignature, PqSigner, PqSignerCapabilities,
-    PqSignerError, SeedPqSigner,
+    PqProvisionedKeys, PqProvisioningSigner, PqSignRequest, PqSignature, PqSigner,
+    PqSignerCapabilities, PqSignerError, SeedPqSigner,
 };
 
 /// Returns whether `sig` is a valid Bonsai signature of `message` under `ctx` and `pk`,

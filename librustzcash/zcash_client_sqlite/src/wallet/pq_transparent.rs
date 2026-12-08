@@ -325,9 +325,15 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             return Err(PqTransparentWalletError::InvalidProvisioningRange.into());
         }
         let policy = PqKeyPolicy::first_slice();
-        let (seed, keys) = signer
+        let batch = signer
             .provision_keys(hd, policy, range.clone())
             .map_err(|e| PqTransparentWalletError::Signer(e.to_string()))?;
+        if batch.zip_number != zakura_pq_keys::PROVISIONAL_ZIP_NUMBER
+            || batch.context != zakura_pq_keys::PROVISIONAL_CONTEXT_STRING
+        {
+            return Err(PqTransparentWalletError::IncompatibleDerivation.into());
+        }
+        let keys = batch.keys;
         self.transactionally(|db| {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
@@ -336,7 +342,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 "SELECT hd_seed_fingerprint, hd_account_index FROM accounts WHERE id = ?1",
                 [id], |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            if identity != (expected_seed, u32::from(hd)) || seed.to_bytes() != expected_seed {
+            if identity != (expected_seed, u32::from(hd)) || batch.seed.to_bytes() != expected_seed {
                 return Err(PqTransparentWalletError::SignerMismatch.into());
             }
             if keys.len() != (range.end.index() - range.start.index()) as usize {
@@ -479,6 +485,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 mod tests {
     mod discovery_tip;
     mod legacy_reservations;
+    mod provisioning;
 
     use super::*;
     use crate::{
