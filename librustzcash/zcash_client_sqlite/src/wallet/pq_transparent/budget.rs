@@ -50,8 +50,7 @@ use std::{borrow::BorrowMut, fmt};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use zakura_pq_keys::{
-    PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqKeyScope, PqProfile, PqScheme, PqSignRequest,
-    PqSigner,
+    PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqKeyScope, PqProfile, PqScheme, PqSignRequest, PqSigner,
 };
 use zcash_primitives::transaction::builder::PqSigningRequest;
 use zcash_protocol::consensus::{NetworkType, Parameters};
