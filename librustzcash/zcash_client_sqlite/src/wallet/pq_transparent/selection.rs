@@ -28,7 +28,8 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
     /// spent PQ transparent key with the lowest key index. A payment of legacy coins alone
     /// pays no change, as ZIP 333 requires. For an exact payment to a PQ transparent
     /// recipient, the wallet also tries adding a PQ transparent coin if legacy funds fall
-    /// short or need change.
+    /// short or need change. The wallet selects mature PQ transparent coinbase coins only
+    /// for payments with zero transparent outputs, including change.
     pub fn propose_pq_transparent_spend(
         &mut self,
         account: AccountUuid,
@@ -91,13 +92,16 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 ovk: Some(fvk.to_ovk(orchard::keys::Scope::Internal)),
             };
             checked_discovery(conn, id, db.params, target, indexed_tip)?;
-            let mut coins = spendable_coins(
+            let mut coins: Vec<_> = spendable_coins(
                 conn,
                 db.params,
                 id,
                 target,
                 coins::min_confirmations(confirmations, true),
-            )?;
+            )?
+            .into_iter()
+            .map(|candidate| candidate.coin)
+            .collect();
             if coins.is_empty() {
                 return Err(PqTransparentWalletError::NothingToShield.into());
             }
@@ -179,6 +183,11 @@ fn key_origin(conn: &Connection, id: i64) -> Result<impl Fn(u32) -> KeyOrigin, S
     })
 }
 
+struct Candidate {
+    coin: SelectedCoin,
+    is_coinbase: bool,
+}
+
 /// Every spendable PQ transparent coin of the account, largest first: sufficiently confirmed, mature
 /// receipts that no payment spent or holds, checked against their funding transactions.
 fn spendable_coins<P: Parameters>(
@@ -187,16 +196,19 @@ fn spendable_coins<P: Parameters>(
     id: i64,
     target: BlockHeight,
     min_confirmations: u32,
-) -> Result<Vec<SelectedCoin>, SqliteClientError> {
+) -> Result<Vec<Candidate>, SqliteClientError> {
     let origin = key_origin(conn, id)?;
     Ok(
         coins::load_spendable_coins(conn, params, id, target, min_confirmations)?
             .into_iter()
-            .map(|spendable| SelectedCoin::PqTransparent {
-                outpoint: spendable.outpoint,
-                public_key: spendable.key.public_key,
-                coin: spendable.output,
-                origin: origin(spendable.key.origin.index.index()),
+            .map(|spendable| Candidate {
+                is_coinbase: spendable.funding.is_coinbase(),
+                coin: SelectedCoin::PqTransparent {
+                    outpoint: spendable.outpoint,
+                    public_key: spendable.key.public_key,
+                    coin: spendable.output,
+                    origin: origin(spendable.key.origin.index.index()),
+                },
             })
             .collect(),
     )
@@ -244,23 +256,43 @@ fn select_and_reserve<P: Parameters + Clone>(
     // Legacy coins that need change can still add a PQ coin, whose key then takes it.
     // A spendable coin may cost more in fees than it contributes. Keep the legacy
     // quote error if no mixed payment succeeds.
-    for coin in coins {
-        if best.is_some() && matches!(amount, PaymentAmount::Exact(_)) {
+    let legacy_count = inputs.len();
+    let mut allow_coinbase = matches!(recipient, Destination::Ironwood { .. });
+    loop {
+        let mut spends_coinbase = false;
+        let mut retry = false;
+        for candidate in &coins {
+            if best.is_some() && matches!(amount, PaymentAmount::Exact(_)) {
+                break;
+            }
+            if candidate.is_coinbase && !allow_coinbase {
+                continue;
+            }
+            spends_coinbase |= candidate.is_coinbase;
+            inputs.push(candidate.coin.clone());
+            match quote(inputs) {
+                Ok(next) if spends_coinbase && proposals::has_transparent_outputs(&next.pczt) => {
+                    retry = true;
+                    break;
+                }
+                Ok(next) => {
+                    if best
+                        .as_ref()
+                        .is_none_or(|previous| next.recipient_value > previous.recipient_value)
+                    {
+                        best = Some(next);
+                    }
+                }
+                Err(PaymentError::InsufficientFunds) => {}
+                Err(error) => return Err(PqTransparentWalletError::Payment(error).into()),
+            }
+        }
+        if !retry {
             break;
         }
-        inputs.push(coin);
-        match quote(inputs) {
-            Ok(next) => {
-                if best
-                    .as_ref()
-                    .is_none_or(|previous| next.recipient_value > previous.recipient_value)
-                {
-                    best = Some(next);
-                }
-            }
-            Err(PaymentError::InsufficientFunds) => {}
-            Err(error) => return Err(PqTransparentWalletError::Payment(error).into()),
-        }
+        // The shielded payment would return transparent change. Try ordinary coins alone.
+        inputs.truncate(legacy_count);
+        allow_coinbase = false;
     }
     let quote = best.ok_or(if missing_receiver {
         PqTransparentWalletError::ChangeKeyUnavailable

@@ -14,7 +14,8 @@ and this library adheres to Rust's notion of
   roles create, sign, combine and extract such a transaction, preserving scripts already finalized by a device. The
   format requires zero transaction locktime and may change without notice.
   The `v3` module and feature now use PCZT wire version 4. PQ key origins include
-  the scope between the account and key index. Wallets and signers must reject version 3
+  the scope between the account and key index. Only the external scope is defined, and
+  `Pczt::from_parts` refuses any other with `Error::UnsupportedKeyScope`. Wallets and signers must reject version 3
   before decoding because the same bytes can describe different key profiles.
   Default builds include v3 with Halo2. Serialization-only consumers can disable
   default features. To use v3 with Sensei, disable defaults, enable `v3`, and
@@ -42,6 +43,9 @@ and this library adheres to Rust's notion of
 - `Pczt::txid` returns the identifier of the transaction that a `v3` request authorizes.
   Labels, proofs and signatures do not change it, so a wallet can tell whether a request
   asks for the transaction it quoted.
+- Outside Regtest, `Pczt::verify_spent_coins`, and the signing and extraction roles that call
+  it, refuse a coinbase coin that funds a legacy or PQ transparent output with
+  `Error::CoinbaseTransparentOutput`.
 
 ### Changed
 

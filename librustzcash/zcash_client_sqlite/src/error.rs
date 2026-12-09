@@ -378,6 +378,8 @@ pub enum PqTransparentWalletError {
     InputUnavailable,
     /// An input of the payment is not yet confirmed, or is immature coinbase.
     InputImmature,
+    /// A payment that spends a PQ transparent coinbase coin must shield its entire value after fees.
+    CoinbaseTransparentOutput,
     /// The payment pays a key of the account that was never issued and that another saved
     /// payment already pays. Two saved payments never share such a key, since only one of
     /// them may ever be mined. Cancel the other payment, or pay an issued address.
@@ -411,6 +413,10 @@ impl fmt::Display for PqTransparentWalletError {
             ),
             Self::DiscoveryIncomplete => write!(f, "PQ transparent discovery is incomplete"),
             Self::ChainChanged => write!(f, "the chain or the wallet changed during the operation"),
+            Self::CoinbaseTransparentOutput => write!(
+                f,
+                "a payment spending a coinbase coin cannot create transparent outputs"
+            ),
             Self::InsufficientFunds => write!(f, "insufficient spendable PQ transparent funds"),
             Self::ChangeKeyUnavailable => write!(
                 f,

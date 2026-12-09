@@ -19,7 +19,7 @@ pub enum TransactionReadError {
     /// The v7 envelope contains unsupported bundles. Recognized payloads passed decoding.
     /// Rules specific to an unknown consensus branch or bundle remain unverified.
     UnsupportedBundles {
-        /// Unregistered pairs and the inactive ZIP 233 NSM field, once each in increasing order.
+        /// Unregistered pairs, once each in increasing order.
         bundles: Vec<BundleId>,
         /// ID of the original envelope when every effecting bundle has a known digest.
         txid: Option<TxId>,
@@ -141,10 +141,9 @@ fn validate_recognized_bundles(envelope: Envelope) -> Option<()> {
     Some(())
 }
 
-/// Whether this library can interpret a bundle. The ZIP 233 NSM field is registered for v7, but
-/// no network upgrade known to this library activates it, so its transactions cannot be read.
+/// Whether this library can interpret a bundle, which it can for every registered pair.
 fn is_supported(id: BundleId) -> bool {
-    id.registration().is_some() && id != BundleId::NSM
+    id.registration().is_some()
 }
 
 #[cfg(test)]
@@ -210,21 +209,16 @@ mod tests {
         );
     }
 
+    /// NU8 activates the ZIP 233 NSM bundle, so a removal from circulation reads.
     #[test]
-    fn an_nsm_delta_is_reported_as_unsupported() {
+    fn an_nsm_delta_is_read() {
         let bytes = encode(
             vec![delta(BundleId::FEE, 1_000), delta(BundleId::NSM, -1_000)],
             vec![],
             vec![],
         );
 
-        assert_eq!(
-            read_transaction(&bytes, BranchId::Nu8).err(),
-            Some(TransactionReadError::UnsupportedBundles {
-                bundles: vec![BundleId::NSM],
-                txid: Some(Envelope::read(&bytes[..]).unwrap().txid(|_| None).unwrap()),
-            })
-        );
+        assert!(read_transaction(&bytes, BranchId::Nu8).is_ok());
     }
 
     #[test]

@@ -102,7 +102,12 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let tx = proposal.combine(decode(signed_envelope)?)
                 .and_then(Pczt::finalize)
                 .and_then(|signed| signed.extract(funding))
-                .map_err(|_| PqTransparentWalletError::UnauthorizedReply)?;
+                .map_err(|error| match error {
+                    pczt::v3::Error::CoinbaseTransparentOutput => {
+                        PqTransparentWalletError::CoinbaseTransparentOutput
+                    }
+                    _ => PqTransparentWalletError::UnauthorizedReply,
+                })?;
             if spends_notes {
                 #[cfg(feature = "orchard")]
                 {
@@ -467,6 +472,10 @@ pub(in crate::wallet) fn release_notes(
     Ok(())
 }
 
+pub(super) fn has_transparent_outputs(proposal: &Pczt) -> bool {
+    !proposal.transparent().outputs().is_empty() || !proposal.pq_transparent().outputs().is_empty()
+}
+
 /// Checks wallet funding in the same snapshot as a reservation or broadcast decision.
 fn check_funding<P: Parameters>(
     conn: &Connection,
@@ -481,7 +490,7 @@ fn check_funding<P: Parameters>(
         check_legacy_conflict(conn, params, &outpoint, target, retry)?;
     }
     for input in proposal.pq_transparent().inputs() {
-        check_pq_funding(
+        let funding = check_pq_funding(
             conn,
             account,
             input.prevout_txid(),
@@ -489,6 +498,9 @@ fn check_funding<P: Parameters>(
             target,
             retry,
         )?;
+        if funding.is_coinbase() && has_transparent_outputs(proposal) {
+            return Err(PqTransparentWalletError::CoinbaseTransparentOutput.into());
+        }
     }
     Ok(())
 }
@@ -536,7 +548,7 @@ pub(super) fn check_pq_funding(
     index: u32,
     target: BlockHeight,
     retry: Option<TxId>,
-) -> Result<(), SqliteClientError> {
+) -> Result<Transaction, SqliteClientError> {
     let mut query = conn.prepare_cached("SELECT t.raw, t.mined_height FROM pq_transparent_receipts r
         JOIN pq_transparent_transactions t ON t.txid=r.txid
         WHERE r.account_id=?1 AND r.scope=0 AND r.txid=?2 AND r.output_index=?3 AND (r.spent_by IS NULL OR r.spent_by=?4)")?;
@@ -551,8 +563,9 @@ pub(super) fn check_pq_funding(
     };
     // Selection applied the confirmations policy. Here the coin only has to still be mined
     // and mature.
-    if !coins::eligible_at(&coins::read_funding(&raw, txid.as_ref())?, mined, target, 0) {
+    let funding = coins::read_funding(&raw, txid.as_ref())?;
+    if !coins::eligible_at(&funding, mined, target, 0) {
         return Err(PqTransparentWalletError::InputImmature.into());
     }
-    Ok(())
+    Ok(funding)
 }
