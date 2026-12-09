@@ -9,6 +9,14 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `v3` requests may remove value from circulation under ZIP 233. Such a request uses PCZT
+  wire version 5: the version 4 body followed by the nonzero removal. A request without a
+  removal keeps version 4 byte for byte, so a signer that reads only version 4 refuses a
+  removal instead of signing digests that omit it. `Pczt::zip233_amount` gives the removal
+  to a signer, `Pczt::fee` excludes it, and every digest and the extracted transaction
+  commit to its NSM delta. A removal alone makes a payment need v7, so a version 5 request
+  may spend and pay only legacy coins. `Creator::build_from_parts` refuses parts that remove
+  value, because the v1 and v2 formats cannot carry a removal.
 - `v3`, available at NU8 activation: a PCZT format for v7 transactions with PQ transparent
   inputs and outputs, bound to the configured network when signing. Its
   roles create, sign, combine and extract such a transaction, preserving scripts already finalized by a device. The

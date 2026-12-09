@@ -44,11 +44,13 @@ impl MapAuth<Unbound, bundle::Authorized> for Bind {
 }
 
 impl Pczt {
-    /// The value pool deltas that no bundle carries: the transparent delta, and the fee
-    /// delta that balances it against the Ironwood bundle's own value balance.
+    /// The value pool deltas that no bundle carries: the transparent delta, the NSM delta
+    /// of a ZIP 233 removal, and the fee delta that balances them against the Ironwood
+    /// bundle's own value balance.
     fn fields(&self) -> Result<V7Fields, Error> {
         let mut fields = V7Fields::default();
         fields.value_deltas.transparent = self.transparent_balance()?;
+        fields.value_deltas.nsm = -ZatBalance::from(self.zip233_amount);
         fields.value_deltas.fee = -ZatBalance::from(self.fee()?);
         Ok(fields)
     }

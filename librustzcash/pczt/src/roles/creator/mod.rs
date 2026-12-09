@@ -282,13 +282,18 @@ impl Creator {
 
     /// Builds a PCZT from the output of a [`Builder`].
     ///
-    /// Returns `None` if the `TxVersion` is incompatible with PCZTs.
+    /// Returns `None` if the `TxVersion` is incompatible with PCZTs, or if the parts remove
+    /// value from circulation (ZIP 233), which this format cannot carry. A v7 payment,
+    /// removal included, uses the `v3` envelope instead.
     ///
     /// [`Builder`]: zcash_primitives::transaction::builder::Builder
     #[cfg(feature = "zcp-builder")]
     pub fn build_from_parts<P: zcash_protocol::consensus::Parameters>(
         parts: zcash_primitives::transaction::builder::PcztParts<P>,
     ) -> Option<Pczt> {
+        if !parts.zip233_amount.is_zero() {
+            return None;
+        }
         let tx_version = match parts.version {
             zcash_primitives::transaction::TxVersion::Sprout(_)
             | zcash_primitives::transaction::TxVersion::V3 => None,

@@ -148,10 +148,21 @@ pub enum PaymentAmount {
 
 /// The reviewed amounts and PCZT for the complete set of outputs, including change.
 pub struct QuotedPayment {
+    /// What the recipient receives. Zero for a removal from circulation.
     pub recipient_value: Zatoshis,
+    /// What the payment removes from circulation under ZIP 233. Zero for a payment.
+    pub removal_value: Zatoshis,
     pub change_value: Zatoshis,
     pub fee: Zatoshis,
     pub pczt: Pczt,
+}
+
+/// What a quote does with its amount: pay it to a recipient, or remove it from
+/// circulation.
+#[derive(Clone, Copy)]
+enum Purpose<'a> {
+    Pay(&'a Destination),
+    Remove,
 }
 
 #[derive(Debug)]
@@ -269,8 +280,60 @@ pub fn propose<P: Parameters + Clone>(
     change: Option<&Change>,
     rule: &FeeRule,
 ) -> Result<QuotedPayment, PaymentError> {
+    quote(
+        params,
+        target,
+        inputs,
+        Purpose::Pay(recipient),
+        amount,
+        change,
+        rule,
+    )
+}
+
+/// Quotes a v7 transaction that removes `amount` from circulation under ZIP 233, which
+/// ZIP 1018 asks of the ZCG Committee. The selected coins pay the removal and the fee, and
+/// the rest goes to change as in [`propose`]. Send-max removes everything but the fee.
+///
+/// The removal leaves no output: nobody can spend it again, and ZIP 237 adds it to the
+/// NSM Value Balance. A removal alone makes the transaction v7, so a payment of legacy
+/// coins with legacy change needs no PQ transparent input or output.
+pub fn propose_removal<P: Parameters + Clone>(
+    params: &P,
+
+    target: BlockHeight,
+    inputs: &[SelectedCoin],
+    amount: PaymentAmount,
+    change: Option<&Change>,
+    rule: &FeeRule,
+) -> Result<QuotedPayment, PaymentError> {
+    quote(
+        params,
+        target,
+        inputs,
+        Purpose::Remove,
+        amount,
+        change,
+        rule,
+    )
+}
+
+fn quote<P: Parameters + Clone>(
+    params: &P,
+
+    target: BlockHeight,
+    inputs: &[SelectedCoin],
+    purpose: Purpose<'_>,
+    amount: PaymentAmount,
+    change: Option<&Change>,
+    rule: &FeeRule,
+) -> Result<QuotedPayment, PaymentError> {
     check_activation(params, target).map_err(|_| PaymentError::Inactive)?;
-    if recipient.network() != params.network_type()
+    let recipient = match purpose {
+        Purpose::Pay(recipient) => Some(recipient),
+        Purpose::Remove => None,
+    };
+    if recipient.is_some_and(|to| to.network() != params.network_type())
         || change.is_some_and(|to| to.destination().network() != params.network_type())
     {
         return Err(PaymentError::InvalidOutput);
@@ -301,7 +364,7 @@ pub fn propose<P: Parameters + Clone>(
     let ironwood_anchor = match anchors.next() {
         Some(anchor) if anchors.all(|other| other == anchor) => Some(anchor),
         Some(_) => return Err(PaymentError::InvalidInput),
-        None => (matches!(recipient, Destination::Ironwood { .. })
+        None => (matches!(recipient, Some(Destination::Ironwood { .. }))
             || matches!(change, Some(Change::Ironwood { .. })))
         .then(orchard::Anchor::empty_tree),
     };
@@ -348,7 +411,10 @@ pub fn propose<P: Parameters + Clone>(
                     .map_err(|_| PaymentError::InvalidInput)?,
             }
         }
-        recipient.add(&mut b, value)?;
+        match purpose {
+            Purpose::Pay(recipient) => recipient.add(&mut b, value)?,
+            Purpose::Remove => b.set_zip233_amount(value),
+        }
         if let Some((to, amt)) = remainder {
             to.add(&mut b, amt)?;
         }
@@ -375,12 +441,10 @@ pub fn propose<P: Parameters + Clone>(
         // A legacy payment to a PQ transparent receiver may have no available change
         // address. Price a second output of the same size before reporting that a new
         // receiver would help. Only the fee estimate may reuse the recipient.
-        let fee_destination = match change_to.as_ref() {
-            Some(to) => to,
-            None if !spends_notes && matches!(recipient, Destination::PqTransparent(_)) => {
-                recipient
-            }
-            None => return Err(PaymentError::ChangeUnavailable),
+        let fee_destination = match (change_to.as_ref(), recipient) {
+            (Some(to), _) => to,
+            (None, Some(recipient @ Destination::PqTransparent(_))) if !spends_notes => recipient,
+            (None, _) => return Err(PaymentError::ChangeUnavailable),
         };
         if spends_notes && !matches!(change, Some(Change::Ironwood { .. })) {
             return Err(PaymentError::IronwoodChangeRequired);
@@ -431,11 +495,16 @@ pub fn propose<P: Parameters + Clone>(
         }
     }
     let pczt = Pczt::from_parts(parts, target).map_err(PaymentError::Envelope)?;
-    if pczt.fee().map_err(PaymentError::Envelope)? != fee {
+    let (recipient_value, removal_value) = match purpose {
+        Purpose::Pay(_) => (value, Zatoshis::ZERO),
+        Purpose::Remove => (Zatoshis::ZERO, value),
+    };
+    if pczt.fee().map_err(PaymentError::Envelope)? != fee || pczt.zip233_amount() != removal_value {
         return Err(PaymentError::InvalidAmount);
     }
     Ok(QuotedPayment {
-        recipient_value: value,
+        recipient_value,
+        removal_value,
         change_value: remainder.map_or(Zatoshis::ZERO, |(_, value)| value),
         fee,
         pczt,
@@ -728,6 +797,135 @@ mod tests {
             )
         };
         assert!(matches!(quote(None), Err(PaymentError::ChangeUnavailable)));
+    }
+
+    /// A legacy P2PKH coin of a fixed test key, worth `value`, such as the ZCG funds that
+    /// ZIP 1018 asks to remove from circulation.
+    fn legacy_coin(value: u64) -> (SelectedCoin, TransparentAddress) {
+        let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+        let public_key = secp256k1::PublicKey::from_secret_key(&key);
+        let address = TransparentAddress::from_pubkey(&public_key);
+        let coin = SelectedCoin::Legacy {
+            outpoint: OutPoint::new([2; 32], 0),
+            coin: TxOut::new(Zatoshis::const_from_u64(value), address.script().into()),
+            public_key,
+        };
+        (coin, address)
+    }
+
+    /// Legacy coins remove an exact amount and pay the rest, less the fee, to the caller's
+    /// change. The fee excludes the removal, and the request states it for the signer.
+    #[test]
+    fn a_removal_pays_the_amount_and_the_fee_and_returns_change() {
+        let net = activated_network();
+        let (coin, treasury) = legacy_coin(4_000_000);
+        let change = Change::Legacy {
+            network: net.network_type(),
+            address: treasury,
+        };
+        let removal = Zatoshis::const_from_u64(3_000_000);
+        let quote = propose_removal(
+            &net,
+            2.into(),
+            std::slice::from_ref(&coin),
+            PaymentAmount::Exact(removal),
+            Some(&change),
+            &FeeRule::standard(),
+        )
+        .unwrap();
+        assert_eq!(quote.removal_value, removal);
+        assert_eq!(quote.recipient_value, Zatoshis::ZERO);
+        assert_eq!(quote.pczt.fee().unwrap(), quote.fee);
+        assert_eq!(
+            (removal + quote.fee).unwrap() + quote.change_value,
+            Some(Zatoshis::const_from_u64(4_000_000))
+        );
+        let parsed = Pczt::parse(&quote.pczt.serialize(), &net, 2.into()).unwrap();
+        assert_eq!(parsed.zip233_amount(), removal);
+        assert!(parsed.pq_transparent().outputs().is_empty());
+        assert_eq!(parsed.transparent().outputs().len(), 1);
+        assert_eq!(
+            *parsed.transparent().outputs()[0].value(),
+            quote.change_value
+        );
+    }
+
+    /// Send-max removes everything but the fee and needs no change.
+    #[test]
+    fn a_maximal_removal_needs_no_change() {
+        let net = activated_network();
+        let (coin, _) = legacy_coin(4_000_000);
+        let quote = propose_removal(
+            &net,
+            2.into(),
+            std::slice::from_ref(&coin),
+            PaymentAmount::Max,
+            None,
+            &FeeRule::standard(),
+        )
+        .unwrap();
+        assert_eq!(quote.change_value, Zatoshis::ZERO);
+        assert_eq!(
+            (quote.removal_value + quote.fee).unwrap(),
+            Zatoshis::const_from_u64(4_000_000)
+        );
+        assert!(quote.pczt.transparent().outputs().is_empty());
+    }
+
+    /// A removal the coins cannot pay with the fee is refused, and so is one that leaves
+    /// change without a change destination.
+    #[test]
+    fn a_removal_needs_funds_and_somewhere_for_change() {
+        let net = activated_network();
+        let (coin, _) = legacy_coin(4_000_000);
+        let quote = |amount, change| {
+            propose_removal(
+                &net,
+                2.into(),
+                std::slice::from_ref(&coin),
+                amount,
+                change,
+                &FeeRule::standard(),
+            )
+        };
+        assert!(matches!(
+            quote(
+                PaymentAmount::Exact(Zatoshis::const_from_u64(4_000_000)),
+                None
+            ),
+            Err(PaymentError::InsufficientFunds)
+        ));
+        assert!(matches!(
+            quote(PaymentAmount::Exact(Zatoshis::ZERO), None),
+            Err(PaymentError::InsufficientFunds)
+        ));
+        assert!(matches!(
+            quote(
+                PaymentAmount::Exact(Zatoshis::const_from_u64(1_000_000)),
+                None
+            ),
+            Err(PaymentError::ChangeUnavailable)
+        ));
+    }
+
+    /// A removal from PQ transparent coins returns change to the lowest spent key.
+    #[test]
+    fn a_removal_from_pq_coins_returns_change_to_the_spent_key() {
+        let net = activated_network();
+        let coin = pq_coin(3, 4_000_000);
+        let quote = propose_removal(
+            &net,
+            2.into(),
+            std::slice::from_ref(&coin),
+            PaymentAmount::Exact(Zatoshis::const_from_u64(1_000_000)),
+            None,
+            &FeeRule::standard(),
+        )
+        .unwrap();
+        let outputs = quote.pczt.pq_transparent().outputs();
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].txout().commitment(), &commitment_of(&coin));
+        assert_eq!(outputs[0].txout().value(), quote.change_value);
     }
 
     /// An Ironwood note of a fixed test key, with a placeholder path. Mixing is refused
