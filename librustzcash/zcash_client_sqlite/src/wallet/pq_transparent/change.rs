@@ -681,7 +681,14 @@ mod tests {
             outpoint: coin.outpoint,
             coin: coin.output,
             public_key: coin.key.public_key,
-            origin: KeyOrigin::new([1; 32], 0, 9, PqKeyPolicy::first_slice().profile.code(), 1),
+            origin: KeyOrigin::new(
+                [1; 32],
+                0,
+                0,
+                9,
+                PqKeyPolicy::first_slice().profile.code(),
+                1,
+            ),
         };
         let payment = payment::propose(
             &network(),

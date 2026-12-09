@@ -66,6 +66,8 @@ pub enum Error {
     /// A coin from a coinbase transaction funds a payment with a legacy or PQ transparent
     /// output, which consensus forbids outside Regtest.
     CoinbaseTransparentOutput,
+    /// A PQ key origin names a scope other than external, which the wire format cannot carry.
+    UnsupportedKeyScope,
 }
 
 /// Failure preparing the proposal or signing PQ transparent inputs with Bonsai.
@@ -283,6 +285,14 @@ impl Pczt {
         }
         if outpoints.is_empty() && !shielded {
             return Err(Error::InvalidAmounts);
+        }
+        let inputs = self.pq.inputs().iter().filter_map(|i| i.key_origin());
+        let outputs = self.pq.outputs().iter().filter_map(|o| o.key_origin());
+        if inputs
+            .chain(outputs)
+            .any(|o| o.scope() != pq::EXTERNAL_SCOPE)
+        {
+            return Err(Error::UnsupportedKeyScope);
         }
         self.fee()?;
         Ok(())
