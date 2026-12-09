@@ -289,6 +289,32 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
             Ok::<_, zakura_pq_keys::PqSignerError>(Some(signatures.into_iter().next().unwrap().0))
         })
         .unwrap();
+    // The quote check ignores proofs, so a reply whose proof is corrupted must fail before
+    // it takes the one saved transaction slot, even though shielding spends no note.
+    let proof = Pczt::parse(&signed.serialize(), &network, 12.into())
+        .unwrap()
+        .finalize()
+        .unwrap()
+        .extract(funding)
+        .unwrap()
+        .ironwood_bundle()
+        .unwrap()
+        .authorization()
+        .proof()
+        .as_ref()
+        .to_vec();
+    let mut invalid_reply = signed.serialize();
+    let offset = invalid_reply
+        .windows(proof.len())
+        .position(|bytes| bytes == proof)
+        .unwrap();
+    invalid_reply[offset] ^= 1;
+    assert!(matches!(
+        db.store_signed_pq_transparent_payment(id, &invalid_reply, funding),
+        Err(SqliteClientError::PqTransparent(
+            crate::error::PqTransparentWalletError::UnauthorizedReply
+        ))
+    ));
     db.store_signed_pq_transparent_payment(id, &signed.serialize(), funding)
         .unwrap();
 
