@@ -102,7 +102,7 @@ impl PqTransparentReceiver {
             .to_string()
     }
 
-    /// The SHA-256 commitment stored in the dedicated v7 output.
+    /// The BLAKE2b-256 commitment stored in the dedicated v7 output.
     pub fn commitment(&self) -> &[u8; 32] {
         &self.commitment
     }
