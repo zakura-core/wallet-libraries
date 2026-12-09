@@ -55,7 +55,7 @@ struct KeyOrigin {
 
 // Only the external scope is defined, so a request naming any other scope is refused
 // rather than handed to a signer that cannot derive its key.
-const EXTERNAL_SCOPE: u8 = 0;
+pub(super) const EXTERNAL_SCOPE: u8 = 0;
 
 fn external_scope<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u8, D::Error> {
     match u8::deserialize(de)? {
