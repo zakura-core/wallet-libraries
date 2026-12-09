@@ -63,6 +63,9 @@ pub enum Error {
     InvalidIronwood,
     /// The request has no Ironwood action at the given position.
     InvalidIndex,
+    /// A coin from a coinbase transaction funds a payment with a legacy or PQ transparent
+    /// output, which consensus forbids outside Regtest.
+    CoinbaseTransparentOutput,
 }
 
 /// Failure preparing the proposal or signing PQ transparent inputs with Bonsai.

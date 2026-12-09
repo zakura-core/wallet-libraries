@@ -2,7 +2,7 @@ use core::convert::Infallible;
 
 use rand_chacha_10::{ChaCha20Rng, rand_core::SeedableRng};
 use transparent::{
-    address::TransparentAddress,
+    address::{Script, TransparentAddress},
     bundle::{self, OutPoint, TxOut},
     pq::{ParameterSet, bonsai, single_key},
 };
@@ -52,13 +52,28 @@ fn builder_for<P: Parameters>(params: P) -> Builder<P, ()> {
 }
 
 pub(super) fn seed_coin(legacy: &TransparentAddress, values: &[u64]) -> Transaction {
+    funding_transaction(vec![], legacy, values)
+}
+
+/// A coinbase transaction paying `values` to `legacy`.
+fn seed_coinbase(legacy: &TransparentAddress, values: &[u64]) -> Transaction {
+    let input = bundle::TxIn::from_parts(OutPoint::NULL, Script::default(), u32::MAX);
+    funding_transaction(vec![input], legacy, values)
+}
+
+/// A v5 transaction with inputs `vin` paying `values` to `legacy`.
+fn funding_transaction(
+    vin: Vec<bundle::TxIn<bundle::Authorized>>,
+    legacy: &TransparentAddress,
+    values: &[u64],
+) -> Transaction {
     TransactionData::<Authorized>::from_parts(
         TxVersion::V5,
         BranchId::Nu5,
         0,
         0.into(),
         Some(bundle::Bundle {
-            vin: vec![],
+            vin,
             vout: values
                 .iter()
                 .map(|&value| {
@@ -240,12 +255,20 @@ fn check_mixed_spend(params: ScheduledNetwork) {
 }
 
 fn two_input_payment() -> (PcztParts<LocalNetwork>, Transaction, secp256k1::SecretKey) {
+    two_input_payment_on(network(), seed_coin)
+}
+
+/// Pays both coins of the transaction `fund` makes to a PQ transparent output on `params`.
+fn two_input_payment_on<P: Parameters + Clone>(
+    params: P,
+    fund: fn(&TransparentAddress, &[u64]) -> Transaction,
+) -> (PcztParts<P>, Transaction, secp256k1::SecretKey) {
     let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
     let pk = secp256k1::PublicKey::from_secret_key(&key);
-    let funding = seed_coin(&TransparentAddress::from_pubkey(&pk), &[100_000, 200_000]);
+    let funding = fund(&TransparentAddress::from_pubkey(&pk), &[100_000, 200_000]);
     let coins = &funding.transparent_bundle().unwrap().vout;
     let payment = |output_value| {
-        let mut builder = builder();
+        let mut builder = builder_for(params.clone());
         for (index, coin) in coins.iter().enumerate() {
             builder
                 .add_transparent_p2pkh_input(
@@ -268,6 +291,22 @@ fn two_input_payment() -> (PcztParts<LocalNetwork>, Transaction, secp256k1::Secr
         .unwrap()
         .pczt_parts;
     (parts, funding, key)
+}
+
+/// Regtest nodes allow a coinbase coin to fund a transparent output, which consensus
+/// forbids on other networks.
+#[test]
+fn a_coinbase_coin_funds_a_transparent_output_only_on_regtest() {
+    for network in [NetworkType::Test, NetworkType::Regtest] {
+        let (parts, funding, key) = two_input_payment_on(ScheduledNetwork(network), seed_coinbase);
+        let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+        let signed = request.sign_legacy_batch([(0, &key), (1, &key)], &[funding]);
+        if network == NetworkType::Regtest {
+            signed.unwrap();
+        } else {
+            assert!(matches!(signed, Err(Error::CoinbaseTransparentOutput)));
+        }
+    }
 }
 
 #[test]

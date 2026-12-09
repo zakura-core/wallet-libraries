@@ -102,7 +102,12 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let tx = proposal.combine(decode(signed_envelope)?)
                 .and_then(Pczt::finalize)
                 .and_then(|signed| signed.extract(funding))
-                .map_err(|_| PqTransparentWalletError::UnauthorizedReply)?;
+                .map_err(|error| match error {
+                    pczt::v3::Error::CoinbaseTransparentOutput => {
+                        PqTransparentWalletError::CoinbaseTransparentOutput
+                    }
+                    _ => PqTransparentWalletError::UnauthorizedReply,
+                })?;
             if spends_notes {
                 #[cfg(feature = "orchard")]
                 {
