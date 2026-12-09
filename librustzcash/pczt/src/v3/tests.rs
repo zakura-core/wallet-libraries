@@ -244,7 +244,7 @@ fn check_mixed_spend(params: ScheduledNetwork) {
     ));
     let checked = checked(&mut pq_half, &funding, &pq_key);
     // The legacy output and the PQ output to `[3; 32]` pay someone else.
-    assert!(checked.review().change().is_empty());
+    assert!(checked.review().own_payments().is_empty());
     assert_eq!(checked.review().payments().len(), 1);
     assert_eq!(checked.review().legacy_payments().len(), 1);
     assert_eq!(checked.review().fee(), ZatBalance::from(quote));
@@ -360,7 +360,7 @@ fn the_signer_signs_genuine_change_and_refuses_a_moved_change_label() {
         .checked_bonsai_signer(&funding, watched(pq_key.public_key()))
         .unwrap();
     assert_eq!(checked.review().payments(), &outputs[..1]);
-    assert_eq!(checked.review().change(), &outputs[1..]);
+    assert_eq!(checked.review().own_payments(), &outputs[1..]);
     checked
         .sign(|request| -> Result<_, Infallible> {
             Ok(Some(
@@ -611,7 +611,7 @@ fn the_wallet_signs_only_inputs_that_spend_a_watched_key() {
         .checked_bonsai_signer(&funding, |_, _| Ok::<_, Infallible>(None))
         .unwrap();
     assert!(checked.review().owned_inputs().is_empty());
-    assert!(checked.review().change().is_empty());
+    assert!(checked.review().own_payments().is_empty());
     assert_eq!(checked.review().payments().len(), 2);
     checked
         .sign::<Infallible>(|_| panic!("foreign input"))

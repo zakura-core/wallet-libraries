@@ -324,7 +324,7 @@ impl Pczt {
             }
         }
 
-        let mut change = Vec::new();
+        let mut own_payments = Vec::new();
         let mut payments = Vec::new();
         for (index, output) in bundle.outputs().iter().enumerate() {
             let key = match output.key_origin() {
@@ -333,7 +333,9 @@ impl Pczt {
                 None => None,
             };
             match key {
-                Some(key) if output.is_single_key_output_of(&key) => change.push(*output.txout()),
+                Some(key) if output.is_single_key_output_of(&key) => {
+                    own_payments.push(*output.txout())
+                }
                 Some(_) => return Err(BonsaiSigningError::ForgedChange(index)),
                 None => payments.push(*output.txout()),
             }
@@ -341,7 +343,7 @@ impl Pczt {
         let review = SignerReview {
             owned_inputs,
             payments,
-            change,
+            own_payments,
             legacy_payments: effects
                 .transparent_bundle()
                 .map_or_else(Vec::new, |b| b.vout.clone()),

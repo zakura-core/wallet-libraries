@@ -16,7 +16,7 @@ pub struct CheckedSigner<'a> {
 }
 
 impl CheckedSigner<'_> {
-    /// The transparent inputs, payments, change and fee to show before signing.
+    /// The transparent inputs, payments and fee to show before signing.
     pub fn review(&self) -> &SignerReview {
         &self.review
     }
@@ -46,7 +46,7 @@ pub struct SignerReview {
     pub(super) owned_inputs: Vec<PqTxOut>,
     pub(super) payments: Vec<PqTxOut>,
     pub(super) legacy_payments: Vec<TxOut>,
-    pub(super) change: Vec<PqTxOut>,
+    pub(super) own_payments: Vec<PqTxOut>,
     pub(super) fee: ZatBalance,
 }
 
@@ -72,9 +72,11 @@ impl SignerReview {
     }
 
     /// The PQ outputs whose commitment the Signer recomputed from a key that it derived
-    /// at the output's key origin, in output order.
-    pub fn change(&self) -> &[PqTxOut] {
-        &self.change
+    /// at the output's key origin, in output order. Those origins are in the external
+    /// scope, which a Signer may not present as change, so it shows each one, with its
+    /// value and its receiver, as a payment to the user's own address.
+    pub fn own_payments(&self) -> &[PqTxOut] {
+        &self.own_payments
     }
 
     /// The fee that the transaction commits to: its negated fee pool delta (ZIP 2002). A

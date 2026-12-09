@@ -255,8 +255,8 @@ derivation is provisional and nothing built on it is deployed; one published rel
    change only when its origin is in scope 1, so the signer shows this output as a
    payment to the user's own address rather than as change.
    The wallet checks the funding coins and calls Common to validate the transaction before
-   looking up watched keys. It accepts an output as change only if the output pays the
-   watched key that its origin names. The software signer approves a request
+   looking up watched keys. It accepts a labelled output as the user's own only if the
+   output pays the watched key that its origin names. The software signer approves a request
    automatically only when the request is the transaction the wallet quoted. Any other
    request needs the user's explicit approval of every output it pays.
 6. **Restore.** A wallet restored from the seed provisions the first W keys, watches them,
