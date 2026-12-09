@@ -641,7 +641,7 @@ fn the_wallet_rejects_change_that_another_key_can_spend() {
         change.txout().value().into_u64(),
         change.txout().format(),
         change.txout().scheme(),
-        transparent::util::sha256::hash(&body),
+        transparent::pq::output::commitment_to(&body),
         change.key_origin().cloned(),
         Default::default(),
     )
