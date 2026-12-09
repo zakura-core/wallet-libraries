@@ -10,7 +10,7 @@ use crate::{
 use rusqlite::Connection;
 use std::borrow::BorrowMut;
 use uuid::Uuid;
-use zakura_pq_keys::PqKeyPolicy;
+use zakura_pq_keys::{PqKeyPolicy, PqKeyScope};
 use zcash_client_backend::{
     data_api::wallet::ConfirmationsPolicy,
     pq_transparent::payment::{
@@ -171,6 +171,7 @@ fn key_origin(conn: &Connection, id: i64) -> Result<impl Fn(u32) -> KeyOrigin, S
         KeyOrigin::new(
             fingerprint,
             account,
+            PqKeyScope::External.code(),
             index,
             policy.profile.code(),
             SIGNING_REQUEST_DERIVATION_VERSION,

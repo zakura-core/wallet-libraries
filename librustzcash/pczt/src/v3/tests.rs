@@ -270,12 +270,24 @@ fn two_input_payment() -> (PcztParts<LocalNetwork>, Transaction, secp256k1::Secr
     (parts, funding, key)
 }
 
+/// A request that `Pczt::parse` would refuse for its key scope is refused when built.
+#[test]
+fn refuses_a_key_origin_outside_the_external_scope() {
+    let (mut parts, _, _) = two_input_payment();
+    let output = &mut parts.pq_transparent.as_mut().unwrap().outputs_mut()[0];
+    output.set_key_origin(section::KeyOrigin::new([7; 32], 3, 1, 0, 1, 1));
+    assert!(matches!(
+        Pczt::from_parts(parts, 12.into()),
+        Err(Error::UnsupportedKeyScope)
+    ));
+}
+
 #[test]
 fn rejects_unscoped_v3_even_when_the_body_is_valid_with_a_different_profile() {
     let (parts, _, _) = two_input_payment();
     let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
     let output = &mut request.pq.outputs_mut()[0];
-    output.set_key_origin(section::KeyOrigin::new([7; 32], 3, 0, 1, 1));
+    output.set_key_origin(section::KeyOrigin::new([7; 32], 3, 0, 0, 1, 1));
     output.set_proprietary(format!("a{}", "b".repeat(96)), vec![]);
     let scoped = request.serialize();
 

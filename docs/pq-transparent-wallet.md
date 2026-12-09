@@ -227,8 +227,8 @@ derivation is provisional and nothing built on it is deployed; one published rel
 1. **Provision.** The wallet asks the signer for public keys of the next indices it may
    need (`replenish_request`). The signer derives each key from the seed (zcash/zips#1521) and
    returns only the 40-byte public key. The wallet stores the key and its commitment,
-   the SHA-256 hash of the single-key script `0x28 ‖ pk ‖ 0xba` (zcash/zips#1518, "Single-key
-   body"). This is the expensive step: about 512 Bonsai leaves per regular key, and about
+   the BLAKE2b-256 hash of the single-key script `0x28 ‖ pk ‖ 0xba` with personalization
+   `ZcashIP273Script` (zcash/zips#1518, "Single-key body"). This is the expensive step: about 512 Bonsai leaves per regular key, and about
    20 seconds per key on a Nano S Plus.
 2. **Issue.** When the user asks to receive, the wallet hands out key 0
    (`IssuedReceiver::Fresh`) the first time and the same receiver after that
