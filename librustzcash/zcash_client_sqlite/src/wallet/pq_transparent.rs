@@ -319,6 +319,15 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let hd = zip32::AccountId::try_from(hd).map_err(|_| invalid("invalid HD account index"))?;
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pq_transparent_accounts WHERE account_id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        if exists {
+            // Hand the signer only keys that discovery accepts for this network and policy.
+            watched_keys(conn, id, self.params.network_type())?;
+        }
         let mut query = conn.prepare_cached(
             "SELECT key_index, public_key FROM pq_transparent_keys
              WHERE account_id = ?1 AND scope = 0",
