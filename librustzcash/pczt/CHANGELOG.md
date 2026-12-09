@@ -42,7 +42,8 @@ and this library adheres to Rust's notion of
   the signer's own inputs.
 - `Pczt::txid` returns the identifier of the transaction that a `v3` request authorizes.
   Labels, proofs and signatures do not change it, so a wallet can tell whether a request
-  asks for the transaction it quoted.
+  asks for the transaction it quoted. The identifier does not cover the network, which
+  `Pczt::network` returns.
 - Outside Regtest, `Pczt::verify_spent_coins`, and the signing and extraction roles that call
   it, refuse a coinbase coin that funds a legacy or PQ transparent output with
   `Error::CoinbaseTransparentOutput`.

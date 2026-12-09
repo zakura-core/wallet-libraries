@@ -109,8 +109,8 @@ impl PqWatchedKeys {
 
 impl QuotedPayment {
     /// Returns whether `request` asks the signer to authorize the transaction of this quote:
-    /// the same inputs, outputs, Ironwood actions, fee, lock time and expiry height. Labels,
-    /// proofs and signatures may differ.
+    /// the same network, inputs, outputs, Ironwood actions, fee, lock time and expiry height.
+    /// Labels, proofs and signatures may differ.
     ///
     /// A software signer has no user who reads the checked Signer's review, so it signs a
     /// request automatically only when this holds. The user approved the quote, and the
@@ -121,11 +121,13 @@ impl QuotedPayment {
     pub fn matches_request(&self, request: &Pczt) -> bool {
         // Invariant: automatic approval covers only the transaction that the user approved.
         // The identifier commits to every output, the Ironwood outputs included, and to the
-        // fee (BF-S02 in the pre-deployment audit).
-        matches!(
-            (self.pczt.txid(), request.txid()),
-            (Ok(quoted), Ok(requested)) if quoted == requested
-        )
+        // fee (BF-S02 in the pre-deployment audit). It does not commit to the network, which
+        // selects the signing context.
+        self.pczt.network() == request.network()
+            && matches!(
+                (self.pczt.txid(), request.txid()),
+                (Ok(quoted), Ok(requested)) if quoted == requested
+            )
     }
 }
 

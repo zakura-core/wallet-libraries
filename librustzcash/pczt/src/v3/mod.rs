@@ -431,6 +431,12 @@ impl Pczt {
         self.global.expiry_height.into()
     }
 
+    /// The network this request was built or parsed for. It selects the Bonsai signing
+    /// context, and [`Pczt::txid`] does not commit to it.
+    pub fn network(&self) -> NetworkType {
+        self.network
+    }
+
     /// The legacy inputs and outputs, in transaction order, for device review.
     pub fn transparent(&self) -> &legacy::Bundle {
         &self.legacy
