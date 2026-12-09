@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- `pq_transparent::payment::propose_removal` quotes a v7 transaction that removes an exact
+  amount, or everything but the fee, from circulation under ZIP 233, as ZIP 1018 asks of the
+  ZCG Committee. The selected coins pay the removal and the fee, and change follows the
+  rules of `propose`. **Breaking:** `QuotedPayment` gains `removal_value`, the removal,
+  which the fee excludes.
+
 - From the configured NU8 activation height, transactions with Sapling outputs spend only
   Sapling funds. Checks include change and padded outputs and apply again before signing.
 

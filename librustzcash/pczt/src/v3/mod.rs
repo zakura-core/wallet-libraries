@@ -1,6 +1,8 @@
 //! PCZT wire version 4 carries an immutable v7 payment that spends or pays post-quantum coins.
 //! Beside its legacy and post-quantum transparent parts it may carry an Ironwood
-//! bundle, which shields coins into Ironwood or spends Ironwood notes. Sapling and
+//! bundle, which shields coins into Ironwood or spends Ironwood notes. Wire version 5
+//! adds a ZIP 233 removal from circulation, which alone makes a payment need v7, so a
+//! version 5 request may spend and pay only legacy coins. Sapling and
 //! Orchard bundles are refused: those pools are closed to new value, and their funds
 //! reach post-quantum coins through Ironwood.
 //! The wire network distinguishes Testnet and Regtest, which share a coin type.
@@ -33,6 +35,10 @@ use crate::{
 // Version 3 omitted the scope byte. Both layouts can decode the same body
 // with different key origins, so reject the old header before decoding.
 const VERSION: u32 = 4;
+// Version 5 is a version 4 body followed by a nonzero ZIP 233 removal. A request
+// without a removal stays at version 4, so each request has one encoding, and a
+// signer that reads only version 4 refuses a removal it cannot show.
+const VERSION_WITH_REMOVAL: u32 = 5;
 
 fn wire_network(network: NetworkType) -> u8 {
     match network {
@@ -98,6 +104,8 @@ pub struct Pczt {
     /// The Ironwood bundle in its wire form, which unlike Common's parsed bundle can be
     /// copied. Each role parses it, acts on it and stores the result back.
     ironwood: Option<ironwood_wire::Bundle>,
+    /// The value the payment removes from circulation under ZIP 233.
+    zip233_amount: Zatoshis,
 }
 
 impl Pczt {
@@ -142,12 +150,18 @@ impl Pczt {
                 .into_parsed()
                 .map_err(|_| Error::InvalidLegacy)?,
         };
+        // A removal can be the only reason for v7, so its payment may have no PQ parts.
+        let pq = match parts.pq_transparent {
+            Some(pq) => pq,
+            None => section::Bundle::parse(Vec::new(), Vec::new()).map_err(Error::InvalidPq)?,
+        };
         let proposal = Self {
             network: parts.params.network_type(),
             global,
             legacy,
-            pq: parts.pq_transparent.ok_or(Error::UnsupportedBundle)?,
+            pq,
             ironwood,
+            zip233_amount: parts.zip233_amount,
         };
         proposal.validate(target)?;
         Ok(proposal)
@@ -163,11 +177,22 @@ impl Pczt {
         check_activation(params, target)?;
         let (version, body) =
             parse_header(bytes, MAGIC_BYTES).map_err(|_| Error::InvalidEncoding)?;
-        if version != VERSION {
+        if version != VERSION && version != VERSION_WITH_REMOVAL {
             return Err(Error::InvalidVersion);
         }
-        let (wire, rest): (Wire, _) =
+        let (wire, mut rest): (Wire, _) =
             postcard::take_from_bytes(body).map_err(|_| Error::InvalidEncoding)?;
+        let mut zip233_amount = Zatoshis::ZERO;
+        if version == VERSION_WITH_REMOVAL {
+            let (amount, after): (u64, _) =
+                postcard::take_from_bytes(rest).map_err(|_| Error::InvalidEncoding)?;
+            zip233_amount = Zatoshis::from_u64(amount).map_err(|_| Error::InvalidAmounts)?;
+            // Version 4 encodes a request without a removal.
+            if zip233_amount.is_zero() {
+                return Err(Error::InvalidEncoding);
+            }
+            rest = after;
+        }
         if !rest.is_empty() {
             return Err(Error::InvalidEncoding);
         }
@@ -192,6 +217,7 @@ impl Pczt {
                 .map(|bundle| bundle.into_logical())
                 .transpose()
                 .map_err(|_| Error::InvalidIronwood)?,
+            zip233_amount,
         };
         // Compare the commitments each half actually signs, even when a sender
         // omitted a field that can be reconstructed from the note.
@@ -204,7 +230,8 @@ impl Pczt {
         Ok(result)
     }
 
-    /// Serializes the request or the returned signatures with the version 4 header.
+    /// Serializes the request or the returned signatures with the version 4 header, or the
+    /// version 5 header and the removal when the payment removes value from circulation.
     pub fn serialize(&self) -> Vec<u8> {
         #[derive(Serialize)]
         struct Borrowed<'a> {
@@ -225,8 +252,13 @@ impl Pczt {
                     .expect("the v2 wire form encodes every Ironwood bundle")
             }),
         };
-        postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION))
-            .expect("serializing into a Vec")
+        if self.zip233_amount.is_zero() {
+            return postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION))
+                .expect("serializing into a Vec");
+        }
+        let bytes = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION_WITH_REMOVAL))
+            .expect("serializing into a Vec");
+        postcard::to_extend(&self.zip233_amount.into_u64(), bytes).expect("serializing into a Vec")
     }
 
     fn validate(&self, target: BlockHeight) -> Result<(), Error> {
@@ -247,7 +279,11 @@ impl Pczt {
         if self.global.expiry_height != 0 && self.global.expiry_height < u32::from(target) {
             return Err(Error::Inactive);
         }
-        if self.pq.inputs().is_empty() && self.pq.outputs().is_empty() {
+        // A payment needs v7 for a PQ input or output, or for a removal.
+        if self.pq.inputs().is_empty()
+            && self.pq.outputs().is_empty()
+            && self.zip233_amount.is_zero()
+        {
             return Err(Error::UnsupportedBundle);
         }
         // A non-empty Ironwood bundle both spends and pays: every action has a spend
@@ -257,7 +293,12 @@ impl Pczt {
             return Err(Error::InvalidIronwood);
         }
         let shielded = self.ironwood.is_some();
-        if self.legacy.outputs().is_empty() && self.pq.outputs().is_empty() && !shielded {
+        // ZIP 248 counts a removal from circulation as an output.
+        if self.legacy.outputs().is_empty()
+            && self.pq.outputs().is_empty()
+            && !shielded
+            && self.zip233_amount.is_zero()
+        {
             return Err(Error::InvalidAmounts);
         }
         let mut outpoints = BTreeSet::new();
@@ -396,11 +437,20 @@ impl Pczt {
         (ZatBalance::from(inputs) - ZatBalance::from(outputs)).ok_or(Error::InvalidAmounts)
     }
 
-    /// The exact fee: what the transparent bundle and the Ironwood bundle release.
+    /// The exact fee: what the transparent bundle and the Ironwood bundle release, less the
+    /// value the payment removes from circulation.
     pub fn fee(&self) -> Result<Zatoshis, Error> {
-        let fee = (self.transparent_balance()? + self.ironwood_value_balance()?)
-            .ok_or(Error::InvalidAmounts)?;
+        let fee = (self.transparent_balance()? + self.ironwood_value_balance()?
+            - ZatBalance::from(self.zip233_amount))
+        .ok_or(Error::InvalidAmounts)?;
         Zatoshis::try_from(fee).map_err(|_| Error::InvalidAmounts)
+    }
+
+    /// The value the payment removes from circulation under ZIP 233, zero when it removes
+    /// none. A signer shows it beside the outputs: the inputs pay it, it is not part of the
+    /// fee, and nobody can spend it again.
+    pub fn zip233_amount(&self) -> Zatoshis {
+        self.zip233_amount
     }
 
     /// The last height at which this proposal can be mined, or zero when unbounded.
@@ -420,6 +470,7 @@ impl Pczt {
     /// Combines authorizations for the same fixed global fields and coin lists.
     pub fn combine(self, other: Self) -> Result<Self, Error> {
         if self.network != other.network
+            || self.zip233_amount != other.zip233_amount
             || postcard::to_allocvec(&self.global).map_err(|_| Error::InvalidEncoding)?
                 != postcard::to_allocvec(&other.global).map_err(|_| Error::InvalidEncoding)?
         {
@@ -465,6 +516,7 @@ impl Pczt {
             legacy,
             pq,
             ironwood,
+            zip233_amount: self.zip233_amount,
         };
         // A merged Ironwood bundle must still parse, as each half did.
         combined.ironwood_parsed()?;

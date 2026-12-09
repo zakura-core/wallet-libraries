@@ -406,3 +406,178 @@ fn expiry_height_respects_the_non_coinbase_limit() {
         Err(Error::InvalidExpiryHeight)
     ));
 }
+
+/// A treasury that holds legacy P2PKH coins and removes value from circulation under
+/// ZIP 233, as ZIP 1018 asks of the ZCG funds, with change back to its own address.
+fn legacy_removal(
+    removal: Zatoshis,
+) -> (
+    Builder<LocalNetwork, ()>,
+    Transaction,
+    secp256k1::SecretKey,
+    Zatoshis,
+) {
+    let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+    let pk = secp256k1::PublicKey::from_secret_key(&key);
+    let treasury = TransparentAddress::from_pubkey(&pk);
+    let funding = seed_coin(&treasury, &[1_000_000]);
+    let coin = funding.transparent_bundle().unwrap().vout[0].clone();
+    let removal_with_change = |change| {
+        let mut builder = builder();
+        builder
+            .add_transparent_p2pkh_input(
+                pk,
+                OutPoint::new(*funding.txid().as_ref(), 0),
+                coin.clone(),
+            )
+            .unwrap();
+        builder.set_zip233_amount(removal);
+        builder.add_transparent_output(&treasury, change).unwrap();
+        builder
+    };
+    let rule = zip317::FeeRule::standard();
+    let fee = removal_with_change(Zatoshis::const_from_u64(1))
+        .get_fee(&rule)
+        .unwrap();
+    let change = ((Zatoshis::const_from_u64(1_000_000) - removal).unwrap() - fee).unwrap();
+    (removal_with_change(change), funding, key, fee)
+}
+
+#[test]
+fn a_legacy_removal_signs_and_extracts_the_txid_of_the_direct_build() {
+    let removal = Zatoshis::const_from_u64(600_000);
+    let (builder, funding, key, fee) = legacy_removal(removal);
+    let parts = builder
+        .build_for_pczt(ChaCha20Rng::seed_from_u64(3), &zip317::FeeRule::standard())
+        .unwrap()
+        .pczt_parts;
+    // The removal alone makes this a v7 payment: it has no PQ input or output.
+    assert!(parts.pq_transparent.is_none());
+    let request = Pczt::from_parts(parts, 12.into()).unwrap();
+    assert_eq!(request.zip233_amount(), removal);
+    // The fee excludes the removal, though the inputs pay both.
+    assert_eq!(request.fee().unwrap(), fee);
+
+    // A signer reads the removal back from the request it is sent.
+    let bytes = request.serialize();
+    assert_eq!(
+        &bytes[..crate::VERSIONED_HEADER_LEN],
+        b"PCZT\x05\x00\x00\x00"
+    );
+    let mut received = Pczt::parse(&bytes, &network(), 12.into()).unwrap();
+    assert_eq!(received.zip233_amount(), removal);
+    assert_eq!(received.fee().unwrap(), fee);
+    assert_eq!(received.serialize(), bytes);
+
+    let funding = [funding];
+    received.sign_legacy(0, &key, &funding).unwrap();
+    let tx = received.finalize().unwrap().extract(&funding).unwrap();
+    let deltas = tx.v7_fields().unwrap().value_deltas;
+    assert_eq!(deltas.nsm, -ZatBalance::from(removal));
+    assert_eq!(deltas.fee, -ZatBalance::from(fee));
+    assert_eq!(tx.check_v7_transaction_rules(), Ok(()));
+
+    // An in-process wallet builds the same transaction without a PCZT.
+    let (builder, _, key, _) = legacy_removal(removal);
+    let mut signing_set = ::transparent::builder::TransparentSigningSet::new();
+    signing_set.add_key(key);
+    let direct = builder
+        .mock_build(&signing_set, &[], &[], ChaCha20Rng::seed_from_u64(3))
+        .unwrap();
+    assert_eq!(direct.transaction().txid(), tx.txid());
+}
+
+#[test]
+fn a_removal_can_be_the_only_output() {
+    let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+    let pk = secp256k1::PublicKey::from_secret_key(&key);
+    let funding = seed_coin(&TransparentAddress::from_pubkey(&pk), &[100_000]);
+    let mut builder = builder();
+    builder
+        .add_transparent_p2pkh_input(
+            pk,
+            OutPoint::new(*funding.txid().as_ref(), 0),
+            funding.transparent_bundle().unwrap().vout[0].clone(),
+        )
+        .unwrap();
+    let rule = zip317::FeeRule::standard();
+    let fee = builder.get_fee(&rule).unwrap();
+    let removal = (Zatoshis::const_from_u64(100_000) - fee).unwrap();
+    builder.set_zip233_amount(removal);
+    let parts = builder
+        .build_for_pczt(ChaCha20Rng::seed_from_u64(3), &rule)
+        .unwrap()
+        .pczt_parts;
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    let funding = [funding];
+    request.sign_legacy(0, &key, &funding).unwrap();
+    let tx = request.finalize().unwrap().extract(&funding).unwrap();
+    assert!(tx.transparent_bundle().unwrap().vout.is_empty());
+    assert_eq!(tx.check_v7_transaction_rules(), Ok(()));
+}
+
+#[test]
+fn each_request_has_one_encoding() {
+    // Without a removal, the request keeps the version 4 encoding.
+    let (parts, _, _) = two_input_payment();
+    let plain = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
+    assert_eq!(
+        &plain[..crate::VERSIONED_HEADER_LEN],
+        b"PCZT\x04\x00\x00\x00"
+    );
+
+    // Version 5 needs a nonzero removal after the version 4 body.
+    let mut zero = serialize_header(MAGIC_BYTES, VERSION_WITH_REMOVAL);
+    zero.extend_from_slice(&plain[crate::VERSIONED_HEADER_LEN..]);
+    zero.push(0);
+    assert!(matches!(
+        Pczt::parse(&zero, &network(), 12.into()),
+        Err(Error::InvalidEncoding)
+    ));
+    let mut missing = serialize_header(MAGIC_BYTES, VERSION_WITH_REMOVAL);
+    missing.extend_from_slice(&plain[crate::VERSIONED_HEADER_LEN..]);
+    assert!(matches!(
+        Pczt::parse(&missing, &network(), 12.into()),
+        Err(Error::InvalidEncoding)
+    ));
+
+    // A version 4 header cannot hide a removal: its trailing bytes are refused.
+    let (builder, _, _, _) = legacy_removal(Zatoshis::const_from_u64(600_000));
+    let parts = builder
+        .build_for_pczt(ChaCha20Rng::seed_from_u64(3), &zip317::FeeRule::standard())
+        .unwrap()
+        .pczt_parts;
+    let removal = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
+    let mut hidden = serialize_header(MAGIC_BYTES, VERSION);
+    hidden.extend_from_slice(&removal[crate::VERSIONED_HEADER_LEN..]);
+    assert!(matches!(
+        Pczt::parse(&hidden, &network(), 12.into()),
+        Err(Error::InvalidEncoding)
+    ));
+}
+
+#[test]
+fn combining_refuses_another_removal() {
+    let (builder, _, _, _) = legacy_removal(Zatoshis::const_from_u64(600_000));
+    let parts = builder
+        .build_for_pczt(ChaCha20Rng::seed_from_u64(3), &zip317::FeeRule::standard())
+        .unwrap()
+        .pczt_parts;
+    let ours = Pczt::from_parts(parts, 12.into()).unwrap();
+    let mut theirs = Pczt::parse(&ours.serialize(), &network(), 12.into()).unwrap();
+    theirs.zip233_amount = Zatoshis::const_from_u64(500_000);
+    assert!(matches!(ours.combine(theirs), Err(Error::EffectsMismatch)));
+}
+
+#[cfg(feature = "zcp-builder")]
+#[test]
+fn the_general_creator_refuses_a_removal() {
+    let (builder, _, _, _) = legacy_removal(Zatoshis::const_from_u64(600_000));
+    let mut parts = builder
+        .build_for_pczt(ChaCha20Rng::seed_from_u64(3), &zip317::FeeRule::standard())
+        .unwrap()
+        .pczt_parts;
+    // Even at a version the general format carries, it cannot state a removal.
+    parts.version = TxVersion::V5;
+    assert!(crate::roles::creator::Creator::build_from_parts(parts).is_none());
+}
