@@ -7,6 +7,10 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- `pq_transparent::PqTransparentReceiver::from_provisioned_key` now accepts any supported
+  Bonsai `PqProfile` (`PqProfile::Regular` or `PqProfile::HighVolume`) instead of rejecting
+  non-regular profiles.
+
 - From the configured NU8 activation height, transactions with Sapling outputs spend only
   Sapling funds. Checks include change and padded outputs and apply again before signing.
 

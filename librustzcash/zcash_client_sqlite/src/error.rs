@@ -394,6 +394,10 @@ pub enum PqTransparentWalletError {
     /// The key range to provision is empty, too long, or not where the account's keys
     /// end. Request the range again.
     InvalidProvisioningRange,
+    /// The account already uses a different PQ transparent key policy.
+    PolicyMismatch,
+    /// The signer does not support the account's PQ transparent key policy.
+    UnsupportedPolicy(zakura_pq_keys::PqKeyPolicy),
     /// The signer's keys belong to another seed, account or index, or differ from keys it
     /// supplied before.
     SignerMismatch,
@@ -469,6 +473,14 @@ impl fmt::Display for PqTransparentWalletError {
             Self::InvalidProvisioningRange => {
                 write!(f, "invalid PQ transparent provisioning range")
             }
+            Self::PolicyMismatch => write!(
+                f,
+                "this account already uses a different PQ transparent key policy"
+            ),
+            Self::UnsupportedPolicy(policy) => write!(
+                f,
+                "the signer does not support PQ transparent key policy {policy:?}"
+            ),
             Self::SignerMismatch => write!(
                 f,
                 "the signer's PQ transparent keys do not match this account"

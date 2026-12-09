@@ -113,7 +113,7 @@ impl PqProfile {
 pub struct PqKeyPolicy {
     /// The signature scheme. Bonsai only.
     pub scheme: PqScheme,
-    /// The key profile. The first slice uses [`PqProfile::Regular`] only.
+    /// The key profile. Default wallet provisioning uses [`PqProfile::Regular`].
     pub profile: PqProfile,
 }
 

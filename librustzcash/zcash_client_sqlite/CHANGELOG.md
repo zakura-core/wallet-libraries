@@ -7,6 +7,15 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- PQ transparent accounts can now select an explicit per-account `PqKeyPolicy` (including
+  `PqProfile::HighVolume`) via `WalletDb::set_pq_transparent_policy`,
+  `WalletDb::create_account_from_new_seed_with_pq_policy`, and
+  `WalletDb::provision_pq_transparent_keys_with_policy`, and inspect it via
+  `WalletDb::pq_transparent_policy`. Added `PqTransparentWalletError::PolicyMismatch` and
+  `PqTransparentWalletError::UnsupportedPolicy`. Existing defaults continue to use
+  `PqProfile::Regular`, and plain `WalletDb::provision_pq_transparent_keys` preserves an
+  account's already-pinned policy on refill.
+
 - PQ transparent discovery reads up to 16 receivers at once over the caller's channel and
   commits each round of reads in one transaction. It reads at the wallet's chain tip, so a
   server that is already ahead of the wallet no longer fails it. A server that doesn't hold

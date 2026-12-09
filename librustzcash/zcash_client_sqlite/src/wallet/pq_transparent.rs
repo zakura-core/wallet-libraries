@@ -4,8 +4,8 @@ use std::borrow::BorrowMut;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use zakura_pq_keys::{
-    PQ_KEY_WINDOW, PqKeyIndex, PqKeyPolicy, PqProvisioningSigner, PqPublicKeyRecord,
-    external_discovery_end,
+    PQ_KEY_WINDOW, PqKeyIndex, PqKeyPolicy, PqProfile, PqProvisioningSigner, PqPublicKeyRecord,
+    PqScheme, external_discovery_end,
 };
 use zcash_client_backend::pq_transparent::{PqTransparentReceiver, check_activation};
 use zcash_protocol::consensus::{BlockHeight, NetworkType, Parameters};
@@ -96,15 +96,76 @@ fn initialize_pq_account(
     conn: &Connection,
     account: crate::AccountRef,
     network: NetworkType,
+    policy: PqKeyPolicy,
     initial_scan_required: bool,
 ) -> Result<(), SqliteClientError> {
     conn.execute(
         "INSERT INTO pq_transparent_accounts
          (account_id, network, scheme, profile, derivation_version, initial_scan_required)
-         VALUES (?1, ?2, 1, 0, 1, ?3) ON CONFLICT(account_id) DO NOTHING",
-        params![account.0, network_id(network), initial_scan_required],
+         VALUES (?1, ?2, ?3, ?4, 1, ?5) ON CONFLICT(account_id) DO NOTHING",
+        params![
+            account.0,
+            network_id(network),
+            policy.scheme.code(),
+            policy.profile.code(),
+            initial_scan_required,
+        ],
     )?;
     Ok(())
+}
+
+/// Returns the account's validated PQ transparent key policy, if PQ tracking has been
+/// initialized for it.
+pub(super) fn optional_account_policy(
+    conn: &Connection,
+    id: i64,
+    network: NetworkType,
+) -> Result<Option<PqKeyPolicy>, SqliteClientError> {
+    let row: Option<(i64, i64, i64, i64, bool)> = conn
+        .query_row(
+            "SELECT network, scheme, profile, derivation_version,
+             EXISTS (SELECT 1 FROM pq_transparent_keys WHERE account_id=?1 AND scope>0)
+             OR EXISTS (SELECT 1 FROM pq_transparent_receipts WHERE account_id=?1 AND scope>0)
+             FROM pq_transparent_accounts WHERE account_id=?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((stored_network, scheme, profile, derivation_version, has_internal)) = row else {
+        return Ok(None);
+    };
+    let scheme = u8::try_from(scheme).ok().and_then(PqScheme::from_code);
+    let profile = u8::try_from(profile).ok().and_then(PqProfile::from_code);
+    match (scheme, profile) {
+        (Some(scheme), Some(profile))
+            if stored_network == i64::from(network_id(network))
+                && derivation_version == 1
+                && !has_internal =>
+        {
+            Ok(Some(PqKeyPolicy { scheme, profile }))
+        }
+        _ => Err(invalid(
+            "unsupported PQ transparent account policy, network or scope",
+        )),
+    }
+}
+
+/// Validates the account's PQ transparent row and returns its stored key policy.
+pub(super) fn account_policy(
+    conn: &Connection,
+    id: i64,
+    network: NetworkType,
+) -> Result<PqKeyPolicy, SqliteClientError> {
+    optional_account_policy(conn, id, network)?
+        .ok_or_else(|| invalid("missing PQ transparent account policy"))
 }
 
 /// Reject an incompatible wallet before using any stored key or sending a receiver.
@@ -113,20 +174,7 @@ fn validate_account(
     id: i64,
     network: NetworkType,
 ) -> Result<(), SqliteClientError> {
-    let valid: bool = conn.query_row(
-        "SELECT network=?2 AND scheme=1 AND profile=0 AND derivation_version=1
-         AND NOT EXISTS (SELECT 1 FROM pq_transparent_keys WHERE account_id=?1 AND scope>0)
-         AND NOT EXISTS (SELECT 1 FROM pq_transparent_receipts WHERE account_id=?1 AND scope>0)
-         FROM pq_transparent_accounts WHERE account_id=?1",
-        params![id, network_id(network)],
-        |row| row.get(0),
-    )?;
-    if !valid {
-        return Err(invalid(
-            "unsupported PQ transparent account policy, network or scope",
-        ));
-    }
-    Ok(())
+    account_policy(conn, id, network).map(|_| ())
 }
 
 /// The stored prefix and the ZIP 333 range that must be scanned.
@@ -209,17 +257,43 @@ fn active_target<P: Parameters>(
 impl<C: BorrowMut<Connection>, P: Parameters, CL: crate::util::Clock, R: rand_core::Rng>
     WalletDb<C, P, CL, R>
 {
-    /// Creates account zero for a seed the caller has just generated. Its provisioned
-    /// PQ transparent keys can be issued offline before the first history scan.
+    /// Creates account zero for a seed the caller has just generated, pinning the default
+    /// regular PQ transparent key policy (`PqProfile::Regular`) at creation before any key is
+    /// provisioned. Its provisioned PQ transparent keys can be issued offline before the first
+    /// history scan.
     ///
-    /// Use ordinary account creation or import for a restored or previously used seed.
-    /// Those paths require initial discovery even when the birthday has no recovery horizon.
+    /// Use [`Self::create_account_from_new_seed_with_pq_policy`] to select a different policy
+    /// (such as [`PqProfile::HighVolume`]). Use ordinary account creation or import for a
+    /// restored or previously used seed. Those paths require initial discovery even when the
+    /// birthday has no recovery horizon.
     pub fn create_account_from_new_seed(
         &mut self,
         account_name: &str,
         seed: &secrecy::SecretVec<u8>,
         birthday: &zcash_client_backend::data_api::AccountBirthday,
         key_source: Option<&str>,
+    ) -> Result<(AccountUuid, zcash_keys::keys::UnifiedSpendingKey), SqliteClientError> {
+        self.create_account_from_new_seed_with_pq_policy(
+            account_name,
+            seed,
+            birthday,
+            key_source,
+            PqKeyPolicy::first_slice(),
+        )
+    }
+
+    /// Creates account zero for a seed the caller has just generated with an explicit PQ
+    /// transparent key policy (for example, [`PqProfile::HighVolume`] custody keys).
+    ///
+    /// Changing the profile changes every derived PQ transparent address for this account;
+    /// callers should opt into non-default policies only when the user explicitly requests it.
+    pub fn create_account_from_new_seed_with_pq_policy(
+        &mut self,
+        account_name: &str,
+        seed: &secrecy::SecretVec<u8>,
+        birthday: &zcash_client_backend::data_api::AccountBirthday,
+        key_source: Option<&str>,
+        policy: PqKeyPolicy,
     ) -> Result<(AccountUuid, zcash_keys::keys::UnifiedSpendingKey), SqliteClientError> {
         use zcash_client_backend::data_api::{Account, WalletWrite};
 
@@ -240,10 +314,24 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL: crate::util::Clock, R: rand_co
                 db.conn.0,
                 account.internal_id(),
                 db.params.network_type(),
+                policy,
                 false,
             )?;
             Ok((account.id(), usk))
         })
+    }
+}
+
+impl<C: std::borrow::Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// Returns the account's configured PQ transparent key policy, or `None` if PQ tracking
+    /// has not been initialized for it yet.
+    pub fn pq_transparent_policy(
+        &self,
+        account: AccountUuid,
+    ) -> Result<Option<PqKeyPolicy>, SqliteClientError> {
+        let conn = self.conn.borrow();
+        let id = wallet::get_account_ref(conn, account)?.0;
+        optional_account_policy(conn, id, self.params.network_type())
     }
 }
 
@@ -301,13 +389,82 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         }
     }
 
+    /// Pins `policy` for `account` before its first PQ transparent key is provisioned, with
+    /// initial discovery required before offline issuance.
+    ///
+    /// Call this right after account creation or import so that every later call to
+    /// [`Self::provision_pq_transparent_keys`] uses `policy` automatically. Succeeds without
+    /// changes if `account` already uses `policy`, and fails with
+    /// [`PqTransparentWalletError::PolicyMismatch`] if `account` already uses a different
+    /// policy.
+    pub fn set_pq_transparent_policy(
+        &mut self,
+        account: AccountUuid,
+        policy: PqKeyPolicy,
+    ) -> Result<(), SqliteClientError> {
+        self.transactionally(|db| {
+            let conn = db.conn.0;
+            let id = wallet::get_account_ref(conn, account)?.0;
+            initialize_pq_account(
+                conn,
+                crate::AccountRef(id),
+                db.params.network_type(),
+                policy,
+                true,
+            )?;
+            if account_policy(conn, id, db.params.network_type())? != policy {
+                return Err(PqTransparentWalletError::PolicyMismatch.into());
+            }
+            Ok(())
+        })
+    }
+
     /// Obtains a batch from the selected signer session without holding a database lock.
+    /// Uses the account's configured PQ transparent key policy, or [`PqKeyPolicy::first_slice`]
+    /// when initializing an account for the first time.
+    ///
+    /// Fails with [`PqTransparentWalletError::UnsupportedPolicy`] if `signer` does not support
+    /// the account's policy, or with [`PqTransparentWalletError::PolicyMismatch`] if another
+    /// handle initializes the account with a different policy while `signer` is running.
     /// A wrong seed, an unexpected range or origin, or a changed key rolls back the batch.
     pub fn provision_pq_transparent_keys<S: PqProvisioningSigner>(
         &mut self,
         account: AccountUuid,
         signer: &mut S,
         range: std::ops::Range<PqKeyIndex>,
+    ) -> Result<(), SqliteClientError>
+    where
+        S::Error: std::fmt::Display,
+    {
+        self.provision_pq_transparent_keys_inner(account, signer, range, None)
+    }
+
+    /// Like [`Self::provision_pq_transparent_keys`], but explicitly pins `policy` when
+    /// initializing an account (or verifies that an already initialized account uses `policy`).
+    ///
+    /// Fails with [`PqTransparentWalletError::PolicyMismatch`] if the account already uses a
+    /// different policy (checked before invoking `signer` and re-checked inside the commit
+    /// transaction against concurrent writes), or with
+    /// [`PqTransparentWalletError::UnsupportedPolicy`] if `signer` does not support `policy`.
+    pub fn provision_pq_transparent_keys_with_policy<S: PqProvisioningSigner>(
+        &mut self,
+        account: AccountUuid,
+        signer: &mut S,
+        range: std::ops::Range<PqKeyIndex>,
+        policy: PqKeyPolicy,
+    ) -> Result<(), SqliteClientError>
+    where
+        S::Error: std::fmt::Display,
+    {
+        self.provision_pq_transparent_keys_inner(account, signer, range, Some(policy))
+    }
+
+    fn provision_pq_transparent_keys_inner<S: PqProvisioningSigner>(
+        &mut self,
+        account: AccountUuid,
+        signer: &mut S,
+        range: std::ops::Range<PqKeyIndex>,
+        requested_policy: Option<PqKeyPolicy>,
     ) -> Result<(), SqliteClientError>
     where
         S::Error: std::fmt::Display,
@@ -324,7 +481,18 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         if range.is_empty() || range.end.index() - range.start.index() > PQ_KEY_WINDOW {
             return Err(PqTransparentWalletError::InvalidProvisioningRange.into());
         }
-        let policy = PqKeyPolicy::first_slice();
+        let existing_policy = optional_account_policy(conn, id, self.params.network_type())?;
+        let policy = match (existing_policy, requested_policy) {
+            (Some(existing), Some(requested)) if existing != requested => {
+                return Err(PqTransparentWalletError::PolicyMismatch.into());
+            }
+            (Some(existing), _) => existing,
+            (None, Some(requested)) => requested,
+            (None, None) => PqKeyPolicy::first_slice(),
+        };
+        if !signer.capabilities().supports(&policy) {
+            return Err(PqTransparentWalletError::UnsupportedPolicy(policy).into());
+        }
         let (seed, keys) = signer
             .provision_keys(hd, policy, range.clone())
             .map_err(|e| PqTransparentWalletError::Signer(e.to_string()))?;
@@ -346,7 +514,10 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 account: hd, network: db.params.network_type(), policy,
                 scope: zakura_pq_keys::PqKeyScope::External, index: range.start,
             };
-            initialize_pq_account(conn, crate::AccountRef(id), first.network, true)?;
+            initialize_pq_account(conn, crate::AccountRef(id), first.network, policy, true)?;
+            if account_policy(conn, id, db.params.network_type())? != policy {
+                return Err(PqTransparentWalletError::PolicyMismatch.into());
+            }
             let watched = watched_keys(conn, id, db.params.network_type())?;
             if range.start > watched.stored_end || range.end > watched.watch_end {
                 return Err(PqTransparentWalletError::InvalidProvisioningRange.into());
@@ -1352,6 +1523,515 @@ mod tests {
             db.issue_pq_transparent_receiver(account).unwrap(),
             IssuedReceiver::SyncRequired
         );
+    }
+
+    struct StubProvisioningSigner {
+        seed_fp: zip32::fingerprint::SeedFingerprint,
+        network: NetworkType,
+        profiles: Vec<PqProfile>,
+        calls: Vec<PqKeyPolicy>,
+    }
+
+    impl StubProvisioningSigner {
+        fn new(seed: &SecretVec<u8>, network: NetworkType, profiles: Vec<PqProfile>) -> Self {
+            use secrecy::ExposeSecret;
+            Self {
+                seed_fp: zip32::fingerprint::SeedFingerprint::from_seed(seed.expose_secret())
+                    .expect("valid seed"),
+                network,
+                profiles,
+                calls: Vec::new(),
+            }
+        }
+
+        fn key_bytes(&self, origin: &zakura_pq_keys::PqKeyOrigin) -> [u8; 40] {
+            let mut key = [0x11u8; 40];
+            key[0] = origin.policy.scheme.code();
+            key[1] = origin.policy.profile.code();
+            key[2..6].copy_from_slice(&u32::from(origin.account).to_le_bytes());
+            key[6..10].copy_from_slice(&origin.index.index().to_le_bytes());
+            key[10..40].copy_from_slice(&self.seed_fp.to_bytes()[..30]);
+            key
+        }
+    }
+
+    impl PqSigner for StubProvisioningSigner {
+        type Error = zakura_pq_keys::PqSignerError;
+
+        fn capabilities(&self) -> zakura_pq_keys::PqSignerCapabilities {
+            zakura_pq_keys::PqSignerCapabilities {
+                network: self.network,
+                schemes: vec![PqScheme::Bonsai],
+                profiles: self.profiles.clone(),
+                max_keygen_batch: None,
+                max_sign_batch: None,
+            }
+        }
+
+        fn keygen_public(
+            &mut self,
+            account: zip32::AccountId,
+            policy: PqKeyPolicy,
+            indices: std::ops::Range<PqKeyIndex>,
+        ) -> Result<Vec<PqPublicKeyRecord>, Self::Error> {
+            self.calls.push(policy);
+            if !self.capabilities().supports(&policy) {
+                return Err(zakura_pq_keys::PqSignerError::UnsupportedPolicy(policy));
+            }
+            Ok((indices.start.index()..indices.end.index())
+                .map(|i| {
+                    let origin = zakura_pq_keys::PqKeyOrigin {
+                        network: self.network,
+                        account,
+                        policy,
+                        scope: zakura_pq_keys::PqKeyScope::External,
+                        index: PqKeyIndex::new(i).unwrap(),
+                    };
+                    PqPublicKeyRecord {
+                        public_key: self.key_bytes(&origin),
+                        origin,
+                    }
+                })
+                .collect())
+        }
+
+        fn sign(
+            &mut self,
+            _: &[zakura_pq_keys::PqSignRequest],
+        ) -> Result<Vec<zakura_pq_keys::PqSignature>, Self::Error> {
+            unreachable!("not used in provisioning tests")
+        }
+    }
+
+    impl PqProvisioningSigner for StubProvisioningSigner {
+        fn provision_keys(
+            &mut self,
+            account: zip32::AccountId,
+            policy: PqKeyPolicy,
+            indices: std::ops::Range<PqKeyIndex>,
+        ) -> Result<(zip32::fingerprint::SeedFingerprint, Vec<PqPublicKeyRecord>), Self::Error>
+        {
+            Ok((self.seed_fp, self.keygen_public(account, policy, indices)?))
+        }
+    }
+
+    fn high_volume_policy() -> PqKeyPolicy {
+        PqKeyPolicy {
+            scheme: PqScheme::Bonsai,
+            profile: PqProfile::HighVolume,
+        }
+    }
+
+    #[test]
+    fn set_pq_transparent_policy_pins_before_provisioning_and_is_idempotent() {
+        use zcash_client_backend::data_api::Account;
+
+        let network = network();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+
+        let high_volume = high_volume_policy();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let seed = SecretVec::new(vec![11; 32]);
+        let (acct, _) = db
+            .import_account_hd("Custody", &seed, zip32::AccountId::ZERO, &birthday, None)
+            .unwrap();
+        assert_eq!(db.pq_transparent_policy(acct.id()).unwrap(), None);
+
+        // Policy can be pinned before syncing to NU8, and repeating the same policy is a no-op.
+        db.set_pq_transparent_policy(acct.id(), high_volume)
+            .unwrap();
+        db.set_pq_transparent_policy(acct.id(), high_volume)
+            .unwrap();
+        assert_eq!(
+            db.pq_transparent_policy(acct.id()).unwrap(),
+            Some(high_volume)
+        );
+        assert!(matches!(
+            db.set_pq_transparent_policy(acct.id(), PqKeyPolicy::first_slice()),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::PolicyMismatch
+            ))
+        ));
+
+        // Plain provisioning follows the pinned policy, and initial discovery stays required.
+        db.update_chain_tip(12.into()).unwrap();
+        let index = |n| PqKeyIndex::new(n).unwrap();
+        let mut signer = StubProvisioningSigner::new(
+            &seed,
+            network.network_type(),
+            vec![PqProfile::Regular, PqProfile::HighVolume],
+        );
+        db.provision_pq_transparent_keys(acct.id(), &mut signer, index(0)..index(1))
+            .unwrap();
+        assert_eq!(signer.calls, vec![high_volume]);
+        assert_eq!(
+            db.issue_pq_transparent_receiver(acct.id()).unwrap(),
+            IssuedReceiver::SyncRequired
+        );
+    }
+
+    #[test]
+    fn high_volume_policy_opt_in_immutability_and_refill() {
+        use zcash_client_backend::data_api::Account;
+
+        let network = network();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        db.update_chain_tip(12.into()).unwrap();
+
+        let high_volume = high_volume_policy();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let index = |n| PqKeyIndex::new(n).unwrap();
+
+        // Default new-seed account pins Regular before any key is provisioned; requesting
+        // HighVolume fails with PolicyMismatch before invoking the signer.
+        let regular_seed = SecretVec::new(vec![10; 32]);
+        let (regular_acct, _) = db
+            .create_account_from_new_seed("Regular", &regular_seed, &birthday, None)
+            .unwrap();
+        assert_eq!(
+            db.pq_transparent_policy(regular_acct).unwrap(),
+            Some(PqKeyPolicy::first_slice())
+        );
+        let mut reg_signer = StubProvisioningSigner::new(
+            &regular_seed,
+            network.network_type(),
+            vec![PqProfile::Regular, PqProfile::HighVolume],
+        );
+        assert!(matches!(
+            db.provision_pq_transparent_keys_with_policy(
+                regular_acct,
+                &mut reg_signer,
+                index(0)..index(1),
+                high_volume,
+            ),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::PolicyMismatch
+            ))
+        ));
+        assert!(reg_signer.calls.is_empty());
+
+        // A Regular-only signer (e.g. hardware) fails with typed UnsupportedPolicy without
+        // writing a pq_transparent_accounts row.
+        let imported_seed = SecretVec::new(vec![20; 32]);
+        let (imported_acct, _) = db
+            .import_account_hd(
+                "ImportedCustody",
+                &imported_seed,
+                zip32::AccountId::ZERO,
+                &birthday,
+                None,
+            )
+            .unwrap();
+        let imported_id = wallet::get_account_ref(&db.conn, imported_acct.id())
+            .unwrap()
+            .0;
+        let mut regular_only_signer = StubProvisioningSigner::new(
+            &imported_seed,
+            network.network_type(),
+            vec![PqProfile::Regular],
+        );
+        assert!(matches!(
+            db.provision_pq_transparent_keys_with_policy(
+                imported_acct.id(),
+                &mut regular_only_signer,
+                index(0)..index(1),
+                high_volume,
+            ),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::UnsupportedPolicy(policy)
+            )) if policy == high_volume
+        ));
+        assert_eq!(db.pq_transparent_policy(imported_acct.id()).unwrap(), None);
+
+        // Opting in with HighVolume pins the account; plain refills keep using HighVolume.
+        let mut hv_signer = StubProvisioningSigner::new(
+            &imported_seed,
+            network.network_type(),
+            vec![PqProfile::Regular, PqProfile::HighVolume],
+        );
+        db.provision_pq_transparent_keys_with_policy(
+            imported_acct.id(),
+            &mut hv_signer,
+            index(0)..index(1),
+            high_volume,
+        )
+        .unwrap();
+        assert_eq!(
+            db.pq_transparent_policy(imported_acct.id()).unwrap(),
+            Some(high_volume)
+        );
+        assert!(matches!(
+            db.provision_pq_transparent_keys_with_policy(
+                imported_acct.id(),
+                &mut hv_signer,
+                index(0)..index(1),
+                PqKeyPolicy::first_slice(),
+            ),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::PolicyMismatch
+            ))
+        ));
+        db.conn
+            .execute(
+                "UPDATE pq_transparent_keys SET issued=1, settled=1
+                 WHERE account_id=?1 AND scope=0 AND key_index=0",
+                [imported_id],
+            )
+            .unwrap();
+        db.provision_pq_transparent_keys(imported_acct.id(), &mut hv_signer, index(1)..index(2))
+            .unwrap();
+        assert_eq!(hv_signer.calls, vec![high_volume, high_volume]);
+
+        // New-seed HighVolume account can issue offline after provisioning key 0.
+        let fresh_seed = SecretVec::new(vec![30; 32]);
+        let (fresh_acct, _) = db
+            .create_account_from_new_seed_with_pq_policy(
+                "FreshCustody",
+                &fresh_seed,
+                &birthday,
+                None,
+                high_volume,
+            )
+            .unwrap();
+        assert_eq!(
+            db.pq_transparent_policy(fresh_acct).unwrap(),
+            Some(high_volume)
+        );
+        let mut fresh_signer = StubProvisioningSigner::new(
+            &fresh_seed,
+            network.network_type(),
+            vec![PqProfile::Regular, PqProfile::HighVolume],
+        );
+        db.provision_pq_transparent_keys(fresh_acct, &mut fresh_signer, index(0)..index(1))
+            .unwrap();
+        assert_eq!(fresh_signer.calls, vec![high_volume]);
+        assert!(matches!(
+            db.issue_pq_transparent_receiver(fresh_acct).unwrap(),
+            IssuedReceiver::Fresh(_)
+        ));
+    }
+
+    #[test]
+    fn concurrent_policy_pin_fails_with_policy_mismatch_in_transaction() {
+        use zcash_client_backend::data_api::Account;
+
+        struct RacingSigner {
+            inner: StubProvisioningSigner,
+            db_path: std::path::PathBuf,
+            account: AccountUuid,
+            raced_policy: PqKeyPolicy,
+        }
+
+        impl PqSigner for RacingSigner {
+            type Error = zakura_pq_keys::PqSignerError;
+
+            fn capabilities(&self) -> zakura_pq_keys::PqSignerCapabilities {
+                self.inner.capabilities()
+            }
+
+            fn keygen_public(
+                &mut self,
+                account: zip32::AccountId,
+                policy: PqKeyPolicy,
+                indices: std::ops::Range<PqKeyIndex>,
+            ) -> Result<Vec<PqPublicKeyRecord>, Self::Error> {
+                self.inner.keygen_public(account, policy, indices)
+            }
+
+            fn sign(
+                &mut self,
+                requests: &[zakura_pq_keys::PqSignRequest],
+            ) -> Result<Vec<zakura_pq_keys::PqSignature>, Self::Error> {
+                self.inner.sign(requests)
+            }
+        }
+
+        impl PqProvisioningSigner for RacingSigner {
+            fn provision_keys(
+                &mut self,
+                account: zip32::AccountId,
+                policy: PqKeyPolicy,
+                indices: std::ops::Range<PqKeyIndex>,
+            ) -> Result<(zip32::fingerprint::SeedFingerprint, Vec<PqPublicKeyRecord>), Self::Error>
+            {
+                let mut other =
+                    WalletDb::for_path(&self.db_path, network(), test_clock(), test_rng()).unwrap();
+                other
+                    .set_pq_transparent_policy(self.account, self.raced_policy)
+                    .unwrap();
+                self.inner.provision_keys(account, policy, indices)
+            }
+        }
+
+        let network = network();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        db.update_chain_tip(12.into()).unwrap();
+
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let seed = SecretVec::new(vec![40; 32]);
+        let (acct, _) = db
+            .import_account_hd("Raced", &seed, zip32::AccountId::ZERO, &birthday, None)
+            .unwrap();
+        let mut signer = RacingSigner {
+            inner: StubProvisioningSigner::new(
+                &seed,
+                network.network_type(),
+                vec![PqProfile::Regular, PqProfile::HighVolume],
+            ),
+            db_path: file.path().to_path_buf(),
+            account: acct.id(),
+            raced_policy: PqKeyPolicy::first_slice(),
+        };
+
+        let index = |n| PqKeyIndex::new(n).unwrap();
+        assert!(matches!(
+            db.provision_pq_transparent_keys_with_policy(
+                acct.id(),
+                &mut signer,
+                index(0)..index(1),
+                high_volume_policy(),
+            ),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::PolicyMismatch
+            ))
+        ));
+        assert_eq!(
+            db.pq_transparent_policy(acct.id()).unwrap(),
+            Some(PqKeyPolicy::first_slice())
+        );
+        assert!(!db.has_pq_transparent_keys(acct.id()).unwrap());
+    }
+
+    #[test]
+    fn high_volume_end_to_end_sign_and_store_with_seed_signer() {
+        use zakura_pq_keys::PqSignRequest;
+        use zcash_client_backend::{
+            data_api::Account,
+            pq_transparent::payment::{Destination, PaymentAmount},
+            proto::service::BlockId,
+        };
+        use zcash_primitives::transaction::fees::zip317::FeeRule;
+        use zcash_protocol::value::Zatoshis;
+
+        let network = network();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        db.update_chain_tip(12.into()).unwrap();
+
+        let high_volume = high_volume_policy();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let seed = SecretVec::new(vec![50; 32]);
+        let (acct, _) = db
+            .import_account_hd(
+                "RealCustody",
+                &seed,
+                zip32::AccountId::ZERO,
+                &birthday,
+                None,
+            )
+            .unwrap();
+        let id = wallet::get_account_ref(&db.conn, acct.id()).unwrap().0;
+
+        // Pin HighVolume and provision a real Bonsai HighVolume key with SeedPqSigner.
+        db.set_pq_transparent_policy(acct.id(), high_volume)
+            .unwrap();
+        let index = |n| PqKeyIndex::new(n).unwrap();
+        let mut signer = SeedPqSigner::new(&seed, &network, 13.into()).unwrap();
+        db.provision_pq_transparent_keys(acct.id(), &mut signer, index(0)..index(1))
+            .unwrap();
+
+        let tip = BlockId {
+            height: 12,
+            hash: vec![0xaa; 32],
+        };
+        db.conn
+            .execute(
+                "INSERT OR REPLACE INTO blocks (height, hash, time, sapling_tree, sapling_commitment_tree_size, orchard_commitment_tree_size)
+                 VALUES (12, ?1, 0, X'', 0, 0)",
+                [tip.hash.as_slice()],
+            )
+            .unwrap();
+        coverage::Scan::begin(&db.conn, &network, id, &tip).unwrap();
+        index_payment(&db.conn, id, 0, 10_000_000, 12.into(), false);
+        db.conn
+            .execute(
+                "UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
+                 WHERE account_id=?2",
+                params![tip.hash, id],
+            )
+            .unwrap();
+        assert!(matches!(
+            discovery::finish_discovery(&db.conn, &network, id, 1).unwrap(),
+            PqTransparentSync::Complete(b) if b.spendable_value.into_u64() == 10_000_000
+        ));
+
+        // Spendable coin carries HighVolume policy and its funding transaction.
+        let coins = db
+            .spendable_pq_transparent_coins(acct.id(), 13.into(), one_confirmation())
+            .unwrap();
+        assert_eq!(coins.len(), 1);
+        assert_eq!(coins[0].key.origin.policy, high_volume);
+
+        // Propose payment with spent-key change; both PCZT origins must carry HighVolume.
+        let recipient = PqTransparentReceiver::from_commitment(
+            network.network_type(),
+            zcash_address::unified::PqScheme::Bonsai,
+            [0xbb; 32],
+        );
+        let (proposal_id, quoted) = db
+            .propose_pq_transparent_spend(
+                acct.id(),
+                &tip,
+                vec![],
+                &Destination::PqTransparent(recipient),
+                PaymentAmount::Exact(Zatoshis::const_from_u64(4_000_000)),
+                one_confirmation(),
+                &FeeRule::standard(),
+            )
+            .unwrap();
+        let pq_section = quoted.pczt.pq_transparent();
+        assert_eq!(
+            pq_section.inputs()[0].key_origin().unwrap().profile(),
+            PqProfile::HighVolume.code()
+        );
+        let change_origin = pq_section
+            .outputs()
+            .iter()
+            .find_map(|output| output.key_origin())
+            .expect("spent-key change output should carry key origin");
+        assert_eq!(change_origin.profile(), PqProfile::HighVolume.code());
+
+        // Sign with real SeedPqSigner and store through Common's Bonsai verifier.
+        let funding = vec![coins[0].funding.clone()];
+        let mut pczt =
+            pczt::v3::Pczt::parse(&quoted.pczt.serialize(), &network, 13.into()).unwrap();
+        pczt.sign_bonsai(&funding, |request| {
+            let key = coins
+                .iter()
+                .map(|c| c.key)
+                .find(|k| k.public_key.as_slice() == request.public_key())
+                .expect("signing key matches provisioned HighVolume coin");
+            let sig = signer.sign(&[PqSignRequest {
+                origin: key.origin,
+                message: request.digest().to_vec(),
+                ctx: request.signing_context().into(),
+            }])?;
+            Ok::<_, zakura_pq_keys::PqSignerError>(Some(sig.into_iter().next().unwrap().0))
+        })
+        .unwrap();
+        db.store_signed_pq_transparent_payment(proposal_id, &pczt.serialize(), &funding)
+            .unwrap();
     }
 }
 

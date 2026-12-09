@@ -313,24 +313,21 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 }
             }
         };
-        let policy = PqKeyPolicy::first_slice();
         let scan = self
             .transactionally(|db| -> Result<_, SqliteClientError> {
                 let conn = db.conn.0;
-                let exists: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pq_transparent_accounts WHERE account_id=?1)",
-                    [id],
-                    |r| r.get(0),
-                )?;
-                if exists {
-                    watched_keys(conn, id, db.params.network_type())?;
-                    Ok(Some(coverage::Scan::begin(conn, db.params, id, &tip)?))
-                } else {
-                    Ok(None)
-                }
+                let Some(policy) = optional_account_policy(conn, id, db.params.network_type())?
+                else {
+                    return Ok(None);
+                };
+                watched_keys(conn, id, db.params.network_type())?;
+                Ok(Some((
+                    policy,
+                    coverage::Scan::begin(conn, db.params, id, &tip)?,
+                )))
             })
             .map_err(wallet_error)?;
-        let Some(scan) = scan else {
+        let Some((policy, scan)) = scan else {
             return Ok(PqTransparentSync::Provision(
                 PqKeyIndex::ZERO..external_discovery_end([]),
             ));
