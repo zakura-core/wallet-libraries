@@ -223,7 +223,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             hex::encode(receiver.commitment()),
-            "28e3c0184c4c19c99ba71f135629cc9be25f4ecd0dc8429265e1c6e6cb70012e"
+            "40ea1dc25507b3479d9b268a47f3fd5b69abab599f6291780fb799d9ea5f1303"
         );
         let coin = PqTxOut::new(
             Zatoshis::const_from_u64(10_000_000_000),
@@ -234,7 +234,7 @@ mod tests {
         coin.write(&mut encoded).unwrap();
         assert_eq!(
             hex::encode(encoded),
-            "00e40b5402000000000128e3c0184c4c19c99ba71f135629cc9be25f4ecd0dc8429265e1c6e6cb70012e"
+            "00e40b5402000000000140ea1dc25507b3479d9b268a47f3fd5b69abab599f6291780fb799d9ea5f1303"
         );
         assert!(receiver.address().starts_with("turegtest1"));
         assert_eq!(
