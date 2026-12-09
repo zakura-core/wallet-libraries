@@ -285,7 +285,10 @@ impl Pczt {
         }
         let inputs = self.pq.inputs().iter().filter_map(|i| i.key_origin());
         let outputs = self.pq.outputs().iter().filter_map(|o| o.key_origin());
-        if inputs.chain(outputs).any(|o| o.scope() != pq::EXTERNAL_SCOPE) {
+        if inputs
+            .chain(outputs)
+            .any(|o| o.scope() != pq::EXTERNAL_SCOPE)
+        {
             return Err(Error::UnsupportedKeyScope);
         }
         self.fee()?;
