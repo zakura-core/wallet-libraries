@@ -10,7 +10,6 @@ use crate::{
 use rusqlite::Connection;
 use std::borrow::BorrowMut;
 use uuid::Uuid;
-use zakura_pq_keys::PqKeyPolicy;
 use zcash_client_backend::{
     data_api::wallet::ConfirmationsPolicy,
     pq_transparent::payment::{
@@ -159,25 +158,6 @@ pub const MAX_SHIELDED_COINS: usize = 20;
 /// field is to be removed from Common's key origin, and until then every request carries 1.
 pub(super) const SIGNING_REQUEST_DERIVATION_VERSION: u8 = 1;
 
-/// The signing-key origin of the account's PQ transparent key at an index.
-fn key_origin(conn: &Connection, id: i64) -> Result<impl Fn(u32) -> KeyOrigin, SqliteClientError> {
-    let (fingerprint, account): ([u8; 32], u32) = conn.query_row(
-        "SELECT hd_seed_fingerprint, hd_account_index FROM accounts WHERE id = ?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let policy = PqKeyPolicy::first_slice();
-    Ok(move |index| {
-        KeyOrigin::new(
-            fingerprint,
-            account,
-            index,
-            policy.profile.code(),
-            SIGNING_REQUEST_DERIVATION_VERSION,
-        )
-    })
-}
-
 /// Every spendable PQ transparent coin of the account, largest first: sufficiently confirmed, mature
 /// receipts that no payment spent or holds, checked against their funding transactions.
 fn spendable_coins<P: Parameters>(
@@ -187,7 +167,11 @@ fn spendable_coins<P: Parameters>(
     target: BlockHeight,
     min_confirmations: u32,
 ) -> Result<Vec<SelectedCoin>, SqliteClientError> {
-    let origin = key_origin(conn, id)?;
+    let (fingerprint, account): ([u8; 32], u32) = conn.query_row(
+        "SELECT hd_seed_fingerprint, hd_account_index FROM accounts WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     Ok(
         coins::load_spendable_coins(conn, params, id, target, min_confirmations)?
             .into_iter()
@@ -195,7 +179,13 @@ fn spendable_coins<P: Parameters>(
                 outpoint: spendable.outpoint,
                 public_key: spendable.key.public_key,
                 coin: spendable.output,
-                origin: origin(spendable.key.origin.index.index()),
+                origin: KeyOrigin::new(
+                    fingerprint,
+                    account,
+                    spendable.key.origin.index.index(),
+                    spendable.key.origin.policy.profile.code(),
+                    SIGNING_REQUEST_DERIVATION_VERSION,
+                ),
             })
             .collect(),
     )

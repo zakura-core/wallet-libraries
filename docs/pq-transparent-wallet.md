@@ -375,7 +375,9 @@ for remaining work on shielding and unshielding.
 - Payments that spend Ironwood notes and transparent coins together (rule 9).
 - A wallet step that moves ECDSA coins into PQ coins. A PQ payment may spend ECDSA coins
   beside PQ coins, but nothing migrates them on its own.
-- High-volume (custody) profile keys. The first slice uses the regular profile only.
+- Signing-budget enforcement for either profile, and automatic seed recovery of high-volume
+  keys without an explicit policy selection. High-volume accounts can be opted in explicitly
+  per account; the default remains the regular profile.
 - Scripts other than the single-key script, such as thresholds.
 - Hardware wallets: how Ledger and Keystone provision keys and sign. See
   [the hardware signer plan](pq-transparent-hardware-signers.md).

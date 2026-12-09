@@ -70,6 +70,9 @@ pub(super) fn load_spendable_coins<P: Parameters>(
     target: BlockHeight,
     min_confirmations: u32,
 ) -> Result<Vec<SpendablePqTransparentCoin>, SqliteClientError> {
+    let Some(policy) = optional_account_policy(conn, account, params.network_type())? else {
+        return Ok(Vec::new());
+    };
     let available = wallet::transparent_reservations::unreserved_output("r.txid", "r.output_index");
     let mut query = conn.prepare_cached(&format!("SELECT r.txid,r.output_index,r.value_zat,k.public_key,k.commitment,k.key_index,t.raw,k.scope,t.mined_height,a.hd_account_index
         FROM pq_transparent_receipts r JOIN accounts a ON a.id=r.account_id
@@ -113,7 +116,7 @@ pub(super) fn load_spendable_coins<P: Parameters>(
                 network: params.network_type(),
                 account: zip32::AccountId::try_from(hd)
                     .map_err(|_| invalid("Invalid account index"))?,
-                policy: PqKeyPolicy::first_slice(),
+                policy,
                 scope,
                 index: PqKeyIndex::new(index_key).ok_or_else(|| invalid("Invalid key index"))?,
             },
