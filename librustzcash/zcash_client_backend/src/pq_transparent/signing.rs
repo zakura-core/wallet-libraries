@@ -13,6 +13,8 @@
 //!    That covers every request that the wallet did not quote itself, such as one from
 //!    another party, one built on another device for this account, or one that spends coins
 //!    of more than one account. A hardware signer always shows the review to its user.
+//!    The handle from step 1 borrows the request, so the wallet calls `matches_request` and
+//!    `ironwood_outputs` before step 1.
 //! 3. `CheckedSigner::sign`, which asks only for the inputs that spend a watched key.
 //!    [`PqWatchedKeys::signing_origin`] names each request's key for the signer.
 
