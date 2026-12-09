@@ -35,6 +35,9 @@ and this library adheres to Rust's notion of
   before broadcast, excluding zero-value padding.
 - `Pczt::spends_ironwood_notes` tells whether a version 4 request spends an Ironwood note that
   holds value, after checking each spend against its value commitment.
+- Outside Regtest, `Pczt::verify_spent_coins`, and the signing and extraction roles that call
+  it, refuse a coinbase coin that funds a legacy or PQ transparent output with
+  `Error::CoinbaseTransparentOutput`.
 
 ### Changed
 
