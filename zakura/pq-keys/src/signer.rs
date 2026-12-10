@@ -43,9 +43,7 @@ pub struct PqSignRequest {
     pub origin: PqKeyOrigin,
     /// The message M, signed as supplied.
     pub message: Vec<u8>,
-    /// The context string, at most 255 bytes. A PQ spend uses Common's
-    /// `pq::output::signing_context`: `ZCASH/PQ/OUT/<network>` followed by the format and
-    /// scheme bytes `00 01`.
+    /// The Bonsai context. For a PQ transparent spend, Common supplies `ZcashT`.
     pub ctx: Vec<u8>,
 }
 
@@ -435,7 +433,7 @@ mod tests {
         let request = PqSignRequest {
             origin: record.origin,
             message: b"sighash stand-in".to_vec(),
-            ctx: b"ZCASH/PQ/OUT/regtest\x00\x01".to_vec(),
+            ctx: b"ZcashT".to_vec(),
         };
         let other = PqSignRequest {
             message: b"another message".to_vec(),
@@ -454,7 +452,12 @@ mod tests {
             &other.ctx
         ));
         assert!(!bonsai::verify(pk, &other.message, sig, &request.ctx));
-        assert!(!bonsai::verify(pk, &request.message, sig, b"other ctx"));
+        assert!(!bonsai::verify(
+            pk,
+            &request.message,
+            sig,
+            b"ZCASH/PQ/OUT/regtest\x00\x01"
+        ));
         let mut flipped = sig.clone();
         flipped[100] ^= 1;
         assert!(!bonsai::verify(

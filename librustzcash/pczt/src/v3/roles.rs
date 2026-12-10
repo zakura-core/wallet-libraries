@@ -286,7 +286,7 @@ impl Pczt {
             .map_err(BonsaiSigningError::Proposal)?;
         let effects = self.effects().map_err(BonsaiSigningError::Proposal)?;
         self.pq
-            .sign(&effects, self.network, sign)
+            .sign(&effects, sign)
             .map_err(BonsaiSigningError::Signing)
     }
 
@@ -355,7 +355,7 @@ impl Pczt {
                 .map_err(|_| Error::InvalidSignature)?;
             for index in 0..pq_coins.len() {
                 prepared
-                    .verify(self.network, index)
+                    .verify(index)
                     .map_err(|_| Error::InvalidSignature)?;
             }
         }
