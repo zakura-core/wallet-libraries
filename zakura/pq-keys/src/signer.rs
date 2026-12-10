@@ -72,7 +72,7 @@ pub enum PqSignerError {
     ContextTooLong(usize),
     /// The batch is larger than the signer accepts.
     BatchTooLarge(usize),
-    /// The index range is reversed.
+    /// The index range is reversed, or reaches index 2^31.
     InvalidRange,
     /// NU8 is unscheduled or is above the wallet's target height.
     Nu8Inactive,
@@ -88,7 +88,7 @@ impl core::fmt::Display for PqSignerError {
             }
             Self::ContextTooLong(n) => write!(f, "context of {n} bytes exceeds 255"),
             Self::BatchTooLarge(n) => write!(f, "batch of {n} exceeds the signer limit"),
-            Self::InvalidRange => write!(f, "index range start exceeds its end"),
+            Self::InvalidRange => f.write_str("index range is reversed or reaches index 2^31"),
             Self::InvalidSeedLength => f.write_str("invalid ZIP 32 seed length"),
             Self::Nu8Inactive => f.write_str("NU8 is inactive at the target height"),
         }

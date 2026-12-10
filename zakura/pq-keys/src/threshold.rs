@@ -196,7 +196,8 @@ impl PqKeyBatch {
 
     /// Appends `next`, a batch the same cosigner exported to continue this one: it must have
     /// the same seed fingerprint, account, script type and profile, and start at the index
-    /// after this batch's last. On failure the batch is unchanged.
+    /// after this batch's last, so that the indices the cosigner's batches cover never have a
+    /// gap, as ZIP 48 requires. On failure the batch is unchanged.
     pub fn extend(&mut self, next: &PqKeyBatch) -> Result<(), PqKeyBatchError> {
         if (
             next.seed_fingerprint,
@@ -331,6 +332,11 @@ impl PqThresholdPolicy {
     /// same order. The update may only add keys at indices above those this policy holds:
     /// it must keep the threshold, every batch's seed fingerprint, account, script type,
     /// profile and start, and every key this policy holds. It must not repeat a key.
+    ///
+    /// Each batch of the update is the cosigner's whole batch from index 0, with its further
+    /// batches appended by [`PqKeyBatch::extend`]. A further batch must start right after the
+    /// indices the cosigner's earlier batches cover, so passing one on its own, or one that
+    /// leaves a gap, changes the batch's start and is rejected.
     ///
     /// The own key is then checked, as in [`accept`](Self::accept), at every index the
     /// update newly defines. The indices this policy already defines were checked when it
@@ -656,7 +662,7 @@ impl<E: core::fmt::Display> core::fmt::Display for PqThresholdError<E> {
             Self::Policy(e) => write!(f, "{e}"),
             Self::Signer(e) => write!(f, "signer failed: {e}"),
             Self::SignerResponse => {
-                f.write_str("signer returned the wrong keys or changed seeds mid-range")
+                f.write_str("signer returned the wrong number of keys or changed seeds mid-range")
             }
         }
     }
@@ -1307,5 +1313,88 @@ mod tests {
                 index: 3
             })
         );
+    }
+
+    /// A cosigner's further batch must start right after the indices its earlier batches
+    /// cover. An update that carries a further batch on its own, with or without a gap, moves
+    /// the batch's start and is rejected; and own keys packed together across a gap land at
+    /// the wrong indices, which the own-key check catches.
+    #[test]
+    fn update_rejects_a_further_batch_that_leaves_a_gap() {
+        let (mut signers, batches) = cosigners(3);
+        let held = PqThresholdPolicy::accept(2, batches.clone(), 0, &mut signers[0]).unwrap();
+        let mut extended = batches.clone();
+        for (batch, signer) in extended.iter_mut().zip(&mut signers) {
+            batch.extend(&export(signer, 3, 2)).unwrap();
+        }
+
+        for start in [3, 4] {
+            let mut alone = extended.clone();
+            alone[2] = export(&mut signers[2], start, 2);
+            let mut policy = held.clone();
+            assert_eq!(
+                policy
+                    .accept_update(2, alone, &mut signers[0])
+                    .map_err(policy_error),
+                Err(PqPolicyError::ChangedCosigner { cosigner: 2 })
+            );
+            assert_eq!(policy, held);
+        }
+
+        // The own cosigner skips index 3: its keys for 4 and 5 sit at 3 and 4.
+        let skipped = export(&mut signers[0], 4, 2);
+        let mut packed = batches[0].keys().to_vec();
+        packed.extend_from_slice(skipped.keys());
+        let mut gapped = extended.clone();
+        gapped[0] = PqKeyBatch::new(
+            batches[0].seed_fingerprint(),
+            AccountId::ZERO,
+            PQ_THRESHOLD_SCRIPT_TYPE,
+            REGULAR,
+            index(0),
+            packed,
+        )
+        .unwrap();
+        let mut policy = held.clone();
+        assert_eq!(
+            policy
+                .accept_update(2, gapped, &mut signers[0])
+                .map_err(policy_error),
+            Err(PqPolicyError::OwnKeyMismatch { index: 3 })
+        );
+        assert_eq!(policy, held);
+    }
+
+    /// Both signers refuse a threshold keygen call above their batch limit or reaching index
+    /// 2^31 before deriving anything, and derive a key at the largest index.
+    #[test]
+    fn signers_check_threshold_keygen_calls() {
+        fn check<S: PqThresholdSigner<Error = PqSignerError>>(signer: &mut S) {
+            let max = signer.capabilities().max_keygen_batch.unwrap().get();
+            let mut call = |start, count| {
+                signer
+                    .provision_threshold_keys(AccountId::ZERO, REGULAR, start, count)
+                    .map(|(_, keys)| keys.len())
+            };
+            assert_eq!(
+                call(index(0), max + 1),
+                Err(PqSignerError::BatchTooLarge(max + 1))
+            );
+            assert_eq!(call(PqKeyIndex::MAX, 2), Err(PqSignerError::InvalidRange));
+            assert_eq!(call(PqKeyIndex::MAX, 1), Ok(1));
+        }
+        let seed = test_seed(1);
+        check(
+            &mut SeedPqSigner::new(
+                &seed,
+                &crate::tests::Scheduled(NetworkType::Test),
+                10.into(),
+            )
+            .unwrap(),
+        );
+        check(&mut FakePqSigner::with_capabilities(PqSignerCapabilities {
+            max_keygen_batch: NonZeroUsize::new(4),
+            ..FakePqSigner::new(NetworkType::Test).capabilities()
+        }));
     }
 }
