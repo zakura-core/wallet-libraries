@@ -35,7 +35,7 @@ use zcash_primitives::transaction::{
 };
 use zcash_protocol::{local_consensus::LocalNetwork, memo::MemoBytes};
 
-use super::tests::{network, seed_coin};
+use super::tests::{label_pq_inputs, network, seed_coin, watched};
 use super::*;
 
 /// The value of each post-quantum coin a payment spends.
@@ -186,7 +186,8 @@ const MIXED: Shape = Shape {
     pq_output: true,
 };
 
-/// The funding transaction and the parts of a balanced payment of `shape`.
+/// The funding transaction and the parts of a balanced payment of `shape`, with its PQ
+/// inputs labelled as the test signer's.
 fn payment(shape: Shape) -> (Transaction, PcztParts<LocalNetwork>) {
     let funded = fund_pq(shape.pq_inputs.max(1));
     let coins: Vec<PqTxOut> = funded.pq_parts().unwrap().outputs()[..shape.pq_inputs].to_vec();
@@ -251,7 +252,10 @@ fn payment(shape: Shape) -> (Transaction, PcztParts<LocalNetwork>) {
         0
     };
     let rest = Zatoshis::from_u64(spent - paid - fee.into_u64()).unwrap();
-    let parts = parts(build(rest), &rule);
+    let mut parts = parts(build(rest), &rule);
+    if let Some(section) = parts.pq_transparent.as_mut() {
+        label_pq_inputs(section);
+    }
     (funded, parts)
 }
 
@@ -262,7 +266,9 @@ fn proving_key() -> &'static ProvingKey {
 
 fn sign_pq(request: &mut Pczt, funding: &[Transaction]) {
     request
-        .sign_bonsai(funding, |signing| -> Result<_, Infallible> {
+        .checked_bonsai_signer(funding, watched(pq_key().public_key()))
+        .unwrap()
+        .sign(|signing| -> Result<_, Infallible> {
             Ok(Some(
                 pq_key()
                     .sign(signing.digest(), signing.signing_context())
@@ -321,6 +327,7 @@ fn round_trip(shape: Shape) -> Transaction {
     let reparse = |request: &Pczt| Pczt::parse(&request.serialize(), &params, 12.into()).unwrap();
     let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
     let quoted = request.fee().unwrap();
+    let quoted_txid = request.txid().unwrap();
 
     request.finalize_io().unwrap();
     let mut request = reparse(&request);
@@ -337,6 +344,8 @@ fn round_trip(shape: Shape) -> Transaction {
     let request = reparse(&request).finalize().unwrap();
     assert_eq!(request.fee().unwrap(), quoted);
     let tx = request.extract(&funding).unwrap();
+    // No role changes the transaction that the quote identifies.
+    assert_eq!(tx.txid(), quoted_txid);
 
     assert_ironwood_verifies(&tx, &funding[0]);
     if shape.ironwood_output {

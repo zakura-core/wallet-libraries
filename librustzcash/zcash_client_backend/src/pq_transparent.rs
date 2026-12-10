@@ -6,6 +6,8 @@
 pub mod history;
 /// Transparent-only NU8 payment proposals.
 pub mod payment;
+/// Watched keys and quote approval for PQ transparent payments.
+pub mod signing;
 
 mod uivk;
 pub use uivk::{PqUivkExportError, export_pq_transparent_uivk};

@@ -414,16 +414,19 @@ mod tests {
         /// The signer's reply to a saved payment, signed with the account's keys.
         fn sign(&self, payment: &QuotedPayment) -> Vec<u8> {
             let mut signed = Pczt::parse(&payment.pczt.serialize(), &network(), 13.into()).unwrap();
-            let keys = &self.keys;
+            let keys = self.db.pq_transparent_watched_keys(self.account).unwrap();
             let mut signer = SeedPqSigner::new(&self.seed, &network(), 12.into()).unwrap();
             signed
-                .sign_bonsai(&self.funding, |request| {
-                    let key = keys
-                        .iter()
-                        .find(|key| key.public_key.as_slice() == request.public_key())
+                .checked_bonsai_signer(&self.funding, |origin, parameters| {
+                    Ok::<_, std::convert::Infallible>(keys.public_key(origin, parameters))
+                })
+                .unwrap()
+                .sign(|request| {
+                    let origin = keys
+                        .signing_origin(request)
                         .expect("the payment spends only the account's coins");
                     let signatures = signer.sign(&[PqSignRequest {
-                        origin: key.origin,
+                        origin,
                         message: request.digest().to_vec(),
                         ctx: request.signing_context().into(),
                     }])?;
@@ -660,7 +663,8 @@ mod tests {
     }
 
     #[test]
-    fn signed_payment_uses_the_spent_coin_even_when_its_origin_names_the_recipient() {
+    fn a_coin_whose_origin_names_a_key_the_wallet_does_not_watch_is_not_signed() {
+        use crate::error::PqTransparentWalletError;
         use zcash_client_backend::pq_transparent::payment::{self, SelectedCoin};
         use zcash_primitives::transaction::pq::pczt::KeyOrigin;
 
@@ -675,8 +679,9 @@ mod tests {
             .unwrap()
             .pop()
             .unwrap();
-        // The caller labels the coin of key 0 with key 9. The signer looks up the
-        // actual signing key by public key, so the signature is still valid.
+        // The caller labels the coin of key 0 with key 9 of another seed. The checked
+        // Signer signs only coins whose origin names a watched key (BF-S02), so it
+        // leaves this coin unsigned.
         let input = SelectedCoin::PqTransparent {
             outpoint: coin.outpoint,
             coin: coin.output,
@@ -704,8 +709,15 @@ mod tests {
             .db
             .reserve_pq_transparent_payment(wallet.account, &payment.pczt)
             .unwrap();
-        wallet.sign_and_store(id, &payment);
-        assert!(wallet.key_flags()[9].0);
+        let before = wallet.key_flags();
+        let signed = wallet.sign(&payment);
+        assert!(matches!(
+            wallet.store(id, &signed),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::UnauthorizedReply
+            ))
+        ));
+        assert_eq!(wallet.key_flags(), before);
     }
 
     #[test]

@@ -270,8 +270,16 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
         .prove(&ProvingKey::build(OrchardCircuitVersion::PostNu6_3).unwrap())
         .unwrap();
     let funding = core::slice::from_ref(&funding);
-    signed
-        .sign_bonsai(funding, |request| {
+    let watched = db.pq_transparent_watched_keys(account).unwrap();
+    // Finalizing and proving leave the quoted transaction unchanged.
+    assert!(quote.matches_request(&signed));
+    let checked = signed
+        .checked_bonsai_signer(funding, |origin, parameters| {
+            Ok::<_, Infallible>(watched.public_key(origin, parameters))
+        })
+        .unwrap();
+    checked
+        .sign(|request| {
             let origin = signed_origin(&keys, request.public_key());
             let signatures = signer.sign(&[PqSignRequest {
                 origin,

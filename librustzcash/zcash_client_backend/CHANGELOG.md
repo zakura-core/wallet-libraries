@@ -68,6 +68,12 @@ and this library adheres to Rust's notion of
   address. `propose` refuses a payment that spends notes and transparent coins together
   (`PaymentError::MixedInputs`), and one that spends notes without Ironwood change
   (`PaymentError::IronwoodChangeRequired`).
+- `pq_transparent::signing::PqWatchedKeys` resolves the key origins of a v3 request
+  against the PQ transparent keys a wallet watches. It is the key material of
+  `Pczt::checked_bonsai_signer`, so an output labelled with an unwatched origin is listed
+  under `SignerReview::payments`, never `SignerReview::own_payments`.
+  `QuotedPayment::matches_request` tells whether a request is the quoted transaction. A
+  software signer approves only such a request automatically.
 
 ### Changed
 - The documentation of `data_api::OutputLockStore::clear_locked_outputs` allows a backend

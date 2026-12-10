@@ -4,10 +4,12 @@ use std::borrow::BorrowMut;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use zakura_pq_keys::{
-    PQ_KEY_WINDOW, PqKeyIndex, PqKeyPolicy, PqProvisioningSigner, PqPublicKeyRecord,
-    external_discovery_end,
+    PQ_KEY_WINDOW, PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqKeyScope, PqProvisioningSigner,
+    PqPublicKeyRecord, external_discovery_end,
 };
-use zcash_client_backend::pq_transparent::{PqTransparentReceiver, check_activation};
+use zcash_client_backend::pq_transparent::{
+    PqTransparentReceiver, check_activation, signing::PqWatchedKeys,
+};
 use zcash_protocol::consensus::{BlockHeight, NetworkType, Parameters};
 
 use crate::{
@@ -295,6 +297,57 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         } else {
             Ok(Some(PqKeyIndex::ZERO..external_discovery_end([])))
         }
+    }
+
+    /// Returns the account's provisioned PQ transparent keys as the key material of the
+    /// wallet's checked Signer ([`zcash_client_backend::pq_transparent::signing`]).
+    /// Discovery finds payments only to these keys, so the checked Signer treats an output
+    /// that a request labels with any other key origin as a payment, never as change.
+    pub fn pq_transparent_watched_keys(
+        &self,
+        account: AccountUuid,
+    ) -> Result<PqWatchedKeys, SqliteClientError> {
+        let conn = self.conn.borrow();
+        let id = wallet::get_account_ref(conn, account)?.0;
+        let (seed, hd): ([u8; 32], u32) = conn.query_row(
+            "SELECT hd_seed_fingerprint, hd_account_index FROM accounts WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let hd = zip32::AccountId::try_from(hd).map_err(|_| invalid("invalid HD account index"))?;
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pq_transparent_accounts WHERE account_id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        if exists {
+            // Hand the signer only keys that discovery accepts for this network and policy.
+            watched_keys(conn, id, self.params.network_type())?;
+        }
+        let mut query = conn.prepare_cached(
+            "SELECT key_index, public_key FROM pq_transparent_keys
+             WHERE account_id = ?1 AND scope = 0",
+        )?;
+        let keys = query
+            .query_map([id], |row| Ok((row.get::<_, u32>(0)?, row.get(1)?)))?
+            .map(|row| {
+                let (index, public_key) = row?;
+                Ok(PqPublicKeyRecord {
+                    origin: PqKeyOrigin {
+                        network: self.params.network_type(),
+                        account: hd,
+                        policy: PqKeyPolicy::first_slice(),
+                        scope: PqKeyScope::External,
+                        index: PqKeyIndex::try_from(index).map_err(invalid)?,
+                    },
+                    public_key,
+                })
+            })
+            .collect::<Result<Vec<_>, SqliteClientError>>()?;
+        Ok(PqWatchedKeys::new(
+            zip32::fingerprint::SeedFingerprint::from_bytes(seed),
+            keys,
+        ))
     }
 
     /// Obtains a batch from the selected signer session without holding a database lock.
@@ -1353,6 +1406,9 @@ mod tests {
 
 #[cfg(test)]
 mod regtest;
+
+#[cfg(test)]
+mod signing_tests;
 
 #[cfg(all(test, feature = "pczt-tests"))]
 mod shielding_tests;
