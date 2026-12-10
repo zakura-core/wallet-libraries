@@ -170,10 +170,7 @@ mod tests {
             assert_eq!(receiver.address(), fields[4]);
 
             // The wallet signer and Common verifier must agree on the suite and context.
-            let ctx = transparent::pq::output::signing_context(
-                NetworkType::Regtest,
-                ParameterSet::Bonsai,
-            );
+            let ctx = transparent::pq::output::SIGNING_CONTEXT;
             let message = [42; 32];
             let signatures = signer
                 .sign(&[PqSignRequest {

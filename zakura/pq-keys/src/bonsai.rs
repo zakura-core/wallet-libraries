@@ -10,10 +10,6 @@ use crate::policy::{PQ_PUBLIC_KEY_BYTES, PQ_SIGNATURE_BYTES, PqProfile};
 /// its secret seeds on drop.
 pub(crate) struct SigningKey(zpq_blake2_160::SigningKey);
 
-/// A context longer than 255 bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ContextTooLong;
-
 /// Builds a key from a 40-byte secret followed by a 20-byte public seed.
 pub(crate) fn keygen_internal(
     profile: PqProfile,
@@ -33,34 +29,24 @@ impl SigningKey {
     }
 }
 
-/// Signs `ctx_len ‖ ctx ‖ message`: the FIPS 205 pure layout without its leading domain
-/// byte, as Common's Bonsai wrapper does.
+/// Passes the context separately so Bonsai applies its own framing exactly once.
 pub(crate) fn sign(
     sk: &SigningKey,
     message: &[u8],
     ctx: &[u8],
-) -> Result<[u8; PQ_SIGNATURE_BYTES], ContextTooLong> {
-    Ok(sk.0.sign(&context_message(message, ctx)?))
+) -> Result<[u8; PQ_SIGNATURE_BYTES], zpq_blake2_160::Error> {
+    sk.0.sign(message, ctx)
 }
 
-/// Returns whether `sig` signs `message` under `ctx` and `pk`.
+/// Returns whether the signature binds both the message and context.
 #[cfg(any(test, feature = "test-dependencies"))]
 pub(crate) fn verify(pk: &[u8], message: &[u8], sig: &[u8], ctx: &[u8]) -> bool {
-    context_message(message, ctx).is_ok_and(|m| zpq_blake2_160::verify(pk, &m, sig))
-}
-
-fn context_message(message: &[u8], ctx: &[u8]) -> Result<Vec<u8>, ContextTooLong> {
-    let length = u8::try_from(ctx.len()).map_err(|_| ContextTooLong)?;
-    let mut bytes = Vec::with_capacity(1 + ctx.len() + message.len());
-    bytes.push(length);
-    bytes.extend_from_slice(ctx);
-    bytes.extend_from_slice(message);
-    Ok(bytes)
+    zpq_blake2_160::verify(pk, message, ctx, sig)
 }
 
 #[test]
 fn regular_key_matches_common_bonsai_vector() {
-    // Common uses the same public fixtures from the Bonsai 0.4.0-rc.1 known-answer test.
+    // Common uses the same public fixtures from the Bonsai 0.4.0-rc.2 known-answer test.
     let key = keygen_internal(
         PqProfile::Regular,
         include_bytes!("test_vectors/bonsai_ledger.seed"),
