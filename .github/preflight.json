@@ -81,6 +81,33 @@
         "--config",
         "pq-keys"
       ]
+    },
+    {
+      "name": "pczt-pq-spend",
+      "paths": [
+        "librustzcash/pczt/src/v3/roles.rs"
+      ],
+      "argv": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "zakura-pczt",
+        "--features",
+        "v3",
+        "--lib",
+        "mixed_spend_round_trips_signs_combines_and_checks_spent_coins"
+      ]
+    },
+    {
+      "name": "dependency-graph",
+      "paths": [
+        "manifests/sources.toml"
+      ],
+      "argv": [
+        "bash",
+        "scripts/verify-dependency-graph.sh"
+      ]
     }
   ]
 }
