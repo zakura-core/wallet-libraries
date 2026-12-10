@@ -41,6 +41,21 @@ such as one for change, gets keys of its own without changing any existing key. 
 signing request names each coin's key by its origin, so the signer re-derives the key and
 signs without the wallet holding any secret.
 
+## Export a watch-only viewing key
+
+A watch-only wallet can derive a payable address from every entry in the viewing key.
+For a fresh account, call
+`zcash_client_backend::pq_transparent::export_pq_transparent_uivk(&mut signer, account, 1)`
+to encode external index 0. If a payment went to index 1 while index 0 was still
+unsettled, a wallet restoring from the seed would stop at index 0 and miss the payment.
+
+The helper builds a Revision 2 unified incoming viewing key from signer-provided public
+keys. Before sharing it, the full wallet must check that every included index is below
+the external window end and durably record issuance of the included receivers. Apply the
+wallet's reuse-consent policy when showing a previously issued receiver again. For a
+longer export, use the same authenticated signer seed and account so each earlier entry
+stays at its original index. See [ZIP 333's window and issuance rules](https://zips.z.cash/zip-0333#window).
+
 ## Parts and what each owns
 
 ```mermaid
