@@ -41,6 +41,15 @@ such as one for change, gets keys of its own without changing any existing key. 
 signing request names each coin's key by its origin, so the signer re-derives the key and
 signs without the wallet holding any secret.
 
+## Export a watch-only viewing key
+
+Call `zcash_client_backend::pq_transparent::export_pq_transparent_uivk(&mut signer, account, count)`
+to export the first `count` external PQ transparent receivers as a Revision 2 unified incoming
+viewing key. For example, a count of 20 includes indices 0 through 19. The signer supplies
+public keys in batches and keeps the seed. A larger export for the same account on the
+same signer extends the list. Exporting a list does not record issuance or settlement.
+Seed-only recovery can miss payments beyond the first unsettled index.
+
 ## Parts and what each owns
 
 ```mermaid
