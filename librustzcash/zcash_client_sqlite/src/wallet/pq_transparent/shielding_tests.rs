@@ -270,8 +270,16 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
         .prove(&ProvingKey::build(OrchardCircuitVersion::PostNu6_3).unwrap())
         .unwrap();
     let funding = core::slice::from_ref(&funding);
-    signed
-        .sign_bonsai(funding, |request| {
+    let watched = db.pq_transparent_watched_keys(account).unwrap();
+    // Finalizing and proving leave the quoted transaction unchanged.
+    assert!(quote.matches_request(&signed));
+    let checked = signed
+        .checked_bonsai_signer(funding, |origin, parameters| {
+            Ok::<_, Infallible>(watched.public_key(origin, parameters))
+        })
+        .unwrap();
+    checked
+        .sign(|request| {
             let origin = signed_origin(&keys, request.public_key());
             let signatures = signer.sign(&[PqSignRequest {
                 origin,
@@ -281,6 +289,32 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
             Ok::<_, zakura_pq_keys::PqSignerError>(Some(signatures.into_iter().next().unwrap().0))
         })
         .unwrap();
+    // The quote check ignores proofs, so a reply whose proof is corrupted must fail before
+    // it takes the one saved transaction slot, even though shielding spends no note.
+    let proof = Pczt::parse(&signed.serialize(), &network, 12.into())
+        .unwrap()
+        .finalize()
+        .unwrap()
+        .extract(funding)
+        .unwrap()
+        .ironwood_bundle()
+        .unwrap()
+        .authorization()
+        .proof()
+        .as_ref()
+        .to_vec();
+    let mut invalid_reply = signed.serialize();
+    let offset = invalid_reply
+        .windows(proof.len())
+        .position(|bytes| bytes == proof)
+        .unwrap();
+    invalid_reply[offset] ^= 1;
+    assert!(matches!(
+        db.store_signed_pq_transparent_payment(id, &invalid_reply, funding),
+        Err(SqliteClientError::PqTransparent(
+            crate::error::PqTransparentWalletError::UnauthorizedReply
+        ))
+    ));
     db.store_signed_pq_transparent_payment(id, &signed.serialize(), funding)
         .unwrap();
 

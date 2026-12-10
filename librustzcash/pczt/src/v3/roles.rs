@@ -12,19 +12,25 @@ use transparent::{
     address::{Script, TransparentAddress},
     bundle::{self, MapAuth, TxOut},
     pczt::Unbound,
+    pq::ParameterSet,
 };
 use zcash_primitives::transaction::{
     Authorization, Authorized, Transaction, TransactionData,
-    builder::PqSigningRequest,
+    pq::pczt::KeyOrigin,
     sighash::{SignableInput, V7ShieldedSighashes, V7SignatureHashes},
+    txid::{TxIdDigester, to_txid},
     v7::{PqTxOut, ShieldedBundleType, V7Fields},
 };
 use zcash_protocol::{
+    TxId,
     consensus::{BranchId, NetworkType},
     value::ZatBalance,
 };
 
-use super::{BonsaiSigningError, Error, Pczt, ironwood_wire, legacy, legacy_wire};
+use super::{
+    BonsaiSigningError, CheckedSigner, Error, Pczt, SignerReview, ironwood_wire, legacy,
+    legacy_wire,
+};
 
 /// The effects of a transaction: what every signature commits to, without proofs or
 /// signatures.
@@ -76,6 +82,19 @@ impl Pczt {
             self.pq.extract_effects(),
         )
         .map_err(|_| Error::EffectsMismatch)
+    }
+
+    /// The identifier of the transaction that this request asks its signers to authorize.
+    /// It commits to every input's outpoint, every output, the Ironwood actions, the value
+    /// pool deltas, the lock time and the expiry height. Labels, proofs and signatures do
+    /// not change it, so two requests with one identifier authorize the same payment.
+    pub fn txid(&self) -> Result<TxId, Error> {
+        let effects = self.effects()?;
+        Ok(to_txid(
+            effects.version(),
+            effects.consensus_branch_id(),
+            &effects.digest(TxIdDigester),
+        ))
     }
 
     /// The digests that the Ironwood bundle's spend authorization signatures and binding
@@ -273,21 +292,72 @@ impl Pczt {
         Ok(())
     }
 
-    /// Delivers Common's recomputed, network-bound requests to the signer. A signer may
-    /// leave inputs for another signer. The caller reviews the outputs and change first,
-    /// the Ironwood ones through [`Pczt::ironwood_outputs`]. Signatures accepted before a
-    /// signer error remain available for a retry.
-    pub fn sign_bonsai<E>(
+    /// Verifies the funding coins and prepares the transaction before looking up watched keys.
+    /// The wallet recognizes change only when the output pays the key derived at its origin.
+    /// Return `None` from `public_key` for an origin the wallet does not watch.
+    /// Review [`CheckedSigner::review`] and [`Pczt::ironwood_outputs`] before signing.
+    pub fn checked_bonsai_signer<E>(
         &mut self,
         funding: &[Transaction],
-        sign: impl FnMut(&PqSigningRequest) -> Result<Option<Vec<u8>>, E>,
-    ) -> Result<(), BonsaiSigningError<E>> {
+        mut public_key: impl FnMut(&KeyOrigin, ParameterSet) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<CheckedSigner<'_>, BonsaiSigningError<E>> {
         self.verify_spent_coins(funding)
             .map_err(BonsaiSigningError::Proposal)?;
         let effects = self.effects().map_err(BonsaiSigningError::Proposal)?;
-        self.pq
-            .sign(&effects, sign)
-            .map_err(BonsaiSigningError::Signing)
+        let prepared = self
+            .pq
+            .prepare_signing(&effects)
+            .map_err(BonsaiSigningError::Signing)?;
+        let bundle = prepared.bundle();
+        let mut owned = alloc::collections::BTreeSet::new();
+        let mut owned_inputs = Vec::new();
+        for (index, input) in bundle.inputs().iter().enumerate() {
+            if let Some(origin) = input.key_origin()
+                && let Some(key) = public_key(origin, input.coin().parameters())
+                    .map_err(BonsaiSigningError::KeyLookup)?
+            {
+                if input.single_key_public_key() != Some(key.as_slice()) {
+                    return Err(BonsaiSigningError::KeyOriginMismatch(index));
+                }
+                owned.insert(index);
+                owned_inputs.push(*input.coin());
+            }
+        }
+
+        let mut own_payments = Vec::new();
+        let mut payments = Vec::new();
+        for (index, output) in bundle.outputs().iter().enumerate() {
+            let key = match output.key_origin() {
+                Some(origin) => public_key(origin, output.txout().parameters())
+                    .map_err(BonsaiSigningError::KeyLookup)?,
+                None => None,
+            };
+            match key {
+                Some(key) if output.is_single_key_output_of(&key) => {
+                    own_payments.push(*output.txout())
+                }
+                Some(_) => return Err(BonsaiSigningError::ForgedChange(index)),
+                None => payments.push(*output.txout()),
+            }
+        }
+        let review = SignerReview {
+            owned_inputs,
+            payments,
+            own_payments,
+            legacy_payments: effects
+                .transparent_bundle()
+                .map_or_else(Vec::new, |b| b.vout.clone()),
+            fee: -effects
+                .v7_fields()
+                .expect("v3 proposals always have v7 effects")
+                .value_deltas
+                .fee,
+        };
+        Ok(CheckedSigner {
+            prepared,
+            owned,
+            review,
+        })
     }
 
     /// Finishes outstanding inputs and preserves scripts returned by a signer.
