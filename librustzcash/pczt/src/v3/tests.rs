@@ -522,9 +522,10 @@ fn a_key_origin_beyond_the_hardened_range_is_refused() {
             } else {
                 request.pq.outputs_mut()[0].set_key_origin(origin(account, key_index));
             }
+            // Common's PQ section parser refuses the origin first.
             assert!(matches!(
                 Pczt::parse(&request.serialize(), &network(), 12.into()),
-                Err(Error::InvalidKeyOrigin)
+                Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin))
             ));
         }
     }
