@@ -52,7 +52,7 @@ shape the design.
 ### Keys and provisioning
 
 - The device derives keys exactly as the software signer does (the zcash/zips#1521 path
-  with proposed ZIP number `333`, its scope level and 2-byte tag `[scheme, mode]`,
+  with ZIP number `333`, its scope level and 2-byte tag `[scheme, mode]`,
   Bonsai 0.4.0-rc.2, regular profile). The tag holds no derivation version and no network byte, so Testnet and Regtest give the same
   keys, separated from Mainnet only by the coin type. The same seed gives the same
   addresses in software, on Ledger and on Keystone, so a seed moved between them restores
@@ -102,7 +102,7 @@ payments split, as long shielding does today.
 
 | Part | Repository | Work |
 | --- | --- | --- |
-| Device app | Our fork, valargroup/app-zcash, offered upstream to `LedgerHQ/app-zcash` (decision 1) | Key setup with the tag, the streamed review, signing, the seed fingerprint; refuses Mainnet while the derivation is provisional |
+| Device app | Our fork, valargroup/app-zcash, offered upstream to `LedgerHQ/app-zcash` (decision 1) | Key setup with the tag, the streamed review, signing, the seed fingerprint |
 | Signer data in the wallet | wallet-libraries | Store each Ledger key's leaves, sibling nodes and tag beside its public key; accept public keys provisioned outside the software signer |
 | Transport and screens | Vizor | Pairing, provisioning progress, the command plan for signing over USB and Bluetooth; drop the "Ledger Bonsai signing is unavailable" refusal |
 | Proof | wallet-libraries and Vizor | Fund, spend and restore a Ledger account on a live Regtest, like the software signer's test |
@@ -158,8 +158,6 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
 
 ## What this plan does not build
 
-- Mainnet support. Devices refuse Mainnet until the zips#27 derivation is final. The
-  wallet software follows the configured NU8 activation height.
 - High-volume (custody) keys on a device, thresholds, or mixing PQ coins with shielded
   inputs.
 - A signature counter on the device (decision 4 of the architecture).
