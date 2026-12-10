@@ -496,7 +496,7 @@ fn pq_payment() -> PcztParts<LocalNetwork> {
 #[test]
 fn a_key_origin_beyond_the_hardened_range_is_refused() {
     const HARDENED: u32 = 1 << 31;
-    let origin = |account, key_index| section::KeyOrigin::new([5; 32], account, key_index, 0, 1);
+    let origin = |account, key_index| section::KeyOrigin::new([5; 32], account, 0, key_index, 0, 1);
     let with_origin = |input: bool, origin: section::KeyOrigin| {
         let mut parts = pq_payment();
         let section = parts.pq_transparent.as_mut().unwrap();
