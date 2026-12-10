@@ -53,8 +53,13 @@ impl<E: std::error::Error + 'static> std::error::Error for PqUivkExportError<E> 
 /// external, single-key PQ transparent receivers for `account`, in index order.
 ///
 /// Uses the signer's network, the wallet's regular Bonsai policy and the signer's batch
-/// limit. A later, longer export from the same signer and account preserves the prefix.
-/// Exporting receivers does not issue addresses or extend seed-only recovery's discovery window.
+/// limit. Use the same authenticated signer seed and account across batches and re-exports
+/// so that earlier indices keep their receivers.
+///
+/// This function only builds the encoding. Sharing it gives the recipient a payable
+/// receiver at every included index. Before sharing, the wallet must ensure all indices
+/// are below its external discovery window end and durably record their issuance.
+/// With a one-key window, a fresh account can share only index zero (`receiver_count = 1`).
 ///
 /// Returns an error for an empty or oversized list, a signer failure, an inconsistent
 /// batch, or an encoding failure. A failed export returns no partial viewing key.
