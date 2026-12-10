@@ -20,5 +20,7 @@
     no key repeats, and the wallet's own signer derives its own key at every index the
     policy defines. An update may only add keys above those already held.
   - `PQ_THRESHOLD_SCRIPT_TYPE` (provisional, 133273) and `PQ_MAX_COSIGNERS` (20).
+  - For tests: `testing::FakePqSigner::with_seed_fingerprint`,
+    `fake_threshold_public_key`, `threshold_keygen_calls` and `PqThresholdKeygenCall`.
 
   No byte encoding of a batch or policy is defined yet, since ZIP 48 does not specify one.
