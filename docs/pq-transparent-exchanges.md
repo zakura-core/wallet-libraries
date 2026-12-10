@@ -150,10 +150,11 @@ logical actions per input, 265,000 zatoshis (0.00265 ZEC) at the standard margin
 holds, so set the minimum deposit, and the threshold at which a deposit address is swept,
 with this in mind.
 
-Size limits cap how many deposits one sweep can take. The Zakura node's mempool accepts a
-transaction of at most 250,000 bytes by default (a setting each node can change; #884
-below documents it), so a sweep holds at most 31 single-key inputs. Split a larger sweep
-into several transactions.
+Size limits cap how many deposits one sweep can take. ZIP 273 limits a complete serialized
+transaction to 320,000 bytes, and the Zakura node uses that limit by default. At 7,903
+bytes per single-key input, a sweep holds about 40 inputs, depending on its outputs; use
+`max_pq_inputs` (below) for the exact count. Split a larger sweep into several
+transactions.
 
 Common is adding helpers for these figures in `zcash_primitives::transaction::pq`
 (zakura-core/common#884, in review): `pq_input_size` for an input's size,
