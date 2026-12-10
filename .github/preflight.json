@@ -98,13 +98,20 @@
       ]
     },
     {
-      "name": "dependency-graph",
+      "name": "wallet-recovery-vectors",
       "paths": [
-        "manifests/sources.toml"
+        "manifests/sources.toml",
+        "librustzcash/zcash_client_backend/src/pq_transparent.rs"
       ],
       "argv": [
-        "bash",
-        "scripts/verify-dependency-graph.sh"
+        "python3",
+        "scripts/dev.py",
+        "test",
+        "--config",
+        "transparent",
+        "-p",
+        "zakura-client-backend",
+        "software_signer_restores_and_can_spend_from_the_fixture_receivers"
       ]
     }
   ]
