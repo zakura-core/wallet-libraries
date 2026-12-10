@@ -28,10 +28,9 @@ pub struct PqKeygenCall {
     pub indices: Range<PqKeyIndex>,
 }
 
-/// A [`PqSigner`] that returns placeholder bytes and records its calls. It applies the
-/// same request checks as the software signer and fails with the same errors, except that
-/// it accepts Mainnet: its placeholder keys come from no seed derivation. Rejected calls are
-/// recorded too.
+/// A [`PqSigner`] that returns placeholder bytes, from no seed derivation, and records its
+/// calls. It applies the same request checks as the software signer and fails with the same
+/// errors. Rejected calls are recorded too.
 pub struct FakePqSigner {
     capabilities: PqSignerCapabilities,
     keygen_calls: Vec<PqKeygenCall>,

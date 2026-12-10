@@ -1,7 +1,7 @@
 //! Seed-to-key-material derivation. See [`derive_pq_key_material`].
 
 use secrecy::{ExposeSecret, SecretVec};
-use zcash_protocol::consensus::{NetworkConstants, NetworkType};
+use zcash_protocol::consensus::NetworkConstants;
 use zeroize::{Zeroize, Zeroizing};
 use zip32::registered::DerivationError as Zip32Error;
 use zip32_kdf::{
@@ -11,14 +11,13 @@ use zip32_kdf::{
 
 use crate::policy::PqKeyOrigin;
 
-/// PROVISIONAL: the ZIP 32 registered context string: the 25 ASCII bytes
-/// `Zcash PQ transparent keys`, with no terminating zero byte. It matches the draft ZIP
-/// "Post-Quantum Transparent Key and Address Derivation", which still marks it provisional.
-pub const PROVISIONAL_CONTEXT_STRING: &[u8] = b"Zcash PQ transparent keys";
+/// ZIP 333's ZIP 32 registered context string: the 25 ASCII bytes
+/// `Zcash PQ transparent keys`, with no terminating zero byte.
+pub const CONTEXT_STRING: &[u8] = b"Zcash PQ transparent keys";
 
-/// Proposed number for [the draft PQ derivation ZIP](https://github.com/zcash/zips/pull/1521).
-/// Changing this hardened child changes every key derived from a seed.
-pub const PROVISIONAL_ZIP_NUMBER: u16 = 333;
+/// ZIP 333's number, the first hardened child under [`CONTEXT_STRING`]. Changing either
+/// changes every key derived from a seed.
+pub const ZIP_NUMBER: u16 = 333;
 
 /// Bytes of key material per key: a 40-byte secret and a 20-byte public seed.
 pub const PQ_KEY_MATERIAL_BYTES: usize = 3 * zpq_blake2_160::params::N;
@@ -46,8 +45,6 @@ impl core::fmt::Debug for PqKeyMaterial {
 pub enum DerivationError {
     /// ZIP 32 rejected an input; for a seed, it must hold 32 to 252 bytes.
     Zip32(Zip32Error),
-    /// ZIP 333 forbids Mainnet keys while its context string is provisional.
-    ProvisionalMainnet,
     /// Internal derivation is disabled under ZIP 333.
     InternalScope,
 }
@@ -57,25 +54,14 @@ impl core::fmt::Display for DerivationError {
         match self {
             Self::Zip32(e) => write!(f, "ZIP 32 registered derivation failed: {e}"),
             Self::InternalScope => f.write_str("ZIP 333 permits only external keys at launch"),
-            Self::ProvisionalMainnet => write!(
-                f,
-                "no Mainnet PQ key is derived while the ZIP 333 context string is provisional"
-            ),
         }
     }
 }
 
 impl std::error::Error for DerivationError {}
 
-/// PROVISIONAL: derives the Bonsai key-generation inputs `secret ‖ pk_seed` for
-/// one key.
-///
-/// # PROVISIONAL
-///
-/// The derivation path, the context string and the ZIP number are undecided, and hardware
-/// firmware must match them once they are decided. Keys
-/// derived here are for tests and prototypes only. Do not issue live receivers to them,
-/// because a later change to any of these values makes them unrecoverable from the seed.
+/// Derives the Bonsai key-generation inputs `secret ‖ pk_seed` for one key, as ZIP 333
+/// specifies. Hardware firmware derives the same bytes.
 ///
 /// The construction uses ZIP 32 registered key derivation with intermediate key
 /// zeroization (`registered::cryptovalue_from_subpath`):
@@ -85,16 +71,16 @@ impl std::error::Error for DerivationError {}
 /// tag = [scheme, profile]
 /// ```
 ///
-/// - `m_ctx` is the master key for [`PROVISIONAL_CONTEXT_STRING`].
-/// - `zip_number` is [`PROVISIONAL_ZIP_NUMBER`], currently proposed as 333.
+/// - `m_ctx` is the master key for [`CONTEXT_STRING`].
+/// - `zip_number` is [`ZIP_NUMBER`], 333.
 /// - `coin_type` is the SLIP 44 coin type of the network (133 on Mainnet, 1 otherwise).
 /// - `scope` is 0, the external scope, the only one enabled
 ///   ([`PqKeyScope`](crate::PqKeyScope)). The level is hardened and sits in the path so that
 ///   a later scope gets keys unrelated to these without changing any of them.
 /// - The tag on the last element is two bytes: the scheme number and the profile's mode
 ///   number ([`PqScheme::code`](crate::PqScheme::code) and
-///   [`PqProfile::code`](crate::PqProfile::code)), as in the draft ZIP "Post-Quantum
-///   Transparent Key and Address Derivation". It holds no derivation version: a different
+///   [`PqProfile::code`](crate::PqProfile::code)), as in ZIP 333. It holds no derivation
+///   version: a different
 ///   derivation would get its own ZIP number and so its own subtree.
 ///
 /// The network enters only through the coin type. Testnet and Regtest share coin type 1, so
@@ -115,9 +101,6 @@ pub fn derive_pq_key_material(
 ) -> Result<PqKeyMaterial, DerivationError> {
     if origin.scope != crate::PqKeyScope::External {
         return Err(DerivationError::InternalScope);
-    }
-    if origin.network == NetworkType::Main {
-        return Err(DerivationError::ProvisionalMainnet);
     }
     derive_at(
         seed.expose_secret(),
@@ -149,19 +132,18 @@ fn derive_at(
         PathElement::new(ChildIndex::hardened(scope), &[]),
         PathElement::new(ChildIndex::hardened(index), tag),
     ];
-    let mut cryptovalue = registered::cryptovalue_from_subpath(
-        PROVISIONAL_CONTEXT_STRING,
-        seed,
-        PROVISIONAL_ZIP_NUMBER,
-        &path,
-    )
-    .map_err(|err| {
-        DerivationError::Zip32(match err {
-            registered::DerivationError::SeedInvalid => Zip32Error::SeedInvalid,
-            registered::DerivationError::ContextStringInvalid => Zip32Error::ContextStringInvalid,
-            registered::DerivationError::SubpathEmpty => Zip32Error::SubpathEmpty,
-        })
-    })?;
+    let mut cryptovalue =
+        registered::cryptovalue_from_subpath(CONTEXT_STRING, seed, ZIP_NUMBER, &path).map_err(
+            |err| {
+                DerivationError::Zip32(match err {
+                    registered::DerivationError::SeedInvalid => Zip32Error::SeedInvalid,
+                    registered::DerivationError::ContextStringInvalid => {
+                        Zip32Error::ContextStringInvalid
+                    }
+                    registered::DerivationError::SubpathEmpty => Zip32Error::SubpathEmpty,
+                })
+            },
+        )?;
     let mut material = Zeroizing::new([0; PQ_KEY_MATERIAL_BYTES]);
     material.copy_from_slice(&cryptovalue[..PQ_KEY_MATERIAL_BYTES]);
     cryptovalue.zeroize();
@@ -171,6 +153,7 @@ fn derive_at(
 #[cfg(test)]
 pub(crate) mod tests {
 
+    use zcash_protocol::consensus::NetworkType;
     use zip32::AccountId;
 
     use super::*;
@@ -196,15 +179,6 @@ pub(crate) mod tests {
             .expose_secret()
     }
 
-    /// ZIP 333: while the context string is provisional, no Mainnet key is derived.
-    #[test]
-    fn refuses_mainnet_while_the_context_string_is_provisional() {
-        assert!(matches!(
-            derive_pq_key_material(&test_seed(7), &origin(NetworkType::Main, 0, 0)),
-            Err(DerivationError::ProvisionalMainnet)
-        ));
-    }
-
     #[test]
     fn internal_derivation_is_disabled() {
         let mut key = origin(NetworkType::Test, 0, 0);
@@ -222,29 +196,38 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn provisional_test_network_derivation_vector() {
-        // Public fixture: seed bytes 0..31, path 333' / 1' / 3' / 0' / 9', tag [1, 0].
-        // Testnet and Regtest share this path. The BLAKE2b-256 fingerprint covers
-        // both Bonsai inputs and was computed independently with Python's hashlib using
-        // the path documented above.
-        for network in [NetworkType::Test, NetworkType::Regtest] {
+    fn derivation_vectors() {
+        // Public fixture: seed bytes 0..31, path 333' / coin_type' / 3' / 0' / 9', tag
+        // [1, 0]. Testnet and Regtest share coin type 1, and Mainnet uses 133. Each
+        // BLAKE2b-256 fingerprint covers both Bonsai inputs and was computed independently
+        // with Python's hashlib from ZIP 32's registered derivation steps.
+        for (network, expected) in [
+            (
+                NetworkType::Test,
+                "9fdafed532c0836a9cf98429187ec4d91c56148e4e9a7fa210bc5f2f9f4739d6",
+            ),
+            (
+                NetworkType::Regtest,
+                "9fdafed532c0836a9cf98429187ec4d91c56148e4e9a7fa210bc5f2f9f4739d6",
+            ),
+            (
+                NetworkType::Main,
+                "18e82520bec669bad757ca697a3cd0dbac45263135ff5a8ebc40a23e6e29e927",
+            ),
+        ] {
             let material = derive_pq_key_material(&test_seed(0), &origin(network, 3, 9)).unwrap();
             let fingerprint = blake2b_simd::Params::new()
                 .hash_length(32)
                 .hash(material.expose_secret());
-            assert_eq!(
-                fingerprint.to_hex().as_str(),
-                "9fdafed532c0836a9cf98429187ec4d91c56148e4e9a7fa210bc5f2f9f4739d6",
-                "{network:?}"
-            );
+            assert_eq!(fingerprint.to_hex().as_str(), expected, "{network:?}");
         }
     }
 
-    /// The context string is the draft ZIP's 25 bytes, with no terminating zero byte.
+    /// The context string is ZIP 333's 25 bytes, with no terminating zero byte.
     #[test]
-    fn context_string_matches_the_draft() {
-        assert_eq!(PROVISIONAL_CONTEXT_STRING.len(), 25);
-        assert_eq!(PROVISIONAL_CONTEXT_STRING, b"Zcash PQ transparent keys");
+    fn context_string_matches_zip_333() {
+        assert_eq!(CONTEXT_STRING.len(), 25);
+        assert_eq!(CONTEXT_STRING, b"Zcash PQ transparent keys");
     }
 
     /// The network enters the derivation only through the coin type: Testnet and Regtest
@@ -255,16 +238,7 @@ pub(crate) mod tests {
         for (account, index) in [(0, 0), (1, 4), (3, 9)] {
             let test = derive(&origin(NetworkType::Test, account, index));
             let regtest = derive(&origin(NetworkType::Regtest, account, index));
-            let main = *derive_at(
-                test_seed(7).expose_secret(),
-                133,
-                account,
-                0,
-                index,
-                &path_tag(&origin(NetworkType::Test, account, index)),
-            )
-            .unwrap()
-            .expose_secret();
+            let main = derive(&origin(NetworkType::Main, account, index));
             assert_eq!(test, regtest);
             for part in 0..3 {
                 let bytes = part * 20..(part + 1) * 20;
