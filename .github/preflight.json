@@ -81,6 +81,38 @@
         "--config",
         "pq-keys"
       ]
+    },
+    {
+      "name": "pczt-pq-spend",
+      "paths": [
+        "librustzcash/pczt/src/v3/roles.rs",
+        ".github/preflight.json"
+      ],
+      "argv": [
+        "python3",
+        "scripts/dev.py",
+        "test",
+        "--config",
+        "pq-transparent-regtest",
+        "mixed_spend_round_trips_signs_combines_and_checks_spent_coins"
+      ]
+    },
+    {
+      "name": "wallet-recovery-vectors",
+      "paths": [
+        "manifests/sources.toml",
+        "librustzcash/zcash_client_backend/src/pq_transparent.rs"
+      ],
+      "argv": [
+        "python3",
+        "scripts/dev.py",
+        "test",
+        "--config",
+        "transparent",
+        "-p",
+        "zakura-client-backend",
+        "software_signer_restores_and_can_spend_from_the_fixture_receivers"
+      ]
     }
   ]
 }

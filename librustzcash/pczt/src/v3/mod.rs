@@ -431,8 +431,8 @@ impl Pczt {
         self.global.expiry_height.into()
     }
 
-    /// The network this request was built or parsed for. It selects the Bonsai signing
-    /// context, and [`Pczt::txid`] does not commit to it.
+    /// The network this request was built or parsed for. [`Pczt::txid`] does not commit to
+    /// it.
     pub fn network(&self) -> NetworkType {
         self.network
     }

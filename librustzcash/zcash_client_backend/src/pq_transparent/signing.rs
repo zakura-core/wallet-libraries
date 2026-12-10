@@ -123,8 +123,7 @@ impl QuotedPayment {
     pub fn matches_request(&self, request: &Pczt) -> bool {
         // Invariant: automatic approval covers only the transaction that the user approved.
         // The identifier commits to every output, the Ironwood outputs included, and to the
-        // fee (BF-S02 in the pre-deployment audit). It does not commit to the network, which
-        // selects the signing context.
+        // fee (BF-S02 in the pre-deployment audit). It does not commit to the network.
         self.pczt.network() == request.network()
             && matches!(
                 (self.pczt.txid(), request.txid()),

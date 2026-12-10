@@ -306,7 +306,7 @@ impl Pczt {
         let effects = self.effects().map_err(BonsaiSigningError::Proposal)?;
         let prepared = self
             .pq
-            .prepare_signing(&effects, self.network)
+            .prepare_signing(&effects)
             .map_err(BonsaiSigningError::Signing)?;
         let bundle = prepared.bundle();
         let mut owned = alloc::collections::BTreeSet::new();
@@ -425,7 +425,7 @@ impl Pczt {
                 .map_err(|_| Error::InvalidSignature)?;
             for index in 0..pq_coins.len() {
                 prepared
-                    .verify(self.network, index)
+                    .verify(index)
                     .map_err(|_| Error::InvalidSignature)?;
             }
         }
