@@ -11,7 +11,9 @@ and this library adheres to Rust's notion of
   commits each round of reads in one transaction. It reads at the wallet's chain tip, so a
   server that is already ahead of the wallet no longer fails it. A server that doesn't hold
   the wallet's tip block, including one that is behind it, fails it with the
-  retryable "different tips" error before any receiver is sent.
+  retryable "different tips" error before any receiver is sent. Discovery and the
+  broadcast check fail with `DEADLINE_EXCEEDED` when the server takes more than 20
+  seconds to answer a request, or a stream goes 30 seconds without its next message.
 
 - Shielded-only and Orchard-only address lookups now skip addresses that
   also admit a post-quantum transparent payment.
@@ -23,21 +25,35 @@ and this library adheres to Rust's notion of
 ### Added
 - `wallet::pq_transparent`, available at NU8 activation: stores a
   wallet's PQ transparent (post-quantum transparent) keys and the coins they receive on
-  NU8-active networks, hands out receive addresses from the provisioned
-  window, and finds payments to them. A payment settles, and moves the
-  account's window, after 1,000 descendants put it beyond the node reorganization limit.
+  NU8-active networks, hands out the receiver of key 0, and finds payments to the
+  watched window of one key past the last settled payment (zcash/zips#1521, W = 1).
+  Issuance returns `IssuedReceiver::Fresh` once and `IssuedReceiver::Reused` after
+  that; show a reused receiver only with the user's consent. A payment settles, and
+  moves the account's window, after 1,000 descendants put it beyond the node
+  reorganization limit. While the ZIP's context string is provisional, Mainnet is
+  refused with `PqTransparentWalletError::ProvisionalMainnet`. The reset preserves account identity and stores
+  issuance and settlement per scoped key. Rust computes the watched range from the
+  first unsettled external key. Development wallets that ran the earlier reset
+  require recreation.
 - Accounts created before the PQ key-pool migration start recovery when first provisioned after upgrade.
 - Restored and pre-existing accounts complete PQ transparent discovery before issuing their first receive address. Apps that have just generated a seed can call `WalletDb::create_account_from_new_seed` to issue provisioned keys offline for its first account. Ordinary account creation requires discovery even with no recovery height.
 - Key provisioning checks the seed identity returned by the signer session.
 - Balance reads return a complete block with the spendable, locked and pending value, or `SyncRequired` when any receiver lacks coverage from the account birthday or activation.
+- PQ transparent keys now use the proposed ZIP number 333 in place of `0xFFFE` and
+  a hardened scope level between the account and the key index. All keys use scope 0. The
+  `pq_transparent_key_path_reset` migration deletes the PQ transparent keys, coins and
+  signing requests stored before that level existed. Unsigned payments release their inputs.
+  Signed payments keep their inputs reserved through the rewind window after expiry.
+  Each account keeps its key pool,
+  emptied, and must provision again and complete discovery before it issues an address.
+  Saved mixed addresses keep their Orchard receiver and drop the obsolete PQ receiver.
 - The wallet selects mature coins for a PQ transparent payment and sends change back to
-  the spent PQ transparent key with the lowest key index, so a payment issues no key and
-  a full key window does not stop it. The change is visibly the sender's. A payment from
-  legacy coins alone prefers the first unpaid issued key that no saved payment holds,
-  then a fresh key. If the legacy funds fall short or no receiver can take change, the
-  wallet tries adding a PQ transparent coin. Signed payments identify spent keys from
+  the spent PQ transparent key with the lowest key index, so a payment issues no key.
+  The change is visibly the sender's. A payment from legacy coins alone has no PQ change
+  (zcash/zips#1521 allows change only at the key of a spent PQ coin). If the legacy funds
+  fall short or would leave change, the wallet tries adding a PQ transparent coin. Signed payments identify spent keys from
   verified funding outputs, so incorrect key origins cannot hide a new receiver. When
-  a receiver would let the legacy payment succeed, the wallet reports
+  change is all that stops the legacy payment, the wallet reports
   `PqTransparentWalletError::ChangeKeyUnavailable` even if spendable PQ transparent coins
   cost too much to add. Like legacy transparent coins, a coin
   needs the untrusted confirmations of the caller's `ConfirmationsPolicy`, which selection,

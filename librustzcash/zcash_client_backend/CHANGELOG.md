@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- Export a Revision 2 PQ transparent incoming viewing key from a signer, account and receiver count.
+
 - From the configured NU8 activation height, transactions with Sapling outputs spend only
   Sapling funds. Checks include change and padded outputs and apply again before signing.
 
@@ -14,16 +16,24 @@ and this library adheres to Rust's notion of
 - Legacy payment destinations retain the network on which they were decoded.
 - Mixed Orchard and PQ transparent addresses select a receiver supported by the wallet backend build.
 - PQ transparent signing requests carry the derivation origins of wallet inputs and change.
+  An origin names the scope of its key, which is 0, the only scope defined.
 - `pq_transparent::payment::propose` pays the change of a payment that spends PQ
   transparent coins back to the receiver of the spent key with the lowest key index, with
   that key's origin, and refuses a caller-supplied change for such a payment with
   `PaymentError::PqTransparentChangeRequired`. `pq_transparent::payment::spent_key_change`
-  names that receiver. `payment::Change::PqTransparent` is accepted only for a payment
-  that spends no PQ transparent coin, and its output carries the given key origin.
+  names that receiver. A payment that spends no PQ transparent coin takes no PQ
+  transparent change.
   For legacy inputs paying a PQ transparent receiver, the builder checks that the
   payment can afford the change output before reporting missing change information.
 
 ### Added
+- `pq_transparent::history::index_response` fails an index request with
+  `DEADLINE_EXCEEDED` when the server takes more than 20 seconds to answer it, and
+  `index_message` does the same when a stream goes 30 seconds without its next message.
+  `check_index`, `receiver_history_at`, `indexed_block_matches` and `index_chain_links`
+  use them for every request, so a connection that stops answering fails the read
+  instead of holding it open. They need a Tokio runtime with time enabled, and
+  `lightwalletd-tonic-transport` now enables `tokio/time`.
 - `pq_transparent::history::receiver_history_at` reads a receiver's history at a tip the
   caller passes, after `check_index`, so every receiver of one scan shares a tip. The tip
   may be below the server's latest block. It takes a `&PqTransparentReceiver` and a check that runs just
@@ -38,7 +48,7 @@ and this library adheres to Rust's notion of
   signatures from the Bonsai scheme, on any network where NU8 is active at the target
   height. No public network schedules NU8 yet, so in practice this means Regtest chains
   configured with an NU8 activation height. It turns a signer's public keys into
-  receivers, builds and checks payments to and from them as v3 PCZTs, and reads their
+  receivers, builds and checks payments to and from them as version 4 PCZTs, and reads their
   history from a light wallet server.
 - The light wallet protocol carries post-quantum outputs: `LightdInfo` says
   whether the server supports them, and `GetAddressUtxosReply.pq` describes such
@@ -47,7 +57,7 @@ and this library adheres to Rust's notion of
   receiver on the configured network with `GreedyInputSelectorError::PqTransparentPaymentRequired`;
   such payments go through `pq_transparent` instead.
 - `data_api::read_transaction` checks recognized v7 bundle encodings before
-  reporting unsupported bundle types, variants, or the inactive ZIP 233 NSM field.
+  reporting unsupported bundle types or variants. It reads a ZIP 233 NSM delta.
   `TransactionReadError::UnsupportedBundles { bundles, txid }` includes the ID
   when it can be derived from the original reply.
 - Serialized proposals accept a requested transaction version of 7.

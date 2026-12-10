@@ -14,7 +14,7 @@ use transparent::{
 };
 use uuid::Uuid;
 use zcash_client_backend::{
-    pq_transparent::history::check_index,
+    pq_transparent::history::{check_index, index_message, index_response},
     proto::service::{
         BlockId, ChainSpec, GetAddressUtxosArg, TxFilter,
         compact_tx_streamer_client::CompactTxStreamerClient,
@@ -81,7 +81,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
             let (account, saved): (i64, Vec<u8>) = conn.query_row(
-                "SELECT account_id, envelope FROM pq_transparent_proposals WHERE id=?1", [id],
+                "SELECT account_id, envelope FROM pq_transparent_proposals WHERE id=?1 AND length(envelope)>0", [id],
                 |row| Ok((row.get(0)?, row.get(1)?))
             ).optional()?.ok_or(PqTransparentWalletError::UnknownPayment)?;
             let decode = |bytes: &[u8]| Pczt::parse(bytes, db.params, target)
@@ -102,7 +102,12 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let tx = proposal.combine(decode(signed_envelope)?)
                 .and_then(Pczt::finalize)
                 .and_then(|signed| signed.extract(funding))
-                .map_err(|_| PqTransparentWalletError::UnauthorizedReply)?;
+                .map_err(|error| match error {
+                    pczt::v3::Error::CoinbaseTransparentOutput => {
+                        PqTransparentWalletError::CoinbaseTransparentOutput
+                    }
+                    _ => PqTransparentWalletError::UnauthorizedReply,
+                })?;
             if spends_notes {
                 #[cfg(feature = "orchard")]
                 {
@@ -157,8 +162,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         check_index(client, self.params.network_type())
             .await
             .map_err(index)?;
-        let tip = client
-            .get_latest_block(ChainSpec {})
+        let tip = index_response(client.get_latest_block(ChainSpec {}))
             .await
             .map_err(index)?
             .into_inner();
@@ -169,8 +173,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             })
             .await?;
         }
-        if client
-            .get_latest_block(ChainSpec {})
+        if index_response(client.get_latest_block(ChainSpec {}))
             .await
             .map_err(index)?
             .into_inner()
@@ -197,7 +200,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let (account, encoded, raw): (i64, Vec<u8>, Vec<u8>) = conn
                 .query_row(
                     "SELECT account_id,envelope,signed_tx FROM pq_transparent_proposals
-                 WHERE id=?1 AND signed_tx IS NOT NULL AND (expiry_height=0 OR expiry_height>=?2)",
+                 WHERE id=?1 AND length(envelope)>0 AND signed_tx IS NOT NULL AND (expiry_height=0 OR expiry_height>=?2)",
                     params![id, u32::from(target)],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
@@ -282,17 +285,16 @@ async fn verify_legacy_funding<P: Parameters>(
         );
     }
     check_dispatch()?;
-    let mut utxos = client
-        .get_address_utxos_stream(GetAddressUtxosArg {
-            addresses: addresses.into_iter().collect(),
-            start_height: 0,
-            max_entries: 0,
-        })
-        .await
-        .map_err(index)?
-        .into_inner();
+    let mut utxos = index_response(client.get_address_utxos_stream(GetAddressUtxosArg {
+        addresses: addresses.into_iter().collect(),
+        start_height: 0,
+        max_entries: 0,
+    }))
+    .await
+    .map_err(index)?
+    .into_inner();
     let mut recent_funding = BTreeMap::new();
-    while let Some(row) = utxos.message().await.map_err(index)? {
+    while let Some(row) = index_message(utxos.message()).await.map_err(index)? {
         let (Ok(hash), Ok(index)) = (row.txid.try_into(), u32::try_from(row.index)) else {
             return Err(PqTransparentWalletError::InvalidIndexData.into());
         };
@@ -318,14 +320,13 @@ async fn verify_legacy_funding<P: Parameters>(
         .map_err(|_| PqTransparentWalletError::InvalidIndexData)?;
     for (txid, height) in recent_funding {
         check_dispatch()?;
-        let found = client
-            .get_transaction(TxFilter {
-                hash: txid.as_ref().to_vec(),
-                ..Default::default()
-            })
-            .await
-            .map_err(index)?
-            .into_inner();
+        let found = index_response(client.get_transaction(TxFilter {
+            hash: txid.as_ref().to_vec(),
+            ..Default::default()
+        }))
+        .await
+        .map_err(index)?
+        .into_inner();
         if found.height != height
             || !coins::eligible_at(
                 &coins::read_funding(&found.data, txid.as_ref())?,
@@ -340,14 +341,13 @@ async fn verify_legacy_funding<P: Parameters>(
     if !missing.is_empty() {
         let id = Transaction::read(raw, BranchId::Nu8)?.txid();
         check_dispatch()?;
-        let mined = client
-            .get_transaction(TxFilter {
-                hash: id.as_ref().to_vec(),
-                ..Default::default()
-            })
-            .await
-            .map_err(index)?
-            .into_inner();
+        let mined = index_response(client.get_transaction(TxFilter {
+            hash: id.as_ref().to_vec(),
+            ..Default::default()
+        }))
+        .await
+        .map_err(index)?
+        .into_inner();
         if !(1..=tip.height).contains(&mined.height)
             || Transaction::read(mined.data.as_slice(), BranchId::Nu8)?.txid() != id
         {
@@ -472,6 +472,10 @@ pub(in crate::wallet) fn release_notes(
     Ok(())
 }
 
+pub(super) fn has_transparent_outputs(proposal: &Pczt) -> bool {
+    !proposal.transparent().outputs().is_empty() || !proposal.pq_transparent().outputs().is_empty()
+}
+
 /// Checks wallet funding in the same snapshot as a reservation or broadcast decision.
 fn check_funding<P: Parameters>(
     conn: &Connection,
@@ -486,7 +490,7 @@ fn check_funding<P: Parameters>(
         check_legacy_conflict(conn, params, &outpoint, target, retry)?;
     }
     for input in proposal.pq_transparent().inputs() {
-        check_pq_funding(
+        let funding = check_pq_funding(
             conn,
             account,
             input.prevout_txid(),
@@ -494,6 +498,9 @@ fn check_funding<P: Parameters>(
             target,
             retry,
         )?;
+        if funding.is_coinbase() && has_transparent_outputs(proposal) {
+            return Err(PqTransparentWalletError::CoinbaseTransparentOutput.into());
+        }
     }
     Ok(())
 }
@@ -541,10 +548,10 @@ pub(super) fn check_pq_funding(
     index: u32,
     target: BlockHeight,
     retry: Option<TxId>,
-) -> Result<(), SqliteClientError> {
+) -> Result<Transaction, SqliteClientError> {
     let mut query = conn.prepare_cached("SELECT t.raw, t.mined_height FROM pq_transparent_receipts r
         JOIN pq_transparent_transactions t ON t.txid=r.txid
-        WHERE r.account_id=?1 AND r.txid=?2 AND r.output_index=?3 AND (r.spent_by IS NULL OR r.spent_by=?4)")?;
+        WHERE r.account_id=?1 AND r.scope=0 AND r.txid=?2 AND r.output_index=?3 AND (r.spent_by IS NULL OR r.spent_by=?4)")?;
     let retry = retry.map(|txid| *txid.as_ref());
     let funding: Option<(Vec<u8>, u32)> = query
         .query_row(params![account, txid.as_ref(), index, retry], |row| {
@@ -556,8 +563,9 @@ pub(super) fn check_pq_funding(
     };
     // Selection applied the confirmations policy. Here the coin only has to still be mined
     // and mature.
-    if !coins::eligible_at(&coins::read_funding(&raw, txid.as_ref())?, mined, target, 0) {
+    let funding = coins::read_funding(&raw, txid.as_ref())?;
+    if !coins::eligible_at(&funding, mined, target, 0) {
         return Err(PqTransparentWalletError::InputImmature.into());
     }
-    Ok(())
+    Ok(funding)
 }

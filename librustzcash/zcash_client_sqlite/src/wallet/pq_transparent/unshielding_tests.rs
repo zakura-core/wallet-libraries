@@ -93,8 +93,7 @@ fn funded_with_notes(count: usize, value: u64) -> (State, Vec<PqPublicKeyRecord>
         )
         .unwrap();
     let db = st.wallet_mut().db_mut();
-    db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(10))
-        .unwrap();
+    super::tests::provision_through(db, account, &mut signer, 10);
     let hash = wallet::get_block_hash(&db.conn, tip).unwrap().unwrap();
     let indexed = BlockId {
         height: u32::from(tip).into(),
@@ -511,9 +510,9 @@ fn tip_target(tip: &BlockId) -> BlockHeight {
 
 #[test]
 fn oversized_ironwood_payment_leaves_excess_notes_available() {
-    // NU8 permits 264 Ironwood actions. The extra note would cover the
-    // oversized request and its fee if the wallet ignored that limit.
-    let limit = 264;
+    // The extra note would cover the oversized request and its fee if the
+    // wallet ignored NU8's Ironwood action limit.
+    let limit = zcash_protocol::consensus::NU8_ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT;
     let value = 10_000_000;
     let (mut st, keys, tip) = funded_with_notes(limit + 1, value);
     let to = recipient(&st, &keys);

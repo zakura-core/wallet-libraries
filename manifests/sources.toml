@@ -232,10 +232,11 @@ forbidden = [
 
 # Cargo ignores dependency workspaces' patches. Put the temporary Common
 # revision on direct dependencies so external applications inherit it too.
-# This revision carries the final ZIP 248 v7 version group ID.
+# This revision carries NU8 as merged: the Testnet height, the PQ script
+# limits, the BLAKE2b output commitment, ZIP 233 and bare PQ signatures.
 [common_git]
 git = "https://github.com/zakura-core/common.git"
-rev = "e5c78bf0b0e604d8d46c02e5c036c6abae4a7b23"
+rev = "76ad233f117a9783b33b076c24f20e13f5860917"
 
 # The facade uses separate aliases to keep its optional dependencies and
 # feature defaults independent of the vendored crates.

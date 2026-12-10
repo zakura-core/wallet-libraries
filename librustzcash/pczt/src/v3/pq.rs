@@ -44,9 +44,24 @@ struct Output {
 struct KeyOrigin {
     seed_fingerprint: [u8; 32],
     account: u32,
+    /// The hardened path level between the account and the key index. 0, for a key the
+    /// wallet gives out, is the only scope defined.
+    #[serde(deserialize_with = "external_scope")]
+    scope: u8,
     key_index: u32,
     profile: u8,
     derivation_version: u8,
+}
+
+// Only the external scope is defined, so a request naming any other scope is refused
+// rather than handed to a signer that cannot derive its key.
+pub(super) const EXTERNAL_SCOPE: u8 = 0;
+
+fn external_scope<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u8, D::Error> {
+    match u8::deserialize(de)? {
+        EXTERNAL_SCOPE => Ok(EXTERNAL_SCOPE),
+        _ => Err(serde::de::Error::custom("unsupported PQ key scope")),
+    }
 }
 
 impl From<&pczt::KeyOrigin> for KeyOrigin {
@@ -54,6 +69,7 @@ impl From<&pczt::KeyOrigin> for KeyOrigin {
         Self {
             seed_fingerprint: *origin.seed_fingerprint(),
             account: origin.account(),
+            scope: origin.scope(),
             key_index: origin.key_index(),
             profile: origin.profile(),
             derivation_version: origin.derivation_version(),
@@ -66,6 +82,7 @@ impl From<KeyOrigin> for pczt::KeyOrigin {
         Self::new(
             origin.seed_fingerprint,
             origin.account,
+            origin.scope,
             origin.key_index,
             origin.profile,
             origin.derivation_version,
@@ -147,5 +164,24 @@ impl Bundle {
             })
             .collect::<Result<_, _>>()?;
         pczt::Bundle::parse(inputs, outputs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_origin_accepts_only_external_scope_between_account_and_index() {
+        let origin = pczt::KeyOrigin::new([7; 32], 3, 0, 9, 0, 1);
+        let mut bytes = postcard::to_allocvec(&KeyOrigin::from(&origin)).unwrap();
+        assert_eq!(&bytes[32..], &[3, 0, 9, 0, 1]);
+        let decoded = postcard::from_bytes::<KeyOrigin>(&bytes).unwrap();
+        assert_eq!(pczt::KeyOrigin::from(decoded), origin);
+
+        for scope in [1, 128, 255] {
+            bytes[33] = scope;
+            assert!(postcard::from_bytes::<KeyOrigin>(&bytes).is_err());
+        }
     }
 }

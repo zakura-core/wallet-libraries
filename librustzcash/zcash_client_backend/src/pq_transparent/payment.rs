@@ -103,18 +103,12 @@ pub enum Destination {
 
 /// Wallet-owned change that the caller chooses for a payment that spends no PQ transparent
 /// coin. A payment that spends one takes no caller change: [`propose`] pays it back to a key
-/// the payment spends from.
+/// the payment spends from. ZIP 333 allows change to a PQ transparent receiver only in that
+/// case, so no caller change is PQ transparent.
 pub enum Change {
     Legacy {
         network: NetworkType,
         address: TransparentAddress,
-    },
-    /// A PQ transparent receiver of the wallet, for a payment that spends only legacy coins.
-    /// The output carries `origin`, so a signer must rederive that key and check the output
-    /// commitment before displaying it as change.
-    PqTransparent {
-        receiver: PqTransparentReceiver,
-        origin: KeyOrigin,
     },
     /// The wallet's internal Ironwood address, required whenever the payment spends an
     /// Ironwood note.
@@ -132,7 +126,6 @@ impl Change {
                 network: *network,
                 address: *address,
             },
-            Self::PqTransparent { receiver, .. } => Destination::PqTransparent(*receiver),
             Self::Ironwood {
                 network,
                 address,
@@ -422,16 +415,11 @@ pub fn propose<P: Parameters + Clone>(
                 input.set_key_origin(origin.clone());
             }
         }
-        let pq_change = match (&spent_key, change) {
-            (Some((receiver, origin)), _) => Some((receiver, origin)),
-            (None, Some(Change::PqTransparent { receiver, origin })) => Some((receiver, origin)),
-            _ => None,
-        };
-        if let (Some((receiver, origin)), Some(_)) = (pq_change, remainder) {
+        if let (Some((receiver, origin)), Some(_)) = (&spent_key, remainder) {
             // Change is added after the recipient, including when both are PQ transparent
-            // outputs. It carries the origin of the key it pays, so a signer recognises it as
-            // change by re-deriving that key: for a payment that spends PQ coins, a key it is
-            // already signing with.
+            // outputs. It carries the origin of the spent key it pays. That origin has scope 0,
+            // so under ZIP 333 a signer still shows the output to its user as an ordinary
+            // output: only a scope 1 origin lets a signer present an output as change.
             let output = section
                 .outputs_mut()
                 .last_mut()
@@ -624,7 +612,7 @@ mod tests {
                 transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap(),
             ),
             public_key,
-            origin: KeyOrigin::new([1; 32], 2, index, 0, 1),
+            origin: KeyOrigin::new([1; 32], 2, 0, index, 0, 1),
         }
     }
 
@@ -664,7 +652,7 @@ mod tests {
             assert!(quote.change_value.is_positive());
             let parsed = Pczt::parse(&quote.pczt.serialize(), &net, 2.into()).unwrap();
             let section = parsed.pq_transparent();
-            let origin = |index| KeyOrigin::new([1; 32], 2, index, 0, 1);
+            let origin = |index| KeyOrigin::new([1; 32], 2, 0, index, 0, 1);
             let input_origins: Vec<_> = section
                 .inputs()
                 .iter()
@@ -708,10 +696,10 @@ mod tests {
         ));
     }
 
-    /// Legacy coins alone take the change the caller supplies, and a PQ transparent change
-    /// output carries the origin of its key.
+    /// Legacy coins alone paying a PQ transparent recipient need change from the caller:
+    /// no PQ transparent receiver of the wallet may take it.
     #[test]
-    fn legacy_coins_alone_take_the_callers_pq_change() {
+    fn legacy_coins_alone_need_the_callers_change() {
         let net = activated_network();
         let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
         let public_key = secp256k1::PublicKey::from_secret_key(&key);
@@ -740,22 +728,6 @@ mod tests {
             )
         };
         assert!(matches!(quote(None), Err(PaymentError::ChangeUnavailable)));
-        let origin = KeyOrigin::new([1; 32], 2, 4, 0, 1);
-        let change = Change::PqTransparent {
-            receiver: PqTransparentReceiver::from_commitment(
-                net.network_type(),
-                PqScheme::Bonsai,
-                [8; 32],
-            ),
-            origin: origin.clone(),
-        };
-        let quote = quote(Some(&change)).unwrap();
-        assert!(quote.change_value.is_positive());
-        let parsed = Pczt::parse(&quote.pczt.serialize(), &net, 2.into()).unwrap();
-        let outputs = parsed.pq_transparent().outputs();
-        assert_eq!(outputs[0].key_origin(), None);
-        assert_eq!(outputs[1].key_origin(), Some(&origin));
-        assert_eq!(outputs[1].txout().commitment(), &[8; 32]);
     }
 
     /// An Ironwood note of a fixed test key, with a placeholder path. Mixing is refused
@@ -815,7 +787,7 @@ mod tests {
                 transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap(),
             ),
             public_key,
-            origin: KeyOrigin::new([1; 32], 2, 3, 0, 1),
+            origin: KeyOrigin::new([1; 32], 2, 0, 3, 0, 1),
         };
         let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
         let public_key = secp256k1::PublicKey::from_secret_key(&key);

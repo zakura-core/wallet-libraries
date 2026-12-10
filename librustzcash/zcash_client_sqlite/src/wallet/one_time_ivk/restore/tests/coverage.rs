@@ -531,8 +531,8 @@ fn the_memo_refund_window_spans_90_days_of_chain_time() {
     }
     // After NU7, 90 days spans three times as many 25-second blocks.
     assert_eq!(end(&networks[1], nu7) - nu7, 3 * days(90));
-    // After NU8, 90 days spans 3.75 times as many 20-second blocks.
-    assert_eq!(end(&networks[2], nu8) - nu8, 15 * days(90) / 4);
+    // NU8 keeps NU7's 25-second blocks.
+    assert_eq!(end(&networks[2], nu8) - nu8, 3 * days(90));
 }
 
 /// A memo-only refund key ages out of monitoring once the account's marker passes 90 days

@@ -254,7 +254,7 @@ async fn wallet_and_index(
         .unwrap();
     db.update_chain_tip(TIP.into()).unwrap();
     let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
-    let window = PqKeyIndex::ZERO..PqPoolState::new().discovery_end();
+    let window = PqKeyIndex::ZERO..external_discovery_end([]);
     db.provision_pq_transparent_keys(account, &mut signer, window.clone())
         .unwrap();
 
@@ -337,6 +337,9 @@ async fn discovery_aborts_when_the_tip_is_replaced_mid_read() {
     let (_file, mut db, account, _, index, mut client) =
         wallet_and_index(1, |read| (read == 2).then(|| block(TIP, 9))).await;
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    let seed = SecretVec::new(vec![42; 32]);
+    let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
+    super::provision_through(&mut db, account, &mut signer, 2);
 
     let refused = db
         .sync_pq_transparent_account(
@@ -468,14 +471,9 @@ async fn discovery_keeps_finished_rounds_when_cancelled() {
     let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
     let network = network();
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
-    let mut pool = load_pool(&db.conn, id, network.network_type()).unwrap();
-    pool.record_settled(PqKeyIndex::try_from(9).unwrap());
-    store_pool(&db.conn, id, pool).unwrap();
     let seed = SecretVec::new(vec![42; 32]);
     let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
-    let used = PqKeyIndex::try_from(10).unwrap()..PqKeyIndex::try_from(20).unwrap();
-    db.provision_pq_transparent_keys(account, &mut signer, used)
-        .unwrap();
+    super::provision_through(&mut db, account, &mut signer, 20);
     index.lock().unwrap().stall_from = ROUND + 1;
 
     let sync = db.sync_pq_transparent_account(
