@@ -131,7 +131,9 @@ pub fn export_pq_receivers<S: PqSigner + ?Sized, P: Parameters>(
         })
         .get() as u32;
     let index = |n: u32| PqKeyIndex::new(n).expect("within the requested range");
-    let mut exported = Vec::with_capacity((last - first) as usize);
+    // Grows one batch at a time, so a long range that the signer stops early allocates
+    // only what it returned.
+    let mut exported = Vec::new();
     for start in (first..last).step_by(batch_size as usize) {
         let end = start + batch_size.min(last - start);
         let keys = signer
@@ -140,6 +142,7 @@ pub fn export_pq_receivers<S: PqSigner + ?Sized, P: Parameters>(
         if keys.len() != (end - start) as usize {
             return Err(PqReceiverExportError::InvalidSignerResponse);
         }
+        exported.reserve(keys.len());
         for (i, key) in (start..end).zip(keys) {
             if key.origin.account != account
                 || key.origin.index != index(i)
@@ -539,5 +542,27 @@ mod tests {
             Err(PqReceiverExportError::Signer("device disconnected"))
         ));
         assert_eq!(signer.calls.len(), 2);
+
+        // A failure on the first batch of the longest range returns before the export
+        // reserves room for the whole range.
+        let mut signer = Signer {
+            fail_at: Some(0),
+            ..Default::default()
+        };
+        assert!(matches!(
+            export_pq_receivers(
+                &mut signer,
+                &regtest(),
+                AccountId::ZERO,
+                policy(PqProfile::Regular),
+                PqKeyIndex::ZERO..PqKeyIndex::MAX,
+                TARGET.into(),
+            ),
+            Err(PqReceiverExportError::Signer("device disconnected"))
+        ));
+        assert_eq!(
+            signer.calls,
+            vec![0..SeedPqSigner::MAX_KEYGEN_BATCH.get() as u32]
+        );
     }
 }
