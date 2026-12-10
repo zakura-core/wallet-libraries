@@ -85,17 +85,15 @@
     {
       "name": "pczt-pq-spend",
       "paths": [
-        "librustzcash/pczt/src/v3/roles.rs"
+        "librustzcash/pczt/src/v3/roles.rs",
+        ".github/preflight.json"
       ],
       "argv": [
-        "cargo",
+        "python3",
+        "scripts/dev.py",
         "test",
-        "--locked",
-        "-p",
-        "zakura-pczt",
-        "--features",
-        "v3",
-        "--lib",
+        "--config",
+        "pq-transparent-regtest",
         "mixed_spend_round_trips_signs_combines_and_checks_spent_coins"
       ]
     },
