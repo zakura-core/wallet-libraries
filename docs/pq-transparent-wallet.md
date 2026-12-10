@@ -50,7 +50,12 @@ to encode external index 0. If a payment went to index 1 while index 0 was still
 unsettled, a wallet restoring from the seed would stop at index 0 and miss the payment.
 
 The helper builds a Revision 2 unified incoming viewing key from signer-provided public
-keys. Before sharing it, the full wallet must check that every included index is below
+keys. With a hardware signer, keep the device paired to the same authenticated seed
+from the first batch through the last. If the pairing changes or the seed identity
+can no longer be verified, abort the export. Restart from index zero after pairing
+with the original seed.
+
+Before sharing the viewing key, the full wallet must check that every included index is below
 the external window end and durably record issuance of the included receivers. Apply the
 wallet's reuse-consent policy when showing a previously issued receiver again. For a
 longer export, use the same authenticated signer seed and account so each earlier entry

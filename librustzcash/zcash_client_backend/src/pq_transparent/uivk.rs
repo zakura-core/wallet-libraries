@@ -53,8 +53,10 @@ impl<E: std::error::Error + 'static> std::error::Error for PqUivkExportError<E> 
 /// external, single-key PQ transparent receivers for `account`, in index order.
 ///
 /// Uses the signer's network, the wallet's regular Bonsai policy and the signer's batch
-/// limit. Use the same authenticated signer seed and account across batches and re-exports
-/// so that earlier indices keep their receivers.
+/// limit. A hardware signer must stay paired to the same authenticated seed across all
+/// batches of an export. If the pairing changes or the signer can no longer verify the
+/// seed identity, it must return an error from [`PqSigner::keygen_public`]. For a longer
+/// re-export, use the original seed and account so earlier indices keep their receivers.
 ///
 /// This function only builds the encoding. Sharing it gives the recipient a payable
 /// receiver at every included index. Before sharing, the wallet must ensure all indices
