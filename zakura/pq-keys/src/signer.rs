@@ -209,11 +209,10 @@ pub(crate) fn check_sign_requests(
 /// The software signer. It derives each key from the seed when needed and drops it, which
 /// zeroizes its secrets, before deriving the next.
 ///
-/// **PROVISIONAL:** it derives keys with [`derive_pq_key_material`], whose path, context
-/// string and ZIP number are undecided. A change to the derivation changes the
-/// addresses recovered from a seed. Construct the signer at the wallet's target height.
+/// It derives keys with [`derive_pq_key_material`]. Construct the signer at the wallet's
+/// target height.
 ///
-////// Key setup dominates its cost: about 512 Bonsai leaves per regular key and 65,536 per
+/// Key setup dominates its cost: about 512 Bonsai leaves per regular key and 65,536 per
 /// high-volume key, for every `keygen_public` index and every distinct signing key.
 pub struct SeedPqSigner<'a> {
     seed: &'a SecretVec<u8>,
@@ -226,17 +225,11 @@ impl<'a> SeedPqSigner<'a> {
     pub const MAX_KEYGEN_BATCH: NonZeroUsize = NonZeroUsize::new(1000).expect("nonzero");
 
     /// Opens a signer for the wallet network when NU8 is active at the supplied height.
-    /// Refuses Mainnet while ZIP 333's context string is provisional.
     pub fn new<P: Parameters>(
         seed: &'a SecretVec<u8>,
         params: &P,
         target: BlockHeight,
     ) -> Result<Self, PqSignerError> {
-        if params.network_type() == NetworkType::Main {
-            return Err(PqSignerError::Derivation(
-                DerivationError::ProvisionalMainnet,
-            ));
-        }
         if !params.is_nu_active(NetworkUpgrade::Nu8, target) {
             return Err(PqSignerError::Nu8Inactive);
         }
@@ -520,17 +513,7 @@ mod tests {
     #[test]
     fn signer_uses_each_networks_nu8_height() {
         let seed = test_seed(5);
-        assert!(matches!(
-            SeedPqSigner::new(
-                &seed,
-                &crate::tests::Scheduled(NetworkType::Main),
-                10.into()
-            ),
-            Err(PqSignerError::Derivation(
-                DerivationError::ProvisionalMainnet
-            ))
-        ));
-        for network in [NetworkType::Test, NetworkType::Regtest] {
+        for network in [NetworkType::Main, NetworkType::Test, NetworkType::Regtest] {
             let params = crate::tests::Scheduled(network);
             assert!(matches!(
                 SeedPqSigner::new(&seed, &params, 9.into()),

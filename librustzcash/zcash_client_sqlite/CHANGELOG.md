@@ -26,12 +26,11 @@ and this library adheres to Rust's notion of
 - `wallet::pq_transparent`, available at NU8 activation: stores a
   wallet's PQ transparent (post-quantum transparent) keys and the coins they receive on
   NU8-active networks, hands out the receiver of key 0, and finds payments to the
-  watched window of one key past the last settled payment (zcash/zips#1521, W = 1).
+  watched window of one key past the last settled payment (ZIP 333, W = 1).
   Issuance returns `IssuedReceiver::Fresh` once and `IssuedReceiver::Reused` after
   that; show a reused receiver only with the user's consent. A payment settles, and
   moves the account's window, after 1,000 descendants put it beyond the node
-  reorganization limit. While the ZIP's context string is provisional, Mainnet is
-  refused with `PqTransparentWalletError::ProvisionalMainnet`. The reset preserves account identity and stores
+  reorganization limit. The reset preserves account identity and stores
   issuance and settlement per scoped key. Rust computes the watched range from the
   first unsettled external key. Development wallets that ran the earlier reset
   require recreation.

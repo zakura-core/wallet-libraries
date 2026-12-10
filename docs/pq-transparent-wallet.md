@@ -233,14 +233,14 @@ signing or broadcasting them again. Each account keeps its key policy, discards 
 and must complete discovery with the new keys before issuing an address.
 
 The reset runs once. Development wallets that already applied a previous version of this reset need a fresh database. A development wallet that already ran it with scope 0 and
-ZIP number `0xFFFE` needs a fresh database restored from the seed for the proposed
-ZIP number `333`. Keep the old wallet and matching signer to spend any old coins.
+ZIP number `0xFFFE` needs a fresh database restored from the seed for ZIP number
+`333`. Keep the old wallet and matching signer to spend any old coins.
 
 The new keys cannot recover coins sent to the old path. Previously shared addresses can
 still receive payments to the old key. The wallet removes the PQ receiver from saved
-mixed addresses, keeping their Orchard receiver and the notes received at it. The
-derivation is provisional and nothing built on it is deployed; one published release
-(zakura-client-sqlite 0.2.0-alpha.1) stored such keys.
+mixed addresses, keeping their Orchard receiver and the notes received at it. Nothing
+built on the old path is deployed. One published release (zakura-client-sqlite
+0.2.0-alpha.1) stored such keys.
 
 ## Key lifecycle
 
@@ -296,7 +296,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
    addresses the wallet already showed.
 4. **The policy fixes W at 1**, as zcash/zips#1521 requires for the external scope. New accounts and seed restores both start with index 0. When reopening an account, read settlement flags in index order. Stop advancing at the first unsettled key. Save issuance before showing a receiver.
 5. **W does not change any key.** The window is outside the derivation path. The scope level is inside it, fixed at 0.
-6. **NU8 activation controls availability on each network.** At the proposed mining height, the wallet checks the configured network's NU8 schedule before issuing a receiver, constructing a signing request, or sending a payment. The network also binds key derivation (through its coin type only, so Testnet and Regtest share keys and Mainnet keys are separate) and address encoding. PQ spends on every network sign the transaction digest with the fixed `ZcashT` context. The context string and ZIP number are provisional; changing either changes every key. While they are provisional, the wallet refuses Mainnet: it derives no Mainnet key and issues no Mainnet receiver (`ProvisionalMainnet`).
+6. **NU8 activation controls availability on each network.** At the proposed mining height, the wallet checks the configured network's NU8 schedule before issuing a receiver, constructing a signing request, or sending a payment. The network also binds key derivation (through its coin type only, so Testnet and Regtest share keys and Mainnet keys are separate) and address encoding. PQ spends on every network sign the transaction digest with the fixed `ZcashT` context. ZIP 333 fixes the context string and ZIP number. Changing either would change every key.
 7. **Funds never drop to ECDSA.** Change from a payment that spends PQ coins goes back to
    the PQ address of the spent key with the lowest key index. The lowest index makes the
    choice depend only on the coins spent. Change from a payment that spends Ironwood notes
@@ -382,7 +382,6 @@ for PQ addresses.
 
 | Topic | Specification | Code today | What has to happen |
 | --- | --- | --- | --- |
-| Derivation context | `Zcash PQ transparent keys` and an assigned ZIP number (zcash/zips#1521; earlier zips#27) | The same provisional context string and proposed ZIP number `333` | Firmware must use the same number. Recovering receivers created under `0xFFFE` requires the original derivation path. |
 | Viewing key list | Defined (zcash/zips#1518) | Not built: Common keeps PQ receivers out of viewing keys while Common 794 is parked, and the wallet has no export | Build the export described above once Common parses the item. |
 | Derivation version | None: the tag is `[scheme, mode]` (zcash/zips#1521) | The derivation has none. Common's signing-request key origin still carries a `derivation_version` field, always 1, and `pq_transparent_accounts.derivation_version` stores 1 | Drop the field from Common's key origin once the scope change (Common PR 850) lands, and decide whether to drop the column in place or with a new migration. |
 | Bonsai version | 0.4.0-rc.2 (`zpq-blake2-160`) | Each revision needs its own public seed. The rc.1 prototype derives different public keys from the same ZIP 333 seed material. | Use the previous implementation and path to restore old keys or verify old signatures. Match firmware to the new recovery vectors before issuing receivers. |
