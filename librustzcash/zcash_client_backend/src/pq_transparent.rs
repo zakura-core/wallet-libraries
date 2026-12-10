@@ -7,6 +7,9 @@ pub mod history;
 /// Transparent-only NU8 payment proposals.
 pub mod payment;
 
+mod uivk;
+pub use uivk::{PqUivkExportError, export_pq_transparent_uivk};
+
 use transparent::pq::{ParameterSet, single_key};
 use zakura_pq_keys::{PqKeyPolicy, PqPublicKeyRecord};
 use zcash_address::unified::PqScheme;
@@ -64,8 +67,15 @@ impl PqTransparentReceiver {
         target: BlockHeight,
     ) -> Result<Self, PqTransparentError> {
         check_activation(params, target)?;
+        Self::from_external_key(params.network_type(), key)
+    }
+
+    fn from_external_key(
+        network: NetworkType,
+        key: &PqPublicKeyRecord,
+    ) -> Result<Self, PqTransparentError> {
         if key.origin.scope != zakura_pq_keys::PqKeyScope::External
-            || key.origin.network != params.network_type()
+            || key.origin.network != network
             || key.origin.policy != PqKeyPolicy::first_slice()
         {
             return Err(PqTransparentError::KeyPolicy);
@@ -76,11 +86,7 @@ impl PqTransparentReceiver {
         };
         let commitment = single_key::commitment(Self::parameters(scheme)?, &key.public_key)
             .map_err(|_| PqTransparentError::KeyPolicy)?;
-        Ok(Self::from_commitment(
-            params.network_type(),
-            scheme,
-            commitment,
-        ))
+        Ok(Self::from_commitment(network, scheme, commitment))
     }
 
     fn parameters(scheme: PqScheme) -> Result<ParameterSet, PqTransparentError> {
@@ -102,7 +108,7 @@ impl PqTransparentReceiver {
             .to_string()
     }
 
-    /// The SHA-256 commitment stored in the dedicated v7 output.
+    /// The BLAKE2b-256 commitment stored in the dedicated v7 output.
     pub fn commitment(&self) -> &[u8; 32] {
         &self.commitment
     }
@@ -130,6 +136,34 @@ mod tests {
                 Some(1.into())
             }
         }
+    }
+
+    #[test]
+    fn export_pq_uivk_from_seed_matches_first_recovery_receiver() {
+        use zakura_pq_keys::SeedPqSigner;
+        use zcash_address::unified::{
+            Container, Encoding, Ivk, PQ_FORMAT_0_TYPECODE, Revision, Uitem, Uivk,
+        };
+
+        let seed = secrecy::SecretVec::new((0..32).collect());
+        let params = Chain(NetworkType::Regtest, Some(104.into()));
+        let mut signer = SeedPqSigner::new(&seed, &params, 104.into()).unwrap();
+        let encoded = export_pq_transparent_uivk(&mut signer, AccountId::ZERO, 1).unwrap();
+        let (network, revision, key) = Uivk::decode(&encoded).unwrap();
+        assert_eq!((network, revision), (NetworkType::Regtest, Revision::R2));
+        let row = include_str!("pq_transparent/bonsai_recovery_vectors.txt")
+            .lines()
+            .find(|row| row.starts_with("0 0 "))
+            .unwrap();
+        let commitment = row.split_whitespace().nth(3).unwrap();
+        let expected = hex::decode(format!("01{commitment}")).unwrap();
+        assert_eq!(
+            key.items_as_parsed(),
+            &[Uitem::Data(Ivk::Unknown {
+                typecode: PQ_FORMAT_0_TYPECODE,
+                data: expected,
+            })]
+        );
     }
 
     #[test]
@@ -170,10 +204,7 @@ mod tests {
             assert_eq!(receiver.address(), fields[4]);
 
             // The wallet signer and Common verifier must agree on the suite and context.
-            let ctx = transparent::pq::output::signing_context(
-                NetworkType::Regtest,
-                ParameterSet::Bonsai,
-            );
+            let ctx = transparent::pq::output::SIGNING_CONTEXT;
             let message = [42; 32];
             let signatures = signer
                 .sign(&[PqSignRequest {
@@ -223,7 +254,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             hex::encode(receiver.commitment()),
-            "28e3c0184c4c19c99ba71f135629cc9be25f4ecd0dc8429265e1c6e6cb70012e"
+            "40ea1dc25507b3479d9b268a47f3fd5b69abab599f6291780fb799d9ea5f1303"
         );
         let coin = PqTxOut::new(
             Zatoshis::const_from_u64(10_000_000_000),
@@ -234,7 +265,7 @@ mod tests {
         coin.write(&mut encoded).unwrap();
         assert_eq!(
             hex::encode(encoded),
-            "00e40b5402000000000128e3c0184c4c19c99ba71f135629cc9be25f4ecd0dc8429265e1c6e6cb70012e"
+            "00e40b5402000000000140ea1dc25507b3479d9b268a47f3fd5b69abab599f6291780fb799d9ea5f1303"
         );
         assert!(receiver.address().starts_with("turegtest1"));
         assert_eq!(

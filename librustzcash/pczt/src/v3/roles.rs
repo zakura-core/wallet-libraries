@@ -19,7 +19,10 @@ use zcash_primitives::transaction::{
     sighash::{SignableInput, V7ShieldedSighashes, V7SignatureHashes},
     v7::{PqTxOut, ShieldedBundleType, V7Fields},
 };
-use zcash_protocol::{consensus::BranchId, value::ZatBalance};
+use zcash_protocol::{
+    consensus::{BranchId, NetworkType},
+    value::ZatBalance,
+};
 
 use super::{BonsaiSigningError, Error, Pczt, ironwood_wire, legacy, legacy_wire};
 
@@ -188,10 +191,20 @@ impl Pczt {
     }
 
     /// Resolves every claimed coin by transaction ID and consensus outpoint index.
-    /// The same funding transaction may supply both kinds of input.
+    /// The same funding transaction may supply both kinds of input. Outside Regtest, a
+    /// coin from a coinbase transaction may fund only a payment without legacy or PQ
+    /// transparent outputs. Regtest nodes allow such spends.
     pub fn verify_spent_coins(&self, funding: &[Transaction]) -> Result<(), Error> {
         let by_txid: BTreeMap<_, _> = funding.iter().map(|tx| (tx.txid(), tx)).collect();
-        let lookup = |id| by_txid.get(id).copied().ok_or(Error::EffectsMismatch);
+        let coinbase_allowed = self.network == NetworkType::Regtest
+            || (self.legacy.outputs().is_empty() && self.pq.outputs().is_empty());
+        let lookup = |id| {
+            let tx = by_txid.get(id).copied().ok_or(Error::EffectsMismatch)?;
+            if tx.is_coinbase() && !coinbase_allowed {
+                return Err(Error::CoinbaseTransparentOutput);
+            }
+            Ok(tx)
+        };
         for input in self.legacy.inputs() {
             let coin = lookup(input.prevout_txid())?
                 .transparent_bundle()
@@ -273,7 +286,7 @@ impl Pczt {
             .map_err(BonsaiSigningError::Proposal)?;
         let effects = self.effects().map_err(BonsaiSigningError::Proposal)?;
         self.pq
-            .sign(&effects, self.network, sign)
+            .sign(&effects, sign)
             .map_err(BonsaiSigningError::Signing)
     }
 
@@ -342,7 +355,7 @@ impl Pczt {
                 .map_err(|_| Error::InvalidSignature)?;
             for index in 0..pq_coins.len() {
                 prepared
-                    .verify(self.network, index)
+                    .verify(index)
                     .map_err(|_| Error::InvalidSignature)?;
             }
         }

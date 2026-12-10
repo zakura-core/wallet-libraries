@@ -480,6 +480,124 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn mature_coinbase_requires_zero_transparent_outputs() {
+        let mut wallet = Wallet::with_coins(&[]);
+        let account = wallet.account;
+        let id = wallet.id();
+        let coinbase = index_payment(&wallet.db.conn, id, 0, 4_000_000, 12.into(), true);
+        wallet.db.update_chain_tip(111.into()).unwrap();
+        let tip = wallet.discovered_at(111);
+        let propose = |db: &mut Db, recipient: &Destination, amount| {
+            db.propose_pq_transparent_spend(
+                account,
+                &tip,
+                vec![],
+                recipient,
+                amount,
+                super::super::one_confirmation(),
+                &FeeRule::standard(),
+            )
+        };
+        let exact = |value| PaymentAmount::Exact(Zatoshis::const_from_u64(value));
+        let fvk = super::super::notes::internal_fvk(&wallet.db.conn, &network(), account).unwrap();
+        let shielded = Destination::Ironwood {
+            network: network().network_type(),
+            address: fvk.address_at(0u32, orchard::keys::Scope::External),
+            ovk: None,
+        };
+        let legacy = Destination::Legacy {
+            network: network().network_type(),
+            address: transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
+        };
+        let pq = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+            network().network_type(),
+            zcash_address::unified::PqScheme::Bonsai,
+            [5; 32],
+        ));
+        for recipient in [&legacy, &pq, &shielded] {
+            assert!(matches!(
+                propose(&mut wallet.db, recipient, exact(1_000_000)),
+                Err(SqliteClientError::PqTransparent(
+                    PqTransparentWalletError::InsufficientFunds
+                ))
+            ));
+        }
+
+        // Both explicit shielding and an ordinary exact payment can spend the whole coin.
+        let (reservation, shielding) = wallet
+            .db
+            .propose_pq_transparent_shielding(
+                account,
+                &tip,
+                super::super::one_confirmation(),
+                &FeeRule::standard(),
+            )
+            .unwrap();
+        assert!(
+            wallet
+                .db
+                .cancel_pq_transparent_payment(reservation)
+                .unwrap()
+        );
+        let (reservation, quote) = propose(
+            &mut wallet.db,
+            &shielded,
+            PaymentAmount::Exact(shielding.recipient_value),
+        )
+        .unwrap();
+        assert!(quote.pczt.pq_transparent().outputs().is_empty());
+        assert!(quote.pczt.transparent().outputs().is_empty());
+        assert_eq!(
+            quote.pczt.pq_transparent().inputs()[0].prevout_txid(),
+            &coinbase
+        );
+        assert!(
+            wallet
+                .db
+                .cancel_pq_transparent_payment(reservation)
+                .unwrap()
+        );
+
+        // Callers can also submit their own proposals for reservation.
+        let input = &quote.pczt.pq_transparent().inputs()[0];
+        let candidate =
+            zcash_client_backend::pq_transparent::payment::SelectedCoin::PqTransparent {
+                outpoint: transparent::bundle::OutPoint::new(*coinbase.as_ref(), 0),
+                coin: *input.coin(),
+                public_key: wallet.keys[0].public_key,
+                origin: input.key_origin().unwrap().clone(),
+            };
+        let supplied = zcash_client_backend::pq_transparent::payment::propose(
+            &network(),
+            112.into(),
+            &[candidate],
+            &shielded,
+            exact(1_000_000),
+            None,
+            &FeeRule::standard(),
+        )
+        .unwrap();
+        assert!(matches!(
+            wallet
+                .db
+                .reserve_pq_transparent_payment(account, &supplied.pczt),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::CoinbaseTransparentOutput
+            ))
+        ));
+
+        // The selector tries the larger coinbase coin first, then funds change with the ordinary coin.
+        let ordinary = index_payment(&wallet.db.conn, id, 1, 3_000_000, 12.into(), false);
+        let (_, quote) = propose(&mut wallet.db, &shielded, exact(1_000_000)).unwrap();
+        let inputs = quote.pczt.pq_transparent().inputs();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].prevout_txid(), &ordinary);
+        assert_eq!(quote.pczt.pq_transparent().outputs().len(), 1);
+        assert!(propose(&mut wallet.db, &shielded, PaymentAmount::Max).is_ok());
+    }
+
     #[test]
     fn a_saved_request_that_cannot_be_read_holds_no_key() {
         let mut wallet = Wallet::with_coins(&[4_000_000, 4_000_000]);
@@ -563,7 +681,14 @@ mod tests {
             outpoint: coin.outpoint,
             coin: coin.output,
             public_key: coin.key.public_key,
-            origin: KeyOrigin::new([1; 32], 0, 9, PqKeyPolicy::first_slice().profile.code(), 1),
+            origin: KeyOrigin::new(
+                [1; 32],
+                0,
+                0,
+                9,
+                PqKeyPolicy::first_slice().profile.code(),
+                1,
+            ),
         };
         let payment = payment::propose(
             &network(),

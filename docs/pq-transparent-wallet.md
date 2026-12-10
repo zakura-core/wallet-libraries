@@ -41,6 +41,26 @@ such as one for change, gets keys of its own without changing any existing key. 
 signing request names each coin's key by its origin, so the signer re-derives the key and
 signs without the wallet holding any secret.
 
+## Export a watch-only viewing key
+
+A watch-only wallet can derive a payable address from every entry in the viewing key.
+For a fresh account, call
+`zcash_client_backend::pq_transparent::export_pq_transparent_uivk(&mut signer, account, 1)`
+to encode external index 0. If a payment went to index 1 while index 0 was still
+unsettled, a wallet restoring from the seed would stop at index 0 and miss the payment.
+
+The helper builds a Revision 2 unified incoming viewing key from signer-provided public
+keys. With a hardware signer, keep the device paired to the same authenticated seed
+from the first batch through the last. If the pairing changes or the seed identity
+can no longer be verified, abort the export. Restart from index zero after pairing
+with the original seed.
+
+Before sharing the viewing key, the full wallet must check that every included index is below
+the external window end and durably record issuance of the included receivers. Apply the
+wallet's reuse-consent policy when showing a previously issued receiver again. For a
+longer export, use the same authenticated signer seed and account so each earlier entry
+stays at its original index. See [ZIP 333's window and issuance rules](https://zips.z.cash/zip-0333#window).
+
 ## Parts and what each owns
 
 ```mermaid
@@ -227,8 +247,8 @@ derivation is provisional and nothing built on it is deployed; one published rel
 1. **Provision.** The wallet asks the signer for public keys of the next indices it may
    need (`replenish_request`). The signer derives each key from the seed (zcash/zips#1521) and
    returns only the 40-byte public key. The wallet stores the key and its commitment,
-   the SHA-256 hash of the single-key script `0x28 ‖ pk ‖ 0xba` (zcash/zips#1518, "Single-key
-   body"). This is the expensive step: about 512 Bonsai leaves per regular key, and about
+   the BLAKE2b-256 hash of the single-key script `0x28 ‖ pk ‖ 0xba` with personalization
+   `ZcashIP273Script` (zcash/zips#1518, "Single-key body"). This is the expensive step: about 512 Bonsai leaves per regular key, and about
    20 seconds per key on a Nano S Plus.
 2. **Issue.** When the user asks to receive, the wallet hands out key 0
    (`IssuedReceiver::Fresh`) the first time and the same receiver after that
@@ -276,7 +296,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
    addresses the wallet already showed.
 4. **The policy fixes W at 1**, as zcash/zips#1521 requires for the external scope. New accounts and seed restores both start with index 0. When reopening an account, read settlement flags in index order. Stop advancing at the first unsettled key. Save issuance before showing a receiver.
 5. **W does not change any key.** The window is outside the derivation path. The scope level is inside it, fixed at 0.
-6. **NU8 activation controls availability on each network.** At the proposed mining height, the wallet checks the configured network's NU8 schedule before issuing a receiver, constructing a signing request, or sending a payment. The network also binds key derivation (through its coin type only, so Testnet and Regtest share keys and Mainnet keys are separate), address encoding and signing. The context string and ZIP number are provisional; changing either changes every key. While they are provisional, the wallet refuses Mainnet: it derives no Mainnet key and issues no Mainnet receiver (`ProvisionalMainnet`).
+6. **NU8 activation controls availability on each network.** At the proposed mining height, the wallet checks the configured network's NU8 schedule before issuing a receiver, constructing a signing request, or sending a payment. The network also binds key derivation (through its coin type only, so Testnet and Regtest share keys and Mainnet keys are separate) and address encoding. PQ spends on every network sign the transaction digest with the fixed `ZcashT` context. The context string and ZIP number are provisional; changing either changes every key. While they are provisional, the wallet refuses Mainnet: it derives no Mainnet key and issues no Mainnet receiver (`ProvisionalMainnet`).
 7. **Funds never drop to ECDSA.** Change from a payment that spends PQ coins goes back to
    the PQ address of the spent key with the lowest key index. The lowest index makes the
    choice depend only on the coins spent. Change from a payment that spends Ironwood notes
@@ -365,7 +385,7 @@ for PQ addresses.
 | Derivation context | `Zcash PQ transparent keys` and an assigned ZIP number (zcash/zips#1521; earlier zips#27) | The same provisional context string and proposed ZIP number `333` | Firmware must use the same number. Recovering receivers created under `0xFFFE` requires the original derivation path. |
 | Viewing key list | Defined (zcash/zips#1518) | Not built: Common keeps PQ receivers out of viewing keys while Common 794 is parked, and the wallet has no export | Build the export described above once Common parses the item. |
 | Derivation version | None: the tag is `[scheme, mode]` (zcash/zips#1521) | The derivation has none. Common's signing-request key origin still carries a `derivation_version` field, always 1, and `pq_transparent_accounts.derivation_version` stores 1 | Drop the field from Common's key origin once the scope change (Common PR 850) lands, and decide whether to drop the column in place or with a new migration. |
-| Bonsai version | 0.4.0-rc.1 (`zpq-blake2-160`) | Each revision needs its own public seed. The previous prototype used Bonsai 0.3.0 and ZIP number `0xFFFF`. | Use the previous implementation and path to restore old keys or verify old signatures. Match firmware to the new recovery vectors before issuing receivers. |
+| Bonsai version | 0.4.0-rc.2 (`zpq-blake2-160`) | Each revision needs its own public seed. The rc.1 prototype derives different public keys from the same ZIP 333 seed material. | Use the previous implementation and path to restore old keys or verify old signatures. Match firmware to the new recovery vectors before issuing receivers. |
 
 See [the software wallet follow-up plan](pq-transparent-software-wallet-followups.md)
 for remaining work on shielding and unshielding.

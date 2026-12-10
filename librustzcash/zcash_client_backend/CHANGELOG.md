@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- Export a Revision 2 PQ transparent incoming viewing key from a signer, account and receiver count.
+
 - From the configured NU8 activation height, transactions with Sapling outputs spend only
   Sapling funds. Checks include change and padded outputs and apply again before signing.
 
@@ -55,7 +57,7 @@ and this library adheres to Rust's notion of
   receiver on the configured network with `GreedyInputSelectorError::PqTransparentPaymentRequired`;
   such payments go through `pq_transparent` instead.
 - `data_api::read_transaction` checks recognized v7 bundle encodings before
-  reporting unsupported bundle types, variants, or the inactive ZIP 233 NSM field.
+  reporting unsupported bundle types or variants. It reads a ZIP 233 NSM delta.
   `TransactionReadError::UnsupportedBundles { bundles, txid }` includes the ID
   when it can be derived from the original reply.
 - Serialized proposals accept a requested transaction version of 7.
