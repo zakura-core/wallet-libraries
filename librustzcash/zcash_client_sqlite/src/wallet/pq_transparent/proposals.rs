@@ -108,13 +108,31 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     }
                     _ => PqTransparentWalletError::UnauthorizedReply,
                 })?;
+            if spends_notes && tx.ironwood_bundle().is_none() {
+                return Err(PqTransparentWalletError::UnauthorizedReply.into());
+            }
+            // Extraction verifies signatures but leaves proof verification to the wallet. A
+            // shielding spends no note, but its proof still comes with the reply, and the
+            // quote check ignores proofs.
+            if let Some(bundle) = tx.ironwood_bundle() {
+                #[cfg(feature = "orchard")]
+                {
+                    let vk = orchard::circuit::VerifyingKey::build(
+                        bundle.bundle_version().circuit_version(),
+                    );
+                    bundle
+                        .verify_proof(&vk)
+                        .map_err(|_| PqTransparentWalletError::UnauthorizedReply)?;
+                }
+                #[cfg(not(feature = "orchard"))]
+                {
+                    let _ = bundle;
+                    return Err(PqTransparentWalletError::IronwoodUnsupported.into());
+                }
+            }
             if spends_notes {
                 #[cfg(feature = "orchard")]
                 {
-                    // Extraction verifies signatures but leaves proof verification to the wallet.
-                    let bundle = tx.ironwood_bundle().ok_or(PqTransparentWalletError::UnauthorizedReply)?;
-                    let vk = orchard::circuit::VerifyingKey::build(bundle.bundle_version().circuit_version());
-                    bundle.verify_proof(&vk).map_err(|_| PqTransparentWalletError::UnauthorizedReply)?;
                     // A rewind can revive a signed transaction after its nominal expiry.
                     let until = u64::from(u32::from(tx.expiry_height()))
                         .saturating_add(super::PQ_TRANSPARENT_SETTLEMENT_DEPTH)

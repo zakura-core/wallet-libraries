@@ -188,6 +188,12 @@ and this library adheres to Rust's notion of
   transparent input, so one stored outside block scanning keeps coinbase maturity,
   shows as coinbase in transparent details, passes the PIR projection's coinbase
   check, and names a transparent source in its receipt.
+- `WalletDb::store_signed_pq_transparent_payment` now verifies the Ironwood proof
+  of every signed reply that carries an Ironwood bundle, including PQ-to-Ironwood
+  shielding replies that spend no notes, rejecting invalid proofs with
+  `PqTransparentWalletError::UnauthorizedReply`. A build without the `orchard`
+  feature refuses such a reply with `PqTransparentWalletError::IronwoodUnsupported`
+  instead of storing it unverified.
 
 ## [0.2.0-alpha.1] - 2026-12-05
 
