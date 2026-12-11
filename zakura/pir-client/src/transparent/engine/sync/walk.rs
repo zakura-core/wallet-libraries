@@ -6,7 +6,7 @@ use crate::transparent::engine::store::{
     Anchor, CachedRun, PendingPages, RunCursor, ShardCommit, StoreError, StoredEvent, WalletStore,
 };
 use zakura_pir_protocol::transparent::events::TransparentEvent;
-use zakura_pir_protocol::transparent::filter::{BlockHash, ShardMap};
+use zakura_pir_protocol::transparent::filter::{BlockHash, LookupKey, ShardMap};
 use zakura_pir_protocol::transparent::shard::manifest::{PageChild, ShardManifest};
 use zakura_pir_protocol::transparent::shard::page_row::PageEntry;
 
@@ -480,9 +480,11 @@ impl Walker<'_> {
         count: Option<u32>,
     ) -> Result<PageEntry, SyncError> {
         let shard_id = self.entry.shard_id;
-        let wanted = zakura_pir_protocol::transparent::shard::script_tag(
+        let lookup_key = LookupKey::from_table_key(script)
+            .ok_or_else(|| SyncError::Invalid("malformed watched lookup key".into()))?;
+        let wanted = zakura_pir_protocol::transparent::shard::lookup_key_tag(
             &self.salts[usize::from(child)],
-            script,
+            &lookup_key,
         );
         // A packed row also carries other scripts' histories. Those are
         // discarded, and deliberately not used: two of a wallet's own scripts
@@ -502,6 +504,16 @@ impl Walker<'_> {
                     return Err(SyncError::Content(format!(
                         "shard {shard_id} page shard {child}: fragment {ordinal} disagrees with \
                          its run's fragment count"
+                    )));
+                }
+                if candidate
+                    .events
+                    .iter()
+                    .any(|event| event.is_pq() != lookup_key.is_pq())
+                {
+                    return Err(SyncError::Content(format!(
+                        "shard {shard_id} page shard {child}: fragment {ordinal} event kind \
+                         mismatches the watched key"
                     )));
                 }
                 if found.is_some() {

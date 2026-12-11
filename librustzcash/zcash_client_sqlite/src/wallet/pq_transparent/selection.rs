@@ -205,10 +205,10 @@ fn spendable_coins<P: Parameters>(
 ) -> Result<Vec<Candidate>, SqliteClientError> {
     let origin = key_origin(conn, params, id)?;
     Ok(
-        coins::load_spendable_coins(conn, params, id, target, min_confirmations)?
+        coins::load_spendable_receipts(conn, params, id, target, min_confirmations)?
             .into_iter()
             .map(|spendable| Candidate {
-                is_coinbase: spendable.funding.is_coinbase(),
+                is_coinbase: spendable.is_coinbase,
                 coin: SelectedCoin::PqTransparent {
                     outpoint: spendable.outpoint,
                     public_key: spendable.key.public_key,

@@ -134,14 +134,15 @@ impl TransparentDisplayRecordV2x {
                 return Err(bad("record length"));
             }
         }
-        // Without shielded components the whole fee is transparent, so the
-        // resolved input values must account for it exactly.
-        if let FeeState::Exact(fee) = self.record.metadata.fee {
-            if !self.record.metadata.has_shielded_components {
-                let outputs: u64 = self.record.outputs.iter().map(|o| o.value).sum();
-                if outputs.checked_add(fee) != Some(total) {
-                    return Err(bad("input values contradict the transparent fee"));
-                }
+        // Without shielded components, value can leave only through transparent
+        // outputs, the explicit fee, or a ZIP 233 NSM removal, so outputs plus
+        // fee can never exceed the resolved input total.
+        if let FeeState::Exact(fee) = self.record.metadata.fee
+            && !self.record.metadata.has_shielded_components
+        {
+            let outputs: u64 = self.record.outputs.iter().map(|o| o.value).sum();
+            if outputs.checked_add(fee).is_none_or(|sum| sum > total) {
+                return Err(bad("input values contradict the transparent fee"));
             }
         }
         let mut seen = std::collections::BTreeSet::new();
@@ -313,6 +314,20 @@ mod tests {
     }
 
     #[test]
+    fn zip233_nsm_removal_allows_transparent_outputs_and_fee_below_inputs() {
+        // A transparent-only v7 transaction removing 200 zatoshis to the ZIP 233 NSM
+        // has inputs (1_000) == outputs (700) + fee (100) + nsm_burn (200).
+        let mut r = spend(vec![input(1, 1_000, 25)], vec![output(700, 25)]);
+        r.record.metadata.fee = FeeState::Exact(100);
+        round_trip(&r);
+        let entry = r.display_record().unwrap().entry;
+        assert_eq!(entry.fee, 100);
+        // Outputs plus fee exceeding inputs without shielded components is still refused.
+        r.record.metadata.fee = FeeState::Exact(301);
+        assert!(r.encode().is_err());
+    }
+
+    #[test]
     fn mixed_shielded_need_not_balance_transparently() {
         // Shielded value can fund transparent outputs above the input total.
         let mut r = spend(vec![input(1, 1_000, 25)], vec![output(1_000, 25)]);
@@ -391,9 +406,9 @@ mod tests {
         let mut overlong = b.clone();
         overlong.splice(v1 + 32..v1 + 33, [0x81, 0]);
         assert!(TransparentDisplayRecordV2x::decode(r.record.txid, &overlong).is_err());
-        // An input value that no longer balances the transparent fee.
+        // An input value reduced below outputs plus transparent fee is refused.
         let mut value = b.clone();
-        value[v1 + 33] ^= 1;
+        value[v1 + 34] ^= 1;
         assert!(TransparentDisplayRecordV2x::decode(r.record.txid, &value).is_err());
         // A huge declared input count is refused before any allocation.
         let mut huge = b.clone();

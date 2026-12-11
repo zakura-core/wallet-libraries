@@ -7,7 +7,7 @@ use std::{
     time::Instant,
 };
 use zakura_pir_protocol::transparent::events::{ReceiveEvent, SpendEvent, TransparentEvent, Txid};
-use zakura_pir_publisher::transparent::filter::{BlockHash, ScriptBytes};
+use zakura_pir_publisher::transparent::filter::BlockHash;
 use zakura_pir_publisher::transparent::{
     DECOUPLED_2K_8K, build_directory_shard, candidate_rows, decode_directory_row, decode_page_row,
     packing::{HistoryLayout, PackedDemand},
@@ -85,6 +85,7 @@ fn main() {
                         output_index: output.n,
                         value: output.value_zat,
                         coinbase: tx.index == 0,
+                        pq: false,
                     }));
             }
             for (index, input) in tx.vin.into_iter().enumerate() {
@@ -103,6 +104,7 @@ fn main() {
                         input_index: index.try_into().expect("input index"),
                         spent_txid: txid(&input.txid),
                         spent_output_index: input.n,
+                        pq: false,
                     }));
             }
         }
@@ -132,16 +134,25 @@ fn main() {
     let events: Vec<_> = histories
         .iter()
         .flat_map(|(script, events)| {
-            events
-                .iter()
-                .map(move |event| (ScriptBytes::new(script.clone()), *event))
+            events.iter().map(move |event| {
+                (
+                    zakura_pir_publisher::transparent::filter::LookupKey::legacy(script.clone()),
+                    *event,
+                )
+            })
         })
         .collect();
     let started = Instant::now();
     // One directory shard with one page shard: every event but a script's
     // newest two is pushed into it, which is the run the sample measures.
     let start = first.expect("blocks") as u64;
-    let by_height: Vec<(u64, Vec<(ScriptBytes, TransparentEvent)>)> = (start..=end as u64)
+    let by_height: Vec<(
+        u64,
+        Vec<(
+            zakura_pir_publisher::transparent::filter::LookupKey,
+            TransparentEvent,
+        )>,
+    )> = (start..=end as u64)
         .map(|height| {
             (
                 height,

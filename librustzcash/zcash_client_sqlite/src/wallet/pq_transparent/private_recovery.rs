@@ -1,0 +1,654 @@
+//! Transport-free private recovery boundary for post-quantum transparent accounts.
+//!
+//! Reads the account's provisioned PQ transparent lookup keys and applies complete
+//! private recovery results (such as those fetched through Transparent PIR) atomically,
+//! advancing the ZIP 333 key window only on settled receipts (`PQ_TRANSPARENT_SETTLEMENT_DEPTH`).
+use super::*;
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use zcash_client_backend::{
+    data_api::{transparent_ledger::TransparentLedgerMode, wallet::ConfirmationsPolicy},
+    proto::service::BlockId,
+};
+
+/// One provisioned external PQ transparent key to watch privately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PqTransparentWatchedKey {
+    /// External ZIP 333 key index (`scope = 0`).
+    pub key_index: u32,
+    /// Lookup key format byte (`0x00` for ZIP 273 / Bonsai).
+    pub format: u8,
+    /// Post-quantum signature scheme identifier (`0x01` for Bonsai).
+    pub scheme: u8,
+    /// 32-byte ZIP 273 public-key commitment.
+    pub commitment: [u8; 32],
+}
+
+/// Snapshot of an account's watched PQ transparent keys and chain anchor captured
+/// before private retrieval begins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqTransparentWatchSet {
+    /// Wallet account whose PQ transparent keys are watched.
+    pub account: AccountUuid,
+    /// Durable transparent policy generation captured before retrieval.
+    pub policy_generation: u64,
+    /// Inclusive lower block height bound (`max(birthday, NU8 activation)`).
+    pub scan_start: BlockHeight,
+    /// Wallet chain tip block height and internal-order hash.
+    pub target: BlockId,
+    /// Provisioned external PQ transparent keys in the recoverable window.
+    pub keys: Vec<PqTransparentWatchedKey>,
+}
+
+/// Result of preparing private recovery for a PQ transparent account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PqTransparentWatchState {
+    /// All keys in the recoverable window are provisioned and ready to watch privately.
+    Watch(PqTransparentWatchSet),
+    /// The signer must provision this key range before private recovery can finish.
+    Provision(Range<PqKeyIndex>),
+    /// The wallet knows the chain tip height, but has not yet scanned that block's hash.
+    /// The caller should scan compact blocks through this height before retrying private
+    /// recovery.
+    TipBlockUnknown(BlockHeight),
+}
+
+/// One PQ transparent output discovered through private retrieval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PqRecoveredReceive {
+    /// External ZIP 333 key index (`scope = 0`) that controls this output.
+    pub key_index: u32,
+    /// Creating transaction id in internal byte order.
+    pub txid: [u8; 32],
+    /// Shared transparent output index (`legacy_out_count + pq_out_index`).
+    pub output_index: u32,
+    /// Output value in zatoshis.
+    pub value_zat: u64,
+    /// Height of the block that mined the creating transaction.
+    pub mined_height: u32,
+    /// Whether the creating transaction is a coinbase transaction.
+    pub coinbase: bool,
+}
+
+/// One PQ transparent spend discovered through private retrieval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PqRecoveredSpend {
+    /// External ZIP 333 key index (`scope = 0`) that controlled the consumed output.
+    pub key_index: u32,
+    /// Spending transaction id in internal byte order.
+    pub spending_txid: [u8; 32],
+    /// Consumed output's transaction id in internal byte order.
+    pub spent_txid: [u8; 32],
+    /// Consumed output's shared transparent output index.
+    pub spent_output_index: u32,
+    /// Height of the block that mined the spending transaction.
+    pub mined_height: u32,
+}
+
+fn require_private_recovery(
+    conn: &Connection,
+    configured: Option<TransparentLedgerMode>,
+) -> Result<u64, SqliteClientError> {
+    let policy = wallet::transparent_ledger::applied_transparent_policy(conn, configured)?;
+    let permitted = configured == Some(TransparentLedgerMode::PrivateRequired)
+        && policy.mode == TransparentLedgerMode::PrivateRequired;
+    if permitted {
+        Ok(policy.generation)
+    } else {
+        Err(SqliteClientError::TransparentRecoveryNotEnabled)
+    }
+}
+
+impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// Captures the account's watched PQ transparent keys and local chain target for a
+    /// private retrieval pass (e.g., Transparent PIR).
+    ///
+    /// Refuses unless the handle and durable policy enable private transparent retrieval.
+    pub fn pq_transparent_private_watch_set(
+        &self,
+        account: AccountUuid,
+    ) -> Result<PqTransparentWatchState, SqliteClientError> {
+        let conn = self.conn.borrow();
+        let generation = require_private_recovery(conn, self.transparent_ledger_mode)?;
+        let target_next = active_target(conn, &self.params)?;
+        let tip_height = BlockHeight::from_u32(u32::from(target_next) - 1);
+        let id = wallet::get_account_ref(conn, account)?.0;
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pq_transparent_accounts WHERE account_id=?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(PqTransparentWatchState::Provision(
+                PqKeyIndex::ZERO..external_discovery_end([]),
+            ));
+        }
+        let watched = watched_keys(conn, id, self.params.network_type())?;
+        if let Some(range) = watched.refill() {
+            return Ok(PqTransparentWatchState::Provision(range));
+        }
+        let Some(tip_hash) = wallet::get_block_hash(conn, tip_height)? else {
+            return Ok(PqTransparentWatchState::TipBlockUnknown(tip_height));
+        };
+        let scan_start = coverage::scan_start(conn, &self.params, id)?;
+        let mut query = conn.prepare_cached(
+            "SELECT key_index, commitment FROM pq_transparent_keys
+             WHERE account_id=?1 AND scope=0 AND key_index<?2 ORDER BY key_index",
+        )?;
+        let keys = query
+            .query_map(params![id, watched.watch_end.index()], |row| {
+                Ok(PqTransparentWatchedKey {
+                    key_index: row.get(0)?,
+                    format: 0x00,
+                    scheme: 0x01,
+                    commitment: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if keys.len() != watched.watch_end.index() as usize {
+            return Err(invalid("missing provisioned PQ transparent keys"));
+        }
+        Ok(PqTransparentWatchState::Watch(PqTransparentWatchSet {
+            account,
+            policy_generation: generation,
+            scan_start,
+            target: BlockId {
+                height: u64::from(u32::from(tip_height)),
+                hash: tip_hash.0.to_vec(),
+            },
+            keys,
+        }))
+    }
+}
+
+impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// Atomically applies a complete private recovery pass over `watch_set` into the
+    /// account's PQ transparent coin store.
+    ///
+    /// Every watched key in `watch_set` must have been covered over
+    /// `watch_set.scan_start..=watch_set.target.height`. Receipts reorganized away are
+    /// removed, spends mark their consumed receipts, and keys are marked `settled` only
+    /// when a receipt has reached [`PQ_TRANSPARENT_SETTLEMENT_DEPTH`].
+    pub fn apply_pq_transparent_private_recovery(
+        &mut self,
+        watch_set: &PqTransparentWatchSet,
+        receives: &[PqRecoveredReceive],
+        spends: &[PqRecoveredSpend],
+        confirmations: ConfirmationsPolicy,
+    ) -> Result<PqTransparentSync, SqliteClientError> {
+        let configured = self.transparent_ledger_mode;
+        let min_confirmations = coins::min_confirmations(confirmations, false);
+        self.transactionally(|db| {
+            let conn = db.conn.0;
+            let generation = require_private_recovery(conn, configured)?;
+            if generation != watch_set.policy_generation {
+                return Err(SqliteClientError::StaleTransparentPolicy {
+                    expected: watch_set.policy_generation,
+                    applied: generation,
+                });
+            }
+            let id = wallet::get_account_ref(conn, watch_set.account)?.0;
+            let scan = coverage::Scan::begin(conn, db.params, id, &watch_set.target)?;
+            if scan.start != watch_set.scan_start {
+                return Err(PqTransparentWalletError::ChainChanged.into());
+            }
+            let watched_indices: BTreeSet<u32> =
+                watch_set.keys.iter().map(|key| key.key_index).collect();
+            let start_u32 = u32::from(watch_set.scan_start);
+            let tip_u32 = u32::try_from(watch_set.target.height)
+                .map_err(|_| invalid("invalid PQ transparent tip height"))?;
+
+            let mut receives_by_key: BTreeMap<u32, Vec<PqRecoveredReceive>> = BTreeMap::new();
+            let mut tx_facts: BTreeMap<[u8; 32], (u32, bool)> = BTreeMap::new();
+            for receive in receives {
+                if !watched_indices.contains(&receive.key_index)
+                    || receive.mined_height < start_u32
+                    || receive.mined_height > tip_u32
+                {
+                    return Err(PqTransparentWalletError::InvalidIndexData.into());
+                }
+                if tx_facts
+                    .insert(receive.txid, (receive.mined_height, receive.coinbase))
+                    .is_some_and(|prev| prev != (receive.mined_height, receive.coinbase))
+                {
+                    return Err(PqTransparentWalletError::InvalidIndexData.into());
+                }
+                receives_by_key
+                    .entry(receive.key_index)
+                    .or_default()
+                    .push(*receive);
+            }
+
+            let mut spends_by_key: BTreeMap<u32, Vec<PqRecoveredSpend>> = BTreeMap::new();
+            for spend in spends {
+                if !watched_indices.contains(&spend.key_index)
+                    || spend.mined_height < start_u32
+                    || spend.mined_height > tip_u32
+                {
+                    return Err(PqTransparentWalletError::InvalidIndexData.into());
+                }
+                spends_by_key
+                    .entry(spend.key_index)
+                    .or_default()
+                    .push(*spend);
+            }
+
+            for key in &watch_set.keys {
+                let key_receives = receives_by_key
+                    .get(&key.key_index)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let key_spends = spends_by_key
+                    .get(&key.key_index)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+
+                let incoming_outpoints: BTreeSet<([u8; 32], u32)> = key_receives
+                    .iter()
+                    .map(|r| (r.txid, r.output_index))
+                    .collect();
+
+                // Drop receipts that were reorganized away since any previous read.
+                let existing: Vec<([u8; 32], u32)> = conn
+                    .prepare(
+                        "SELECT txid, output_index FROM pq_transparent_receipts
+                         WHERE account_id=?1 AND scope=0 AND key_index=?2",
+                    )?
+                    .query_map(params![id, key.key_index], |row| {
+                        Ok((row.get::<_, [u8; 32]>(0)?, row.get::<_, u32>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (txid, output_index) in existing {
+                    if !incoming_outpoints.contains(&(txid, output_index)) {
+                        conn.execute(
+                            "DELETE FROM pq_transparent_receipts WHERE txid=?1 AND output_index=?2",
+                            params![txid, output_index],
+                        )?;
+                    }
+                }
+
+                for receive in key_receives {
+                    let stored_height: Option<u32> = conn
+                        .query_row(
+                            "SELECT mined_height FROM pq_transparent_transactions WHERE txid=?1",
+                            [receive.txid.as_slice()],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if stored_height.is_some_and(|stored| stored != receive.mined_height) {
+                        let read_at_tip: bool = conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM pq_transparent_receipts r
+                             JOIN pq_transparent_keys k
+                               ON k.account_id = r.account_id
+                              AND k.scope = r.scope
+                              AND k.key_index = r.key_index
+                             WHERE r.txid = ?1 AND k.scanned_height = ?2 AND k.scanned_hash = ?3)",
+                            params![
+                                receive.txid.as_slice(),
+                                watch_set.target.height,
+                                &watch_set.target.hash
+                            ],
+                            |r| r.get(0),
+                        )?;
+                        if read_at_tip {
+                            return Err(PqTransparentWalletError::InvalidIndexData.into());
+                        }
+                        discovery::forget_other_reads(conn, id, &receive.txid, &watch_set.target)?;
+                    }
+                    // Keep any already-stored raw transaction bytes if present; PIR recovery
+                    // stores `raw = X''` with authoritative `mined_height` and `is_coinbase`.
+                    conn.execute(
+                        "INSERT INTO pq_transparent_transactions(txid, mined_height, raw, is_coinbase)
+                         VALUES (?1, ?2, X'', ?3)
+                         ON CONFLICT(txid) DO UPDATE SET
+                             mined_height = excluded.mined_height,
+                             is_coinbase = excluded.is_coinbase",
+                        params![receive.txid, receive.mined_height, receive.coinbase],
+                    )?;
+                    let updated = conn.execute(
+                        "INSERT INTO pq_transparent_receipts(txid, output_index, account_id, scope, key_index, value_zat, spent_by)
+                         VALUES (?1, ?2, ?3, 0, ?4, ?5, NULL)
+                         ON CONFLICT(txid, output_index) DO UPDATE SET
+                             value_zat = excluded.value_zat,
+                             spent_by = NULL
+                         WHERE pq_transparent_receipts.account_id = excluded.account_id
+                           AND pq_transparent_receipts.scope = excluded.scope
+                           AND pq_transparent_receipts.key_index = excluded.key_index",
+                        params![
+                            receive.txid,
+                            receive.output_index,
+                            id,
+                            key.key_index,
+                            receive.value_zat
+                        ],
+                    )?;
+                    if updated != 1 {
+                        return Err(PqTransparentWalletError::InvalidIndexData.into());
+                    }
+                }
+
+                for spend in key_spends {
+                    let recorded: Option<Option<[u8; 32]>> = conn
+                        .query_row(
+                            "SELECT spent_by FROM pq_transparent_receipts
+                             WHERE txid=?1 AND output_index=?2 AND account_id=?3 AND scope=0 AND key_index=?4",
+                            params![spend.spent_txid, spend.spent_output_index, id, key.key_index],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    match recorded {
+                        // A spend whose funding output sits below `scan_start` (or belongs to
+                        // another output not present in this range) is ignored, matching public
+                        // discovery (`discovery.rs`).
+                        None => {}
+                        Some(None) => {
+                            conn.execute(
+                                "UPDATE pq_transparent_receipts SET spent_by=?3
+                                 WHERE txid=?1 AND output_index=?2",
+                                params![spend.spent_txid, spend.spent_output_index, spend.spending_txid],
+                            )?;
+                        }
+                        Some(Some(existing_spender)) if existing_spender == spend.spending_txid => {}
+                        Some(Some(_)) => {
+                            return Err(PqTransparentWalletError::InvalidIndexData.into());
+                        }
+                    }
+                }
+
+                let received = !key_receives.is_empty();
+                let settled = key_receives.iter().any(|r| {
+                    super::receipt_is_settled(
+                        watch_set.target.height,
+                        BlockHeight::from_u32(r.mined_height),
+                    )
+                });
+                conn.execute(
+                    "UPDATE pq_transparent_keys
+                     SET scanned_hash=?3, scanned_height=?4, scanned_start=?5,
+                         issued=issued OR ?6, settled=settled OR ?7
+                     WHERE account_id=?1 AND scope=0 AND key_index=?2",
+                    params![
+                        id,
+                        key.key_index,
+                        &watch_set.target.hash,
+                        watch_set.target.height,
+                        start_u32,
+                        received,
+                        settled
+                    ],
+                )?;
+            }
+
+            discovery::delete_unlinked_transactions(conn)?;
+            scan.verify(conn, db.params, id, &watch_set.target)?;
+            discovery::finish_discovery(conn, db.params, id, min_confirmations)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use secrecy::SecretVec;
+    use zakura_pq_keys::SeedPqSigner;
+    use zcash_client_backend::data_api::{
+        AccountBirthday, WalletWrite as _,
+        chain::ChainState,
+        testing::TestRng,
+        transparent_ledger::{
+            TransparentLedgerMode::{PrivateRequired, Public},
+            TransparentLedgerWrite as _,
+        },
+    };
+    use zcash_primitives::{block::BlockHash, transaction::TxId};
+    use zcash_protocol::local_consensus::LocalNetwork;
+
+    const NU8: u32 = 100;
+
+    fn nu8_network() -> LocalNetwork {
+        LocalNetwork {
+            overwinter: Some(1.into()),
+            sapling: Some(1.into()),
+            blossom: Some(1.into()),
+            heartwood: Some(1.into()),
+            canopy: Some(1.into()),
+            nu5: Some(1.into()),
+            nu6: Some(1.into()),
+            nu6_1: Some(1.into()),
+            nu6_2: Some(1.into()),
+            nu6_3: Some(1.into()),
+            nu7: Some(1.into()),
+            nu8: Some(NU8.into()),
+        }
+    }
+
+    fn setup_private_wallet() -> (
+        WalletDb<Connection, LocalNetwork, crate::util::testing::FixedClock, TestRng>,
+        AccountUuid,
+        SeedPqSigner<'static>,
+        LocalNetwork,
+    ) {
+        let network = nu8_network();
+        let mut db = WalletDb::for_path(
+            ":memory:",
+            network,
+            crate::util::testing::FixedClock::new(std::time::SystemTime::UNIX_EPOCH),
+            TestRng::seed_from_u64(42),
+        )
+        .unwrap()
+        .with_transparent_ledger_mode(PrivateRequired);
+        crate::wallet::init::WalletMigrator::new()
+            .init_or_migrate(&mut db)
+            .unwrap();
+        db.apply_transparent_policy(PrivateRequired).unwrap();
+
+        let seed_bytes = vec![0x77; 32];
+        let seed: &'static SecretVec<u8> = Box::leak(Box::new(SecretVec::new(seed_bytes)));
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(BlockHeight::from_u32(NU8 - 1), BlockHash([0x99; 32])),
+            None,
+        );
+        let (account, _) = db
+            .create_account("Private PQ", seed, &birthday, None)
+            .unwrap();
+        let signer = SeedPqSigner::new(seed, &network, BlockHeight::from_u32(NU8)).unwrap();
+        (db, account, signer, network)
+    }
+
+    fn seed_blocks(
+        db: &mut WalletDb<Connection, LocalNetwork, crate::util::testing::FixedClock, TestRng>,
+        from: u32,
+        through: u32,
+    ) {
+        db.update_chain_tip(BlockHeight::from_u32(through)).unwrap();
+        for h in from..=through {
+            let mut hash = [0u8; 32];
+            hash[..4].copy_from_slice(&h.to_le_bytes());
+            db.conn
+                .execute(
+                    "INSERT OR REPLACE INTO blocks (height, hash, time, sapling_tree) VALUES (?1, ?2, ?3, X'')",
+                    params![h, hash.as_slice(), 1_700_000_000u32 + h],
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn private_recovery_handles_tip_unknown_reorg_unmatched_spend_stale_policy_and_spending() {
+        let (mut db, account, mut signer, _network) = setup_private_wallet();
+        let confirmations = super::one_confirmation();
+
+        // Tip advanced without block hash row -> Provision first, then TipBlockUnknown.
+        db.update_chain_tip(BlockHeight::from_u32(120)).unwrap();
+        let PqTransparentWatchState::Provision(range) =
+            db.pq_transparent_private_watch_set(account).unwrap()
+        else {
+            panic!("expected initial Provision");
+        };
+        db.provision_pq_transparent_keys(account, &mut signer, range)
+            .unwrap();
+        assert_eq!(
+            db.pq_transparent_private_watch_set(account).unwrap(),
+            PqTransparentWatchState::TipBlockUnknown(BlockHeight::from_u32(120))
+        );
+
+        // Seed blocks through 120 -> watch set becomes available.
+        seed_blocks(&mut db, NU8 - 1, 120);
+        let PqTransparentWatchState::Watch(watch_set) =
+            db.pq_transparent_private_watch_set(account).unwrap()
+        else {
+            panic!("expected Watch");
+        };
+
+        let tx_regular = [0x11; 32];
+        let tx_coinbase = [0x22; 32];
+        let tx_reorged = [0x33; 32];
+
+        // Apply ordinary receive + immature coinbase + a receipt that will reorg away +
+        // an unmatched spend (funding receipt below scan_start — M1 must NOT error!).
+        let receives = vec![
+            PqRecoveredReceive {
+                key_index: 0,
+                txid: tx_regular,
+                output_index: 0,
+                value_zat: 50_000,
+                mined_height: 110,
+                coinbase: false,
+            },
+            PqRecoveredReceive {
+                key_index: 0,
+                txid: tx_coinbase,
+                output_index: 0,
+                value_zat: 100_000,
+                mined_height: 115,
+                coinbase: true,
+            },
+            PqRecoveredReceive {
+                key_index: 0,
+                txid: tx_reorged,
+                output_index: 1,
+                value_zat: 25_000,
+                mined_height: 118,
+                coinbase: false,
+            },
+        ];
+        let unmatched_spend = PqRecoveredSpend {
+            key_index: 0,
+            spending_txid: [0x99; 32],
+            spent_txid: [0x88; 32],
+            spent_output_index: 0,
+            mined_height: 119,
+        };
+        let PqTransparentSync::Complete(balance) = db
+            .apply_pq_transparent_private_recovery(
+                &watch_set,
+                &receives,
+                &[unmatched_spend],
+                confirmations,
+            )
+            .unwrap()
+        else {
+            panic!("expected Complete");
+        };
+        assert_eq!(u64::from(balance.spendable_value), 75_000);
+        assert_eq!(u64::from(balance.value_pending_spendability), 100_000);
+
+        // H2: privately recovered ordinary coin passes `spendable_pq_transparent_receipts`
+        // AND `check_pq_funding` (returning is_coinbase = false); immature coinbase fails
+        // with InputImmature, and once mature returns is_coinbase = true!
+        let account_id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+        let receipts = db
+            .spendable_pq_transparent_receipts(account, BlockHeight::from_u32(121), confirmations)
+            .unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert!(
+            receipts
+                .iter()
+                .all(|r| r.funding.is_none() && !r.is_coinbase)
+        );
+        assert!(
+            !proposals::check_pq_funding(
+                &db.conn,
+                account_id,
+                &TxId::from_bytes(tx_regular),
+                0,
+                BlockHeight::from_u32(121),
+                None,
+            )
+            .unwrap()
+        );
+        assert!(matches!(
+            proposals::check_pq_funding(
+                &db.conn,
+                account_id,
+                &TxId::from_bytes(tx_coinbase),
+                0,
+                BlockHeight::from_u32(121),
+                None,
+            ),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::InputImmature
+            ))
+        ));
+        assert!(
+            proposals::check_pq_funding(
+                &db.conn,
+                account_id,
+                &TxId::from_bytes(tx_coinbase),
+                0,
+                BlockHeight::from_u32(215),
+                None,
+            )
+            .unwrap()
+        );
+
+        // Reorg removes `tx_reorged` and cleans up its unlinked `pq_transparent_transactions` row.
+        let PqTransparentSync::Complete(after_reorg) = db
+            .apply_pq_transparent_private_recovery(&watch_set, &receives[..2], &[], confirmations)
+            .unwrap()
+        else {
+            panic!("expected Complete after reorg");
+        };
+        assert_eq!(u64::from(after_reorg.spendable_value), 50_000);
+        let orphan_exists: bool = db
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pq_transparent_transactions WHERE txid=?1)",
+                [tx_reorged.as_slice()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!orphan_exists, "reorged funding transaction must be pruned");
+
+        // Stale policy generation is rejected cleanly.
+        let mut stale = watch_set.clone();
+        stale.policy_generation += 99;
+        assert!(matches!(
+            db.apply_pq_transparent_private_recovery(&stale, &receives[..2], &[], confirmations),
+            Err(SqliteClientError::StaleTransparentPolicy { .. })
+        ));
+
+        // Switching PrivateRequired -> Public marks keys with empty `raw` as needing full
+        // backfill in `UNREAD_AT_TIP` (even at the same tip height and hash!).
+        db.apply_transparent_policy(Public).unwrap();
+        db.set_transparent_ledger_mode(Public);
+        let needs_backfill: bool = db
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pq_transparent_keys WHERE account_id=?1 AND scope=0
+                 AND EXISTS (
+                    SELECT 1 FROM pq_transparent_receipts r
+                    JOIN pq_transparent_transactions t ON t.txid = r.txid
+                    WHERE r.account_id = pq_transparent_keys.account_id
+                      AND r.scope = pq_transparent_keys.scope
+                      AND r.key_index = pq_transparent_keys.key_index
+                      AND length(t.raw) = 0
+                 ))",
+                [account_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(needs_backfill);
+    }
+}

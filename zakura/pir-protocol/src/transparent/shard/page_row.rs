@@ -379,6 +379,7 @@ mod tests {
             output_index: 0,
             value: 1,
             coinbase: false,
+            pq: false,
         })
     }
 

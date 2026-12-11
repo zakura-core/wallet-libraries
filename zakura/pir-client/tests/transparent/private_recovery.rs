@@ -143,6 +143,7 @@ fn receive(height: u64, txid: Txid, output_index: u32, value: u64) -> Transparen
         output_index,
         value,
         coinbase: false,
+        pq: false,
     })
 }
 
@@ -155,6 +156,7 @@ fn spend(height: u64, spending: Txid, spent: (Txid, u32)) -> TransparentEvent {
         input_index: 0,
         spent_txid: spent.0,
         spent_output_index: spent.1,
+        pq: false,
     })
 }
 

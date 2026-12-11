@@ -72,6 +72,7 @@ fn shards_ending_below_the_required_start_are_neither_exported_nor_cataloged() {
             output_index: 0,
             value: 100,
             coinbase: false,
+            pq: false,
         });
     for (entry, events) in [(low, vec![receive]), (high, vec![])] {
         let end = (entry.end_height, entry.terminal_block_hash.as_str());

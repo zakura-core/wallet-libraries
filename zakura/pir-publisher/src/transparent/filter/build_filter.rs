@@ -5,7 +5,7 @@ use zakura_pir_protocol::transparent::filter::error::FilterError;
 use zakura_pir_protocol::transparent::filter::gcs::GcsFilterWriter;
 use zakura_pir_protocol::transparent::filter::hash::{BlockHash, FilterKeys, ShardKey};
 use zakura_pir_protocol::transparent::filter::profile::{M, P};
-use zakura_pir_protocol::transparent::filter::script::ScriptBytes;
+use zakura_pir_protocol::transparent::filter::script::{LookupKey, ScriptBytes};
 
 /// Serialized BIP 158 filter bytes for one block or for one shard.
 ///
@@ -79,6 +79,58 @@ pub fn build_range_filter_with(
     p: u8,
 ) -> Result<FilterBytes, FilterError> {
     encode_with(shard_key.filter_keys(), elements, m, p)
+}
+
+/// Builds a range filter over typed [`LookupKey`] values (legacy scripts and
+/// domain-separated post-quantum keys).
+pub fn build_range_filter_keys(
+    shard_key: ShardKey,
+    elements: &[LookupKey],
+) -> Result<FilterBytes, FilterError> {
+    encode_keys_with(shard_key.filter_keys(), elements, M, P)
+}
+
+/// Builds a range filter over typed [`LookupKey`] values under a registered
+/// profile's parameters.
+pub fn build_range_filter_keys_for(
+    profile: &zakura_pir_protocol::transparent::filter::profile::RangeProfile,
+    shard_key: ShardKey,
+    elements: &[LookupKey],
+) -> Result<FilterBytes, FilterError> {
+    encode_keys_with(shard_key.filter_keys(), elements, profile.m, profile.p)
+}
+
+/// Builds a range filter over typed [`LookupKey`] values under explicit
+/// Golomb-Rice parameters.
+pub fn build_range_filter_keys_with(
+    shard_key: ShardKey,
+    elements: &[LookupKey],
+    m: u64,
+    p: u8,
+) -> Result<FilterBytes, FilterError> {
+    encode_keys_with(shard_key.filter_keys(), elements, m, p)
+}
+
+fn encode_keys_with(
+    keys: FilterKeys,
+    elements: &[LookupKey],
+    m: u64,
+    p: u8,
+) -> Result<FilterBytes, FilterError> {
+    let deduplicated: BTreeSet<Vec<u8>> = elements
+        .iter()
+        .filter_map(|key| key.to_table_key().map(|bytes| bytes.into_owned()))
+        .collect();
+
+    let mut bytes = Vec::new();
+    let mut writer = GcsFilterWriter::new(&mut bytes, keys.k0, keys.k1, m, p);
+    for element in &deduplicated {
+        writer.add_element(element);
+    }
+    writer
+        .finish()
+        .map_err(|error| FilterError::Encoding(error.to_string()))?;
+    Ok(FilterBytes(bytes))
 }
 
 fn encode(keys: FilterKeys, elements: &[ScriptBytes]) -> Result<FilterBytes, FilterError> {

@@ -596,3 +596,73 @@ async fn discovery_reads_from_the_birthday_when_the_last_read_block_was_replaced
     assert!(full.iter().all(|&start| start < u64::from(TIP)));
     assert_eq!(range_checks, 1);
 }
+
+#[tokio::test]
+async fn public_discovery_backfills_empty_raw_after_private_recovery_in_one_round() {
+    use crate::wallet::pq_transparent::{PqRecoveredReceive, PqTransparentWatchState};
+    use zcash_client_backend::data_api::transparent_ledger::{
+        TransparentLedgerMode::{PrivateRequired, Public},
+        TransparentLedgerWrite as _,
+    };
+
+    let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
+    // Seed the scanned block hash at TIP so private recovery can anchor at TIP.
+    let tip_hash = block(TIP, 7).hash;
+    db.conn
+        .execute(
+            "INSERT OR REPLACE INTO blocks (height, hash, time, sapling_tree) VALUES (?1, ?2, ?3, X'')",
+            params![TIP, tip_hash.as_slice(), 1_700_000_000u32 + TIP],
+        )
+        .unwrap();
+
+    // Switch to PrivateRequired and apply a privately recovered receipt (`raw = X''`) at TIP.
+    db.apply_transparent_policy(PrivateRequired).unwrap();
+    db.set_transparent_ledger_mode(PrivateRequired);
+    let PqTransparentWatchState::Watch(watch_set) =
+        db.pq_transparent_private_watch_set(account).unwrap()
+    else {
+        panic!("expected provisioned watch set");
+    };
+    let receive = PqRecoveredReceive {
+        key_index: 0,
+        txid: [0x55; 32],
+        output_index: 0,
+        value_zat: 42_000,
+        mined_height: TIP - 1,
+        coinbase: false,
+    };
+    db.apply_pq_transparent_private_recovery(
+        &watch_set,
+        &[receive],
+        &[],
+        crate::wallet::pq_transparent::one_confirmation(),
+    )
+    .unwrap();
+
+    // Switch back to Public at the exact same TIP. Public discovery must run a single full
+    // (non-resumed) read for key 0, overwrite/reconcile without looping on the checkpoint
+    // guard, and return Complete.
+    db.apply_transparent_policy(Public).unwrap();
+    db.set_transparent_ledger_mode(Public);
+    index.lock().unwrap().history_starts.clear();
+
+    let synced_tip = complete(&mut db, &mut client, account).await;
+    assert_eq!(synced_tip, block(TIP, 7));
+
+    let starts = index.lock().unwrap().history_starts.clone();
+    assert_eq!(
+        starts.len(),
+        1,
+        "public backfill must finish in a single full read, not loop"
+    );
+    assert_eq!(starts[0], u64::from(u32::from(watch_set.scan_start)));
+    let remaining_empty_raw: i64 = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM pq_transparent_transactions WHERE length(raw) = 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_empty_raw, 0);
+}
