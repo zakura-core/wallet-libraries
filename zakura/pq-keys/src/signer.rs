@@ -200,11 +200,10 @@ pub(crate) fn threshold_keygen_origins(
     {
         return Err(PqSignerError::BatchTooLarge(count));
     }
-    let end = u64::from(start.index()) + count as u64;
-    if end > u64::from(PqKeyIndex::MAX.index()) + 1 {
-        return Err(PqSignerError::InvalidRange);
-    }
-    Ok((start.index()..end as u32)
+    let end = start
+        .checked_range_end(count)
+        .ok_or(PqSignerError::InvalidRange)?;
+    Ok((start.index()..end)
         .map(|i| PqThresholdKeyOrigin {
             network: capabilities.network,
             account,

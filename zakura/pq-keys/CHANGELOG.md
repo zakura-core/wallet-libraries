@@ -15,7 +15,7 @@
   - `PqThresholdSigner`, implemented by `SeedPqSigner` and `testing::FakePqSigner`,
     returns a range of cosigner keys with the signer's seed fingerprint.
   - `PqKeyBatch` holds the batch a cosigner exports to join a policy. `PqKeyBatch::export`
-    derives it in signer-sized calls; `PqKeyBatch::extend` appends a continuation.
+    checks the full index range before requesting keys in signer-sized calls; `PqKeyBatch::extend` appends a continuation.
   - `PqThresholdPolicy` accepts a policy only if every initial batch starts at index 0,
     no key repeats, and the wallet's own signer derives its own key at every index the
     policy defines. An update may only add keys above those already held.

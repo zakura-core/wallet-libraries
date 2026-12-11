@@ -231,8 +231,7 @@ fn check_range(start: PqKeyIndex, count: usize) -> Result<(), PqKeyBatchError> {
     if count == 0 {
         return Err(PqKeyBatchError::Empty);
     }
-    let end = u64::from(start.index()) + count as u64;
-    if end > u64::from(PqKeyIndex::MAX.index()) + 1 {
+    if start.checked_range_end(count).is_none() {
         return Err(PqKeyBatchError::IndexOverflow {
             start: start.index(),
             count,
@@ -793,6 +792,28 @@ mod tests {
         let last = export(&mut signer, PqKeyIndex::MAX.index(), 1);
         assert_eq!(last.indices(), PqKeyIndex::MAX.index()..1 << 31);
         assert!(last.key(PqKeyIndex::MAX).is_some());
+    }
+
+    #[test]
+    fn oversized_count_is_rejected_by_export_and_signer() {
+        let mut signer = FakePqSigner::with_capabilities(PqSignerCapabilities {
+            max_keygen_batch: None,
+            ..cosigner(1).capabilities()
+        });
+        let start = index(1);
+        let count = usize::MAX;
+        assert_eq!(
+            PqKeyBatch::export(&mut signer, AccountId::ZERO, REGULAR, start, count),
+            Err(PqThresholdError::Batch(PqKeyBatchError::IndexOverflow {
+                start: start.index(),
+                count,
+            }))
+        );
+        assert!(signer.threshold_keygen_calls().is_empty());
+        assert_eq!(
+            signer.provision_threshold_keys(AccountId::ZERO, REGULAR, start, count),
+            Err(PqSignerError::InvalidRange)
+        );
     }
 
     /// ZIP 48 Revision 1 forbids Mainnet threshold keys while its constants are provisional.
