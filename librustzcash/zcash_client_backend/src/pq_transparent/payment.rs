@@ -286,10 +286,13 @@ const MAX_RELAY_BYTES: usize = 320_000;
 const PAYMENT_OVERHEAD: usize = 128 + 2 * PqTxOut::SERIALIZED_SIZE;
 
 const fn ironwood_bytes(actions: usize) -> usize {
-    // Each action carries a spend signature. Reserve 256 bytes for bundle-wide
+    // Each action carries a spend signature and its sighash information. Reserve 256 bytes for bundle-wide
     // fields including flags, anchor and binding signature.
     orchard::Proof::expected_proof_size(actions)
-        + actions * (zcash_primitives::transaction::components::orchard::ACTION_SIZE + 64)
+        + actions
+            * (zcash_primitives::transaction::components::orchard::ACTION_SIZE
+                + 64
+                + zcash_primitives::transaction::v7::SIGHASH_INFO_V0.len())
         + 256
 }
 
@@ -943,6 +946,17 @@ mod tests {
             ),
             Err(PaymentError::PqTransparentChangeRequired)
         ));
+    }
+
+    #[test]
+    fn ironwood_budget_includes_v7_signature_metadata() {
+        assert_eq!(MAX_IRONWOOD_PAYMENT_NOTES, 100);
+        for actions in [100, 101] {
+            let bytes =
+                ironwood_bytes(actions) - orchard::Proof::expected_proof_size(actions) - 256;
+            // Action, length-prefixed sighash variant, and spend signature.
+            assert_eq!(bytes, actions * (820 + 2 + 64));
+        }
     }
 
     #[test]

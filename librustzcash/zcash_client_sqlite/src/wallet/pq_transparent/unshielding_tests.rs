@@ -26,7 +26,7 @@ use zcash_client_backend::{
         wallet::ConfirmationsPolicy,
     },
     decrypt_transaction,
-    pq_transparent::payment::{Destination, PaymentAmount, QuotedPayment},
+    pq_transparent::payment::{Destination, PaymentAmount, PaymentError, QuotedPayment},
     proto::service::BlockId,
 };
 use zcash_primitives::{
@@ -227,9 +227,7 @@ fn send_max_keeps_two_notes_when_one_would_pay_dust() {
     assert!(matches!(
         quote_for(1),
         Err(SqliteClientError::PqTransparent(
-            PqTransparentWalletError::Payment(
-                zcash_client_backend::pq_transparent::payment::PaymentError::Dust
-            )
+            PqTransparentWalletError::Payment(PaymentError::Dust)
         ))
     ));
     let (_, quote) = quote_for(2).unwrap();
@@ -565,6 +563,16 @@ fn oversized_ironwood_payment_leaves_excess_notes_available() {
         pay(
             db,
             PaymentAmount::Exact(Zatoshis::from_u64(total + 1).unwrap())
+        ),
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::Payment(PaymentError::TooLarge)
+        ))
+    ));
+    // Even including the extra note, the full balance cannot also pay the fee.
+    assert!(matches!(
+        pay(
+            db,
+            PaymentAmount::Exact(Zatoshis::from_u64(total + value).unwrap())
         ),
         Err(SqliteClientError::PqTransparent(
             PqTransparentWalletError::InsufficientFunds

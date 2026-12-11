@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- Exact Ironwood payments report a size limit when excess notes can cover the amount and fee.
+
 - Ironwood Send Max leaves notes beyond the signed relay budget for a later payment. Selecting more coins no longer masks a fixed dust amount.
 
 - PQ transparent discovery reads up to 16 receivers at once over the caller's channel and
