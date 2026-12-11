@@ -25,6 +25,8 @@ mod pq;
 mod roles;
 #[cfg(all(test, feature = "v3"))]
 mod tests;
+#[cfg(test)]
+mod vectors;
 
 use crate::{
     MAGIC_BYTES, PCZT_VERSION_3,
@@ -218,8 +220,8 @@ struct Wire {
     global: Global,
     transparent: Option<TransparentBundle>,
     sapling: Option<sapling_wire::Bundle>,
-    orchard: Option<orchard_wire::v2::Bundle>,
-    ironwood: Option<orchard_wire::v2::Bundle>,
+    orchard: Option<orchard_wire::v3::Bundle>,
+    ironwood: Option<orchard_wire::v3::Bundle>,
 }
 
 /// An Ironwood output that a signer reviews: where it pays, and how much.
@@ -366,34 +368,14 @@ impl Pczt {
         let pq = pq::parse_bundle(transparent.pq_inputs, transparent.pq_outputs)
             .map_err(Error::InvalidPq)?;
 
-        let mut orchard = wire
-            .orchard
-            .map(orchard_wire::v2::Bundle::into_logical)
-            .transpose()
-            .map_err(|_| Error::InvalidOrchard)?;
-        if let Some(bundle) = &mut orchard {
-            bundle.resolve_fields().map_err(|_| Error::InvalidOrchard)?;
-        }
-
-        let mut ironwood = wire
-            .ironwood
-            .map(orchard_wire::v2::Bundle::into_logical)
-            .transpose()
-            .map_err(|_| Error::InvalidIronwood)?;
-        if let Some(bundle) = &mut ironwood {
-            bundle
-                .resolve_fields()
-                .map_err(|_| Error::InvalidIronwood)?;
-        }
-
         Ok(Self {
             network,
             global: wire.global,
             legacy,
             pq,
             sapling: wire.sapling,
-            orchard,
-            ironwood,
+            orchard: wire.orchard.map(Into::into),
+            ironwood: wire.ironwood.map(Into::into),
         })
     }
 
@@ -404,8 +386,8 @@ impl Pczt {
             global: &'a Global,
             transparent: Option<TransparentBundle>,
             sapling: Option<sapling_wire::Bundle>,
-            orchard: Option<orchard_wire::v2::Bundle>,
-            ironwood: Option<orchard_wire::v2::Bundle>,
+            orchard: Option<orchard_wire::v3::Bundle>,
+            ironwood: Option<orchard_wire::v3::Bundle>,
         }
         let transparent = if self.legacy.inputs().is_empty()
             && self.legacy.outputs().is_empty()
@@ -428,13 +410,13 @@ impl Pczt {
             global: &self.global,
             transparent,
             sapling: self.sapling.clone().and_then(sapling_wire::v2::encode),
-            orchard: self.orchard.clone().and_then(|bundle| {
-                orchard_wire::v2::encode(bundle, &orchard_wire::EMPTY_ORCHARD)
-                    .expect("the v2 wire form encodes every Orchard bundle")
+            orchard: self.orchard.clone().map(|bundle| {
+                orchard_wire::v3::Bundle::try_from(bundle)
+                    .expect("v3 Orchard actions have complete fields")
             }),
-            ironwood: self.ironwood.clone().and_then(|bundle| {
-                orchard_wire::v2::encode(bundle, &orchard_wire::EMPTY_IRONWOOD)
-                    .expect("the v2 wire form encodes every Ironwood bundle")
+            ironwood: self.ironwood.clone().map(|bundle| {
+                orchard_wire::v3::Bundle::try_from(bundle)
+                    .expect("v3 Ironwood actions have complete fields")
             }),
         };
         postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION))

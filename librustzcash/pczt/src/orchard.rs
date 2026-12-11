@@ -967,6 +967,9 @@ pub mod v1 {
     }
 }
 
+#[cfg(feature = "v3-signer")]
+pub(crate) mod v3;
+
 /// Types for the v2 Orchard PCZT encoding.
 pub(crate) mod v2 {
     use alloc::{collections::BTreeMap, string::String, vec::Vec};
@@ -978,7 +981,7 @@ pub(crate) mod v2 {
 
     /// A serializable representation of Orchard note plaintext versions.
     #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-    enum SerializedNoteVersion {
+    pub(super) enum SerializedNoteVersion {
         V2,
         V3,
     }
