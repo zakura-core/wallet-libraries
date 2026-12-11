@@ -211,13 +211,11 @@ fn send_max_pays_every_note_to_the_post_quantum_address() {
 fn send_max_keeps_two_notes_when_one_would_pay_dust() {
     // Two padded Ironwood actions and a 42-byte PQ output cost four actions.
     let value = 20_056;
-    let (mut st, keys, tip) = funded_with_notes(2, value);
-    let to = recipient(&st, &keys);
-    let account = st.test_account().unwrap().id();
-    let (_, quote) = st
-        .wallet_mut()
-        .db_mut()
-        .propose_ironwood_payment(
+    let quote_for = |count| {
+        let (mut st, keys, tip) = funded_with_notes(count, value);
+        let to = recipient(&st, &keys);
+        let account = st.test_account().unwrap().id();
+        st.wallet_mut().db_mut().propose_ironwood_payment(
             account,
             &tip,
             &to,
@@ -225,7 +223,16 @@ fn send_max_keeps_two_notes_when_one_would_pay_dust() {
             ConfirmationsPolicy::MIN,
             &FeeRule::standard(),
         )
-        .unwrap();
+    };
+    assert!(matches!(
+        quote_for(1),
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::Payment(
+                zcash_client_backend::pq_transparent::payment::PaymentError::Dust
+            )
+        ))
+    ));
+    let (_, quote) = quote_for(2).unwrap();
     assert_eq!(
         quote.recipient_value.into_u64() + quote.fee.into_u64(),
         2 * value
