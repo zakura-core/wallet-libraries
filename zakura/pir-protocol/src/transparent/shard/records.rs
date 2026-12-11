@@ -252,6 +252,7 @@ mod tests {
             output_index: nonce as u32,
             value: 1_000,
             coinbase: false,
+            pq: false,
         })
     }
 

@@ -882,6 +882,7 @@ fn test_event_pair(height: u32, nonce: u32) -> [TransparentEvent; 2] {
             output_index: u32::MAX,
             value: u64::MAX,
             coinbase: true,
+            pq: false,
         }),
         TransparentEvent::Spend(zakura_pir_protocol::transparent::events::SpendEvent {
             metadata: None,
@@ -891,6 +892,7 @@ fn test_event_pair(height: u32, nonce: u32) -> [TransparentEvent; 2] {
             input_index: u32::MAX,
             spent_txid: Txid(txid),
             spent_output_index: u32::MAX,
+            pq: false,
         }),
     ]
 }
@@ -991,6 +993,7 @@ mod tests {
                 output_index: 0,
                 value: 1,
                 coinbase: false,
+                pq: false,
             }),
         )
     }

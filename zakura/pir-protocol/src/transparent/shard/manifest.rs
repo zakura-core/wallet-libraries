@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 ///
 /// An opaque string, refused rather than guessed at: a shard whose entry or
 /// page encoding changed would decode to plausible nonsense instead of failing.
-pub const SCHEMA: &str = "transparent-shard-v12";
+pub const SCHEMA: &str = "transparent-shard-v13";
 pub fn supported_schema(schema: &str) -> bool {
     schema == SCHEMA
 }

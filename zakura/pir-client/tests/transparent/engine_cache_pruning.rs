@@ -47,6 +47,7 @@ fn receive(height: u64, tag: u8) -> TransparentEvent {
         output_index: 0,
         value: 50_000,
         coinbase: false,
+        pq: false,
     })
 }
 

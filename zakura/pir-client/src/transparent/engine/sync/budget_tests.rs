@@ -30,7 +30,9 @@ fn small_fixture() -> &'static Fixture {
                     (1..=2)
                         .map(|tag| {
                             (
-                                ScriptBytes::new(script(tag)),
+                                zakura_pir_protocol::transparent::filter::LookupKey::legacy(
+                                    script(tag),
+                                ),
                                 receive(height as u32, height as u32 * 10 + tag),
                             )
                         })

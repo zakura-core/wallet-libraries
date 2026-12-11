@@ -587,6 +587,7 @@ mod tests {
                 output_index: index,
                 value,
                 coinbase: false,
+                pq: false,
             }),
         )
     }
@@ -608,6 +609,7 @@ mod tests {
                 input_index: u32::from(spent) * 256 + spent_index,
                 spent_txid: txid(spent),
                 spent_output_index: spent_index,
+                pq: false,
             }),
         )
     }
@@ -799,6 +801,7 @@ mod tests {
                 output_index: 0,
                 value: 4_000,
                 coinbase: false,
+                pq: false,
             }),
         ));
         let ledger = replay(events);
@@ -882,6 +885,7 @@ mod tests {
                 output_index: 0,
                 value: 6_250,
                 coinbase: true,
+                pq: false,
             }),
         )];
         let mut ledger = Ledger::new();

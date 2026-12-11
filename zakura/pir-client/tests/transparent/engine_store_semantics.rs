@@ -609,6 +609,7 @@ fn invalid_saved_events_leave_every_table_unchanged_and_allow_a_valid_retry() {
                     output_index: 0,
                     value: 0,
                     coinbase: false,
+                    pq: false,
                 })
             }
         }
