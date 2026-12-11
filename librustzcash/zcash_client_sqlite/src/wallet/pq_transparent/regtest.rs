@@ -917,7 +917,10 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     else {
         panic!("the recovery window is already provisioned");
     };
-    assert_eq!(balance.total().into_u64(), 3_847_000);
+    assert_eq!(
+        balance.total().into_u64(),
+        4_000_000 - 100_000 - 50 * marginal
+    );
     let disconnected: u32 = restored
         .conn
         .query_row(
