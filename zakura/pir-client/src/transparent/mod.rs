@@ -27,6 +27,8 @@ mod http;
 mod pass;
 #[cfg(feature = "sqlite")]
 mod plan;
+#[cfg(feature = "sqlite")]
+mod pq;
 #[cfg(feature = "recovery")]
 mod progress;
 #[cfg(all(test, feature = "recovery"))]
@@ -70,6 +72,11 @@ pub use http::{
 pub use pass::{PassError, PassReport};
 #[cfg(feature = "sqlite")]
 pub use plan::{HoldCause, PassLimits, PassPlan, Step, StopCause};
+#[cfg(feature = "sqlite")]
+pub use pq::{
+    PqPirIncompleteReason, PqPirRecoveryLimits, PqPirSyncOutcome, PqPirWaitReason,
+    sync_pq_transparent_account_private,
+};
 #[cfg(feature = "recovery")]
 pub use progress::{FailedEntries, Outcome, Progress, Retry};
 #[cfg(feature = "recovery")]

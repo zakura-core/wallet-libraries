@@ -48,6 +48,7 @@ fn receive(height: u32, nonce: u32) -> TransparentEvent {
         output_index: nonce,
         value: 1_000,
         coinbase: false,
+        pq: false,
     })
 }
 
@@ -63,6 +64,7 @@ fn spend(height: u32, nonce: u32) -> TransparentEvent {
         input_index: nonce,
         spent_txid: Txid([7; 32]),
         spent_output_index: nonce,
+        pq: false,
     })
 }
 
@@ -94,7 +96,10 @@ fn chain(first: u64, count: u64) -> Vec<Block> {
                 } else {
                     receive(at, nonce)
                 };
-                events.push((ScriptBytes::new(script(tag)), event));
+                events.push((
+                    zakura_pir_protocol::transparent::filter::LookupKey::legacy(script(tag)),
+                    event,
+                ));
             }
             (height, events)
         })
@@ -111,7 +116,10 @@ fn blocks() -> Vec<Block> {
         let height = last + offset;
         blocks.push((
             height,
-            vec![(ScriptBytes::new(script(0)), receive(height as u32, nonce))],
+            vec![(
+                zakura_pir_protocol::transparent::filter::LookupKey::legacy(script(0)),
+                receive(height as u32, nonce),
+            )],
         ));
     }
     blocks
@@ -321,7 +329,7 @@ fn history(blocks: &[Block], directory: &Directory, script: &[u8]) -> Vec<Transp
         .iter()
         .filter(|(height, _)| range.contains(height))
         .flat_map(|(_, events)| events.iter())
-        .filter(|(owner, _)| owner.as_slice() == script)
+        .filter(|(owner, _)| owner.raw_bytes() == script)
         .map(|(_, event)| *event)
         .collect();
     events.sort_by_key(TransparentEvent::sort_key);
@@ -793,8 +801,18 @@ fn a_corrupt_fragment_fails_only_its_walk() {
     let blocks = vec![(
         1_000,
         (0..200)
-            .map(|nonce| (ScriptBytes::new(script(0)), receive(1_000, nonce)))
-            .chain((200..230).map(|nonce| (ScriptBytes::new(script(1)), receive(1_000, nonce))))
+            .map(|nonce| {
+                (
+                    zakura_pir_protocol::transparent::filter::LookupKey::legacy(script(0)),
+                    receive(1_000, nonce),
+                )
+            })
+            .chain((200..230).map(|nonce| {
+                (
+                    zakura_pir_protocol::transparent::filter::LookupKey::legacy(script(1)),
+                    receive(1_000, nonce),
+                )
+            }))
             .collect(),
     )];
     let directories = build(&blocks);
@@ -1008,7 +1026,12 @@ fn a_bad_link_on_the_only_run_in_page_shard_zero_owes_no_query() {
     let blocks = vec![(
         1_000,
         (0..8)
-            .map(|nonce| (ScriptBytes::new(script(1)), receive(1_000, nonce)))
+            .map(|nonce| {
+                (
+                    zakura_pir_protocol::transparent::filter::LookupKey::legacy(script(1)),
+                    receive(1_000, nonce),
+                )
+            })
             .collect(),
     )];
     let directories = build(&blocks);
@@ -1453,9 +1476,16 @@ fn a_corrupt_directory_reply_fails_only_its_entry() {
             })
             .collect()
     };
-    let found = entry_in(&entry, &manifest, built.geometry, &wanted, &replies(None))
-        .unwrap()
-        .expect("the entry");
+    let found = entry_in(
+        &entry,
+        &manifest,
+        built.geometry,
+        &wanted,
+        false,
+        &replies(None),
+    )
+    .unwrap()
+    .expect("the entry");
     assert_eq!(
         found.head(),
         directory_entry(directory, &script).unwrap().head()
@@ -1467,6 +1497,7 @@ fn a_corrupt_directory_reply_fails_only_its_entry() {
                 &manifest,
                 built.geometry,
                 &wanted,
+                false,
                 &replies(Some(corrupt))
             ),
             Err(SyncError::Content(_))
@@ -1606,8 +1637,18 @@ fn a_partial_round_finishes_a_later_run_without_requests() {
     let blocks = vec![(
         1_000,
         (0..200)
-            .map(|nonce| (ScriptBytes::new(script(0)), receive(1_000, nonce)))
-            .chain((200..230).map(|nonce| (ScriptBytes::new(script(1)), receive(1_000, nonce))))
+            .map(|nonce| {
+                (
+                    zakura_pir_protocol::transparent::filter::LookupKey::legacy(script(0)),
+                    receive(1_000, nonce),
+                )
+            })
+            .chain((200..230).map(|nonce| {
+                (
+                    zakura_pir_protocol::transparent::filter::LookupKey::legacy(script(1)),
+                    receive(1_000, nonce),
+                )
+            }))
             .collect(),
     )];
     let directories = build(&blocks);
@@ -2582,7 +2623,12 @@ fn check_bounded_dummy_replay<S: WalletStore>(
     let blocks = vec![(
         1_000,
         (0..200)
-            .map(|nonce| (ScriptBytes::new(script(0)), receive(1_000, nonce)))
+            .map(|nonce| {
+                (
+                    zakura_pir_protocol::transparent::filter::LookupKey::legacy(script(0)),
+                    receive(1_000, nonce),
+                )
+            })
             .collect(),
     )];
     let directories = build(&blocks);

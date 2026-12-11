@@ -25,6 +25,7 @@ fn a_publication_change_resets_the_store_and_keeps_the_catalog() {
             output_index: 0,
             value: 100,
             coinbase: false,
+            pq: false,
         });
     let spend = TransparentEvent::Spend(zakura_pir_protocol::transparent::events::SpendEvent {
         metadata: None,
@@ -34,6 +35,7 @@ fn a_publication_change_resets_the_store_and_keeps_the_catalog() {
         input_index: 0,
         spent_txid: zakura_pir_protocol::transparent::events::Txid([1; 32]),
         spent_output_index: 0,
+        pq: false,
     });
     let end = (sealed.end_height, sealed.terminal_block_hash.as_str());
     let mut events = covered(

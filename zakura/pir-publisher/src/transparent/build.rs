@@ -38,7 +38,7 @@ use zakura_pir_protocol::transparent::shard::choice::bucket_salts;
 
 use crate::transparent::events::TransparentEvent;
 use crate::transparent::filter::{
-    BlockHash, FilterBytes, FilterError, ScriptBytes, ShardKey, build_range_filter_for,
+    BlockHash, FilterBytes, FilterError, LookupKey, ShardKey, build_range_filter_keys_for,
 };
 use crate::transparent::layout::{
     Geometry, INLINE_EVENTS, MAX_PAGE_CHILDREN, PackedDemand, segments_for,
@@ -51,7 +51,7 @@ use crate::transparent::records::{
 use crate::transparent::seal::{
     Closed, DecoupledPolicy, DisplacementSealer, SealError, SealedDirectory,
 };
-use crate::transparent::tag::{resolve_page_tag_salt, resolve_tag_salt, script_tag};
+use crate::transparent::tag::{resolve_page_tag_salt, resolve_tag_salt, table_key_tag};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
@@ -90,7 +90,7 @@ pub enum BuildError {
 }
 
 /// One block's events, as the journal yields them.
-pub type Block = (u64, Vec<(ScriptBytes, TransparentEvent)>);
+pub type Block = (u64, Vec<(LookupKey, TransparentEvent)>);
 
 /// One page shard's published table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -388,6 +388,19 @@ impl DirectoryBuilder {
                 event.height()
             )));
         }
+        if events.iter().any(|(key, _)| !key.is_filter_element()) {
+            return Err(BuildError::Invalid(
+                "block contains a non-filter lookup key".into(),
+            ));
+        }
+        if events
+            .iter()
+            .any(|(key, event)| key.is_pq() != event.is_pq())
+        {
+            return Err(BuildError::Invalid(
+                "event kind disagrees with lookup key kind".into(),
+            ));
+        }
         self.start_height.get_or_insert(*height);
         self.last_height = Some(*height);
         self.pending.push_back(block);
@@ -398,15 +411,16 @@ impl DirectoryBuilder {
     /// joins its script's run in the open page shard.
     fn absorb(&mut self, (_, events): Block, runs: &mut BTreeMap<Vec<u8>, Vec<TransparentEvent>>) {
         let mut by_script: BTreeMap<Vec<u8>, Vec<TransparentEvent>> = BTreeMap::new();
-        for (script, event) in events {
+        for (key, event) in events {
             self.events += 1;
             let txid = event.txid().0;
             self.txids
                 .insert(u64::from_le_bytes(txid[..8].try_into().expect("8 bytes")));
-            by_script
-                .entry(script.as_slice().to_vec())
-                .or_default()
-                .push(event);
+            let table_key = key
+                .to_table_key()
+                .expect("push_block validated filter element")
+                .into_owned();
+            by_script.entry(table_key).or_default().push(event);
         }
         for (script, mut events) in by_script {
             if script.len() > MAX_SCRIPT_BYTES {
@@ -474,12 +488,12 @@ impl DirectoryBuilder {
             end_height,
             &terminal,
             &scripts,
-            script_tag,
+            table_key_tag,
         )
         .map_err(BuildError::Invalid)?;
         let laid = lay_out_runs(
             &runs,
-            |script| script_tag(&salt, script),
+            |script| table_key_tag(&salt, script),
             |script| {
                 self.scripts
                     .get(script)
@@ -567,13 +581,16 @@ impl DirectoryBuilder {
         // tables cannot index. Excluding them would tell a wallet holding one
         // that its script had no activity, which is worse than telling it the
         // script is outside coverage.
-        let filter_elements: Vec<ScriptBytes> = self
+        let filter_elements: Vec<LookupKey> = self
             .scripts
             .keys()
             .chain(self.excluded.iter())
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .map(|script| ScriptBytes::new(script.clone()))
+            .map(|table_key| {
+                LookupKey::from_table_key(table_key)
+                    .expect("absorbed keys are canonical table keys")
+            })
             .collect();
         let key = ShardKey::derive(
             &self.profile,
@@ -586,18 +603,18 @@ impl DirectoryBuilder {
         let range = crate::transparent::filter::range_profile(&self.profile).ok_or_else(|| {
             BuildError::Invalid(format!("unknown range profile {:?}", self.profile))
         })?;
-        let filter = build_range_filter_for(range, key, &filter_elements)?;
+        let filter = build_range_filter_keys_for(range, key, &filter_elements)?;
 
         let indexed: Vec<&[u8]> = self.scripts.keys().map(Vec::as_slice).collect();
         let (tag_salt_counter, salt) =
-            resolve_tag_salt(self.shard_id, &terminal, &indexed, script_tag)
+            resolve_tag_salt(self.shard_id, &terminal, &indexed, table_key_tag)
                 .map_err(BuildError::Invalid)?;
         let mut entries: Vec<DirectoryEntry> = self
             .scripts
             .iter()
             .map(|(script, state)| DirectoryEntry {
                 script: script.clone(),
-                tag: script_tag(&salt, script),
+                tag: table_key_tag(&salt, script),
                 event_count: state.events,
                 inline: state.inline.clone(),
                 head_child: state.head.map_or(0, |(child, _)| child),
@@ -1210,12 +1227,12 @@ mod tests {
         BlockHash::from_internal_bytes(bytes)
     }
 
-    fn script(tag: u32) -> ScriptBytes {
+    fn script(tag: u32) -> LookupKey {
         let mut bytes = vec![0x76, 0xa9, 0x14];
         bytes.extend_from_slice(&tag.to_le_bytes());
         bytes.extend_from_slice(&[0u8; 16]);
         bytes.extend_from_slice(&[0x88, 0xac]);
-        ScriptBytes::new(bytes)
+        LookupKey::legacy(bytes)
     }
 
     fn event(height: u32, nonce: u32) -> TransparentEvent {
@@ -1230,6 +1247,7 @@ mod tests {
             output_index: nonce,
             value: 1_000,
             coinbase: false,
+            pq: false,
         })
     }
 
@@ -1245,6 +1263,7 @@ mod tests {
             input_index: nonce,
             spent_txid: Txid([7; 32]),
             spent_output_index: nonce,
+            pq: false,
         })
     }
 
@@ -1352,7 +1371,7 @@ mod tests {
             &hash_at(0, directory.end_height),
             directory.tag_salt_counter,
         );
-        let wanted = script_tag(&salt, script);
+        let wanted = table_key_tag(&salt, script);
         let rows = geometry.directory_rows * u64::from(directory.directory_segments());
         let mut found = None;
         for row in candidate_rows(directory.shard_id, script, rows) {
@@ -1380,7 +1399,7 @@ mod tests {
                 &page.terminal_block_hash,
                 page.tag_salt_counter,
             );
-            let tag = script_tag(&page_salt, script);
+            let tag = table_key_tag(&page_salt, script);
             let mut run = Vec::new();
             let mut count = None;
             let mut link = RunLink::default();
@@ -1430,7 +1449,7 @@ mod tests {
         let mut all: BTreeMap<Vec<u8>, Vec<TransparentEvent>> = BTreeMap::new();
         for (_, events) in blocks {
             for (script, event) in events {
-                all.entry(script.as_slice().to_vec())
+                all.entry(script.to_table_key().unwrap().into_owned())
                     .or_default()
                     .push(*event);
             }
@@ -1486,7 +1505,7 @@ mod tests {
             vec![(1000, 1299), (1300, 1649), (1650, 1999)]
         );
         let children: Vec<&BuiltChild> = built.children.iter().collect();
-        let history = walk(directory, &children, watched.as_slice()).unwrap();
+        let history = walk(directory, &children, watched.raw_bytes()).unwrap();
         assert_eq!(history.len(), 6);
         assert_eq!(
             history
@@ -1710,21 +1729,20 @@ mod tests {
         let validated =
             validate_filter(directory.filter.as_slice(), FilterLimits::default()).unwrap();
         let span = chain(5, 0, 80);
-        let scripts: Vec<ScriptBytes> =
+        let keys: Vec<LookupKey> =
             histories(&span[directory.start_height as usize..=directory.end_height as usize])
                 .into_keys()
-                .map(ScriptBytes::new)
+                .map(|bytes| LookupKey::from_table_key(&bytes).unwrap())
                 .collect();
-        let matched =
-            crate::transparent::filter::match_range_scripts(&validated, key, &scripts).unwrap();
-        assert_eq!(matched.len(), scripts.len());
+        let matched = crate::transparent::filter::match_range_keys(&validated, key, &keys).unwrap();
+        assert_eq!(matched.len(), keys.len());
     }
 
     /// A script too long for a directory entry is filtered but never indexed,
     /// so it has no entry and no runs, and is counted as excluded.
     #[test]
     fn an_unindexable_script_is_filtered_but_counted_as_excluded() {
-        let long = ScriptBytes::new(vec![0x6a; MAX_SCRIPT_BYTES + 1]);
+        let long = LookupKey::legacy(vec![0x51; MAX_SCRIPT_BYTES + 1]);
         let blocks: Vec<Block> = (0..4)
             .map(|h| (h, vec![(long.clone(), event(h as u32, h as u32))]))
             .collect();
@@ -1787,7 +1805,7 @@ mod tests {
     /// Scripts for a placement test, distinct and of the supported width.
     fn placement_set(count: u32) -> Vec<Vec<u8>> {
         (0..count)
-            .map(|tag| script(tag).as_slice().to_vec())
+            .map(|tag| script(tag).raw_bytes().to_vec())
             .collect()
     }
 
@@ -1926,8 +1944,8 @@ mod tests {
     #[test]
     fn the_same_script_lands_in_unrelated_rows_in_different_shards() {
         let wanted = script(1);
-        let a = candidate_rows(0, wanted.as_slice(), DIRECTORY_ROWS as u64);
-        let b = candidate_rows(1, wanted.as_slice(), DIRECTORY_ROWS as u64);
+        let a = candidate_rows(0, wanted.raw_bytes(), DIRECTORY_ROWS as u64);
+        let b = candidate_rows(1, wanted.raw_bytes(), DIRECTORY_ROWS as u64);
         assert_ne!(a, b);
     }
 
@@ -1941,7 +1959,7 @@ mod tests {
             if bytes + size > rows as usize * 4092 * 6 / 7 {
                 break;
             }
-            entries.push((script(i).as_slice().to_vec(), size));
+            entries.push((script(i).raw_bytes().to_vec(), size));
             bytes += size;
         }
         let ordered = placement_order(entries.iter().map(|(s, n)| (s.as_slice(), *n)));
@@ -2077,7 +2095,7 @@ mod tests {
             if bytes + size > 256 * 4_092 * 6 / 7 {
                 break;
             }
-            mixed.push((script(i).as_slice().to_vec(), size));
+            mixed.push((script(i).raw_bytes().to_vec(), size));
             bytes += size;
         }
         let ordered = placement_order(mixed.iter().map(|(s, n)| (s.as_slice(), *n)));
@@ -2114,5 +2132,96 @@ mod tests {
             place_scripts(shard_id, &refs, &vec![1; refs.len()], rows, slots).expect("places");
         assert_eq!(placed.segments, 1, "relocation keeps one segment");
         assert_eq!(assignment, [3, 6, 5, 2, 1, 6, 4, 3, 5, 7, 7, 5, 3, 2, 0, 2]);
+    }
+
+    #[test]
+    fn pq_keys_and_identical_34_byte_legacy_scripts_coexist_without_collision() {
+        let pq_key = LookupKey::pq(0x00, 0x01, [0xde; 32]);
+        let crafted_legacy = LookupKey::legacy(pq_key.raw_bytes().to_vec());
+        assert_eq!(pq_key.raw_bytes(), crafted_legacy.raw_bytes());
+
+        let pq_receive = TransparentEvent::Receive(ReceiveEvent {
+            metadata: None,
+            height: 10,
+            txid: Txid([0x11; 32]),
+            transaction_index: 1,
+            output_index: 0,
+            value: 5_000,
+            coinbase: false,
+            pq: true,
+        });
+        let pq_spend = TransparentEvent::Spend(SpendEvent {
+            metadata: None,
+            height: 11,
+            spending_txid: Txid([0x22; 32]),
+            transaction_index: 1,
+            input_index: 0,
+            spent_txid: Txid([0x11; 32]),
+            spent_output_index: 0,
+            pq: true,
+        });
+        let legacy_receive = TransparentEvent::Receive(ReceiveEvent {
+            metadata: None,
+            height: 10,
+            txid: Txid([0x33; 32]),
+            transaction_index: 2,
+            output_index: 0,
+            value: 9_000,
+            coinbase: false,
+            pq: false,
+        });
+        let blocks: Vec<Block> = vec![
+            (
+                10,
+                vec![
+                    (pq_key.clone(), pq_receive),
+                    (crafted_legacy.clone(), legacy_receive),
+                ],
+            ),
+            (11, vec![(pq_key.clone(), pq_spend)]),
+        ];
+        let (directory, children) = build_directory_shard(
+            0,
+            &DECOUPLED_2K_8K,
+            genesis(),
+            RANGE_PROFILE,
+            blocks,
+            &[11],
+            &|h| hash_at(0, h),
+            true,
+        )
+        .expect("shard with both PQ key and identical 34-byte legacy script builds");
+
+        assert_eq!(directory.scripts, 2);
+        assert_eq!(directory.excluded_scripts, 0);
+        let child_refs: Vec<&BuiltChild> = children.iter().collect();
+        let pq_history = walk(
+            &directory,
+            &child_refs,
+            pq_key.to_table_key().unwrap().as_ref(),
+        )
+        .expect("PQ key resolves");
+        let legacy_history = walk(
+            &directory,
+            &child_refs,
+            crafted_legacy.to_table_key().unwrap().as_ref(),
+        )
+        .expect("legacy key resolves");
+        assert_eq!(pq_history, vec![pq_receive, pq_spend]);
+        assert_eq!(legacy_history, vec![legacy_receive]);
+
+        // Cross-kind mismatch must be refused before absorbing.
+        let mut builder =
+            DirectoryBuilder::new(0, &DECOUPLED_2K_8K, genesis(), RANGE_PROFILE).unwrap();
+        assert!(
+            builder
+                .push_block((10, vec![(pq_key, legacy_receive)]))
+                .is_err()
+        );
+        assert!(
+            builder
+                .push_block((10, vec![(crafted_legacy, pq_receive)]))
+                .is_err()
+        );
     }
 }

@@ -2,7 +2,7 @@
 //! schema v11; schema v12's records and page rows still encode with it.
 //! References are local to one entry: its first event is always self contained.
 
-use crate::transparent::events::{EVENT_BYTES, TransactionMetadata, TransparentEvent};
+use crate::transparent::events::{EVENT_BYTES, FLAG_PQ, TransactionMetadata, TransparentEvent};
 use crate::transparent::shard::records::RecordError;
 
 pub const RECEIVE_BYTES: usize = 51;
@@ -13,7 +13,7 @@ const LOCAL_OUTPOINT: u8 = 4;
 fn local(event: &TransparentEvent, previous: Option<&TransparentEvent>) -> bool {
     matches!((previous, event),
         (Some(TransparentEvent::Receive(r)), TransparentEvent::Spend(s))
-        if (r.txid, r.output_index) == (s.spent_txid, s.spent_output_index))
+        if (r.txid, r.output_index) == (s.spent_txid, s.spent_output_index) && r.pq == s.pq)
 }
 
 pub fn event_len(event: &TransparentEvent, previous: Option<&TransparentEvent>) -> usize {
@@ -38,7 +38,7 @@ pub fn encode(events: &[TransparentEvent], out: &mut Vec<u8>) -> Result<(), Reco
         event.validate_metadata()?;
         // Avoid the journal encoder's debug assertion on its forbidden sentinel.
         if matches!(event, TransparentEvent::Receive(r) if r.height == 0 && r.transaction_index == 0
-            && r.value == 0 && r.txid.0 == [0; 32] && r.output_index == 0 && !r.coinbase)
+            && r.value == 0 && r.txid.0 == [0; 32] && r.output_index == 0 && !r.coinbase && !r.pq)
         {
             return Err(crate::transparent::events::EventError::Empty.into());
         }
@@ -76,7 +76,7 @@ pub fn decode(bytes: &[u8], count: usize) -> Result<(Vec<TransparentEvent>, usiz
         let flags = *bytes
             .get(at)
             .ok_or_else(|| RecordError::Malformed("truncated compact event".into()))?;
-        if flags & !63 != 0 || flags & 1 == 0 && flags & LOCAL_OUTPOINT != 0 || flags & 3 == 3 {
+        if flags & !127 != 0 || flags & 1 == 0 && flags & LOCAL_OUTPOINT != 0 || flags & 3 == 3 {
             return Err(crate::transparent::events::EventError::Flags(flags).into());
         }
         let len = if flags & 1 == 0 {
@@ -92,9 +92,9 @@ pub fn decode(bytes: &[u8], count: usize) -> Result<(Vec<TransparentEvent>, usiz
         let mut raw = [0; EVENT_BYTES];
         if flags & 1 == 0 {
             raw[..RECEIVE_BYTES].copy_from_slice(body);
-            raw[0] &= 3;
+            raw[0] &= 3 | FLAG_PQ;
         } else {
-            raw[0] = 1;
+            raw[0] = 1 | (flags & FLAG_PQ);
             raw[1..7].copy_from_slice(&body[1..7]);
             raw[15..51].copy_from_slice(&body[7..43]);
             if flags & LOCAL_OUTPOINT != 0 {
@@ -103,6 +103,11 @@ pub fn decode(bytes: &[u8], count: usize) -> Result<(Vec<TransparentEvent>, usiz
                         "local outpoint without preceding receive".into(),
                     ));
                 };
+                if r.pq != (flags & FLAG_PQ != 0) {
+                    return Err(RecordError::Malformed(
+                        "local outpoint event kind mismatches preceding receive".into(),
+                    ));
+                }
                 raw[51..83].copy_from_slice(&r.txid.0);
                 raw[83..].copy_from_slice(&r.output_index.to_le_bytes());
             } else {
@@ -180,6 +185,7 @@ pub(crate) mod tests {
                 output_index: u32::MAX,
                 value: u64::MAX,
                 coinbase: true,
+                pq: false,
             }),
             TransparentEvent::Spend(SpendEvent {
                 metadata: None,
@@ -189,6 +195,7 @@ pub(crate) mod tests {
                 input_index: u32::MAX,
                 spent_txid: Txid(txid),
                 spent_output_index: u32::MAX,
+                pq: false,
             }),
         ]
     }
@@ -242,5 +249,40 @@ pub(crate) mod tests {
         encode(&pair[1..], &mut after_spend).unwrap();
         after_spend.extend_from_slice(&encoded[51..]);
         assert!(decode(&after_spend, 2).is_err());
+    }
+
+    #[test]
+    fn pq_compact_pair_uses_local_outpoint_and_refuses_cross_kind_reference() {
+        let [receive, spend] = pair(200, 9);
+        let pq_receive = match receive {
+            TransparentEvent::Receive(mut r) => {
+                r.pq = true;
+                TransparentEvent::Receive(r)
+            }
+            _ => unreachable!(),
+        };
+        let pq_spend = match spend {
+            TransparentEvent::Spend(mut s) => {
+                s.pq = true;
+                TransparentEvent::Spend(s)
+            }
+            _ => unreachable!(),
+        };
+        let mut bytes = Vec::new();
+        encode(&[pq_receive, pq_spend], &mut bytes).unwrap();
+        assert_eq!(bytes.len(), RECEIVE_BYTES + LOCAL_SPEND_BYTES);
+        assert_eq!(bytes[0] & FLAG_PQ, FLAG_PQ);
+        assert_eq!(bytes[RECEIVE_BYTES] & FLAG_PQ, FLAG_PQ);
+        assert_eq!(bytes[RECEIVE_BYTES] & LOCAL_OUTPOINT, LOCAL_OUTPOINT);
+        assert_eq!(
+            decode(&bytes, 2).unwrap(),
+            (vec![pq_receive, pq_spend], bytes.len())
+        );
+
+        // Flipping FLAG_PQ on the local spend must be rejected instead of
+        // binding a legacy spend to a PQ receive.
+        let mut cross_kind = bytes.clone();
+        cross_kind[RECEIVE_BYTES] &= !FLAG_PQ;
+        assert!(decode(&cross_kind, 2).is_err());
     }
 }

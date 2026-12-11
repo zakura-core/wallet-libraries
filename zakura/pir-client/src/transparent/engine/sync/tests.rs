@@ -1119,6 +1119,7 @@ fn compact_boundaries_reject_underfilled_reordered_and_cross_row_reference_short
         output_index: 3,
         value: 9,
         coinbase: false,
+        pq: false,
     });
     let spend = TransparentEvent::Spend(SpendEvent {
         metadata: None,
@@ -1128,6 +1129,7 @@ fn compact_boundaries_reject_underfilled_reordered_and_cross_row_reference_short
         input_index: 0,
         spent_txid: Txid([7; 32]),
         spent_output_index: 3,
+        pq: false,
     });
     let mut boundary = crate::transparent::engine::store::PageBoundary {
         event_bytes: 4000,

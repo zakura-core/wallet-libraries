@@ -6,7 +6,7 @@
 
 use crate::transparent::filter::error::FilterError;
 use crate::transparent::filter::hash::{BlockHash, FilterKeys, ShardKey};
-use crate::transparent::filter::script::ScriptBytes;
+use crate::transparent::filter::script::{LookupKey, ScriptBytes};
 use crate::transparent::filter::validate::ValidatedFilter;
 
 /// Returns the indices of **every** wallet script that matches the filter.
@@ -38,6 +38,43 @@ pub fn match_range_scripts(
     wallet_scripts: &[ScriptBytes],
 ) -> Result<Vec<usize>, FilterError> {
     match_keyed(filter, shard_key.filter_keys(), wallet_scripts)
+}
+
+/// [`match_range_scripts`] over typed [`LookupKey`] values (legacy scripts and
+/// domain-separated post-quantum keys).
+pub fn match_range_keys(
+    filter: &ValidatedFilter,
+    shard_key: ShardKey,
+    wallet_keys: &[LookupKey],
+) -> Result<Vec<usize>, FilterError> {
+    match_mapped(
+        filter,
+        &map_wallet_keys_keyed(filter, shard_key.filter_keys(), wallet_keys),
+    )
+}
+
+/// Maps typed wallet [`LookupKey`] values into `filter`'s range using each key's
+/// domain-separated table/filter bytes.
+pub fn map_wallet_keys_keyed(
+    filter: &ValidatedFilter,
+    keys: FilterKeys,
+    wallet_keys: &[LookupKey],
+) -> Vec<(u64, usize)> {
+    let FilterKeys { k0, k1 } = keys;
+    let range = filter.range();
+    let mut mapped: Vec<(u64, usize)> = wallet_keys
+        .iter()
+        .enumerate()
+        .filter_map(|(index, key)| {
+            let bytes = key.to_table_key()?;
+            Some((
+                zakura_filters::hash_to_range(k0, k1, range, bytes.as_ref()),
+                index,
+            ))
+        })
+        .collect();
+    mapped.sort_unstable();
+    mapped
 }
 
 /// Matching under keys the caller has already derived.

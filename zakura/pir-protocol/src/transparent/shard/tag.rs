@@ -6,6 +6,9 @@
 //! what a row stores and what a wallet compares.
 
 use crate::transparent::filter::BlockHash;
+use crate::transparent::filter::script::{
+    LookupKey, OP_RETURN, PQ_LOOKUP_KEY_BYTES, PQ_TABLE_KEY_BYTES,
+};
 
 /// Domain for the per-revision salt. The trailing NUL keeps this input from
 /// being a prefix of another SHA-256 use.
@@ -14,8 +17,15 @@ pub const TAG_SALT_DOMAIN: &[u8] = b"transparent-shard-tag-salt-v1\0";
 /// Domain for a page shard's salt.
 pub const PAGE_TAG_SALT_DOMAIN: &[u8] = b"transparent-shard-page-tag-salt-v1\0";
 
-/// Domain for the script tag itself.
+/// Domain for the legacy script tag itself.
 pub const SCRIPT_TAG_DOMAIN: &[u8] = b"transparent-shard-script-tag-v2\0";
+
+/// Domain for the post-quantum lookup key tag itself.
+///
+/// Separate from [`SCRIPT_TAG_DOMAIN`] so no legacy locking script — even one
+/// whose raw 34 bytes match `format || scheme || commitment` — can collide with
+/// a PQ lookup key's tag.
+pub const PQ_KEY_TAG_DOMAIN: &[u8] = b"transparent-shard-pq-key-tag-v1\0";
 
 /// Bytes stored in place of a raw script.
 pub const SCRIPT_TAG_BYTES: usize = crate::directory::tag::TAG_BYTES;
@@ -65,10 +75,34 @@ pub fn page_tag_salt(
     crate::directory::tag::salt(PAGE_TAG_SALT_DOMAIN, &parts)
 }
 
-/// The 14-byte tag of one raw script under `salt`, after its `u16` length.
+/// The 14-byte tag of one raw legacy script under `salt`, after its `u16` length.
 pub fn script_tag(salt: &[u8; 32], script: &[u8]) -> [u8; SCRIPT_TAG_BYTES] {
     let length = u16::try_from(script.len()).expect("a tagged script is at most MAX_SCRIPT_BYTES");
     crate::directory::tag::tag(SCRIPT_TAG_DOMAIN, salt, &[&length.to_le_bytes(), script])
+}
+
+/// The 14-byte tag of one 34-byte post-quantum lookup key (`format || scheme || commitment`)
+/// under `salt`, in its own [`PQ_KEY_TAG_DOMAIN`].
+pub fn pq_key_tag(salt: &[u8; 32], key: &[u8; PQ_LOOKUP_KEY_BYTES]) -> [u8; SCRIPT_TAG_BYTES] {
+    crate::directory::tag::tag(PQ_KEY_TAG_DOMAIN, salt, &[key])
+}
+
+/// The 14-byte tag of a typed [`LookupKey`] under `salt`.
+pub fn lookup_key_tag(salt: &[u8; 32], key: &LookupKey) -> [u8; SCRIPT_TAG_BYTES] {
+    match key {
+        LookupKey::Legacy(script) => script_tag(salt, script.as_slice()),
+        LookupKey::Pq(pq) => pq_key_tag(salt, pq.as_bytes()),
+    }
+}
+
+/// The 14-byte tag of a canonical table key (`script` for legacy, `OP_RETURN || key34` for PQ).
+pub fn table_key_tag(salt: &[u8; 32], table_key: &[u8]) -> [u8; SCRIPT_TAG_BYTES] {
+    if table_key.len() == PQ_TABLE_KEY_BYTES && table_key[0] == OP_RETURN {
+        let pq: &[u8; PQ_LOOKUP_KEY_BYTES] = table_key[1..].try_into().expect("34 bytes");
+        pq_key_tag(salt, pq)
+    } else {
+        script_tag(salt, table_key)
+    }
 }
 
 /// The counter whose tags are unique, and the salt at that counter.
@@ -246,5 +280,21 @@ mod tests {
             resolve_page_tag_salt(3, 2, 700, &hash, &scripts, collide_below(last + 1, page)),
             exhausted
         );
+    }
+
+    #[test]
+    fn pq_key_tag_is_domain_separated_from_identical_legacy_script_bytes() {
+        let salt = tag_salt(1, &terminal(9), 0);
+        let pq = LookupKey::pq(0x00, 0x01, [0x42; 32]);
+        let legacy_same_bytes = LookupKey::legacy(pq.raw_bytes().to_vec());
+
+        let pq_tag = lookup_key_tag(&salt, &pq);
+        let legacy_tag = lookup_key_tag(&salt, &legacy_same_bytes);
+        assert_ne!(pq_tag, legacy_tag);
+
+        let pq_table = pq.to_table_key().unwrap();
+        let legacy_table = legacy_same_bytes.to_table_key().unwrap();
+        assert_eq!(table_key_tag(&salt, &pq_table), pq_tag);
+        assert_eq!(table_key_tag(&salt, &legacy_table), legacy_tag);
     }
 }

@@ -28,7 +28,7 @@ use super::{Limit, SealError, SealPolicy, SealReason};
 use crate::transparent::build::Placement;
 use crate::transparent::compact;
 use crate::transparent::events::TransparentEvent;
-use crate::transparent::filter::ScriptBytes;
+use crate::transparent::filter::LookupKey;
 pub use crate::transparent::layout::MAX_PAGE_CHILDREN;
 use crate::transparent::layout::{Geometry, PAGE_ENTRY_HEADER_BYTES, PackedDemand};
 use crate::transparent::packing::{HistoryLayout, ROW_PAYLOAD};
@@ -279,17 +279,23 @@ impl DisplacementSealer {
     }
 
     /// The directory entries `events` produce, and what each pushes out.
-    fn directory_updates(&self, events: &[(ScriptBytes, TransparentEvent)]) -> Vec<Update> {
-        let mut added: HashMap<&[u8], Vec<TransparentEvent>> = HashMap::new();
-        for (script, event) in events {
-            added.entry(script.as_slice()).or_default().push(*event);
+    fn directory_updates(&self, events: &[(LookupKey, TransparentEvent)]) -> Vec<Update> {
+        let mut added: HashMap<Vec<u8>, Vec<TransparentEvent>> = HashMap::new();
+        for (key, event) in events {
+            let Some(table_key) = key.to_table_key() else {
+                continue;
+            };
+            added
+                .entry(table_key.into_owned())
+                .or_default()
+                .push(*event);
         }
         let inline = self.geometry.inline_events as usize;
         let mut updates: Vec<Update> = added
             .into_iter()
             .map(|(script, mut events)| {
                 events.sort_by_key(TransparentEvent::sort_key);
-                let mut entry = self.scripts.get(script).cloned().unwrap_or_default();
+                let mut entry = self.scripts.get(&script).cloned().unwrap_or_default();
                 let mut pushed = Vec::new();
                 for event in events {
                     entry.events += 1;
@@ -299,7 +305,7 @@ impl DisplacementSealer {
                     }
                 }
                 Update {
-                    script: script.to_vec(),
+                    script,
                     entry,
                     pushed,
                 }
@@ -566,7 +572,7 @@ impl DisplacementSealer {
     pub fn push_block(
         &mut self,
         height: u64,
-        events: &[(ScriptBytes, TransparentEvent)],
+        events: &[(LookupKey, TransparentEvent)],
     ) -> Result<Vec<SealedDirectory>, SealError> {
         let expected = self.next_expected.unwrap_or(self.first_height);
         if height != expected {
@@ -653,15 +659,15 @@ mod tests {
     use crate::transparent::events::{ReceiveEvent, SpendEvent, Txid};
     use crate::transparent::layout::DECOUPLED_2K_8K;
 
-    fn script(tag: u32) -> ScriptBytes {
+    fn script(tag: u32) -> LookupKey {
         let mut bytes = vec![0x76, 0xa9, 0x14];
         bytes.extend_from_slice(&tag.to_le_bytes());
         bytes.extend_from_slice(&[0u8; 16]);
         bytes.extend_from_slice(&[0x88, 0xac]);
-        ScriptBytes::new(bytes)
+        LookupKey::legacy(bytes)
     }
 
-    fn receive(height: u64, tag: u32, nonce: u32) -> (ScriptBytes, TransparentEvent) {
+    fn receive(height: u64, tag: u32, nonce: u32) -> (LookupKey, TransparentEvent) {
         let mut txid = [0u8; 32];
         txid[..4].copy_from_slice(&tag.to_le_bytes());
         txid[4..8].copy_from_slice(&nonce.to_le_bytes());
@@ -675,12 +681,13 @@ mod tests {
                 output_index: nonce,
                 value: 1,
                 coinbase: false,
+                pq: false,
                 metadata: None,
             }),
         )
     }
 
-    fn spend(height: u64, tag: u32, nonce: u32) -> (ScriptBytes, TransparentEvent) {
+    fn spend(height: u64, tag: u32, nonce: u32) -> (LookupKey, TransparentEvent) {
         let (script, TransparentEvent::Receive(r)) = receive(height, tag, nonce) else {
             unreachable!()
         };
@@ -694,6 +701,7 @@ mod tests {
                 input_index: nonce,
                 spent_txid: Txid([9; 32]),
                 spent_output_index: nonce,
+                pq: false,
             }),
         )
     }
@@ -709,7 +717,7 @@ mod tests {
     /// Children are forced by a page target of one row: the first page row in
     /// a page shard closes it after the block that made it.
     fn run(
-        blocks: &[(u64, Vec<(ScriptBytes, TransparentEvent)>)],
+        blocks: &[(u64, Vec<(LookupKey, TransparentEvent)>)],
         policy: DecoupledPolicy,
         watched: &[u32],
     ) -> Vec<SealedDirectory> {
@@ -718,7 +726,7 @@ mod tests {
         sealer.watch(
             watched
                 .iter()
-                .map(|t| script(*t).as_slice().to_vec())
+                .map(|t| script(*t).raw_bytes().to_vec())
                 .collect(),
         );
         let mut out = Vec::new();
@@ -732,8 +740,8 @@ mod tests {
     fn blocks_with(
         from: u64,
         to: u64,
-        events: &[(u64, (ScriptBytes, TransparentEvent))],
-    ) -> Vec<(u64, Vec<(ScriptBytes, TransparentEvent)>)> {
+        events: &[(u64, (LookupKey, TransparentEvent))],
+    ) -> Vec<(u64, Vec<(LookupKey, TransparentEvent)>)> {
         (from..=to)
             .map(|h| {
                 (
@@ -753,7 +761,7 @@ mod tests {
     /// filler script, gives runs P0 [e1], P1 [e2], P2 [e3, e4] and inline e5, e6.
     #[test]
     fn pushed_out_events_go_to_the_page_shard_open_when_they_are_pushed() {
-        let mut events: Vec<(u64, (ScriptBytes, TransparentEvent))> =
+        let mut events: Vec<(u64, (LookupKey, TransparentEvent))> =
             [1010, 1020, 1100, 1400, 1700, 1710]
                 .iter()
                 .enumerate()

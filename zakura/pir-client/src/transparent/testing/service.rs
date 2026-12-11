@@ -149,7 +149,18 @@ pub fn publish(
                     .events
                     .iter()
                     .filter(|(_, event)| u64::from(event.height()) == height)
-                    .cloned()
+                    .map(|(script, event)| {
+                        let key =
+                            zakura_pir_protocol::transparent::filter::LookupKey::from_table_key(
+                                script.as_slice(),
+                            )
+                            .unwrap_or_else(|| {
+                                zakura_pir_protocol::transparent::filter::LookupKey::Legacy(
+                                    script.clone(),
+                                )
+                            });
+                        (key, *event)
+                    })
                     .collect();
                 (height, events)
             })

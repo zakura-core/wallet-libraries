@@ -78,6 +78,16 @@ fn previous_companion_reopens_and_replays_unacknowledged_work()
         schema_before,
         "reopening must not change stored formats"
     );
+    // A v12-bound companion must be refused by a v13 build rather than silently reused.
+    connection.execute(
+        "UPDATE pir_bridge_binding SET value = X'44D0F6FA11FCD6BDD03EDBB0AB9C9A14C6DE520C87B357BEE1F004879A816C89' WHERE key = 'account-source'",
+        [],
+    )?;
+    drop(connection);
+    assert!(
+        TransparentHistoryRecovery::open(&path, config).is_err(),
+        "v12-bound companion must be refused on schema v13"
+    );
     Ok(())
 }
 

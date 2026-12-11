@@ -93,14 +93,15 @@ pub(super) fn balance<P: Parameters>(
     };
     // Selection's own query decides what is spendable, so the two cannot disagree.
     let mut spendable_value = Zatoshis::ZERO;
-    for coin in super::coins::load_spendable_coins(conn, params, id, target, min_confirmations)? {
+    for coin in super::coins::load_spendable_receipts(conn, params, id, target, min_confirmations)?
+    {
         spendable_value = add(spendable_value, coin.output.value().into_u64())?;
     }
     // Every other unspent coin is held by a saved payment, needs more confirmations, or is
     // immature coinbase.
     let available = wallet::transparent_reservations::unreserved_output("r.txid", "r.output_index");
     let mut query = conn.prepare_cached(&format!(
-        "SELECT r.txid, r.value_zat, t.raw, t.mined_height, NOT ({available})
+        "SELECT r.txid, r.value_zat, t.raw, t.is_coinbase, t.mined_height, NOT ({available})
          FROM pq_transparent_receipts r JOIN pq_transparent_transactions t ON t.txid = r.txid
          WHERE r.account_id = :account AND r.scope=0 AND r.spent_by IS NULL"
     ))?;
@@ -113,16 +114,19 @@ pub(super) fn balance<P: Parameters>(
         let txid: [u8; 32] = row.get(0)?;
         let value: u64 = row.get(1)?;
         let raw: Vec<u8> = row.get(2)?;
-        let mined: u32 = row.get(3)?;
-        if row.get::<_, bool>(4)? {
+        let is_coinbase_col: bool = row.get(3)?;
+        let mined: u32 = row.get(4)?;
+        if row.get::<_, bool>(5)? {
             locked_value = add(locked_value, value)?;
-        } else if !super::coins::eligible_at(
-            &super::coins::read_funding(&raw, &txid)?,
-            mined,
-            target,
-            min_confirmations,
-        ) {
-            value_pending_spendability = add(value_pending_spendability, value)?;
+        } else {
+            let is_coinbase = if raw.is_empty() {
+                is_coinbase_col
+            } else {
+                super::coins::read_funding(&raw, &txid)?.is_coinbase()
+            };
+            if !super::coins::eligible_at(is_coinbase, mined, target, min_confirmations) {
+                value_pending_spendability = add(value_pending_spendability, value)?;
+            }
         }
     }
     // The index supplies the coins, so the buckets may be in range one by one and still
@@ -212,21 +216,41 @@ fn tip_status(status: Status) -> Status {
 /// A key's last read as stored: its start, height and hash.
 type Checkpoint = (Option<u32>, Option<u64>, Option<Vec<u8>>);
 
-/// Selects an account's keys that have not been read at a scan's tip and start.
+/// Selects an account's keys that have not been read at a scan's tip and start, OR hold
+/// receipts recovered privately without full raw funding or spending transaction bytes
+/// (`length(raw) = 0`) so switching `PrivateRequired -> Public` backfills full raw
+/// transactions in one full read.
 const UNREAD_AT_TIP: &str = "account_id=?1 AND scope=0
-    AND (scanned_hash IS NOT ?2 OR scanned_height IS NOT ?3 OR scanned_start IS NOT ?4)";
+    AND (
+        scanned_hash IS NOT ?2 OR scanned_height IS NOT ?3 OR scanned_start IS NOT ?4
+        OR EXISTS (
+            SELECT 1 FROM pq_transparent_receipts r
+            JOIN pq_transparent_transactions t ON (t.txid = r.txid OR t.txid = r.spent_by)
+            WHERE r.account_id = pq_transparent_keys.account_id
+              AND r.scope = pq_transparent_keys.scope
+              AND r.key_index = pq_transparent_keys.key_index
+              AND length(t.raw) = 0
+        )
+    )";
 
 /// A key discovery still has to read at the scan's tip.
 struct UnreadKey {
     idx: u32,
     receiver: PqTransparentReceiver,
     checkpoint: Checkpoint,
+    /// True when the key holds a privately recovered receipt with `raw = X''`, requiring a
+    /// non-resumed full read while retaining the real `checkpoint` for concurrency checks.
+    needs_full_backfill: bool,
 }
 
 impl UnreadKey {
     /// The block the key was last read at, if a read after it can resume there: the read
-    /// started where this scan starts, and is below `tip` by at most [`RESUME_LIMIT`] blocks.
+    /// started where this scan starts, is below `tip` by at most [`RESUME_LIMIT`] blocks,
+    /// and does not hold empty-`raw` privately recovered receipts needing full backfill.
     fn resumable(&self, start: BlockHeight, tip: &BlockId) -> Option<(u64, Vec<u8>)> {
+        if self.needs_full_backfill {
+            return None;
+        }
         match &self.checkpoint {
             (Some(scanned_start), Some(height), Some(hash))
                 if *scanned_start == u32::from(start)
@@ -346,7 +370,15 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let mut keys = vec![];
             for row in conn
                 .prepare_cached(&format!(
-                    "SELECT key_index,public_key,scanned_start,scanned_height,scanned_hash
+                    "SELECT key_index,public_key,scanned_start,scanned_height,scanned_hash,
+                            EXISTS (
+                                SELECT 1 FROM pq_transparent_receipts r
+                                JOIN pq_transparent_transactions t ON (t.txid = r.txid OR t.txid = r.spent_by)
+                                WHERE r.account_id = pq_transparent_keys.account_id
+                                  AND r.scope = pq_transparent_keys.scope
+                                  AND r.key_index = pq_transparent_keys.key_index
+                                  AND length(t.raw) = 0
+                            )
                      FROM pq_transparent_keys WHERE {UNREAD_AT_TIP}
                      ORDER BY key_index LIMIT {MAX_CONCURRENT_READS}"
                 ))
@@ -354,16 +386,19 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 .query_map(
                     params![id, &tip.hash, tip.height, u32::from(scan.start)],
                     |r| {
+                        let checkpoint = (r.get(2)?, r.get(3)?, r.get(4)?);
+                        let needs_full_backfill: bool = r.get(5)?;
                         Ok((
                             r.get::<_, u32>(0)?,
                             r.get::<_, [u8; 40]>(1)?,
-                            (r.get(2)?, r.get(3)?, r.get(4)?),
+                            checkpoint,
+                            needs_full_backfill,
                         ))
                     },
                 )
                 .map_err(db_error)?
             {
-                let (idx, public_key, checkpoint) = row.map_err(db_error)?;
+                let (idx, public_key, checkpoint, needs_full_backfill) = row.map_err(db_error)?;
                 let index = PqKeyIndex::try_from(idx)
                     .map_err(|_| Status::data_loss("invalid stored key index"))?;
                 let key = PqPublicKeyRecord {
@@ -383,6 +418,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     idx,
                     receiver,
                     checkpoint,
+                    needs_full_backfill,
                 });
             }
             // Every key was read at `tip`, so the result stands for `tip` even if the chain has
@@ -695,15 +731,15 @@ fn store_transaction(
         forget_other_reads(conn, id, txid.as_ref(), &history.tip)?;
     }
     conn.execute(
-        "INSERT INTO pq_transparent_transactions(txid,mined_height,raw) VALUES (?1,?2,?3)
-         ON CONFLICT(txid) DO UPDATE SET mined_height=excluded.mined_height, raw=excluded.raw",
-        params![txid.as_ref(), u32::from(*height), raw],
+        "INSERT INTO pq_transparent_transactions(txid,mined_height,raw,is_coinbase) VALUES (?1,?2,?3,?4)
+         ON CONFLICT(txid) DO UPDATE SET mined_height=excluded.mined_height, raw=excluded.raw, is_coinbase=excluded.is_coinbase",
+        params![txid.as_ref(), u32::from(*height), raw, tx.is_coinbase()],
     )?;
     Ok(())
 }
 
 /// Joins `r`, each coin the transaction `?1` funds or spends, to `k`, the key holding it.
-const KEYS_OF_TX: &str = "JOIN pq_transparent_keys k
+pub(super) const KEYS_OF_TX: &str = "JOIN pq_transparent_keys k
     ON k.account_id = r.account_id AND k.scope = r.scope AND k.key_index = r.key_index
     WHERE (r.txid = ?1 OR r.spent_by = ?1)";
 
@@ -712,7 +748,7 @@ const KEYS_OF_TX: &str = "JOIN pq_transparent_keys k
 /// every key holding a coin it funds or spends that was last read at a block other than `tip`
 /// is read again in full, and another account's scan in progress restarts, so none resumes
 /// on the old height.
-fn forget_other_reads(
+pub(super) fn forget_other_reads(
     conn: &Connection,
     id: i64,
     txid: &[u8; 32],
@@ -740,7 +776,7 @@ fn forget_other_reads(
 }
 
 /// Deletes every transaction that neither funds nor spends a stored coin.
-fn delete_unlinked_transactions(conn: &Connection) -> rusqlite::Result<()> {
+pub(super) fn delete_unlinked_transactions(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM pq_transparent_transactions
          WHERE txid NOT IN (SELECT txid FROM pq_transparent_receipts)
