@@ -835,8 +835,7 @@ pub mod v1 {
             // bundle's anchor is substituted with `DEFAULT_ANCHOR` on encode (see
             // `TryFrom<super::Bundle> for Bundle` above). Undo that substitution here
             // so that decoding an empty bundle reproduces `super::EMPTY_ORCHARD`
-            // exactly, mirroring the `is_default_empty` treatment the v2 encoder
-            // applies for the same case.
+            // exactly. Only v1 needs this substitution.
             let anchor = if bundle.actions.is_empty() && bundle.anchor == super::DEFAULT_ANCHOR {
                 None
             } else {
@@ -1235,26 +1234,14 @@ pub(crate) mod v2 {
     /// decision of whether the bundle can be omitted. A bundle that is exactly equal
     /// to `empty` (the canonical empty bundle for its slot, [`super::EMPTY_ORCHARD`]
     /// or [`super::EMPTY_IRONWOOD`]) serializes to `None` and is dropped from the
-    /// encoding. An otherwise-empty bundle carrying [`super::DEFAULT_ANCHOR`] is
-    /// treated as empty for this purpose; any other bundle is converted via the
-    /// [`Bundle`]-producing [`TryFrom`] impl. The reverse direction is
-    /// [`From<Bundle>`] plus the canonical empty bundle for the omitted case.
+    /// encoding. An explicit anchor, even all zeroes, is present in v2.
     pub(crate) fn encode(
         bundle: super::Bundle,
         empty: &super::Bundle,
     ) -> Result<Option<Bundle>, crate::EncodingError> {
-        (!is_default_empty(&bundle, empty))
+        (&bundle != empty)
             .then(|| Bundle::try_from(bundle))
             .transpose()
-    }
-
-    fn is_default_empty(bundle: &super::Bundle, empty: &super::Bundle) -> bool {
-        let mut bundle = bundle.clone();
-        if bundle.anchor == Some(super::DEFAULT_ANCHOR) {
-            bundle.anchor = None;
-        }
-
-        bundle == *empty
     }
 
     #[cfg(test)]

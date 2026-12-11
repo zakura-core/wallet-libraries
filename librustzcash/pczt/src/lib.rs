@@ -380,6 +380,24 @@ pub mod v2 {
         }
 
         #[test]
+        fn explicit_zero_anchors_are_distinct_from_absent_anchors() {
+            let mut logical = Creator::new(BranchId::Nu6_3.into(), 10_000_000, 133, None, None)
+                .unwrap()
+                .build()
+                .unwrap();
+            logical.sapling.anchor = Some([0; 32]);
+            logical.orchard.anchor = Some([0; 32]);
+            logical.ironwood.anchor = Some([0; 32]);
+
+            let encoded = Pczt::try_from(logical).unwrap().serialize();
+            let decoded = crate::parse(&encoded).unwrap();
+            assert_eq!(decoded.sapling.anchor, Some([0; 32]));
+            assert_eq!(decoded.orchard.anchor, Some([0; 32]));
+            assert_eq!(decoded.ironwood.anchor, Some([0; 32]));
+            assert_eq!(Pczt::try_from(decoded).unwrap().serialize(), encoded);
+        }
+
+        #[test]
         fn non_canonical_orchard_flags_and_note_version_prevent_omission() {
             let mut pczt = Creator::new(
                 BranchId::Nu6.into(),
