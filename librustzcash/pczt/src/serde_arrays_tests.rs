@@ -179,3 +179,32 @@ fn boxed_array_map_encodes_fixed_keys_and_values_without_length_prefixes() {
         fixture
     );
 }
+
+#[test]
+fn pq_maps_reject_repeated_and_descending_public_keys() {
+    #[derive(Deserialize)]
+    struct Origins {
+        #[serde(deserialize_with = "crate::serde_arrays::deserialize_pq_origins")]
+        keys: BTreeMap<[u8; 40], u8>,
+    }
+
+    for second in [1, 2, 3] {
+        let mut origins = vec![2];
+        let mut signatures = vec![2];
+        for key in [2, second] {
+            origins.extend_from_slice(&[key; 40]);
+            origins.push(0);
+            signatures.extend_from_slice(&[key; 40]);
+            signatures.extend_from_slice(&[0; 64]);
+        }
+        let decoded = postcard::from_bytes::<Origins>(&origins);
+        let signed = postcard::from_bytes::<BoxedArrayMapFixture>(&signatures);
+        if second > 2 {
+            assert_eq!(decoded.unwrap().keys.len(), 2);
+            assert_eq!(signed.unwrap().map.len(), 2);
+        } else {
+            assert!(decoded.is_err());
+            assert!(signed.is_err());
+        }
+    }
+}

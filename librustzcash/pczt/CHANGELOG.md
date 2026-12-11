@@ -9,6 +9,8 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `v3::Pczt::review_and_sign_bonsai_by_origin` lets a cosigner review the checked payment and decline before signing.
+- PCZT v3 rejects repeated or out-of-order public keys in PQ origin and signature maps.
 - `v3`, available at NU8 activation: a ZIP 374 PCZT v3 format (`b"PCZT\x03\x00\x00\x00"`)
   for v7 transactions with legacy transparent, post-quantum (PQ) transparent, Sapling,
   Orchard, and Ironwood bundles, bound to the configured network when signing. Its roles

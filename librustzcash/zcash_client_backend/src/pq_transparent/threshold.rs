@@ -22,7 +22,7 @@
 //! 4. Anyone runs [`finalize_and_extract`], which writes each input script from `k`
 //!    signatures that verify, and checks the transaction's spends as consensus does.
 //!
-//! Mainnet is refused while ZIP 48's constants are provisional.
+//! Mainnet is refused while ZIP 48's context string is provisional.
 
 use std::collections::BTreeMap;
 
@@ -44,16 +44,12 @@ use zcash_primitives::transaction::{
     v7::PqTxOut,
 };
 use zcash_protocol::{
-    consensus::{BlockHeight, NetworkType, Parameters},
+    consensus::{BlockHeight, NetworkConstants, NetworkType, Parameters},
     value::Zatoshis,
 };
 use zip32::fingerprint::SeedFingerprint;
 
 use super::PqTransparentReceiver;
-
-/// The `derivation_version` a PCZT key origin carries. The derivation has no version, and
-/// the field selects no key; every key origin carries 1.
-const DERIVATION_VERSION: u8 = 1;
 
 // The signer derives cosigner keys under pq-keys' script type, and key origins name
 // Common's. A device that derives from the origin would otherwise get other keys.
@@ -65,7 +61,7 @@ const _: () = assert!(
 /// An address of a threshold policy cannot be derived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThresholdError {
-    /// ZIP 48's constants are provisional, so no threshold address is used on Mainnet.
+    /// ZIP 48's context string is provisional, so no threshold address is used on Mainnet.
     Mainnet,
     /// The policy defines no address at this index: some cosigner's batch does not cover it.
     UndefinedIndex(u32),
@@ -127,11 +123,12 @@ impl ThresholdAddress {
             .map(|(batch, public_key)| {
                 let origin = KeyOrigin::new(
                     batch.seed_fingerprint().to_bytes(),
+                    network.coin_type(),
                     batch.account().into(),
                     KeyTree::THRESHOLD,
                     index.index(),
+                    PqScheme::Bonsai.byte(),
                     batch.profile().code(),
-                    DERIVATION_VERSION,
                 );
                 (public_key, origin)
             })
@@ -198,13 +195,7 @@ impl ThresholdAddress {
             self.threshold.required(),
             self.key_origins
                 .iter()
-                .map(|(_, origin)| {
-                    (
-                        *origin.seed_fingerprint(),
-                        origin.account(),
-                        origin.profile(),
-                    )
-                })
+                .map(|(_, origin)| (*origin.seed_fingerprint(), origin.account(), origin.mode()))
                 .collect(),
         )
     }
@@ -258,6 +249,8 @@ pub enum ThresholdSignError {
     /// cannot be shown, and ZIP 48 requires every output that is not change to be shown
     /// as a payment, so nothing was signed.
     ShieldedActivity,
+    /// The cosigner declined the payment.
+    Declined,
     /// The software signer cannot be opened, such as before NU8.
     Signer(PqSignerError),
     /// The PCZT or its funding was refused, a signature failed, or the review declined.
@@ -273,6 +266,7 @@ impl core::fmt::Display for ThresholdSignError {
             Self::ShieldedActivity => f.write_str(
                 "the transaction has shielded activity, whose recipients cannot be reviewed",
             ),
+            Self::Declined => f.write_str("payment declined"),
             Self::Signer(e) => write!(f, "{e}"),
             Self::Pczt(e) => write!(f, "{e:?}"),
         }
@@ -298,10 +292,10 @@ impl std::error::Error for ThresholdSignError {}
 /// with [`ThresholdSignError::ShieldedActivity`] before review. Before any key signs,
 /// `approve` sees the payment and
 /// which outputs are change to `policy`, and declines by returning `false`, which signs
-/// nothing and returns [`BonsaiSigningError::Declined`]. `funding` holds the transactions
+/// nothing and returns [`ThresholdSignError::Declined`]. `funding` holds the transactions
 /// that created the spent coins: each input's coin is checked against them.
 ///
-/// Each signature counts against its key's signing budget, so call this once per PCZT.
+/// Each distinct digest counts once toward the signing key's budget.
 pub fn sign_threshold_inputs<P: Parameters>(
     params: &P,
     target: BlockHeight,
@@ -327,14 +321,18 @@ pub fn sign_threshold_inputs<P: Parameters>(
     // name any index; only one whose address is an input's body is ever used.
     let fingerprint = fingerprint.to_bytes();
     let section = pczt.pq_transparent();
-    let bodies: Vec<Vec<u8>> = section.inputs().iter().map(|i| i.body().to_vec()).collect();
+    let bodies: Vec<Vec<u8>> = section
+        .inputs()
+        .iter()
+        .map(|i| i.body().unwrap_or_default().to_vec())
+        .collect();
     let mut own_addresses = BTreeMap::new();
     for (input, body) in section.inputs().iter().zip(&bodies) {
         for origin in input.key_origins().values() {
             if origin.seed_fingerprint() != &fingerprint || origin.tree() != KeyTree::THRESHOLD {
                 continue;
             }
-            let Some(index) = PqKeyIndex::new(origin.key_index()) else {
+            let Some(index) = PqKeyIndex::new(origin.index()) else {
                 continue;
             };
             match ThresholdAddress::derive(network, policy.keys(), index) {
@@ -393,13 +391,14 @@ pub fn sign_threshold_inputs<P: Parameters>(
                 origin: &KeyOrigin|
      -> Result<Option<Vec<u8>>, PqSignerError> {
         let Some(address) =
-            PqKeyIndex::new(origin.key_index()).and_then(|index| own_addresses.get(&index))
+            PqKeyIndex::new(origin.index()).and_then(|index| own_addresses.get(&index))
         else {
             return Ok(None);
         };
         if origin.tree() != KeyTree::THRESHOLD
+            || origin.scheme() != PqScheme::Bonsai.byte()
             || origin.account() != u32::from(own.account())
-            || origin.profile() != own.profile().code()
+            || origin.mode() != own.profile().code()
             || bodies.get(request.pq_input()) != Some(&address.body())
         {
             return Ok(None);
@@ -425,11 +424,18 @@ pub fn sign_threshold_inputs<P: Parameters>(
             Err(e) => Err(e),
         }
     };
-    pczt.sign_bonsai_by_origin(funding, &fingerprint, review, sign)
-        .map_err(|e| match e {
-            BonsaiSigningError::Declined if shielded.get() => ThresholdSignError::ShieldedActivity,
-            e => ThresholdSignError::Pczt(e),
-        })?;
+    pczt.verify_spent_coins(funding)
+        .map_err(|e| ThresholdSignError::Pczt(BonsaiSigningError::Proposal(e)))?;
+    if !pczt
+        .review_and_sign_bonsai_by_origin(&fingerprint, review, sign)
+        .map_err(ThresholdSignError::Pczt)?
+    {
+        return Err(if shielded.get() {
+            ThresholdSignError::ShieldedActivity
+        } else {
+            ThresholdSignError::Declined
+        });
+    }
     Ok(signatures(pczt) - before)
 }
 
@@ -447,7 +453,8 @@ pub fn combine(first: Pczt, others: impl IntoIterator<Item = Pczt>) -> Result<Pc
 /// Fails with [`PcztError::Unfinalized`] if an input has fewer valid signatures than it
 /// requires.
 pub fn finalize_and_extract(pczt: Pczt, funding: &[Transaction]) -> Result<Transaction, PcztError> {
-    pczt.finalize()?.extract(funding)
+    pczt.verify_spent_coins(funding)?;
+    pczt.finalize()?.extract()
 }
 
 #[cfg(test)]
@@ -565,8 +572,9 @@ mod tests {
         .unwrap();
         let mut pczt = quote.pczt;
         let seed_txs = [seed_tx];
-        pczt.sign_legacy(0, &key, &seed_txs).unwrap();
-        let funded = pczt.finalize().unwrap().extract(&seed_txs).unwrap();
+        pczt.verify_spent_coins(&seed_txs).unwrap();
+        pczt.sign_legacy(0, &key).unwrap();
+        let funded = pczt.finalize().unwrap().extract().unwrap();
         let index = funded.transparent_bundle().map_or(0, |b| b.vout.len()) as u32;
         let outpoint = OutPoint::new(*funded.txid().as_ref(), index);
         (funded, outpoint)
@@ -612,7 +620,9 @@ mod tests {
 
     /// A copy of the PCZT, as a cosigner receives it over the wire.
     fn copy(pczt: &Pczt) -> Pczt {
-        Pczt::parse(&pczt.serialize(), &NETWORK, target()).unwrap()
+        let bytes = pczt.serialize();
+        assert_eq!(&bytes[..8], b"PCZT\x03\x00\x00\x00");
+        Pczt::parse(&bytes, &NETWORK, target()).unwrap()
     }
 
     /// Cosigner `cosigner` signs a copy of `pczt` and returns it, serialized and parsed.
@@ -709,7 +719,7 @@ mod tests {
             section.outputs()[0].txout().commitment(),
             &address.commitment()
         );
-        assert_eq!(section.outputs()[0].key_origin(), None);
+        assert!(section.outputs()[0].key_origins().is_empty());
 
         let first = sign(&policy, 0, &quote.pczt, &funding);
         let third = sign(&policy, 2, &quote.pczt, &funding);
@@ -726,6 +736,39 @@ mod tests {
         let output = &tx.pq_parts().unwrap().outputs()[0];
         assert_eq!(output.commitment(), &address.commitment());
         assert_eq!(output.value(), quote.change_value);
+    }
+
+    #[test]
+    fn missing_funding_is_rejected_before_review_and_extraction() {
+        let policy = two_of_three();
+        let address =
+            ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::new(1).unwrap())
+                .unwrap();
+        let Spend { funding, quote, .. } = spend(&address);
+        let mut pczt = copy(&quote.pczt);
+        let before = pczt.serialize();
+        assert!(matches!(
+            sign_threshold_inputs(
+                &NETWORK,
+                target(),
+                &policy.seeds[0],
+                &policy.accepted[0],
+                &mut pczt,
+                &[],
+                |_| panic!("reviewed an unverified coin")
+            ),
+            Err(ThresholdSignError::Pczt(BonsaiSigningError::Proposal(
+                PcztError::EffectsMismatch
+            )))
+        ));
+        assert_eq!(pczt.serialize(), before);
+        let first = sign(&policy, 0, &pczt, &funding);
+        let second = sign(&policy, 1, &pczt, &funding);
+        let combined = combine(first, [second]).unwrap();
+        assert!(matches!(
+            finalize_and_extract(combined, &[]),
+            Err(PcztError::EffectsMismatch)
+        ));
     }
 
     /// A seed outside the policy signs nothing, even with a policy of its own, and a
@@ -828,6 +871,21 @@ mod tests {
     /// the input's body is not the policy's address at that index.
     #[test]
     fn a_wrong_origin_signs_nothing() {
+        check_skipped_origin(KeyTree::THRESHOLD, 1);
+    }
+
+    #[test]
+    fn an_unknown_tree_round_trips_without_being_signed() {
+        check_skipped_origin(
+            KeyTree::Other {
+                zip_number: 999,
+                branch: 0,
+            },
+            0,
+        );
+    }
+
+    fn check_skipped_origin(tree: KeyTree, index: u32) {
         let policy = two_of_three();
         let address =
             ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
@@ -842,11 +900,12 @@ mod tests {
         let (_, origin) = &mut lying.key_origins[0];
         *origin = KeyOrigin::new(
             *origin.seed_fingerprint(),
+            origin.coin_type(),
             origin.account(),
-            KeyTree::THRESHOLD,
-            1,
-            origin.profile(),
-            origin.derivation_version(),
+            tree,
+            index,
+            origin.scheme(),
+            origin.mode(),
         );
         let quote = propose_spend(&SelectedCoin::PqThreshold {
             outpoint,
@@ -1191,7 +1250,7 @@ mod tests {
                 &funding,
                 |_| false,
             ),
-            Err(ThresholdSignError::Pczt(BonsaiSigningError::Declined))
+            Err(ThresholdSignError::Declined)
         ));
         assert_eq!(signature_count(&pczt), 0);
     }

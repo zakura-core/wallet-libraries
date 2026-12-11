@@ -115,7 +115,33 @@ where
     D: Deserializer<'de>,
     V: Deserialize<'de>,
 {
-    struct ArrayMapVisitor<V, const N: usize>(PhantomData<V>);
+    decode_map(deserializer, false)
+}
+
+/// PQ key-origin maps use increasing, distinct public keys on the wire.
+#[cfg(any(test, feature = "v3-signer"))]
+pub(super) fn deserialize_pq_origins<'de, D, V, const N: usize>(
+    deserializer: D,
+) -> Result<BTreeMap<[u8; N], V>, D::Error>
+where
+    D: Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    decode_map(deserializer, true)
+}
+
+fn decode_map<'de, D, V, const N: usize>(
+    deserializer: D,
+    ordered: bool,
+) -> Result<BTreeMap<[u8; N], V>, D::Error>
+where
+    D: Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    struct ArrayMapVisitor<V, const N: usize> {
+        ordered: bool,
+        value: PhantomData<V>,
+    }
 
     impl<'de, V, const N: usize> Visitor<'de> for ArrayMapVisitor<V, N>
     where
@@ -133,13 +159,25 @@ where
         {
             let mut values = BTreeMap::new();
             while let Some((Array(key), value)) = map.next_entry::<Array<[u8; N]>, V>()? {
+                if self.ordered
+                    && values
+                        .last_key_value()
+                        .is_some_and(|(last, _)| last >= &key)
+                {
+                    return Err(serde::de::Error::custom(
+                        "PQ keys must be strictly increasing",
+                    ));
+                }
                 values.insert(key, value);
             }
             Ok(values)
         }
     }
 
-    deserializer.deserialize_map(ArrayMapVisitor::<V, N>(PhantomData))
+    deserializer.deserialize_map(ArrayMapVisitor::<V, N> {
+        ordered,
+        value: PhantomData,
+    })
 }
 
 #[cfg(any(test, feature = "v3-signer"))]
@@ -225,6 +263,14 @@ where
             while let Some((Array(key), BoxedArray(value))) =
                 map.next_entry::<Array<[u8; K]>, BoxedArray<V>>()?
             {
+                if values
+                    .last_key_value()
+                    .is_some_and(|(last, _)| last >= &key)
+                {
+                    return Err(serde::de::Error::custom(
+                        "PQ keys must be strictly increasing",
+                    ));
+                }
                 values.insert(key, value);
             }
             Ok(values)

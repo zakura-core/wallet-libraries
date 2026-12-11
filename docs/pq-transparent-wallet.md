@@ -387,9 +387,8 @@ for PQ addresses.
 An exchange or custodian that holds keys in HSMs has no multi-party Bonsai signing, so its
 post-quantum multisig is on chain: a ZIP 273 threshold body that `k` of `n` keys must sign.
 ZIP 48 Revision 1 says where each cosigner's key comes from. Each cosigner derives one key
-per address index from its own seed, at `m_pq / 48' / coin_type' / account' / 133273' /
-(index', [scheme, mode])`, and shares them as a key batch. The policy is `k` and the `n`
-batches; the address at an index is the threshold body over every cosigner's key at that
+per address index from its own seed, at `m_pq / 48' / coin_type' / account' / 133273' / 0' /
+(index', [scheme, mode])`, and shares them as a key batch. Each batch extends one cosigner’s key list. The shortest list determines the available indices; the address at an index is the threshold body over every cosigner's key at that
 index, with the keys sorted so every cosigner computes the same address.
 
 The wallet has no threshold account yet. `zakura_client_backend::pq_transparent::threshold`
@@ -407,7 +406,7 @@ is a library flow for callers that track coins and choose what to spend themselv
    counts as change only if it pays an address of the cosigner's own policy that the
    transaction spends from. A transaction that spends from or pays into a shielded pool is
    refused before review, since a cosigner could not see who its shielded outputs pay.
-3. Anyone merges `k` signed copies with `combine`. Copies travel as PCZT version 5, which
+3. Anyone merges `k` signed copies with `combine`. Copies travel as PCZT version 3, which
    carries a key origin and a signature for each key of an input.
 4. Anyone calls `finalize_and_extract`, which writes each input script from `k` signatures
    that verify, drops any others, and checks the extracted transaction's spends as
@@ -417,7 +416,7 @@ Every spend of a coin uses one signature from each cosigner that signs it: at le
 and up to `n` if the PCZT goes to every cosigner, so send it to only `k` of them where the
 budget matters. A regular key's budget
 is 2^21 signatures, so an address that receives a coin in every block needs high-volume
-keys. Mainnet is refused while ZIP 48's script type and context string are provisional.
+keys. Each distinct digest counts once per key. Mainnet is refused while ZIP 48's context string is provisional.
 
 ## Where the code and the specifications differ
 
