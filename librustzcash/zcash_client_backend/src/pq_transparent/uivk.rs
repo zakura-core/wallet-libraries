@@ -91,7 +91,10 @@ pub fn export_pq_transparent_uivk<S: PqSigner + ?Sized>(
             return Err(PqUivkExportError::InvalidSignerResponse);
         }
         for (i, key) in (start..end).zip(keys) {
-            if key.origin.account != account || key.origin.index != index(i) {
+            if key.origin.account != account
+                || key.origin.index != index(i)
+                || key.origin.policy != policy
+            {
                 return Err(PqUivkExportError::InvalidSignerResponse);
             }
             let receiver = PqTransparentReceiver::from_external_key(capabilities.network, &key)
