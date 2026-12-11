@@ -7,6 +7,10 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- PQ transparent key provisioning returns `IncompatibleDerivation` if the signer's
+  ZIP 32 subtree number or context differs from the wallet's. Signer adapters now
+  return both derivation parameters with each batch of provisioned keys.
+
 - PQ transparent discovery reads up to 16 receivers at once over the caller's channel and
   commits each round of reads in one transaction. It reads at the wallet's chain tip, so a
   server that is already ahead of the wallet no longer fails it. A server that doesn't hold

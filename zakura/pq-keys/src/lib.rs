@@ -38,8 +38,8 @@ pub use policy::{
     PqKeyOrigin, PqKeyPolicy, PqKeyScope, PqProfile, PqPublicKeyRecord, PqScheme,
 };
 pub use signer::{
-    PqProvisioningSigner, PqSignRequest, PqSignature, PqSigner, PqSignerCapabilities,
-    PqSignerError, SeedPqSigner,
+    PqProvisionedKeys, PqProvisioningSigner, PqSignRequest, PqSignature, PqSigner,
+    PqSignerCapabilities, PqSignerError, SeedPqSigner,
 };
 pub use threshold::{
     PQ_MAX_COSIGNERS, PQ_THRESHOLD_SCRIPT_TYPE, PqKeyBatch, PqKeyBatchError, PqPolicyError,
