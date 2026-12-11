@@ -227,8 +227,9 @@ impl ThresholdSpendReview<'_> {
     }
 
     /// For each of [`PaymentSummary::outputs`], in order, whether it is change: it pays an
-    /// address of this cosigner's policy that the transaction spends from, at an index the
-    /// policy defines. ZIP 48 requires every other output to be shown as a payment.
+    /// address of this cosigner's policy that an input spends under this cosigner's key
+    /// origin. ZIP 48 requires every other output to be shown as a payment, so if the host
+    /// left out those origins, change to the spent address is shown as a payment too.
     pub fn change(&self) -> &[bool] {
         &self.change
     }
@@ -263,6 +264,23 @@ pub enum ThresholdSignError {
     Pczt(BonsaiSigningError<PqSignerError>),
 }
 
+impl core::fmt::Display for ThresholdSignError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Address(e) => write!(f, "{e}"),
+            Self::InvalidSeed => f.write_str("the seed has an invalid length"),
+            Self::SeedNotInPolicy => f.write_str("the seed is not the policy's own cosigner"),
+            Self::ShieldedActivity => f.write_str(
+                "the transaction has shielded activity, whose recipients cannot be reviewed",
+            ),
+            Self::Signer(e) => write!(f, "{e}"),
+            Self::Pczt(e) => write!(f, "{e:?}"),
+        }
+    }
+}
+
+impl std::error::Error for ThresholdSignError {}
+
 /// Signs every input of `pczt` that this cosigner can sign: those that spend an address of
 /// `policy`, the policy this cosigner accepted, with a key whose origin names `seed`.
 /// Returns the number of signatures added.
@@ -275,7 +293,8 @@ pub enum ThresholdSignError {
 /// - the input's body is `policy`'s threshold body at that index, which names the key;
 /// - the key that `seed` gives at that origin is the requested public key.
 ///
-/// It leaves every other key unsigned. A transaction with any shielded activity is refused
+/// It leaves every other key unsigned, and returns 0 without review when no input spends an
+/// address of `policy` under this seed's origins. A transaction with any shielded activity is refused
 /// with [`ThresholdSignError::ShieldedActivity`] before review. Before any key signs,
 /// `approve` sees the payment and
 /// which outputs are change to `policy`, and declines by returning `false`, which signs
@@ -326,6 +345,10 @@ pub fn sign_threshold_inputs<P: Parameters>(
                 Err(e) => return Err(ThresholdSignError::Address(e)),
             }
         }
+    }
+    // Nothing here is this cosigner's to sign, so there is nothing to ask its user about.
+    if own_addresses.is_empty() {
+        return Ok(0);
     }
     let signatures = |pczt: &Pczt| {
         pczt.pq_transparent()
@@ -802,7 +825,7 @@ mod tests {
     }
 
     /// A host that names the cosigner's seed at the wrong index gets no signature from it:
-    /// the seed does not give the input's key at that index.
+    /// the input's body is not the policy's address at that index.
     #[test]
     fn a_wrong_origin_signs_nothing() {
         let policy = two_of_three();
@@ -1095,6 +1118,59 @@ mod tests {
         let inputs = signed.pq_transparent().inputs();
         assert_eq!(inputs[0].partial_signatures().len(), 1);
         assert!(inputs[1].partial_signatures().is_empty());
+    }
+
+    /// A host that puts the first cosigner's true origin on the second cosigner's key gets
+    /// one signature from the first: for its own key, not for the key its seed does not
+    /// give at that origin, which it skips rather than failing.
+    #[test]
+    fn an_origin_on_another_cosigners_key_is_skipped() {
+        let policy = two_of_three();
+        let address =
+            ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
+        let Spend { funding, coin, .. } = spend(&address);
+        let SelectedCoin::PqThreshold {
+            outpoint, value, ..
+        } = coin
+        else {
+            unreachable!()
+        };
+        let fingerprint = |cosigner: usize| {
+            policy.keys.batches()[cosigner]
+                .seed_fingerprint()
+                .to_bytes()
+        };
+        let position = |cosigner: usize| {
+            address
+                .key_origins()
+                .iter()
+                .position(|(_, origin)| origin.seed_fingerprint() == &fingerprint(cosigner))
+                .unwrap()
+        };
+        let mut lying = address.clone();
+        let first = lying.key_origins[position(0)].1.clone();
+        lying.key_origins[position(1)].1 = first;
+        let quote = propose_spend(&SelectedCoin::PqThreshold {
+            outpoint,
+            value,
+            address: lying,
+        })
+        .unwrap();
+        let mut pczt = copy(&quote.pczt);
+        let added = sign_threshold_inputs(
+            &NETWORK,
+            target(),
+            &policy.seeds[0],
+            &policy.accepted[0],
+            &mut pczt,
+            &funding,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(added, 1);
+        let own_key = &address.key_origins()[position(0)].0;
+        let signed = pczt.pq_transparent().inputs()[0].partial_signatures();
+        assert_eq!(signed.keys().collect::<Vec<_>>(), [&own_key[..].to_vec()]);
     }
 
     /// A review that declines the payment signs nothing.
