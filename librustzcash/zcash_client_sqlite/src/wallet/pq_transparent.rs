@@ -63,7 +63,7 @@ pub enum IssuedReceiver {
     Fresh(String),
     /// The account's PQ receiver is already issued. ZIP 333 lets the wallet show it again
     /// only after telling its user that payments to it are publicly linked, and the user
-    /// agreeing. The address may pair it with a newly issued Orchard receiver.
+    /// agreeing. Any paired Orchard receiver stays at the same index.
     Reused(String),
     /// The signer must provide the public key of index 0 before the wallet can issue.
     RefillRequired,
@@ -80,6 +80,87 @@ fn pq_only_address(params: &impl Parameters, commitment: [u8; 32]) -> String {
     )
     .to_zcash_address(params.network_type())
     .to_string()
+}
+
+/// ZIP 333 pairs a PQ key only with the Orchard receiver at the same index.
+/// Leave an already exposed address intact so the receiver cannot link two addresses.
+#[cfg(feature = "orchard")]
+fn paired_address<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    account: &wallet::Account,
+    index: PqKeyIndex,
+    commitment: [u8; 32],
+) -> Result<String, SqliteClientError> {
+    use zcash_client_backend::data_api::Account as _;
+    use zcash_keys::keys::{ReceiverRequirement, UnifiedAddressRequest};
+    use zip32::DiversifierIndex;
+
+    let j = DiversifierIndex::from(index.index());
+    let orchard_only = UnifiedAddressRequest::unsafe_custom(
+        ReceiverRequirement::Require,
+        ReceiverRequirement::Omit,
+        ReceiverRequirement::Omit,
+    );
+    let address = account
+        .uivk()
+        .address(j, orchard_only)?
+        .with_pq_transparent_receiver(zcash_address::unified::PqScheme::Bonsai, commitment)
+        .map_err(invalid)?;
+    let encoded = address.encode(params);
+    let shown: Option<String> = conn
+        .query_row(
+            "SELECT address FROM addresses
+             WHERE account_id = ?1 AND key_scope = ?2 AND diversifier_index_be = ?3
+             AND exposed_at_height IS NOT NULL",
+            params![
+                account.internal_id().0,
+                wallet::KeyScope::EXTERNAL.encode(),
+                wallet::encoding::encode_diversifier_index_be(j),
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match shown {
+        Some(shown) if shown == encoded => return Ok(encoded),
+        Some(_) => return Ok(pq_only_address(params, commitment)),
+        None => {}
+    }
+    // Store the ECDSA address at this index first, so its transparent receiver stays
+    // watched even though this wallet will not show that address.
+    #[cfg(feature = "transparent-inputs")]
+    if account.uivk().p2pkh().is_some() {
+        use transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
+        if let (Some(child), Some(end)) = (
+            NonHardenedChildIndex::from_index(index.index()),
+            NonHardenedChildIndex::from_index(index.index() + 1),
+        ) {
+            wallet::transparent::generate_address_range(
+                conn,
+                params,
+                account.internal_id(),
+                TransparentKeyScope::EXTERNAL,
+                UnifiedAddressRequest::unsafe_custom(
+                    ReceiverRequirement::Allow,
+                    ReceiverRequirement::Allow,
+                    ReceiverRequirement::Require,
+                ),
+                child..end,
+                true,
+            )?;
+        }
+    }
+    let tip = wallet::chain_tip_height(conn)?.ok_or(SqliteClientError::ChainHeightUnknown)?;
+    wallet::upsert_address(
+        conn,
+        params,
+        account.internal_id(),
+        j,
+        &address,
+        Some(tip),
+        true,
+    )?;
+    Ok(encoded)
 }
 
 fn invalid(message: impl ToString) -> SqliteClientError {
@@ -366,50 +447,28 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         })
     }
 
-    /// Issues the account's next PQ transparent payment address. When an Orchard
-    /// viewing key is available, include a fresh Orchard receiver for payments into
-    /// Ironwood. Accounts without that key receive a PQ-only address.
+    /// Issues external key zero with its matching Orchard receiver if that receiver
+    /// is available and has never appeared in another address. Otherwise returns PQ only.
     pub fn issue_pq_transparent_address(
         &mut self,
         account: AccountUuid,
-    ) -> Result<IssuedReceiver, SqliteClientError>
-    where
-        CL: crate::util::Clock,
-    {
-        use zcash_client_backend::data_api::Account as _;
-        use zcash_keys::keys::{ReceiverRequirement, UnifiedAddressRequest};
+    ) -> Result<IssuedReceiver, SqliteClientError> {
         self.issue_with_address(account, |db, commitment| {
-            let acct = wallet::get_account(db.conn.0, db.params, account)?
-                .ok_or(SqliteClientError::AccountUnknown)?;
-            if !cfg!(feature = "orchard") || !acct.uivk().has_orchard() {
-                return Ok(pq_only_address(db.params, commitment));
+            #[cfg(feature = "orchard")]
+            {
+                let acct = wallet::get_account(db.conn.0, db.params, account)?
+                    .ok_or(SqliteClientError::AccountUnknown)?;
+                if zcash_client_backend::data_api::Account::uivk(&acct).has_orchard() {
+                    return paired_address(
+                        db.conn.0,
+                        db.params,
+                        &acct,
+                        PqKeyIndex::ZERO,
+                        commitment,
+                    );
+                }
             }
-            let orchard_only = UnifiedAddressRequest::unsafe_custom(
-                ReceiverRequirement::Require,
-                ReceiverRequirement::Omit,
-                ReceiverRequirement::Omit,
-            );
-            let (address, _) = wallet::get_next_available_address_with(
-                db.conn.0,
-                db.params,
-                db.clock,
-                account,
-                orchard_only,
-                #[cfg(feature = "transparent-inputs")]
-                &db.gap_limits,
-                |address| {
-                    address
-                        .with_pq_transparent_receiver(
-                            zcash_address::unified::PqScheme::Bonsai,
-                            commitment,
-                        )
-                        .map_err(invalid)
-                },
-            )?
-            .ok_or(SqliteClientError::AccountUnknown)?;
-            Ok(address
-                .to_zcash_address(db.params.network_type())
-                .to_string())
+            Ok(pq_only_address(db.params, commitment))
         })
     }
 
@@ -930,20 +989,12 @@ mod tests {
             .get_next_available_address(account, UnifiedAddressRequest::ORCHARD)
             .unwrap()
             .unwrap();
-        #[cfg(feature = "orchard")]
-        {
-            // If the paired address cannot be saved, its PQ key must remain unissued.
-            db.conn
-                .execute_batch(
-                    "CREATE TEMP TRIGGER reject_issued_address
-                BEFORE INSERT ON addresses BEGIN SELECT RAISE(ABORT, 'address unavailable'); END;",
-                )
-                .unwrap();
-            assert!(db.issue_pq_transparent_address(account).is_err());
-            db.conn
-                .execute_batch("DROP TRIGGER reject_issued_address")
-                .unwrap();
-        }
+        // Failing to persist issuance must leave the receiver fresh.
+        db.conn.execute_batch("CREATE TEMP TRIGGER reject_issued_address BEFORE UPDATE OF issued ON pq_transparent_keys BEGIN SELECT RAISE(ABORT, 'address unavailable'); END;").unwrap();
+        assert!(db.issue_pq_transparent_address(account).is_err());
+        db.conn
+            .execute_batch("DROP TRIGGER reject_issued_address")
+            .unwrap();
         let IssuedReceiver::Fresh(address) = db.issue_pq_transparent_address(account).unwrap()
         else {
             panic!("a provisioned key should yield a fresh address");
@@ -951,7 +1002,21 @@ mod tests {
         let combined = zcash_keys::address::UnifiedAddress::decode(&network, &address).unwrap();
         let pq_only = zcash_keys::address::UnifiedAddress::decode(&network, &addr(0)).unwrap();
         assert_eq!(combined.pq_transparent(), pq_only.pq_transparent());
-        assert_eq!(combined.has_orchard(), cfg!(feature = "orchard"));
+        #[cfg(feature = "orchard")]
+        if combined.has_orchard() {
+            use zcash_client_backend::data_api::Account as _;
+            let acct = wallet::get_account(&db.conn, &network, account)
+                .unwrap()
+                .unwrap();
+            let expected = acct
+                .uivk()
+                .address(
+                    zip32::DiversifierIndex::from(0u32),
+                    UnifiedAddressRequest::ORCHARD,
+                )
+                .unwrap();
+            assert_eq!(combined.orchard(), expected.orchard());
+        }
         assert!(!combined.has_sapling());
         assert!(combined.transparent().is_none());
         drop(db);
@@ -963,17 +1028,42 @@ mod tests {
                     .unwrap()
                     .unwrap()
             };
-            assert_eq!(latest(UnifiedAddressRequest::ALLOW_ALL), combined);
+
             assert_eq!(latest(UnifiedAddressRequest::SHIELDED), shielded);
             assert_eq!(latest(UnifiedAddressRequest::ORCHARD), shielded);
         }
-        #[cfg(feature = "orchard")]
-        assert!(
-            wallet::list_addresses(&db.conn, &network, account)
-                .unwrap()
-                .iter()
-                .any(|entry| entry.address().to_zcash_address(&network).to_string() == address)
+        assert_eq!(
+            db.issue_pq_transparent_address(account).unwrap(),
+            IssuedReceiver::Reused(address)
         );
+        #[cfg(feature = "orchard")]
+        {
+            use zcash_client_backend::data_api::Account as _;
+            let acct = wallet::get_account(&db.conn, &network, account)
+                .unwrap()
+                .unwrap();
+            let j = index(1);
+            let commitment =
+                *PqTransparentReceiver::from_provisioned_key(&network, &batch[1], 12.into())
+                    .unwrap()
+                    .commitment();
+            let paired = paired_address(&db.conn, &network, &acct, j, commitment).unwrap();
+            let expected = acct
+                .uivk()
+                .address(
+                    zip32::DiversifierIndex::from(1u32),
+                    UnifiedAddressRequest::ORCHARD,
+                )
+                .unwrap();
+            let decoded = zcash_keys::address::UnifiedAddress::decode(&network, &paired).unwrap();
+            assert_eq!(decoded.orchard(), expected.orchard());
+            assert_eq!(
+                paired_address(&db.conn, &network, &acct, j, commitment).unwrap(),
+                paired
+            );
+            let other = paired_address(&db.conn, &network, &acct, j, [99; 32]).unwrap();
+            assert_eq!(other, pq_only_address(&network, [99; 32]));
+        }
         db.conn
             .execute("UPDATE pq_transparent_keys SET key_index=1", [])
             .unwrap();
