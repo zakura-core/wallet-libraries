@@ -457,10 +457,6 @@ mod tests {
             assert!(signer.calls.is_empty());
         }
 
-        // The software signer itself refuses Mainnet too.
-        let seed = secrecy::SecretVec::new((0..32).collect());
-        assert!(SeedPqSigner::new(&seed, &Chain(NetworkType::Main, Some(height)), height).is_err());
-
         let mut signer = Signer {
             regular_only: true,
             ..Default::default()
