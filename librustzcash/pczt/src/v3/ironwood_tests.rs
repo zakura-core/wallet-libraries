@@ -262,25 +262,58 @@ fn payment_with_ironwood_amount(
 
 #[test]
 fn adding_actions_to_an_empty_slot_requires_permission_in_both_encodings() {
-    let (_, parts) = payment_with_ironwood_amount(MIXED, IRONWOOD_NOTE);
-    let full = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
-    let parse = || Pczt::parse(&full, &network(), 12.into()).unwrap();
-    for explicit in [false, true] {
-        let shorter = |modifiable| {
-            let mut pczt = parse();
-            pczt.ironwood = explicit.then_some(orchard_wire::EMPTY_IRONWOOD);
-            pczt.global.tx_modifiable = if modifiable {
-                super::FLAG_SHIELDED_MODIFIABLE
-            } else {
-                0
+    for amount in [IRONWOOD_NOTE, IRONWOOD_PAYMENT] {
+        let (_, parts) = payment_with_ironwood_amount(MIXED, amount);
+        let full = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
+        let parse = || Pczt::parse(&full, &network(), 12.into()).unwrap();
+        for explicit in [false, true] {
+            let shorter = |modifiable| {
+                let mut pczt = parse();
+                pczt.ironwood = explicit.then_some(orchard_wire::EMPTY_IRONWOOD);
+                pczt.global.tx_modifiable = if modifiable {
+                    super::FLAG_SHIELDED_MODIFIABLE
+                } else {
+                    0
+                };
+                pczt
             };
-            pczt
-        };
-        assert!(shorter(false).combine(parse()).is_err());
-        assert!(parse().combine(shorter(false)).is_err());
-        assert_eq!(shorter(true).combine(parse()).unwrap().serialize(), full);
-        assert_eq!(parse().combine(shorter(true)).unwrap().serialize(), full);
+            assert!(shorter(false).combine(parse()).is_err());
+            assert!(parse().combine(shorter(false)).is_err());
+            assert_eq!(shorter(true).combine(parse()).unwrap().serialize(), full);
+            assert_eq!(parse().combine(shorter(true)).unwrap().serialize(), full);
+        }
     }
+}
+
+#[test]
+fn zero_balance_has_one_encoding_after_parsing() {
+    let (_, parts) = payment_with_ironwood_amount(MIXED, IRONWOOD_NOTE);
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    request.finalize_io().unwrap();
+    let canonical = request.serialize();
+    request.ironwood.as_mut().unwrap().value_sum = (0, true);
+    request.orchard = Some(orchard_wire::Bundle {
+        value_sum: (0, true),
+        ..orchard_wire::EMPTY_ORCHARD
+    });
+    let decoded = Pczt::parse(&request.serialize(), &network(), 12.into()).unwrap();
+    assert_eq!(decoded.serialize(), canonical);
+    let original = Pczt::parse(&canonical, &network(), 12.into()).unwrap();
+    assert_eq!(original.combine(decoded).unwrap().serialize(), canonical);
+}
+
+#[test]
+fn matching_actions_cannot_claim_different_balances() {
+    let (_, parts) = payment(MIXED);
+    let bytes = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
+    let parse = || Pczt::parse(&bytes, &network(), 12.into()).unwrap();
+    let mut other = parse();
+    other.global.tx_modifiable = super::FLAG_SHIELDED_MODIFIABLE;
+    other.ironwood.as_mut().unwrap().value_sum.0 += 1;
+    assert!(matches!(
+        parse().combine(other),
+        Err(Error::EffectsMismatch)
+    ));
 }
 
 fn proving_key() -> &'static ProvingKey {

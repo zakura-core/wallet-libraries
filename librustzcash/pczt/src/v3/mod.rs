@@ -831,11 +831,22 @@ impl Pczt {
             .merge(other.global.clone())
             .ok_or(Error::EffectsMismatch)?;
 
-        // Before IO finalization the wire merge does not compare shielded value balances,
-        // so halves moving different amounts through a shielded pool are refused here.
-        if self.sapling_value_balance()? != other.sapling_value_balance()?
-            || self.orchard_value_balance()? != other.orchard_value_balance()?
-            || self.ironwood_value_balance()? != other.ironwood_value_balance()?
+        // Equal lists must describe the same net amount. For strict extensions
+        // the bundle merger checks permissions and finalization, then takes
+        // the longer copy's value sum. The merged totals are checked below.
+        let sapling_lengths = |pczt: &Self| {
+            pczt.sapling
+                .as_ref()
+                .map_or((0, 0), |b| (b.spends.len(), b.outputs.len()))
+        };
+        let actions =
+            |bundle: &Option<orchard_wire::Bundle>| bundle.as_ref().map_or(0, |b| b.actions.len());
+        if (sapling_lengths(&self) == sapling_lengths(&other)
+            && self.sapling_value_balance()? != other.sapling_value_balance()?)
+            || (actions(&self.orchard) == actions(&other.orchard)
+                && self.orchard_value_balance()? != other.orchard_value_balance()?)
+            || (actions(&self.ironwood) == actions(&other.ironwood)
+                && self.ironwood_value_balance()? != other.ironwood_value_balance()?)
         {
             return Err(Error::EffectsMismatch);
         }

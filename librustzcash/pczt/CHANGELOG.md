@@ -7,6 +7,11 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Fixed
+
+- PCZT v3 combines permitted shielded extensions that change a pool balance and
+  treats both encodings of zero as equal in Orchard and Ironwood bundles.
+
 ### Added
 
 - `v3::Pczt::review_and_sign_bonsai_by_origin` lets a cosigner review the checked payment and decline before signing.

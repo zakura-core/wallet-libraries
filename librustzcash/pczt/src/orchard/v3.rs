@@ -48,7 +48,11 @@ impl From<Bundle> for LogicalBundle {
         Self {
             actions: bundle.actions.into_iter().map(Into::into).collect(),
             flags: bundle.flags,
-            value_sum: bundle.value_sum,
+            // ZIP 374 treats either sign of zero as the canonical positive zero.
+            value_sum: match bundle.value_sum {
+                (0, _) => (0, false),
+                amount => amount,
+            },
             anchor: bundle.anchor,
             note_version: bundle.note_version.into(),
             zkproof: bundle.zkproof,
