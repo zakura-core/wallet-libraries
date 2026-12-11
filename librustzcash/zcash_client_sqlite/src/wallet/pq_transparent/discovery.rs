@@ -510,7 +510,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     }
                     let heights = store_key_history(conn, id, key.idx, history, *resumed)?;
                     let received = !heights.is_empty();
-                    let settled = heights.into_iter().any(|height| super::receipt_is_final(tip.height, height));
+                    let settled = heights.into_iter().any(|height| super::receipt_is_settled(tip.height, height));
                     conn.execute(
                         "UPDATE pq_transparent_keys SET scanned_hash=?3,scanned_height=?4,scanned_start=?5,
                              issued=issued OR ?6, settled=settled OR ?7

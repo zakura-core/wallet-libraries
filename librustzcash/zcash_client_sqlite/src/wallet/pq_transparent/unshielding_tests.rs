@@ -376,7 +376,7 @@ fn broadcast_records_change_and_keeps_signed_notes_locked_through_rewinds() {
     assert!(locks(&db.conn)[0].0.is_some());
     db.broadcast_candidate(id, &tip, true).unwrap();
     db.broadcast_candidate(id, &tip, true).unwrap();
-    let until = u32::from(quote.pczt.expiry_height()) + PQ_TRANSPARENT_SETTLEMENT_DEPTH as u32;
+    let until = u32::from(quote.pczt.expiry_height()) + SIGNED_SPEND_REWIND_DEPTH as u32;
     let held = (Some(*proposals::lock_owner(id).as_bytes()), Some(until));
     let after = locks(&db.conn);
     assert_eq!(after.len(), 2);
