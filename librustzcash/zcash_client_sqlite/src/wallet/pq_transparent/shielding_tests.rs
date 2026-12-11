@@ -128,8 +128,9 @@ fn fund(outputs: &[([u8; 32], u64)]) -> Transaction {
         .pczt_parts;
     let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
     let seeds = core::slice::from_ref(&seed);
-    request.sign_legacy(0, &key, seeds).unwrap();
-    request.finalize().unwrap().extract(seeds).unwrap()
+    request.verify_spent_coins(seeds).unwrap();
+    request.sign_legacy(0, &key).unwrap();
+    request.finalize().unwrap().extract().unwrap()
 }
 
 #[test]
@@ -270,8 +271,9 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
         .prove(&ProvingKey::build(OrchardCircuitVersion::PostNu6_3).unwrap())
         .unwrap();
     let funding = core::slice::from_ref(&funding);
+    signed.verify_spent_coins(funding).unwrap();
     signed
-        .sign_bonsai(funding, |request| {
+        .sign_bonsai(|request| {
             let origin = signed_origin(&keys, request.public_key());
             let signatures = signer.sign(&[PqSignRequest {
                 origin,

@@ -312,72 +312,65 @@ impl Bundle {
         // If `bsk` is set on either bundle, the IO Finalizer has run, which means we
         // cannot have differing numbers of spends or outputs, and the value balances must
         // match.
-        match (self.bsk.as_mut(), bsk) {
-            (Some(lhs), Some(rhs)) if lhs != &rhs => return None,
-            (Some(_), _) | (_, Some(_))
-                if self.spends.len() != spends.len()
-                    || self.outputs.len() != outputs.len()
-                    || self.value_sum != value_sum =>
+        if self.bsk.is_some() || bsk.is_some() {
+            if self.spends.len() != spends.len()
+                || self.outputs.len() != outputs.len()
+                || self.value_sum != value_sum
+                || !merge_optional(&mut self.bsk, bsk)
             {
                 return None;
             }
-            // IO Finalizer has run, and neither bundle has excess spends or outputs.
-            (Some(_), _) | (_, Some(_)) => (),
-            // IO Finalizer has not run on either bundle.
-            (None, None) => {
-                let (spends_cmp_other, outputs_cmp_other) = match (
-                    self.spends.len().cmp(&spends.len()),
-                    self.outputs.len().cmp(&outputs.len()),
-                ) {
-                    // These cases require us to recalculate the value sum, which we can't
-                    // do without a parsed bundle.
-                    (Ordering::Less, Ordering::Greater) | (Ordering::Greater, Ordering::Less) => {
-                        return None;
-                    }
-                    // These cases mean that at least one of the two value sums is correct
-                    // and we can use it directly.
-                    (spends, outputs) => (spends, outputs),
-                };
-
-                match (
-                    self_global.shielded_modifiable(),
-                    other_global.shielded_modifiable(),
-                    spends_cmp_other,
-                ) {
-                    // Fail if the merge would add spends to a non-modifiable bundle.
-                    (false, _, Ordering::Less) | (_, false, Ordering::Greater) => return None,
-                    // If the other bundle has more spends than us, move them over; these cannot
-                    // conflict by construction.
-                    (true, _, Ordering::Less) => {
-                        self.spends.extend(spends.drain(self.spends.len()..))
-                    }
-                    // Do nothing otherwise.
-                    (_, _, Ordering::Equal) | (_, true, Ordering::Greater) => (),
+        } else {
+            let (spends_cmp_other, outputs_cmp_other) = match (
+                self.spends.len().cmp(&spends.len()),
+                self.outputs.len().cmp(&outputs.len()),
+            ) {
+                // These cases require us to recalculate the value sum, which we can't
+                // do without a parsed bundle.
+                (Ordering::Less, Ordering::Greater) | (Ordering::Greater, Ordering::Less) => {
+                    return None;
                 }
+                // These cases mean that at least one of the two value sums is correct
+                // and we can use it directly.
+                (spends, outputs) => (spends, outputs),
+            };
 
-                match (
-                    self_global.shielded_modifiable(),
-                    other_global.shielded_modifiable(),
-                    outputs_cmp_other,
-                ) {
-                    // Fail if the merge would add outputs to a non-modifiable bundle.
-                    (false, _, Ordering::Less) | (_, false, Ordering::Greater) => return None,
-                    // If the other bundle has more outputs than us, move them over; these cannot
-                    // conflict by construction.
-                    (true, _, Ordering::Less) => {
-                        self.outputs.extend(outputs.drain(self.outputs.len()..))
-                    }
-                    // Do nothing otherwise.
-                    (_, _, Ordering::Equal) | (_, true, Ordering::Greater) => (),
-                }
+            match (
+                self_global.shielded_modifiable(),
+                other_global.shielded_modifiable(),
+                spends_cmp_other,
+            ) {
+                // Fail if the merge would add spends to a non-modifiable bundle.
+                (false, _, Ordering::Less) | (_, false, Ordering::Greater) => return None,
+                // If the other bundle has more spends than us, move them over; these cannot
+                // conflict by construction.
+                (true, _, Ordering::Less) => self.spends.extend(spends.drain(self.spends.len()..)),
+                // Do nothing otherwise.
+                (_, _, Ordering::Equal) | (_, true, Ordering::Greater) => (),
+            }
 
-                if matches!(spends_cmp_other, Ordering::Less)
-                    || matches!(outputs_cmp_other, Ordering::Less)
-                {
-                    // We check below that the overlapping spends and outputs match.
-                    // Assuming here that they will, we take the other bundle's value sum.
-                    self.value_sum = value_sum;
+            match (
+                self_global.shielded_modifiable(),
+                other_global.shielded_modifiable(),
+                outputs_cmp_other,
+            ) {
+                // Fail if the merge would add outputs to a non-modifiable bundle.
+                (false, _, Ordering::Less) | (_, false, Ordering::Greater) => return None,
+                // If the other bundle has more outputs than us, move them over; these cannot
+                // conflict by construction.
+                (true, _, Ordering::Less) => {
+                    self.outputs.extend(outputs.drain(self.outputs.len()..))
                 }
+                // Do nothing otherwise.
+                (_, _, Ordering::Equal) | (_, true, Ordering::Greater) => (),
+            }
+
+            if matches!(spends_cmp_other, Ordering::Less)
+                || matches!(outputs_cmp_other, Ordering::Less)
+            {
+                // We check below that the overlapping spends and outputs match.
+                // Assuming here that they will, we take the other bundle's value sum.
+                self.value_sum = value_sum;
             }
         }
 
@@ -547,7 +540,7 @@ pub(crate) mod v2 {
     }
 }
 
-#[cfg(feature = "sapling")]
+#[cfg(any(feature = "sapling", feature = "v3"))]
 impl Bundle {
     /// Parses this bundle into the form used by the `sapling` crate.
     ///
@@ -731,20 +724,20 @@ impl Bundle {
 
 /// Errors that can occur while parsing a Sapling bundle into the form used by
 /// the `sapling` crate.
-#[cfg(feature = "sapling")]
+#[cfg(any(feature = "sapling", feature = "v3"))]
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ParseError {
     /// The operation requires the bundle's `anchor` to be set, but it was absent.
     ///
-    /// For a v6 transaction, an Updater can resolve this by setting the anchor; see
+    /// For a v6 or v7 transaction, an Updater can resolve this by setting the anchor; see
     /// [ZIP 374: Anchors and pre-authorization](https://zips.z.cash/zip-0374#anchors-and-pre-authorization).
     MissingAnchor,
     /// The bundle's remaining fields were structurally invalid.
     Bundle(sapling::pczt::ParseError),
 }
 
-#[cfg(feature = "sapling")]
+#[cfg(any(feature = "sapling", feature = "v3"))]
 impl From<sapling::pczt::ParseError> for ParseError {
     fn from(e: sapling::pczt::ParseError) -> Self {
         ParseError::Bundle(e)
@@ -810,9 +803,10 @@ pub(crate) fn verify_witnesses_root_to_anchor(
 /// [`Parsed::reserialize`] can restore it after an operation that does not itself
 /// change the anchor, even though parsing may have substituted a placeholder for it
 /// (see [ZIP 374: Anchors and pre-authorization](https://zips.z.cash/zip-0374#anchors-and-pre-authorization)).
-#[cfg(feature = "sapling")]
+#[cfg(any(feature = "sapling", feature = "v3"))]
 pub(crate) struct Parsed {
     pub(crate) bundle: sapling::pczt::Bundle,
+    #[allow(dead_code)]
     pub(crate) wire_anchor: Option<[u8; 32]>,
 }
 

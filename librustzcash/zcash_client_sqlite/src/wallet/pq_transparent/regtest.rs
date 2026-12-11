@@ -23,7 +23,7 @@ use zcash_primitives::{
     block::Block,
     transaction::{Transaction, fees::zip317},
 };
-use zcash_protocol::{local_consensus::LocalNetwork, value::Zatoshis};
+use zcash_protocol::{consensus::NetworkConstants, local_consensus::LocalNetwork, value::Zatoshis};
 
 const GENESIS: &str = "029f11d80ef9765602235e1bc9727e3eb6ba20839319f761fee920d63401e327";
 const MINER: &str = "tmLPctKo9j49rtCSKpwEBpLBeykiTGomGQs";
@@ -573,7 +573,8 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             }
         }
         if legacy_input.is_some() {
-            signed.sign_legacy(0, &legacy_key, funding).unwrap();
+            signed.verify_spent_coins(funding).unwrap();
+            signed.sign_legacy(0, &legacy_key).unwrap();
         }
         if step > 0 {
             let fingerprint =
@@ -582,12 +583,10 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                 |signer: &mut SeedPqSigner<'_>,
                  wire: &zcash_primitives::transaction::pq::pczt::KeyOrigin| {
                     assert_eq!(wire.seed_fingerprint(), &fingerprint.to_bytes());
-                    assert_eq!(wire.profile(), policy.profile.code());
-                    assert_eq!(
-                        wire.derivation_version(),
-                        super::selection::SIGNING_REQUEST_DERIVATION_VERSION
-                    );
-                    let index = PqKeyIndex::new(wire.key_index()).unwrap();
+                    assert_eq!(wire.coin_type(), network().coin_type());
+                    assert_eq!(wire.scheme(), policy.scheme.code());
+                    assert_eq!(wire.mode(), policy.profile.code());
+                    let index = PqKeyIndex::new(wire.index()).unwrap();
                     signer
                         .keygen_public(
                             zip32::AccountId::try_from(wire.account()).unwrap(),
@@ -599,7 +598,11 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             let output = &signed.pq_transparent().outputs()[0];
             let change = derive(
                 &mut signer,
-                output.key_origin().expect("exported change origin"),
+                output
+                    .key_origins()
+                    .values()
+                    .next()
+                    .expect("exported change origin"),
             );
             let change_receiver =
                 PqTransparentReceiver::from_provisioned_key(&network(), &change, target).unwrap();
@@ -611,13 +614,18 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                 .map(|input| {
                     derive(
                         &mut signer,
-                        input.key_origin().expect("exported input origin"),
+                        input
+                            .key_origins()
+                            .values()
+                            .next()
+                            .expect("exported input origin"),
                     )
                 })
                 .collect();
             if device.is_none() {
+                signed.verify_spent_coins(funding).unwrap();
                 signed
-                    .sign_bonsai(funding, |request| {
+                    .sign_bonsai(|request| {
                         let key = owned[request.pq_input()];
                         assert_eq!(request.public_key(), key.public_key);
                         let signatures = signer.sign(&[PqSignRequest {
@@ -781,7 +789,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             .unwrap()
             .finalize()
             .unwrap()
-            .extract(funding)
+            .extract()
             .unwrap();
         eprintln!(
             "pay {paid} fee {} PQ transparent output {change}",
@@ -1052,7 +1060,8 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let mut signed = quote.pczt;
     assert!(signed.pq_transparent().inputs().is_empty());
     let funding = std::slice::from_ref(funding);
-    signed.sign_legacy(0, &legacy_key, funding).unwrap();
+    signed.verify_spent_coins(funding).unwrap();
+    signed.sign_legacy(0, &legacy_key).unwrap();
     restored
         .store_signed_pq_transparent_payment(id, &signed.serialize(), funding)
         .unwrap();
@@ -1060,7 +1069,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         .pq_transparent_payment_for_broadcast(id, &mut client)
         .await
         .unwrap();
-    let tx = signed.finalize().unwrap().extract(funding).unwrap();
+    let tx = signed.finalize().unwrap().extract().unwrap();
     node.mine(&mut client, &tx, raw, target).await;
     let file = tempfile::NamedTempFile::new().unwrap();
     let (mut recovered, account) = restore(&file, &birthday);

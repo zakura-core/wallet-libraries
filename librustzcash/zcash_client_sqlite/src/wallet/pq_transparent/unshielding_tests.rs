@@ -288,7 +288,7 @@ fn broadcast_records_change_and_keeps_signed_notes_locked_through_rewinds() {
         .unwrap()
         .finalize()
         .unwrap()
-        .extract(&[])
+        .extract()
         .unwrap();
     let proof = extracted
         .ironwood_bundle()

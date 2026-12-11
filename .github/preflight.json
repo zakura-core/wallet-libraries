@@ -98,6 +98,20 @@
       ]
     },
     {
+      "name": "pczt-v3",
+      "paths": [
+        "librustzcash/pczt/src/v3/**"
+      ],
+      "argv": [
+        "python3",
+        "scripts/dev.py",
+        "test",
+        "--config",
+        "pczt",
+        "v3::"
+      ]
+    },
+    {
       "name": "wallet-recovery-vectors",
       "paths": [
         "manifests/sources.toml",

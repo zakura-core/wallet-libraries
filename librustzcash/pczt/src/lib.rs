@@ -57,9 +57,7 @@ use {
 
 pub mod roles;
 
-/// NU8 v7 signing requests with post-quantum transparent coins and optional Ironwood notes.
-///
-/// The module and feature retain the name `v3`. Scoped key origins require wire version 4.
+/// ZIP 374 PCZT v3 for v7 transactions (legacy/PQ transparent, Sapling, Orchard, and Ironwood).
 #[cfg(feature = "v3")]
 pub mod v3;
 
@@ -76,6 +74,8 @@ mod serde_arrays_tests;
 pub(crate) const MAGIC_BYTES: &[u8; 4] = b"PCZT";
 pub(crate) const PCZT_VERSION_1: u32 = 1;
 pub(crate) const PCZT_VERSION_2: u32 = 2;
+#[cfg(feature = "v3")]
+pub(crate) const PCZT_VERSION_3: u32 = 3;
 
 const VERSIONED_HEADER_LEN: usize = 8;
 

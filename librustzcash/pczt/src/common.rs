@@ -65,12 +65,15 @@ impl AnchorRequirement {
     /// Returns the requirement for operations that do not themselves consume the
     /// anchor, but still parse bundles through the protocol crates.
     ///
-    /// V6 signatures do not commit to shielded anchors, so signing and IO
+    /// V6 and v7 signatures do not commit to shielded anchors, so signing and IO
     /// finalization can proceed before anchors are set. V5 signatures do commit to
     /// anchors for Sapling spends and Orchard-protocol actions, so those bundles must
     /// keep requiring them.
     pub(crate) fn for_pre_authorization(tx_version: u32) -> Self {
-        if tx_version == zcash_protocol::constants::V6_TX_VERSION {
+        if matches!(
+            tx_version,
+            zcash_protocol::constants::V6_TX_VERSION | zcash_protocol::constants::V7_TX_VERSION
+        ) {
             AnchorRequirement::NotRequired
         } else {
             AnchorRequirement::Required
@@ -289,6 +292,57 @@ pub(crate) struct Zip32Derivation {
     pub(crate) derivation_path: Vec<u32>,
 }
 
+/// Determines the lock time for the transaction from `fallback_lock_time` and an iterator
+/// of `(required_time_lock_time, required_height_lock_time)` pairs across all transparent
+/// inputs (legacy, and in PCZT v3 also PQ inputs).
+///
+/// Implemented following [ZIP 374] / [BIP 370].
+///
+/// [ZIP 374]: https://zips.z.cash/zip-0374#determining-lock-time
+/// [BIP 370]: https://github.com/bitcoin/bips/blob/master/bip-0370.mediawiki#determining-lock-time
+pub(crate) fn determine_lock_time_from_pairs(
+    fallback_lock_time: Option<u32>,
+    inputs: impl IntoIterator<Item = (Option<u32>, Option<u32>)>,
+) -> Option<u32> {
+    let mut have_required_lock_time = false;
+    let mut time_lock_time_unsupported = false;
+    let mut height_lock_time_unsupported = false;
+    let mut max_time: Option<u32> = None;
+    let mut max_height: Option<u32> = None;
+
+    for (time, height) in inputs {
+        match (time, height) {
+            (None, None) => {}
+            (Some(t), None) => {
+                have_required_lock_time = true;
+                height_lock_time_unsupported = true;
+                max_time = Some(max_time.map_or(t, |cur| cur.max(t)));
+            }
+            (None, Some(h)) => {
+                have_required_lock_time = true;
+                time_lock_time_unsupported = true;
+                max_height = Some(max_height.map_or(h, |cur| cur.max(h)));
+            }
+            (Some(t), Some(h)) => {
+                have_required_lock_time = true;
+                max_time = Some(max_time.map_or(t, |cur| cur.max(t)));
+                max_height = Some(max_height.map_or(h, |cur| cur.max(h)));
+            }
+        }
+    }
+
+    match (
+        have_required_lock_time,
+        time_lock_time_unsupported,
+        height_lock_time_unsupported,
+    ) {
+        (true, true, true) => None,
+        (true, false, true) => max_time,
+        (true, _, false) => max_height,
+        (false, _, _) => Some(fallback_lock_time.unwrap_or(0)),
+    }
+}
+
 /// Determines the lock time for the transaction.
 ///
 /// Implemented following the specification in [BIP 370], with the rationale that this
@@ -299,56 +353,15 @@ pub fn determine_lock_time<L: LockTimeInput>(
     global: &crate::common::Global,
     inputs: &[L],
 ) -> Option<u32> {
-    // The nLockTime field of a transaction is determined by inspecting the
-    // `Global.fallback_lock_time` and each input's `required_time_lock_time` and
-    // `required_height_lock_time` fields.
-
-    // If one or more inputs have a `required_time_lock_time` or `required_height_lock_time`,
-    let have_required_lock_time = inputs.iter().any(|input| {
-        input.required_time_lock_time().is_some() || input.required_height_lock_time().is_some()
-    });
-    // then the field chosen is the one which is supported by all of the inputs. This can
-    // be determined by looking at all of the inputs which specify a locktime in either of
-    // those fields, and choosing the field which is present in all of those inputs.
-    // Inputs not specifying a lock time field can take both types of lock times, as can
-    // those that specify both.
-    let time_lock_time_unsupported = inputs
-        .iter()
-        .any(|input| input.required_height_lock_time().is_some());
-    let height_lock_time_unsupported = inputs
-        .iter()
-        .any(|input| input.required_time_lock_time().is_some());
-
-    // The lock time chosen is then the maximum value of the chosen type of lock time.
-    match (
-        have_required_lock_time,
-        time_lock_time_unsupported,
-        height_lock_time_unsupported,
-    ) {
-        (true, true, true) => None,
-        (true, false, true) => Some(
-            inputs
-                .iter()
-                .filter_map(|input| input.required_time_lock_time())
-                .max()
-                .expect("iterator is non-empty because have_required_lock_time is true"),
-        ),
-        // If a PSBT has both types of locktimes possible because one or more inputs
-        // specify both `required_time_lock_time` and `required_height_lock_time`, then a
-        // locktime determined by looking at the `required_height_lock_time` fields of the
-        // inputs must be chosen.
-        (true, _, false) => Some(
-            inputs
-                .iter()
-                .filter_map(|input| input.required_height_lock_time())
-                .max()
-                .expect("iterator is non-empty because have_required_lock_time is true"),
-        ),
-        // If none of the inputs have a `required_time_lock_time` and
-        // `required_height_lock_time`, then `Global.fallback_lock_time` must be used. If
-        // `Global.fallback_lock_time` is not provided, then it is assumed to be 0.
-        (false, _, _) => Some(global.fallback_lock_time.unwrap_or(0)),
-    }
+    determine_lock_time_from_pairs(
+        global.fallback_lock_time,
+        inputs.iter().map(|input| {
+            (
+                input.required_time_lock_time(),
+                input.required_height_lock_time(),
+            )
+        }),
+    )
 }
 
 pub trait LockTimeInput {
@@ -426,5 +439,46 @@ mod tests {
             );
             assert_eq!(b.merge(a).map(|global| global.tx_modifiable), expected);
         }
+    }
+
+    #[test]
+    fn determine_lock_time_handles_dual_constraints_and_conflicts() {
+        use super::determine_lock_time_from_pairs;
+
+        // No input requirements -> fallback (or 0 if absent).
+        assert_eq!(
+            determine_lock_time_from_pairs(None, [(None, None)]),
+            Some(0)
+        );
+        assert_eq!(
+            determine_lock_time_from_pairs(Some(42), [(None, None)]),
+            Some(42)
+        );
+        // Dual-constrained input alone -> prefers height per BIP 370 / ZIP 374.
+        assert_eq!(
+            determine_lock_time_from_pairs(None, [(Some(500_000_100), Some(100))]),
+            Some(100)
+        );
+        // Dual-constrained + time-only -> chooses time (max of both).
+        assert_eq!(
+            determine_lock_time_from_pairs(
+                None,
+                [(Some(500_000_100), Some(100)), (Some(500_000_200), None)]
+            ),
+            Some(500_000_200)
+        );
+        // Dual-constrained + height-only -> chooses height (max of both).
+        assert_eq!(
+            determine_lock_time_from_pairs(
+                None,
+                [(Some(500_000_100), Some(100)), (None, Some(200))]
+            ),
+            Some(200)
+        );
+        // Height-only + time-only -> conflict.
+        assert_eq!(
+            determine_lock_time_from_pairs(None, [(Some(500_000_100), None), (None, Some(100))]),
+            None
+        );
     }
 }
