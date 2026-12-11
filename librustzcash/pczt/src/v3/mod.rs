@@ -255,13 +255,8 @@ impl Pczt {
         if parts.version != TxVersion::V7 || parts.consensus_branch_id != BranchId::Nu8 {
             return Err(Error::InvalidVersion);
         }
-        let sapling = match parts.sapling {
-            Some(bundle) if bundle.spends().is_empty() && bundle.outputs().is_empty() => None,
-            Some(bundle) => Some(sapling_wire::Bundle::serialize_from(bundle)),
-            None => None,
-        };
+        let sapling = parts.sapling.map(sapling_wire::Bundle::serialize_from);
         let orchard = match parts.orchard {
-            Some(bundle) if bundle.actions().is_empty() => None,
             Some(bundle) => {
                 if Some(*bundle.bundle_version())
                     != bundle_version_for_branch(BranchId::Nu8, orchard::ValuePool::Orchard)
@@ -273,7 +268,6 @@ impl Pczt {
             None => None,
         };
         let ironwood = match parts.ironwood {
-            Some(bundle) if bundle.actions().is_empty() => None,
             Some(bundle) => {
                 if Some(*bundle.bundle_version())
                     != bundle_version_for_branch(BranchId::Nu8, orchard::ValuePool::Ironwood)
@@ -409,15 +403,26 @@ impl Pczt {
         let wire = Borrowed {
             global: &self.global,
             transparent,
-            sapling: self.sapling.clone().and_then(sapling_wire::v2::encode),
-            orchard: self.orchard.clone().map(|bundle| {
-                orchard_wire::v3::Bundle::try_from(bundle)
-                    .expect("v3 Orchard actions have complete fields")
-            }),
-            ironwood: self.ironwood.clone().map(|bundle| {
-                orchard_wire::v3::Bundle::try_from(bundle)
-                    .expect("v3 Ironwood actions have complete fields")
-            }),
+            sapling: self
+                .sapling
+                .clone()
+                .filter(|b| b != &sapling_wire::EMPTY_BUNDLE),
+            orchard: self
+                .orchard
+                .clone()
+                .filter(|b| b != &orchard_wire::EMPTY_ORCHARD)
+                .map(|bundle| {
+                    orchard_wire::v3::Bundle::try_from(bundle)
+                        .expect("v3 Orchard actions have complete fields")
+                }),
+            ironwood: self
+                .ironwood
+                .clone()
+                .filter(|b| b != &orchard_wire::EMPTY_IRONWOOD)
+                .map(|bundle| {
+                    orchard_wire::v3::Bundle::try_from(bundle)
+                        .expect("v3 Ironwood actions have complete fields")
+                }),
         };
         postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION))
             .expect("serializing into a Vec")
@@ -449,24 +454,10 @@ impl Pczt {
         self.lock_time()?;
 
         // Validate shielded bundles (anchors may be absent until proving / extraction).
-        let sapling =
-            self.sapling_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?;
-        if sapling
-            .as_ref()
-            .is_some_and(|b| b.spends().is_empty() && b.outputs().is_empty())
-        {
-            return Err(Error::InvalidSapling);
-        }
-        let orchard =
-            self.orchard_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?;
-        if orchard.as_ref().is_some_and(|b| b.actions().is_empty()) {
-            return Err(Error::InvalidOrchard);
-        }
-        let ironwood =
-            self.ironwood_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?;
-        if ironwood.as_ref().is_some_and(|b| b.actions().is_empty()) {
-            return Err(Error::InvalidIronwood);
-        }
+        let req = AnchorRequirement::for_pre_authorization(V7_TX_VERSION);
+        self.sapling_parsed(req)?;
+        self.orchard_parsed(req)?;
+        self.ironwood_parsed(req)?;
 
         let mut outpoints = BTreeSet::new();
         for input in self.legacy.inputs() {
@@ -581,11 +572,24 @@ impl Pczt {
         &self.pq
     }
 
+    // Keep construction metadata on the wire, but only actual spends and outputs
+    // participate in transaction effects. A metadata-only bundle cannot move funds.
+    // ZIP 374 limits all three magnitudes and
+    // permits a net deposit only into Ironwood, even before the totals balance.
     /// Parses the Sapling bundle, if any.
     pub(super) fn sapling_parsed(
         &self,
         anchor_requirement: AnchorRequirement,
     ) -> Result<Option<sapling::pczt::Bundle>, Error> {
+        if self.sapling.as_ref().is_some_and(|b| {
+            u64::try_from(b.value_sum)
+                .ok()
+                .and_then(|v| Zatoshis::from_u64(v).ok())
+                .is_none()
+                || (b.spends.is_empty() && b.outputs.is_empty() && b.value_sum != 0)
+        }) {
+            return Err(Error::InvalidAmounts);
+        }
         self.sapling
             .clone()
             .map(|bundle| {
@@ -598,6 +602,7 @@ impl Pczt {
                     })
             })
             .transpose()
+            .map(|bundle| bundle.filter(|b| !b.spends().is_empty() || !b.outputs().is_empty()))
     }
 
     /// Parses the Orchard bundle, if any.
@@ -605,6 +610,12 @@ impl Pczt {
         &self,
         anchor_requirement: AnchorRequirement,
     ) -> Result<Option<orchard::pczt::Bundle>, Error> {
+        if self.orchard.as_ref().is_some_and(|b| {
+            Zatoshis::from_u64(b.value_sum.0).is_err()
+                || (b.value_sum.0 != 0 && (b.value_sum.1 || b.actions.is_empty()))
+        }) {
+            return Err(Error::InvalidAmounts);
+        }
         self.orchard
             .clone()
             .map(|bundle| {
@@ -620,6 +631,7 @@ impl Pczt {
                     })
             })
             .transpose()
+            .map(|bundle| bundle.filter(|b| !b.actions().is_empty()))
     }
 
     /// Parses the Ironwood bundle, if any.
@@ -627,6 +639,12 @@ impl Pczt {
         &self,
         anchor_requirement: AnchorRequirement,
     ) -> Result<Option<orchard::pczt::Bundle>, Error> {
+        if self.ironwood.as_ref().is_some_and(|b| {
+            Zatoshis::from_u64(b.value_sum.0).is_err()
+                || (b.value_sum.0 != 0 && b.actions.is_empty())
+        }) {
+            return Err(Error::InvalidAmounts);
+        }
         self.ironwood
             .clone()
             .map(|bundle| {
@@ -639,6 +657,7 @@ impl Pczt {
                     })
             })
             .transpose()
+            .map(|bundle| bundle.filter(|b| !b.actions().is_empty()))
     }
 
     /// The Ironwood outputs that carry value, in action order, for a signer to review

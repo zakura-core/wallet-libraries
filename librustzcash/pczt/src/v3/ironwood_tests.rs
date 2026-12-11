@@ -853,6 +853,23 @@ fn wrong_pool_bundle_version_is_refused_and_sapling_orchard_v7_round_trip() {
     let pczt = Pczt::from_parts(parts(make(out_val), &rule), height).unwrap();
     let bytes = pczt.serialize();
     let wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    // The combined withdrawal is unchanged when one pool funds the other.
+    // Neither legacy pool can receive a net deposit at NU8.
+    let total = pczt.sapling.as_ref().unwrap().value_sum
+        + i128::from(pczt.orchard.as_ref().unwrap().value_sum.0);
+    for sapling_negative in [false, true] {
+        let mut invalid = Pczt::parse(&bytes, &network(), height).unwrap();
+        invalid.sapling.as_mut().unwrap().value_sum = if sapling_negative { -1 } else { total + 1 };
+        invalid.orchard.as_mut().unwrap().value_sum = if sapling_negative {
+            (u64::try_from(total + 1).unwrap(), false)
+        } else {
+            (1, true)
+        };
+        assert!(matches!(
+            invalid.check_value_balance(),
+            Err(Error::InvalidAmounts)
+        ));
+    }
     assert!(wire.sapling.is_some());
     assert!(wire.orchard.is_some());
     assert!(wire.ironwood.is_none());
@@ -945,7 +962,7 @@ fn ironwood_bundle_survives_the_wire() {
         request.ironwood_value_balance().unwrap()
     );
 
-    // A request with an empty Ironwood bundle on the wire is refused.
+    // Removing Ironwood actions removes their contribution to the balance.
     let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
     let mut empty = orchard_wire::EMPTY_IRONWOOD;
     empty.anchor = Some([0; 32]);
@@ -953,7 +970,7 @@ fn ironwood_bundle_survives_the_wire() {
     let emptied = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
     assert!(matches!(
         Pczt::parse(&emptied, &network(), 12.into()),
-        Err(Error::InvalidIronwood)
+        Err(Error::InvalidAmounts)
     ));
 
     // A request whose Ironwood bundle sets a reserved flag bit is refused.
