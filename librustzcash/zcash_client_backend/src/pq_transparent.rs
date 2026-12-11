@@ -33,6 +33,8 @@ pub struct PqTransparentReceiver {
 pub enum PqTransparentError {
     /// The network or target height has no active PQ transparent output rules.
     Inactive,
+    /// ZIP 333 still forbids issuing a derived Mainnet receiver.
+    ProvisionalMainnet,
     /// The provisioned key belongs to a different network, scheme or profile.
     KeyPolicy,
 }
@@ -85,6 +87,9 @@ impl PqTransparentReceiver {
         network: NetworkType,
         key: &PqPublicKeyRecord,
     ) -> Result<Self, PqTransparentError> {
+        if network == NetworkType::Main {
+            return Err(PqTransparentError::ProvisionalMainnet);
+        }
         if key.origin.scope != zakura_pq_keys::PqKeyScope::External || key.origin.network != network
         {
             return Err(PqTransparentError::KeyPolicy);
@@ -194,6 +199,15 @@ mod tests {
                 },
                 Some(height),
             );
+            if chain.network_type() == NetworkType::Main {
+                assert!(matches!(
+                    SeedPqSigner::new(&seed, &chain, height),
+                    Err(zakura_pq_keys::PqSignerError::Derivation(
+                        zakura_pq_keys::DerivationError::ProvisionalMainnet
+                    ))
+                ));
+                continue;
+            }
             let mut signer = SeedPqSigner::new(&seed, &chain, height).unwrap();
             let fields = &fields[1..];
             let account = AccountId::try_from(fields[0].parse::<u32>().unwrap()).unwrap();
@@ -309,6 +323,13 @@ mod tests {
                 check_activation(&params, 9.into()),
                 Err(PqTransparentError::Inactive)
             );
+            if network == NetworkType::Main {
+                assert!(matches!(
+                    PqTransparentReceiver::from_provisioned_key(&params, &key, height),
+                    Err(PqTransparentError::ProvisionalMainnet)
+                ));
+                continue;
+            }
             let receiver =
                 PqTransparentReceiver::from_provisioned_key(&params, &key, height).unwrap();
             assert_eq!(
