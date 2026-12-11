@@ -584,6 +584,11 @@ impl Pczt {
         self.global.tx_modifiable
     }
 
+    /// Whether this PCZT carries a Sapling or an Orchard bundle.
+    pub fn has_sapling_or_orchard(&self) -> bool {
+        self.sapling.is_some() || self.orchard.is_some()
+    }
+
     /// The legacy transparent inputs and outputs, in transaction order.
     pub fn transparent(&self) -> &legacy::Bundle {
         &self.legacy
