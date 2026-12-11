@@ -6,7 +6,7 @@
 use core::ops::Range;
 
 use zcash_protocol::consensus::{NetworkConstants, NetworkType};
-use zip32::AccountId;
+use zip32::{AccountId, fingerprint::SeedFingerprint};
 
 use crate::policy::{
     PQ_PUBLIC_KEY_BYTES, PQ_SIGNATURE_BYTES, PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqProfile,
@@ -14,8 +14,9 @@ use crate::policy::{
 };
 use crate::signer::{
     PqSignRequest, PqSignature, PqSigner, PqSignerCapabilities, PqSignerError, SeedPqSigner,
-    check_sign_requests, keygen_origins,
+    check_sign_requests, keygen_origins, threshold_keygen_origins,
 };
+use crate::threshold::{PqPublicKey, PqThresholdKeyOrigin, PqThresholdSigner};
 
 /// One recorded [`PqSigner::keygen_public`] call.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,12 +29,27 @@ pub struct PqKeygenCall {
     pub indices: Range<PqKeyIndex>,
 }
 
-/// A [`PqSigner`] that returns placeholder bytes, from no seed derivation, and records its
-/// calls. It applies the same request checks as the software signer and fails with the same
-/// errors. Rejected calls are recorded too.
+/// One recorded [`PqThresholdSigner::provision_threshold_keys`] call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqThresholdKeygenCall {
+    /// The requested account.
+    pub account: AccountId,
+    /// The requested profile.
+    pub profile: PqProfile,
+    /// The first requested index.
+    pub start: PqKeyIndex,
+    /// The number of requested keys.
+    pub count: usize,
+}
+
+/// A [`PqSigner`] and [`PqThresholdSigner`] that returns placeholder bytes, from no seed
+/// derivation, and records its calls. It applies the same request checks as the software
+/// signer and fails with the same errors. Rejected calls are recorded too.
 pub struct FakePqSigner {
     capabilities: PqSignerCapabilities,
+    seed_fingerprint: SeedFingerprint,
     keygen_calls: Vec<PqKeygenCall>,
+    threshold_keygen_calls: Vec<PqThresholdKeygenCall>,
     sign_requests: Vec<PqSignRequest>,
 }
 
@@ -53,9 +69,48 @@ impl FakePqSigner {
     pub fn with_capabilities(capabilities: PqSignerCapabilities) -> Self {
         Self {
             capabilities,
+            seed_fingerprint: SeedFingerprint::from_bytes([0; 32]),
             keygen_calls: vec![],
+            threshold_keygen_calls: vec![],
             sign_requests: vec![],
         }
+    }
+
+    /// The same signer, standing for the seed with `seed_fingerprint`. The fingerprint enters
+    /// its threshold keys, so fakes with different fingerprints act as different cosigners.
+    /// The default is 32 zero bytes.
+    pub fn with_seed_fingerprint(self, seed_fingerprint: SeedFingerprint) -> Self {
+        Self {
+            seed_fingerprint,
+            ..self
+        }
+    }
+
+    /// Every `provision_threshold_keys` call so far.
+    pub fn threshold_keygen_calls(&self) -> &[PqThresholdKeygenCall] {
+        &self.threshold_keygen_calls
+    }
+
+    /// The placeholder threshold key this signer returns for `origin` under
+    /// `seed_fingerprint`. It is unrelated to every [`fake_public_key`](Self::fake_public_key).
+    pub fn fake_threshold_public_key(
+        seed_fingerprint: &SeedFingerprint,
+        origin: &PqThresholdKeyOrigin,
+    ) -> PqPublicKey {
+        let mut input = seed_fingerprint.to_bytes().to_vec();
+        input.extend_from_slice(&origin_bytes(&PqKeyOrigin {
+            network: origin.network,
+            account: origin.account,
+            policy: PqKeyPolicy {
+                scheme: PqScheme::Bonsai,
+                profile: origin.profile,
+            },
+            scope: crate::PqKeyScope::External,
+            index: origin.index,
+        }));
+        let mut key = [0; PQ_PUBLIC_KEY_BYTES];
+        fill(b"ZakuraFakePqTh__", &input, &mut key);
+        key
     }
 
     /// Every `keygen_public` call so far.
@@ -120,6 +175,31 @@ impl PqSigner for FakePqSigner {
         self.sign_requests.extend_from_slice(requests);
         check_sign_requests(&self.capabilities, requests)?;
         Ok(requests.iter().map(Self::fake_signature).collect())
+    }
+}
+
+impl PqThresholdSigner for FakePqSigner {
+    fn provision_threshold_keys(
+        &mut self,
+        account: AccountId,
+        profile: PqProfile,
+        start: PqKeyIndex,
+        count: usize,
+    ) -> Result<(SeedFingerprint, Vec<PqPublicKey>), PqSignerError> {
+        self.threshold_keygen_calls.push(PqThresholdKeygenCall {
+            account,
+            profile,
+            start,
+            count,
+        });
+        let origins = threshold_keygen_origins(&self.capabilities, account, profile, start, count)?;
+        Ok((
+            self.seed_fingerprint,
+            origins
+                .iter()
+                .map(|origin| Self::fake_threshold_public_key(&self.seed_fingerprint, origin))
+                .collect(),
+        ))
     }
 }
 
