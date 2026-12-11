@@ -1047,3 +1047,98 @@ fn ironwood_bundle_survives_the_wire() {
     let stripped = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
     assert!(Pczt::parse(&stripped, &network(), 12.into()).is_err());
 }
+
+#[test]
+fn parallel_sapling_spends_and_outputs_require_consistent_disclosed_values() {
+    let key =
+        sapling::zip32::ExtendedSpendingKey::master(&[1; 32]).to_diversifiable_full_viewing_key();
+    let recipient = key.default_address().1;
+    let notes = [7, 8].map(|seed| {
+        recipient.create_note(
+            sapling::value::NoteValue::from_raw(500_000),
+            sapling::Rseed::AfterZip212([seed; 32]),
+        )
+    });
+    let mut tree = incrementalmerkletree::frontier::CommitmentTree::<_, 32>::empty();
+    tree.append(sapling::Node::from_cmu(&notes[0].cmu()))
+        .unwrap();
+    let mut first =
+        incrementalmerkletree::witness::IncrementalWitness::from_tree(tree.clone()).unwrap();
+    let leaf = sapling::Node::from_cmu(&notes[1].cmu());
+    first.append(leaf).unwrap();
+    tree.append(leaf).unwrap();
+    let second = incrementalmerkletree::witness::IncrementalWitness::from_tree(tree).unwrap();
+    let height = 40_000.into();
+    let rule = zip317::FeeRule::standard();
+    let make = |amount| {
+        let mut b = Builder::new(
+            network(),
+            height,
+            BuildConfig::Standard {
+                sapling_anchor: Some(first.root().into()),
+                orchard_anchor: None,
+                ironwood_anchor: None,
+                orchard_padding: BundlePadding::DEFAULT,
+                ironwood_padding: BundlePadding::DEFAULT,
+            },
+        );
+        for (note, witness) in notes.iter().zip([&first, &second]) {
+            b.add_sapling_spend::<Infallible>(
+                key.fvk().clone(),
+                note.clone(),
+                witness.path().unwrap(),
+            )
+            .unwrap();
+        }
+        b.add_sapling_output::<Infallible>(
+            None,
+            recipient,
+            Zatoshis::const_from_u64(100_000),
+            MemoBytes::empty(),
+        )
+        .unwrap();
+        b.add_transparent_pq_output::<Infallible>(ParameterSet::Bonsai, &[3; 32], amount)
+            .unwrap();
+        b
+    };
+    let fee = make(Zatoshis::const_from_u64(1)).get_fee(&rule).unwrap();
+    let amount = (Zatoshis::const_from_u64(900_000) - fee).unwrap();
+    let bytes = Pczt::from_parts(parts(make(amount), &rule), height)
+        .unwrap()
+        .serialize();
+    let half = |extra_spend| {
+        let mut copy = Pczt::parse(&bytes, &network(), height).unwrap();
+        copy.global.tx_modifiable = FLAG_SHIELDED_MODIFIABLE;
+        let bundle = copy.sapling.as_mut().unwrap();
+        if extra_spend {
+            bundle.outputs.clear();
+            bundle.value_sum = 1_000_000;
+        } else {
+            bundle.spends.pop();
+            bundle.value_sum = 400_000;
+        }
+        Pczt::parse(&copy.serialize(), &network(), height).unwrap()
+    };
+    for first in [true, false] {
+        let mut combined = half(first).combine(half(!first)).unwrap();
+        combined.global.tx_modifiable = 0;
+        assert_eq!(combined.serialize(), bytes);
+        combined.check_value_balance().unwrap();
+
+        let mut redacted = half(first);
+        redacted.sapling.as_mut().unwrap().spends[0].value = None;
+        assert!(redacted.combine(half(!first)).is_err());
+        let mut inconsistent = half(first);
+        inconsistent.sapling.as_mut().unwrap().value_sum += 1;
+        assert!(inconsistent.combine(half(!first)).is_err());
+        let mut frozen = half(first);
+        frozen.global.tx_modifiable = FLAG_TRANSPARENT_INPUTS_MODIFIABLE;
+        assert!(frozen.combine(half(!first)).is_err());
+        let mut signed = half(first);
+        signed.sapling.as_mut().unwrap().spends[0].spend_auth_sig = Some([0; 64]);
+        assert!(signed.combine(half(!first)).is_err());
+        let mut finalized = half(first);
+        finalized.sapling.as_mut().unwrap().bsk = Some([0; 32]);
+        assert!(finalized.combine(half(!first)).is_err());
+    }
+}

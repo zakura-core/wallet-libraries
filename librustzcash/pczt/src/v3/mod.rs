@@ -818,14 +818,14 @@ impl Pczt {
         Ok(())
     }
 
-    // Signatures commit to the complete v7 input and output lists. Never extend
+    // Signatures commit to the complete v7 transaction effects. Never extend
     // the signed side, even if its modification flags were left set.
-    fn permits_transparent_extension(&self, other: &Self) -> bool {
+    fn permits_extension(&self, other: &Self, parallel_sapling: bool) -> bool {
         let inputs = self.legacy.inputs().len() < other.legacy.inputs().len()
             || self.pq.inputs().len() < other.pq.inputs().len();
         let outputs = self.legacy.outputs().len() < other.legacy.outputs().len()
             || self.pq.outputs().len() < other.pq.outputs().len();
-        if !inputs && !outputs {
+        if !inputs && !outputs && !parallel_sapling {
             return true;
         }
         let flags = self.global.as_common();
@@ -887,8 +887,11 @@ impl Pczt {
         // An omitted sequence is final (`0xffffffff`). Refusing mismatched effective
         // sequence numbers and required lock times protects signatures against silent
         // effecting-data replacement during combine.
-        if !self.permits_transparent_extension(&other)
-            || !other.permits_transparent_extension(&self)
+        let (ls, lo) = sapling_lengths(&self);
+        let (rs, ro) = sapling_lengths(&other);
+        let parallel_sapling = (ls < rs && lo > ro) || (ls > rs && lo < ro);
+        if !self.permits_extension(&other, parallel_sapling)
+            || !other.permits_extension(&self, parallel_sapling)
             || self
                 .legacy
                 .inputs()
@@ -939,14 +942,34 @@ impl Pczt {
         // An omitted slot represents the canonical empty bundle. Restore it
         // before merging so the same flags and finalization rules govern
         // extensions of both omitted and explicitly empty bundles.
-        let sapling = self
-            .sapling
-            .unwrap_or(sapling_wire::EMPTY_BUNDLE)
-            .merge(
-                other.sapling.unwrap_or(sapling_wire::EMPTY_BUNDLE),
-                &self_common_global,
-                &other_common_global,
-            )
+        let mut left = self.sapling.unwrap_or(sapling_wire::EMPTY_BUNDLE);
+        let mut right = other.sapling.unwrap_or(sapling_wire::EMPTY_BUNDLE);
+        if parallel_sapling {
+            if !self_common_global.shielded_modifiable()
+                || !other_common_global.shielded_modifiable()
+            {
+                return Err(Error::EffectsMismatch);
+            }
+            // Neither copy has the combined balance. Check each declaration
+            // against its disclosed values before completing the longer spend
+            // list. The ordinary merger still checks all overlapping entries.
+            let (spends, outputs) = if left.spends.len() > right.spends.len() {
+                (&mut left, &right)
+            } else {
+                (&mut right, &left)
+            };
+            for bundle in [&*spends, outputs] {
+                if disclosed_sapling_balance(bundle) != Some(bundle.value_sum) {
+                    return Err(Error::InvalidAmounts);
+                }
+            }
+            spends
+                .outputs
+                .extend_from_slice(&outputs.outputs[spends.outputs.len()..]);
+            spends.value_sum = disclosed_sapling_balance(spends).ok_or(Error::InvalidAmounts)?;
+        }
+        let sapling = left
+            .merge(right, &self_common_global, &other_common_global)
             .ok_or(Error::EffectsMismatch)?;
         let sapling = (sapling != sapling_wire::EMPTY_BUNDLE).then_some(sapling);
         let orchard = self
@@ -991,4 +1014,13 @@ fn check_activation<P: Parameters>(params: &P, target: BlockHeight) -> Result<()
     } else {
         Err(Error::Inactive)
     }
+}
+
+fn disclosed_sapling_balance(bundle: &sapling_wire::Bundle) -> Option<i128> {
+    let spends = bundle.spends.iter().try_fold(0i128, |sum, s| {
+        sum.checked_add(i128::from(Zatoshis::from_u64(s.value?).ok()?.into_u64()))
+    })?;
+    bundle.outputs.iter().try_fold(spends, |sum, o| {
+        sum.checked_sub(i128::from(Zatoshis::from_u64(o.value?).ok()?.into_u64()))
+    })
 }

@@ -9,6 +9,8 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- PCZT v3 can combine parallel Sapling spends and outputs when the values are disclosed and consistent.
+
 - PCZT v3 combines permitted legacy and PQ transparent list extensions and checks the resulting outpoints.
 
 - PCZT v3 combines permitted shielded extensions that change a pool balance and
