@@ -23,7 +23,6 @@ use crate::signer::{PqSigner, SeedPqSigner};
 
 /// ZIP 48 Revision 1's `PQScriptType`, the hardened level after the account in a threshold
 /// key's path: 133273, the SLIP 44 coin type of Zcash followed by the number of ZIP 273.
-/// Provisional.
 ///
 /// Common's PCZT key origin for threshold keys (`KeyTree::Threshold`) names the same value as
 /// `PQ_THRESHOLD_SCRIPT_TYPE`. This crate does not depend on that change yet, so it repeats
@@ -63,7 +62,7 @@ pub trait PqThresholdSigner: PqSigner {
     ///
     /// A `count` above [`PqSignerCapabilities::max_keygen_batch`](crate::PqSignerCapabilities)
     /// fails, as does a range that reaches index 2^31, a profile the signer does not
-    /// support, and a Mainnet signer while ZIP 48's constants are provisional.
+    /// support, and a Mainnet signer while ZIP 48's context string is provisional.
     fn provision_threshold_keys(
         &mut self,
         account: AccountId,
@@ -816,7 +815,7 @@ mod tests {
         );
     }
 
-    /// ZIP 48 Revision 1 forbids Mainnet threshold keys while its constants are provisional.
+    /// ZIP 48 Revision 1 forbids Mainnet threshold keys while its context string is provisional.
     #[test]
     fn export_refuses_mainnet() {
         let mut signer = FakePqSigner::new(NetworkType::Main);
@@ -1023,7 +1022,7 @@ mod tests {
                 batch.seed_fingerprint(),
                 SeedFingerprint::from_seed(seed.expose_secret()).unwrap()
             );
-            // Key i is the Bonsai key of the material at m_pq/48'/1'/0'/133273'/(i', [01, 00]).
+            // Key i is the Bonsai key of the material at m_pq/48'/1'/0'/133273'/0'/(i', [01, 00]).
             let origin = PqThresholdKeyOrigin {
                 network: NetworkType::Test,
                 account: AccountId::ZERO,

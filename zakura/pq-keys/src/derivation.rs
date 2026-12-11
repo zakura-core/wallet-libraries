@@ -53,8 +53,7 @@ pub enum DerivationError {
     Zip32(Zip32Error),
     /// Internal derivation is disabled under ZIP 333.
     InternalScope,
-    /// ZIP 48 Revision 1 forbids deriving a Mainnet threshold key while its script type and
-    /// context string are provisional.
+    /// ZIP 48 Revision 1 forbids deriving a Mainnet threshold key while its context string is provisional.
     ThresholdMainnet,
 }
 
@@ -130,7 +129,7 @@ pub fn derive_pq_key_material(
 /// threshold wallets".
 ///
 /// ```text
-/// m_ctx / 48' / coin_type' / account' / script_type' / index'[tag]
+/// m_ctx / 48' / coin_type' / account' / script_type' / 0' / index'[tag]
 /// tag = [scheme, mode]
 /// ```
 ///
@@ -144,8 +143,7 @@ pub fn derive_pq_key_material(
 /// The cryptovalue is split as in [`derive_pq_key_material`]: the first 60 bytes are
 /// `secret ‖ pk_seed`, and the last 4 are discarded.
 ///
-/// Mainnet origins fail with [`DerivationError::ThresholdMainnet`] while ZIP 48's script type
-/// and context string are provisional.
+/// Mainnet origins fail with [`DerivationError::ThresholdMainnet`] while ZIP 48's context string is provisional.
 pub fn derive_threshold_key_material(
     seed: &SecretVec<u8>,
     origin: &PqThresholdKeyOrigin,
@@ -175,8 +173,8 @@ pub(crate) fn threshold_path_tag(origin: &PqThresholdKeyOrigin) -> [u8; 2] {
     [PqScheme::Bonsai.code(), origin.profile.code()]
 }
 
-/// Derives at `zip_number' / coin_type' / account' / level' / index'[tag]`, where `level` is
-/// the scope under ZIP 333 and the script type under ZIP 48.
+/// ZIP 333 supplies the scope as `level`. ZIP 48 supplies the script type and adds
+/// the fixed external branch before the tagged address index.
 fn derive_at(
     seed: &[u8],
     zip_number: u16,
@@ -186,14 +184,18 @@ fn derive_at(
     index: u32,
     tag: &[u8],
 ) -> Result<PqKeyMaterial, DerivationError> {
-    let path = [
-        PathElement::new(ChildIndex::hardened(coin_type), &[]),
-        PathElement::new(ChildIndex::hardened(account), &[]),
-        PathElement::new(ChildIndex::hardened(level), &[]),
-        PathElement::new(ChildIndex::hardened(index), tag),
-    ];
+    let coin = PathElement::new(ChildIndex::hardened(coin_type), &[]);
+    let account = PathElement::new(ChildIndex::hardened(account), &[]);
+    let level = PathElement::new(ChildIndex::hardened(level), &[]);
+    let address = PathElement::new(ChildIndex::hardened(index), tag);
+    let path: &[_] = if zip_number == THRESHOLD_ZIP_NUMBER {
+        let external = PathElement::new(ChildIndex::hardened(0), &[]);
+        &[coin, account, level, external, address]
+    } else {
+        &[coin, account, level, address]
+    };
     let mut cryptovalue =
-        registered::cryptovalue_from_subpath(CONTEXT_STRING, seed, zip_number, &path).map_err(
+        registered::cryptovalue_from_subpath(CONTEXT_STRING, seed, zip_number, path).map_err(
             |err| {
                 DerivationError::Zip32(match err {
                     registered::DerivationError::SeedInvalid => Zip32Error::SeedInvalid,
@@ -449,28 +451,28 @@ pub(crate) mod tests {
     }
 
     /// Known answers at the paths of ZIP 48's Testnet example,
-    /// `m_pq / 48' / 1' / 0' / 133273' / (i', [01, 00])`, for seed bytes 0..31. Each
+    /// `m_pq / 48' / 1' / 0' / 133273' / 0' / (i', [01, 00])`, for seed bytes 0..31. Each
     /// BLAKE2b-256 fingerprint covers both Bonsai inputs and was computed independently with
     /// Python's hashlib from ZIP 32's registered derivation steps; the same script reproduces
     /// the ZIP 333 vectors in `derivation_vectors`.
     #[test]
-    fn threshold_derivation_vectors() {
+    fn threshold_derivation_vectors_include_the_external_branch() {
         let seed = test_seed(0);
         for (index, profile, expected) in [
             (
                 0,
                 PqProfile::Regular,
-                "ac03553c83fe762f6a93ed5a77663dbb918d62b77eca922f3ace982df75af60a",
+                "b011dfa90058cfc5e91c92b160099408beb7df6fb3f07e87e18caa7ea5ab2e62",
             ),
             (
                 9,
                 PqProfile::Regular,
-                "27e6b3c2646a518d42ac54a5f051029d1961a3d752b33dd6ad93bc5af8a888e8",
+                "ad11148ef12938510bfa5eda7211c627d5e05cb6040b5e976283c3ae5989f902",
             ),
             (
                 0,
                 PqProfile::HighVolume,
-                "6a820b0ba601cbc752f98d5ba91635a430082591b0ca06b5a946761bdaf6701b",
+                "4af33563ccd6ac983c2d30e519e267364165e7616d9660677315b607384500f8",
             ),
         ] {
             for network in [NetworkType::Test, NetworkType::Regtest] {
@@ -520,8 +522,6 @@ pub(crate) mod tests {
                 }
             }
         }
-        // Only the ZIP number and the third level separate the two: with ZIP 333's values
-        // in both, the ZIP 48 code path gives the ZIP 333 material.
         let single = origin(NetworkType::Test, 2, 5);
         let at = |zip_number, level| {
             *derive_at(
@@ -547,7 +547,7 @@ pub(crate) mod tests {
         assert_eq!(threshold_path_tag(&threshold), path_tag(&single));
     }
 
-    /// ZIP 48 Revision 1 forbids Mainnet threshold keys while its constants are provisional.
+    /// ZIP 48 Revision 1 forbids Mainnet threshold keys while its context string is provisional.
     #[test]
     fn threshold_derivation_refuses_mainnet() {
         assert_eq!(
