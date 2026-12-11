@@ -1,6 +1,9 @@
 //! Single-key PQ transparent receivers, their indexed history and payments after the
 //! configured NU8 activation.
 
+/// Zero-disclosure compact-block scanning for PQ transparent outputs and spends.
+#[cfg(feature = "lightwalletd-tonic-transport")]
+pub mod compact;
 /// Receiver history from the configured address index.
 #[cfg(feature = "lightwalletd-tonic-transport")]
 pub mod history;

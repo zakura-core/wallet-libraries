@@ -2308,7 +2308,8 @@ pub(super) const INDEX_PQ_TRANSPARENT_RECEIPTS_ACCOUNT_KEY: &str =
 pub(super) const TABLE_PQ_TRANSPARENT_TRANSACTIONS: &str = r#"CREATE TABLE "pq_transparent_transactions" (
     txid BLOB PRIMARY KEY NOT NULL CHECK(length(txid) = 32),
     mined_height INTEGER NOT NULL CHECK(mined_height BETWEEN 0 AND 4294967295),
-    raw BLOB NOT NULL
+    raw BLOB NOT NULL,
+    is_coinbase INTEGER NOT NULL DEFAULT 0 CHECK (is_coinbase IN (0, 1))
 )"#;
 
 pub(super) const TABLE_PQ_TRANSPARENT_PROPOSALS: &str = "CREATE TABLE pq_transparent_proposals (

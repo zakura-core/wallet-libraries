@@ -78,6 +78,41 @@ pub struct IndexedHistory {
     pub spent: BTreeMap<OutPoint, TxId>,
 }
 
+/// Verifies that the server's reported `chain_name` matches `network`. Older servers call
+/// both test chains `"test"`, so distinguish them by the parent of block one.
+pub(super) async fn check_chain_network(
+    client: &mut CompactTxStreamerClient<Channel>,
+    chain_name: &str,
+    network: NetworkType,
+) -> Result<bool, Status> {
+    match (network, chain_name) {
+        (NetworkType::Main, "main" | "mainnet") | (NetworkType::Regtest, "regtest") => Ok(true),
+        (NetworkType::Test | NetworkType::Regtest, "test" | "testnet") => {
+            const REGTEST: [u8; 32] = [
+                39, 227, 1, 52, 214, 32, 233, 254, 97, 247, 25, 147, 131, 32, 186, 182, 62, 126,
+                114, 201, 27, 94, 35, 2, 86, 118, 249, 14, 216, 17, 159, 2,
+            ];
+            const TESTNET: [u8; 32] = [
+                56, 44, 74, 51, 38, 97, 199, 237, 6, 113, 243, 42, 52, 215, 36, 97, 159, 8, 108,
+                97, 135, 59, 206, 124, 153, 133, 157, 217, 146, 10, 166, 5,
+            ];
+            let genesis = if network == NetworkType::Test {
+                TESTNET
+            } else {
+                REGTEST
+            };
+            let block = index_response(client.get_block(BlockId {
+                height: 1,
+                hash: vec![],
+            }))
+            .await?
+            .into_inner();
+            Ok(block.height == 1 && block.prev_hash == genesis)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Checks the configured index before disclosing a receiver. Older servers call
 /// both test chains "test", so distinguish them by the parent of block one.
 pub async fn check_index(
@@ -87,37 +122,9 @@ pub async fn check_index(
     let info = index_response(client.get_lightd_info(Empty {}))
         .await?
         .into_inner();
-    if info.pq_transparent_support {
-        match (network, info.chain_name.as_str()) {
-            (NetworkType::Main, "main" | "mainnet") | (NetworkType::Regtest, "regtest") => {
-                return Ok(());
-            }
-            (NetworkType::Test | NetworkType::Regtest, "test" | "testnet") => {
-                const REGTEST: [u8; 32] = [
-                    39, 227, 1, 52, 214, 32, 233, 254, 97, 247, 25, 147, 131, 32, 186, 182, 62,
-                    126, 114, 201, 27, 94, 35, 2, 86, 118, 249, 14, 216, 17, 159, 2,
-                ];
-                const TESTNET: [u8; 32] = [
-                    56, 44, 74, 51, 38, 97, 199, 237, 6, 113, 243, 42, 52, 215, 36, 97, 159, 8,
-                    108, 97, 135, 59, 206, 124, 153, 133, 157, 217, 146, 10, 166, 5,
-                ];
-                let genesis = if network == NetworkType::Test {
-                    TESTNET
-                } else {
-                    REGTEST
-                };
-                let block = index_response(client.get_block(BlockId {
-                    height: 1,
-                    hash: vec![],
-                }))
-                .await?
-                .into_inner();
-                if block.height == 1 && block.prev_hash == genesis {
-                    return Ok(());
-                }
-            }
-            _ => {}
-        }
+    if info.pq_transparent_support && check_chain_network(client, &info.chain_name, network).await?
+    {
+        return Ok(());
     }
     Err(Status::failed_precondition(
         "PQ receiver indexing unavailable for the configured network",
