@@ -171,6 +171,10 @@ pub enum PaymentError {
     /// or the other: notes, or PQ transparent and legacy coins.
     MixedInputs,
     InvalidAmount,
+    /// A transparent recipient or change output falls below its relay dust floor.
+    Dust,
+    /// The signed payment would exceed the ZIP 273 default relay budget.
+    TooLarge,
     InvalidInput,
     InvalidOutput,
     ChangeUnavailable,
@@ -185,6 +189,19 @@ pub enum PaymentError {
 }
 
 impl Destination {
+    fn check_dust(&self, value: Zatoshis) -> Result<(), PaymentError> {
+        let floor = match self {
+            Self::PqTransparent(_) => 57,
+            Self::Legacy { .. } => 54,
+            Self::Ironwood { .. } => 0,
+        };
+        if value.into_u64() < floor {
+            Err(PaymentError::Dust)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Selects the PQ transparent receiver only after the supported shielded receivers have
     /// been considered. The unified address is decoded for the configured network.
     /// A plain transparent recipient can also be used for a spend from PQ transparent funds.
@@ -262,6 +279,44 @@ impl Destination {
     }
 }
 
+/// Bound the signed size before asking for any signatures. The PCZT itself
+/// has different framing and does not yet contain the authorization scripts.
+fn check_relay_size(inputs: &[SelectedCoin], recipient: &Destination) -> Result<(), PaymentError> {
+    use zcash_primitives::transaction::pq::{pq_input_size, single_key_script_sig_len};
+
+    const MAX_BYTES: usize = 320_000;
+    // The v7 header, fee and transparent deltas, bundle identifiers, length
+    // prefixes, lock time and counts fit in 128 bytes. Allow two outputs,
+    // each at most the size of a PQ output, including possible change.
+    let mut bytes = 128 + 2 * PqTxOut::SERIALIZED_SIZE;
+    if matches!(recipient, Destination::Ironwood { .. }) {
+        // One shielded output pads to two actions. Each fits in 1 KiB with
+        // its signature. Reserve 256 bytes for flags, anchor and binding data.
+        bytes += orchard::Proof::expected_proof_size(2) + 2 * 1024 + 256;
+    }
+    for input in inputs {
+        bytes += match input {
+            SelectedCoin::PqTransparent {
+                coin, public_key, ..
+            } => {
+                let body = transparent::pq::single_key::body(coin.parameters(), public_key)
+                    .map_err(|_| PaymentError::InvalidInput)?;
+                pq_input_size(single_key_script_sig_len(coin.parameters(), body.0.len()))
+            }
+            SelectedCoin::PqThreshold { address, .. } => {
+                pq_input_size(address.threshold().script_sig_len())
+            }
+            // A compressed P2PKH input with a maximum-length DER signature.
+            SelectedCoin::Legacy { .. } => 150,
+            SelectedCoin::Ironwood { .. } => return Err(PaymentError::MixedInputs),
+        };
+        if bytes > MAX_BYTES {
+            return Err(PaymentError::TooLarge);
+        }
+    }
+    Ok(())
+}
+
 /// Uses the configured marginal fee, the selected spent coins, and the encoded sizes of the
 /// final outputs. Change goes to the wallet's internal Ironwood address when the payment
 /// spends Ironwood notes. When it spends a PQ transparent coin, change goes back to the
@@ -304,6 +359,13 @@ pub fn propose<P: Parameters + Clone>(
     let is_threshold = |c: &SelectedCoin| matches!(c, SelectedCoin::PqThreshold { .. });
     if inputs.iter().any(is_threshold) && !inputs.iter().all(is_threshold) {
         return Err(PaymentError::MixedInputs);
+    }
+    if !spends_notes
+        && inputs
+            .iter()
+            .any(|c| !matches!(c, SelectedCoin::Legacy { .. }))
+    {
+        check_relay_size(inputs, recipient)?;
     }
     let threshold_change = spent_threshold_change(params.network_type(), inputs)?;
     let available = inputs
@@ -396,6 +458,7 @@ pub fn propose<P: Parameters + Clone>(
     if value == Zatoshis::ZERO || value > max {
         return Err(PaymentError::InsufficientFunds);
     }
+    recipient.check_dust(value)?;
     let (fee, remainder) = if value == max {
         (base_fee, None)
     } else {
@@ -423,6 +486,7 @@ pub fn propose<P: Parameters + Clone>(
             .filter(|v| v.is_positive())
             .ok_or(PaymentError::InsufficientFunds)?;
         let to = change_to.as_ref().ok_or(PaymentError::ChangeUnavailable)?;
+        to.check_dust(remainder)?;
         (fee, Some((to, remainder)))
     };
     let mut parts = build(value, remainder)?
@@ -722,6 +786,45 @@ mod tests {
             public_key,
             origin: KeyOrigin::new([1; 32], 1, 2, KeyTree::SingleKey { scope: 0 }, index, 1, 0),
         }
+    }
+
+    #[test]
+    fn relay_budget_and_dust_are_checked_before_signing() {
+        let net = activated_network();
+        let recipient = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+            net.network_type(),
+            PqScheme::Bonsai,
+            [9; 32],
+        ));
+        let coins: Vec<_> = (0..41).map(|i| pq_coin(i, 2_000_000)).collect();
+        let quote = |count, amount| {
+            propose(
+                &net,
+                2.into(),
+                &coins[..count],
+                &recipient,
+                amount,
+                None,
+                &FeeRule::standard(),
+            )
+        };
+        assert!(quote(40, PaymentAmount::Max).is_ok());
+        assert!(matches!(
+            quote(41, PaymentAmount::Max),
+            Err(PaymentError::TooLarge)
+        ));
+        let exact = |v| PaymentAmount::Exact(Zatoshis::const_from_u64(v));
+        assert!(matches!(quote(1, exact(56)), Err(PaymentError::Dust)));
+        let max = quote(1, PaymentAmount::Max)
+            .unwrap()
+            .recipient_value
+            .into_u64();
+        assert!(quote(1, exact(57)).is_ok());
+        assert!(matches!(quote(1, exact(max - 56)), Err(PaymentError::Dust)));
+        assert_eq!(
+            quote(1, exact(max - 57)).unwrap().change_value.into_u64(),
+            57
+        );
     }
 
     fn commitment_of(coin: &SelectedCoin) -> [u8; 32] {

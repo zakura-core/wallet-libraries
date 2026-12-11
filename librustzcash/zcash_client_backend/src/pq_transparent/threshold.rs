@@ -675,6 +675,36 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn relay_budget_counts_both_signatures_and_the_threshold_body() {
+        let policy = two_of_three();
+        let address =
+            ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
+        let coins: Vec<_> = (0..21)
+            .map(|index| SelectedCoin::PqThreshold {
+                outpoint: OutPoint::new([1; 32], index),
+                value: Zatoshis::const_from_u64(2_000_000),
+                address: address.clone(),
+            })
+            .collect();
+        let quote = |count| {
+            propose(
+                &NETWORK,
+                target(),
+                &coins[..count],
+                &Destination::Legacy {
+                    network: NetworkType::Test,
+                    address: legacy_address(),
+                },
+                PaymentAmount::Max,
+                None,
+                &FeeRule::standard(),
+            )
+        };
+        assert!(quote(20).is_ok());
+        assert!(matches!(quote(21), Err(PaymentError::TooLarge)));
+    }
+
     /// Three cosigners derive one address from their batches. Two of them sign separate
     /// copies of a spend from it with change back to it, and the combined, finalized
     /// transaction passes the consensus checks of its PQ input.

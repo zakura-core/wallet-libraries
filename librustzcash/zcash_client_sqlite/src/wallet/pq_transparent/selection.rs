@@ -245,11 +245,16 @@ fn select_and_reserve<P: Parameters + Clone>(
     // recipient belongs to the ordinary selector unless a PQ transparent output is created.
     // ZIP 333 lets change go to a PQ transparent receiver only if the payment spends a PQ
     // transparent coin of the account, so legacy coins alone succeed only without change.
+    let mut dust = false;
     let mut missing_receiver = false;
     let mut best = if !inputs.is_empty() && matches!(recipient, Destination::PqTransparent(_)) {
         match quote(inputs) {
             Ok(proposal) => Some(proposal),
             Err(PaymentError::InsufficientFunds) => None,
+            Err(PaymentError::Dust) if matches!(amount, PaymentAmount::Max) => {
+                dust = true;
+                None
+            }
             Err(PaymentError::ChangeUnavailable) => {
                 missing_receiver = true;
                 None
@@ -289,6 +294,9 @@ fn select_and_reserve<P: Parameters + Clone>(
                         best = Some(next);
                     }
                 }
+                Err(PaymentError::TooLarge) if best.is_some() => break,
+                // Another coin can lift change or a send-max recipient above dust.
+                Err(PaymentError::Dust) => dust = true,
                 Err(PaymentError::InsufficientFunds) => {}
                 Err(error) => return Err(PqTransparentWalletError::Payment(error).into()),
             }
@@ -300,7 +308,9 @@ fn select_and_reserve<P: Parameters + Clone>(
         inputs.truncate(legacy_count);
         allow_coinbase = false;
     }
-    let quote = best.ok_or(if missing_receiver {
+    let quote = best.ok_or(if dust {
+        PqTransparentWalletError::Payment(PaymentError::Dust)
+    } else if missing_receiver {
         PqTransparentWalletError::ChangeKeyUnavailable
     } else {
         PqTransparentWalletError::InsufficientFunds

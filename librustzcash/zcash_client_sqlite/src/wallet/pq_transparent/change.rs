@@ -336,6 +336,19 @@ mod tests {
             output_index: u32,
             value: u64,
         ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
+            self.legacy_payment(
+                output_index,
+                value,
+                PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+            )
+        }
+
+        fn legacy_payment(
+            &mut self,
+            output_index: u32,
+            value: u64,
+            amount: PaymentAmount,
+        ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
             let tip = self.tip();
             let key = secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap();
             let public_key = secp256k1::PublicKey::from_secret_key(&key);
@@ -359,7 +372,7 @@ mod tests {
                 &tip,
                 vec![legacy],
                 &recipient,
-                PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+                amount,
                 crate::wallet::pq_transparent::one_confirmation(),
                 &FeeRule::standard(),
             )
@@ -798,6 +811,32 @@ mod tests {
         ));
         assert_eq!(wallet.key_flags(), before);
         assert_eq!(wallet.saved_payments(), 0);
+    }
+
+    #[test]
+    fn send_max_can_add_a_pq_coin_when_legacy_proceeds_are_dust() {
+        // The legacy input alone leaves 56 zatoshis after the minimum fee.
+        let mut empty = Wallet::with_coins(&[]);
+        assert!(matches!(
+            empty.legacy_payment(0, 10_056, PaymentAmount::Max),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::Payment(
+                    zcash_client_backend::pq_transparent::payment::PaymentError::Dust
+                )
+            ))
+        ));
+        assert_eq!(empty.saved_payments(), 0);
+
+        let mut wallet = Wallet::with_coins(&[4_000_000]);
+        let (_, payment) = wallet
+            .legacy_payment(0, 10_056, PaymentAmount::Max)
+            .unwrap();
+        assert_eq!(payment.pczt.transparent().inputs().len(), 1);
+        assert_eq!(wallet.spent_indices(&payment), [0]);
+        assert_eq!(
+            payment.recipient_value.into_u64() + payment.fee.into_u64(),
+            4_010_056
+        );
     }
 
     /// Legacy coins that need change add a PQ transparent coin, whose key takes the change.
