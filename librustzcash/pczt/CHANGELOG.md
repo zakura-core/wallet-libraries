@@ -41,6 +41,8 @@ and this library adheres to Rust's notion of
   checks reconstructed commitments before accepting signatures from another copy.
 - `Pczt::ironwood_spend_nullifiers` identifies funded Ironwood inputs for wallet checks
   before broadcast, excluding zero-value padding.
+- `Pczt::has_sapling_or_orchard` tells whether a v3 request carries a Sapling or an
+  Orchard bundle, for wallets that handle only Ironwood.
 - `Pczt::spends_ironwood_notes` tells whether a v3 request spends an Ironwood note that
   holds value, after checking each spend against its value commitment.
 - Outside Regtest, `Pczt::verify_spent_coins` refuses a coinbase coin that funds a legacy
