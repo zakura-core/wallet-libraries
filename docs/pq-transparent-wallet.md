@@ -61,6 +61,10 @@ wallet's reuse-consent policy when showing a previously issued receiver again. F
 longer export, use the same authenticated signer seed and account so each earlier entry
 stays at its original index. See [ZIP 333's window and issuance rules](https://zips.z.cash/zip-0333#window).
 
+An exchange or custodian that precomputes many deposit addresses from an HSM uses
+`export_pq_receivers` instead; see
+[the guide for exchanges and custodians](pq-transparent-exchanges.md).
+
 ## Parts and what each owns
 
 ```mermaid
@@ -395,7 +399,9 @@ for remaining work on shielding and unshielding.
 - Payments that spend Ironwood notes and transparent coins together (rule 9).
 - A wallet step that moves ECDSA coins into PQ coins. A PQ payment may spend ECDSA coins
   beside PQ coins, but nothing migrates them on its own.
-- High-volume (custody) profile keys. The first slice uses the regular profile only.
+- High-volume (custody) profile keys in the wallet's own accounts. The first slice uses
+  the regular profile only. A custodian can export keys and addresses in either profile;
+  see [the guide for exchanges and custodians](pq-transparent-exchanges.md).
 - Scripts other than the single-key script, such as thresholds.
 - Hardware wallets: how Ledger and Keystone provision keys and sign. See
   [the hardware signer plan](pq-transparent-hardware-signers.md).
