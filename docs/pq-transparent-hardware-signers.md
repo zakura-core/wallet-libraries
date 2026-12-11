@@ -9,7 +9,7 @@ already signs. Ledger follows.
 ## Where things stand
 
 - **The wallet side is built for any signer.** The key pool asks for public keys in
-  batches, a payment becomes a signing request (a PCZT version 4) that names each key by
+  batches, a payment becomes a signing request (a ZIP 374 PCZT v3) that names each key by
   its origin, and coins stay reserved while a device is working. Only the software
   signer exists.
 - **Bonsai runs on a real Ledger, in a research app.** The Bonsai repository's Ledger
@@ -30,7 +30,7 @@ already signs. Ledger follows.
   signer builds `zakura-pczt` with the `v3-signer` feature, which leaves out the OS RNG
   and Common's transparent key derivation, and signs legacy inputs with its own keys
   through `Pczt::sign_legacy_external`. It reads the request with `Pczt::parse_on_device`,
-  which takes the network from the request and needs no mining height, and it doesn't
+  which takes the network from the device and needs no mining height, and it doesn't
   need the funding transactions. Every v7 signature commits to the amount and script of
   each legacy coin spent and to every PQ transparent coin spent, as ZIP 244 does for v5,
   so a misstated coin only yields a signature that doesn't verify.
@@ -60,7 +60,7 @@ shape the design.
 ### Keys and provisioning
 
 - The device derives keys exactly as the software signer does (the zcash/zips#1521 path
-  with proposed ZIP number `333`, its scope level and 2-byte tag `[scheme, mode]`,
+  with ZIP number `333`, its scope level and 2-byte tag `[scheme, mode]`,
   Bonsai 0.4.0-rc.2, regular profile). The tag holds no derivation version and no network byte, so Testnet and Regtest give the same
   keys, separated from Mainnet only by the coin type. The same seed gives the same
   addresses in software, on Ledger and on Keystone, so a seed moved between them restores
@@ -86,9 +86,9 @@ shape the design.
 
 ### Signing a payment
 
-1. The wallet builds the PCZT version 4 as it does for the software signer, and attaches
-   for each input key its stored leaves and tag. The device must reject version 3 before
-   decoding the body. Its unscoped key origins can look like scoped keys of another profile.
+1. The wallet builds the ZIP 374 PCZT v3 as it does for the software signer, and attaches
+   for each input key its stored leaves and tag. The device must reject pre-ZIP-374 version 4
+   requests before decoding the body.
 2. Vizor streams the transaction to the device in sections, as it does for the Zcash app
    today: header, PQ inputs, outputs.
 3. The device computes the v7 signature digest from what it received. It checks each
@@ -110,7 +110,7 @@ payments split, as long shielding does today.
 
 | Part | Repository | Work |
 | --- | --- | --- |
-| Device app | Our fork, valargroup/app-zcash, offered upstream to `LedgerHQ/app-zcash` (decision 1) | Key setup with the tag, the streamed review, signing, the seed fingerprint; refuses Mainnet while the derivation is provisional |
+| Device app | Our fork, valargroup/app-zcash, offered upstream to `LedgerHQ/app-zcash` (decision 1) | Key setup with the tag, the streamed review, signing, the seed fingerprint |
 | Signer data in the wallet | wallet-libraries | Store each Ledger key's leaves, sibling nodes and tag beside its public key; accept public keys provisioned outside the software signer |
 | Transport and screens | Vizor | Pairing, provisioning progress, the command plan for signing over USB and Bluetooth; drop the "Ledger Bonsai signing is unavailable" refusal |
 | Proof | wallet-libraries and Vizor | Fund, spend and restore a Ledger account on a live Regtest, like the software signer's test |
@@ -135,7 +135,7 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
 6. **Keystone** (started ahead of the Ledger steps). Move its firmware branch to Bonsai 0.4.0-rc.2, the `[scheme, mode]` tag and the
    `Zcash PQ transparent keys` context string,
    carry provisioning batches and
-   the PCZT version 4 over QR codes, and run the same Regtest proof. Its Regtest branch
+   the ZIP 374 PCZT v3 over QR codes, and run the same Regtest proof. Its Regtest branch
    computes each whole key on the device as it signs, so it needs neither the stored
    leaves nor the tag; time that against the Ledger approach before settling it.
 
@@ -163,8 +163,6 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
 
 ## What this plan does not build
 
-- Mainnet support. Devices refuse Mainnet until the zips#27 derivation is final. The
-  wallet software follows the configured NU8 activation height.
 - High-volume (custody) keys on a device, thresholds, or mixing PQ coins with shielded
   inputs.
 - A signature counter on the device (decision 4 of the architecture).

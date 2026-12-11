@@ -199,10 +199,6 @@ fn active_target<P: Parameters>(
         .map(BlockHeight::from_u32)
         .ok_or_else(|| invalid("wallet height overflow"))?;
     check_activation(params, target).map_err(|_| PqTransparentWalletError::Inactive)?;
-    // ZIP 333: no Mainnet receiver while its context string is provisional.
-    if params.network_type() == NetworkType::Main {
-        return Err(PqTransparentWalletError::ProvisionalMainnet.into());
-    }
     Ok(target)
 }
 
@@ -1147,7 +1143,7 @@ mod tests {
                 &tip,
                 vec![],
                 &recipient,
-                PaymentAmount::Exact(Zatoshis::const_from_u64(3_000_000 - 53 * 5_000)),
+                PaymentAmount::Exact(Zatoshis::const_from_u64(3_000_000 - 50 * 5_000)),
                 crate::wallet::pq_transparent::one_confirmation(),
                 &FeeRule::standard(),
             )
@@ -1157,7 +1153,10 @@ mod tests {
         assert_eq!(section.inputs().len(), 1);
         assert_eq!(section.inputs()[0].prevout_txid(), &largest);
         let change = &section.outputs()[0];
-        assert_eq!(change.key_origin().map(|o| o.key_index()), Some(1));
+        assert_eq!(
+            change.key_origins().values().next().map(|o| o.index()),
+            Some(1)
+        );
         let key_1: [u8; 32] = db
             .conn
             .query_row(

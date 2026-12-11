@@ -312,7 +312,11 @@ mod tests {
                 })
                 .expect("change pays one of the account's keys") as u32;
             assert_eq!(
-                outputs[0].key_origin().map(|origin| origin.key_index()),
+                outputs[0]
+                    .key_origins()
+                    .values()
+                    .next()
+                    .map(|origin| origin.index()),
                 Some(index)
             );
             index
@@ -368,7 +372,7 @@ mod tests {
                 .pq_transparent()
                 .inputs()
                 .iter()
-                .map(|input| input.key_origin().unwrap().key_index())
+                .map(|input| input.key_origins().values().next().unwrap().index())
                 .collect()
         }
 
@@ -416,8 +420,9 @@ mod tests {
             let mut signed = Pczt::parse(&payment.pczt.serialize(), &network(), 13.into()).unwrap();
             let keys = &self.keys;
             let mut signer = SeedPqSigner::new(&self.seed, &network(), 12.into()).unwrap();
+            signed.verify_spent_coins(&self.funding).unwrap();
             signed
-                .sign_bonsai(&self.funding, |request| {
+                .sign_bonsai(|request| {
                     let key = keys
                         .iter()
                         .find(|key| key.public_key.as_slice() == request.public_key())
@@ -567,7 +572,7 @@ mod tests {
                 outpoint: transparent::bundle::OutPoint::new(*coinbase.as_ref(), 0),
                 coin: *input.coin(),
                 public_key: wallet.keys[0].public_key,
-                origin: input.key_origin().unwrap().clone(),
+                origin: input.key_origins().values().next().unwrap().clone(),
             };
         let supplied = zcash_client_backend::pq_transparent::payment::propose(
             &network(),
@@ -662,7 +667,7 @@ mod tests {
     #[test]
     fn signed_payment_uses_the_spent_coin_even_when_its_origin_names_the_recipient() {
         use zcash_client_backend::pq_transparent::payment::{self, SelectedCoin};
-        use zcash_primitives::transaction::pq::pczt::KeyOrigin;
+        use zcash_primitives::transaction::pq::pczt::{KeyOrigin, KeyTree};
 
         let mut wallet = Wallet::with_coins(&[4_000_000]);
         let coin = wallet
@@ -683,11 +688,12 @@ mod tests {
             public_key: coin.key.public_key,
             origin: KeyOrigin::new(
                 [1; 32],
-                0,
-                0,
-                9,
-                PqKeyPolicy::first_slice().profile.code(),
                 1,
+                0,
+                KeyTree::SingleKey { scope: 0 },
+                9,
+                PqKeyPolicy::first_slice().scheme.code(),
+                PqKeyPolicy::first_slice().profile.code(),
             ),
         };
         let payment = payment::propose(

@@ -4,6 +4,8 @@
 //! length prefix. These adapters also support optional arrays and map keys.
 
 use alloc::collections::BTreeMap;
+#[cfg(any(test, feature = "v3-signer"))]
+use alloc::{boxed::Box, vec::Vec};
 use core::{fmt, marker::PhantomData};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -138,4 +140,96 @@ where
     }
 
     deserializer.deserialize_map(ArrayMapVisitor::<V, N>(PhantomData))
+}
+
+#[cfg(any(test, feature = "v3-signer"))]
+struct BoxedArray<const N: usize>(Box<[u8; N]>);
+
+#[cfg(any(test, feature = "v3-signer"))]
+impl<'de, const N: usize> Deserialize<'de> for BoxedArray<N> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BoxedArrayVisitor<const N: usize>;
+
+        impl<'de, const N: usize> Visitor<'de> for BoxedArrayVisitor<N> {
+            type Value = BoxedArray<N>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "an array of size {N}")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut bytes = Vec::with_capacity(N);
+                for index in 0..N {
+                    bytes.push(
+                        seq.next_element()?
+                            .ok_or_else(|| A::Error::invalid_length(index, &self))?,
+                    );
+                }
+                let boxed: Box<[u8; N]> = bytes
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("pushed exactly N bytes");
+                Ok(BoxedArray(boxed))
+            }
+        }
+
+        deserializer.deserialize_tuple(N, BoxedArrayVisitor::<N>)
+    }
+}
+
+#[cfg(any(test, feature = "v3-signer"))]
+pub(super) type BoxedArrayMap<const K: usize, const V: usize> = BTreeMap<[u8; K], Box<[u8; V]>>;
+
+#[cfg(any(test, feature = "v3-signer"))]
+pub(super) fn serialize_boxed_array_map<S, const K: usize, const V: usize>(
+    value: &BoxedArrayMap<K, V>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.collect_map(
+        value
+            .iter()
+            .map(|(key, value)| (Array(key), Array(value.as_ref()))),
+    )
+}
+
+#[cfg(any(test, feature = "v3-signer"))]
+pub(super) fn deserialize_boxed_array_map<'de, D, const K: usize, const V: usize>(
+    deserializer: D,
+) -> Result<BoxedArrayMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoxedArrayMapVisitor<const K: usize, const V: usize>;
+
+    impl<'de, const K: usize, const V: usize> Visitor<'de> for BoxedArrayMapVisitor<K, V> {
+        type Value = BoxedArrayMap<K, V>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map of fixed-size byte arrays")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut values = BTreeMap::new();
+            while let Some((Array(key), BoxedArray(value))) =
+                map.next_entry::<Array<[u8; K]>, BoxedArray<V>>()?
+            {
+                values.insert(key, value);
+            }
+            Ok(values)
+        }
+    }
+
+    deserializer.deserialize_map(BoxedArrayMapVisitor::<K, V>)
 }

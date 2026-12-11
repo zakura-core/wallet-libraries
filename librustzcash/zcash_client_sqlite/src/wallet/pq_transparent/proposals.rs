@@ -99,9 +99,13 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let spends_notes = spends_ironwood_notes(&proposal)?;
             #[cfg(feature = "orchard")]
             let note_count = if spends_notes { proposal.ironwood_spend_nullifiers().map_err(|_| invalid("invalid Ironwood spends"))?.len() } else { 0 };
-            let tx = proposal.combine(decode(signed_envelope)?)
-                .and_then(Pczt::finalize)
-                .and_then(|signed| signed.extract(funding))
+            let tx = proposal
+                .combine(decode(signed_envelope)?)
+                .and_then(|combined| {
+                    combined.verify_spent_coins(funding)?;
+                    combined.finalize()
+                })
+                .and_then(|signed| signed.extract())
                 .map_err(|error| match error {
                     pczt::v3::Error::CoinbaseTransparentOutput => {
                         PqTransparentWalletError::CoinbaseTransparentOutput

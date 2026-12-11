@@ -3,15 +3,17 @@
 //!
 //! - [`PqKeyPolicy`], [`PqKeyOrigin`] and [`PqPublicKeyRecord`] name keys with public data.
 //! - [`derive_pq_key_material`] derives the Bonsai key-generation inputs of one key from the
-//!   wallet seed. **PROVISIONAL:** its path, context string and ZIP number are undecided.
+//!   wallet seed, as ZIP 333 specifies.
 //! - [`PqSigner`] is the interface software and hardware signers implement, shaped like the
 //!   FIPS 205 `keygen`/`sign` functions. [`SeedPqSigner`] is the software signer.
 //! - [`external_discovery_end`] computes the ZIP 333 watch range from settled payments.
+//! - [`derive_threshold_key_material`], [`PqThresholdSigner`], [`PqKeyBatch`] and
+//!   [`PqThresholdPolicy`] give a cosigner of a post-quantum threshold wallet its keys, its key
+//!   batch and the rules for accepting a policy, as ZIP 48 Revision 1 specifies.
 //!
 //! Common defines the receiver encoding, commitments, scripts, transaction builder and fees.
 //!
-//! This is a prototype. Do not issue live receivers to keys derived by this crate: a change
-//! to the provisional derivation would make them unrecoverable from the seed. Wallet signing requires NU8 on the configured network.
+//! Wallet signing requires NU8 on the configured network.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -21,13 +23,14 @@ mod derivation;
 mod discovery;
 mod policy;
 mod signer;
+mod threshold;
 
 #[cfg(any(test, feature = "test-dependencies"))]
 pub mod testing;
 
 pub use derivation::{
-    DerivationError, PQ_KEY_MATERIAL_BYTES, PROVISIONAL_CONTEXT_STRING, PROVISIONAL_ZIP_NUMBER,
-    PqKeyMaterial, derive_pq_key_material,
+    CONTEXT_STRING, DerivationError, PQ_KEY_MATERIAL_BYTES, PqKeyMaterial, THRESHOLD_ZIP_NUMBER,
+    ZIP_NUMBER, derive_pq_key_material, derive_threshold_key_material,
 };
 pub use discovery::external_discovery_end;
 pub use policy::{
@@ -37,6 +40,10 @@ pub use policy::{
 pub use signer::{
     PqProvisioningSigner, PqSignRequest, PqSignature, PqSigner, PqSignerCapabilities,
     PqSignerError, SeedPqSigner,
+};
+pub use threshold::{
+    PQ_MAX_COSIGNERS, PQ_THRESHOLD_SCRIPT_TYPE, PqKeyBatch, PqKeyBatchError, PqPolicyError,
+    PqPublicKey, PqThresholdError, PqThresholdKeyOrigin, PqThresholdPolicy, PqThresholdSigner,
 };
 
 /// Returns whether `sig` is a valid Bonsai signature of `message` under `ctx` and `pk`,

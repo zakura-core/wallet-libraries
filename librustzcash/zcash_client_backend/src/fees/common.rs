@@ -504,7 +504,8 @@ where
             ephemeral_balance
                 .and_then(|b| b.ephemeral_input_amount())
                 .map(|_| transparent::InputSize::STANDARD_P2PKH),
-        );
+        )
+        .map(|size| size.for_legacy_spend_at(cfg.params, target_height.into()));
     let transparent_output_sizes = transparent_outputs
         .iter()
         .map(|i| i.serialized_size())

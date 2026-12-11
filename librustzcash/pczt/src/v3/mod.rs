@@ -1,11 +1,12 @@
-//! PCZT wire version 4 carries an immutable v7 payment that spends or pays post-quantum coins.
-//! Beside its legacy and post-quantum transparent parts it may carry an Ironwood
-//! bundle, which shields coins into Ironwood or spends Ironwood notes. Sapling and
-//! Orchard bundles are refused: those pools are closed to new value, and their funds
-//! reach post-quantum coins through Ironwood.
-//! The wire network distinguishes Testnet and Regtest, which share a coin type.
+//! ZIP 374 PCZT v3 carries a v7 transaction, including explicit fees, ZIP 233 removals
+//! from circulation, legacy and post-quantum transparent inputs and outputs, and optional
+//! Sapling, Orchard, and Ironwood bundles.
 
-use alloc::{collections::BTreeSet, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    string::String,
+    vec::Vec,
+};
 use serde::{Deserialize, Serialize};
 use transparent::pczt as legacy;
 use zcash_primitives::transaction::{
@@ -26,30 +27,133 @@ mod roles;
 mod tests;
 
 use crate::{
-    MAGIC_BYTES, common::Global, orchard as ironwood_wire, parse_header, serialize_header,
-    transparent as legacy_wire,
+    MAGIC_BYTES, PCZT_VERSION_3,
+    common::{
+        AnchorRequirement, FLAG_SHIELDED_MODIFIABLE, FLAG_TRANSPARENT_INPUTS_MODIFIABLE,
+        FLAG_TRANSPARENT_OUTPUTS_MODIFIABLE, Global as CommonGlobal,
+        determine_lock_time_from_pairs,
+    },
+    orchard as orchard_wire, parse_header,
+    roles::combiner::merge_map,
+    sapling as sapling_wire, serialize_header, transparent as legacy_wire,
 };
 
-// Version 3 omitted the scope byte. Both layouts can decode the same body
-// with different key origins, so reject the old header before decoding.
-const VERSION: u32 = 4;
+const VERSION: u32 = PCZT_VERSION_3;
 
-fn wire_network(network: NetworkType) -> u8 {
-    match network {
-        NetworkType::Main => 0,
-        NetworkType::Test => 1,
-        NetworkType::Regtest => 2,
+/// Bits 0, 1, and 7 are allowed in `Global.tx_modifiable` for v7 transactions (ZIP 374).
+/// Bits 2..=6 (including `Has SIGHASH_SINGLE`, bit 2) MUST be 0.
+const ALLOWED_MODIFIABLE_BITS: u8 = FLAG_TRANSPARENT_INPUTS_MODIFIABLE
+    | FLAG_TRANSPARENT_OUTPUTS_MODIFIABLE
+    | FLAG_SHIELDED_MODIFIABLE;
+
+const FORBIDDEN_MODIFIABLE_BITS: u8 = !ALLOWED_MODIFIABLE_BITS;
+
+/// ZIP 374 PCZT v3 `Global` structure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Global {
+    pub(crate) tx_version: u32,
+    pub(crate) version_group_id: u32,
+    pub(crate) consensus_branch_id: u32,
+    pub(crate) fallback_lock_time: Option<u32>,
+    pub(crate) expiry_height: u32,
+    pub(crate) fee: u64,
+    pub(crate) zip233_amount: u64,
+    pub(crate) coin_type: u32,
+    pub(crate) tx_modifiable: u8,
+    pub(crate) proprietary: BTreeMap<String, Vec<u8>>,
+}
+
+impl Global {
+    /// Transaction version (`7` for PCZT v3).
+    pub fn tx_version(&self) -> u32 {
+        self.tx_version
+    }
+
+    /// Version group ID (`0x3e626370` for v7).
+    pub fn version_group_id(&self) -> u32 {
+        self.version_group_id
+    }
+
+    /// Consensus branch ID.
+    pub fn consensus_branch_id(&self) -> u32 {
+        self.consensus_branch_id
+    }
+
+    /// Transaction fallback lock time, used when no transparent input sets a required lock time.
+    pub fn fallback_lock_time(&self) -> Option<u32> {
+        self.fallback_lock_time
+    }
+
+    /// Transaction expiry height (ZIP 203).
+    pub fn expiry_height(&self) -> u32 {
+        self.expiry_height
+    }
+
+    /// Explicit transaction fee in zatoshis (ZIP 2002).
+    pub fn fee(&self) -> u64 {
+        self.fee
+    }
+
+    /// Amount removed from circulation in zatoshis (ZIP 233).
+    pub fn zip233_amount(&self) -> u64 {
+        self.zip233_amount
+    }
+
+    /// SLIP 44 coin type.
+    pub fn coin_type(&self) -> u32 {
+        self.coin_type
+    }
+
+    /// Modifiability bitmap (bits 0, 1, 7; bits 2..=6 must be 0).
+    pub fn tx_modifiable(&self) -> u8 {
+        self.tx_modifiable
+    }
+
+    /// Proprietary global metadata.
+    pub fn proprietary(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.proprietary
+    }
+
+    pub(crate) fn as_common(&self) -> CommonGlobal {
+        CommonGlobal {
+            tx_version: self.tx_version,
+            version_group_id: self.version_group_id,
+            consensus_branch_id: self.consensus_branch_id,
+            fallback_lock_time: self.fallback_lock_time,
+            expiry_height: self.expiry_height,
+            coin_type: self.coin_type,
+            tx_modifiable: self.tx_modifiable,
+            proprietary: self.proprietary.clone(),
+        }
+    }
+
+    fn merge(mut self, other: Self) -> Option<Self> {
+        if self.tx_version != other.tx_version
+            || self.version_group_id != other.version_group_id
+            || self.consensus_branch_id != other.consensus_branch_id
+            || self.fallback_lock_time != other.fallback_lock_time
+            || self.expiry_height != other.expiry_height
+            || self.fee != other.fee
+            || self.zip233_amount != other.zip233_amount
+            || self.coin_type != other.coin_type
+        {
+            return None;
+        }
+        if (self.tx_modifiable & FORBIDDEN_MODIFIABLE_BITS) != 0
+            || (other.tx_modifiable & FORBIDDEN_MODIFIABLE_BITS) != 0
+        {
+            return None;
+        }
+        // Bits 0, 1, and 7 merge towards `false`.
+        self.tx_modifiable &= other.tx_modifiable;
+        if !merge_map(&mut self.proprietary, other.proprietary) {
+            return None;
+        }
+        Some(self)
     }
 }
 
-/// The network whose [`wire_network`] code is `code`.
-fn network_from_wire(code: u8) -> Option<NetworkType> {
-    [NetworkType::Main, NetworkType::Test, NetworkType::Regtest]
-        .into_iter()
-        .find(|network| wire_network(*network) == code)
-}
-
-/// An error creating or exchanging a fixed NU8 payment.
+/// An error creating, exchanging, or acting on a ZIP 374 PCZT v3.
 #[derive(Debug)]
 pub enum Error {
     WrongNetwork,
@@ -61,27 +165,28 @@ pub enum Error {
     UnsupportedBundle,
     InvalidLegacy,
     InvalidPq(section::ParseError),
+    /// The Sapling bundle is malformed, or a role could not act on it.
+    InvalidSapling,
+    /// The Orchard bundle is malformed, or a role could not act on it.
+    InvalidOrchard,
+    /// The Ironwood bundle is malformed, or a role could not act on it.
+    InvalidIronwood,
+    /// A PQ output's `user_address` could not be parsed or does not match `(scheme, commitment)`.
+    InvalidUserAddress,
+    /// A non-empty shielded bundle is missing its anchor when proving or extracting.
+    MissingAnchor,
     DuplicateInput,
     InvalidAmounts,
     EffectsMismatch,
     InvalidSignature,
     Unfinalized,
-    /// The Ironwood bundle is malformed, or a role could not act on it.
-    InvalidIronwood,
-    /// The request has no Ironwood action at the given position.
+    /// The request has no action/spend/input at the given position.
     InvalidIndex,
     /// A coin from a coinbase transaction funds a payment with a legacy or PQ transparent
     /// output, which consensus forbids outside Regtest.
     CoinbaseTransparentOutput,
-    /// A PQ key origin names a scope other than external, which the wire format cannot carry.
+    /// A PQ key origin names a scope that the signer refuses (e.g., ZIP 333 scope 1).
     UnsupportedKeyScope,
-}
-
-/// Failure preparing the proposal or signing PQ transparent inputs with Bonsai.
-#[derive(Debug)]
-pub enum BonsaiSigningError<E> {
-    Proposal(Error),
-    Signing(section::SignerError<E>),
 }
 
 /// Failure preparing the proposal or signing legacy inputs with keys held elsewhere.
@@ -93,13 +198,28 @@ pub enum LegacySigningError<E> {
     Signer(E),
 }
 
+/// Failure preparing the proposal or signing PQ transparent inputs with Bonsai.
+#[derive(Debug)]
+pub enum BonsaiSigningError<E> {
+    Proposal(Error),
+    Signing(section::SignerError<E>),
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct TransparentBundle {
+    inputs: Vec<legacy_wire::Input>,
+    outputs: Vec<legacy_wire::Output>,
+    pq_inputs: Vec<pq::Input>,
+    pq_outputs: Vec<pq::Output>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Wire {
     global: Global,
-    network: u8,
-    transparent: legacy_wire::Bundle,
-    pq_transparent: pq::Bundle,
-    ironwood: Option<ironwood_wire::v2::Bundle>,
+    transparent: Option<TransparentBundle>,
+    sapling: Option<sapling_wire::Bundle>,
+    orchard: Option<orchard_wire::v2::Bundle>,
+    ironwood: Option<orchard_wire::v2::Bundle>,
 }
 
 /// An Ironwood output that a signer reviews: where it pays, and how much.
@@ -109,21 +229,22 @@ pub struct IronwoodOutput {
     pub value: Zatoshis,
 }
 
-/// A proposal ready for transparent signing. The wallet independently resolves its coins
-/// and reviews destinations before authorizing or broadcasting it.
+/// A ZIP 374 PCZT v3 for a v7 transaction.
 pub struct Pczt {
+    /// Configured network type (in-memory only; ZIP 374 carries `Global.coin_type` on the wire).
     network: NetworkType,
     global: Global,
     legacy: legacy::Bundle,
     pq: section::Bundle,
+    sapling: Option<sapling_wire::Bundle>,
+    orchard: Option<orchard_wire::Bundle>,
     /// The Ironwood bundle in its wire form, which unlike Common's parsed bundle can be
     /// copied. Each role parses it, acts on it and stores the result back.
-    ironwood: Option<ironwood_wire::Bundle>,
+    ironwood: Option<orchard_wire::Bundle>,
 }
 
 impl Pczt {
-    /// Creates a signing envelope from the builder's fixed choice of inputs and outputs.
-    /// This Regtest format requires a zero transaction locktime.
+    /// Creates a ZIP 374 PCZT v3 from the builder's `PcztParts`.
     pub fn from_parts<P: Parameters>(
         parts: PcztParts<P>,
         target: BlockHeight,
@@ -132,9 +253,23 @@ impl Pczt {
         if parts.version != TxVersion::V7 || parts.consensus_branch_id != BranchId::Nu8 {
             return Err(Error::InvalidVersion);
         }
-        if parts.sapling.is_some() || parts.orchard.is_some() {
-            return Err(Error::UnsupportedBundle);
-        }
+        let sapling = match parts.sapling {
+            Some(bundle) if bundle.spends().is_empty() && bundle.outputs().is_empty() => None,
+            Some(bundle) => Some(sapling_wire::Bundle::serialize_from(bundle)),
+            None => None,
+        };
+        let orchard = match parts.orchard {
+            Some(bundle) if bundle.actions().is_empty() => None,
+            Some(bundle) => {
+                if Some(*bundle.bundle_version())
+                    != bundle_version_for_branch(BranchId::Nu8, orchard::ValuePool::Orchard)
+                {
+                    return Err(Error::UnsupportedBundle);
+                }
+                Some(orchard_wire::Bundle::serialize_from(bundle))
+            }
+            None => None,
+        };
         let ironwood = match parts.ironwood {
             Some(bundle) if bundle.actions().is_empty() => None,
             Some(bundle) => {
@@ -143,7 +278,7 @@ impl Pczt {
                 {
                     return Err(Error::UnsupportedBundle);
                 }
-                Some(ironwood_wire::Bundle::serialize_from(bundle))
+                Some(orchard_wire::Bundle::serialize_from(bundle))
             }
             None => None,
         };
@@ -153,9 +288,11 @@ impl Pczt {
             consensus_branch_id: parts.consensus_branch_id.into(),
             fallback_lock_time: Some(parts.lock_time),
             expiry_height: parts.expiry_height.into(),
+            fee: parts.fee.into_u64(),
+            zip233_amount: parts.zip233_amount.into_u64(),
             coin_type: parts.params.coin_type(),
             tx_modifiable: 0,
-            proprietary: Default::default(),
+            proprietary: BTreeMap::new(),
         };
         let legacy = match parts.transparent {
             Some(bundle) => bundle,
@@ -163,55 +300,49 @@ impl Pczt {
                 .into_parsed()
                 .map_err(|_| Error::InvalidLegacy)?,
         };
+        let pq = match parts.pq_transparent {
+            Some(bundle) => bundle,
+            None => section::Bundle::parse(Vec::new(), Vec::new()).map_err(Error::InvalidPq)?,
+        };
         let proposal = Self {
             network: parts.params.network_type(),
             global,
             legacy,
-            pq: parts.pq_transparent.ok_or(Error::UnsupportedBundle)?,
+            pq,
+            sapling,
+            orchard,
             ironwood,
         };
         proposal.validate(Some(target))?;
         Ok(proposal)
     }
 
-    /// Decodes the signing envelope for the configured chain and proposed mining height.
-    /// The fallback locktime must be zero or absent.
+    /// Decodes a ZIP 374 PCZT v3 for the configured chain and proposed mining height.
     pub fn parse<P: Parameters>(
         bytes: &[u8],
         params: &P,
         target: BlockHeight,
     ) -> Result<Self, Error> {
         check_activation(params, target)?;
-        let result = Self::decode(bytes)?;
-        if result.network != params.network_type() || result.global.coin_type != params.coin_type()
-        {
-            return Err(Error::WrongNetwork);
-        }
+        let result = Self::decode(bytes, params.network_type())?;
         result.validate(Some(target))?;
         Ok(result)
     }
 
-    /// Decodes the signing envelope on a signer that can't see the chain, such as a
-    /// hardware wallet, for the network the envelope names. Unlike [`Self::parse`], it
-    /// checks neither NU8's activation nor the expiry height against a mining height, which
-    /// such a signer could only take from the wallet. Every signature commits to the NU8
+    /// Decodes a ZIP 374 PCZT v3 on a signer that can't see the chain, such as a hardware
+    /// wallet, for the network it is configured for. Unlike [`Self::parse`], it checks
+    /// neither NU8's activation nor the expiry height against a mining height, which such
+    /// a signer could only take from the wallet. Every signature commits to the NU8
     /// consensus branch ID, so it verifies only where NU8 is active.
-    pub fn parse_on_device(bytes: &[u8]) -> Result<Self, Error> {
-        let result = Self::decode(bytes)?;
-        if result.global.coin_type != result.network.coin_type() {
-            return Err(Error::WrongNetwork);
-        }
+    pub fn parse_on_device(bytes: &[u8], network: NetworkType) -> Result<Self, Error> {
+        let result = Self::decode(bytes, network)?;
         result.validate(None)?;
         Ok(result)
     }
 
-    /// The network the request pays on.
-    pub fn network(&self) -> NetworkType {
-        self.network
-    }
-
-    /// Decodes the envelope for the network it names, leaving its fields unchecked.
-    fn decode(bytes: &[u8]) -> Result<Self, Error> {
+    /// Decodes a PCZT for `network`, leaving the checks that need no wire parsing to
+    /// [`Self::validate`].
+    fn decode(bytes: &[u8], network: NetworkType) -> Result<Self, Error> {
         let (version, body) =
             parse_header(bytes, MAGIC_BYTES).map_err(|_| Error::InvalidEncoding)?;
         if version != VERSION {
@@ -222,51 +353,87 @@ impl Pczt {
         if !rest.is_empty() {
             return Err(Error::InvalidEncoding);
         }
-        let mut result = Self {
-            network: network_from_wire(wire.network).ok_or(Error::WrongNetwork)?,
-            global: wire.global,
-            legacy: wire
-                .transparent
-                .into_parsed()
-                .map_err(|_| Error::InvalidLegacy)?,
-            pq: wire
-                .pq_transparent
-                .into_parsed()
-                .map_err(Error::InvalidPq)?,
-            ironwood: wire
-                .ironwood
-                .map(|bundle| bundle.into_logical())
-                .transpose()
-                .map_err(|_| Error::InvalidIronwood)?,
-        };
-        // Compare the commitments each half actually signs, even when a sender
-        // omitted a field that can be reconstructed from the note.
-        if let Some(bundle) = &mut result.ironwood {
+        if wire.global.coin_type != network.coin_type() {
+            return Err(Error::WrongNetwork);
+        }
+        let transparent = wire.transparent.unwrap_or_default();
+        let legacy = legacy_wire::Bundle {
+            inputs: transparent.inputs,
+            outputs: transparent.outputs,
+        }
+        .into_parsed()
+        .map_err(|_| Error::InvalidLegacy)?;
+        let pq = pq::parse_bundle(transparent.pq_inputs, transparent.pq_outputs)
+            .map_err(Error::InvalidPq)?;
+
+        let mut orchard = wire
+            .orchard
+            .map(orchard_wire::v2::Bundle::into_logical)
+            .transpose()
+            .map_err(|_| Error::InvalidOrchard)?;
+        if let Some(bundle) = &mut orchard {
+            bundle.resolve_fields().map_err(|_| Error::InvalidOrchard)?;
+        }
+
+        let mut ironwood = wire
+            .ironwood
+            .map(orchard_wire::v2::Bundle::into_logical)
+            .transpose()
+            .map_err(|_| Error::InvalidIronwood)?;
+        if let Some(bundle) = &mut ironwood {
             bundle
                 .resolve_fields()
                 .map_err(|_| Error::InvalidIronwood)?;
         }
-        Ok(result)
+
+        Ok(Self {
+            network,
+            global: wire.global,
+            legacy,
+            pq,
+            sapling: wire.sapling,
+            orchard,
+            ironwood,
+        })
     }
 
-    /// Serializes the request or the returned signatures with the version 4 header.
+    /// Serializes this PCZT in the ZIP 374 PCZT v3 wire format (header version 3).
     pub fn serialize(&self) -> Vec<u8> {
         #[derive(Serialize)]
         struct Borrowed<'a> {
             global: &'a Global,
-            network: u8,
-            transparent: legacy_wire::Bundle,
-            pq_transparent: pq::Bundle,
-            ironwood: Option<ironwood_wire::v2::Bundle>,
+            transparent: Option<TransparentBundle>,
+            sapling: Option<sapling_wire::Bundle>,
+            orchard: Option<orchard_wire::v2::Bundle>,
+            ironwood: Option<orchard_wire::v2::Bundle>,
         }
+        let transparent = if self.legacy.inputs().is_empty()
+            && self.legacy.outputs().is_empty()
+            && self.pq.inputs().is_empty()
+            && self.pq.outputs().is_empty()
+        {
+            None
+        } else {
+            let legacy_wire::Bundle { inputs, outputs } =
+                legacy_wire::Bundle::serialize_ref(&self.legacy);
+            let (pq_inputs, pq_outputs) = pq::serialize_bundle(&self.pq);
+            Some(TransparentBundle {
+                inputs,
+                outputs,
+                pq_inputs,
+                pq_outputs,
+            })
+        };
         let wire = Borrowed {
             global: &self.global,
-            network: wire_network(self.network),
-            transparent: legacy_wire::Bundle::serialize_ref(&self.legacy),
-            pq_transparent: pq::Bundle::from(&self.pq),
-            // The v2 wire form holds every field of a logical Orchard-protocol bundle.
+            transparent,
+            sapling: self.sapling.clone().and_then(sapling_wire::v2::encode),
+            orchard: self.orchard.clone().and_then(|bundle| {
+                orchard_wire::v2::encode(bundle, &orchard_wire::EMPTY_ORCHARD)
+                    .expect("the v2 wire form encodes every Orchard bundle")
+            }),
             ironwood: self.ironwood.clone().and_then(|bundle| {
-                ironwood_wire::v2::encode(bundle, &ironwood_wire::EMPTY_IRONWOOD)
+                orchard_wire::v2::encode(bundle, &orchard_wire::EMPTY_IRONWOOD)
                     .expect("the v2 wire form encodes every Ironwood bundle")
             }),
         };
@@ -274,19 +441,19 @@ impl Pczt {
             .expect("serializing into a Vec")
     }
 
-    /// Checks the fixed v7 fields, and the expiry height against `target` when there is
-    /// one.
+    /// Checks the fixed v7 fields and the bundles, and the expiry height against `target`
+    /// when there is one.
     fn validate(&self, target: Option<BlockHeight>) -> Result<(), Error> {
         if self.global.tx_version != V7_TX_VERSION
             || self.global.version_group_id != V7_VERSION_GROUP_ID
             || self.global.consensus_branch_id != u32::from(BranchId::Nu8)
-            || self.global.tx_modifiable != 0
+            || (self.global.tx_modifiable & FORBIDDEN_MODIFIABLE_BITS) != 0
         {
             return Err(Error::InvalidVersion);
         }
-        if self.global.fallback_lock_time.unwrap_or(0) != 0 {
-            return Err(Error::UnsupportedLockTime);
-        }
+        // ZIP 374: `fee` and `zip233_amount` must each be at most MAX_MONEY.
+        Zatoshis::from_u64(self.global.fee).map_err(|_| Error::InvalidAmounts)?;
+        Zatoshis::from_u64(self.global.zip233_amount).map_err(|_| Error::InvalidAmounts)?;
         // ZIP 203 caps the expiry height of non-coinbase transactions.
         if self.global.expiry_height > 499_999_999 {
             return Err(Error::InvalidExpiryHeight);
@@ -296,25 +463,42 @@ impl Pczt {
         }) {
             return Err(Error::Inactive);
         }
-        if self.pq.inputs().is_empty() && self.pq.outputs().is_empty() {
-            return Err(Error::UnsupportedBundle);
+        // Ensure lock-time constraints across legacy and PQ inputs are compatible.
+        self.lock_time()?;
+
+        // Validate shielded bundles (anchors may be absent until proving / extraction).
+        let sapling =
+            self.sapling_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?;
+        if sapling
+            .as_ref()
+            .is_some_and(|b| b.spends().is_empty() && b.outputs().is_empty())
+        {
+            return Err(Error::InvalidSapling);
         }
-        // A non-empty Ironwood bundle both spends and pays: every action has a spend
-        // and an output, dummy or real.
-        let ironwood = self.ironwood_parsed()?;
-        if ironwood.is_some_and(|bundle| bundle.actions().is_empty()) {
+        let orchard =
+            self.orchard_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?;
+        if orchard.as_ref().is_some_and(|b| b.actions().is_empty()) {
+            return Err(Error::InvalidOrchard);
+        }
+        let ironwood =
+            self.ironwood_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?;
+        if ironwood.as_ref().is_some_and(|b| b.actions().is_empty()) {
             return Err(Error::InvalidIronwood);
         }
-        let shielded = self.ironwood.is_some();
-        if self.legacy.outputs().is_empty() && self.pq.outputs().is_empty() && !shielded {
-            return Err(Error::InvalidAmounts);
-        }
+
         let mut outpoints = BTreeSet::new();
         for input in self.legacy.inputs() {
-            if input.redeem_script().is_some()
-                || input.required_height_lock_time().is_some()
-                || input.required_time_lock_time().is_some()
-                || input.sighash_type() != &transparent::sighash::SighashType::ALL
+            // ZIP 374: every legacy transparent input in a v7 transaction uses SIGHASH_ALL.
+            if input.sighash_type() != &transparent::sighash::SighashType::ALL {
+                return Err(Error::InvalidLegacy);
+            }
+            // A P2PKH input must never carry a P2SH redeem script.
+            if matches!(
+                transparent::address::TransparentAddress::from_script_from_chain(
+                    input.script_pubkey()
+                ),
+                Some(transparent::address::TransparentAddress::PublicKeyHash(_))
+            ) && input.redeem_script().is_some()
             {
                 return Err(Error::InvalidLegacy);
             }
@@ -323,28 +507,163 @@ impl Pczt {
             }
         }
         for input in self.pq.inputs() {
+            if input
+                .proprietary()
+                .contains_key(pq::EXTENDED_KEY_ORIGINS_KEY)
+            {
+                return Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin));
+            }
+            // ZIP 374: every PQ key origin must match `Global.coin_type`.
+            if input
+                .key_origins()
+                .values()
+                .any(|origin| origin.coin_type() != self.global.coin_type)
+            {
+                return Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin));
+            }
             if !outpoints.insert((*input.prevout_txid().as_ref(), input.prevout_index())) {
                 return Err(Error::DuplicateInput);
             }
         }
-        if outpoints.is_empty() && !shielded {
-            return Err(Error::InvalidAmounts);
+        for output in self.pq.outputs() {
+            if output
+                .proprietary()
+                .contains_key(pq::EXTENDED_KEY_ORIGINS_KEY)
+            {
+                return Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin));
+            }
+            // ZIP 374: every PQ key origin must match `Global.coin_type`.
+            if output
+                .key_origins()
+                .values()
+                .any(|origin| origin.coin_type() != self.global.coin_type)
+            {
+                return Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin));
+            }
         }
-        let inputs = self.pq.inputs().iter().filter_map(|i| i.key_origin());
-        let outputs = self.pq.outputs().iter().filter_map(|o| o.key_origin());
-        if inputs
-            .chain(outputs)
-            .any(|o| o.scope() != pq::EXTERNAL_SCOPE)
-        {
-            return Err(Error::UnsupportedKeyScope);
+
+        // When no modifiable bits remain (e.g., after `from_parts` or IO finalization),
+        // value pool deltas must balance.
+        if self.global.tx_modifiable == 0 {
+            self.check_value_balance()?;
         }
-        self.fee()?;
         Ok(())
     }
 
+    /// The global fields of this PCZT.
+    pub fn global(&self) -> &Global {
+        &self.global
+    }
+
+    /// The explicit fee stored in `Global.fee` (ZIP 2002).
+    pub fn fee(&self) -> Result<Zatoshis, Error> {
+        Zatoshis::from_u64(self.global.fee).map_err(|_| Error::InvalidAmounts)
+    }
+
+    /// The ZIP 233 removal-from-circulation amount stored in `Global.zip233_amount`.
+    pub fn zip233_amount(&self) -> Result<Zatoshis, Error> {
+        Zatoshis::from_u64(self.global.zip233_amount).map_err(|_| Error::InvalidAmounts)
+    }
+
+    /// The effective transaction `nLockTime`, computed from `Global.fallback_lock_time`
+    /// and the required lock times of all legacy and PQ transparent inputs (ZIP 374).
+    ///
+    /// Returns [`Error::UnsupportedLockTime`] if inputs have incompatible lock-time
+    /// requirements (e.g., one height-only input and one time-only input).
+    pub fn lock_time(&self) -> Result<u32, Error> {
+        let pairs = self
+            .legacy
+            .inputs()
+            .iter()
+            .map(|i| (*i.required_time_lock_time(), *i.required_height_lock_time()))
+            .chain(
+                self.pq
+                    .inputs()
+                    .iter()
+                    .map(|i| (i.required_time_lock_time(), i.required_height_lock_time())),
+            );
+        determine_lock_time_from_pairs(self.global.fallback_lock_time, pairs)
+            .ok_or(Error::UnsupportedLockTime)
+    }
+
+    /// The last height at which this transaction can be mined, or zero when unbounded.
+    pub fn expiry_height(&self) -> BlockHeight {
+        self.global.expiry_height.into()
+    }
+
+    /// The `Global.tx_modifiable` bitmap.
+    pub fn tx_modifiable(&self) -> u8 {
+        self.global.tx_modifiable
+    }
+
+    /// The legacy transparent inputs and outputs, in transaction order.
+    pub fn transparent(&self) -> &legacy::Bundle {
+        &self.legacy
+    }
+
+    /// The PQ transparent inputs and outputs, in transaction order.
+    pub fn pq_transparent(&self) -> &section::Bundle {
+        &self.pq
+    }
+
+    /// Parses the Sapling bundle, if any.
+    pub(super) fn sapling_parsed(
+        &self,
+        anchor_requirement: AnchorRequirement,
+    ) -> Result<Option<sapling::pczt::Bundle>, Error> {
+        self.sapling
+            .clone()
+            .map(|bundle| {
+                bundle
+                    .into_parsed(anchor_requirement)
+                    .map(|parsed| parsed.bundle)
+                    .map_err(|e| match e {
+                        sapling_wire::ParseError::MissingAnchor => Error::MissingAnchor,
+                        sapling_wire::ParseError::Bundle(_) => Error::InvalidSapling,
+                    })
+            })
+            .transpose()
+    }
+
+    /// Parses the Orchard bundle, if any.
+    pub(super) fn orchard_parsed(
+        &self,
+        anchor_requirement: AnchorRequirement,
+    ) -> Result<Option<orchard::pczt::Bundle>, Error> {
+        self.orchard
+            .clone()
+            .map(|bundle| {
+                bundle
+                    .into_parsed_with_version(
+                        orchard::bundle::BundleVersion::orchard_v3(),
+                        anchor_requirement,
+                    )
+                    .map(|parsed| parsed.bundle)
+                    .map_err(|e| match e {
+                        orchard_wire::ParseError::MissingAnchor => Error::MissingAnchor,
+                        orchard_wire::ParseError::Bundle(_) => Error::InvalidOrchard,
+                    })
+            })
+            .transpose()
+    }
+
     /// Parses the Ironwood bundle, if any.
-    fn ironwood_parsed(&self) -> Result<Option<orchard::pczt::Bundle>, Error> {
-        self.ironwood.clone().map(ironwood_from_wire).transpose()
+    pub(super) fn ironwood_parsed(
+        &self,
+        anchor_requirement: AnchorRequirement,
+    ) -> Result<Option<orchard::pczt::Bundle>, Error> {
+        self.ironwood
+            .clone()
+            .map(|bundle| {
+                bundle
+                    .into_ironwood_parsed(anchor_requirement)
+                    .map(|parsed| parsed.bundle)
+                    .map_err(|e| match e {
+                        orchard_wire::ParseError::MissingAnchor => Error::MissingAnchor,
+                        orchard_wire::ParseError::Bundle(_) => Error::InvalidIronwood,
+                    })
+            })
+            .transpose()
     }
 
     /// The Ironwood outputs that carry value, in action order, for a signer to review
@@ -353,7 +672,9 @@ impl Pczt {
     /// and commit to another. Nonzero outputs must also authenticate under the
     /// recipient’s note encryption key. Empty without an Ironwood bundle.
     pub fn ironwood_outputs(&self) -> Result<Vec<IronwoodOutput>, Error> {
-        let Some(bundle) = self.ironwood_parsed()? else {
+        let Some(bundle) =
+            self.ironwood_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?
+        else {
             return Ok(Vec::new());
         };
         let mut outputs = Vec::new();
@@ -370,7 +691,7 @@ impl Pczt {
             }
             // A proof binds the note commitment but cannot tell the recipient
             // whether the encrypted note will authenticate during scanning.
-            ironwood_wire::recover_memo_plaintext_from_ciphertext_and_action(
+            orchard_wire::recover_memo_plaintext_from_ciphertext_and_action(
                 encoded,
                 orchard::note::NoteVersion::V3,
             )
@@ -395,7 +716,9 @@ impl Pczt {
     /// A wallet uses these to recheck each selected note before broadcast.
     pub fn ironwood_spend_nullifiers(&self) -> Result<Vec<orchard::note::Nullifier>, Error> {
         let mut funded = Vec::new();
-        let Some(bundle) = self.ironwood_parsed()? else {
+        let Some(bundle) =
+            self.ironwood_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?
+        else {
             return Ok(funded);
         };
         for action in bundle.actions() {
@@ -417,23 +740,55 @@ impl Pczt {
         Ok(funded)
     }
 
+    /// The value the Sapling bundle releases into the transaction: its spent notes less
+    /// its outputs.
+    pub fn sapling_value_balance(&self) -> Result<ZatBalance, Error> {
+        Ok(
+            match self.sapling_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))? {
+                Some(bundle) => *bundle
+                    .extract_effects::<ZatBalance>()
+                    .map_err(|_| Error::InvalidSapling)?
+                    .ok_or(Error::InvalidSapling)?
+                    .value_balance(),
+                None => ZatBalance::zero(),
+            },
+        )
+    }
+
+    /// The value the Orchard bundle releases into the transaction: its spent notes less
+    /// its outputs.
+    pub fn orchard_value_balance(&self) -> Result<ZatBalance, Error> {
+        Ok(
+            match self.orchard_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))? {
+                Some(bundle) => *bundle
+                    .extract_effects::<ZatBalance>()
+                    .map_err(|_| Error::InvalidOrchard)?
+                    .ok_or(Error::InvalidOrchard)?
+                    .value_balance(),
+                None => ZatBalance::zero(),
+            },
+        )
+    }
+
     /// The value the Ironwood bundle releases into the transaction: its spent notes less
     /// its outputs, negative when the transaction shields value into Ironwood.
     pub fn ironwood_value_balance(&self) -> Result<ZatBalance, Error> {
-        Ok(match self.ironwood_parsed()? {
-            Some(bundle) => *bundle
-                .extract_effects::<ZatBalance>()
-                .map_err(|_| Error::InvalidIronwood)?
-                .ok_or(Error::InvalidIronwood)?
-                .value_balance(),
-            None => ZatBalance::zero(),
-        })
+        Ok(
+            match self.ironwood_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))? {
+                Some(bundle) => *bundle
+                    .extract_effects::<ZatBalance>()
+                    .map_err(|_| Error::InvalidIronwood)?
+                    .ok_or(Error::InvalidIronwood)?
+                    .value_balance(),
+                None => ZatBalance::zero(),
+            },
+        )
     }
 
     /// The transparent bundle's delta: what the legacy and post-quantum coins spent hold
     /// less what the legacy and post-quantum outputs pay. Negative when the transaction
-    /// moves Ironwood value into transparent outputs.
-    fn transparent_balance(&self) -> Result<ZatBalance, Error> {
+    /// moves shielded value into transparent outputs.
+    pub(super) fn transparent_balance(&self) -> Result<ZatBalance, Error> {
         let inputs = self
             .legacy
             .inputs()
@@ -453,91 +808,115 @@ impl Pczt {
         (ZatBalance::from(inputs) - ZatBalance::from(outputs)).ok_or(Error::InvalidAmounts)
     }
 
-    /// The exact fee: what the transparent bundle and the Ironwood bundle release.
-    pub fn fee(&self) -> Result<Zatoshis, Error> {
-        let fee = (self.transparent_balance()? + self.ironwood_value_balance()?)
-            .ok_or(Error::InvalidAmounts)?;
-        Zatoshis::try_from(fee).map_err(|_| Error::InvalidAmounts)
+    /// Checks that all v7 `mValuePoolDeltas` entries (transparent, Sapling, Orchard,
+    /// Ironwood, fee, and ZIP 233 NSM) fit within `i64` / `ZatBalance` and sum to zero
+    /// (ZIP 374, "Value balance").
+    pub fn check_value_balance(&self) -> Result<(), Error> {
+        let transparent = i128::from(i64::from(self.transparent_balance()?));
+        let sapling = i128::from(i64::from(self.sapling_value_balance()?));
+        let orchard = i128::from(i64::from(self.orchard_value_balance()?));
+        let ironwood = i128::from(i64::from(self.ironwood_value_balance()?));
+        let fee = i128::from(self.fee()?.into_u64());
+        let zip233 = i128::from(self.zip233_amount()?.into_u64());
+        if transparent + sapling + orchard + ironwood - fee - zip233 != 0 {
+            return Err(Error::InvalidAmounts);
+        }
+        Ok(())
     }
 
-    /// The last height at which this proposal can be mined, or zero when unbounded.
-    pub fn expiry_height(&self) -> BlockHeight {
-        self.global.expiry_height.into()
-    }
-
-    /// The legacy inputs and outputs, in transaction order, for device review.
-    pub fn transparent(&self) -> &legacy::Bundle {
-        &self.legacy
-    }
-    /// The PQ transparent inputs and outputs, in transaction order, for device review.
-    pub fn pq_transparent(&self) -> &section::Bundle {
-        &self.pq
-    }
-
-    /// Combines authorizations for the same fixed global fields and coin lists.
+    /// Combines two PCZTs representing the same v7 transaction (ZIP 374 Combiner role).
     pub fn combine(self, other: Self) -> Result<Self, Error> {
-        if self.network != other.network
-            || postcard::to_allocvec(&self.global).map_err(|_| Error::InvalidEncoding)?
-                != postcard::to_allocvec(&other.global).map_err(|_| Error::InvalidEncoding)?
+        if self.network != other.network {
+            return Err(Error::EffectsMismatch);
+        }
+        let self_common_global = self.global.as_common();
+        let other_common_global = other.global.as_common();
+        let merged_global = self
+            .global
+            .clone()
+            .merge(other.global.clone())
+            .ok_or(Error::EffectsMismatch)?;
+
+        // Before IO finalization the wire merge does not compare shielded value balances,
+        // so halves moving different amounts through a shielded pool are refused here.
+        if self.sapling_value_balance()? != other.sapling_value_balance()?
+            || self.orchard_value_balance()? != other.orchard_value_balance()?
+            || self.ironwood_value_balance()? != other.ironwood_value_balance()?
         {
             return Err(Error::EffectsMismatch);
         }
-        // Before IO finalization the wire merge does not compare value balances, so a
-        // half that moves a different amount through Ironwood is refused here.
-        if self.ironwood_value_balance()? != other.ironwood_value_balance()? {
-            return Err(Error::EffectsMismatch);
-        }
-        // An omitted sequence is final. Adding a different sequence changes the signed
-        // payment even when the generic PCZT combiner can fill in that optional field.
-        if self
-            .legacy
-            .inputs()
-            .iter()
-            .zip(other.legacy.inputs())
-            .any(|(a, b)| a.sequence().unwrap_or(u32::MAX) != b.sequence().unwrap_or(u32::MAX))
+        // An omitted sequence is final (`0xffffffff`). Refusing mismatched effective
+        // sequence numbers and required lock times protects signatures against silent
+        // effecting-data replacement during combine.
+        if self.legacy.inputs().len() != other.legacy.inputs().len()
+            || self
+                .legacy
+                .inputs()
+                .iter()
+                .zip(other.legacy.inputs())
+                .any(|(a, b)| {
+                    a.sequence().unwrap_or(u32::MAX) != b.sequence().unwrap_or(u32::MAX)
+                        || a.required_time_lock_time() != b.required_time_lock_time()
+                        || a.required_height_lock_time() != b.required_height_lock_time()
+                })
         {
             return Err(Error::EffectsMismatch);
         }
+
         let legacy = legacy_wire::Bundle::serialize_from(self.legacy)
             .merge(
                 legacy_wire::Bundle::serialize_from(other.legacy),
-                &self.global,
-                &other.global,
+                &self_common_global,
+                &other_common_global,
             )
             .ok_or(Error::EffectsMismatch)?
             .into_parsed()
             .map_err(|_| Error::InvalidLegacy)?;
         let pq = self.pq.merge(other.pq).ok_or(Error::EffectsMismatch)?;
+        let sapling = match (self.sapling, other.sapling) {
+            (None, None) => None,
+            (Some(ours), Some(theirs)) => Some(
+                ours.merge(theirs, &self_common_global, &other_common_global)
+                    .ok_or(Error::EffectsMismatch)?,
+            ),
+            _ => return Err(Error::EffectsMismatch),
+        };
+        let orchard = match (self.orchard, other.orchard) {
+            (None, None) => None,
+            (Some(ours), Some(theirs)) => Some(
+                ours.merge(theirs, &self_common_global, &other_common_global)
+                    .ok_or(Error::EffectsMismatch)?,
+            ),
+            _ => return Err(Error::EffectsMismatch),
+        };
         let ironwood = match (self.ironwood, other.ironwood) {
             (None, None) => None,
             (Some(ours), Some(theirs)) => Some(
-                ours.merge(theirs, &self.global, &other.global)
+                ours.merge(theirs, &self_common_global, &other_common_global)
                     .ok_or(Error::EffectsMismatch)?,
             ),
             _ => return Err(Error::EffectsMismatch),
         };
         let combined = Self {
             network: self.network,
-            global: self.global,
+            global: merged_global,
             legacy,
             pq,
+            sapling,
+            orchard,
             ironwood,
         };
-        // A merged Ironwood bundle must still parse, as each half did.
-        combined.ironwood_parsed()?;
+        // Merged lock times, shielded bundles, and value balance (when non-modifiable)
+        // must remain valid.
+        combined.lock_time()?;
+        combined.sapling_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?;
+        combined.orchard_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?;
+        combined.ironwood_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?;
+        if combined.global.tx_modifiable == 0 {
+            combined.check_value_balance()?;
+        }
         Ok(combined)
     }
-}
-
-/// Parses an Ironwood bundle from its wire form. The proof is made against the anchor and
-/// the extracted transaction carries it, so a non-empty bundle must carry one.
-fn ironwood_from_wire(bundle: ironwood_wire::Bundle) -> Result<orchard::pczt::Bundle, Error> {
-    bundle
-        .into_ironwood_parsed(crate::common::AnchorRequirement::for_pre_authorization(
-            V7_TX_VERSION,
-        ))
-        .map(|parsed| parsed.bundle)
-        .map_err(|_| Error::InvalidIronwood)
 }
 
 fn check_activation<P: Parameters>(params: &P, target: BlockHeight) -> Result<(), Error> {

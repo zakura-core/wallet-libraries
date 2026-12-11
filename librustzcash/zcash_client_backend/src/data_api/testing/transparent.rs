@@ -392,19 +392,14 @@ where
 /// UTXOs must not fail with `ChangeRequired` due to fee disagreement between the proposal
 /// and builder layers.
 ///
-/// At 150 P2PKH inputs the proposal-time fee computation (which uses
-/// `STANDARD_P2PKH = 150` bytes per input) starts to diverge from the builder-time
-/// fee computation (which historically used the actual serialized size, 149 bytes per
-/// input) due to the `ceildiv(t_in_total_size, 150)` term in the ZIP 317 fee formula.
-/// The discrepancy grows by one logical action (5000 zats) for every additional 150
-/// inputs.
+/// With 160 inputs, a one-byte difference in the per-input estimate changes
+/// the aggregate fee by one logical action. Proposals and builders must agree.
 ///
 /// [PRO-291]: https://linear.app/zodl/issue/PRO-291
 pub fn shielding_many_transparent_utxos<DSF>(dsf: DSF, cache: impl TestCache)
 where
     DSF: DataStoreFactory,
 {
-    // Choose enough UTXOs to cross the first ceildiv(_, 150) boundary.
     const NUM_UTXOS: usize = 160;
     // Per-UTXO value comfortably above the marginal fee so none are treated as dust.
     const PER_UTXO: u64 = 100_000;

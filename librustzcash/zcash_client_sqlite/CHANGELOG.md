@@ -26,12 +26,11 @@ and this library adheres to Rust's notion of
 - `wallet::pq_transparent`, available at NU8 activation: stores a
   wallet's PQ transparent (post-quantum transparent) keys and the coins they receive on
   NU8-active networks, hands out the receiver of key 0, and finds payments to the
-  watched window of one key past the last settled payment (zcash/zips#1521, W = 1).
+  watched window of one key past the last settled payment (ZIP 333, W = 1).
   Issuance returns `IssuedReceiver::Fresh` once and `IssuedReceiver::Reused` after
   that; show a reused receiver only with the user's consent. A payment settles, and
   moves the account's window, after 1,000 descendants put it beyond the node
-  reorganization limit. While the ZIP's context string is provisional, Mainnet is
-  refused with `PqTransparentWalletError::ProvisionalMainnet`. The reset preserves account identity and stores
+  reorganization limit. The reset preserves account identity and stores
   issuance and settlement per scoped key. Rust computes the watched range from the
   first unsettled external key. Development wallets that ran the earlier reset
   require recreation.
@@ -39,7 +38,7 @@ and this library adheres to Rust's notion of
 - Restored and pre-existing accounts complete PQ transparent discovery before issuing their first receive address. Apps that have just generated a seed can call `WalletDb::create_account_from_new_seed` to issue provisioned keys offline for its first account. Ordinary account creation requires discovery even with no recovery height.
 - Key provisioning checks the seed identity returned by the signer session.
 - Balance reads return a complete block with the spendable, locked and pending value, or `SyncRequired` when any receiver lacks coverage from the account birthday or activation.
-- PQ transparent keys now use the proposed ZIP number 333 in place of `0xFFFE` and
+- PQ transparent keys now use ZIP 333's number, 333, in place of `0xFFFE` and
   a hardened scope level between the account and the key index. All keys use scope 0. The
   `pq_transparent_key_path_reset` migration deletes the PQ transparent keys, coins and
   signing requests stored before that level existed. Unsigned payments release their inputs.

@@ -178,6 +178,7 @@ mod tests {
             let fields: Vec<_> = row.split_whitespace().collect();
             let chain = Chain(
                 match fields[0] {
+                    "main" => NetworkType::Main,
                     "test" => NetworkType::Test,
                     "regtest" => NetworkType::Regtest,
                     other => panic!("unknown network {other}"),

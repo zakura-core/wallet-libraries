@@ -153,3 +153,29 @@ fn array_length_and_byte_range_are_checked() {
     assert!(decode::<3>(&[0, 128, 255, 1]).is_err());
     assert!(decode::<3>(&[0, 128, 256]).is_err());
 }
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct BoxedArrayMapFixture {
+    #[serde(
+        serialize_with = "crate::serde_arrays::serialize_boxed_array_map",
+        deserialize_with = "crate::serde_arrays::deserialize_boxed_array_map"
+    )]
+    map: BTreeMap<[u8; 40], alloc::boxed::Box<[u8; 64]>>,
+}
+
+#[test]
+fn boxed_array_map_encodes_fixed_keys_and_values_without_length_prefixes() {
+    let fixture = BoxedArrayMapFixture {
+        map: BTreeMap::from([([0x11; 40], alloc::boxed::Box::new([0x22; 64]))]),
+    };
+    let encoded = postcard::to_allocvec(&fixture).unwrap();
+    // 1 byte map count (1) + 40-byte key + 64-byte value, zero length prefixes.
+    assert_eq!(encoded.len(), 1 + 40 + 64);
+    assert_eq!(encoded[0], 1);
+    assert_eq!(&encoded[1..41], &[0x11; 40]);
+    assert_eq!(&encoded[41..105], &[0x22; 64]);
+    assert_eq!(
+        postcard::from_bytes::<BoxedArrayMapFixture>(&encoded).unwrap(),
+        fixture
+    );
+}

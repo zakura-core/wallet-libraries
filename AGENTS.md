@@ -22,9 +22,9 @@ Use ‘PQ transparent’ for outputs, receivers, coins, payments, balances, and 
 - `zakura/pir-config`: package `zakura-pir-config`, the wallet PIR config
   profile on top of service-config, plus the `wallet-pir-config` CLI used by
   the config repository's CI. Same transport-free boundary.
-- `zakura/pq-keys`: package `zakura-pq-keys`, a prototype of
-  encoding-independent post-quantum transparent keys (provisional Bonsai key
-  derivation, `PqSigner`, key pool). Keep it free of Common crates other than
+- `zakura/pq-keys`: package `zakura-pq-keys`, encoding-independent
+  post-quantum transparent keys (ZIP 333 key derivation, `PqSigner`, key
+  pool). Keep it free of Common crates other than
   `zakura-protocol`.
 - Node chain readers live in wallet-pir; never add node or wallet-pir packages
   to this repository's dependency graph.

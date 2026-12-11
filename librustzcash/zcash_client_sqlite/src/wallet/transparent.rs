@@ -2050,7 +2050,10 @@ pub(crate) fn select_spendable_transparent_outputs<P: consensus::Parameters>(
             }
         }
 
-        let input_size = match output.serialized_size() {
+        let input_size = match output
+            .serialized_size()
+            .for_legacy_spend_at(params, target_height.into())
+        {
             InputSize::Known(size) => size,
             // Fall back to the standard P2PKH size for inputs whose exact serialized size is
             // not known (e.g. a P2SH output with an unrecognized redeem script). This is an

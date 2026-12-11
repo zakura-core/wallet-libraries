@@ -153,6 +153,15 @@ impl PqKeyIndex {
         self.0
     }
 
+    /// The exclusive end of a range of `count` keys, which may be one past the last key.
+    pub(crate) fn checked_range_end(self, count: usize) -> Option<u32> {
+        let limit = Self::MAX.index() + 1;
+        if count > (limit - self.index()) as usize {
+            return None;
+        }
+        Some(self.index() + count as u32)
+    }
+
     /// Adds `n`, saturating at [`PqKeyIndex::MAX`].
     pub const fn saturating_add(self, n: u32) -> Self {
         let sum = self.0.saturating_add(n);
