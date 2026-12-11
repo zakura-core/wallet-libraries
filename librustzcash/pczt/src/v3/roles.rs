@@ -741,7 +741,7 @@ impl Pczt {
     /// Signs the selected P2PKH inputs with keys held elsewhere, such as on a hardware
     /// wallet, from one set of signature hashes. Each input names the compressed public key
     /// that must control its script. `sign` gets the input's index and signature hash and
-    /// returns a DER ECDSA signature, which this does not verify: [`Pczt::extract`] does.
+    /// returns a DER ECDSA signature, which this does not verify: `Pczt::extract` does.
     /// The caller reviews the outputs and change first. Signatures added before an error
     /// remain in the proposal.
     pub fn sign_legacy_external<E>(
