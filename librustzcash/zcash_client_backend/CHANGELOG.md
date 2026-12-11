@@ -13,7 +13,8 @@ and this library adheres to Rust's notion of
   `pq_transparent::payment::propose` builds a spend of `SelectedCoin::PqThreshold` coins
   with each cosigner's key origin and change back to the spent address with the lowest
   index; `sign_threshold_inputs` signs a cosigner's keys after its review
-  (`ThresholdSpendReview`); `combine` and `finalize_and_extract` finish the transaction and
+  (`ThresholdSpendReview`), and refuses a transaction with shielded activity, whose
+  recipients a cosigner could not review; `combine` and `finalize_and_extract` finish the transaction and
   check its spends. Testnet and Regtest only.
 
 - Export a Revision 2 PQ transparent incoming viewing key from a signer, account and receiver count.

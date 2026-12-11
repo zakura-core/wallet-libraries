@@ -405,7 +405,8 @@ is a library flow for callers that track coins and choose what to spend themselv
    its seed, its seed gives that key at that origin, and the input spends the policy's
    address at that index. Before any key signs, the caller reviews the payment: an output
    counts as change only if it pays an address of the cosigner's own policy that the
-   transaction spends from.
+   transaction spends from. A transaction that spends from or pays into a shielded pool is
+   refused before review, since a cosigner could not see who its shielded outputs pay.
 3. Anyone merges `k` signed copies with `combine`. Copies travel as PCZT version 5, which
    carries a key origin and a signature for each key of an input.
 4. Anyone calls `finalize_and_extract`, which writes each input script from `k` signatures

@@ -55,6 +55,13 @@ use super::PqTransparentReceiver;
 /// the field selects no key; every key origin carries 1.
 const DERIVATION_VERSION: u8 = 1;
 
+// The signer derives cosigner keys under pq-keys' script type, and key origins name
+// Common's. A device that derives from the origin would otherwise get other keys.
+const _: () = assert!(
+    zakura_pq_keys::PQ_THRESHOLD_SCRIPT_TYPE
+        == zcash_primitives::transaction::pq::pczt::PQ_THRESHOLD_SCRIPT_TYPE
+);
+
 /// An address of a threshold policy cannot be derived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThresholdError {
@@ -213,7 +220,8 @@ pub struct ThresholdSpendReview<'a> {
 
 impl ThresholdSpendReview<'_> {
     /// Every output, the value spent and the fee, checked against the transaction that the
-    /// signatures commit to.
+    /// signatures commit to. The transaction has no shielded activity: a cosigner never
+    /// reviews one, since it could not see who a shielded output pays.
     pub fn summary(&self) -> &PaymentSummary {
         self.summary
     }
@@ -245,6 +253,10 @@ pub enum ThresholdSignError {
     InvalidSeed,
     /// The seed is not the one of the policy's own cosigner.
     SeedNotInPolicy,
+    /// The transaction spends from or pays into a shielded pool. Its shielded recipients
+    /// cannot be shown, and ZIP 48 requires every output that is not change to be shown
+    /// as a payment, so nothing was signed.
+    ShieldedActivity,
     /// The software signer cannot be opened, such as before NU8.
     Signer(PqSignerError),
     /// The PCZT or its funding was refused, a signature failed, or the review declined.
@@ -263,7 +275,9 @@ pub enum ThresholdSignError {
 /// - the input's body is `policy`'s threshold body at that index, which names the key;
 /// - the key that `seed` gives at that origin is the requested public key.
 ///
-/// It leaves every other key unsigned. Before any key signs, `approve` sees the payment and
+/// It leaves every other key unsigned. A transaction with any shielded activity is refused
+/// with [`ThresholdSignError::ShieldedActivity`] before review. Before any key signs,
+/// `approve` sees the payment and
 /// which outputs are change to `policy`, and declines by returning `false`, which signs
 /// nothing and returns [`BonsaiSigningError::Declined`]. `funding` holds the transactions
 /// that created the spent coins: each input's coin is checked against them.
@@ -322,9 +336,14 @@ pub fn sign_threshold_inputs<P: Parameters>(
     };
     let before = signatures(pczt);
 
+    let shielded = core::cell::Cell::new(false);
     let review = |prepared: &PreparedSigner<'_>| {
         let bundle = prepared.bundle();
         let summary = prepared.payment_summary();
+        if !summary.shielded_activity().is_empty() {
+            shielded.set(true);
+            return false;
+        }
         let mut pq_index = 0;
         let change = summary
             .outputs()
@@ -384,7 +403,10 @@ pub fn sign_threshold_inputs<P: Parameters>(
         }
     };
     pczt.sign_bonsai_by_origin(funding, &fingerprint, review, sign)
-        .map_err(ThresholdSignError::Pczt)?;
+        .map_err(|e| match e {
+            BonsaiSigningError::Declined if shielded.get() => ThresholdSignError::ShieldedActivity,
+            e => ThresholdSignError::Pczt(e),
+        })?;
     Ok(signatures(pczt) - before)
 }
 
@@ -823,6 +845,159 @@ mod tests {
         assert_eq!(added, 0);
         // The other cosigners' origins are right, so they still sign.
         sign(&policy, 1, &quote.pczt, &funding);
+    }
+
+    /// A host that puts a cosigner's true key, with its true origin, into a body that is
+    /// not the policy's (here with an outsider's key in place of the third cosigner's) gets
+    /// no signature: the seed gives that key at that origin, but the body is foreign.
+    #[test]
+    fn a_foreign_body_with_a_cosigners_true_key_signs_nothing() {
+        let policy = two_of_three();
+        let own =
+            ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
+        let batches = policy.keys.batches();
+        let foreign_keys = PqThresholdKeys::new(
+            2,
+            vec![batches[0].clone(), batches[1].clone(), batch(&seed(9))],
+        )
+        .unwrap();
+        let foreign =
+            ThresholdAddress::derive(NetworkType::Test, &foreign_keys, PqKeyIndex::ZERO).unwrap();
+        assert_ne!(foreign.body(), own.body());
+        // The first two cosigners' keys and origins are exactly those of their own policy.
+        assert_eq!(
+            own.key_origins()
+                .iter()
+                .filter(|entry| foreign.key_origins().contains(entry))
+                .count(),
+            2
+        );
+
+        let Spend { funding, quote, .. } = spend(&foreign);
+        for cosigner in 0..2 {
+            let mut pczt = copy(&quote.pczt);
+            let added = sign_threshold_inputs(
+                &NETWORK,
+                target(),
+                &policy.seeds[cosigner],
+                &policy.accepted[cosigner],
+                &mut pczt,
+                &funding,
+                |_| true,
+            )
+            .unwrap();
+            assert_eq!(added, 0);
+            assert_eq!(pczt.serialize(), quote.pczt.serialize());
+        }
+    }
+
+    /// A payment to another address of the cosigner's own policy, one the transaction does
+    /// not spend, is shown as a payment; only the output back to the spent address is
+    /// change.
+    #[test]
+    fn a_payment_to_another_address_of_the_policy_is_not_change() {
+        let policy = two_of_three();
+        let spent =
+            ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
+        let other =
+            ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::new(1).unwrap())
+                .unwrap();
+        let (funded, outpoint) = fund(&spent, 2_000_000);
+        let coin = SelectedCoin::PqThreshold {
+            outpoint,
+            value: funded.pq_parts().unwrap().outputs()[0].value(),
+            address: spent.clone(),
+        };
+        let quote = propose(
+            &NETWORK,
+            target(),
+            core::slice::from_ref(&coin),
+            &Destination::PqTransparent(other.receiver()),
+            PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+            None,
+            &FeeRule::standard(),
+        )
+        .unwrap();
+        let expected: Vec<bool> = quote
+            .pczt
+            .pq_transparent()
+            .outputs()
+            .iter()
+            .map(|output| output.txout().commitment() == &spent.commitment())
+            .collect();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(expected.iter().filter(|&&change| change).count(), 1);
+        assert!(
+            quote
+                .pczt
+                .pq_transparent()
+                .outputs()
+                .iter()
+                .any(|output| output.txout().commitment() == &other.commitment())
+        );
+
+        let funding = [funded];
+        let mut pczt = copy(&quote.pczt);
+        let added = sign_threshold_inputs(
+            &NETWORK,
+            target(),
+            &policy.seeds[0],
+            &policy.accepted[0],
+            &mut pczt,
+            &funding,
+            |review| {
+                assert_eq!(review.change(), expected.as_slice());
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(added, 1);
+    }
+
+    /// A spend that pays into Ironwood is refused before review: a cosigner could not see
+    /// who the shielded output pays.
+    #[test]
+    fn a_shielded_payment_is_refused_before_review() {
+        use orchard::keys::{Diversifier, FullViewingKey, Scope, SpendingKey};
+
+        let policy = two_of_three();
+        let address =
+            ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
+        let (funded, outpoint) = fund(&address, 2_000_000);
+        let coin = SelectedCoin::PqThreshold {
+            outpoint,
+            value: funded.pq_parts().unwrap().outputs()[0].value(),
+            address,
+        };
+        let fvk = FullViewingKey::from(&SpendingKey::from_bytes([7; 32]).unwrap());
+        let quote = propose(
+            &NETWORK,
+            target(),
+            core::slice::from_ref(&coin),
+            &Destination::Ironwood {
+                network: NetworkType::Test,
+                address: fvk.address(Diversifier::from_bytes([0; 11]), Scope::External),
+                ovk: None,
+            },
+            PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+            None,
+            &FeeRule::standard(),
+        )
+        .unwrap();
+
+        let funding = [funded];
+        let mut pczt = copy(&quote.pczt);
+        let result = sign_threshold_inputs(
+            &NETWORK,
+            target(),
+            &policy.seeds[0],
+            &policy.accepted[0],
+            &mut pczt,
+            &funding,
+            |_| panic!("a spend with shielded activity is never reviewed"),
+        );
+        assert!(matches!(result, Err(ThresholdSignError::ShieldedActivity)));
+        assert_eq!(signature_count(&pczt), 0);
     }
 
     /// A review that declines the payment signs nothing.
