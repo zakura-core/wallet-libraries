@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- Ironwood Send Max leaves notes beyond the signed relay budget for a later payment. Selecting more coins no longer masks a fixed dust amount.
+
 - PQ transparent discovery reads up to 16 receivers at once over the caller's channel and
   commits each round of reads in one transaction. It reads at the wallet's chain tip, so a
   server that is already ahead of the wallet no longer fails it. A server that doesn't hold
