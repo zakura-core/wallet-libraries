@@ -251,6 +251,10 @@ fn select_and_reserve<P: Parameters + Clone>(
         match quote(inputs) {
             Ok(proposal) => Some(proposal),
             Err(PaymentError::InsufficientFunds) => None,
+            Err(PaymentError::Dust) if matches!(amount, PaymentAmount::Max) => {
+                dust = true;
+                None
+            }
             Err(PaymentError::ChangeUnavailable) => {
                 missing_receiver = true;
                 None

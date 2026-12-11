@@ -120,6 +120,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 // Spend every note, then leave out the smallest while that pays more.
                 PaymentAmount::Max => {
                     let mut best: Option<(QuotedPayment, usize)> = None;
+                    let mut unavailable = PqTransparentWalletError::InsufficientFunds;
                     for count in (1..=coins.len()).rev() {
                         match quote(&coins[..count]) {
                             Ok(next) => {
@@ -130,14 +131,21 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                                 }
                                 best = Some((next, count));
                             }
-                            Err(PaymentError::InsufficientFunds) if best.is_some() => break,
+                            Err(PaymentError::InsufficientFunds | PaymentError::Dust)
+                                if best.is_some() =>
+                            {
+                                break;
+                            }
+                            Err(PaymentError::Dust) => {
+                                unavailable = PqTransparentWalletError::Payment(PaymentError::Dust);
+                            }
                             Err(PaymentError::InsufficientFunds) => {}
                             Err(error) => {
                                 return Err(PqTransparentWalletError::Payment(error).into());
                             }
                         }
                     }
-                    best.ok_or(PqTransparentWalletError::InsufficientFunds)?
+                    best.ok_or(unavailable)?
                 }
             };
             outputs.truncate(used);
