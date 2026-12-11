@@ -7,6 +7,15 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- `pq_transparent::threshold` spends post-quantum k-of-n threshold coins (ZIP 273 bodies
+  over ZIP 48 Revision 1 cosigner keys) for callers that track coins themselves:
+  `ThresholdAddress::derive` gives the address of a policy at an index;
+  `pq_transparent::payment::propose` builds a spend of `SelectedCoin::PqThreshold` coins
+  with each cosigner's key origin and change back to the spent address with the lowest
+  index; `sign_threshold_inputs` signs a cosigner's keys after its review
+  (`ThresholdSpendReview`); `combine` and `finalize_and_extract` finish the transaction and
+  check its spends. Testnet and Regtest only.
+
 - Export a Revision 2 PQ transparent incoming viewing key from a signer, account and receiver count.
 
 - `pq_transparent::export_pq_receivers` exports, for a range of key indices, each external
