@@ -507,12 +507,6 @@ impl Pczt {
             }
         }
         for input in self.pq.inputs() {
-            if input
-                .proprietary()
-                .contains_key(pq::EXTENDED_KEY_ORIGINS_KEY)
-            {
-                return Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin));
-            }
             // ZIP 374: every PQ key origin must match `Global.coin_type`.
             if input
                 .key_origins()
@@ -526,12 +520,6 @@ impl Pczt {
             }
         }
         for output in self.pq.outputs() {
-            if output
-                .proprietary()
-                .contains_key(pq::EXTENDED_KEY_ORIGINS_KEY)
-            {
-                return Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin));
-            }
             // ZIP 374: every PQ key origin must match `Global.coin_type`.
             if output
                 .key_origins()

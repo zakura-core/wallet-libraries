@@ -40,7 +40,7 @@ use {
 };
 
 use super::{
-    ALLOWED_MODIFIABLE_BITS, BonsaiSigningError, Error, LegacySigningError, Pczt, orchard_wire, pq,
+    ALLOWED_MODIFIABLE_BITS, BonsaiSigningError, Error, LegacySigningError, Pczt, orchard_wire,
 };
 
 use crate::common::AnchorRequirement;
@@ -301,8 +301,7 @@ impl Pczt {
     }
 
     /// Updates a PQ input (ZIP 374 Updater / Redactor), rejecting changes that introduce
-    /// incompatible lock times, mismatched `coin_type` key origins, or the reserved
-    /// proprietary key.
+    /// incompatible lock times or mismatched `coin_type` key origins.
     pub fn update_pq_input<R>(
         &mut self,
         index: usize,
@@ -316,12 +315,9 @@ impl Pczt {
             .clone();
         let out = f(&mut candidate).map_err(Error::InvalidPq)?;
         if candidate
-            .proprietary()
-            .contains_key(pq::EXTENDED_KEY_ORIGINS_KEY)
-            || candidate
-                .key_origins()
-                .values()
-                .any(|origin| origin.coin_type() != self.global.coin_type)
+            .key_origins()
+            .values()
+            .any(|origin| origin.coin_type() != self.global.coin_type)
         {
             return Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin));
         }
@@ -334,7 +330,7 @@ impl Pczt {
     }
 
     /// Updates a PQ output (ZIP 374 Updater / Redactor), rejecting changes that use
-    /// mismatched `coin_type` key origins or the reserved proprietary key.
+    /// mismatched `coin_type` key origins.
     pub fn update_pq_output<R>(
         &mut self,
         index: usize,
@@ -348,12 +344,9 @@ impl Pczt {
             .clone();
         let out = f(&mut candidate).map_err(Error::InvalidPq)?;
         if candidate
-            .proprietary()
-            .contains_key(pq::EXTENDED_KEY_ORIGINS_KEY)
-            || candidate
-                .key_origins()
-                .values()
-                .any(|origin| origin.coin_type() != self.global.coin_type)
+            .key_origins()
+            .values()
+            .any(|origin| origin.coin_type() != self.global.coin_type)
         {
             return Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin));
         }
