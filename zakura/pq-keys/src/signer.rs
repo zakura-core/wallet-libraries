@@ -12,7 +12,9 @@ use crate::derivation::{DerivationError, derive_pq_key_material, derive_threshol
 use crate::policy::{
     PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqKeyScope, PqProfile, PqPublicKeyRecord, PqScheme,
 };
-use crate::threshold::{PqPublicKey, PqThresholdKeyOrigin, PqThresholdSigner};
+use crate::threshold::{
+    PqPublicKey, PqThresholdKeyOrigin, PqThresholdSignRequest, PqThresholdSigner,
+};
 
 /// What a signer supports. A wallet checks this before it enables a policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +78,8 @@ pub enum PqSignerError {
     InvalidRange,
     /// NU8 is unscheduled or is above the wallet's target height.
     Nu8Inactive,
+    /// The key derived at a threshold request's origin is not the request's public key.
+    KeyMismatch,
 }
 
 impl core::fmt::Display for PqSignerError {
@@ -91,6 +95,9 @@ impl core::fmt::Display for PqSignerError {
             Self::InvalidRange => f.write_str("index range is reversed or reaches index 2^31"),
             Self::InvalidSeedLength => f.write_str("invalid ZIP 32 seed length"),
             Self::Nu8Inactive => f.write_str("NU8 is inactive at the target height"),
+            Self::KeyMismatch => {
+                f.write_str("the key derived at the origin is not the requested public key")
+            }
         }
     }
 }
@@ -245,6 +252,42 @@ pub(crate) fn check_sign_requests(
     Ok(())
 }
 
+/// Checks a threshold sign call against `capabilities` before any key is derived.
+pub(crate) fn check_threshold_sign_requests(
+    capabilities: &PqSignerCapabilities,
+    requests: &[PqThresholdSignRequest],
+) -> Result<(), PqSignerError> {
+    if capabilities
+        .max_sign_batch
+        .is_some_and(|max| requests.len() > max.get())
+    {
+        return Err(PqSignerError::BatchTooLarge(requests.len()));
+    }
+    for request in requests {
+        let origin = &request.origin;
+        if origin.network != capabilities.network {
+            return Err(PqSignerError::NetworkMismatch {
+                signer: capabilities.network,
+                request: origin.network,
+            });
+        }
+        if origin.network == NetworkType::Main {
+            return Err(PqSignerError::Derivation(DerivationError::ThresholdMainnet));
+        }
+        let policy = PqKeyPolicy {
+            scheme: PqScheme::Bonsai,
+            profile: origin.profile,
+        };
+        if !capabilities.supports(&policy) {
+            return Err(PqSignerError::UnsupportedPolicy(policy));
+        }
+        if request.ctx.len() > usize::from(u8::MAX) {
+            return Err(PqSignerError::ContextTooLong(request.ctx.len()));
+        }
+    }
+    Ok(())
+}
+
 /// The software signer. It derives each key from the seed when needed and drops it, which
 /// zeroizes its secrets, before deriving the next.
 ///
@@ -320,6 +363,35 @@ impl PqThresholdSigner for SeedPqSigner<'_> {
             })
             .collect::<Result<_, PqSignerError>>()?;
         Ok((fingerprint, keys))
+    }
+
+    fn sign_threshold(
+        &mut self,
+        requests: &[PqThresholdSignRequest],
+    ) -> Result<Vec<PqSignature>, PqSignerError> {
+        check_threshold_sign_requests(&self.capabilities(), requests)?;
+        // A signature made before a later request fails is dropped with the rest, so the
+        // call releases none. Bonsai signatures that are never released reveal nothing.
+        let mut signatures = Vec::with_capacity(requests.len());
+        // Consecutive requests for one key reuse it rather than rebuilding it.
+        let mut current: Option<(PqThresholdKeyOrigin, bonsai::SigningKey)> = None;
+        for request in requests {
+            if current.as_ref().is_none_or(|(o, _)| *o != request.origin) {
+                // Drop, and so zeroize, the previous key before deriving the next.
+                drop(current.take());
+                let material = derive_threshold_key_material(self.seed, &request.origin)?;
+                let key = bonsai::keygen_internal(request.origin.profile, material.expose_secret());
+                current = Some((request.origin, key));
+            }
+            let (_, sk) = current.as_ref().expect("set above");
+            if sk.public_key() != request.public_key {
+                return Err(PqSignerError::KeyMismatch);
+            }
+            let signature = bonsai::sign(sk, &request.message, &request.ctx)
+                .map_err(|_| PqSignerError::ContextTooLong(request.ctx.len()))?;
+            signatures.push(PqSignature(signature.to_vec()));
+        }
+        Ok(signatures)
     }
 }
 
@@ -655,5 +727,113 @@ mod tests {
             &sig.0,
             &request.ctx
         ));
+    }
+
+    fn threshold_request(
+        seed: &SecretVec<u8>,
+        network: NetworkType,
+        index: u32,
+    ) -> PqThresholdSignRequest {
+        let origin = PqThresholdKeyOrigin {
+            network,
+            account: account(1),
+            profile: PqProfile::Regular,
+            index: PqKeyIndex::new(index).unwrap(),
+        };
+        let public_key = derive_threshold_key_material(seed, &origin)
+            .map(|m| bonsai::keygen_internal(origin.profile, m.expose_secret()).public_key())
+            .unwrap_or([0; PQ_PUBLIC_KEY_BYTES]);
+        PqThresholdSignRequest {
+            origin,
+            public_key,
+            message: vec![9; 32],
+            ctx: b"ZcashT".to_vec(),
+        }
+    }
+
+    /// A threshold signature verifies under the key the seed gives at the origin, which is
+    /// the key `provision_threshold_keys` returns.
+    #[test]
+    fn threshold_sign_verify_round_trip() {
+        let seed = test_seed(5);
+        let params = crate::tests::Scheduled(NetworkType::Test);
+        let mut signer = SeedPqSigner::new(&seed, &params, 10.into()).unwrap();
+        let requests = [
+            threshold_request(&seed, NetworkType::Test, 2),
+            threshold_request(&seed, NetworkType::Test, 2),
+            threshold_request(&seed, NetworkType::Test, 3),
+        ];
+        let (_, provisioned) = signer
+            .provision_threshold_keys(
+                account(1),
+                PqProfile::Regular,
+                PqKeyIndex::new(2).unwrap(),
+                2,
+            )
+            .unwrap();
+        assert_eq!(
+            provisioned,
+            vec![requests[0].public_key, requests[2].public_key]
+        );
+        let signatures = signer.sign_threshold(&requests).unwrap();
+        assert_eq!(signatures.len(), 3);
+        for (request, signature) in requests.iter().zip(&signatures) {
+            assert_eq!(signature.0.len(), PQ_SIGNATURE_BYTES);
+            assert!(bonsai::verify(
+                &request.public_key,
+                &request.message,
+                &signature.0,
+                &request.ctx
+            ));
+        }
+    }
+
+    /// A request whose public key is not the key at its origin, such as another index's,
+    /// fails the whole call with no signature.
+    #[test]
+    fn threshold_sign_refuses_a_key_not_at_the_origin() {
+        let seed = test_seed(5);
+        let params = crate::tests::Scheduled(NetworkType::Test);
+        let mut signer = SeedPqSigner::new(&seed, &params, 10.into()).unwrap();
+        let good = threshold_request(&seed, NetworkType::Test, 2);
+        let mut wrong = good.clone();
+        wrong.public_key = threshold_request(&seed, NetworkType::Test, 3).public_key;
+        assert_eq!(
+            signer.sign_threshold(&[good.clone(), wrong.clone()]),
+            Err(PqSignerError::KeyMismatch)
+        );
+        // Another seed's key at the same origin is refused too.
+        wrong.public_key = threshold_request(&test_seed(6), NetworkType::Test, 2).public_key;
+        assert_eq!(
+            signer.sign_threshold(&[wrong]),
+            Err(PqSignerError::KeyMismatch)
+        );
+        let mut long = good;
+        long.ctx = vec![0; 256];
+        assert_eq!(
+            signer.sign_threshold(&[long]),
+            Err(PqSignerError::ContextTooLong(256))
+        );
+    }
+
+    /// Threshold keys are refused on Mainnet and on another network than the signer's.
+    #[test]
+    fn threshold_sign_refuses_mainnet_and_other_networks() {
+        let seed = test_seed(5);
+        let main = crate::tests::Scheduled(NetworkType::Main);
+        let mut signer = SeedPqSigner::new(&seed, &main, 10.into()).unwrap();
+        assert_eq!(
+            signer.sign_threshold(&[threshold_request(&seed, NetworkType::Main, 0)]),
+            Err(PqSignerError::Derivation(DerivationError::ThresholdMainnet))
+        );
+        let test = crate::tests::Scheduled(NetworkType::Test);
+        let mut signer = SeedPqSigner::new(&seed, &test, 10.into()).unwrap();
+        assert_eq!(
+            signer.sign_threshold(&[threshold_request(&seed, NetworkType::Regtest, 0)]),
+            Err(PqSignerError::NetworkMismatch {
+                signer: NetworkType::Test,
+                request: NetworkType::Regtest,
+            })
+        );
     }
 }

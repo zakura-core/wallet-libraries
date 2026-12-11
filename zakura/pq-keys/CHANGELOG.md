@@ -19,7 +19,16 @@
     no key repeats, and the wallet's own signer derives its own key at every index the
     policy defines. An update may only add keys above those already held.
   - `PQ_THRESHOLD_SCRIPT_TYPE` (133273) and `PQ_MAX_COSIGNERS` (20).
+  - `PqThresholdKeys` holds a policy's threshold and batches checked without any seed (the
+    cosigner count, the threshold, no repeated key, every batch from index 0), for a party
+    that builds transactions or addresses and holds no cosigner's seed.
+    `PqThresholdPolicy::keys` returns the accepted policy's.
+  - `PqThresholdSigner::sign_threshold` signs `PqThresholdSignRequest`s with the cosigner
+    key at each request's ZIP 48 origin. The signer derives the key and refuses the whole
+    call with `PqSignerError::KeyMismatch` unless it is the request's public key, so a
+    host that names a wrong origin gets no signature.
   - For tests: `testing::FakePqSigner::with_seed_fingerprint`,
-    `fake_threshold_public_key`, `threshold_keygen_calls` and `PqThresholdKeygenCall`.
+    `fake_threshold_public_key`, `fake_threshold_signature`, `threshold_keygen_calls`,
+    `threshold_sign_requests` and `PqThresholdKeygenCall`.
 
   No byte encoding of a batch or policy is defined yet, since ZIP 48 does not specify one.
