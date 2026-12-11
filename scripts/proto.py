@@ -18,8 +18,7 @@ def main():
     protoc = os.environ.get("PROTOC") or shutil.which("protoc")
     if not protoc or subprocess.check_output([protoc, "--version"], text=True).strip() != f"libprotoc {version}":
         parser.error(f"use libprotoc {version}; select the executable with PROTOC")
-    root = Path(os.environ.get("WALLET_LIB_BUILD_ROOT", str(Path.home() / ".cache/wallet-libraries/targets"))).expanduser().resolve()
-    with dev.Lease(root, dev.build_identity("protobuf", "dev")) as lease:
+    with dev.open_lease("protobuf", "dev") as lease:
         generated = lease.path / "generated"
         generated.mkdir(exist_ok=True)
         env = dict(os.environ, PROTOC=protoc, OUT_DIR=str(generated), CARGO_TARGET_DIR=str(lease.path))
