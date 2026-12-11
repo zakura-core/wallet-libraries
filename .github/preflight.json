@@ -113,6 +113,20 @@
         "zakura-client-backend",
         "software_signer_restores_and_can_spend_from_the_fixture_receivers"
       ]
+    },
+    {
+      "name": "pczt-v3",
+      "paths": [
+        "librustzcash/pczt/src/v3/**"
+      ],
+      "argv": [
+        "python3",
+        "scripts/dev.py",
+        "test",
+        "--config",
+        "pczt",
+        "v3::"
+      ]
     }
   ]
 }
