@@ -171,6 +171,9 @@ zcash_primitives = { workspace = true }
 zakura-pir-query-server = { path = "../pir-query-server", version = "=0.2.0-alpha.1", features = ["transparent", "enhance", "status", "receiver", "testing"] }
 zakura-pir-publisher = { path = "../pir-publisher", version = "=0.2.0-alpha.1", features = ["transparent", "enhance", "status", "receiver-crypto"] }
 zakura-pir-server-core = { path = "../pir-server-core", version = "=0.2.0-alpha.1", features = ["transparent"] }
+zakura-pq-keys = { path = "../pq-keys", version = "=0.0.1" }
+secrecy = { workspace = true }
+zip32 = { workspace = true }
 
 [target."cfg(unix)".dependencies]
 rustix = { version = "1", optional = true, default-features = false, features = ["std", "fs"] }
@@ -193,6 +196,11 @@ required-features = ["transparent"]
 [[test]]
 name = "transparent_private_recovery"
 path = "tests/transparent/private_recovery.rs"
+required-features = ["transparent", "sqlite", "testing", "reqwest"]
+
+[[test]]
+name = "transparent_pq_private_recovery"
+path = "tests/transparent/pq_private_recovery.rs"
 required-features = ["transparent", "sqlite", "testing", "reqwest"]
 
 [[test]]

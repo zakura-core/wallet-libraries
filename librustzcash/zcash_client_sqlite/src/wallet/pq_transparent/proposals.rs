@@ -333,7 +333,7 @@ async fn verify_legacy_funding<P: Parameters>(
         .into_inner();
         if found.height != height
             || !coins::eligible_at(
-                &coins::read_funding(&found.data, txid.as_ref())?,
+                coins::read_funding(&found.data, txid.as_ref())?.is_coinbase(),
                 u32::try_from(height).map_err(|_| PqTransparentWalletError::InvalidIndexData)?,
                 target,
                 0,
@@ -515,7 +515,7 @@ fn check_funding<P: Parameters>(
         check_legacy_conflict(conn, params, &outpoint, target, retry)?;
     }
     for input in proposal.pq_transparent().inputs() {
-        let funding = check_pq_funding(
+        let is_coinbase = check_pq_funding(
             conn,
             account,
             input.prevout_txid(),
@@ -523,7 +523,7 @@ fn check_funding<P: Parameters>(
             target,
             retry,
         )?;
-        if funding.is_coinbase() && has_transparent_outputs(proposal) {
+        if is_coinbase && has_transparent_outputs(proposal) {
             return Err(PqTransparentWalletError::CoinbaseTransparentOutput.into());
         }
     }
@@ -573,24 +573,28 @@ pub(super) fn check_pq_funding(
     index: u32,
     target: BlockHeight,
     retry: Option<TxId>,
-) -> Result<Transaction, SqliteClientError> {
-    let mut query = conn.prepare_cached("SELECT t.raw, t.mined_height FROM pq_transparent_receipts r
+) -> Result<bool, SqliteClientError> {
+    let mut query = conn.prepare_cached("SELECT t.raw, t.is_coinbase, t.mined_height FROM pq_transparent_receipts r
         JOIN pq_transparent_transactions t ON t.txid=r.txid
         WHERE r.account_id=?1 AND r.scope=0 AND r.txid=?2 AND r.output_index=?3 AND (r.spent_by IS NULL OR r.spent_by=?4)")?;
     let retry = retry.map(|txid| *txid.as_ref());
-    let funding: Option<(Vec<u8>, u32)> = query
+    let funding: Option<(Vec<u8>, bool, u32)> = query
         .query_row(params![account, txid.as_ref(), index, retry], |row| {
-            Ok((row.get(0)?, row.get(1)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .optional()?;
-    let Some((raw, mined)) = funding else {
+    let Some((raw, is_coinbase_col, mined)) = funding else {
         return Err(PqTransparentWalletError::InputUnavailable.into());
+    };
+    let is_coinbase = if raw.is_empty() {
+        is_coinbase_col
+    } else {
+        coins::read_funding(&raw, txid.as_ref())?.is_coinbase()
     };
     // Selection applied the confirmations policy. Here the coin only has to still be mined
     // and mature.
-    let funding = coins::read_funding(&raw, txid.as_ref())?;
-    if !coins::eligible_at(&funding, mined, target, 0) {
+    if !coins::eligible_at(is_coinbase, mined, target, 0) {
         return Err(PqTransparentWalletError::InputImmature.into());
     }
-    Ok(funding)
+    Ok(is_coinbase)
 }

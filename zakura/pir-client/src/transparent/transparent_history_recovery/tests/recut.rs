@@ -602,6 +602,7 @@ fn a_page_under_a_declared_revision_with_saved_events_completes_once() {
         output_index: 0,
         value: 100,
         coinbase: false,
+        pq: false,
     });
     for entry in &before.shards {
         let end = (entry.end_height, entry.terminal_block_hash.as_str());
@@ -754,6 +755,7 @@ fn a_declared_revision_never_reuses_a_pruned_exported_lineage() {
             output_index: 0,
             value: 100,
             coinbase: false,
+            pq: false,
         });
     let mut planted_entry = tail.clone();
     planted_entry.end_height = end;
@@ -1018,6 +1020,7 @@ fn a_fact_under_a_declared_revision_must_fit_it() {
             output_index: 0,
             value: 100,
             coinbase: false,
+            pq: false,
         });
     let end = (s2.end_height, s2.terminal_block_hash.as_str());
     let mut stray = covered(s2, &s2.manifest_digest, end, &script, vec![outside]);

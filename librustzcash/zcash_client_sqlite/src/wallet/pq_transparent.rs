@@ -4,8 +4,7 @@ use std::borrow::BorrowMut;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use zakura_pq_keys::{
-    PQ_KEY_WINDOW, PqKeyIndex, PqKeyPolicy, PqProvisioningSigner, PqPublicKeyRecord,
-    external_discovery_end,
+    PQ_KEY_WINDOW, PqKeyPolicy, PqProvisioningSigner, PqPublicKeyRecord, external_discovery_end,
 };
 use zcash_client_backend::pq_transparent::{PqTransparentReceiver, check_activation};
 use zcash_protocol::consensus::{BlockHeight, NetworkType, Parameters};
@@ -40,11 +39,17 @@ pub(crate) fn one_confirmation() -> zcash_client_backend::data_api::wallet::Conf
 mod change;
 mod coverage;
 mod discovery;
+mod private_recovery;
 pub(super) use coverage::{invalidate_above, invalidate_birthday};
 pub(super) use discovery::delete_account_rows;
 pub use discovery::{PqTransparentBalance, PqTransparentBalanceStatus, PqTransparentSync};
+pub use private_recovery::{
+    PqRecoveredReceive, PqRecoveredSpend, PqTransparentWatchSet, PqTransparentWatchState,
+    PqTransparentWatchedKey,
+};
 mod coins;
-pub use coins::SpendablePqTransparentCoin;
+pub use coins::{SpendablePqTransparentCoin, SpendablePqTransparentReceipt};
+pub use zakura_pq_keys::PqKeyIndex;
 #[cfg(feature = "orchard")]
 mod notes;
 pub(super) mod proposals;

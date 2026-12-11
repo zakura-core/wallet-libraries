@@ -4797,6 +4797,7 @@ dependencies = [
  "rusqlite",
  "rustix",
  "same-file",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4813,9 +4814,11 @@ dependencies = [
  "zakura-pir-publisher",
  "zakura-pir-query-server",
  "zakura-pir-server-core",
+ "zakura-pq-keys",
  "zakura-primitives",
  "zakura-protocol",
  "zakura-transparent",
+ "zip32 0.2.1",
 ]
 
 [[package]]
