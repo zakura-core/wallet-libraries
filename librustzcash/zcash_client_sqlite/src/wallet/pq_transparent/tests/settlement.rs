@@ -1,0 +1,321 @@
+//! Settlement of PQ transparent receipts against the wallet's own scanned blocks. Each test
+//! plays the index server: it chooses the tip and the history that discovery commits.
+use std::collections::BTreeMap;
+
+use rusqlite::Connection;
+use tempfile::NamedTempFile;
+use zcash_client_backend::{
+    data_api::testing::TestRng, pq_transparent::history::IndexedHistory, proto::service::BlockId,
+};
+use zcash_primitives::transaction::{Transaction, v7::pq_outpoint};
+use zcash_protocol::consensus::BranchId;
+
+use super::*;
+use crate::util::testing::FixedClock;
+
+/// The height of the block that holds the payment.
+const MINED: u32 = 12;
+const DEPTH: u32 = PQ_TRANSPARENT_SETTLEMENT_DEPTH as u32;
+/// The chains a test scans. A reorganization replaces blocks of `CHAIN_A` with `CHAIN_B`.
+const CHAIN_A: u8 = 0xa;
+const CHAIN_B: u8 = 0xb;
+
+/// What discovery stores about the account's keys after a read.
+struct Pool {
+    highest_settled: Option<PqKeyIndex>,
+    discovery_end: PqKeyIndex,
+}
+
+impl Pool {
+    fn highest_settled(&self) -> Option<PqKeyIndex> {
+        self.highest_settled
+    }
+
+    fn discovery_end(&self) -> PqKeyIndex {
+        self.discovery_end
+    }
+}
+
+type Db = WalletDb<Connection, LocalNetwork, FixedClock, TestRng>;
+
+/// One account with key 0 and a 10 ZEC payment to it at [`MINED`].
+struct Wallet {
+    _file: NamedTempFile,
+    db: Db,
+    id: i64,
+    payment: Vec<u8>,
+}
+
+impl Wallet {
+    /// Opens the account with the wallet's chain tip at `chain_tip`, which the index server
+    /// also reports.
+    fn new(chain_tip: u32) -> Self {
+        let network = network();
+        let file = NamedTempFile::new().unwrap();
+        let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        let seed = SecretVec::new(vec![42; 32]);
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+        let (account, _) = db.create_account("PQ", &seed, &birthday, None).unwrap();
+        db.update_chain_tip(chain_tip.into()).unwrap();
+        let mut signer = SeedPqSigner::new(&seed, &network, (chain_tip + 1).into()).unwrap();
+        let index = |n| PqKeyIndex::new(n).unwrap();
+        db.provision_pq_transparent_keys(account, &mut signer, index(0)..index(1))
+            .unwrap();
+        let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+        let txid = index_payment(&db.conn, id, 0, 1_000_000_000, MINED.into(), false);
+        let payment = db
+            .conn
+            .query_row(
+                "SELECT raw FROM pq_transparent_transactions WHERE txid = ?1",
+                [txid.as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        Wallet {
+            _file: file,
+            db,
+            id,
+            payment,
+        }
+    }
+
+    /// Commits key 0's history at the index server's `tip`, as discovery does, and returns
+    /// the account's settled keys and watched window afterwards.
+    fn discover(&self, tip: &BlockId) -> Pool {
+        let network = network();
+        let conn = &self.db.conn;
+        let scan = coverage::Scan::begin(conn, &network, self.id, tip).unwrap();
+        let tx = Transaction::read(self.payment.as_slice(), BranchId::Nu8).unwrap();
+        let coin = tx.pq_parts().unwrap().outputs()[0];
+        let history = IndexedHistory {
+            tip: tip.clone(),
+            received: BTreeMap::from([(pq_outpoint(tx.txid(), 0, 0).unwrap(), coin)]),
+            transactions: BTreeMap::from([(tx.txid(), (MINED.into(), tx))]),
+            spent: BTreeMap::new(),
+        };
+        scan.verify(conn, &network, self.id, tip).unwrap();
+        discovery::commit_key_read(conn, self.id, 0, &history, false, tip, scan.start).unwrap();
+        let settled: Vec<bool> = conn
+            .prepare("SELECT settled FROM pq_transparent_keys WHERE scope=0 ORDER BY key_index")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Pool {
+            highest_settled: settled
+                .iter()
+                .rposition(|settled| *settled)
+                .map(|index| PqKeyIndex::new(index as u32).unwrap()),
+            discovery_end: zakura_pq_keys::external_discovery_end(settled),
+        }
+    }
+
+    /// The wallet's verdict on the payment at `tip`.
+    fn settlement(&self, tip: &BlockId) -> Result<(), Unsettled> {
+        settlement(&self.db.conn, tip, MINED.into()).unwrap()
+    }
+}
+
+fn hash(chain: u8, height: u32) -> [u8; 32] {
+    let mut hash = [chain; 32];
+    hash[..4].copy_from_slice(&height.to_le_bytes());
+    hash
+}
+
+/// The tip block of `chain` at `height`.
+fn tip(chain: u8, height: u32) -> BlockId {
+    BlockId {
+        height: height.into(),
+        hash: hash(chain, height).to_vec(),
+    }
+}
+
+/// Stores blocks `from..=to` of `chain`, as the scanner does. The block at `from` names
+/// `parent` as its parent, and each later block names the block below it.
+fn scan(conn: &Connection, chain: u8, parent: [u8; 32], from: u32, to: u32) {
+    let tx = conn.unchecked_transaction().unwrap();
+    let mut parent = parent;
+    for height in from..=to {
+        tx.execute(
+            "INSERT INTO blocks (height, hash, time, sapling_tree) VALUES (?1, ?2, 0, x'00')
+             ON CONFLICT (height) DO UPDATE SET hash = excluded.hash",
+            params![height, hash(chain, height)],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO block_parents (height, prev_hash) VALUES (?1, ?2)
+             ON CONFLICT (height) DO UPDATE SET prev_hash = excluded.prev_hash",
+            params![height, parent],
+        )
+        .unwrap();
+        parent = hash(chain, height);
+    }
+    tx.commit().unwrap();
+}
+
+/// Stores blocks `from..=to` of `chain` with links to the blocks of the same chain.
+fn scan_chain(conn: &Connection, chain: u8, from: u32, to: u32) {
+    scan(conn, chain, hash(chain, from - 1), from, to);
+}
+
+/// The audit's reproduction: the server reports a tip 1,000 blocks above the payment, and the
+/// wallet scanned none of the blocks in between. The base settled the payment and moved the
+/// window to index 10.
+#[test]
+fn a_spoofed_tip_without_scanned_blocks_settles_nothing() {
+    let spoofed = tip(CHAIN_A, MINED + DEPTH);
+    let wallet = Wallet::new(MINED + DEPTH);
+    assert_eq!(wallet.settlement(&spoofed), Err(Unsettled::TipNotScanned));
+    let pool = wallet.discover(&spoofed);
+    assert_eq!(pool.highest_settled(), None);
+    assert_eq!(pool.discovery_end().index(), PQ_KEY_WINDOW);
+
+    // Scanning the real chain up to its tip, five blocks above the payment, does not let
+    // the server's tip settle the payment either.
+    scan_chain(&wallet.db.conn, CHAIN_A, MINED, MINED + 5);
+    assert_eq!(wallet.settlement(&spoofed), Err(Unsettled::TipNotScanned));
+    assert_eq!(wallet.discover(&spoofed).highest_settled(), None);
+}
+
+/// 999 linked descendants leave the payment unsettled; 1,000 settle it and move the window.
+#[test]
+fn settlement_needs_the_full_depth_of_linked_scanned_descendants() {
+    let mut wallet = Wallet::new(MINED + DEPTH - 1);
+    scan_chain(&wallet.db.conn, CHAIN_A, MINED, MINED + DEPTH - 1);
+    let short = tip(CHAIN_A, MINED + DEPTH - 1);
+    assert_eq!(wallet.settlement(&short), Err(Unsettled::TooShallow));
+    assert_eq!(wallet.discover(&short).highest_settled(), None);
+
+    wallet.db.update_chain_tip((MINED + DEPTH).into()).unwrap();
+    scan_chain(&wallet.db.conn, CHAIN_A, MINED + DEPTH, MINED + DEPTH);
+    let full = tip(CHAIN_A, MINED + DEPTH);
+    assert_eq!(wallet.settlement(&full), Ok(()));
+    let pool = wallet.discover(&full);
+    assert_eq!(pool.highest_settled(), Some(PqKeyIndex::ZERO));
+    assert_eq!(pool.discovery_end().index(), PQ_KEY_WINDOW + 1);
+}
+
+/// A missing block, a block that names another parent, and a block scanned before the wallet
+/// stored parents each refuse settlement at that height.
+#[test]
+fn a_gap_or_broken_link_in_the_scanned_chain_refuses_settlement() {
+    let top = MINED + DEPTH + 1;
+    let wallet = Wallet::new(top);
+    let conn = &wallet.db.conn;
+    let at_tip = tip(CHAIN_A, top);
+    scan_chain(conn, CHAIN_A, MINED + 1, top);
+    assert_eq!(
+        wallet.settlement(&at_tip),
+        Err(Unsettled::Unscanned(MINED.into()))
+    );
+
+    scan_chain(conn, CHAIN_A, MINED, MINED);
+    let middle = MINED + 500;
+    conn.execute("DELETE FROM blocks WHERE height = ?1", [middle])
+        .unwrap();
+    assert_eq!(
+        wallet.settlement(&at_tip),
+        Err(Unsettled::Unscanned(middle.into()))
+    );
+
+    // The tip is scanned, but the last descendant the rule needs is not.
+    scan_chain(conn, CHAIN_A, middle, middle);
+    conn.execute("DELETE FROM blocks WHERE height = ?1", [MINED + DEPTH])
+        .unwrap();
+    assert_eq!(
+        wallet.settlement(&at_tip),
+        Err(Unsettled::Unscanned((MINED + DEPTH).into()))
+    );
+
+    scan_chain(conn, CHAIN_A, MINED + DEPTH, MINED + DEPTH);
+    scan(conn, CHAIN_A, hash(CHAIN_B, middle - 1), middle, middle);
+    assert_eq!(
+        wallet.settlement(&at_tip),
+        Err(Unsettled::Unlinked(middle.into()))
+    );
+
+    conn.execute("DELETE FROM block_parents WHERE height = ?1", [middle])
+        .unwrap();
+    assert_eq!(
+        wallet.settlement(&at_tip),
+        Err(Unsettled::Unlinked(middle.into()))
+    );
+    assert_eq!(wallet.discover(&at_tip).highest_settled(), None);
+
+    scan_chain(conn, CHAIN_A, middle, middle);
+    assert_eq!(wallet.settlement(&at_tip), Ok(()));
+    assert_eq!(
+        wallet.discover(&at_tip).highest_settled(),
+        Some(PqKeyIndex::ZERO)
+    );
+}
+
+/// A reorganization replaces descendants of the payment's block. Discovery at the new tip
+/// checks the new chain: it waits while the replacement is partly scanned or joins stale
+/// blocks, and settles once the new chain links back to the payment.
+#[test]
+fn a_reorganization_that_replaces_descendants_reruns_the_check() {
+    let fork = MINED + 500;
+    let top = MINED + DEPTH;
+    let mut wallet = Wallet::new(top - 1);
+    scan_chain(&wallet.db.conn, CHAIN_A, MINED, top - 1);
+    assert_eq!(
+        wallet.discover(&tip(CHAIN_A, top - 1)).highest_settled(),
+        None
+    );
+
+    // The wallet rewinds to the fork and scans the new chain's tip first, as its scan
+    // priorities do.
+    let conn = &wallet.db.conn;
+    conn.execute_batch(&format!(
+        "DELETE FROM blocks WHERE height >= {fork}; DELETE FROM block_parents WHERE height >= {fork};"
+    ))
+    .unwrap();
+    coverage::invalidate_above(conn, (fork - 1).into()).unwrap();
+    wallet.db.update_chain_tip(top.into()).unwrap();
+    let conn = &wallet.db.conn;
+    scan_chain(conn, CHAIN_B, top - 5, top);
+    let new_tip = tip(CHAIN_B, top);
+    assert_eq!(
+        wallet.settlement(&new_tip),
+        Err(Unsettled::Unscanned(fork.into()))
+    );
+    assert_eq!(wallet.discover(&new_tip).highest_settled(), None);
+
+    // Old blocks below the new range: the scanner checks the new range's first block only
+    // against a block stored below it when it scans, so this link is the reader's to check.
+    scan_chain(conn, CHAIN_A, fork, top - 6);
+    assert_eq!(
+        wallet.settlement(&new_tip),
+        Err(Unsettled::Unlinked((top - 5).into()))
+    );
+    assert_eq!(wallet.discover(&new_tip).highest_settled(), None);
+
+    scan(conn, CHAIN_B, hash(CHAIN_A, fork - 1), fork, top - 6);
+    assert_eq!(wallet.settlement(&new_tip), Ok(()));
+    assert_eq!(
+        wallet.discover(&new_tip).highest_settled(),
+        Some(PqKeyIndex::ZERO)
+    );
+}
+
+/// The audit's restore scenario. A spoofed tip settled a shallow payment and moved the
+/// window, so the wallet issued an index that an honest restore does not watch, and the
+/// restore lost the 10 ZEC paid to it. The wallet's window must stay within the restore's.
+#[test]
+fn the_window_never_passes_what_a_restore_can_see() {
+    let real = MINED + 5;
+    let original = Wallet::new(MINED + DEPTH);
+    scan_chain(&original.db.conn, CHAIN_A, MINED, real);
+    let spoofed = original.discover(&tip(CHAIN_A, MINED + DEPTH));
+
+    let restored = Wallet::new(real);
+    scan_chain(&restored.db.conn, CHAIN_A, MINED, real);
+    let honest = restored.discover(&tip(CHAIN_A, real));
+
+    assert!(spoofed.discovery_end() <= honest.discovery_end());
+    assert_eq!(honest.discovery_end().index(), PQ_KEY_WINDOW);
+}

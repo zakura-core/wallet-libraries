@@ -20,8 +20,70 @@ use crate::{
 /// Matches `zakura_chain::parameters::constants::MAX_BLOCK_REORG_HEIGHT`.
 pub const PQ_TRANSPARENT_SETTLEMENT_DEPTH: u64 = 1_000;
 
-fn receipt_is_final(tip: u64, mined: BlockHeight) -> bool {
-    tip.saturating_sub(u64::from(u32::from(mined))) >= PQ_TRANSPARENT_SETTLEMENT_DEPTH
+/// Why discovery leaves a receipt unsettled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unsettled {
+    /// The discovery tip is fewer than [`PQ_TRANSPARENT_SETTLEMENT_DEPTH`] blocks above the
+    /// receipt's block.
+    TooShallow,
+    /// The wallet has not scanned the discovery tip, or holds another block at its height.
+    TipNotScanned,
+    /// The wallet has not scanned the block at this height.
+    Unscanned(BlockHeight),
+    /// The scanned block at this height does not name the scanned block below it as its parent.
+    Unlinked(BlockHeight),
+}
+
+/// Settles a receipt mined at `mined` only on the wallet's own scanned chain. The wallet must
+/// hold the receipt's block and its next [`PQ_TRANSPARENT_SETTLEMENT_DEPTH`] descendants, each
+/// descendant must name the block below it as its parent, and the wallet must hold the
+/// discovery tip. The index server reports `tip`, so its height alone settles nothing.
+///
+/// The index server also states `mined`, and the scanned blocks do not show which block holds
+/// a PQ transparent receipt. A server that states a height deeper than the receipt's real one
+/// therefore still settles a shallow receipt. Binding the receipt to its block needs the full
+/// block or an inclusion proof.
+fn settlement(
+    conn: &Connection,
+    tip: &zcash_client_backend::proto::service::BlockId,
+    mined: BlockHeight,
+) -> Result<Result<(), Unsettled>, SqliteClientError> {
+    let start = u32::from(mined);
+    let Some(end) = u64::from(start)
+        .checked_add(PQ_TRANSPARENT_SETTLEMENT_DEPTH)
+        .filter(|end| *end <= tip.height)
+        .and_then(|end| u32::try_from(end).ok())
+    else {
+        return Ok(Err(Unsettled::TooShallow));
+    };
+    let tip_hash = match BlockHeight::try_from(tip.height) {
+        Ok(height) => wallet::get_block_hash(conn, height)?,
+        Err(_) => None,
+    };
+    if !tip_hash.is_some_and(|hash| hash.0[..] == tip.hash[..]) {
+        return Ok(Err(Unsettled::TipNotScanned));
+    }
+    let mut query = conn.prepare_cached(
+        "SELECT b.height, b.hash, p.prev_hash FROM blocks b
+         LEFT JOIN block_parents p ON p.height = b.height
+         WHERE b.height BETWEEN ?1 AND ?2 ORDER BY b.height",
+    )?;
+    let mut rows = query.query(params![start, end])?;
+    let mut parent: Option<Vec<u8>> = None;
+    for height in start..=end {
+        let row = match rows.next()? {
+            Some(row) if row.get::<_, u32>(0)? == height => row,
+            _ => return Ok(Err(Unsettled::Unscanned(height.into()))),
+        };
+        let (hash, prev_hash): (Vec<u8>, Option<Vec<u8>>) = (row.get(1)?, row.get(2)?);
+        if parent.is_some() && prev_hash != parent {
+            return Ok(Err(Unsettled::Unlinked(height.into())));
+        }
+        // The wallet stores no block headers, so it checks no proof of work. A header check
+        // would verify each linked block here.
+        parent = Some(hash);
+    }
+    Ok(Ok(()))
 }
 
 /// The policy most tests use: a PQ coin is spendable at one confirmation.
@@ -475,6 +537,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 mod tests {
     mod discovery_tip;
     mod legacy_reservations;
+    mod settlement;
 
     use super::*;
     use crate::{
@@ -718,15 +781,6 @@ mod tests {
         wallet::transparent_reservations::release_expired(&db.conn, 1021.into()).unwrap();
         assert!(availability(&signed, 1021).is_ok());
         assert!(availability(&signed, 20).is_ok());
-    }
-
-    #[test]
-    fn only_finalized_receipts_extend_seed_discovery() {
-        let mined = BlockHeight::from_u32(12);
-        for descendants in [0, 100, 101, 999] {
-            assert!(!receipt_is_final(12 + descendants, mined));
-        }
-        assert!(receipt_is_final(1012, mined));
     }
 
     pub(super) fn network() -> LocalNetwork {

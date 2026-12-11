@@ -264,9 +264,10 @@ built on the old path is deployed. One published release (zakura-client-sqlite
    A rewind that invalidates coverage or lowers the account birthday requires discovery again.
    If key 0 is not provisioned yet, provision it and retry (`RefillRequired`).
 3. **Receive.** Discovery finds a payment to a watched address and records it.
-4. **Settle.** A payment is settled once it has 1,000 descendants. The watched window
-   then moves past it. Only settled payments move the window. Issuance does not move:
-   it stays at key 0.
+4. **Settle.** A payment is settled once the wallet has scanned its block and 1,000
+   descendants, each naming the block below it as its parent, and has scanned the tip
+   that the index server reports. The watched window then moves past it. Only settled
+   payments move the window. Issuance does not move: it stays at key 0.
 5. **Spend.** The wallet selects coins, reserves them, builds the signing request and
    sends it to the signer. Change goes back to the address of the spent key with the
    lowest key index, so spending PQ coins issues no key.
@@ -333,7 +334,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 
 | # | Decision | Why | In the code today |
 | --- | --- | --- | --- |
-| 1 | **A payment settles after 1,000 descendants.** | A seed restore can rely on the receipt only after Zakura has finalized its block. | Discovery advances the issuance window at Zakura’s maximum reorganization depth. |
+| 1 | **A payment settles after 1,000 descendants.** | A seed restore can rely on the receipt only after Zakura has finalized its block. | Discovery advances the watched window at Zakura’s maximum reorganization depth, counted on the wallet’s own scanned chain of parent hashes. The wallet checks no proof of work. It takes the payment’s height from the index server and does not check that the block at that height holds the payment. |
 | 2 | **Change goes back to a key the payment spends from.** No change keys and no change range. The derivation path has a scope level, and only scope 0 (external) is enabled. | Each Bonsai key costs about 10 s of key setup on a Ledger Nano S Plus, at first use and again on restore, and every fresh change key would use a slot of the small window of unsettled keys. Paying change back to a spent key needs no new key, no window slot and no reservation. A signer can check it because it commits to a key the signer is already signing with, and a restored or watch-only wallet finds it at a receiver it already watches. The cost is privacy: the change output is visibly the sender's. A payment that spends no PQ coin has no PQ change (rule 7). The scope level is in the path now so that a change scope can be added later without changing any key. Proposed for the initial launch on zcash/zips#1521. | Done: every key is derived at scope 0 and the signing request names the scope. `spent_key_change` in `payment.rs` picks the spent key with the lowest key index, and the change output carries that key's origin. Selection uses the spent key directly, and storing the signed payment issues nothing. |
 | 3 | **This key policy uses a window of 1 and issues only key 0.** | zcash/zips#1521 sets W = 1 for the external scope and recommends issuing only key 0 at first. Launch supports one external wallet per seed, so the wallet never needs a second address, and a restore still finds a payment that another copy received at a later key. | `external_discovery_end` stops at the first unsettled key. Issuance reads external key 0 directly. |
 | 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |

@@ -278,6 +278,14 @@ CREATE TABLE blocks (
     ironwood_commitment_tree_size INTEGER,
     ironwood_action_count INTEGER)";
 
+/// Stores the parent hash that each scanned block states, keyed by the height of the block in
+/// [`TABLE_BLOCKS`]. PQ transparent settlement checks that the scanned blocks link.
+pub(super) const TABLE_BLOCK_PARENTS: &str = "
+CREATE TABLE block_parents (
+    height INTEGER PRIMARY KEY,
+    prev_hash BLOB NOT NULL
+)";
+
 /// Stores the wallet's transactions.
 ///
 /// Any transactions that the wallet observes as being associated with one of the accounts in

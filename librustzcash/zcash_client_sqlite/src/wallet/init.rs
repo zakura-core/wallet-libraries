@@ -1003,6 +1003,7 @@ mod tests {
         let expected_tables = vec![
             db::TABLE_ACCOUNTS,
             db::TABLE_ADDRESSES,
+            db::TABLE_BLOCK_PARENTS,
             db::TABLE_BLOCKS,
             db::TABLE_IRONWOOD_ENHANCE_DISCOVERY_QUEUE,
             db::TABLE_IRONWOOD_ENHANCE_METADATA_QUEUE,

@@ -508,18 +508,12 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     if current != key.checkpoint {
                         continue;
                     }
-                    let heights = store_key_history(conn, id, key.idx, history, *resumed)?;
-                    let received = !heights.is_empty();
-                    let settled = heights.into_iter().any(|height| super::receipt_is_final(tip.height, height));
-                    conn.execute(
-                        "UPDATE pq_transparent_keys SET scanned_hash=?3,scanned_height=?4,scanned_start=?5,
-                             issued=issued OR ?6, settled=settled OR ?7
-                         WHERE account_id=?1 AND scope=0 AND key_index=?2",
-                        params![id, key.idx, &tip.hash, tip.height, u32::from(scan.start), received, settled],
-                    )?;
+                    commit_key_read(conn, id, key.idx, history, *resumed, &tip, scan.start)?;
                 }
                 let unread: bool = conn.query_row(
-                    &format!("SELECT EXISTS(SELECT 1 FROM pq_transparent_keys WHERE {UNREAD_AT_TIP})"),
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM pq_transparent_keys WHERE {UNREAD_AT_TIP})"
+                    ),
                     params![id, &tip.hash, tip.height, u32::from(scan.start)],
                     |r| r.get(0),
                 )?;
@@ -537,6 +531,45 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             }
         }
     }
+}
+
+/// Stores one key's read at `tip` and records the key's checkpoint. A key counts as settled
+/// only if the wallet's own scanned chain settles one of its receipts (see
+/// [`settlement`](super::settlement)). The index server supplies `tip`, so its height alone
+/// settles nothing. Called in a write transaction.
+pub(super) fn commit_key_read(
+    conn: &Connection,
+    id: i64,
+    idx: u32,
+    history: &IndexedHistory,
+    resumed: bool,
+    tip: &BlockId,
+    scan_start: BlockHeight,
+) -> Result<(), SqliteClientError> {
+    let heights = store_key_history(conn, id, idx, history, resumed)?;
+    let received = !heights.is_empty();
+    let mut settled = false;
+    for height in heights {
+        if super::settlement(conn, tip, height)?.is_ok() {
+            settled = true;
+            break;
+        }
+    }
+    conn.execute(
+        "UPDATE pq_transparent_keys SET scanned_hash=?3,scanned_height=?4,scanned_start=?5,
+             issued=issued OR ?6, settled=settled OR ?7
+         WHERE account_id=?1 AND scope=0 AND key_index=?2",
+        params![
+            id,
+            idx,
+            &tip.hash,
+            tip.height,
+            u32::from(scan_start),
+            received,
+            settled
+        ],
+    )?;
+    Ok(())
 }
 
 /// How many receiver histories one discovery round reads at once and commits together. A cancelled call loses at most one round.
