@@ -186,6 +186,13 @@ const MIXED: Shape = Shape {
 
 /// The funding transaction and the parts of a balanced payment of `shape`.
 fn payment(shape: Shape) -> (Transaction, PcztParts<LocalNetwork>) {
+    payment_with_ironwood_amount(shape, IRONWOOD_PAYMENT)
+}
+
+fn payment_with_ironwood_amount(
+    shape: Shape,
+    ironwood_amount: u64,
+) -> (Transaction, PcztParts<LocalNetwork>) {
     let funded = fund_pq(shape.pq_inputs.max(1));
     let coins: Vec<PqTxOut> = funded.pq_parts().unwrap().outputs()[..shape.pq_inputs].to_vec();
     let legacy_outputs = funded.transparent_bundle().map_or(0, |b| b.vout.len());
@@ -221,7 +228,7 @@ fn payment(shape: Shape) -> (Transaction, PcztParts<LocalNetwork>) {
         }
         if shape.ironwood_output {
             let value = if shape.pq_output {
-                Zatoshis::const_from_u64(IRONWOOD_PAYMENT)
+                Zatoshis::const_from_u64(ironwood_amount)
             } else {
                 rest
             };
@@ -244,13 +251,36 @@ fn payment(shape: Shape) -> (Transaction, PcztParts<LocalNetwork>) {
     let rule = zip317::FeeRule::standard();
     let fee = build(Zatoshis::const_from_u64(1)).get_fee(&rule).unwrap();
     let paid = if shape.pq_output && shape.ironwood_output {
-        IRONWOOD_PAYMENT
+        ironwood_amount
     } else {
         0
     };
     let rest = Zatoshis::from_u64(spent - paid - fee.into_u64()).unwrap();
     let parts = parts(build(rest), &rule);
     (funded, parts)
+}
+
+#[test]
+fn adding_actions_to_an_empty_slot_requires_permission_in_both_encodings() {
+    let (_, parts) = payment_with_ironwood_amount(MIXED, IRONWOOD_NOTE);
+    let full = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
+    let parse = || Pczt::parse(&full, &network(), 12.into()).unwrap();
+    for explicit in [false, true] {
+        let shorter = |modifiable| {
+            let mut pczt = parse();
+            pczt.ironwood = explicit.then_some(orchard_wire::EMPTY_IRONWOOD);
+            pczt.global.tx_modifiable = if modifiable {
+                super::FLAG_SHIELDED_MODIFIABLE
+            } else {
+                0
+            };
+            pczt
+        };
+        assert!(shorter(false).combine(parse()).is_err());
+        assert!(parse().combine(shorter(false)).is_err());
+        assert_eq!(shorter(true).combine(parse()).unwrap().serialize(), full);
+        assert_eq!(parse().combine(shorter(true)).unwrap().serialize(), full);
+    }
 }
 
 fn proving_key() -> &'static ProvingKey {
@@ -853,6 +883,23 @@ fn wrong_pool_bundle_version_is_refused_and_sapling_orchard_v7_round_trip() {
     let pczt = Pczt::from_parts(parts(make(out_val), &rule), height).unwrap();
     let bytes = pczt.serialize();
     let wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    // The combined withdrawal is unchanged when one pool funds the other.
+    // Neither legacy pool can receive a net deposit at NU8.
+    let total = pczt.sapling.as_ref().unwrap().value_sum
+        + i128::from(pczt.orchard.as_ref().unwrap().value_sum.0);
+    for sapling_negative in [false, true] {
+        let mut invalid = Pczt::parse(&bytes, &network(), height).unwrap();
+        invalid.sapling.as_mut().unwrap().value_sum = if sapling_negative { -1 } else { total + 1 };
+        invalid.orchard.as_mut().unwrap().value_sum = if sapling_negative {
+            (u64::try_from(total + 1).unwrap(), false)
+        } else {
+            (1, true)
+        };
+        assert!(matches!(
+            invalid.check_value_balance(),
+            Err(Error::InvalidAmounts)
+        ));
+    }
     assert!(wire.sapling.is_some());
     assert!(wire.orchard.is_some());
     assert!(wire.ironwood.is_none());
@@ -945,7 +992,7 @@ fn ironwood_bundle_survives_the_wire() {
         request.ironwood_value_balance().unwrap()
     );
 
-    // A request with an empty Ironwood bundle on the wire is refused.
+    // Removing Ironwood actions removes their contribution to the balance.
     let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
     let mut empty = orchard_wire::EMPTY_IRONWOOD;
     empty.anchor = Some([0; 32]);
@@ -953,7 +1000,7 @@ fn ironwood_bundle_survives_the_wire() {
     let emptied = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
     assert!(matches!(
         Pczt::parse(&emptied, &network(), 12.into()),
-        Err(Error::InvalidIronwood)
+        Err(Error::InvalidAmounts)
     ));
 
     // A request whose Ironwood bundle sets a reserved flag bit is refused.

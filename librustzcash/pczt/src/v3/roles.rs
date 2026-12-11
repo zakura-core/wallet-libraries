@@ -173,9 +173,17 @@ impl Pczt {
         bundle_type: ShieldedBundleType,
     ) -> Result<Option<V7ShieldedSighashes>, Error> {
         let present = match bundle_type {
-            ShieldedBundleType::Sapling => self.sapling.is_some(),
-            ShieldedBundleType::Orchard => self.orchard.is_some(),
-            ShieldedBundleType::Ironwood => self.ironwood.is_some(),
+            ShieldedBundleType::Sapling => self
+                .sapling
+                .as_ref()
+                .is_some_and(|b| !b.spends.is_empty() || !b.outputs.is_empty()),
+            ShieldedBundleType::Orchard => {
+                self.orchard.as_ref().is_some_and(|b| !b.actions.is_empty())
+            }
+            ShieldedBundleType::Ironwood => self
+                .ironwood
+                .as_ref()
+                .is_some_and(|b| !b.actions.is_empty()),
         };
         if !present {
             return Ok(None);
@@ -408,7 +416,7 @@ impl Pczt {
     /// Ironwood anchor has not been set yet.
     #[cfg(all(feature = "v3", feature = "prover"))]
     pub fn prove(&mut self, pk: &orchard::circuit::ProvingKey) -> Result<(), Error> {
-        if self.ironwood.is_none() {
+        if self.ironwood.as_ref().is_none_or(|b| b.actions.is_empty()) {
             return Ok(());
         }
         self.update_ironwood(AnchorRequirement::Required, |bundle| {
@@ -423,7 +431,7 @@ impl Pczt {
     /// Orchard anchor has not been set yet.
     #[cfg(all(feature = "v3", feature = "prover"))]
     pub fn prove_orchard(&mut self, pk: &orchard::circuit::ProvingKey) -> Result<(), Error> {
-        if self.orchard.is_none() {
+        if self.orchard.as_ref().is_none_or(|b| b.actions.is_empty()) {
             return Ok(());
         }
         self.update_orchard(AnchorRequirement::Required, |bundle| {
@@ -446,7 +454,11 @@ impl Pczt {
         SP: sapling::prover::SpendProver,
         OP: sapling::prover::OutputProver,
     {
-        if self.sapling.is_none() {
+        if self
+            .sapling
+            .as_ref()
+            .is_none_or(|b| b.spends.is_empty() && b.outputs.is_empty())
+        {
             return Ok(());
         }
         self.update_sapling(AnchorRequirement::Required, |bundle| {
