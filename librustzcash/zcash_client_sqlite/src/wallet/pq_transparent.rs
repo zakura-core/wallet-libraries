@@ -1143,7 +1143,7 @@ mod tests {
                 &tip,
                 vec![],
                 &recipient,
-                PaymentAmount::Exact(Zatoshis::const_from_u64(3_000_000 - 53 * 5_000)),
+                PaymentAmount::Exact(Zatoshis::const_from_u64(3_000_000 - 50 * 5_000)),
                 crate::wallet::pq_transparent::one_confirmation(),
                 &FeeRule::standard(),
             )
