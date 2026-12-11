@@ -382,6 +382,42 @@ The wallet blocks these lookups unless public discovery is enabled. The
 [follow-up plan](pq-transparent-software-wallet-followups.md) adds private retrieval
 for PQ addresses.
 
+## k-of-n threshold spends
+
+An exchange or custodian that holds keys in HSMs has no multi-party Bonsai signing, so its
+post-quantum multisig is on chain: a ZIP 273 threshold body that `k` of `n` keys must sign.
+ZIP 48 Revision 1 says where each cosigner's key comes from. Each cosigner derives one key
+per address index from its own seed, at `m_pq / 48' / coin_type' / account' / 133273' / 0' /
+(index', [scheme, mode])`, and shares them as a key batch. Each batch extends one cosigner’s key list. The shortest list determines the available indices; the address at an index is the threshold body over every cosigner's key at that
+index, with the keys sorted so every cosigner computes the same address.
+
+The wallet has no threshold account yet. `zakura_client_backend::pq_transparent::threshold`
+is a library flow for callers that track coins and choose what to spend themselves:
+
+1. Anyone who holds the batches (`zakura_pq_keys::PqThresholdKeys`, no seed needed) derives
+   an address with `ThresholdAddress::derive`, and builds a spend of its coins with
+   `payment::propose` and `SelectedCoin::PqThreshold`. Each input carries the ZIP 48 key
+   origin of every cosigner's key. Change goes back to the spent address with the lowest
+   index, since ZIP 48 has no change keys. A spend uses coins of one policy only.
+2. Each cosigner signs its own copy with `sign_threshold_inputs`, from its seed and the
+   policy it accepted (`PqThresholdPolicy`). It signs a key only if the key's origin names
+   its seed, its seed gives that key at that origin, and the input spends the policy's
+   address at that index. Before any key signs, the caller reviews the payment: an output
+   counts as change only if it pays an address of the cosigner's own policy that the
+   transaction spends from. A transaction that spends from or pays into a shielded pool is
+   refused before review, since a cosigner could not see who its shielded outputs pay.
+3. Anyone merges `k` signed copies with `combine`. Copies travel as PCZT version 3, which
+   carries a key origin and a signature for each key of an input.
+4. Anyone calls `finalize_and_extract`, which writes each input script from `k` signatures
+   that verify, drops any others, and checks the extracted transaction's spends as
+   consensus does.
+
+Every spend of a coin uses one signature from each cosigner that signs it: at least `k`,
+and up to `n` if the PCZT goes to every cosigner, so send it to only `k` of them where the
+budget matters. A regular key's budget
+is 2^21 signatures, so an address that receives a coin in every block needs high-volume
+keys. Each distinct digest counts once per key. Mainnet is refused while ZIP 48's context string is provisional.
+
 ## Where the code and the specifications differ
 
 | Topic | Specification | Code today | What has to happen |
@@ -401,6 +437,8 @@ for remaining work on shielding and unshielding.
 - High-volume (custody) profile keys in the wallet's own accounts. The first slice uses
   the regular profile only. A custodian can export keys and addresses in either profile;
   see [the guide for exchanges and custodians](pq-transparent-exchanges.md).
-- Scripts other than the single-key script, such as thresholds.
+- Scripts other than the single-key and threshold scripts, and a wallet account that holds
+  a threshold policy: the threshold flow above leaves storage and coin selection to the
+  caller.
 - Hardware wallets: how Ledger and Keystone provision keys and sign. See
   [the hardware signer plan](pq-transparent-hardware-signers.md).

@@ -825,8 +825,21 @@ impl Pczt {
     pub fn sign_bonsai_by_origin<E>(
         &mut self,
         seed_fingerprint: &[u8; 32],
-        mut sign: impl FnMut(&PqSigningRequest, &section::KeyOrigin) -> Result<Option<Vec<u8>>, E>,
+        sign: impl FnMut(&PqSigningRequest, &section::KeyOrigin) -> Result<Option<Vec<u8>>, E>,
     ) -> Result<(), BonsaiSigningError<E>> {
+        self.review_and_sign_bonsai_by_origin(seed_fingerprint, |_| true, sign)
+            .map(|_| ())
+    }
+
+    /// Reviews the checked payment before signing by origin. Returns false if the
+    /// reviewer declines, leaving the PCZT untouched and never calling the signer.
+    /// Call [`Self::verify_spent_coins`] first to authenticate the claimed input values.
+    pub fn review_and_sign_bonsai_by_origin<E>(
+        &mut self,
+        seed_fingerprint: &[u8; 32],
+        review: impl FnOnce(&section::PreparedSigner<'_>) -> bool,
+        sign: impl FnMut(&PqSigningRequest, &section::KeyOrigin) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<bool, BonsaiSigningError<E>> {
         self.check_value_balance()
             .map_err(BonsaiSigningError::Proposal)?;
         self.check_pq_output_user_addresses()
@@ -850,10 +863,15 @@ impl Pczt {
             .iter()
             .map(|i| i.partial_signatures().len())
             .sum();
-        self.pq
-            .sign_by_origin(&effects, seed_fingerprint, coin_type, |req, origin| {
-                sign(req, origin)
-            })
+        let prepared = self
+            .pq
+            .prepare_signing(&effects)
+            .map_err(BonsaiSigningError::Signing)?;
+        if !review(&prepared) {
+            return Ok(false);
+        }
+        prepared
+            .sign_by_origin(seed_fingerprint, coin_type, sign)
             .map_err(BonsaiSigningError::Signing)?;
         let after: usize = self
             .pq
@@ -864,7 +882,7 @@ impl Pczt {
         if after > before {
             self.clear_modifiable_flags();
         }
-        Ok(())
+        Ok(true)
     }
 
     // -------------------------------------------------------------------------

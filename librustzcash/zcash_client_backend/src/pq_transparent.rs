@@ -6,6 +6,8 @@
 pub mod history;
 /// Transparent-only NU8 payment proposals.
 pub mod payment;
+/// Spends of k-of-n threshold coins under ZIP 48 Revision 1.
+pub mod threshold;
 
 mod receivers;
 mod uivk;

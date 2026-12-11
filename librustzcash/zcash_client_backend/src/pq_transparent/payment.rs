@@ -20,7 +20,7 @@ use zcash_protocol::{
     value::Zatoshis,
 };
 
-use super::{PqTransparentReceiver, check_activation};
+use super::{PqTransparentReceiver, check_activation, threshold::ThresholdAddress};
 
 /// A wallet-selected input: a transparent coin with its expected signing key, or an
 /// Ironwood note with its path to the anchor and the viewing key that spends it.
@@ -40,6 +40,14 @@ pub enum SelectedCoin {
         public_key: [u8; 40],
         origin: KeyOrigin,
     },
+    /// A coin of a k-of-n threshold address, which its cosigners sign separately; see
+    /// [`super::threshold`]. A payment that spends one spends only coins of one policy's
+    /// threshold addresses.
+    PqThreshold {
+        outpoint: OutPoint,
+        value: Zatoshis,
+        address: ThresholdAddress,
+    },
     /// A wallet Ironwood note with its Merkle path. Every note of one payment must have a
     /// path to the same anchor.
     Ironwood {
@@ -53,6 +61,7 @@ impl SelectedCoin {
         match self {
             Self::Legacy { coin, .. } => Some(coin.value()),
             Self::PqTransparent { coin, .. } => Some(coin.value()),
+            Self::PqThreshold { value, .. } => Some(*value),
             Self::Ironwood { note, .. } => Zatoshis::from_u64(note.value().inner()).ok(),
         }
     }
@@ -76,9 +85,9 @@ enum InputId<'a> {
 impl SelectedCoin {
     fn id(&self) -> InputId<'_> {
         match self {
-            Self::Legacy { outpoint, .. } | Self::PqTransparent { outpoint, .. } => {
-                InputId::Outpoint(outpoint)
-            }
+            Self::Legacy { outpoint, .. }
+            | Self::PqTransparent { outpoint, .. }
+            | Self::PqThreshold { outpoint, .. } => InputId::Outpoint(outpoint),
             Self::Ironwood { note, fvk, .. } => InputId::Nullifier(note.nullifier(fvk).to_bytes()),
         }
     }
@@ -103,8 +112,8 @@ pub enum Destination {
 
 /// Wallet-owned change that the caller chooses for a payment that spends no PQ transparent
 /// coin. A payment that spends one takes no caller change: [`propose`] pays it back to a key
-/// the payment spends from. ZIP 333 allows change to a PQ transparent receiver only in that
-/// case, so no caller change is PQ transparent.
+/// or threshold address the payment spends from. ZIP 333 and ZIP 48 allow change to a PQ
+/// transparent receiver only in that case, so no caller change is PQ transparent.
 pub enum Change {
     Legacy {
         network: NetworkType,
@@ -257,8 +266,11 @@ impl Destination {
 /// final outputs. Change goes to the wallet's internal Ironwood address when the payment
 /// spends Ironwood notes. When it spends a PQ transparent coin, change goes back to the
 /// receiver of the spent key with the lowest key index (see [`spent_key_change`]) and the
-/// caller passes no `change`. A payment of legacy coins alone takes the caller's `change`.
-/// A payment never spends notes and transparent coins together.
+/// caller passes no `change`. When it spends threshold coins, change goes back to the spent
+/// threshold address with the lowest index, and the caller passes no `change`: ZIP 48 has
+/// no change keys. A payment of legacy coins alone takes the caller's `change`.
+/// A payment never spends notes and transparent coins together, and never spends threshold
+/// coins with any other kind of input or with coins of another policy.
 pub fn propose<P: Parameters + Clone>(
     params: &P,
 
@@ -289,6 +301,11 @@ pub fn propose<P: Parameters + Clone>(
     {
         return Err(PaymentError::MixedInputs);
     }
+    let is_threshold = |c: &SelectedCoin| matches!(c, SelectedCoin::PqThreshold { .. });
+    if inputs.iter().any(is_threshold) && !inputs.iter().all(is_threshold) {
+        return Err(PaymentError::MixedInputs);
+    }
+    let threshold_change = spent_threshold_change(params.network_type(), inputs)?;
     let available = inputs
         .iter()
         .map(SelectedCoin::value)
@@ -306,9 +323,11 @@ pub fn propose<P: Parameters + Clone>(
         .then(orchard::Anchor::empty_tree),
     };
     let spent_key = spent_key_change_with_key(params.network_type(), inputs)?;
-    let change_to = match (&spent_key, change) {
-        (Some((receiver, _, _)), _) => Some(Destination::PqTransparent(*receiver)),
-        (None, change) => change.map(Change::destination),
+    let change_to = match (&spent_key, &threshold_change, change) {
+        (Some((receiver, _, _)), _, _) | (None, Some(receiver), _) => {
+            Some(Destination::PqTransparent(*receiver))
+        }
+        (None, None, change) => change.map(Change::destination),
     };
     let build = |value, remainder: Option<(&Destination, Zatoshis)>| {
         let mut b = Builder::new(
@@ -343,6 +362,17 @@ pub fn propose<P: Parameters + Clone>(
                         *coin,
                     )
                     .map_err(|_| PaymentError::InvalidInput)?,
+                SelectedCoin::PqThreshold {
+                    outpoint,
+                    value,
+                    address,
+                } => b
+                    .add_transparent_pq_threshold_input::<Infallible>(
+                        address.threshold(),
+                        outpoint.clone(),
+                        address.coin(*value),
+                    )
+                    .map_err(|_| PaymentError::InvalidInput)?,
                 SelectedCoin::Ironwood { note, path, fvk } => b
                     .add_ironwood_spend::<Infallible>(fvk.clone(), *note, path.clone())
                     .map_err(|_| PaymentError::InvalidInput)?,
@@ -369,7 +399,7 @@ pub fn propose<P: Parameters + Clone>(
     let (fee, remainder) = if value == max {
         (base_fee, None)
     } else {
-        if spent_key.is_some() && change.is_some() {
+        if (spent_key.is_some() || threshold_change.is_some()) && change.is_some() {
             return Err(PaymentError::PqTransparentChangeRequired);
         }
         // A legacy payment to a PQ transparent receiver may have no available change
@@ -403,21 +433,45 @@ pub fn propose<P: Parameters + Clone>(
         // Common retains the order of PQ inputs within the transparent bundle.
         let mut built = section.inputs_mut().iter_mut();
         for coin in inputs {
-            if let SelectedCoin::PqTransparent {
-                outpoint,
-                public_key,
-                origin,
-                ..
-            } = coin
-            {
-                let input = built.next().ok_or(PaymentError::InvalidInput)?;
-                if input.prevout_txid() != outpoint.txid() || input.prevout_index() != outpoint.n()
-                {
-                    return Err(PaymentError::InvalidInput);
-                }
+            let (outpoint, origins): (_, Vec<(&[u8], &KeyOrigin)>) = match coin {
+                SelectedCoin::PqTransparent {
+                    outpoint,
+                    origin,
+                    public_key,
+                    ..
+                } => (outpoint, vec![(public_key, origin)]),
+                // Every cosigner's key gets its origin, so each finds the keys it holds.
+                SelectedCoin::PqThreshold {
+                    outpoint, address, ..
+                } => (
+                    outpoint,
+                    address
+                        .key_origins()
+                        .iter()
+                        .map(|(key, origin)| (&key[..], origin))
+                        .collect(),
+                ),
+                _ => continue,
+            };
+            let input = built.next().ok_or(PaymentError::InvalidInput)?;
+            if input.prevout_txid() != outpoint.txid() || input.prevout_index() != outpoint.n() {
+                return Err(PaymentError::InvalidInput);
+            }
+            for (public_key, origin) in origins {
                 input
                     .set_key_origin(public_key, origin.clone())
                     .map_err(|_| PaymentError::InvalidInput)?;
+            }
+        }
+        if let (Some(receiver), Some(_)) = (&threshold_change, remainder) {
+            // Change to a threshold address carries no key origin: an output's origin is a
+            // single ZIP 333 key. Each cosigner recognizes it from its own policy instead.
+            let output = section
+                .outputs()
+                .last()
+                .ok_or(PaymentError::InvalidOutput)?;
+            if output.txout().commitment() != receiver.commitment() {
+                return Err(PaymentError::InvalidOutput);
             }
         }
         if let (Some((receiver, public_key, origin)), Some(_)) = (&spent_key, remainder) {
@@ -447,6 +501,39 @@ pub fn propose<P: Parameters + Clone>(
         fee,
         pczt,
     })
+}
+
+/// Where a payment that spends threshold coins pays its change: back to the spent threshold
+/// address with the lowest index, which every cosigner recognizes as change from its own
+/// policy (ZIP 48 Revision 1). `None` when the payment spends no threshold coin.
+///
+/// Fails with [`PaymentError::InvalidInput`] if the coins belong to more than one policy,
+/// or to an address of another network.
+fn spent_threshold_change(
+    network: NetworkType,
+    inputs: &[SelectedCoin],
+) -> Result<Option<PqTransparentReceiver>, PaymentError> {
+    let addresses: Vec<&ThresholdAddress> = inputs
+        .iter()
+        .filter_map(|input| match input {
+            SelectedCoin::PqThreshold { address, .. } => Some(address),
+            _ => None,
+        })
+        .collect();
+    let Some(first) = addresses.first() else {
+        return Ok(None);
+    };
+    let policy = first.policy_id();
+    if addresses
+        .iter()
+        .any(|address| address.network() != network || address.policy_id() != policy)
+    {
+        return Err(PaymentError::InvalidInput);
+    }
+    Ok(addresses
+        .iter()
+        .min_by_key(|address| address.index())
+        .map(|address| address.receiver()))
 }
 
 /// Where a payment that spends PQ transparent coins pays its change: back to the receiver of

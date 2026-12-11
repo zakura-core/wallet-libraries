@@ -26,7 +26,7 @@ pub(super) struct Input {
     partial_signatures: BTreeMap<[u8; PUBLIC_KEY_BYTES], Box<[u8; SIGNATURE_BYTES]>>,
     #[serde(
         serialize_with = "crate::serde_arrays::serialize_map",
-        deserialize_with = "crate::serde_arrays::deserialize_map"
+        deserialize_with = "crate::serde_arrays::deserialize_pq_origins"
     )]
     key_origins: BTreeMap<[u8; PUBLIC_KEY_BYTES], PqKeyOrigin>,
     proprietary: BTreeMap<String, Vec<u8>>,
@@ -41,7 +41,7 @@ pub(super) struct Output {
     body: Option<Vec<u8>>,
     #[serde(
         serialize_with = "crate::serde_arrays::serialize_map",
-        deserialize_with = "crate::serde_arrays::deserialize_map"
+        deserialize_with = "crate::serde_arrays::deserialize_pq_origins"
     )]
     pub(super) key_origins: BTreeMap<[u8; PUBLIC_KEY_BYTES], PqKeyOrigin>,
     user_address: Option<String>,

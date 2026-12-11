@@ -14,9 +14,11 @@ use crate::policy::{
 };
 use crate::signer::{
     PqSignRequest, PqSignature, PqSigner, PqSignerCapabilities, PqSignerError, SeedPqSigner,
-    check_sign_requests, keygen_origins, threshold_keygen_origins,
+    check_sign_requests, check_threshold_sign_requests, keygen_origins, threshold_keygen_origins,
 };
-use crate::threshold::{PqPublicKey, PqThresholdKeyOrigin, PqThresholdSigner};
+use crate::threshold::{
+    PqPublicKey, PqThresholdKeyOrigin, PqThresholdSignRequest, PqThresholdSigner,
+};
 
 /// One recorded [`PqSigner::keygen_public`] call.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +53,7 @@ pub struct FakePqSigner {
     keygen_calls: Vec<PqKeygenCall>,
     threshold_keygen_calls: Vec<PqThresholdKeygenCall>,
     sign_requests: Vec<PqSignRequest>,
+    threshold_sign_requests: Vec<PqThresholdSignRequest>,
 }
 
 impl FakePqSigner {
@@ -73,6 +76,7 @@ impl FakePqSigner {
             keygen_calls: vec![],
             threshold_keygen_calls: vec![],
             sign_requests: vec![],
+            threshold_sign_requests: vec![],
         }
     }
 
@@ -121,6 +125,22 @@ impl FakePqSigner {
     /// Every request passed to `sign` so far, in order.
     pub fn sign_requests(&self) -> &[PqSignRequest] {
         &self.sign_requests
+    }
+
+    /// Every request passed to `sign_threshold` so far, in order.
+    pub fn threshold_sign_requests(&self) -> &[PqThresholdSignRequest] {
+        &self.threshold_sign_requests
+    }
+
+    /// The placeholder signature this signer returns for a threshold `request`.
+    pub fn fake_threshold_signature(request: &PqThresholdSignRequest) -> PqSignature {
+        let mut input = request.public_key.to_vec();
+        input.extend_from_slice(&(request.ctx.len() as u64).to_le_bytes());
+        input.extend_from_slice(&request.ctx);
+        input.extend_from_slice(&request.message);
+        let mut signature = vec![0; PQ_SIGNATURE_BYTES];
+        fill(b"ZakuraFakePqThSg", &input, &mut signature);
+        PqSignature(signature)
     }
 
     /// The placeholder public key this signer returns for `origin`.
@@ -200,6 +220,24 @@ impl PqThresholdSigner for FakePqSigner {
                 .map(|origin| Self::fake_threshold_public_key(&self.seed_fingerprint, origin))
                 .collect(),
         ))
+    }
+
+    fn sign_threshold(
+        &mut self,
+        requests: &[PqThresholdSignRequest],
+    ) -> Result<Vec<PqSignature>, PqSignerError> {
+        self.threshold_sign_requests.extend_from_slice(requests);
+        check_threshold_sign_requests(&self.capabilities, requests)?;
+        if requests.iter().any(|request| {
+            Self::fake_threshold_public_key(&self.seed_fingerprint, &request.origin)
+                != request.public_key
+        }) {
+            return Err(PqSignerError::KeyMismatch);
+        }
+        Ok(requests
+            .iter()
+            .map(Self::fake_threshold_signature)
+            .collect())
     }
 }
 
