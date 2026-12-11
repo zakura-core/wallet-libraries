@@ -13,10 +13,7 @@ and this library adheres to Rust's notion of
   inputs and outputs, bound to the configured network when signing. Its
   roles create, sign, combine and extract such a transaction, preserving scripts already finalized by a device. The
   format requires zero transaction locktime and may change without notice.
-  The `v3` module and feature now use PCZT wire version 4. PQ key origins include
-  the scope between the account and key index. Only the external scope is defined, and
-  `Pczt::from_parts` refuses any other with `Error::UnsupportedKeyScope`. Wallets and signers must reject version 3
-  before decoding because the same bytes can describe different key profiles.
+  The `v3` module and feature use PCZT wire version 5, described below.
   Default builds include v3 with Halo2. Serialization-only consumers can disable
   default features. To use v3 with Sensei, disable defaults, enable `v3`, and
   select `backend-sensei` on the application's Common dependency.
@@ -26,7 +23,8 @@ and this library adheres to Rust's notion of
   theirs and a Combiner can merge them. A key origin now names its key tree: a ZIP 333
   key of the external scope, or a ZIP 48 cosigner key under the threshold script type.
   Any other tree is refused when decoded, and by `Pczt::from_parts` with
-  `Error::UnsupportedKeyScope`. Versions 3 and 4 are refused before decoding.
+  `Error::UnsupportedKeyScope`. Versions 3 and 4 are refused before decoding, and a
+  key map decodes only with each key once, in increasing order.
 - `Pczt::sign_bonsai_by_origin` signs the PQ inputs whose keys have an origin with the
   signer's seed fingerprint, after a review of the checked payment that can decline it
   (`BonsaiSigningError::Declined`). `Pczt::finalize` finishes a PQ input from the

@@ -26,11 +26,51 @@ struct Input {
     body: Vec<u8>,
     /// The origin of each signing key the body names, keyed by public key: one entry for a
     /// single-key body, one per cosigner key for a threshold body.
+    #[serde(deserialize_with = "canonical_map")]
     key_origins: BTreeMap<Vec<u8>, KeyOrigin>,
     /// The bare signatures Signers added, keyed by public key.
+    #[serde(deserialize_with = "canonical_map")]
     partial_signatures: BTreeMap<Vec<u8>, Vec<u8>>,
     script_sig: Option<Vec<u8>>,
     proprietary: BTreeMap<String, Vec<u8>>,
+}
+
+/// Decodes a map keyed by public key only in its canonical form: each key once, in
+/// increasing byte order, which is how a map is written. A repeated key would otherwise
+/// keep its last entry, so a device that streams the request and keeps the first could
+/// see a different origin or signature for a key than the host.
+fn canonical_map<'de, D, V>(de: D) -> Result<BTreeMap<Vec<u8>, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    struct Canonical<V>(core::marker::PhantomData<V>);
+
+    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for Canonical<V> {
+        type Value = BTreeMap<Vec<u8>, V>;
+
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("a map whose keys are unique and in increasing order")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut entries: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut map = BTreeMap::new();
+            while let Some((key, value)) = entries.next_entry::<Vec<u8>, V>()? {
+                if map.last_key_value().is_some_and(|(last, _)| *last >= key) {
+                    return Err(serde::de::Error::custom(
+                        "map keys must be unique and in increasing order",
+                    ));
+                }
+                map.insert(key, value);
+            }
+            Ok(map)
+        }
+    }
+
+    de.deserialize_map(Canonical(core::marker::PhantomData))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -289,5 +329,36 @@ mod tests {
             let bytes = postcard::to_allocvec(&raw).unwrap();
             assert!(postcard::from_bytes::<KeyOrigin>(&bytes).is_err());
         }
+    }
+
+    #[derive(Deserialize)]
+    struct Signatures {
+        #[serde(deserialize_with = "canonical_map")]
+        map: BTreeMap<Vec<u8>, Vec<u8>>,
+    }
+
+    /// A map keyed by public key decodes only in the form it is written in: each key once,
+    /// in increasing order. Two encodings of one map would let a streaming device and the
+    /// host disagree on which entry a key has.
+    #[test]
+    fn key_maps_decode_only_in_canonical_form() {
+        let decode = |bytes: &[u8]| postcard::from_bytes::<Signatures>(bytes).map(|s| s.map);
+
+        // Two entries, each a one-byte key and a one-byte value.
+        let ordered = decode(&[2, 1, 0xaa, 1, 1, 1, 0xbb, 1, 2]).unwrap();
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(
+            postcard::to_allocvec(&ordered).unwrap(),
+            [2, 1, 0xaa, 1, 1, 1, 0xbb, 1, 2]
+        );
+
+        assert!(
+            decode(&[2, 1, 0xaa, 1, 1, 1, 0xaa, 1, 2]).is_err(),
+            "repeated key"
+        );
+        assert!(
+            decode(&[2, 1, 0xbb, 1, 1, 1, 0xaa, 1, 2]).is_err(),
+            "decreasing keys"
+        );
     }
 }

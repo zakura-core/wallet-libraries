@@ -79,8 +79,9 @@ shape the design.
 ### Signing a payment
 
 1. The wallet builds the PCZT version 5 as it does for the software signer, and attaches
-   for each input key its stored leaves and tag. The device must reject version 3 before
-   decoding the body. Its unscoped key origins can look like scoped keys of another profile.
+   for each input key its stored leaves and tag. The device must reject versions 3 and 4 before
+   decoding the body: their key origins have another layout and can decode as other keys.
+   It must also reject a key map whose keys repeat or are out of increasing order.
 2. Vizor streams the transaction to the device in sections, as it does for the Zcash app
    today: header, PQ inputs, outputs.
 3. The device computes the v7 signature digest from what it received. It checks each

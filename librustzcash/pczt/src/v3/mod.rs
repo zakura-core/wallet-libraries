@@ -1,4 +1,4 @@
-//! PCZT wire version 4 carries an immutable v7 payment that spends or pays post-quantum coins.
+//! PCZT wire version 5 carries an immutable v7 payment that spends or pays post-quantum coins.
 //! Beside its legacy and post-quantum transparent parts it may carry an Ironwood
 //! bundle, which shields coins into Ironwood or spends Ironwood notes. Sapling and
 //! Orchard bundles are refused: those pools are closed to new value, and their funds
@@ -215,7 +215,7 @@ impl Pczt {
         Ok(result)
     }
 
-    /// Serializes the request or the returned signatures with the version 4 header.
+    /// Serializes the request or the returned signatures with the version 5 header.
     pub fn serialize(&self) -> Vec<u8> {
         #[derive(Serialize)]
         struct Borrowed<'a> {
