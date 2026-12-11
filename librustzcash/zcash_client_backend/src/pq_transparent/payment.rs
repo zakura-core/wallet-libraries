@@ -305,9 +305,9 @@ pub fn propose<P: Parameters + Clone>(
             || matches!(change, Some(Change::Ironwood { .. })))
         .then(orchard::Anchor::empty_tree),
     };
-    let spent_key = spent_key_change(params.network_type(), inputs)?;
+    let spent_key = spent_key_change_with_key(params.network_type(), inputs)?;
     let change_to = match (&spent_key, change) {
-        (Some((receiver, _)), _) => Some(Destination::PqTransparent(*receiver)),
+        (Some((receiver, _, _)), _) => Some(Destination::PqTransparent(*receiver)),
         (None, change) => change.map(Change::destination),
     };
     let build = |value, remainder: Option<(&Destination, Zatoshis)>| {
@@ -404,7 +404,10 @@ pub fn propose<P: Parameters + Clone>(
         let mut built = section.inputs_mut().iter_mut();
         for coin in inputs {
             if let SelectedCoin::PqTransparent {
-                outpoint, origin, ..
+                outpoint,
+                public_key,
+                origin,
+                ..
             } = coin
             {
                 let input = built.next().ok_or(PaymentError::InvalidInput)?;
@@ -412,10 +415,12 @@ pub fn propose<P: Parameters + Clone>(
                 {
                     return Err(PaymentError::InvalidInput);
                 }
-                input.set_key_origin(origin.clone());
+                input
+                    .set_key_origin(public_key, origin.clone())
+                    .map_err(|_| PaymentError::InvalidInput)?;
             }
         }
-        if let (Some((receiver, origin)), Some(_)) = (&spent_key, remainder) {
+        if let (Some((receiver, public_key, origin)), Some(_)) = (&spent_key, remainder) {
             // Change is added after the recipient, including when both are PQ transparent
             // outputs. It carries the origin of the spent key it pays. That origin has scope 0,
             // so under ZIP 333 a signer still shows the output to its user as an ordinary
@@ -427,7 +432,9 @@ pub fn propose<P: Parameters + Clone>(
             if output.txout().commitment() != receiver.commitment() {
                 return Err(PaymentError::InvalidOutput);
             }
-            output.set_key_origin(origin.clone());
+            output
+                .set_key_origin(public_key, origin.clone())
+                .map_err(|_| PaymentError::InvalidOutput)?;
         }
     }
     let pczt = Pczt::from_parts(parts, target).map_err(PaymentError::Envelope)?;
@@ -454,13 +461,25 @@ pub fn spent_key_change(
     network: NetworkType,
     inputs: &[SelectedCoin],
 ) -> Result<Option<(PqTransparentReceiver, KeyOrigin)>, PaymentError> {
-    let Some((coin, origin)) = inputs
+    Ok(spent_key_change_with_key(network, inputs)?.map(|(receiver, _, origin)| (receiver, origin)))
+}
+
+fn spent_key_change_with_key(
+    network: NetworkType,
+    inputs: &[SelectedCoin],
+) -> Result<Option<(PqTransparentReceiver, [u8; 40], KeyOrigin)>, PaymentError> {
+    let Some((coin, public_key, origin)) = inputs
         .iter()
         .filter_map(|input| match input {
-            SelectedCoin::PqTransparent { coin, origin, .. } => Some((coin, origin)),
+            SelectedCoin::PqTransparent {
+                coin,
+                public_key,
+                origin,
+                ..
+            } => Some((coin, *public_key, origin)),
             _ => None,
         })
-        .min_by_key(|(_, origin)| origin.key_index())
+        .min_by_key(|(_, _, origin)| origin.index())
     else {
         return Ok(None);
     };
@@ -471,6 +490,7 @@ pub fn spent_key_change(
     };
     Ok(Some((
         PqTransparentReceiver::from_commitment(network, scheme, *coin.commitment()),
+        public_key,
         origin.clone(),
     )))
 }
@@ -480,6 +500,7 @@ mod tests {
     use super::*;
     use transparent::pq::ParameterSet;
     use zcash_address::unified::PqScheme;
+    use zcash_primitives::transaction::pq::pczt::KeyTree;
     use zcash_protocol::local_consensus::LocalNetwork;
 
     fn activated_network() -> LocalNetwork {
@@ -612,7 +633,7 @@ mod tests {
                 transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap(),
             ),
             public_key,
-            origin: KeyOrigin::new([1; 32], 2, 0, index, 0, 1),
+            origin: KeyOrigin::new([1; 32], 1, 2, KeyTree::SingleKey { scope: 0 }, index, 1, 0),
         }
     }
 
@@ -652,16 +673,20 @@ mod tests {
             assert!(quote.change_value.is_positive());
             let parsed = Pczt::parse(&quote.pczt.serialize(), &net, 2.into()).unwrap();
             let section = parsed.pq_transparent();
-            let origin = |index| KeyOrigin::new([1; 32], 2, 0, index, 0, 1);
+            let origin =
+                |index| KeyOrigin::new([1; 32], 1, 2, KeyTree::SingleKey { scope: 0 }, index, 1, 0);
             let input_origins: Vec<_> = section
                 .inputs()
                 .iter()
-                .map(|input| input.key_origin().cloned())
+                .map(|input| input.key_origins().values().next().cloned())
                 .collect();
             assert!(input_origins.contains(&Some(origin(3))));
             assert!(input_origins.contains(&Some(origin(5))));
-            assert_eq!(section.outputs()[0].key_origin(), None);
-            assert_eq!(section.outputs()[1].key_origin(), Some(&origin(3)));
+            assert!(section.outputs()[0].key_origins().is_empty());
+            assert_eq!(
+                section.outputs()[1].key_origins().values().next(),
+                Some(&origin(3))
+            );
             assert_eq!(
                 section.outputs()[1].txout().commitment(),
                 &commitment_of(&low)
@@ -787,7 +812,7 @@ mod tests {
                 transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap(),
             ),
             public_key,
-            origin: KeyOrigin::new([1; 32], 2, 0, 3, 0, 1),
+            origin: KeyOrigin::new([1; 32], 1, 2, KeyTree::SingleKey { scope: 0 }, 3, 1, 0),
         };
         let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
         let public_key = secp256k1::PublicKey::from_secret_key(&key);

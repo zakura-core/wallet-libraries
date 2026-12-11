@@ -1,11 +1,13 @@
+use alloc::collections::BTreeMap;
 use core::convert::Infallible;
 
 use rand_chacha_10::{ChaCha20Rng, rand_core::SeedableRng};
 use transparent::{
     address::{Script, TransparentAddress},
     bundle::{self, OutPoint, TxOut},
-    pq::{ParameterSet, bonsai, single_key},
+    pq::{ParameterSet, bonsai, single_key, threshold::Threshold},
 };
+use zcash_address::unified::{self, Encoding as _};
 use zcash_primitives::transaction::{
     Authorized, Transaction, TransactionData,
     builder::{BuildConfig, Builder, BundlePadding},
@@ -31,10 +33,6 @@ pub(super) fn network() -> LocalNetwork {
         nu7: first,
         nu8: Some(12.into()),
     }
-}
-
-fn builder() -> Builder<LocalNetwork, ()> {
-    builder_for(network())
 }
 
 fn builder_for<P: Parameters>(params: P) -> Builder<P, ()> {
@@ -141,13 +139,10 @@ fn check_mixed_spend(params: ScheduledNetwork) {
     };
     let fee = fund(amount(1)).get_fee(&rule).unwrap();
     let mut fund = proposal(fund((amount(3_000_000) - fee).unwrap()), &rule);
-    fund.sign_legacy(0, &secp_key, core::slice::from_ref(&seed))
+    fund.verify_spent_coins(core::slice::from_ref(&seed))
         .unwrap();
-    let funded = fund
-        .finalize()
-        .unwrap()
-        .extract(core::slice::from_ref(&seed))
-        .unwrap();
+    fund.sign_legacy(0, &secp_key).unwrap();
+    let funded = fund.finalize().unwrap().extract().unwrap();
     let pq_coin = funded.pq_parts().unwrap().outputs()[0];
     let spend = |change| {
         let mut spend = builder_for(params);
@@ -180,6 +175,10 @@ fn check_mixed_spend(params: ScheduledNetwork) {
     );
     assert_eq!(original.fee().unwrap(), quote);
     let bytes = original.serialize();
+    assert_eq!(
+        &bytes[..crate::VERSIONED_HEADER_LEN],
+        b"PCZT\x03\x00\x00\x00"
+    );
     assert!(matches!(
         Pczt::parse(&bytes, &Network::TestNetwork, 12.into()),
         Err(Error::Inactive)
@@ -188,12 +187,14 @@ fn check_mixed_spend(params: ScheduledNetwork) {
         Pczt::parse(&bytes, &params, 11.into()),
         Err(Error::Inactive)
     ));
+    // ZIP 374 carries `Global.coin_type` (133 for Main, 1 for Test/Regtest).
     for other in [NetworkType::Main, NetworkType::Test, NetworkType::Regtest] {
-        if other != params.0 {
-            assert!(matches!(
-                Pczt::parse(&bytes, &ScheduledNetwork(other), 12.into()),
-                Err(Error::WrongNetwork)
-            ));
+        let other_params = ScheduledNetwork(other);
+        let parsed = Pczt::parse(&bytes, &other_params, 12.into());
+        if other_params.coin_type() != params.coin_type() {
+            assert!(matches!(parsed, Err(Error::WrongNetwork)));
+        } else {
+            assert!(parsed.is_ok());
         }
     }
     assert!(crate::Pczt::parse(&bytes).is_err());
@@ -201,22 +202,23 @@ fn check_mixed_spend(params: ScheduledNetwork) {
     let mut legacy_half = Pczt::parse(&bytes, &params, 12.into()).unwrap();
     let mut pq_half = Pczt::parse(&bytes, &params, 12.into()).unwrap();
     let funding = [funded];
-    assert!(legacy_half.sign_legacy(0, &secp_key, &[seed]).is_err());
-    legacy_half.sign_legacy(0, &secp_key, &funding).unwrap();
+    assert!(legacy_half.verify_spent_coins(&[seed]).is_err());
+    legacy_half.verify_spent_coins(&funding).unwrap();
+    legacy_half.sign_legacy(0, &secp_key).unwrap();
     assert!(matches!(
-        pq_half.sign_bonsai(&funding, |_| Err("device disconnected")),
+        pq_half.sign_bonsai(|_| Err("device disconnected")),
         Err(BonsaiSigningError::Signing(section::SignerError::Signer(
             "device disconnected"
         )))
     ));
     assert!(matches!(
-        pq_half.sign_bonsai(&funding, |_| Ok::<_, Infallible>(Some(vec![]))),
+        pq_half.sign_bonsai(|_| Ok::<_, Infallible>(Some(vec![]))),
         Err(BonsaiSigningError::Signing(
             section::SignerError::Signature(_)
         ))
     ));
     pq_half
-        .sign_bonsai(&funding, |request| -> Result<_, Infallible> {
+        .sign_bonsai(|request| -> Result<_, Infallible> {
             Ok(Some(
                 pq_key
                     .sign(request.digest(), request.signing_context())
@@ -232,7 +234,7 @@ fn check_mixed_spend(params: ScheduledNetwork) {
     let combined = parse(&device.serialize())
         .combine(parse(&pq_half.serialize()))
         .unwrap();
-    let device_tx = combined.finalize().unwrap().extract(&funding).unwrap();
+    let device_tx = combined.finalize().unwrap().extract().unwrap();
 
     let signed = legacy_half
         .combine(pq_half)
@@ -240,10 +242,20 @@ fn check_mixed_spend(params: ScheduledNetwork) {
         .finalize()
         .unwrap()
         .serialize();
-    let tx = Pczt::parse(&signed, &params, 12.into())
-        .unwrap()
-        .extract(&funding)
-        .unwrap();
+    let finalized = Pczt::parse(&signed, &params, 12.into()).unwrap();
+    // Spend Finalizer cleared `body`, `partial_signatures`, and `key_origins` per ZIP 374.
+    assert!(finalized.pq_transparent().inputs()[0].body().is_none());
+    assert!(
+        finalized.pq_transparent().inputs()[0]
+            .partial_signatures()
+            .is_empty()
+    );
+    assert!(
+        finalized.pq_transparent().inputs()[0]
+            .key_origins()
+            .is_empty()
+    );
+    let tx = finalized.extract().unwrap();
     assert_eq!(device_tx.txid(), tx.txid());
     assert_eq!(tx.transparent_bundle().unwrap().vin.len(), 1);
     assert_eq!(tx.pq_parts().unwrap().inputs().len(), 1);
@@ -298,62 +310,119 @@ fn two_input_payment_on<P: Parameters + Clone>(
 #[test]
 fn a_coinbase_coin_funds_a_transparent_output_only_on_regtest() {
     for network in [NetworkType::Test, NetworkType::Regtest] {
-        let (parts, funding, key) = two_input_payment_on(ScheduledNetwork(network), seed_coinbase);
-        let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
-        let signed = request.sign_legacy_batch([(0, &key), (1, &key)], &[funding]);
+        let (parts, funding, _) = two_input_payment_on(ScheduledNetwork(network), seed_coinbase);
+        let request = Pczt::from_parts(parts, 12.into()).unwrap();
+        let checked = request.verify_spent_coins(&[funding]);
         if network == NetworkType::Regtest {
-            signed.unwrap();
+            checked.unwrap();
         } else {
-            assert!(matches!(signed, Err(Error::CoinbaseTransparentOutput)));
+            assert!(matches!(checked, Err(Error::CoinbaseTransparentOutput)));
         }
     }
 }
 
-/// A request that `Pczt::parse` would refuse for its key scope is refused when built.
+/// ZIP 374 allows `PqKeyOrigin.scope` in `{0, 1}` on the wire, while ZIP 333's initial
+/// restriction causes a signer to refuse deriving a scope-1 key.
 #[test]
-fn refuses_a_key_origin_outside_the_external_scope() {
-    let (mut parts, _, _) = two_input_payment();
-    let output = &mut parts.pq_transparent.as_mut().unwrap().outputs_mut()[0];
-    output.set_key_origin(section::KeyOrigin::new([7; 32], 3, 1, 0, 1, 1));
+fn scope_1_round_trips_on_wire_and_is_refused_by_origin_signer() {
+    let pq_key = bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &[4; bonsai::SEED_BYTES]);
+    let pk = pq_key.public_key();
+    let commitment = single_key::commitment(ParameterSet::Bonsai, &pk).unwrap();
+    let mut b = builder_for(network());
+    let coin = zcash_primitives::transaction::v7::PqTxOut::new(
+        Zatoshis::const_from_u64(2_000_000),
+        ParameterSet::Bonsai,
+        commitment,
+    );
+    b.add_transparent_pq_input_external::<Infallible>(&pk, OutPoint::new([5; 32], 0), coin)
+        .unwrap();
+    let rule = zip317::FeeRule::standard();
+    let fee = b.get_fee(&rule).unwrap();
+    b.add_transparent_pq_output::<Infallible>(
+        ParameterSet::Bonsai,
+        &[9; 32],
+        (coin.value() - fee).unwrap(),
+    )
+    .unwrap();
+    let mut parts = b
+        .build_for_pczt(ChaCha20Rng::seed_from_u64(3), &rule)
+        .unwrap()
+        .pczt_parts;
+    let scope1 = section::KeyOrigin::new(
+        [7; 32],
+        network().coin_type(),
+        3,
+        section::KeyTree::SingleKey { scope: 1 },
+        0,
+        1,
+        0,
+    );
+    parts.pq_transparent.as_mut().unwrap().inputs_mut()[0]
+        .set_key_origin(&pk, scope1.clone())
+        .unwrap();
+    let pczt = Pczt::from_parts(parts, 12.into()).unwrap();
+    let mut parsed = Pczt::parse(&pczt.serialize(), &network(), 12.into()).unwrap();
+    assert_eq!(
+        parsed.pq_transparent().inputs()[0]
+            .key_origins()
+            .get(pk.as_slice()),
+        Some(&scope1)
+    );
     assert!(matches!(
-        Pczt::from_parts(parts, 12.into()),
-        Err(Error::UnsupportedKeyScope)
+        parsed.sign_bonsai_by_origin::<Infallible>(&[7; 32], |_, _| {
+            panic!("signer must refuse scope 1 before calling callback")
+        }),
+        Err(BonsaiSigningError::Proposal(Error::UnsupportedKeyScope))
     ));
 }
 
 #[test]
-fn rejects_unscoped_v3_even_when_the_body_is_valid_with_a_different_profile() {
+fn v3_header_and_wire_layout_match_zip374_and_reject_version_4() {
     let (parts, _, _) = two_input_payment();
     let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
-    let output = &mut request.pq.outputs_mut()[0];
-    output.set_key_origin(section::KeyOrigin::new([7; 32], 3, 0, 0, 1, 1));
-    output.set_proprietary(format!("a{}", "b".repeat(96)), vec![]);
-    let scoped = request.serialize();
+    let pk = [0x42u8; bonsai::PUBLIC_KEY_BYTES];
+    request
+        .update_pq_output(0, |output| {
+            output.set_key_origin(
+                &pk,
+                section::KeyOrigin::new(
+                    [7; 32],
+                    network().coin_type(),
+                    3,
+                    section::KeyTree::SingleKey { scope: 0 },
+                    9,
+                    1,
+                    0,
+                ),
+            )
+        })
+        .unwrap();
+    let bytes = request.serialize();
+    assert_eq!(
+        &bytes[..crate::VERSIONED_HEADER_LEN],
+        b"PCZT\x03\x00\x00\x00"
+    );
+    let parsed = Pczt::parse(&bytes, &network(), 12.into()).unwrap();
+    assert_eq!(parsed.serialize(), bytes);
 
-    // The old output had index 0, regular profile 0, version 1 and one map entry.
-    // Its index doubles as scope 0. The old map count becomes the new version,
-    // and its 97-byte value length doubles as the first 'a' in the new map key.
-    let mut value = vec![b'b'; 96];
-    value.push(0);
-    let old_origin = ([7u8; 32], 3u32, 0u32, 0u8, 1u8);
-    let old_map = alloc::collections::BTreeMap::from([("a", value)]);
-    let old_tail = postcard::to_allocvec(&(Some(old_origin), old_map, None::<()>)).unwrap();
-    // The only PQ output ends with its origin and map, followed by absent Ironwood.
-    assert!(scoped.ends_with(&old_tail));
-    let mut old = serialize_header(MAGIC_BYTES, 3);
-    old.extend_from_slice(&scoped[crate::VERSIONED_HEADER_LEN..scoped.len() - old_tail.len()]);
-    old.extend_from_slice(&old_tail);
+    // Reject header version 4.
+    let mut v4 = serialize_header(MAGIC_BYTES, 4);
+    v4.extend_from_slice(&bytes[crate::VERSIONED_HEADER_LEN..]);
     assert!(matches!(
-        Pczt::parse(&old, &network(), 12.into()),
+        Pczt::parse(&v4, &network(), 12.into()),
         Err(Error::InvalidVersion)
     ));
 
-    assert_eq!(
-        &scoped[..crate::VERSIONED_HEADER_LEN],
-        b"PCZT\x04\x00\x00\x00"
-    );
-    let parsed = Pczt::parse(&scoped, &network(), 12.into()).unwrap();
-    assert_eq!(parsed.serialize(), scoped);
+    // Verify wire body decodes as exact ZIP 374 v3 `Wire` struct without any network byte.
+    let wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    assert_eq!(wire.global.tx_version, V7_TX_VERSION);
+    assert_eq!(wire.global.fee, request.fee().unwrap().into_u64());
+    assert_eq!(wire.global.zip233_amount, 0);
+    assert_eq!(wire.global.coin_type, network().coin_type());
+    assert!(wire.transparent.is_some());
+    assert!(wire.sapling.is_none());
+    assert!(wire.orchard.is_none());
+    assert!(wire.ironwood.is_none());
 }
 
 #[test]
@@ -361,9 +430,8 @@ fn preserves_device_script_and_finishes_the_other_legacy_input() {
     let (parts, funding, key) = two_input_payment();
     let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
     let funding = [funding];
-    request
-        .sign_legacy_batch([(1, &key), (0, &key)], &funding)
-        .unwrap();
+    request.verify_spent_coins(&funding).unwrap();
+    request.sign_legacy_batch([(1, &key), (0, &key)]).unwrap();
 
     let mut partial = legacy_wire::Bundle::serialize_ref(&request.legacy);
     request.legacy.finalize_spends().unwrap();
@@ -384,16 +452,14 @@ fn preserves_device_script_and_finishes_the_other_legacy_input() {
         completed
     );
     let finished = finished.finalize().unwrap();
-    finished.extract(&funding).unwrap();
+    finished.extract().unwrap();
 
     let mut wrong_script = legacy_wire::Bundle::serialize_ref(&finished.legacy);
     wrong_script.inputs[1].script_sig = wrong_script.inputs[0].script_sig.clone();
     let mut finished = finished;
     finished.legacy = wrong_script.into_parsed().unwrap();
-    assert!(matches!(
-        finished.finalize().unwrap().extract(&funding),
-        Err(Error::InvalidSignature)
-    ));
+    assert!(matches!(finished.extract(), Err(Error::InvalidSignature)));
+    assert!(matches!(finished.finalize(), Err(Error::InvalidSignature)));
 }
 
 #[test]
@@ -407,33 +473,47 @@ fn a_request_without_ironwood_has_no_ironwood_digest() {
 }
 
 #[test]
-fn nonzero_lock_time_is_refused_from_builder_parts() {
-    let (mut parts, _, _) = two_input_payment();
-    parts.lock_time = 1;
-    assert!(matches!(
-        Pczt::from_parts(parts, 12.into()),
-        Err(Error::UnsupportedLockTime)
-    ));
-}
+fn lock_times_resolve_across_fallback_legacy_and_pq_inputs() {
+    // Non-zero fallback_lock_time is supported and carried into the extracted tx.
+    let (mut parts, _, key) = two_input_payment();
+    parts.lock_time = 1234;
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    assert_eq!(request.lock_time().unwrap(), 1234);
+    let reparsed = Pczt::parse(&request.serialize(), &network(), 12.into()).unwrap();
+    assert_eq!(reparsed.lock_time().unwrap(), 1234);
+    request.sign_legacy_batch([(0, &key), (1, &key)]).unwrap();
+    let tx = request.finalize().unwrap().extract().unwrap();
+    assert_eq!(tx.lock_time(), 1234);
 
-#[test]
-fn wire_lock_time_must_be_absent_or_zero() {
-    let (parts, _, _) = two_input_payment();
+    // Conflicting legacy time-only + height-only inputs fail with UnsupportedLockTime,
+    // while compatible required lock times choose the maximum of the shared kind and
+    // survive Spend Finalizer execution.
+    let (parts, _, key) = two_input_payment();
     let request = Pczt::from_parts(parts, 12.into()).unwrap();
     let bytes = request.serialize();
-    let body = &bytes[crate::VERSIONED_HEADER_LEN..];
-    let mut wire: Wire = postcard::from_bytes(body).unwrap();
-    wire.transparent.inputs[0].sequence = Some(0);
-    for lock_time in [None, Some(0), Some(1), Some(500_000_000), Some(u32::MAX)] {
-        wire.global.fallback_lock_time = lock_time;
-        let bytes = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
-        let result = Pczt::parse(&bytes, &network(), 12.into());
-        if lock_time.unwrap_or(0) == 0 {
-            result.unwrap();
-        } else {
-            assert!(matches!(result, Err(Error::UnsupportedLockTime)));
-        }
+    let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    {
+        let tb = wire.transparent.as_mut().unwrap();
+        tb.inputs[0].required_height_lock_time = Some(100);
+        tb.inputs[1].required_time_lock_time = Some(500_000_100);
     }
+    let conflict_bytes =
+        postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+    assert!(matches!(
+        Pczt::parse(&conflict_bytes, &network(), 12.into()),
+        Err(Error::UnsupportedLockTime)
+    ));
+
+    // Adding height lock time to input 1 resolves the conflict (dual-constrained + height-only -> height).
+    wire.transparent.as_mut().unwrap().inputs[1].required_height_lock_time = Some(250);
+    let ok_bytes = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+    let mut parsed = Pczt::parse(&ok_bytes, &network(), 12.into()).unwrap();
+    assert_eq!(parsed.lock_time().unwrap(), 250);
+    parsed.sign_legacy_batch([(0, &key), (1, &key)]).unwrap();
+    let finalized = parsed.finalize().unwrap();
+    assert_eq!(finalized.lock_time().unwrap(), 250);
+    let tx = finalized.extract().unwrap();
+    assert_eq!(tx.lock_time(), 250);
 }
 
 #[test]
@@ -455,5 +535,459 @@ fn expiry_height_respects_the_non_coinbase_limit() {
     assert!(matches!(
         Pczt::from_parts(parts, 12.into()),
         Err(Error::InvalidExpiryHeight)
+    ));
+}
+
+#[test]
+fn tx_modifiable_permits_zip374_bits_rejects_reserved_and_clears_on_io_and_signing() {
+    let (parts, _, key) = two_input_payment();
+    let base = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
+    let mut wire: Wire = postcard::from_bytes(&base[crate::VERSIONED_HEADER_LEN..]).unwrap();
+
+    // Bits 2..=6 (including bit 2 Has SIGHASH_SINGLE) must be rejected in v7.
+    for bit in 2..=6 {
+        wire.global.tx_modifiable = 1 << bit;
+        let encoded = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+        assert!(matches!(
+            Pczt::parse(&encoded, &network(), 12.into()),
+            Err(Error::InvalidVersion)
+        ));
+    }
+
+    // Bits 0, 1, 7 are allowed and merge towards false in combine.
+    wire.global.tx_modifiable = 0b1000_0011;
+    let a = Pczt::parse(
+        &postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap(),
+        &network(),
+        12.into(),
+    )
+    .unwrap();
+    wire.global.tx_modifiable = 0b0000_0001;
+    let b = Pczt::parse(
+        &postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap(),
+        &network(),
+        12.into(),
+    )
+    .unwrap();
+    let mut combined = a.combine(b).unwrap();
+    assert_eq!(combined.tx_modifiable(), 0b0000_0001);
+    combined.finalize_io().unwrap();
+    assert_eq!(combined.tx_modifiable(), 0);
+
+    // Signing also clears modifiable flags.
+    wire.global.tx_modifiable = 0b1000_0011;
+    let mut signable = Pczt::parse(
+        &postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap(),
+        &network(),
+        12.into(),
+    )
+    .unwrap();
+    signable.sign_legacy(0, &key).unwrap();
+    assert_eq!(signable.tx_modifiable(), 0);
+}
+
+#[test]
+fn zip233_amount_and_explicit_fee_enforce_balance_and_extract_into_v7() {
+    let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+    let pk = secp256k1::PublicKey::from_secret_key(&key);
+    let legacy = TransparentAddress::from_pubkey(&pk);
+    let seed = seed_coin(&legacy, &[500_000]);
+    let burn = Zatoshis::const_from_u64(50_000);
+    let rule = zip317::FeeRule::standard();
+    let make = |out_val: Zatoshis| {
+        let mut b = builder_for(network());
+        b.add_transparent_p2pkh_input(
+            pk,
+            OutPoint::new(*seed.txid().as_ref(), 0),
+            seed.transparent_bundle().unwrap().vout[0].clone(),
+        )
+        .unwrap();
+        b.add_transparent_pq_output::<Infallible>(ParameterSet::Bonsai, &[8; 32], out_val)
+            .unwrap();
+        b.set_zip233_amount(burn);
+        b
+    };
+    let fee = make(Zatoshis::const_from_u64(1)).get_fee(&rule).unwrap();
+    let out_val = ((Zatoshis::const_from_u64(500_000) - fee).unwrap() - burn).unwrap();
+    let parts = make(out_val)
+        .build_for_pczt(ChaCha20Rng::seed_from_u64(3), &rule)
+        .unwrap()
+        .pczt_parts;
+    let mut pczt = Pczt::from_parts(parts, 12.into()).unwrap();
+    assert_eq!(pczt.fee().unwrap(), fee);
+    assert_eq!(pczt.zip233_amount().unwrap(), burn);
+
+    // Tampering with Global.fee causes value-balance failure before signing/IO-finalizing.
+    let bytes = pczt.serialize();
+    let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    wire.global.fee += 1;
+    let bad = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+    assert!(matches!(
+        Pczt::parse(&bad, &network(), 12.into()),
+        Err(Error::InvalidAmounts)
+    ));
+    // With modifiable bits set, imbalanced fee parses (Constructor in progress), but
+    // `finalize_io` and signing refuse it.
+    wire.global.tx_modifiable = 0b0000_0011;
+    let mut mutable = Pczt::parse(
+        &postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap(),
+        &network(),
+        12.into(),
+    )
+    .unwrap();
+    assert!(matches!(mutable.finalize_io(), Err(Error::InvalidAmounts)));
+    assert!(matches!(
+        mutable.sign_legacy(0, &key),
+        Err(Error::InvalidAmounts)
+    ));
+
+    // Balanced PCZT extracts a v7 transaction with exact fee and ZIP 233 NSM delta.
+    pczt.sign_legacy(0, &key).unwrap();
+    let tx = pczt.finalize().unwrap().extract().unwrap();
+    assert_eq!(
+        tx.v7_fields().unwrap().value_deltas.nsm,
+        -ZatBalance::from(burn)
+    );
+    assert_eq!(
+        tx.v7_fields().unwrap().value_deltas.fee,
+        -ZatBalance::from(fee)
+    );
+}
+
+#[test]
+fn pq_output_user_address_is_checked_before_signing() {
+    let (parts, _, key) = two_input_payment();
+    let mut pczt = Pczt::from_parts(parts, 12.into()).unwrap();
+    let expected_commitment = *pczt.pq_transparent().outputs()[0].txout().commitment();
+    let good_ua = unified::Address::try_from_items(
+        unified::Revision::R2,
+        vec![unified::Uitem::Data(unified::Receiver::PqTransparent(
+            unified::PqReceiver::new(unified::PqScheme::Bonsai, expected_commitment),
+        ))],
+    )
+    .unwrap()
+    .encode(&network().network_type());
+    let wrong_ua = unified::Address::try_from_items(
+        unified::Revision::R2,
+        vec![unified::Uitem::Data(unified::Receiver::PqTransparent(
+            unified::PqReceiver::new(unified::PqScheme::Bonsai, [0xee; 32]),
+        ))],
+    )
+    .unwrap()
+    .encode(&network().network_type());
+
+    pczt.update_pq_output(0, |out| {
+        out.set_user_address(wrong_ua);
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        pczt.sign_legacy(0, &key),
+        Err(Error::InvalidUserAddress)
+    ));
+
+    pczt.update_pq_output(0, |out| {
+        out.set_user_address(good_ua);
+        Ok(())
+    })
+    .unwrap();
+    let mut parsed = Pczt::parse(&pczt.serialize(), &network(), 12.into()).unwrap();
+    parsed.sign_legacy_batch([(0, &key), (1, &key)]).unwrap();
+    parsed.finalize().unwrap().extract().unwrap();
+}
+
+#[test]
+fn threshold_spend_and_custom_body_finalize_through_pczt_v3() {
+    // 2-of-3 ZIP 48 threshold PQ spend with ZIP 48 key origins round-tripped over wire.
+    let k1 = bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &[11; bonsai::SEED_BYTES]);
+    let k2 = bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &[12; bonsai::SEED_BYTES]);
+    let k3 = bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &[13; bonsai::SEED_BYTES]);
+    let pks = [k1.public_key(), k2.public_key(), k3.public_key()];
+    let threshold =
+        Threshold::sorted(ParameterSet::Bonsai, 2, pks.iter().map(|pk| pk.as_slice())).unwrap();
+    let coin = zcash_primitives::transaction::v7::PqTxOut::new(
+        Zatoshis::const_from_u64(3_000_000),
+        ParameterSet::Bonsai,
+        threshold.commitment(),
+    );
+    let mut b = builder_for(network());
+    b.add_transparent_pq_threshold_input::<Infallible>(&threshold, OutPoint::new([6; 32], 0), coin)
+        .unwrap();
+    let rule = zip317::FeeRule::standard();
+    let fee = b.get_fee(&rule).unwrap();
+    b.add_transparent_pq_output::<Infallible>(
+        ParameterSet::Bonsai,
+        &threshold.commitment(),
+        (coin.value() - fee).unwrap(),
+    )
+    .unwrap();
+    let parts = b
+        .build_for_pczt(ChaCha20Rng::seed_from_u64(3), &rule)
+        .unwrap()
+        .pczt_parts;
+    let mut base = Pczt::from_parts(parts, 12.into()).unwrap();
+    for (idx, pk) in pks.iter().enumerate() {
+        let origin = section::KeyOrigin::new(
+            [idx as u8 + 1; 32],
+            network().coin_type(),
+            0,
+            section::KeyTree::THRESHOLD,
+            0,
+            1,
+            0,
+        );
+        base.update_pq_input(0, |input| input.set_key_origin(pk, origin))
+            .unwrap();
+    }
+    let bytes = base.serialize();
+    let mut copy1 = Pczt::parse(&bytes, &network(), 12.into()).unwrap();
+    let mut copy2 = Pczt::parse(&bytes, &network(), 12.into()).unwrap();
+    assert_eq!(copy1.pq_transparent().inputs()[0].key_origins().len(), 3);
+
+    copy1
+        .sign_bonsai_by_origin(&[1; 32], |req, _origin| {
+            assert_eq!(req.public_key(), k1.public_key().as_slice());
+            Ok::<_, Infallible>(Some(k1.sign(req.digest(), req.signing_context()).unwrap()))
+        })
+        .unwrap();
+    copy2
+        .sign_bonsai_by_origin(&[3; 32], |req, _origin| {
+            assert_eq!(req.public_key(), k3.public_key().as_slice());
+            Ok::<_, Infallible>(Some(k3.sign(req.digest(), req.signing_context()).unwrap()))
+        })
+        .unwrap();
+
+    // Redact body on a copy and combine back with the copy that has body.
+    let mut redacted = Pczt::parse(&copy1.serialize(), &network(), 12.into()).unwrap();
+    redacted
+        .update_pq_input(0, |input| {
+            input.clear_body();
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        Pczt::parse(&redacted.serialize(), &network(), 12.into())
+            .unwrap()
+            .pq_transparent()
+            .inputs()[0]
+            .body()
+            .is_none()
+    );
+
+    let combined = Pczt::parse(&redacted.serialize(), &network(), 12.into())
+        .unwrap()
+        .combine(Pczt::parse(&copy2.serialize(), &network(), 12.into()).unwrap())
+        .unwrap();
+    assert_eq!(
+        combined.pq_transparent().inputs()[0]
+            .partial_signatures()
+            .len(),
+        2
+    );
+    let finalized = combined.finalize().unwrap();
+    assert!(finalized.pq_transparent().inputs()[0].body().is_none());
+    let tx = finalized.extract().unwrap();
+    assert_eq!(tx.pq_parts().unwrap().inputs().len(), 1);
+}
+
+#[test]
+fn custom_pq_body_finalizes_with_finalize_pq_input_with_script() {
+    let custom_body = vec![0x51]; // OP_1
+    let commitment = transparent::pq::output::commitment_to(&custom_body);
+    let coin = zcash_primitives::transaction::v7::PqTxOut::new(
+        Zatoshis::const_from_u64(1_000_000),
+        ParameterSet::Bonsai,
+        commitment,
+    );
+    let (parts, _, _) = two_input_payment();
+    let mut pczt = Pczt::from_parts(parts, 12.into()).unwrap();
+    // Replace inputs with a single custom-body PQ input balancing the output + fee.
+    let out_val = pczt.pq_transparent().outputs()[0].txout().value();
+    let fee = (coin.value() - out_val).unwrap();
+    let pq_input = section::Input::parse(
+        [0xaa; 32],
+        0,
+        None,
+        None,
+        None,
+        None,
+        coin.value().into_u64(),
+        0,
+        1,
+        commitment,
+        Some(custom_body),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    pczt.legacy = legacy_wire::EMPTY_BUNDLE.into_parsed().unwrap();
+    pczt.pq = section::Bundle::parse(vec![pq_input], pczt.pq.outputs().to_vec()).unwrap();
+    pczt.global.fee = fee.into_u64();
+
+    let mut parsed = Pczt::parse(&pczt.serialize(), &network(), 12.into()).unwrap();
+    let good_script = Script(zcash_script::script::Code(vec![0x01, 0x51]));
+    parsed
+        .finalize_pq_input_with_script(0, good_script)
+        .unwrap();
+    let tx = parsed.finalize().unwrap().extract().unwrap();
+    assert_eq!(tx.pq_parts().unwrap().inputs().len(), 1);
+}
+
+#[test]
+fn legacy_p2pkh_rejects_spoofed_redeem_script_and_unverified_script_sig() {
+    let (parts, _, key) = two_input_payment();
+    let base = Pczt::from_parts(parts, 12.into()).unwrap();
+    let bytes = base.serialize();
+
+    // 1. Injecting a redeem_script + bogus script_sig onto a P2PKH input is rejected on parse.
+    let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    if let Some(tb) = wire.transparent.as_mut() {
+        tb.inputs[0].redeem_script = Some(vec![0x51]);
+        tb.inputs[0].script_sig = Some(vec![0x51]);
+    }
+    let spoofed = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+    assert!(matches!(
+        Pczt::parse(&spoofed, &network(), 12.into()),
+        Err(Error::InvalidLegacy)
+    ));
+
+    // 2. Even without redeem_script, a bogus pre-existing P2PKH script_sig is rejected by
+    //    both finalize() and extract(), rather than discarding valid partial signatures.
+    let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    if let Some(tb) = wire.transparent.as_mut() {
+        tb.inputs[0].script_sig = Some(vec![0x51]);
+    }
+    let tampered = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+    let mut parsed = Pczt::parse(&tampered, &network(), 12.into()).unwrap();
+    parsed.sign_legacy(1, &key).unwrap();
+    assert!(matches!(parsed.finalize(), Err(Error::InvalidSignature)));
+    // Directly calling extract() when all inputs carry a script_sig still verifies P2PKH.
+    let mut both_bogus_wire: Wire =
+        postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    if let Some(tb) = both_bogus_wire.transparent.as_mut() {
+        tb.inputs[0].script_sig = Some(vec![0x51]);
+        tb.inputs[1].script_sig = Some(vec![0x51]);
+    }
+    let both_bogus =
+        postcard::to_extend(&both_bogus_wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+    let both_parsed = Pczt::parse(&both_bogus, &network(), 12.into()).unwrap();
+    assert!(matches!(
+        both_parsed.extract(),
+        Err(Error::InvalidSignature)
+    ));
+}
+
+#[test]
+fn combine_rejects_legacy_locktime_mutation_and_disjoint_imbalanced_halves() {
+    let (parts, _, _) = two_input_payment();
+    let base = Pczt::from_parts(parts, 12.into()).unwrap();
+    let bytes = base.serialize();
+
+    // 1. Peer mutating legacy required_height_lock_time from None to Some(...) must fail combine.
+    let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    if let Some(tb) = wire.transparent.as_mut() {
+        tb.inputs[0].required_height_lock_time = Some(499_999_999);
+    }
+    let mutated = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+    let peer = Pczt::parse(&mutated, &network(), 12.into()).unwrap();
+    assert!(matches!(base.combine(peer), Err(Error::EffectsMismatch)));
+
+    // 2. Combining two imbalanced PCZTs with disjoint modifiable bits (0b01 & 0b10 -> 0) must fail.
+    let mut a_wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    a_wire.global.tx_modifiable = 0b0000_0001;
+    a_wire.global.fee += 100;
+    let a = Pczt::parse(
+        &postcard::to_extend(&a_wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap(),
+        &network(),
+        12.into(),
+    )
+    .unwrap();
+
+    let mut b_wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    b_wire.global.tx_modifiable = 0b0000_0010;
+    b_wire.global.fee += 100;
+    let b = Pczt::parse(
+        &postcard::to_extend(&b_wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap(),
+        &network(),
+        12.into(),
+    )
+    .unwrap();
+
+    assert!(matches!(a.combine(b), Err(Error::InvalidAmounts)));
+}
+
+#[test]
+fn sign_legacy_batch_is_atomic_and_preserves_tx_modifiable_on_error() {
+    let (parts, _, good_key) = two_input_payment();
+    let wrong_key = secp256k1::SecretKey::from_secret_bytes([99; 32]).unwrap();
+    let mut pczt = Pczt::from_parts(parts, 12.into()).unwrap();
+    pczt.global.tx_modifiable = 0b1000_0011;
+
+    assert!(matches!(
+        pczt.sign_legacy_batch([(0, &good_key), (1, &wrong_key)]),
+        Err(Error::InvalidLegacy)
+    ));
+    // Neither input was mutated and tx_modifiable remains intact.
+    assert!(pczt.legacy.inputs()[0].partial_signatures().is_empty());
+    assert!(pczt.legacy.inputs()[1].partial_signatures().is_empty());
+    assert_eq!(pczt.tx_modifiable(), 0b1000_0011);
+}
+
+#[test]
+fn pq_key_origin_coin_type_and_empty_extended_map_are_rejected() {
+    let (parts, _, _) = two_input_payment();
+    let mut pczt = Pczt::from_parts(parts, 12.into()).unwrap();
+    let bytes = pczt.serialize();
+
+    // 1. Empty "zakura:pq_key_origins" proprietary entry (postcard empty map = [0x00]) is rejected.
+    let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    if let Some(tb) = wire.transparent.as_mut() {
+        tb.pq_outputs[0]
+            .proprietary
+            .insert(pq::EXTENDED_KEY_ORIGINS_KEY.into(), vec![0x00]);
+    }
+    let bad_ext = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+    assert!(matches!(
+        Pczt::parse(&bad_ext, &network(), 12.into()),
+        Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin))
+    ));
+
+    // 2. Wrong coin_type in PqKeyOrigin is rejected by update_pq_output and parse.
+    let wrong_coin_type = section::KeyOrigin::new(
+        [1; 32],
+        133, // mainnet coin_type on a testnet/regtest PCZT (coin_type == 1)
+        0,
+        section::KeyTree::SingleKey { scope: 0 },
+        0,
+        1,
+        0,
+    );
+    assert!(matches!(
+        pczt.update_pq_output(0, |output| {
+            output.set_key_origin(&[7; 40], wrong_coin_type.clone())
+        }),
+        Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin))
+    ));
+
+    let mut wire_ct: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    if let Some(tb) = wire_ct.transparent.as_mut() {
+        tb.pq_outputs[0].key_origins.insert(
+            [7; 40],
+            pq::PqKeyOrigin {
+                seed_fingerprint: [1; 32],
+                coin_type: 133,
+                account: 0,
+                scope: 0,
+                index: 0,
+                scheme: 1,
+                mode: 0,
+            },
+        );
+    }
+    let bad_ct = postcard::to_extend(&wire_ct, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+    assert!(matches!(
+        Pczt::parse(&bad_ct, &network(), 12.into()),
+        Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin))
     ));
 }

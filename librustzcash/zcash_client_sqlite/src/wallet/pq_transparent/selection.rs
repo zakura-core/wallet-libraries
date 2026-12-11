@@ -18,8 +18,11 @@ use zcash_client_backend::{
     },
     proto::service::BlockId,
 };
-use zcash_primitives::transaction::{fees::zip317::FeeRule, pq::pczt::KeyOrigin};
-use zcash_protocol::consensus::{BlockHeight, Parameters};
+use zcash_primitives::transaction::{
+    fees::zip317::FeeRule,
+    pq::pczt::{KeyOrigin, KeyTree},
+};
+use zcash_protocol::consensus::{BlockHeight, NetworkConstants, Parameters};
 
 impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, R> {
     /// Selects PQ transparent receipts with the confirmations `confirmations` requires of
@@ -158,27 +161,30 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
 #[cfg(feature = "orchard")]
 pub const MAX_SHIELDED_COINS: usize = 20;
 
-/// The value of the `derivation_version` field that Common's PQ signing-request key origin
-/// still carries. The key derivation has no version and this number selects no key: the
-/// field is to be removed from Common's key origin, and until then every request carries 1.
-pub(super) const SIGNING_REQUEST_DERIVATION_VERSION: u8 = 1;
-
 /// The signing-key origin of the account's PQ transparent key at an index.
-fn key_origin(conn: &Connection, id: i64) -> Result<impl Fn(u32) -> KeyOrigin, SqliteClientError> {
+fn key_origin<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    id: i64,
+) -> Result<impl Fn(u32) -> KeyOrigin, SqliteClientError> {
     let (fingerprint, account): ([u8; 32], u32) = conn.query_row(
         "SELECT hd_seed_fingerprint, hd_account_index FROM accounts WHERE id = ?1",
         [id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    let coin_type = params.coin_type();
     let policy = PqKeyPolicy::first_slice();
     Ok(move |index| {
         KeyOrigin::new(
             fingerprint,
+            coin_type,
             account,
-            PqKeyScope::External.code(),
+            KeyTree::SingleKey {
+                scope: u32::from(PqKeyScope::External.code()),
+            },
             index,
+            policy.scheme.code(),
             policy.profile.code(),
-            SIGNING_REQUEST_DERIVATION_VERSION,
         )
     })
 }
@@ -197,7 +203,7 @@ fn spendable_coins<P: Parameters>(
     target: BlockHeight,
     min_confirmations: u32,
 ) -> Result<Vec<Candidate>, SqliteClientError> {
-    let origin = key_origin(conn, id)?;
+    let origin = key_origin(conn, params, id)?;
     Ok(
         coins::load_spendable_coins(conn, params, id, target, min_confirmations)?
             .into_iter()

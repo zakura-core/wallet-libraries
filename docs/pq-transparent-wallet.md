@@ -80,7 +80,7 @@ flowchart LR
     D["per-address history<br/>from the indexer"]
   end
   subgraph Pay["Payment builder: zcash_client_backend + pczt"]
-    B["quote, fee, change,<br/>signing request (PCZT v4)"]
+    B["quote, fee, change,<br/>signing request (PCZT v3)"]
   end
   Common["Common: output encoding,<br/>addresses, signature digest<br/>(zcash/zips#1518)"]
 
@@ -101,7 +101,7 @@ flowchart LR
 | Key layer | `zakura/pq-keys` (`derive_pq_key_material`, `PqKeyPolicy`, `PqKeyScope`, `external_discovery_end`) | The derivation path with its scope level, the key policy (scheme, profile, window), and the rule for which keys to watch. No I/O. |
 | Wallet store | `librustzcash/zcash_client_sqlite/src/wallet/pq_transparent*` | Public keys and their commitments, per-key issuance and settlement, payments seen on chain, spendable coins, and saved signing requests. Payment reservations apply to both kinds of transparent coin (see Storage below). |
 | Discovery | `librustzcash/zcash_client_backend/src/pq_transparent/history.rs` | Asking the indexer (lightwalletd or ztreamer with PQ support) for the full history of each watched address, and checking it is consistent at one block. |
-| Payment builder | `librustzcash/zcash_client_backend/src/pq_transparent/payment.rs`, `librustzcash/pczt/src/v3` | The fee quote, change, and the signing request (a PCZT version 4 with a PQ section) that a software or hardware signer can sign. |
+| Payment builder | `librustzcash/zcash_client_backend/src/pq_transparent/payment.rs`, `librustzcash/pczt/src/v3` | The fee quote, change, and the signing request (a ZIP 374 PCZT v3 with a PQ section) that a software or hardware signer can sign. |
 | Common | The revision pinned in [`manifests/sources.toml`](../manifests/sources.toml) | The output and address encodings, the signature digest and signing context, the transaction builder. This is zcash/zips#1518 territory. |
 
 ## Storage: what is PQ-specific and what is shared
@@ -383,7 +383,7 @@ for PQ addresses.
 | Topic | Specification | Code today | What has to happen |
 | --- | --- | --- | --- |
 | Viewing key list | Defined (zcash/zips#1518) | Not built: Common keeps PQ receivers out of viewing keys while Common 794 is parked, and the wallet has no export | Build the export described above once Common parses the item. |
-| Derivation version | None: the tag is `[scheme, mode]` (zcash/zips#1521) | The derivation has none. Common's signing-request key origin still carries a `derivation_version` field, always 1, and `pq_transparent_accounts.derivation_version` stores 1 | Drop the field from Common's key origin once the scope change (Common PR 850) lands, and decide whether to drop the column in place or with a new migration. |
+| Derivation version | None: the tag is `[scheme, mode]` (zcash/zips#1521) | The derivation and Common's signing-request key origin no longer carry a `derivation_version` field; `pq_transparent_accounts.derivation_version` still stores 1 | Decide whether to drop the SQLite column in place or with a new migration. |
 | Bonsai version | 0.4.0-rc.2 (`zpq-blake2-160`) | Each revision needs its own public seed. The rc.1 prototype derives different public keys from the same ZIP 333 seed material. | Use the previous implementation and path to restore old keys or verify old signatures. Match firmware to the new recovery vectors before issuing receivers. |
 
 See [the software wallet follow-up plan](pq-transparent-software-wallet-followups.md)

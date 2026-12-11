@@ -1153,7 +1153,10 @@ mod tests {
         assert_eq!(section.inputs().len(), 1);
         assert_eq!(section.inputs()[0].prevout_txid(), &largest);
         let change = &section.outputs()[0];
-        assert_eq!(change.key_origin().map(|o| o.key_index()), Some(1));
+        assert_eq!(
+            change.key_origins().values().next().map(|o| o.index()),
+            Some(1)
+        );
         let key_1: [u8; 32] = db
             .conn
             .query_row(

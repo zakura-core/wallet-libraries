@@ -9,35 +9,44 @@ and this library adheres to Rust's notion of
 
 ### Added
 
-- `v3`, available at NU8 activation: a PCZT format for v7 transactions with PQ transparent
-  inputs and outputs, bound to the configured network when signing. Its
-  roles create, sign, combine and extract such a transaction, preserving scripts already finalized by a device. The
-  format requires zero transaction locktime and may change without notice.
-  The `v3` module and feature now use PCZT wire version 4. PQ key origins include
-  the scope between the account and key index. Only the external scope is defined, and
-  `Pczt::from_parts` refuses any other with `Error::UnsupportedKeyScope`. Wallets and signers must reject version 3
-  before decoding because the same bytes can describe different key profiles.
+- `v3`, available at NU8 activation: a ZIP 374 PCZT v3 format (`b"PCZT\x03\x00\x00\x00"`)
+  for v7 transactions with legacy transparent, post-quantum (PQ) transparent, Sapling,
+  Orchard, and Ironwood bundles, bound to the configured network when signing. Its roles
+  create, update, prove, sign, combine, finalize, and extract such a transaction,
+  preserving scripts already finalized by a device. `Global` carries explicit `fee` and
+  `zip233_amount`, resolves locktime across fallback, legacy, and PQ inputs, and enforces
+  ZIP 374 `tx_modifiable` flag semantics (bits `0`, `1`, and `7`). PQ wire fields follow
+  ZIP 374 v3 field order and fixed-size map encodings (`[u8; 40]` public keys, `[u8; 7812]`
+  signatures), encoding ZIP 333 origins in `key_origins` and preserving non-ZIP-333 origins
+  (such as ZIP 48 threshold keys) in the `"zakura:pq_key_origins"` proprietary entry. Only
+  external scope (`0`) is signed by origin; `scope` values `0..=1` round-trip on the wire.
+  Wallets and signers reject PCZT version 4 before decoding.
   Default builds include v3 with Halo2. Serialization-only consumers can disable
   default features. To use v3 with Sensei, disable defaults, enable `v3`, and
   select `backend-sensei` on the application's Common dependency.
-- Version 4 requests may carry an Ironwood bundle, so a payment can shield PQ transparent coins into
-  Ironwood, pay a post-quantum address from Ironwood notes, or both. Sapling and Orchard
-  bundles are refused. `Pczt::finalize_io`, `Pczt::prove` (with the `prover` feature),
-  `Pczt::sign_ironwood` and `Pczt::apply_ironwood_signature` play the Ironwood roles,
-  and `Pczt::extract` binds the bundle and checks its binding signature. Each signature
-  signs the digest of its own position, which `Pczt::ironwood_sighash` gives a signer
-  that holds the key elsewhere; a version 4 request has no digest shared by all its shielded
-  signatures.
-  Both Halo2 and Sensei support Ironwood parsing with `v3` alone. Signer review
-  authenticates encrypted notes for nonzero outputs. Combining requests checks
-  reconstructed commitments before accepting signatures from another copy.
+- PCZT v3 requests may carry Sapling, Orchard, and/or Ironwood bundles alongside legacy and
+  PQ transparent parts (including shielded-only payments with `transparent: None`), with
+  deferred anchors allowed prior to proving and extraction. `Pczt::finalize_io`,
+  `Pczt::prove` / `Pczt::prove_orchard` / `Pczt::prove_sapling` (with the `prover` feature),
+  `Pczt::sign_sapling`, `Pczt::sign_orchard`, `Pczt::apply_orchard_signature`,
+  `Pczt::sign_ironwood`, `Pczt::apply_ironwood_signature`, `Pczt::set_sapling_anchor`,
+  `Pczt::set_orchard_anchor`, `Pczt::set_ironwood_anchor`, `Pczt::update_pq_input`,
+  `Pczt::update_pq_output`, and `Pczt::finalize_pq_input_with_script` play the v3 roles,
+  and `Pczt::extract` binds every present shielded bundle and checks its binding signature.
+  Each Ironwood/Orchard signature signs the digest of its own position, which
+  `Pczt::ironwood_sighash` / `Pczt::orchard_sighash` gives a signer that holds the key
+  elsewhere. Both Halo2 and Sensei support Ironwood parsing with `v3` alone. Signer review
+  authenticates encrypted notes for nonzero outputs and verifies `PqOutput.user_address`
+  against the output's `(scheme, commitment)` on the configured network. Combining requests
+  checks reconstructed commitments before accepting signatures from another copy.
 - `Pczt::ironwood_spend_nullifiers` identifies funded Ironwood inputs for wallet checks
   before broadcast, excluding zero-value padding.
-- `Pczt::spends_ironwood_notes` tells whether a version 4 request spends an Ironwood note that
+- `Pczt::spends_ironwood_notes` tells whether a v3 request spends an Ironwood note that
   holds value, after checking each spend against its value commitment.
-- Outside Regtest, `Pczt::verify_spent_coins`, and the signing and extraction roles that call
-  it, refuse a coinbase coin that funds a legacy or PQ transparent output with
-  `Error::CoinbaseTransparentOutput`.
+- Outside Regtest, `Pczt::verify_spent_coins` refuses a coinbase coin that funds a legacy
+  or PQ transparent output with `Error::CoinbaseTransparentOutput`. Signing and extraction
+  roles no longer require caller-supplied funding transactions; callers that hold funding
+  transactions call `Pczt::verify_spent_coins` explicitly.
 
 ### Changed
 
