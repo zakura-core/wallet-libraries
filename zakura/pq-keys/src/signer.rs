@@ -751,6 +751,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn threshold_sign_matches_zip48_external_branch_vector() {
+        let seed = test_seed(0);
+        let params = crate::tests::Scheduled(NetworkType::Test);
+        let mut signer = SeedPqSigner::new(&seed, &params, 10.into()).unwrap();
+        let origin = PqThresholdKeyOrigin {
+            network: NetworkType::Test,
+            account: account(0),
+            profile: PqProfile::Regular,
+            index: PqKeyIndex::new(9).unwrap(),
+        };
+        // Same Testnet vector as Common's PCZT origin expansion at 133273'/0'/9'.
+        let material = derive_threshold_key_material(&seed, &origin).unwrap();
+        assert_eq!(
+            blake2b_simd::Params::new()
+                .hash_length(32)
+                .hash(material.expose_secret())
+                .to_hex()
+                .as_str(),
+            "ad11148ef12938510bfa5eda7211c627d5e05cb6040b5e976283c3ae5989f902"
+        );
+        let request = PqThresholdSignRequest {
+            public_key: bonsai::keygen_internal(origin.profile, material.expose_secret())
+                .public_key(),
+            origin,
+            message: vec![9; 32],
+            ctx: b"ZcashT".to_vec(),
+        };
+        let signatures = signer
+            .sign_threshold(core::slice::from_ref(&request))
+            .unwrap();
+        assert!(bonsai::verify(
+            &request.public_key,
+            &request.message,
+            &signatures[0].0,
+            &request.ctx,
+        ));
+    }
+
     /// A threshold signature verifies under the key the seed gives at the origin, which is
     /// the key `provision_threshold_keys` returns.
     #[test]
