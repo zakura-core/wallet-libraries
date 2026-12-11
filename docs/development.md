@@ -210,9 +210,13 @@ Hosted Linux CI uses `line-tables-only` debuginfo (with Rust 1.98's default
 `cache-workspace-crates: false` and `save-if: github.ref == 'refs/heads/main'`
 so `Swatinem/rust-cache` prunes test binaries and keeps `main`'s cache warm
 within GitHub's 10 GB quota (PRs that change `Cargo.lock` or the toolchain build
-cold without evicting `main`). Strict feature-subset configurations run
-`cargo check --all-targets` under shared target directories while each distinct
-runtime feature suite runs in full.
+cold without evicting `main`). Strict feature-subset configurations run `cargo check --all-targets` under
+shared target directories while each distinct runtime feature suite runs in
+full. The five heavy suites (`proving`, `pq-transparent-regtest`, `zewif`,
+`receiver-wallet`, `transparent-pir-testing`) compile once via
+`scripts/ci_shard.py` and run deterministic round-robin `libtest` shards so
+process-local proving-key caches and the standard Rust test runner are
+preserved.
 
 A passing focused check does not prove all privacy, migration, protocol, or
 feature combinations; use their affected lanes and final CI. Keep process-local

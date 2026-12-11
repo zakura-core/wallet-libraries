@@ -107,7 +107,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        config: [default, tor, pczt, proving, pq-transparent-regtest, zewif, receiver-wallet, transparent-pir-testing]
+        config: [default, tor, pczt]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup show
@@ -202,6 +202,29 @@ jobs:
           done
       - run: git diff --exit-code
 
+  sharded-tests:
+    needs: prepare
+    if: needs.prepare.outputs.rust == 'true'
+    name: ${{ matrix.config }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - config: proving
+            shards: '["1/4","2/4","3/4","4/4"]'
+          - config: pq-transparent-regtest
+            shards: '["1/2","2/2"]'
+          - config: zewif
+            shards: '["1/2","2/2"]'
+          - config: receiver-wallet
+            shards: '["1/2","2/2"]'
+          - config: transparent-pir-testing
+            shards: '["1/2","2/2"]'
+    uses: ./.github/workflows/sharded-tests.yml
+    with:
+      config: ${{ matrix.config }}
+      shards: ${{ matrix.shards }}
+
   protobuf:
     needs: prepare
     if: needs.prepare.outputs.rust == 'true'
@@ -244,6 +267,7 @@ jobs:
       - test-wallet-checks
       - test-pir-client-features
       - test-standalone-crates
+      - sharded-tests
       - protobuf
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -264,6 +288,7 @@ jobs:
               'test-wallet-checks',
               'test-pir-client-features',
               'test-standalone-crates',
+              'sharded-tests',
               'protobuf',
           ):
               assert jobs[name]['result'] == expected, jobs
