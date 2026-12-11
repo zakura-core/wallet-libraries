@@ -189,7 +189,9 @@ pub enum PaymentError {
 }
 
 impl Destination {
-    fn check_dust(&self, value: Zatoshis) -> Result<(), PaymentError> {
+    /// Returns [`PaymentError::Dust`] when a transparent amount is below its relay floor.
+    /// Check fixed recipients before selecting inputs since more coins cannot raise the amount.
+    pub fn check_dust(&self, value: Zatoshis) -> Result<(), PaymentError> {
         let floor = match self {
             Self::PqTransparent(_) => 57,
             Self::Legacy { .. } => 54,
@@ -279,20 +281,48 @@ impl Destination {
     }
 }
 
+const MAX_RELAY_BYTES: usize = 320_000;
+// Allow for header, deltas, bundle identifiers, length prefixes and two transparent outputs.
+const PAYMENT_OVERHEAD: usize = 128 + 2 * PqTxOut::SERIALIZED_SIZE;
+
+const fn ironwood_bytes(actions: usize) -> usize {
+    // Each action carries a spend signature. Reserve 256 bytes for bundle-wide
+    // fields including flags, anchor and binding signature.
+    orchard::Proof::expected_proof_size(actions)
+        + actions * (zcash_primitives::transaction::components::orchard::ACTION_SIZE + 64)
+        + 256
+}
+
+/// Maximum Ironwood notes in a payment to a PQ transparent receiver under
+/// the default relay budget. Change can share an action with a spend.
+pub const MAX_IRONWOOD_PAYMENT_NOTES: usize = {
+    let mut count = 0;
+    while PAYMENT_OVERHEAD + ironwood_bytes(count + 1) <= MAX_RELAY_BYTES {
+        count += 1;
+    }
+    count
+};
+
 /// Bound the signed size before asking for any signatures. The PCZT itself
 /// has different framing and does not yet contain the authorization scripts.
-fn check_relay_size(inputs: &[SelectedCoin], recipient: &Destination) -> Result<(), PaymentError> {
+fn check_relay_size(
+    inputs: &[SelectedCoin],
+    has_ironwood_output: bool,
+) -> Result<(), PaymentError> {
     use zcash_primitives::transaction::pq::{pq_input_size, single_key_script_sig_len};
 
-    const MAX_BYTES: usize = 320_000;
-    // The v7 header, fee and transparent deltas, bundle identifiers, length
-    // prefixes, lock time and counts fit in 128 bytes. Allow two outputs,
-    // each at most the size of a PQ output, including possible change.
-    let mut bytes = 128 + 2 * PqTxOut::SERIALIZED_SIZE;
-    if matches!(recipient, Destination::Ironwood { .. }) {
-        // One shielded output pads to two actions. Each fits in 1 KiB with
-        // its signature. Reserve 256 bytes for flags, anchor and binding data.
-        bytes += orchard::Proof::expected_proof_size(2) + 2 * 1024 + 256;
+    // Mixed funding has already been ruled out. At most two outputs share
+    // the spend actions, with padding to a minimum of two actions.
+    if matches!(inputs.first(), Some(SelectedCoin::Ironwood { .. })) {
+        return if inputs.len() <= MAX_IRONWOOD_PAYMENT_NOTES {
+            Ok(())
+        } else {
+            Err(PaymentError::TooLarge)
+        };
+    }
+    let mut bytes = PAYMENT_OVERHEAD;
+    if has_ironwood_output {
+        bytes += ironwood_bytes(2);
     }
     for input in inputs {
         bytes += match input {
@@ -310,7 +340,7 @@ fn check_relay_size(inputs: &[SelectedCoin], recipient: &Destination) -> Result<
             SelectedCoin::Legacy { .. } => 150,
             SelectedCoin::Ironwood { .. } => return Err(PaymentError::MixedInputs),
         };
-        if bytes > MAX_BYTES {
+        if bytes > MAX_RELAY_BYTES {
             return Err(PaymentError::TooLarge);
         }
     }
@@ -360,13 +390,10 @@ pub fn propose<P: Parameters + Clone>(
     if inputs.iter().any(is_threshold) && !inputs.iter().all(is_threshold) {
         return Err(PaymentError::MixedInputs);
     }
-    if !spends_notes
-        && inputs
-            .iter()
-            .any(|c| !matches!(c, SelectedCoin::Legacy { .. }))
-    {
-        check_relay_size(inputs, recipient)?;
+    if let PaymentAmount::Exact(value) = amount {
+        recipient.check_dust(value)?;
     }
+    check_relay_size(inputs, matches!(recipient, Destination::Ironwood { .. }))?;
     let threshold_change = spent_threshold_change(params.network_type(), inputs)?;
     let available = inputs
         .iter()
@@ -487,6 +514,12 @@ pub fn propose<P: Parameters + Clone>(
             .ok_or(PaymentError::InsufficientFunds)?;
         let to = change_to.as_ref().ok_or(PaymentError::ChangeUnavailable)?;
         to.check_dust(remainder)?;
+        if !spends_notes
+            && matches!(to, Destination::Ironwood { .. })
+            && !matches!(recipient, Destination::Ironwood { .. })
+        {
+            check_relay_size(inputs, true)?;
+        }
         (fee, Some((to, remainder)))
     };
     let mut parts = build(value, remainder)?
@@ -815,6 +848,7 @@ mod tests {
         ));
         let exact = |v| PaymentAmount::Exact(Zatoshis::const_from_u64(v));
         assert!(matches!(quote(1, exact(56)), Err(PaymentError::Dust)));
+        assert!(matches!(quote(41, exact(56)), Err(PaymentError::Dust)));
         let max = quote(1, PaymentAmount::Max)
             .unwrap()
             .recipient_value
@@ -909,6 +943,42 @@ mod tests {
             ),
             Err(PaymentError::PqTransparentChangeRequired)
         ));
+    }
+
+    #[test]
+    fn legacy_funding_obeys_the_signed_relay_budget() {
+        let net = activated_network();
+        let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+        let public_key = secp256k1::PublicKey::from_secret_key(&key);
+        let coin = TxOut::new(
+            Zatoshis::const_from_u64(100_000),
+            TransparentAddress::from_pubkey(&public_key).script().into(),
+        );
+        let coins: Vec<_> = (0..2132)
+            .map(|i| SelectedCoin::Legacy {
+                public_key,
+                coin: coin.clone(),
+                outpoint: OutPoint::new([2; 32], i),
+            })
+            .collect();
+        let to = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+            net.network_type(),
+            PqScheme::Bonsai,
+            [9; 32],
+        ));
+        let quote = |n| {
+            propose(
+                &net,
+                2.into(),
+                &coins[..n],
+                &to,
+                PaymentAmount::Max,
+                None,
+                &FeeRule::standard(),
+            )
+        };
+        assert!(matches!(quote(2132), Err(PaymentError::TooLarge)));
+        assert!(quote(2131).is_ok());
     }
 
     /// Legacy coins alone paying a PQ transparent recipient need change from the caller:

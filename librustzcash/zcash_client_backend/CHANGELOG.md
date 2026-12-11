@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- Payment quotes enforce the default signed relay budget for legacy and Ironwood funding. Fixed recipients below the dust floor are rejected before size estimation.
+
 - `pq_transparent::threshold` spends post-quantum k-of-n threshold coins (ZIP 273 bodies
   over ZIP 48 Revision 1 cosigner keys) for callers that track coins themselves:
   `ThresholdAddress::derive` gives the address of a policy at an index;

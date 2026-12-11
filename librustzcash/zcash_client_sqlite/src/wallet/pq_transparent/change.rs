@@ -814,6 +814,20 @@ mod tests {
     }
 
     #[test]
+    fn fixed_dust_is_refused_even_before_funding_is_available() {
+        let mut wallet = Wallet::with_coins(&[]);
+        assert!(matches!(
+            wallet.legacy_payment(0, 1, PaymentAmount::Exact(Zatoshis::const_from_u64(56))),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::Payment(
+                    zcash_client_backend::pq_transparent::payment::PaymentError::Dust
+                )
+            ))
+        ));
+        assert_eq!(wallet.saved_payments(), 0);
+    }
+
+    #[test]
     fn send_max_can_add_a_pq_coin_when_legacy_proceeds_are_dust() {
         // The legacy input alone leaves 56 zatoshis after the minimum fee.
         let mut empty = Wallet::with_coins(&[]);

@@ -543,8 +543,8 @@ fn tip_target(tip: &BlockId) -> BlockHeight {
 #[test]
 fn oversized_ironwood_payment_leaves_excess_notes_available() {
     // The extra note would cover the oversized request and its fee if the
-    // wallet ignored NU8's Ironwood action limit.
-    let limit = zcash_protocol::consensus::NU8_ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT;
+    // wallet ignored the signed relay budget.
+    let limit = 100;
     let value = 10_000_000;
     let (mut st, keys, tip) = funded_with_notes(limit + 1, value);
     let to = recipient(&st, &keys);

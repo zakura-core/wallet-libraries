@@ -235,6 +235,11 @@ fn select_and_reserve<P: Parameters + Clone>(
     rule: &FeeRule,
 ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
     checked_discovery(conn, id, params, target, indexed_tip)?;
+    if let PaymentAmount::Exact(value) = amount {
+        recipient
+            .check_dust(value)
+            .map_err(PqTransparentWalletError::Payment)?;
+    }
     let coins = spendable_coins(conn, params, id, target, min_confirmations)?;
     // Change goes back to a key the selected PQ transparent coins spend from, chosen by
     // `payment::propose`: issuance never blocks change.

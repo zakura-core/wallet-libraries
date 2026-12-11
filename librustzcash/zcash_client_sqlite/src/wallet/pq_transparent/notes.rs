@@ -60,6 +60,11 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
         if !matches!(recipient, Destination::PqTransparent(_)) {
             return Err(PqTransparentWalletError::Payment(PaymentError::InvalidOutput).into());
         }
+        if let PaymentAmount::Exact(value) = amount {
+            recipient
+                .check_dust(value)
+                .map_err(PqTransparentWalletError::Payment)?;
+        }
         self.transactionally(|db| {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
@@ -209,7 +214,11 @@ fn spendable_notes<P: Parameters>(
     notes.sort_by_key(|note| std::cmp::Reverse(note.note().value().inner()));
     // This NU8 payment has no other shielded bundle. Ironwood change can share
     // an action with a spend, so each selected note costs one action at the limit.
-    notes.truncate(NU8_ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT.min(NU8_GLOBAL_SHIELDED_BUDGET));
+    notes.truncate(
+        NU8_ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT
+            .min(NU8_GLOBAL_SHIELDED_BUDGET)
+            .min(payment::MAX_IRONWOOD_PAYMENT_NOTES),
+    );
     // Witness at the anchor that note selection used: the newest checkpoint at the
     // confirmation depth, which may lie below it while scanning catches up.
     let Some(anchor_height) = wallet::get_anchor_height(conn, target, confirmations.trusted())?
