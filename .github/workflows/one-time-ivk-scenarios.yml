@@ -20,16 +20,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
-      WALLET_LIB_BUILD_ROOT: ${{ github.workspace }}/target/dev-lanes
+      WALLET_LIB_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup show
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: tests-one-time-ivk-scenarios
-          cache-workspace-crates: true
+          cache-workspace-crates: false
           cache-on-failure: true
-          workspaces: . -> target/dev-lanes
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: |
           mkdir -p target/one-time-ivk-scenarios-report
           set -o pipefail

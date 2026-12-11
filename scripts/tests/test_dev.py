@@ -82,8 +82,8 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(first, reused.path)
 
     def run_filtered(self, listing, states=None, ignored=False):
-        args = argparse.Namespace(command="test", config="transparent", package=["zakura-client-sqlite"], profile=None, only=None, filter="ledger", exact=False, ignored=ignored)
-        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"WALLET_LIB_BUILD_ROOT": root}), patch.object(dev, "build_identity", return_value="test"), patch.object(dev, "source_state", side_effect=states or [{"sha": "a", "inputs": "b"}] * 3), patch.object(dev, "run", side_effect=[subprocess.CompletedProcess([], 0, listing), subprocess.CompletedProcess([], 0)]) as run:
+        args = argparse.Namespace(command="test", config="transparent", package=["zakura-client-sqlite"], profile=None, only=None, filter="ledger", exact=False, ignored=ignored, doc=False)
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"WALLET_LIB_BUILD_ROOT": root, "WALLET_LIB_TARGET_DIR": ""}), patch.object(dev, "build_identity", return_value="test"), patch.object(dev, "source_state", side_effect=states or [{"sha": "a", "inputs": "b"}] * 3), patch.object(dev, "run", side_effect=[subprocess.CompletedProcess([], 0, listing), subprocess.CompletedProcess([], 0)]) as run:
             code = dev.execute(args)
             result = json.loads(next(Path(root).glob("**/last-result.json")).read_text())
             return code, result, run.call_args_list
@@ -132,6 +132,72 @@ class WorkflowTests(unittest.TestCase):
     def test_facade_requires_explicit_verification(self):
         with self.assertRaisesRegex(ValueError, "exclusive backends"):
             dev.cargo_args(argparse.Namespace(package=["zakura-wallet-lib"], config="default"))
+
+    def test_flat_target_dir_leases_exact_path_without_nesting(self):
+        with tempfile.TemporaryDirectory() as root:
+            flat = Path(root) / "target"
+            with patch.dict(os.environ, {"WALLET_LIB_TARGET_DIR": str(flat)}):
+                with dev.open_lease("default", "test") as lease:
+                    self.assertEqual(lease.path, flat.resolve())
+                    self.assertTrue((flat / "owner.json").is_file())
+                    with self.assertRaisesRegex(RuntimeError, "already leased"):
+                        with dev.open_lease("default", "test"):
+                            pass
+                self.assertFalse((flat / "owner.json").exists())
+
+    def test_doc_flag_passes_doc_and_validates_combinations(self):
+        args = argparse.Namespace(
+            command="test",
+            config="zewif",
+            package=None,
+            profile=None,
+            only=None,
+            filter=None,
+            exact=False,
+            ignored=False,
+            doc=True,
+        )
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"WALLET_LIB_TARGET_DIR": root}), patch.object(dev, "source_state", return_value={"sha": "a", "inputs": "b"}), patch.object(dev, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            code = dev.execute(args)
+            self.assertEqual(code, 0)
+            self.assertIn("--doc", run.call_args.args[0])
+            self.assertEqual(run.call_args.args[1]["CARGO_TARGET_DIR"], str(Path(root).resolve()))
+        with self.assertRaises(SystemExit):
+            dev.main(["check", "--doc"])
+        with self.assertRaises(SystemExit):
+            dev.main(["test", "--doc", "--ignored", "foo"])
+
+    def test_build_identity_tracks_target_rustflags_and_profile_debug(self):
+        with patch.object(dev, "capture", return_value="host: x86_64-unknown-linux-gnu"):
+            with patch.dict(os.environ, {}, clear=True):
+                base = dev.build_identity("default", "test")
+            with patch.dict(os.environ, {"CARGO_PROFILE_TEST_DEBUG": "line-tables-only"}, clear=True):
+                with_debug = dev.build_identity("default", "test")
+            with patch.dict(
+                os.environ,
+                {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C link-arg=-Wl,--as-needed"},
+                clear=True,
+            ):
+                with_target_rustflags = dev.build_identity("default", "test")
+        self.assertNotEqual(base, with_debug)
+        self.assertNotEqual(base, with_target_rustflags)
+        self.assertNotEqual(with_debug, with_target_rustflags)
+
+    def test_unfiltered_verify_rejects_flat_target_dir(self):
+        args = argparse.Namespace(
+            command="verify",
+            config="default",
+            package=None,
+            profile=None,
+            only=None,
+            filter=None,
+            exact=False,
+            ignored=False,
+            doc=False,
+        )
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"WALLET_LIB_TARGET_DIR": root}):
+            with self.assertRaisesRegex(ValueError, "WALLET_LIB_TARGET_DIR"):
+                dev.execute(args)
 
 
 if __name__ == "__main__":

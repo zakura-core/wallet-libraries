@@ -99,6 +99,9 @@ def build_identity(config: str, profile: str) -> str:
     # Include flags that make artifacts incompatible. Revisions are provenance,
     # not cache keys: Cargo fingerprints decide what can be reused.
     flags = {k: os.environ.get(k, "") for k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER")}
+    for k, v in os.environ.items():
+        if v and (k.startswith("CARGO_TARGET_") and k.endswith(("_RUSTFLAGS", "_LINKER")) or k.startswith("CARGO_PROFILE_")):
+            flags[k] = v
     custom_target = (target.encode() + target_contents) if target.endswith(".json") or Path(target).name != target else b""
     key = hashlib.sha256((rust + json.dumps(flags, sort_keys=True)).encode() + custom_target).hexdigest()[:12]
     return f"{target_name}/{key}/{config}/{profile}"
@@ -106,30 +109,47 @@ def build_identity(config: str, profile: str) -> str:
 
 class Lease:
     """Nonblocking OS lease; killed owners release it without stale-PID recovery."""
-    def __init__(self, root: Path, identity: str):
-        self.root = root / identity
+    def __init__(self, root: Path, identity: str | None):
+        self.exact = identity is None
+        self.root = root if self.exact else root / identity
         self.lock = None
         self.path = None
 
+    def _try_acquire(self, path: Path) -> bool:
+        path.mkdir(parents=True, exist_ok=True)
+        lock = (path / ".lease").open("a+")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            return False
+        self.lock, self.path = lock, path
+        (path / "owner.json").write_text(json.dumps({"pid": os.getpid(), "checkout": str(ROOT), "source": source_state()}, indent=2) + "\n")
+        return True
+
     def __enter__(self):
         self.root.mkdir(parents=True, exist_ok=True)
+        if self.exact:
+            if self._try_acquire(self.root):
+                return self
+            raise RuntimeError(f"build directory is already leased: {self.root}")
         for slot in range(1024):
-            path = self.root / str(slot)
-            path.mkdir(exist_ok=True)
-            lock = (path / ".lease").open("a+")
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                lock.close()
-                continue
-            self.lock, self.path = lock, path
-            (path / "owner.json").write_text(json.dumps({"pid": os.getpid(), "checkout": str(ROOT), "source": source_state()}, indent=2) + "\n")
-            return self
+            if self._try_acquire(self.root / str(slot)):
+                return self
         raise RuntimeError("all build directories are leased; finish an existing check")
 
     def __exit__(self, *exc):
         (self.path / "owner.json").unlink(missing_ok=True)
         self.lock.close()
+
+
+def open_lease(config: str, profile: str) -> Lease:
+    """Acquire an explicit flat target directory (for ephemeral CI runners) or a leased slot."""
+    explicit = os.environ.get("WALLET_LIB_TARGET_DIR", "").strip()
+    if explicit:
+        return Lease(Path(explicit).expanduser().resolve(), None)
+    root = Path(os.environ.get("WALLET_LIB_BUILD_ROOT", str(Path.home() / ".cache/wallet-libraries/targets"))).expanduser().resolve()
+    return Lease(root, build_identity(config, profile))
 
 
 def cargo_args(args) -> list[str]:
@@ -155,21 +175,30 @@ def write_result(path: Path, result: dict):
 
 def execute(args) -> int:
     root = Path(os.environ.get("WALLET_LIB_BUILD_ROOT", str(Path.home() / ".cache/wallet-libraries/targets"))).expanduser().resolve()
+    explicit_target = os.environ.get("WALLET_LIB_TARGET_DIR", "").strip()
     profile = args.profile or ("test" if args.command in {"test", "verify"} else "dev")
     config = (args.only or "verify") if args.command == "verify" else args.config
-    identity = build_identity(config, profile)
     if args.command == "doctor":
+        identity = build_identity(config, profile)
         print(capture(["rustc", "-vV"]))
         print(capture(["cargo", "--version"]))
-        print(f"configuration: {args.config}; profile: {profile}; build root: {root / identity}")
+        target_display = Path(explicit_target).expanduser().resolve() if explicit_target else (root / identity)
+        print(f"configuration: {args.config}; profile: {profile}; build root: {target_display}")
         packages, _ = CONFIGS[args.config]
         manifest = packages[:2] if packages[:1] == ["--manifest-path"] else []
         ready = subprocess.run(["cargo", "metadata", *manifest, "--locked", "--offline", "--format-version", "1"], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         print("dependencies: ready offline" if ready.returncode == 0 else "dependencies: not ready offline; run cargo fetch --locked")
-        for owner in sorted(root.glob("*/*/*/*/*/owner.json")):
-            print(f"build owner: {owner}: {owner.read_text().strip()}")
+        if explicit_target:
+            owner = Path(explicit_target).expanduser().resolve() / "owner.json"
+            if owner.is_file():
+                print(f"build owner: {owner}: {owner.read_text().strip()}")
+        else:
+            for owner in sorted(root.glob("*/*/*/*/*/owner.json")):
+                print(f"build owner: {owner}: {owner.read_text().strip()}")
         return ready.returncode
-    with Lease(root, identity) as lease:
+    if args.command == "verify" and not args.only and explicit_target:
+        raise ValueError("WALLET_LIB_TARGET_DIR cannot be used with unfiltered verify; pass --only or use WALLET_LIB_BUILD_ROOT")
+    with open_lease(config, profile) as lease:
         print(f"build directory: {lease.path}", flush=True)
         env = dict(os.environ, CARGO_TARGET_DIR=str(lease.path))
         before = source_state()
@@ -197,6 +226,8 @@ def execute(args) -> int:
                     argv.append("--all-targets")
                 if args.command == "lint":
                     argv.append("--no-deps")
+                if args.doc:
+                    argv.append("--doc")
                 if args.filter:
                     argv.append(args.filter)
                     flags = (["--exact"] if args.exact else []) + (["--ignored"] if args.ignored else [])
@@ -235,17 +266,20 @@ def main(argv=None) -> int:
     parser.add_argument("--profile", help="Cargo profile; final validation uses test")
     parser.add_argument("--exact", action="store_true")
     parser.add_argument("--ignored", action="store_true", help="run only ignored tests, showing their output")
+    parser.add_argument("--doc", action="store_true", help="run only documentation tests")
     parser.add_argument("--only", choices=VERIFY, help="one repository verification script")
     # Options may follow the command or the test filter, as documented.
     args = parser.parse_intermixed_args(argv)
     if args.profile and not re.fullmatch(r"[A-Za-z0-9_-]+", args.profile):
         parser.error("profile names must contain only letters, digits, underscores, or hyphens")
-    if (args.filter or args.exact) and args.command != "test":
+    if (args.filter or args.exact or args.doc) and args.command != "test":
         parser.error("test filters require the test command")
     if args.exact and not args.filter:
         parser.error("--exact requires a test-name filter")
     if args.ignored and not args.filter:
         parser.error("--ignored requires a test-name filter")
+    if args.doc and args.ignored:
+        parser.error("--doc cannot be combined with --ignored")
     if args.only and args.command != "verify":
         parser.error("--only requires verify")
     if args.package and args.command in {"doctor", "verify"}:
