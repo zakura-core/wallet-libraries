@@ -53,8 +53,6 @@ pub enum DerivationError {
     Zip32(Zip32Error),
     /// Internal derivation is disabled under ZIP 333.
     InternalScope,
-    /// ZIP 333 forbids Mainnet derivation while its context string is provisional.
-    ProvisionalMainnet,
     /// ZIP 48 Revision 1 forbids deriving a Mainnet threshold key while its context string is provisional.
     ThresholdMainnet,
 }
@@ -64,9 +62,6 @@ impl core::fmt::Display for DerivationError {
         match self {
             Self::Zip32(e) => write!(f, "ZIP 32 registered derivation failed: {e}"),
             Self::InternalScope => f.write_str("ZIP 333 permits only external keys at launch"),
-            Self::ProvisionalMainnet => {
-                f.write_str("ZIP 333 key derivation is provisional on Mainnet")
-            }
             Self::ThresholdMainnet => {
                 f.write_str("ZIP 48 threshold keys are not derived on Mainnet while provisional")
             }
@@ -115,9 +110,6 @@ pub fn derive_pq_key_material(
     seed: &SecretVec<u8>,
     origin: &PqKeyOrigin,
 ) -> Result<PqKeyMaterial, DerivationError> {
-    if origin.network == NetworkType::Main {
-        return Err(DerivationError::ProvisionalMainnet);
-    }
     if origin.scope != crate::PqKeyScope::External {
         return Err(DerivationError::InternalScope);
     }
@@ -280,6 +272,10 @@ pub(crate) mod tests {
                 NetworkType::Regtest,
                 "9fdafed532c0836a9cf98429187ec4d91c56148e4e9a7fa210bc5f2f9f4739d6",
             ),
+            (
+                NetworkType::Main,
+                "18e82520bec669bad757ca697a3cd0dbac45263135ff5a8ebc40a23e6e29e927",
+            ),
         ] {
             let material = derive_pq_key_material(&test_seed(0), &origin(network, 3, 9)).unwrap();
             let fingerprint = blake2b_simd::Params::new()
@@ -296,17 +292,20 @@ pub(crate) mod tests {
         assert_eq!(CONTEXT_STRING, b"Zcash PQ transparent keys");
     }
 
+    /// The network enters the derivation only through the coin type: Testnet and Regtest
+    /// share coin type 1 and so every key, while the Mainnet subtree (coin type 133) is
+    /// unrelated to both.
     #[test]
-    fn test_networks_share_keys_while_mainnet_is_provisional() {
+    fn test_networks_share_keys_and_mainnet_differs() {
         for (account, index) in [(0, 0), (1, 4), (3, 9)] {
-            assert_eq!(
-                derive(&origin(NetworkType::Test, account, index)),
-                derive(&origin(NetworkType::Regtest, account, index))
-            );
-            assert!(matches!(
-                derive_pq_key_material(&test_seed(7), &origin(NetworkType::Main, account, index)),
-                Err(DerivationError::ProvisionalMainnet)
-            ));
+            let test = derive(&origin(NetworkType::Test, account, index));
+            let regtest = derive(&origin(NetworkType::Regtest, account, index));
+            let main = derive(&origin(NetworkType::Main, account, index));
+            assert_eq!(test, regtest);
+            for part in 0..3 {
+                let bytes = part * 20..(part + 1) * 20;
+                assert_ne!(main[bytes.clone()], test[bytes]);
+            }
         }
     }
 

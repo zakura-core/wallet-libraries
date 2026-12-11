@@ -314,11 +314,6 @@ impl<'a> SeedPqSigner<'a> {
         params: &P,
         target: BlockHeight,
     ) -> Result<Self, PqSignerError> {
-        if params.network_type() == NetworkType::Main {
-            return Err(PqSignerError::Derivation(
-                DerivationError::ProvisionalMainnet,
-            ));
-        }
         if !params.is_nu_active(NetworkUpgrade::Nu8, target) {
             return Err(PqSignerError::Nu8Inactive);
         }
@@ -656,7 +651,7 @@ mod tests {
     #[test]
     fn signer_uses_each_networks_nu8_height() {
         let seed = test_seed(5);
-        for network in [NetworkType::Test, NetworkType::Regtest] {
+        for network in [NetworkType::Main, NetworkType::Test, NetworkType::Regtest] {
             let params = crate::tests::Scheduled(network);
             assert!(matches!(
                 SeedPqSigner::new(&seed, &params, 9.into()),
@@ -902,12 +897,11 @@ mod tests {
     fn threshold_sign_refuses_mainnet_and_other_networks() {
         let seed = test_seed(5);
         let main = crate::tests::Scheduled(NetworkType::Main);
-        assert!(matches!(
-            SeedPqSigner::new(&seed, &main, 10.into()),
-            Err(PqSignerError::Derivation(
-                DerivationError::ProvisionalMainnet
-            ))
-        ));
+        let mut signer = SeedPqSigner::new(&seed, &main, 10.into()).unwrap();
+        assert_eq!(
+            signer.sign_threshold(&[threshold_request(&seed, NetworkType::Main, 0)]),
+            Err(PqSignerError::Derivation(DerivationError::ThresholdMainnet))
+        );
         let test = crate::tests::Scheduled(NetworkType::Test);
         let mut signer = SeedPqSigner::new(&seed, &test, 10.into()).unwrap();
         assert_eq!(
