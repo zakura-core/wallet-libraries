@@ -298,6 +298,7 @@ pub(crate) fn check_threshold_sign_requests(
 /// high-volume key, for every `keygen_public` index and every distinct signing key.
 pub struct SeedPqSigner<'a> {
     seed: &'a SecretVec<u8>,
+    fingerprint: zip32::fingerprint::SeedFingerprint,
     network: NetworkType,
 }
 
@@ -307,16 +308,25 @@ impl<'a> SeedPqSigner<'a> {
     pub const MAX_KEYGEN_BATCH: NonZeroUsize = NonZeroUsize::new(1000).expect("nonzero");
 
     /// Opens a signer for the wallet network when NU8 is active at the supplied height.
+    /// The seed must have a ZIP 32 length of 32 to 252 bytes.
     pub fn new<P: Parameters>(
         seed: &'a SecretVec<u8>,
         params: &P,
         target: BlockHeight,
     ) -> Result<Self, PqSignerError> {
+        if params.network_type() == NetworkType::Main {
+            return Err(PqSignerError::Derivation(
+                DerivationError::ProvisionalMainnet,
+            ));
+        }
         if !params.is_nu_active(NetworkUpgrade::Nu8, target) {
             return Err(PqSignerError::Nu8Inactive);
         }
+        let fingerprint = zip32::fingerprint::SeedFingerprint::from_seed(seed.expose_secret())
+            .ok_or(PqSignerError::InvalidSeedLength)?;
         Ok(Self {
             seed,
+            fingerprint,
             network: params.network_type(),
         })
     }
@@ -337,9 +347,10 @@ impl PqProvisioningSigner for SeedPqSigner<'_> {
         policy: PqKeyPolicy,
         indices: Range<PqKeyIndex>,
     ) -> Result<(zip32::fingerprint::SeedFingerprint, Vec<PqPublicKeyRecord>), PqSignerError> {
-        let fingerprint = zip32::fingerprint::SeedFingerprint::from_seed(self.seed.expose_secret())
-            .ok_or(PqSignerError::InvalidSeedLength)?;
-        Ok((fingerprint, self.keygen_public(account, policy, indices)?))
+        Ok((
+            self.fingerprint,
+            self.keygen_public(account, policy, indices)?,
+        ))
     }
 }
 
@@ -353,8 +364,6 @@ impl PqThresholdSigner for SeedPqSigner<'_> {
     ) -> Result<(zip32::fingerprint::SeedFingerprint, Vec<PqPublicKey>), PqSignerError> {
         let origins =
             threshold_keygen_origins(&self.capabilities(), account, profile, start, count)?;
-        let fingerprint = zip32::fingerprint::SeedFingerprint::from_seed(self.seed.expose_secret())
-            .ok_or(PqSignerError::InvalidSeedLength)?;
         let keys = origins
             .iter()
             .map(|origin| {
@@ -362,7 +371,7 @@ impl PqThresholdSigner for SeedPqSigner<'_> {
                 Ok(bonsai::keygen_internal(profile, material.expose_secret()).public_key())
             })
             .collect::<Result<_, PqSignerError>>()?;
-        Ok((fingerprint, keys))
+        Ok((self.fingerprint, keys))
     }
 
     fn sign_threshold(
@@ -647,7 +656,7 @@ mod tests {
     #[test]
     fn signer_uses_each_networks_nu8_height() {
         let seed = test_seed(5);
-        for network in [NetworkType::Main, NetworkType::Test, NetworkType::Regtest] {
+        for network in [NetworkType::Test, NetworkType::Regtest] {
             let params = crate::tests::Scheduled(network);
             assert!(matches!(
                 SeedPqSigner::new(&seed, &params, 9.into()),
@@ -658,6 +667,39 @@ mod tests {
                 .keygen_public(account(0), policy(), range(0, 1))
                 .unwrap();
             assert_eq!(keys[0].origin.network, network);
+        }
+    }
+
+    /// ZIP 32 accepts seeds of 32 to 252 bytes. The signer refuses any other seed
+    /// when it opens, before an empty request could succeed with it, and the derivation
+    /// refuses it too.
+    #[test]
+    fn signer_refuses_a_seed_outside_the_zip_32_lengths() {
+        let params = crate::tests::Scheduled(NetworkType::Test);
+        for len in [0, 31, 253] {
+            let seed = SecretVec::new(vec![7; len]);
+            assert!(matches!(
+                SeedPqSigner::new(&seed, &params, 10.into()),
+                Err(PqSignerError::InvalidSeedLength)
+            ));
+            assert_eq!(
+                derive_pq_key_material(&seed, &origin(NetworkType::Test, 0, 0)).map(|_| ()),
+                Err(DerivationError::Zip32(
+                    zip32::registered::DerivationError::SeedInvalid
+                ))
+            );
+        }
+        for len in [32, 252] {
+            let seed = SecretVec::new(vec![7; len]);
+            let mut signer = SeedPqSigner::new(&seed, &params, 10.into()).unwrap();
+            let (fingerprint, keys) = signer
+                .provision_keys(account(0), policy(), range(0, 1))
+                .unwrap();
+            assert_eq!(
+                Some(fingerprint),
+                zip32::fingerprint::SeedFingerprint::from_seed(seed.expose_secret())
+            );
+            assert_eq!(keys.len(), 1);
         }
     }
 
@@ -860,11 +902,12 @@ mod tests {
     fn threshold_sign_refuses_mainnet_and_other_networks() {
         let seed = test_seed(5);
         let main = crate::tests::Scheduled(NetworkType::Main);
-        let mut signer = SeedPqSigner::new(&seed, &main, 10.into()).unwrap();
-        assert_eq!(
-            signer.sign_threshold(&[threshold_request(&seed, NetworkType::Main, 0)]),
-            Err(PqSignerError::Derivation(DerivationError::ThresholdMainnet))
-        );
+        assert!(matches!(
+            SeedPqSigner::new(&seed, &main, 10.into()),
+            Err(PqSignerError::Derivation(
+                DerivationError::ProvisionalMainnet
+            ))
+        ));
         let test = crate::tests::Scheduled(NetworkType::Test);
         let mut signer = SeedPqSigner::new(&seed, &test, 10.into()).unwrap();
         assert_eq!(

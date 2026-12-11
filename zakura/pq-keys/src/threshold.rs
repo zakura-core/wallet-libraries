@@ -898,19 +898,6 @@ mod tests {
                 DerivationError::ThresholdMainnet
             )))
         );
-        let seed = test_seed(1);
-        let mut real = SeedPqSigner::new(
-            &seed,
-            &crate::tests::Scheduled(NetworkType::Main),
-            10.into(),
-        )
-        .unwrap();
-        assert_eq!(
-            PqKeyBatch::export(&mut real, AccountId::ZERO, REGULAR, index(0), 1),
-            Err(PqThresholdError::Signer(PqSignerError::Derivation(
-                DerivationError::ThresholdMainnet
-            )))
-        );
     }
 
     #[test]

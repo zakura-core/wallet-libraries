@@ -199,6 +199,10 @@ fn active_target<P: Parameters>(
         .map(BlockHeight::from_u32)
         .ok_or_else(|| invalid("wallet height overflow"))?;
     check_activation(params, target).map_err(|_| PqTransparentWalletError::Inactive)?;
+    // ZIP 333: no Mainnet receiver while its context string is provisional.
+    if params.network_type() == NetworkType::Main {
+        return Err(PqTransparentWalletError::ProvisionalMainnet.into());
+    }
     Ok(target)
 }
 

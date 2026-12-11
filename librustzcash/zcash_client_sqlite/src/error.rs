@@ -327,6 +327,9 @@ pub enum SqliteClientError {
 pub enum PqTransparentWalletError {
     /// NU8 is not active at the wallet's target height or the requested height.
     Inactive,
+    /// PQ transparent keys are not used on Mainnet while ZIP 333's context string is
+    /// provisional.
+    ProvisionalMainnet,
     /// Discovery has not checked every key of the account at the wallet's tip. Run
     /// discovery, then retry.
     DiscoveryIncomplete,
@@ -404,6 +407,10 @@ impl fmt::Display for PqTransparentWalletError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::Inactive => write!(f, "NU8 is not active at the target height"),
+            Self::ProvisionalMainnet => write!(
+                f,
+                "PQ transparent keys are unavailable on Mainnet while the ZIP 333 context string is provisional"
+            ),
             Self::DiscoveryIncomplete => write!(f, "PQ transparent discovery is incomplete"),
             Self::ChainChanged => write!(f, "the chain or the wallet changed during the operation"),
             Self::CoinbaseTransparentOutput => write!(
