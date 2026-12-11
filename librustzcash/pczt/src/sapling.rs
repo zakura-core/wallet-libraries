@@ -524,19 +524,9 @@ pub(crate) mod v2 {
     /// Encodes a logical Sapling bundle for the v2 PCZT format, owning the
     /// decision of whether the bundle can be omitted. A bundle that is exactly
     /// equal to [`super::EMPTY_BUNDLE`] serializes to `None` and is dropped from
-    /// the encoding. An otherwise-empty bundle carrying
-    /// [`super::DEFAULT_ANCHOR`] is treated as empty for this purpose.
+    /// the encoding. An explicit anchor, even all zeroes, is present in v2.
     pub(crate) fn encode(bundle: super::Bundle) -> Option<super::Bundle> {
-        (!is_default_empty(&bundle)).then_some(bundle)
-    }
-
-    fn is_default_empty(bundle: &super::Bundle) -> bool {
-        let mut bundle = bundle.clone();
-        if bundle.anchor == Some(super::DEFAULT_ANCHOR) {
-            bundle.anchor = None;
-        }
-
-        bundle == super::EMPTY_BUNDLE
+        (bundle != super::EMPTY_BUNDLE).then_some(bundle)
     }
 }
 
