@@ -406,7 +406,7 @@ fn shielding_looks_past_a_local_peak_in_rounded_fees() {
     let index = |n| PqKeyIndex::new(n).unwrap();
     super::tests::provision_through(&mut db, account, &mut signer, 10);
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
-    for (key, value) in [1_000_000, 260_500, 260_500, 260_500]
+    for (key, value) in [1_000_000, 246_000, 246_000, 246_000]
         .into_iter()
         .enumerate()
     {
@@ -422,7 +422,8 @@ fn shielding_looks_past_a_local_peak_in_rounded_fees() {
         params![tip.height, &tip.hash, u32::from(scan.start), id],
     ).unwrap();
 
-    // Four inputs shield 716,500, more than three (716,000), but one beats both.
+    // At 160 bytes per action, one through four inputs shield 740,000, 741,000,
+    // 737,000 and 738,000 zatoshis. Stopping at four would miss the best pair.
     let (_, quote) = db
         .propose_pq_transparent_shielding(
             account,
@@ -431,6 +432,6 @@ fn shielding_looks_past_a_local_peak_in_rounded_fees() {
             &FeeRule::standard(),
         )
         .unwrap();
-    assert_eq!(quote.pczt.pq_transparent().inputs().len(), 1);
-    assert_eq!(quote.recipient_value.into_u64(), 725_000);
+    assert_eq!(quote.pczt.pq_transparent().inputs().len(), 2);
+    assert_eq!(quote.recipient_value.into_u64(), 741_000);
 }

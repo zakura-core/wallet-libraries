@@ -304,7 +304,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let rule = zip317::FeeRule::non_standard(
         amount(marginal),
         zip317::GRACE_ACTIONS,
-        zip317::P2PKH_STANDARD_INPUT_SIZE,
+        zip317::TRANSPARENT_INPUT_BYTES_PER_ACTION,
         zip317::P2PKH_STANDARD_OUTPUT_SIZE,
     )
     .unwrap();
@@ -498,7 +498,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                         &rule,
                     )
                     .unwrap();
-                assert_eq!(max.recipient_value, amount(4_000_000 - 53 * marginal));
+                assert_eq!(max.recipient_value, amount(4_000_000 - 50 * marginal));
                 assert_eq!(max.change_value, Zatoshis::ZERO);
                 assert!(
                     db.propose_pq_transparent_spend(
@@ -527,7 +527,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         };
         let fee = quote.fee;
         if step == 1 {
-            assert_eq!(fee.into_u64(), 53 * marginal);
+            assert_eq!(fee.into_u64(), 50 * marginal);
         }
         let change = if step == 0 {
             quote.recipient_value
