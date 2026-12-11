@@ -339,7 +339,7 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
     );
 
     // Once expiry is beyond the rewind window, the wallet can use the coins again.
-    let settled = u64::from(expiry) + PQ_TRANSPARENT_SETTLEMENT_DEPTH;
+    let settled = u64::from(expiry) + SIGNED_SPEND_REWIND_DEPTH;
     db.update_chain_tip(u32::try_from(settled).unwrap().into())
         .unwrap();
     let tip = scanned(&db, settled);

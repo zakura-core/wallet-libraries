@@ -121,7 +121,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     bundle.verify_proof(&vk).map_err(|_| PqTransparentWalletError::UnauthorizedReply)?;
                     // A rewind can revive a signed transaction after its nominal expiry.
                     let until = u64::from(u32::from(tx.expiry_height()))
-                        .saturating_add(super::PQ_TRANSPARENT_SETTLEMENT_DEPTH)
+                        .saturating_add(super::SIGNED_SPEND_REWIND_DEPTH)
                         .min(u64::from(u32::MAX));
                     let held = conn.execute(
                         "UPDATE ironwood_received_notes SET lock_expiry_height=?1 WHERE lock_owner=?2",

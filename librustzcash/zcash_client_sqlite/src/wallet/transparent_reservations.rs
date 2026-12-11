@@ -6,17 +6,17 @@ use zcash_protocol::consensus::BlockHeight;
 
 use super::{
     init::migrations::has_transparent_reservations_schema,
-    pq_transparent::{PQ_TRANSPARENT_SETTLEMENT_DEPTH, proposals},
+    pq_transparent::{SIGNED_SPEND_REWIND_DEPTH, proposals},
     transparent_ledger,
 };
 use crate::error::{RefusalReason, SqliteClientError};
 
 /// A signed payment can become valid again on a rewind. Keep its outpoints until the
-/// expiry block is beyond the same rewind window used for PQ transparent receipts.
+/// expiry block is beyond the node’s rewind window.
 /// Callers bind `:target_height`.
 pub(super) fn active_reservation() -> String {
     format!("p.expiry_height = 0 OR p.expiry_height >= :target_height
-        OR (p.signed_tx IS NOT NULL AND p.expiry_height + {PQ_TRANSPARENT_SETTLEMENT_DEPTH} >= :target_height)")
+        OR (p.signed_tx IS NOT NULL AND p.expiry_height + {SIGNED_SPEND_REWIND_DEPTH} >= :target_height)")
 }
 
 /// SQL predicate for an available consensus outpoint. Callers bind `:target_height`.
@@ -150,8 +150,9 @@ fn keep_other_accounts_coins_held(conn: &Connection, account_uuid: &[u8]) -> rus
         // A payment without an expiry height holds its coins for good.
         let until = match expiry {
             0 => u32::MAX,
-            expiry => u32::try_from(u64::from(expiry) + PQ_TRANSPARENT_SETTLEMENT_DEPTH)
-                .unwrap_or(u32::MAX),
+            expiry => {
+                u32::try_from(u64::from(expiry) + SIGNED_SPEND_REWIND_DEPTH).unwrap_or(u32::MAX)
+            }
         };
         lock.execute(named_params![
             ":until": until,

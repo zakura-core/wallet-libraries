@@ -194,7 +194,7 @@ fn deleting_an_account_keeps_another_accounts_coin_held_for_its_signed_payment()
     reserve(conn, owner_row, draft_coin, target).unwrap();
     // The signed payment could still be mined, so its coin stays held for as long as the
     // deleted payment would have held it.
-    let until = expiry + PQ_TRANSPARENT_SETTLEMENT_DEPTH as u32;
+    let until = expiry + SIGNED_SPEND_REWIND_DEPTH as u32;
     let lock: (u32, Vec<u8>) = conn
         .query_row(
             "SELECT u.lock_expiry_height, u.lock_owner FROM transparent_received_outputs u

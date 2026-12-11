@@ -16,12 +16,15 @@ use crate::{
     wallet,
 };
 
-/// Number of descendants needed to put a receipt beyond Zakura's non-finalized chain.
-/// Matches `zakura_chain::parameters::constants::MAX_BLOCK_REORG_HEIGHT`.
-pub const PQ_TRANSPARENT_SETTLEMENT_DEPTH: u64 = 1_000;
+/// ZIP 333 counts the receipt block as the first confirmation.
+pub const PQ_TRANSPARENT_SETTLEMENT_DEPTH: u64 = 100;
 
-fn receipt_is_final(tip: u64, mined: BlockHeight) -> bool {
-    tip.saturating_sub(u64::from(u32::from(mined))) >= PQ_TRANSPARENT_SETTLEMENT_DEPTH
+/// A rewind can revive a signed spend. Keep its coins and notes reserved
+/// through Zakura's maximum reorganization depth, independently of key discovery.
+pub(super) const SIGNED_SPEND_REWIND_DEPTH: u64 = 1_000;
+
+fn receipt_is_settled(tip: u64, mined: BlockHeight) -> bool {
+    tip >= u64::from(u32::from(mined)) + PQ_TRANSPARENT_SETTLEMENT_DEPTH - 1
 }
 
 /// The policy most tests use: a PQ coin is spendable at one confirmation.
@@ -721,12 +724,12 @@ mod tests {
     }
 
     #[test]
-    fn only_finalized_receipts_extend_seed_discovery() {
+    fn settlement_counts_the_receipt_block_and_the_scanned_tip() {
         let mined = BlockHeight::from_u32(12);
-        for descendants in [0, 100, 101, 999] {
-            assert!(!receipt_is_final(12 + descendants, mined));
-        }
-        assert!(receipt_is_final(1012, mined));
+        assert!(!receipt_is_settled(11, mined));
+        assert!(!receipt_is_settled(110, mined));
+        assert!(receipt_is_settled(111, mined));
+        assert!(receipt_is_settled(112, mined));
     }
 
     pub(super) fn network() -> LocalNetwork {
