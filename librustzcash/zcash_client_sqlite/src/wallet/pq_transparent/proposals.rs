@@ -376,6 +376,26 @@ pub(super) fn check_reservation_expiry<P: Parameters>(
     Ok(())
 }
 
+/// Refuses a request outside what this wallet builds, signs and checks: fixed effects
+/// (`tx_modifiable` 0), no Sapling or Orchard bundle, and only P2PKH legacy inputs.
+/// The v3 parser accepts all of these, as ZIP 374 allows, but the wallet locks only
+/// transparent coins and Ironwood notes, verifies only Ironwood proofs, and verifies only
+/// P2PKH legacy scripts. A reply is combined with the saved request, so this also bounds
+/// what a signer can return.
+fn check_wallet_shape(request: &Pczt) -> Result<(), SqliteClientError> {
+    let p2pkh_only = request.transparent().inputs().iter().all(|input| {
+        input.redeem_script().is_none()
+            && matches!(
+                TransparentAddress::from_script_from_chain(input.script_pubkey()),
+                Some(TransparentAddress::PublicKeyHash(_))
+            )
+    });
+    if request.tx_modifiable() != 0 || request.has_sapling_or_orchard() || !p2pkh_only {
+        return Err(PqTransparentWalletError::InvalidSigningRequest.into());
+    }
+    Ok(())
+}
+
 /// Saves a payment and reserves what it spends: its transparent coins, or the Ironwood
 /// notes. Signing extends the initial reservation through the rewind window after
 /// expiry. A payment never spends notes and transparent coins together.
@@ -388,6 +408,7 @@ pub(super) fn reserve<P: Parameters>(
     encoded: &[u8],
     notes: &[OutputRef],
 ) -> Result<Uuid, SqliteClientError> {
+    check_wallet_shape(checked)?;
     let expiry = u32::from(checked.expiry_height());
     if expiry == 0 {
         return Err(PqTransparentWalletError::ExpiryOutOfRange {
