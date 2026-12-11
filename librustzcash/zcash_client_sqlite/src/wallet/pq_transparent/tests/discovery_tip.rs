@@ -16,6 +16,7 @@ use tonic::{
 };
 use zakura_pq_keys::SeedPqSigner;
 use zcash_client_backend::data_api::testing::TestRng;
+use zcash_client_backend::pq_transparent::history::{PqIndex, PqIndexStream};
 use zcash_client_backend::{
     data_api::transparent_ledger::TransparentLedgerMode,
     proto::compact_formats::CompactBlock,
@@ -595,4 +596,168 @@ async fn discovery_reads_from_the_birthday_when_the_last_read_block_was_replaced
     assert_eq!(resumed, full);
     assert!(full.iter().all(|&start| start < u64::from(TIP)));
     assert_eq!(range_checks, 1);
+}
+
+/// The same index as [`Server`], served directly through [`PqIndex`] instead of gRPC, as a
+/// caller with its own transport serves it.
+#[derive(Clone)]
+struct Direct(Arc<Mutex<Index>>);
+
+/// A streamed answer of [`Direct`], read one message at a time.
+struct Answers<T>(std::collections::VecDeque<Result<T, Status>>);
+
+impl<T> PqIndexStream<T> for Answers<T> {
+    async fn message(&mut self) -> Result<Option<T>, Status> {
+        self.0.pop_front().transpose()
+    }
+}
+
+impl PqIndex for Direct {
+    async fn lightd_info(&mut self) -> Result<LightdInfo, Status> {
+        let mut index = self.0.lock().unwrap();
+        index.info_calls += 1;
+        Ok(LightdInfo {
+            chain_name: "regtest".into(),
+            pq_transparent_support: index.pq_support,
+            ..Default::default()
+        })
+    }
+
+    async fn block(&mut self, height: u64) -> Result<CompactBlock, Status> {
+        let index = self.0.lock().unwrap();
+        match index.chain.get(&height) {
+            Some(hash) => Ok(CompactBlock {
+                height,
+                hash: vec![*hash; 32],
+                ..Default::default()
+            }),
+            None if height > index.tip.height => {
+                Err(Status::out_of_range("block is above the chain tip"))
+            }
+            None => Err(Status::not_found("not served by this test")),
+        }
+    }
+
+    async fn block_range(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> Result<impl PqIndexStream<CompactBlock>, Status> {
+        let mut index = self.0.lock().unwrap();
+        index.range_starts.push(start);
+        Ok(Answers(
+            (start..=end)
+                .map(
+                    |height| match (index.chain.get(&(height - 1)), index.chain.get(&height)) {
+                        (Some(prev), Some(hash)) => Ok(CompactBlock {
+                            height,
+                            hash: vec![*hash; 32],
+                            prev_hash: vec![*prev; 32],
+                            ..Default::default()
+                        }),
+                        _ => Err(Status::not_found("not served by this test")),
+                    },
+                )
+                .collect(),
+        ))
+    }
+
+    async fn taddress_transactions(
+        &mut self,
+        filter: TransparentAddressBlockFilter,
+    ) -> Result<impl PqIndexStream<RawTransaction>, Status> {
+        let mut index = self.0.lock().unwrap();
+        let range = filter.range.unwrap();
+        index.history_starts.push(range.start.unwrap().height);
+        index.history_ends.push(range.end.unwrap());
+        if let Some(tip) = (index.change)(index.history_ends.len()) {
+            index.chain.insert(tip.height, tip.hash[0]);
+            index.tip = tip;
+        }
+        assert!(index.history_ends.len() < index.stall_from);
+        Ok(Answers(Default::default()))
+    }
+
+    async fn latest_block(&mut self) -> Result<BlockId, Status> {
+        let mut index = self.0.lock().unwrap();
+        index.tip_calls += 1;
+        Ok(index.tip.clone())
+    }
+
+    async fn address_utxos(
+        &mut self,
+        _: zcash_client_backend::proto::service::GetAddressUtxosArg,
+    ) -> Result<
+        impl PqIndexStream<zcash_client_backend::proto::service::GetAddressUtxosReply>,
+        Status,
+    > {
+        Err::<Answers<_>, _>(Status::unimplemented("discovery reads no UTXOs"))
+    }
+
+    async fn transaction(
+        &mut self,
+        _: zcash_client_backend::proto::service::TxFilter,
+    ) -> Result<RawTransaction, Status> {
+        Err(Status::unimplemented("discovery reads no transaction"))
+    }
+}
+
+/// Runs [`read_starts_after_five_blocks`] over [`Direct`] instead of gRPC.
+async fn direct_read_starts_after_five_blocks(block_20: u8) -> (Vec<u64>, Vec<u64>, usize) {
+    let (_file, mut db, account, _, index, _) = wallet_and_index(1, |_| None).await;
+    let mut direct = Direct(index.clone());
+    let mut complete =
+        async |db: &mut WalletDb<rusqlite::Connection, LocalNetwork, FixedClock, TestRng>| match db
+            .sync_pq_transparent_account_with(
+                &mut direct,
+                account,
+                crate::wallet::pq_transparent::one_confirmation(),
+            )
+            .await
+            .unwrap()
+        {
+            PqTransparentSync::Complete(balance) => balance.tip,
+            PqTransparentSync::Provision(_) => panic!("discovery should complete"),
+        };
+    assert_eq!(complete(&mut db).await, block(TIP, 7));
+    let full = index.lock().unwrap().history_starts.clone();
+    {
+        let mut index = index.lock().unwrap();
+        index.tip = block(TIP + 5, 8);
+        for height in TIP + 1..=TIP + 5 {
+            index.chain.insert(u64::from(height), 8);
+        }
+        index.chain.insert(u64::from(TIP), block_20);
+        index.history_starts.clear();
+    }
+    db.update_chain_tip((TIP + 5).into()).unwrap();
+    assert_eq!(complete(&mut db).await, block(TIP + 5, 8));
+    let index = index.lock().unwrap();
+    (full, index.history_starts.clone(), index.range_starts.len())
+}
+
+#[tokio::test]
+async fn discovery_over_any_index_makes_the_same_reads_as_over_grpc() {
+    // Kept and replaced block 20: a resumed read, and a full re-read from the birthday.
+    for block_20 in [7, 9] {
+        assert_eq!(
+            direct_read_starts_after_five_blocks(block_20).await,
+            read_starts_after_five_blocks(block_20).await
+        );
+    }
+}
+
+#[tokio::test]
+async fn discovery_over_any_index_refuses_an_index_without_pq_support() {
+    let (_file, mut db, account, _, index, _) = wallet_and_index(1, |_| None).await;
+    index.lock().unwrap().pq_support = false;
+    let refused = db
+        .sync_pq_transparent_account_with(
+            &mut Direct(index.clone()),
+            account,
+            crate::wallet::pq_transparent::one_confirmation(),
+        )
+        .await;
+    assert_eq!(refused.unwrap_err().code(), tonic::Code::FailedPrecondition);
+    assert!(index.lock().unwrap().history_starts.is_empty());
 }

@@ -17,8 +17,8 @@ use zcash_client_backend::data_api::{
 };
 use zcash_client_backend::{
     pq_transparent::history::{
-        IndexedHistory, check_index, index_chain_links, index_response, indexed_block_matches,
-        receiver_history_at,
+        IndexedHistory, PqIndex, check_index_with, index_chain_links_with,
+        indexed_block_matches_with, receiver_history_at_with,
     },
     proto::service::{BlockId, compact_tx_streamer_client::CompactTxStreamerClient},
 };
@@ -262,6 +262,18 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         account: AccountUuid,
         confirmations: ConfirmationsPolicy,
     ) -> Result<PqTransparentSync, Status> {
+        self.sync_pq_transparent_account_with(client, account, confirmations)
+            .await
+    }
+
+    /// [`Self::sync_pq_transparent_account`] over any [`PqIndex`], so a caller can serve the
+    /// index over another transport.
+    pub async fn sync_pq_transparent_account_with(
+        &mut self,
+        client: &mut impl PqIndex,
+        account: AccountUuid,
+        confirmations: ConfirmationsPolicy,
+    ) -> Result<PqTransparentSync, Status> {
         let wallet_error = |e: SqliteClientError| Status::failed_precondition(e.to_string());
         let conn = self.conn.borrow_mut();
         let generation = require_public_discovery(conn, self.transparent_ledger_mode)
@@ -292,15 +304,12 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             None => {
                 let (mut info_client, mut block_client) = (client.clone(), client.clone());
                 let ((), block) = try_join(
-                    check_index(&mut info_client, self.params.network_type()),
+                    check_index_with(&mut info_client, self.params.network_type()),
                     async {
-                        index_response(block_client.get_block(BlockId {
-                            height: u32::from(height).into(),
-                            hash: vec![],
-                        }))
-                        .await
-                        .map(|block| block.into_inner())
-                        .map_err(tip_status)
+                        block_client
+                            .block(u32::from(height).into())
+                            .await
+                            .map_err(tip_status)
                     },
                 )
                 .await?;
@@ -411,7 +420,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                         height: last.0,
                         hash: last.1.clone(),
                     };
-                    let links = index_chain_links(&mut client, &from, tip)
+                    let links = index_chain_links_with(&mut client, &from, tip)
                         .await
                         .map_err(tip_status)?;
                     Ok::<_, Status>((last, links))
@@ -423,9 +432,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 }
                 let (mut info_client, mut tip_client) = (client.clone(), client.clone());
                 let ((), holds_tip) = try_join(
-                    check_index(&mut info_client, self.params.network_type()),
+                    check_index_with(&mut info_client, self.params.network_type()),
                     async {
-                        indexed_block_matches(&mut tip_client, &tip)
+                        indexed_block_matches_with(&mut tip_client, &tip)
                             .await
                             .map_err(tip_status)
                     },
@@ -465,7 +474,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     let mut client = client.clone();
                     let tip = tip.clone();
                     async move {
-                        let history = receiver_history_at(
+                        let history = receiver_history_at_with(
                             params,
                             &mut client,
                             &key.receiver,
