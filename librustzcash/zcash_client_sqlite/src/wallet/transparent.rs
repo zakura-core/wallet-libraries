@@ -1887,8 +1887,7 @@ pub(crate) fn get_spendable_transparent_outputs_for_addresses<P: consensus::Para
         if let Ok(Some(rs_bytes)) =
             row.get::<_, Option<Vec<u8>>>("imported_transparent_receiver_script")
             && let Ok(from_chain) = script::FromChain::parse(&script::Code(rs_bytes))
-            && let Some(input_size) =
-                zcash_primitives::transaction::fees::transparent::p2sh_input_fee_size(&from_chain)
+            && let Some(input_size) = transparent::builder::p2sh_input_serialized_len(&from_chain)
         {
             output = output.with_known_input_size(input_size);
         }
@@ -2051,7 +2050,10 @@ pub(crate) fn select_spendable_transparent_outputs<P: consensus::Parameters>(
             }
         }
 
-        let input_size = match output.serialized_size() {
+        let input_size = match output
+            .serialized_size()
+            .for_legacy_spend_at(params, target_height.into())
+        {
             InputSize::Known(size) => size,
             // Fall back to the standard P2PKH size for inputs whose exact serialized size is
             // not known (e.g. a P2SH output with an unrecognized redeem script). This is an

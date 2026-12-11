@@ -2328,7 +2328,7 @@ fn send_max_from_notes<
                 let tr1_fee = fee_rule.fee_required(
                     params,
                     BlockHeight::from(target_height),
-                    [InputSize::Known(P2PKH_STANDARD_INPUT_SIZE)],
+                    [InputSize::STANDARD_P2PKH.for_legacy_spend_at(params, target_height.into())],
                     [P2PKH_STANDARD_OUTPUT_SIZE],
                     0,
                     0,
@@ -2739,7 +2739,8 @@ impl<DbT: InputSource> ShieldingSelector for GreedyInputSelector<DbT> {
                 BlockHeight::from(target_height),
                 transparent_inputs
                     .iter()
-                    .map(transparent_fees::InputView::serialized_size),
+                    .map(transparent_fees::InputView::serialized_size)
+                    .map(|size| size.for_legacy_spend_at(params, target_height.into())),
                 std::iter::empty::<usize>(),
                 0,
                 sapling_output_count,
