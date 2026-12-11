@@ -543,8 +543,9 @@ fn combine_compares_reconstructed_commitments_in_both_orders() {
     let action = &mut request.ironwood.as_mut().unwrap().actions[0];
     action.output.cmx = None;
     action.cv_net = None;
-    let compact = request.serialize();
-    parse(&compact).combine(parse(&original)).unwrap();
+    let reconstructed = request.serialize();
+    assert_eq!(reconstructed, original);
+    parse(&reconstructed).combine(parse(&original)).unwrap();
     for change_note in [true, false] {
         let mut other = parse(&original);
         let actions = &mut other.ironwood.as_mut().unwrap().actions;
@@ -554,7 +555,7 @@ fn combine_compares_reconstructed_commitments_in_both_orders() {
             actions[0].cv_net = actions[1].cv_net;
         }
         let changed = other.serialize();
-        for (a, b) in [(&compact, &changed), (&changed, &compact)] {
+        for (a, b) in [(&reconstructed, &changed), (&changed, &reconstructed)] {
             assert!(matches!(
                 parse(a).combine(parse(b)),
                 Err(Error::EffectsMismatch)
@@ -948,7 +949,7 @@ fn ironwood_bundle_survives_the_wire() {
     let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
     let mut empty = orchard_wire::EMPTY_IRONWOOD;
     empty.anchor = Some([0; 32]);
-    wire.ironwood = Some(orchard_wire::v2::Bundle::try_from(empty).unwrap());
+    wire.ironwood = Some(orchard_wire::v3::Bundle::try_from(empty).unwrap());
     let emptied = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
     assert!(matches!(
         Pczt::parse(&emptied, &network(), 12.into()),

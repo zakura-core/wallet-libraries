@@ -100,6 +100,8 @@
     {
       "name": "pczt-v3",
       "paths": [
+        "librustzcash/pczt/src/orchard.rs",
+        "librustzcash/pczt/src/orchard/v3.rs",
         "librustzcash/pczt/src/v3/**"
       ],
       "argv": [
