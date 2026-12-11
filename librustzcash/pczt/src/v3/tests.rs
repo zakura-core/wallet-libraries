@@ -174,6 +174,7 @@ fn check_mixed_spend(params: ScheduledNetwork) {
         &rule,
     );
     assert_eq!(original.fee().unwrap(), quote);
+    check_transparent_extensions(&original);
     let bytes = original.serialize();
     assert_eq!(
         &bytes[..crate::VERSIONED_HEADER_LEN],
@@ -1100,4 +1101,56 @@ fn empty_bundles_preserve_explicit_anchors_without_creating_effects() {
     assert_eq!(parsed.ironwood.as_ref().unwrap().anchor, Some([0; 32]));
     parsed.finalize_io().unwrap();
     assert_eq!(parsed.serialize(), bytes);
+}
+
+fn check_transparent_extensions(original: &Pczt) {
+    let bytes = original.serialize();
+    let half = |legacy: bool, flags| {
+        let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+        wire.global.tx_modifiable = flags;
+        let bundle = wire.transparent.as_mut().unwrap();
+        if legacy {
+            bundle.pq_inputs.clear();
+            bundle.outputs.clear();
+        } else {
+            bundle.inputs.clear();
+            bundle.pq_outputs.clear();
+        }
+        let bytes = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+        Pczt::parse(&bytes, &ScheduledNetwork(original.network), 12.into()).unwrap()
+    };
+    let both = FLAG_TRANSPARENT_INPUTS_MODIFIABLE | FLAG_TRANSPARENT_OUTPUTS_MODIFIABLE;
+    // Both inputs spend different outputs of the same funding transaction.
+    let mut duplicate = half(true, both);
+    let mut legacy = legacy_wire::Bundle::serialize_from(duplicate.legacy);
+    legacy.inputs[0].prevout_index = original.pq.inputs()[0].prevout_index();
+    duplicate.legacy = legacy.into_parsed().unwrap();
+    assert!(matches!(
+        duplicate.combine(half(false, both)),
+        Err(Error::DuplicateInput)
+    ));
+
+    let mut signed = half(true, both);
+    let mut legacy = legacy_wire::Bundle::serialize_from(signed.legacy);
+    legacy.inputs[0].script_sig = Some(vec![0]);
+    signed.legacy = legacy.into_parsed().unwrap();
+    assert!(matches!(
+        signed.combine(half(false, both)),
+        Err(Error::EffectsMismatch)
+    ));
+
+    for first in [true, false] {
+        let mut merged = half(first, both).combine(half(!first, both)).unwrap();
+        merged.global.tx_modifiable = 0;
+        assert_eq!(merged.serialize(), bytes);
+        for flag in [
+            FLAG_TRANSPARENT_INPUTS_MODIFIABLE,
+            FLAG_TRANSPARENT_OUTPUTS_MODIFIABLE,
+        ] {
+            assert!(matches!(
+                half(first, flag).combine(half(!first, both)),
+                Err(Error::EffectsMismatch)
+            ));
+        }
+    }
 }
