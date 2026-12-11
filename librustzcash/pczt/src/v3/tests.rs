@@ -1068,6 +1068,28 @@ fn empty_bundles_preserve_explicit_anchors_without_creating_effects() {
     request.orchard = Some(orchard_wire::EMPTY_ORCHARD);
     request.ironwood = Some(orchard_wire::EMPTY_IRONWOOD);
     assert_eq!(request.serialize(), original);
+    let omitted = || Pczt::parse(&original, &network(), 12.into()).unwrap();
+    for anchor in [None, Some([0; 32])] {
+        let present = || {
+            let mut copy = omitted();
+            copy.sapling = Some(sapling_wire::Bundle {
+                anchor,
+                ..sapling_wire::EMPTY_BUNDLE
+            });
+            copy.orchard = Some(orchard_wire::Bundle {
+                anchor,
+                ..orchard_wire::EMPTY_ORCHARD
+            });
+            copy.ironwood = Some(orchard_wire::Bundle {
+                anchor,
+                ..orchard_wire::EMPTY_IRONWOOD
+            });
+            copy
+        };
+        let expected = present().serialize();
+        assert_eq!(present().combine(omitted()).unwrap().serialize(), expected);
+        assert_eq!(omitted().combine(present()).unwrap().serialize(), expected);
+    }
     request.sapling.as_mut().unwrap().anchor = Some([0; 32]);
     request.orchard.as_mut().unwrap().anchor = Some([0; 32]);
     request.ironwood.as_mut().unwrap().anchor = Some([0; 32]);
