@@ -17,9 +17,9 @@ and this library adheres to Rust's notion of
   `zip233_amount`, resolves locktime across fallback, legacy, and PQ inputs, and enforces
   ZIP 374 `tx_modifiable` flag semantics (bits `0`, `1`, and `7`). PQ wire fields follow
   ZIP 374 v3 field order and fixed-size map encodings (`[u8; 40]` public keys, `[u8; 7812]`
-  signatures), encoding ZIP 333 origins in `key_origins` and preserving non-ZIP-333 origins
-  (such as ZIP 48 threshold keys) in the `"zakura:pq_key_origins"` proprietary entry. Only
-  external scope (`0`) is signed by origin; `scope` values `0..=1` round-trip on the wire.
+  signatures). Each `key_origins` entry names its derivation by `zip_number` and `branch`,
+  so ZIP 333 and ZIP 48 threshold origins share one map. Only ZIP 333 external scope
+  (`branch` `0`) is signed by origin; ZIP 333 `branch` values `0..=1` round-trip on the wire.
   Wallets and signers reject PCZT version 4 before decoding.
   Default builds include v3 with Halo2. Serialization-only consumers can disable
   default features. To use v3 with Sensei, disable defaults, enable `v3`, and

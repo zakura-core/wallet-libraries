@@ -321,7 +321,7 @@ fn a_coinbase_coin_funds_a_transparent_output_only_on_regtest() {
     }
 }
 
-/// ZIP 374 allows `PqKeyOrigin.scope` in `{0, 1}` on the wire, while ZIP 333's initial
+/// ZIP 374 allows `PqKeyOrigin.branch` in `{0, 1}` for ZIP 333 on the wire, while ZIP 333's initial
 /// restriction causes a signer to refuse deriving a scope-1 key.
 #[test]
 fn scope_1_round_trips_on_wire_and_is_refused_by_origin_signer() {
@@ -935,25 +935,12 @@ fn sign_legacy_batch_is_atomic_and_preserves_tx_modifiable_on_error() {
 }
 
 #[test]
-fn pq_key_origin_coin_type_and_empty_extended_map_are_rejected() {
+fn pq_key_origin_with_wrong_coin_type_is_rejected() {
     let (parts, _, _) = two_input_payment();
     let mut pczt = Pczt::from_parts(parts, 12.into()).unwrap();
     let bytes = pczt.serialize();
 
-    // 1. Empty "zakura:pq_key_origins" proprietary entry (postcard empty map = [0x00]) is rejected.
-    let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
-    if let Some(tb) = wire.transparent.as_mut() {
-        tb.pq_outputs[0]
-            .proprietary
-            .insert(pq::EXTENDED_KEY_ORIGINS_KEY.into(), vec![0x00]);
-    }
-    let bad_ext = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
-    assert!(matches!(
-        Pczt::parse(&bad_ext, &network(), 12.into()),
-        Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin))
-    ));
-
-    // 2. Wrong coin_type in PqKeyOrigin is rejected by update_pq_output and parse.
+    // A wrong coin_type in a PqKeyOrigin is rejected by update_pq_output and parse.
     let wrong_coin_type = section::KeyOrigin::new(
         [1; 32],
         133, // mainnet coin_type on a testnet/regtest PCZT (coin_type == 1)
@@ -976,9 +963,10 @@ fn pq_key_origin_coin_type_and_empty_extended_map_are_rejected() {
             [7; 40],
             pq::PqKeyOrigin {
                 seed_fingerprint: [1; 32],
+                zip_number: 333,
                 coin_type: 133,
                 account: 0,
-                scope: 0,
+                branch: 0,
                 index: 0,
                 scheme: 1,
                 mode: 0,
