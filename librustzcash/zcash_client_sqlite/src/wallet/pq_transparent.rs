@@ -473,8 +473,17 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
 #[cfg(test)]
 mod tests {
+    mod direct_builder;
     mod discovery_tip;
+    mod fixture;
+    mod issuance;
+    mod key_provisioning;
     mod legacy_reservations;
+    mod payments;
+    mod reservations;
+    #[cfg(all(feature = "orchard", feature = "pczt-tests"))]
+    mod scheduled;
+    mod signing_route;
 
     use super::*;
     use crate::{
@@ -1356,6 +1365,9 @@ mod tests {
 
 #[cfg(test)]
 mod regtest;
+
+#[cfg(test)]
+mod release_keys;
 
 #[cfg(all(test, feature = "pczt-tests"))]
 mod shielding_tests;

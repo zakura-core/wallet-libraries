@@ -1903,6 +1903,93 @@ pub(crate) mod tests {
             .unwrap()
         }
 
+        /// wallet-testing-74: zips#45 address-11 (a sender that supports Orchard prefers
+        /// Orchard). An address that holds an Orchard receiver and a PQ transparent receiver
+        /// is paid through its Orchard receiver, which after NU6.3 travels in the Ironwood
+        /// bundle. Without the Orchard receiver, the same address needs a PQ transparent
+        /// payment, which this input selector refuses to make.
+        #[test]
+        fn an_address_with_orchard_and_pq_receivers_is_paid_to_orchard() {
+            use zcash_address::unified::PqScheme;
+            use zcash_keys::address::UnifiedAddress;
+
+            let activation = BlockHeight::from_u32(100_000);
+            let network = LocalNetwork {
+                nu7: Some(activation),
+                nu8: Some(activation),
+                ..ironwood_active_network()
+            };
+            let mut st = TestBuilder::new()
+                .with_network(network)
+                .with_data_store_factory(TestDbFactory::default())
+                .with_block_cache(BlockCache::new())
+                .with_account_from_sapling_activation(BlockHash([0; 32]))
+                .build();
+            let account_id = st.test_account().cloned().unwrap().id();
+            let (h, _, _) = st.generate_next_block(
+                &OrchardPoolTester::test_account_fvk(&st),
+                AddressType::DefaultExternal,
+                Zatoshis::const_from_u64(500_000),
+            );
+            st.scan_cached_blocks(h, 1);
+            for _ in 0..5 {
+                let (h, _) = st.generate_empty_block();
+                st.scan_cached_blocks(h, 1);
+            }
+
+            let Address::Unified(orchard) =
+                OrchardPoolTester::sk_default_address(&OrchardPoolTester::sk(&[0xf5; 32]))
+            else {
+                panic!("an Orchard default address is unified");
+            };
+            let commitment = [9; 32];
+            let both = orchard
+                .with_pq_transparent_receiver(PqScheme::Bonsai, commitment)
+                .unwrap();
+            let pq_only = UnifiedAddress::from_pq_transparent_receiver(
+                PqScheme::Bonsai,
+                commitment,
+                None,
+                None,
+            );
+            let request = |address: &UnifiedAddress| {
+                TransactionRequest::new(vec![Payment::without_memo(
+                    address.to_zcash_address(zcash_protocol::consensus::Parameters::network_type(
+                        &network,
+                    )),
+                    Zatoshis::const_from_u64(100_000),
+                )])
+                .unwrap()
+            };
+
+            let proposal = st
+                .propose_transfer(
+                    account_id,
+                    &GreedyInputSelector::new(),
+                    &orchard_change_strategy(),
+                    request(&both),
+                    ConfirmationsPolicy::MIN,
+                )
+                .unwrap();
+            assert_eq!(
+                proposal.steps().head.payment_pools().get(&0),
+                Some(&PoolType::IRONWOOD)
+            );
+            let refused = st
+                .propose_transfer(
+                    account_id,
+                    &GreedyInputSelector::new(),
+                    &orchard_change_strategy(),
+                    request(&pq_only),
+                    ConfirmationsPolicy::MIN,
+                )
+                .unwrap_err();
+            assert!(
+                format!("{refused:?}").contains("PqTransparentPaymentRequired"),
+                "{refused:?}"
+            );
+        }
+
         /// Consolidation fills otherwise-dummy spend sides in an Ironwood bundle without changing
         /// the five-action payment shape or its fee.
         #[test]
