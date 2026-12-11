@@ -867,57 +867,39 @@ impl Pczt {
             .into_parsed()
             .map_err(|_| Error::InvalidLegacy)?;
         let pq = self.pq.merge(other.pq).ok_or(Error::EffectsMismatch)?;
-        // ZIP 374 encodes a canonical empty bundle as an omitted slot. Restore
-        // that default for metadata merging, while still refusing a missing
-        // counterpart to a bundle with transaction effects.
-        let sapling = match (self.sapling, other.sapling) {
-            (None, None) => None,
-            (Some(b), None) | (None, Some(b)) if !b.spends.is_empty() || !b.outputs.is_empty() => {
-                return Err(Error::EffectsMismatch);
-            }
-            (ours, theirs) => Some(
-                ours.unwrap_or(sapling_wire::EMPTY_BUNDLE)
-                    .merge(
-                        theirs.unwrap_or(sapling_wire::EMPTY_BUNDLE),
-                        &self_common_global,
-                        &other_common_global,
-                    )
-                    .ok_or(Error::EffectsMismatch)?,
+        // An omitted slot represents the canonical empty bundle. Restore it
+        // before merging so the same flags and finalization rules govern
+        // extensions of both omitted and explicitly empty bundles.
+        let sapling = self
+            .sapling
+            .unwrap_or(sapling_wire::EMPTY_BUNDLE)
+            .merge(
+                other.sapling.unwrap_or(sapling_wire::EMPTY_BUNDLE),
+                &self_common_global,
+                &other_common_global,
             )
-            .filter(|b| b != &sapling_wire::EMPTY_BUNDLE),
-        };
-        let orchard = match (self.orchard, other.orchard) {
-            (None, None) => None,
-            (Some(b), None) | (None, Some(b)) if !b.actions.is_empty() => {
-                return Err(Error::EffectsMismatch);
-            }
-            (ours, theirs) => Some(
-                ours.unwrap_or(orchard_wire::EMPTY_ORCHARD)
-                    .merge(
-                        theirs.unwrap_or(orchard_wire::EMPTY_ORCHARD),
-                        &self_common_global,
-                        &other_common_global,
-                    )
-                    .ok_or(Error::EffectsMismatch)?,
+            .ok_or(Error::EffectsMismatch)?;
+        let sapling = (sapling != sapling_wire::EMPTY_BUNDLE).then_some(sapling);
+        let orchard = self
+            .orchard
+            .unwrap_or(orchard_wire::EMPTY_ORCHARD)
+            .merge(
+                other.orchard.unwrap_or(orchard_wire::EMPTY_ORCHARD),
+                &self_common_global,
+                &other_common_global,
             )
-            .filter(|b| b != &orchard_wire::EMPTY_ORCHARD),
-        };
-        let ironwood = match (self.ironwood, other.ironwood) {
-            (None, None) => None,
-            (Some(b), None) | (None, Some(b)) if !b.actions.is_empty() => {
-                return Err(Error::EffectsMismatch);
-            }
-            (ours, theirs) => Some(
-                ours.unwrap_or(orchard_wire::EMPTY_IRONWOOD)
-                    .merge(
-                        theirs.unwrap_or(orchard_wire::EMPTY_IRONWOOD),
-                        &self_common_global,
-                        &other_common_global,
-                    )
-                    .ok_or(Error::EffectsMismatch)?,
+            .ok_or(Error::EffectsMismatch)?;
+        let orchard = (orchard != orchard_wire::EMPTY_ORCHARD).then_some(orchard);
+        let ironwood = self
+            .ironwood
+            .unwrap_or(orchard_wire::EMPTY_IRONWOOD)
+            .merge(
+                other.ironwood.unwrap_or(orchard_wire::EMPTY_IRONWOOD),
+                &self_common_global,
+                &other_common_global,
             )
-            .filter(|b| b != &orchard_wire::EMPTY_IRONWOOD),
-        };
+            .ok_or(Error::EffectsMismatch)?;
+        let ironwood = (ironwood != orchard_wire::EMPTY_IRONWOOD).then_some(ironwood);
         let combined = Self {
             network: self.network,
             global: merged_global,

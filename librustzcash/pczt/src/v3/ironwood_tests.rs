@@ -186,6 +186,13 @@ const MIXED: Shape = Shape {
 
 /// The funding transaction and the parts of a balanced payment of `shape`.
 fn payment(shape: Shape) -> (Transaction, PcztParts<LocalNetwork>) {
+    payment_with_ironwood_amount(shape, IRONWOOD_PAYMENT)
+}
+
+fn payment_with_ironwood_amount(
+    shape: Shape,
+    ironwood_amount: u64,
+) -> (Transaction, PcztParts<LocalNetwork>) {
     let funded = fund_pq(shape.pq_inputs.max(1));
     let coins: Vec<PqTxOut> = funded.pq_parts().unwrap().outputs()[..shape.pq_inputs].to_vec();
     let legacy_outputs = funded.transparent_bundle().map_or(0, |b| b.vout.len());
@@ -221,7 +228,7 @@ fn payment(shape: Shape) -> (Transaction, PcztParts<LocalNetwork>) {
         }
         if shape.ironwood_output {
             let value = if shape.pq_output {
-                Zatoshis::const_from_u64(IRONWOOD_PAYMENT)
+                Zatoshis::const_from_u64(ironwood_amount)
             } else {
                 rest
             };
@@ -244,13 +251,36 @@ fn payment(shape: Shape) -> (Transaction, PcztParts<LocalNetwork>) {
     let rule = zip317::FeeRule::standard();
     let fee = build(Zatoshis::const_from_u64(1)).get_fee(&rule).unwrap();
     let paid = if shape.pq_output && shape.ironwood_output {
-        IRONWOOD_PAYMENT
+        ironwood_amount
     } else {
         0
     };
     let rest = Zatoshis::from_u64(spent - paid - fee.into_u64()).unwrap();
     let parts = parts(build(rest), &rule);
     (funded, parts)
+}
+
+#[test]
+fn adding_actions_to_an_empty_slot_requires_permission_in_both_encodings() {
+    let (_, parts) = payment_with_ironwood_amount(MIXED, IRONWOOD_NOTE);
+    let full = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
+    let parse = || Pczt::parse(&full, &network(), 12.into()).unwrap();
+    for explicit in [false, true] {
+        let shorter = |modifiable| {
+            let mut pczt = parse();
+            pczt.ironwood = explicit.then_some(orchard_wire::EMPTY_IRONWOOD);
+            pczt.global.tx_modifiable = if modifiable {
+                super::FLAG_SHIELDED_MODIFIABLE
+            } else {
+                0
+            };
+            pczt
+        };
+        assert!(shorter(false).combine(parse()).is_err());
+        assert!(parse().combine(shorter(false)).is_err());
+        assert_eq!(shorter(true).combine(parse()).unwrap().serialize(), full);
+        assert_eq!(parse().combine(shorter(true)).unwrap().serialize(), full);
+    }
 }
 
 fn proving_key() -> &'static ProvingKey {
