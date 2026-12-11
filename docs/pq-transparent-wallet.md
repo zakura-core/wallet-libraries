@@ -413,7 +413,9 @@ is a library flow for callers that track coins and choose what to spend themselv
    that verify, drops any others, and checks the extracted transaction's spends as
    consensus does.
 
-Every spend of a coin uses one signature from each of `k` keys, and a regular key's budget
+Every spend of a coin uses one signature from each cosigner that signs it: at least `k`,
+and up to `n` if the PCZT goes to every cosigner, so send it to only `k` of them where the
+budget matters. A regular key's budget
 is 2^21 signatures, so an address that receives a coin in every block needs high-volume
 keys. Mainnet is refused while ZIP 48's script type and context string are provisional.
 

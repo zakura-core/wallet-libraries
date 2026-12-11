@@ -802,7 +802,7 @@ mod tests {
     }
 
     /// A host that names the cosigner's seed at the wrong index gets no signature from it:
-    /// the input's body is not the policy's address at that index.
+    /// the seed does not give the input's key at that index.
     #[test]
     fn a_wrong_origin_signs_nothing() {
         let policy = two_of_three();
@@ -998,6 +998,103 @@ mod tests {
         );
         assert!(matches!(result, Err(ThresholdSignError::ShieldedActivity)));
         assert_eq!(signature_count(&pczt), 0);
+    }
+
+    /// In a spend of two inputs, the first spending the policy's address and the second a
+    /// foreign body that holds the cosigner's true key under its true origin, the cosigner
+    /// signs only the first. `propose` never mixes policies, so the host builds the PCZT
+    /// itself.
+    #[test]
+    fn a_foreign_input_beside_an_own_input_is_not_signed() {
+        use zcash_primitives::transaction::builder::{BuildConfig, Builder, BundlePadding};
+
+        let policy = two_of_three();
+        let own =
+            ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
+        // 1-of-2 over the first cosigner's index 0 key and an outsider's.
+        let foreign_keys =
+            PqThresholdKeys::new(1, vec![policy.keys.batches()[0].clone(), batch(&seed(9))])
+                .unwrap();
+        let foreign =
+            ThresholdAddress::derive(NetworkType::Test, &foreign_keys, PqKeyIndex::ZERO).unwrap();
+
+        let coins: Vec<_> = [&own, &foreign]
+            .into_iter()
+            .map(|address| {
+                let (funded, outpoint) = fund(address, 2_000_000);
+                let value = funded.pq_parts().unwrap().outputs()[0].value();
+                (funded, outpoint, value, address)
+            })
+            .collect();
+        let total = coins
+            .iter()
+            .try_fold(Zatoshis::ZERO, |sum, (_, _, value, _)| sum + *value)
+            .unwrap();
+        let build = |value: Zatoshis| {
+            let mut b = Builder::new(
+                NETWORK,
+                target(),
+                BuildConfig::Standard {
+                    sapling_anchor: None,
+                    orchard_anchor: None,
+                    ironwood_anchor: None,
+                    orchard_padding: BundlePadding::DEFAULT,
+                    ironwood_padding: BundlePadding::DEFAULT,
+                },
+            );
+            for (_, outpoint, value, address) in &coins {
+                b.add_transparent_pq_threshold_input::<core::convert::Infallible>(
+                    address.threshold(),
+                    outpoint.clone(),
+                    address.coin(*value),
+                )
+                .unwrap();
+            }
+            b.add_transparent_output(&legacy_address(), value).unwrap();
+            b
+        };
+        let fee = build(Zatoshis::const_from_u64(1))
+            .get_fee(&FeeRule::standard())
+            .unwrap();
+        let mut parts = build((total - fee).unwrap())
+            .build_for_pczt(rand::rng(), &FeeRule::standard())
+            .unwrap()
+            .pczt_parts;
+        let section = parts.pq_transparent.as_mut().unwrap();
+        for (input, (_, _, _, address)) in section.inputs_mut().iter_mut().zip(&coins) {
+            for (key, origin) in address.key_origins() {
+                input.set_key_origin(&key[..], origin.clone()).unwrap();
+            }
+        }
+        let pczt = Pczt::from_parts(parts, target()).unwrap();
+        // The cosigner's index 0 origin is on both inputs.
+        let mine = &own.key_origins()[..]
+            .iter()
+            .find(|(_, origin)| {
+                origin.seed_fingerprint() == &policy.keys.batches()[0].seed_fingerprint().to_bytes()
+            })
+            .unwrap()
+            .1;
+        for input in pczt.pq_transparent().inputs() {
+            assert!(input.key_origins().values().any(|origin| origin == mine));
+        }
+
+        let funding: Vec<_> = coins.iter().map(|(funded, ..)| funded.clone()).collect();
+        let mut signed = copy(&pczt);
+        let added = sign_threshold_inputs(
+            &NETWORK,
+            target(),
+            &policy.seeds[0],
+            &policy.accepted[0],
+            &mut signed,
+            &funding,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(added, 1);
+        let inputs = signed.pq_transparent().inputs();
+        assert_eq!(inputs[0].partial_signatures().len(), 1);
+        assert!(inputs[1].partial_signatures().is_empty());
     }
 
     /// A review that declines the payment signs nothing.
