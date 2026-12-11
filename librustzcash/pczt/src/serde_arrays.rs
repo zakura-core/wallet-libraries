@@ -4,7 +4,7 @@
 //! length prefix. These adapters also support optional arrays and map keys.
 
 use alloc::collections::BTreeMap;
-#[cfg(any(test, feature = "v3"))]
+#[cfg(any(test, feature = "v3-signer"))]
 use alloc::{boxed::Box, vec::Vec};
 use core::{fmt, marker::PhantomData};
 use serde::{
@@ -142,10 +142,10 @@ where
     deserializer.deserialize_map(ArrayMapVisitor::<V, N>(PhantomData))
 }
 
-#[cfg(any(test, feature = "v3"))]
+#[cfg(any(test, feature = "v3-signer"))]
 struct BoxedArray<const N: usize>(Box<[u8; N]>);
 
-#[cfg(any(test, feature = "v3"))]
+#[cfg(any(test, feature = "v3-signer"))]
 impl<'de, const N: usize> Deserialize<'de> for BoxedArray<N> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -183,10 +183,10 @@ impl<'de, const N: usize> Deserialize<'de> for BoxedArray<N> {
     }
 }
 
-#[cfg(any(test, feature = "v3"))]
+#[cfg(any(test, feature = "v3-signer"))]
 pub(super) type BoxedArrayMap<const K: usize, const V: usize> = BTreeMap<[u8; K], Box<[u8; V]>>;
 
-#[cfg(any(test, feature = "v3"))]
+#[cfg(any(test, feature = "v3-signer"))]
 pub(super) fn serialize_boxed_array_map<S, const K: usize, const V: usize>(
     value: &BoxedArrayMap<K, V>,
     serializer: S,
@@ -201,7 +201,7 @@ where
     )
 }
 
-#[cfg(any(test, feature = "v3"))]
+#[cfg(any(test, feature = "v3-signer"))]
 pub(super) fn deserialize_boxed_array_map<'de, D, const K: usize, const V: usize>(
     deserializer: D,
 ) -> Result<BoxedArrayMap<K, V>, D::Error>

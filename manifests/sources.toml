@@ -236,7 +236,7 @@ forbidden = [
 # limits, the BLAKE2b output commitment, ZIP 233 and bare PQ signatures.
 [common_git]
 git = "https://github.com/zakura-core/common.git"
-rev = "1e84f8cccd74b1e03f22ea615aa7ba3f8ca9a78a"
+rev = "c5019da0691e9da47372cb8f94c1bde15d5b10f1"
 
 # The facade uses separate aliases to keep its optional dependencies and
 # feature defaults independent of the vendored crates.

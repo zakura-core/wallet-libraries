@@ -58,7 +58,7 @@ use {
 pub mod roles;
 
 /// ZIP 374 PCZT v3 for v7 transactions (legacy/PQ transparent, Sapling, Orchard, and Ironwood).
-#[cfg(feature = "v3")]
+#[cfg(feature = "v3-signer")]
 pub mod v3;
 
 pub mod common;
@@ -74,7 +74,7 @@ mod serde_arrays_tests;
 pub(crate) const MAGIC_BYTES: &[u8; 4] = b"PCZT";
 pub(crate) const PCZT_VERSION_1: u32 = 1;
 pub(crate) const PCZT_VERSION_2: u32 = 2;
-#[cfg(feature = "v3")]
+#[cfg(feature = "v3-signer")]
 pub(crate) const PCZT_VERSION_3: u32 = 3;
 
 const VERSIONED_HEADER_LEN: usize = 8;

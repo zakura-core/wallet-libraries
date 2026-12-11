@@ -2,8 +2,9 @@
 
 This plan follows [the wallet architecture](pq-transparent-wallet.md). It covers how a
 hardware wallet holds the Bonsai keys, hands the wallet their public keys, and signs a
-payment the user has reviewed on its screen. Vizor will support Ledger and Keystone;
-**Ledger comes first**, then Keystone.
+payment the user has reviewed on its screen. Vizor will support Ledger and Keystone.
+Keystone goes first, starting in its firmware simulator, because its Regtest branch
+already signs. Ledger follows.
 
 ## Where things stand
 
@@ -25,7 +26,14 @@ payment the user has reviewed on its screen. Vizor will support Ledger and Keyst
   cannot derive this wallet's Bonsai addresses".
 - **Keystone has a Regtest firmware branch.** It provisions PQ transparent receivers from the
   seed and signs a payment after the user reviews it, but it was built on Bonsai 0.1.0
-  and has been tested only through a host-side adapter, not over QR codes.
+  and has been tested only through a host-side adapter, not over QR codes. A device
+  signer builds `zakura-pczt` with the `v3-signer` feature, which leaves out the OS RNG
+  and Common's transparent key derivation, and signs legacy inputs with its own keys
+  through `Pczt::sign_legacy_external`. It reads the request with `Pczt::parse_on_device`,
+  which takes the network from the device and needs no mining height, and it doesn't
+  need the funding transactions. Every v7 signature commits to the amount and script of
+  each legacy coin spent and to every PQ transparent coin spent, as ZIP 244 does for v5,
+  so a misstated coin only yields a signature that doesn't verify.
 
 ## What the Ledger work has to solve
 
@@ -124,7 +132,7 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
 4. **Vizor.** Pairing, provisioning and signing screens over USB, then Bluetooth.
 5. **Live Regtest.** Fund, spend and restore with a physical Ledger, and time provisioning
    and signing over USB and Bluetooth.
-6. **Keystone.** Move its firmware branch to Bonsai 0.4.0-rc.2, the `[scheme, mode]` tag and the
+6. **Keystone** (started ahead of the Ledger steps). Move its firmware branch to Bonsai 0.4.0-rc.2, the `[scheme, mode]` tag and the
    `Zcash PQ transparent keys` context string,
    carry provisioning batches and
    the ZIP 374 PCZT v3 over QR codes, and run the same Regtest proof. Its Regtest branch
@@ -149,9 +157,6 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
 
 - **Bluetooth time.** All measurements are over USB. A signature is about 31 replies, and
   provisioning sends about 10 KB per key, so Bluetooth may add noticeably to both.
-- **Input amounts.** If the v7 digest commits to every input's amount and script, as
-  ZIP 244 does for v5, the device does not need the funding transactions. The Keystone
-  branch checks the full funding transactions; confirm which is needed.
 - **Ledger's review.** Users install apps Ledger has reviewed and signed; anything else
   needs a developer sideload (Nano S Plus, Stax and Flex allow it; Nano X does not).
   Ledger decides when the pull requests merge and when Mainnet support can ship.

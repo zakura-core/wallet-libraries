@@ -55,6 +55,7 @@ def check_pczt_features(directory):
         (["pczt/prover", "pczt/sapling"], "roles::prover::Prover", set()),
         (["orchard"], "Pczt", {"backend-sensei"}),
         (["orchard", "pczt/v3"], "v3::Pczt", {"backend-sensei"}),
+        (["orchard", "pczt/v3-signer"], "v3::LegacySigningError", {"backend-sensei"}),
         # The v3 prover proves the request's Ironwood bundle, so it needs the circuit.
         (["pczt/default", "pczt/prover", "pczt/sapling"], "v3::Pczt",
          {"backend-halo2", "circuit", "prover", "verifier"}),

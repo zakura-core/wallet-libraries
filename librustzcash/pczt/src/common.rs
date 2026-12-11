@@ -18,7 +18,7 @@ pub(crate) const FLAG_SHIELDED_MODIFIABLE: u8 = 0b1000_0000;
 #[cfg(any(
     feature = "io-finalizer",
     feature = "orchard",
-    feature = "v3",
+    feature = "v3-signer",
     feature = "sapling",
     feature = "signer",
     feature = "tx-extractor"
@@ -35,7 +35,7 @@ pub(crate) const PLACEHOLDER_ANCHOR: [u8; 32] = [0; 32];
 #[cfg(any(
     feature = "io-finalizer",
     feature = "orchard",
-    feature = "v3",
+    feature = "v3-signer",
     feature = "sapling",
     feature = "signer",
     feature = "tx-extractor"
@@ -56,7 +56,7 @@ pub(crate) enum AnchorRequirement {
 #[cfg(any(
     feature = "io-finalizer",
     feature = "orchard",
-    feature = "v3",
+    feature = "v3-signer",
     feature = "sapling",
     feature = "signer",
     feature = "tx-extractor"

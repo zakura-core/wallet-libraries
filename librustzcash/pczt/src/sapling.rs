@@ -540,7 +540,7 @@ pub(crate) mod v2 {
     }
 }
 
-#[cfg(any(feature = "sapling", feature = "v3"))]
+#[cfg(any(feature = "sapling", feature = "v3-signer"))]
 impl Bundle {
     /// Parses this bundle into the form used by the `sapling` crate.
     ///
@@ -724,7 +724,7 @@ impl Bundle {
 
 /// Errors that can occur while parsing a Sapling bundle into the form used by
 /// the `sapling` crate.
-#[cfg(any(feature = "sapling", feature = "v3"))]
+#[cfg(any(feature = "sapling", feature = "v3-signer"))]
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ParseError {
@@ -737,7 +737,7 @@ pub enum ParseError {
     Bundle(sapling::pczt::ParseError),
 }
 
-#[cfg(any(feature = "sapling", feature = "v3"))]
+#[cfg(any(feature = "sapling", feature = "v3-signer"))]
 impl From<sapling::pczt::ParseError> for ParseError {
     fn from(e: sapling::pczt::ParseError) -> Self {
         ParseError::Bundle(e)
@@ -803,7 +803,7 @@ pub(crate) fn verify_witnesses_root_to_anchor(
 /// [`Parsed::reserialize`] can restore it after an operation that does not itself
 /// change the anchor, even though parsing may have substituted a placeholder for it
 /// (see [ZIP 374: Anchors and pre-authorization](https://zips.z.cash/zip-0374#anchors-and-pre-authorization)).
-#[cfg(any(feature = "sapling", feature = "v3"))]
+#[cfg(any(feature = "sapling", feature = "v3-signer"))]
 pub(crate) struct Parsed {
     pub(crate) bundle: sapling::pczt::Bundle,
     #[allow(dead_code)]

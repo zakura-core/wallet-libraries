@@ -19,11 +19,11 @@ use zcash_protocol::{
     value::{ZatBalance, Zatoshis},
 };
 
-#[cfg(all(test, feature = "prover"))]
+#[cfg(all(test, feature = "v3", feature = "prover"))]
 mod ironwood_tests;
 mod pq;
 mod roles;
-#[cfg(test)]
+#[cfg(all(test, feature = "v3"))]
 mod tests;
 
 use crate::{
@@ -189,6 +189,15 @@ pub enum Error {
     UnsupportedKeyScope,
 }
 
+/// Failure preparing the proposal or signing legacy inputs with keys held elsewhere.
+/// [`Pczt::sign_legacy_external`] returns `Proposal(Error::InvalidLegacy)` when a key
+/// doesn't control its input.
+#[derive(Debug)]
+pub enum LegacySigningError<E> {
+    Proposal(Error),
+    Signer(E),
+}
+
 /// Failure preparing the proposal or signing PQ transparent inputs with Bonsai.
 #[derive(Debug)]
 pub enum BonsaiSigningError<E> {
@@ -304,7 +313,7 @@ impl Pczt {
             orchard,
             ironwood,
         };
-        proposal.validate(target)?;
+        proposal.validate(Some(target))?;
         Ok(proposal)
     }
 
@@ -315,6 +324,25 @@ impl Pczt {
         target: BlockHeight,
     ) -> Result<Self, Error> {
         check_activation(params, target)?;
+        let result = Self::decode(bytes, params.network_type())?;
+        result.validate(Some(target))?;
+        Ok(result)
+    }
+
+    /// Decodes a ZIP 374 PCZT v3 on a signer that can't see the chain, such as a hardware
+    /// wallet, for the network it is configured for. Unlike [`Self::parse`], it checks
+    /// neither NU8's activation nor the expiry height against a mining height, which such
+    /// a signer could only take from the wallet. Every signature commits to the NU8
+    /// consensus branch ID, so it verifies only where NU8 is active.
+    pub fn parse_on_device(bytes: &[u8], network: NetworkType) -> Result<Self, Error> {
+        let result = Self::decode(bytes, network)?;
+        result.validate(None)?;
+        Ok(result)
+    }
+
+    /// Decodes a PCZT for `network`, leaving the checks that need no wire parsing to
+    /// [`Self::validate`].
+    fn decode(bytes: &[u8], network: NetworkType) -> Result<Self, Error> {
         let (version, body) =
             parse_header(bytes, MAGIC_BYTES).map_err(|_| Error::InvalidEncoding)?;
         if version != VERSION {
@@ -325,7 +353,7 @@ impl Pczt {
         if !rest.is_empty() {
             return Err(Error::InvalidEncoding);
         }
-        if wire.global.coin_type != params.coin_type() {
+        if wire.global.coin_type != network.coin_type() {
             return Err(Error::WrongNetwork);
         }
         let transparent = wire.transparent.unwrap_or_default();
@@ -358,17 +386,15 @@ impl Pczt {
                 .map_err(|_| Error::InvalidIronwood)?;
         }
 
-        let result = Self {
-            network: params.network_type(),
+        Ok(Self {
+            network,
             global: wire.global,
             legacy,
             pq,
             sapling: wire.sapling,
             orchard,
             ironwood,
-        };
-        result.validate(target)?;
-        Ok(result)
+        })
     }
 
     /// Serializes this PCZT in the ZIP 374 PCZT v3 wire format (header version 3).
@@ -415,7 +441,9 @@ impl Pczt {
             .expect("serializing into a Vec")
     }
 
-    fn validate(&self, target: BlockHeight) -> Result<(), Error> {
+    /// Checks the fixed v7 fields and the bundles, and the expiry height against `target`
+    /// when there is one.
+    fn validate(&self, target: Option<BlockHeight>) -> Result<(), Error> {
         if self.global.tx_version != V7_TX_VERSION
             || self.global.version_group_id != V7_VERSION_GROUP_ID
             || self.global.consensus_branch_id != u32::from(BranchId::Nu8)
@@ -430,7 +458,9 @@ impl Pczt {
         if self.global.expiry_height > 499_999_999 {
             return Err(Error::InvalidExpiryHeight);
         }
-        if self.global.expiry_height != 0 && self.global.expiry_height < u32::from(target) {
+        if target.is_some_and(|target| {
+            self.global.expiry_height != 0 && self.global.expiry_height < u32::from(target)
+        }) {
             return Err(Error::Inactive);
         }
         // Ensure lock-time constraints across legacy and PQ inputs are compatible.

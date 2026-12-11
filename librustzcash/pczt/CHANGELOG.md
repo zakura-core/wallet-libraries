@@ -49,6 +49,11 @@ and this library adheres to Rust's notion of
   or PQ transparent output with `Error::CoinbaseTransparentOutput`. Signing and extraction
   roles no longer require caller-supplied funding transactions; callers that hold funding
   transactions call `Pczt::verify_spent_coins` explicitly.
+- `v3-signer`, the part of `v3` that a hardware wallet needs to review and sign a request.
+  It leaves out the OS RNG and Common's `transparent-inputs`. With it,
+  `Pczt::parse_on_device` reads a request for the device's network without a mining
+  height, and `Pczt::sign_legacy_external` (returning `LegacySigningError`) and
+  `Pczt::sign_bonsai` sign legacy P2PKH and Bonsai inputs with keys the device holds.
 
 ### Changed
 

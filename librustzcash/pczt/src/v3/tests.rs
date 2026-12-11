@@ -463,6 +463,85 @@ fn preserves_device_script_and_finishes_the_other_legacy_input() {
 }
 
 #[test]
+fn external_legacy_signing_matches_in_process_signing() {
+    let (parts, funding, key) = two_input_payment();
+    let request = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
+    let copy = || Pczt::parse(&request, &network(), 12.into()).unwrap();
+    let pubkey = secp256k1::PublicKey::from_secret_key(&key).serialize();
+
+    let mut in_process = copy();
+    in_process
+        .sign_legacy_batch([(0, &key), (1, &key)])
+        .unwrap();
+    let mut device = Pczt::parse_on_device(&request, NetworkType::Regtest).unwrap();
+    let mut asked = vec![];
+    device
+        .sign_legacy_external([(0, pubkey), (1, pubkey)], |index, digest| {
+            asked.push(index);
+            let message = secp256k1::Message::from_digest(digest);
+            Ok::<_, Infallible>(
+                secp256k1::ecdsa::sign(message, &key)
+                    .serialize_der()
+                    .to_vec(),
+            )
+        })
+        .unwrap();
+    assert_eq!(asked, [0, 1]);
+    assert_eq!(
+        legacy_wire::Bundle::serialize_ref(&device.legacy),
+        legacy_wire::Bundle::serialize_ref(&in_process.legacy)
+    );
+    device.verify_spent_coins(&[funding]).unwrap();
+    device.finalize().unwrap().extract().unwrap();
+
+    let other = secp256k1::SecretKey::from_secret_bytes([2; 32]).unwrap();
+    let other = secp256k1::PublicKey::from_secret_key(&other).serialize();
+    let mut refused = copy();
+    assert!(matches!(
+        refused.sign_legacy_external([(0, other)], |_, _| -> Result<_, Infallible> {
+            unreachable!("a key that doesn't control the input is refused first")
+        }),
+        Err(LegacySigningError::Proposal(Error::InvalidLegacy))
+    ));
+    assert!(matches!(
+        refused.sign_legacy_external([(0, pubkey)], |_, _| Err("declined")),
+        Err(LegacySigningError::Signer("declined"))
+    ));
+}
+
+#[test]
+fn a_device_signature_over_a_misstated_amount_does_not_verify() {
+    let (parts, _, key) = two_input_payment();
+    let request = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
+    let mut device = Pczt::parse_on_device(&request, NetworkType::Regtest).unwrap();
+    // The fee moves with the claimed amount, so the claim still balances.
+    let restate = |pczt: &mut Pczt, value| {
+        let mut wire = legacy_wire::Bundle::serialize_ref(&pczt.legacy);
+        pczt.global.fee = pczt.global.fee + value - wire.inputs[0].value;
+        wire.inputs[0].value = value;
+        pczt.legacy = wire.into_parsed().unwrap();
+    };
+    let real = legacy_wire::Bundle::serialize_ref(&device.legacy).inputs[0].value;
+    restate(&mut device, real - 1);
+    let pubkey = secp256k1::PublicKey::from_secret_key(&key).serialize();
+    device
+        .sign_legacy_external([(0, pubkey), (1, pubkey)], |_, digest| {
+            let message = secp256k1::Message::from_digest(digest);
+            Ok::<_, Infallible>(
+                secp256k1::ecdsa::sign(message, &key)
+                    .serialize_der()
+                    .to_vec(),
+            )
+        })
+        .unwrap();
+    restate(&mut device, real);
+    assert!(matches!(
+        device.finalize().unwrap().extract(),
+        Err(Error::InvalidSignature)
+    ));
+}
+
+#[test]
 fn a_request_without_ironwood_has_no_ironwood_digest() {
     let (parts, _, _) = two_input_payment();
     let request = Pczt::from_parts(parts, 12.into()).unwrap();
