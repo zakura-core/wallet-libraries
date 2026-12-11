@@ -9,6 +9,13 @@ and this library adheres to Rust's notion of
 
 - Export a Revision 2 PQ transparent incoming viewing key from a signer, account and receiver count.
 
+- `pq_transparent::export_pq_receivers` exports, for a range of key indices, each external
+  PQ transparent public key with its receiver and single-receiver address, under a policy
+  the caller picks: the regular or the high-volume profile. It asks the signer for at most
+  1,000 keys per call, refuses Mainnet while the key derivation is provisional, and returns
+  `PqReceiverExportError` on failure. The wallet's own accounts still accept only the
+  regular profile, and the PQ transparent viewing key export is unchanged.
+
 - From the configured NU8 activation height, transactions with Sapling outputs spend only
   Sapling funds. Checks include change and padded outputs and apply again before signing.
 

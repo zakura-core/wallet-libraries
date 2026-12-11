@@ -7,7 +7,9 @@ pub mod history;
 /// Transparent-only NU8 payment proposals.
 pub mod payment;
 
+mod receivers;
 mod uivk;
+pub use receivers::{PqExportedReceiver, PqReceiverExportError, export_pq_receivers};
 pub use uivk::{PqUivkExportError, export_pq_transparent_uivk};
 
 use transparent::pq::{ParameterSet, single_key};
@@ -60,23 +62,28 @@ impl PqTransparentReceiver {
         }
     }
 
-    /// Computes the receiver from the standard body of the signer's public key.
+    /// Computes the receiver from the standard body of the signer's public key, for a key
+    /// under the wallet's account policy, [`PqKeyPolicy::first_slice`].
     pub fn from_provisioned_key<P: Parameters>(
         params: &P,
         key: &PqPublicKeyRecord,
         target: BlockHeight,
     ) -> Result<Self, PqTransparentError> {
         check_activation(params, target)?;
+        if key.origin.policy != PqKeyPolicy::first_slice() {
+            return Err(PqTransparentError::KeyPolicy);
+        }
         Self::from_external_key(params.network_type(), key)
     }
 
+    /// Computes the receiver of an external key on `network` in either profile. The
+    /// receiver commits to the public key alone, so a high-volume key gives the same kind
+    /// of receiver as a regular one.
     fn from_external_key(
         network: NetworkType,
         key: &PqPublicKeyRecord,
     ) -> Result<Self, PqTransparentError> {
-        if key.origin.scope != zakura_pq_keys::PqKeyScope::External
-            || key.origin.network != network
-            || key.origin.policy != PqKeyPolicy::first_slice()
+        if key.origin.scope != zakura_pq_keys::PqKeyScope::External || key.origin.network != network
         {
             return Err(PqTransparentError::KeyPolicy);
         }
@@ -239,14 +246,27 @@ mod tests {
         };
         let mut internal = key;
         internal.origin.scope = PqKeyScope::Internal;
-        assert!(matches!(
-            PqTransparentReceiver::from_provisioned_key(
-                &Chain(NetworkType::Regtest, Some(height)),
-                &internal,
-                height
-            ),
-            Err(PqTransparentError::KeyPolicy)
-        ));
+        // The wallet's own accounts stay on the regular profile; bulk export accepts both.
+        let mut high_volume = key;
+        high_volume.origin.policy.profile = zakura_pq_keys::PqProfile::HighVolume;
+        for refused in [internal, high_volume] {
+            assert!(matches!(
+                PqTransparentReceiver::from_provisioned_key(
+                    &Chain(NetworkType::Regtest, Some(height)),
+                    &refused,
+                    height
+                ),
+                Err(PqTransparentError::KeyPolicy)
+            ));
+        }
+        assert_eq!(
+            PqTransparentReceiver::from_external_key(NetworkType::Regtest, &high_volume)
+                .unwrap()
+                .commitment(),
+            PqTransparentReceiver::from_external_key(NetworkType::Regtest, &key)
+                .unwrap()
+                .commitment()
+        );
         let receiver = PqTransparentReceiver::from_provisioned_key(
             &Chain(NetworkType::Regtest, Some(height)),
             &key,
