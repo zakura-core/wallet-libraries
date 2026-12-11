@@ -368,7 +368,11 @@ mod tests {
                 .pq_transparent()
                 .inputs()
                 .iter()
-                .map(|input| input.key_origin().unwrap().key_index())
+                .map(|input| {
+                    let origins = input.key_origins();
+                    assert_eq!(origins.len(), 1);
+                    origins.values().next().unwrap().key_index()
+                })
                 .collect()
         }
 
@@ -567,7 +571,7 @@ mod tests {
                 outpoint: transparent::bundle::OutPoint::new(*coinbase.as_ref(), 0),
                 coin: *input.coin(),
                 public_key: wallet.keys[0].public_key,
-                origin: input.key_origin().unwrap().clone(),
+                origin: input.key_origins().values().next().unwrap().clone(),
             };
         let supplied = zcash_client_backend::pq_transparent::payment::propose(
             &network(),
@@ -684,7 +688,7 @@ mod tests {
             origin: KeyOrigin::new(
                 [1; 32],
                 0,
-                0,
+                zcash_primitives::transaction::pq::pczt::KeyTree::SingleKey { scope: 0 },
                 9,
                 PqKeyPolicy::first_slice().profile.code(),
                 1,

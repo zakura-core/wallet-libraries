@@ -20,6 +20,17 @@ and this library adheres to Rust's notion of
   Default builds include v3 with Halo2. Serialization-only consumers can disable
   default features. To use v3 with Sensei, disable defaults, enable `v3`, and
   select `backend-sensei` on the application's Common dependency.
+- PCZT wire version 5 carries, for each PQ input, a key origin and a signature per
+  signing key, keyed by public key, so that the cosigners of a k-of-n threshold input
+  (Common's ZIP 273 threshold body, with ZIP 48 Revision 1 cosigner keys) can each add
+  theirs and a Combiner can merge them. A key origin now names its key tree: a ZIP 333
+  key of the external scope, or a ZIP 48 cosigner key under the threshold script type.
+  Any other tree is refused when decoded, and by `Pczt::from_parts` with
+  `Error::UnsupportedKeyScope`. Versions 3 and 4 are refused before decoding.
+- `Pczt::sign_bonsai_by_origin` signs the PQ inputs whose keys have an origin with the
+  signer's seed fingerprint, after a review of the checked payment that can decline it
+  (`BonsaiSigningError::Declined`). `Pczt::finalize` finishes a PQ input from the
+  signatures that verify against its digest, as many as its body requires.
 - Version 4 requests may carry an Ironwood bundle, so a payment can shield PQ transparent coins into
   Ironwood, pay a post-quantum address from Ironwood notes, or both. Sapling and Orchard
   bundles are refused. `Pczt::finalize_io`, `Pczt::prove` (with the `prover` feature),

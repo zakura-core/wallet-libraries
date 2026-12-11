@@ -43,7 +43,7 @@ sapling = { workspace = true, optional = true, features = ["wallet"] }
 # Not the workspace dependency, which selects the Halo2 backend: `v3` needs Orchard types
 # but leaves the backend to the application, like `zcash_primitives`. The `orchard`
 # feature still selects Halo2.
-orchard = { package = "zakura-orchard", version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "6fb8499be01c1601ec0ee409ba34141fb7b6e01a", default-features = false, optional = true, features = ["wallet"] }
+orchard = { package = "zakura-orchard", version = "7.0.0-alpha.8", git = "https://github.com/zakura-core/common.git", rev = "b8eb58fa9910789416250d7454374c38d20431c3", default-features = false, optional = true, features = ["wallet"] }
 pasta_curves = { workspace = true, optional = true }
 
 # Dependencies used internally:

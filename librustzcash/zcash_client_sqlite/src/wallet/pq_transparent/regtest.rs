@@ -611,7 +611,11 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                 .map(|input| {
                     derive(
                         &mut signer,
-                        input.key_origin().expect("exported input origin"),
+                        input
+                            .key_origins()
+                            .values()
+                            .next()
+                            .expect("exported input origin"),
                     )
                 })
                 .collect();

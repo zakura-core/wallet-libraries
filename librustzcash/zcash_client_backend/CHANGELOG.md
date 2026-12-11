@@ -7,6 +7,10 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- Depends on Common 7.0.0-alpha.8, which spends k-of-n PQ transparent coins through
+  PCZTs. A PQ transparent signing request records the origin of each input's key by
+  public key, with the key's tree (`KeyTree::SingleKey { scope: 0 }` for a wallet key).
+
 - Export a Revision 2 PQ transparent incoming viewing key from a signer, account and receiver count.
 
 - From the configured NU8 activation height, transactions with Sapling outputs spend only

@@ -24,7 +24,7 @@ use zcash_protocol::{
     value::ZatBalance,
 };
 
-use super::{BonsaiSigningError, Error, Pczt, ironwood_wire, legacy, legacy_wire};
+use super::{BonsaiSigningError, Error, Pczt, ironwood_wire, legacy, legacy_wire, section};
 
 /// The effects of a transaction: what every signature commits to, without proofs or
 /// signatures.
@@ -290,11 +290,48 @@ impl Pczt {
             .map_err(BonsaiSigningError::Signing)
     }
 
-    /// Finishes outstanding inputs and preserves scripts returned by a signer.
+    /// Signs the PQ inputs whose signing keys have a key origin with `seed_fingerprint`,
+    /// such as a threshold cosigner's keys, with keys that `sign` derives from those
+    /// origins. This is [`Pczt::sign_bonsai`] for a signer that finds its keys by origin.
+    ///
+    /// `review` sees the checked section and its payment summary before any key signs, and
+    /// declines the payment by returning `false`, which signs nothing. `sign` is asked only
+    /// for keys whose origin has `seed_fingerprint`, and MUST derive the key at the origin
+    /// and return `None` unless it is the request's public key; see
+    /// [`section::PreparedSigner::sign_by_origin`]. Every signature is verified before any
+    /// is stored.
+    pub fn sign_bonsai_by_origin<E>(
+        &mut self,
+        funding: &[Transaction],
+        seed_fingerprint: &[u8; 32],
+        review: impl FnOnce(&section::PreparedSigner<'_>) -> bool,
+        sign: impl FnMut(&PqSigningRequest, &section::KeyOrigin) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<(), BonsaiSigningError<E>> {
+        self.verify_spent_coins(funding)
+            .map_err(BonsaiSigningError::Proposal)?;
+        let effects = self.effects().map_err(BonsaiSigningError::Proposal)?;
+        let prepared = self
+            .pq
+            .prepare_signing(&effects)
+            .map_err(BonsaiSigningError::Signing)?;
+        if !review(&prepared) {
+            return Err(BonsaiSigningError::Declined);
+        }
+        prepared
+            .sign_by_origin(seed_fingerprint, sign)
+            .map_err(BonsaiSigningError::Signing)
+    }
+
+    /// Finishes outstanding inputs and preserves scripts returned by a signer. A PQ input
+    /// is finished from the signatures that verify against its digest, as many as its
+    /// body requires; others are dropped.
     /// Extraction verifies every final script against its funding transaction.
     pub fn finalize(mut self) -> Result<Self, Error> {
+        let effects = self.effects()?;
         self.legacy = finalize_legacy(self.legacy)?;
-        self.pq.finalize_spends().map_err(|_| Error::Unfinalized)?;
+        self.pq
+            .finalize_spends(&effects)
+            .map_err(|_| Error::Unfinalized)?;
         Ok(self)
     }
 

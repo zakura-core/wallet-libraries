@@ -8,7 +8,7 @@ payment the user has reviewed on its screen. Vizor will support Ledger and Keyst
 ## Where things stand
 
 - **The wallet side is built for any signer.** The key pool asks for public keys in
-  batches, a payment becomes a signing request (a PCZT version 4) that names each key by
+  batches, a payment becomes a signing request (a PCZT version 5) that names each key by
   its origin, and coins stay reserved while a device is working. Only the software
   signer exists.
 - **Bonsai runs on a real Ledger, in a research app.** The Bonsai repository's Ledger
@@ -78,7 +78,7 @@ shape the design.
 
 ### Signing a payment
 
-1. The wallet builds the PCZT version 4 as it does for the software signer, and attaches
+1. The wallet builds the PCZT version 5 as it does for the software signer, and attaches
    for each input key its stored leaves and tag. The device must reject version 3 before
    decoding the body. Its unscoped key origins can look like scoped keys of another profile.
 2. Vizor streams the transaction to the device in sections, as it does for the Zcash app
@@ -127,7 +127,7 @@ The wallet-libraries part lands with the first device that needs it, not ahead o
 6. **Keystone.** Move its firmware branch to Bonsai 0.4.0-rc.2, the `[scheme, mode]` tag and the
    `Zcash PQ transparent keys` context string,
    carry provisioning batches and
-   the PCZT version 4 over QR codes, and run the same Regtest proof. Its Regtest branch
+   the PCZT version 5 over QR codes, and run the same Regtest proof. Its Regtest branch
    computes each whole key on the device as it signs, so it needs neither the stored
    leaves nor the tag; time that against the Ledger approach before settling it.
 

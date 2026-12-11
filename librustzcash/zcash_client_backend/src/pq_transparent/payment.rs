@@ -404,7 +404,10 @@ pub fn propose<P: Parameters + Clone>(
         let mut built = section.inputs_mut().iter_mut();
         for coin in inputs {
             if let SelectedCoin::PqTransparent {
-                outpoint, origin, ..
+                outpoint,
+                origin,
+                public_key,
+                ..
             } = coin
             {
                 let input = built.next().ok_or(PaymentError::InvalidInput)?;
@@ -412,7 +415,9 @@ pub fn propose<P: Parameters + Clone>(
                 {
                     return Err(PaymentError::InvalidInput);
                 }
-                input.set_key_origin(origin.clone());
+                input
+                    .set_key_origin(public_key, origin.clone())
+                    .map_err(|_| PaymentError::InvalidInput)?;
             }
         }
         if let (Some((receiver, origin)), Some(_)) = (&spent_key, remainder) {
@@ -427,7 +432,9 @@ pub fn propose<P: Parameters + Clone>(
             if output.txout().commitment() != receiver.commitment() {
                 return Err(PaymentError::InvalidOutput);
             }
-            output.set_key_origin(origin.clone());
+            output
+                .set_key_origin(origin.clone())
+                .map_err(|_| PaymentError::InvalidOutput)?;
         }
     }
     let pczt = Pczt::from_parts(parts, target).map_err(PaymentError::Envelope)?;
@@ -478,6 +485,9 @@ pub fn spent_key_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zcash_primitives::transaction::pq::pczt::KeyTree;
+
+    const EXTERNAL: KeyTree = KeyTree::SingleKey { scope: 0 };
     use transparent::pq::ParameterSet;
     use zcash_address::unified::PqScheme;
     use zcash_protocol::local_consensus::LocalNetwork;
@@ -612,7 +622,7 @@ mod tests {
                 transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap(),
             ),
             public_key,
-            origin: KeyOrigin::new([1; 32], 2, 0, index, 0, 1),
+            origin: KeyOrigin::new([1; 32], 2, EXTERNAL, index, 0, 1),
         }
     }
 
@@ -652,11 +662,11 @@ mod tests {
             assert!(quote.change_value.is_positive());
             let parsed = Pczt::parse(&quote.pczt.serialize(), &net, 2.into()).unwrap();
             let section = parsed.pq_transparent();
-            let origin = |index| KeyOrigin::new([1; 32], 2, 0, index, 0, 1);
+            let origin = |index| KeyOrigin::new([1; 32], 2, EXTERNAL, index, 0, 1);
             let input_origins: Vec<_> = section
                 .inputs()
                 .iter()
-                .map(|input| input.key_origin().cloned())
+                .map(|input| input.key_origins().values().next().cloned())
                 .collect();
             assert!(input_origins.contains(&Some(origin(3))));
             assert!(input_origins.contains(&Some(origin(5))));
@@ -787,7 +797,7 @@ mod tests {
                 transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap(),
             ),
             public_key,
-            origin: KeyOrigin::new([1; 32], 2, 0, 3, 0, 1),
+            origin: KeyOrigin::new([1; 32], 2, EXTERNAL, 3, 0, 1),
         };
         let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
         let public_key = secp256k1::PublicKey::from_secret_key(&key);

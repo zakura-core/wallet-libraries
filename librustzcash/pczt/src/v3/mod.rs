@@ -30,9 +30,12 @@ use crate::{
     transparent as legacy_wire,
 };
 
-// Version 3 omitted the scope byte. Both layouts can decode the same body
-// with different key origins, so reject the old header before decoding.
-const VERSION: u32 = 4;
+// Version 3 omitted the scope byte, and version 4 carried one key origin with a
+// scope byte and one signature per PQ input. Version 5 carries a key origin and a
+// signature per signing key, with the key's tree, so that the cosigners of a k-of-n
+// input can each add theirs. Earlier layouts can decode the same body with different
+// key origins, so reject their headers before decoding.
+const VERSION: u32 = 5;
 
 fn wire_network(network: NetworkType) -> u8 {
     match network {
@@ -66,7 +69,8 @@ pub enum Error {
     /// A coin from a coinbase transaction funds a payment with a legacy or PQ transparent
     /// output, which consensus forbids outside Regtest.
     CoinbaseTransparentOutput,
-    /// A PQ key origin names a scope other than external, which the wire format cannot carry.
+    /// A PQ key origin is in a key tree the wire format cannot carry: a ZIP 333 scope other
+    /// than external, or a ZIP 48 script type other than the threshold one.
     UnsupportedKeyScope,
 }
 
@@ -75,6 +79,8 @@ pub enum Error {
 pub enum BonsaiSigningError<E> {
     Proposal(Error),
     Signing(section::SignerError<E>),
+    /// The review declined the payment, and nothing was signed.
+    Declined,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -286,12 +292,13 @@ impl Pczt {
         if outpoints.is_empty() && !shielded {
             return Err(Error::InvalidAmounts);
         }
-        let inputs = self.pq.inputs().iter().filter_map(|i| i.key_origin());
+        let inputs = self
+            .pq
+            .inputs()
+            .iter()
+            .flat_map(|i| i.key_origins().values());
         let outputs = self.pq.outputs().iter().filter_map(|o| o.key_origin());
-        if inputs
-            .chain(outputs)
-            .any(|o| o.scope() != pq::EXTERNAL_SCOPE)
-        {
+        if !inputs.chain(outputs).all(pq::carries) {
             return Err(Error::UnsupportedKeyScope);
         }
         self.fee()?;

@@ -33,10 +33,6 @@ pub(super) fn network() -> LocalNetwork {
     }
 }
 
-fn builder() -> Builder<LocalNetwork, ()> {
-    builder_for(network())
-}
-
 fn builder_for<P: Parameters>(params: P) -> Builder<P, ()> {
     Builder::new(
         params,
@@ -314,46 +310,123 @@ fn a_coinbase_coin_funds_a_transparent_output_only_on_regtest() {
 fn refuses_a_key_origin_outside_the_external_scope() {
     let (mut parts, _, _) = two_input_payment();
     let output = &mut parts.pq_transparent.as_mut().unwrap().outputs_mut()[0];
-    output.set_key_origin(section::KeyOrigin::new([7; 32], 3, 1, 0, 1, 1));
+    output
+        .set_key_origin(section::KeyOrigin::new(
+            [7; 32],
+            3,
+            section::KeyTree::SingleKey { scope: 1 },
+            0,
+            1,
+            1,
+        ))
+        .unwrap();
     assert!(matches!(
         Pczt::from_parts(parts, 12.into()),
         Err(Error::UnsupportedKeyScope)
     ));
 }
 
+/// Version 5 carries a key origin and a signature per signing key. Earlier layouts
+/// can decode the same bytes with different key origins, so their headers are refused.
 #[test]
-fn rejects_unscoped_v3_even_when_the_body_is_valid_with_a_different_profile() {
+fn refuses_earlier_versions_and_round_trips_version_5() {
     let (parts, _, _) = two_input_payment();
     let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
     let output = &mut request.pq.outputs_mut()[0];
-    output.set_key_origin(section::KeyOrigin::new([7; 32], 3, 0, 0, 1, 1));
-    output.set_proprietary(format!("a{}", "b".repeat(96)), vec![]);
-    let scoped = request.serialize();
-
-    // The old output had index 0, regular profile 0, version 1 and one map entry.
-    // Its index doubles as scope 0. The old map count becomes the new version,
-    // and its 97-byte value length doubles as the first 'a' in the new map key.
-    let mut value = vec![b'b'; 96];
-    value.push(0);
-    let old_origin = ([7u8; 32], 3u32, 0u32, 0u8, 1u8);
-    let old_map = alloc::collections::BTreeMap::from([("a", value)]);
-    let old_tail = postcard::to_allocvec(&(Some(old_origin), old_map, None::<()>)).unwrap();
-    // The only PQ output ends with its origin and map, followed by absent Ironwood.
-    assert!(scoped.ends_with(&old_tail));
-    let mut old = serialize_header(MAGIC_BYTES, 3);
-    old.extend_from_slice(&scoped[crate::VERSIONED_HEADER_LEN..scoped.len() - old_tail.len()]);
-    old.extend_from_slice(&old_tail);
-    assert!(matches!(
-        Pczt::parse(&old, &network(), 12.into()),
-        Err(Error::InvalidVersion)
-    ));
-
+    output
+        .set_key_origin(section::KeyOrigin::new(
+            [7; 32],
+            3,
+            section::KeyTree::SingleKey { scope: 0 },
+            0,
+            1,
+            1,
+        ))
+        .unwrap();
+    let encoded = request.serialize();
     assert_eq!(
-        &scoped[..crate::VERSIONED_HEADER_LEN],
-        b"PCZT\x04\x00\x00\x00"
+        &encoded[..crate::VERSIONED_HEADER_LEN],
+        b"PCZT\x05\x00\x00\x00"
     );
-    let parsed = Pczt::parse(&scoped, &network(), 12.into()).unwrap();
-    assert_eq!(parsed.serialize(), scoped);
+    for version in [3, 4] {
+        let mut old = serialize_header(MAGIC_BYTES, version);
+        old.extend_from_slice(&encoded[crate::VERSIONED_HEADER_LEN..]);
+        assert!(matches!(
+            Pczt::parse(&old, &network(), 12.into()),
+            Err(Error::InvalidVersion)
+        ));
+    }
+    let parsed = Pczt::parse(&encoded, &network(), 12.into()).unwrap();
+    assert_eq!(parsed.serialize(), encoded);
+}
+
+/// A k-of-n input carries a key origin for each cosigner's key, and version 5 keeps them
+/// all through serialization.
+#[test]
+fn a_threshold_input_carries_every_cosigner_origin() {
+    use transparent::pq::threshold::Threshold;
+    use zcash_primitives::transaction::v7::PqTxOut;
+
+    let keys: Vec<[u8; 40]> = (1..=3u8).map(|i| [i; 40]).collect();
+    let threshold =
+        Threshold::sorted(ParameterSet::Bonsai, 2, keys.iter().map(|key| &key[..])).unwrap();
+    let coin = PqTxOut::new(
+        Zatoshis::const_from_u64(500_000),
+        ParameterSet::Bonsai,
+        threshold.commitment(),
+    );
+    let payment = |value| {
+        let mut builder = builder_for(network());
+        builder
+            .add_transparent_pq_threshold_input::<Infallible>(
+                &threshold,
+                OutPoint::new([9; 32], 0),
+                coin,
+            )
+            .unwrap();
+        builder
+            .add_transparent_pq_output::<Infallible>(
+                ParameterSet::Bonsai,
+                &threshold.commitment(),
+                value,
+            )
+            .unwrap();
+        builder
+    };
+    let rule = zip317::FeeRule::standard();
+    let fee = payment(Zatoshis::const_from_u64(1)).get_fee(&rule).unwrap();
+    let mut parts = payment((coin.value() - fee).unwrap())
+        .build_for_pczt(ChaCha20Rng::seed_from_u64(3), &rule)
+        .unwrap()
+        .pczt_parts;
+    let input = &mut parts.pq_transparent.as_mut().unwrap().inputs_mut()[0];
+    let origin = |cosigner: u8, tree| section::KeyOrigin::new([cosigner; 32], 0, tree, 4, 0, 1);
+    for (cosigner, key) in (1..).zip(&keys) {
+        input
+            .set_key_origin(key, origin(cosigner, section::KeyTree::THRESHOLD))
+            .unwrap();
+    }
+    // A ZIP 333 origin can never give a key of a threshold body.
+    assert!(
+        input
+            .set_key_origin(
+                &keys[0],
+                origin(1, section::KeyTree::SingleKey { scope: 0 })
+            )
+            .is_err()
+    );
+
+    let request = Pczt::from_parts(parts, 12.into()).unwrap();
+    let encoded = request.serialize();
+    let parsed = Pczt::parse(&encoded, &network(), 12.into()).unwrap();
+    let origins = parsed.pq_transparent().inputs()[0].key_origins();
+    assert_eq!(origins.len(), 3);
+    assert_eq!(origins, request.pq_transparent().inputs()[0].key_origins());
+    assert_eq!(
+        origins[&keys[1].to_vec()],
+        origin(2, section::KeyTree::THRESHOLD)
+    );
+    assert_eq!(parsed.serialize(), encoded);
 }
 
 #[test]

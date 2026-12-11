@@ -7,6 +7,9 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- Depends on Common 7.0.0-alpha.8. PQ transparent payments record each input key's
+  origin in the ZIP 333 external-scope key tree.
+
 - PQ transparent discovery reads up to 16 receivers at once over the caller's channel and
   commits each round of reads in one transaction. It reads at the wallet's chain tip, so a
   server that is already ahead of the wallet no longer fails it. A server that doesn't hold
