@@ -40,6 +40,7 @@
       "name": "pq-transparent",
       "paths": [
         "librustzcash/zcash_client_sqlite/src/wallet/pq_transparent.rs",
+        "librustzcash/zcash_client_sqlite/src/wallet/transparent_reservations.rs",
         "librustzcash/zcash_client_sqlite/src/wallet/pq_transparent/**",
         "librustzcash/zcash_client_backend/src/pq_transparent/**",
         "librustzcash/zcash_client_sqlite/src/error.rs"
