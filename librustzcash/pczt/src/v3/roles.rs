@@ -406,7 +406,7 @@ impl Pczt {
     /// Proves the Ironwood bundle with the proving key of NU8's Orchard-protocol circuit.
     /// Does nothing without an Ironwood bundle. Fails with [`Error::MissingAnchor`] if the
     /// Ironwood anchor has not been set yet.
-    #[cfg(feature = "prover")]
+    #[cfg(all(feature = "v3", feature = "prover"))]
     pub fn prove(&mut self, pk: &orchard::circuit::ProvingKey) -> Result<(), Error> {
         if self.ironwood.is_none() {
             return Ok(());
@@ -421,7 +421,7 @@ impl Pczt {
     /// Proves the Orchard bundle with the proving key of NU8's Orchard-protocol circuit.
     /// Does nothing without an Orchard bundle. Fails with [`Error::MissingAnchor`] if the
     /// Orchard anchor has not been set yet.
-    #[cfg(feature = "prover")]
+    #[cfg(all(feature = "v3", feature = "prover"))]
     pub fn prove_orchard(&mut self, pk: &orchard::circuit::ProvingKey) -> Result<(), Error> {
         if self.orchard.is_none() {
             return Ok(());
@@ -436,7 +436,7 @@ impl Pczt {
     /// Proves the Sapling bundle with the supplied spend and output provers.
     /// Does nothing without a Sapling bundle. Fails with [`Error::MissingAnchor`] if the
     /// Sapling anchor has not been set yet.
-    #[cfg(feature = "prover")]
+    #[cfg(all(feature = "v3", feature = "prover"))]
     pub fn prove_sapling<SP, OP>(
         &mut self,
         spend_prover: &SP,
