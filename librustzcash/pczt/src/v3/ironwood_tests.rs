@@ -66,7 +66,15 @@ fn ironwood_recipient() -> Address {
 /// An Ironwood note of `value` to [`ironwood_key`], with a Merkle path to it. The path
 /// is made up, so its root is the anchor the note is spent at.
 fn ironwood_note(value: u64) -> (Note, MerklePath) {
-    let fvk = FullViewingKey::from(&ironwood_key());
+    test_note(
+        &FullViewingKey::from(&ironwood_key()),
+        value,
+        NoteVersion::V3,
+    )
+}
+
+/// Makes a note and a synthetic path for the given pool and account.
+fn test_note(fvk: &FullViewingKey, value: u64, version: NoteVersion) -> (Note, MerklePath) {
     let rho = Rho::from_bytes(&[2; 32]).unwrap();
     let rseed = (0u8..=255)
         .find_map(|b| RandomSeed::from_bytes([b; 32], &rho).into_option())
@@ -76,7 +84,7 @@ fn ironwood_note(value: u64) -> (Note, MerklePath) {
         NoteValue::from_raw(value),
         rho,
         rseed,
-        NoteVersion::V3,
+        version,
     )
     .unwrap();
     let path = MerklePath::from_parts(0, [MerkleHashOrchard::from_bytes(&[0; 32]).unwrap(); 32]);
@@ -607,6 +615,7 @@ fn signers_review_ironwood_outputs_against_their_commitments() {
 fn review_rejects_corrupted_recipient_ciphertext() {
     let (_, parts) = payment(MIXED);
     let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    request.finalize_io().unwrap();
     let action = request
         .ironwood
         .as_mut()
@@ -620,10 +629,109 @@ fn review_rejects_corrupted_recipient_ciphertext() {
     };
     bytes[0] ^= 1;
     let parsed = Pczt::parse(&request.serialize(), &network(), 12.into()).unwrap();
+    assert!(parsed.review_shielded().is_err());
     assert!(matches!(
         parsed.ironwood_outputs(),
         Err(Error::InvalidIronwood)
     ));
+}
+
+/// Signing review checks both halves even if a spend or output looks like padding.
+/// Review checks the v7 transaction rules even when no shielded action needs review.
+#[test]
+fn review_refuses_a_v7_request_without_outputs() {
+    let legacy = secp256k1::PublicKey::from_slice(
+        &hex::decode("03ce33dc3d1af6d34c3b3d2a72eebb00cbd699d008b963ebd00e876c4042a8b6c8").unwrap(),
+    )
+    .unwrap();
+    let rule = zip317::FeeRule::standard();
+    let build = |value| {
+        let funding = seed_coin(&TransparentAddress::from_pubkey(&legacy), &[value]);
+        let mut b = Builder::new(
+            network(),
+            12.into(),
+            BuildConfig::Standard {
+                sapling_anchor: None,
+                orchard_anchor: None,
+                ironwood_anchor: None,
+                orchard_padding: BundlePadding::DEFAULT,
+                ironwood_padding: BundlePadding::DEFAULT,
+            },
+        );
+        b.propose_version::<Infallible>(TxVersion::V7).unwrap();
+        b.add_transparent_p2pkh_input(
+            legacy,
+            OutPoint::new(*funding.txid().as_ref(), 0),
+            funding.transparent_bundle().unwrap().vout[0].clone(),
+        )
+        .unwrap();
+        b.add_transparent_output(
+            &TransparentAddress::from_pubkey(&legacy),
+            Zatoshis::from_u64(value - 10_000).unwrap(),
+        )
+        .unwrap();
+        b
+    };
+    // The builder refuses a v7 transaction without outputs, so drop the output from the
+    // encoding and fold its value into the fee, as a hostile wallet could.
+    let pczt = request(build(PQ_COIN), &rule);
+    let bytes = pczt.serialize();
+    let body = &bytes[serialize_header(MAGIC_BYTES, VERSION).len()..];
+    let mut wire: Wire = postcard::from_bytes(body).unwrap();
+    let output = wire.transparent.as_mut().unwrap().outputs.pop().unwrap();
+    wire.global.fee += output.value;
+    let bytes = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+    let pczt = Pczt::parse_on_device(&bytes, NetworkType::Regtest).unwrap();
+    assert!(matches!(
+        pczt.review_shielded(),
+        Err(Error::EffectsMismatch)
+    ));
+}
+
+#[test]
+fn reviews_all_ironwood_actions() {
+    let (_, parts) = payment(MIXED);
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    assert!(matches!(request.review_shielded(), Err(Error::Unfinalized)));
+    request.finalize_io().unwrap();
+    let review = request.review_shielded().unwrap();
+    assert!(review.orchard.is_empty());
+    assert_eq!(review.ironwood.len(), 2);
+    for (i, action) in review.ironwood.iter().enumerate() {
+        assert_eq!(action.sighash, request.ironwood_sighash(i).unwrap());
+        assert_eq!(
+            action.alpha.is_some(),
+            action.spend_value.into_u64() == IRONWOOD_NOTE
+        );
+    }
+    let bytes = request.serialize();
+    let parse = || Pczt::parse(&bytes, &network(), 12.into()).unwrap();
+    let mut wrong = parse();
+    let actions = &mut wrong.ironwood.as_mut().unwrap().actions;
+    let zero = actions
+        .iter()
+        .position(|a| a.output.value == Some(0))
+        .unwrap();
+    actions[zero].output.cmx = actions[1 - zero].output.cmx;
+    assert!(wrong.review_shielded().is_err());
+
+    let mut wrong = parse();
+    let actions = &mut wrong.ironwood.as_mut().unwrap().actions;
+    let funded = actions
+        .iter_mut()
+        .find(|a| a.spend.value == Some(IRONWOOD_NOTE))
+        .unwrap();
+    funded.spend.value = Some(0);
+    assert!(wrong.review_shielded().is_err());
+
+    let mut wrong = parse();
+    let actions = &mut wrong.ironwood.as_mut().unwrap().actions;
+    let spend = actions
+        .iter_mut()
+        .find(|a| a.spend.value == Some(IRONWOOD_NOTE))
+        .unwrap();
+    spend.spend.alpha = Some([0; 32]);
+    assert!(wrong.review_shielded().is_err());
 }
 
 #[test]
@@ -1341,5 +1449,135 @@ fn check_proof_extensions(bytes: &[u8], height: BlockHeight, ironwood: bool) {
                 .serialize(),
             expected
         );
+    }
+}
+
+/// Writes IO-finalized hardware signer requests to an existing fixture directory.
+/// Run with `PCZT_FIXTURES=<dir> cargo test -p zakura-pczt --features internal-tests
+/// write_signer_requests -- --ignored`. Dummy signatures use fresh randomness.
+#[test]
+#[ignore = "writes external signer fixtures"]
+fn write_signer_requests() {
+    use std::{env, fs, path::PathBuf};
+
+    let dir = PathBuf::from(env::var_os("PCZT_FIXTURES").unwrap());
+    // Public test seed, coin type 1, account 0. The transparent keys below
+    // are its BIP 44 internal child 4 and ZIP 333 external child 0.
+    let mut seed = [42; 32];
+    seed[..4].copy_from_slice(&110u32.to_le_bytes());
+    let sk = SpendingKey::from_zip32_seed(&seed, 1, 0u32.try_into().unwrap()).unwrap();
+    let fvk = FullViewingKey::from(&sk);
+    let legacy = secp256k1::PublicKey::from_slice(
+        &hex::decode("03ce33dc3d1af6d34c3b3d2a72eebb00cbd699d008b963ebd00e876c4042a8b6c8").unwrap(),
+    )
+    .unwrap();
+    let pq = hex::decode(
+        "d81020bd0a5157db843f5fdbdd10cf81465ce14750d191bfbc600e1ab898006ed8c83542b33d9afb",
+    )
+    .unwrap();
+    let lock = single_key::commitment(ParameterSet::Bonsai, &pq).unwrap();
+    let (iw, path) = test_note(&fvk, IRONWOOD_NOTE, NoteVersion::V3);
+    let (orchard, _) = test_note(&fvk, IRONWOOD_NOTE, NoteVersion::V2);
+    let rule = zip317::FeeRule::standard();
+    for name in [
+        "ironwood_only",
+        "orchard_to_ironwood",
+        "into_ironwood",
+        "ironwood_to_pq",
+        "legacy_ironwood",
+        "ironwood_nets_zero",
+    ] {
+        let build = |rest: Zatoshis| {
+            let mut b = Builder::new(
+                network(),
+                12.into(),
+                BuildConfig::Standard {
+                    sapling_anchor: None,
+                    orchard_anchor: (name == "orchard_to_ironwood")
+                        .then(|| path.root(orchard.commitment().into())),
+                    ironwood_anchor: Some(path.root(iw.commitment().into())),
+                    orchard_padding: BundlePadding::DEFAULT,
+                    ironwood_padding: BundlePadding::DEFAULT,
+                },
+            );
+            b.propose_version::<Infallible>(TxVersion::V7).unwrap();
+            if matches!(name, "into_ironwood" | "ironwood_nets_zero") {
+                b.add_transparent_pq_input_external::<Infallible>(
+                    &pq,
+                    OutPoint::new([1; 32], 0),
+                    PqTxOut::new(
+                        Zatoshis::const_from_u64(PQ_COIN),
+                        ParameterSet::Bonsai,
+                        lock,
+                    ),
+                )
+                .unwrap();
+            }
+            match name {
+                "into_ironwood" => {}
+                "orchard_to_ironwood" => {
+                    b.add_orchard_spend::<Infallible>(fvk.clone(), orchard, path.clone())
+                        .unwrap();
+                    b.add_orchard_change_output::<Infallible>(
+                        fvk.clone(),
+                        None,
+                        fvk.address_at(1u32, Scope::Internal),
+                        Zatoshis::const_from_u64(100_000),
+                        MemoBytes::empty(),
+                    )
+                    .unwrap();
+                }
+                _ => b
+                    .add_ironwood_spend::<Infallible>(fvk.clone(), iw, path.clone())
+                    .unwrap(),
+            }
+            if name == "legacy_ironwood" {
+                let funding = seed_coin(&TransparentAddress::from_pubkey(&legacy), &[PQ_COIN]);
+                b.add_transparent_p2pkh_input(
+                    legacy,
+                    OutPoint::new(*funding.txid().as_ref(), 0),
+                    funding.transparent_bundle().unwrap().vout[0].clone(),
+                )
+                .unwrap();
+            }
+            if matches!(name, "ironwood_to_pq" | "ironwood_nets_zero") {
+                b.add_transparent_pq_output::<Infallible>(ParameterSet::Bonsai, &lock, rest)
+                    .unwrap();
+            }
+            if name != "ironwood_to_pq" {
+                let to = if name == "into_ironwood" {
+                    fvk.address_at(0u32, Scope::External)
+                } else {
+                    ironwood_recipient()
+                };
+                // Paying out the whole note leaves the Ironwood balance at zero.
+                let value = if name == "ironwood_nets_zero" {
+                    Zatoshis::const_from_u64(IRONWOOD_NOTE)
+                } else {
+                    rest
+                };
+                b.add_ironwood_output::<Infallible>(
+                    None,
+                    to,
+                    value,
+                    MemoBytes::from_bytes(b"v7 payment").unwrap(),
+                )
+                .unwrap();
+            }
+            b
+        };
+        let available = match name {
+            "into_ironwood" | "ironwood_nets_zero" => PQ_COIN,
+            "legacy_ironwood" => IRONWOOD_NOTE + PQ_COIN,
+            "orchard_to_ironwood" => IRONWOOD_NOTE - 100_000,
+            _ => IRONWOOD_NOTE,
+        };
+        let fee = build(Zatoshis::const_from_u64(1))
+            .get_fee(&rule)
+            .unwrap()
+            .into_u64();
+        let mut pczt = request(build(Zatoshis::from_u64(available - fee).unwrap()), &rule);
+        pczt.finalize_io().unwrap();
+        fs::write(dir.join(std::format!("{name}.pczt")), pczt.serialize()).unwrap();
     }
 }
