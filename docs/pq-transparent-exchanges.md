@@ -12,9 +12,9 @@ Exchanges usually hold transparent ZEC with MPC or with ECDSA keys in an HSM, an
 deposit addresses from an extended public key without touching the HSM. Neither carries
 over:
 
-- **No threshold signatures.** Nothing in this repository or in Common splits a Bonsai
-  key between parties: a PQ key is one secret, held by the one signer that derives it from
-  the seed. Shared control comes from an on-chain k-of-n script instead (next section).
+- **Each cosigner holds a separate key.** A ZIP 48 multisig output requires
+  independent signatures from any k of n cosigners. No Bonsai key is split
+  between parties.
 - **No extended public keys.** A Bonsai public key cannot be computed from any public data.
   Every deposit address needs its public key from the HSM that holds the seed, so the
   exchange precomputes addresses in batches rather than deriving them on demand.
@@ -29,8 +29,8 @@ over:
 | Per-input size | One signature, about 7.9 KB | k signatures, so roughly k times larger |
 | Fresh addresses | One HSM key setup per address | Every cosigner provides a fresh key for every address |
 | Change | Any address the exchange holds (this repository's builder uses a spent key's) | Back to an address the transaction spends from |
-| Spending path | Signing requests or a PQ PCZT | A PQ PCZT only, one copy per cosigner, then combined |
-| Status | Available on Testnet and Regtest | In review in Common (zakura-core/common#880) |
+| Spending path | Signing requests or a PQ PCZT | PCZT v3 copies, with local or external signing |
+| Status | Available on Testnet and Regtest | [ZIP 48 API on Testnet and Regtest](pq-transparent-multisig.md) |
 
 Use a single key in an HSM for deposit addresses and for the hot wallet: it keeps sweeps
 cheap, and the HSM's own quorum and approval policy plays the role MPC plays today. Use
@@ -55,10 +55,10 @@ it sweeps, so its budget is never close to running out, and its setup is 128 tim
 cheaper. Use the high-volume profile only for a shared address that signs for a large
 share of all withdrawals, such as the hot wallet or the address deposits are swept to.
 
-The budget is the scheme's security limit: signing more than the budget with one key
-weakens that key's security. Nothing enforces it. Neither the software signer nor the
-wallet counts signatures, so the exchange must count them per key and move funds to a
-fresh key well before the budget runs out.
+Track distinct signed digests per key and move funds to a fresh key before
+the budget runs out. The exchange owns this accounting. The reviewed multisig
+APIs call your reservation callback before signing. Record each new key and
+digest pair durably and count identical retries only once.
 
 Both profiles give the same kind of address. The address commits to the public key alone,
 so a payer cannot tell which profile the key uses.
@@ -119,9 +119,10 @@ and the export's tests check exactly that for both profiles.
 
 ## Signing withdrawals and sweeps
 
-The exchange builds the transaction outside the HSM and sends it only what it must sign.
-Two Common additions for this are still in review (zakura-core/common#882 and #883), so
-the names below may change before they land.
+For multisig, follow the [cosigner review and signing flow](pq-transparent-multisig.md#3-review-the-payment-independently).
+Each cosigner reviews a copy of the proposal before sending requests to its HSM.
+
+For single-key withdrawals, the exchange builds the transaction outside the HSM.
 
 1. **Carry signing requests as bytes.** `PqUnsignedTransaction::encode_signing_requests`
    turns the builder's signing requests into a documented, versioned byte format, and
@@ -156,10 +157,10 @@ bytes per single-key input, a sweep holds about 40 inputs, depending on its outp
 `max_pq_inputs` (below) for the exact count. Split a larger sweep into several
 transactions.
 
-Common is adding helpers for these figures in `zcash_primitives::transaction::pq`
-(zakura-core/common#884, in review): `pq_input_size` for an input's size,
-`max_pq_inputs` for how many inputs fit a size limit, and `zip317_pq_inputs_fee` for the
-fee of a sweep. Until they land, use the figures above.
+Use Common's helpers in `zcash_primitives::transaction::pq` to compute the
+input size (`pq_input_size`), the number that fit (`max_pq_inputs`) and the
+input fee (`zip317_pq_inputs_fee`). For multisig, quote the actual payment
+with `payment::propose`. The single-key figures above do not apply.
 
 The wallet-libraries payment builder sends change from a PQ spend back to the address of
 the spent key with the lowest index, never to a fresh address, because the scope for
