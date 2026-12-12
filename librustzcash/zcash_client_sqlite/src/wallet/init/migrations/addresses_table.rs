@@ -9,7 +9,7 @@ use zcash_keys::{
     encoding::AddressCodec,
     keys::{ReceiverRequirement::*, UnifiedAddressRequest, UnifiedFullViewingKey},
 };
-use zcash_protocol::consensus;
+use zcash_protocol::{consensus};
 use zip32::{AccountId, DiversifierIndex};
 
 use crate::{UA_TRANSPARENT, wallet::init::WalletMigrationError};
@@ -23,7 +23,7 @@ use super::ufvk_support;
 /// the `accounts` table.
 pub const MIGRATION_ID: Uuid = Uuid::from_u128(0xd956978c_9c87_4d6e_815d_fb8f088d094c);
 
-const DEPENDENCIES: &[Uuid] = &[ufvk_support::MIGRATION_ID];
+pub(super) const DEPENDENCIES: &[Uuid] = &[ufvk_support::MIGRATION_ID];
 
 pub(crate) struct Migration<P: consensus::Parameters> {
     pub(crate) params: P,
@@ -83,7 +83,7 @@ impl<P: consensus::Parameters> RusqliteMigration for Migration<P> {
                 ))
             })?;
             let decoded_address = if let Address::Unified(ua) = decoded {
-                ua
+                *ua
             } else {
                 return Err(WalletMigrationError::CorruptedData(
                     "Address in accounts table was not a Unified Address.".to_string(),
@@ -155,7 +155,11 @@ impl<P: consensus::Parameters> RusqliteMigration for Migration<P> {
                  VALUES (:account, :ufvk)",
                 named_params![
                     ":account": u32::from(account),
+<<<<<<< HEAD
                     ":ufvk": ufvk.encode_revision(&self.params, zcash_address::unified::Revision::R0).map_err(|e| WalletMigrationError::CorruptedData(e.to_string()))?,
+=======
+                    ":ufvk": ufvk.encode(&self.params)?,
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
                 ],
             )?;
 
@@ -187,7 +191,7 @@ fn insert_address<P: consensus::Parameters>(
     account: AccountId,
     diversifier_index: DiversifierIndex,
     address: &UnifiedAddress,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), WalletMigrationError> {
     let mut stmt = conn.prepare_cached(
         "INSERT INTO addresses (
             account,

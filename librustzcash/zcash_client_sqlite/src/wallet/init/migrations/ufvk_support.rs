@@ -10,7 +10,7 @@ use zcash_keys::{
     address::Address,
     keys::{ReceiverRequirement::*, UnifiedAddressRequest, UnifiedSpendingKey},
 };
-use zcash_protocol::{PoolType, consensus};
+use zcash_protocol::{{PoolType, consensus}};
 use zip32::AccountId;
 
 #[cfg(feature = "transparent-inputs")]
@@ -30,7 +30,7 @@ use crate::{
 /// Migration that adds support for unified full viewing keys.
 pub const MIGRATION_ID: Uuid = Uuid::from_u128(0xbe57ef3b_388e_42ea_97e2_678dafcf9754);
 
-const DEPENDENCIES: &[Uuid] = &[initial_setup::MIGRATION_ID];
+pub(super) const DEPENDENCIES: &[Uuid] = &[initial_setup::MIGRATION_ID];
 
 pub(super) struct Migration<P> {
     pub(super) params: P,
@@ -158,10 +158,18 @@ impl<P: consensus::Parameters> RusqliteMigration for Migration<P> {
                 // We made it past one derived account, so the seed must be relevant.
                 seed_is_relevant = true;
 
+<<<<<<< HEAD
                 let ufvk_str: String = ufvk
                     .encode_revision(&self.params, zcash_address::unified::Revision::R0)
                     .map_err(|e| WalletMigrationError::CorruptedData(e.to_string()))?;
                 let address_str: String = ufvk.default_address(ua_request)?.0.encode(&self.params);
+=======
+                let ufvk_str: String = ufvk.encode(&self.params)?;
+                let address_str: String = ufvk
+                    .default_address(ua_request)?
+                    .0
+                    .encode(&self.params);
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
 
                 // This migration, and the wallet behaviour before it, stored the default
                 // transparent address in the `accounts` table. This does not necessarily

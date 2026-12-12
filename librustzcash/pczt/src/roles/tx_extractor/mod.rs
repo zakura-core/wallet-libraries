@@ -2,13 +2,17 @@
 //!
 //! - Creates bindingSig and extracts the final transaction.
 
+<<<<<<< HEAD
 use core::marker::PhantomData;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
+=======
+use core::{cell::RefCell, marker::PhantomData};
+use rand_core::{CryptoRng, Rng};
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
 
 use zcash_primitives::transaction::{
     Authorization, Transaction,
-    sighash::{SignableInput, signature_hash},
-    txid::TxIdDigester,
+    sighash::{PrecomputedSighashData, SignableInput},
 };
 
 use crate::Pczt;
@@ -69,7 +73,10 @@ impl<'a> TransactionExtractor<'a> {
     }
 
     /// Attempts to extract a valid transaction from the PCZT.
-    pub fn extract(self) -> Result<Transaction, Error> {
+    ///
+    /// `rng` provides the randomness for the binding signatures and for the batch
+    /// validation of the extracted transaction.
+    pub fn extract<R: Rng + CryptoRng>(self, mut rng: R) -> Result<Transaction, Error> {
         let Self {
             pczt,
             sapling_vk,
@@ -98,32 +105,54 @@ impl<'a> TransactionExtractor<'a> {
         )?;
 
         // The commitment being signed is shared across all shielded inputs.
+<<<<<<< HEAD
         let txid_parts = tx_data.digest(TxIdDigester);
         // PCZTs carry only v5 and v6 transactions, for which `signature_hash` rejects
         // only `SignableInput::V7Shielded`.
         let shielded_sighash = signature_hash(&tx_data, &SignableInput::Shielded, &txid_parts)
             .expect("the v5 and v6 shielded signature hash is infallible");
+=======
+        let sighash_data = PrecomputedSighashData::new(tx_data);
+        let shielded_sighash = sighash_data.signature_hash(&SignableInput::Shielded);
+        let tx_data = sighash_data.into_tx();
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
 
-        // Create the binding signatures.
+        // Create the binding signatures. The bundle mappers each need the RNG, and
+        // `try_map_bundles` calls them one at a time.
+        let binding_rng = RefCell::new(&mut rng);
         let tx_data = tx_data.try_map_bundles(
             |t| Ok(t.map(|t| t.map_authorization(transparent::RemoveInputInfo))),
             |s| {
                 s.map(|s| {
                     s.apply_binding_signature(
+<<<<<<< HEAD
                         ::sapling::bundle::SignatureDigests::shared(*shielded_sighash.as_ref()),
                         UnwrapErr(SysRng),
                     )
                     .map_err(|_| Error::SighashMismatch)
+=======
+                        *shielded_sighash.as_ref(),
+                        &mut **binding_rng.borrow_mut(),
+                    )
+                    .ok_or(Error::SighashMismatch)
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
                 })
                 .transpose()
             },
             |o| {
                 o.map(|o| {
                     o.apply_binding_signature(
+<<<<<<< HEAD
                         ::orchard::bundle::SignatureDigests::shared(*shielded_sighash.as_ref()),
                         UnwrapErr(SysRng),
                     )
                     .map_err(|_| Error::SighashMismatch)
+=======
+                        *shielded_sighash.as_ref(),
+                        &mut **binding_rng.borrow_mut(),
+                    )
+                    .ok_or(Error::SighashMismatch)
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
                 })
                 .transpose()
             },
@@ -140,15 +169,21 @@ impl<'a> TransactionExtractor<'a> {
         if let Some(bundle) = tx.sapling_bundle() {
             let (spend_vk, output_vk) = sapling_vk.ok_or(Error::SaplingRequired)?;
 
-            sapling::verify_bundle(bundle, spend_vk, output_vk, *shielded_sighash.as_ref())
-                .map_err(Error::Sapling)?;
+            sapling::verify_bundle(
+                &mut rng,
+                bundle,
+                spend_vk,
+                output_vk,
+                *shielded_sighash.as_ref(),
+            )
+            .map_err(Error::Sapling)?;
         }
         if let Some(bundle) = tx.orchard_bundle() {
-            orchard::verify_bundle(bundle, orchard_vk, *shielded_sighash.as_ref())
+            orchard::verify_bundle(&mut rng, bundle, orchard_vk, *shielded_sighash.as_ref())
                 .map_err(Error::Orchard)?;
         }
         if let Some(bundle) = tx.ironwood_bundle() {
-            orchard::verify_bundle(bundle, orchard_vk, *shielded_sighash.as_ref())
+            orchard::verify_bundle(&mut rng, bundle, orchard_vk, *shielded_sighash.as_ref())
                 .map_err(Error::Ironwood)?;
         }
 

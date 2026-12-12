@@ -22,7 +22,7 @@ pub const MIGRATION_ID: Uuid = Uuid::from_u128(0x64925567_65ae_495e_b6cf_d5f56e9
 // column of the `blocks` table; that column is added by `ironwood_shardtree`, so this migration
 // must run after it. (The analogous Orchard column is covered because `orchard_shardtree` is
 // already a transitive dependency.)
-const DEPENDENCIES: &[Uuid] = &[
+pub(super) const DEPENDENCIES: &[Uuid] = &[
     account_delete_cascade::MIGRATION_ID,
     ironwood_shardtree::MIGRATION_ID,
 ];
@@ -92,7 +92,7 @@ mod tests {
     use tempfile::NamedTempFile;
     use zcash_client_backend::data_api::{SAPLING_SHARD_HEIGHT, scanning::ScanPriority};
     use zcash_keys::keys::UnifiedSpendingKey;
-    use zcash_protocol::{ShieldedPool, consensus::Network};
+    use zcash_protocol::{{ShieldedPool, consensus::Network}};
 
     use crate::{
         PRUNING_DEPTH, WalletDb,
@@ -152,6 +152,7 @@ mod tests {
         let usk =
             UnifiedSpendingKey::from_seed(&network, &seed_bytes, zip32::AccountId::ZERO).unwrap();
         let ufvk = usk.to_unified_full_viewing_key();
+<<<<<<< HEAD
         let ufvk_str = ufvk
             .encode_revision(&network, zcash_address::unified::Revision::R0)
             .unwrap();
@@ -159,6 +160,10 @@ mod tests {
             .to_unified_incoming_viewing_key()
             .encode_revision(&network, zcash_address::unified::Revision::R0)
             .unwrap();
+=======
+        let ufvk_str = ufvk.encode(&network).unwrap();
+        let uivk_str = ufvk.to_unified_incoming_viewing_key().encode(&network).unwrap();
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
         db_data
             .conn
             .execute(
@@ -370,6 +375,7 @@ mod tests {
         let usk =
             UnifiedSpendingKey::from_seed(&network, &seed_bytes, zip32::AccountId::ZERO).unwrap();
         let ufvk = usk.to_unified_full_viewing_key();
+<<<<<<< HEAD
         let ufvk_str = ufvk
             .encode_revision(&network, zcash_address::unified::Revision::R0)
             .unwrap();
@@ -377,6 +383,10 @@ mod tests {
             .to_unified_incoming_viewing_key()
             .encode_revision(&network, zcash_address::unified::Revision::R0)
             .unwrap();
+=======
+        let ufvk_str = ufvk.encode(&network).unwrap();
+        let uivk_str = ufvk.to_unified_incoming_viewing_key().encode(&network).unwrap();
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
         db_data
             .conn
             .execute(
@@ -501,6 +511,7 @@ mod tests {
         let usk =
             UnifiedSpendingKey::from_seed(&network, &seed_bytes, zip32::AccountId::ZERO).unwrap();
         let ufvk = usk.to_unified_full_viewing_key();
+<<<<<<< HEAD
         let ufvk_str = ufvk
             .encode_revision(&network, zcash_address::unified::Revision::R0)
             .unwrap();
@@ -508,6 +519,10 @@ mod tests {
             .to_unified_incoming_viewing_key()
             .encode_revision(&network, zcash_address::unified::Revision::R0)
             .unwrap();
+=======
+        let ufvk_str = ufvk.encode(&network).unwrap();
+        let uivk_str = ufvk.to_unified_incoming_viewing_key().encode(&network).unwrap();
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
         db_data
             .conn
             .execute(

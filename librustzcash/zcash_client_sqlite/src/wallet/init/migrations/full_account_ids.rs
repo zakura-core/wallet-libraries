@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use zcash_client_backend::data_api::{AccountPurpose, AccountSource, Zip32Derivation};
 use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey};
-use zcash_protocol::consensus;
+use zcash_protocol::{consensus};
 use zip32::fingerprint::SeedFingerprint;
 
 use super::{
@@ -24,7 +24,7 @@ pub(crate) struct Migration<P: consensus::Parameters> {
     pub(super) params: P,
 }
 
-const DEPENDENCIES: &[Uuid] = &[
+pub(super) const DEPENDENCIES: &[Uuid] = &[
     receiving_key_scopes::MIGRATION_ID,
     add_account_birthdays::MIGRATION_ID,
     v_transactions_note_uniqueness::MIGRATION_ID,
@@ -159,11 +159,15 @@ impl<P: consensus::Parameters> RusqliteMigration for Migration<P> {
                         }
                     })?;
                     let expected_ufvk = usk.to_unified_full_viewing_key();
+<<<<<<< HEAD
                     if ufvk
                         != expected_ufvk
                             .encode_revision(&self.params, zcash_address::unified::Revision::R0)
                             .map_err(|e| WalletMigrationError::CorruptedData(e.to_string()))?
                     {
+=======
+                    if !ufvk_parsed.is_equivalent_to(&expected_ufvk) {
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
                         return Err(if seed_is_relevant {
                             WalletMigrationError::CorruptedData(
                                 "UFVK does not match expected value.".to_string(),
@@ -178,8 +182,12 @@ impl<P: consensus::Parameters> RusqliteMigration for Migration<P> {
 
                     let uivk = ufvk_parsed
                         .to_unified_incoming_viewing_key()
+<<<<<<< HEAD
                         .encode_revision(&self.params, zcash_address::unified::Revision::R0)
                         .map_err(|e| WalletMigrationError::CorruptedData(e.to_string()))?;
+=======
+                        .encode(&self.params)?;
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
 
                     #[cfg(feature = "orchard")]
                     let orchard_item = ufvk_parsed.orchard().map(|k| k.to_bytes());

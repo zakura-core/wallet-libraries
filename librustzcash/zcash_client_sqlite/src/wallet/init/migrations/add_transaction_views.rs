@@ -17,7 +17,7 @@ use crate::wallet::init::WalletMigrationError;
 /// Migration that adds transaction summary views & add fee information to transactions.
 pub const MIGRATION_ID: Uuid = Uuid::from_u128(0x282fad2e_8372_4ca0_8bed_71821320909f);
 
-const DEPENDENCIES: &[Uuid] = &[
+pub(super) const DEPENDENCIES: &[Uuid] = &[
     add_utxo_account::MIGRATION_ID,
     sent_notes_to_internal::MIGRATION_ID,
 ];
@@ -270,7 +270,7 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use zcash_keys::keys::UnifiedSpendingKey;
-    use zcash_protocol::consensus::Network;
+    use zcash_protocol::{consensus::Network};
     use zip32::AccountId;
 
     use crate::{
@@ -316,10 +316,14 @@ mod tests {
             .conn
             .execute(
                 "INSERT INTO accounts (account, ufvk) VALUES (0, ?)",
+<<<<<<< HEAD
                 params![
                     ufvk.encode_revision(&network, zcash_address::unified::Revision::R0)
                         .unwrap()
                 ],
+=======
+                params![ufvk.encode(&network).unwrap()],
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
             )
             .unwrap();
 
@@ -458,7 +462,15 @@ mod tests {
 
         db_data.conn.execute(
             "INSERT INTO accounts (account, ufvk, address, transparent_address) VALUES (0, ?, ?, ?)",
+<<<<<<< HEAD
             params![ufvk.encode_revision(&network, zcash_address::unified::Revision::R0).unwrap(), ua.encode(&network), &taddr]
+=======
+            params![
+                ufvk.encode(&network).unwrap(),
+                ua.encode(&network),
+                &taddr
+            ]
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
         ).unwrap();
         db_data
             .conn

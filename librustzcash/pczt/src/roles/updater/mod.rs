@@ -7,6 +7,11 @@ use alloc::{string::String, vec::Vec};
 
 use crate::{Pczt, common::Global};
 
+#[cfg(all(
+    any(feature = "sapling", feature = "orchard"),
+    zcash_unstable = "nutachyon"
+))]
+use zcash_protocol::constants::{V7_TX_VERSION, V7_VERSION_GROUP_ID};
 #[cfg(any(feature = "sapling", feature = "orchard"))]
 use zcash_protocol::{
     consensus::BranchId,
@@ -230,15 +235,26 @@ fn ensure_no_orchard_proof_for_witness(
 
 #[cfg(any(feature = "sapling", feature = "orchard"))]
 fn ensure_anchor_update_supported(global: &Global) -> Result<(), AnchorUpdateError> {
+<<<<<<< HEAD
     // Changing an anchor invalidates v5 shielded signatures, which commit to it.
     // The v6 shielded signature digest omits anchors. v7 payments use the separate
     // `v3::Pczt` type.
     if global.tx_version != V6_TX_VERSION || global.version_group_id != V6_VERSION_GROUP_ID {
+=======
+    let supported_format = match (global.tx_version, global.version_group_id) {
+        (V6_TX_VERSION, V6_VERSION_GROUP_ID) => true,
+        #[cfg(zcash_unstable = "nutachyon")]
+        (V7_TX_VERSION, V7_VERSION_GROUP_ID) => true,
+        _ => false,
+    };
+    if !supported_format {
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
         return Err(AnchorUpdateError::UnsupportedTransactionFormat);
     }
 
     // Branches are listed one by one, so a new one is refused until it is added here.
     match BranchId::try_from(global.consensus_branch_id) {
+<<<<<<< HEAD
         // `Creator::new` gives NU8 the v6 format when the PCZT has no post-quantum parts.
         Ok(BranchId::Nu6_3 | BranchId::Nu7 | BranchId::Nu8) => Ok(()),
         Ok(
@@ -253,6 +269,13 @@ fn ensure_anchor_update_supported(global: &Global) -> Result<(), AnchorUpdateErr
             | BranchId::Nu6_1
             | BranchId::Nu6_2,
         ) => Err(AnchorUpdateError::UnsupportedConsensusBranchId),
+=======
+        Ok(BranchId::Nu6_3) => Ok(()),
+        Ok(BranchId::Nu7) => Ok(()),
+        #[cfg(zcash_unstable = "nutachyon")]
+        Ok(BranchId::NuTachyon) => Ok(()),
+        Ok(_) => Err(AnchorUpdateError::UnsupportedConsensusBranchId),
+>>>>>>> cdb5ed47cadcd2bb03c12719ab6382965aaa18a6
         Err(_) => Err(AnchorUpdateError::UnknownConsensusBranchId),
     }
 }
