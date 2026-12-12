@@ -9,7 +9,9 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
-- PCZT v3 can combine parallel Sapling spends and outputs when the values are disclosed and consistent.
+- PCZT v3 combines parallel Sapling spends and outputs when the two copies
+  together supply consistent values. Combining an omitted fallback lock time
+  with an explicit zero retains the explicit zero.
 
 - PCZT v3 combines permitted legacy and PQ transparent list extensions and checks the resulting outpoints.
 
