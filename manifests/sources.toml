@@ -126,8 +126,8 @@ zcash_encoding = "0.5"
 schemerz = "0.3"
 schemerz-rusqlite = "0.371"
 
-# Wallet-owned packages must never import the Zakura node or wallet-pir,
-# including optional, development, build and target-specific dependencies.
+# Only branch discovery may import the pinned header libraries. All other node
+# and wallet-pir dependencies are forbidden, including optional and development edges.
 [dependency_boundary]
 node_packages = [
   "zakura-chain",

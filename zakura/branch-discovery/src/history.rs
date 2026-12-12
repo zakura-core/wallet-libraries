@@ -8,7 +8,7 @@ use zakura_header_chain::{
 };
 use zcash_client_backend::proto::service::BlockHeader;
 
-const FINALITY: u32 = 1000;
+use zakura_chain::parameters::constants::MAX_BLOCK_REORG_HEIGHT as FINALITY;
 
 #[derive(Clone, Message)]
 struct Window {
@@ -53,7 +53,7 @@ impl Candidate {
         if base < anchor.origin.height.0
             || window.prefix_work.len() != 32
             || window.headers.len() < count
-            || window.headers.len() > count + 1000
+            || window.headers.len() > count + usize::try_from(FINALITY).map_err(|_| Error::State)?
         {
             return Err(Error::State);
         }

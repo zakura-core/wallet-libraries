@@ -14,6 +14,19 @@ class DependencyBoundaryTests(unittest.TestCase):
     def package(self, name="library-owned", **fields):
         return {"name": name, "source": None, "repository": "https://github.com/zakura-core/wallet-libraries", "dependencies": [], **fields}
 
+    def test_only_branch_discovery_can_use_pinned_header_libraries(self):
+        edge = {"name": "zakura-header-chain", "source": graph.HEADER_SOURCE}
+        verifier = self.package("zakura-branch-discovery", dependencies=[edge])
+        self.assertEqual([], self.check(verifier))
+        self.assertTrue(self.check(self.package(dependencies=[edge])))
+        for name in ("zakura-state", "zakura-network", "zakura-test", "zakura-consensus"):
+            edge["name"] = name
+            self.assertTrue(self.check(verifier))
+        edge.update(name="zakura-test", kind="dev")
+        self.assertEqual([], self.check(verifier))
+        edge["source"] = graph.HEADER_SOURCE + "#different"
+        self.assertTrue(self.check(verifier))
+
     def check(self, package):
         return graph.problems({"packages": [package]}, {"receiver-wire", "zakura-server-chain"}, {"zakura-chain"})
 

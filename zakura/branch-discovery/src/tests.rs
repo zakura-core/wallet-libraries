@@ -118,3 +118,71 @@ fn reusing_evidence_requires_the_same_scan_and_blocks_silent_downgrades() {
     assert!(check(&newer, BranchId::Nu8.into(), 7).is_err());
     assert_eq!(check(&newer, 42, 7).unwrap(), Decision::Verify);
 }
+
+#[test]
+fn altered_mainnet_work_cannot_advance_the_tip() {
+    let anchor = Anchor::installed(Network::Mainnet, 0, None).unwrap();
+    let mut rows = CONTINUOUS_MAINNET_BLOCKS
+        .iter()
+        .take(2)
+        .map(|(&height, &bytes)| BlockHeader {
+            height: height.into(),
+            header: Header::zcash_deserialize(bytes)
+                .unwrap()
+                .zcash_serialize_to_vec()
+                .unwrap(),
+        });
+    let mut chain = Candidate::start(&anchor, vec![rows.next().unwrap()]).unwrap();
+    let first = chain.score();
+    let valid = rows.next().unwrap().header;
+    let mut harder = proof::decode(&valid).unwrap();
+    harder.difficulty_threshold =
+        zakura_chain::work::difficulty::CompactDifficulty::from_bytes_in_display_order(
+            &0x1d00ffffu32.to_be_bytes(),
+        )
+        .unwrap();
+    assert!(
+        chain
+            .push(&anchor, harder.zcash_serialize_to_vec().unwrap())
+            .is_err()
+    );
+    assert_eq!(chain.score(), first);
+    let mut changed = valid.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(chain.push(&anchor, changed).is_err());
+    assert_eq!(chain.score(), first);
+    chain.push(&anchor, valid).unwrap();
+    assert!(chain.score() > first);
+}
+
+#[test]
+fn a_replacement_fork_must_earn_its_work_with_the_expected_difficulty() {
+    use zakura_chain::block::genesis::regtest_genesis_block;
+
+    let anchor = Anchor::installed(Network::new_regtest(Default::default()), 0, None).unwrap();
+    let mut child = *regtest_genesis_block().header;
+    let mut incumbent = Candidate::start(
+        &anchor,
+        vec![BlockHeader {
+            height: 0,
+            header: child.zcash_serialize_to_vec().unwrap(),
+        }],
+    )
+    .unwrap();
+    child.previous_block_hash = child.hash();
+    child.time += std::time::Duration::from_secs(1);
+    incumbent
+        .push(&anchor, child.zcash_serialize_to_vec().unwrap())
+        .unwrap();
+    let mut replacement = incumbent.clone().rewind(&anchor).unwrap();
+    assert!(replacement.score() < incumbent.score());
+    for _ in 0..2 {
+        child.time += std::time::Duration::from_secs(1);
+        replacement
+            .push(&anchor, child.zcash_serialize_to_vec().unwrap())
+            .unwrap();
+        child.previous_block_hash = child.hash();
+    }
+    assert!(replacement.score() > incumbent.score());
+    assert!(!replacement.contains(incumbent.tip()));
+}
