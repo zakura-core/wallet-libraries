@@ -213,7 +213,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             checked_discovery(conn, account, db.params, target, tip)?;
             let proposal = Pczt::parse(&encoded, db.params, target)
                 .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
-            let tx = Transaction::read(raw.as_slice(), BranchId::Nu8)?;
+            let tx = Transaction::read(raw.as_slice(), BranchId::for_height(db.params, target))?;
             let txid = tx.txid();
             check_funding(conn, db.params, account, target, &proposal, Some(txid))?;
             if spends_ironwood_notes(&proposal)? {
@@ -343,7 +343,7 @@ async fn verify_legacy_funding<P: Parameters>(
         }
     }
     if !missing.is_empty() {
-        let id = Transaction::read(raw, BranchId::Nu8)?.txid();
+        let id = Transaction::read(raw, BranchId::for_height(params, target))?.txid();
         check_dispatch()?;
         let mined = index_response(client.get_transaction(TxFilter {
             hash: id.as_ref().to_vec(),
@@ -353,7 +353,9 @@ async fn verify_legacy_funding<P: Parameters>(
         .map_err(index)?
         .into_inner();
         if !(1..=tip.height).contains(&mined.height)
-            || Transaction::read(mined.data.as_slice(), BranchId::Nu8)?.txid() != id
+            || Transaction::read(mined.data.as_slice(), BranchId::for_height(params, target))?
+                .txid()
+                != id
         {
             return Err(PqTransparentWalletError::InputUnavailable.into());
         }

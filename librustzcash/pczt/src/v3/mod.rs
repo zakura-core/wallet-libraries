@@ -282,6 +282,8 @@ fn checked_values(
 
 /// A ZIP 374 PCZT v3 for a v7 transaction.
 pub struct Pczt {
+    // Chosen locally, never obtained from the PCZT wire representation.
+    branch: BranchId,
     /// Configured network type (in-memory only; ZIP 374 carries `Global.coin_type` on the wire).
     network: NetworkType,
     global: Global,
@@ -312,7 +314,9 @@ impl Pczt {
         positions: impl IntoIterator<Item = (usize, u32)>,
     ) -> Result<Self, Error> {
         check_activation(&parts.params, target)?;
-        if parts.version != TxVersion::V7 || parts.consensus_branch_id != BranchId::Nu8 {
+        if parts.version != TxVersion::V7
+            || parts.consensus_branch_id != BranchId::for_height(&parts.params, target)
+        {
             return Err(Error::InvalidVersion);
         }
         let mut sapling = parts.sapling.map(sapling_wire::Bundle::serialize_from);
@@ -370,6 +374,7 @@ impl Pczt {
             None => section::Bundle::parse(Vec::new(), Vec::new()).map_err(Error::InvalidPq)?,
         };
         let proposal = Self {
+            branch: parts.consensus_branch_id,
             network: parts.params.network_type(),
             global,
             legacy,
@@ -389,7 +394,8 @@ impl Pczt {
         target: BlockHeight,
     ) -> Result<Self, Error> {
         check_activation(params, target)?;
-        let result = Self::decode(bytes, params.network_type())?;
+        let mut result = Self::decode(bytes, params.network_type())?;
+        result.branch = BranchId::for_height(params, target);
         result.validate(Some(target))?;
         Ok(result)
     }
@@ -432,6 +438,7 @@ impl Pczt {
             .map_err(Error::InvalidPq)?;
 
         Ok(Self {
+            branch: BranchId::Nu8,
             network,
             global: wire.global,
             legacy,
@@ -502,7 +509,8 @@ impl Pczt {
     fn validate(&self, target: Option<BlockHeight>) -> Result<(), Error> {
         if self.global.tx_version != V7_TX_VERSION
             || self.global.version_group_id != V7_VERSION_GROUP_ID
-            || self.global.consensus_branch_id != u32::from(BranchId::Nu8)
+            || self.global.consensus_branch_id != u32::from(self.branch)
+            || !TxVersion::V7.valid_in_branch(self.branch)
             || (self.global.tx_modifiable & FORBIDDEN_MODIFIABLE_BITS) != 0
         {
             return Err(Error::InvalidVersion);
@@ -1142,6 +1150,7 @@ impl Pczt {
             .ok_or(Error::EffectsMismatch)?;
         let ironwood = (ironwood != orchard_wire::EMPTY_IRONWOOD).then_some(ironwood);
         let combined = Self {
+            branch: self.branch,
             network: self.network,
             global: merged_global,
             legacy,

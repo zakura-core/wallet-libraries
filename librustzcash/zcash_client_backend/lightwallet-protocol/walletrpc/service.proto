@@ -249,6 +249,12 @@ message GetAddressUtxosReplyList {
 }
 
 service CompactTxStreamer {
+    // Inclusive ascending page of at most 512 headers. Optional boundary
+    // hashes are assertions in serialized byte order.
+    rpc GetBlockHeaderRange(BlockRange) returns (stream BlockHeader) {}
+    // Both height and the exact block hash are required.
+    rpc GetConsensusBranchProof(BlockID) returns (ConsensusBranchProof) {}
+
     // Return the BlockID of the block at the tip of the best chain
     rpc GetLatestBlock(ChainSpec) returns (BlockID) {}
 
@@ -355,4 +361,19 @@ service CompactTxStreamer {
 
     // Testing-only, requires lightwalletd --ping-very-insecure (do not enable in production)
     rpc Ping(Duration) returns (PingResponse) {}
+}
+
+// Canonical Zcash header encoding, including the Equihash solution.
+message BlockHeader {
+    uint64 height = 1;
+    bytes header = 2;
+}
+
+// Coinbase header preimage, remaining txid children in digest order,
+// and right siblings from the leftmost transaction to the root.
+message ConsensusBranchProof {
+    bytes block_header = 1;
+    bytes coinbase_header = 2;
+    repeated bytes txid_component_digests = 3;
+    repeated bytes merkle_siblings = 4;
 }
