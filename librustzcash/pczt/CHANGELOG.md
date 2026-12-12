@@ -26,6 +26,10 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- PCZT v3 signers can detect Sapling bundles with `Pczt::has_sapling` and
+  review Orchard and Ironwood spends, outputs, memos and per-action signing
+  digests with `Pczt::review_shielded`, including zero-value actions.
+
 - `v3::Pczt::has_shielded_activity` reports shielded spends, outputs or actions
   even when the net balance is zero. Empty bundles do not count.
 
