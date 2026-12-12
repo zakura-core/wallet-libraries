@@ -48,6 +48,18 @@ and this library adheres to Rust's notion of
   payment can afford the change output before reporting missing change information.
 
 ### Added
+- `pq_transparent::history::PqIndex` (with the `lightwalletd-tonic-transport` feature):
+  the lightwalletd requests that PQ transparent discovery and the broadcast check make
+  (`GetLightdInfo`, `GetBlock`, `GetBlockRange`, `GetTaddressTransactions`,
+  `GetLatestBlock`, `GetAddressUtxosStream`, `GetTransaction`), answered with the
+  lightwalletd protobuf types and `tonic::Status` errors, so a caller can carry them over
+  its own transport. Streamed answers are read one message at a time through
+  `pq_transparent::history::PqIndexStream`. `CompactTxStreamerClient<Channel>` implements
+  `PqIndex` with the deadlines of `index_response` and `index_message`. Adding a method
+  to `PqIndex` later is a breaking change for its implementors.
+- `pq_transparent::history::{check_index_with, receiver_history_at_with,
+  indexed_block_matches_with, index_chain_links_with}` take any `PqIndex`. The existing
+  functions keep their signatures and call these.
 - `pq_transparent::history::index_response` fails an index request with
   `DEADLINE_EXCEEDED` when the server takes more than 20 seconds to answer it, and
   `index_message` does the same when a stream goes 30 seconds without its next message.

@@ -27,6 +27,12 @@ and this library adheres to Rust's notion of
   Explicit receiver requests and recovery of pre-activation defaults are unchanged.
 
 ### Added
+- `WalletDb::sync_pq_transparent_account_with` and
+  `WalletDb::pq_transparent_payment_for_broadcast_with` run PQ transparent discovery and
+  the broadcast check over any `zcash_client_backend::pq_transparent::history::PqIndex`,
+  so a caller can carry the address index requests over its own transport and submit
+  the returned transaction itself. `WalletDb::sync_pq_transparent_account` and
+  `WalletDb::pq_transparent_payment_for_broadcast` keep their signatures and call these.
 - `wallet::pq_transparent`, available at NU8 activation: stores a
   wallet's PQ transparent (post-quantum transparent) keys and the coins they receive on
   NU8-active networks, hands out the receiver of key 0, and finds payments to the

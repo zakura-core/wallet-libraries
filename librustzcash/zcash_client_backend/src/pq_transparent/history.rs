@@ -19,10 +19,145 @@ use zcash_protocol::{
 };
 
 use super::PqTransparentReceiver;
-use crate::proto::service::{
-    BlockId, BlockRange, Empty, TransparentAddressBlockFilter,
-    compact_tx_streamer_client::CompactTxStreamerClient,
+use crate::proto::{
+    compact_formats::CompactBlock,
+    service::{
+        BlockId, BlockRange, ChainSpec, Empty, GetAddressUtxosArg, GetAddressUtxosReply,
+        LightdInfo, RawTransaction, TransparentAddressBlockFilter, TxFilter,
+        compact_tx_streamer_client::CompactTxStreamerClient,
+    },
 };
+
+/// The address index requests that PQ receiver discovery and the broadcast check make, so
+/// that a caller can serve them over a transport other than [`CompactTxStreamerClient`].
+/// Each method answers the lightwalletd RPC it names. A streamed RPC answers with a
+/// [`PqIndexStream`], which the checks read one message at a time and stop reading at the
+/// first message they refuse, as they do a tonic stream. The checks themselves stay with
+/// the functions that take a `PqIndex`.
+///
+/// Callers clone the index to send requests concurrently, so every clone must reach the
+/// same server over the same session. The returned futures need not be `Send`, and the
+/// futures of the functions taking a `PqIndex` are `Send` only when the index's are.
+///
+/// Adding a method to this trait is a breaking change for its implementors.
+pub trait PqIndex: Clone {
+    /// `GetLightdInfo`.
+    fn lightd_info(&mut self) -> impl Future<Output = Result<LightdInfo, Status>>;
+    /// `GetBlock` at `height`, with no hash.
+    fn block(&mut self, height: u64) -> impl Future<Output = Result<CompactBlock, Status>>;
+    /// `GetBlockRange` over `start..=end`.
+    fn block_range(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> impl Future<Output = Result<impl PqIndexStream<CompactBlock>, Status>>;
+    /// `GetTaddressTransactions` for `filter`.
+    fn taddress_transactions(
+        &mut self,
+        filter: TransparentAddressBlockFilter,
+    ) -> impl Future<Output = Result<impl PqIndexStream<RawTransaction>, Status>>;
+    /// `GetLatestBlock`.
+    fn latest_block(&mut self) -> impl Future<Output = Result<BlockId, Status>>;
+    /// `GetAddressUtxosStream` for `arg`.
+    fn address_utxos(
+        &mut self,
+        arg: GetAddressUtxosArg,
+    ) -> impl Future<Output = Result<impl PqIndexStream<GetAddressUtxosReply>, Status>>;
+    /// `GetTransaction` for `filter`.
+    fn transaction(
+        &mut self,
+        filter: TxFilter,
+    ) -> impl Future<Output = Result<RawTransaction, Status>>;
+}
+
+/// A streamed answer of a [`PqIndex`], read like a tonic stream.
+pub trait PqIndexStream<T> {
+    /// The next message, or `None` once the answer is complete.
+    fn message(&mut self) -> impl Future<Output = Result<Option<T>, Status>>;
+}
+
+/// A tonic stream whose messages each have [`MESSAGE_DEADLINE`] to arrive.
+struct DeadlineStream<T>(tonic::Streaming<T>);
+
+impl<T> PqIndexStream<T> for DeadlineStream<T> {
+    async fn message(&mut self) -> Result<Option<T>, Status> {
+        index_message(self.0.message()).await
+    }
+}
+
+/// Serves each request with the deadlines of [`index_response`] and [`index_message`].
+impl PqIndex for CompactTxStreamerClient<Channel> {
+    async fn lightd_info(&mut self) -> Result<LightdInfo, Status> {
+        Ok(index_response(self.get_lightd_info(Empty {}))
+            .await?
+            .into_inner())
+    }
+
+    async fn block(&mut self, height: u64) -> Result<CompactBlock, Status> {
+        Ok(index_response(self.get_block(BlockId {
+            height,
+            hash: vec![],
+        }))
+        .await?
+        .into_inner())
+    }
+
+    async fn block_range(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> Result<impl PqIndexStream<CompactBlock>, Status> {
+        let height = |height| {
+            Some(BlockId {
+                height,
+                hash: vec![],
+            })
+        };
+        Ok(DeadlineStream(
+            index_response(self.get_block_range(BlockRange {
+                start: height(start),
+                end: height(end),
+                pool_types: vec![],
+            }))
+            .await?
+            .into_inner(),
+        ))
+    }
+
+    async fn taddress_transactions(
+        &mut self,
+        filter: TransparentAddressBlockFilter,
+    ) -> Result<impl PqIndexStream<RawTransaction>, Status> {
+        Ok(DeadlineStream(
+            index_response(self.get_taddress_transactions(filter))
+                .await?
+                .into_inner(),
+        ))
+    }
+
+    async fn latest_block(&mut self) -> Result<BlockId, Status> {
+        Ok(index_response(self.get_latest_block(ChainSpec {}))
+            .await?
+            .into_inner())
+    }
+
+    async fn address_utxos(
+        &mut self,
+        arg: GetAddressUtxosArg,
+    ) -> Result<impl PqIndexStream<GetAddressUtxosReply>, Status> {
+        Ok(DeadlineStream(
+            index_response(self.get_address_utxos_stream(arg))
+                .await?
+                .into_inner(),
+        ))
+    }
+
+    async fn transaction(&mut self, filter: TxFilter) -> Result<RawTransaction, Status> {
+        Ok(index_response(self.get_transaction(filter))
+            .await?
+            .into_inner())
+    }
+}
 
 impl PqTransparentReceiver {
     /// Whether `coin` pays this receiver: the receiver's output format, scheme and commitment.
@@ -84,9 +219,16 @@ pub async fn check_index(
     client: &mut CompactTxStreamerClient<Channel>,
     network: NetworkType,
 ) -> Result<(), Status> {
-    let info = index_response(client.get_lightd_info(Empty {}))
-        .await?
-        .into_inner();
+    check_index_with(client, network).await
+}
+
+/// [`check_index`] over any [`PqIndex`], so a caller can serve the index over another
+/// transport.
+pub async fn check_index_with(
+    client: &mut impl PqIndex,
+    network: NetworkType,
+) -> Result<(), Status> {
+    let info = client.lightd_info().await?;
     if info.pq_transparent_support {
         match (network, info.chain_name.as_str()) {
             (NetworkType::Main, "main" | "mainnet") | (NetworkType::Regtest, "regtest") => {
@@ -106,12 +248,7 @@ pub async fn check_index(
                 } else {
                     REGTEST
                 };
-                let block = index_response(client.get_block(BlockId {
-                    height: 1,
-                    hash: vec![],
-                }))
-                .await?
-                .into_inner();
+                let block = client.block(1).await?;
                 if block.height == 1 && block.prev_hash == genesis {
                     return Ok(());
                 }
@@ -141,6 +278,19 @@ pub async fn check_index(
 pub async fn receiver_history_at<P: Parameters>(
     params: &P,
     client: &mut CompactTxStreamerClient<Channel>,
+    receiver: &PqTransparentReceiver,
+    start: BlockHeight,
+    tip: BlockId,
+    check_dispatch: impl FnOnce() -> Result<(), Status>,
+) -> Result<IndexedHistory, Status> {
+    receiver_history_at_with(params, client, receiver, start, tip, check_dispatch).await
+}
+
+/// [`receiver_history_at`] over any [`PqIndex`], so a caller can serve the index over another
+/// transport.
+pub async fn receiver_history_at_with<P: Parameters>(
+    params: &P,
+    client: &mut impl PqIndex,
     receiver: &PqTransparentReceiver,
     start: BlockHeight,
     tip: BlockId,
@@ -181,14 +331,12 @@ pub async fn receiver_history_at<P: Parameters>(
     let start = u64::from(u32::from(start));
     let filter = address_filter(receiver, start, tip.height);
     check_dispatch()?;
-    let mut stream = index_response(client.get_taddress_transactions(filter))
-        .await?
-        .into_inner();
+    let mut stream = client.taddress_transactions(filter).await?;
 
     let mut transactions = BTreeMap::new();
     let mut received = BTreeMap::new();
     let mut touched = BTreeSet::new();
-    while let Some(raw) = index_message(stream.message()).await? {
+    while let Some(raw) = stream.message().await? {
         let height = BlockHeight::try_from(raw.height)
             .map_err(|_| Status::data_loss("invalid transaction height"))?;
         if !(start..=tip.height).contains(&raw.height) {
@@ -218,7 +366,8 @@ pub async fn receiver_history_at<P: Parameters>(
             return Err(Status::data_loss("transaction indexed at two heights"));
         }
     }
-    if !indexed_block_matches(client, &tip).await? {
+    drop(stream);
+    if !indexed_block_matches_with(client, &tip).await? {
         return Err(Status::aborted(
             "chain changed during receiver history read",
         ));
@@ -253,12 +402,16 @@ pub async fn indexed_block_matches(
     client: &mut CompactTxStreamerClient<Channel>,
     block: &BlockId,
 ) -> Result<bool, Status> {
-    let indexed = index_response(client.get_block(BlockId {
-        height: block.height,
-        hash: vec![],
-    }))
-    .await?
-    .into_inner();
+    indexed_block_matches_with(client, block).await
+}
+
+/// [`indexed_block_matches`] over any [`PqIndex`], so a caller can serve the index over another
+/// transport.
+pub async fn indexed_block_matches_with(
+    client: &mut impl PqIndex,
+    block: &BlockId,
+) -> Result<bool, Status> {
+    let indexed = client.block(block.height).await?;
     Ok(indexed.height == block.height && indexed.hash == block.hash)
 }
 
@@ -272,24 +425,22 @@ pub async fn index_chain_links(
     from: &BlockId,
     tip: &BlockId,
 ) -> Result<bool, Status> {
+    index_chain_links_with(client, from, tip).await
+}
+
+/// [`index_chain_links`] over any [`PqIndex`], so a caller can serve the index over another
+/// transport.
+pub async fn index_chain_links_with(
+    client: &mut impl PqIndex,
+    from: &BlockId,
+    tip: &BlockId,
+) -> Result<bool, Status> {
     if from.height >= tip.height {
         return Ok(false);
     }
-    let height = |height| {
-        Some(BlockId {
-            height,
-            hash: vec![],
-        })
-    };
-    let mut blocks = index_response(client.get_block_range(BlockRange {
-        start: height(from.height + 1),
-        end: height(tip.height),
-        pool_types: vec![],
-    }))
-    .await?
-    .into_inner();
+    let mut blocks = client.block_range(from.height + 1, tip.height).await?;
     let (mut height, mut hash) = (from.height, from.hash.clone());
-    while let Some(block) = index_message(blocks.message()).await? {
+    while let Some(block) = blocks.message().await? {
         if block.height != height + 1 || block.prev_hash != hash {
             return Ok(false);
         }
@@ -385,5 +536,150 @@ mod tests {
                 PqTransparentReceiver::from_commitment(NetworkType::Regtest, scheme, commitment);
             assert!(!other.matches(&coin));
         }
+    }
+
+    /// A streamed answer from fixed messages, which counts the messages read.
+    struct Scripted<T> {
+        messages: std::collections::VecDeque<Result<T, Status>>,
+        read: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl<T> PqIndexStream<T> for Scripted<T> {
+        async fn message(&mut self) -> Result<Option<T>, Status> {
+            self.read.set(self.read.get() + 1);
+            self.messages.pop_front().transpose()
+        }
+    }
+
+    /// An index whose block range and address history are fixed messages.
+    #[derive(Clone)]
+    struct ScriptedIndex {
+        blocks: std::rc::Rc<std::cell::RefCell<Vec<Result<CompactBlock, Status>>>>,
+        history: std::rc::Rc<std::cell::RefCell<Vec<Result<RawTransaction, Status>>>>,
+        read: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl ScriptedIndex {
+        fn new(
+            blocks: Vec<Result<CompactBlock, Status>>,
+            history: Vec<Result<RawTransaction, Status>>,
+        ) -> Self {
+            Self {
+                blocks: std::rc::Rc::new(blocks.into()),
+                history: std::rc::Rc::new(history.into()),
+                read: Default::default(),
+            }
+        }
+
+        fn stream<T>(&self, messages: Vec<Result<T, Status>>) -> Scripted<T> {
+            Scripted {
+                messages: messages.into(),
+                read: self.read.clone(),
+            }
+        }
+    }
+
+    impl PqIndex for ScriptedIndex {
+        async fn lightd_info(&mut self) -> Result<LightdInfo, Status> {
+            Err(Status::unimplemented("lightd_info"))
+        }
+        async fn block(&mut self, _: u64) -> Result<CompactBlock, Status> {
+            Err(Status::unimplemented("block"))
+        }
+        async fn block_range(
+            &mut self,
+            _: u64,
+            _: u64,
+        ) -> Result<impl PqIndexStream<CompactBlock>, Status> {
+            Ok(self.stream(self.blocks.take()))
+        }
+        async fn taddress_transactions(
+            &mut self,
+            _: TransparentAddressBlockFilter,
+        ) -> Result<impl PqIndexStream<RawTransaction>, Status> {
+            Ok(self.stream(self.history.take()))
+        }
+        async fn latest_block(&mut self) -> Result<BlockId, Status> {
+            Err(Status::unimplemented("latest_block"))
+        }
+        async fn address_utxos(
+            &mut self,
+            _: GetAddressUtxosArg,
+        ) -> Result<impl PqIndexStream<GetAddressUtxosReply>, Status> {
+            Ok(self.stream(vec![]))
+        }
+        async fn transaction(&mut self, _: TxFilter) -> Result<RawTransaction, Status> {
+            Err(Status::unimplemented("transaction"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_link_ends_the_block_range_read_before_a_later_error() {
+        let from = BlockId {
+            height: 10,
+            hash: vec![1; 32],
+        };
+        let tip = BlockId {
+            height: 12,
+            hash: vec![3; 32],
+        };
+        let mut index = ScriptedIndex::new(
+            vec![
+                Ok(CompactBlock {
+                    height: 11,
+                    hash: vec![2; 32],
+                    prev_hash: vec![9; 32],
+                    ..Default::default()
+                }),
+                Err(Status::unavailable("never read")),
+            ],
+            vec![],
+        );
+        assert!(
+            !index_chain_links_with(&mut index, &from, &tip)
+                .await
+                .unwrap()
+        );
+        assert_eq!(index.read.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_history_message_fails_before_a_later_stream_error() {
+        let params = zcash_protocol::local_consensus::LocalNetwork {
+            overwinter: Some(1.into()),
+            sapling: Some(1.into()),
+            blossom: Some(1.into()),
+            heartwood: Some(1.into()),
+            canopy: Some(1.into()),
+            nu5: Some(1.into()),
+            nu6: Some(1.into()),
+            nu6_1: Some(1.into()),
+            nu6_2: Some(1.into()),
+            nu6_3: Some(1.into()),
+            nu7: Some(1.into()),
+            nu8: Some(1.into()),
+        };
+        let receiver =
+            PqTransparentReceiver::from_commitment(NetworkType::Regtest, PqScheme::Bonsai, [3; 32]);
+        let tip = BlockId {
+            height: 10,
+            hash: vec![7; 32],
+        };
+        let mut index = ScriptedIndex::new(
+            vec![],
+            vec![
+                // Mined above the requested tip.
+                Ok(RawTransaction {
+                    data: vec![],
+                    height: 11,
+                }),
+                Err(Status::unavailable("never read")),
+            ],
+        );
+        let refused =
+            receiver_history_at_with(&params, &mut index, &receiver, 1.into(), tip, || Ok(()))
+                .await;
+        assert_eq!(refused.err().unwrap().code(), tonic::Code::DataLoss);
+        assert_eq!(index.read.get(), 1);
     }
 }
