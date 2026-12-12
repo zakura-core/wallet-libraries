@@ -9,6 +9,8 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- PCZT v3 combines permitted legacy and PQ transparent list extensions and checks the resulting outpoints.
+
 - PCZT v3 combines permitted shielded extensions that change a pool balance and
   treats both encodings of zero as equal in Orchard and Ironwood bundles.
 

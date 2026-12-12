@@ -818,6 +818,40 @@ impl Pczt {
         Ok(())
     }
 
+    // Signatures commit to the complete v7 input and output lists. Never extend
+    // the signed side, even if its modification flags were left set.
+    fn permits_transparent_extension(&self, other: &Self) -> bool {
+        let inputs = self.legacy.inputs().len() < other.legacy.inputs().len()
+            || self.pq.inputs().len() < other.pq.inputs().len();
+        let outputs = self.legacy.outputs().len() < other.legacy.outputs().len()
+            || self.pq.outputs().len() < other.pq.outputs().len();
+        if !inputs && !outputs {
+            return true;
+        }
+        let flags = self.global.as_common();
+        (!inputs || flags.inputs_modifiable())
+            && (!outputs || flags.outputs_modifiable())
+            && self
+                .legacy
+                .inputs()
+                .iter()
+                .all(|i| i.script_sig().is_none() && i.partial_signatures().is_empty())
+            && self
+                .pq
+                .inputs()
+                .iter()
+                .all(|i| i.input_script().is_none() && i.partial_signatures().is_empty())
+            && self.sapling.as_ref().is_none_or(|b| {
+                b.bsk.is_none() && b.spends.iter().all(|s| s.spend_auth_sig.is_none())
+            })
+            && [&self.orchard, &self.ironwood]
+                .into_iter()
+                .flatten()
+                .all(|b| {
+                    b.bsk.is_none() && b.actions.iter().all(|a| a.spend.spend_auth_sig.is_none())
+                })
+    }
+
     /// Combines two PCZTs representing the same v7 transaction (ZIP 374 Combiner role).
     pub fn combine(self, other: Self) -> Result<Self, Error> {
         if self.network != other.network {
@@ -853,7 +887,8 @@ impl Pczt {
         // An omitted sequence is final (`0xffffffff`). Refusing mismatched effective
         // sequence numbers and required lock times protects signatures against silent
         // effecting-data replacement during combine.
-        if self.legacy.inputs().len() != other.legacy.inputs().len()
+        if !self.permits_transparent_extension(&other)
+            || !other.permits_transparent_extension(&self)
             || self
                 .legacy
                 .inputs()
@@ -877,7 +912,30 @@ impl Pczt {
             .ok_or(Error::EffectsMismatch)?
             .into_parsed()
             .map_err(|_| Error::InvalidLegacy)?;
-        let pq = self.pq.merge(other.pq).ok_or(Error::EffectsMismatch)?;
+        // Common merges equal-length sections. Once permissions have been
+        // checked, fill only the missing suffixes and let Common check every
+        // shared entry, including its sequence, lock times and signing data.
+        let pq = if self.pq.inputs().len() == other.pq.inputs().len()
+            && self.pq.outputs().len() == other.pq.outputs().len()
+        {
+            self.pq.merge(other.pq)
+        } else {
+            fn extend<T: Clone>(left: &[T], right: &[T]) -> Vec<T> {
+                left.iter()
+                    .chain(right.iter().skip(left.len()))
+                    .cloned()
+                    .collect()
+            }
+            let complete = |a: &section::Bundle, b: &section::Bundle| {
+                section::Bundle::parse(
+                    extend(a.inputs(), b.inputs()),
+                    extend(a.outputs(), b.outputs()),
+                )
+                .map_err(Error::InvalidPq)
+            };
+            complete(&self.pq, &other.pq)?.merge(complete(&other.pq, &self.pq)?)
+        }
+        .ok_or(Error::EffectsMismatch)?;
         // An omitted slot represents the canonical empty bundle. Restore it
         // before merging so the same flags and finalization rules govern
         // extensions of both omitted and explicitly empty bundles.
@@ -920,15 +978,9 @@ impl Pczt {
             orchard,
             ironwood,
         };
-        // Merged lock times, shielded bundles, and value balance (when non-modifiable)
-        // must remain valid.
-        combined.lock_time()?;
-        combined.sapling_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?;
-        combined.orchard_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?;
-        combined.ironwood_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?;
-        if combined.global.tx_modifiable == 0 {
-            combined.check_value_balance()?;
-        }
+        // Different sections may now spend the same outpoint or impose
+        // incompatible lock times even though each copy was valid alone.
+        combined.validate(None)?;
         Ok(combined)
     }
 }
