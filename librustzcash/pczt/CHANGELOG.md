@@ -9,6 +9,12 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- PCZT v3 signers reject unfinished dummy spends and check user addresses
+  across all output pools before requesting signatures.
+- PCZT v3 rejects extensions of a proven Orchard or Ironwood action list.
+  Parallel Sapling construction can keep shared values redacted when both
+  copies agree on the combined balance through their disclosed additions.
+
 - PCZT v3 combines parallel Sapling spends and outputs when the two copies
   together supply consistent values. Combining an omitted fallback lock time
   with an explicit zero retains the explicit zero.

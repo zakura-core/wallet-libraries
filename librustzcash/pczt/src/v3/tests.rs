@@ -174,6 +174,46 @@ fn check_mixed_spend(params: ScheduledNetwork) {
         &rule,
     );
     assert_eq!(original.fee().unwrap(), quote);
+    use zcash_address::{ToAddress, ZcashAddress};
+    let TransparentAddress::PublicKeyHash(hash) = legacy else {
+        unreachable!()
+    };
+    let with_address = |address: ZcashAddress| {
+        let bytes = original.serialize();
+        let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+        wire.transparent.as_mut().unwrap().outputs[0].user_address = Some(address.encode());
+        Pczt::parse(
+            &postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap(),
+            &params,
+            12.into(),
+        )
+        .unwrap()
+    };
+    let mut valid = with_address(ZcashAddress::from_transparent_p2pkh(
+        params.network_type(),
+        hash,
+    ));
+    valid.sign_legacy(0, &secp_key).unwrap();
+    let mut wrong = with_address(ZcashAddress::from_transparent_p2pkh(
+        params.network_type(),
+        [0; 20],
+    ));
+    assert!(matches!(
+        wrong.sign_legacy_external::<()>([(0, pk.serialize())], |_, _| panic!(
+            "unexpected signing callback"
+        )),
+        Err(LegacySigningError::Proposal(Error::InvalidUserAddress))
+    ));
+    let other_network = if params.network_type() == NetworkType::Main {
+        NetworkType::Test
+    } else {
+        NetworkType::Main
+    };
+    let mut wrong = with_address(ZcashAddress::from_transparent_p2pkh(other_network, hash));
+    assert!(matches!(
+        wrong.sign_legacy(0, &secp_key),
+        Err(Error::InvalidUserAddress)
+    ));
     check_transparent_extensions(&original);
     let bytes = original.serialize();
     assert_eq!(
