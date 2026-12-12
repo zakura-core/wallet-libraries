@@ -548,6 +548,22 @@ fn split_signers_combine_their_halves() {
 }
 
 #[test]
+fn ironwood_bundle_preserves_padding_and_leaves_the_request_unchanged() {
+    let (_, parts) = payment(SHIELDING);
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    let before = request.serialize();
+    let bundle = request.ironwood_bundle().unwrap().unwrap();
+    assert_eq!(
+        bundle.actions().len(),
+        request.ironwood.as_ref().unwrap().actions.len()
+    );
+    assert!(bundle.actions().len() > request.ironwood_outputs().unwrap().len());
+    assert_eq!(request.serialize(), before);
+    request.ironwood = None;
+    assert!(request.ironwood_bundle().unwrap().is_none());
+}
+
+#[test]
 fn reports_whether_a_request_spends_ironwood_notes() {
     let spends = |shape| {
         let (_, parts) = payment(shape);
