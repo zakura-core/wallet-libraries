@@ -9,13 +9,15 @@ use secrecy::SecretVec;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use tonic::transport::Channel;
-use transparent::{address::TransparentAddress, bundle::OutPoint};
+use transparent::{bundle::OutPoint, pq::ParameterSet};
 use zakura_pq_keys::{
-    PqKeyBatch, PqKeyIndex, PqProfile, PqPublicKey, PqThresholdKeys, PqThresholdPolicy,
+    PqKeyBatch, PqKeyIndex, PqKeyPolicy, PqProfile, PqProvisioningSigner, PqPublicKey,
+    PqSignRequest, PqSigner, PqSignerError, PqThresholdKeys, PqThresholdPolicy,
     PqThresholdSignRequest, PqThresholdSigner, SeedPqSigner,
 };
 use zcash_client_backend::pq_transparent::{
-    payment::{self, Change, Destination, PaymentAmount, SelectedCoin},
+    PqTransparentReceiver,
+    payment::{self, Destination, PaymentAmount, SelectedCoin},
     threshold::{
         ThresholdAddress, ThresholdSpendReview, apply_threshold_signatures, combine,
         finalize_and_extract, prepare_threshold_signing, review_threshold_payment,
@@ -23,10 +25,10 @@ use zcash_client_backend::pq_transparent::{
     },
 };
 use zcash_client_backend::proto::service::compact_tx_streamer_client::CompactTxStreamerClient;
-use zcash_primitives::transaction::pq::pczt::PaymentOutputKind;
+use zcash_primitives::transaction::pq::pczt::{KeyOrigin, KeyTree, PaymentOutputKind};
 use zcash_primitives::transaction::{Transaction, fees::zip317};
 use zcash_protocol::{
-    consensus::{BlockHeight, Parameters},
+    consensus::{BlockHeight, NetworkConstants, Parameters},
     value::Zatoshis,
 };
 
@@ -54,19 +56,23 @@ async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k:
     )
     .unwrap();
     let net = network();
-    let chain = net.network_type();
     // 1–2. The caller exchanges keys and verifies the extended policy.
     // The coordinator only uses the addresses and the cosigners' byte replies.
     let (addresses, mut cosigners) = exchange_keys(start, k, n);
 
     // 3. Independent payer → two threshold addresses. A real application
     // backs up the policy and records issued indices before displaying them.
-    // The miner funds both addresses using its own legacy change.
+    // A single-key PQ payer spends its own change to fund the second address.
     let change = addresses[0].clone();
-    let (legacy, mut funding, mut coins, mut total) =
+    let (single_key, mut funding, mut coins, mut total) =
         fund_addresses(node, client, addresses, &rule).await;
 
-    for round in 0..2 {
+    // Pay a single-key receiver first. Then spend the change to an independent
+    // threshold policy. The new block height gives it fresh fixture seeds.
+    let (other_policy, _) = exchange_keys(node.height(), k, n);
+    let recipients = [single_key, other_policy[0].receiver()];
+    for (round, recipient) in recipients.into_iter().enumerate() {
+        assert_ne!(recipient.commitment(), &change.commitment());
         let target = (node.height() + 1).into();
         let paid = amount(100_000);
 
@@ -75,10 +81,7 @@ async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k:
             &net,
             target,
             &coins,
-            &Destination::Legacy {
-                network: chain,
-                address: legacy,
-            },
+            &Destination::PqTransparent(recipient),
             PaymentAmount::Exact(paid),
             None,
             &rule,
@@ -103,7 +106,8 @@ async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k:
                 &funding,
                 target,
                 Intent {
-                    recipient: legacy,
+                    recipient,
+                    change: change.receiver(),
                     amount: paid,
                     fee: quote.fee,
                     inputs: coins.len(),
@@ -137,7 +141,14 @@ async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k:
             );
         }
         total = ((total - paid).unwrap() - quote.fee).unwrap();
-        assert_eq!(parts.outputs()[0].value(), total);
+        // Both outputs are PQ transparent. Only the spent policy address
+        // qualifies as change. Check both destinations before broadcasting.
+        assert!(tx.transparent_bundle().is_none());
+        assert_eq!(parts.outputs().len(), 2);
+        let (_, payment) = output_to(&tx, recipient);
+        assert_eq!(payment.value(), paid);
+        let (_, remainder) = output_to(&tx, change.receiver());
+        assert_eq!(remainder.value(), total);
         let mut data = vec![];
         tx.write(&mut data).unwrap();
         node.mine(client, &tx, data, target).await;
@@ -250,22 +261,15 @@ fn exchange_keys(start: u32, k: u8, n: usize) -> (Vec<ThresholdAddress>, Vec<Cos
     (addresses, cosigners)
 }
 
-// Regtest fixture. Spend a mature coinbase output, then spend its legacy
-// change to fund the second address. No threshold wallet database is involved.
-async fn fund_addresses(
+// Regtest setup only. The harness mines to a legacy address. Sweep one
+// mature reward into a single PQ output before the example starts spending.
+async fn bootstrap_pq_payer(
     node: &Node,
     client: &mut CompactTxStreamerClient<Channel>,
-    addresses: Vec<ThresholdAddress>,
+    payer: PqTransparentReceiver,
     rule: &zip317::FeeRule,
-) -> (
-    TransparentAddress,
-    Vec<Transaction>,
-    Vec<SelectedCoin>,
-    Zatoshis,
-) {
+) -> Transaction {
     let start = node.height();
-    let net = network();
-    let chain = net.network_type();
     let miner_coins = node.rpc("getaddressutxos", json!([{"addresses":[MINER]}]));
     let row = miner_coins
         .as_array()
@@ -288,69 +292,164 @@ async fn fund_addresses(
     scalar[31] = 1;
     let legacy_key = secp256k1::SecretKey::from_secret_bytes(scalar).unwrap();
     let pk = secp256k1::PublicKey::from_secret_key(&legacy_key);
-    let legacy = TransparentAddress::from_pubkey(&pk);
+    let target = (start + 1).into();
+    let mut pczt = payment::propose(
+        &network(),
+        target,
+        &[SelectedCoin::Legacy {
+            public_key: pk,
+            outpoint: OutPoint::new(*coinbase.txid().as_ref(), coin_index as u32),
+            coin: coinbase.transparent_bundle().unwrap().vout[coin_index].clone(),
+        }],
+        &Destination::PqTransparent(payer),
+        PaymentAmount::Max,
+        None,
+        rule,
+    )
+    .unwrap()
+    .pczt;
+    pczt.verify_spent_coins(std::slice::from_ref(coinbase))
+        .unwrap();
+    pczt.sign_legacy(0, &legacy_key).unwrap();
+    let tx = pczt.finalize().unwrap().extract().unwrap();
+    let mut data = vec![];
+    tx.write(&mut data).unwrap();
+    node.mine(client, &tx, data, target).await;
+    tx
+}
 
+// The payer controls one PQ key. The second key is a distinct single-key
+// recipient for the first threshold spend.
+async fn fund_addresses(
+    node: &Node,
+    client: &mut CompactTxStreamerClient<Channel>,
+    addresses: Vec<ThresholdAddress>,
+    rule: &zip317::FeeRule,
+) -> (
+    PqTransparentReceiver,
+    Vec<Transaction>,
+    Vec<SelectedCoin>,
+    Zatoshis,
+) {
+    let net = network();
+    let target = (node.height() + 1).into();
+    let mut bytes = vec![42; 32];
+    bytes[..4].copy_from_slice(&node.height().to_le_bytes());
+    let seed = SecretVec::new(bytes);
+    let mut signer = SeedPqSigner::new(&seed, &net, target).unwrap();
+    let (fingerprint, keys) = signer
+        .provision_keys(
+            zip32::AccountId::ZERO,
+            PqKeyPolicy::first_slice(),
+            PqKeyIndex::ZERO..PqKeyIndex::new(2).unwrap(),
+        )
+        .unwrap();
+    let key = keys[0];
+    let payer = PqTransparentReceiver::from_provisioned_key(&net, &key, target).unwrap();
+    let recipient = PqTransparentReceiver::from_provisioned_key(&net, &keys[1], target).unwrap();
+    let origin = KeyOrigin::new(
+        fingerprint.to_bytes(),
+        net.coin_type(),
+        key.origin.account.into(),
+        KeyTree::SingleKey {
+            scope: key.origin.scope.code().into(),
+        },
+        key.origin.index.index(),
+        key.origin.policy.scheme.code(),
+        key.origin.policy.profile.code(),
+    );
+    let initial = bootstrap_pq_payer(node, client, payer, rule).await;
+    let mut source = &initial;
     let mut funding = vec![];
     let mut coins = vec![];
-    let mut source = coinbase;
-    let mut index = coin_index;
     let mut total = Zatoshis::ZERO;
     for address in addresses {
         let target = (node.height() + 1).into();
         let value = Zatoshis::const_from_u64(10_000_000);
+        let (outpoint, coin) = output_to(source, payer);
         let mut pczt = payment::propose(
             &net,
             target,
-            &[SelectedCoin::Legacy {
-                public_key: pk,
-                outpoint: OutPoint::new(*source.txid().as_ref(), index as u32),
-                coin: source.transparent_bundle().unwrap().vout[index].clone(),
+            &[SelectedCoin::PqTransparent {
+                outpoint,
+                coin,
+                public_key: key.public_key,
+                origin: origin.clone(),
             }],
-            &Destination::from_payment_address(&net, target, &address.address())
-                .unwrap()
-                .unwrap(),
+            &Destination::PqTransparent(address.receiver()),
             PaymentAmount::Exact(value),
-            Some(&Change::Legacy {
-                network: chain,
-                address: legacy,
-            }),
+            None,
             rule,
         )
         .unwrap()
         .pczt;
         pczt.verify_spent_coins(std::slice::from_ref(source))
             .unwrap();
-        pczt.sign_legacy(0, &legacy_key).unwrap();
+        pczt.sign_bonsai(|request| {
+            assert_eq!(request.public_key(), key.public_key);
+            let signatures = signer.sign(&[PqSignRequest {
+                origin: key.origin,
+                message: request.digest().to_vec(),
+                ctx: request.signing_context().into(),
+            }])?;
+            Ok::<_, PqSignerError>(Some(signatures.into_iter().next().unwrap().0))
+        })
+        .unwrap();
         let tx = pczt.finalize().unwrap().extract().unwrap();
         let mut data = vec![];
         tx.write(&mut data).unwrap();
         node.mine(client, &tx, data, target).await;
+        assert!(tx.transparent_bundle().is_none());
         coins.push(owned(&tx, address));
         total = (total + value).unwrap();
         funding.push(tx);
         source = funding.last().unwrap();
-        index = 0;
     }
-    (legacy, funding, coins, total)
+    (recipient, funding, coins, total)
+}
+
+// Coin selection belongs to the caller. Never assume that change is output 0.
+fn output_to(
+    tx: &Transaction,
+    receiver: PqTransparentReceiver,
+) -> (OutPoint, zcash_primitives::transaction::v7::PqTxOut) {
+    let mut matches = tx
+        .pq_parts()
+        .unwrap()
+        .outputs()
+        .iter()
+        .enumerate()
+        .filter(|(_, output)| {
+            output.parameters() == ParameterSet::Bonsai
+                && output.commitment() == receiver.commitment()
+        });
+    let (index, output) = matches.next().expect("expected PQ receiver");
+    assert!(
+        matches.next().is_none(),
+        "fixture expects one payment per receiver"
+    );
+    let offset = tx.transparent_bundle().map_or(0, |b| b.vout.len());
+    (
+        OutPoint::new(*tx.txid().as_ref(), (offset + index).try_into().unwrap()),
+        *output,
+    )
 }
 
 fn owned(tx: &Transaction, address: ThresholdAddress) -> SelectedCoin {
-    let output = &tx.pq_parts().unwrap().outputs()[0];
-    assert!(address.matches_output(output));
+    let (outpoint, output) = output_to(tx, address.receiver());
+    assert!(address.matches_output(&output));
     SelectedCoin::PqThreshold {
         address,
         value: output.value(),
-        outpoint: OutPoint::new(
-            *tx.txid().as_ref(),
-            tx.transparent_bundle().map_or(0, |b| b.vout.len()) as u32,
-        ),
+        outpoint,
     }
 }
 
 // The application supplies the payee and amount independently of PCZT metadata.
 // For this fixture the cosigners have also agreed on the exact fee and input count.
 struct Intent {
-    recipient: TransparentAddress,
+    recipient: PqTransparentReceiver,
+    change: PqTransparentReceiver,
     amount: Zatoshis,
     fee: Zatoshis,
     inputs: usize,
@@ -378,11 +477,25 @@ impl Cosigner {
         let preview = review_threshold_payment(&net, target, policy, &copy, funding).unwrap();
         let approve = |review: &ThresholdSpendReview| {
             let summary = review.summary();
-            review.change() == [false, true]
+            // Independently match the requested receiver and the policy
+            // change. A PQ output alone is no evidence that we own it.
+            let pays = |receiver: PqTransparentReceiver| PaymentOutputKind::Pq {
+                parameters: ParameterSet::Bonsai,
+                commitment: *receiver.commitment(),
+            };
+            let outputs = summary.outputs();
+            outputs.len() == 2
+                && review.change().len() == 2
                 && summary.fee() == intent.fee
-                && summary.outputs()[0].value() == intent.amount
-                && summary.outputs()[0].kind()
-                    == &PaymentOutputKind::Transparent(intent.recipient.script().into())
+                && outputs.iter().zip(review.change()).any(|(output, change)| {
+                    !*change
+                        && output.value() == intent.amount
+                        && output.kind() == &pays(intent.recipient)
+                })
+                && outputs
+                    .iter()
+                    .zip(review.change())
+                    .any(|(output, change)| *change && output.kind() == &pays(intent.change))
                 && review.inputs().len() == intent.inputs
                 && review
                     .inputs()
