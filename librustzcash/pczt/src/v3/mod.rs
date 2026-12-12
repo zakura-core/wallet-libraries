@@ -486,7 +486,7 @@ impl Pczt {
             if input
                 .key_origins()
                 .values()
-                .any(|origin| origin.coin_type() != self.global.coin_type)
+                .any(|origin| origin.path().first() != Some(&self.global.coin_type))
             {
                 return Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin));
             }
@@ -499,7 +499,7 @@ impl Pczt {
             if output
                 .key_origins()
                 .values()
-                .any(|origin| origin.coin_type() != self.global.coin_type)
+                .any(|origin| origin.path().first() != Some(&self.global.coin_type))
             {
                 return Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin));
             }

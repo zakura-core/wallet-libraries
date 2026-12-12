@@ -49,7 +49,7 @@ use zakura_pq_keys::{
 use zcash_address::unified::PqScheme;
 use zcash_primitives::transaction::{
     Transaction,
-    pq::pczt::{KeyOrigin, KeyTree, PaymentOutputKind, PaymentSummary},
+    pq::pczt::{KeyOrigin, PQ_THRESHOLD_SCRIPT_TYPE, PaymentOutputKind, PaymentSummary},
     v7::PqTxOut,
 };
 use zcash_protocol::{
@@ -132,10 +132,14 @@ impl ThresholdAddress {
             .map(|(batch, public_key)| {
                 let origin = KeyOrigin::new(
                     batch.seed_fingerprint().to_bytes(),
-                    network.coin_type(),
-                    batch.account().into(),
-                    KeyTree::THRESHOLD,
-                    index.index(),
+                    48,
+                    vec![
+                        network.coin_type(),
+                        batch.account().into(),
+                        PQ_THRESHOLD_SCRIPT_TYPE,
+                        0,
+                        index.index(),
+                    ],
                     PqScheme::Bonsai.byte(),
                     batch.profile().code(),
                 );
@@ -236,7 +240,7 @@ impl ThresholdAddress {
             self.threshold.required(),
             self.key_origins
                 .iter()
-                .map(|(_, origin)| (*origin.seed_fingerprint(), origin.account(), origin.mode()))
+                .map(|(_, origin)| (*origin.seed_fingerprint(), origin.path()[1], origin.mode()))
                 .collect(),
         )
     }
@@ -1022,21 +1026,15 @@ mod tests {
     /// the input's body is not the policy's address at that index.
     #[test]
     fn a_wrong_origin_signs_nothing() {
-        check_skipped_origin(KeyTree::THRESHOLD, 1);
+        check_skipped_origin(48, 1);
     }
 
     #[test]
     fn an_unknown_tree_round_trips_without_being_signed() {
-        check_skipped_origin(
-            KeyTree::Other {
-                zip_number: 999,
-                branch: 0,
-            },
-            0,
-        );
+        check_skipped_origin(999, 0);
     }
 
-    fn check_skipped_origin(tree: KeyTree, index: u32) {
+    fn check_skipped_origin(zip_number: u32, index: u32) {
         let policy = two_of_three();
         let address =
             ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
@@ -1051,10 +1049,14 @@ mod tests {
         let (_, origin) = &mut lying.key_origins[0];
         *origin = KeyOrigin::new(
             *origin.seed_fingerprint(),
-            origin.coin_type(),
-            origin.account(),
-            tree,
-            index,
+            zip_number,
+            vec![
+                origin.path()[0],
+                origin.path()[1],
+                PQ_THRESHOLD_SCRIPT_TYPE,
+                0,
+                index,
+            ],
             origin.scheme(),
             origin.mode(),
         );

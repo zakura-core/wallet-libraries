@@ -25,7 +25,7 @@ use zcash_client_backend::pq_transparent::{
     },
 };
 use zcash_client_backend::proto::service::compact_tx_streamer_client::CompactTxStreamerClient;
-use zcash_primitives::transaction::pq::pczt::{KeyOrigin, KeyTree, PaymentOutputKind};
+use zcash_primitives::transaction::pq::pczt::{KeyOrigin, PaymentOutputKind};
 use zcash_primitives::transaction::{Transaction, fees::zip317};
 use zcash_protocol::{
     consensus::{BlockHeight, NetworkConstants, Parameters},
@@ -349,12 +349,13 @@ async fn fund_addresses(
     let recipient = PqTransparentReceiver::from_provisioned_key(&net, &keys[1], target).unwrap();
     let origin = KeyOrigin::new(
         fingerprint.to_bytes(),
-        net.coin_type(),
-        key.origin.account.into(),
-        KeyTree::SingleKey {
-            scope: key.origin.scope.code().into(),
-        },
-        key.origin.index.index(),
+        333,
+        vec![
+            net.coin_type(),
+            key.origin.account.into(),
+            key.origin.scope.code().into(),
+            key.origin.index.index(),
+        ],
         key.origin.policy.scheme.code(),
         key.origin.policy.profile.code(),
     );

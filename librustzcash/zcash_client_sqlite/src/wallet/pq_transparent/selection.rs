@@ -18,10 +18,7 @@ use zcash_client_backend::{
     },
     proto::service::BlockId,
 };
-use zcash_primitives::transaction::{
-    fees::zip317::FeeRule,
-    pq::pczt::{KeyOrigin, KeyTree},
-};
+use zcash_primitives::transaction::{fees::zip317::FeeRule, pq::pczt::KeyOrigin};
 use zcash_protocol::consensus::{BlockHeight, NetworkConstants, Parameters};
 
 impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, R> {
@@ -177,12 +174,13 @@ fn key_origin<P: Parameters>(
     Ok(move |index| {
         KeyOrigin::new(
             fingerprint,
-            coin_type,
-            account,
-            KeyTree::SingleKey {
-                scope: u32::from(PqKeyScope::External.code()),
-            },
-            index,
+            333,
+            vec![
+                coin_type,
+                account,
+                u32::from(PqKeyScope::External.code()),
+                index,
+            ],
             policy.scheme.code(),
             policy.profile.code(),
         )

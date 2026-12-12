@@ -327,10 +327,10 @@ impl<'a> SeedPqSigner<'a> {
     }
 
     fn key(&self, origin: &PqKeyOrigin) -> Result<bonsai::SigningKey, PqSignerError> {
-        let material = derive_pq_key_material(self.seed, origin)?;
+        let mut material = derive_pq_key_material(self.seed, origin)?;
         Ok(bonsai::keygen_internal(
             origin.policy.profile,
-            material.expose_secret(),
+            material.expose_secret_mut(),
         ))
     }
 }
@@ -362,8 +362,8 @@ impl PqThresholdSigner for SeedPqSigner<'_> {
         let keys = origins
             .iter()
             .map(|origin| {
-                let material = derive_threshold_key_material(self.seed, origin)?;
-                Ok(bonsai::keygen_internal(profile, material.expose_secret()).public_key())
+                let mut material = derive_threshold_key_material(self.seed, origin)?;
+                Ok(bonsai::keygen_internal(profile, material.expose_secret_mut()).public_key())
             })
             .collect::<Result<_, PqSignerError>>()?;
         Ok((self.fingerprint, keys))
@@ -383,8 +383,9 @@ impl PqThresholdSigner for SeedPqSigner<'_> {
             if current.as_ref().is_none_or(|(o, _)| *o != request.origin) {
                 // Drop, and so zeroize, the previous key before deriving the next.
                 drop(current.take());
-                let material = derive_threshold_key_material(self.seed, &request.origin)?;
-                let key = bonsai::keygen_internal(request.origin.profile, material.expose_secret());
+                let mut material = derive_threshold_key_material(self.seed, &request.origin)?;
+                let key =
+                    bonsai::keygen_internal(request.origin.profile, material.expose_secret_mut());
                 current = Some((request.origin, key));
             }
             let (_, sk) = current.as_ref().expect("set above");
@@ -778,7 +779,9 @@ mod tests {
             index: PqKeyIndex::new(index).unwrap(),
         };
         let public_key = derive_threshold_key_material(seed, &origin)
-            .map(|m| bonsai::keygen_internal(origin.profile, m.expose_secret()).public_key())
+            .map(|mut m| {
+                bonsai::keygen_internal(origin.profile, m.expose_secret_mut()).public_key()
+            })
             .unwrap_or([0; PQ_PUBLIC_KEY_BYTES]);
         PqThresholdSignRequest {
             origin,
@@ -800,7 +803,7 @@ mod tests {
             index: PqKeyIndex::new(9).unwrap(),
         };
         // Same Testnet vector as Common's PCZT origin expansion at 133273'/0'/9'.
-        let material = derive_threshold_key_material(&seed, &origin).unwrap();
+        let mut material = derive_threshold_key_material(&seed, &origin).unwrap();
         assert_eq!(
             blake2b_simd::Params::new()
                 .hash_length(32)
@@ -810,7 +813,7 @@ mod tests {
             "ad11148ef12938510bfa5eda7211c627d5e05cb6040b5e976283c3ae5989f902"
         );
         let request = PqThresholdSignRequest {
-            public_key: bonsai::keygen_internal(origin.profile, material.expose_secret())
+            public_key: bonsai::keygen_internal(origin.profile, material.expose_secret_mut())
                 .public_key(),
             origin,
             message: vec![9; 32],

@@ -362,7 +362,7 @@ fn a_coinbase_coin_funds_a_transparent_output_only_on_regtest() {
     }
 }
 
-/// ZIP 374 allows `PqKeyOrigin.branch` in `{0, 1}` for ZIP 333 on the wire, while ZIP 333's initial
+/// ZIP 374 allows `PqKeyOrigin.path[2]` in `{0, 1}` for ZIP 333 on the wire, while ZIP 333's initial
 /// restriction causes a signer to refuse deriving a scope-1 key.
 #[test]
 fn scope_1_round_trips_on_wire_and_is_refused_by_origin_signer() {
@@ -389,15 +389,7 @@ fn scope_1_round_trips_on_wire_and_is_refused_by_origin_signer() {
         .build_for_pczt(ChaCha20Rng::seed_from_u64(3), &rule)
         .unwrap()
         .pczt_parts;
-    let scope1 = section::KeyOrigin::new(
-        [7; 32],
-        network().coin_type(),
-        3,
-        section::KeyTree::SingleKey { scope: 1 },
-        0,
-        1,
-        0,
-    );
+    let scope1 = section::KeyOrigin::new([7; 32], 333, vec![network().coin_type(), 3, 1, 0], 1, 0);
     parts.pq_transparent.as_mut().unwrap().inputs_mut()[0]
         .set_key_origin(&pk, scope1.clone())
         .unwrap();
@@ -426,15 +418,7 @@ fn v3_header_and_wire_layout_match_zip374_and_reject_version_4() {
         .update_pq_output(0, |output| {
             output.set_key_origin(
                 &pk,
-                section::KeyOrigin::new(
-                    [7; 32],
-                    network().coin_type(),
-                    3,
-                    section::KeyTree::SingleKey { scope: 0 },
-                    9,
-                    1,
-                    0,
-                ),
+                section::KeyOrigin::new([7; 32], 333, vec![network().coin_type(), 3, 0, 9], 1, 0),
             )
         })
         .unwrap();
@@ -875,10 +859,14 @@ fn threshold_spend_and_custom_body_finalize_through_pczt_v3() {
     for (idx, pk) in pks.iter().enumerate() {
         let origin = section::KeyOrigin::new(
             [idx as u8 + 1; 32],
-            network().coin_type(),
-            0,
-            section::KeyTree::THRESHOLD,
-            0,
+            48,
+            vec![
+                network().coin_type(),
+                0,
+                section::PQ_THRESHOLD_SCRIPT_TYPE,
+                0,
+                0,
+            ],
             1,
             0,
         );
@@ -1081,21 +1069,13 @@ fn sign_legacy_batch_is_atomic_and_preserves_tx_modifiable_on_error() {
 }
 
 #[test]
-fn pq_key_origin_with_wrong_coin_type_is_rejected() {
+fn pq_key_origin_requires_the_pczt_coin_type() {
     let (parts, _, _) = two_input_payment();
     let mut pczt = Pczt::from_parts(parts, 12.into()).unwrap();
     let bytes = pczt.serialize();
 
     // A wrong coin_type in a PqKeyOrigin is rejected by update_pq_output and parse.
-    let wrong_coin_type = section::KeyOrigin::new(
-        [1; 32],
-        133, // mainnet coin_type on a testnet/regtest PCZT (coin_type == 1)
-        0,
-        section::KeyTree::SingleKey { scope: 0 },
-        0,
-        1,
-        0,
-    );
+    let wrong_coin_type = section::KeyOrigin::new([1; 32], 333, vec![133, 0, 0, 0], 1, 0);
     assert!(matches!(
         pczt.update_pq_output(0, |output| {
             output.set_key_origin(&[7; 40], wrong_coin_type.clone())
@@ -1104,26 +1084,24 @@ fn pq_key_origin_with_wrong_coin_type_is_rejected() {
     ));
 
     let mut wire_ct: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
-    if let Some(tb) = wire_ct.transparent.as_mut() {
+    for path in [vec![], vec![133, 0, 0, 0]] {
+        let tb = wire_ct.transparent.as_mut().unwrap();
         tb.pq_outputs[0].key_origins.insert(
             [7; 40],
             pq::PqKeyOrigin {
                 seed_fingerprint: [1; 32],
                 zip_number: 333,
-                coin_type: 133,
-                account: 0,
-                branch: 0,
-                index: 0,
+                path,
                 scheme: 1,
                 mode: 0,
             },
         );
+        let bad_ct = postcard::to_extend(&wire_ct, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
+        assert!(matches!(
+            Pczt::parse(&bad_ct, &network(), 12.into()),
+            Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin))
+        ));
     }
-    let bad_ct = postcard::to_extend(&wire_ct, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
-    assert!(matches!(
-        Pczt::parse(&bad_ct, &network(), 12.into()),
-        Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin))
-    ));
 }
 
 #[test]

@@ -21,7 +21,7 @@ zeroize.workspace = true
 # derivation implementation in 0.3 can wipe intermediate extended keys on drop.
 zip32.workspace = true
 zip32-kdf = { package = "zip32", version = "0.3", default-features = false, features = ["zeroize"] }
-zpq-blake2-160 = { version = "0.4.0-rc.2", default-features = false, features = ["sign", "std"] }
+zpq-blake2-160 = { version = "=0.4.0-rc.3", git = "https://github.com/valargroup/bonsai", rev = "e0878f97e41119da7b04e2f9074dc2242fa29c50", default-features = false, features = ["sign", "std"] }
 
 # test-dependencies
 blake2b_simd = { workspace = true, optional = true }

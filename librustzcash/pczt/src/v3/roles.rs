@@ -380,7 +380,7 @@ impl Pczt {
         if candidate
             .key_origins()
             .values()
-            .any(|origin| origin.coin_type() != self.global.coin_type)
+            .any(|origin| origin.path().first() != Some(&self.global.coin_type))
         {
             return Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin));
         }
@@ -409,7 +409,7 @@ impl Pczt {
         if candidate
             .key_origins()
             .values()
-            .any(|origin| origin.coin_type() != self.global.coin_type)
+            .any(|origin| origin.path().first() != Some(&self.global.coin_type))
         {
             return Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin));
         }
@@ -902,8 +902,8 @@ impl Pczt {
         for input in self.pq.inputs() {
             for origin in input.key_origins().values() {
                 if origin.seed_fingerprint() == seed_fingerprint
-                    && origin.coin_type() == coin_type
-                    && matches!(origin.tree(), section::KeyTree::SingleKey { scope } if scope != 0)
+                    && origin.zip_number() == 333
+                    && matches!(origin.path(), [coin, _, scope, _] if *coin == coin_type && *scope != 0)
                 {
                     return Err(BonsaiSigningError::Proposal(Error::UnsupportedKeyScope));
                 }

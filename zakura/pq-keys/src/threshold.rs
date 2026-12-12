@@ -24,9 +24,7 @@ use crate::signer::{PqSignature, PqSigner, SeedPqSigner};
 /// ZIP 48 Revision 1's `PQScriptType`, the hardened level after the account in a threshold
 /// key's path: 133273, the SLIP 44 coin type of Zcash followed by the number of ZIP 273.
 ///
-/// Common's PCZT key origin for threshold keys (`KeyTree::Threshold`) names the same value as
-/// `PQ_THRESHOLD_SCRIPT_TYPE`. This crate does not depend on that change yet, so it repeats
-/// the constant; the two must stay equal.
+/// The wallet backend checks that this matches Common's PCZT script type.
 pub const PQ_THRESHOLD_SCRIPT_TYPE: u32 = 133_273;
 
 /// ZIP 48 Revision 1's `MaxCosigners`: the most cosigners, and so key batches, in a policy.
