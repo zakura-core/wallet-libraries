@@ -8,6 +8,7 @@ use zakura_pq_keys::{
 use zcash_client_backend::pq_transparent::threshold::ThresholdAddress;
 
 mod backup;
+mod budget;
 mod payments;
 pub use payments::PendingPayment;
 mod sync;

@@ -2347,3 +2347,7 @@ pub(super) const TABLE_THRESHOLD_RECEIPTS: &str = "CREATE TABLE threshold_receip
 pub(super) const TABLE_THRESHOLD_PAYMENTS: &str = "CREATE TABLE threshold_payments (id BLOB PRIMARY KEY NOT NULL, account BLOB NOT NULL REFERENCES threshold_accounts(id), envelope BLOB NOT NULL, depth INTEGER NOT NULL, expiry INTEGER NOT NULL, signed BLOB)";
 
 pub(super) const TABLE_THRESHOLD_LOCKS: &str = "CREATE TABLE threshold_locks (txid BLOB NOT NULL, pos INTEGER NOT NULL, payment BLOB NOT NULL REFERENCES threshold_payments(id), PRIMARY KEY(txid,pos))";
+
+pub(super) const TABLE_THRESHOLD_BUDGETS: &str = "CREATE TABLE threshold_budgets (public_key BLOB PRIMARY KEY NOT NULL REFERENCES threshold_exports(public_key), remaining INTEGER NOT NULL CHECK(remaining>=0))";
+
+pub(super) const TABLE_THRESHOLD_DIGESTS: &str = "CREATE TABLE threshold_digests (public_key BLOB NOT NULL REFERENCES threshold_budgets(public_key), digest BLOB NOT NULL, PRIMARY KEY(public_key,digest))";

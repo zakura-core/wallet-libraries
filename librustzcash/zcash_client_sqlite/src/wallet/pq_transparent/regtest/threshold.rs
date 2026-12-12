@@ -171,7 +171,8 @@ async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k:
                     |review| {
                         assert_eq!(review.change(), &[false, true]);
                         true
-                    }
+                    },
+                    |_| true
                 )
                 .unwrap(),
                 coins.len()

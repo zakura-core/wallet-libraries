@@ -1054,6 +1054,8 @@ mod tests {
             db::TABLE_SQLITE_SEQUENCE,
             db::TABLE_THRESHOLD_ACCOUNTS,
             db::TABLE_THRESHOLD_ADDRESSES,
+            db::TABLE_THRESHOLD_BUDGETS,
+            db::TABLE_THRESHOLD_DIGESTS,
             db::TABLE_THRESHOLD_EXPORTS,
             db::TABLE_THRESHOLD_LOCKS,
             db::TABLE_THRESHOLD_PAYMENTS,
