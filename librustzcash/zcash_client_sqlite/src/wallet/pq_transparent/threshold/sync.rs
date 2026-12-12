@@ -136,7 +136,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         read(&tx, &self.params, id)
     }
 
-    /// Public mode only. Sends all policy addresses to the configured indexer.
+    /// Coordinator or cosigner. Public mode sends every defined address to the
+    /// indexer, including addresses this wallet never handed out.
     /// Call after updating the wallet chain tip. Rescans from NU8 for recovery.
     pub async fn sync_threshold_account(
         &mut self,

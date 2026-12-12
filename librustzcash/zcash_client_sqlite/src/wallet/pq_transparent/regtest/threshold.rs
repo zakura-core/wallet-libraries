@@ -1,3 +1,7 @@
+//! The test drives all participants in one process. Each cosigner keeps its
+//! seed and accepted policy. The coordinator sees the public batches and
+//! signed PCZTs. Only the harness controls the miner and advances the chain.
+
 use super::*;
 use zakura_pq_keys::{PqKeyBatch, PqProfile, PqThresholdKeys, PqThresholdPolicy};
 use zcash_client_backend::pq_transparent::{
@@ -21,6 +25,8 @@ async fn exercise(
     n: usize,
     persistent: bool,
 ) {
+    // Regtest setup. Read the node's fee and find a mature coin for the
+    // independent payer who will fund the two threshold addresses.
     let start = node.height();
     let marginal = node.rpc("getstandardfee", json!([]))["standard_fee"]
         .as_u64()
@@ -67,6 +73,9 @@ async fn exercise(
             SecretVec::new(bytes)
         })
         .collect();
+
+    // Cosigners → coordinator. Each signer exports only its public keys
+    // for indices 0 and 1. The test stands in for authenticated exchange.
     let batches: Vec<_> = seeds
         .iter()
         .map(|seed| {
@@ -81,7 +90,13 @@ async fn exercise(
             .unwrap()
         })
         .collect();
+
+    // Coordinator. These public batches suffice to derive every address
+    // and build an unsigned payment without any cosigner seed.
     let keys = PqThresholdKeys::new(k, batches.clone()).unwrap();
+
+    // Cosigners. Each participant checks its own slot against its signer
+    // before accepting the same ordered batches and threshold.
     let policies: Vec<_> = seeds
         .iter()
         .enumerate()
@@ -90,6 +105,9 @@ async fn exercise(
             PqThresholdPolicy::accept(k, batches.clone(), i, &mut signer).unwrap()
         })
         .collect();
+
+    // Payer. Pay each address from a legacy coin. The second payment
+    // spends the first payment's legacy change. No threshold key signs yet.
     let mut funding = vec![];
     let mut coins = vec![];
     let mut source = coinbase;
@@ -139,6 +157,9 @@ async fn exercise(
         source = funding.last().unwrap();
         index = 0;
     }
+
+    // The SQLite path discovers the coins through ztreamer. The lower-level
+    // path below supplies the same coins and funding transactions directly.
     if persistent {
         return lifecycle(node, client, &seeds, &policies, &keys, legacy, &rule).await;
     }
@@ -146,6 +167,8 @@ async fn exercise(
     for round in 0..2 {
         let target = (node.height() + 1).into();
         let paid = amount(100_000);
+
+        // Coordinator. Select both receipts first, then spend only the change.
         let quote = payment::propose(
             &net,
             target,
@@ -159,6 +182,9 @@ async fn exercise(
             &rule,
         )
         .unwrap();
+
+        // Wire boundary. Every cosigner starts from the same unsigned bytes.
+        // Collect all n replies in reverse order, then only k for the next spend.
         let decode = |pczt: &Pczt| Pczt::parse(&pczt.serialize(), &net, target).unwrap();
         let mut combined = decode(&quote.pczt);
         let mut order: Vec<_> = (0..n).collect();
@@ -168,6 +194,8 @@ async fn exercise(
             order.truncate(k.into());
         }
         for (count, i) in order.into_iter().enumerate() {
+            // Cosigner. Check input values against the funding transactions,
+            // review the recipient and change, then sign this private copy.
             let mut copy = decode(&quote.pczt);
             assert_eq!(
                 sign_threshold_inputs(
@@ -181,16 +209,24 @@ async fn exercise(
                         assert_eq!(review.change(), &[false, true]);
                         true
                     },
+                    // Disposable fixture keys only. The SQLite test below
+                    // charges a durable budget before invoking the signer.
                     |_| true
                 )
                 .unwrap(),
                 coins.len()
             );
+
+            // Cosigner → coordinator. Only the serialized reply comes back.
+            // An incomplete set of signatures cannot produce a transaction.
             combined = combine(combined, [decode(&copy)]).unwrap();
             if count + 1 < usize::from(k) {
                 assert!(finalize_and_extract(decode(&combined), &funding).is_err());
             }
         }
+
+        // Coordinator. Verify the signatures and use exactly k per input,
+        // even when more cosigners replied.
         let tx = finalize_and_extract(combined, &funding).unwrap();
         let parts = tx.pq_parts().unwrap();
         assert_eq!(parts.inputs().len(), coins.len());
@@ -205,6 +241,9 @@ async fn exercise(
         let mut data = vec![];
         tx.write(&mut data).unwrap();
         node.mine(client, &tx, data, target).await;
+
+        // Regtest oracle. Compare the full mined bytes, including the
+        // authorization data that a transaction ID alone cannot establish.
         let block = node.block(target.into());
         let mined = block.vtx().iter().find(|t| t.txid() == tx.txid()).unwrap();
         let mut raw = vec![];
@@ -264,6 +303,9 @@ async fn lifecycle(
     let id = ThresholdAccountId(Uuid::new_v4());
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut db = open(&file);
+
+    // Coordinator database. Start with index 0 only. Appending index 1
+    // invalidates the cached history until a scan covers both addresses.
     let prefix = PqThresholdKeys::new(
         2,
         keys.batches()
@@ -289,8 +331,14 @@ async fn lifecycle(
     db.store_threshold_policy(id, AccountPolicy::Coordinator(keys))
         .unwrap();
     assert!(db.threshold_history(id).is_err());
+
+    // Application boundary. In a wallet the user confirms that these
+    // exact policy bytes have been saved before any address is issued.
     let backup = db.threshold_backup(id).unwrap();
     db.confirm_threshold_backup(id, &backup).unwrap();
+
+    // Cosigner databases. Signing history belongs to each signer. These
+    // keys have never signed, so their initial digest sets are empty.
     let signer_files: Vec<_> = seeds
         .iter()
         .map(|_| tempfile::NamedTempFile::new().unwrap())
@@ -312,6 +360,9 @@ async fn lifecycle(
         address: legacy,
     };
     let confirmations = std::num::NonZeroU32::MIN;
+
+    // A and C spend both receipts. B and C then spend the change.
+    // The coordinator never gets access to their signing databases.
     for (round, pair) in [[0usize, 2], [1, 2]].into_iter().enumerate() {
         let target = BlockHeight::from_u32(node.height() + 1);
         db.update_chain_tip(node.height().into()).unwrap();
@@ -320,6 +371,9 @@ async fn lifecycle(
         assert_eq!(h.receipts.len(), 2 + round);
         let paid = Zatoshis::const_from_u64(if round == 0 { 12_000_000 } else { 100_000 });
         let amount = PaymentAmount::Exact(paid);
+
+        // Coordinator. The wallet selects and locks the inputs. Cancelling
+        // releases them, while a second live proposal cannot reuse them.
         let (cancel, _) = db
             .propose_threshold_payment(id, &to, amount, confirmations, rule)
             .unwrap();
@@ -332,10 +386,16 @@ async fn lifecycle(
                 .is_err()
         );
         for (count, i) in pair.into_iter().enumerate() {
+            // Coordinator restart. Use the payment ID to reopen the request.
+            // Reload the partial signatures and funding evidence from SQLite.
             drop(db);
             db = open(&file);
             let request = db.threshold_payment(payment).unwrap();
             assert_eq!(request.signature_counts(), vec![count; 2 - round]);
+
+            // Coordinator → cosigner. Send the original unsigned PCZT and
+            // funding transactions. Each signer checks its own backed-up
+            // policy and can sign without seeing the other signer's reply.
             let mut pczt = Pczt::parse(&quote.pczt.serialize(), &net, target).unwrap();
             let mut signer = SeedPqSigner::new(&seeds[i], &net, target).unwrap();
             let mut signer_db = open(&signer_files[i]);
@@ -360,6 +420,9 @@ async fn lifecycle(
                     .unwrap(),
                 2 - round
             );
+
+            // Cosigner → coordinator. Import the signed bytes and persist
+            // the new per-input counts before the next restart.
             assert_eq!(
                 db.merge_threshold_payment(payment, &pczt.serialize())
                     .unwrap(),
@@ -369,12 +432,18 @@ async fn lifecycle(
                 assert!(db.finalize_threshold_payment(payment).is_err());
             }
         }
+
+        // Coordinator → indexer. Finalization saves the authorized bytes.
+        // Submission returns a transaction ID. Mining is checked separately.
         let signed = db.finalize_threshold_payment(payment).unwrap();
         assert!(!db.cancel_threshold_payment(payment).unwrap());
         assert_eq!(
             db.submit_threshold_payment(payment, client).await.unwrap(),
             signed.txid()
         );
+
+        // Regtest harness. Mine the submitted transaction and check
+        // inclusion independently of the wallet and indexer.
         node.rpc("generate", json!([1]));
         wait_for_index(client, target.into()).await;
         assert!(
@@ -390,6 +459,9 @@ async fn lifecycle(
             quote.fee
         );
     }
+
+    // Fresh coordinator. The public backup and chain history must
+    // recover the balance and three spent coins without any seed.
     let restore_file = tempfile::NamedTempFile::new().unwrap();
     let mut restored = open(&restore_file);
     let imported = restored.decode_threshold_backup(&backup).unwrap();
@@ -406,6 +478,10 @@ async fn lifecycle(
             .count(),
         3
     );
+
+    // Reorg. Only the harness invalidates a block. The wallet must
+    // discard stale history, rescan the shorter chain, then recover the
+    // original balance when the node accepts that block again.
     let height = node.height();
     let hash = node.rpc("getblockhash", json!([height]));
     node.rpc("invalidateblock", json!([hash]));
