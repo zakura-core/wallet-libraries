@@ -6,6 +6,10 @@ payment the user has reviewed on its screen. Vizor will support Ledger and Keyst
 Keystone goes first, starting in its firmware simulator, because its Regtest branch
 already signs. Ledger follows.
 
+For ZIP 48 multisig, see the [detached signing example](pq-transparent-multisig.md#detached-device-or-service).
+It shows how the host retains the approved transaction and checks the device's
+replies. The Regtest example uses a software signer to model the device.
+
 ## Where things stand
 
 - **The wallet side is built for any signer.** The key pool asks for public keys in

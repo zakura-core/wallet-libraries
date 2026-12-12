@@ -79,6 +79,9 @@ requirements to compatible published versions, and regenerate the workspace.
 
 ## Wallet integration
 
+See [PQ transparent multisig with ZIP 48](docs/pq-transparent-multisig.md)
+for a 2-of-3 payment diagram, Rust API walkthrough and runnable Regtest example.
+
 See [Transparent PIR wallet integration](docs/transparent-pir-wallet-integration.md)
 for the wallet architecture, API boundaries, data model, discovery, transaction
 cases, and public/private query behavior.
