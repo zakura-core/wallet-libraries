@@ -1,3 +1,7 @@
+//! The test drives all participants in one process. Each cosigner keeps its
+//! seed and accepted policy. The coordinator sees the public batches and
+//! signed PCZTs. Only the harness controls the miner and advances the chain.
+
 use super::*;
 use zakura_pq_keys::{PqKeyBatch, PqProfile, PqThresholdKeys, PqThresholdPolicy};
 use zcash_client_backend::pq_transparent::{
@@ -15,6 +19,8 @@ async fn mines_threshold_payments_and_respends_change() {
 }
 
 async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k: u8, n: usize) {
+    // Regtest setup. Read the node's fee and find a mature coin for the
+    // independent payer who will fund the two threshold addresses.
     let start = node.height();
     let marginal = node.rpc("getstandardfee", json!([]))["standard_fee"]
         .as_u64()
@@ -61,6 +67,9 @@ async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k:
             SecretVec::new(bytes)
         })
         .collect();
+
+    // Cosigners → coordinator. Each signer exports only its public keys
+    // for indices 0 and 1. The test stands in for authenticated exchange.
     let batches: Vec<_> = seeds
         .iter()
         .map(|seed| {
@@ -75,7 +84,13 @@ async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k:
             .unwrap()
         })
         .collect();
+
+    // Coordinator. These public batches suffice to derive every address
+    // and build an unsigned payment without any cosigner seed.
     let keys = PqThresholdKeys::new(k, batches.clone()).unwrap();
+
+    // Cosigners. Each participant checks its own slot against its signer
+    // before accepting the same ordered batches and threshold.
     let policies: Vec<_> = seeds
         .iter()
         .enumerate()
@@ -84,6 +99,9 @@ async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k:
             PqThresholdPolicy::accept(k, batches.clone(), i, &mut signer).unwrap()
         })
         .collect();
+
+    // Payer. Pay each address from a legacy coin. The second payment
+    // spends the first payment's legacy change. No threshold key signs yet.
     let mut funding = vec![];
     let mut coins = vec![];
     let mut source = coinbase;
@@ -137,6 +155,8 @@ async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k:
     for round in 0..2 {
         let target = (node.height() + 1).into();
         let paid = amount(100_000);
+
+        // Coordinator. Select both receipts first, then spend only the change.
         let quote = payment::propose(
             &net,
             target,
@@ -150,6 +170,9 @@ async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k:
             &rule,
         )
         .unwrap();
+
+        // Wire boundary. Every cosigner starts from the same unsigned bytes.
+        // Collect all n replies in reverse order, then only k for the next spend.
         let decode = |pczt: &Pczt| Pczt::parse(&pczt.serialize(), &net, target).unwrap();
         let mut combined = decode(&quote.pczt);
         let mut order: Vec<_> = (0..n).collect();
@@ -159,6 +182,8 @@ async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k:
             order.truncate(k.into());
         }
         for (count, i) in order.into_iter().enumerate() {
+            // Cosigner. Check input values against the funding transactions,
+            // review the recipient and change, then sign this private copy.
             let mut copy = decode(&quote.pczt);
             assert_eq!(
                 sign_threshold_inputs(
@@ -176,11 +201,17 @@ async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k:
                 .unwrap(),
                 coins.len()
             );
+
+            // Cosigner → coordinator. Only the serialized reply comes back.
+            // An incomplete set of signatures cannot produce a transaction.
             combined = combine(combined, [decode(&copy)]).unwrap();
             if count + 1 < usize::from(k) {
                 assert!(finalize_and_extract(decode(&combined), &funding).is_err());
             }
         }
+
+        // Coordinator. Verify the signatures and use exactly k per input,
+        // even when more cosigners replied.
         let tx = finalize_and_extract(combined, &funding).unwrap();
         let parts = tx.pq_parts().unwrap();
         assert_eq!(parts.inputs().len(), coins.len());
@@ -195,6 +226,9 @@ async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k:
         let mut data = vec![];
         tx.write(&mut data).unwrap();
         node.mine(client, &tx, data, target).await;
+
+        // Regtest oracle. Compare the full mined bytes, including the
+        // authorization data that a transaction ID alone cannot establish.
         let block = node.block(target.into());
         let mined = block.vtx().iter().find(|t| t.txid() == tx.txid()).unwrap();
         let mut raw = vec![];
