@@ -175,7 +175,7 @@ pub enum Error {
     InvalidOrchard,
     /// The Ironwood bundle is malformed, or a role could not act on it.
     InvalidIronwood,
-    /// A PQ output's `user_address` could not be parsed or does not match `(scheme, commitment)`.
+    /// An output's `user_address` could not be matched to its receiver on this network.
     InvalidUserAddress,
     /// A non-empty shielded bundle is missing its anchor when proving or extracting.
     MissingAnchor,
@@ -564,6 +564,18 @@ impl Pczt {
         self.sapling.is_some() || self.orchard.is_some()
     }
 
+    /// Whether there are shielded spends, outputs or actions, even at zero net value.
+    /// Empty bundles reserved by a constructor do not count.
+    pub fn has_shielded_activity(&self) -> bool {
+        self.sapling
+            .as_ref()
+            .is_some_and(|b| !b.spends.is_empty() || !b.outputs.is_empty())
+            || [&self.orchard, &self.ironwood]
+                .into_iter()
+                .flatten()
+                .any(|b| !b.actions.is_empty())
+    }
+
     /// The legacy transparent inputs and outputs, in transaction order.
     pub fn transparent(&self) -> &legacy::Bundle {
         &self.legacy
@@ -901,6 +913,24 @@ impl Pczt {
                 || actions(&a.orchard) < actions(&b.orchard)
                 || actions(&a.ironwood) < actions(&b.ironwood)
         };
+        // A bundle proof covers its complete action list. Keep a proof
+        // supplied by the longer copy, but never extend a proven prefix.
+        for (a, b) in [
+            (&self.orchard, &other.orchard),
+            (&self.ironwood, &other.ironwood),
+        ] {
+            let shorter = match actions(a).cmp(&actions(b)) {
+                core::cmp::Ordering::Less => a,
+                core::cmp::Ordering::Greater => b,
+                core::cmp::Ordering::Equal => continue,
+            };
+            if shorter
+                .as_ref()
+                .is_some_and(|bundle| bundle.zkproof.is_some())
+            {
+                return Err(Error::EffectsMismatch);
+            }
+        }
         if !self.permits_extension(&other, gains_shielded(&self, &other))
             || !other.permits_extension(&self, gains_shielded(&other, &self))
             || self
@@ -971,23 +1001,35 @@ impl Pczt {
             for (a, b) in left.outputs.iter_mut().zip(&mut right.outputs) {
                 share_value(&mut a.value, &mut b.value)?;
             }
-            // Neither copy has the combined balance. Check each declaration
-            // against its disclosed values before completing the longer spend
-            // list. The ordinary merger still checks all overlapping entries.
+            // Shared entries cancel when comparing the two totals. Check
+            // every disclosed sum, but never infer a redacted note value.
             let (spends, outputs) = if left.spends.len() > right.spends.len() {
                 (&mut left, &right)
             } else {
                 (&mut right, &left)
             };
             for bundle in [&*spends, outputs] {
-                if disclosed_sapling_balance(bundle) != Some(bundle.value_sum) {
+                if disclosed_sapling_balance(&bundle.spends, &bundle.outputs)?
+                    .is_some_and(|sum| sum != bundle.value_sum)
+                {
                     return Err(Error::InvalidAmounts);
                 }
             }
-            spends
-                .outputs
-                .extend_from_slice(&outputs.outputs[spends.outputs.len()..]);
-            spends.value_sum = disclosed_sapling_balance(spends).ok_or(Error::InvalidAmounts)?;
+            let added_spends =
+                disclosed_sapling_balance(&spends.spends[outputs.spends.len()..], &[])?
+                    .ok_or(Error::InvalidAmounts)?;
+            let added_outputs = &outputs.outputs[spends.outputs.len()..];
+            let output_delta =
+                disclosed_sapling_balance(&[], added_outputs)?.ok_or(Error::InvalidAmounts)?;
+            let total = spends
+                .value_sum
+                .checked_add(output_delta)
+                .ok_or(Error::InvalidAmounts)?;
+            if outputs.value_sum.checked_add(added_spends) != Some(total) {
+                return Err(Error::InvalidAmounts);
+            }
+            spends.outputs.extend_from_slice(added_outputs);
+            spends.value_sum = total;
         }
         let sapling = left
             .merge(right, &self_common_global, &other_common_global)
@@ -1037,11 +1079,27 @@ fn check_activation<P: Parameters>(params: &P, target: BlockHeight) -> Result<()
     }
 }
 
-fn disclosed_sapling_balance(bundle: &sapling_wire::Bundle) -> Option<i128> {
-    let spends = bundle.spends.iter().try_fold(0i128, |sum, s| {
-        sum.checked_add(i128::from(Zatoshis::from_u64(s.value?).ok()?.into_u64()))
-    })?;
-    bundle.outputs.iter().try_fold(spends, |sum, o| {
-        sum.checked_sub(i128::from(Zatoshis::from_u64(o.value?).ok()?.into_u64()))
-    })
+fn disclosed_sapling_balance(
+    spends: &[sapling_wire::Spend],
+    outputs: &[sapling_wire::Output],
+) -> Result<Option<i128>, Error> {
+    let mut total = Some(0i128);
+    for (value, sign) in spends
+        .iter()
+        .map(|s| (s.value, 1i128))
+        .chain(outputs.iter().map(|o| (o.value, -1i128)))
+    {
+        if let Some(value) = value {
+            let amount = Zatoshis::from_u64(value).map_err(|_| Error::InvalidAmounts)?;
+            if let Some(sum) = total {
+                total = Some(
+                    sum.checked_add(sign * i128::from(amount.into_u64()))
+                        .ok_or(Error::InvalidAmounts)?,
+                );
+            }
+        } else {
+            total = None;
+        }
+    }
+    Ok(total)
 }

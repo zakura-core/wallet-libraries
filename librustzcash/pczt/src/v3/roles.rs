@@ -10,8 +10,8 @@ use alloc::{collections::BTreeMap, vec::Vec};
 use orchard::primitives::redpallas;
 use transparent::{address::Script, bundle, pczt::ExternalSignerError};
 use zcash_address::{
-    ConversionError, TryFromAddress, ZcashAddress,
-    unified::{self, Container as _},
+    ConversionError, ToAddress, TryFromAddress, ZcashAddress,
+    unified::{self, Receiver},
 };
 use zcash_primitives::transaction::{
     Authorization, Transaction, TransactionData,
@@ -66,22 +66,40 @@ impl MapAuth<Unbound, bundle::Authorized> for Bind {
     }
 }
 
-struct UnifiedPqAddress {
-    network: NetworkType,
-    address: unified::Address,
-}
+struct UnifiedAddress(unified::Address);
 
-impl TryFromAddress for UnifiedPqAddress {
+impl TryFromAddress for UnifiedAddress {
     type Error = ();
 
     fn try_from_unified(
-        net: NetworkType,
+        _: NetworkType,
         data: unified::Address,
     ) -> Result<Self, ConversionError<Self::Error>> {
-        Ok(Self {
-            network: net,
-            address: data,
-        })
+        Ok(Self(data))
+    }
+}
+
+/// Compare direct encodings on the selected network, or find the receiver
+/// in a Unified Address. Transparent testnet and regtest share a prefix.
+fn check_receiver(network: NetworkType, encoded: &str, receiver: Receiver) -> Result<(), Error> {
+    let parsed = ZcashAddress::try_from_encoded(encoded).map_err(|_| Error::InvalidUserAddress)?;
+    let direct = match &receiver {
+        Receiver::P2pkh(hash) => {
+            parsed == ZcashAddress::from_transparent_p2pkh(network, *hash)
+                || parsed == ZcashAddress::from_tex(network, *hash)
+        }
+        Receiver::P2sh(hash) => parsed == ZcashAddress::from_transparent_p2sh(network, *hash),
+        Receiver::Sapling(addr) => parsed == ZcashAddress::from_sapling(network, *addr),
+        _ => false,
+    };
+    if direct
+        || parsed
+            .convert_if_network::<UnifiedAddress>(network)
+            .is_ok_and(|ua| ua.0.contains_receiver(&receiver))
+    {
+        Ok(())
+    } else {
+        Err(Error::InvalidUserAddress)
     }
 }
 
@@ -134,33 +152,70 @@ impl Pczt {
         .map_err(|_| Error::EffectsMismatch)
     }
 
-    /// Verifies that every PQ output carrying `user_address` decodes on this network to a
-    /// Unified Address containing a PQ receiver whose `(scheme, commitment)` match the
-    /// output (ZIP 374 Signer requirement).
-    fn check_pq_output_user_addresses(&self) -> Result<(), Error> {
-        for output in self.pq.outputs() {
-            let Some(encoded) = output.user_address() else {
-                continue;
-            };
-            let parsed = ZcashAddress::try_from_encoded(encoded)
-                .map_err(|_| Error::InvalidUserAddress)?
-                .convert::<UnifiedPqAddress>()
-                .map_err(|_| Error::InvalidUserAddress)?;
-            if parsed.network != self.network {
-                return Err(Error::InvalidUserAddress);
+    /// ZIP 374 requires every signer to check the entire request, including
+    /// outputs and dummy spends in pools the signer does not authorize.
+    fn check_signing_request(&self) -> Result<(), Error> {
+        use transparent::address::TransparentAddress;
+        let orchard_bundles = [&self.orchard, &self.ironwood].into_iter().flatten();
+        if self
+            .sapling
+            .as_ref()
+            .is_some_and(|b| b.spends.iter().any(|s| s.dummy_ask.is_some()))
+            || orchard_bundles
+                .clone()
+                .any(|b| b.actions.iter().any(|a| a.spend.dummy_sk.is_some()))
+        {
+            return Err(Error::Unfinalized);
+        }
+        self.check_value_balance()?;
+        for output in self.legacy.outputs() {
+            if let Some(address) = output.user_address() {
+                let script = output.script_pubkey();
+                let to = TransparentAddress::from_script_pubkey(script)
+                    .filter(|to| &to.script() == script)
+                    .ok_or(Error::InvalidUserAddress)?;
+                let receiver = match to {
+                    TransparentAddress::PublicKeyHash(hash) => Receiver::P2pkh(hash),
+                    TransparentAddress::ScriptHash(hash) => Receiver::P2sh(hash),
+                };
+                check_receiver(self.network, address, receiver)?;
             }
-            let expected_scheme = output.txout().scheme();
-            let expected_commitment = output.txout().commitment();
-            let matches_pq = parsed.address.items().into_iter().any(|receiver| {
-                matches!(
-                    receiver,
-                    unified::Receiver::PqTransparent(pq)
-                        if pq.scheme().byte() == expected_scheme
-                            && pq.commitment() == expected_commitment
-                )
-            });
-            if !matches_pq {
-                return Err(Error::InvalidUserAddress);
+        }
+        for output in self.pq.outputs() {
+            if let Some(address) = output.user_address() {
+                let coin = output.txout();
+                check_receiver(
+                    self.network,
+                    address,
+                    Receiver::PqTransparent(unified::PqReceiver::new(
+                        unified::PqScheme::from_byte(coin.scheme()),
+                        *coin.commitment(),
+                    )),
+                )?;
+            }
+        }
+        if let Some(bundle) = &self.sapling {
+            for output in &bundle.outputs {
+                if let Some(address) = &output.user_address {
+                    check_receiver(
+                        self.network,
+                        address,
+                        Receiver::Sapling(output.recipient.ok_or(Error::InvalidUserAddress)?),
+                    )?;
+                }
+            }
+        }
+        for bundle in orchard_bundles {
+            for action in &bundle.actions {
+                if let Some(address) = &action.output.user_address {
+                    check_receiver(
+                        self.network,
+                        address,
+                        Receiver::Orchard(
+                            action.output.recipient.ok_or(Error::InvalidUserAddress)?,
+                        ),
+                    )?;
+                }
             }
         }
         Ok(())
@@ -475,8 +530,7 @@ impl Pczt {
     /// The digest that the spend authorization signature of the Sapling spend at `index`
     /// signs. Returns [`Error::InvalidIndex`] if there is no Sapling spend at `index`.
     pub fn sapling_sighash(&self, index: usize) -> Result<[u8; 32], Error> {
-        self.check_value_balance()?;
-        self.check_pq_output_user_addresses()?;
+        self.check_signing_request()?;
         self.shielded_digests(ShieldedBundleType::Sapling)?
             .and_then(|digests| digests.spend_auth().get(index).copied())
             .ok_or(Error::InvalidIndex)
@@ -489,8 +543,7 @@ impl Pczt {
         &mut self,
         ask: &sapling::keys::SpendAuthorizingKey,
     ) -> Result<usize, Error> {
-        self.check_value_balance()?;
-        self.check_pq_output_user_addresses()?;
+        self.check_signing_request()?;
         let Some(digests) = self.shielded_digests(ShieldedBundleType::Sapling)? else {
             return Ok(0);
         };
@@ -520,8 +573,7 @@ impl Pczt {
     /// The digest that the spend authorization signature of the Orchard action at `index`
     /// signs. Returns [`Error::InvalidIndex`] if there is no Orchard action at `index`.
     pub fn orchard_sighash(&self, index: usize) -> Result<[u8; 32], Error> {
-        self.check_value_balance()?;
-        self.check_pq_output_user_addresses()?;
+        self.check_signing_request()?;
         self.shielded_digests(ShieldedBundleType::Orchard)?
             .and_then(|digests| digests.spend_auth().get(index).copied())
             .ok_or(Error::InvalidIndex)
@@ -531,8 +583,7 @@ impl Pczt {
     /// if any signature was added.
     #[cfg(feature = "v3")]
     pub fn sign_orchard(&mut self, ask: &SpendAuthorizingKey) -> Result<usize, Error> {
-        self.check_value_balance()?;
-        self.check_pq_output_user_addresses()?;
+        self.check_signing_request()?;
         let Some(digests) = self.shielded_digests(ShieldedBundleType::Orchard)? else {
             return Ok(0);
         };
@@ -565,8 +616,7 @@ impl Pczt {
         index: usize,
         signature: [u8; 64],
     ) -> Result<(), Error> {
-        self.check_value_balance()?;
-        self.check_pq_output_user_addresses()?;
+        self.check_signing_request()?;
         let digest = self.orchard_sighash(index)?;
         self.update_orchard(
             AnchorRequirement::for_pre_authorization(V7_TX_VERSION),
@@ -586,8 +636,7 @@ impl Pczt {
     /// Returns [`Error::InvalidIndex`] if the request has no Ironwood action at `index`,
     /// including when it has no Ironwood bundle.
     pub fn ironwood_sighash(&self, index: usize) -> Result<[u8; 32], Error> {
-        self.check_value_balance()?;
-        self.check_pq_output_user_addresses()?;
+        self.check_signing_request()?;
         self.ironwood_digests()?
             .and_then(|digests| digests.spend_auth().get(index).copied())
             .ok_or(Error::InvalidIndex)
@@ -598,8 +647,7 @@ impl Pczt {
     /// another signer.
     #[cfg(feature = "v3")]
     pub fn sign_ironwood(&mut self, ask: &SpendAuthorizingKey) -> Result<usize, Error> {
-        self.check_value_balance()?;
-        self.check_pq_output_user_addresses()?;
+        self.check_signing_request()?;
         let Some(digests) = self.ironwood_digests()? else {
             return Ok(0);
         };
@@ -635,8 +683,7 @@ impl Pczt {
         index: usize,
         signature: [u8; 64],
     ) -> Result<(), Error> {
-        self.check_value_balance()?;
-        self.check_pq_output_user_addresses()?;
+        self.check_signing_request()?;
         let digest = self.ironwood_sighash(index)?;
         self.update_ironwood(
             AnchorRequirement::for_pre_authorization(V7_TX_VERSION),
@@ -714,8 +761,7 @@ impl Pczt {
         &mut self,
         inputs: impl IntoIterator<Item = (usize, &'a secp256k1::SecretKey)>,
     ) -> Result<(), Error> {
-        self.check_value_balance()?;
-        self.check_pq_output_user_addresses()?;
+        self.check_signing_request()?;
         let tx = self.effects()?;
         let hashes =
             V7SignatureHashes::new(&tx, &self.pq.coins()).map_err(|_| Error::EffectsMismatch)?;
@@ -762,8 +808,7 @@ impl Pczt {
         mut sign: impl FnMut(usize, [u8; 32]) -> Result<Vec<u8>, E>,
     ) -> Result<(), LegacySigningError<E>> {
         let proposal = LegacySigningError::Proposal;
-        self.check_value_balance().map_err(proposal)?;
-        self.check_pq_output_user_addresses().map_err(proposal)?;
+        self.check_signing_request().map_err(proposal)?;
         let effects = self.effects().map_err(proposal)?;
         let hashes = V7SignatureHashes::new(&effects, &self.pq.coins())
             .map_err(|_| proposal(Error::EffectsMismatch))?;
@@ -803,9 +848,7 @@ impl Pczt {
         &mut self,
         sign: impl FnMut(&PqSigningRequest) -> Result<Option<Vec<u8>>, E>,
     ) -> Result<(), BonsaiSigningError<E>> {
-        self.check_value_balance()
-            .map_err(BonsaiSigningError::Proposal)?;
-        self.check_pq_output_user_addresses()
+        self.check_signing_request()
             .map_err(BonsaiSigningError::Proposal)?;
         let effects = self.effects().map_err(BonsaiSigningError::Proposal)?;
         let before: usize = self
@@ -852,9 +895,7 @@ impl Pczt {
         review: impl FnOnce(&section::PreparedSigner<'_>) -> bool,
         sign: impl FnMut(&PqSigningRequest, &section::KeyOrigin) -> Result<Option<Vec<u8>>, E>,
     ) -> Result<bool, BonsaiSigningError<E>> {
-        self.check_value_balance()
-            .map_err(BonsaiSigningError::Proposal)?;
-        self.check_pq_output_user_addresses()
+        self.check_signing_request()
             .map_err(BonsaiSigningError::Proposal)?;
         let coin_type = self.global.coin_type;
         // ZIP 333 initial restriction: refuse to derive a key with scope != 0.

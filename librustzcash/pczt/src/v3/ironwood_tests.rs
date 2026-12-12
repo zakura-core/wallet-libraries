@@ -266,6 +266,8 @@ fn adding_actions_to_an_empty_slot_requires_permission_in_both_encodings() {
         let (_, parts) = payment_with_ironwood_amount(MIXED, amount);
         let full = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
         let parse = || Pczt::parse(&full, &network(), 12.into()).unwrap();
+        // The equal-value spend and payment still require shielded review.
+        assert!(parse().has_shielded_activity());
         for explicit in [false, true] {
             let shorter = |modifiable| {
                 let mut pczt = parse();
@@ -277,6 +279,7 @@ fn adding_actions_to_an_empty_slot_requires_permission_in_both_encodings() {
                 };
                 pczt
             };
+            assert!(!shorter(false).has_shielded_activity());
             assert!(shorter(false).combine(parse()).is_err());
             assert!(parse().combine(shorter(false)).is_err());
             assert_eq!(shorter(true).combine(parse()).unwrap().serialize(), full);
@@ -942,6 +945,20 @@ fn wrong_pool_bundle_version_is_refused_and_sapling_orchard_v7_round_trip() {
     let pczt = Pczt::from_parts(parts(make(out_val), &rule), height).unwrap();
     let bytes = pczt.serialize();
     let wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
+    check_proof_extensions(&bytes, height, false);
+    let mut pending = Pczt::parse(&bytes, &network(), height).unwrap();
+    pending.sapling.as_mut().unwrap().spends[0].dummy_ask = Some([1; 32]);
+    assert!(matches!(
+        pending.orchard_sighash(0),
+        Err(Error::Unfinalized)
+    ));
+    pending.sapling.as_mut().unwrap().spends[0].dummy_ask = None;
+    pending.orchard.as_mut().unwrap().actions[0].spend.dummy_sk = Some([1; 32]);
+    assert!(matches!(
+        pending.sapling_sighash(0),
+        Err(Error::Unfinalized)
+    ));
+
     // The combined withdrawal is unchanged when one pool funds the other.
     // Neither legacy pool can receive a net deposit at NU8.
     let total = pczt.sapling.as_ref().unwrap().value_sum
@@ -967,6 +984,18 @@ fn wrong_pool_bundle_version_is_refused_and_sapling_orchard_v7_round_trip() {
     pczt.finalize_io().unwrap();
     let finalized_bytes = pczt.serialize();
 
+    let mut checked = Pczt::parse(&finalized_bytes, &network(), height).unwrap();
+    let output = &mut checked.orchard.as_mut().unwrap().actions[0].output;
+    output.user_address = Some(orchard_address(output.recipient.unwrap()));
+    checked.sapling_sighash(0).unwrap();
+    checked.orchard.as_mut().unwrap().actions[0]
+        .output
+        .user_address = Some(orchard_address([0; 43]));
+    assert!(matches!(
+        checked.sapling_sighash(0),
+        Err(Error::InvalidUserAddress)
+    ));
+
     // Combining an unfinalized Sapling copy (`bsk: None`) with an IO-finalized copy
     // (`bsk: Some`) must preserve `bsk` in both argument orders.
     let combined_ab = Pczt::parse(&bytes, &network(), height)
@@ -983,8 +1012,13 @@ fn wrong_pool_bundle_version_is_refused_and_sapling_orchard_v7_round_trip() {
         combined_ba.sapling.as_ref().unwrap().bsk
     );
 
+    // The Combiner retains optional dummy keys from the unfinished copy.
+    // Signers must refuse either merge order. Continue with the finalized copy.
+    for merged in [combined_ab, combined_ba] {
+        assert!(matches!(merged.sapling_sighash(0), Err(Error::Unfinalized)));
+    }
+
     // Attach Sapling proof generation key and prove both Sapling (mock) and Orchard.
-    pczt = combined_ab;
     {
         let sap = pczt.sapling.as_mut().unwrap();
         let pgk = sapling_esk.expsk.proof_generation_key();
@@ -1134,6 +1168,20 @@ fn parallel_sapling_spends_and_outputs_require_consistent_disclosed_values() {
     let bytes = Pczt::from_parts(parts(make(amount), &rule), height)
         .unwrap()
         .serialize();
+    use zcash_address::{ToAddress, ZcashAddress};
+    let mut checked = Pczt::parse(&bytes, &network(), height).unwrap();
+    checked.finalize_io().unwrap();
+    let output = &mut checked.sapling.as_mut().unwrap().outputs[0];
+    output.user_address = Some(
+        ZcashAddress::from_sapling(network().network_type(), output.recipient.unwrap()).encode(),
+    );
+    checked.sapling_sighash(0).unwrap();
+    checked.sapling.as_mut().unwrap().outputs[0].recipient = None;
+    assert!(matches!(
+        checked.sapling_sighash(0),
+        Err(Error::InvalidUserAddress)
+    ));
+
     let half = |extra_spend| {
         let mut copy = Pczt::parse(&bytes, &network(), height).unwrap();
         copy.global.tx_modifiable = FLAG_SHIELDED_MODIFIABLE;
@@ -1167,6 +1215,19 @@ fn parallel_sapling_spends_and_outputs_require_consistent_disclosed_values() {
         let mut b = half(!first);
         a.sapling.as_mut().unwrap().spends[0].value = None;
         b.sapling.as_mut().unwrap().spends[0].value = None;
+        // Both copies may hide a shared note. Each net balance and the
+        // other constructor's additions still imply the same combined sum.
+        let merged = a.combine(b).unwrap();
+        let sap = merged.sapling.as_ref().unwrap();
+        assert_eq!(sap.value_sum, 900_000);
+        assert_eq!(sap.spends[0].value, None);
+        merged.check_value_balance().unwrap();
+
+        let mut a = half(first);
+        let mut b = half(!first);
+        a.sapling.as_mut().unwrap().outputs[0].value = None;
+        b.sapling.as_mut().unwrap().outputs[0].value = None;
+        a.sapling.as_mut().unwrap().value_sum += 1;
         assert!(matches!(a.combine(b), Err(Error::InvalidAmounts)));
 
         let mut missing = half(first);
@@ -1200,5 +1261,85 @@ fn parallel_sapling_spends_and_outputs_require_consistent_disclosed_values() {
         let mut finalized = half(first);
         finalized.sapling.as_mut().unwrap().bsk = Some([0; 32]);
         assert!(finalized.combine(half(!first)).is_err());
+    }
+}
+
+fn orchard_address(recipient: [u8; 43]) -> alloc::string::String {
+    use zcash_address::unified::{self, Encoding};
+    unified::Address::try_from_items(
+        unified::Revision::R2,
+        vec![unified::Uitem::Data(unified::Receiver::Orchard(recipient))],
+    )
+    .unwrap()
+    .encode(&network().network_type())
+}
+
+#[test]
+fn pq_signer_checks_ironwood_before_calling_the_device() {
+    let (_, parts) = payment(MIXED);
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    check_proof_extensions(&request.serialize(), 12.into(), true);
+    assert!(matches!(
+        request.sign_bonsai::<()>(|_| panic!("device called before IO finalization")),
+        Err(BonsaiSigningError::Proposal(Error::Unfinalized))
+    ));
+    request.finalize_io().unwrap();
+    let output = &mut request.ironwood.as_mut().unwrap().actions[0].output;
+    let good = orchard_address(output.recipient.unwrap());
+    output.user_address = Some(orchard_address([0; 43]));
+    assert!(matches!(
+        request.sign_bonsai::<()>(|_| panic!("device called before address validation")),
+        Err(BonsaiSigningError::Proposal(Error::InvalidUserAddress))
+    ));
+    request.ironwood.as_mut().unwrap().actions[0]
+        .output
+        .user_address = Some(good);
+    sign_pq(&mut request);
+}
+
+fn check_proof_extensions(bytes: &[u8], height: BlockHeight, ironwood: bool) {
+    let copy = |short: bool, proven: bool| {
+        let mut pczt = Pczt::parse(bytes, &network(), height).unwrap();
+        pczt.global.tx_modifiable = FLAG_SHIELDED_MODIFIABLE;
+        let bundle = if ironwood {
+            pczt.ironwood.as_mut()
+        } else {
+            pczt.orchard.as_mut()
+        }
+        .unwrap();
+        if short {
+            assert!(bundle.actions.len() > 1);
+            bundle.actions.pop();
+        }
+        // The combiner checks which action list owns the proof. Verification
+        // of the proof bytes happens separately during extraction.
+        if proven {
+            bundle.zkproof = Some(vec![
+                0;
+                orchard::Proof::expected_proof_size(
+                    bundle.actions.len()
+                )
+            ]);
+        }
+        pczt
+    };
+    for reverse in [false, true] {
+        let combine = |a: Pczt, b: Pczt| if reverse { b.combine(a) } else { a.combine(b) };
+        assert!(matches!(
+            combine(copy(true, true), copy(false, false)),
+            Err(Error::EffectsMismatch)
+        ));
+        let full = copy(false, true);
+        let expected = full.serialize();
+        assert_eq!(
+            combine(copy(true, false), full).unwrap().serialize(),
+            expected
+        );
+        assert_eq!(
+            combine(copy(false, false), copy(false, true))
+                .unwrap()
+                .serialize(),
+            expected
+        );
     }
 }
