@@ -190,9 +190,7 @@ fn assert_reservation_conflict(result: Result<uuid::Uuid, SqliteClientError>) {
     );
 }
 
-#[tokio::test]
-#[ignore = "requires a disposable activated Zakura Regtest and its ztreamer"]
-async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
+async fn connect() -> (Node, CompactTxStreamerClient<Channel>, u32) {
     let node = Node(port("PQ_TRANSPARENT_REGTEST_RPC_PORT"));
     assert_eq!(node.rpc("getblockhash", json!([0])), GENESIS);
     let info = node.rpc("getblockchaininfo", json!([]));
@@ -226,6 +224,15 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         zcash_protocol::consensus::NetworkUpgrade::Nu8,
         (start + 1).into(),
     ));
+    (node, client, start)
+}
+
+mod threshold;
+
+#[tokio::test]
+#[ignore = "requires a disposable activated Zakura Regtest and its ztreamer"]
+async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
+    let (node, mut client, start) = connect().await;
     // Derive a different disposable account fixture on each repeat against this chain.
     let mut seed = vec![42; 32];
     seed[..4].copy_from_slice(&start.to_le_bytes());
