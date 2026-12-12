@@ -659,6 +659,12 @@ impl Pczt {
             .transpose()
     }
 
+    /// Returns a parsed copy of the Ironwood bundle, including padding, for hardware
+    /// review. Use [`Self::ironwood_outputs`] to verify the payment commitments.
+    pub fn ironwood_bundle(&self) -> Result<Option<orchard::pczt::Bundle>, Error> {
+        self.ironwood_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))
+    }
+
     /// The Ironwood outputs that carry value, in action order, for a signer to review
     /// before it signs. Each recipient and value is checked against the output's note
     /// commitment and its action's value commitment, so a request cannot show one payment
