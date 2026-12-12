@@ -66,7 +66,7 @@ use std::{
     convert::AsRef,
     fmt,
     num::NonZeroU32,
-    ops::Range,
+    ops::{Deref, DerefMut, Range},
     path::Path,
 };
 use subtle::ConditionallySelectable;
@@ -210,6 +210,120 @@ pub(crate) const PRUNING_DEPTH: u32 = 100;
 /// The number of blocks to verify ahead when the chain tip is updated.
 pub(crate) const VERIFY_LOOKAHEAD: u32 = 10;
 
+/// Default minimum SQLite page cache, in KiB, that [`WalletWrite::put_blocks`] ensures on the
+/// connection it writes a bulk block batch through.
+pub const DEFAULT_BLOCK_WRITE_PAGE_CACHE_KIB: u32 =
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        8 * 1024
+    } else {
+        32 * 1024
+    };
+
+/// The smallest [`WalletWrite::put_blocks`] batch treated as bulk block writing.
+pub(crate) const BLOCK_WRITE_PAGE_CACHE_MIN_BLOCKS: usize = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockWritePageCache {
+    target_kib: u32,
+}
+
+impl Default for BlockWritePageCache {
+    fn default() -> Self {
+        Self {
+            target_kib: DEFAULT_BLOCK_WRITE_PAGE_CACHE_KIB,
+        }
+    }
+}
+
+fn maybe_enlarge_page_cache(conn: &rusqlite::Connection, target_kib: u32) -> Option<i64> {
+    if target_kib == 0 {
+        return None;
+    }
+    let configured = conn
+        .query_row("PRAGMA cache_size", [], |row| row.get::<_, i64>(0))
+        .ok()?;
+    let already_large_enough = if configured < 0 {
+        configured.saturating_neg() >= i64::from(target_kib)
+    } else {
+        let page_size = conn
+            .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
+            .ok()?;
+        if page_size <= 0 {
+            return None;
+        }
+        configured.saturating_mul(page_size) >= i64::from(target_kib).saturating_mul(1024)
+    };
+    if already_large_enough {
+        return None;
+    }
+    match conn.pragma_update(None, "cache_size", -i64::from(target_kib)) {
+        Ok(()) => Some(configured),
+        Err(err) => {
+            tracing::warn!(
+                ?err,
+                "Failed to enlarge the wallet DB page cache for bulk block writes"
+            );
+            None
+        }
+    }
+}
+
+fn restore_page_cache(conn: &rusqlite::Connection, configured: i64) {
+    if let Err(err) = conn.pragma_update(None, "cache_size", configured) {
+        tracing::warn!(
+            ?err,
+            "Failed to restore the wallet DB page cache after bulk block writes"
+        );
+    }
+}
+
+/// RAII guard that temporarily enlarges a [`WalletDb`] connection's SQLite `PRAGMA cache_size`
+/// for bulk block writes and restores the prior `PRAGMA cache_size` when dropped.
+///
+/// Created by [`WalletDb::scoped_block_write_page_cache`]. Dereferences to the underlying
+/// [`WalletDb`] so callers can run multiple `put_blocks` calls or transactions while holding one
+/// enlarged-cache scope, with guaranteed restoration on normal return, error return, or panic
+/// unwind.
+#[must_use = "the page cache is restored as soon as the returned guard is dropped"]
+pub struct BlockWritePageCacheGuard<'a, C: Borrow<rusqlite::Connection>, P, CL, R> {
+    wdb: &'a mut WalletDb<C, P, CL, R>,
+    restore_to: Option<i64>,
+}
+
+impl<'a, C: Borrow<rusqlite::Connection>, P, CL, R> BlockWritePageCacheGuard<'a, C, P, CL, R> {
+    fn enter(wdb: &'a mut WalletDb<C, P, CL, R>) -> Self {
+        let restore_to =
+            maybe_enlarge_page_cache(wdb.conn.borrow(), wdb.block_write_page_cache.target_kib);
+        Self { wdb, restore_to }
+    }
+}
+
+impl<C: Borrow<rusqlite::Connection>, P, CL, R> Deref
+    for BlockWritePageCacheGuard<'_, C, P, CL, R>
+{
+    type Target = WalletDb<C, P, CL, R>;
+
+    fn deref(&self) -> &Self::Target {
+        self.wdb
+    }
+}
+
+impl<C: Borrow<rusqlite::Connection>, P, CL, R> DerefMut
+    for BlockWritePageCacheGuard<'_, C, P, CL, R>
+{
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.wdb
+    }
+}
+
+impl<C: Borrow<rusqlite::Connection>, P, CL, R> Drop for BlockWritePageCacheGuard<'_, C, P, CL, R> {
+    fn drop(&mut self) {
+        if let Some(configured) = self.restore_to.take() {
+            restore_page_cache(self.wdb.conn.borrow(), configured);
+        }
+    }
+}
+
 // The Orchard and Ironwood tables exist in the schema (and so may be named in queries)
 // regardless of whether the `orchard` feature is enabled; they are only written to when it
 // is.
@@ -335,6 +449,7 @@ pub struct WalletDb<C, P, CL, R> {
     #[cfg(feature = "transparent-inputs")]
     gap_limits: GapLimits,
     defer_bulk_nullifier_prune: bool,
+    block_write_page_cache: BlockWritePageCache,
 }
 
 /// Explicit disclosure modes for every lane supported by a wallet handle.
@@ -522,6 +637,24 @@ impl<C, P, CL, R> WalletDb<C, P, CL, R> {
     pub fn params(&self) -> &P {
         &self.params
     }
+
+    /// Returns the minimum SQLite page cache, in KiB, configured for bulk block writes on this
+    /// handle; `0` means `PRAGMA cache_size` is left untouched.
+    pub fn block_write_page_cache_kib(&self) -> u32 {
+        self.block_write_page_cache.target_kib
+    }
+
+    /// Sets the minimum SQLite page cache, in KiB, that [`WalletWrite::put_blocks`] ensures on
+    /// this handle's connection while it writes a bulk block batch; `0` leaves `cache_size` alone.
+    pub fn set_block_write_page_cache_kib(&mut self, kib: u32) {
+        self.block_write_page_cache.target_kib = kib;
+    }
+
+    /// Configures [`Self::set_block_write_page_cache_kib`] on a newly opened handle.
+    pub fn with_block_write_page_cache_kib(mut self, kib: u32) -> Self {
+        self.set_block_write_page_cache_kib(kib);
+        self
+    }
 }
 
 impl<P, CL, R> WalletDb<rusqlite::Connection, P, CL, R> {
@@ -572,6 +705,7 @@ impl<P, CL, R> WalletDb<rusqlite::Connection, P, CL, R> {
                 #[cfg(feature = "transparent-inputs")]
                 gap_limits: GapLimits::default(),
                 defer_bulk_nullifier_prune: false,
+                block_write_page_cache: BlockWritePageCache::default(),
             })
         })
     }
@@ -794,7 +928,31 @@ impl<C: Borrow<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             #[cfg(feature = "transparent-inputs")]
             gap_limits: GapLimits::default(),
             defer_bulk_nullifier_prune: false,
+            block_write_page_cache: BlockWritePageCache::default(),
         }
+    }
+
+    /// Temporarily enlarges SQLite's `PRAGMA cache_size` on this handle's connection to at least
+    /// [`Self::block_write_page_cache_kib`] for as long as the returned guard is held, then
+    /// unconditionally restores the prior `PRAGMA cache_size` on drop (including on error or
+    /// panic unwind).
+    ///
+    /// If the configured target is `0` or the connection's current cache is already at least as
+    /// large as the target, `PRAGMA cache_size` is left untouched, so nested scopes will not
+    /// clobber an outer guard's restoration.
+    pub fn scoped_block_write_page_cache(&mut self) -> BlockWritePageCacheGuard<'_, C, P, CL, R> {
+        BlockWritePageCacheGuard::enter(self)
+    }
+
+    /// Runs `f` with SQLite's `PRAGMA cache_size` temporarily enlarged via
+    /// [`Self::scoped_block_write_page_cache`], restoring the prior setting on normal return,
+    /// error return, or panic unwind.
+    pub fn with_block_write_page_cache<F, A>(&mut self, f: F) -> A
+    where
+        F: FnOnce(&mut Self) -> A,
+    {
+        let mut guard = self.scoped_block_write_page_cache();
+        f(&mut guard)
     }
 }
 
@@ -853,6 +1011,7 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
                 #[cfg(feature = "transparent-inputs")]
                 gap_limits: self.gap_limits,
                 defer_bulk_nullifier_prune: false,
+                block_write_page_cache: self.block_write_page_cache,
             };
             f(&wdb)
         };
@@ -899,6 +1058,7 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             #[cfg(feature = "transparent-inputs")]
             gap_limits: self.gap_limits,
             defer_bulk_nullifier_prune: false,
+            block_write_page_cache: self.block_write_page_cache,
         };
         let result = f(&mut wdb)?;
         tx.commit()?;
@@ -971,6 +1131,7 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             #[cfg(feature = "transparent-inputs")]
             gap_limits: self.gap_limits,
             defer_bulk_nullifier_prune: false,
+            block_write_page_cache: self.block_write_page_cache,
         };
         // Both handles hold shared references to the same transaction, so aliasing is fine.
         let ext = ExtensionTransaction { conn: &tx };
@@ -3145,10 +3306,19 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
         from_state: &ChainState,
         blocks: Vec<ScannedBlock<<Self as WalletRead>::AccountId>>,
     ) -> Result<(), <Self as WalletRead>::Error> {
-        self.transactionally(|wdb| {
-            wdb.defer_bulk_nullifier_prune = true;
-            wdb.put_blocks(from_state, blocks)
-        })?;
+        if blocks.len() >= BLOCK_WRITE_PAGE_CACHE_MIN_BLOCKS {
+            self.with_block_write_page_cache(|wdb| {
+                wdb.transactionally(|tx_wdb| {
+                    tx_wdb.defer_bulk_nullifier_prune = true;
+                    tx_wdb.put_blocks(from_state, blocks)
+                })
+            })?;
+        } else {
+            self.transactionally(|tx_wdb| {
+                tx_wdb.defer_bulk_nullifier_prune = true;
+                tx_wdb.put_blocks(from_state, blocks)
+            })?;
+        }
         // 1. If `prune_nullifier_map` deferred a large post-restore backlog (> 10k rows),
         //    reclaim it outside the scan transaction via SQLite's O(pages) `OP_Clear` truncate.
         // 2. If `put_blocks` left > 4 MiB of dead freelist pages on an `auto_vacuum = INCREMENTAL`
@@ -3750,7 +3920,11 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         from_state: &ChainState,
         blocks: Vec<ScannedBlock<<Self as WalletRead>::AccountId>>,
     ) -> Result<(), <Self as WalletRead>::Error> {
-        self.store_scanned_blocks(from_state, blocks)
+        if blocks.len() >= BLOCK_WRITE_PAGE_CACHE_MIN_BLOCKS {
+            self.with_block_write_page_cache(|wdb| wdb.store_scanned_blocks(from_state, blocks))
+        } else {
+            self.store_scanned_blocks(from_state, blocks)
+        }
     }
 
     fn put_received_transparent_utxo(
@@ -4471,6 +4645,71 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
                 .map(|(idx, txid, nfs)| (*idx, *txid, nfs.iter().map(|n| n.to_bytes()).collect()))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    fn track_batch_nullifiers(
+        &mut self,
+        sapling: &[(BlockHeight, Vec<(TxIndex, TxId, Vec<::sapling::Nullifier>)>)],
+        #[cfg(feature = "orchard")] orchard: &[(
+            BlockHeight,
+            Vec<(TxIndex, TxId, Vec<::orchard::note::Nullifier>)>,
+        )],
+        #[cfg(feature = "orchard")] ironwood: &[(
+            BlockHeight,
+            Vec<(TxIndex, TxId, Vec<::orchard::note::Nullifier>)>,
+        )],
+    ) -> Result<(), Self::Error> {
+        let mut locators = Vec::new();
+        let mut nf_rows = Vec::new();
+
+        let sapling_code = crate::wallet::encoding::pool_code(zcash_protocol::PoolType::Shielded(
+            ShieldedPool::Sapling,
+        ));
+        for (height, txs) in sapling {
+            let h = u32::from(*height);
+            for (idx, txid, nfs) in txs {
+                locators.push((*height, *idx, *txid));
+                let i = u16::from(*idx);
+                for nf in nfs {
+                    let mut bytes = [0u8; 32];
+                    bytes.copy_from_slice(nf.as_ref());
+                    nf_rows.push((sapling_code, bytes, h, i));
+                }
+            }
+        }
+
+        #[cfg(feature = "orchard")]
+        {
+            let orchard_code = crate::wallet::encoding::pool_code(
+                zcash_protocol::PoolType::Shielded(ShieldedPool::Orchard),
+            );
+            for (height, txs) in orchard {
+                let h = u32::from(*height);
+                for (idx, txid, nfs) in txs {
+                    locators.push((*height, *idx, *txid));
+                    let i = u16::from(*idx);
+                    for nf in nfs {
+                        nf_rows.push((orchard_code, nf.to_bytes(), h, i));
+                    }
+                }
+            }
+
+            let ironwood_code = crate::wallet::encoding::pool_code(
+                zcash_protocol::PoolType::Shielded(ShieldedPool::Ironwood),
+            );
+            for (height, txs) in ironwood {
+                let h = u32::from(*height);
+                for (idx, txid, nfs) in txs {
+                    locators.push((*height, *idx, *txid));
+                    let i = u16::from(*idx);
+                    for nf in nfs {
+                        nf_rows.push((ironwood_code, nf.to_bytes(), h, i));
+                    }
+                }
+            }
+        }
+
+        wallet::insert_batch_nullifier_map(self.conn.borrow(), locators, nf_rows)
     }
 
     fn prune_tracked_nullifiers(&mut self, pruning_depth: u32) -> Result<(), Self::Error> {

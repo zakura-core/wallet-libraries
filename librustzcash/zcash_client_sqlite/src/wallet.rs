@@ -4577,6 +4577,7 @@ pub(crate) fn truncate_to_height_internal<P: consensus::Parameters>(
             #[cfg(feature = "transparent-inputs")]
             gap_limits: *gap_limits,
             defer_bulk_nullifier_prune: false,
+            block_write_page_cache: Default::default(),
         };
         match plan_tree_truncation(
             conn,
@@ -6218,6 +6219,83 @@ pub(crate) fn put_sent_output<P: consensus::Parameters>(
     Ok(())
 }
 
+const SELECT_TX_LOCATORS_SQL: &str = "SELECT block_height, tx_index, txid
+    FROM tx_locator_map
+    WHERE (block_height = :block_height AND tx_index = :tx_index) OR txid = :txid";
+
+const INSERT_TX_LOCATOR_SQL: &str = "INSERT INTO tx_locator_map
+    (block_height, tx_index, txid)
+    VALUES (:block_height, :tx_index, :txid)";
+
+const INSERT_NULLIFIER_MAPPING_SQL: &str = "INSERT INTO nullifier_map
+    (spend_pool, nf, block_height, tx_index)
+    VALUES (:spend_pool, :nf, :block_height, :tx_index)
+    ON CONFLICT (spend_pool, nf) DO UPDATE
+    SET block_height = :block_height,
+        tx_index = :tx_index";
+
+/// Verifies that `(block_height, tx_index, txid)` does not conflict with an existing row in
+/// `tx_locator_map`, inserting it if absent.
+fn ensure_tx_locator(
+    stmt_select_tx_locators: &mut rusqlite::CachedStatement<'_>,
+    stmt_insert_tx_locator: &mut rusqlite::CachedStatement<'_>,
+    block_height: BlockHeight,
+    tx_index: TxIndex,
+    txid: TxId,
+) -> Result<(), SqliteClientError> {
+    let tx_args = named_params![
+        ":block_height": u32::from(block_height),
+        ":tx_index": u16::from(tx_index),
+        ":txid": txid.as_ref(),
+    ];
+
+    // We cannot use an upsert here, because we use the tx locator as the foreign key
+    // in `nullifier_map` instead of `txid` for database size efficiency. If an insert
+    // into `tx_locator_map` were to conflict, we would need the resulting update to
+    // cascade into `nullifier_map` as either:
+    // - an update (if a transaction moved within a block), or
+    // - a deletion (if the locator now points to a different transaction).
+    //
+    // `ON UPDATE` has `CASCADE` to always update, but has no deletion option. So we
+    // instead set `ON UPDATE RESTRICT` on the foreign key relation, and require the
+    // caller to manually rewind the database in this situation.
+    let locator = stmt_select_tx_locators
+        .query_map(tx_args, |row| {
+            Ok((
+                BlockHeight::from_u32(row.get(0)?),
+                TxIndex::from(row.get::<_, u16>(1)?),
+                TxId::from_bytes(row.get(2)?),
+            ))
+        })?
+        .try_fold(None, |acc, row| -> Result<_, SqliteClientError> {
+            match (acc, row?) {
+                (None, rhs) => Ok(Some(Some(rhs))),
+                // If there was more than one row, then due to the uniqueness
+                // constraints on the `tx_locator_map` table, all of the rows conflict
+                // with the locator being inserted.
+                (Some(_), _) => Ok(Some(None)),
+            }
+        })?;
+
+    match locator {
+        // If the locator in the table matches the one being inserted, do nothing.
+        Some(Some(loc)) if loc == (block_height, tx_index, txid) => Ok(()),
+        // If the locator being inserted would conflict, report it.
+        Some(_) => Err(SqliteClientError::DbError(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+            Some(
+                "UNIQUE constraint failed: tx_locator_map.block_height, tx_locator_map.tx_index"
+                    .into(),
+            ),
+        ))),
+        // If the locator doesn't exist, insert it.
+        None => {
+            stmt_insert_tx_locator.execute(tx_args)?;
+            Ok(())
+        }
+    }
+}
+
 /// Inserts the given entries into the nullifier map.
 ///
 /// Returns an error if the new entries conflict with existing ones. This indicates either
@@ -6229,71 +6307,18 @@ pub(crate) fn insert_nullifier_map<N: AsRef<[u8]>>(
     spend_pool: ShieldedPool,
     new_entries: &[(TxIndex, TxId, Vec<N>)],
 ) -> Result<(), SqliteClientError> {
-    let mut stmt_select_tx_locators = conn.prepare_cached(
-        "SELECT block_height, tx_index, txid
-        FROM tx_locator_map
-        WHERE (block_height = :block_height AND tx_index = :tx_index) OR txid = :txid",
-    )?;
-    let mut stmt_insert_tx_locator = conn.prepare_cached(
-        "INSERT INTO tx_locator_map
-        (block_height, tx_index, txid)
-        VALUES (:block_height, :tx_index, :txid)",
-    )?;
-    let mut stmt_insert_nullifier_mapping = conn.prepare_cached(
-        "INSERT INTO nullifier_map
-        (spend_pool, nf, block_height, tx_index)
-        VALUES (:spend_pool, :nf, :block_height, :tx_index)
-        ON CONFLICT (spend_pool, nf) DO UPDATE
-        SET block_height = :block_height,
-            tx_index = :tx_index",
-    )?;
+    let mut stmt_select_tx_locators = conn.prepare_cached(SELECT_TX_LOCATORS_SQL)?;
+    let mut stmt_insert_tx_locator = conn.prepare_cached(INSERT_TX_LOCATOR_SQL)?;
+    let mut stmt_insert_nullifier_mapping = conn.prepare_cached(INSERT_NULLIFIER_MAPPING_SQL)?;
 
     for (tx_index, txid, nullifiers) in new_entries {
-        let tx_args = named_params![
-            ":block_height": u32::from(block_height),
-            ":tx_index": u16::from(*tx_index),
-            ":txid": txid.as_ref(),
-        ];
-
-        // We cannot use an upsert here, because we use the tx locator as the foreign key
-        // in `nullifier_map` instead of `txid` for database size efficiency. If an insert
-        // into `tx_locator_map` were to conflict, we would need the resulting update to
-        // cascade into `nullifier_map` as either:
-        // - an update (if a transaction moved within a block), or
-        // - a deletion (if the locator now points to a different transaction).
-        //
-        // `ON UPDATE` has `CASCADE` to always update, but has no deletion option. So we
-        // instead set `ON UPDATE RESTRICT` on the foreign key relation, and require the
-        // caller to manually rewind the database in this situation.
-        let locator = stmt_select_tx_locators
-            .query_map(tx_args, |row| {
-                Ok((
-                    BlockHeight::from_u32(row.get(0)?),
-                    TxIndex::from(row.get::<_, u16>(1)?),
-                    TxId::from_bytes(row.get(2)?),
-                ))
-            })?
-            .try_fold(None, |acc, row| -> Result<_, SqliteClientError> {
-                match (acc, row?) {
-                    (None, rhs) => Ok(Some(Some(rhs))),
-                    // If there was more than one row, then due to the uniqueness
-                    // constraints on the `tx_locator_map` table, all of the rows conflict
-                    // with the locator being inserted.
-                    (Some(_), _) => Ok(Some(None)),
-                }
-            })?;
-
-        match locator {
-            // If the locator in the table matches the one being inserted, do nothing.
-            Some(Some(loc)) if loc == (block_height, *tx_index, *txid) => (),
-            // If the locator being inserted would conflict, report it.
-            Some(_) => Err(SqliteClientError::DbError(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
-                Some("UNIQUE constraint failed: tx_locator_map.block_height, tx_locator_map.tx_index".into()),
-            )))?,
-            // If the locator doesn't exist, insert it.
-            None => stmt_insert_tx_locator.execute(tx_args).map(|_| ())?,
-        }
+        ensure_tx_locator(
+            &mut stmt_select_tx_locators,
+            &mut stmt_insert_tx_locator,
+            block_height,
+            *tx_index,
+            *txid,
+        )?;
 
         for nf in nullifiers {
             // Here it is okay to use an upsert, because per above we've confirmed that
@@ -6371,6 +6396,52 @@ pub(crate) fn query_nullifier_map<N: AsRef<[u8]>>(
         height,
     )
     .map(Some)
+}
+
+/// Batch version of [`insert_nullifier_map`]: inserts `tx_locator_map` entries sequentially in
+/// ascending `(block_height, tx_index)` order, then sorts all nullifiers across the batch by
+/// `(spend_pool, nf, block_height, tx_index)` before inserting into `nullifier_map` so that
+/// writes to the unique index `nf_uniq(spend_pool, nf)` walk leaf pages sequentially instead of
+/// thrashing random pages.
+pub(crate) fn insert_batch_nullifier_map(
+    conn: &rusqlite::Transaction<'_>,
+    mut locators: Vec<(BlockHeight, TxIndex, TxId)>,
+    mut nf_rows: Vec<(i64, [u8; 32], u32, u16)>,
+) -> Result<(), SqliteClientError> {
+    if locators.is_empty() && nf_rows.is_empty() {
+        return Ok(());
+    }
+
+    locators
+        .sort_unstable_by_key(|(h, idx, txid)| (u32::from(*h), u16::from(*idx), *txid.as_ref()));
+    locators.dedup();
+
+    let mut stmt_select_tx_locators = conn.prepare_cached(SELECT_TX_LOCATORS_SQL)?;
+    let mut stmt_insert_tx_locator = conn.prepare_cached(INSERT_TX_LOCATOR_SQL)?;
+    let mut stmt_insert_nullifier_mapping = conn.prepare_cached(INSERT_NULLIFIER_MAPPING_SQL)?;
+
+    for (block_height, tx_index, txid) in locators {
+        ensure_tx_locator(
+            &mut stmt_select_tx_locators,
+            &mut stmt_insert_tx_locator,
+            block_height,
+            tx_index,
+            txid,
+        )?;
+    }
+
+    nf_rows.sort_unstable();
+    for (spend_pool_code, nf, block_height, tx_index) in &nf_rows {
+        let nf_args = named_params![
+            ":spend_pool": spend_pool_code,
+            ":nf": nf.as_slice(),
+            ":block_height": block_height,
+            ":tx_index": tx_index,
+        ];
+        stmt_insert_nullifier_mapping.execute(nf_args)?;
+    }
+
+    Ok(())
 }
 
 /// Deletes from the nullifier map any entries with a locator referencing a block height
@@ -9919,6 +9990,779 @@ mod tests {
         assert_eq!(stale_remaining, 0);
         assert_eq!(total_remaining, i64::from(keep_count));
         assert_eq!(fk_enabled, 1);
+    }
+}
+
+#[cfg(test)]
+mod batch_nullifier_and_cache_tests {
+    use std::{
+        borrow::Borrow,
+        sync::{Arc, Mutex},
+    };
+
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use zcash_client_backend::data_api::{
+        chain::scan_cached_blocks,
+        testing::{CachedBlock, TestBuilder},
+    };
+    use zcash_primitives::block::BlockHash;
+
+    use super::*;
+    use crate::testing::{BlockCache, db::TestDbFactory};
+
+    fn read_cache_size(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row("PRAGMA cache_size", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn dump_tx_locator_map(conn: &rusqlite::Connection) -> Vec<(u32, u16, Vec<u8>)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT block_height, tx_index, txid
+                 FROM tx_locator_map
+                 ORDER BY block_height, tx_index, txid",
+            )
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    fn dump_nullifier_map(conn: &rusqlite::Connection) -> Vec<(i64, Vec<u8>, u32, u16)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT spend_pool, nf, block_height, tx_index
+                 FROM nullifier_map
+                 ORDER BY spend_pool, nf, block_height, tx_index",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+    }
+
+    fn assert_constraint_error(err: Result<(), SqliteClientError>, context: &str) {
+        match err {
+            Err(SqliteClientError::DbError(rusqlite::Error::SqliteFailure(sqlite_err, _))) => {
+                assert_eq!(
+                    sqlite_err.extended_code,
+                    rusqlite::ffi::SQLITE_CONSTRAINT,
+                    "{context}: expected SQLITE_CONSTRAINT, got {sqlite_err:?}"
+                );
+            }
+            other => panic!("{context}: expected DbError(SQLITE_CONSTRAINT), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn batch_nullifier_map_matches_per_block_inserts_and_rejects_conflicts() {
+        let mut st_per_block = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+        let mut st_batch = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+
+        let h100 = BlockHeight::from_u32(100);
+        let h101 = BlockHeight::from_u32(101);
+        #[cfg(feature = "orchard")]
+        let h104 = BlockHeight::from_u32(104);
+        let h105 = BlockHeight::from_u32(105);
+
+        let txid1 = TxId::from_bytes([0x01; 32]);
+        let txid2 = TxId::from_bytes([0x02; 32]);
+        let txid3 = TxId::from_bytes([0x03; 32]);
+        let txid4 = TxId::from_bytes([0x04; 32]);
+
+        let nf_sapling_shared = [0x55; 32];
+        let nf_sapling_a = [0xee; 32];
+        let nf_sapling_b = [0x11; 32];
+
+        // Sequence of per-block, per-pool nullifier entries:
+        // - Multiple pools (Sapling + Orchard + Ironwood under `orchard`)
+        // - Duplicate locators: (h100, 1, txid1) and (h101, 0, txid2) spend across multiple pools
+        // - Repeated nullifier across different heights (`nf_sapling_shared` at h100 and h105,
+        //   plus Orchard nullifier at h101 and h104): ON CONFLICT last-locator wins
+        // - Unsorted nullifier byte order to exercise batch sorting
+        #[allow(unused_mut)]
+        let mut blocks_by_pool: Vec<(
+            BlockHeight,
+            ShieldedPool,
+            Vec<(TxIndex, TxId, Vec<[u8; 32]>)>,
+        )> = vec![
+            (
+                h100,
+                ShieldedPool::Sapling,
+                vec![
+                    (
+                        TxIndex::from(1u16),
+                        txid1,
+                        vec![nf_sapling_a, nf_sapling_shared],
+                    ),
+                    (TxIndex::from(2u16), txid3, vec![nf_sapling_b]),
+                ],
+            ),
+            (
+                h101,
+                ShieldedPool::Sapling,
+                vec![(TxIndex::from(0u16), txid2, vec![[0x33; 32]])],
+            ),
+            (
+                h105,
+                ShieldedPool::Sapling,
+                vec![(TxIndex::from(0u16), txid4, vec![nf_sapling_shared])],
+            ),
+        ];
+
+        #[cfg(feature = "orchard")]
+        {
+            let nf_orchard_repeated = [0x66; 32];
+            blocks_by_pool.extend([
+                (
+                    h100,
+                    ShieldedPool::Orchard,
+                    // Same locator as Sapling txid1 (multi-pool spend in one tx)
+                    vec![(TxIndex::from(1u16), txid1, vec![[0xdd; 32]])],
+                ),
+                (
+                    h100,
+                    ShieldedPool::Ironwood,
+                    // Same locator AND same nullifier bytes as Sapling in a different pool
+                    vec![(
+                        TxIndex::from(1u16),
+                        txid1,
+                        vec![nf_sapling_shared, [0x22; 32]],
+                    )],
+                ),
+                (
+                    h101,
+                    ShieldedPool::Orchard,
+                    vec![(
+                        TxIndex::from(0u16),
+                        txid2,
+                        vec![nf_orchard_repeated, [0x77; 32]],
+                    )],
+                ),
+                (
+                    h104,
+                    ShieldedPool::Orchard,
+                    // Repeated Orchard nullifier at a higher block height (must overwrite h101)
+                    vec![(
+                        TxIndex::from(2u16),
+                        TxId::from_bytes([0x05; 32]),
+                        vec![nf_orchard_repeated],
+                    )],
+                ),
+                (
+                    h104,
+                    ShieldedPool::Ironwood,
+                    vec![(
+                        TxIndex::from(2u16),
+                        TxId::from_bytes([0x05; 32]),
+                        vec![[0x09; 32]],
+                    )],
+                ),
+            ]);
+        }
+
+        // DB A: per-block `insert_nullifier_map`
+        {
+            let tx = st_per_block.wallet_mut().conn_mut().transaction().unwrap();
+            for (height, pool, entries) in &blocks_by_pool {
+                insert_nullifier_map(&tx, *height, *pool, entries).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        // DB B: `insert_batch_nullifier_map` with the exact same entries
+        {
+            let mut locators = Vec::new();
+            let mut nf_rows = Vec::new();
+            for (height, pool, entries) in &blocks_by_pool {
+                let pool_code =
+                    crate::wallet::encoding::pool_code(zcash_protocol::PoolType::Shielded(*pool));
+                let h = u32::from(*height);
+                for (idx, txid, nfs) in entries {
+                    locators.push((*height, *idx, *txid));
+                    let i = u16::from(*idx);
+                    for nf in nfs {
+                        nf_rows.push((pool_code, *nf, h, i));
+                    }
+                }
+            }
+            let tx = st_batch.wallet_mut().conn_mut().transaction().unwrap();
+            insert_batch_nullifier_map(&tx, locators, nf_rows).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let locators_a = dump_tx_locator_map(st_per_block.wallet().conn());
+        let locators_b = dump_tx_locator_map(st_batch.wallet().conn());
+        assert_eq!(
+            locators_a, locators_b,
+            "tx_locator_map must match row-for-row"
+        );
+
+        let nfs_a = dump_nullifier_map(st_per_block.wallet().conn());
+        let nfs_b = dump_nullifier_map(st_batch.wallet().conn());
+        assert_eq!(nfs_a, nfs_b, "nullifier_map must match row-for-row");
+
+        // Verify ON CONFLICT last-locator wins for the repeated Sapling nullifier
+        let sapling_code = crate::wallet::encoding::pool_code(zcash_protocol::PoolType::Shielded(
+            ShieldedPool::Sapling,
+        ));
+        let winning_sapling = nfs_b
+            .iter()
+            .find(|(p, nf, _, _)| *p == sapling_code && nf.as_slice() == nf_sapling_shared)
+            .unwrap();
+        assert_eq!((winning_sapling.2, winning_sapling.3), (u32::from(h105), 0));
+
+        // Conflict form (a): same locator `(h100, 1)` with a different `txid`
+        // Include a valid non-conflicting locator in the same batch to verify clean rollback.
+        {
+            let tx = st_batch.wallet_mut().conn_mut().transaction().unwrap();
+            let err = insert_batch_nullifier_map(
+                &tx,
+                vec![
+                    (
+                        BlockHeight::from_u32(200),
+                        TxIndex::from(0u16),
+                        TxId::from_bytes([0xaa; 32]),
+                    ),
+                    (h100, TxIndex::from(1u16), TxId::from_bytes([0x99; 32])),
+                ],
+                vec![(sapling_code, [0xf1; 32], 200, 0)],
+            );
+            assert_constraint_error(err, "same locator with different txid");
+            drop(tx);
+        }
+        assert_eq!(
+            dump_tx_locator_map(st_batch.wallet().conn()),
+            locators_b,
+            "rolled-back conflict (a) must not mutate tx_locator_map"
+        );
+        assert_eq!(
+            dump_nullifier_map(st_batch.wallet().conn()),
+            nfs_b,
+            "rolled-back conflict (a) must not mutate nullifier_map"
+        );
+
+        // Conflict form (b): same `txid` (`txid1`) at a different locator `(h105, 9)`
+        {
+            let tx = st_batch.wallet_mut().conn_mut().transaction().unwrap();
+            let err = insert_batch_nullifier_map(
+                &tx,
+                vec![
+                    (
+                        BlockHeight::from_u32(201),
+                        TxIndex::from(0u16),
+                        TxId::from_bytes([0xab; 32]),
+                    ),
+                    (h105, TxIndex::from(9u16), txid1),
+                ],
+                vec![(sapling_code, [0xf2; 32], 201, 0)],
+            );
+            assert_constraint_error(err, "same txid at different locator");
+            drop(tx);
+        }
+        assert_eq!(
+            dump_tx_locator_map(st_batch.wallet().conn()),
+            locators_b,
+            "rolled-back conflict (b) must not mutate tx_locator_map"
+        );
+        assert_eq!(
+            dump_nullifier_map(st_batch.wallet().conn()),
+            nfs_b,
+            "rolled-back conflict (b) must not mutate nullifier_map"
+        );
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum CacheEvent {
+        SetCacheSize(String),
+        InsertBlock,
+    }
+
+    fn install_cache_event_recorder(
+        conn: &rusqlite::Connection,
+        events: Arc<Mutex<Vec<CacheEvent>>>,
+    ) {
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            match ctx.action {
+                AuthAction::Pragma {
+                    pragma_name,
+                    pragma_value: Some(val),
+                } if pragma_name.eq_ignore_ascii_case("cache_size") => {
+                    events
+                        .lock()
+                        .unwrap()
+                        .push(CacheEvent::SetCacheSize(val.to_string()));
+                }
+                AuthAction::Insert { table_name } if table_name == "blocks" => {
+                    events.lock().unwrap().push(CacheEvent::InsertBlock);
+                }
+                _ => {}
+            }
+            Authorization::Allow
+        }));
+    }
+
+    fn clear_authorizer(conn: &rusqlite::Connection) {
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    }
+
+    #[test]
+    fn put_blocks_scopes_page_cache_by_batch_size_and_restores_on_return_and_error() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+
+        let (first_height, _) = st.generate_empty_block();
+        for _ in 1..205 {
+            st.generate_empty_block();
+        }
+
+        let target_kib = 16 * 1024;
+        st.wallet_mut()
+            .db_mut()
+            .set_block_write_page_cache_kib(target_kib);
+        let orig = read_cache_size(st.wallet().conn());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        install_cache_event_recorder(st.wallet().conn(), Arc::clone(&events));
+
+        // 1. Batch below BLOCK_WRITE_PAGE_CACHE_MIN_BLOCKS (< 100): leaves cache_size untouched.
+        st.try_scan_cached_blocks(first_height, 5).unwrap();
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, CacheEvent::SetCacheSize(_))),
+            "< 100 blocks must not touch PRAGMA cache_size"
+        );
+        assert_eq!(read_cache_size(st.wallet().conn()), orig);
+
+        // 2. Batch >= 100 blocks: enlarges before writing blocks and restores on return.
+        // Flush cached prepared statements so SQLite's prepare-time authorizer observes the
+        // `INSERT INTO blocks` between the cache-size enlargement and restoration.
+        st.wallet().conn().flush_prepared_statement_cache();
+        events.lock().unwrap().clear();
+        st.try_scan_cached_blocks(first_height + 5, 100).unwrap();
+        {
+            let recorded = events.lock().unwrap();
+            let enlarge_pos = recorded
+                .iter()
+                .position(|e| *e == CacheEvent::SetCacheSize(format!("-{target_kib}")))
+                .expect("expected cache_size enlargement during >= 100 block put_blocks");
+            let first_insert_pos = recorded
+                .iter()
+                .position(|e| *e == CacheEvent::InsertBlock)
+                .expect("expected blocks INSERT during put_blocks");
+            let restore_pos = recorded
+                .iter()
+                .rposition(|e| *e == CacheEvent::SetCacheSize(orig.to_string()))
+                .expect("expected cache_size restoration on return from put_blocks");
+            assert!(
+                enlarge_pos < first_insert_pos && first_insert_pos < restore_pos,
+                "expected enlarge -> insert -> restore order, got {recorded:?}"
+            );
+            let cache_writes: Vec<_> = recorded
+                .iter()
+                .filter(|e| matches!(e, CacheEvent::SetCacheSize(_)))
+                .collect();
+            assert_eq!(
+                cache_writes.len(),
+                2,
+                "nested put_blocks should only enlarge once and restore once: {cache_writes:?}"
+            );
+        }
+        assert_eq!(read_cache_size(st.wallet().conn()), orig);
+
+        // 3. Batch >= 100 blocks failing with an error: restores cache_size immediately.
+        st.wallet()
+            .conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_block_insert
+                 BEFORE INSERT ON blocks
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected put_blocks error');
+                 END;",
+            )
+            .unwrap();
+        events.lock().unwrap().clear();
+        let err = st.try_scan_cached_blocks(first_height + 105, 100);
+        assert!(err.is_err(), "injected trigger error must fail put_blocks");
+        {
+            let recorded = events.lock().unwrap();
+            let cache_writes: Vec<_> = recorded
+                .iter()
+                .filter(|e| matches!(e, CacheEvent::SetCacheSize(_)))
+                .cloned()
+                .collect();
+            assert_eq!(
+                cache_writes,
+                vec![
+                    CacheEvent::SetCacheSize(format!("-{target_kib}")),
+                    CacheEvent::SetCacheSize(orig.to_string()),
+                ],
+                "error path must enlarge then restore original cache_size"
+            );
+        }
+        assert_eq!(read_cache_size(st.wallet().conn()), orig);
+
+        clear_authorizer(st.wallet().conn());
+    }
+
+    #[test]
+    fn scoped_block_write_page_cache_handles_units_thresholds_opt_out_and_panic() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+        let page_size: i64 = st
+            .wallet()
+            .conn()
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .unwrap();
+        assert!(page_size > 0);
+
+        let target_kib = 16 * 1024;
+        st.wallet_mut()
+            .db_mut()
+            .set_block_write_page_cache_kib(target_kib);
+
+        // 1. Negative KiB initial cache_size smaller than target: enlarges and restores.
+        st.wallet()
+            .conn()
+            .pragma_update(None, "cache_size", -2000i64)
+            .unwrap();
+        st.wallet_mut().db_mut().with_block_write_page_cache(|wdb| {
+            assert_eq!(read_cache_size(wdb.conn.borrow()), -i64::from(target_kib));
+        });
+        assert_eq!(read_cache_size(st.wallet().conn()), -2000);
+
+        // 2. Positive page-count initial cache_size smaller than target: enlarges and restores exact page count.
+        let small_pages = 500i64;
+        assert!(small_pages * page_size < i64::from(target_kib) * 1024);
+        st.wallet()
+            .conn()
+            .pragma_update(None, "cache_size", small_pages)
+            .unwrap();
+        {
+            let guard = st.wallet_mut().db_mut().scoped_block_write_page_cache();
+            assert_eq!(read_cache_size(guard.conn.borrow()), -i64::from(target_kib));
+        }
+        assert_eq!(read_cache_size(st.wallet().conn()), small_pages);
+
+        // 3. Already-larger negative KiB cache_size: left untouched.
+        let larger_neg = -32 * 1024i64;
+        st.wallet()
+            .conn()
+            .pragma_update(None, "cache_size", larger_neg)
+            .unwrap();
+        st.wallet_mut().db_mut().with_block_write_page_cache(|wdb| {
+            assert_eq!(read_cache_size(wdb.conn.borrow()), larger_neg);
+        });
+        assert_eq!(read_cache_size(st.wallet().conn()), larger_neg);
+
+        // 4. Already-larger positive page-count cache_size: left untouched.
+        let larger_pages = (i64::from(target_kib) * 1024) / page_size + 1;
+        st.wallet()
+            .conn()
+            .pragma_update(None, "cache_size", larger_pages)
+            .unwrap();
+        st.wallet_mut().db_mut().with_block_write_page_cache(|wdb| {
+            assert_eq!(read_cache_size(wdb.conn.borrow()), larger_pages);
+        });
+        assert_eq!(read_cache_size(st.wallet().conn()), larger_pages);
+
+        // 5. Opt-out (`set_block_write_page_cache_kib(0)` and `with_block_write_page_cache_kib(0)`):
+        //    leaves small cache_size untouched.
+        st.wallet()
+            .conn()
+            .pragma_update(None, "cache_size", -2000i64)
+            .unwrap();
+        st.wallet_mut().db_mut().set_block_write_page_cache_kib(0);
+        assert_eq!(st.wallet().db().block_write_page_cache_kib(), 0);
+        st.wallet_mut().db_mut().with_block_write_page_cache(|wdb| {
+            assert_eq!(read_cache_size(wdb.conn.borrow()), -2000);
+        });
+        assert_eq!(read_cache_size(st.wallet().conn()), -2000);
+        {
+            let params = *st.network();
+            let conn = st.wallet_mut().conn_mut();
+            let mut opt_out_wdb =
+                crate::WalletDb::from_connection(conn, params, crate::util::SystemClock, ())
+                    .with_block_write_page_cache_kib(0);
+            assert_eq!(opt_out_wdb.block_write_page_cache_kib(), 0);
+            opt_out_wdb.with_block_write_page_cache(|wdb| {
+                assert_eq!(read_cache_size(wdb.conn.borrow()), -2000);
+            });
+        }
+        assert_eq!(read_cache_size(st.wallet().conn()), -2000);
+
+        // 6. Panic unwind inside scope: guard restores PRAGMA cache_size on unwind.
+        st.wallet_mut()
+            .db_mut()
+            .set_block_write_page_cache_kib(target_kib);
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            st.wallet_mut().db_mut().with_block_write_page_cache(|wdb| {
+                assert_eq!(read_cache_size(wdb.conn.borrow()), -i64::from(target_kib));
+                panic!("simulated panic during bulk block write");
+            });
+        }));
+        assert!(unwind_res.is_err());
+        assert_eq!(read_cache_size(st.wallet().conn()), -2000);
+    }
+
+    #[test]
+    fn transaction_handle_inherits_page_cache_and_supports_nested_scopes() {
+        let mut st_blocks = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let (first_height, _) = st_blocks.generate_empty_block();
+        for _ in 1..405 {
+            st_blocks.generate_empty_block();
+        }
+        let network = *st_blocks.network();
+
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+
+        let target_kib = 12 * 1024;
+        st.wallet_mut()
+            .db_mut()
+            .set_block_write_page_cache_kib(target_kib);
+        let orig = read_cache_size(st.wallet().conn());
+
+        // Verify `transactionally` propagates the configured target to `WalletDb<SqlTransaction>`.
+        let inherited = st
+            .wallet_mut()
+            .db_mut()
+            .transactionally(|tx_wdb| Ok::<_, rusqlite::Error>(tx_wdb.block_write_page_cache_kib()))
+            .unwrap();
+        assert_eq!(inherited, target_kib);
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        install_cache_event_recorder(st.wallet().conn(), Arc::clone(&events));
+
+        // 1. Direct `WalletDb<SqlTransaction>::put_blocks` with < 100 blocks: untouched.
+        let from_state_0 = CachedBlock::none(first_height - 1).chain_state().clone();
+        st.wallet_mut()
+            .db_mut()
+            .transactionally(|tx_wdb| {
+                scan_cached_blocks(
+                    &network,
+                    st_blocks.cache(),
+                    tx_wdb,
+                    first_height,
+                    &from_state_0,
+                    5,
+                )
+                .map_err(|_| rusqlite::Error::InvalidQuery)
+            })
+            .unwrap();
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, CacheEvent::SetCacheSize(_))),
+            "< 100 blocks on SqlTransaction handle must not touch PRAGMA cache_size"
+        );
+        assert_eq!(read_cache_size(st.wallet().conn()), orig);
+
+        // 2. Direct `WalletDb<SqlTransaction>::put_blocks` with >= 100 blocks: enlarges & restores.
+        st.wallet().conn().flush_prepared_statement_cache();
+        events.lock().unwrap().clear();
+        let from_state_5 = CachedBlock::none(first_height + 4).chain_state().clone();
+        st.wallet_mut()
+            .db_mut()
+            .transactionally(|tx_wdb| {
+                scan_cached_blocks(
+                    &network,
+                    st_blocks.cache(),
+                    tx_wdb,
+                    first_height + 5,
+                    &from_state_5,
+                    100,
+                )
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                // Restored immediately after `put_blocks` returns inside the transaction.
+                assert_eq!(read_cache_size(tx_wdb.conn.borrow()), orig);
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        {
+            let recorded = events.lock().unwrap();
+            let enlarge_pos = recorded
+                .iter()
+                .position(|e| *e == CacheEvent::SetCacheSize(format!("-{target_kib}")))
+                .expect("expected cache_size enlargement during SqlTransaction::put_blocks");
+            let first_insert_pos = recorded
+                .iter()
+                .position(|e| *e == CacheEvent::InsertBlock)
+                .expect("expected blocks INSERT during SqlTransaction::put_blocks");
+            let restore_pos = recorded
+                .iter()
+                .rposition(|e| *e == CacheEvent::SetCacheSize(orig.to_string()))
+                .expect("expected cache_size restoration after SqlTransaction::put_blocks");
+            assert!(
+                enlarge_pos < first_insert_pos && first_insert_pos < restore_pos,
+                "expected enlarge -> insert -> restore order, got {recorded:?}"
+            );
+            let cache_writes: Vec<_> = recorded
+                .iter()
+                .filter(|e| matches!(e, CacheEvent::SetCacheSize(_)))
+                .cloned()
+                .collect();
+            assert_eq!(
+                cache_writes,
+                vec![
+                    CacheEvent::SetCacheSize(format!("-{target_kib}")),
+                    CacheEvent::SetCacheSize(orig.to_string()),
+                ]
+            );
+        }
+        assert_eq!(read_cache_size(st.wallet().conn()), orig);
+
+        // 3. Outer `with_block_write_page_cache` + nested `SqlTransaction::put_blocks` across
+        //    multiple >= 100-block slices: enlarges once, never shrinks between slices, restores once.
+        events.lock().unwrap().clear();
+        let from_state_105 = CachedBlock::none(first_height + 104).chain_state().clone();
+        let from_state_205 = CachedBlock::none(first_height + 204).chain_state().clone();
+        st.wallet_mut()
+            .db_mut()
+            .with_block_write_page_cache(|wdb| {
+                wdb.transactionally(|tx_wdb| {
+                    assert_eq!(
+                        read_cache_size(tx_wdb.conn.borrow()),
+                        -i64::from(target_kib)
+                    );
+                    scan_cached_blocks(
+                        &network,
+                        st_blocks.cache(),
+                        tx_wdb,
+                        first_height + 105,
+                        &from_state_105,
+                        100,
+                    )
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                    // Still enlarged between slices!
+                    assert_eq!(
+                        read_cache_size(tx_wdb.conn.borrow()),
+                        -i64::from(target_kib)
+                    );
+                    scan_cached_blocks(
+                        &network,
+                        st_blocks.cache(),
+                        tx_wdb,
+                        first_height + 205,
+                        &from_state_205,
+                        100,
+                    )
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                    assert_eq!(
+                        read_cache_size(tx_wdb.conn.borrow()),
+                        -i64::from(target_kib)
+                    );
+                    Ok::<_, rusqlite::Error>(())
+                })
+            })
+            .unwrap();
+        {
+            let recorded = events.lock().unwrap();
+            let cache_writes: Vec<_> = recorded
+                .iter()
+                .filter(|e| matches!(e, CacheEvent::SetCacheSize(_)))
+                .cloned()
+                .collect();
+            assert_eq!(
+                cache_writes,
+                vec![
+                    CacheEvent::SetCacheSize(format!("-{target_kib}")),
+                    CacheEvent::SetCacheSize(orig.to_string()),
+                ],
+                "nested multi-slice bulk scan should enlarge once and restore once"
+            );
+        }
+        assert_eq!(read_cache_size(st.wallet().conn()), orig);
+
+        // 4. Direct `WalletDb<SqlTransaction>::put_blocks` failing with an error restores cache.
+        st.wallet()
+            .conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_tx_block_insert
+                 BEFORE INSERT ON blocks
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected tx put_blocks error');
+                 END;",
+            )
+            .unwrap();
+        let from_state_305 = CachedBlock::none(first_height + 304).chain_state().clone();
+        events.lock().unwrap().clear();
+        let tx_err = st.wallet_mut().db_mut().transactionally(|tx_wdb| {
+            let res = scan_cached_blocks(
+                &network,
+                st_blocks.cache(),
+                tx_wdb,
+                first_height + 305,
+                &from_state_305,
+                100,
+            );
+            assert!(
+                res.is_err(),
+                "injected trigger must fail SqlTransaction::put_blocks"
+            );
+            assert_eq!(read_cache_size(tx_wdb.conn.borrow()), orig);
+            Err::<(), _>(rusqlite::Error::InvalidQuery)
+        });
+        assert!(tx_err.is_err());
+        {
+            let recorded = events.lock().unwrap();
+            let cache_writes: Vec<_> = recorded
+                .iter()
+                .filter(|e| matches!(e, CacheEvent::SetCacheSize(_)))
+                .cloned()
+                .collect();
+            assert_eq!(
+                cache_writes,
+                vec![
+                    CacheEvent::SetCacheSize(format!("-{target_kib}")),
+                    CacheEvent::SetCacheSize(orig.to_string()),
+                ],
+                "error path on SqlTransaction::put_blocks must enlarge then restore"
+            );
+        }
+        assert_eq!(read_cache_size(st.wallet().conn()), orig);
+        st.wallet()
+            .conn()
+            .execute_batch("DROP TRIGGER fail_tx_block_insert;")
+            .unwrap();
+
+        // 5. Panic unwind inside `WalletDb<SqlTransaction>::with_block_write_page_cache` restores cache.
+        clear_authorizer(st.wallet().conn());
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = st.wallet_mut().db_mut().transactionally(|tx_wdb| {
+                tx_wdb.with_block_write_page_cache(|inner| {
+                    assert_eq!(read_cache_size(inner.conn.borrow()), -i64::from(target_kib));
+                    panic!("simulated panic inside transaction handle");
+                });
+                #[allow(unreachable_code)]
+                Ok::<_, rusqlite::Error>(())
+            });
+        }));
+        assert!(unwind_res.is_err());
+        assert_eq!(read_cache_size(st.wallet().conn()), orig);
     }
 }
 
