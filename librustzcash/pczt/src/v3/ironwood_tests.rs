@@ -286,6 +286,32 @@ fn adding_actions_to_an_empty_slot_requires_permission_in_both_encodings() {
 }
 
 #[test]
+fn signed_pq_copy_cannot_gain_ironwood_actions_in_either_order() {
+    // Removing a zero-net bundle leaves the transparent payment balanced.
+    let (_, parts) = payment_with_ironwood_amount(MIXED, IRONWOOD_NOTE);
+    let bytes = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
+    let parse = || Pczt::parse(&bytes, &network(), 12.into()).unwrap();
+    for reverse in [false, true] {
+        let mut signed = parse();
+        signed.ironwood = None;
+        sign_pq(&mut signed);
+        assert!(!signed.pq.inputs()[0].partial_signatures().is_empty());
+        signed.global.tx_modifiable = FLAG_SHIELDED_MODIFIABLE;
+
+        let mut other = parse();
+        other.pq = section::Bundle::parse(vec![], vec![]).unwrap();
+        other.global.tx_modifiable =
+            FLAG_TRANSPARENT_INPUTS_MODIFIABLE | FLAG_TRANSPARENT_OUTPUTS_MODIFIABLE;
+        let result = if reverse {
+            other.combine(signed)
+        } else {
+            signed.combine(other)
+        };
+        assert!(matches!(result, Err(Error::EffectsMismatch)));
+    }
+}
+
+#[test]
 fn zero_balance_has_one_encoding_after_parsing() {
     let (_, parts) = payment_with_ironwood_amount(MIXED, IRONWOOD_NOTE);
     let mut request = Pczt::from_parts(parts, 12.into()).unwrap();

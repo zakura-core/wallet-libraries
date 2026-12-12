@@ -820,17 +820,18 @@ impl Pczt {
 
     // Signatures commit to the complete v7 transaction effects. Never extend
     // the signed side, even if its modification flags were left set.
-    fn permits_extension(&self, other: &Self, parallel_sapling: bool) -> bool {
+    fn permits_extension(&self, other: &Self, shielded: bool) -> bool {
         let inputs = self.legacy.inputs().len() < other.legacy.inputs().len()
             || self.pq.inputs().len() < other.pq.inputs().len();
         let outputs = self.legacy.outputs().len() < other.legacy.outputs().len()
             || self.pq.outputs().len() < other.pq.outputs().len();
-        if !inputs && !outputs && !parallel_sapling {
+        if !inputs && !outputs && !shielded {
             return true;
         }
         let flags = self.global.as_common();
         (!inputs || flags.inputs_modifiable())
             && (!outputs || flags.outputs_modifiable())
+            && (!shielded || flags.shielded_modifiable())
             && self
                 .legacy
                 .inputs()
@@ -884,14 +885,22 @@ impl Pczt {
         {
             return Err(Error::EffectsMismatch);
         }
-        // An omitted sequence is final (`0xffffffff`). Refusing mismatched effective
-        // sequence numbers and required lock times protects signatures against silent
-        // effecting-data replacement during combine.
+        // Check each copy for every list it gains, even if it contributes
+        // a longer list elsewhere. The shared legacy inputs must also agree
+        // on effective sequences and required lock times.
         let (ls, lo) = sapling_lengths(&self);
         let (rs, ro) = sapling_lengths(&other);
         let parallel_sapling = (ls < rs && lo > ro) || (ls > rs && lo < ro);
-        if !self.permits_extension(&other, parallel_sapling)
-            || !other.permits_extension(&self, parallel_sapling)
+        let gains_shielded = |a: &Self, b: &Self| {
+            let (spends, outputs) = sapling_lengths(a);
+            let (other_spends, other_outputs) = sapling_lengths(b);
+            spends < other_spends
+                || outputs < other_outputs
+                || actions(&a.orchard) < actions(&b.orchard)
+                || actions(&a.ironwood) < actions(&b.ironwood)
+        };
+        if !self.permits_extension(&other, gains_shielded(&self, &other))
+            || !other.permits_extension(&self, gains_shielded(&other, &self))
             || self
                 .legacy
                 .inputs()
@@ -945,11 +954,6 @@ impl Pczt {
         let mut left = self.sapling.unwrap_or(sapling_wire::EMPTY_BUNDLE);
         let mut right = other.sapling.unwrap_or(sapling_wire::EMPTY_BUNDLE);
         if parallel_sapling {
-            if !self_common_global.shielded_modifiable()
-                || !other_common_global.shielded_modifiable()
-            {
-                return Err(Error::EffectsMismatch);
-            }
             // Neither copy has the combined balance. Check each declaration
             // against its disclosed values before completing the longer spend
             // list. The ordinary merger still checks all overlapping entries.
