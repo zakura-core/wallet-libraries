@@ -385,7 +385,7 @@ per address index from its own seed, at `m_pq / 48' / coin_type' / account' / 13
 (index', [scheme, mode])`, and shares them as a key batch. Each batch extends one cosigner’s key list. The shortest list determines the available indices; the address at an index is the threshold body over every cosigner's key at that
 index, with the keys sorted so every cosigner computes the same address.
 
-The wallet has no threshold account yet. `zakura_client_backend::pq_transparent::threshold`
+The SQLite wallet stores threshold accounts. The lower-level API in `zakura_client_backend::pq_transparent::threshold`
 is a library flow for callers that track coins and choose what to spend themselves:
 
 1. Anyone who holds the batches (`zakura_pq_keys::PqThresholdKeys`, no seed needed) derives
@@ -412,6 +412,62 @@ budget matters. A regular key's budget
 is 2^21 signatures, so an address that receives a coin in every block needs high-volume
 keys. Each distinct digest counts once per key. Mainnet is refused while ZIP 48's context string is provisional.
 
+### Persistent threshold accounts
+
+Use `wallet::pq_transparent::threshold` in the SQLite crate for the following steps.
+
+1. Allocate a local `ThresholdAccountId` with a new UUID before exporting any
+   keys. Each cosigner calls `export_threshold_batch` and authenticates the
+   other participants out of band. Compare the complete public policy over a
+   separate channel. Keep using the same local ID when appending batches.
+2. Call `store_threshold_policy` with a seedless coordinator policy or a
+   cosigner policy verified by `PqThresholdPolicy::accept`. For extensions use
+   `accept_update` before storing. Save `threshold_backup` alongside the seed
+   backup. The wallet-local v1 format reveals all addresses. Protect its
+   confidentiality and integrity. Only call `confirm_threshold_backup` after
+   the user verifies storage of those exact bytes. Use `issue_threshold_address`
+   before showing an address. Extending the policy requires another backup
+   to issue newly covered indices.
+3. Update the chain tip and call `sync_threshold_account` in public mode.
+   This discloses every policy address to the selected indexer and reads
+   history from NU8. Run it again after an extension or rewind. Inspect
+   `threshold_history` for funding transactions, spent outputs and balances.
+4. Use `propose_threshold_payment` to reserve inputs. Export the PCZT and
+   funding transactions from `threshold_payment`. Cosigners review separate
+   copies with `sign_threshold_payment`. Save each serialized response with
+   `merge_threshold_payment`. Reopen by ID after restart. Cancel only when
+   no other party can still broadcast the transaction. Finalize and submit
+   through `finalize_threshold_payment` and `submit_threshold_payment`.
+5. To restore, decode the latest authenticated backup with
+   `decode_threshold_backup`, verify the local slot again if signing,
+   store the policy and rescan. The policy restores watch access. Keep the
+   original database for off-chain issuance, export records, outstanding
+   proposals and signing history. A scan cannot identify addresses shown
+   but never paid. Do not issue those indices again after a policy-only restore.
+
+### Signing history
+
+Use a single authoritative signing database per cosigner. Initialize each key
+once with `initialize_threshold_budget` and the complete trusted set of distinct
+digests already signed. Only a known unused key starts with an empty set.
+Every signing attempt reserves its digest before calling the signer. A lost
+reply can be retried with the same digest. Never resume signing from an old
+snapshot, or use a second independent database for the same key. An external
+signer used by several clients must enforce a shared budget itself. If the
+complete history is unavailable, leave the restored key disabled. A policy
+backup and the blockchain cannot recover signatures that were never published.
+
+### Release qualification
+
+Run `bash scripts/qualify-zip48.sh` before releasing a change to this flow.
+The ordinary Rust jobs skip both live tests. Use an isolated loopback Regtest
+with administrative RPC, NU5 at 1, NU6 through NU8 at 103, the disposable miner
+address `tmLPctKo9j49rtCSKpwEBpLBeykiTGomGQs` and at least 130 blocks. Set
+`PQ_TRANSPARENT_REGTEST_RPC_PORT` and `PQ_TRANSPARENT_REGTEST_GRPC_PORT` to the
+node and indexer ports. Stop other miners. The suite mines real transactions,
+invalidates a block and reconsiders it. Record the node and indexer revisions
+with the mined transaction IDs, fees and balances.
+
 ## Where the code and the specifications differ
 
 | Topic | Specification | Code today | What has to happen |
@@ -431,8 +487,6 @@ for remaining work on shielding and unshielding.
 - High-volume (custody) profile keys in the wallet's own accounts. The first slice uses
   the regular profile only. A custodian can export keys and addresses in either profile;
   see [the guide for exchanges and custodians](pq-transparent-exchanges.md).
-- Scripts other than the single-key and threshold scripts, and a wallet account that holds
-  a threshold policy: the threshold flow above leaves storage and coin selection to the
-  caller.
+- Scripts other than the single-key and threshold scripts, including custom scripts.
 - Hardware wallets: how Ledger and Keystone provision keys and sign. See
   [the hardware signer plan](pq-transparent-hardware-signers.md).

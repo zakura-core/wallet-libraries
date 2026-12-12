@@ -10,11 +10,17 @@ use zcash_client_backend::pq_transparent::{
 async fn mines_threshold_payments_and_respends_change() {
     let (node, mut client, _) = connect().await;
     for (k, n) in [(2, 3), (1, 2), (3, 3)] {
-        exercise(&node, &mut client, k, n).await;
+        exercise(&node, &mut client, k, n, false).await;
     }
 }
 
-async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k: u8, n: usize) {
+async fn exercise(
+    node: &Node,
+    client: &mut CompactTxStreamerClient<Channel>,
+    k: u8,
+    n: usize,
+    persistent: bool,
+) {
     let start = node.height();
     let marginal = node.rpc("getstandardfee", json!([]))["standard_fee"]
         .as_u64()
@@ -133,6 +139,9 @@ async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k:
         source = funding.last().unwrap();
         index = 0;
     }
+    if persistent {
+        return lifecycle(node, client, &seeds, &policies, &keys, legacy, &rule).await;
+    }
     let change = ThresholdAddress::derive(network, &keys, PqKeyIndex::ZERO).unwrap();
     for round in 0..2 {
         let target = (node.height() + 1).into();
@@ -220,4 +229,205 @@ fn owned(tx: &Transaction, address: ThresholdAddress) -> SelectedCoin {
             tx.transparent_bundle().map_or(0, |b| b.vout.len()) as u32,
         ),
     }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Regtest with administrative RPC and ztreamer"]
+async fn threshold_wallet_lifecycle() {
+    let (node, mut client, _) = connect().await;
+    exercise(&node, &mut client, 2, 3, true).await;
+}
+
+/// Recover a previously unknown second address, spend with two independent
+/// signer databases, then switch the signer pair and spend the change.
+#[allow(clippy::too_many_arguments)]
+async fn lifecycle(
+    node: &Node,
+    client: &mut CompactTxStreamerClient<Channel>,
+    seeds: &[SecretVec<u8>],
+    policies: &[PqThresholdPolicy],
+    keys: &PqThresholdKeys,
+    legacy: TransparentAddress,
+    rule: &zip317::FeeRule,
+) {
+    use crate::wallet::pq_transparent::threshold::{AccountPolicy, ThresholdAccountId};
+    use uuid::Uuid;
+    let net = network();
+    let open = |file: &tempfile::NamedTempFile| {
+        let mut db = WalletDb::for_path(file.path(), net, test_clock(), test_rng())
+            .unwrap()
+            .with_transparent_ledger_mode(TransparentLedgerMode::Public);
+        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+        db.update_chain_tip(node.height().into()).unwrap();
+        db
+    };
+    let id = ThresholdAccountId(Uuid::new_v4());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut db = open(&file);
+    let prefix = PqThresholdKeys::new(
+        2,
+        keys.batches()
+            .iter()
+            .map(|b| {
+                PqKeyBatch::new(
+                    b.seed_fingerprint(),
+                    b.account(),
+                    b.script_type(),
+                    b.profile(),
+                    PqKeyIndex::ZERO,
+                    vec![b.keys()[0]],
+                )
+                .unwrap()
+            })
+            .collect(),
+    )
+    .unwrap();
+    db.store_threshold_policy(id, AccountPolicy::Coordinator(&prefix))
+        .unwrap();
+    let first = db.sync_threshold_account(id, client).await.unwrap();
+    assert_eq!(first.receipts.len(), 1);
+    db.store_threshold_policy(id, AccountPolicy::Coordinator(keys))
+        .unwrap();
+    assert!(db.threshold_history(id).is_err());
+    let backup = db.threshold_backup(id).unwrap();
+    db.confirm_threshold_backup(id, &backup).unwrap();
+    let signer_files: Vec<_> = seeds
+        .iter()
+        .map(|_| tempfile::NamedTempFile::new().unwrap())
+        .collect();
+    for (policy, f) in policies.iter().zip(&signer_files) {
+        let mut signer_db = open(f);
+        signer_db
+            .store_threshold_policy(id, AccountPolicy::Cosigner(policy))
+            .unwrap();
+        for i in 0..2 {
+            signer_db
+                .initialize_threshold_budget(id, PqKeyIndex::new(i).unwrap(), &[])
+                .unwrap();
+        }
+    }
+    let mut total = Zatoshis::const_from_u64(20_000_000);
+    let to = Destination::Legacy {
+        network: net.network_type(),
+        address: legacy,
+    };
+    let confirmations = std::num::NonZeroU32::MIN;
+    for (round, pair) in [[0usize, 2], [1, 2]].into_iter().enumerate() {
+        let target = BlockHeight::from_u32(node.height() + 1);
+        db.update_chain_tip(node.height().into()).unwrap();
+        let h = db.sync_threshold_account(id, client).await.unwrap();
+        assert_eq!(h.balance().unwrap(), total);
+        assert_eq!(h.receipts.len(), 2 + round);
+        let paid = Zatoshis::const_from_u64(if round == 0 { 12_000_000 } else { 100_000 });
+        let amount = PaymentAmount::Exact(paid);
+        let (cancel, _) = db
+            .propose_threshold_payment(id, &to, amount, confirmations, rule)
+            .unwrap();
+        assert!(db.cancel_threshold_payment(cancel).unwrap());
+        let (payment, quote) = db
+            .propose_threshold_payment(id, &to, amount, confirmations, rule)
+            .unwrap();
+        assert!(
+            db.propose_threshold_payment(id, &to, amount, confirmations, rule)
+                .is_err()
+        );
+        for (count, i) in pair.into_iter().enumerate() {
+            drop(db);
+            db = open(&file);
+            let request = db.threshold_payment(payment).unwrap();
+            assert_eq!(request.signature_counts(), vec![count; 2 - round]);
+            let mut pczt = Pczt::parse(&quote.pczt.serialize(), &net, target).unwrap();
+            let mut signer = SeedPqSigner::new(&seeds[i], &net, target).unwrap();
+            let mut signer_db = open(&signer_files[i]);
+            let keys = signer_db.decode_threshold_backup(&backup).unwrap();
+            let restored = PqThresholdPolicy::accept(
+                keys.threshold(),
+                keys.batches().to_vec(),
+                i,
+                &mut signer,
+            )
+            .unwrap();
+            assert_eq!(
+                signer_db
+                    .sign_threshold_payment(
+                        id,
+                        &mut signer,
+                        &restored,
+                        &mut pczt,
+                        &request.funding,
+                        |review| review.change() == [false, true]
+                    )
+                    .unwrap(),
+                2 - round
+            );
+            assert_eq!(
+                db.merge_threshold_payment(payment, &pczt.serialize())
+                    .unwrap(),
+                vec![count + 1; 2 - round]
+            );
+            if count == 0 {
+                assert!(db.finalize_threshold_payment(payment).is_err());
+            }
+        }
+        let signed = db.finalize_threshold_payment(payment).unwrap();
+        assert!(!db.cancel_threshold_payment(payment).unwrap());
+        assert_eq!(
+            db.submit_threshold_payment(payment, client).await.unwrap(),
+            signed.txid()
+        );
+        node.rpc("generate", json!([1]));
+        wait_for_index(client, target.into()).await;
+        assert!(
+            node.block(target.into())
+                .vtx()
+                .iter()
+                .any(|t| t.txid() == signed.txid())
+        );
+        total = ((total - paid).unwrap() - quote.fee).unwrap();
+        eprintln!(
+            "wallet mined {} at {target}, fee {:?}, balance {total:?}",
+            signed.txid(),
+            quote.fee
+        );
+    }
+    let restore_file = tempfile::NamedTempFile::new().unwrap();
+    let mut restored = open(&restore_file);
+    let imported = restored.decode_threshold_backup(&backup).unwrap();
+    restored
+        .store_threshold_policy(id, AccountPolicy::Coordinator(&imported))
+        .unwrap();
+    let history = restored.sync_threshold_account(id, client).await.unwrap();
+    assert_eq!(history.balance().unwrap(), total);
+    assert_eq!(
+        history
+            .receipts
+            .iter()
+            .filter(|r| r.spent.is_some())
+            .count(),
+        3
+    );
+    let height = node.height();
+    let hash = node.rpc("getblockhash", json!([height]));
+    node.rpc("invalidateblock", json!([hash]));
+    wait_for_index(client, height - 1).await;
+    restored
+        .rewind_threshold_wallet((height - 1).into())
+        .unwrap();
+    assert!(restored.threshold_history(id).is_err());
+    restored.update_chain_tip((height - 1).into()).unwrap();
+    let rewound = restored.sync_threshold_account(id, client).await.unwrap();
+    assert_eq!(rewound.receipts.len(), 3);
+    assert!(rewound.balance().unwrap() > total);
+    node.rpc("reconsiderblock", json!([hash]));
+    wait_for_index(client, height).await;
+    restored.update_chain_tip(height.into()).unwrap();
+    assert_eq!(
+        restored
+            .sync_threshold_account(id, client)
+            .await
+            .unwrap()
+            .balance()
+            .unwrap(),
+        total
+    );
 }

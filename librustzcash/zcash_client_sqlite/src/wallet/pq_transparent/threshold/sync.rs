@@ -94,6 +94,25 @@ pub(super) fn read(
 }
 
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// Rewind a threshold-only wallet with no shielded scan checkpoints.
+    /// Wallets with regular accounts or scanned blocks use WalletWrite's
+    /// ordinary rewind instead, so their commitment trees are handled too.
+    pub fn rewind_threshold_wallet(&mut self, height: BlockHeight) -> Result<(), Error> {
+        let tx = self.conn.borrow_mut().transaction()?;
+        let has_wallet_state = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM accounts) OR EXISTS(SELECT 1 FROM blocks)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if has_wallet_state || height >= active_target(&tx, &self.params)? {
+            return Err(Error::SyncRequired);
+        }
+        wallet::trim_scan_queue_to(&tx, height)?;
+        coverage::invalidate_above(&tx, height)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Read a consistent snapshot. Rewinds, tip changes and extensions require a fresh sync.
     pub fn threshold_history(&mut self, id: ThresholdAccountId) -> Result<History, Error> {
         let tx = self.conn.borrow_mut().transaction()?;

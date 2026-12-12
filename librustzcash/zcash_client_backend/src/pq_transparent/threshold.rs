@@ -907,6 +907,50 @@ mod tests {
     }
 
     /// One cosigner's signature is not enough for a 2-of-3 coin.
+    /// Construct the bytes directly from the ZIP 48 example, independently
+    /// of Common's script builder, sorting and signature placement.
+    #[test]
+    fn threshold_worked_example_places_the_two_signatures_in_reverse_order() {
+        let policy = two_of_three();
+        let address =
+            ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
+        let mut keys: Vec<_> = policy
+            .keys
+            .batches()
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.keys()[0], i))
+            .collect();
+        keys.sort_unstable();
+        let mut body = vec![];
+        for ((key, _), opcode) in keys.iter().zip([0xba, 0xbc, 0xbc]) {
+            body.push(40);
+            body.extend(key);
+            body.push(opcode);
+        }
+        body.extend([0x52, 0x9c]);
+        assert_eq!(body.len(), 128);
+        assert_eq!(address.body(), body);
+        let Spend { funding, quote, .. } = spend(&address);
+        let first = sign(&policy, keys[0].1, &quote.pczt, &funding);
+        let last = sign(&policy, keys[2].1, &quote.pczt, &funding);
+        assert!(combine(copy(&first), [forge(&first, &keys[0].0)]).is_err());
+        let combined = combine(first, [last]).unwrap();
+        let signatures = combined.pq_transparent().inputs()[0].partial_signatures();
+        let mut expected = vec![0x4d, 0x84, 0x1e];
+        expected.extend(&signatures[keys[2].0.as_slice()]);
+        expected.extend([0x00, 0x4d, 0x84, 0x1e]);
+        expected.extend(&signatures[keys[0].0.as_slice()]);
+        expected.extend([0x4c, 0x80]);
+        expected.extend(body);
+        assert_eq!(expected.len(), 15761);
+        let tx = finalize_and_extract(combined, &funding).unwrap();
+        assert_eq!(
+            tx.pq_parts().unwrap().inputs()[0].script_sig().0.0,
+            expected
+        );
+    }
+
     #[test]
     fn one_signature_is_not_enough() {
         let policy = two_of_three();
