@@ -590,13 +590,17 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                 |signer: &mut SeedPqSigner<'_>,
                  wire: &zcash_primitives::transaction::pq::pczt::KeyOrigin| {
                     assert_eq!(wire.seed_fingerprint(), &fingerprint.to_bytes());
-                    assert_eq!(wire.coin_type(), network().coin_type());
+                    assert_eq!(wire.zip_number(), 333);
+                    let [coin, account, 0, index] = wire.path() else {
+                        panic!("expected an external ZIP 333 path");
+                    };
+                    assert_eq!(*coin, network().coin_type());
                     assert_eq!(wire.scheme(), policy.scheme.code());
                     assert_eq!(wire.mode(), policy.profile.code());
-                    let index = PqKeyIndex::new(wire.index()).unwrap();
+                    let index = PqKeyIndex::new(*index).unwrap();
                     signer
                         .keygen_public(
-                            zip32::AccountId::try_from(wire.account()).unwrap(),
+                            zip32::AccountId::try_from(*account).unwrap(),
                             policy,
                             index..index.saturating_add(1),
                         )

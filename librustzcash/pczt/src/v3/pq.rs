@@ -53,10 +53,7 @@ pub(super) struct Output {
 pub(super) struct PqKeyOrigin {
     pub(super) seed_fingerprint: [u8; 32],
     pub(super) zip_number: u32,
-    pub(super) coin_type: u32,
-    pub(super) account: u32,
-    pub(super) branch: u32,
-    pub(super) index: u32,
+    pub(super) path: Vec<u32>,
     pub(super) scheme: u8,
     pub(super) mode: u8,
 }
@@ -65,10 +62,8 @@ impl From<PqKeyOrigin> for pczt::KeyOrigin {
     fn from(origin: PqKeyOrigin) -> Self {
         Self::new(
             origin.seed_fingerprint,
-            origin.coin_type,
-            origin.account,
-            pczt::KeyTree::from_parts(origin.zip_number, origin.branch),
-            origin.index,
+            origin.zip_number,
+            origin.path,
             origin.scheme,
             origin.mode,
         )
@@ -86,14 +81,10 @@ fn wire_key_origins(
                 .as_slice()
                 .try_into()
                 .expect("validated Bonsai public key is 40 bytes");
-            let tree = origin.tree();
             let wire = PqKeyOrigin {
                 seed_fingerprint: *origin.seed_fingerprint(),
-                zip_number: tree.zip_number(),
-                coin_type: origin.coin_type(),
-                account: origin.account(),
-                branch: tree.branch(),
-                index: origin.index(),
+                zip_number: origin.zip_number(),
+                path: origin.path().to_vec(),
                 scheme: origin.scheme(),
                 mode: origin.mode(),
             };
@@ -226,44 +217,67 @@ mod tests {
 
     #[test]
     fn key_origin_wire_order_matches_zip374() {
-        let origin = PqKeyOrigin {
-            seed_fingerprint: [7; 32],
-            zip_number: 333,
-            coin_type: 1,
-            account: 3,
-            branch: 1,
-            index: 9,
-            scheme: 1,
-            mode: 0,
-        };
-        let bytes = postcard::to_allocvec(&origin).unwrap();
-        // 32-byte fingerprint, then varints (zip_number=333, coin_type=1, account=3,
-        // branch=1, index=9), then scheme=1 and mode=0.
-        assert_eq!(&bytes[..32], &[7; 32]);
-        assert_eq!(&bytes[32..], &[0xcd, 0x02, 1, 3, 1, 9, 1, 0]);
-        let decoded: PqKeyOrigin = postcard::from_bytes(&bytes).unwrap();
-        assert_eq!(decoded, origin);
+        // After the fingerprint: ZIP number, path length, path elements, scheme and mode.
+        for (zip_number, path, expected) in [
+            (
+                333,
+                alloc::vec![1, 3, 1, 9],
+                &[0xcd, 0x02, 4, 1, 3, 1, 9, 1, 0][..],
+            ),
+            (
+                48,
+                alloc::vec![1, 3, pczt::PQ_THRESHOLD_SCRIPT_TYPE, 0, 9],
+                &[48, 5, 1, 3, 0x99, 0x91, 0x08, 0, 9, 1, 0][..],
+            ),
+        ] {
+            let origin = PqKeyOrigin {
+                seed_fingerprint: [7; 32],
+                zip_number,
+                path,
+                scheme: 1,
+                mode: 0,
+            };
+            let bytes = postcard::to_allocvec(&origin).unwrap();
+            assert_eq!(&bytes[..32], &[7; 32]);
+            assert_eq!(&bytes[32..], expected);
+            assert_eq!(postcard::from_bytes::<PqKeyOrigin>(&bytes).unwrap(), origin);
+        }
     }
 
     #[test]
-    fn zip333_and_zip48_key_origins_round_trip_in_key_origins() {
-        let zip333 = pczt::KeyOrigin::new(
-            [0xaa; 32],
-            1,
-            0,
-            pczt::KeyTree::SingleKey { scope: 0 },
-            5,
-            1,
-            0,
-        );
-        let zip48 = pczt::KeyOrigin::new([0xbb; 32], 1, 2, pczt::KeyTree::THRESHOLD, 7, 1, 1);
+    fn key_origins_preserve_complete_paths_across_zips() {
         let origins = BTreeMap::from([
-            ([1u8; PUBLIC_KEY_BYTES].to_vec(), zip333),
-            ([2u8; PUBLIC_KEY_BYTES].to_vec(), zip48),
+            (
+                [1u8; PUBLIC_KEY_BYTES].to_vec(),
+                pczt::KeyOrigin::new([0xaa; 32], 333, alloc::vec![1, 2, 0, 7], 1, 0),
+            ),
+            (
+                [2u8; PUBLIC_KEY_BYTES].to_vec(),
+                pczt::KeyOrigin::new(
+                    [0xbb; 32],
+                    48,
+                    alloc::vec![1, 2, pczt::PQ_THRESHOLD_SCRIPT_TYPE, 0, 7],
+                    1,
+                    1,
+                ),
+            ),
+            (
+                [3u8; PUBLIC_KEY_BYTES].to_vec(),
+                pczt::KeyOrigin::new([0xcc; 32], 999, alloc::vec![1, 2, 3, 4, 5, 6, 7, 8], 1, 0),
+            ),
         ]);
-        let wire = wire_key_origins(&origins);
-        assert_eq!(wire[&[1u8; PUBLIC_KEY_BYTES]].zip_number, 333);
-        assert_eq!(wire[&[2u8; PUBLIC_KEY_BYTES]].zip_number, 48);
-        assert_eq!(section_key_origins(wire), origins);
+        let output = Output {
+            value: 10,
+            format: 0,
+            scheme: 1,
+            commitment: [0; 32],
+            body: None,
+            key_origins: wire_key_origins(&origins),
+            user_address: None,
+            proprietary: BTreeMap::new(),
+        };
+        let bytes = postcard::to_allocvec(&output).unwrap();
+        let decoded: Output = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(section_key_origins(decoded.key_origins), origins);
     }
 }

@@ -666,10 +666,13 @@ fn spent_key_change_with_key(
             } => Some((coin, *public_key, origin)),
             _ => None,
         })
-        .min_by_key(|(_, _, origin)| origin.index())
+        .min_by_key(|(_, _, origin)| origin.path().last())
     else {
         return Ok(None);
     };
+    if origin.path().is_empty() {
+        return Err(PaymentError::InvalidInput);
+    }
     let scheme = if coin.parameters() == ParameterSet::Bonsai {
         zcash_address::unified::PqScheme::Bonsai
     } else {
@@ -687,7 +690,6 @@ mod tests {
     use super::*;
     use transparent::pq::ParameterSet;
     use zcash_address::unified::PqScheme;
-    use zcash_primitives::transaction::pq::pczt::KeyTree;
     use zcash_protocol::local_consensus::LocalNetwork;
 
     fn activated_network() -> LocalNetwork {
@@ -820,7 +822,7 @@ mod tests {
                 transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap(),
             ),
             public_key,
-            origin: KeyOrigin::new([1; 32], 1, 2, KeyTree::SingleKey { scope: 0 }, index, 1, 0),
+            origin: KeyOrigin::new([1; 32], 333, vec![1, 2, 0, index], 1, 0),
         }
     }
 
@@ -871,6 +873,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn change_requires_a_key_index() {
+        let mut input = pq_coin(3, 2_000_000);
+        let SelectedCoin::PqTransparent { origin, .. } = &mut input else {
+            unreachable!()
+        };
+        *origin = KeyOrigin::new([1; 32], 333, vec![], 1, 0);
+        assert!(matches!(
+            spent_key_change(NetworkType::Test, &[input]),
+            Err(PaymentError::InvalidInput)
+        ));
+    }
+
     /// Change goes back to the receiver of the spent key with the lowest index, whatever the
     /// input order, and only the change output carries a key origin: the one of that key.
     #[test]
@@ -900,8 +915,7 @@ mod tests {
             assert!(quote.change_value.is_positive());
             let parsed = Pczt::parse(&quote.pczt.serialize(), &net, 2.into()).unwrap();
             let section = parsed.pq_transparent();
-            let origin =
-                |index| KeyOrigin::new([1; 32], 1, 2, KeyTree::SingleKey { scope: 0 }, index, 1, 0);
+            let origin = |index| KeyOrigin::new([1; 32], 333, vec![1, 2, 0, index], 1, 0);
             let input_origins: Vec<_> = section
                 .inputs()
                 .iter()
@@ -1086,7 +1100,7 @@ mod tests {
                 transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap(),
             ),
             public_key,
-            origin: KeyOrigin::new([1; 32], 1, 2, KeyTree::SingleKey { scope: 0 }, 3, 1, 0),
+            origin: KeyOrigin::new([1; 32], 333, vec![1, 2, 0, 3], 1, 0),
         };
         let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
         let public_key = secp256k1::PublicKey::from_secret_key(&key);

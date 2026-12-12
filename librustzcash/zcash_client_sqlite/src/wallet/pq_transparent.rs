@@ -1247,7 +1247,11 @@ mod tests {
         assert_eq!(section.inputs()[0].prevout_txid(), &largest);
         let change = &section.outputs()[0];
         assert_eq!(
-            change.key_origins().values().next().map(|o| o.index()),
+            change
+                .key_origins()
+                .values()
+                .next()
+                .and_then(|o| o.path().last().copied()),
             Some(1)
         );
         let key_1: [u8; 32] = db

@@ -34,6 +34,11 @@ pub const PQ_KEY_MATERIAL_BYTES: usize = 3 * zpq_blake2_160::params::N;
 pub struct PqKeyMaterial(Zeroizing<[u8; PQ_KEY_MATERIAL_BYTES]>);
 
 impl PqKeyMaterial {
+    /// Bonsai wipes the secret portion in place when constructing a signing key.
+    pub(crate) fn expose_secret_mut(&mut self) -> &mut [u8; PQ_KEY_MATERIAL_BYTES] {
+        &mut self.0
+    }
+
     /// Returns the secret bytes. Callers must not copy them out of scope.
     pub fn expose_secret(&self) -> &[u8; PQ_KEY_MATERIAL_BYTES] {
         &self.0

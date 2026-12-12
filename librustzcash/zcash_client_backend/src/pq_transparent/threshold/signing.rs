@@ -69,10 +69,13 @@ fn inspect<P: Parameters, E>(
         // its full path, the revealed body, and the authenticated spent output.
         let mut address = None;
         for (key, origin) in input.key_origins() {
-            if origin.seed_fingerprint() != &fingerprint || origin.tree() != KeyTree::THRESHOLD {
+            if origin.seed_fingerprint() != &fingerprint || origin.zip_number() != 48 {
                 continue;
             }
-            let Some(index) = PqKeyIndex::new(origin.index()) else {
+            let [_, _, PQ_THRESHOLD_SCRIPT_TYPE, 0, index] = origin.path() else {
+                continue;
+            };
+            let Some(index) = PqKeyIndex::new(*index) else {
                 continue;
             };
             if !policy.defined_indices().contains(&index.index()) {
