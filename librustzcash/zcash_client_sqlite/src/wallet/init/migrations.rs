@@ -717,6 +717,10 @@ pub(crate) fn has_transparent_reservations_schema(
     )
 }
 
+pub(crate) fn has_threshold_accounts(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    is_applied(conn, threshold_accounts::MIGRATION_ID)
+}
+
 fn is_applied(conn: &rusqlite::Connection, migration: Uuid) -> rusqlite::Result<bool> {
     conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM schemer_migrations WHERE id = ?1)")?
         .query_row([migration.as_bytes().as_slice()], |row| row.get(0))

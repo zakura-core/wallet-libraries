@@ -25,6 +25,8 @@ impl RusqliteMigration for Migration {
             db::TABLE_THRESHOLD_ACCOUNTS,
             db::TABLE_THRESHOLD_ADDRESSES,
             db::TABLE_THRESHOLD_EXPORTS,
+            db::TABLE_THRESHOLD_SCANS,
+            db::TABLE_THRESHOLD_RECEIPTS,
         ] {
             conn.execute_batch(ddl)?;
         }

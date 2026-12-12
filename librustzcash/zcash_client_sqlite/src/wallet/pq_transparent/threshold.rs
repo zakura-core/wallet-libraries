@@ -8,6 +8,8 @@ use zakura_pq_keys::{
 use zcash_client_backend::pq_transparent::threshold::ThresholdAddress;
 
 mod backup;
+mod sync;
+pub use sync::{History, Receipt};
 
 /// Local identifier. Allocate before exporting a cosigner's first batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +39,12 @@ pub struct ThresholdAccount {
 /// A rejected threshold wallet operation.
 #[derive(Debug)]
 pub enum Error {
+    /// Synchronize this revision at the current wallet tip.
+    SyncRequired,
+    /// The index could not supply the requested history.
+    Index(Box<tonic::Status>),
+    /// Inconsistent transaction history.
+    InvalidHistory,
     /// SQLite rejected the operation.
     Database(rusqlite::Error),
     /// The wallet could not complete the operation.

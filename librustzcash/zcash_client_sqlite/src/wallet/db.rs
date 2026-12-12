@@ -2339,3 +2339,7 @@ pub(super) const TABLE_THRESHOLD_ACCOUNTS: &str = "CREATE TABLE threshold_accoun
 pub(super) const TABLE_THRESHOLD_ADDRESSES: &str = "CREATE TABLE threshold_addresses (account BLOB NOT NULL REFERENCES threshold_accounts(id), idx INTEGER NOT NULL, commitment BLOB NOT NULL UNIQUE, issued INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,idx))";
 
 pub(super) const TABLE_THRESHOLD_EXPORTS: &str = "CREATE TABLE threshold_exports (public_key BLOB PRIMARY KEY NOT NULL, account BLOB NOT NULL)";
+
+pub(super) const TABLE_THRESHOLD_SCANS: &str = "CREATE TABLE threshold_scans (account BLOB PRIMARY KEY NOT NULL REFERENCES threshold_accounts(id), scanned_revision INTEGER NOT NULL, height INTEGER NOT NULL, hash BLOB NOT NULL)";
+
+pub(super) const TABLE_THRESHOLD_RECEIPTS: &str = "CREATE TABLE threshold_receipts (account BLOB NOT NULL, idx INTEGER NOT NULL, txid BLOB NOT NULL, pos INTEGER NOT NULL, height INTEGER NOT NULL, raw BLOB NOT NULL, spent BLOB, spent_height INTEGER, PRIMARY KEY(txid,pos), FOREIGN KEY(account,idx) REFERENCES threshold_addresses(account,idx))";

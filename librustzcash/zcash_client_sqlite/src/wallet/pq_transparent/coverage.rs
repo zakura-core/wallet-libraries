@@ -11,6 +11,12 @@ pub(in crate::wallet) fn invalidate_above(
     if !wallet::init::migrations::has_pq_transparent_keys_schema(conn)? {
         return Ok(());
     }
+    if wallet::init::migrations::has_threshold_accounts(conn)? {
+        conn.execute(
+            "DELETE FROM threshold_scans WHERE height>?1",
+            [u32::from(rescan_floor)],
+        )?;
+    }
     conn.execute(
         "UPDATE pq_transparent_accounts SET scan_generation=scan_generation+1, initial_scan_required=1,
         target_height=NULL,target_hash=NULL WHERE target_height>?1",
@@ -62,7 +68,7 @@ pub(super) fn scan_start<P: Parameters>(
     Ok(BlockHeight::from(birthday).max(activation))
 }
 
-fn wallet_matches(conn: &Connection, tip: &BlockId) -> Result<bool, SqliteClientError> {
+pub(super) fn wallet_matches(conn: &Connection, tip: &BlockId) -> Result<bool, SqliteClientError> {
     let Ok(height) = BlockHeight::try_from(tip.height) else {
         return Ok(false);
     };
