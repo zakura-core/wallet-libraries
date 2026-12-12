@@ -63,6 +63,7 @@ mod status_inclusion_evidence;
 mod status_reconfirmation;
 mod support_legacy_sqlite;
 mod support_zcashd_wallet_import;
+mod threshold_accounts;
 mod transaction_reconfirmation_receipts;
 mod transactions_mined_height_index;
 mod transparent_activation_schema;
@@ -193,6 +194,7 @@ pub mod ids {
         status_reconfirmation::MIGRATION_ID as STATUS_RECONFIRMATION,
         support_legacy_sqlite::MIGRATION_ID as SUPPORT_LEGACY_SQLITE,
         support_zcashd_wallet_import::MIGRATION_ID as SUPPORT_ZCASHD_WALLET_IMPORT,
+        threshold_accounts::MIGRATION_ID as THRESHOLD_ACCOUNTS,
         transaction_reconfirmation_receipts::MIGRATION_ID as TRANSACTION_RECONFIRMATION_RECEIPTS,
         transactions_mined_height_index::MIGRATION_ID as TRANSACTIONS_MINED_HEIGHT_INDEX,
         transparent_activation_schema::MIGRATION_ID as TRANSPARENT_ACTIVATION_SCHEMA,
@@ -444,6 +446,7 @@ pub(super) fn all_migrations<
         }),
         Box::new(pq_transparent_coin_storage::Migration),
         Box::new(pq_transparent_key_path_reset::Migration),
+        Box::new(threshold_accounts::Migration),
         Box::new(orchard_ironwood_migration_tables::Migration),
         Box::new(tree_retained_checkpoints::Migration),
         Box::new(note_locking::Migration),
@@ -758,7 +761,7 @@ pub(crate) fn forget_txid_enhancement(conn: &rusqlite::Connection) {
 }
 
 /// Leaf migrations as of the current repository state.
-pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_key_path_reset::MIGRATION_ID];
+pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[threshold_accounts::MIGRATION_ID];
 
 pub(super) fn verify_network_compatibility<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
@@ -873,6 +876,7 @@ pub(crate) mod tests {
             ids::PQ_TRANSPARENT_SCHEMA_REPAIR,
             ids::PQ_TRANSPARENT_COIN_STORAGE,
             ids::PQ_TRANSPARENT_KEY_PATH_RESET,
+            ids::THRESHOLD_ACCOUNTS,
             ids::DROP_ZIP318_POOL_MIGRATION,
             ids::ENSURE_DEFAULT_TRANSPARENT_ADDRESS,
             ids::ENSURE_ORCHARD_UA_RECEIVER,

@@ -49,6 +49,7 @@ pub use coins::SpendablePqTransparentCoin;
 mod notes;
 pub(super) mod proposals;
 mod selection;
+pub mod threshold;
 #[cfg(feature = "orchard")]
 pub use selection::MAX_SHIELDED_COINS;
 

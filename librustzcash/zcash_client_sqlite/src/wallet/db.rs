@@ -2333,3 +2333,9 @@ pub(super) const TABLE_TRANSPARENT_OUTPOINT_RESERVATIONS: &str =
     proposal_id BLOB NOT NULL REFERENCES pq_transparent_proposals(id) ON DELETE CASCADE,
     PRIMARY KEY(txid, output_index)
 )";
+
+pub(super) const TABLE_THRESHOLD_ACCOUNTS: &str = "CREATE TABLE threshold_accounts (id BLOB PRIMARY KEY NOT NULL, policy BLOB NOT NULL, own INTEGER, revision INTEGER NOT NULL, backed INTEGER NOT NULL DEFAULT 0)";
+
+pub(super) const TABLE_THRESHOLD_ADDRESSES: &str = "CREATE TABLE threshold_addresses (account BLOB NOT NULL REFERENCES threshold_accounts(id), idx INTEGER NOT NULL, commitment BLOB NOT NULL UNIQUE, issued INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,idx))";
+
+pub(super) const TABLE_THRESHOLD_EXPORTS: &str = "CREATE TABLE threshold_exports (public_key BLOB PRIMARY KEY NOT NULL, account BLOB NOT NULL)";
