@@ -130,6 +130,35 @@ pub fn decide(
     tip: u32,
     scanned: impl Fn(u32) -> Result<Option<[u8; 32]>>,
 ) -> Result<Decision> {
+    // Keep a network-wide high-water mark even as newer releases add
+    // checkpoints. An older installation cannot silently fall back to NU8.
+    if let Some(key) = load(db, &anchor.network.genesis_hash().0, 0)? {
+        if key != anchor.key {
+            let old = load(db, &key, 0)?.ok_or(Error::State)?;
+            let id = u32::from_le_bytes(
+                old.get(..4)
+                    .ok_or(Error::State)?
+                    .try_into()
+                    .map_err(|_| Error::State)?,
+            );
+            let height = u32::from_le_bytes(
+                old.get(4..8)
+                    .ok_or(Error::State)?
+                    .try_into()
+                    .map_err(|_| Error::State)?,
+            );
+            if height > tip || key.len() != 68 || key[..32] != anchor.key[..32] {
+                return Err(Error::Conflict);
+            }
+            if id == advertised && advertised == u32::from(compiled) {
+                return Ok(Decision::Compiled);
+            }
+            if BranchId::try_from(advertised).is_ok() {
+                return Err(Error::Conflict);
+            }
+            return Ok(Decision::Verify);
+        }
+    }
     let saved = load(db, &anchor.key, 0)?;
     if let Some(bytes) = saved {
         let data: [u8; 40] = bytes.try_into().map_err(|_| Error::State)?;
@@ -175,7 +204,12 @@ pub fn cached(
     tip: u32,
     scanned: impl Fn(u32) -> Result<Option<[u8; 32]>>,
 ) -> Result<BranchId> {
-    let Some(data) = load(db, &anchor.key, 0)? else {
+    let current =
+        load(db, &anchor.network.genesis_hash().0, 0)?.unwrap_or_else(|| anchor.key.clone());
+    let Some(data) = load(db, &current, 0)? else {
+        if current != anchor.key {
+            return Err(Error::State);
+        }
         return Ok(compiled);
     };
     let raw = u32::from_le_bytes(

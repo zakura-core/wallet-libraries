@@ -45,6 +45,27 @@ impl fmt::Display for TransactionReadError {
 
 impl std::error::Error for TransactionReadError {}
 
+/// Parse a transaction for history or identification. Reading an ID from
+/// untrusted bytes does not authorize spending. Use the independently
+/// resolved network parameters when building or approving payments.
+pub fn read_history_transaction(bytes: &[u8], legacy: BranchId) -> std::io::Result<Transaction> {
+    let branch = match bytes.get(..12) {
+        Some([5..=7, 0, 0, 128, _, _, _, _, a, b, c, d]) => {
+            let id = u32::from_le_bytes([*a, *b, *c, *d]);
+            zcash_protocol::consensus::SigningContext::compatible_nu8(id)
+                .map(|ctx| ctx.branch_id())
+                .unwrap_or(legacy)
+        }
+        _ => legacy,
+    };
+    let mut reader = bytes;
+    let tx = Transaction::read(&mut reader, branch)?;
+    if !reader.is_empty() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(tx)
+}
+
 /// Reads one transaction from `bytes`, which must hold exactly its encoding.
 ///
 /// `consensus_branch_id` is used to read transactions from before v5, whose encoding does not
@@ -57,10 +78,8 @@ pub fn read_transaction(
     bytes: &[u8],
     consensus_branch_id: BranchId,
 ) -> Result<Transaction, TransactionReadError> {
-    let mut reader = bytes;
-    match Transaction::read(&mut reader, consensus_branch_id) {
-        Ok(transaction) if reader.is_empty() => Ok(transaction),
-        Ok(_) => Err(TransactionReadError::Malformed),
+    match read_history_transaction(bytes, consensus_branch_id) {
+        Ok(transaction) => Ok(transaction),
         Err(_) => Err(unsupported_bundles(bytes).unwrap_or(TransactionReadError::Malformed)),
     }
 }

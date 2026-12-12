@@ -96,3 +96,25 @@ fn known_branches_do_not_need_proof_or_header_state() {
     assert!(check(BranchId::Nu7.into()).is_err());
     assert!(!db.table_exists(None, "verified_upgrade").unwrap());
 }
+
+#[test]
+fn reusing_evidence_requires_the_same_scan_and_blocks_silent_downgrades() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE verified_upgrade(anchor BLOB,slot INTEGER,payload BLOB,checksum BLOB,PRIMARY KEY(anchor,slot))").unwrap();
+    let anchor = Anchor::installed(Network::Mainnet, 0, None).unwrap();
+    let mut data = 42u32.to_le_bytes().to_vec();
+    data.extend(5u32.to_le_bytes());
+    data.extend([7; 32]);
+    save(&db, &anchor.network.genesis_hash().0, 0, &anchor.key).unwrap();
+    save(&db, &anchor.key, 0, &data).unwrap();
+    let check =
+        |a: &Anchor, id, hash| decide(&db, a, BranchId::Nu8, id, 9, |_| Ok(Some([hash; 32])));
+    assert!(matches!(check(&anchor, 42, 7), Ok(Decision::Verified(_))));
+    assert!(check(&anchor, BranchId::Nu8.into(), 7).is_err());
+    assert_eq!(check(&anchor, 42, 6).unwrap(), Decision::Verify);
+    assert_eq!(check(&anchor, 43, 7).unwrap(), Decision::Verify);
+    let mut newer = anchor.clone();
+    newer.key[36] ^= 1;
+    assert!(check(&newer, BranchId::Nu8.into(), 7).is_err());
+    assert_eq!(check(&newer, 42, 7).unwrap(), Decision::Verify);
+}

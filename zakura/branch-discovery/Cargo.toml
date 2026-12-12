@@ -7,8 +7,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
-zakura-chain = { git = "https://github.com/zakura-core/zakura", rev = "e5d19587a782db3c8ff10507fa3179ecab45295f" }
-zakura-header-chain = { git = "https://github.com/zakura-core/zakura", rev = "e5d19587a782db3c8ff10507fa3179ecab45295f" }
+zakura-chain = { git = "https://github.com/zakura-core/zakura", rev = "c6d7fa2029705f9002d91e944ec269dc369380c7" }
+zakura-header-chain = { git = "https://github.com/zakura-core/zakura", rev = "c6d7fa2029705f9002d91e944ec269dc369380c7" }
 zcash_client_backend = { package = "zakura-client-backend", path = "../../librustzcash/zcash_client_backend", default-features = false, features = ["lightwalletd-tonic-transport"] }
 zcash_protocol.workspace = true
 zcash_primitives = { workspace = true, features = ["multicore", "backend-halo2"] }
@@ -21,4 +21,4 @@ chrono = "0.4"
 thiserror = "2"
 
 [dev-dependencies]
-zakura-test = { git = "https://github.com/zakura-core/zakura", rev = "e5d19587a782db3c8ff10507fa3179ecab45295f" }
+zakura-test = { git = "https://github.com/zakura-core/zakura", rev = "c6d7fa2029705f9002d91e944ec269dc369380c7" }

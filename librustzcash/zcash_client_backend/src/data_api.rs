@@ -113,7 +113,7 @@ pub mod status;
 mod transaction_read;
 pub mod transparent_ledger;
 
-pub use transaction_read::{TransactionReadError, read_transaction};
+pub use transaction_read::{TransactionReadError, read_history_transaction, read_transaction};
 
 #[cfg(feature = "transparent-inputs")]
 use {

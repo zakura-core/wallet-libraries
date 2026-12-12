@@ -12,7 +12,7 @@ use zcash_client_backend::proto::service::{
     BlockHeader, BlockId, BlockRange, ChainSpec,
     compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zcash_protocol::consensus::SigningContext;
+use zcash_protocol::consensus::{BranchId, SigningContext};
 
 pub type Client = CompactTxStreamerClient<Channel>;
 
@@ -175,12 +175,14 @@ pub async fn discover(
     clients: Vec<Client>,
     scanned: impl Fn(&Connection, u32) -> Result<Option<[u8; 32]>>,
     mut progress: impl FnMut(u32, u32) -> bool,
-) -> Result<SigningContext> {
+) -> Result<BranchId> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS verified_upgrade(
         anchor BLOB NOT NULL,slot INTEGER NOT NULL,payload BLOB NOT NULL,checksum BLOB NOT NULL,
         PRIMARY KEY(anchor,slot)) WITHOUT ROWID",
     )?;
+    let network = anchor.network.genesis_hash().0;
+    let original = load(&db, &network, 0)?;
     let accepted = load(&db, &anchor.key, 1)?;
     let a = anchor.clone();
     let previous = verify(move || {
@@ -238,9 +240,18 @@ pub async fn discover(
     if branch != advertised {
         return Err(Error::Conflict);
     }
-    let context = SigningContext::compatible_nu8(branch).ok_or(Error::Unsupported)?;
+    // A reorganization can remove every block of a previously verified
+    // upgrade. Reverting to NU8 still requires a stronger verified chain.
+    let context = if branch == u32::from(BranchId::Nu8) && previous.is_some() {
+        BranchId::Nu8
+    } else {
+        SigningContext::compatible_nu8(branch)
+            .ok_or(Error::Unsupported)?
+            .branch_id()
+    };
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if scanned(&tx, height)? != Some(point.hash.0)
+        || load(&tx, &network, 0)? != original
         || load(&tx, &anchor.key, 1)? != previous.as_ref().map(Candidate::bytes)
     {
         return Err(Error::Conflict);
@@ -248,6 +259,7 @@ pub async fn discover(
     let mut bytes = branch.to_le_bytes().to_vec();
     bytes.extend(height.to_le_bytes());
     bytes.extend(point.hash.0);
+    save(&tx, &network, 0, &anchor.key)?;
     save(&tx, &anchor.key, 0, &bytes)?;
     save(&tx, &anchor.key, 1, &winner.bytes())?;
     tx.execute(

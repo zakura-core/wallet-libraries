@@ -141,9 +141,8 @@ pub(super) fn load_spendable_coins<P: Parameters>(
 
 /// Decodes the indexed funding transaction and verifies its identity.
 pub(super) fn read_funding(raw: &[u8], txid: &[u8; 32]) -> Result<Transaction, SqliteClientError> {
-    let mut bytes = raw;
-    let funding = Transaction::read(&mut bytes, BranchId::Nu8)?;
-    if !bytes.is_empty() || funding.txid().as_ref() != txid {
+    let funding = zcash_client_backend::data_api::read_history_transaction(raw, BranchId::Nu8)?;
+    if funding.txid().as_ref() != txid {
         return Err(invalid(
             "indexed funding transaction does not match its outpoint",
         ));
