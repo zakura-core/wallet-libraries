@@ -58,13 +58,30 @@ pub(super) fn read(
     params: &impl Parameters,
     id: ThresholdAccountId,
 ) -> Result<History, Error> {
-    let tip=conn.query_row("SELECT height,hash FROM threshold_scans JOIN threshold_accounts ON account=id AND scanned_revision=revision WHERE account=?1",[id.0],|r|Ok(BlockId{height:r.get(0)?,hash:r.get(1)?})).optional()?.ok_or(Error::SyncRequired)?;
+    let tip = conn
+        .query_row(
+            "SELECT height,hash FROM threshold_scans
+            JOIN threshold_accounts ON account=id AND scanned_revision=revision
+            WHERE account=?1",
+            [id.0],
+            |r| {
+                Ok(BlockId {
+                    height: r.get(0)?,
+                    hash: r.get(1)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or(Error::SyncRequired)?;
     if !coverage::wallet_matches(conn, &tip)?
         || u64::from(u32::from(active_target(conn, params)?)) != tip.height + 1
     {
         return Err(Error::SyncRequired);
     }
-    let mut stmt=conn.prepare("SELECT idx,txid,pos,height,raw,spent,spent_height FROM threshold_receipts WHERE account=?1 ORDER BY txid,pos")?;
+    let mut stmt = conn.prepare(
+        "SELECT idx,txid,pos,height,raw,spent,spent_height FROM threshold_receipts
+            WHERE account=?1 ORDER BY txid,pos",
+    )?;
     let mut rows = stmt.query([id.0])?;
     let mut receipts = vec![];
     while let Some(row) = rows.next()? {
@@ -202,14 +219,20 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                             .ok_or(Error::InvalidHistory)
                     })
                     .transpose()?;
-                tx.execute("INSERT INTO threshold_receipts(account,idx,txid,pos,height,raw,spent,spent_height) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id.0,idx,point.hash(),point.n(),u32::from(*height),bytes,spent.map(|s|s.as_ref()),spent_height])?;
+                tx.execute("INSERT INTO threshold_receipts(account,idx,txid,pos,height,raw,spent,spent_height)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+params![id.0,idx,point.hash(),point.n(),u32::from(*height),bytes,spent.map(|s|s.as_ref()),spent_height])?;
                 tx.execute(
                     "UPDATE threshold_addresses SET issued=1 WHERE account=?1 AND idx=?2",
                     params![id.0, idx],
                 )?;
             }
         }
-        tx.execute("INSERT OR REPLACE INTO threshold_scans(account,scanned_revision,height,hash) VALUES(?1,?2,?3,?4)",params![id.0,account.revision,height,tip.hash])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO threshold_scans(account,scanned_revision,height,hash)
+            VALUES(?1,?2,?3,?4)",
+            params![id.0, account.revision, height, tip.hash],
+        )?;
         let result = read(&tx, params, id)?;
         tx.commit()?;
         Ok(result)

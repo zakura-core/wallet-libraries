@@ -451,7 +451,10 @@ Use a single authoritative signing database per cosigner. Initialize each key
 once with `initialize_threshold_budget` and the complete trusted set of distinct
 digests already signed. Only a known unused key starts with an empty set.
 Every signing attempt reserves its digest before calling the signer. A lost
-reply can be retried with the same digest. Never resume signing from an old
+reply can be retried with the same digest. To move authority, stop signing on
+the old device, export each key's `threshold_signing_history`, and transfer it
+with authenticated key identity and freshness information. Verify it before
+initializing the destination and retire the old writer. Never resume signing from an old
 snapshot, or use a second independent database for the same key. An external
 signer used by several clients must enforce a shared budget itself. If the
 complete history is unavailable, leave the restored key disabled. A policy

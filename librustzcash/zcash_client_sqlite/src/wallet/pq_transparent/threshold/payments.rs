@@ -101,7 +101,13 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
         let keys = load(&tx, params.network_type(), id)?.keys;
         let mut history = sync::read(&tx, params, id)?;
         let min = confirmations.get();
-        tx.execute("DELETE FROM threshold_locks WHERE payment IN (SELECT id FROM threshold_payments WHERE expiry+?1<?2)",params![SIGNED_SPEND_REWIND_DEPTH,u32::from(target)])?;
+        tx.execute(
+            "DELETE FROM threshold_locks
+            WHERE payment IN
+            (SELECT id FROM threshold_payments
+            WHERE expiry+?1<?2)",
+            params![SIGNED_SPEND_REWIND_DEPTH, u32::from(target)],
+        )?;
         history.receipts.sort_by_key(|r| std::cmp::Reverse(r.value));
         let mut inputs = vec![];
         let mut selected = None;
@@ -141,7 +147,17 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
         }
         let quote = selected.ok_or(Error::Quote(PaymentError::InsufficientFunds))?;
         let payment = Uuid::new_v4();
-        tx.execute("INSERT INTO threshold_payments(id,account,envelope,depth,expiry) VALUES(?1,?2,?3,?4,?5)",params![payment,id.0,quote.pczt.serialize(),min,u32::from(quote.pczt.expiry_height())])?;
+        tx.execute(
+            "INSERT INTO threshold_payments(id,account,envelope,depth,expiry)
+            VALUES(?1,?2,?3,?4,?5)",
+            params![
+                payment,
+                id.0,
+                quote.pczt.serialize(),
+                min,
+                u32::from(quote.pczt.expiry_height())
+            ],
+        )?;
         for input in quote.pczt.pq_transparent().inputs() {
             tx.execute(
                 "INSERT INTO threshold_locks(txid,pos,payment) VALUES(?1,?2,?3)",
@@ -158,7 +174,11 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
 
     /// List saved payments including submitted transactions until their locks expire.
     pub fn threshold_payments(&self, id: ThresholdAccountId) -> Result<Vec<Uuid>, Error> {
-        let mut stmt=self.conn.borrow().prepare("SELECT DISTINCT payment FROM threshold_locks JOIN threshold_payments ON payment=id WHERE account=?1")?;
+        let mut stmt = self.conn.borrow().prepare(
+            "SELECT DISTINCT payment FROM threshold_locks
+            JOIN threshold_payments ON payment=id
+            WHERE account=?1",
+        )?;
         Ok(stmt
             .query_map([id.0], |r| r.get(0))?
             .collect::<Result<_, _>>()?)
@@ -198,7 +218,13 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
     /// Cancel an unfinished request. A finalized transaction can still be mined.
     pub fn cancel_threshold_payment(&mut self, id: Uuid) -> Result<bool, Error> {
         let tx = self.conn.borrow_mut().transaction()?;
-        tx.execute("DELETE FROM threshold_locks WHERE payment=?1 AND EXISTS(SELECT 1 FROM threshold_payments WHERE id=?1 AND signed IS NULL)",[id])?;
+        tx.execute(
+            "DELETE FROM threshold_locks
+            WHERE payment=?1 AND EXISTS(
+            SELECT 1 FROM threshold_payments
+            WHERE id=?1 AND signed IS NULL)",
+            [id],
+        )?;
         let removed = tx.execute(
             "DELETE FROM threshold_payments WHERE id=?1 AND signed IS NULL",
             [id],

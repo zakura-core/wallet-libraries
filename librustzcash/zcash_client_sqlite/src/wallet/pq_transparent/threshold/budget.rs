@@ -41,6 +41,42 @@ fn charge(conn: &mut Connection, key: &[u8; 40], digest: &[u8]) -> rusqlite::Res
 }
 
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// Export the complete set of charged digests for one local key.
+    /// Quiesce all signers before moving authority. Authenticate the key,
+    /// index, policy and freshness of this snapshot independently before import.
+    /// An uninitialized budget is an error, never an empty signing history.
+    pub fn threshold_signing_history(
+        &mut self,
+        id: ThresholdAccountId,
+        index: PqKeyIndex,
+    ) -> Result<Vec<[u8; 32]>, Error> {
+        let tx = self.conn.borrow_mut().transaction()?;
+        let account = load(&tx, self.params.network_type(), id)?;
+        let batch = account
+            .own
+            .and_then(|i| account.keys.batches().get(i))
+            .ok_or(Error::InvalidSigner)?;
+        let key = batch.key(index).ok_or(Error::InvalidPolicy)?;
+        let remaining: u32 = tx.query_row(
+            "SELECT remaining FROM threshold_budgets WHERE public_key=?1",
+            [&key[..]],
+            |r| r.get(0),
+        )?;
+        let mut stmt =
+            tx.prepare("SELECT digest FROM threshold_digests WHERE public_key=?1 ORDER BY digest")?;
+        let digests = stmt
+            .query_map([&key[..]], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if limit(batch.profile())
+            .checked_sub(remaining)
+            .map(|n| n as usize)
+            != Some(digests.len())
+        {
+            return Err(Error::InvalidHistory);
+        }
+        Ok(digests)
+    }
+
     /// Register the complete trusted signing history of one local key exactly once.
     /// Supply an empty list only for a newly derived key known never to have signed.
     /// An unknown or stale history cannot be reconstructed from the blockchain.

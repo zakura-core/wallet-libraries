@@ -108,8 +108,15 @@ fn load(
 
 fn claim(conn: &Connection, id: ThresholdAccountId, batch: &PqKeyBatch) -> Result<(), Error> {
     for key in batch.keys() {
-        if conn.execute("INSERT INTO threshold_exports(public_key,account) VALUES(?1,?2)
-        ON CONFLICT(public_key) DO UPDATE SET account=excluded.account WHERE account=excluded.account",params![&key[..],id.0])?!=1{return Err(Error::KeyInUse)}
+        if conn.execute(
+            "INSERT INTO threshold_exports(public_key,account) VALUES(?1,?2)
+        ON CONFLICT(public_key) DO UPDATE SET account=excluded.account
+            WHERE account=excluded.account",
+            params![&key[..], id.0],
+        )? != 1
+        {
+            return Err(Error::KeyInUse);
+        }
     }
     Ok(())
 }
@@ -145,6 +152,17 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         claim(&tx, id, &batch)?;
         tx.commit()?;
         Ok(batch)
+    }
+
+    /// Enumerate accounts after reopening the wallet. The IDs are local to this file.
+    pub fn threshold_accounts(&self) -> Result<Vec<ThresholdAccountId>, Error> {
+        let mut stmt = self
+            .conn
+            .borrow()
+            .prepare("SELECT id FROM threshold_accounts ORDER BY id")?;
+        Ok(stmt
+            .query_map([], |r| r.get(0).map(ThresholdAccountId))?
+            .collect::<Result<_, _>>()?)
     }
 
     /// Read the accepted policy and its backup coverage.
@@ -247,7 +265,14 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         }
         let address = ThresholdAddress::derive(network, &account.keys, index)
             .map_err(|_| Error::InvalidPolicy)?;
-        if tx.execute("UPDATE threshold_addresses SET issued=1 WHERE account=?1 AND idx=?2 AND issued=0 AND commitment=?3",params![id.0,index.index(),address.commitment()])?!=1{return Err(Error::AlreadyIssued)}
+        if tx.execute(
+            "UPDATE threshold_addresses SET issued=1
+            WHERE account=?1 AND idx=?2 AND issued=0 AND commitment=?3",
+            params![id.0, index.index(), address.commitment()],
+        )? != 1
+        {
+            return Err(Error::AlreadyIssued);
+        }
         tx.commit()?;
         Ok(address.address())
     }
@@ -311,6 +336,18 @@ mod tests {
             db.issue_threshold_address(id, PqKeyIndex::ZERO),
             Err(Error::BackupRequired)
         ));
+        assert_eq!(db.threshold_accounts().unwrap(), vec![id]);
+        assert!(db.threshold_signing_history(id, PqKeyIndex::ZERO).is_err());
+        db.initialize_threshold_budget(id, PqKeyIndex::ZERO, &[[3; 32]])
+            .unwrap();
+        assert!(
+            db.initialize_threshold_budget(id, PqKeyIndex::ZERO, &[])
+                .is_err()
+        );
+        assert_eq!(
+            db.threshold_signing_history(id, PqKeyIndex::ZERO).unwrap(),
+            vec![[3; 32]]
+        );
         let backup = db.threshold_backup(id).unwrap();
         assert_eq!(db.decode_threshold_backup(&backup).unwrap(), *policy.keys());
         for len in 0..backup.len() {
@@ -335,7 +372,12 @@ mod tests {
                 .unwrap();
         }
         policy.accept_update(2, extended, &mut signers[0]).unwrap();
-        db.conn.execute_batch("CREATE TEMP TRIGGER interrupt_update BEFORE INSERT ON threshold_addresses BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+        db.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER interrupt_update BEFORE INSERT ON threshold_addresses
+            BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+            )
+            .unwrap();
         assert!(
             db.store_threshold_policy(id, AccountPolicy::Cosigner(&policy))
                 .is_err()
