@@ -1055,6 +1055,8 @@ mod tests {
             db::TABLE_THRESHOLD_ACCOUNTS,
             db::TABLE_THRESHOLD_ADDRESSES,
             db::TABLE_THRESHOLD_EXPORTS,
+            db::TABLE_THRESHOLD_LOCKS,
+            db::TABLE_THRESHOLD_PAYMENTS,
             db::TABLE_THRESHOLD_RECEIPTS,
             db::TABLE_THRESHOLD_SCANS,
             db::TABLE_TPIR_ACTIVE_ACCOUNTS,

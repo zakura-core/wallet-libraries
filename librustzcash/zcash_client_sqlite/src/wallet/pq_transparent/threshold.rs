@@ -8,6 +8,8 @@ use zakura_pq_keys::{
 use zcash_client_backend::pq_transparent::threshold::ThresholdAddress;
 
 mod backup;
+mod payments;
+pub use payments::PendingPayment;
 mod sync;
 pub use sync::{History, Receipt};
 
@@ -39,6 +41,12 @@ pub struct ThresholdAccount {
 /// A rejected threshold wallet operation.
 #[derive(Debug)]
 pub enum Error {
+    /// The proposal cannot be funded under the requested fee rule.
+    Quote(zcash_client_backend::pq_transparent::payment::PaymentError),
+    /// The request expired, lost funding, or failed verification.
+    InvalidPayment,
+    /// The node returned this submission error code.
+    Rejected(i32),
     /// Synchronize this revision at the current wallet tip.
     SyncRequired,
     /// The index could not supply the requested history.
