@@ -81,6 +81,15 @@ pub enum PqProfile {
 }
 
 impl PqProfile {
+    /// Maximum number of distinct digests one key may sign under ZIP 274.
+    /// The caller or signer maintains the durable record across all sessions.
+    pub const fn signing_budget(self) -> u32 {
+        match self {
+            Self::Regular => 1 << 21,
+            Self::HighVolume => 1 << 28,
+        }
+    }
+
     /// The mode number: the second byte of the key derivation's tag. It equals the Bonsai
     /// mode byte.
     pub const fn code(self) -> u8 {

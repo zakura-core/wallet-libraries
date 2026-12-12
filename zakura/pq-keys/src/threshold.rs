@@ -338,6 +338,52 @@ impl PqThresholdKeys {
         Ok(Self { threshold, batches })
     }
 
+    /// Validate the complete replacement lists without a seed. Every held key,
+    /// including keys beyond the shortest batch, must remain in the same slot.
+    /// Before adopting the result, derive each newly defined address. Cosigners
+    /// must additionally use [`PqThresholdPolicy::accept_update`].
+    pub fn validate_update(
+        &self,
+        threshold: u8,
+        batches: Vec<PqKeyBatch>,
+    ) -> Result<Self, PqPolicyError> {
+        if threshold != self.threshold {
+            return Err(PqPolicyError::ChangedThreshold);
+        }
+        if batches.len() != self.batches.len() {
+            return Err(PqPolicyError::ChangedCosigners);
+        }
+        for (cosigner, (held, new)) in self.batches.iter().zip(&batches).enumerate() {
+            if (
+                new.seed_fingerprint,
+                new.account,
+                new.script_type,
+                new.profile,
+                new.start,
+            ) != (
+                held.seed_fingerprint,
+                held.account,
+                held.script_type,
+                held.profile,
+                held.start,
+            ) {
+                return Err(PqPolicyError::ChangedCosigner { cosigner });
+            }
+            if let Some(index) = held
+                .indices()
+                .find(|&i| new.keys.get((i - held.start.index()) as usize) != held.key_at(i))
+            {
+                return Err(PqPolicyError::ChangedKey { cosigner, index });
+            }
+        }
+        Self::new(threshold, batches)
+    }
+
+    /// Whether any cosigner has supplied this key, including beyond the shared range.
+    pub fn contains_key(&self, key: &PqPublicKey) -> bool {
+        self.batches.iter().any(|batch| batch.keys().contains(key))
+    }
+
     /// The threshold `k`.
     pub fn threshold(&self) -> u8 {
         self.threshold
@@ -428,39 +474,11 @@ impl PqThresholdPolicy {
         batches: Vec<PqKeyBatch>,
         signer: &mut S,
     ) -> Result<(), PqThresholdError<S::Error>> {
-        let policy = PqThresholdError::<S::Error>::Policy;
-        if threshold != self.threshold() {
-            return Err(policy(PqPolicyError::ChangedThreshold));
-        }
-        if batches.len() != self.batches().len() {
-            return Err(policy(PqPolicyError::ChangedCosigners));
-        }
-        for (cosigner, (held, new)) in self.batches().iter().zip(&batches).enumerate() {
-            if (
-                new.seed_fingerprint,
-                new.account,
-                new.script_type,
-                new.profile,
-                new.start,
-            ) != (
-                held.seed_fingerprint,
-                held.account,
-                held.script_type,
-                held.profile,
-                held.start,
-            ) {
-                return Err(policy(PqPolicyError::ChangedCosigner { cosigner }));
-            }
-            if let Some(index) = held
-                .indices()
-                .find(|&i| new.keys.get((i - held.start.index()) as usize) != held.key_at(i))
-            {
-                return Err(policy(PqPolicyError::ChangedKey { cosigner, index }));
-            }
-        }
-        // Every start is unchanged, so every batch still starts at index 0.
         let updated = Self {
-            keys: PqThresholdKeys::new(threshold, batches).map_err(policy)?,
+            keys: self
+                .keys
+                .validate_update(threshold, batches)
+                .map_err(PqThresholdError::Policy)?,
             own: self.own,
         };
         let newly_defined = self.defined_indices().end..updated.defined_indices().end;
@@ -1284,6 +1302,13 @@ mod tests {
         for (batch, signer) in updated.iter_mut().zip(&mut signers) {
             batch.extend(&export(signer, 3, 2)).unwrap();
         }
+        let public = policy.keys();
+        assert!(public.validate_update(1, updated.clone()).is_err());
+        let candidate = public.validate_update(2, updated.clone()).unwrap();
+        assert_eq!(public.defined_indices(), 0..3);
+        assert!(candidate.contains_key(&updated[0].keys()[4]));
+        assert!(!public.contains_key(&updated[0].keys()[4]));
+
         let calls_before = signers[1].threshold_keygen_calls().len();
         policy
             .accept_update(2, updated.clone(), &mut signers[1])
