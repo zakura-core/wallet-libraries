@@ -229,6 +229,16 @@ mod tests {
         before: &BTreeMap<String, Vec<Vec<Value>>>,
     ) {
         let mut before = before.clone();
+        // A wallet upgraded from before ZIP 48 cannot acquire a policy, keys or
+        // signing history during migration. Keep checking every preexisting table.
+        after.retain(|name, rows| {
+            if name.starts_with("threshold_") && !before.contains_key(name) {
+                assert!(rows.is_empty(), "migration populated {name}");
+                false
+            } else {
+                true
+            }
+        });
         // The additive receipt migration starts empty, without manufacturing historical evidence.
         assert!(
             after
