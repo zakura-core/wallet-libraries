@@ -196,16 +196,23 @@ preserves those APIs or cryptographic behavior.
 
 ## CI and completion
 
-CI runs existing configurations independently, retains doctests and repository
-checks, and publishes a final `tests` result. The exception is
-`one-time-ivk-scenarios`, which takes about 45 minutes on a hosted runner, so the
-**One-time IVK scenarios** workflow runs it nightly and on demand instead of on
-PRs. Documentation/guidance-only PRs run lightweight checks. Unknown file types conservatively trigger full checks.
-Older runs of the same PR or branch cancel, including superseded main pushes.
-Nightly/manual checks also supersede older runs for the same ref; publishing
-remains serialized without cancellation. Compiler and configuration specific
-caches retain dependency and workspace-crate build outputs, including useful
-outputs from failed checks, without retaining fresh external-consumer lockfiles.
+CI covers every configuration, retains doctests and repository checks, and
+publishes a final `tests` result. The exception is `one-time-ivk-scenarios`,
+which takes about 45 minutes on a hosted runner, so the **One-time IVK
+scenarios** workflow runs it nightly and on demand instead of on PRs.
+Documentation/guidance-only PRs run lightweight checks. Unknown file types
+conservatively trigger full checks. Older runs of the same PR or branch cancel,
+including superseded main pushes. Nightly/manual checks also supersede older
+runs for the same ref; publishing remains serialized without cancellation.
+
+Hosted Linux CI uses `line-tables-only` debuginfo (with Rust 1.98's default
+`lld` linker) and a flat `WALLET_LIB_TARGET_DIR` (`target/`) with
+`cache-workspace-crates: false` and `save-if: github.ref == 'refs/heads/main'`
+so `Swatinem/rust-cache` prunes test binaries and keeps `main`'s cache warm
+within GitHub's 10 GB quota (PRs that change `Cargo.lock` or the toolchain build
+cold without evicting `main`). Strict feature-subset configurations run
+`cargo check --all-targets` under shared target directories while each distinct
+runtime feature suite runs in full.
 
 A passing focused check does not prove all privacy, migration, protocol, or
 feature combinations; use their affected lanes and final CI. Keep process-local
