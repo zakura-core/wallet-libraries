@@ -233,6 +233,49 @@ pub struct IronwoodOutput {
     pub value: Zatoshis,
 }
 
+/// Checked Orchard-protocol actions in each pool's signing order, including padding.
+#[derive(Default)]
+pub struct ShieldedReview<'a> {
+    pub orchard: Vec<ReviewedAction<'a>>,
+    pub ironwood: Vec<ReviewedAction<'a>>,
+}
+
+/// The disclosed notes and spend authorization for one v7 action.
+pub struct ReviewedAction<'a> {
+    pub spend_value: Zatoshis,
+    /// Checked against the nullifier and randomized key. Absent for signed padding.
+    pub spend_fvk: Option<&'a [u8; 96]>,
+    /// Optional host hint (seed fingerprint and path), not evidence of ownership.
+    pub derivation: Option<(&'a [u8; 32], &'a [u32])>,
+    /// Present exactly when the spend still needs a signature.
+    pub alpha: Option<[u8; 32]>,
+    pub sighash: [u8; 32],
+    pub output_value: Zatoshis,
+    pub recipient: [u8; 43],
+    pub user_address: Option<&'a str>,
+    /// Authenticated memo. A fabricated zero output need not decrypt.
+    pub memo: Option<orchard_wire::MemoPlaintext>,
+}
+
+/// Checks both amounts, including zeroes, against the signed action.
+fn checked_values(
+    action: &orchard::pczt::Action,
+    invalid: impl Fn() -> Error + Copy,
+) -> Result<(Zatoshis, Zatoshis), Error> {
+    action.verify_cv_net().map_err(|_| invalid())?;
+    action
+        .output()
+        .verify_note_commitment(action.spend())
+        .map_err(|_| invalid())?;
+    let amount = |value: Option<orchard::value::NoteValue>| {
+        Zatoshis::from_u64(value.ok_or_else(invalid)?.inner()).map_err(|_| Error::InvalidAmounts)
+    };
+    Ok((
+        amount(*action.spend().value())?,
+        amount(*action.output().value())?,
+    ))
+}
+
 /// A ZIP 374 PCZT v3 for a v7 transaction.
 pub struct Pczt {
     /// Configured network type (in-memory only; ZIP 374 carries `Global.coin_type` on the wire).
@@ -559,9 +602,14 @@ impl Pczt {
         self.global.tx_modifiable
     }
 
+    /// Whether this PCZT includes a Sapling bundle, even an empty one.
+    pub fn has_sapling(&self) -> bool {
+        self.sapling.is_some()
+    }
+
     /// Whether this PCZT carries a Sapling or an Orchard bundle.
     pub fn has_sapling_or_orchard(&self) -> bool {
-        self.sapling.is_some() || self.orchard.is_some()
+        self.has_sapling() || self.orchard.is_some()
     }
 
     /// Whether there are shielded spends, outputs or actions, even at zero net value.
@@ -688,13 +736,8 @@ impl Pczt {
         let mut outputs = Vec::new();
         let wire = self.ironwood.as_ref().ok_or(Error::InvalidIronwood)?;
         for (action, encoded) in bundle.actions().iter().zip(&wire.actions) {
-            action.verify_cv_net().map_err(|_| Error::InvalidIronwood)?;
-            let output = action.output();
-            output
-                .verify_note_commitment(action.spend())
-                .map_err(|_| Error::InvalidIronwood)?;
-            let value = output.value().ok_or(Error::InvalidIronwood)?.inner();
-            if value == 0 {
+            let (_, value) = checked_values(action, || Error::InvalidIronwood)?;
+            if value == Zatoshis::ZERO {
                 continue;
             }
             // A proof binds the note commitment but cannot tell the recipient
@@ -705,8 +748,8 @@ impl Pczt {
             )
             .ok_or(Error::InvalidIronwood)?;
             outputs.push(IronwoodOutput {
-                recipient: output.recipient().ok_or(Error::InvalidIronwood)?,
-                value: Zatoshis::from_u64(value).map_err(|_| Error::InvalidAmounts)?,
+                recipient: action.output().recipient().ok_or(Error::InvalidIronwood)?,
+                value,
             });
         }
         Ok(outputs)
@@ -730,18 +773,8 @@ impl Pczt {
             return Ok(funded);
         };
         for action in bundle.actions() {
-            action.verify_cv_net().map_err(|_| Error::InvalidIronwood)?;
-            action
-                .output()
-                .verify_note_commitment(action.spend())
-                .map_err(|_| Error::InvalidIronwood)?;
-            if action
-                .spend()
-                .value()
-                .ok_or(Error::InvalidIronwood)?
-                .inner()
-                != 0
-            {
+            let (value, _) = checked_values(action, || Error::InvalidIronwood)?;
+            if value != Zatoshis::ZERO {
                 funded.push(*action.spend().nullifier());
             }
         }

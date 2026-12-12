@@ -2171,17 +2171,14 @@ impl Bundle {
             .resolve(wire_anchor, self.actions.is_empty())
             .ok_or(ParseError::MissingAnchor)?;
 
-        // We parse actions through a helper that is specifically `#[inline(never)]`.
-        // This is because if this gets inlined in a loop (e.g. `.map(..).collect()`),
-        // it could compile into a stack frame that is tens of KB deep.
-        // This can overflow stacks of embedded signers for high action count
-        // transactions.
+        /// Parses one action without reserving its return slot in the caller's loop.
         #[inline(never)]
         fn parse_action_inner(
             mut action: Action,
             note_version: NoteVersion,
             preverified: bool,
-        ) -> Result<orchard::pczt::Action, orchard::pczt::ParseError> {
+            actions: &mut Vec<orchard::pczt::Action>,
+        ) -> Result<(), orchard::pczt::ParseError> {
             let spend_zip32_derivation = action
                 .spend
                 .zip32_derivation
@@ -2265,13 +2262,26 @@ impl Bundle {
                 action.output.proprietary,
             )?;
 
-            orchard::pczt::Action::parse(cv_net, spend, output, action.rcv)
+            push_action(actions, cv_net, spend, output, action.rcv)
+        }
+
+        /// Builds and appends the action in a separate frame from spend verification.
+        #[inline(never)]
+        fn push_action(
+            actions: &mut Vec<orchard::pczt::Action>,
+            cv_net: [u8; 32],
+            spend: orchard::pczt::Spend,
+            output: orchard::pczt::Output,
+            rcv: Option<[u8; 32]>,
+        ) -> Result<(), orchard::pczt::ParseError> {
+            actions.push(orchard::pczt::Action::parse(cv_net, spend, output, rcv)?);
+            Ok(())
         }
 
         let note_version = self.note_version;
         let mut actions = Vec::with_capacity(self.actions.len());
         for action in self.actions {
-            actions.push(parse_action_inner(action, note_version, preverified)?);
+            parse_action_inner(action, note_version, preverified, &mut actions)?;
         }
 
         let bundle = orchard::pczt::Bundle::parse(

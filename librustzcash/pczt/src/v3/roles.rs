@@ -40,7 +40,8 @@ use {
 };
 
 use super::{
-    ALLOWED_MODIFIABLE_BITS, BonsaiSigningError, Error, LegacySigningError, Pczt, orchard_wire,
+    ALLOWED_MODIFIABLE_BITS, BonsaiSigningError, Error, LegacySigningError, Pczt, ReviewedAction,
+    ShieldedReview, checked_values, orchard_wire,
 };
 
 use crate::common::AnchorRequirement;
@@ -219,6 +220,121 @@ impl Pczt {
             }
         }
         Ok(())
+    }
+
+    /// Checks the ZIP 374 signing request and the v7 transaction rules, and reviews both
+    /// Orchard-protocol pools.
+    ///
+    /// Verifies action commitments, per-pool sums, recipients, funded ciphertexts and
+    /// existing signatures. Requires the spend note, FVK and randomizer for funded
+    /// or unsigned spends. The signer must match the returned FVKs to its account.
+    /// Does not review Sapling notes or verify proofs or chain membership.
+    pub fn review_shielded(&self) -> Result<ShieldedReview<'_>, Error> {
+        self.check_signing_request()?;
+        let effects = self.effects()?;
+        effects
+            .check_v7_transaction_rules()
+            .map_err(|_| Error::EffectsMismatch)?;
+        let mut review = ShieldedReview::default();
+        if !self.has_shielded_activity() {
+            return Ok(review);
+        }
+        let hashes = V7SignatureHashes::new(&effects, &self.pq.coins())
+            .map_err(|_| Error::EffectsMismatch)?;
+        let req = AnchorRequirement::for_pre_authorization(V7_TX_VERSION);
+        for (pool, wire, actions) in [
+            (
+                orchard::ValuePool::Orchard,
+                &self.orchard,
+                &mut review.orchard,
+            ),
+            (
+                orchard::ValuePool::Ironwood,
+                &self.ironwood,
+                &mut review.ironwood,
+            ),
+        ] {
+            let Some(wire) = wire.as_ref().filter(|b| !b.actions.is_empty()) else {
+                continue;
+            };
+            let invalid = || match pool {
+                orchard::ValuePool::Orchard => Error::InvalidOrchard,
+                orchard::ValuePool::Ironwood => Error::InvalidIronwood,
+            };
+            let bundle = match pool {
+                orchard::ValuePool::Orchard => self.orchard_parsed(req)?,
+                orchard::ValuePool::Ironwood => self.ironwood_parsed(req)?,
+            }
+            .ok_or_else(invalid)?;
+            bundle
+                .verify_cross_address_restriction()
+                .map_err(|_| invalid())?;
+            let digests = hashes
+                .shielded_sighashes(pool.into())
+                .map_err(|_| Error::EffectsMismatch)?;
+            let declared = i64::try_from(*bundle.value_sum()).map_err(|_| Error::InvalidAmounts)?;
+            let mut sum = 0i128;
+            for (index, (action, encoded)) in bundle.actions().iter().zip(&wire.actions).enumerate()
+            {
+                let (spend_value, output_value) = checked_values(action, invalid)?;
+                let spend = action.spend();
+                let output = &encoded.output;
+                let funded = !output_value.is_zero();
+                if (!spend_value.is_zero() && !bundle.flags().spends_enabled())
+                    || (funded && !bundle.flags().outputs_enabled())
+                {
+                    return Err(invalid());
+                }
+                sum += i128::from(spend_value.into_u64()) - i128::from(output_value.into_u64());
+                let memo = orchard_wire::recover_memo_plaintext_from_ciphertext_and_action(
+                    encoded,
+                    wire.note_version,
+                );
+                if funded && memo.is_none() {
+                    return Err(invalid());
+                }
+                let sighash = digests.spend_auth()[index];
+                let alpha = if let Some(sig) = spend.spend_auth_sig() {
+                    spend
+                        .rk()
+                        .verify(&sighash, sig)
+                        .map_err(|_| Error::InvalidSignature)?;
+                    None
+                } else {
+                    Some(encoded.spend.alpha.ok_or_else(invalid)?)
+                };
+                // A restricted split can require the wallet to authorize a zero spend.
+                let spend_fvk = if !spend_value.is_zero()
+                    || alpha.is_some()
+                    || (funded && !bundle.flags().cross_address_enabled())
+                {
+                    spend.verify_nullifier(None).map_err(|_| invalid())?;
+                    spend.verify_rk(None).map_err(|_| invalid())?;
+                    encoded.spend.fvk.as_ref()
+                } else {
+                    None
+                };
+                actions.push(ReviewedAction {
+                    spend_value,
+                    spend_fvk,
+                    derivation: encoded
+                        .spend
+                        .zip32_derivation
+                        .as_ref()
+                        .map(|d| (&d.seed_fingerprint, d.derivation_path.as_slice())),
+                    alpha,
+                    sighash,
+                    output_value,
+                    recipient: output.recipient.ok_or_else(invalid)?,
+                    user_address: output.user_address.as_deref(),
+                    memo,
+                });
+            }
+            if sum != i128::from(declared) {
+                return Err(Error::InvalidAmounts);
+            }
+        }
+        Ok(review)
     }
 
     /// The digests that a shielded bundle's spend authorization signatures and binding
