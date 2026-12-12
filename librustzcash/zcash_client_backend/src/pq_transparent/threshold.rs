@@ -357,14 +357,9 @@ pub fn sign_threshold_inputs<P: Parameters>(
     };
     let before = signatures(pczt);
 
-    let shielded = core::cell::Cell::new(false);
     let review = |prepared: &PreparedSigner<'_>| {
         let bundle = prepared.bundle();
         let summary = prepared.payment_summary();
-        if !summary.shielded_activity().is_empty() {
-            shielded.set(true);
-            return false;
-        }
         let mut pq_index = 0;
         let change = summary
             .outputs()
@@ -426,15 +421,15 @@ pub fn sign_threshold_inputs<P: Parameters>(
     };
     pczt.verify_spent_coins(funding)
         .map_err(|e| ThresholdSignError::Pczt(BonsaiSigningError::Proposal(e)))?;
+    // Apply the cosigner's policy even when dummy spends still await IO finalization.
+    if pczt.has_shielded_activity() {
+        return Err(ThresholdSignError::ShieldedActivity);
+    }
     if !pczt
         .review_and_sign_bonsai_by_origin(&fingerprint, review, sign)
         .map_err(ThresholdSignError::Pczt)?
     {
-        return Err(if shielded.get() {
-            ThresholdSignError::ShieldedActivity
-        } else {
-            ThresholdSignError::Declined
-        });
+        return Err(ThresholdSignError::Declined);
     }
     Ok(signatures(pczt) - before)
 }
@@ -1099,17 +1094,22 @@ mod tests {
 
         let funding = [funded];
         let mut pczt = copy(&quote.pczt);
-        let result = sign_threshold_inputs(
-            &NETWORK,
-            target(),
-            &policy.seeds[0],
-            &policy.accepted[0],
-            &mut pczt,
-            &funding,
-            |_| panic!("a spend with shielded activity is never reviewed"),
-        );
-        assert!(matches!(result, Err(ThresholdSignError::ShieldedActivity)));
-        assert_eq!(signature_count(&pczt), 0);
+        for finalized in [false, true] {
+            if finalized {
+                pczt.finalize_io().unwrap();
+            }
+            let result = sign_threshold_inputs(
+                &NETWORK,
+                target(),
+                &policy.seeds[0],
+                &policy.accepted[0],
+                &mut pczt,
+                &funding,
+                |_| panic!("a spend with shielded activity is never reviewed"),
+            );
+            assert!(matches!(result, Err(ThresholdSignError::ShieldedActivity)));
+            assert_eq!(signature_count(&pczt), 0);
+        }
     }
 
     /// In a spend of two inputs, the first spending the policy's address and the second a

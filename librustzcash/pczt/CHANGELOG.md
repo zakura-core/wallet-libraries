@@ -26,6 +26,9 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `v3::Pczt::has_shielded_activity` reports shielded spends, outputs or actions
+  even when the net balance is zero. Empty bundles do not count.
+
 - `v3::Pczt::review_and_sign_bonsai_by_origin` lets a cosigner review the checked payment and decline before signing.
 - PCZT v3 rejects repeated or out-of-order public keys in PQ origin and signature maps.
 - `v3`, available at NU8 activation: a ZIP 374 PCZT v3 format (`b"PCZT\x03\x00\x00\x00"`)

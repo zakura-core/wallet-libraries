@@ -564,6 +564,18 @@ impl Pczt {
         self.sapling.is_some() || self.orchard.is_some()
     }
 
+    /// Whether there are shielded spends, outputs or actions, even at zero net value.
+    /// Empty bundles reserved by a constructor do not count.
+    pub fn has_shielded_activity(&self) -> bool {
+        self.sapling
+            .as_ref()
+            .is_some_and(|b| !b.spends.is_empty() || !b.outputs.is_empty())
+            || [&self.orchard, &self.ironwood]
+                .into_iter()
+                .flatten()
+                .any(|b| !b.actions.is_empty())
+    }
+
     /// The legacy transparent inputs and outputs, in transaction order.
     pub fn transparent(&self) -> &legacy::Bundle {
         &self.legacy
