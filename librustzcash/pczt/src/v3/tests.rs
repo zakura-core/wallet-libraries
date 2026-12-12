@@ -553,6 +553,32 @@ fn a_request_without_ironwood_has_no_ironwood_digest() {
 }
 
 #[test]
+fn combine_preserves_explicit_zero_fallback_lock_time() {
+    let (parts, _, _) = two_input_payment();
+    let bytes = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
+    let copy = |fallback| {
+        let mut pczt = Pczt::parse(&bytes, &network(), 12.into()).unwrap();
+        pczt.global.fallback_lock_time = fallback;
+        Pczt::parse(&pczt.serialize(), &network(), 12.into()).unwrap()
+    };
+    for (a, b) in [
+        (None, Some(0)),
+        (Some(0), None),
+        (None, None),
+        (Some(42), Some(42)),
+    ] {
+        let merged = copy(a).combine(copy(b)).unwrap();
+        assert_eq!(merged.serialize(), copy(a.or(b)).serialize());
+    }
+    for (a, b) in [(None, Some(1)), (Some(1), None), (Some(0), Some(1))] {
+        assert!(matches!(
+            copy(a).combine(copy(b)),
+            Err(Error::EffectsMismatch)
+        ));
+    }
+}
+
+#[test]
 fn lock_times_resolve_across_fallback_legacy_and_pq_inputs() {
     // Non-zero fallback_lock_time is supported and carried into the extracted tx.
     let (mut parts, _, key) = two_input_payment();

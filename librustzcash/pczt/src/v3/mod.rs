@@ -36,7 +36,7 @@ use crate::{
         determine_lock_time_from_pairs,
     },
     orchard as orchard_wire, parse_header,
-    roles::combiner::merge_map,
+    roles::combiner::{merge_map, merge_optional},
     sapling as sapling_wire, serialize_header, transparent as legacy_wire,
 };
 
@@ -133,7 +133,7 @@ impl Global {
         if self.tx_version != other.tx_version
             || self.version_group_id != other.version_group_id
             || self.consensus_branch_id != other.consensus_branch_id
-            || self.fallback_lock_time != other.fallback_lock_time
+            || self.fallback_lock_time.unwrap_or(0) != other.fallback_lock_time.unwrap_or(0)
             || self.expiry_height != other.expiry_height
             || self.fee != other.fee
             || self.zip233_amount != other.zip233_amount
@@ -146,6 +146,8 @@ impl Global {
         {
             return None;
         }
+        // ZIP 374 treats omission as zero but retains an explicit zero.
+        self.fallback_lock_time = self.fallback_lock_time.or(other.fallback_lock_time);
         // Bits 0, 1, and 7 merge towards `false`.
         self.tx_modifiable &= other.tx_modifiable;
         if !merge_map(&mut self.proprietary, other.proprietary) {
@@ -954,6 +956,21 @@ impl Pczt {
         let mut left = self.sapling.unwrap_or(sapling_wire::EMPTY_BUNDLE);
         let mut right = other.sapling.unwrap_or(sapling_wire::EMPTY_BUNDLE);
         if parallel_sapling {
+            // Restore shared values before checking each copy's original sum.
+            // Missing suffix values cannot be supplied by the shorter copy.
+            fn share_value(a: &mut Option<u64>, b: &mut Option<u64>) -> Result<(), Error> {
+                if !merge_optional(a, *b) {
+                    return Err(Error::EffectsMismatch);
+                }
+                *b = *a;
+                Ok(())
+            }
+            for (a, b) in left.spends.iter_mut().zip(&mut right.spends) {
+                share_value(&mut a.value, &mut b.value)?;
+            }
+            for (a, b) in left.outputs.iter_mut().zip(&mut right.outputs) {
+                share_value(&mut a.value, &mut b.value)?;
+            }
             // Neither copy has the combined balance. Check each declaration
             // against its disclosed values before completing the longer spend
             // list. The ordinary merger still checks all overlapping entries.

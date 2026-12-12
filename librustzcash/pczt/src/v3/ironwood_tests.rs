@@ -1116,13 +1116,15 @@ fn parallel_sapling_spends_and_outputs_require_consistent_disclosed_values() {
             )
             .unwrap();
         }
-        b.add_sapling_output::<Infallible>(
-            None,
-            recipient,
-            Zatoshis::const_from_u64(100_000),
-            MemoBytes::empty(),
-        )
-        .unwrap();
+        for _ in 0..2 {
+            b.add_sapling_output::<Infallible>(
+                None,
+                recipient,
+                Zatoshis::const_from_u64(50_000),
+                MemoBytes::empty(),
+            )
+            .unwrap();
+        }
         b.add_transparent_pq_output::<Infallible>(ParameterSet::Bonsai, &[3; 32], amount)
             .unwrap();
         b
@@ -1137,8 +1139,8 @@ fn parallel_sapling_spends_and_outputs_require_consistent_disclosed_values() {
         copy.global.tx_modifiable = FLAG_SHIELDED_MODIFIABLE;
         let bundle = copy.sapling.as_mut().unwrap();
         if extra_spend {
-            bundle.outputs.clear();
-            bundle.value_sum = 1_000_000;
+            bundle.outputs.pop();
+            bundle.value_sum = 950_000;
         } else {
             bundle.spends.pop();
             bundle.value_sum = 400_000;
@@ -1151,9 +1153,41 @@ fn parallel_sapling_spends_and_outputs_require_consistent_disclosed_values() {
         assert_eq!(combined.serialize(), bytes);
         combined.check_value_balance().unwrap();
 
-        let mut redacted = half(first);
-        redacted.sapling.as_mut().unwrap().spends[0].value = None;
-        assert!(redacted.combine(half(!first)).is_err());
+        // The copies supply complementary values for their shared entries.
+        let mut a = half(first);
+        let mut b = half(!first);
+        a.sapling.as_mut().unwrap().spends[0].value = None;
+        b.sapling.as_mut().unwrap().outputs[0].value = None;
+        let mut restored = a.combine(b).unwrap();
+        restored.global.tx_modifiable = 0;
+        assert_eq!(restored.serialize(), bytes);
+        restored.check_value_balance().unwrap();
+
+        let mut a = half(first);
+        let mut b = half(!first);
+        a.sapling.as_mut().unwrap().spends[0].value = None;
+        b.sapling.as_mut().unwrap().spends[0].value = None;
+        assert!(matches!(a.combine(b), Err(Error::InvalidAmounts)));
+
+        let mut missing = half(first);
+        let bundle = missing.sapling.as_mut().unwrap();
+        if first {
+            bundle.spends[1].value = None;
+        } else {
+            bundle.outputs[1].value = None;
+        }
+        assert!(matches!(
+            missing.combine(half(!first)),
+            Err(Error::InvalidAmounts)
+        ));
+
+        let mut conflict = half(first);
+        conflict.sapling.as_mut().unwrap().outputs[0].value = Some(49_999);
+        assert!(matches!(
+            conflict.combine(half(!first)),
+            Err(Error::EffectsMismatch)
+        ));
+
         let mut inconsistent = half(first);
         inconsistent.sapling.as_mut().unwrap().value_sum += 1;
         assert!(inconsistent.combine(half(!first)).is_err());
