@@ -266,6 +266,8 @@ fn adding_actions_to_an_empty_slot_requires_permission_in_both_encodings() {
         let (_, parts) = payment_with_ironwood_amount(MIXED, amount);
         let full = Pczt::from_parts(parts, 12.into()).unwrap().serialize();
         let parse = || Pczt::parse(&full, &network(), 12.into()).unwrap();
+        // The equal-value spend and payment still require shielded review.
+        assert!(parse().has_shielded_activity());
         for explicit in [false, true] {
             let shorter = |modifiable| {
                 let mut pczt = parse();
@@ -277,6 +279,7 @@ fn adding_actions_to_an_empty_slot_requires_permission_in_both_encodings() {
                 };
                 pczt
             };
+            assert!(!shorter(false).has_shielded_activity());
             assert!(shorter(false).combine(parse()).is_err());
             assert!(parse().combine(shorter(false)).is_err());
             assert_eq!(shorter(true).combine(parse()).unwrap().serialize(), full);

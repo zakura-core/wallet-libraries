@@ -1165,6 +1165,7 @@ fn empty_bundles_preserve_explicit_anchors_without_creating_effects() {
     assert_eq!(parsed.sapling.as_ref().unwrap().anchor, Some([0; 32]));
     assert_eq!(parsed.orchard.as_ref().unwrap().anchor, Some([0; 32]));
     assert_eq!(parsed.ironwood.as_ref().unwrap().anchor, Some([0; 32]));
+    assert!(!parsed.has_shielded_activity());
     parsed.finalize_io().unwrap();
     assert_eq!(parsed.serialize(), bytes);
 }
