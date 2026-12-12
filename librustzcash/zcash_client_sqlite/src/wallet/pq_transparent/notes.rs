@@ -22,7 +22,11 @@ use zcash_client_backend::{
     proto::service::BlockId,
     wallet::OutputRef,
 };
-use zcash_primitives::transaction::{Transaction, fees::zip317::FeeRule};
+use zcash_primitives::transaction::{
+    Transaction,
+    fees::{FeeRule as _, zip317::FeeRule},
+    v7::PqTxOut,
+};
 use zcash_protocol::{
     PoolType,
     consensus::{
@@ -72,8 +76,12 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
             let fvk = internal_fvk(conn, db.params, account)?;
             checked_discovery(conn, id, db.params, target, indexed_tip)?;
             wallet::transparent_reservations::release_expired(conn, target)?;
-            let (coins, mut outputs, anchor_height) =
-                spendable_notes(conn, db.params, account, target, confirmations, &fvk)?;
+            let FundingNotes {
+                coins,
+                mut outputs,
+                anchor_height,
+                excess,
+            } = spendable_notes(conn, db.params, account, target, confirmations, &fvk)?;
             if coins.is_empty() {
                 return Err(PqTransparentWalletError::InsufficientFunds.into());
             }
@@ -117,6 +125,35 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                             Err(PaymentError::InsufficientFunds) => {}
                             Err(error) => {
                                 return Err(PqTransparentWalletError::Payment(error).into());
+                            }
+                        }
+                    }
+                    if found.is_none() {
+                        // Check every larger prefix without building oversized transactions
+                        // or fetching witnesses for notes we cannot reserve. A small note
+                        // may add less value than the extra action costs.
+                        for (index, value) in excess.into_iter().enumerate() {
+                            available = available.saturating_add(value);
+                            let count = coins.len() + index + 1;
+                            let fee = rule
+                                .fee_required(
+                                    db.params,
+                                    target,
+                                    [],
+                                    [PqTxOut::SERIALIZED_SIZE],
+                                    0,
+                                    0,
+                                    0,
+                                    count,
+                                )
+                                .map_err(|_| {
+                                    PqTransparentWalletError::Payment(PaymentError::Build)
+                                })?;
+                            if available.saturating_sub(fee.into_u64()) >= amount.into_u64() {
+                                return Err(PqTransparentWalletError::Payment(
+                                    PaymentError::TooLarge,
+                                )
+                                .into());
                             }
                         }
                     }
@@ -189,6 +226,13 @@ pub(super) fn internal_fvk<P: Parameters>(
         .ok_or_else(|| PqTransparentWalletError::NoShieldingAddress.into())
 }
 
+struct FundingNotes {
+    coins: Vec<SelectedCoin>,
+    outputs: Vec<OutputRef>,
+    anchor_height: BlockHeight,
+    excess: Vec<u64>,
+}
+
 /// The account's unlocked spendable Ironwood notes, largest first, each with its path to
 /// the anchor at the confirmation depth, and the reference each is locked by.
 fn spendable_notes<P: Parameters>(
@@ -198,7 +242,7 @@ fn spendable_notes<P: Parameters>(
     target: BlockHeight,
     confirmations: ConfirmationsPolicy,
     fvk: &FullViewingKey,
-) -> Result<(Vec<SelectedCoin>, Vec<OutputRef>, BlockHeight), SqliteClientError> {
+) -> Result<FundingNotes, SqliteClientError> {
     let target = TargetHeight::from(target);
     let mut notes = wallet::orchard::select_spendable_ironwood_notes(
         conn,
@@ -214,11 +258,14 @@ fn spendable_notes<P: Parameters>(
     notes.sort_by_key(|note| std::cmp::Reverse(note.note().value().inner()));
     // This NU8 payment has no other shielded bundle. Ironwood change can share
     // an action with a spend, so each selected note costs one action at the limit.
-    notes.truncate(
-        NU8_ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT
-            .min(NU8_GLOBAL_SHIELDED_BUDGET)
-            .min(payment::MAX_IRONWOOD_PAYMENT_NOTES),
-    );
+    let limit = (NU8_ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT
+        .min(NU8_GLOBAL_SHIELDED_BUDGET)
+        .min(payment::MAX_IRONWOOD_PAYMENT_NOTES))
+    .min(notes.len());
+    let excess = notes
+        .drain(limit..)
+        .map(|n| n.note().value().inner())
+        .collect();
     // Witness at the anchor that note selection used: the newest checkpoint at the
     // confirmation depth, which may lie below it while scanning catches up.
     let Some(anchor_height) = wallet::get_anchor_height(conn, target, confirmations.trusted())?
@@ -248,7 +295,12 @@ fn spendable_notes<P: Parameters>(
             u32::from(selected.output_index()),
         ));
     }
-    Ok((coins, outputs, anchor_height))
+    Ok(FundingNotes {
+        coins,
+        outputs,
+        anchor_height,
+        excess,
+    })
 }
 
 /// Checks the funding notes, their locks and the signed anchor. The final check

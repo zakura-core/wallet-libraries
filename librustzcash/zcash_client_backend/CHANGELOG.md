@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- Ironwood size estimates include the v7 sighash information for each spend.
+
 - Payment quotes enforce the default signed relay budget for legacy and Ironwood funding. Fixed recipients below the dust floor are rejected before size estimation.
 
 - `pq_transparent::threshold` spends post-quantum k-of-n threshold coins (ZIP 273 bodies
