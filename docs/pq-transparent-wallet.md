@@ -406,6 +406,38 @@ is a library flow for callers that track coins and choose what to spend themselv
    that verify, drops any others, and checks the extracted transaction's spends as
    consensus does.
 
+#### Caller and library responsibilities
+
+The application authenticates the public batches, preserves the policy, records
+issued indices, selects coins and obtains the funding transactions. For a
+seedless coordinator, use `PqThresholdKeys::validate_update` on the complete
+extended lists. Run `ThresholdAddress::derive_range` over the initial range
+or newly defined suffix before replacing the saved policy. Each cosigner
+also checks its own keys with `PqThresholdPolicy::accept` or `accept_update`.
+Confirm backup coverage before showing an address.
+
+Use `review_threshold_payment` to preview a PCZT without a signer. Check the
+recipient, amount, fee, change and input ownership against your own intent.
+Approval always runs again against the snapshot being signed. Choose one path:
+
+- `sign_threshold_inputs` uses a local seed.
+- `sign_threshold_inputs_with` accepts a `PqThresholdSigner`.
+- `prepare_threshold_signing` retains an approved PCZT while the application
+  sends the ordered requests to a device. Return the device's replies in the
+  same order to `apply_threshold_signatures`. After a restart, reprepare the
+  same proposal and recheck approval and reservations.
+
+All three paths require a reservation callback. Maintain one durable signing
+history per public key, shared across all applications that use it. Before
+allowing a new digest, atomically record it within `PqProfile::signing_budget()`.
+Allow identical retries without a second charge. Reject unknown histories and
+never reclaim a reservation on a timeout or lost reply.
+
+Exchange signed copies as PCZT v3. After combining, `threshold_signing_progress`
+checks the funding and existing signatures before reporting signed and unsigned
+public keys per PQ input. Only the remaining threshold count is needed. The
+application handles broadcast and confirmation after finalization.
+
 Every spend of a coin uses one signature from each cosigner that signs it: at least `k`,
 and up to `n` if the PCZT goes to every cosigner, so send it to only `k` of them where the
 budget matters. A regular key's budget
