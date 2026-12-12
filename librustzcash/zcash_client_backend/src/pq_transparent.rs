@@ -319,4 +319,142 @@ mod tests {
             );
         }
     }
+
+    /// The zcash/zips#1521 vectors that `zakura/pq-keys/test_vectors/zip1521_derivation.py`
+    /// computes without the wallet's code. Each line holds: label, network, account, scope,
+    /// index, mode, seed, K, S, public key, commitment and lookup string.
+    const ZIP_1521_VECTORS: &str =
+        include_str!("../../../zakura/pq-keys/test_vectors/zip1521_derivation.txt");
+
+    /// One regular-mode vector on a test network.
+    struct Zip1521Receiver {
+        seed: Vec<u8>,
+        key: PqPublicKeyRecord,
+        scope: &'static str,
+        commitment: &'static str,
+        address: &'static str,
+    }
+
+    /// The regular-mode vectors on the test networks. zcash/zips#1521 forbids Mainnet
+    /// receivers while its constants are provisional.
+    fn zip1521_receivers() -> Vec<Zip1521Receiver> {
+        ZIP_1521_VECTORS
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .filter(|f| f[1] != "main" && f[5] == "0")
+            .map(|f| {
+                let network = match f[1] {
+                    "test" => NetworkType::Test,
+                    "regtest" => NetworkType::Regtest,
+                    other => panic!("unknown network {other}"),
+                };
+                let (kind, len) = f[6].split_once(':').unwrap();
+                let len: usize = len.parse().unwrap();
+                let seed = match kind {
+                    "ascending" => (0..len).map(|i| i as u8).collect(),
+                    "fortytwo" => vec![42; len],
+                    _ => panic!("unknown seed {}", f[6]),
+                };
+                let key = PqPublicKeyRecord {
+                    origin: PqKeyOrigin {
+                        network,
+                        account: AccountId::try_from(f[2].parse::<u32>().unwrap()).unwrap(),
+                        policy: PqKeyPolicy::first_slice(),
+                        index: PqKeyIndex::new(f[4].parse().unwrap()).unwrap(),
+                    },
+                    public_key: hex::decode(f[9]).unwrap().try_into().unwrap(),
+                };
+                Zip1521Receiver {
+                    seed,
+                    key,
+                    scope: f[3],
+                    commitment: f[10],
+                    address: f[11],
+                }
+            })
+            .collect()
+    }
+
+    /// wallet-testing-3, receiver half: each vector's public key gives the commitment
+    /// SHA-256(0x28 ‖ pk ‖ 0xba), the receiver `01 ‖ commitment` and the Revision 2 lookup
+    /// string that the clean-room script computed.
+    #[test]
+    fn zip1521_vector_keys_give_the_recorded_receivers() {
+        let height = BlockHeight::from_u32(10);
+        let vectors = zip1521_receivers();
+        assert!(vectors.len() >= 10);
+        for Zip1521Receiver {
+            key,
+            commitment,
+            address,
+            ..
+        } in vectors
+        {
+            let network = key.origin.network;
+            let receiver = PqTransparentReceiver::from_provisioned_key(
+                &Chain(network, Some(height)),
+                &key,
+                height,
+            )
+            .unwrap();
+            assert_eq!(receiver.scheme(), PqScheme::Bonsai);
+            assert_eq!(hex::encode(receiver.commitment()), commitment);
+            assert_eq!(receiver.address(), address);
+            assert_eq!(
+                pq_lookup::parse(address, network).unwrap().commitment(),
+                receiver.commitment()
+            );
+        }
+    }
+
+    /// wallet-testing-3: seed → K, S → public key → single-key body → commitment → receiver
+    /// → lookup string follows the recorded chain for each external vector that a key range
+    /// reaches. zcash/zips#1521 derives these keys in scope 0.
+    #[test]
+    fn zip1521_seed_gives_the_recorded_receiver_chain() {
+        use zakura_pq_keys::{PqSigner, SeedPqSigner};
+        let height = BlockHeight::from_u32(10);
+        let mut checked = 0;
+        for Zip1521Receiver {
+            seed,
+            key,
+            scope,
+            address,
+            ..
+        } in zip1521_receivers()
+        {
+            if scope != "0" || key.origin.index == PqKeyIndex::MAX {
+                continue;
+            }
+            let network = key.origin.network;
+            let seed = secrecy::SecretVec::new(seed);
+            let mut signer =
+                SeedPqSigner::new(&seed, &Chain(network, Some(height)), height).unwrap();
+            let index = key.origin.index;
+            let derived = signer
+                .keygen_public(
+                    key.origin.account,
+                    key.origin.policy,
+                    index..index.saturating_add(1),
+                )
+                .unwrap()
+                .remove(0);
+            let receiver = PqTransparentReceiver::from_provisioned_key(
+                &Chain(network, Some(height)),
+                &derived,
+                height,
+            )
+            .unwrap();
+            assert_eq!(
+                receiver.address(),
+                address,
+                "{:?}: zcash/zips#1521 derives at m_ctx / ZipNumber' / coin_type' / account' / \
+                 scope' / index'[scheme, mode]",
+                key.origin
+            );
+            checked += 1;
+        }
+        assert!(checked >= 3);
+    }
 }

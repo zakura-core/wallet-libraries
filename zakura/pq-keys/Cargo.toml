@@ -29,6 +29,18 @@ blake2b_simd = { workspace = true, optional = true }
 [dev-dependencies]
 blake2b_simd.workspace = true
 proptest.workspace = true
+sha2.workspace = true
+# The conformance tests count Bonsai's hash calls to observe every signer computation.
+zpq-blake2-160 = { version = "0.4.0-rc.1", default-features = false, features = ["sign", "std", "trace"] }
+
+[[test]]
+name = "pool_model"
+required-features = ["test-dependencies"]
+
+# Scheduled measurements (wallet-testing-78), one process per sample.
+[[bench]]
+name = "wallet_keys"
+harness = false
 
 [lints]
 workspace = true
