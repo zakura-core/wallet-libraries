@@ -4,6 +4,7 @@ use crate::wallet::{db, init::WalletMigrationError};
 use schemerz_rusqlite::RusqliteMigration;
 use uuid::Uuid;
 
+/// Creates storage for ZIP 48 threshold accounts and address issuance.
 pub const MIGRATION_ID: Uuid = Uuid::from_u128(0x855f58d7_70e1_4504_bd2f_d3f77614f32e);
 pub(super) struct Migration;
 
