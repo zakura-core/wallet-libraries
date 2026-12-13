@@ -70,7 +70,7 @@ use zcash_keys::{
     keys::{UnifiedFullViewingKey, UnifiedSpendingKey},
 };
 use zcash_primitives::transaction::{
-    Transaction, TxId, TxVersion,
+    Transaction, TransactionBranch, TxId, TxVersion,
     builder::{BuildConfig, BuildResult, Builder, BundlePadding},
     components::sapling::zip212_enforcement,
     fees::FeeRule,
@@ -1296,6 +1296,38 @@ where
     ParamsT: consensus::Parameters + Clone,
     FeeRuleT: FeeRule,
 {
+    let target = BlockHeight::from(proposal.min_target_height());
+    create_proposed_transactions_on_branch::<DbT, ParamsT, InputsErrT, FeeRuleT, ChangeErrT, N>(
+        wallet_db,
+        params,
+        consensus::BranchId::for_height(params, target).into(),
+        spend_prover,
+        output_prover,
+        spending_keys,
+        ovk_policy,
+        proposal,
+        expiry_height,
+    )
+}
+
+/// Build and sign all steps on the reviewed branch under the installed target rules.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn create_proposed_transactions_on_branch<DbT, ParamsT, InputsErrT, FeeRuleT, ChangeErrT, N>(
+    wallet_db: &mut DbT,
+    params: &ParamsT,
+    branch: TransactionBranch,
+    spend_prover: &impl SpendProver,
+    output_prover: &impl OutputProver,
+    spending_keys: &SpendingKeys,
+    ovk_policy: OvkPolicy,
+    proposal: &Proposal<FeeRuleT, N>,
+    expiry_height: Option<BlockHeight>,
+) -> Result<NonEmpty<TxId>, CreateErrT<DbT, InputsErrT, FeeRuleT, ChangeErrT, N>>
+where
+    DbT: WalletWrite + WalletCommitmentTrees,
+    ParamsT: consensus::Parameters + Clone,
+    FeeRuleT: FeeRule,
+{
     // The transaction version is carried on the proposal, chosen when the proposal was
     // constructed; `None` builds at the version implied by the target height.
     let current_target = wallet_db
@@ -1334,6 +1366,7 @@ where
         let step_result: StepResult<_> = create_proposed_transaction(
             wallet_db,
             params,
+            branch,
             spend_prover,
             output_prover,
             spending_keys,
@@ -2456,6 +2489,7 @@ fn has_one_time_marker(
 fn create_proposed_transaction<DbT, ParamsT, InputsErrT, FeeRuleT, ChangeErrT, N>(
     wallet_db: &mut DbT,
     params: &ParamsT,
+    branch: TransactionBranch,
     spend_prover: &impl SpendProver,
     output_prover: &impl OutputProver,
     spending_keys: &SpendingKeys,
@@ -2538,7 +2572,8 @@ where
     let orchard_saks = &[spending_keys.usk.orchard().into()];
     #[cfg(not(feature = "orchard"))]
     let orchard_saks = &[];
-    let build_result = build_state.builder.build(
+    let build_result = build_state.builder.build_on_branch(
+        branch,
         &transparent_signing_set,
         sapling_extsks,
         orchard_saks,

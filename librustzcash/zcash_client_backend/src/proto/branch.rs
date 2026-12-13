@@ -2,7 +2,8 @@
 
 use super::service::LightdInfo;
 use std::fmt;
-use zcash_protocol::consensus::{BlockHeight, BranchId, Parameters, SigningContext};
+use zcash_primitives::transaction::TransactionBranch;
+use zcash_protocol::consensus::{BlockHeight, BranchId, Parameters};
 
 /// Why a server response cannot be used for the intended payment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,7 +45,7 @@ impl LightdInfo {
         &self,
         network: &impl Parameters,
         tip: BlockHeight,
-    ) -> Result<BranchId, BranchError> {
+    ) -> Result<TransactionBranch, BranchError> {
         if self.chain_name() != Some(network.network_type())
             || self.block_height != u64::from(u32::from(tip))
         {
@@ -64,13 +65,13 @@ impl LightdInfo {
         let current = BranchId::for_height(network, tip);
         let next = BranchId::for_height(network, target.into());
         let selected = if raw == u32::from(current) {
-            next
+            next.into()
         } else {
-            let ctx = SigningContext::compatible_nu8(raw).ok_or(BranchError::Conflict)?;
+            let branch = TransactionBranch::compatible_nu8(raw).ok_or(BranchError::Conflict)?;
             if current != BranchId::Nu8 || next != current {
                 return Err(BranchError::Unsupported);
             }
-            ctx.branch_id()
+            branch
         };
         // GetLightdInfo describes the tip. Only a compiled transition tells
         // us which ID to use before the activation block has been mined.
@@ -114,7 +115,7 @@ mod tests {
         server.upgrade_height = 10;
         assert_eq!(
             server.payment_branch(&Schedule, 9.into()),
-            Ok(BranchId::Nu8)
+            Ok(BranchId::Nu8.into())
         );
         server.consensus_branch_id = "01020304".into();
         assert_eq!(
@@ -124,7 +125,7 @@ mod tests {
         let mut server = info(10, BranchId::Nu8);
         assert_eq!(
             server.payment_branch(&Schedule, 10.into()),
-            Ok(BranchId::Nu8)
+            Ok(BranchId::Nu8.into())
         );
         server.upgrade_height = 11;
         assert_eq!(
@@ -136,7 +137,8 @@ mod tests {
         server.consensus_branch_id = "0x01020304".into();
         assert_eq!(server.consensus_branch_id(), None);
         let id = server.payment_branch(&Schedule, 11.into()).unwrap();
-        assert_eq!(u32::from(id), 0x01020304);
+        assert_eq!(id.raw(), 0x01020304);
+        assert_eq!(id.rules(), BranchId::Nu8);
         server.upgrade_height = 12;
         assert_eq!(
             server.payment_branch(&Schedule, 11.into()),

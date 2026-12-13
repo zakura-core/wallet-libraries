@@ -9,13 +9,14 @@ use transparent::{
     pq::ParameterSet,
 };
 use zcash_primitives::transaction::{
+    TransactionBranch,
     builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317::FeeRule,
     pq::pczt::KeyOrigin,
     v7::PqTxOut,
 };
 use zcash_protocol::{
-    consensus::{BlockHeight, NetworkType, Parameters},
+    consensus::{BlockHeight, BranchId, NetworkType, Parameters},
     memo::MemoBytes,
     value::Zatoshis,
 };
@@ -369,6 +370,31 @@ pub fn propose<P: Parameters + Clone>(
     change: Option<&Change>,
     rule: &FeeRule,
 ) -> Result<QuotedPayment, PaymentError> {
+    propose_on_branch(
+        params,
+        target,
+        BranchId::for_height(params, target).into(),
+        inputs,
+        recipient,
+        amount,
+        change,
+        rule,
+    )
+}
+
+/// Quote a payment for the selected branch using the installed rules at the target height.
+#[allow(clippy::too_many_arguments)]
+pub fn propose_on_branch<P: Parameters + Clone>(
+    params: &P,
+
+    target: BlockHeight,
+    branch: TransactionBranch,
+    inputs: &[SelectedCoin],
+    recipient: &Destination,
+    amount: PaymentAmount,
+    change: Option<&Change>,
+    rule: &FeeRule,
+) -> Result<QuotedPayment, PaymentError> {
     check_activation(params, target).map_err(|_| PaymentError::Inactive)?;
     if recipient.network() != params.network_type()
         || change.is_some_and(|to| to.destination().network() != params.network_type())
@@ -591,7 +617,7 @@ pub fn propose<P: Parameters + Clone>(
                 .map_err(|_| PaymentError::InvalidOutput)?;
         }
     }
-    let pczt = Pczt::from_parts(parts, target).map_err(PaymentError::Envelope)?;
+    let pczt = Pczt::from_parts_on_branch(parts, target, branch).map_err(PaymentError::Envelope)?;
     if pczt.fee().map_err(PaymentError::Envelope)? != fee {
         return Err(PaymentError::InvalidAmount);
     }

@@ -10,8 +10,8 @@ use alloc::{
 use serde::{Deserialize, Serialize};
 use transparent::pczt as legacy;
 use zcash_primitives::transaction::{
-    TxVersion, builder::PcztParts, components::orchard::bundle_version_for_branch,
-    pq::pczt as section,
+    TransactionBranch, TxVersion, builder::PcztParts,
+    components::orchard::bundle_version_for_branch, pq::pczt as section,
 };
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkConstants, NetworkType, NetworkUpgrade, Parameters},
@@ -283,7 +283,7 @@ fn checked_values(
 /// A ZIP 374 PCZT v3 for a v7 transaction.
 pub struct Pczt {
     // Chosen locally, never obtained from the PCZT wire representation.
-    branch: BranchId,
+    branch: TransactionBranch,
     /// Configured network type (in-memory only; ZIP 374 carries `Global.coin_type` on the wire).
     network: NetworkType,
     global: Global,
@@ -313,8 +313,28 @@ impl Pczt {
         target: BlockHeight,
         positions: impl IntoIterator<Item = (usize, u32)>,
     ) -> Result<Self, Error> {
+        let branch = parts.consensus_branch_id.into();
+        Self::from_parts_on_branch_with_positions(parts, target, branch, positions)
+    }
+
+    /// Set the wallet's selected ID before any signatures are produced.
+    pub fn from_parts_on_branch<P: Parameters>(
+        parts: PcztParts<P>,
+        target: BlockHeight,
+        branch: TransactionBranch,
+    ) -> Result<Self, Error> {
+        Self::from_parts_on_branch_with_positions(parts, target, branch, [])
+    }
+
+    fn from_parts_on_branch_with_positions<P: Parameters>(
+        parts: PcztParts<P>,
+        target: BlockHeight,
+        branch: TransactionBranch,
+        positions: impl IntoIterator<Item = (usize, u32)>,
+    ) -> Result<Self, Error> {
         check_activation(&parts.params, target)?;
         if parts.version != TxVersion::V7
+            || parts.consensus_branch_id != branch.rules()
             || parts.consensus_branch_id != BranchId::for_height(&parts.params, target)
         {
             return Err(Error::InvalidVersion);
@@ -354,7 +374,7 @@ impl Pczt {
         let global = Global {
             tx_version: V7_TX_VERSION,
             version_group_id: V7_VERSION_GROUP_ID,
-            consensus_branch_id: parts.consensus_branch_id.into(),
+            consensus_branch_id: branch.raw(),
             fallback_lock_time: Some(parts.lock_time),
             expiry_height: parts.expiry_height.into(),
             fee: parts.fee.into_u64(),
@@ -374,7 +394,7 @@ impl Pczt {
             None => section::Bundle::parse(Vec::new(), Vec::new()).map_err(Error::InvalidPq)?,
         };
         let proposal = Self {
-            branch: parts.consensus_branch_id,
+            branch,
             network: parts.params.network_type(),
             global,
             legacy,
@@ -393,11 +413,55 @@ impl Pczt {
         params: &P,
         target: BlockHeight,
     ) -> Result<Self, Error> {
+        Self::parse_on_branch(
+            bytes,
+            params,
+            target,
+            BranchId::for_height(params, target).into(),
+        )
+    }
+
+    /// Require the caller's branch to match the PCZT and the installed rules.
+    pub fn parse_on_branch<P: Parameters>(
+        bytes: &[u8],
+        params: &P,
+        target: BlockHeight,
+        branch: TransactionBranch,
+    ) -> Result<Self, Error> {
         check_activation(params, target)?;
+        if branch.rules() != BranchId::for_height(params, target) {
+            return Err(Error::InvalidVersion);
+        }
         let mut result = Self::decode(bytes, params.network_type())?;
-        result.branch = BranchId::for_height(params, target);
+        result.branch = branch;
         result.validate(Some(target))?;
         Ok(result)
+    }
+
+    /// The branch selected by the caller when creating or checking this payment.
+    pub fn transaction_branch(&self) -> TransactionBranch {
+        self.branch
+    }
+
+    /// Inspect saved outputs for key reservations across upgrades. The stored
+    /// ID cannot authorize signing, so this returns only the outputs.
+    pub fn reserved_pq_outputs<P: Parameters>(
+        bytes: &[u8],
+        params: &P,
+        target: BlockHeight,
+    ) -> Result<Vec<zcash_primitives::transaction::v7::PqTxOut>, Error> {
+        check_activation(params, target)?;
+        let mut saved = Self::decode(bytes, params.network_type())?;
+        if let Some(branch) = TransactionBranch::compatible_nu8(saved.global.consensus_branch_id) {
+            saved.branch = branch;
+        }
+        saved.validate(Some(target))?;
+        Ok(saved
+            .pq
+            .outputs()
+            .iter()
+            .map(|out| out.txout().clone())
+            .collect())
     }
 
     /// Decodes a ZIP 374 PCZT v3 on a signer that can't see the chain, such as a hardware
@@ -438,7 +502,7 @@ impl Pczt {
             .map_err(Error::InvalidPq)?;
 
         Ok(Self {
-            branch: BranchId::Nu8,
+            branch: BranchId::Nu8.into(),
             network,
             global: wire.global,
             legacy,
@@ -509,8 +573,8 @@ impl Pczt {
     fn validate(&self, target: Option<BlockHeight>) -> Result<(), Error> {
         if self.global.tx_version != V7_TX_VERSION
             || self.global.version_group_id != V7_VERSION_GROUP_ID
-            || self.global.consensus_branch_id != u32::from(self.branch)
-            || !TxVersion::V7.valid_in_branch(self.branch)
+            || self.global.consensus_branch_id != self.branch.raw()
+            || !TxVersion::V7.valid_in_branch(self.branch.rules())
             || (self.global.tx_modifiable & FORBIDDEN_MODIFIABLE_BITS) != 0
         {
             return Err(Error::InvalidVersion);

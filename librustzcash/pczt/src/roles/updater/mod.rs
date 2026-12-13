@@ -240,7 +240,7 @@ fn ensure_anchor_update_supported(global: &Global) -> Result<(), AnchorUpdateErr
     // Branches are listed one by one, so a new one is refused until it is added here.
     match BranchId::try_from(global.consensus_branch_id) {
         // `Creator::new` gives NU8 the v6 format when the PCZT has no post-quantum parts.
-        Ok(BranchId::Nu6_3 | BranchId::Nu7 | BranchId::Nu8 | BranchId::Compatible(_)) => Ok(()),
+        Ok(BranchId::Nu6_3 | BranchId::Nu7 | BranchId::Nu8) => Ok(()),
         Ok(
             BranchId::Sprout
             | BranchId::Overwinter

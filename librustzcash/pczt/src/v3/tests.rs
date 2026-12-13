@@ -1199,3 +1199,23 @@ fn check_transparent_extensions(original: &Pczt) {
         }
     }
 }
+
+#[test]
+fn only_the_selected_wallet_branch_can_sign_and_extract_a_future_payment() {
+    let (parts, funding, key) = two_input_payment();
+    let branch = TransactionBranch::compatible_nu8(0x01020304).unwrap();
+    let target = 12.into();
+    let bytes = Pczt::from_parts_on_branch(parts, target, branch)
+        .unwrap()
+        .serialize();
+    assert!(Pczt::parse(&bytes, &network(), target).is_err());
+    assert!(Pczt::parse_on_device(&bytes, NetworkType::Regtest).is_err());
+    let other = TransactionBranch::compatible_nu8(0x01020305).unwrap();
+    assert!(Pczt::parse_on_branch(&bytes, &network(), target, other).is_err());
+    let mut request = Pczt::parse_on_branch(&bytes, &network(), target, branch).unwrap();
+    request.verify_spent_coins(&[funding]).unwrap();
+    request.sign_legacy_batch([(0, &key), (1, &key)]).unwrap();
+    let tx = request.finalize().unwrap().extract().unwrap();
+    assert_eq!(tx.transaction_branch(), branch);
+    assert_eq!(BranchId::for_height(&network(), target), BranchId::Nu8);
+}

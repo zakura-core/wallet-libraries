@@ -21,7 +21,9 @@ use zcash_client_backend::{
     },
     wallet::{LockOwner, OutputRef},
 };
-use zcash_primitives::transaction::{Transaction, builder::default_tx_expiry_delta};
+use zcash_primitives::transaction::{
+    Transaction, TransactionBranch, builder::default_tx_expiry_delta,
+};
 use zcash_protocol::consensus::{
     BlockHeight, COINBASE_MATURITY_BLOCKS, NetworkUpgrade, Parameters,
 };
@@ -58,8 +60,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         self.transactionally(|db| {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
-            let checked = Pczt::parse(&encoded, db.params, target)
-                .map_err(|_| PqTransparentWalletError::InvalidSigningRequest)?;
+            let checked =
+                Pczt::parse_on_branch(&encoded, db.params, target, proposal.transaction_branch())
+                    .map_err(|_| PqTransparentWalletError::InvalidSigningRequest)?;
             check_reservation_expiry(db.params, target, checked.expiry_height())?;
             let account = wallet::get_account_ref(conn, account)?.0;
             if super::coverage::complete_tip(conn, db.params, account)?.is_none() {
@@ -77,6 +80,22 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         signed_envelope: &[u8],
         funding: &[Transaction],
     ) -> Result<(), SqliteClientError> {
+        self.store_signed_pq_transparent_payment_on_branch(
+            id,
+            BranchId::Nu8.into(),
+            signed_envelope,
+            funding,
+        )
+    }
+
+    /// Verify both the stored request and signer reply against the independently selected branch.
+    pub fn store_signed_pq_transparent_payment_on_branch(
+        &mut self,
+        id: Uuid,
+        branch: TransactionBranch,
+        signed_envelope: &[u8],
+        funding: &[Transaction],
+    ) -> Result<(), SqliteClientError> {
         self.transactionally(|db| {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
@@ -84,11 +103,11 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 "SELECT account_id, envelope FROM pq_transparent_proposals WHERE id=?1 AND length(envelope)>0", [id],
                 |row| Ok((row.get(0)?, row.get(1)?))
             ).optional()?.ok_or(PqTransparentWalletError::UnknownPayment)?;
-            let decode = |bytes: &[u8]| Pczt::parse(bytes, db.params, target)
+            let decode = |bytes: &[u8]| Pczt::parse_on_branch(bytes, db.params, target, branch)
                 .map_err(|_| SqliteClientError::from(PqTransparentWalletError::InvalidSigningRequest));
             // The saved request was checked when it was reserved, so a failure to read it
             // again is damage, except that it may have expired since.
-            let saved_request = |bytes: &[u8]| Pczt::parse(bytes, db.params, target)
+            let saved_request = |bytes: &[u8]| Pczt::parse_on_branch(bytes, db.params, target, branch)
                 .map_err(|error| match error {
                     pczt::v3::Error::Inactive => {
                         SqliteClientError::from(PqTransparentWalletError::InvalidSigningRequest)
@@ -157,6 +176,18 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
         client: &mut CompactTxStreamerClient<Channel>,
     ) -> Result<Vec<u8>, SqliteClientError> {
+        self.pq_transparent_payment_for_broadcast_on_branch(id, BranchId::Nu8.into(), client)
+            .await
+    }
+
+    /// Recheck the signed bytes and reservations against the current payment branch.
+    pub async fn pq_transparent_payment_for_broadcast_on_branch(
+        &mut self,
+        id: Uuid,
+        branch: TransactionBranch,
+
+        client: &mut CompactTxStreamerClient<Channel>,
+    ) -> Result<Vec<u8>, SqliteClientError> {
         // The funding check below sends the payment's legacy addresses and its txid to the
         // service, so it runs only where public discovery is allowed.
         let generation = super::discovery::require_public_discovery(
@@ -170,7 +201,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             .await
             .map_err(index)?
             .into_inner();
-        let (proposal, raw) = self.broadcast_candidate(id, &tip, false)?;
+        let (proposal, raw) = self.broadcast_candidate(id, branch, &tip, false)?;
         if !proposal.transparent().inputs().is_empty() {
             verify_legacy_funding(&self.params, client, &tip, &proposal, &raw, || {
                 super::discovery::check_public_dispatch(self.conn.borrow(), generation)
@@ -188,13 +219,14 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         // Another wallet handle may have updated the account while the RPCs were in flight.
         super::discovery::check_public_dispatch(self.conn.borrow(), generation)?;
         // Record the spend and pending change only after the network checks pass.
-        let (_, current) = self.broadcast_candidate(id, &tip, true)?;
+        let (_, current) = self.broadcast_candidate(id, branch, &tip, true)?;
         Ok(current)
     }
 
     pub(super) fn broadcast_candidate(
         &mut self,
         id: Uuid,
+        branch: TransactionBranch,
         tip: &BlockId,
         record: bool,
     ) -> Result<(Pczt, Vec<u8>), SqliteClientError> {
@@ -211,9 +243,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 .optional()?
                 .ok_or(PqTransparentWalletError::UnknownPayment)?;
             checked_discovery(conn, account, db.params, target, tip)?;
-            let proposal = Pczt::parse(&encoded, db.params, target)
+            let proposal = Pczt::parse_on_branch(&encoded, db.params, target, branch)
                 .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
-            let tx = Transaction::read(raw.as_slice(), BranchId::for_height(db.params, target))?;
+            let tx = Transaction::read_for_branch(raw.as_slice(), branch)?;
             let txid = tx.txid();
             check_funding(conn, db.params, account, target, &proposal, Some(txid))?;
             if spends_ironwood_notes(&proposal)? {
@@ -343,7 +375,7 @@ async fn verify_legacy_funding<P: Parameters>(
         }
     }
     if !missing.is_empty() {
-        let id = Transaction::read(raw, BranchId::for_height(params, target))?.txid();
+        let id = Transaction::read_for_branch(raw, proposal.transaction_branch())?.txid();
         check_dispatch()?;
         let mined = index_response(client.get_transaction(TxFilter {
             hash: id.as_ref().to_vec(),
@@ -353,7 +385,7 @@ async fn verify_legacy_funding<P: Parameters>(
         .map_err(index)?
         .into_inner();
         if !(1..=tip.height).contains(&mined.height)
-            || Transaction::read(mined.data.as_slice(), BranchId::for_height(params, target))?
+            || Transaction::read_for_branch(mined.data.as_slice(), proposal.transaction_branch())?
                 .txid()
                 != id
         {

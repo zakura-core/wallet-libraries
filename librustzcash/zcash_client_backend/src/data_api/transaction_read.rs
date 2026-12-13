@@ -52,14 +52,15 @@ pub fn read_history_transaction(bytes: &[u8], legacy: BranchId) -> std::io::Resu
     let branch = match bytes.get(..12) {
         Some([5..=7, 0, 0, 128, _, _, _, _, a, b, c, d]) => {
             let id = u32::from_le_bytes([*a, *b, *c, *d]);
-            zcash_protocol::consensus::SigningContext::compatible_nu8(id)
-                .map(|ctx| ctx.branch_id())
-                .unwrap_or(legacy)
+            zcash_primitives::transaction::TransactionBranch::compatible_nu8(id)
         }
-        _ => legacy,
+        _ => None,
     };
     let mut reader = bytes;
-    let tx = Transaction::read(&mut reader, branch)?;
+    let tx = match branch {
+        Some(branch) => Transaction::read_for_branch(&mut reader, branch)?,
+        None => Transaction::read(&mut reader, legacy)?,
+    };
     if !reader.is_empty() {
         return Err(std::io::ErrorKind::InvalidData.into());
     }

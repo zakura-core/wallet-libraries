@@ -95,7 +95,7 @@ pub fn validate_transaction_for_target(
         params,
         target_height,
         Candidate {
-            declared_branch: u32::from(transaction.consensus_branch_id()),
+            declared_branch: transaction.transaction_branch().raw(),
             version: Some(version),
             version_header: version.header(),
             expiry_height: u32::from(transaction.expiry_height()),
