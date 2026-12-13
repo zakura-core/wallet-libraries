@@ -36,7 +36,7 @@ use zcash_primitives::{
 use zcash_protocol::{consensus::BranchId, local_consensus::LocalNetwork, value::Zatoshis};
 
 /// The coins discovery finds. The last is worth less than the fee of spending it.
-const COINS: [u64; 3] = [3_000_000, 2_000_000, 100_000];
+const COINS: [u64; 3] = [3_000_000, 2_000_000, 40_000];
 /// The coins worth shielding.
 const SHIELDED: usize = 2;
 
@@ -408,10 +408,9 @@ fn shielding_looks_past_a_local_peak_in_rounded_fees() {
     let index = |n| PqKeyIndex::new(n).unwrap();
     super::tests::provision_through(&mut db, account, &mut signer, 10);
     let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
-    for (key, value) in [1_000_000, 246_000, 246_000, 246_000]
-        .into_iter()
-        .enumerate()
-    {
+    let mut values = [49_000; 9];
+    values[0] = 1_000_000;
+    for (key, value) in values.into_iter().enumerate() {
         tests::index_payment(&db.conn, id, key as u32, value, 12.into(), false);
     }
     let tip = BlockId {
@@ -424,8 +423,9 @@ fn shielding_looks_past_a_local_peak_in_rounded_fees() {
         params![tip.height, &tip.hash, u32::from(scan.start), id],
     ).unwrap();
 
-    // At 160 bytes per action, one through four inputs shield 740,000, 741,000,
-    // 737,000 and 738,000 zatoshis. Stopping at four would miss the best pair.
+    // Nine inputs shield 937,000 zatoshis. Removing the ninth saves only
+    // nine actions, leaving 933,000. Stopping there would miss the 940,000
+    // available by shielding just the largest coin.
     let (_, quote) = db
         .propose_pq_transparent_shielding(
             account,
@@ -434,6 +434,6 @@ fn shielding_looks_past_a_local_peak_in_rounded_fees() {
             &FeeRule::standard(),
         )
         .unwrap();
-    assert_eq!(quote.pczt.pq_transparent().inputs().len(), 2);
-    assert_eq!(quote.recipient_value.into_u64(), 741_000);
+    assert_eq!(quote.pczt.pq_transparent().inputs().len(), 1);
+    assert_eq!(quote.recipient_value.into_u64(), 940_000);
 }
