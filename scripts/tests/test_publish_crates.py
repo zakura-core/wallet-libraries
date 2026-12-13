@@ -235,7 +235,7 @@ class PublishingTests(unittest.TestCase):
         }
         self.assertEqual(
             set(upstream),
-            common | {("reinspiring", "=0.1.3-rc.1"), ("zpq-blake2-160", "=0.4.0-rc.3")},
+            common | {("reinspiring", "=0.1.3-rc.1")},
         )
         if common:
             # Cargo strips Git sources on publication. The current registry
