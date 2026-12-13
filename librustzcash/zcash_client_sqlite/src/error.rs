@@ -373,6 +373,9 @@ pub enum PqTransparentWalletError {
     /// An input of the payment is spent, missing from the chain, or differs from the coin
     /// the payment authorizes.
     InputUnavailable,
+    /// The coin was discovered via compact-block scanning without full raw funding
+    /// transaction bytes, which PCZT signing and extraction require to verify the input.
+    FundingTransactionUnavailable,
     /// An input of the payment is not yet confirmed, or is immature coinbase.
     InputImmature,
     /// A payment that spends a PQ transparent coinbase coin must shield its entire value after fees.
@@ -449,6 +452,10 @@ impl fmt::Display for PqTransparentWalletError {
             Self::InputUnavailable => {
                 write!(f, "PQ transparent payment input is no longer available")
             }
+            Self::FundingTransactionUnavailable => write!(
+                f,
+                "PQ transparent funding transaction bytes are not stored for a compact-scanned coin"
+            ),
             Self::InputImmature => {
                 write!(
                     f,

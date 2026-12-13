@@ -19,7 +19,9 @@ pub struct BlockId {
 /// returned to include only data relevant to the requested pool types. Clients MUST
 /// verify that the version of the server they are connected to are capable
 /// of returning pruned and/or transparent data before setting `poolTypes`
-/// to a non-empty value.
+/// to a non-empty value, and that `LightdInfo.pqCompactSupport` is true before
+/// naming `PQ_TRANSPARENT`: a server that does not know a pool type may return
+/// no data for it.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct BlockRange {
     #[prost(message, optional, tag = "1")]
@@ -144,23 +146,31 @@ pub struct LightdInfo {
     /// version of <https://github.com/zcash/lightwallet-protocol> served by this server
     #[prost(string, tag = "18")]
     pub lightwallet_protocol_version: ::prost::alloc::string::String,
-    /// ztreamer / PQ transparent extension, not yet in upstream lightwallet-protocol.
-    /// True when this server's transparent address RPCs accept Revision 2 `tu`
-    /// Unified Addresses holding a single post-quantum transparent receiver and
-    /// populate `GetAddressUtxosReply.pq`.
+    /// True when this server's transparent address RPCs accept post-quantum
+    /// transparent addresses and populate `GetAddressUtxosReply.pq`.
     #[prost(bool, tag = "19")]
     pub pq_transparent_support: bool,
+    /// True when `GetBlock`, `GetBlockRange`, and `GetMempoolTx` extract and
+    /// serve `CompactTx.pqVin` and `CompactTx.pqVout` for v7 transactions.
+    /// Clients MUST verify `pqCompactSupport` is true before trusting a
+    /// `PoolType.PQ_TRANSPARENT` scan as covering a block range.
+    #[prost(bool, tag = "20")]
+    pub pq_compact_support: bool,
 }
 /// TransparentAddressBlockFilter restricts the results of the GRPC methods that
 /// use it to the transactions that involve the given address and were mined in
 /// the specified block range. Non-default values for both the address and the
 /// block range must be specified. Mempool transactions are not included.
 ///
+/// When `LightdInfo.pqTransparentSupport` is true, `address` may also be a
+/// post-quantum (PQ) address: a ZIP 316 Revision 2 Unified Address that holds
+/// one PQ receiver. See `Address`.
+///
 /// The `poolTypes` field of the `range` argument should be ignored.
 /// Implementations MAY consider it an error if any pool types are specified.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TransparentAddressBlockFilter {
-    /// t-address
+    /// legacy t-address or PQ transparent address
     #[prost(string, tag = "1")]
     pub address: ::prost::alloc::string::String,
     /// start, end heights only
@@ -185,13 +195,63 @@ pub struct PingResponse {
     #[prost(int64, tag = "2")]
     pub exit: i64,
 }
+/// StandardFee is the reply to the GetStandardFee rpc: the ZIP 317
+/// marginal fee, in zatoshis per logical action, that wallets should
+/// pay for a transaction to be mined in the next block, as reported by
+/// the backend's `getstandardfee` RPC.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StandardFee {
+    /// standard fee in zatoshis per logical action
+    #[prost(uint64, tag = "1")]
+    pub fee_zat: u64,
+    /// backend fee-estimator version, 0 = static ZIP 317 marginal fee
+    #[prost(uint32, tag = "2")]
+    pub estimator_version: u32,
+}
+/// Address strings.
+///
+/// The address fields of `Address`, `AddressList`,
+/// `TransparentAddressBlockFilter`, `GetAddressUtxosArg` and
+/// `GetAddressUtxosReply` hold transparent addresses (t-addresses). When
+/// `LightdInfo.pqTransparentSupport` is true, each of these strings may
+/// instead be a post-quantum (PQ) address. The methods
+/// that take them (`GetTaddressTxids`, `GetTaddressTransactions`,
+/// `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos` and
+/// `GetAddressUtxosStream`) then also look up the coins of PQ addresses.
+///
+/// A PQ address is a ZIP 316 Revision 2 Unified Address with the
+/// human-readable part `tu` on Mainnet, `turegtest` on Regtest and `tutest`
+/// on other test networks. Its only data item is one PQ receiver: typecode
+/// 0x04 (provisional), whose 33 bytes are a 1-byte signature scheme followed
+/// by the 32-byte commitment of a format 0 output. A Unified Address with any
+/// other data item,
+/// including a second receiver of any type, is not a PQ address. Metadata
+/// items follow ZIP 316: Address Expiry (0xE0, 0xE1) is accepted and does not
+/// affect the lookup, because an expired address can still hold coins; any
+/// other MUST-understand item (0xE2 to 0xFC) makes the string invalid. A
+/// server rejects a string longer than 256 characters, and accepts only the
+/// human-readable part of the network it serves. The typecode is provisional
+/// until a ZIP assigns it.
+///
+/// Several strings can name one PQ key, for example with and without an
+/// expiry item. A reply names the key by its canonical string: lowercase,
+/// without metadata items, for the network the server serves.
+///
+/// A server whose `pqTransparentSupport` is false returns `UNIMPLEMENTED` for
+/// a valid PQ address. lightwalletd before v0.7.0-pq.0 returns
+/// `INVALID_ARGUMENT`, because its address check accepts only t-addresses.
+/// Either way, a wallet that sends a PQ address to such a server gets an
+/// error, not an empty result. Clients MUST check `pqTransparentSupport`
+/// before they send a PQ address.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Address {
+    /// t-address or PQ address
     #[prost(string, tag = "1")]
     pub address: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AddressList {
+    /// t-addresses or PQ addresses
     #[prost(string, repeated, tag = "1")]
     pub addresses: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
@@ -271,25 +331,23 @@ pub struct SubtreeRoot {
 /// legacy `scriptPubKey`.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PqOutputData {
-    /// One-byte output format (`0` for format 0: BLAKE2b-256 commitment).
+    /// One-byte output format (`0` for format 0: BLAKE2b-256 commitment personalized with "ZcashIP273Script").
     #[prost(uint32, tag = "1")]
     pub format: u32,
     /// One-byte signature scheme within `format` (`1` for Bonsai / ZPQ-B2SB-160).
     #[prost(uint32, tag = "2")]
     pub scheme: u32,
-    /// Commitment to the spending script body (32-byte BLAKE2b-256 hash for format 0).
+    /// Commitment to the spending script body (32-byte BLAKE2b-256 hash personalized with "ZcashIP273Script" for format 0).
     #[prost(bytes = "vec", tag = "3")]
     pub commitment: ::prost::alloc::vec::Vec<u8>,
 }
 /// Results are sorted by height, which makes it easy to issue another
 /// request that picks up from where the previous left off.
 /// When `LightdInfo.pqTransparentSupport` is true, `addresses` may contain
-/// ZIP 316 Revision 2 `tu` Unified Addresses holding a single post-quantum
-/// transparent receiver alongside legacy t-addresses. Replies encode each PQ
-/// lock as the canonical lowercase, metadata-free single-receiver `tu` string
-/// for the served network.
+/// PQ addresses alongside legacy t-addresses. See `Address`.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetAddressUtxosArg {
+    /// t-addresses or PQ addresses
     #[prost(string, repeated, tag = "1")]
     pub addresses: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(uint64, tag = "2")]
@@ -298,6 +356,9 @@ pub struct GetAddressUtxosArg {
     #[prost(uint32, tag = "3")]
     pub max_entries: u32,
 }
+/// A transparent or PQ coin. For a PQ coin, `address` is the canonical PQ
+/// address (see `Address`), `script` is empty, and `pq` holds the output's
+/// format, scheme and commitment.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetAddressUtxosReply {
     #[prost(string, tag = "6")]
@@ -305,7 +366,9 @@ pub struct GetAddressUtxosReply {
     #[prost(bytes = "vec", tag = "1")]
     pub txid: ::prost::alloc::vec::Vec<u8>,
     /// Output index in the shared transparent outpoint space: legacy outputs
-    /// occupy `0..n-1` and PQ outputs follow at `n + j`.
+    /// occupy `0..n-1` and PQ outputs follow at `n + j`, where `n` is the
+    /// transaction's transparent output count and `j` the output's position
+    /// in the transparent bundle's PQ output list.
     #[prost(int32, tag = "2")]
     pub index: i32,
     /// Populated with the legacy `scriptPubKey` for P2PKH/P2SH outputs; empty
@@ -334,6 +397,20 @@ pub enum PoolType {
     Sapling = 2,
     Orchard = 3,
     Ironwood = 4,
+    /// Post-quantum (PQ) transparent inputs and outputs: `CompactTx.pqVin` and
+    /// `CompactTx.pqVout`. PQ value is transparent value, so this value selects
+    /// data, not a separate chain value pool. `TRANSPARENT` does not select PQ
+    /// data, and `PQ_TRANSPARENT` does not select `vin` or `vout`.
+    ///
+    /// A server whose `LightdInfo.pqCompactSupport` is false MUST reject a
+    /// `GetBlockRange` or `GetMempoolTx` request that names `PQ_TRANSPARENT`
+    /// with `UNIMPLEMENTED`, rather than return `CompactTx` values without PQ
+    /// data. `GetBlockRangeNullifiers` returns no transparent data, so it
+    /// ignores `PQ_TRANSPARENT` instead; see that method. Servers that predate
+    /// this value may ignore it and return no data for it, so clients MUST
+    /// check `LightdInfo.pqCompactSupport` before trusting a `PQ_TRANSPARENT`
+    /// scan.
+    PqTransparent = 5,
 }
 impl PoolType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -347,6 +424,7 @@ impl PoolType {
             Self::Sapling => "SAPLING",
             Self::Orchard => "ORCHARD",
             Self::Ironwood => "IRONWOOD",
+            Self::PqTransparent => "PQ_TRANSPARENT",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -357,6 +435,7 @@ impl PoolType {
             "SAPLING" => Some(Self::Sapling),
             "ORCHARD" => Some(Self::Orchard),
             "IRONWOOD" => Some(Self::Ironwood),
+            "PQ_TRANSPARENT" => Some(Self::PqTransparent),
             _ => None,
         }
     }
@@ -501,7 +580,8 @@ pub mod compact_tx_streamer_client {
         /// Return the compact block corresponding to the given block identifier.
         ///
         /// The returned `CompactBlock` includes transaction data for all value
-        /// pools, including transparent inputs (`vin`) and outputs (`vout`). This
+        /// pools, including transparent inputs (`vin`) and outputs (`vout`), and
+        /// post-quantum transparent inputs (`pqVin`) and outputs (`pqVout`). This
         /// differs from `GetBlockRange`, which supports filtering by pool type and
         /// defaults to returning only shielded (Sapling, Orchard, and Ironwood)
         /// data. Clients that require only data for specific pools should use
@@ -618,8 +698,11 @@ pub mod compact_tx_streamer_client {
         /// (Sapling spend nullifiers, Orchard action nullifiers, and Ironwood action
         /// nullifiers). Transparent transaction data, Sapling outputs, full
         /// Orchard/Ironwood action data, and commitment tree sizes are not included.
-        /// Implementations MUST ignore any
-        /// `PoolType::TRANSPARENT` member of the `poolTypes` field of the request.
+        /// Implementations MUST ignore any `PoolType::TRANSPARENT` or
+        /// `PoolType::PQ_TRANSPARENT` member of the `poolTypes` field of the
+        /// request. This holds for a server that does not serve PQ transparent
+        /// data too: the rule that such a server rejects `PQ_TRANSPARENT` does not
+        /// apply to this method.
         ///
         /// Note: this method is deprecated; use `GetBlockRange` with the
         /// appropriate `poolTypes` instead.
@@ -710,6 +793,7 @@ pub mod compact_tx_streamer_client {
             self.inner.unary(req, path, codec).await
         }
         /// Return RawTransactions that match the given transparent address filter.
+        /// The address may be a PQ address; see `Address`.
         ///
         /// Note: This function is misnamed, it returns complete `RawTransaction` values, not TxIds.
         /// NOTE: this method is deprecated, please use GetTaddressTransactions instead.
@@ -744,6 +828,7 @@ pub mod compact_tx_streamer_client {
         }
         /// Return the transactions corresponding to the given t-address within the given block range.
         /// Mempool transactions are not included in the results.
+        /// The address may be a PQ address; see `Address`.
         pub async fn get_taddress_transactions(
             &mut self,
             request: impl tonic::IntoRequest<super::TransparentAddressBlockFilter>,
@@ -773,6 +858,8 @@ pub mod compact_tx_streamer_client {
                 );
             self.inner.server_streaming(req, path, codec).await
         }
+        /// Return the total balance of the given addresses, which may include PQ
+        /// addresses; see `Address`.
         pub async fn get_taddress_balance(
             &mut self,
             request: impl tonic::IntoRequest<super::AddressList>,
@@ -956,7 +1043,7 @@ pub mod compact_tx_streamer_client {
             self.inner.unary(req, path, codec).await
         }
         /// Returns a stream of information about roots of subtrees of the note commitment tree
-        /// for the specified shielded pool (Sapling, Orchard, or Ironwood).
+        /// for the specified shielded protocol (Sapling, Orchard, or Ironwood).
         pub async fn get_subtree_roots(
             &mut self,
             request: impl tonic::IntoRequest<super::GetSubtreeRootsArg>,
@@ -986,6 +1073,8 @@ pub mod compact_tx_streamer_client {
                 );
             self.inner.server_streaming(req, path, codec).await
         }
+        /// Return the unspent outputs of the given addresses, which may include
+        /// PQ addresses; see `Address` and `GetAddressUtxosReply`.
         pub async fn get_address_utxos(
             &mut self,
             request: impl tonic::IntoRequest<super::GetAddressUtxosArg>,
@@ -1067,6 +1156,37 @@ pub mod compact_tx_streamer_client {
                     GrpcMethod::new(
                         "cash.z.wallet.sdk.rpc.CompactTxStreamer",
                         "GetLightdInfo",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        /// Return the standard fee (the ZIP 317 marginal fee, in zatoshis per
+        /// logical action) that the backend recommends wallets pay for a
+        /// transaction to be mined in the next block. Requires a backend that
+        /// implements the `getstandardfee` RPC. Backends that lack it return
+        /// Unimplemented.
+        pub async fn get_standard_fee(
+            &mut self,
+            request: impl tonic::IntoRequest<super::Empty>,
+        ) -> std::result::Result<tonic::Response<super::StandardFee>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetStandardFee",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "cash.z.wallet.sdk.rpc.CompactTxStreamer",
+                        "GetStandardFee",
                     ),
                 );
             self.inner.unary(req, path, codec).await

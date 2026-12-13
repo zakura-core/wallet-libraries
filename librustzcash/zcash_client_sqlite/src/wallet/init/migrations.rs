@@ -48,6 +48,7 @@ mod orchard_note_version;
 mod orchard_received_notes;
 mod orchard_shardtree;
 mod pq_transparent_coin_storage;
+mod pq_transparent_compact_storage;
 mod pq_transparent_key_path_reset;
 mod pq_transparent_keys;
 mod pq_transparent_payments;
@@ -178,6 +179,7 @@ pub mod ids {
         orchard_received_notes::MIGRATION_ID as ORCHARD_RECEIVED_NOTES,
         orchard_shardtree::MIGRATION_ID as ORCHARD_SHARDTREE,
         pq_transparent_coin_storage::MIGRATION_ID as PQ_TRANSPARENT_COIN_STORAGE,
+        pq_transparent_compact_storage::MIGRATION_ID as PQ_TRANSPARENT_COMPACT_STORAGE,
         pq_transparent_key_path_reset::MIGRATION_ID as PQ_TRANSPARENT_KEY_PATH_RESET,
         pq_transparent_keys::MIGRATION_ID as PQ_TRANSPARENT_KEYS,
         pq_transparent_payments::MIGRATION_ID as PQ_TRANSPARENT_PAYMENTS,
@@ -444,6 +446,7 @@ pub(super) fn all_migrations<
         }),
         Box::new(pq_transparent_coin_storage::Migration),
         Box::new(pq_transparent_key_path_reset::Migration),
+        Box::new(pq_transparent_compact_storage::Migration),
         Box::new(orchard_ironwood_migration_tables::Migration),
         Box::new(tree_retained_checkpoints::Migration),
         Box::new(note_locking::Migration),
@@ -758,7 +761,7 @@ pub(crate) fn forget_txid_enhancement(conn: &rusqlite::Connection) {
 }
 
 /// Leaf migrations as of the current repository state.
-pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_key_path_reset::MIGRATION_ID];
+pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_compact_storage::MIGRATION_ID];
 
 pub(super) fn verify_network_compatibility<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
@@ -873,6 +876,7 @@ pub(crate) mod tests {
             ids::PQ_TRANSPARENT_SCHEMA_REPAIR,
             ids::PQ_TRANSPARENT_COIN_STORAGE,
             ids::PQ_TRANSPARENT_KEY_PATH_RESET,
+            ids::PQ_TRANSPARENT_COMPACT_STORAGE,
             ids::DROP_ZIP318_POOL_MIGRATION,
             ids::ENSURE_DEFAULT_TRANSPARENT_ADDRESS,
             ids::ENSURE_ORCHARD_UA_RECEIVER,
