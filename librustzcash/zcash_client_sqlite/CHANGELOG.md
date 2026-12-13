@@ -121,9 +121,10 @@ and this library adheres to Rust's notion of
 
 ### Changed
 - `pq_transparent_transactions` keeps one row per transaction ID, and only for
-  transactions that fund a coin of the wallet. `pq_transparent_receipts` refers to that
-  row and no longer stores a mined height; a coin's height is read from its funding
-  transaction. Existing coins are carried over. Where a key's stored transaction or height
+  transactions that fund or spend a coin of the wallet, so a payment with no change back
+  to the wallet still has its mined height. `pq_transparent_receipts` refers to its
+  funding row and no longer stores a mined height; a coin's height is read from its
+  funding transaction. Existing coins are carried over. Where a key's stored transaction or height
   disagreed with the copy kept, or a coin's funding transaction was never stored (that
   coin is dropped), the key's discovery coverage is cleared, and the account reports that
   discovery is required before balances, payments and offline issuance until discovery

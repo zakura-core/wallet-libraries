@@ -69,7 +69,7 @@ async fn within<T>(
 /// A coherent receiver history at the stated block.
 pub struct IndexedHistory {
     pub tip: BlockId,
-    /// The transactions that fund or spend a coin in `received`.
+    /// The transactions that fund a coin in `received` or spend a coin in `spent`.
     pub transactions: BTreeMap<TxId, (BlockHeight, Transaction)>,
     pub received: BTreeMap<OutPoint, PqTxOut>,
     /// Every PQ coin a returned transaction spends, with the spending txid. That includes the
@@ -233,9 +233,9 @@ pub async fn receiver_history_at<P: Parameters>(
                         "two mined transactions spend the same coin",
                     ));
                 }
-                if received.contains_key(input.prevout()) {
-                    touched.insert(*id);
-                }
+                // A resumed read lists the spend of a coin received before its range, so keep
+                // the spender even when its coin isn't in `received`.
+                touched.insert(*id);
             }
         }
     }

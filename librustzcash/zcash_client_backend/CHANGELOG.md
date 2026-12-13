@@ -60,7 +60,8 @@ and this library adheres to Rust's notion of
   may be below the server's latest block. It takes a `&PqTransparentReceiver` and a check that runs just
   before the receiver is sent. It reads from a start height the caller picks, so a caller
   can resume after its last read, and its spent map lists every coin a returned
-  transaction spends, including coins received before the start.
+  transaction spends, including coins received before the start. Its transactions map
+  holds each of those spending transactions with its height.
 - `pq_transparent::history::index_chain_links` checks that the index links a block to a
   later tip, so a caller can resume a read after that block.
 - `pq_transparent::history::indexed_block_matches` checks that a block is the index's

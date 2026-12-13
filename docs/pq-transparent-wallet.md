@@ -124,15 +124,16 @@ What each table holds today:
   a payment to it has settled, and the blocks scanned. Only external scope is enabled.
   The wallet always offers index 0. It watches through the first unsettled index,
   including that index, and asks the signer for any missing public key.
-- **Funding transactions** (`pq_transparent_transactions`): one row per transaction ID,
-  holding the raw transaction and the height it was mined at. Only transactions that pay
-  one of the wallet's coins are kept; a transaction that only spends from a key is not
-  stored. A coin's mined height is read from its funding transaction, so it is stored
-  once however many of the wallet's keys the transaction pays.
+- **Transactions** (`pq_transparent_transactions`): one row per transaction ID, holding
+  the raw transaction and the height it was mined at. Only transactions that pay or spend
+  one of the wallet's coins are kept. A payment with no change back to the wallet is kept
+  as its coins' spender, so its mined height is known. A coin's mined height is read from
+  its funding transaction, so it is stored once however many of the wallet's keys the
+  transaction pays.
 - **Coins** (`pq_transparent_receipts`): one row per received output, with its account,
   scope, key index, value, the funding transaction it belongs to, and the transaction that spent
   it, if any. When discovery searches a key again, it replaces that key's coins and then
-  deletes every funding transaction no coin refers to any more.
+  deletes every transaction that no coin is funded or spent by any more.
 - **Saved payments** (`pq_transparent_proposals`): the signing request of each payment the
   wallet saved, its expiry, and, once signed, the signed transaction.
 - **Outpoint reservations** (`transparent_outpoint_reservations`): the coins each saved

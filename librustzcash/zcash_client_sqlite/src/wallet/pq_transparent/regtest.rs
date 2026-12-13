@@ -885,7 +885,8 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             .collect::<Result<BTreeMap<_, _>, _>>()
             .unwrap();
         assert_eq!(rows, oracle);
-        // One stored transaction for each transaction that funds a coin, and no others.
+        // One stored transaction for each transaction that funds or spends a coin, and no
+        // others.
         assert_eq!(
             wallet
                 .conn
@@ -896,8 +897,8 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
                 )
                 .unwrap(),
             oracle
-                .keys()
-                .map(|(txid, _)| txid)
+                .iter()
+                .flat_map(|((txid, _), (_, spent_by))| std::iter::once(*txid).chain(*spent_by))
                 .collect::<std::collections::BTreeSet<_>>()
                 .len()
         );
