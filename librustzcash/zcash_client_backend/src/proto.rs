@@ -68,6 +68,9 @@ pub mod proposal;
 #[allow(clippy::doc_overindented_list_items)]
 pub mod service;
 
+mod branch;
+pub use branch::BranchError;
+
 impl compact_formats::CompactBlock {
     /// Returns the [`BlockHash`] for this block.
     ///

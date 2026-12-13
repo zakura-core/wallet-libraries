@@ -51,25 +51,10 @@ def node_owned(value):
     return repository_path(value) == "zakura-core/zakura"
 
 
-# Only the verifier may import the synchronous proof libraries. The parser
-# uses the MMR implementation, and the test vector crate is development-only.
-HEADER_PACKAGES = {"zakura-chain", "zakura-header-chain", "zakura-mmr-tree", "zakura-test"}
-HEADER_MANIFEST = ROOT / "zakura/branch-discovery/Cargo.toml"
-HEADER_REV = tomllib.loads(HEADER_MANIFEST.read_text())["dependencies"]["zakura-header-chain"]["rev"]
-HEADER_SOURCE = f"git+https://github.com/zakura-core/zakura?rev={HEADER_REV}"
-
-
-def pinned_header_package(name, source):
-    return (name in HEADER_PACKAGES and len(HEADER_REV) == 40
-            and source in (HEADER_SOURCE, f"{HEADER_SOURCE}#{HEADER_REV}"))
-
-
 def dependency_reason(name, source, owned, node_packages, repository=None):
     """Return why a package cannot be a wallet dependency, or None."""
     if name in owned or wallet_pir_owned(source) or wallet_pir_owned(repository):
         return f"wallet-pir package {name}"
-    if pinned_header_package(name, source):
-        return None
     if name in node_packages or node_owned(source) or node_owned(repository):
         return f"node package {name}"
     return None
@@ -85,11 +70,6 @@ def problems(metadata, owned, node_packages):
         if reason:
             errors.append(f"{name}: forbidden {reason}")
         for dependency in package.get("dependencies", []):
-            if pinned_header_package(dependency["name"], dependency.get("source")):
-                if name != "zakura-branch-discovery" and not pinned_header_package(name, package.get("source")):
-                    errors.append(f"{name}: only branch discovery can import header libraries")
-                if dependency["name"] == "zakura-test" and dependency.get("kind") != "dev" and not dependency.get("optional"):
-                    errors.append(f"{name}: header test fixtures must stay out of production")
             reason = dependency_reason(dependency["name"], dependency.get("source"),
                                        owned, node_packages)
             if reason:
@@ -162,7 +142,7 @@ def main():
                                cwd=ROOT, check=True)
     if errors:
         raise SystemExit("wallet dependency boundary failed:\n  " + "\n  ".join(sorted(set(errors))))
-    print("verified: wallet manifests, graphs, locks and fresh consumers respect the header verification and wallet-pir boundaries")
+    print("verified: wallet manifests, graphs, locks and fresh consumers contain no node or wallet-pir dependency")
 
 
 if __name__ == "__main__":

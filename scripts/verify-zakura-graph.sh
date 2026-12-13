@@ -92,16 +92,10 @@ for package_id in reachable:
 
 problems = []
 
-# Apply the same pinned source and caller checks to every reachable edge.
-sys.path.insert(0, str(Path(sys.argv[3]) / "scripts"))
-from dependency_boundary import problems as boundary_problems
-
-policy = manifest["dependency_boundary"]
-problems.extend(boundary_problems(
-    {"packages": [packages[package_id] for package_id in reachable]},
-    set(policy["wallet_pir_packages"]),
-    set(policy["node_packages"]),
-))
+# Node source and ownership checks also cover declarations and standalone tools
+# in verify-dependency-boundary.sh. Keep the wallet crypto graph node-free here.
+for name in sorted(set(manifest["dependency_boundary"]["node_packages"]) & versions.keys()):
+    problems.append(f"{name}: node package in the wallet graph")
 
 for name in sorted(forbidden & versions.keys()):
     problems.append(
