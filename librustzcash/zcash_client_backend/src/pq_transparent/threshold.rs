@@ -432,6 +432,8 @@ pub fn finalize_and_extract(pczt: Pczt, funding: &[Transaction]) -> Result<Trans
 
 #[cfg(test)]
 mod tests {
+    mod high_volume;
+
     use super::*;
     use crate::pq_transparent::payment::{
         Change, Destination, PaymentAmount, PaymentError, QuotedPayment, SelectedCoin, propose,
@@ -459,13 +461,17 @@ mod tests {
 
     /// The first two keys of a cosigner's batch.
     fn batch(seed: &SecretVec<u8>) -> PqKeyBatch {
+        export_batch(seed, PqProfile::Regular, 2)
+    }
+
+    fn export_batch(seed: &SecretVec<u8>, profile: PqProfile, count: usize) -> PqKeyBatch {
         let mut signer = SeedPqSigner::new(seed, &NETWORK, target()).unwrap();
         PqKeyBatch::export(
             &mut signer,
             AccountId::ZERO,
-            PqProfile::Regular,
+            profile,
             PqKeyIndex::ZERO,
-            2,
+            count,
         )
         .unwrap()
     }
@@ -480,6 +486,14 @@ mod tests {
     fn policy_of(threshold: u8, bytes: &[u8]) -> Policy {
         let seeds: Vec<_> = bytes.iter().map(|&b| seed(b)).collect();
         let batches: Vec<_> = seeds.iter().map(batch).collect();
+        accept_batches(threshold, seeds, batches)
+    }
+
+    fn accept_batches(
+        threshold: u8,
+        seeds: Vec<SecretVec<u8>>,
+        batches: Vec<PqKeyBatch>,
+    ) -> Policy {
         let accepted = seeds
             .iter()
             .enumerate()
@@ -507,6 +521,10 @@ mod tests {
     /// A transaction that pays `value` to `address`, from a legacy coin, and the outpoint
     /// of that payment.
     fn fund(address: &ThresholdAddress, value: u64) -> (Transaction, OutPoint) {
+        fund_receiver(address.receiver(), value)
+    }
+
+    fn fund_receiver(receiver: PqTransparentReceiver, value: u64) -> (Transaction, OutPoint) {
         let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
         let public_key = secp256k1::PublicKey::from_secret_key(&key);
         let coin = TxOut::new(
@@ -537,7 +555,7 @@ mod tests {
                 coin,
                 public_key,
             }],
-            &Destination::PqTransparent(address.receiver()),
+            &Destination::PqTransparent(receiver),
             PaymentAmount::Max,
             None,
             &FeeRule::standard(),
@@ -601,6 +619,7 @@ mod tests {
     /// Cosigner `cosigner` signs a copy of `pczt` and returns it, serialized and parsed.
     fn sign(policy: &Policy, cosigner: usize, pczt: &Pczt, funding: &[Transaction]) -> Pczt {
         let mut signed = copy(pczt);
+        let mut reserved_profiles = Vec::new();
         let added = sign_threshold_inputs(
             &NETWORK,
             target(),
@@ -614,9 +633,16 @@ mod tests {
                 assert_eq!((review.threshold(), review.cosigners()), (2, 3));
                 true
             },
-            |_| true,
+            |request| {
+                reserved_profiles.push(request.origin.profile);
+                true
+            },
         )
         .unwrap();
+        assert_eq!(
+            reserved_profiles,
+            [policy.keys.batches()[cosigner].profile()]
+        );
         assert_eq!(added, 1);
         copy(&signed)
     }
