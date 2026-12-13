@@ -145,11 +145,12 @@ For single-key withdrawals, the exchange builds the transaction outside the HSM.
 
 ## Sizing sweeps
 
-Each single-key PQ input adds 7,903 bytes to a transaction. Under ZIP 317 that is 53
-logical actions per input, 265,000 zatoshis (0.00265 ZEC) at the standard marginal fee of
-5,000 zatoshis per action. A deposit worth less than that costs more to sweep than it
-holds, so set the minimum deposit, and the threshold at which a deposit address is swept,
-with this in mind.
+Each single-key PQ input adds 7,903 bytes. ZIP 317 revision 3 counts one action
+per 800 PQ input bytes, rounding up once across the sweep. One input therefore
+counts as 10 actions and 32 count as 317. At a marginal fee of 5,000 zatoshis,
+a one-input sweep to a single PQ output costs 50,000 zatoshis (0.0005 ZEC).
+Use the applicable marginal fee and the full sweep quote when setting deposit
+and sweep thresholds.
 
 Size limits cap how many deposits one sweep can take. ZIP 273 limits a complete serialized
 transaction to 320,000 bytes, and the Zakura node uses that limit by default. At 7,903
