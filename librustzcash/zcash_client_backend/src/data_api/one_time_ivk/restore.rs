@@ -325,7 +325,7 @@ pub struct RecoveryStatus {
     pub waits_for_publication: bool,
     /// A pending lookup is held after three content failures, such as failed answers or
     /// payments admission refused, and waits for a history check or a history reset to
-    /// re-arm it.
+    /// re-arm it. The seed walk doesn't pass a held key until then.
     pub waits_for_history_check: bool,
     /// Whether the app should run a round for this account now. It is the only signal an app
     /// needs for that. It holds while recovery is enabled and any of these does:
