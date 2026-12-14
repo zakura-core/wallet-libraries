@@ -583,8 +583,12 @@ fn store_key_history(
             }
         }
     }
+    // A transaction that funds or spends several of the key's coins is written once.
+    let mut written = BTreeSet::new();
     for (point, coin) in &history.received {
-        store_transaction(conn, id, history, point.txid())?;
+        if written.insert(point.txid()) {
+            store_transaction(conn, id, history, point.txid())?;
+        }
         // A full read is the latest word on whether the coin is spent: the loop below marks
         // it again if so. A resumed read can't receive a coin the key already holds, and a
         // coin of another key or account is invalid index data either way.
@@ -626,7 +630,9 @@ fn store_key_history(
             Some(None) => {
                 // A payment with no change to the wallet funds no coin, so this is the only
                 // record of its height.
-                store_transaction(conn, id, history, spender)?;
+                if written.insert(spender) {
+                    store_transaction(conn, id, history, spender)?;
+                }
                 conn.execute(
                     "UPDATE pq_transparent_receipts SET spent_by=?3 WHERE txid=?1 AND output_index=?2",
                     params![point.hash(), point.n(), spender.as_ref()],
