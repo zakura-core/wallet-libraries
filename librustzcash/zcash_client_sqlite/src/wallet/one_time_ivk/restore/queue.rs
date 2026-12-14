@@ -1,6 +1,7 @@
 //! One durable queue for seed restore, live hints, catch-up and explicit history checks.
 use crate::wallet::scanning::priority_code;
 use rusqlite::{Connection, OptionalExtension, named_params, params};
+use std::collections::BTreeMap;
 use zcash_client_backend::data_api::scanning::ScanPriority;
 use zcash_client_backend::data_api::{
     one_time_ivk::restore::{
@@ -1818,8 +1819,17 @@ fn retry_delay(failures: u32) -> i64 {
 }
 
 /// Counts a content failure against `key`'s lookup and returns when to retry it, backing off
-/// from the failures counted before it.
-fn count_content_failure(conn: &Connection, key: i64, now: i64) -> Result<i64, SqliteClientError> {
+/// from the failures counted before it. `counted` holds the keys this admission pass already
+/// counted, with their retry times: one answer is one failure, however many payments it has.
+fn count_content_failure(
+    conn: &Connection,
+    counted: &mut BTreeMap<i64, i64>,
+    key: i64,
+    now: i64,
+) -> Result<i64, SqliteClientError> {
+    if let Some(retry_at) = counted.get(&key) {
+        return Ok(*retry_at);
+    }
     let failures: u32 = conn
         .query_row(
             "UPDATE ironwood_one_time_lookups SET content_failures = content_failures + 1
@@ -1829,7 +1839,9 @@ fn count_content_failure(conn: &Connection, key: i64, now: i64) -> Result<i64, S
         )
         .optional()?
         .unwrap_or(0);
-    Ok(now.saturating_add(retry_delay(failures)))
+    let retry_at = now.saturating_add(retry_delay(failures));
+    counted.insert(key, retry_at);
+    Ok(retry_at)
 }
 
 /// Puts a lookup whose request failed in transit behind every other lookup of the account
@@ -2131,6 +2143,7 @@ fn admit_waiting<P: Parameters>(
     waiting: Vec<Waiting>,
     now: i64,
 ) -> Result<(), SqliteClientError> {
+    let mut counted = BTreeMap::new();
     for (id, key, txid, action, witness, height, hash, tree_size) in waiting {
         let Some(candidate) = pending_payment(conn, txid, action)? else {
             continue;
@@ -2156,7 +2169,7 @@ fn admit_waiting<P: Parameters>(
             Admission::Admitted | Admission::Waiting => {}
             Admission::Uncovered => rescan_uncovered(conn, owner, candidate.height, through)?,
             Admission::StaleWitness => {
-                let retry_at = count_content_failure(conn, id, now)?;
+                let retry_at = count_content_failure(conn, &mut counted, id, now)?;
                 refresh_witness(conn, id, txid, action, candidate.height, retry_at)?;
             }
             Admission::Rejected => {
@@ -2168,7 +2181,7 @@ fn admit_waiting<P: Parameters>(
                 // Its pages were already read past it, so the coverage that read claimed
                 // must be undone before the key can complete. The refused claim's height is
                 // unauthenticated, so the key's history is read again from activation.
-                let retry_at = count_content_failure(conn, id, now)?;
+                let retry_at = count_content_failure(conn, &mut counted, id, now)?;
                 rewind_lookup(conn, id, activation(params), retry_at)?;
                 invalidate(conn, id)?;
                 crate::wallet::one_time_rewind::queue_invalidated(conn, None)?;

@@ -1927,6 +1927,51 @@ fn three_rejected_claims_hold_the_lookup_until_a_history_check() {
     assert_eq!(one_time_notes(&st), [(100_000, false)]);
 }
 
+/// An answer is one content failure however many of the key's payments admission refuses,
+/// so three rejected claims in one answer don't hold the lookup.
+#[test]
+fn an_answer_with_three_rejected_claims_counts_once() {
+    let mut st = scanned_wallet();
+    let account = st.test_account().unwrap().id();
+    let candidates: Vec<_> = (0..3).map(|_| pay_candidate(&mut st, key8())).collect();
+    foreign_blocks(&mut st, 2);
+    recover(
+        st.wallet_mut().db_mut(),
+        account,
+        key8(),
+        candidates[0].height,
+    );
+    let publication = publication_at(&st, tip(&st).height);
+    assert!(
+        st.wallet_mut()
+            .db_mut()
+            .begin_one_time_recovery(account, publication, false)
+            .unwrap()
+    );
+    let work = work_of(&st, key8());
+    let mut records = history(work.work.receiver, &candidates.iter().collect::<Vec<_>>());
+    for record in &mut records {
+        record.payment.position += 1;
+    }
+    let page = whole_at(&st, publication, records, publication.end);
+    assert!(
+        st.wallet_mut()
+            .db_mut()
+            .record_one_time_lookup(account, &work, &page, clock_now())
+            .unwrap()
+    );
+    let id = key_ref(&st.wallet().db().conn, account, key8()).unwrap();
+    let failures: u32 = value(
+        st.wallet().conn(),
+        "SELECT content_failures FROM ironwood_one_time_lookups WHERE one_time_key_id = ?1",
+        [id],
+    );
+    assert_eq!(failures, 1);
+    retry_now(&st);
+    drain(&mut st, account, publication);
+    assert_eq!(one_time_notes(&st), [(100_000, false); 3]);
+}
+
 /// After a finished seed walk completed I0 empty, a live hit queues I0 only from the next
 /// block. A correction then voids the old negatives on the non-direct route, so I0's active
 /// request must cover its whole history again and find the payment the old generation

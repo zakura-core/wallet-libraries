@@ -18,8 +18,9 @@ and this library adheres to Rust's notion of
 ### Changed
 
 - A one-time Receiver lookup is held after its third content failure: a failed
-  answer passed to `defer_one_time_lookup`, or a payment admission refuses for an
-  unusable witness or a rejected claim. A held lookup isn't due, and
+  answer passed to `defer_one_time_lookup`, or an answer whose payments admission
+  refuses for an unusable witness or a rejected claim, counted once however many it
+  refuses. A held lookup isn't due, and
   `RecoveryStatus::waits_for_history_check` reports it, until
   `check_one_time_history` re-arms it. A refused payment's retry backs off like a
   failed answer instead of waiting a flat minute. A migration adds
