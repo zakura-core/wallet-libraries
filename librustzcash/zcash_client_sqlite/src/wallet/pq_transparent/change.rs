@@ -66,7 +66,8 @@ pub(super) fn held_indices<P: Parameters>(
     target: BlockHeight,
 ) -> Result<BTreeSet<u32>, SqliteClientError> {
     let mut query = conn.prepare_cached(&format!(
-        "SELECT p.envelope, p.expiry_height FROM pq_transparent_proposals AS p
+        "SELECT COALESCE(p.signed_tx, p.envelope), p.signed_tx IS NOT NULL
+         FROM pq_transparent_proposals AS p
          WHERE p.account_id = :account AND length(p.envelope) > 0 AND ({})",
         wallet::transparent_reservations::active_reservation()
     ))?;
@@ -76,17 +77,21 @@ pub(super) fn held_indices<P: Parameters>(
     ])?;
     let mut held = BTreeSet::new();
     while let Some(row) = rows.next()? {
-        let envelope: Vec<u8> = row.get(0)?;
-        let expiry: u32 = row.get(1)?;
-        // A signed payment past its expiry is read at the height it was valid for.
-        let at = if expiry != 0 && expiry < u32::from(target) {
-            BlockHeight::from_u32(expiry)
-        } else {
-            target
-        };
-        // Storing the signed payment reads the same bytes, so a request that cannot be read
-        // here can never be signed in this wallet and holds no key.
-        let Ok(payment) = Pczt::parse(&envelope, params, at) else {
+        // A signed payment can still be mined after a rewind. Use its actual
+        // outputs even if the saved request predates the current PCZT encoding.
+        let bytes: Vec<u8> = row.get(0)?;
+        if row.get::<_, bool>(1)? {
+            let tx = zcash_primitives::transaction::Transaction::read(
+                bytes.as_slice(),
+                zcash_protocol::consensus::BranchId::Nu8,
+            )?;
+            if let Some(pq) = tx.pq_parts() {
+                held.extend(owned_key_indices(conn, account, pq.outputs().iter())?);
+            }
+            continue;
+        }
+        // Only requests the current signer accepts can still become signed.
+        let Ok(payment) = Pczt::parse(&bytes, params, target) else {
             continue;
         };
         held.extend(own_outputs(conn, account, &payment)?);
@@ -639,6 +644,99 @@ mod tests {
         // Such a request can never be signed here, so another payment may pay its key.
         wallet.propose(&recipient, amount());
         assert_eq!(wallet.saved_payments(), 2);
+    }
+
+    // The signing request and transaction were saved together by the wallet-libraries
+    // revision pinned in Vizor v0.0.68-internal.1 (fcfa779fc). The old change test
+    // wallet spent its first 4,000,000-zatoshi coin via draft() and sign_and_store().
+    const INTERNAL1_REQUEST: &[u8] = include_bytes!("tests/internal1.pczt");
+    const INTERNAL1_TX: &[u8] = include_bytes!("tests/internal1.tx");
+
+    #[test]
+    fn vizor_internal1_retries_the_original_transaction_and_keeps_its_change_reserved() {
+        let mut wallet = Wallet::with_coins(&[4_000_000]);
+        let (id, _) = wallet.draft();
+        let account = wallet.id();
+        let tip = wallet.tip();
+        let db = &mut wallet.db;
+        db.conn.execute(
+            "UPDATE pq_transparent_proposals SET envelope=?1, signed_tx=?2, expiry_height=133 WHERE id=?3",
+            params![INTERNAL1_REQUEST, INTERNAL1_TX, id],
+        ).unwrap();
+        let target = 13.into();
+        assert!(matches!(
+            Pczt::parse(INTERNAL1_REQUEST, &network(), target),
+            Err(pczt::v3::Error::InvalidVersion)
+        ));
+        assert!(Pczt::parse_on_device(INTERNAL1_REQUEST, network().network_type()).is_err());
+        for record in [false, true] {
+            let (_, raw) = db.broadcast_candidate(id, &tip, record).unwrap();
+            assert_eq!(raw, INTERNAL1_TX);
+        }
+        assert_eq!(
+            held_indices(&db.conn, &network(), account, target).unwrap(),
+            BTreeSet::from([0])
+        );
+        let stored: Vec<u8> = db
+            .conn
+            .query_row(
+                "SELECT envelope FROM pq_transparent_proposals WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, INTERNAL1_REQUEST);
+        db.conn
+            .execute(
+                "UPDATE pq_transparent_receipts SET spent_by=?1",
+                [[9u8; 32]],
+            )
+            .unwrap();
+        assert!(matches!(
+            db.broadcast_candidate(id, &tip, false),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::InputUnavailable
+            ))
+        ));
+    }
+
+    #[test]
+    fn vizor_internal1_rejects_expiry_wrong_effects_and_damaged_envelopes() {
+        let signed = Transaction::read(INTERNAL1_TX, BranchId::Nu8).unwrap();
+        let recover = |bytes: &[u8], height: u32, tx: &Transaction| {
+            Pczt::parse_for_rebroadcast(bytes, &network(), height.into(), tx)
+        };
+        assert!(matches!(
+            recover(INTERNAL1_REQUEST, 134, &signed),
+            Err(pczt::v3::Error::Inactive)
+        ));
+        let wallet = Wallet::with_coins(&[4_000_000]);
+        assert!(matches!(
+            recover(INTERNAL1_REQUEST, 13, &wallet.funding[0]),
+            Err(pczt::v3::Error::EffectsMismatch)
+        ));
+        let mut damaged = INTERNAL1_REQUEST.to_vec();
+        damaged.push(0);
+        assert!(recover(&damaged, 13, &signed).is_err());
+        assert!(
+            recover(
+                &INTERNAL1_REQUEST[..INTERNAL1_REQUEST.len() - 1],
+                13,
+                &signed
+            )
+            .is_err()
+        );
+        damaged.pop();
+        // The v4 network tag follows Global. Testnet and Regtest share a coin type.
+        assert_eq!(damaged[26], 2);
+        damaged[26] = 1;
+        assert!(matches!(
+            recover(&damaged, 13, &signed),
+            Err(pczt::v3::Error::WrongNetwork)
+        ));
+        damaged[26] = 2;
+        damaged[4] = 3;
+        assert!(recover(&damaged, 13, &signed).is_err());
     }
 
     #[test]

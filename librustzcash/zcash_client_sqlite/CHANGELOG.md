@@ -7,6 +7,10 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- Wallets can retry signed PQ transparent payments saved with an experimental v4
+  PCZT after upgrading. The wallet retains the original transaction bytes and
+  reserves the keys paid by the signed transaction through the rewind window.
+
 ## [0.2.0-rc.1] - 2026-12-14
 
 - Exact Ironwood payments report a size limit when excess notes can cover the amount and fee.

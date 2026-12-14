@@ -22,6 +22,8 @@ use zcash_protocol::{
 #[cfg(all(test, feature = "v3", feature = "prover"))]
 mod ironwood_tests;
 mod pq;
+#[cfg(feature = "v3")]
+mod recovery;
 mod roles;
 mod sapling_spends;
 #[cfg(all(test, feature = "v3"))]

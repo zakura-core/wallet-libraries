@@ -15,6 +15,10 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `v3::Pczt::parse_for_rebroadcast` checks a saved request against the transaction
+  the wallet already signed. It can read experimental v4 requests for this purpose.
+  The normal wallet and device signing parsers continue to reject v4.
+
 - A v3 signer can check a Sapling nullifier before the witness is available.
   Constructors can supply independent positions, and updaters can restore
   witnesses after signing. Conflicting positions are rejected. Before proving,

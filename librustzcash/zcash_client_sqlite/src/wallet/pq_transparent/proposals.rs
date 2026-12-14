@@ -211,9 +211,14 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 .optional()?
                 .ok_or(PqTransparentWalletError::UnknownPayment)?;
             checked_discovery(conn, account, db.params, target, tip)?;
-            let proposal = Pczt::parse(&encoded, db.params, target)
+            let mut bytes = raw.as_slice();
+            let tx = Transaction::read(&mut bytes, BranchId::Nu8)?;
+            if !bytes.is_empty() {
+                return Err(invalid("trailing bytes in saved PQ transparent transaction"));
+            }
+            let proposal = Pczt::parse_for_rebroadcast(&encoded, db.params, target, &tx)
                 .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
-            let tx = Transaction::read(raw.as_slice(), BranchId::Nu8)?;
+            check_wallet_shape(&proposal)?;
             let txid = tx.txid();
             check_funding(conn, db.params, account, target, &proposal, Some(txid))?;
             if spends_ironwood_notes(&proposal)? {
