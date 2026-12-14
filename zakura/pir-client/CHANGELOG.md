@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-alpha.2] - 2026-12-14
+
+### Changed
+
+- Use wallet and PIR crates `0.2.0-alpha.2` with Common `7.0.0-rc.1`.
+
 ### Added
 
 - The lightwalletd status source returns `StatusError::UnsupportedTransaction`

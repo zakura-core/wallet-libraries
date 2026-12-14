@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.2.0-alpha.2] - 2026-12-14
+
+### Changed
+
+- Accept ZIP 233 removals from circulation when checking transparent display records.
+- Use Common `7.0.0-rc.1` or later in the 7.x series.
+
 ## [0.2.0-alpha.1] - 2026-12-05
 
 ### Changed

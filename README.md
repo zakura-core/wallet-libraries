@@ -117,10 +117,10 @@ use zakura_wallet_lib::{client_backend, orchard};
 
 ```toml
 # Vizor: complete Zakura capability set, the default
-zakura-wallet-lib = "0.1.0-rc9.8"
+zakura-wallet-lib = "0.2.0-alpha.2"
 
 # Gemini: equivalent upstream LRZ capability set
-zakura-wallet-lib = { version = "0.1.0-rc9.8", default-features = false, features = ["lrz"] }
+zakura-wallet-lib = { version = "0.2.0-alpha.2", default-features = false, features = ["lrz"] }
 ```
 
 The two features are mutually exclusive. Cargo features are additive and there
@@ -140,12 +140,20 @@ all — it declares the packages it wants directly, as below.
 
 ## Consume from a wallet
 
-The dependency keys keep their upstream names, so wallet source needs no changes:
+**Upgrading SQLite wallets from 0.2.0-alpha.1.** If you used PQ transparent
+addresses, keep the old wallet and matching signer before upgrading. The
+[new key path](docs/pq-transparent-wallet.md#migrations) cannot recover coins
+sent to those addresses. Provision the new keys and complete discovery before
+issuing new addresses.
+
+Use the same wallet release for all three crates. If you also depend directly on
+`zakura-primitives` or `zakura-protocol`, use `7.0.0-rc.1` or a compatible newer
+release so the wallet has the NU8 activation heights for Mainnet and Testnet.
 
 ```toml
-zcash_client_backend = { version = "0.1.0-rc9.8", package = "zakura-client-backend" }
-zcash_client_sqlite = { version = "0.1.0-rc9.8", package = "zakura-client-sqlite" }
-pczt = { version = "0.1.0-rc9.1", package = "zakura-pczt" }
+zcash_client_backend = { version = "0.2.0-alpha.2", package = "zakura-client-backend" }
+zcash_client_sqlite = { version = "0.2.0-alpha.2", package = "zakura-client-sqlite" }
+pczt = { version = "0.2.0-alpha.2", package = "zakura-pczt" }
 ```
 
 The crypto stack comes from crates.io as `zakura-*`; do not also declare the

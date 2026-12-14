@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-alpha.2] - 2026-12-14
+
 ### Fixed
 
 - PCZT v3 signers reject unfinished dummy spends and check user addresses
@@ -82,6 +84,9 @@ and this library adheres to Rust's notion of
   `Pczt::sign_bonsai` sign legacy P2PKH and Bonsai inputs with keys the device holds.
 
 ### Changed
+
+- Require Common `7.0.0-rc.1` or later in the 7.x series for the NU8 activation
+  heights on Mainnet and Testnet.
 
 - `roles::updater::Updater` accepts NU8 when setting anchors on a v6 transaction.
   Other transaction formats passed to this updater return

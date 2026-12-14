@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-alpha.2] - 2026-12-14
+
 - Exact Ironwood payments report a size limit when excess notes can cover the amount and fee.
 
 - Ironwood Send Max leaves notes beyond the signed relay budget for a later payment. Selecting more coins no longer masks a fixed dust amount.
@@ -120,6 +122,9 @@ and this library adheres to Rust's notion of
   (see Changed).
 
 ### Changed
+
+- Require Common `7.0.0-rc.1` or later in the 7.x series for the NU8 activation
+  heights on Mainnet and Testnet.
 - `pq_transparent_transactions` keeps one row per transaction ID, and only for
   transactions that fund or spend a coin of the wallet, so a payment with no change back
   to the wallet still has its mined height. `pq_transparent_receipts` refers to its

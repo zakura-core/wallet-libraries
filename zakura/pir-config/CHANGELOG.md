@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0-alpha.2 - 2026-12-14
+
+- Use PIR protocol `0.2.0-alpha.2`.
+
 ## 0.2.0-alpha.1 - 2026-12-05
 
 - Use PIR protocol `0.2.0-alpha.1`.

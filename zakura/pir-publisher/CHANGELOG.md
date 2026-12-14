@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-alpha.2] - 2026-12-14
+
+### Changed
+
+- Use PIR protocol and server core `0.2.0-alpha.2` with Common `7.0.0-rc.1`.
+
 ## [0.2.0-alpha.1] - 2026-12-05
 
 ### Changed

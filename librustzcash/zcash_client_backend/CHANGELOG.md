@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-alpha.2] - 2026-12-14
+
 - Ironwood size estimates include the v7 sighash information for each spend.
 
 - Payment quotes enforce the default signed relay budget for legacy and Ironwood funding. Fixed recipients below the dust floor are rejected before size estimation.
@@ -68,8 +70,7 @@ and this library adheres to Rust's notion of
   block at its height.
 - `pq_transparent`: single-key PQ transparent receivers, whose coins are spent with
   signatures from the Bonsai scheme, on any network where NU8 is active at the target
-  height. No public network schedules NU8 yet, so in practice this means Regtest chains
-  configured with an NU8 activation height. It turns a signer's public keys into
+  height. It turns a signer's public keys into
   receivers, builds and checks payments to and from them as ZIP 374 version 3 PCZTs, and reads their
   history from a light wallet server.
 - The light wallet protocol carries post-quantum outputs: `LightdInfo` says
@@ -92,6 +93,9 @@ and this library adheres to Rust's notion of
   (`PaymentError::IronwoodChangeRequired`).
 
 ### Changed
+
+- Require Common `7.0.0-rc.1` or later in the 7.x series for the NU8 activation
+  heights on Mainnet and Testnet.
 - The documentation of `data_api::OutputLockStore::clear_locked_outputs` allows a backend
   that holds outputs for requests it saved itself to cancel the account's requests that are
   not yet signed, and to count the outputs they held in the returned number.

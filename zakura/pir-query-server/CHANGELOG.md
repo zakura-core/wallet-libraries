@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-alpha.2] - 2026-12-14
+
+### Changed
+
+- Use the PIR protocol, publisher and server core from `0.2.0-alpha.2`.
+
 ## [0.2.0-alpha.1] - 2026-12-05
 
 - Use PIR protocol `0.2.0-alpha.1`.

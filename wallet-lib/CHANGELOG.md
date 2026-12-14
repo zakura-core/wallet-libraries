@@ -7,6 +7,13 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-alpha.2] - 2026-12-14
+
+### Changed
+
+- Use PCZT, client backend and SQLite `0.2.0-alpha.2` with Common `7.0.0-rc.1`
+  or later in the 7.x series for the Zakura backend.
+
 ## [0.2.0-alpha.1] - 2026-12-05
 
 ### Changed

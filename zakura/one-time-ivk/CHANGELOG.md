@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.2.0-alpha.2] - 2026-12-14
+
+### Changed
+
+- Require Common `7.0.0-rc.1` or later in the 7.x series for the NU8 activation
+  heights on Mainnet and Testnet.
+
 ## [0.2.0-alpha.1] - 2026-12-05
 
 ### Changed

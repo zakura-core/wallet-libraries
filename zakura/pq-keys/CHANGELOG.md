@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.0.2] - 2026-12-14
+
+### Changed
+
+- Use ZIP 333 with external scope 0. Keep the previous wallet and signer for
+  coins received on the old key path.
+- Require `zakura-protocol` 7.0.0-rc.1 and accept the Bonsai version selected by
+  Common (from `0.4.0-rc.3` through `0.4.0`).
+
 ### Added
 
 - Keys for cosigners of post-quantum k-of-n threshold wallets, as ZIP 48 Revision 1
