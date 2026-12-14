@@ -17,9 +17,9 @@ const GROTH_PROOF_SIZE: usize = 48 + 96 + 48;
 
 /// PCZT fields that are specific to producing the transaction's Sapling bundle (if any).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Getters)]
-pub struct Bundle {
+pub struct Bundle<P = ()> {
     #[getset(get = "pub")]
-    pub(crate) spends: Vec<Spend>,
+    pub(crate) spends: Vec<Spend<P>>,
     #[getset(get = "pub")]
     pub(crate) outputs: Vec<Output>,
 
@@ -46,13 +46,17 @@ pub struct Bundle {
 
 /// The canonical empty Sapling bundle: the form the Sapling bundle of a PCZT takes
 /// when it carries no Sapling data.
-pub(crate) const EMPTY_BUNDLE: Bundle = Bundle {
-    spends: Vec::new(),
-    outputs: Vec::new(),
-    value_sum: 0,
-    anchor: None,
-    bsk: None,
-};
+pub(crate) const EMPTY_BUNDLE: Bundle = Bundle::EMPTY;
+
+impl<P> Bundle<P> {
+    const EMPTY: Self = Self {
+        spends: Vec::new(),
+        outputs: Vec::new(),
+        value_sum: 0,
+        anchor: None,
+        bsk: None,
+    };
+}
 
 /// The default anchor used as a parse-time placeholder for redacted empty
 /// Sapling bundles.
@@ -60,7 +64,7 @@ pub(crate) const DEFAULT_ANCHOR: [u8; 32] = [0; 32];
 
 /// Information about a Sapling spend within a transaction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Getters)]
-pub struct Spend {
+pub struct Spend<P = ()> {
     //
     // SpendDescription effecting data.
     //
@@ -151,6 +155,10 @@ pub struct Spend {
     /// - This is set by the Updater.
     /// - This is required by the Prover.
     pub(crate) proof_generation_key: Option<([u8; 32], [u8; 32])>,
+
+    /// ZIP 374 v3 encodes an independent Option<u32> here. In v1 and v2
+    /// the unit type takes no bytes in Postcard.
+    pub(crate) position: P,
 
     /// A witness from the note to the bundle's anchor.
     ///
@@ -290,7 +298,7 @@ pub struct Output {
     pub(crate) proprietary: BTreeMap<String, Vec<u8>>,
 }
 
-impl Bundle {
+impl<P: Default + PartialEq> Bundle<P> {
     /// Merges this bundle with another.
     ///
     /// Returns `None` if the bundles have conflicting data.
@@ -394,6 +402,7 @@ impl Bundle {
                 rseed,
                 rcv,
                 proof_generation_key,
+                position,
                 witness,
                 alpha,
                 zip32_derivation,
@@ -402,6 +411,13 @@ impl Bundle {
             } = rhs;
 
             if lhs.cv != cv || lhs.nullifier != nullifier || lhs.rk != rk {
+                return None;
+            }
+
+            // Only v3 can supply a position independently of the witness.
+            if lhs.position == P::default() {
+                lhs.position = position;
+            } else if position != P::default() && lhs.position != position {
                 return None;
             }
 
@@ -519,6 +535,24 @@ pub(crate) mod v1 {
     }
 }
 
+#[cfg(feature = "v3-signer")]
+pub(crate) mod v3 {
+    pub(crate) use super::{Output, ParseError};
+    pub(crate) type Bundle = super::Bundle<Option<u32>>;
+    pub(crate) type Spend = super::Spend<Option<u32>>;
+    pub(crate) const EMPTY_BUNDLE: Bundle = Bundle::EMPTY;
+
+    impl Spend {
+        pub(crate) fn note_position(&self) -> Option<u32> {
+            match (self.position, self.witness.as_ref()) {
+                (Some(position), Some((other, _))) if position != *other => None,
+                (position, None) => position,
+                (_, Some((position, _))) => Some(*position),
+            }
+        }
+    }
+}
+
 /// Types and operations for the v2 Sapling PCZT encoding.
 pub(crate) mod v2 {
     /// Encodes a logical Sapling bundle for the v2 PCZT format, owning the
@@ -531,7 +565,7 @@ pub(crate) mod v2 {
 }
 
 #[cfg(any(feature = "sapling", feature = "v3-signer"))]
-impl Bundle {
+impl<P: Default> Bundle<P> {
     /// Parses this bundle into the form used by the `sapling` crate.
     ///
     /// If the bundle's `anchor` is absent and `anchor_requirement` is
@@ -651,6 +685,7 @@ impl Bundle {
                         .proof_generation_key()
                         .as_ref()
                         .map(|key| (key.ak.to_bytes(), key.nsk.to_bytes())),
+                    position: P::default(),
                     witness: spend.witness().as_ref().map(|witness| {
                         (
                             u32::try_from(u64::from(witness.position()))

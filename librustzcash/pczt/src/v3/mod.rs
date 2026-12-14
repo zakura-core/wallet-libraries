@@ -23,6 +23,7 @@ use zcash_protocol::{
 mod ironwood_tests;
 mod pq;
 mod roles;
+mod sapling_spends;
 #[cfg(all(test, feature = "v3"))]
 mod tests;
 #[cfg(test)]
@@ -37,7 +38,8 @@ use crate::{
     },
     orchard as orchard_wire, parse_header,
     roles::combiner::{merge_map, merge_optional},
-    sapling as sapling_wire, serialize_header, transparent as legacy_wire,
+    sapling::v3 as sapling_wire,
+    serialize_header, transparent as legacy_wire,
 };
 
 const VERSION: u32 = PCZT_VERSION_3;
@@ -296,11 +298,31 @@ impl Pczt {
         parts: PcztParts<P>,
         target: BlockHeight,
     ) -> Result<Self, Error> {
+        Self::from_parts_with_sapling_positions(parts, target, [])
+    }
+
+    /// Builds a v3 request with independent (spend index, note position) pairs.
+    /// Supply a position for every Sapling spend without a witness. An existing
+    /// witness must agree with the supplied position.
+    pub fn from_parts_with_sapling_positions<P: Parameters>(
+        parts: PcztParts<P>,
+        target: BlockHeight,
+        positions: impl IntoIterator<Item = (usize, u32)>,
+    ) -> Result<Self, Error> {
         check_activation(&parts.params, target)?;
         if parts.version != TxVersion::V7 || parts.consensus_branch_id != BranchId::Nu8 {
             return Err(Error::InvalidVersion);
         }
-        let sapling = parts.sapling.map(sapling_wire::Bundle::serialize_from);
+        let mut sapling = parts.sapling.map(sapling_wire::Bundle::serialize_from);
+        for (index, position) in positions {
+            let spend = sapling
+                .as_mut()
+                .and_then(|bundle| bundle.spends.get_mut(index))
+                .ok_or(Error::InvalidIndex)?;
+            if !merge_optional(&mut spend.position, Some(position)) {
+                return Err(Error::InvalidSapling);
+            }
+        }
         let orchard = match parts.orchard {
             Some(bundle) => {
                 if Some(*bundle.bundle_version())
@@ -643,6 +665,14 @@ impl Pczt {
         &self,
         anchor_requirement: AnchorRequirement,
     ) -> Result<Option<sapling::pczt::Bundle>, Error> {
+        if self.sapling.as_ref().is_some_and(|bundle| {
+            bundle
+                .spends
+                .iter()
+                .any(|spend| spend.note_position().is_none())
+        }) {
+            return Err(Error::InvalidSapling);
+        }
         if self.sapling.as_ref().is_some_and(|b| {
             u64::try_from(b.value_sum)
                 .ok()

@@ -282,7 +282,8 @@ impl Creator {
 
     /// Builds a PCZT from the output of a [`Builder`].
     ///
-    /// Returns `None` if the `TxVersion` is incompatible with PCZTs.
+    /// Returns `None` if the transaction version is incompatible or a Sapling
+    /// spend lacks the witness required to carry its position in v1 and v2.
     ///
     /// [`Builder`]: zcash_primitives::transaction::builder::Builder
     #[cfg(feature = "zcp-builder")]
@@ -297,6 +298,16 @@ impl Creator {
             zcash_primitives::transaction::TxVersion::V6 => Some(V6_TX_VERSION),
             zcash_primitives::transaction::TxVersion::V7 => None,
         }?;
+
+        // ZIP 374 v1 and v2 have no separate Sapling position field.
+        if parts.sapling.as_ref().is_some_and(|bundle| {
+            bundle
+                .spends()
+                .iter()
+                .any(|spend| spend.witness().is_none())
+        }) {
+            return None;
+        }
 
         // Spends and outputs not modifiable.
         let mut tx_modifiable = 0b0000_0000;

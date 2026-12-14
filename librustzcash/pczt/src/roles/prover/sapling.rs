@@ -84,6 +84,7 @@ mod tests {
             rseed: None,
             rcv: None,
             proof_generation_key: None,
+            position: (),
             witness: None,
             alpha: None,
             zip32_derivation: None,

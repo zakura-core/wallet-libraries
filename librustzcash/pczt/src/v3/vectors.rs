@@ -76,3 +76,22 @@ fn fixed_v3_orchard_protocol_actions_match_the_specification() {
         assert_eq!(pczt.serialize(), bytes);
     }
 }
+
+#[test]
+fn only_v3_encodes_a_position_between_the_proof_generation_key_and_witness() {
+    // Three 32-byte fields, seven absent options, then a present proof generation key.
+    let mut bytes = alloc::vec![0; 3 * 32 + 7];
+    bytes.push(1);
+    bytes.extend([42; 64]);
+    let position_offset = bytes.len();
+    // Absent witness, alpha, derivation and dummy key, then an empty proprietary map.
+    bytes.extend([0; 5]);
+    let legacy: crate::sapling::Spend = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(postcard::to_allocvec(&legacy).unwrap(), bytes);
+
+    // Some(300) is the presence tag followed by the two-byte unsigned varint.
+    bytes.splice(position_offset..position_offset, [1, 0xac, 2]);
+    let spend: sapling_wire::Spend = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(spend.note_position(), Some(300));
+    assert_eq!(postcard::to_allocvec(&spend).unwrap(), bytes);
+}

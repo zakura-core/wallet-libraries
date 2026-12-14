@@ -7,6 +7,18 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Breaking
+
+- ZIP 374 v3 now encodes an optional note position after each Sapling spend's
+  proof generation key. Recreate earlier v3 requests containing Sapling spends.
+  The v1 and v2 encodings are unchanged. Their builder requires Sapling witnesses.
+
+### Added
+
+- A v3 signer can check a Sapling nullifier before the witness is available.
+  Constructors can supply independent positions, and updaters can restore
+  witnesses after signing. Conflicting positions are rejected.
+
 ## [0.2.0-rc.1] - 2026-12-14
 
 ### Fixed

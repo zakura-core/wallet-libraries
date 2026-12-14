@@ -1232,8 +1232,7 @@ fn ironwood_bundle_survives_the_wire() {
     assert!(Pczt::parse(&stripped, &network(), 12.into()).is_err());
 }
 
-#[test]
-fn parallel_sapling_spends_and_outputs_require_consistent_disclosed_values() {
+fn sapling_parts() -> (PcztParts<LocalNetwork>, [sapling::MerklePath; 2]) {
     let key =
         sapling::zip32::ExtendedSpendingKey::master(&[1; 32]).to_diversifiable_full_viewing_key();
     let recipient = key.default_address().1;
@@ -1289,7 +1288,142 @@ fn parallel_sapling_spends_and_outputs_require_consistent_disclosed_values() {
     };
     let fee = make(Zatoshis::const_from_u64(1)).get_fee(&rule).unwrap();
     let amount = (Zatoshis::const_from_u64(900_000) - fee).unwrap();
-    let bytes = Pczt::from_parts(parts(make(amount), &rule), height)
+    (
+        parts(make(amount), &rule),
+        [first.path().unwrap(), second.path().unwrap()],
+    )
+}
+
+#[test]
+fn sapling_position_survives_signing_before_the_witness_arrives() {
+    let (mut parts, paths) = sapling_parts();
+    let mut bundle = sapling_wire::Bundle::serialize_from(parts.sapling.take().unwrap());
+    let index = bundle
+        .spends
+        .iter()
+        .position(|spend| spend.note_position() == Some(1))
+        .unwrap();
+    bundle.spends[index].witness = None;
+    parts.sapling = Some(
+        bundle
+            .into_parsed(AnchorRequirement::Required)
+            .unwrap()
+            .bundle,
+    );
+    let request =
+        Pczt::from_parts_with_sapling_positions(parts, 40_000.into(), [(index, 1)]).unwrap();
+    let key = sapling::zip32::ExtendedSpendingKey::master(&[1; 32]);
+    let viewing_key = key.to_diversifiable_full_viewing_key();
+    let mut request =
+        Pczt::parse_on_device(&request.serialize(), network().network_type()).unwrap();
+    request.finalize_io().unwrap();
+    request
+        .verify_sapling_nullifier(index, viewing_key.fvk())
+        .unwrap();
+    let digest = request.sapling_sighash(index).unwrap();
+    assert_eq!(request.sign_sapling(&key.expsk.ask).unwrap(), 2);
+    let saved = request.serialize();
+    let mut signed = Pczt::parse(&saved, &network(), 40_000.into()).unwrap();
+    let spend = &signed.sapling.as_ref().unwrap().spends[index];
+    assert_eq!(spend.position, Some(1));
+    assert!(spend.witness.is_none());
+    assert!(spend.spend_auth_sig.is_some());
+    assert!(signed.set_sapling_spend_witness(index, &paths[0]).is_err());
+    assert_eq!(signed.serialize(), saved);
+    let wrong_path =
+        sapling::MerklePath::from_parts(paths[0].path_elems().to_vec(), paths[1].position())
+            .unwrap();
+    assert!(
+        signed
+            .set_sapling_spend_witness(index, &wrong_path)
+            .is_err()
+    );
+    assert_eq!(signed.serialize(), saved);
+    signed.set_sapling_spend_witness(index, &paths[1]).unwrap();
+    let anchor = signed.sapling.as_mut().unwrap().anchor.take().unwrap();
+    assert!(
+        signed
+            .set_sapling_anchor(sapling::Anchor::empty_tree().to_bytes())
+            .is_err()
+    );
+    assert!(signed.sapling.as_ref().unwrap().anchor.is_none());
+    signed.set_sapling_anchor(anchor).unwrap();
+    assert_eq!(signed.sapling_sighash(index).unwrap(), digest);
+    signed
+        .verify_sapling_nullifier(index, viewing_key.fvk())
+        .unwrap();
+
+    let pgk = key.expsk.proof_generation_key();
+    for spend in &mut signed.sapling.as_mut().unwrap().spends {
+        spend.proof_generation_key = Some((pgk.ak.to_bytes(), pgk.nsk.to_bytes()));
+    }
+    signed
+        .prove_sapling(
+            &sapling::prover::mock::MockSpendProver,
+            &sapling::prover::mock::MockOutputProver,
+        )
+        .unwrap();
+    let proven = Pczt::parse(&signed.serialize(), &network(), 40_000.into()).unwrap();
+    let spend = &proven.sapling.as_ref().unwrap().spends[index];
+    assert!(spend.zkproof.is_some());
+    assert_eq!(spend.position, Some(1));
+    assert_eq!(proven.sapling_sighash(index).unwrap(), digest);
+}
+
+#[test]
+fn sapling_rejects_missing_or_conflicting_positions() {
+    let mut request = Pczt::from_parts(sapling_parts().0, 40_000.into()).unwrap();
+    let original = request.serialize();
+    let position = request.sapling.as_ref().unwrap().spends[0]
+        .note_position()
+        .unwrap();
+    let wrong = position ^ 1;
+    request.sapling.as_mut().unwrap().spends[0].position = Some(wrong);
+    let invalid = request.serialize();
+    assert!(matches!(
+        Pczt::parse_on_device(&invalid, network().network_type()),
+        Err(Error::InvalidSapling)
+    ));
+    assert!(matches!(
+        Pczt::parse(&invalid, &network(), 40_000.into()),
+        Err(Error::InvalidSapling)
+    ));
+
+    request.sapling.as_mut().unwrap().spends[0].witness = None;
+    let key =
+        sapling::zip32::ExtendedSpendingKey::master(&[1; 32]).to_diversifiable_full_viewing_key();
+    assert!(request.verify_sapling_nullifier(0, key.fvk()).is_err());
+    let conflicting = request.serialize();
+    let parse = |bytes: &[u8]| Pczt::parse(bytes, &network(), 40_000.into()).unwrap();
+    assert!(parse(&original).combine(parse(&conflicting)).is_err());
+    assert!(parse(&conflicting).combine(parse(&original)).is_err());
+    let mut deferred = parse(&original);
+    deferred.defer_sapling_witness(0).unwrap();
+    assert!(
+        parse(&deferred.serialize())
+            .combine(parse(&conflicting))
+            .is_err()
+    );
+    request.sapling.as_mut().unwrap().spends[0].position = Some(position);
+    assert_eq!(deferred.serialize(), request.serialize());
+    let merged = parse(&original)
+        .combine(parse(&request.serialize()))
+        .unwrap();
+    assert_eq!(
+        merged.sapling.as_ref().unwrap().spends[0].position,
+        Some(position)
+    );
+    request.sapling.as_mut().unwrap().spends[0].position = None;
+    assert!(matches!(
+        Pczt::parse_on_device(&request.serialize(), network().network_type()),
+        Err(Error::InvalidSapling)
+    ));
+}
+
+#[test]
+fn parallel_sapling_spends_and_outputs_require_consistent_disclosed_values() {
+    let height = 40_000.into();
+    let bytes = Pczt::from_parts(sapling_parts().0, height)
         .unwrap()
         .serialize();
     use zcash_address::{ToAddress, ZcashAddress};

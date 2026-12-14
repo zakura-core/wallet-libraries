@@ -379,13 +379,17 @@ impl Pczt {
         anchor_requirement: AnchorRequirement,
         act: impl FnOnce(&mut sapling::pczt::Bundle) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let wire_anchor = self.sapling.as_ref().and_then(|b| b.anchor);
+        let original = self.sapling.as_ref().ok_or(Error::InvalidSapling)?;
         let mut bundle = self
             .sapling_parsed(anchor_requirement)?
             .ok_or(Error::InvalidSapling)?;
         let result = act(&mut bundle)?;
         let mut updated = sapling_wire::Bundle::serialize_from(bundle);
-        updated.anchor = wire_anchor;
+        updated.anchor = original.anchor;
+        // The Sapling backend carries only witnesses. These roles never reorder spends.
+        for (spend, prior) in updated.spends.iter_mut().zip(&original.spends) {
+            spend.position = prior.position;
+        }
         self.sapling = Some(updated);
         Ok(result)
     }
@@ -430,13 +434,15 @@ impl Pczt {
 
     /// Sets or replaces the Sapling bundle anchor (ZIP 374 Updater).
     ///
-    /// Validates the anchor encoding before mutating the bundle. If the anchor changes,
+    /// Validates the encoding and any disclosed witnesses before mutating the bundle.
+    /// Defer old paths before re-anchoring. If the anchor changes,
     /// any existing Sapling spend proofs are cleared because spend proofs commit to the
     /// anchor (output proofs do not).
     pub fn set_sapling_anchor(&mut self, anchor: [u8; 32]) -> Result<(), Error> {
         if Option::<sapling::Anchor>::from(sapling::Anchor::from_bytes(anchor)).is_none() {
             return Err(Error::InvalidSapling);
         }
+        self.check_sapling_paths(anchor)?;
         let bundle = self.sapling.as_mut().ok_or(Error::InvalidSapling)?;
         if bundle.anchor != Some(anchor) {
             bundle.anchor = Some(anchor);
