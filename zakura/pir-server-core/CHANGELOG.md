@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.1] - 2026-12-14
+
+### Changed
+
+- Use the 0.2.0-rc.1 PIR protocol for server data.
+
 ## [0.2.0-alpha.1] - 2026-12-05
 
 - Use PIR protocol `0.2.0-alpha.1`.

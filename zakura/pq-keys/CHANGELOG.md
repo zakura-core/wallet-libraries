@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.1] - 2026-12-14
+
+### Changed
+
+- Move from 0.0.1 to the wallet release version. Use Bonsai 0.4.0-rc.3 and
+  Common 7.0.0-rc.1 for PQ transparent keys.
+
 ### Added
 
 - Keys for cosigners of post-quantum k-of-n threshold wallets, as ZIP 48 Revision 1

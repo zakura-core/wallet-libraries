@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.1] - 2026-12-14
+
+### Changed
+
+- Use the 0.2.0-rc.1 one-time IVK keys and Common 7.0.0-rc.1 for swap status handling.
+
 ## [0.2.0-alpha.1] - 2026-12-05
 
 ### Changed
