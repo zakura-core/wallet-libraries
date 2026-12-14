@@ -1793,8 +1793,8 @@ pub(crate) fn defer<P: Parameters>(
     Ok(())
 }
 
-/// Puts a lookup whose request failed in transit behind the lookups due before `now`,
-/// keeping its attempts and any later retry time.
+/// Puts a lookup whose request failed in transit behind every other lookup of the account
+/// due at `now`, keeping its attempts and any later retry time.
 pub(crate) fn requeue<P: Parameters>(
     conn: &Connection,
     params: &P,
@@ -1805,10 +1805,22 @@ pub(crate) fn requeue<P: Parameters>(
     let Some((id, _)) = current_lookup(conn, params, account, work)? else {
         return Ok(());
     };
+    // Lookups due at the same time are listed in key order, so it waits a second past any
+    // other lookup due at `now` itself.
+    let latest_due: Option<i64> = conn.query_row(
+        "SELECT MAX(l.next_attempt_at) FROM ironwood_one_time_lookups l
+         JOIN ironwood_one_time_keys k ON k.id = l.one_time_key_id
+         WHERE k.account_id = (SELECT account_id FROM ironwood_one_time_keys WHERE id = ?1)
+           AND l.one_time_key_id != ?1 AND l.target_height IS NOT NULL
+           AND l.reasons & 3 != 0 AND l.read_complete = 0 AND l.next_attempt_at <= ?2",
+        params![id, now],
+        |r| r.get(0),
+    )?;
+    let behind = latest_due.map_or(now, |due| now.max(due.saturating_add(1)));
     conn.execute(
         "UPDATE ironwood_one_time_lookups SET next_attempt_at = MAX(next_attempt_at, ?2)
          WHERE one_time_key_id = ?1",
-        params![id, now],
+        params![id, behind],
     )?;
     Ok(())
 }

@@ -165,9 +165,10 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL: Clock, R: Rng> WalletDb<C, P, 
         self.transactionally(|db| queue::defer(db.conn.0, db.params, account, work, now))
     }
 
-    /// Keeps a lookup whose request failed in transit, such as a timeout or an HTTP 408, 429
-    /// or 5xx, due behind the lookups that were due before `now`, without backing it off, so
-    /// lookups that keep failing don't hide the others from [`Self::one_time_recovery`].
+    /// Puts a lookup whose request failed in transit, such as a timeout or an HTTP 408, 429
+    /// or 5xx, behind every other lookup of the account due at `now`, without backing it off,
+    /// so lookups that keep failing don't hide the others from [`Self::one_time_recovery`].
+    /// It waits until the next second when one of them is due at `now` itself.
     pub fn requeue_one_time_lookup(
         &mut self,
         account: AccountUuid,

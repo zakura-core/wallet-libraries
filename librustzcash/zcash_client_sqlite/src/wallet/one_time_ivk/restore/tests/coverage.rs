@@ -660,16 +660,47 @@ fn a_backoff_plus_waiting_lookups_reports_a_backoff() {
 #[test]
 fn requeued_transport_failures_do_not_hide_a_fifth_lookup() {
     let (mut st, account, _) = four_waiting_and_a_fifth();
-    for work in status(st.wallet().db(), account).lookups {
-        st.wallet_mut()
-            .db_mut()
-            .requeue_one_time_lookup(account, &work, clock_now())
-            .unwrap();
-    }
-    let state = status(st.wallet().db(), account);
+    let state = requeue_listed(&mut st, account, clock_now());
     let keys: Vec<_> = state.lookups.iter().map(|w| w.work.key).collect();
     assert_eq!(keys, [key8(), receive(0), receive(1), receive(2)]);
     assert!(!state.waits_for_retry);
+}
+
+/// Requeuing the four listed lookups at the time they and the fifth are all due lists the
+/// fifth ahead of them, though key order put them first.
+#[test]
+fn requeued_lookups_tied_with_a_fifth_go_behind_it() {
+    let (mut st, account, _) = four_waiting_and_a_fifth();
+    let now = clock_now();
+    exec(
+        st.wallet().conn(),
+        "UPDATE ironwood_one_time_lookups SET next_attempt_at = ?1",
+        [now],
+    );
+    let state = requeue_listed(&mut st, account, now);
+    let keys: Vec<_> = state.lookups.iter().map(|w| w.work.key).collect();
+    assert_eq!(keys, [key8(), receive(0), receive(1), receive(2)]);
+}
+
+/// Requeues each lookup listed at `now` as failed in transit, then reads the account's work
+/// a second later.
+fn requeue_listed(st: &mut State, account: AccountUuid, now: i64) -> RecoveryStatus {
+    let listed = st
+        .wallet()
+        .db()
+        .one_time_recovery(account, now, None)
+        .unwrap()
+        .lookups;
+    for work in listed {
+        st.wallet_mut()
+            .db_mut()
+            .requeue_one_time_lookup(account, &work, now)
+            .unwrap();
+    }
+    st.wallet()
+        .db()
+        .one_time_recovery(account, now + 1, None)
+        .unwrap()
 }
 
 /// Requeuing a backed-off lookup keeps its backoff.
