@@ -20,9 +20,10 @@ pub fn legacy_branch(version: TxVersion) -> BranchId {
 /// the transaction ID agree. Returns the view.
 pub fn assert_matches_oracle(bytes: &[u8]) -> TransactionView<'_> {
     let view = TransactionView::parse_exact(bytes).expect("wire reader accepts");
-    let branch = view
-        .branch_id()
-        .unwrap_or_else(|| legacy_branch(view.version()));
+    let branch = match view.branch_id() {
+        Some(raw) => BranchId::try_from(raw).expect("oracle test uses a known branch ID"),
+        None => legacy_branch(view.version()),
+    };
     let tx = Transaction::read(bytes, branch).expect("Common reader accepts");
     assert_view_matches(&view, &tx);
     view
@@ -35,8 +36,8 @@ pub fn assert_view_matches(view: &TransactionView<'_>, tx: &Transaction) {
         view.version().version_group_id().unwrap_or(0),
         tx.version().version_group_id()
     );
-    if let Some(branch) = view.branch_id() {
-        assert_eq!(branch, tx.consensus_branch_id());
+    if let Some(raw) = view.branch_id() {
+        assert_eq!(raw, u32::from(tx.consensus_branch_id()));
     }
     assert_eq!(view.lock_time(), tx.lock_time());
     assert_eq!(

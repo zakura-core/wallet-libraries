@@ -30,7 +30,7 @@ let id: [u8; 32] = tx.txid(); // protocol byte order; reverse for display
 | --- | --- |
 | `raw()` | the exact consumed bytes |
 | `version()` | `TxVersion::V1..=V7` (`number()`, `header()`, `version_group_id()`) |
-| `branch_id()` | embedded `BranchId` (v5 onward) |
+| `branch_id()` | raw embedded consensus branch ID (`Option<u32>`, v5 onward) |
 | `lock_time()`, `expiry_height()` | `u32`, `Option<u32>` (v3+) |
 | `transparent_inputs()` | `TransparentInput { prevout_txid, prevout_index, script_sig, sequence }` |
 | `transparent_outputs()` | `TransparentOutput { value: Zatoshis, script_pubkey }` |
@@ -55,12 +55,14 @@ The normal dependency uses the workspace’s current Common protocol family. Con
 A successful parse means the bytes follow the wire grammar, nothing more.
 
 Checked: canonical CompactSize encodings no larger than `0x02000000`; the
-header, version group and embedded branch ID combination; amount ranges;
-field lengths; the Sapling zero-balance rule for empty v4 bundles; per-pool
-flag bits (bits 3..7 never set, cross-address bit only for Ironwood); the
-canonical Orchard/Ironwood proof length (except Orchard before NU6.2, as in
-Common); exact transaction boundaries and, for `parse_exact`, trailing bytes.
-Malformed input returns `DecodeError`; it never panics.
+header and version group combination, rejecting known historical branch IDs
+that predate the version while preserving unknown future branch IDs; amount
+ranges; field lengths; the Sapling zero-balance rule for empty v4 bundles;
+per-pool flag bits (bits 3..7 never set, cross-address bit only for Ironwood);
+the canonical Orchard/Ironwood proof length (except Orchard before NU6.2, as in
+Common; unknown future branches enforce canonical proof length); exact
+transaction boundaries and, for `parse_exact`, trailing bytes. Malformed input
+returns `DecodeError`; it never panics.
 
 **Not checked**: whether commitments, keys, nullifiers and ephemeral keys are
 valid curve points or canonical field elements; proofs; signatures; and every
@@ -82,10 +84,9 @@ Versions 1 to 4 use SHA-256d of the encoding. Versions 5 and 6 port the
 [ZIP 244] and [ZIP 229] digest tree from `zakura_primitives::transaction::txid`
 and `orchard::bundle::commitments` to the raw fields, including the separate
 Orchard v6 and Ironwood personalizations and the v6 move of anchors from the
-effecting to the authorizing digest. ZIP 229 is a draft; this crate follows
-Common, which the tests use as the oracle. Its personalization strings, the
-omitted v6 Sapling, Orchard and Ironwood anchors, and the proof length rule
-were compared with the ZIP 229 text published on 2026-10-21 and agree.
+effecting to the authorizing digest. This crate follows Common, which the tests
+use as the oracle; its personalization strings, the omitted v6 Sapling, Orchard
+and Ironwood anchors, and the proof length rule agree with ZIP 229.
 
 ## Tests
 

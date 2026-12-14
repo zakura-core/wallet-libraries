@@ -221,3 +221,42 @@ fn coinbase_checks_local_encoding_limits() {
         ));
     }
 }
+
+#[test]
+fn v7_future_branch_ids_decode_and_match_independent_zip248_txid() {
+    let future_branch = 0x9999_0001_u32;
+    for (wire, nu8_id) in VECTORS {
+        let mut bytes = hex::decode(wire.trim()).unwrap();
+        bytes[8..12].copy_from_slice(&future_branch.to_le_bytes());
+
+        let tx = TransactionView::parse_exact(&bytes).expect("future v7 branch ID decodes");
+        assert_eq!(tx.version(), TxVersion::V7);
+        assert_eq!(tx.branch_id(), Some(future_branch));
+        assert_ne!(hex::encode(tx.txid()), *nu8_id);
+
+        // Common's ZIP 248 Envelope accepts arbitrary u32 consensus_branch_id and
+        // computes the full ZIP 248 txid for all registered effect bundles.
+        let envelope = Envelope::read(&bytes[..]).expect("Common envelope reads future branch ID");
+        assert_eq!(envelope.header().consensus_branch_id, future_branch);
+        let expected = envelope
+            .txid(|_| None)
+            .expect("Common envelope computes txid for registered bundles");
+        assert_eq!(tx.txid(), *expected.as_ref());
+    }
+
+    // Minimal v7 transaction with only a delta-only NSM burn (no effect bundles):
+    // Envelope::txid computes the complete ZIP 248 root without any bundle callback.
+    let mut delta_only = hex::decode("0700008020a38787").unwrap();
+    delta_only.extend_from_slice(&future_branch.to_le_bytes());
+    delta_only.extend_from_slice(&0u32.to_le_bytes()); // expiry_height = 0
+    delta_only.push(1); // 1 delta entry
+    delta_only.extend_from_slice(&[6, 0]); // BundleType::NSM (6), variant 0
+    delta_only.extend_from_slice(&(-1_000i64).to_le_bytes());
+    delta_only.extend_from_slice(&[0, 0]); // empty effects and auth maps
+
+    let envelope = Envelope::read(&delta_only[..]).unwrap();
+    let expected = envelope.txid(|_| None).unwrap();
+    let tx = TransactionView::parse_exact(&delta_only).unwrap();
+    assert_eq!(tx.branch_id(), Some(future_branch));
+    assert_eq!(tx.txid(), *expected.as_ref());
+}
