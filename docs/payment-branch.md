@@ -35,8 +35,9 @@ async fn prepare(
 
 For an ordinary software send, pass the selection as the third argument to
 `data_api::wallet::create_proposed_transactions_on_branch` and the expiry as
-`Some(expiry)` in its last argument. For a canonical ZIP 318 crossing pass
-`None` so the builder preserves the shared expiry or refuses the crossing.
+`Some(expiry)` in its last argument. This argument affects only ordinary steps.
+For each canonical ZIP 318 crossing the builder preserves the required shared
+expiry or refuses the entire proposal before signing if that expiry is too late.
 For PQ transparent payments use `pq_transparent::payment::propose_on_branch`
 with `payment.target_height()` and `payment.selection()`.
 

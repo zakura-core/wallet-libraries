@@ -1297,6 +1297,17 @@ where
     FeeRuleT: FeeRule,
 {
     let target = BlockHeight::from(proposal.min_target_height());
+    // This entry point takes an override for the whole proposal. Preserve its
+    // refusal to override the canonical expiry, even in a mixed proposal.
+    #[cfg(feature = "orchard")]
+    if let Some(requested) = expiry_height
+        && proposal
+            .steps()
+            .iter()
+            .any(|step| step_is_canonical_crossing(params, step, proposal.min_target_height()))
+    {
+        return Err(Error::ExpiryHeightConflictsWithCanonicalCrossing { requested });
+    }
     create_proposed_transactions_on_branch::<DbT, ParamsT, InputsErrT, FeeRuleT, ChangeErrT, N>(
         wallet_db,
         params,
@@ -1311,8 +1322,9 @@ where
 }
 
 /// Build and sign all steps on the reviewed branch under the installed target rules.
-/// An announced branch end bounds default, explicit and zero expiry. An expired
-/// window or an incompatible canonical crossing returns an error before storage.
+/// `ordinary_expiry_height` applies only to ordinary steps. An announced branch
+/// end bounds default, explicit and zero expiry. Canonical ZIP 318 steps always
+/// use their shared expiry, or fail before signing if it crosses that boundary.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn create_proposed_transactions_on_branch<DbT, ParamsT, InputsErrT, FeeRuleT, ChangeErrT, N>(
     wallet_db: &mut DbT,
@@ -1323,7 +1335,7 @@ pub fn create_proposed_transactions_on_branch<DbT, ParamsT, InputsErrT, FeeRuleT
     spending_keys: &SpendingKeys,
     ovk_policy: OvkPolicy,
     proposal: &Proposal<FeeRuleT, N>,
-    expiry_height: Option<BlockHeight>,
+    ordinary_expiry_height: Option<BlockHeight>,
 ) -> Result<NonEmpty<TxId>, CreateErrT<DbT, InputsErrT, FeeRuleT, ChangeErrT, N>>
 where
     DbT: WalletWrite + WalletCommitmentTrees,
@@ -1332,7 +1344,14 @@ where
 {
     let branch = payment.branch();
     let target = proposal.min_target_height();
-    let ordinary_expiry = payment.expiry_override(params, target.into(), expiry_height);
+    let ordinary_expiry = payment.expiry_override(params, target.into(), ordinary_expiry_height);
+    #[cfg(feature = "orchard")]
+    let ordinary_expiry = ordinary_expiry.filter(|_| {
+        proposal
+            .steps()
+            .iter()
+            .any(|step| !step_is_canonical_crossing(params, step, target))
+    });
     // Check all crossings before signing even the first step. A branch end is
     // a bound, never an instruction to change the shared ZIP 318 expiry.
     #[cfg(feature = "orchard")]
@@ -1346,10 +1365,8 @@ where
             target.into(),
         );
         let bounded = payment.cap_expiry(rolling);
-        if expiry_height.is_some() || bounded != rolling {
-            return Err(Error::ExpiryHeightConflictsWithCanonicalCrossing {
-                requested: expiry_height.unwrap_or(bounded),
-            });
+        if bounded != rolling {
+            return Err(Error::ExpiryHeightConflictsWithCanonicalCrossing { requested: bounded });
         }
     }
     let current_target = wallet_db

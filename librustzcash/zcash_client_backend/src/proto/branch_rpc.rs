@@ -118,19 +118,13 @@ where
     <T::ResponseBody as Body>::Error: Into<StdError> + Send,
 {
     /// Select a payment branch using a previously observed tip from this server.
-    /// Before NU8 the compiled schedule suffices. A height mismatch is returned
-    /// to the caller so a sync hint is never saved for the wrong block.
+    /// Validate the server even when the installed schedule determines the ID.
+    /// A mismatch is returned so a sync hint is never saved for the wrong block.
     pub async fn fetch_payment_branch_at_tip(
         &mut self,
         network: &impl Parameters,
         tip: BlockHeight,
     ) -> Result<PaymentBranch, BranchFetchError> {
-        if BranchId::for_height(network, tip) != BranchId::Nu8 {
-            let target = u32::from(tip)
-                .checked_add(1)
-                .ok_or(BranchError::InvalidMetadata)?;
-            return Ok(BranchId::for_height(network, target.into()).into());
-        }
         let info = read(Empty {}, 10, |req| self.get_lightd_info(req)).await?;
         Ok(info.payment_branch(network, tip)?)
     }
@@ -268,6 +262,36 @@ mod tests {
             }
             .encode_to_vec(),
         )
+    }
+
+    #[tokio::test]
+    async fn branch_discovery_checks_network_before_a_compiled_activation() {
+        let metadata = |chain: &str| {
+            (
+                "GetLightdInfo",
+                LightdInfo {
+                    block_height: 9,
+                    chain_name: chain.into(),
+                    consensus_branch_id: format!(
+                        "{:08x}",
+                        u32::from(BranchId::for_height(&Schedule, 9.into()))
+                    ),
+                    upgrade_height: 10,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            )
+        };
+        let mut client = CompactTxStreamerClient::new(Script(
+            [block(9), metadata("main"), block(9), metadata("regtest")].into(),
+        ));
+        assert!(matches!(
+            client.fetch_payment_branch(&Schedule).await,
+            Err(BranchFetchError::Branch(BranchError::WrongNetwork))
+        ));
+        let payment = client.fetch_payment_branch(&Schedule).await.unwrap();
+        assert_eq!(payment.branch(), BranchId::Nu8.into());
+        assert_eq!(payment.target_height(), 10.into());
     }
 
     #[tokio::test]

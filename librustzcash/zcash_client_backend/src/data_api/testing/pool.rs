@@ -4753,7 +4753,8 @@ pub fn ordinary_canonical_crossing_is_unpadded_with_rolling_expiry<Dsf: DataStor
             &SpendingKeys::from_unified_spending_key(account.usk().clone()),
             OvkPolicy::Sender,
             &canonical,
-            None,
+            // An ordinary send's expiry must never replace the shared expiry.
+            Some(boundary + 40),
         )
     };
     assert_matches!(
