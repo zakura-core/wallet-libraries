@@ -195,12 +195,15 @@ fn version_group_and_branch_combinations() {
         tx[8..12].copy_from_slice(&branch.to_le_bytes());
         tx
     };
-    assert_eq!(
-        err(&with_branch(0xdead_beef)),
-        DecodeError::UnknownBranchId(0xdead_beef)
-    );
-    // v6 is not valid before NU6.3.
-    for branch in [BranchId::Nu5, BranchId::Nu6_2, BranchId::Canopy] {
+    // v6 is not valid before NU6.3 (including Sprout = 0).
+    for branch in [
+        BranchId::Sprout,
+        BranchId::Canopy,
+        BranchId::Nu5,
+        BranchId::Nu6,
+        BranchId::Nu6_1,
+        BranchId::Nu6_2,
+    ] {
         assert_eq!(
             err(&with_branch(branch.into())),
             DecodeError::VersionNotValidInBranch {
@@ -209,18 +212,148 @@ fn version_group_and_branch_combinations() {
             }
         );
     }
-    // v5 is not valid before NU5.
-    let v5 = [
-        &V5_HEADER[..],
-        &u32::from(BranchId::Canopy).to_le_bytes(),
-        &[0; 8 + 2 + 2 + 1],
+    // v5 is not valid before NU5 (including Sprout = 0).
+    for branch in [
+        BranchId::Sprout,
+        BranchId::Overwinter,
+        BranchId::Sapling,
+        BranchId::Blossom,
+        BranchId::Heartwood,
+        BranchId::Canopy,
+    ] {
+        let v5 = [
+            &V5_HEADER[..],
+            &u32::from(branch).to_le_bytes(),
+            &[0; 8 + 2 + 2 + 1],
+        ]
+        .concat();
+        assert_eq!(
+            err(&v5),
+            DecodeError::VersionNotValidInBranch {
+                version: 5,
+                branch_id: branch.into()
+            }
+        );
+    }
+    // v7 is not valid before NU8 (including Sprout = 0).
+    let v7_header = hex::decode("0700008020a387879230e14200000000000000").unwrap();
+    for branch in [
+        BranchId::Sprout,
+        BranchId::Canopy,
+        BranchId::Nu5,
+        BranchId::Nu6_2,
+        BranchId::Nu6_3,
+        BranchId::Nu7,
+    ] {
+        let mut v7 = v7_header.clone();
+        v7[8..12].copy_from_slice(&u32::from(branch).to_le_bytes());
+        assert_eq!(
+            err(&v7),
+            DecodeError::VersionNotValidInBranch {
+                version: 7,
+                branch_id: branch.into()
+            }
+        );
+    }
+}
+
+#[test]
+fn future_branch_ids_decode_v5_and_v6_with_canonical_proof_length_and_txid() {
+    let b2b = |personal: &[u8; 16], data: &[u8]| {
+        blake2b_simd::Params::new()
+            .hash_length(32)
+            .personal(personal)
+            .hash(data)
+    };
+
+    // Minimal v5 and v6 transactions with unknown future branch IDs compute exact
+    // ZIP 244 / ZIP 229 txids against an independent BLAKE2b-256 oracle.
+    for future_branch in [0xdead_beef_u32, 0xffff_ffff_u32] {
+        let branch_le = future_branch.to_le_bytes();
+        let mut personal = *b"ZcashTxHash_0000";
+        personal[12..].copy_from_slice(&branch_le);
+
+        // Minimal v5: header (8) + branch (4) + lock_time (4) + expiry (4) + empty pools (5).
+        let v5 = [&V5_HEADER[..], &branch_le, &[0; 8], &[0; 5]].concat();
+        let view = TransactionView::parse_exact(&v5).expect("future v5 branch ID decodes");
+        assert_eq!(view.branch_id(), Some(future_branch));
+        let header_v5 = b2b(b"ZTxIdHeadersHash", &v5[..20]);
+        let mut expected_v5 = Vec::new();
+        expected_v5.extend_from_slice(header_v5.as_bytes());
+        expected_v5.extend_from_slice(b2b(b"ZTxIdTranspaHash", &[]).as_bytes());
+        expected_v5.extend_from_slice(b2b(b"ZTxIdSaplingHash", &[]).as_bytes());
+        expected_v5.extend_from_slice(b2b(b"ZTxIdOrchardHash", &[]).as_bytes());
+        assert_eq!(&view.txid()[..], b2b(&personal, &expected_v5).as_bytes());
+
+        // Minimal v6: header (8) + branch (4) + lock_time (4) + expiry (4) + empty pools (6).
+        let v6 = [&V6_HEADER[..], &branch_le, &[0; 8], &[0; 6]].concat();
+        let view = TransactionView::parse_exact(&v6).expect("future v6 branch ID decodes");
+        assert_eq!(view.branch_id(), Some(future_branch));
+        let header_v6 = b2b(b"ZTxIdHeadersHash", &v6[..20]);
+        let mut expected_v6 = Vec::new();
+        expected_v6.extend_from_slice(header_v6.as_bytes());
+        expected_v6.extend_from_slice(b2b(b"ZTxIdTranspaHash", &[]).as_bytes());
+        expected_v6.extend_from_slice(b2b(b"ZTxIdSaplingHash", &[]).as_bytes());
+        expected_v6.extend_from_slice(b2b(b"ZTxIdOrchardH_v6", &[]).as_bytes());
+        expected_v6.extend_from_slice(b2b(b"ZTxIdIronwd_H_v6", &[]).as_bytes());
+        assert_eq!(&view.txid()[..], b2b(&personal, &expected_v6).as_bytes());
+    }
+
+    // Real v6 Ironwood transaction under an unknown future branch ID still parses,
+    // changes txid, and enforces canonical proof lengths for both Ironwood and Orchard.
+    let future_branch = 0xdead_beef_u32;
+    let orig = ironwood_v6();
+    let orig_view = TransactionView::parse_exact(&orig).unwrap();
+    let mut future_tx = orig.clone();
+    future_tx[8..12].copy_from_slice(&future_branch.to_le_bytes());
+    let future_view = TransactionView::parse_exact(&future_tx).unwrap();
+    assert_eq!(future_view.branch_id(), Some(future_branch));
+    assert_ne!(future_view.txid(), orig_view.txid());
+
+    // Shortening the Ironwood proof under an unknown future branch ID is still rejected.
+    let bundle = future_view.ironwood().unwrap();
+    let proof_at = offset_of(&future_tx, bundle.proof);
+    let proof_end = proof_at + bundle.proof.len();
+    let short = (bundle.proof.len() - 1) as u16;
+    let bad_ironwood = [
+        &future_tx[..proof_at - 3],
+        &[0xfd],
+        &short.to_le_bytes(),
+        &future_tx[proof_at..proof_end - 1],
+        &future_tx[proof_end..],
     ]
     .concat();
     assert_eq!(
-        err(&v5),
-        DecodeError::VersionNotValidInBranch {
-            version: 5,
-            branch_id: BranchId::Canopy.into()
+        err(&bad_ironwood),
+        DecodeError::InvalidProofLength {
+            pool: "Ironwood",
+            expected: 7264,
+            actual: 7263
+        }
+    );
+
+    // Moving the bundle into the Orchard slot under an unknown future branch ID also
+    // enforces canonical proof length.
+    let (mut future_orchard, orchard_flags_at) = as_orchard_bundle(&future_tx);
+    future_orchard[orchard_flags_at] &= !0b100;
+    let orchard_view = TransactionView::parse_exact(&future_orchard).unwrap();
+    let orchard_bundle = orchard_view.orchard().unwrap();
+    let proof_at = offset_of(&future_orchard, orchard_bundle.proof);
+    let proof_end = proof_at + orchard_bundle.proof.len();
+    let bad_orchard = [
+        &future_orchard[..proof_at - 3],
+        &[0xfd],
+        &short.to_le_bytes(),
+        &future_orchard[proof_at..proof_end - 1],
+        &future_orchard[proof_end..],
+    ]
+    .concat();
+    assert_eq!(
+        err(&bad_orchard),
+        DecodeError::InvalidProofLength {
+            pool: "Orchard",
+            expected: 7264,
+            actual: 7263
         }
     );
 }

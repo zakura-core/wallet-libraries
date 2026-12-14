@@ -136,7 +136,8 @@ proptest! {
                 mutated[at] ^= 1;
                 // Anchors and other fields may stop being valid field elements;
                 // skip mutations Common's typed decoder cannot represent.
-                let Ok(oracle) = Transaction::read(&mutated[..], view.branch_id().unwrap()) else {
+                let branch = BranchId::try_from(view.branch_id().unwrap()).unwrap();
+                let Ok(oracle) = Transaction::read(&mutated[..], branch) else {
                     continue;
                 };
                 let mutated_view = TransactionView::parse_exact(&mutated).unwrap();

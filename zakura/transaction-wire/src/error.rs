@@ -29,8 +29,6 @@ pub enum DecodeError {
     UnsupportedBundle { bundle_type: usize, variant: usize },
     /// The v7 maps or a registered payload violate the wire grammar.
     InvalidV7(&'static str),
-    /// The embedded consensus branch ID is not a known branch.
-    UnknownBranchId(u32),
     /// The transaction version is not permitted under the embedded branch ID.
     VersionNotValidInBranch { version: u32, branch_id: u32 },
     /// An amount is outside the range the protocol allows for `field`.
@@ -78,7 +76,6 @@ impl fmt::Display for DecodeError {
                 variant,
             } => write!(f, "unsupported v7 bundle ({bundle_type}, {variant})"),
             DecodeError::InvalidV7(reason) => write!(f, "invalid v7 transaction: {reason}"),
-            DecodeError::UnknownBranchId(id) => write!(f, "unknown consensus branch ID {id:#010x}"),
             DecodeError::VersionNotValidInBranch { version, branch_id } => write!(
                 f,
                 "transaction version {version} is not valid under branch {branch_id:#010x}"

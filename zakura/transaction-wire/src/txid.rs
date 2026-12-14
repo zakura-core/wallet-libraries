@@ -85,7 +85,7 @@ pub(crate) fn txid(tx: &TransactionView<'_>) -> [u8; 32] {
     if let Some(fields) = tx.v7() {
         return v7(tx, fields);
     }
-    let branch_id = u32::from(tx.branch_id.expect("v5 and v6 always carry a branch ID"));
+    let branch_id = tx.branch_id.expect("v5 and v6 always carry a branch ID");
     let v6 = tx.version == TxVersion::V6;
 
     let mut personal = [0; 16];

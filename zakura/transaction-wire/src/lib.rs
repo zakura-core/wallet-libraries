@@ -7,10 +7,11 @@
 //! # Trust boundary
 //!
 //! A successful parse means only that the bytes follow the wire grammar. The
-//! reader checks canonical CompactSize encodings, the version, version group and
-//! branch ID combination, amount ranges, field lengths, per-pool flag and proof
-//! length rules, and exact transaction boundaries. It deliberately does **not**
-//! check:
+//! reader checks canonical CompactSize encodings, the version and version group
+//! combination (rejecting known historical branches that predate a version while
+//! preserving unknown future branch IDs), amount ranges, field lengths, per-pool
+//! flag and proof length rules, and exact transaction boundaries. It deliberately
+//! does **not** check:
 //!
 //! - that commitments, keys, nullifiers or ephemeral keys are valid curve points
 //!   or canonical field elements (Common's typed decoder rejects some of these;
@@ -150,20 +151,47 @@ impl TxVersion {
         self <= TxVersion::V4
     }
 
-    /// Mirrors `zakura_primitives::transaction::TxVersion::valid_in_branch` for versions carrying an embedded branch ID.
-    fn valid_in_branch(self, branch: BranchId) -> bool {
+    /// Rejects known historical branches that predate `self`. Unknown branch IDs are
+    /// accepted as future network upgrades so unchanged transaction formats remain
+    /// decodable without requiring a crate update for each new branch ID.
+    fn valid_in_branch(self, branch: Option<BranchId>) -> bool {
         use BranchId::*;
+        let Some(branch) = branch else {
+            return true;
+        };
         match self {
-            TxVersion::V5 => match branch {
-                Sprout | Overwinter | Sapling | Blossom | Heartwood | Canopy => false,
-                Nu5 | Nu6 | Nu6_1 | Nu6_2 | Nu6_3 | Nu7 | Nu8 => true,
-            },
-            TxVersion::V6 => match branch {
-                Sprout | Overwinter | Sapling | Blossom | Heartwood | Canopy | Nu5 | Nu6
-                | Nu6_1 | Nu6_2 => false,
-                Nu6_3 | Nu7 | Nu8 => true,
-            },
-            TxVersion::V7 => branch == Nu8,
+            TxVersion::V5 => !matches!(
+                branch,
+                Sprout | Overwinter | Sapling | Blossom | Heartwood | Canopy
+            ),
+            TxVersion::V6 => !matches!(
+                branch,
+                Sprout
+                    | Overwinter
+                    | Sapling
+                    | Blossom
+                    | Heartwood
+                    | Canopy
+                    | Nu5
+                    | Nu6
+                    | Nu6_1
+                    | Nu6_2
+            ),
+            TxVersion::V7 => !matches!(
+                branch,
+                Sprout
+                    | Overwinter
+                    | Sapling
+                    | Blossom
+                    | Heartwood
+                    | Canopy
+                    | Nu5
+                    | Nu6
+                    | Nu6_1
+                    | Nu6_2
+                    | Nu6_3
+                    | Nu7
+            ),
             // Earlier versions carry no branch ID.
             _ => true,
         }
@@ -360,7 +388,7 @@ pub struct TransactionView<'a> {
     raw: &'a [u8],
     v7: Option<V7Fields<'a>>,
     version: TxVersion,
-    branch_id: Option<BranchId>,
+    branch_id: Option<u32>,
     lock_time: u32,
     expiry_height: Option<u32>,
     transparent_inputs: Vec<TransparentInput<'a>>,
@@ -473,17 +501,24 @@ impl<'a> TransactionView<'a> {
         Ok(())
     }
 
-    fn read_v5_v6(&mut self, r: &mut Reader<'a>) -> Result<(), DecodeError> {
+    pub(crate) fn read_branch_id(
+        &mut self,
+        r: &mut Reader<'a>,
+    ) -> Result<Option<BranchId>, DecodeError> {
         let raw_branch = r.u32_le("consensus branch ID")?;
-        let branch =
-            BranchId::try_from(raw_branch).map_err(|_| DecodeError::UnknownBranchId(raw_branch))?;
-        if !self.version.valid_in_branch(branch) {
+        let known_branch = BranchId::try_from(raw_branch).ok();
+        if !self.version.valid_in_branch(known_branch) {
             return Err(DecodeError::VersionNotValidInBranch {
                 version: self.version.number(),
                 branch_id: raw_branch,
             });
         }
-        self.branch_id = Some(branch);
+        self.branch_id = Some(raw_branch);
+        Ok(known_branch)
+    }
+
+    fn read_v5_v6(&mut self, r: &mut Reader<'a>) -> Result<(), DecodeError> {
+        let branch = self.read_branch_id(r)?;
         self.lock_time = r.u32_le("lock_time")?;
         self.expiry_height = Some(r.u32_le("expiry_height")?);
         self.read_transparent(r)?;
@@ -529,8 +564,11 @@ impl<'a> TransactionView<'a> {
         self.version
     }
 
-    /// The consensus branch ID carried by v5 and later transactions, or `None` for v1 to v4.
-    pub fn branch_id(&self) -> Option<BranchId> {
+    /// The raw consensus branch ID carried by v5 and later transactions, or `None` for v1 to v4.
+    ///
+    /// Unknown values are preserved as future network upgrades; callers that need a
+    /// known enum variant can convert with [`BranchId::try_from`].
+    pub fn branch_id(&self) -> Option<u32> {
         self.branch_id
     }
 
@@ -785,15 +823,17 @@ fn read_sapling_v5<'a>(r: &mut Reader<'a>) -> Result<Option<SaplingBundle<'a>>, 
     }))
 }
 
-/// Reads an Orchard-protocol bundle for `pool` under `branch`.
+/// Reads an Orchard-protocol bundle for `pool` under `branch` (`None` for an unknown
+/// future branch ID).
 ///
 /// Mirrors `zakura_primitives::transaction::components::orchard::read_bundle` and
-/// `bundle_version_for_branch`: the pool must be active under the branch, flag
-/// bits 3..=7 must be zero, bit 2 may be set only for Ironwood, and the proof must
+/// `bundle_version_for_branch`: the pool must be active under known historical branches,
+/// flag bits 3..=7 must be zero, bit 2 may be set only for Ironwood, and the proof must
 /// have the canonical length except for the historical Orchard pool before NU6.2.
+/// Unknown future branches treat both pools as active and enforce the canonical length.
 fn read_action_bundle<'a>(
     r: &mut Reader<'a>,
-    branch: BranchId,
+    branch: Option<BranchId>,
     pool: ActionPool,
 ) -> Result<Option<ActionBundle<'a>>, DecodeError> {
     let n = r.count("actions", ACTION_SIZE)?;
@@ -813,15 +853,15 @@ fn read_action_bundle<'a>(
         })
     })?;
 
-    let revision = branch.orchard_protocol_revision();
+    let revision = branch.map(|b| b.orchard_protocol_revision());
     let enforce_proof_size = match (pool, revision) {
-        (_, None)
-        | (ActionPool::Ironwood, Some(OrchardProtocolRevision::InsecureV1))
-        | (ActionPool::Ironwood, Some(OrchardProtocolRevision::V2)) => {
+        (_, Some(None))
+        | (ActionPool::Ironwood, Some(Some(OrchardProtocolRevision::InsecureV1)))
+        | (ActionPool::Ironwood, Some(Some(OrchardProtocolRevision::V2))) => {
             return Err(DecodeError::PoolNotActive { pool: pool.name() });
         }
-        (ActionPool::Orchard, Some(OrchardProtocolRevision::InsecureV1)) => false,
-        (_, Some(_)) => true,
+        (ActionPool::Orchard, Some(Some(OrchardProtocolRevision::InsecureV1))) => false,
+        (_, Some(Some(_))) | (_, None) => true,
     };
 
     let flags = r.u8("flags")?;

@@ -2,10 +2,7 @@
 //! effecting and authorizing payloads into the same views used by older formats.
 use crate::{ActionPool, DecodeError, Reader, TransactionView, read_balance};
 use alloc::vec::Vec;
-use zcash_protocol::{
-    consensus::BranchId,
-    value::{ZatBalance, Zatoshis},
-};
+use zcash_protocol::value::{ZatBalance, Zatoshis};
 
 mod shielded;
 mod transparent;
@@ -117,15 +114,7 @@ pub(super) fn read<'a>(
     view: &mut TransactionView<'a>,
     r: &mut Reader<'a>,
 ) -> Result<(), DecodeError> {
-    let raw = r.u32_le("consensus branch ID")?;
-    let branch = BranchId::try_from(raw).map_err(|_| DecodeError::UnknownBranchId(raw))?;
-    if !view.version.valid_in_branch(branch) {
-        return Err(DecodeError::VersionNotValidInBranch {
-            version: VERSION,
-            branch_id: raw,
-        });
-    }
-    view.branch_id = Some(branch);
+    view.read_branch_id(r)?;
     view.expiry_height = Some(r.u32_le("expiry height")?);
     let mut deltas = [ZatBalance::zero(); 7];
     let mut previous = None;
