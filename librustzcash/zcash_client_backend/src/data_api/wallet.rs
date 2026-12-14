@@ -1331,8 +1331,27 @@ where
     FeeRuleT: FeeRule,
 {
     let branch = payment.branch();
-    let expiry_height =
-        payment.expiry_override(params, proposal.min_target_height().into(), expiry_height);
+    let target = proposal.min_target_height();
+    let ordinary_expiry = payment.expiry_override(params, target.into(), expiry_height);
+    // Check all crossings before signing even the first step. A branch end is
+    // a bound, never an instruction to change the shared ZIP 318 expiry.
+    #[cfg(feature = "orchard")]
+    if proposal
+        .steps()
+        .iter()
+        .any(|step| step_is_canonical_crossing(params, step, target))
+    {
+        let rolling = zcash_protocol::zip318::expiry_height(
+            &zcash_protocol::zip318::BlockSpacing::for_network(params),
+            target.into(),
+        );
+        let bounded = payment.cap_expiry(rolling);
+        if expiry_height.is_some() || bounded != rolling {
+            return Err(Error::ExpiryHeightConflictsWithCanonicalCrossing {
+                requested: expiry_height.unwrap_or(bounded),
+            });
+        }
+    }
     let current_target = wallet_db
         .chain_height()
         .map_err(Error::DataSource)?
@@ -1341,7 +1360,7 @@ where
     proposal.validate_for_current_target(params, current_target)?;
     let proposed_version = proposal.proposed_version();
 
-    if let Some(expiry_height) = expiry_height {
+    if let Some(expiry_height) = ordinary_expiry {
         let min_target_height = BlockHeight::from(proposal.min_target_height());
         if expiry_height != consensus::H0 && expiry_height < min_target_height {
             return Err(Error::ExpiryHeightBelowTargetHeight {
@@ -1350,7 +1369,7 @@ where
             });
         }
     }
-    check_proposal_expiry(params, proposal, expiry_height, current_target)?;
+    check_proposal_expiry(params, proposal, ordinary_expiry, current_target)?;
 
     // The set of transparent `StepOutput`s available and unused from prior steps.
     // When a transparent `StepOutput` is created, it is added to the map. When it
@@ -1366,6 +1385,10 @@ where
 
     let mut step_results = Vec::with_capacity(proposal.steps().len());
     for step in proposal.steps() {
+        let expiry_height = ordinary_expiry;
+        #[cfg(feature = "orchard")]
+        let expiry_height =
+            expiry_height.filter(|_| !step_is_canonical_crossing(params, step, target));
         let step_result: StepResult<_> = create_proposed_transaction(
             wallet_db,
             params,

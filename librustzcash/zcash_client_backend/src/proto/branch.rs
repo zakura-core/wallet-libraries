@@ -8,7 +8,9 @@ use zcash_protocol::consensus::{BlockHeight, BranchId, Parameters};
 /// Why a server response cannot be used for the intended payment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BranchError {
-    /// The server reports a different network or chain height.
+    /// The server reports a different network.
+    WrongNetwork,
+    /// The server reports a different chain height.
     StaleTip,
     /// The server returned an invalid branch ID or height.
     InvalidMetadata,
@@ -18,11 +20,24 @@ pub enum BranchError {
     PendingUpgrade,
     /// The wallet cannot apply its supported rules at this height.
     Unsupported,
+    /// The signing device does not support this branch.
+    UnsupportedDevice,
+    /// A signed transaction targets a different branch.
+    BranchChanged,
+    /// The remaining window is too short for relay.
+    ExpiringSoon,
+    /// The transaction has an incomplete header.
+    InvalidHeader,
 }
 
 impl fmt::Display for BranchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::WrongNetwork => "The server is on a different network",
+            Self::UnsupportedDevice => "Hardware signing requires a supported network upgrade.",
+            Self::BranchChanged => "Network upgrade changed. Review the payment again.",
+            Self::ExpiringSoon => "The payment would expire too soon for relay",
+            Self::InvalidHeader => "Incomplete transaction header",
             Self::StaleTip => "Refresh wallet sync before sending",
             Self::InvalidMetadata => "Invalid network upgrade information",
             Self::Conflict => "Server branch conflicts with the wallet upgrade schedule",
@@ -66,6 +81,27 @@ impl PaymentBranch {
         }
     }
 
+    /// Apply the branch end and require at least three blocks after the target
+    /// for relay. Zero still means no expiry if no upgrade was announced.
+    pub fn checked_expiry(
+        self,
+        target: BlockHeight,
+        requested: BlockHeight,
+    ) -> Result<BlockHeight, BranchError> {
+        let expiry = self.cap_expiry(requested);
+        if expiry != 0.into() && u32::from(expiry).saturating_sub(u32::from(target)) < 3 {
+            return Err(BranchError::ExpiringSoon);
+        }
+        Ok(expiry)
+    }
+
+    /// Only installed branch IDs can be sent to a device for approval.
+    pub fn require_device_support(self) -> Result<(), BranchError> {
+        BranchId::try_from(self.branch.raw())
+            .map(|_| ())
+            .map_err(|_| BranchError::UnsupportedDevice)
+    }
+
     pub(crate) fn expiry_override(
         self,
         params: &impl Parameters,
@@ -76,7 +112,9 @@ impl PaymentBranch {
             return requested;
         }
         let expiry = requested.unwrap_or_else(|| {
-            target + zcash_primitives::transaction::builder::default_tx_expiry_delta(params, target)
+            BlockHeight::from_u32(u32::from(target).saturating_add(
+                zcash_primitives::transaction::builder::default_tx_expiry_delta(params, target),
+            ))
         });
         Some(self.cap_expiry(expiry))
     }
@@ -94,9 +132,10 @@ impl LightdInfo {
         network: &impl Parameters,
         tip: BlockHeight,
     ) -> Result<PaymentBranch, BranchError> {
-        if self.chain_name() != Some(network.network_type())
-            || self.block_height != u64::from(u32::from(tip))
-        {
+        if self.chain_name() != Some(network.network_type()) {
+            return Err(BranchError::WrongNetwork);
+        }
+        if self.block_height != u64::from(u32::from(tip)) {
             return Err(BranchError::StaleTip);
         }
         let target = u32::from(tip)
@@ -220,6 +259,15 @@ mod tests {
                 );
             }
             assert_eq!(payment.cap_expiry(105.into()), 105.into());
+            assert_eq!(payment.checked_expiry(106.into(), 0.into()), Ok(109.into()));
+            assert_eq!(
+                payment.checked_expiry(107.into(), 120.into()),
+                Err(BranchError::ExpiringSoon)
+            );
+            assert_eq!(
+                payment.require_device_support().is_ok(),
+                id == u32::from(BranchId::Nu8)
+            );
         }
         for invalid in [100, u64::from(u32::MAX) + 1] {
             server.upgrade_height = invalid;
@@ -253,7 +301,7 @@ mod tests {
         server.chain_name = "main".into();
         assert_eq!(
             server.payment_branch(&Schedule, 10.into()),
-            Err(BranchError::StaleTip)
+            Err(BranchError::WrongNetwork)
         );
         assert_eq!(
             info(u32::MAX, BranchId::Nu8).payment_branch(&Schedule, u32::MAX.into()),

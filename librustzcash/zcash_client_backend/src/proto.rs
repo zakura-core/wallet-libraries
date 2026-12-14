@@ -70,6 +70,10 @@ pub mod service;
 
 mod branch;
 pub use branch::{BranchError, PaymentBranch};
+#[cfg(feature = "lightwalletd-tonic")]
+mod branch_rpc;
+#[cfg(feature = "lightwalletd-tonic")]
+pub use branch_rpc::{BranchFetchError, PaymentTarget};
 
 impl compact_formats::CompactBlock {
     /// Returns the [`BlockHash`] for this block.

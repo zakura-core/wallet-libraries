@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- `CompactTxStreamerClient` can discover the next payment branch and check a signed transaction before broadcast on the wallet's chosen connection. See the [wallet integration guide](../../docs/payment-branch.md).
+
 - Software payments selected from lightwallet metadata now expire before the next announced branch change, including requests that disable expiry.
 
 ## [0.2.0-rc.3] - 2026-12-14
