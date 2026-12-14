@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.1] - 2026-12-14
+
 - Exact Ironwood payments report a size limit when excess notes can cover the amount and fee.
 
 - Ironwood Send Max leaves notes beyond the signed relay budget for a later payment. Selecting more coins no longer masks a fixed dust amount.

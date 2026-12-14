@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.1] - 2026-12-14
+
 ### Fixed
 
 - PCZT v3 signers reject unfinished dummy spends and check user addresses
