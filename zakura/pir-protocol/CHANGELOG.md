@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.1] - 2026-12-14
+
+### Fixed
+
+- Accept transparent display records where ZIP 233 removes value from a transaction.
+  The sum of the outputs and the fee still cannot exceed the inputs.
+
 ## [0.2.0-alpha.1] - 2026-12-05
 
 ### Changed

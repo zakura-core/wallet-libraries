@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.1] - 2026-12-14
+
+### Changed
+
+- Build shards with the 0.2.0-rc.1 PIR protocol and server core.
+
 ## [0.2.0-alpha.1] - 2026-12-05
 
 ### Changed

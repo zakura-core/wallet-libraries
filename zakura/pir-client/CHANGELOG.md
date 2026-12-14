@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.1] - 2026-12-14
+
 ### Added
 
 - The lightwalletd status source returns `StatusError::UnsupportedTransaction`
