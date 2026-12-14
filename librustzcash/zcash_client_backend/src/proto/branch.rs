@@ -34,6 +34,54 @@ impl fmt::Display for BranchError {
 
 impl std::error::Error for BranchError {}
 
+/// A signing branch and the last block before the next announced upgrade.
+/// Pass this selection to payment construction so it can bound the expiry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PaymentBranch {
+    branch: TransactionBranch,
+    last_valid: Option<BlockHeight>,
+}
+
+impl From<BranchId> for PaymentBranch {
+    fn from(branch: BranchId) -> Self {
+        Self {
+            branch: branch.into(),
+            last_valid: None,
+        }
+    }
+}
+
+impl PaymentBranch {
+    /// The signing ID and installed rules for checking transaction bytes.
+    pub fn branch(self) -> TransactionBranch {
+        self.branch
+    }
+
+    /// Limit even a no-expiry request (zero) to the last block before activation.
+    /// Hold the payment if the resulting window is too short for relay.
+    pub fn cap_expiry(self, requested: BlockHeight) -> BlockHeight {
+        match self.last_valid {
+            Some(end) if requested == 0.into() || requested > end => end,
+            _ => requested,
+        }
+    }
+
+    pub(crate) fn expiry_override(
+        self,
+        params: &impl Parameters,
+        target: BlockHeight,
+        requested: Option<BlockHeight>,
+    ) -> Option<BlockHeight> {
+        if self.last_valid.is_none() {
+            return requested;
+        }
+        let expiry = requested.unwrap_or_else(|| {
+            target + zcash_primitives::transaction::builder::default_tx_expiry_delta(params, target)
+        });
+        Some(self.cap_expiry(expiry))
+    }
+}
+
 impl LightdInfo {
     /// Return the branch for a payment targeting the block after `tip`.
     ///
@@ -45,7 +93,7 @@ impl LightdInfo {
         &self,
         network: &impl Parameters,
         tip: BlockHeight,
-    ) -> Result<TransactionBranch, BranchError> {
+    ) -> Result<PaymentBranch, BranchError> {
         if self.chain_name() != Some(network.network_type())
             || self.block_height != u64::from(u32::from(tip))
         {
@@ -78,7 +126,16 @@ impl LightdInfo {
         if current == next && self.upgrade_height == u64::from(target) {
             return Err(BranchError::PendingUpgrade);
         }
-        Ok(selected)
+        let upgrade =
+            u32::try_from(self.upgrade_height).map_err(|_| BranchError::InvalidMetadata)?;
+        if upgrade != 0 && upgrade < target {
+            return Err(BranchError::InvalidMetadata);
+        }
+        Ok(PaymentBranch {
+            branch: selected,
+            // At a compiled activation the target already uses the new branch.
+            last_valid: (upgrade > target).then(|| BlockHeight::from_u32(upgrade - 1)),
+        })
     }
 }
 
@@ -136,7 +193,10 @@ mod tests {
         server.upgrade_height = 0;
         server.consensus_branch_id = "0x01020304".into();
         assert_eq!(server.consensus_branch_id(), None);
-        let id = server.payment_branch(&Schedule, 11.into()).unwrap();
+        let id = server
+            .payment_branch(&Schedule, 11.into())
+            .unwrap()
+            .branch();
         assert_eq!(id.raw(), 0x01020304);
         assert_eq!(id.rules(), BranchId::Nu8);
         server.upgrade_height = 12;
@@ -144,6 +204,34 @@ mod tests {
             server.payment_branch(&Schedule, 11.into()),
             Err(BranchError::PendingUpgrade)
         );
+    }
+
+    #[test]
+    fn payment_branch_bounds_expiry_before_activation() {
+        let mut server = info(100, BranchId::Nu8);
+        server.upgrade_height = 110;
+        for id in [u32::from(BranchId::Nu8), 0x01020304] {
+            server.consensus_branch_id = format!("{id:08x}");
+            let payment = server.payment_branch(&Schedule, 100.into()).unwrap();
+            for expiry in [None, Some(0.into()), Some(110.into()), Some(109.into())] {
+                assert_eq!(
+                    payment.expiry_override(&Schedule, 101.into(), expiry),
+                    Some(109.into())
+                );
+            }
+            assert_eq!(payment.cap_expiry(105.into()), 105.into());
+        }
+        for invalid in [100, u64::from(u32::MAX) + 1] {
+            server.upgrade_height = invalid;
+            assert_eq!(
+                server.payment_branch(&Schedule, 100.into()),
+                Err(BranchError::InvalidMetadata)
+            );
+        }
+        server.upgrade_height = 0;
+        let payment = server.payment_branch(&Schedule, 100.into()).unwrap();
+        assert_eq!(payment.expiry_override(&Schedule, 101.into(), None), None);
+        assert_eq!(payment.cap_expiry(0.into()), 0.into());
     }
 
     #[test]

@@ -23,7 +23,7 @@ use zcash_client_backend::{
     wallet::OutputRef,
 };
 use zcash_primitives::transaction::{
-    Transaction, TransactionBranch,
+    Transaction,
     fees::{FeeRule as _, zip317::FeeRule},
     v7::PqTxOut,
 };
@@ -77,7 +77,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
     pub fn propose_ironwood_payment_on_branch(
         &mut self,
         account: AccountUuid,
-        branch: TransactionBranch,
+        branch: zcash_client_backend::proto::PaymentBranch,
         indexed_tip: &BlockId,
         recipient: &Destination,
         amount: PaymentAmount,

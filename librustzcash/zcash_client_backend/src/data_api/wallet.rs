@@ -1311,11 +1311,13 @@ where
 }
 
 /// Build and sign all steps on the reviewed branch under the installed target rules.
+/// An announced branch end bounds default, explicit and zero expiry. An expired
+/// window or an incompatible canonical crossing returns an error before storage.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn create_proposed_transactions_on_branch<DbT, ParamsT, InputsErrT, FeeRuleT, ChangeErrT, N>(
     wallet_db: &mut DbT,
     params: &ParamsT,
-    branch: TransactionBranch,
+    payment: crate::proto::PaymentBranch,
     spend_prover: &impl SpendProver,
     output_prover: &impl OutputProver,
     spending_keys: &SpendingKeys,
@@ -1328,8 +1330,9 @@ where
     ParamsT: consensus::Parameters + Clone,
     FeeRuleT: FeeRule,
 {
-    // The transaction version is carried on the proposal, chosen when the proposal was
-    // constructed; `None` builds at the version implied by the target height.
+    let branch = payment.branch();
+    let expiry_height =
+        payment.expiry_override(params, proposal.min_target_height().into(), expiry_height);
     let current_target = wallet_db
         .chain_height()
         .map_err(Error::DataSource)?

@@ -69,7 +69,7 @@ pub mod proposal;
 pub mod service;
 
 mod branch;
-pub use branch::BranchError;
+pub use branch::{BranchError, PaymentBranch};
 
 impl compact_formats::CompactBlock {
     /// Returns the [`BlockHash`] for this block.

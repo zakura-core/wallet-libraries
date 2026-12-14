@@ -9,7 +9,6 @@ use transparent::{
     pq::ParameterSet,
 };
 use zcash_primitives::transaction::{
-    TransactionBranch,
     builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317::FeeRule,
     pq::pczt::KeyOrigin,
@@ -388,7 +387,7 @@ pub fn propose_on_branch<P: Parameters + Clone>(
     params: &P,
 
     target: BlockHeight,
-    branch: TransactionBranch,
+    payment: crate::proto::PaymentBranch,
     inputs: &[SelectedCoin],
     recipient: &Destination,
     amount: PaymentAmount,
@@ -459,6 +458,12 @@ pub fn propose_on_branch<P: Parameters + Clone>(
                 ironwood_padding: BundlePadding::DEFAULT,
             },
         );
+        if let Some(expiry) = payment.expiry_override(params, target, None) {
+            if expiry < target {
+                return Err(PaymentError::Inactive);
+            }
+            b = b.with_expiry_height(expiry);
+        }
         for input in inputs {
             match input {
                 SelectedCoin::Legacy {
@@ -617,7 +622,8 @@ pub fn propose_on_branch<P: Parameters + Clone>(
                 .map_err(|_| PaymentError::InvalidOutput)?;
         }
     }
-    let pczt = Pczt::from_parts_on_branch(parts, target, branch).map_err(PaymentError::Envelope)?;
+    let pczt = Pczt::from_parts_on_branch(parts, target, payment.branch())
+        .map_err(PaymentError::Envelope)?;
     if pczt.fee().map_err(PaymentError::Envelope)? != fee {
         return Err(PaymentError::InvalidAmount);
     }
@@ -897,6 +903,37 @@ mod tests {
             SelectedCoin::PqTransparent { coin, .. } => *coin.commitment(),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn payment_branch_caps_the_reserved_proposal_before_activation() {
+        let net = activated_network();
+        let server = crate::proto::service::LightdInfo {
+            chain_name: "regtest".into(),
+            consensus_branch_id: "01020304".into(),
+            block_height: 10,
+            upgrade_height: 20,
+            ..Default::default()
+        };
+        let payment = server.payment_branch(&net, 10.into()).unwrap();
+        let recipient = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+            net.network_type(),
+            PqScheme::Bonsai,
+            [9; 32],
+        ));
+        let quote = propose_on_branch(
+            &net,
+            11.into(),
+            payment,
+            &[pq_coin(3, 2_000_000)],
+            &recipient,
+            PaymentAmount::Max,
+            None,
+            &FeeRule::standard(),
+        )
+        .unwrap();
+        assert_eq!(quote.pczt.expiry_height(), 19.into());
+        assert_eq!(quote.pczt.transaction_branch(), payment.branch());
     }
 
     #[test]

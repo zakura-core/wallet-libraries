@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- Software payments selected from lightwallet metadata now expire before the next announced branch change, including requests that disable expiry.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed
