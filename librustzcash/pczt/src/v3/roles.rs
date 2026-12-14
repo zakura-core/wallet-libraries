@@ -121,6 +121,22 @@ impl Pczt {
         Ok(fields)
     }
 
+    #[cfg(feature = "v3")]
+    pub(super) fn check_saved_effects(&self, signed: &Transaction) -> Result<(), Error> {
+        use zcash_primitives::transaction::txid::{TxIdDigester, to_txid};
+
+        let effects = self.effects()?;
+        let expected = to_txid(
+            super::TxVersion::V7,
+            BranchId::Nu8,
+            &effects.digest(TxIdDigester),
+        );
+        if signed.txid() != expected {
+            return Err(Error::EffectsMismatch);
+        }
+        Ok(())
+    }
+
     fn effects(&self) -> Result<TransactionData<Effects>, Error> {
         let req = AnchorRequirement::for_pre_authorization(V7_TX_VERSION);
         TransactionData::from_parts_v7_with_pq(

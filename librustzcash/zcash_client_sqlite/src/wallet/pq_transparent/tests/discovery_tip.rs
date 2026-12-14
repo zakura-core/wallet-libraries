@@ -35,7 +35,7 @@ fn block(height: u32, hash: u8) -> BlockId {
 }
 
 /// What the index server has answered so far.
-struct Index {
+pub(in crate::wallet::pq_transparent) struct Index {
     /// The tip `GetLatestBlock` reports and the best chain `GetBlock` serves.
     tip: BlockId,
     /// Changes the chain during the history read with this index.
@@ -258,12 +258,23 @@ async fn wallet_and_index(
     db.provision_pq_transparent_keys(account, &mut signer, window.clone())
         .unwrap();
 
+    let (index, client) = start_index(block(TIP, 7), change).await;
+    (file, db, account, window, index, client)
+}
+
+pub(in crate::wallet::pq_transparent) async fn start_index(
+    tip: BlockId,
+    change: fn(usize) -> Option<BlockId>,
+) -> (
+    Arc<Mutex<Index>>,
+    CompactTxStreamerClient<tonic::transport::Channel>,
+) {
     let index = Arc::new(Mutex::new(Index {
-        tip: block(TIP, 7),
+        tip: tip.clone(),
         change,
         stall_from: usize::MAX,
         pq_support: true,
-        chain: BTreeMap::from([(u64::from(TIP), 7)]),
+        chain: BTreeMap::from([(tip.height, tip.hash[0])]),
         info_calls: 0,
         tip_calls: 0,
         range_starts: vec![],
@@ -280,7 +291,7 @@ async fn wallet_and_index(
         .await
         .unwrap();
 
-    (file, db, account, window, index, client)
+    (index, client)
 }
 
 #[tokio::test]

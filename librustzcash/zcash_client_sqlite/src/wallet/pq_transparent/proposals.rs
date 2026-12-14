@@ -382,7 +382,7 @@ pub(super) fn check_reservation_expiry<P: Parameters>(
 /// transparent coins and Ironwood notes, verifies only Ironwood proofs, and verifies only
 /// P2PKH legacy scripts. A reply is combined with the saved request, so this also bounds
 /// what a signer can return.
-fn check_wallet_shape(request: &Pczt) -> Result<(), SqliteClientError> {
+pub(in crate::wallet) fn check_wallet_shape(request: &Pczt) -> Result<(), SqliteClientError> {
     let p2pkh_only = request.transparent().inputs().iter().all(|input| {
         input.redeem_script().is_none()
             && matches!(
