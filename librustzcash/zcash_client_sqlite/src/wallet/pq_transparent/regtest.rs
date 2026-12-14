@@ -159,7 +159,7 @@ async fn restore_from_seed<C: BorrowMut<Connection>, CL, R>(
     };
     loop {
         match wallet
-            .sync_pq_transparent_account(
+            .recover_legacy_pq_transparent_account(
                 client,
                 account,
                 crate::wallet::pq_transparent::one_confirmation(),
@@ -970,7 +970,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     wait_for_index(&mut client, finalized).await;
     restored.update_chain_tip(finalized.into()).unwrap();
     let PqTransparentSync::Provision(range) = restored
-        .sync_pq_transparent_account(
+        .recover_legacy_pq_transparent_account(
             &mut client,
             account,
             crate::wallet::pq_transparent::one_confirmation(),
@@ -997,10 +997,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         WalletDb::for_path(restored_file.path(), network(), test_clock(), test_rng())
             .unwrap()
             .with_transparent_ledger_mode(TransparentLedgerMode::Public);
-    assert_eq!(
-        restored.pq_transparent_refill_range(account).unwrap(),
-        Some(range.clone())
-    );
+    assert_eq!(restored.pq_transparent_refill_range(account).unwrap(), None);
     let saved: u32 = restored
         .conn
         .query_row(
@@ -1128,7 +1125,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         PqTransparentBalanceStatus::SyncRequired
     ));
     let PqTransparentSync::Provision(extra) = late_wallet
-        .sync_pq_transparent_account(
+        .recover_legacy_pq_transparent_account(
             &mut client,
             late_account,
             crate::wallet::pq_transparent::one_confirmation(),

@@ -5,7 +5,7 @@ use std::borrow::BorrowMut;
 use rusqlite::{Connection, OptionalExtension, params};
 use zakura_pq_keys::{
     PQ_KEY_WINDOW, PqKeyIndex, PqKeyPolicy, PqProvisioningSigner, PqPublicKeyRecord,
-    external_discovery_end,
+    external_discovery_end, legacy_external_discovery_end,
 };
 use zcash_client_backend::pq_transparent::{PqTransparentReceiver, check_activation};
 use zcash_protocol::consensus::{BlockHeight, NetworkType, Parameters};
@@ -218,6 +218,7 @@ fn validate_account(
 struct WatchedKeys {
     stored_end: PqKeyIndex,
     watch_end: PqKeyIndex,
+    legacy_end: PqKeyIndex,
 }
 
 impl WatchedKeys {
@@ -245,8 +246,11 @@ fn watched_keys(
         settled.push(row.get::<_, bool>(1)?);
     }
     let stored_end = PqKeyIndex::try_from(settled.len() as u32).map_err(invalid)?;
-    let watch_end = external_discovery_end(settled);
-    if stored_end > watch_end {
+    // Continue scanning every key saved by an older wallet. Only explicit recovery
+    // needs to look beyond those keys after a payment settles.
+    let watch_end = stored_end.max(external_discovery_end([]));
+    let legacy_end = legacy_external_discovery_end(settled);
+    if stored_end > legacy_end {
         return Err(invalid(
             "stored PQ transparent keys exceed the recovery window",
         ));
@@ -254,6 +258,7 @@ fn watched_keys(
     Ok(WatchedKeys {
         stored_end,
         watch_end,
+        legacy_end,
     })
 }
 
@@ -360,7 +365,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         })
     }
 
-    /// Returns the unprovisioned part of this account's recoverable key window.
+    /// Returns the missing part of the fixed external window for ordinary sync.
     /// A signer can derive the requested range without holding a database lock.
     pub fn pq_transparent_refill_range(
         &self,
@@ -382,6 +387,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     }
 
     /// Obtains a batch from the selected signer session without holding a database lock.
+    /// Higher indices are accepted for earlier-draft recovery up to its sliding window end.
     /// A wrong seed, an unexpected range or origin, or a changed key rolls back the batch.
     pub fn provision_pq_transparent_keys<S: PqProvisioningSigner>(
         &mut self,
@@ -428,7 +434,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             };
             initialize_pq_account(conn, crate::AccountRef(id), first.network, true)?;
             let watched = watched_keys(conn, id, db.params.network_type())?;
-            if range.start > watched.stored_end || range.end > watched.watch_end {
+            if range.start > watched.stored_end || range.end > watched.legacy_end {
                 return Err(PqTransparentWalletError::InvalidProvisioningRange.into());
             }
             for (key, index) in keys.iter().zip(range.start.index()..range.end.index()) {
@@ -1407,7 +1413,10 @@ mod tests {
         coverage::Scan::begin(&db.conn, &network, id, &tip).unwrap();
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
             WHERE account_id=?2 AND key_index<9", params![tip.hash, id]).unwrap();
-        assert!(discovery::finish_discovery(&db.conn, &network, id, 1).is_err());
+        assert!(
+            discovery::finish_discovery(&db.conn, &network, id, 1, discovery::DiscoveryMode::Fixed)
+                .is_err()
+        );
         drop(db);
         let mut db = open();
         assert_eq!(
@@ -1418,7 +1427,7 @@ mod tests {
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
             WHERE account_id=?2 AND key_index=9", params![tip.hash, id]).unwrap();
         assert!(
-            matches!(discovery::finish_discovery(&db.conn, &network, id, 1).unwrap(),
+            matches!(discovery::finish_discovery(&db.conn, &network, id, 1, discovery::DiscoveryMode::Fixed).unwrap(),
             PqTransparentSync::Complete(balance) if balance.total().into_u64() == 75)
         );
         drop(db);

@@ -124,7 +124,7 @@ address; that work is planned in Vizor.
    addresses it watches, stores what it finds wherever PQ coins live at that point (the
    PQ transparent coin tables today, the ordinary transparent tables after the move the
    [architecture](pq-transparent-wallet.md#storage-what-is-pq-specific-and-what-is-shared)
-   plans), and moves the window by the key pool's rule: only settled payments move it.
+   plans), and keeps watching index 0 and all saved receivers after settlement.
 6. **Prove it on Regtest.** Run the publisher and a PIR server locally against the node
    from the test script. Fund, spend and restore an account with private mode on, and
    check that lightwalletd never sees a PQ address.

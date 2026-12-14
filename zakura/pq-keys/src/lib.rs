@@ -6,7 +6,7 @@
 //!   wallet seed, as ZIP 333 specifies.
 //! - [`PqSigner`] is the interface software and hardware signers implement, shaped like the
 //!   FIPS 205 `keygen`/`sign` functions. [`SeedPqSigner`] is the software signer.
-//! - [`external_discovery_end`] computes the ZIP 333 watch range from settled payments.
+//! - [`external_discovery_end`] keeps the ZIP 333 external window fixed at index zero.
 //! - [`derive_threshold_key_material`], [`PqThresholdSigner`], [`PqKeyBatch`] and
 //!   [`PqThresholdPolicy`] give a cosigner of a post-quantum threshold wallet its keys, its key
 //!   batch and the rules for accepting a policy, as ZIP 48 Revision 1 specifies.
@@ -32,7 +32,7 @@ pub use derivation::{
     CONTEXT_STRING, DerivationError, PQ_KEY_MATERIAL_BYTES, PqKeyMaterial, THRESHOLD_ZIP_NUMBER,
     ZIP_NUMBER, derive_pq_key_material, derive_threshold_key_material,
 };
-pub use discovery::external_discovery_end;
+pub use discovery::{external_discovery_end, legacy_external_discovery_end};
 pub use policy::{
     InvalidPqKeyIndex, PQ_KEY_WINDOW, PQ_PUBLIC_KEY_BYTES, PQ_SIGNATURE_BYTES, PqKeyIndex,
     PqKeyOrigin, PqKeyPolicy, PqKeyScope, PqProfile, PqPublicKeyRecord, PqScheme,
@@ -100,7 +100,7 @@ mod tests {
         let mut restored_keys = vec![];
         for settled in 0..=2 {
             let start = PqKeyIndex::new(settled).unwrap();
-            let end = external_discovery_end((0..settled).map(|_| true));
+            let end = legacy_external_discovery_end((0..settled).map(|_| true));
             restored_keys.extend(signer.keygen_public(account, policy, start..end).unwrap());
         }
         assert_eq!(restored_keys, original_keys);

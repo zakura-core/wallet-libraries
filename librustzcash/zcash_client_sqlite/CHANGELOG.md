@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+
+- Report settled PQ transparent balances without requiring a new signer key.
+  Continue scanning all saved keys. For seeds that may have used higher indices,
+  use `recover_legacy_pq_transparent_account` until recovery completes.
+
 ## [0.2.0-rc.2] - 2026-12-14
 
 ### Breaking

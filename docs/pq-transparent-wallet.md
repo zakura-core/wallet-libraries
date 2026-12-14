@@ -29,11 +29,11 @@ so the address is a function of the key alone. Bonsai public keys cannot be comp
 from any public data, unlike extended public keys for ECDSA, so the signer (the software
 seed signer or a hardware device) hands the wallet a batch of public keys before the
 wallet can show or watch those addresses. The wallet issues one address per account, the
-receiver of key 0, and shows that receiver again on later requests. zcash/zips#1521
-recommends issuing only key 0 at first. The wallet watches through the first external key without a settled
-payment (W = 1), and a restored wallet watches the same window. So a restore
-from the seed finds every payment, including a payment that another copy of the wallet
-received at a later key. Change goes back to the address of a key the payment spends
+receiver of key 0, and shows that receiver again on later requests.
+[ZIP 333's proposed clarification](https://github.com/zcash/zips/pull/1577) fixes the
+external window at `[0, 1)`. Settlement never requires another signer interaction for
+ordinary sync. The wallet also checks every previously stored receiver.
+Change goes back to the address of a key the payment spends
 from. A payment of legacy coins alone has no PQ change. The derivation path has a hardened scope
 level between the account and the key index. Only scope 0, the external scope, is
 enabled, and every key is derived there. The level is in the path so that a later scope,
@@ -46,8 +46,7 @@ signs without the wallet holding any secret.
 A watch-only wallet can derive a payable address from every entry in the viewing key.
 For a fresh account, call
 `zcash_client_backend::pq_transparent::export_pq_transparent_uivk(&mut signer, account, 1)`
-to encode external index 0. If a payment went to index 1 while index 0 was still
-unsettled, a wallet restoring from the seed would stop at index 0 and miss the payment.
+to encode external index 0. Do not export a higher index under the initial restrictions.
 
 The helper builds a Revision 2 unified incoming viewing key from signer-provided public
 keys. With a hardware signer, keep the device paired to the same authenticated seed
@@ -91,7 +90,7 @@ flowchart LR
   S1 -- "public keys, in batches" --> T1
   P -- "next index" --> T1
   D -- "payments to watched addresses" --> T2
-  T2 -- "settled payments move the window" --> P
+  T2 -- "settlement extends earlier-draft recovery only" --> P
   T2 -- "chosen coins" --> B
   B -- "signing request with key origins" --> S2
   S2 -- "signatures" --> B
@@ -122,8 +121,7 @@ What each table holds today:
 - **Keys** (`pq_transparent_keys`): one row per account, scope and index. Each row stores
   the signer-provided public key, its commitment, whether it has been issued, whether
   a payment to it has settled, and the blocks scanned. Only external scope is enabled.
-  The wallet always offers index 0. It watches through the first unsettled index,
-  including that index, and asks the signer for any missing public key.
+  The wallet always offers index 0. Higher stored indices remain monitored.
 - **Transactions** (`pq_transparent_transactions`): one row per transaction ID, holding
   the raw transaction and the height it was mined at. Only transactions that pay or spend
   one of the wallet's coins are kept. A payment with no change back to the wallet is kept
@@ -249,8 +247,8 @@ built on the old path is deployed. One published release (zakura-client-sqlite
 
 ## Key lifecycle
 
-1. **Provision.** The wallet asks the signer for public keys of the next indices it may
-   need (`replenish_request`). The signer derives each key from the seed (zcash/zips#1521) and
+1. **Provision.** The wallet requests external key 0 from the signer.
+   The signer derives the key from the seed (zcash/zips#1521) and
    returns only the 40-byte public key. The wallet stores the key and its commitment,
    the BLAKE2b-256 hash of the single-key script `0x28 ‖ pk ‖ 0xba` with personalization
    `ZcashIP273Script` (zcash/zips#1518, "Single-key body"). This is the expensive step: about 512 Bonsai leaves per regular key, and about
@@ -265,9 +263,8 @@ built on the old path is deployed. One published release (zakura-client-sqlite
    A rewind that invalidates coverage or lowers the account birthday requires discovery again.
    If key 0 is not provisioned yet, provision it and retry (`RefillRequired`).
 3. **Receive.** Discovery finds a payment to a watched address and records it.
-4. **Settle.** A payment is settled at 100 confirmations, including its block. The watched window
-   then moves past it. Only settled payments move the window. Issuance does not move:
-   it stays at key 0.
+4. **Settle.** A payment settles at 100 confirmations, including its block.
+   Ordinary sync still needs only the public keys already stored once index 0 is present.
 5. **Spend.** The wallet selects coins, reserves them, builds the signing request and
    sends it to the signer. Change goes back to the address of the spent key with the
    lowest key index, so spending PQ coins issues no key.
@@ -279,12 +276,12 @@ built on the old path is deployed. One published release (zakura-client-sqlite
    That origin is in scope 0, and zcash/zips#1521 lets a signer present an output as
    change only when its origin is in scope 1, so the signer shows this output as a
    payment to the user's own address rather than as change.
-6. **Restore.** A wallet restored from the seed provisions the first W keys, watches them,
-   and moves its window as it finds settled payments, provisioning more as it goes.
-   Change is found the same way, since it pays a key the wallet already watches. The
-   restored wallet
-   watches the same keys as the original
-   (`restore_finds_payment_beyond_first_issued_index` in `zakura/pq-keys/src/lib.rs`).
+6. **Restore.** For accounts known to have used only index 0, use
+   `sync_pq_transparent_account`. A seed alone cannot establish this. If an older
+   wallet may have issued higher indices, call `recover_legacy_pq_transparent_account`.
+   Provision the range returned by `Provision` and repeat that recovery call until
+   it returns `Complete`, including after an interruption. Ordinary sync alone
+   cannot confirm that all earlier receivers have been found.
 
 ## Rules the wallet keeps
 
@@ -293,13 +290,11 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 1. **One key, one script, one address.** A wallet-derived address always commits to the
    single-key script of its key (zcash/zips#1518 makes this a MUST). The wallet never commits to
    a script it does not store separately.
-2. **The window is the restore guarantee.** Starting at external index 0, recovery
-   watches every key through the first one without a settled payment. A settlement
-   beyond that gap cannot extend the range. Issuance always selects key 0.
-3. **Only settled payments move the window.** A payment that is later reorganized away
-   must not have moved the window, or a restore from the new chain would stop short of
-   addresses the wallet already showed.
-4. **The policy fixes W at 1**, as zcash/zips#1521 requires for the external scope. New accounts and seed restores both start with index 0. When reopening an account, read settlement flags in index order. Stop advancing at the first unsettled key. Save issuance before showing a receiver.
+2. **The external window stays at `[0, 1)`.** Issuance and settlement never advance it.
+3. **Keep watching all stored keys.** Every saved key must have coverage at the
+   same tip before the wallet reports a complete balance.
+4. **Earlier-draft recovery uses W = 1.** Starting at index 0, watch through the
+   first unsettled key. A settlement beyond a gap cannot extend the range.
 5. **W does not change any key.** The window is outside the derivation path. The scope level is inside it, fixed at 0.
 6. **NU8 activation controls availability on each network.** At the proposed mining height, the wallet checks the configured network's NU8 schedule before issuing a receiver, constructing a signing request, or sending a payment. The network also binds key derivation (through its coin type only, so Testnet and Regtest share keys and Mainnet keys are separate) and address encoding. PQ spends on every network sign the transaction digest with the fixed `ZcashT` context. ZIP 333 fixes the context string and ZIP number. Changing either would change every key.
 7. **Funds never drop to ECDSA.** Change from a payment that spends PQ coins goes back to
@@ -334,9 +329,9 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 
 | # | Decision | Why | In the code today |
 | --- | --- | --- | --- |
-| 1 | **A receipt settles at 100 confirmations.** | ZIP 333 counts both the receipt block and the last scanned block. | Discovery advances the watched window. Signed input locks separately cover the full 1,000-block rewind window. |
+| 1 | **A receipt settles at 100 confirmations.** | ZIP 333 counts both the receipt block and the last scanned block. | Settlement extends discovery only during earlier-draft recovery. |
 | 2 | **Change goes back to a key the payment spends from.** No change keys and no change range. The derivation path has a scope level, and only scope 0 (external) is enabled. | Each Bonsai key costs about 10 s of key setup on a Ledger Nano S Plus, at first use and again on restore, and every fresh change key would use a slot of the small window of unsettled keys. Paying change back to a spent key needs no new key, no window slot and no reservation. A signer can check it because it commits to a key the signer is already signing with, and a restored or watch-only wallet finds it at a receiver it already watches. The cost is privacy: the change output is visibly the sender's. A payment that spends no PQ coin has no PQ change (rule 7). The scope level is in the path now so that a change scope can be added later without changing any key. Proposed for the initial launch on zcash/zips#1521. | Done: every key is derived at scope 0 and the signing request names the scope. `spent_key_change` in `payment.rs` picks the spent key with the lowest key index, and the change output carries that key's origin. Selection uses the spent key directly, and storing the signed payment issues nothing. |
-| 3 | **This key policy uses a window of 1 and issues only key 0.** | zcash/zips#1521 sets W = 1 for the external scope and recommends issuing only key 0 at first. Launch supports one external wallet per seed, so the wallet never needs a second address, and a restore still finds a payment that another copy received at a later key. | `external_discovery_end` stops at the first unsettled key. Issuance reads external key 0 directly. |
+| 3 | **Ordinary sync watches index 0 and all saved keys.** | A settled receipt must remain visible without asking a signer for key 1. | Only earlier-draft recovery uses `legacy_external_discovery_end`. |
 | 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |
 | 5 | **Pair PQ with Ironwood only when the matching Orchard receiver is available**. Otherwise issue PQ only. | With a paired address, a sender without PQ support can pay a shielded output. Ironwood has no receiver of its own: it uses the Orchard-protocol receiver (typecode `0x03`), and since NU6.3 a sender pays that receiver into Ironwood, because Orchard takes no deposits. zcash/zips#1518 and Common allow exactly this pair beside the PQ receiver. | Use `issue_pq_transparent_address` for the paired address and `issue_pq_transparent_receiver` for PQ-only issuance. Both issue key 0 after NU8 activates. |
 

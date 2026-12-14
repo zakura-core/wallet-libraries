@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Keep the external discovery window fixed at index 0. Use
+  `legacy_external_discovery_end` for recovery under the earlier ZIP 333 draft.
+
 ## [0.2.0-rc.2] - 2026-12-14
 
 ### Changed
