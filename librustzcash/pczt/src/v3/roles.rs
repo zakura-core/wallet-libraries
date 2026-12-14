@@ -44,6 +44,7 @@ use super::{
     ShieldedReview, checked_values, orchard_wire,
 };
 
+use super::sapling_spends::check_sapling_paths;
 use crate::common::AnchorRequirement;
 
 /// The effects of a v7 transaction: what every signature commits to, without proofs,
@@ -379,13 +380,17 @@ impl Pczt {
         anchor_requirement: AnchorRequirement,
         act: impl FnOnce(&mut sapling::pczt::Bundle) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let wire_anchor = self.sapling.as_ref().and_then(|b| b.anchor);
+        let original = self.sapling.as_ref().ok_or(Error::InvalidSapling)?;
         let mut bundle = self
             .sapling_parsed(anchor_requirement)?
             .ok_or(Error::InvalidSapling)?;
         let result = act(&mut bundle)?;
         let mut updated = sapling_wire::Bundle::serialize_from(bundle);
-        updated.anchor = wire_anchor;
+        updated.anchor = original.anchor;
+        // The Sapling backend carries only witnesses. These roles never reorder spends.
+        for (spend, prior) in updated.spends.iter_mut().zip(&original.spends) {
+            spend.position = prior.position;
+        }
         self.sapling = Some(updated);
         Ok(result)
     }
@@ -430,12 +435,18 @@ impl Pczt {
 
     /// Sets or replaces the Sapling bundle anchor (ZIP 374 Updater).
     ///
-    /// Validates the anchor encoding before mutating the bundle. If the anchor changes,
+    /// Validates the encoding and any disclosed witnesses before mutating the bundle.
+    /// Defer old paths before re-anchoring. If the anchor changes,
     /// any existing Sapling spend proofs are cleared because spend proofs commit to the
     /// anchor (output proofs do not).
     pub fn set_sapling_anchor(&mut self, anchor: [u8; 32]) -> Result<(), Error> {
         if Option::<sapling::Anchor>::from(sapling::Anchor::from_bytes(anchor)).is_none() {
             return Err(Error::InvalidSapling);
+        }
+        if let Some(bundle) =
+            self.sapling_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?
+        {
+            check_sapling_paths(&bundle, anchor)?;
         }
         let bundle = self.sapling.as_mut().ok_or(Error::InvalidSapling)?;
         if bundle.anchor != Some(anchor) {
@@ -614,7 +625,8 @@ impl Pczt {
 
     /// Proves the Sapling bundle with the supplied spend and output provers.
     /// Does nothing without a Sapling bundle. Fails with [`Error::MissingAnchor`] if the
-    /// Sapling anchor has not been set yet.
+    /// Sapling anchor has not been set yet. Rejects inconsistent witnesses
+    /// before calling the prover, even if the path and anchor arrived separately.
     #[cfg(all(feature = "v3", feature = "prover"))]
     pub fn prove_sapling<SP, OP>(
         &mut self,
@@ -633,6 +645,7 @@ impl Pczt {
             return Ok(());
         }
         self.update_sapling(AnchorRequirement::Required, |bundle| {
+            check_sapling_paths(bundle, bundle.anchor().to_bytes())?;
             bundle
                 .create_proofs(spend_prover, output_prover, UnwrapErr(SysRng))
                 .map_err(|_| Error::InvalidSapling)
