@@ -1877,7 +1877,8 @@ pub(crate) fn requeue<P: Parameters>(
 }
 
 /// The key row and attempts of the lookup `work` names, if `work` is still its current step
-/// under the account's current token.
+/// under the account's current token. A target raised since then keeps it current, as it
+/// does for [`record_lookup`].
 fn current_lookup<P: Parameters>(
     conn: &Connection,
     params: &P,
@@ -1897,7 +1898,7 @@ fn current_lookup<P: Parameters>(
         .query_row(
             &format!(
                 "SELECT l.attempts, {PROGRESS} FROM ironwood_one_time_lookups l
-                 WHERE l.one_time_key_id = ?1 AND l.target_height = ?2 AND l.reasons & 3 != 0
+                 WHERE l.one_time_key_id = ?1 AND l.target_height >= ?2 AND l.reasons & 3 != 0
                    AND l.read_complete = 0"
             ),
             params![id, u32::from(work.through)],

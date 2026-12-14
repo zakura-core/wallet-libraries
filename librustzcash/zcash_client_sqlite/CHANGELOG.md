@@ -25,6 +25,9 @@ and this library adheres to Rust's notion of
   `check_one_time_history` re-arms it. A refused payment's retry backs off like a
   failed answer instead of waiting a flat minute. A migration adds
   `ironwood_one_time_lookups.content_failures`.
+- `defer_one_time_lookup` and `requeue_one_time_lookup` act on work captured before
+  its lookup's target was raised, whose answer `record_one_time_lookup` accepts,
+  instead of dropping its failure.
 
 ## [0.2.0-rc.3] - 2026-12-14
 

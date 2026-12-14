@@ -798,6 +798,42 @@ fn a_new_filter_target_survives_a_held_older_complete_answer() {
     );
 }
 
+/// A failed answer to work captured before its target was raised counts against the
+/// lookup, as that work's answer would still be recorded.
+#[test]
+fn a_failed_answer_to_work_from_before_a_new_target_counts() {
+    let mut st = scanned_wallet();
+    let account = st.test_account().unwrap().id();
+    let publication = publication_at(&st, tip(&st).height);
+    assert!(
+        st.wallet_mut()
+            .db_mut()
+            .begin_one_time_recovery(account, publication, true)
+            .unwrap()
+    );
+    let captured = status(st.wallet().db(), account).lookups[0].clone();
+    st.generate_and_scan_empty_blocks(1);
+    let block = tip(&st);
+    assert!(record_span(
+        st.wallet_mut().db_mut(),
+        account,
+        captured.token,
+        &[block],
+        &[captured.work.key]
+    ));
+    st.wallet_mut()
+        .db_mut()
+        .defer_one_time_lookup(account, &captured, clock_now())
+        .unwrap();
+    let id = key_ref(&st.wallet().db().conn, account, captured.work.key).unwrap();
+    let failures: u32 = value(
+        st.wallet().conn(),
+        "SELECT content_failures FROM ironwood_one_time_lookups WHERE one_time_key_id = ?1",
+        [id],
+    );
+    assert_eq!(failures, 1);
+}
+
 /// Lowering the birthday retains explicit recheck intent across a restart.
 #[test]
 fn birthday_recheck_survives_restart() {
