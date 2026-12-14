@@ -44,6 +44,7 @@ use super::{
     ShieldedReview, checked_values, orchard_wire,
 };
 
+use super::sapling_spends::check_sapling_paths;
 use crate::common::AnchorRequirement;
 
 /// The effects of a v7 transaction: what every signature commits to, without proofs,
@@ -442,7 +443,11 @@ impl Pczt {
         if Option::<sapling::Anchor>::from(sapling::Anchor::from_bytes(anchor)).is_none() {
             return Err(Error::InvalidSapling);
         }
-        self.check_sapling_paths(anchor)?;
+        if let Some(bundle) =
+            self.sapling_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?
+        {
+            check_sapling_paths(&bundle, anchor)?;
+        }
         let bundle = self.sapling.as_mut().ok_or(Error::InvalidSapling)?;
         if bundle.anchor != Some(anchor) {
             bundle.anchor = Some(anchor);
@@ -620,7 +625,8 @@ impl Pczt {
 
     /// Proves the Sapling bundle with the supplied spend and output provers.
     /// Does nothing without a Sapling bundle. Fails with [`Error::MissingAnchor`] if the
-    /// Sapling anchor has not been set yet.
+    /// Sapling anchor has not been set yet. Rejects inconsistent witnesses
+    /// before calling the prover, even if the path and anchor arrived separately.
     #[cfg(all(feature = "v3", feature = "prover"))]
     pub fn prove_sapling<SP, OP>(
         &mut self,
@@ -639,6 +645,7 @@ impl Pczt {
             return Ok(());
         }
         self.update_sapling(AnchorRequirement::Required, |bundle| {
+            check_sapling_paths(bundle, bundle.anchor().to_bytes())?;
             bundle
                 .create_proofs(spend_prover, output_prover, UnwrapErr(SysRng))
                 .map_err(|_| Error::InvalidSapling)

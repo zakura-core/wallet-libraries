@@ -17,7 +17,9 @@ and this library adheres to Rust's notion of
 
 - A v3 signer can check a Sapling nullifier before the witness is available.
   Constructors can supply independent positions, and updaters can restore
-  witnesses after signing. Conflicting positions are rejected.
+  witnesses after signing. Conflicting positions are rejected. Before proving,
+  the wallet checks that each nonzero Sapling spend's path leads to the anchor,
+  including when the path and anchor came from separate copies.
 
 ## [0.2.0-rc.1] - 2026-12-14
 

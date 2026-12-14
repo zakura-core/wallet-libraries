@@ -1371,6 +1371,50 @@ fn sapling_position_survives_signing_before_the_witness_arrives() {
 }
 
 #[test]
+fn sapling_prover_rejects_paths_from_a_different_anchor() {
+    let (parts, paths) = sapling_parts();
+    let height = 40_000.into();
+    let mut request = Pczt::from_parts(parts, height).unwrap();
+    let key = sapling::zip32::ExtendedSpendingKey::master(&[1; 32]);
+    let pgk = key.expsk.proof_generation_key();
+    let bundle = request.sapling.as_mut().unwrap();
+    bundle.anchor = None;
+    for spend in &mut bundle.spends {
+        spend.proof_generation_key = Some((pgk.ak.to_bytes(), pgk.nsk.to_bytes()));
+    }
+    for index in 0..paths.len() {
+        request.defer_sapling_witness(index).unwrap();
+    }
+
+    // Each updater sees only half of the information needed to check membership.
+    let mut anchored = Pczt::parse(&request.serialize(), &network(), height).unwrap();
+    anchored
+        .set_sapling_anchor(sapling::Anchor::empty_tree().to_bytes())
+        .unwrap();
+    for index in 0..paths.len() {
+        let position = request.sapling.as_ref().unwrap().spends[index]
+            .position
+            .unwrap();
+        request
+            .set_sapling_spend_witness(index, &paths[position as usize])
+            .unwrap();
+    }
+    let combined = anchored.combine(request).unwrap();
+    let bytes = combined.serialize();
+    let parsed = Pczt::parse(&bytes, &network(), height).unwrap();
+    for mut candidate in [combined, parsed] {
+        assert!(matches!(
+            candidate.prove_sapling(
+                &sapling::prover::mock::MockSpendProver,
+                &sapling::prover::mock::MockOutputProver,
+            ),
+            Err(Error::InvalidSapling)
+        ));
+        assert_eq!(candidate.serialize(), bytes);
+    }
+}
+
+#[test]
 fn sapling_rejects_missing_or_conflicting_positions() {
     let mut request = Pczt::from_parts(sapling_parts().0, 40_000.into()).unwrap();
     let original = request.serialize();

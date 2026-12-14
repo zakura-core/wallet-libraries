@@ -54,19 +54,6 @@ impl Pczt {
         Ok(())
     }
 
-    pub(super) fn check_sapling_paths(&self, anchor: [u8; 32]) -> Result<(), Error> {
-        if let Some(bundle) =
-            self.sapling_parsed(AnchorRequirement::for_pre_authorization(V7_TX_VERSION))?
-        {
-            for spend in bundle.spends() {
-                if let Some(path) = spend.witness() {
-                    check_path(spend, path, anchor)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Supplies a path for the same note position. If the anchor is already set,
     /// check membership before changing the PCZT. Dummy spends do not require membership.
     pub fn set_sapling_spend_witness(
@@ -93,6 +80,18 @@ impl Pczt {
         ));
         Ok(())
     }
+}
+
+pub(super) fn check_sapling_paths(
+    bundle: &sapling::pczt::Bundle,
+    anchor: [u8; 32],
+) -> Result<(), Error> {
+    for spend in bundle.spends() {
+        if let Some(path) = spend.witness() {
+            check_path(spend, path, anchor)?;
+        }
+    }
+    Ok(())
 }
 
 fn check_path(
