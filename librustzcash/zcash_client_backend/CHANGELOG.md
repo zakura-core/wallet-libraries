@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.2] - 2026-12-14
+
+### Changed
+
+- Use Common 7.0.0 and PCZT 0.2.0-rc.2 for wallet transaction construction.
+
 ## [0.2.0-rc.1] - 2026-12-14
 
 - Ironwood size estimates include the v7 sighash information for each spend.

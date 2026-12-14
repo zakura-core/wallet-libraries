@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.2] - 2026-12-14
+
+### Changed
+
+- Use Common 7.0.0 and the 0.2.0-rc.2 wallet backend, SQLite and PCZT crates.
+
 ## [0.2.0-rc.1] - 2026-12-14
 
 ### Changed

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.2] - 2026-12-14
+
+### Changed
+
+- Use Common 7.0.0 and the matching one-time viewing key library.
+
 ## [0.2.0-rc.1] - 2026-12-14
 
 ### Changed
