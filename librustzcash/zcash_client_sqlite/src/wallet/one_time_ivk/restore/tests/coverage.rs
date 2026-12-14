@@ -717,6 +717,41 @@ fn requeuing_a_backed_off_lookup_keeps_its_backoff() {
     assert!(state.lookups.is_empty() && state.waits_for_retry);
 }
 
+/// The third failed answer holds a lookup, however long the wallet waits, until a history
+/// check re-arms it.
+#[test]
+fn three_failed_answers_hold_a_lookup_until_a_history_check() {
+    let (mut st, account, end) = four_waiting_and_a_fifth();
+    let work = status_at(&st, account, end).lookups[0].clone();
+    for _ in 0..3 {
+        st.wallet_mut()
+            .db_mut()
+            .defer_one_time_lookup(account, &work, clock_now())
+            .unwrap();
+    }
+    let held = st
+        .wallet()
+        .db()
+        .one_time_recovery(account, i64::MAX, Some(end))
+        .unwrap();
+    assert!(held.lookups.is_empty());
+    assert!(held.waits_for_history_check && !held.waits_for_retry);
+    let publication = publication_at(&st, end);
+    assert!(
+        st.wallet_mut()
+            .db_mut()
+            .check_one_time_history(account, publication, None)
+            .unwrap()
+    );
+    let failures: u32 = value(
+        st.wallet().conn(),
+        "SELECT MAX(content_failures) FROM ironwood_one_time_lookups",
+        [],
+    );
+    assert_eq!(failures, 0);
+    assert!(!status_at(&st, account, end).waits_for_history_check);
+}
+
 /// Starting a history check makes a backed-off lookup due again, so a check the user runs
 /// after an outage doesn't wait out the outage's backoff.
 #[test]

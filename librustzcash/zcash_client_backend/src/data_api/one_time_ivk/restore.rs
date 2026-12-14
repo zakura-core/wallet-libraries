@@ -323,6 +323,9 @@ pub struct RecoveryStatus {
     /// A due lookup's target is past the given inventory end, so it waits for a later
     /// publication.
     pub waits_for_publication: bool,
+    /// A pending lookup is held after three content failures, such as failed answers or
+    /// payments admission refused, and waits for a history check to re-arm it.
+    pub waits_for_history_check: bool,
     /// Whether the app should run a round for this account now. It is the only signal an app
     /// needs for that. It holds while recovery is enabled and any of these does:
     ///
@@ -335,8 +338,9 @@ pub struct RecoveryStatus {
     ///   wallet's fully scanned block. That is also the catch-up receive issuance waits for
     ///   before it hands out an address.
     ///
-    /// A lookup waiting out its retry delay (`waits_for_retry`) or for a later publication
-    /// (`waits_for_publication`) doesn't make a round due, and neither does a payment
+    /// A lookup waiting out its retry delay (`waits_for_retry`), for a later publication
+    /// (`waits_for_publication`) or for a history check (`waits_for_history_check`) doesn't
+    /// make a round due, and neither does a payment
     /// awaiting admission, which ordinary sync settles. The marker never passes the fully
     /// scanned block, so a wallet still syncing isn't asked for rounds it can't finish. An
     /// account waiting for a client upgrade is never due.

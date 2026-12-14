@@ -15,6 +15,11 @@ and this library adheres to Rust's notion of
 
 - Software payments selected from lightwallet metadata now expire before the next announced branch change, including requests that disable expiry.
 
+### Added
+
+- `RecoveryStatus::waits_for_history_check`: a pending one-time lookup is held after
+  three content failures and waits for a history check.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed

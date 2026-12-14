@@ -15,6 +15,16 @@ and this library adheres to Rust's notion of
   transit due behind the others, without a backoff, so four lookups that keep
   failing no longer hide a fifth from `one_time_recovery`.
 
+### Changed
+
+- A one-time Receiver lookup is held after its third content failure: a failed
+  answer passed to `defer_one_time_lookup`, or a payment admission refuses for an
+  unusable witness or a rejected claim. A held lookup isn't due, and
+  `RecoveryStatus::waits_for_history_check` reports it, until
+  `check_one_time_history` re-arms it. A refused payment's retry backs off like a
+  failed answer instead of waiting a flat minute. A migration adds
+  `ironwood_one_time_lookups.content_failures`.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed

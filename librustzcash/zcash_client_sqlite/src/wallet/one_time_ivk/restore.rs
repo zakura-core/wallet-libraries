@@ -154,8 +154,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL: Clock, R: Rng> WalletDb<C, P, 
 
     /// Backs off a lookup whose answer failed, from a minute doubling up to twelve hours,
     /// without recording an empty result. Requeue a transport failure instead with
-    /// [`Self::requeue_one_time_lookup`]. [`Self::check_one_time_history`] makes backed-off
-    /// lookups due again.
+    /// [`Self::requeue_one_time_lookup`]. The third content failure, counting payments
+    /// admission refuses, holds the lookup until [`Self::check_one_time_history`] re-arms it,
+    /// as it also makes backed-off lookups due again.
     pub fn defer_one_time_lookup(
         &mut self,
         account: AccountUuid,
