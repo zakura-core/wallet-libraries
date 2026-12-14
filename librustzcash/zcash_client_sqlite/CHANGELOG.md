@@ -7,6 +7,10 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Fixed
+
+- Wallets upgrade signed Vizor internal.1 requests to ZIP 374 v3 and retain change reservations through chain rewinds. Older wallet versions may refuse the upgraded database.
+
 ## [0.2.0-rc.1] - 2026-12-14
 
 - Exact Ironwood payments report a size limit when excess notes can cover the amount and fee.

@@ -15,6 +15,7 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- A migration helper converts experimental v4 requests for already signed payments to ZIP 374 v3.
 - A v3 signer can check a Sapling nullifier before the witness is available.
   Constructors can supply independent positions, and updaters can restore
   witnesses after signing. Conflicting positions are rejected. Before proving,

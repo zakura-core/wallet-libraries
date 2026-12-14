@@ -66,7 +66,8 @@ pub(super) fn held_indices<P: Parameters>(
     target: BlockHeight,
 ) -> Result<BTreeSet<u32>, SqliteClientError> {
     let mut query = conn.prepare_cached(&format!(
-        "SELECT p.envelope, p.expiry_height FROM pq_transparent_proposals AS p
+        "SELECT COALESCE(p.signed_tx, p.envelope), p.signed_tx IS NOT NULL
+         FROM pq_transparent_proposals AS p
          WHERE p.account_id = :account AND length(p.envelope) > 0 AND ({})",
         wallet::transparent_reservations::active_reservation()
     ))?;
@@ -76,17 +77,21 @@ pub(super) fn held_indices<P: Parameters>(
     ])?;
     let mut held = BTreeSet::new();
     while let Some(row) = rows.next()? {
-        let envelope: Vec<u8> = row.get(0)?;
-        let expiry: u32 = row.get(1)?;
-        // A signed payment past its expiry is read at the height it was valid for.
-        let at = if expiry != 0 && expiry < u32::from(target) {
-            BlockHeight::from_u32(expiry)
-        } else {
-            target
-        };
-        // Storing the signed payment reads the same bytes, so a request that cannot be read
-        // here can never be signed in this wallet and holds no key.
-        let Ok(payment) = Pczt::parse(&envelope, params, at) else {
+        // A signed payment can still be mined after a rewind. Use its actual
+        // outputs even if the saved request predates the current PCZT encoding.
+        let bytes: Vec<u8> = row.get(0)?;
+        if row.get::<_, bool>(1)? {
+            let tx = zcash_primitives::transaction::Transaction::read(
+                bytes.as_slice(),
+                zcash_protocol::consensus::BranchId::Nu8,
+            )?;
+            if let Some(pq) = tx.pq_parts() {
+                held.extend(owned_key_indices(conn, account, pq.outputs().iter())?);
+            }
+            continue;
+        }
+        // Only requests the current signer accepts can still become signed.
+        let Ok(payment) = Pczt::parse(&bytes, params, target) else {
             continue;
         };
         held.extend(own_outputs(conn, account, &payment)?);
@@ -640,6 +645,8 @@ mod tests {
         wallet.propose(&recipient, amount());
         assert_eq!(wallet.saved_payments(), 2);
     }
+
+    mod migration;
 
     #[test]
     fn storing_the_same_signed_reply_twice_issues_no_key() {
