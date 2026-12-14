@@ -752,6 +752,27 @@ fn three_failed_answers_hold_a_lookup_until_a_history_check() {
     assert!(!status_at(&st, account, end).waits_for_history_check);
 }
 
+/// Resetting the history, as after switching receiver services, re-arms a lookup the old
+/// service's answers held.
+#[test]
+fn a_history_reset_re_arms_a_held_lookup() {
+    let (mut st, account, end) = four_waiting_and_a_fifth();
+    let work = status_at(&st, account, end).lookups[0].clone();
+    for _ in 0..3 {
+        st.wallet_mut()
+            .db_mut()
+            .defer_one_time_lookup(account, &work, clock_now())
+            .unwrap();
+    }
+    st.wallet_mut()
+        .db_mut()
+        .reset_one_time_history(account)
+        .unwrap();
+    let state = status_at(&st, account, end);
+    assert!(!state.waits_for_history_check);
+    assert!(state.lookups.iter().any(|w| w.work.key == work.work.key));
+}
+
 /// Starting a history check makes a backed-off lookup due again, so a check the user runs
 /// after an outage doesn't wait out the outage's backoff.
 #[test]

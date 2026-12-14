@@ -22,9 +22,9 @@ and this library adheres to Rust's notion of
   refuses for an unusable witness or a rejected claim, counted once however many it
   refuses. A held lookup isn't due, and
   `RecoveryStatus::waits_for_history_check` reports it, until
-  `check_one_time_history` re-arms it. A refused payment's retry backs off like a
-  failed answer instead of waiting a flat minute. A migration adds
-  `ironwood_one_time_lookups.content_failures`.
+  `check_one_time_history` or `reset_one_time_history` re-arms it. A refused
+  payment's retry backs off like a failed answer instead of waiting a flat minute.
+  A migration adds `ironwood_one_time_lookups.content_failures`.
 - `defer_one_time_lookup` and `requeue_one_time_lookup` act on work captured before
   its lookup's target was raised, whose answer `record_one_time_lookup` accepts,
   instead of dropping its failure.

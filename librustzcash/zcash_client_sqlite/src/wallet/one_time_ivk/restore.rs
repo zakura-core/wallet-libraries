@@ -144,7 +144,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL: Clock, R: Rng> WalletDb<C, P, 
     /// admitted. The next round reads each watched address again from its history start, and
     /// open receive reservations are held until then. Call it after switching to another
     /// receiver service, since the old one's answers, such as a payment it left out, need
-    /// not hold for the new one.
+    /// not hold for the new one. Lookups its failures held or backed off are due again.
     pub fn reset_one_time_history(
         &mut self,
         account: AccountUuid,

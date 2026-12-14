@@ -18,7 +18,7 @@ and this library adheres to Rust's notion of
 ### Added
 
 - `RecoveryStatus::waits_for_history_check`: a pending one-time lookup is held after
-  three content failures and waits for a history check.
+  three content failures and waits for a history check or a history reset.
 
 ## [0.2.0-rc.3] - 2026-12-14
 

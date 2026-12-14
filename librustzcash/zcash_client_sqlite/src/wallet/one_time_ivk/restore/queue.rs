@@ -1748,7 +1748,8 @@ pub(crate) fn require_upgrade<P: Parameters>(
 }
 
 /// Voids `account`'s history results as a correction does (see [`correct`]), keeping its
-/// history revision, through the wallet's highest block.
+/// history revision, through the wallet's highest block. Failures under the old service
+/// don't carry over, so held and backed-off lookups are re-armed as a history check does.
 pub(crate) fn reset<P: Parameters>(
     conn: &rusqlite::Transaction<'_>,
     params: &P,
@@ -1761,7 +1762,13 @@ pub(crate) fn reset<P: Parameters>(
     let height: u32 = conn.query_row("SELECT COALESCE(MAX(height), 0) FROM blocks", [], |r| {
         r.get(0)
     })?;
-    correct(conn, params, owner.0, current.history_revision, height)
+    correct(conn, params, owner.0, current.history_revision, height)?;
+    conn.execute(
+        "UPDATE ironwood_one_time_lookups SET attempts = 0, content_failures = 0, next_attempt_at = 0
+        WHERE one_time_key_id IN (SELECT id FROM ironwood_one_time_keys WHERE account_id = ?1)",
+        [owner.0],
+    )?;
+    Ok(())
 }
 
 /// Starts a history check of `account` that reads every watched address again from its
