@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.2] - 2026-12-14
+
 ### Breaking
 
 - ZIP 374 v3 now encodes an optional note position after each Sapling spend's
@@ -21,6 +23,10 @@ and this library adheres to Rust's notion of
   witnesses after signing. Conflicting positions are rejected. Before proving,
   the wallet checks that each nonzero Sapling spend's path leads to the anchor,
   including when the path and anchor came from separate copies.
+
+### Changed
+
+- Use Common 7.0.0 for transaction construction and validation.
 
 ## [0.2.0-rc.1] - 2026-12-14
 

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.2] - 2026-12-14
+
+### Changed
+
+- Update the wallet and PIR dependencies to 0.2.0-rc.2 and use Common 7.0.0.
+
 ## [0.2.0-rc.1] - 2026-12-14
 
 ### Added

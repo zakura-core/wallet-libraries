@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.2] - 2026-12-14
+
+### Changed
+
+- Use the address, protocol and shielded pool types from Common 7.0.0.
+
 ## [0.2.0-rc.1] - 2026-12-14
 
 ### Fixed

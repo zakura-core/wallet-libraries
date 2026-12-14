@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.2] - 2026-12-14
+
+### Changed
+
+- Use the Bonsai 0.4.0 release and Common 7.0.0 for PQ transparent keys.
+
 ## [0.2.0-rc.1] - 2026-12-14
 
 ### Changed
