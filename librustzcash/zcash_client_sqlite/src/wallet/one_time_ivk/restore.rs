@@ -153,9 +153,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL: Clock, R: Rng> WalletDb<C, P, 
     }
 
     /// Backs off a lookup whose answer failed, from a minute doubling up to twelve hours,
-    /// without recording an empty result. A transport failure needs no deferral, since the
-    /// lookup stays due, and [`Self::check_one_time_history`] makes backed-off lookups due
-    /// again.
+    /// without recording an empty result. Requeue a transport failure instead with
+    /// [`Self::requeue_one_time_lookup`]. [`Self::check_one_time_history`] makes backed-off
+    /// lookups due again.
     pub fn defer_one_time_lookup(
         &mut self,
         account: AccountUuid,
@@ -163,6 +163,18 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL: Clock, R: Rng> WalletDb<C, P, 
         now: i64,
     ) -> Result<(), SqliteClientError> {
         self.transactionally(|db| queue::defer(db.conn.0, db.params, account, work, now))
+    }
+
+    /// Keeps a lookup whose request failed in transit, such as a timeout or an HTTP 408, 429
+    /// or 5xx, due behind the lookups that were due before `now`, without backing it off, so
+    /// lookups that keep failing don't hide the others from [`Self::one_time_recovery`].
+    pub fn requeue_one_time_lookup(
+        &mut self,
+        account: AccountUuid,
+        work: &LookupWork,
+        now: i64,
+    ) -> Result<(), SqliteClientError> {
+        self.transactionally(|db| queue::requeue(db.conn.0, db.params, account, work, now))
     }
 
     /// Starts or resumes explicit older-address recovery through a captured publication.

@@ -655,6 +655,37 @@ fn a_backoff_plus_waiting_lookups_reports_a_backoff() {
     assert!(state.waits_for_retry && state.waits_for_publication);
 }
 
+/// Requeuing the four listed lookups after transport failures lists the fifth they hid,
+/// and they stay due without a backoff.
+#[test]
+fn requeued_transport_failures_do_not_hide_a_fifth_lookup() {
+    let (mut st, account, _) = four_waiting_and_a_fifth();
+    for work in status(st.wallet().db(), account).lookups {
+        st.wallet_mut()
+            .db_mut()
+            .requeue_one_time_lookup(account, &work, clock_now())
+            .unwrap();
+    }
+    let state = status(st.wallet().db(), account);
+    let keys: Vec<_> = state.lookups.iter().map(|w| w.work.key).collect();
+    assert_eq!(keys, [key8(), receive(0), receive(1), receive(2)]);
+    assert!(!state.waits_for_retry);
+}
+
+/// Requeuing a backed-off lookup keeps its backoff.
+#[test]
+fn requeuing_a_backed_off_lookup_keeps_its_backoff() {
+    let (mut st, account, end) = four_waiting_and_a_fifth();
+    let work = status_at(&st, account, end).lookups[0].clone();
+    let db = st.wallet_mut().db_mut();
+    db.defer_one_time_lookup(account, &work, clock_now())
+        .unwrap();
+    db.requeue_one_time_lookup(account, &work, clock_now())
+        .unwrap();
+    let state = status_at(&st, account, end);
+    assert!(state.lookups.is_empty() && state.waits_for_retry);
+}
+
 /// Starting a history check makes a backed-off lookup due again, so a check the user runs
 /// after an outage doesn't wait out the outage's backoff.
 #[test]
