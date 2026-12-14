@@ -22,7 +22,7 @@ use zcash_client_backend::{
     },
     proto::service::{BlockId, compact_tx_streamer_client::CompactTxStreamerClient},
 };
-use zcash_protocol::value::Zatoshis;
+use zcash_protocol::{TxId, value::Zatoshis};
 
 /// Work remaining at the observed chain tip.
 #[derive(Debug)]
@@ -552,10 +552,10 @@ const RESUME_LIMIT: u64 = 100;
 /// contradicts what the key already holds is invalid index data. Either way, each of the
 /// key's coins that a transaction in `history` spends is marked spent.
 ///
-/// Each funding transaction is stored once, whichever keys it pays; transactions that only
-/// spend from the key are not stored. Whether a connection enforces foreign keys depends on
-/// how it was opened, so this neither relies on cascades nor breaks a reference: it deletes
-/// coins first and then every transaction no coin refers to any more.
+/// Every transaction that funds one of the key's coins or spends one is stored once, see
+/// [`store_transaction`]. Whether a connection enforces foreign keys depends on how it was
+/// opened, so this neither relies on cascades nor breaks a reference: it deletes coins first
+/// and then every transaction no coin is funded or spent by any more.
 fn store_key_history(
     conn: &Connection,
     id: i64,
@@ -583,41 +583,12 @@ fn store_key_history(
             }
         }
     }
+    // A transaction that funds or spends several of the key's coins is written once.
+    let mut written = BTreeSet::new();
     for (point, coin) in &history.received {
-        let (height, tx) = history
-            .transactions
-            .get(point.txid())
-            .ok_or(PqTransparentWalletError::InvalidIndexData)?;
-        let mut raw = vec![];
-        tx.write(&mut raw).map_err(invalid)?;
-        let stored_height: Option<u32> = conn
-            .query_row(
-                "SELECT mined_height FROM pq_transparent_transactions WHERE txid=?1",
-                [point.hash()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if stored_height.is_some_and(|stored| stored != u32::from(*height)) {
-            // One block can't hold a transaction at two heights, so a key already read at
-            // this tip that found it elsewhere means the index contradicts itself.
-            let read_at_tip: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pq_transparent_receipts r
-                 JOIN pq_transparent_keys k ON k.account_id = r.account_id AND k.scope = r.scope AND k.key_index = r.key_index
-                 WHERE r.txid = ?1 AND k.scanned_height = ?2 AND k.scanned_hash = ?3)",
-                params![point.hash(), history.tip.height, &history.tip.hash],
-                |r| r.get(0),
-            )?;
-            if read_at_tip {
-                return Err(PqTransparentWalletError::InvalidIndexData.into());
-            }
-            forget_other_reads(conn, id, point.hash(), &history.tip)?;
+        if written.insert(point.txid()) {
+            store_transaction(conn, id, history, point.txid())?;
         }
-        // The latest search's view of the transaction replaces an older key's.
-        conn.execute(
-            "INSERT INTO pq_transparent_transactions(txid,mined_height,raw) VALUES (?1,?2,?3)
-             ON CONFLICT(txid) DO UPDATE SET mined_height=excluded.mined_height, raw=excluded.raw",
-            params![point.hash(), u32::from(*height), raw],
-        )?;
         // A full read is the latest word on whether the coin is spent: the loop below marks
         // it again if so. A resumed read can't receive a coin the key already holds, and a
         // coin of another key or account is invalid index data either way.
@@ -651,10 +622,17 @@ fn store_key_history(
         match recorded {
             // Not one of the key's coins.
             None => {}
-            Some(Some(other)) if &other != spender.as_ref() => {
+            // A full read unspent every coin above, and a resumed read starts after every
+            // spend the key has recorded, so a recorded spend is listed twice.
+            Some(Some(_)) => {
                 return Err(PqTransparentWalletError::InvalidIndexData.into());
             }
-            Some(_) => {
+            Some(None) => {
+                // A payment with no change to the wallet funds no coin, so this is the only
+                // record of its height.
+                if written.insert(spender) {
+                    store_transaction(conn, id, history, spender)?;
+                }
                 conn.execute(
                     "UPDATE pq_transparent_receipts SET spent_by=?3 WHERE txid=?1 AND output_index=?2",
                     params![point.hash(), point.n(), spender.as_ref()],
@@ -678,19 +656,71 @@ fn store_key_history(
     Ok(heights)
 }
 
-/// A key's coverage stands for its coins' funding heights as that key last read them. When a
-/// read finds a stored funding transaction at another height, every key holding a coin from
-/// it that was last read at a block other than `tip` is read again in full, and another
-/// account's scan in progress restarts, so none resumes on the old height.
+/// Stores `txid` from `history` once, whichever keys it funds or spends from, at this read's
+/// height. A key that found it at another height is read again (see [`forget_other_reads`]),
+/// unless that key was read at this read's tip: one block can't hold a transaction at two
+/// heights, so that is the index contradicting itself.
+fn store_transaction(
+    conn: &Connection,
+    id: i64,
+    history: &IndexedHistory,
+    txid: &TxId,
+) -> Result<(), SqliteClientError> {
+    let (height, tx) = history
+        .transactions
+        .get(txid)
+        .ok_or(PqTransparentWalletError::InvalidIndexData)?;
+    let mut raw = vec![];
+    tx.write(&mut raw).map_err(invalid)?;
+    let stored_height: Option<u32> = conn
+        .query_row(
+            "SELECT mined_height FROM pq_transparent_transactions WHERE txid=?1",
+            [txid.as_ref()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if stored_height.is_some_and(|stored| stored != u32::from(*height)) {
+        let read_at_tip: bool = conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM pq_transparent_receipts r {KEYS_OF_TX}
+                 AND k.scanned_height = ?2 AND k.scanned_hash = ?3)"
+            ),
+            params![txid.as_ref(), history.tip.height, &history.tip.hash],
+            |r| r.get(0),
+        )?;
+        if read_at_tip {
+            return Err(PqTransparentWalletError::InvalidIndexData.into());
+        }
+        forget_other_reads(conn, id, txid.as_ref(), &history.tip)?;
+    }
+    conn.execute(
+        "INSERT INTO pq_transparent_transactions(txid,mined_height,raw) VALUES (?1,?2,?3)
+         ON CONFLICT(txid) DO UPDATE SET mined_height=excluded.mined_height, raw=excluded.raw",
+        params![txid.as_ref(), u32::from(*height), raw],
+    )?;
+    Ok(())
+}
+
+/// Joins `r`, each coin the transaction `?1` funds or spends, to `k`, the key holding it.
+const KEYS_OF_TX: &str = "JOIN pq_transparent_keys k
+    ON k.account_id = r.account_id AND k.scope = r.scope AND k.key_index = r.key_index
+    WHERE (r.txid = ?1 OR r.spent_by = ?1)";
+
+/// A key's coverage stands for the heights of the transactions that fund or spend its coins,
+/// as that key last read them. When a read finds a stored transaction at another height,
+/// every key holding a coin it funds or spends that was last read at a block other than `tip`
+/// is read again in full, and another account's scan in progress restarts, so none resumes
+/// on the old height.
 fn forget_other_reads(
     conn: &Connection,
     id: i64,
     txid: &[u8; 32],
     tip: &BlockId,
 ) -> rusqlite::Result<()> {
-    let readers = "SELECT r.account_id, r.scope, r.key_index FROM pq_transparent_receipts r
-        JOIN pq_transparent_keys k ON k.account_id = r.account_id AND k.scope = r.scope AND k.key_index = r.key_index
-        WHERE r.txid = ?1 AND (k.scanned_height IS NOT ?2 OR k.scanned_hash IS NOT ?3)";
+    let readers = format!(
+        "SELECT r.account_id, r.scope, r.key_index FROM pq_transparent_receipts r {KEYS_OF_TX}
+         AND (k.scanned_height IS NOT ?2 OR k.scanned_hash IS NOT ?3)"
+    );
     conn.execute(
         &format!(
             "UPDATE pq_transparent_accounts SET scan_generation = scan_generation + 1
@@ -708,19 +738,21 @@ fn forget_other_reads(
     Ok(())
 }
 
+/// Deletes every transaction that neither funds nor spends a stored coin.
 fn delete_unlinked_transactions(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
-        "DELETE FROM pq_transparent_transactions WHERE NOT EXISTS
-         (SELECT 1 FROM pq_transparent_receipts r WHERE r.txid = pq_transparent_transactions.txid)",
+        "DELETE FROM pq_transparent_transactions
+         WHERE txid NOT IN (SELECT txid FROM pq_transparent_receipts)
+         AND txid NOT IN (SELECT spent_by FROM pq_transparent_receipts WHERE spent_by IS NOT NULL)",
         [],
     )?;
     Ok(())
 }
 
-/// Deletes a deleted account's coins, keys and scan state, and every funding transaction no
-/// remaining coin refers to. Delete its saved payments first. A connection may not enforce
-/// foreign keys, so this deletes children before parents instead of relying on cascades
-/// from `accounts`.
+/// Deletes a deleted account's coins, keys and scan state, and every transaction that no
+/// remaining coin is funded or spent by. Delete its saved payments first. A connection may
+/// not enforce foreign keys, so this deletes children before parents instead of relying on
+/// cascades from `accounts`.
 pub(in crate::wallet) fn delete_account_rows(
     conn: &Connection,
     account_uuid: &[u8],
@@ -846,8 +878,9 @@ mod tests {
 
     fn unlinked_transactions(conn: &Connection) -> u32 {
         conn.query_row(
-            "SELECT COUNT(*) FROM pq_transparent_transactions t WHERE NOT EXISTS
-             (SELECT 1 FROM pq_transparent_receipts r WHERE r.txid = t.txid)",
+            "SELECT COUNT(*) FROM pq_transparent_transactions
+             WHERE txid NOT IN (SELECT txid FROM pq_transparent_receipts)
+             AND txid NOT IN (SELECT spent_by FROM pq_transparent_receipts WHERE spent_by IS NOT NULL)",
             [],
             |row| row.get(0),
         )
@@ -994,14 +1027,17 @@ mod tests {
         assert_eq!(spent_by(conn, &new_coin), None);
 
         // A full read that no longer finds the block 23 coin drops it, and its transaction.
+        // The spend stays, with its height.
         let mut full = history(&old, &[0], 20, &spend);
         full.spent.insert(old_coin.clone(), spend.txid());
         store_key_history(conn, id, 0, &full, false).unwrap();
-        assert_eq!(stored_transactions(conn), vec![(old.txid(), 20)]);
+        let mut kept = vec![(old.txid(), 20), (spend.txid(), 21)];
+        kept.sort();
+        assert_eq!(stored_transactions(conn), kept);
         assert_eq!(spent_by(conn, &old_coin), Some(*spend.txid().as_ref()));
 
-        // A resumed read can't receive the block 20 coin again or name another spender for
-        // it. Either is the index contradicting what the key holds.
+        // A resumed read can't receive the block 20 coin again or list its spend again, by
+        // any spender. Either is the index contradicting what the key holds.
         let invalid = |history: &IndexedHistory| {
             matches!(
                 store_key_history(conn, id, 0, history, true),
@@ -1014,6 +1050,38 @@ mod tests {
         let mut other_spender = history(&new, &[], 23, &spend);
         other_spender.spent.insert(old_coin.clone(), new.txid());
         assert!(invalid(&other_spender));
+        let mut same_spender = history(&new, &[], 23, &spend);
+        same_spender
+            .transactions
+            .insert(spend.txid(), (26.into(), spend.clone()));
+        same_spender.spent.insert(old_coin.clone(), spend.txid());
+        assert!(invalid(&same_spender));
+        assert!(stored_transactions(conn).contains(&(spend.txid(), 21)));
+    }
+
+    #[test]
+    fn a_spend_with_no_change_keeps_its_mined_height() {
+        let (_file, db, id) = two_key_wallet();
+        let conn = &db.conn;
+        let funding = pays(&[[0; 32]], 0);
+        // The payment's only output goes to an address outside the wallet.
+        let payment = pays(&[[9; 32]], 1);
+        let coin = OutPoint::new(*funding.txid().as_ref(), 0);
+        store_key_history(conn, id, 0, &history(&funding, &[0], 20, &payment), false).unwrap();
+
+        // A read resumed after block 20 lists the block 21 payment only as the coin's spender.
+        let mut later = history(&funding, &[], 20, &payment);
+        later.transactions.remove(&funding.txid());
+        later.spent.insert(coin.clone(), payment.txid());
+        store_key_history(conn, id, 0, &later, true).unwrap();
+        assert_eq!(spent_by(conn, &coin), Some(*payment.txid().as_ref()));
+        assert!(stored_transactions(conn).contains(&(payment.txid(), 21)));
+
+        // Once a reorganization drops the payment, a full read unspends the coin and forgets
+        // the payment's height.
+        store_key_history(conn, id, 0, &history(&funding, &[0], 20, &payment), false).unwrap();
+        assert_eq!(spent_by(conn, &coin), None);
+        assert_eq!(stored_transactions(conn), vec![(funding.txid(), 20)]);
     }
 
     #[test]

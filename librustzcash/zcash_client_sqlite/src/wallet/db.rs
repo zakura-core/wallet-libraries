@@ -2304,7 +2304,7 @@ pub(super) const INDEX_PQ_TRANSPARENT_RECEIPTS_ACCOUNT_KEY: &str =
     "CREATE INDEX idx_pq_transparent_receipts_account_key
     ON pq_transparent_receipts (account_id, scope, key_index, spent_by)";
 
-/// One copy of each transaction that funds a PQ transparent coin.
+/// One copy of each transaction that funds or spends a PQ transparent coin.
 pub(super) const TABLE_PQ_TRANSPARENT_TRANSACTIONS: &str = r#"CREATE TABLE "pq_transparent_transactions" (
     txid BLOB PRIMARY KEY NOT NULL CHECK(length(txid) = 32),
     mined_height INTEGER NOT NULL CHECK(mined_height BETWEEN 0 AND 4294967295),
