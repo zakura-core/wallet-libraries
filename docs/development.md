@@ -231,19 +231,43 @@ uses the exact commit selected by the dispatch, and reads versions from the sele
 crate manifests. It does not create tags, change versions, or publish wallet-pir.
 The wallet test suite runs independently on pushes to `main`. A release can
 proceed even if those tests are pending, cancelled, or failed. The package dry
-run must pass for the selected commit before the workflow requests approval.
+run must pass for the selected commit before the workflow authenticates.
 
-Choose **verify** first (the default). All packages are fully dry-run together
+Anyone with write access can run **verify** (the default). Only `p0mvn`,
+`ebfull`, `czarcas7ic` and `ValarDragon` can publish. Both the original
+dispatcher and the person starting a retry must be release maintainers,
+including when someone reruns just the upload job.
+
+In **verify** mode, all packages are fully dry-run together
 without registry credentials. The workflow saves a verification receipt and
-summarizes the crate versions and registry availability. After Sean approves the
-`crates-io` environment, a separate job exchanges and revokes a temporary token
-without uploading. This proves the authentication exchange; it does not prove
-that each crate has the right publisher configuration.
+summarizes the crate versions and registry availability. A separate job exchanges
+and revokes a temporary token without uploading. Check each crate's publisher
+configuration separately.
 
-Before the first run, a repository administrator must create the `crates-io`
-GitHub Environment, allow only the `main` branch, and require approval by `ebfull`
-(self-approval is allowed, matching Zakura). An owner of **each selected crate**
-must configure this Trusted Publisher on crates.io:
+### One-time repository setup
+
+Keep the existing environment reviewer until the release controls are on
+`main` and a repository administrator has verified the following settings.
+
+1. Create an active branch ruleset for `main` with no bypass actors. Require
+   pull requests and code owner review, dismiss stale approvals on new commits,
+   and keep the general approval count at zero. This also prevents direct
+   pushes to `main`.
+2. Confirm that a change to the release workflow, its scripts or the ownership
+   file requires another maintainer's approval. An unrelated PR should need
+   no approval. Keep the owners in `.github/CODEOWNERS` in sync with the
+   publishers in `scripts/release-ci.py`.
+3. Check pending deployments and rerunnable releases from the last 30 days.
+   Old runs use their original workflow. Keep the reviewer while any old
+   publication can still upload an unpublished version.
+4. In **Settings → Environments → crates-io**, allow only the `main` branch
+   and no tags. Disable administrator bypass, then remove required reviewers.
+   Run **verify** from `main` and confirm it finishes without a review.
+
+### Trusted Publishing
+
+An owner of **each selected crate** must configure this Trusted Publisher on
+crates.io:
 
 | Setting | Value |
 | --- | --- |
@@ -275,8 +299,11 @@ release through this workflow, an owner must first register the name on crates.i
 and configure the same Trusted Publisher. A failed upload stops the packages that
 follow it in release order.
 
-Choose **publish** for an actual release. It repeats verification for the dispatch
-commit, requires environment approval, then acquires its temporary credential.
+### Publishing and recovery
+
+Choose **publish** for an actual release. It verifies the dispatch commit,
+rechecks permissions and acquires its temporary credential. A separate
+**verify** run is optional.
 Only the upload step sees that credential. It validates the verification receipt,
 uploads without recompiling, and waits for each version before its dependents.
 The final check confirms availability and checks crates.io's workflow attribution
