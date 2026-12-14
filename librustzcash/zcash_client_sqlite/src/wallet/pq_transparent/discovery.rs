@@ -618,10 +618,12 @@ fn store_key_history(
         match recorded {
             // Not one of the key's coins.
             None => {}
-            Some(Some(other)) if &other != spender.as_ref() => {
+            // A full read unspent every coin above, and a resumed read starts after every
+            // spend the key has recorded, so a recorded spend is listed twice.
+            Some(Some(_)) => {
                 return Err(PqTransparentWalletError::InvalidIndexData.into());
             }
-            Some(_) => {
+            Some(None) => {
                 // A payment with no change to the wallet funds no coin, so this is the only
                 // record of its height.
                 store_transaction(conn, id, history, spender)?;
@@ -1028,8 +1030,8 @@ mod tests {
         assert_eq!(stored_transactions(conn), kept);
         assert_eq!(spent_by(conn, &old_coin), Some(*spend.txid().as_ref()));
 
-        // A resumed read can't receive the block 20 coin again or name another spender for
-        // it. Either is the index contradicting what the key holds.
+        // A resumed read can't receive the block 20 coin again or list its spend again, by
+        // any spender. Either is the index contradicting what the key holds.
         let invalid = |history: &IndexedHistory| {
             matches!(
                 store_key_history(conn, id, 0, history, true),
@@ -1042,6 +1044,13 @@ mod tests {
         let mut other_spender = history(&new, &[], 23, &spend);
         other_spender.spent.insert(old_coin.clone(), new.txid());
         assert!(invalid(&other_spender));
+        let mut same_spender = history(&new, &[], 23, &spend);
+        same_spender
+            .transactions
+            .insert(spend.txid(), (26.into(), spend.clone()));
+        same_spender.spent.insert(old_coin.clone(), spend.txid());
+        assert!(invalid(&same_spender));
+        assert!(stored_transactions(conn).contains(&(spend.txid(), 21)));
     }
 
     #[test]
