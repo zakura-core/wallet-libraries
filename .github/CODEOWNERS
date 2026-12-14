@@ -1,0 +1,6 @@
+# Changes to publication controls need review from another release maintainer.
+/.github/CODEOWNERS                   @p0mvn @ebfull @czarcas7ic @ValarDragon
+/.github/workflows/publish-crates.yml @p0mvn @ebfull @czarcas7ic @ValarDragon
+/scripts/release-ci.py                @p0mvn @ebfull @czarcas7ic @ValarDragon
+/scripts/publish-crates.py            @p0mvn @ebfull @czarcas7ic @ValarDragon
+/scripts/dependency_boundary.py       @p0mvn @ebfull @czarcas7ic @ValarDragon
