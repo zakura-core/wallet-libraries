@@ -81,7 +81,7 @@ pub(super) fn held_indices<P: Parameters>(
         // outputs even if the saved request predates the current PCZT encoding.
         let bytes: Vec<u8> = row.get(0)?;
         if row.get::<_, bool>(1)? {
-            let tx = zcash_client_backend::data_api::transaction_read::read_history_transaction(
+            let tx = zcash_client_backend::data_api::read_history_transaction(
                 &bytes,
                 zcash_protocol::consensus::BranchId::Nu8,
             )?;

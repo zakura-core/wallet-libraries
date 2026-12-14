@@ -124,7 +124,7 @@ impl Pczt {
         let effects = self.effects()?;
         let expected = to_txid(
             super::TxVersion::V7,
-            BranchId::Nu8,
+            self.branch,
             &effects.digest(TxIdDigester),
         );
         if signed.txid() != expected {
