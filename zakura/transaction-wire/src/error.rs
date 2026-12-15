@@ -47,6 +47,16 @@ pub enum DecodeError {
     },
     /// `parse_exact` found bytes after the end of the transaction.
     TrailingBytes { count: usize },
+    /// A bundle type appears with different variants in the v7 value pool delta,
+    /// effecting and authorizing maps.
+    MismatchedBundleVariant {
+        bundle_type: usize,
+        first: usize,
+        second: usize,
+    },
+    /// The delivery data of the Ironwood action at index `action` declares `len`
+    /// bytes, more than [`crate::MAX_DELIVERY_LEN`].
+    DeliveryTooLong { action: usize, len: usize },
 }
 
 impl fmt::Display for DecodeError {
@@ -102,6 +112,19 @@ impl fmt::Display for DecodeError {
             DecodeError::TrailingBytes { count } => {
                 write!(f, "{count} trailing bytes after the transaction")
             }
+            DecodeError::MismatchedBundleVariant {
+                bundle_type,
+                first,
+                second,
+            } => write!(
+                f,
+                "v7 bundle type {bundle_type} appears as variant {first} and variant {second}"
+            ),
+            DecodeError::DeliveryTooLong { action, len } => write!(
+                f,
+                "delivery data of action {action} is {len} bytes; at most {} are allowed",
+                crate::MAX_DELIVERY_LEN
+            ),
         }
     }
 }
