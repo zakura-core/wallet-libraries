@@ -10,8 +10,9 @@
 //!   hybrid_delivery_on_a_live_regtest_node
 //! ```
 //!
-//! `IRONWOOD_HYBRID_REGTEST_NU9_HEIGHT` moves NU9 activation (default 103, the earliest
-//! height the chain can reach with a mature coinbase coin; it must be 103 or more).
+//! `IRONWOOD_HYBRID_REGTEST_NU9_HEIGHT` moves NU9 activation (default 5; every earlier
+//! upgrade activates at height 1). The wallet is funded once the first coinbase coin
+//! matures, at height 101 or at NU9 activation, whichever is later.
 //!
 //! The scenario: fund a hybrid Ironwood wallet from a matured coinbase coin; pay two
 //! hybrid receivers and one legacy receiver in one transaction with delivery data; mine
@@ -66,10 +67,8 @@ use zip32::AccountId;
 
 /// Regtest's coin type.
 const COIN_TYPE: u32 = 1;
-/// Where NU6 through NU8 activate; the first coinbase coin matures at 101.
-const NU8_HEIGHT: u32 = 103;
-/// The default NU9 activation height.
-const NU9_HEIGHT: u32 = 103;
+/// The default NU9 activation height. Every earlier upgrade activates at height 1.
+const NU9_HEIGHT: u32 = 5;
 /// Blocks a coinbase output must wait before it can be spent.
 const COINBASE_MATURITY: u32 = 100;
 
@@ -77,10 +76,7 @@ fn nu9_height() -> u32 {
     let height = std::env::var("IRONWOOD_HYBRID_REGTEST_NU9_HEIGHT")
         .map(|h| h.parse().expect("NU9 height is a number"))
         .unwrap_or(NU9_HEIGHT);
-    assert!(
-        height >= NU8_HEIGHT,
-        "NU9 must activate at {NU8_HEIGHT} or later"
-    );
+    assert!(height >= 2, "NU9 must activate after the first block");
     height
 }
 
@@ -88,7 +84,6 @@ fn nu9_height() -> u32 {
 /// written by [`node_config`].
 fn network() -> LocalNetwork {
     let first = Some(1.into());
-    let nu8 = Some(NU8_HEIGHT.into());
     LocalNetwork {
         overwinter: first,
         sapling: first,
@@ -96,12 +91,12 @@ fn network() -> LocalNetwork {
         heartwood: first,
         canopy: first,
         nu5: first,
-        nu6: nu8,
-        nu6_1: nu8,
-        nu6_2: nu8,
-        nu6_3: nu8,
-        nu7: nu8,
-        nu8,
+        nu6: first,
+        nu6_1: first,
+        nu6_2: first,
+        nu6_3: first,
+        nu7: first,
+        nu8: first,
         nu9: Some(nu9_height().into()),
     }
 }
@@ -127,23 +122,23 @@ fn encoded_miner_address() -> String {
     bs58::encode(payload).with_check().into_string()
 }
 
+/// The node configuration. Its upgrade heights must match [`network`]. The funding
+/// stream and lockbox disbursement are required: NU6.1 activates at height 1, and its
+/// activation block must pay a disbursement out of the lockbox.
 fn node_config(dir: &Path, rpc_port: u16) -> String {
     format!(
         r#"[network]
-network = "Regtest"
 listen_addr = "127.0.0.1:0"
 initial_testnet_peers = []
 cache_dir = false
 
-[network.testnet_parameters.activation_heights]
-NU5 = 1
-NU6 = {nu8}
-"NU6.1" = {nu8}
-"NU6.2" = {nu8}
-"NU6.3" = {nu8}
-NU7 = {nu8}
-NU8 = {nu8}
-NU9 = {nu9}
+[network.network.params]
+activation_heights = {{ "NU6.3" = 1, NU7 = 1, NU8 = 1, NU9 = {nu9} }}
+lockbox_disbursements = [{{ address = "t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8", amount = 1500000 }}]
+
+[[network.network.params.funding_streams]]
+height_range = {{ start = 1, end = 1000 }}
+recipients = [{{ receiver = "Deferred", numerator = 1 }}]
 
 [consensus]
 checkpoint_sync = false
@@ -161,8 +156,9 @@ enable_cookie_auth = false
 [state]
 cache_dir = "{state}"
 ephemeral = false
+# Writes every recent block to disk as it is committed, so a restart keeps them all.
+debug_skip_non_finalized_state_backup_task = true
 "#,
-        nu8 = NU8_HEIGHT,
         nu9 = nu9_height(),
         miner = encoded_miner_address(),
         state = dir.join("state").display(),
@@ -645,6 +641,11 @@ fn hybrid_delivery_on_a_live_regtest_node() {
     );
     let (funding, _) = build(&node, &input, funder.ovk(), &[], Some(funder.receiver()));
     let funded_at = node.mine_transaction(&funding);
+    eprintln!(
+        "funding {} mined at {funded_at}: {} zatoshis from the coinbase of block 1",
+        funding.txid(),
+        u64::from(coin.value()),
+    );
 
     // Pay two hybrid receivers and one legacy receiver in one transaction.
     let (chain, found) = Chain::scan(&node, &funder.account);
@@ -679,6 +680,21 @@ fn hybrid_delivery_on_a_live_regtest_node() {
         assert_eq!(entry.len(), ENTRY_LEN);
         assert_eq!(action.delivery, Some(&entry[..]));
     }
+    // The node's decoded form shows the same entries.
+    let decoded = node.rpc("getrawtransaction", json!([payment.txid().to_string(), 1]));
+    let decoded_entries: Vec<Vec<u8>> = decoded["ironwood"]["actions"]
+        .as_array()
+        .expect("decoded Ironwood actions")
+        .iter()
+        .map(|action| hex::decode(action["delivery"].as_str().expect("a delivery field")).unwrap())
+        .collect();
+    assert_eq!(decoded_entries, sent);
+    eprintln!(
+        "payment {} mined at {paid_at}: {} actions, entry lengths {:?}, payments at actions {actions:?}",
+        payment.txid(),
+        sent.len(),
+        sent.iter().map(Vec::len).collect::<Vec<_>>(),
+    );
 
     // Recover every wallet from its seed alone by rescanning the chain.
     let recovered = |seed, hybrid| Wallet::from_seed(seed, hybrid);
@@ -742,12 +758,26 @@ fn hybrid_delivery_on_a_live_regtest_node() {
         Some(alice.receiver()),
     );
     let spent_at = node.mine_transaction(&spend);
+    eprintln!(
+        "spend {} of Alice's recovered hybrid note mined at {spent_at}",
+        spend.txid()
+    );
     let (_, carol_found) = Chain::scan(&node, &carol.account);
     assert_eq!(carol_found.len(), 2);
     assert!(matches!(carol_found[1].kind, Incoming::Legacy(_)));
     assert_eq!(
         (carol_found[1].height, value(&carol_found[1])),
         (spent_at, 400_000)
+    );
+
+    eprintln!(
+        "recovered from seed: Alice {} (hybrid), Bob {} (hybrid), Carol {} and {} (legacy), \
+         funder {} outputs recovered with its outgoing viewing key",
+        value(&alice_found[0]),
+        value(&bob_found[0]),
+        value(&carol_found[0]),
+        value(&carol_found[1]),
+        outgoing.len(),
     );
 
     // Both payments survive a restart.
@@ -763,5 +793,6 @@ fn hybrid_delivery_on_a_live_regtest_node() {
                 .any(|mined| mined.txid() == tx.txid())
         );
     }
+    eprintln!("restarted at tip {tip}; both transactions read back unchanged");
     node.stop();
 }
