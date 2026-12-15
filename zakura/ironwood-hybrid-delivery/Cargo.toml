@@ -25,11 +25,20 @@ zeroize = { workspace = true, features = ["alloc"] }
 zip32.workspace = true
 
 [dev-dependencies]
+bs58.workspace = true
 hex.workspace = true
-# Building (unproven) bundles needs the prover feature; no test creates a proof.
+incrementalmerkletree = { workspace = true, features = ["legacy-api"] }
+# Building (unproven) bundles needs the prover feature; no unit test creates a proof.
 orchard = { workspace = true, features = ["std", "wallet", "zip32-addresses", "prover"] }
 rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
-zcash_primitives = { workspace = true, features = ["std", "wallet", "backend-halo2"] }
+# The regtest test builds no Sapling parts, so mock Sapling provers stand in.
+sapling = { workspace = true, features = ["test-dependencies"] }
+secp256k1.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+transparent = { workspace = true, features = ["transparent-inputs"] }
+zcash_primitives = { workspace = true, features = ["std", "wallet", "backend-halo2", "circuits", "non-standard-fees", "transparent-inputs"] }
+zcash_protocol = { workspace = true, features = ["local-consensus"] }
 zcash_transaction_wire = { package = "zakura-transaction-wire", path = "../transaction-wire" }
 
 [lints]

@@ -4816,14 +4816,21 @@ name = "zakura-ironwood-hybrid-delivery"
 version = "0.1.0"
 dependencies = [
  "blake2b_simd",
+ "bs58",
  "hex",
+ "incrementalmerkletree 0.8.2",
  "libcrux-ml-kem",
  "rand 0.10.3",
+ "secp256k1",
+ "serde_json",
+ "tempfile",
  "zakura-note-encryption",
  "zakura-orchard",
  "zakura-primitives",
  "zakura-protocol",
+ "zakura-sapling-crypto",
  "zakura-transaction-wire",
+ "zakura-transparent",
  "zeroize",
  "zip32 0.2.1",
 ]
