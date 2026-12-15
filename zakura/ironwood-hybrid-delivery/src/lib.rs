@@ -116,9 +116,15 @@
 //! - Internal-scope scanning. Only external-scope addresses are scanned, so change must
 //!   be paid to an external hybrid receiver of the account to be found here.
 //!
-//! **Clearing secrets from memory.** Secrets are zeroized where the dependency types
-//! allow it: the KEM decapsulation key, shared secrets, the KEM seed and the note keys.
-//! Intermediate hash states and the outgoing plaintext are not.
+//! **Clearing secrets from memory.** Best effort, where the types allow it. Cleared:
+//! the KEM decapsulation key (when the [`KemKeyPair`] is dropped), KEM shared secrets,
+//! this crate's buffers of key generation and encapsulation randomness, note keys (the
+//! upstream note key type clears itself), the outgoing key and plaintext handed to the
+//! builder (the upstream replacement type clears itself), and the outgoing keys and
+//! recovered plaintext inside [`recover_output`]. Not cleared: the copies of the
+//! randomness that the ML-KEM library takes by value and its internal state, BLAKE2b
+//! hash states and outputs (which hold seed-derived values), and any copies the compiler
+//! makes when values move.
 #![deny(missing_docs)]
 
 mod derive;

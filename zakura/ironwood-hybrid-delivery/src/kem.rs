@@ -101,6 +101,8 @@ impl EncapsulationKey {
     pub(crate) fn encapsulate(&self, rng: &mut dyn Rng) -> ([u8; CIPHERTEXT_LEN], SharedSecret) {
         let mut randomness = Zeroizing::new([0; ENCAPS_SEED_SIZE]);
         rng.fill_bytes(&mut randomness[..]);
+        // libcrux takes the randomness by value, so the copy it receives is not cleared;
+        // only this buffer is.
         let (ciphertext, shared) =
             kem::encapsulate(&kem::MlKem768PublicKey::from(&*self.0), *randomness);
         (*ciphertext.as_slice(), Zeroizing::new(shared))
@@ -156,6 +158,8 @@ impl KemKeyPair {
     }
 
     fn from_randomness(randomness: Zeroizing<[u8; KEY_GENERATION_SEED_SIZE]>) -> Self {
+        // libcrux takes the randomness by value, so the copy it receives is not cleared;
+        // only this buffer is.
         let (decapsulation, encapsulation) = kem::generate_key_pair(*randomness).into_parts();
         Self {
             decapsulation,

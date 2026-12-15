@@ -19,6 +19,7 @@ use zcash_note_encryption::{
     EphemeralKeyBytes, decrypt_outgoing_plaintext_with_key, try_note_decryption,
     try_output_recovery_with_ovk,
 };
+use zeroize::Zeroize;
 
 use crate::{
     ENTRY_LEN,
@@ -228,13 +229,19 @@ pub fn recover_output<T>(
 ) -> Outgoing {
     let out_ciphertext = &action.encrypted_note().out_ciphertext;
     if let Some(ciphertext) = entry.and_then(|e| <&[u8; ENTRY_LEN]>::try_from(e).ok()) {
-        let ock = outgoing_key(&native_ock(ovk, action), ciphertext);
+        // Neither outgoing cipher key type clears itself, so both are cleared here.
+        let mut standard_ock = native_ock(ovk, action);
+        let mut ock = outgoing_key(&standard_ock, ciphertext);
+        standard_ock.0.zeroize();
         let recovered =
-            decrypt_outgoing_plaintext_with_key(&ock, out_ciphertext).and_then(|plaintext| {
+            decrypt_outgoing_plaintext_with_key(&ock, out_ciphertext).and_then(|mut plaintext| {
+                // The plaintext holds the note key; the split-off copy clears itself.
                 let (pk_d, key) = split_outgoing_plaintext(&plaintext);
+                plaintext.0.zeroize();
                 let pk_d = Option::from(DiversifiedTransmissionKey::from_bytes(&pk_d))?;
                 try_output_recovery_with_key(&pk_d, action, &key)
             });
+        ock.0.zeroize();
         if let Some(found) = recovered {
             return Outgoing::Hybrid(found.into());
         }
