@@ -2395,29 +2395,41 @@ fn contradiction_funding() {
         outputs: vec![output(value, Some(FOREIGN))],
         ..base.clone()
     };
-    // Without shielded components it must balance: 10 000 + 1 000 is not 25 000.
-    let mut facts = paying(10_000);
-    facts.shielded_components = false;
-    contradicted(&mut st, facts, TransparentDisplayContradiction::Funding);
-    // The shielded pools contributed nothing (14 000 went to them).
-    let mut facts = paying(10_000);
-    facts.shielded_and_transparent_funding = true;
-    contradicted(&mut st, facts, TransparentDisplayContradiction::Funding);
-    // 30 000 + 1 000 exceeds the input: the shielded pools paid 6 000.
+    // 30 000 + 1 000 exceeds the 25 000 input without mixed funding: still a Funding contradiction.
     contradicted(
         &mut st,
         paying(30_000),
         TransparentDisplayContradiction::Funding,
     );
+    // Excess payment without shielded components is also contradicted.
+    let mut excess_transparent = paying(30_000);
+    excess_transparent.shielded_components = false;
+    contradicted(
+        &mut st,
+        excess_transparent,
+        TransparentDisplayContradiction::Funding,
+    );
+    // Transparent-only ZIP 233 NSM burn (10 000 output + 1 000 fee + 14 000 burn = 25 000) is valid.
+    let mut facts = paying(10_000);
+    facts.shielded_components = false;
+    assert_eq!(store(&mut st, facts), TransparentDisplayStore::Stored);
+    // Mixed shielded + transparent funding where an NSM burn masks the shielded contribution
+    // (10 000 output + 1 000 fee <= 25 000 input, with `paid + nsm_burn > 25 000`) is valid.
+    let (mut st_mixed, _, _) = active_wallet();
+    let mut facts = paying(10_000);
+    facts.shielded_and_transparent_funding = true;
+    assert_eq!(store(&mut st_mixed, facts), TransparentDisplayStore::Stored);
     // With omitted outputs only a contribution the given ones prove is checked.
+    let (mut st_many, _, _) = active_wallet();
     let mut facts = paying(10_000);
     facts.output_count = 3;
     facts.outputs = vec![output(10_000, Some(FOREIGN)), output(10_000, None)];
-    assert_eq!(store(&mut st, facts), TransparentDisplayStore::Stored);
+    assert_eq!(store(&mut st_many, facts), TransparentDisplayStore::Stored);
     // Balanced without shielded components.
+    let (mut st_bal, _, _) = active_wallet();
     let mut facts = paying(24_000);
     facts.shielded_components = false;
-    assert_eq!(store(&mut st, facts), TransparentDisplayStore::Stored);
+    assert_eq!(store(&mut st_bal, facts), TransparentDisplayStore::Stored);
 }
 
 #[test]

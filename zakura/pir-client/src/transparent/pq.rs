@@ -38,7 +38,7 @@ use zcash_protocol::consensus::{self, BlockHeight};
 use crate::transparent::chain::WalletChain;
 use crate::transparent::engine::{
     Acceptance, Anchor, ChainView, Completion, IncompleteReason, ScriptEntry, ScriptOrigin,
-    SetIdentity, StaticScripts, StoreError, SyncError, WalletStore, WorkLimits,
+    SetIdentity, StaticScripts, StoreError, StoredEvent, SyncError, WalletStore, WorkLimits,
     transport::{FilterSource, ShardTransport},
 };
 use crate::transparent::error::{RecoveryError, ensure_valid, failure};
@@ -577,8 +577,18 @@ where
         let Some(&key_index) = key_index_by_table_key.get(&stored.script) else {
             continue;
         };
-        if !range.contains(&u64::from(stored.event.height())) {
+        let height = u64::from(stored.event.height());
+        if !range.contains(&height) {
             continue;
+        }
+        if !event_belongs_to_publication(&synced, &chain, &stored, height) {
+            return Ok(PqPirSyncOutcome::ResetRequired {
+                reason: format!(
+                    "stored PQ event at height {height} belongs to obsolete revision {} \
+                     not present in the adopted publication",
+                    stored.revision_digest
+                ),
+            });
         }
         ensure_valid(
             stored.event.is_pq(),
@@ -619,6 +629,36 @@ where
         }
         Err(err) => Err(failure(err)),
     }
+}
+
+fn event_belongs_to_publication(
+    map: &ShardMap,
+    chain: &impl ChainView,
+    stored: &StoredEvent,
+    height: u64,
+) -> bool {
+    if let Some(entry) = map
+        .shards
+        .iter()
+        .find(|entry| entry.manifest_digest == stored.revision_digest)
+    {
+        return entry.shard_id == stored.shard_id
+            && entry.start_height <= height
+            && height <= entry.end_height;
+    }
+    if let Some(entry) = map
+        .recuts
+        .iter()
+        .flat_map(|recut| &recut.superseded)
+        .find(|entry| entry.sealed && entry.manifest_digest == stored.revision_digest)
+    {
+        return entry.shard_id == stored.shard_id
+            && entry.start_height <= height
+            && height <= entry.end_height
+            && chain.is_accepted(entry.end_height, &entry.terminal_block_hash)
+                == Acceptance::Accepted;
+    }
+    false
 }
 
 fn durable_coverage(store: &impl WalletStore) -> Result<Option<u64>, RecoveryError> {

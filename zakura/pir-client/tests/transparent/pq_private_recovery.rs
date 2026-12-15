@@ -1114,3 +1114,59 @@ fn advancing_tip_preserves_honest_and_failed_page_walks_across_reopen() {
         );
     }
 }
+
+#[test]
+fn obsolete_revision_stored_event_triggers_reset_without_crediting_wallet() {
+    use zakura_pir_client::transparent::engine::{ShardCommit, StoredEvent};
+
+    let (file, mut db, account, key) = private_wallet(INITIAL_TIP);
+    // Publish a valid zero-hit replacement publication covering [100, 180].
+    let root = tempfile::tempdir().unwrap();
+    let _map = publish_for_network(
+        root.path(),
+        &[ShardSpec::first(100, 180, true, vec![])],
+        SEAL,
+        synthetic,
+        vec![],
+        "regtest",
+        synthetic(0),
+    );
+    let mut server = Server::start();
+    let url = server.serve(root.path());
+
+    // Pre-populate the durable store with an orphaned PQ receive from an obsolete revision
+    // not present in the replacement publication (and without any pending/provisional row).
+    let path = root.path().join("orphaned.sqlite");
+    let mut store = SqliteStore::open(&path).unwrap();
+    store
+        .commit_shard(ShardCommit {
+            events: vec![StoredEvent {
+                script: key.to_table_key().unwrap().into_owned(),
+                event: pq_receive(110, 7),
+                shard_id: 0,
+                revision_digest: "deadbeef".repeat(8),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let outcome = sync_pass(&mut db, account, &mut store, &url, 16).unwrap();
+    assert!(
+        matches!(
+            outcome,
+            PqPirSyncOutcome::ResetRequired { ref reason }
+                if reason.contains("obsolete revision")
+        ),
+        "expected ResetRequired for orphaned revision event, got {outcome:?}"
+    );
+    let credited: i64 = rusqlite::Connection::open(file.path())
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM pq_transparent_receipts", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        credited, 0,
+        "orphaned event from obsolete revision must never be credited"
+    );
+}
