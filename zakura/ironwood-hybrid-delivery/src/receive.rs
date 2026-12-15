@@ -271,3 +271,96 @@ pub fn recover_bundle<T: Authorization, V>(
         .filter(|(_, found)| !matches!(found, Outgoing::Nothing))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use orchard::{
+        Anchor,
+        builder::{Builder, BundleType},
+        bundle::BundleVersion,
+        keys::SpendingKey,
+        value::NoteValue,
+    };
+    use zcash_protocol::value::ZatBalance;
+    use zip32::AccountId;
+
+    use super::*;
+    use crate::{HybridDelivery, send::Receiver};
+
+    /// With the ECDH note key and the KEM shared secret held fixed, a note key derived
+    /// with a different ephemeral key or note commitment differs and does not open the
+    /// note. So those two fields are bound by the derivation itself, not only through
+    /// the ECDH key and the note commitment check.
+    #[test]
+    fn the_note_key_binds_the_ephemeral_key_and_commitment() {
+        let fvk = FullViewingKey::from(&SpendingKey::from_bytes([1; 32]).unwrap());
+        let kem = KemKeyPair::from_seed(&[1; 32], 1, AccountId::ZERO).unwrap();
+        let account = HybridAccount::new(fvk, kem, [DiversifierIndex::from(0u32)]);
+        let version = BundleVersion::ironwood_v3();
+        let mut builder = Builder::new(
+            BundleType::Transactional {
+                bundle_required: false,
+                pad_to_minimum: None,
+            },
+            version,
+            version.default_flags(),
+            Anchor::empty_tree(),
+        )
+        .unwrap();
+        let mut scheme = HybridDelivery::new();
+        scheme
+            .add_bundle_output(
+                &mut builder,
+                None,
+                Receiver::Hybrid(account.hybrid_receiver(0u32).unwrap()),
+                NoteValue::from_raw(5),
+                [0; 512],
+            )
+            .unwrap();
+        scheme.enable_on_bundle(&mut builder).unwrap();
+        let (bundle, meta) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
+        let index = meta.output_action_index(0).unwrap();
+        let action = &bundle.actions()[index];
+        let ciphertext: &[u8; ENTRY_LEN] = bundle.delivery().unwrap()[index]
+            .as_bytes()
+            .try_into()
+            .unwrap();
+
+        let native_key = native_note_key(&account.prepared_ivk, action).unwrap();
+        let shared_secret = account.kem.decapsulate(ciphertext);
+        let ek_hash = account.kem.encapsulation_key().hash();
+        let epk = EphemeralKeyBytes(action.encrypted_note().epk_bytes);
+        let cmx = action.cmx().to_bytes();
+        let inputs = NoteKeyInputs {
+            native_key: &native_key,
+            shared_secret: &shared_secret,
+            ek_hash: &ek_hash,
+            ephemeral_key: &epk,
+            cmx: &cmx,
+            ciphertext,
+        };
+        let key = note_key(&inputs);
+        assert!(try_note_decryption_with_key(&account.prepared_ivk, action, &key).is_some());
+
+        let mut other_epk = epk.0;
+        other_epk[0] ^= 1;
+        let other_epk = EphemeralKeyBytes(other_epk);
+        let mut other_cmx = cmx;
+        other_cmx[0] ^= 1;
+        let altered = [
+            NoteKeyInputs {
+                ephemeral_key: &other_epk,
+                ..inputs
+            },
+            NoteKeyInputs {
+                cmx: &other_cmx,
+                ..inputs
+            },
+        ];
+        for inputs in &altered {
+            let other = note_key(inputs);
+            assert_ne!(other.0, key.0);
+            assert!(try_note_decryption_with_key(&account.prepared_ivk, action, &other).is_none());
+        }
+    }
+}

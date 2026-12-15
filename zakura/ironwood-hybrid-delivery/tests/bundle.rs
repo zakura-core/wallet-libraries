@@ -224,15 +224,15 @@ fn the_sender_recovers_all_three_outputs_with_its_outgoing_viewing_key() {
     assert!(recover_bundle(&fvk(9).to_ovk(Scope::External), &s.bundle).is_empty());
 }
 
-/// Rebuilds an action with a changed ephemeral key, note commitment or ciphertext.
+/// Rebuilds an action with a changed ephemeral key, note commitment or note ciphertext.
+/// Every change used here keeps the action well formed, so the rebuild cannot fail.
 fn altered<T: Clone>(
     action: &Action<T>,
-    change: impl FnOnce(&mut [u8; 32], &mut TransmittedNoteCiphertext),
-) -> Option<Action<T>> {
-    let mut cmx = action.cmx().to_bytes();
+    change: impl FnOnce(&mut ExtractedNoteCommitment, &mut TransmittedNoteCiphertext),
+) -> Action<T> {
+    let mut cmx = *action.cmx();
     let mut note = action.encrypted_note().clone();
     change(&mut cmx, &mut note);
-    let cmx = Option::from(ExtractedNoteCommitment::from_bytes(&cmx))?;
     Action::from_parts(
         *action.nullifier(),
         action.rk().clone(),
@@ -241,55 +241,81 @@ fn altered<T: Clone>(
         action.cv_net().clone(),
         action.authorization().clone(),
     )
-    .ok()
+    .expect("a valid ephemeral key and a canonical commitment")
+}
+
+/// Asserts that neither Alice's scan nor the sender's recovery finds anything.
+fn assert_nothing<T>(alice: &HybridAccount, action: &Action<T>, entry: &[u8]) {
+    assert!(matches!(
+        alice.scan_action(action, Some(entry)),
+        Incoming::Nothing
+    ));
+    assert!(matches!(
+        recover_output(&sender_ovk(), action, Some(entry)),
+        Outgoing::Nothing
+    ));
 }
 
 #[test]
-fn tampering_with_any_bound_field_defeats_hybrid_decryption() {
+fn a_changed_delivery_entry_hides_the_note_from_recipient_and_sender() {
+    // This is the hybrid binding at work: the entry is the KEM ciphertext, which both the
+    // recipient's shared secret and the two derived keys depend on.
+    let s = scenario();
+    let entries = entries(&s.bundle);
+    let action = &s.bundle.actions()[s.actions[0]];
+    let mut flipped = entries[s.actions[0]].clone();
+    flipped[CIPHERTEXT_LEN / 2] ^= 1;
+    assert_nothing(&s.alice, action, &flipped);
+}
+
+#[test]
+fn swapped_entries_hide_both_notes() {
+    let s = scenario();
+    let entries = entries(&s.bundle);
+    let (alice_action, alice_entry) = (&s.bundle.actions()[s.actions[0]], &entries[s.actions[0]]);
+    let (bob_action, bob_entry) = (&s.bundle.actions()[s.actions[1]], &entries[s.actions[1]]);
+    assert_nothing(&s.alice, alice_action, bob_entry);
+    assert!(matches!(
+        s.bob.scan_action(bob_action, Some(alice_entry)),
+        Incoming::Nothing
+    ));
+    assert!(matches!(
+        recover_output(&sender_ovk(), bob_action, Some(alice_entry)),
+        Outgoing::Nothing
+    ));
+}
+
+#[test]
+fn other_tampering_is_also_caught_by_the_standard_checks() {
+    // These changes hide the note, but they do not show the hybrid binding on their own:
+    // a different ephemeral key changes the ECDH note key, a different note commitment
+    // fails the commitment check after decryption, and a flipped ciphertext bit fails the
+    // authentication tag. The unit test `the_note_key_binds_the_ephemeral_key_and_commitment`
+    // shows the binding of the first two with the ECDH key held fixed.
     let s = scenario();
     let entries = entries(&s.bundle);
     let action = &s.bundle.actions()[s.actions[0]];
     let entry = &entries[s.actions[0]];
+    let bob_action = &s.bundle.actions()[s.actions[1]];
     assert!(matches!(
         s.alice.scan_action(action, Some(entry)),
         Incoming::Hybrid(_)
     ));
-    let not_hybrid = |action: &Action<_>, entry: &[u8]| {
-        !matches!(
-            s.alice.scan_action(action, Some(entry)),
-            Incoming::Hybrid(_)
-        ) && !matches!(
-            recover_output(&sender_ovk(), action, Some(entry)),
-            Outgoing::Hybrid(_)
-        )
-    };
 
-    // One bit of the entry.
-    let mut flipped = entry.clone();
-    flipped[CIPHERTEXT_LEN / 2] ^= 1;
-    assert!(not_hybrid(action, &flipped));
-
-    // One bit of the ephemeral key, the note commitment and the note ciphertext. A bit
-    // flip can make the ephemeral key or commitment unencodable; that also defeats it.
-    let changes: [fn(&mut [u8; 32], &mut TransmittedNoteCiphertext); 3] = [
-        |_, note| note.epk_bytes[0] ^= 1,
-        |cmx, _| cmx[0] ^= 1,
-        |_, note| note.enc_ciphertext[100] ^= 1,
-    ];
-    for change in changes {
-        if let Some(action) = altered(action, change) {
-            assert!(not_hybrid(&action, entry));
-        }
-    }
-
-    // Swapping Alice's and Bob's entries defeats both.
-    let bob_action = &s.bundle.actions()[s.actions[1]];
-    let bob_entry = &entries[s.actions[1]];
-    assert!(not_hybrid(action, bob_entry));
-    assert!(!matches!(
-        s.bob.scan_action(bob_action, Some(entry)),
-        Incoming::Hybrid(_)
-    ));
+    // Bob's action's ephemeral key and commitment are valid values that differ.
+    let other_epk = bob_action.encrypted_note().epk_bytes;
+    let other_cmx = *bob_action.cmx();
+    assert_nothing(
+        &s.alice,
+        &altered(action, |_, note| note.epk_bytes = other_epk),
+        entry,
+    );
+    assert_nothing(&s.alice, &altered(action, |cmx, _| *cmx = other_cmx), entry);
+    assert_nothing(
+        &s.alice,
+        &altered(action, |_, note| note.enc_ciphertext[100] ^= 1),
+        entry,
+    );
 }
 
 #[test]
