@@ -43,7 +43,7 @@ CREATE TABLE pending_work (
 );
 CREATE TABLE pir_bridge_binding (key TEXT PRIMARY KEY, value BLOB NOT NULL);
 INSERT INTO "pir_bridge_binding" VALUES('format','transparent-reference-companion-v3');
-INSERT INTO "pir_bridge_binding" VALUES('account-source',X'44D0F6FA11FCD6BDD03EDBB0AB9C9A14C6DE520C87B357BEE1F004879A816C89');
+INSERT INTO "pir_bridge_binding" VALUES('account-source',X'009D7AF427AA9411F838A752D1AEC2EBBE57984607016FC79B7953E4A0B1B855');
 INSERT INTO "pir_bridge_binding" VALUES('recut-epoch',0);
 CREATE TABLE pir_bridge_catalog (
         source BLOB NOT NULL CHECK(length(source)=32),

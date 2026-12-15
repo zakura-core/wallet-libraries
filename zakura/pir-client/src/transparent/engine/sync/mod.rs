@@ -58,7 +58,7 @@ use crate::transparent::engine::transport::{
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
-use zakura_pir_protocol::transparent::filter::{BlockHash, ScriptBytes, ShardMap};
+use zakura_pir_protocol::transparent::filter::{BlockHash, LookupKey, ScriptBytes, ShardMap};
 
 mod ahead;
 mod failures;
@@ -362,12 +362,13 @@ impl Clients {
 
 /// What one sync recovered.
 pub struct SyncOutcome {
+    /// Input indices the publication cannot index, including oversized scripts.
+    pub outside_coverage: Vec<usize>,
     pub ledger: Ledger,
     pub charges: ByteCharges,
     /// Shards where at least one script matched. Ascending.
     pub matched_shards: Vec<u64>,
-    /// Matches that turned out to hold no directory entry: the filter's false
-    /// positives, plus any script outside the private tables' coverage.
+    /// Filter matches that yielded no directory entry.
     pub unproductive_matches: u64,
     /// Height through which coverage is complete, including any provisional
     /// tail revision this sync used.
@@ -527,17 +528,51 @@ pub fn sync(
     chain: &impl ChainView,
     target_anchor: &Anchor,
 ) -> Result<SyncOutcome, SyncError> {
+    let keys = scripts
+        .iter()
+        .cloned()
+        .map(LookupKey::Legacy)
+        .collect::<Vec<_>>();
+    sync_keys(
+        map,
+        map_bytes,
+        geometry,
+        filters,
+        transport,
+        &keys,
+        birthday,
+        chain,
+        target_anchor,
+    )
+}
+
+/// Syncs legacy and PQ transparent keys. Only indexable keys contribute to coverage.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_keys(
+    map: &ShardMap,
+    map_bytes: u64,
+    geometry: &ServiceGeometry,
+    filters: &mut impl FilterSource,
+    transport: &mut impl ShardTransport,
+    keys: &[LookupKey],
+    birthday: u64,
+    chain: &impl ChainView,
+    target_anchor: &Anchor,
+) -> Result<SyncOutcome, SyncError> {
     let mut store = MemoryStore::new();
-    let mut provider = StaticScripts(
-        scripts
-            .iter()
-            .map(|script| ScriptEntry {
-                script: script.as_slice().to_vec(),
+    let mut outside_coverage = Vec::new();
+    let mut entries = Vec::new();
+    for (index, key) in keys.iter().enumerate() {
+        match key.clone().try_into() {
+            Ok(script) => entries.push(ScriptEntry {
+                script,
                 origin: ScriptOrigin::Derived,
                 required_from: birthday,
-            })
-            .collect(),
-    );
+            }),
+            Err(_) => outside_coverage.push(index),
+        }
+    }
+    let mut provider = StaticScripts(entries);
     let report = sync_into(
         &mut store,
         map,
@@ -552,6 +587,7 @@ pub fn sync(
     )?;
     match report.completion {
         Completion::Complete => Ok(SyncOutcome {
+            outside_coverage,
             ledger: report.ledger,
             charges: report.charges,
             matched_shards: report.matched_shards,
@@ -682,12 +718,7 @@ pub(crate) fn sync_into_tracking<S: WalletStore>(
         );
     }
     check_target_hash(map, target_anchor)?;
-    let retained = store
-        .events()?
-        .iter()
-        .map(|e| event_height(&e.event))
-        .max()
-        .unwrap_or(0);
+    let retained = store.highest_event_height()?;
     if let Some(a) = store.anchor()? {
         if a.height > target_anchor.height
             && chain.is_accepted(a.height, &a.hash) == Acceptance::Accepted
@@ -898,6 +929,7 @@ pub(crate) fn sync_into_tracking<S: WalletStore>(
         let declared = declared.get(pending.revision_digest.as_str()).copied();
         match unfinished(&pending, declared, lowest_saved, chain) {
             Unfinished::Rewind(height) => {
+                dropped.extend(pending.id);
                 truncate_from = Some(truncate_from.map_or(height, |held| held.min(height)));
             }
             Unfinished::Drop => dropped.extend(pending.id),
@@ -953,8 +985,16 @@ pub(crate) fn sync_into_tracking<S: WalletStore>(
         .pending()?
         .iter()
         .filter(|p| {
-            p.target_anchor.as_ref() != Some(target_anchor)
-                || p.id.is_some_and(|id| dropped.contains(&id))
+            // Drain cover work for every still-published revision. A live walk
+            // may also finish against its original target on an advancing chain.
+            p.id.is_some_and(|id| dropped.contains(&id))
+                || (p.dummy_queries.is_none()
+                    && !p.kind_mismatch
+                    && !p.target_anchor.as_ref().is_some_and(|old| {
+                        old == target_anchor
+                            || (old.height < target_anchor.height
+                                && chain.is_accepted(old.height, &old.hash) == Acceptance::Accepted)
+                    }))
         })
         .filter_map(|p| p.id)
         .collect();
@@ -1007,14 +1047,21 @@ pub(crate) fn sync_into_tracking<S: WalletStore>(
         // Pending page work first: it is already located, and finishing it
         // is the cheapest coverage available.
         let pending = store.pending()?;
-        let mut by_revision: BTreeMap<(u64, String), Vec<PendingPages>> = BTreeMap::new();
+        // Each walk clipped earlier fragments at its own target. Resume it
+        // there before planning the suffix, even for scripts in the same shard.
+        let mut by_revision = BTreeMap::<_, Vec<PendingPages>>::new();
         for item in pending {
+            let target = if item.dummy_queries.is_some() || item.kind_mismatch {
+                target_anchor
+            } else {
+                item.target_anchor.as_ref().unwrap_or(target_anchor)
+            };
             by_revision
-                .entry((item.shard_id, item.revision_digest.clone()))
+                .entry((item.shard_id, item.revision_digest.clone(), target.clone()))
                 .or_default()
                 .push(item);
         }
-        for ((shard_id, digest), mut items) in by_revision {
+        for ((shard_id, digest, walk_target), mut items) in by_revision {
             // An entry that failed earlier in this sync, or too often, is
             // not walked again; one still owing dummies sends them.
             let mut kept = Vec::with_capacity(items.len());
@@ -1064,7 +1111,7 @@ pub(crate) fn sync_into_tracking<S: WalletStore>(
                         transport,
                         charges,
                         limits,
-                        target_anchor,
+                        &walk_target,
                         chain,
                         &mut failures,
                     )
@@ -1113,8 +1160,8 @@ pub(crate) fn sync_into_tracking<S: WalletStore>(
                         break;
                     }
                     let scripts = work.entry(index).or_default();
-                    if !scripts.contains(&entry.script) {
-                        scripts.push(entry.script.clone());
+                    if !scripts.iter().any(|s| s == entry.script.as_slice()) {
+                        scripts.push(entry.script.to_vec());
                     }
                 }
             }

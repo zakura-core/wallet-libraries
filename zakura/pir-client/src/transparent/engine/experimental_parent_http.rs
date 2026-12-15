@@ -219,7 +219,14 @@ impl ParentExperiment {
         if decoded.element_count() as u64 != p.elements || decoded.bytes().len() as u64 != p.bytes {
             return Ok((false, cost));
         }
-        let matched = p.matches(decoded, scripts)?;
+        let Some(keys) = scripts
+            .iter()
+            .map(|s| zakura_pir_protocol::transparent::filter::LookupKey::from_table_key(s))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok((false, cost));
+        };
+        let matched = p.matches(decoded, &keys)?;
         Ok((!matched, cost))
     }
 }

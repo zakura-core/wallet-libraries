@@ -30,6 +30,9 @@ pub use seal::{
     ChoiceMeasure, Closed, DecoupledPolicy, DisplacementSealer, Limit, Occupancy, SealError,
     SealPolicy, SealReason, SealedChild, SealedDirectory, SealedShard, Sealer,
 };
-pub use tag::{SCRIPT_TAG_BYTES, page_tag_salt, resolve_tag_salt, script_tag, tag_salt};
+pub use tag::{
+    PQ_KEY_TAG_DOMAIN, SCRIPT_TAG_BYTES, lookup_key_tag, page_tag_salt, pq_key_tag,
+    resolve_tag_salt, script_tag, table_key_tag, tag_salt,
+};
 
 pub use zakura_pir_protocol::transparent::events;

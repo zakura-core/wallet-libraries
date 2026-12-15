@@ -253,6 +253,7 @@ mod tests {
     fn entry(id: u32) -> DisplayEntry {
         let p2pkh = |b: u8| [&[0x76, 0xa9, 0x14][..], &[b; 20], &[0x88, 0xac]].concat();
         DisplayFacts {
+            nsm_burn: 0,
             txid: txid(id),
             coinbase: false,
             fee: 1_000,

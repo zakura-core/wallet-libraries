@@ -47,6 +47,7 @@ fn receive(height: u64, tag: u8) -> TransparentEvent {
         output_index: 0,
         value: 50_000,
         coinbase: false,
+        pq: false,
     })
 }
 
@@ -70,14 +71,14 @@ fn shards(revision: u32) -> Vec<ShardSpec> {
             H0 + 299,
             true,
             0,
-            vec![(watched(), receive(H0 + 100, 1))],
+            vec![(watched().into(), receive(H0 + 100, 1))],
         ),
         shard(
             H0 + 300,
             H0 + 399 + 100 * u64::from(revision),
             false,
             revision,
-            vec![(watched(), receive(H0 + 350, 2))],
+            vec![(watched().into(), receive(H0 + 350, 2))],
         ),
     ]
 }
@@ -115,7 +116,11 @@ fn sync<S: WalletStore>(store: &mut S, served: &Served, chain: &mut StaticChain)
         &geometry,
         chain,
         &mut StaticScripts(vec![ScriptEntry {
-            script: watched().as_slice().to_vec(),
+            script: watched()
+                .as_slice()
+                .to_vec()
+                .try_into()
+                .expect("indexable legacy script"),
             origin: ScriptOrigin::Derived,
             required_from: H0,
         }]),
@@ -328,7 +333,11 @@ fn failing_sync<S: WalletStore>(store: &mut S, served: &Served, chain: &mut Stat
         &geometry,
         chain,
         &mut StaticScripts(vec![ScriptEntry {
-            script: watched().as_slice().to_vec(),
+            script: watched()
+                .as_slice()
+                .to_vec()
+                .try_into()
+                .expect("indexable legacy script"),
             origin: ScriptOrigin::Derived,
             required_from: H0,
         }]),
@@ -392,4 +401,73 @@ fn failed_syncs_leave_only_the_adopted_maps_revisions_cached() {
             [current_revisions.clone(), current_revisions]
         );
     }
+}
+
+#[test]
+fn raw_legacy_keys_do_not_select_pq_rows_or_claim_oversized_script_coverage() {
+    use zakura_pir_client::transparent::engine::{sync, sync_keys};
+    use zakura_pir_protocol::transparent::filter::LookupKey;
+
+    let root = tempfile::tempdir().unwrap();
+    let key = LookupKey::pq(0, 1, [9; 32]);
+    let raw = ScriptBytes::new(key.to_table_key().unwrap().into_owned());
+    let mut event = receive(H0 + 1, 1);
+    let TransparentEvent::Receive(ref mut receipt) = event else {
+        unreachable!()
+    };
+    receipt.pq = true;
+    let map = fixture::publish(
+        root.path(),
+        &[ShardSpec::first(
+            H0,
+            H0 + 9,
+            true,
+            vec![
+                (key.clone(), event),
+                (LookupKey::Legacy(raw.clone()), receive(H0 + 2, 2)),
+            ],
+        )],
+        SEAL,
+        synthetic,
+        vec![],
+    );
+    let mut server = Server::start();
+    let url = server.serve(root.path());
+    let options = HttpOptions::default();
+    let mut filters = HttpFilterSource::new(&url, &options).unwrap();
+    let mut transport = HttpShardTransport::new(&url, &options).unwrap();
+    let geometry = parse_init(&transport.init().unwrap().0).unwrap();
+    let chain = StaticChain::from_map(&map);
+    let anchor = Anchor {
+        height: H0 + 9,
+        hash: synthetic(H0 + 9).to_display_hex(),
+    };
+    let legacy = sync(
+        &map,
+        0,
+        &geometry,
+        &mut filters,
+        &mut transport,
+        &[raw, ScriptBytes::new(vec![0x51; 41])],
+        H0,
+        &chain,
+        &anchor,
+    )
+    .unwrap();
+    assert_eq!(legacy.outside_coverage, vec![0, 1]);
+    assert_eq!(legacy.charges.queries(), 0);
+    let typed = sync_keys(
+        &map,
+        0,
+        &geometry,
+        &mut filters,
+        &mut transport,
+        &[key],
+        H0,
+        &chain,
+        &anchor,
+    )
+    .unwrap();
+    assert!(typed.outside_coverage.is_empty());
+    assert_eq!(typed.ledger.confirmed_balance(), 50_000);
 }

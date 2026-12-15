@@ -19,6 +19,10 @@ type SpendKey = (Txid, u32, Txid, u32);
 #[derive(Clone, Debug, Default)]
 struct State {
     identity: Option<SetIdentity>,
+    #[cfg(feature = "sqlite")]
+    pq_binding: Option<[u8; 32]>,
+    #[cfg(feature = "sqlite")]
+    recut_epoch: u32,
     anchor: Option<Anchor>,
     settled_through: Option<u64>,
     covered_through: Option<u64>,
@@ -76,6 +80,25 @@ impl MemoryStore {
     }
 }
 
+#[cfg(feature = "sqlite")]
+impl crate::transparent::pq::PqWalletStore for MemoryStore {
+    fn bind_pq(&mut self, binding: [u8; 32]) -> Result<Option<u32>, StoreError> {
+        match self.state.pq_binding {
+            Some(held) if held != binding => return Ok(None),
+            None if self.state.identity.is_some() || !self.state.scripts.is_empty() => {
+                return Ok(None);
+            }
+            _ => self.state.pq_binding = Some(binding),
+        }
+        Ok(Some(self.state.recut_epoch))
+    }
+
+    fn record_pq_epoch(&mut self, epoch: u32) -> Result<(), StoreError> {
+        self.state.recut_epoch = epoch.max(self.state.recut_epoch);
+        Ok(())
+    }
+}
+
 impl WalletStore for MemoryStore {
     fn set_identity(&self) -> Result<Option<SetIdentity>, StoreError> {
         Ok(self.state.identity.clone())
@@ -112,7 +135,7 @@ impl WalletStore for MemoryStore {
     fn add_scripts(&mut self, entries: &[ScriptEntry]) -> Result<usize, StoreError> {
         let mut added = 0;
         for entry in entries {
-            match self.state.scripts.get_mut(&entry.script) {
+            match self.state.scripts.get_mut(entry.script.as_slice()) {
                 Some(existing) => {
                     // Coverage once required stays required.
                     existing.required_from = existing.required_from.min(entry.required_from);
@@ -120,7 +143,7 @@ impl WalletStore for MemoryStore {
                 None => {
                     self.state
                         .scripts
-                        .insert(entry.script.clone(), entry.clone());
+                        .insert(entry.script.to_vec(), entry.clone());
                     added += 1;
                 }
             }
@@ -141,6 +164,17 @@ impl WalletStore for MemoryStore {
             .filter(|range| range.kind == CoverageKind::Provisional)
             .cloned()
             .collect())
+    }
+
+    fn highest_event_height(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .state
+            .receives
+            .values()
+            .chain(self.state.spends.values())
+            .map(|e| Self::height_of(&e.event))
+            .max()
+            .unwrap_or(0))
     }
 
     fn events(&self) -> Result<Vec<StoredEvent>, StoreError> {
@@ -395,8 +429,15 @@ impl WalletStore for MemoryStore {
         // the accepted chain. A tail replaced by a later revision keeps the
         // runs its sealed page shards share, which is what lets the catch-up
         // stop at them.
-        // All pending retrievals are inexpensive to re-plan and may contain old-branch data.
-        self.state.pending.clear();
+        // Keep cover obligations until the sync checks their revision.
+        self.state.pending.retain(|_, pending| {
+            pending.dummy_queries.is_some()
+                || pending.kind_mismatch
+                || pending
+                    .target_anchor
+                    .as_ref()
+                    .is_some_and(|anchor| anchor.height <= height)
+        });
         if let Some(anchor) = &mut self.state.anchor {
             if anchor.height > height {
                 anchor.height = height;

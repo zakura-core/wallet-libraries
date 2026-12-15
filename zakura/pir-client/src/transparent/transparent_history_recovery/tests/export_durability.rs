@@ -13,7 +13,7 @@ fn normalized_events_preserve_attribution_and_local_shard_anchor_after_reopen() 
     adapter
         .store
         .add_scripts(&[ScriptEntry {
-            script: script.clone(),
+            script: script.clone().try_into().expect("indexable legacy script"),
             origin: ScriptOrigin::Imported,
             required_from: map.start_height,
         }])
@@ -37,6 +37,7 @@ fn normalized_events_preserve_attribution_and_local_shard_anchor_after_reopen() 
             output_index: 0,
             value: 100,
             coinbase: false,
+            pq: false,
         });
     let spend = TransparentEvent::Spend(zakura_pir_protocol::transparent::events::SpendEvent {
         metadata: Some(spend_meta),
@@ -46,6 +47,7 @@ fn normalized_events_preserve_attribution_and_local_shard_anchor_after_reopen() 
         input_index: 0,
         spent_txid: zakura_pir_protocol::transparent::events::Txid([1; 32]),
         spent_output_index: 0,
+        pq: false,
     });
     adapter
         .store
@@ -286,7 +288,7 @@ fn empty_replacement_retains_notice_until_wallet_reconciliation_commits() {
             &scripts
                 .iter()
                 .map(|script| ScriptEntry {
-                    script: script.clone(),
+                    script: script.clone().try_into().expect("indexable legacy script"),
                     origin: ScriptOrigin::Imported,
                     required_from: start,
                 })

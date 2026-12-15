@@ -23,7 +23,7 @@ pub mod http;
 pub mod init;
 pub mod ledger;
 pub mod memory_store;
-mod progress;
+pub(crate) mod progress;
 pub mod store;
 pub mod sync;
 #[cfg(feature = "engine-conformance")]
@@ -37,11 +37,11 @@ pub use ledger::{ConfirmedSpend, Ledger, LedgerError, TransactionSummary, Unreso
 pub use memory_store::MemoryStore;
 pub use store::{
     Anchor, CoverageKind, CoverageRange, DummyQueries, PendingPages, ScriptEntry, ScriptOrigin,
-    SetIdentity, SetupBlob, SetupKey, ShardCommit, StoreError, StoredEvent, WalletStore,
+    SetIdentity, SetupBlob, SetupKey, ShardCommit, StoreError, StoredEvent, TableKey, WalletStore,
 };
 pub use sync::{
     Completion, FailedEntry, GeometryParams, IncompleteReason, MAX_CONTENT_FAILURES,
-    ServiceGeometry, SyncError, SyncOutcome, SyncReport, WorkLimits, sync, sync_into,
+    ServiceGeometry, SyncError, SyncOutcome, SyncReport, WorkLimits, sync, sync_into, sync_keys,
 };
 pub use transport::{
     BudgetStop, ByteCharges, FilterSource, Overloaded, ShardReply, ShardRequest, ShardTransport,

@@ -148,7 +148,7 @@ fn seeded(
     adapter
         .store
         .add_scripts(&[ScriptEntry {
-            script: script.to_vec(),
+            script: script.to_vec().try_into().expect("indexable legacy script"),
             origin: ScriptOrigin::Imported,
             required_from,
         }])
@@ -209,7 +209,7 @@ fn cover(adapter: &mut TransparentHistoryRecovery, map: &ShardMap) {
     adapter
         .store
         .add_scripts(&[ScriptEntry {
-            script: script.clone(),
+            script: script.clone().try_into().expect("indexable legacy script"),
             origin: ScriptOrigin::Imported,
             required_from: map.start_height,
         }])
@@ -381,6 +381,7 @@ fn revisions(batch: &RecoveryBatch<u32>) -> Vec<RecoveryRevision> {
 fn store_page(entry: &ShardMapEntry, script: &[u8], row: u32) -> PendingPages {
     PendingPages {
         dummy_queries: None,
+        kind_mismatch: false,
         id: None,
         shard_id: entry.shard_id,
         revision_digest: entry.manifest_digest.clone(),

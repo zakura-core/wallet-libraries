@@ -189,6 +189,18 @@ proptest! {
             effect_offsets.push(offset_of(&bytes, input.prevout_txid));
         }
 
+        if let Some(fields) = view.v7() {
+            for input in fields.pq_inputs() {
+                if !input.script_sig.is_empty() {
+                    auth_offsets.push(offset_of(&bytes, input.script_sig));
+                }
+                effect_offsets.push(offset_of(&bytes, input.prevout_txid));
+            }
+            for output in fields.pq_outputs() {
+                effect_offsets.push(offset_of(&bytes, output.commitment));
+            }
+        }
+
         for (offsets, changes) in [(auth_offsets, false), (effect_offsets, true)] {
             for at in offsets {
                 let mut mutated = bytes.clone();

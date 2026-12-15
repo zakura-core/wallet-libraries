@@ -17,6 +17,7 @@ fn stale_store_facts_drop_their_shard_instead_of_failing() {
             output_index: 0,
             value: 100,
             coinbase: false,
+            pq: false,
         })
     };
     let end = (sealed.end_height, sealed.terminal_block_hash.as_str());

@@ -107,7 +107,7 @@ impl SetIdentity {
 }
 
 /// The chain block a wallet has accepted as the end of its coverage.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Anchor {
     pub height: u64,
     /// Display hex.
@@ -122,11 +122,67 @@ pub enum ScriptOrigin {
     Imported,
 }
 
+/// A canonical, indexable directory key. Raw script bytes always mean legacy.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct TableKey(Vec<u8>);
+
+impl TableKey {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Decode a previously validated store key, including its namespace.
+    pub(crate) fn decode(bytes: Vec<u8>) -> Result<Self, &'static str> {
+        let key = zakura_pir_protocol::transparent::filter::LookupKey::from_table_key(&bytes)
+            .ok_or("invalid stored transparent table key")?;
+        Self::try_from(key)
+    }
+}
+
+impl TryFrom<zakura_pir_protocol::transparent::filter::LookupKey> for TableKey {
+    type Error = &'static str;
+
+    fn try_from(
+        key: zakura_pir_protocol::transparent::filter::LookupKey,
+    ) -> Result<Self, Self::Error> {
+        let bytes = key.to_table_key().ok_or("excluded transparent script")?;
+        if bytes.len() > zakura_pir_protocol::transparent::shard::MAX_SCRIPT_BYTES {
+            return Err("transparent script exceeds directory capacity");
+        }
+        Ok(Self(bytes.into_owned()))
+    }
+}
+
+impl TryFrom<Vec<u8>> for TableKey {
+    type Error = &'static str;
+
+    fn try_from(script: Vec<u8>) -> Result<Self, Self::Error> {
+        Self::try_from(zakura_pir_protocol::transparent::filter::LookupKey::legacy(
+            script,
+        ))
+    }
+}
+
+impl std::ops::Deref for TableKey {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl<'de> Deserialize<'de> for TableKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::decode(Vec::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
 /// One script the wallet is responsible for, and the height its required
 /// coverage begins at.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptEntry {
-    pub script: Vec<u8>,
+    pub script: TableKey,
     pub origin: ScriptOrigin,
     /// First height the wallet needs covered for this script. The wallet's
     /// own rule decides it; a derived script's is typically the birthday,
@@ -225,6 +281,9 @@ pub struct PendingPages {
     pub attempts: u32,
     /// Cover traffic must finish before this failed entry can be suppressed.
     pub dummy_queries: Option<DummyQueries>,
+    /// A prior kind mismatch requires this walk to finish without granting
+    /// coverage, even after the original inline events leave the cursor.
+    pub kind_mismatch: bool,
     pub target_anchor: Option<Anchor>,
 }
 
@@ -302,7 +361,8 @@ impl ShardCommit {
                 if pending
                     .dummy_queries
                     .is_some_and(|cover| cover.remaining == 0)
-                    || pending.dummy_queries.is_some() && pending.target_anchor.is_none()
+                    || (pending.dummy_queries.is_some() || pending.kind_mismatch)
+                        && pending.target_anchor.is_none()
                 {
                     return Err(StoreError::Corrupt(
                         "invalid pending cover obligation".into(),
@@ -404,6 +464,16 @@ pub trait WalletStore {
 
     /// Every kept event in canonical order.
     fn events(&self) -> Result<Vec<StoredEvent>, StoreError>;
+    /// Highest retained event height, or zero for an empty store.
+    fn highest_event_height(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .events()?
+            .iter()
+            .map(|e| u64::from(e.event.height()))
+            .max()
+            .unwrap_or(0))
+    }
+
     /// The ledger replayed from `events`.
     fn ledger(&self) -> Result<Ledger, StoreError> {
         let mut events: Vec<(Vec<u8>, TransparentEvent)> = self
@@ -426,8 +496,9 @@ pub trait WalletStore {
         settled_through: u64,
         covered_through: u64,
     ) -> Result<u64, StoreError>;
-    /// Removes every event, coverage range and pending item above `height`
-    /// and lowers the anchor to it. A reorg or a replaced provisional tail.
+    /// Removes every event, coverage range and ordinary pending item above `height`.
+    /// It lowers the anchor to that height. It keeps unfinished cover work
+    /// until the sync checks whether the publication still serves its revision.
     fn rollback_above(&mut self, anchor: &Anchor, reason: &str) -> Result<u64, StoreError>;
     /// Provisional coverage under `revision_digest` becomes settled: the same
     /// bytes were sealed.
@@ -512,6 +583,9 @@ impl<T: WalletStore + ?Sized> WalletStore for Box<T> {
     }
     fn events(&self) -> Result<Vec<StoredEvent>, StoreError> {
         (**self).events()
+    }
+    fn highest_event_height(&self) -> Result<u64, StoreError> {
+        (**self).highest_event_height()
     }
     fn commit_shard(&mut self, commit: ShardCommit) -> Result<u64, StoreError> {
         (**self).commit_shard(commit)

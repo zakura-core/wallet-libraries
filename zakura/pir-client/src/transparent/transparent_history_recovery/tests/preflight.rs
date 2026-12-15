@@ -94,7 +94,9 @@ fn missing_or_unaccepted_targets_and_oversized_watch_sets_fail_before_retrieval(
         .add_scripts(
             &(0..=40)
                 .map(|i| ScriptEntry {
-                    script: address_script(TransparentAddress::ScriptHash([i; 20])),
+                    script: address_script(TransparentAddress::ScriptHash([i; 20]))
+                        .try_into()
+                        .expect("indexable legacy script"),
                     origin: ScriptOrigin::Imported,
                     required_from: map.start_height,
                 })
