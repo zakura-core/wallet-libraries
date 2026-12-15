@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Verify every new key in a PQ transparent cosigner's own batch before accepting
+  a policy or update, including keys for which other cosigners have yet to supply
+  their keys.
+
 ## [0.2.0-rc.4] - 2026-12-15
 
 ### Changed
