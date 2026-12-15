@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.4] - 2026-12-15
+
+### Changed
+
+- Align dependencies with the wallet 0.2.0-rc.4 release on Common 7.0.1-rc.1.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed

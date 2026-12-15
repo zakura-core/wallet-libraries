@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.4] - 2026-12-15
+
+### Changed
+
+- Use the wallet backend and SQLite release with RPC payment branch checks and PQ transparent recovery.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed

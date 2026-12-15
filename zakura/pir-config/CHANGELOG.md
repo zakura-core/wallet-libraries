@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0-rc.4 - 2026-12-15
+
+- Use the matching PIR protocol release for the version 13 layout.
+
 ## 0.2.0-rc.3 - 2026-12-14
 
 - Use PIR protocol 0.2.0-rc.3.

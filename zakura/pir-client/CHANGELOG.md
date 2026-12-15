@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.4] - 2026-12-15
+
+### Changed
+
+- Recover PQ transparent payments privately with the version 13 PIR layout.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed

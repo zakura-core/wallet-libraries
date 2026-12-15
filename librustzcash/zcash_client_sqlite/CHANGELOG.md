@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.4] - 2026-12-15
+
+### Changed
+
+- Store coinbase status for PQ transparent transactions discovered from compact blocks. Opening an existing wallet applies a schema migration.
+
 - ZeWIF imports, pending transaction history and receipt attribution now recognize compatible branch IDs.
 
 ## [0.2.0-rc.3] - 2026-12-14
