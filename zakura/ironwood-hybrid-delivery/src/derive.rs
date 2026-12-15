@@ -89,7 +89,9 @@ mod tests {
     use super::*;
 
     /// Frozen answers for fixed inputs, so a change to the derivations is noticed. Both
-    /// were also computed independently with Python's `hashlib.blake2b`.
+    /// values were reproduced with an independent BLAKE2b implementation (Python's
+    /// `hashlib.blake2b` with the same personalizations and inputs), so they check the
+    /// derivation formulas and not only this crate's earlier output.
     #[test]
     fn derivations_have_fixed_answers() {
         let native = NoteCipherKey([1; 32]);

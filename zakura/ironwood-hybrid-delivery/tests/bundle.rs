@@ -716,6 +716,10 @@ fn hash_hex(bytes: &[u8]) -> String {
     )
 }
 
+/// A regression snapshot of this crate's own output: the frozen encapsulation key bytes
+/// and hash were taken from a first run, not computed independently, so they catch a
+/// change to the KEM key derivation or the ML-KEM library but do not prove either
+/// correct.
 #[test]
 fn key_derivation_known_answers() {
     let kem = KemKeyPair::from_seed(&[0x11; 32], COIN_TYPE, AccountId::ZERO).unwrap();
@@ -741,6 +745,10 @@ fn key_derivation_known_answers() {
     assert!(KemKeyPair::from_seed(&[0; 31], COIN_TYPE, AccountId::ZERO).is_err());
 }
 
+/// A regression snapshot of this crate's own output: the frozen hashes of the entry and
+/// the two note ciphertexts were taken from a first run with a fixed random number
+/// generator, not computed independently. They catch a change in how a payment is built
+/// (including in the upstream builder's use of randomness) but do not prove it correct.
 #[test]
 fn a_fixed_randomness_payment_has_known_bytes_and_decrypts() {
     let alice = hybrid_account(1);
