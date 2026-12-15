@@ -26,17 +26,23 @@
 //!   Random filler is never used, because random bytes can be told apart from a real
 //!   ciphertext.
 //!
-//! The sending API takes a [`Receiver`], which is either hybrid or legacy, so paying a
-//! hybrid receiver always produces a hybrid note: a [`HybridReceiver`] does not expose
-//! its address on its own, so it cannot be turned into a legacy receiver through this
-//! crate.
+//! The sending API takes a [`Receiver`], which is either hybrid or legacy, and it does
+//! not offer a way to pay a [`HybridReceiver`] with an ECDH-only note. That is a
+//! convenience, not a protection: [`HybridReceiver::to_bytes`] starts with the raw
+//! address, and any sender can pay that address with an ordinary note by using a
+//! transaction builder directly. The protection is on the receiving side, which refuses
+//! such a note.
 //!
 //! The receiving side ([`HybridAccount::scan_action`]) tries both decryptions for every
 //! action and reports a hybrid note, a legacy note at an address that is not one of the
 //! account's hybrid receivers, a *refused* ECDH-only note sent to a hybrid receiver's
 //! address (which a wallet should surface and must not count as spendable balance of the
-//! hybrid account), or nothing. The sender recovers its own outputs of both kinds with
-//! its outgoing viewing key ([`recover_output`]) without holding any KEM secret.
+//! hybrid account), or nothing. The refusal happens only in this crate's
+//! [`HybridAccount::scan_action`] and [`HybridAccount::scan_bundle`]: a wallet's ordinary
+//! scanner decrypts such a note with its incoming viewing key and treats it as
+//! spendable until this crate is wired into it. The sender recovers its own outputs of
+//! both kinds with its outgoing viewing key ([`recover_output`]) without holding any KEM
+//! secret.
 //!
 //! # Key derivation
 //!
@@ -61,19 +67,58 @@
 //! or outgoing keys in a bundle repeat, and the two derivations are domain separated.
 //! This matters because note encryption uses a fixed nonce.
 //!
-//! # Limits of this prototype
+//! # Threat model and limits
 //!
-//! - Compact (light-client) trial decryption cannot find a hybrid note: it uses the
-//!   native note key, and compact blocks carry no delivery data. A wallet that wants
-//!   hybrid notes must scan full transactions.
-//! - Timing uniformity is not claimed. Receiving always performs both trial
-//!   decryptions and always decapsulates a 1,088-byte entry (ML-KEM uses implicit
-//!   rejection, so decapsulation always yields a secret), and the reported outcome
-//!   depends only on which decryption succeeded; but no constant-time analysis was done.
-//! - Secrets are zeroized where the dependency types allow it: the KEM decapsulation
-//!   key, shared secrets, the KEM seed and the note keys. Intermediate hash states and
-//!   the outgoing plaintext are not.
-//! - Only external-scope addresses are scanned.
+//! The scheme aims to keep a hybrid note's contents (value, memo, recipient) secret from
+//! someone who records the chain today and later breaks the elliptic-curve key
+//! agreement. It changes nothing else: nullifiers, value commitments, spend
+//! authorization and the proof system are as classical as before.
+//!
+//! **One KEM key per account.** Every hybrid receiver of an account publishes the same
+//! 1,184-byte ML-KEM encapsulation key. Anyone who sees two hybrid receivers of one
+//! account can tell that they belong to the same wallet, unlike ordinary diversified
+//! addresses, which cannot be linked. This prototype keeps one key per account. The
+//! alternatives are one KEM key pair per address index, at the cost of one
+//! decapsulation per hybrid receiver for every scanned action, or a diversifiable KEM.
+//!
+//! **The KEM secret comes from the seed.** [`KemKeyPair::from_seed`] derives it from the
+//! wallet seed, not from the viewing-key hierarchy. A wallet holding only viewing keys
+//! cannot find hybrid notes unless it is separately given the KEM decapsulation key, and
+//! this crate offers no way to export or import that key on its own.
+//!
+//! **What each party can do.**
+//!
+//! - *An observer of the chain today* sees one 1,088-byte ML-KEM ciphertext per action,
+//!   whatever the action is, and so cannot tell hybrid payments from legacy payments or
+//!   padding by their entries. This relies on ML-KEM-768 ciphertexts not revealing which
+//!   key they were made for, which this prototype assumes without further analysis.
+//!   Everything else the observer sees is what a standard Ironwood bundle shows.
+//! - *An attacker who later breaks the elliptic-curve key agreement* can compute the
+//!   standard ECDH note key of an action, but for a hybrid note that is not enough: the
+//!   note key also depends on the ML-KEM shared secret, which needs the recipient's KEM
+//!   decapsulation key. Legacy outputs, and the standard fields of every action, stay
+//!   exposed to such an attacker exactly as they are today.
+//! - *The holder of the outgoing viewing key* decrypts the hybrid notes it sent, as in
+//!   the standard protocol. That path does not use the KEM: it rests on the outgoing
+//!   viewing key, a symmetric secret, which the elliptic-curve attacker above does not
+//!   learn.
+//! - *The sender* knows the note it made, whatever the encryption.
+//!
+//! **Not claimed.**
+//!
+//! - Timing uniformity. Receiving always performs both trial decryptions and always
+//!   decapsulates a 1,088-byte entry (ML-KEM uses implicit rejection, so decapsulation
+//!   always yields a secret), and the reported outcome depends only on which decryption
+//!   succeeded; but no constant-time analysis was done.
+//! - Compact (light-client) scanning. Compact trial decryption cannot find a hybrid
+//!   note: it uses the native note key, and compact blocks carry no delivery data. A
+//!   wallet that wants hybrid notes must scan full transactions.
+//! - Internal-scope scanning. Only external-scope addresses are scanned, so change must
+//!   be paid to an external hybrid receiver of the account to be found here.
+//!
+//! **Clearing secrets from memory.** Secrets are zeroized where the dependency types
+//! allow it: the KEM decapsulation key, shared secrets, the KEM seed and the note keys.
+//! Intermediate hash states and the outgoing plaintext are not.
 #![deny(missing_docs)]
 
 mod derive;

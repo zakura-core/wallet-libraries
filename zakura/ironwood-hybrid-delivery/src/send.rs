@@ -52,11 +52,13 @@ impl fmt::Display for InvalidReceiver {
 
 impl std::error::Error for InvalidReceiver {}
 
-/// An Ironwood payment address together with an ML-KEM-768 encapsulation key. Notes to
-/// it are always hybrid.
+/// An Ironwood payment address together with an ML-KEM-768 encapsulation key.
+/// [`HybridDelivery`] always pays it with a hybrid note.
 ///
-/// Its address is deliberately not exposed on its own, so that a payer cannot turn a
-/// hybrid receiver into a legacy one with this crate.
+/// This crate does not offer a way to pay it with an ECDH-only note, but that does not
+/// prevent one: [`Self::to_bytes`] starts with the raw address, which any transaction
+/// builder can pay directly. The recipient's scan refuses such a note
+/// ([`crate::Incoming::RefusedEcdhOnly`]).
 #[derive(Clone, PartialEq, Eq)]
 pub struct HybridReceiver {
     address: Address,

@@ -60,6 +60,9 @@ pub enum Incoming {
     /// sender following this scheme never makes one, and it lacks the post-quantum
     /// protection the receiver asked for. A wallet should surface it and must not count
     /// it as spendable balance of the hybrid account.
+    ///
+    /// Only this crate's scan reports the refusal. A wallet's ordinary scanner decrypts
+    /// the same note with the incoming viewing key and treats it as spendable.
     RefusedEcdhOnly(ReceivedNote),
     /// Nothing for this account.
     Nothing,
