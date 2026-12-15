@@ -199,6 +199,11 @@ for your transaction. Fees depend on the inputs, threshold and fee rule.
 **Each cosigner** parses its own copy. The preview needs the previously
 accepted policy and funding transactions, but no signing device.
 
+For every input spending a policy address, include the reviewing cosigner's
+public key and its exact ZIP 48 origin. A missing or incorrect entry causes
+review and signing to reject the entire PCZT before approval or budget
+reservation. Inputs outside the policy remain unsigned by this cosigner.
+
 ```rust
 let mut copy = Pczt::parse(&unsigned, &net, target)?;
 let preview = review_threshold_payment(&net, target, &policy, &copy, &funding)?;

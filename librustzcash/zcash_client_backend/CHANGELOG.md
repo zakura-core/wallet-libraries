@@ -7,6 +7,11 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Fixed
+
+- ZIP 48 review and signing now reject the entire PCZT if any input spends a
+  policy address but omits or misstates the reviewing cosigner's key origin.
+
 ## [0.2.0-rc.4] - 2026-12-15
 
 ### Changed
