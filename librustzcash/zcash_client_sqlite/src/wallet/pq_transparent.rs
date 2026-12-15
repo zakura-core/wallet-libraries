@@ -4,7 +4,7 @@ use std::borrow::BorrowMut;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use zakura_pq_keys::{
-    PqKeyIndex, PqKeyPolicy, PqProvisioningSigner, PqPublicKeyRecord, external_discovery_end,
+    PqKeyPolicy, PqProvisioningSigner, PqPublicKeyRecord, external_discovery_end,
 };
 use zcash_client_backend::pq_transparent::{PqTransparentReceiver, check_activation};
 use zcash_protocol::consensus::{BlockHeight, NetworkType, Parameters};

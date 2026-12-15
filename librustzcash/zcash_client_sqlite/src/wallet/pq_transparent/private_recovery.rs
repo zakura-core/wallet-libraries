@@ -473,7 +473,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 mod tests {
     use super::*;
     use secrecy::SecretVec;
-    use zakura_pq_keys::SeedPqSigner;
+    use zakura_pq_keys::{PqSigner as _, SeedPqSigner};
     use zcash_client_backend::data_api::{
         AccountBirthday, WalletWrite as _,
         chain::ChainState,
@@ -978,24 +978,44 @@ mod tests {
             mined_height: NU8 + 1,
             coinbase: false,
         };
+        // Since #584, a fresh wallet stays at key 0 even after settlement.
         assert!(matches!(
             db.apply_pq_transparent_private_recovery(&ws0, &[seed_receipt], &[], confirmations)
                 .unwrap(),
-            PqTransparentSync::Provision(_)
+            PqTransparentSync::Complete(_)
         ));
-        let PqTransparentWatchState::Provision(r1) =
-            db.pq_transparent_private_watch_set(account).unwrap()
-        else {
-            panic!("expected Provision for key 1");
-        };
-        db.provision_pq_transparent_keys(account, &mut signer, r1)
+        // Seed a pre-existing key 1 into `pq_transparent_keys` to exercise multi-key recovery.
+        let account_id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+        let extra = signer
+            .keygen_public(
+                zip32::AccountId::ZERO,
+                PqKeyPolicy::first_slice(),
+                PqKeyIndex::new(1).unwrap()..PqKeyIndex::new(2).unwrap(),
+            )
+            .unwrap();
+        let receiver = PqTransparentReceiver::from_provisioned_key(
+            &_network,
+            &extra[0],
+            BlockHeight::from_u32(NU8),
+        )
+        .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO pq_transparent_keys (account_id, scope, key_index, public_key, commitment)
+                 VALUES (?1, 0, 1, ?2, ?3)",
+                params![
+                    account_id,
+                    extra[0].public_key.as_slice(),
+                    receiver.commitment().as_slice(),
+                ],
+            )
             .unwrap();
         let PqTransparentWatchState::Watch(watch_set) =
             db.pq_transparent_private_watch_set(account).unwrap()
         else {
             panic!("expected Watch covering keys 0 and 1");
         };
-        assert!(watch_set.keys.len() >= 2);
+        assert_eq!(watch_set.keys.len(), 2);
         let key_a = watch_set.keys[0].key_index;
         let key_b = watch_set.keys[1].key_index;
 

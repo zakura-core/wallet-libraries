@@ -403,13 +403,13 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
         "durable SqliteStore must not re-query unchanged shards on steady tip"
     );
 
-    // 2. Advance past PQ_TRANSPARENT_SETTLEMENT_DEPTH (100): key 0 (@110) and key 1 (@115)
-    //    are settled; key 2 (@1,050) is neither mature nor settled.
+    // 2. Advance past PQ_TRANSPARENT_SETTLEMENT_DEPTH (100). Since #584, a fresh wallet
+    //    finishes recovery with key 0 alone (no Provision(1..2) after settlement).
     assert!(SETTLED_TIP - 115 >= PQ_TRANSPARENT_SETTLEMENT_DEPTH);
     assert!(SETTLED_TIP - 1_050 < PQ_TRANSPARENT_SETTLEMENT_DEPTH);
     seed_scanned_blocks(file.path(), &mut db, INITIAL_TIP + 1, SETTLED_TIP);
 
-    match sync_pq_transparent_account_private(
+    let PqPirSyncOutcome::Complete(settled_key0_balance) = sync_pq_transparent_account_private(
         &mut db,
         account,
         confirmations,
@@ -419,36 +419,40 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
         &mut filters,
         &mut transport,
     )
-    .expect("settled sync pass 1 succeeds")
-    {
-        PqPirSyncOutcome::Provision(range) => {
-            assert_eq!(range.start.index(), 1);
-            assert_eq!(range.end.index(), 2);
-            db.provision_pq_transparent_keys(account, &mut signer, range)
-                .unwrap();
-        }
-        other => panic!("expected Provision(1..2), got {other:?}"),
-    }
+    .expect("settled sync with key 0 succeeds") else {
+        panic!("expected Complete for fresh wallet at key 0 after settlement");
+    };
+    assert_eq!(settled_key0_balance.tip.height, SETTLED_TIP);
+    assert_eq!(u64::from(settled_key0_balance.spendable_value), 10_000);
+    assert_eq!(u64::from(settled_key0_balance.total()), 10_000);
 
-    match sync_pq_transparent_account_private(
-        &mut db,
-        account,
-        confirmations,
-        &limits,
-        &source,
-        &mut store,
-        &mut filters,
-        &mut transport,
-    )
-    .expect("settled sync pass 2 succeeds")
+    // Seed pre-existing keys 1 and 2 (as in an existing multi-key wallet) and confirm
+    // private recovery still recovers their receipts (key 1 settled, key 2 immature coinbase).
     {
-        PqPirSyncOutcome::Provision(range) => {
-            assert_eq!(range.start.index(), 2);
-            assert_eq!(range.end.index(), 3);
-            db.provision_pq_transparent_keys(account, &mut signer, range)
-                .unwrap();
+        let conn = rusqlite::Connection::open(file.path()).unwrap();
+        let account_id: i64 = conn
+            .query_row("SELECT id FROM accounts LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+        for index in 1..3u32 {
+            let record = &expected_records[index as usize];
+            let receiver = PqTransparentReceiver::from_provisioned_key(
+                &network,
+                record,
+                BlockHeight::from_u32(NU8_HEIGHT),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pq_transparent_keys (account_id, scope, key_index, public_key, commitment)
+                 VALUES (?1, 0, ?2, ?3, ?4)",
+                rusqlite::params![
+                    account_id,
+                    index,
+                    record.public_key.as_slice(),
+                    receiver.commitment().as_slice(),
+                ],
+            )
+            .unwrap();
         }
-        other => panic!("expected Provision(2..3), got {other:?}"),
     }
 
     let PqPirSyncOutcome::Complete(final_balance) = sync_pq_transparent_account_private(
@@ -461,8 +465,8 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
         &mut filters,
         &mut transport,
     )
-    .expect("settled sync pass 3 succeeds") else {
-        panic!("expected Complete after provisioning key 2");
+    .expect("multi-key settled sync succeeds") else {
+        panic!("expected Complete for seeded multi-key wallet");
     };
     assert_eq!(final_balance.tip.height, SETTLED_TIP);
     assert_eq!(u64::from(final_balance.spendable_value), 85_000);
@@ -960,11 +964,12 @@ fn advancing_tip_preserves_honest_and_failed_page_walks_across_reopen() {
     use zakura_pir_protocol::transparent::shard::{
         PAGE_ROW_BYTES, decode_page_row, page_row::encode_page_row,
     };
+    let mut honest_post_paths: Option<Vec<String>> = None;
     for (ordinal, inline) in [
+        (None, false),
         (Some(0), false),
         (Some(1), false),
         (None, true),
-        (None, false),
     ] {
         let (file, mut db, account, key) = private_wallet(INITIAL_TIP);
         let events = (0..240)
@@ -1064,6 +1069,16 @@ fn advancing_tip_preserves_honest_and_failed_page_walks_across_reopen() {
                 }
                 assert!(store.anchor().unwrap().is_none());
                 assert!(store.coverage(&script).unwrap().is_empty());
+                let credited: i64 = rusqlite::Connection::open(file.path())
+                    .unwrap()
+                    .query_row("SELECT COUNT(*) FROM pq_transparent_receipts", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(
+                    credited, 0,
+                    "mismatched recovery must credit no wallet receipt"
+                );
             } else {
                 assert_eq!(store.coverage(&script).unwrap()[0].end_height, INITIAL_TIP);
                 assert_eq!(store.events().unwrap().len(), 240);
@@ -1071,6 +1086,18 @@ fn advancing_tip_preserves_honest_and_failed_page_walks_across_reopen() {
         }
         let requests = server.requests();
         let posts: Vec<_> = requests.iter().filter(|r| r.method == "POST").collect();
+        let post_tables: Vec<String> = posts
+            .iter()
+            .map(|r| r.path.rsplit('/').next().unwrap().to_string())
+            .collect();
+        if let Some(expected) = &honest_post_paths {
+            assert_eq!(
+                post_tables, *expected,
+                "mismatched walk must emit the exact same POST table sequence as the honest run"
+            );
+        } else {
+            honest_post_paths = Some(post_tables);
+        }
         assert_eq!(
             posts
                 .iter()
