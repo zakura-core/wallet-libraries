@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+- ZeWIF imports, pending transaction history and receipt attribution now recognize compatible branch IDs.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed

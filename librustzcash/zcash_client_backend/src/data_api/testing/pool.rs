@@ -4723,7 +4723,46 @@ pub fn ordinary_canonical_crossing_is_unpadded_with_rolling_expiry<Dsf: DataStor
 
     // (6) The built transaction has the single Ironwood action the fee was charged for, and the
     // ZIP 318 rolling expiry, which every crossing in the same period shares.
-    let txids = st.create_proposed_expecting(&canonical, 1);
+    let target = BlockHeight::from(canonical.min_target_height());
+    let rolling = zip318::expiry_height(&zip318::BlockSpacing::for_network(&network), target);
+    let tip = target - 1;
+    let mut build = |upgrade_height: BlockHeight| {
+        let info = crate::proto::service::LightdInfo {
+            chain_name: "regtest".into(),
+            block_height: u32::from(tip).into(),
+            consensus_branch_id: format!(
+                "{:08x}",
+                u32::from(consensus::BranchId::for_height(&network, tip))
+            ),
+            upgrade_height: u32::from(upgrade_height).into(),
+            ..Default::default()
+        };
+        crate::data_api::wallet::create_proposed_transactions_on_branch::<
+            _,
+            _,
+            Infallible,
+            _,
+            Infallible,
+            _,
+        >(
+            st.wallet_mut(),
+            &network,
+            info.payment_branch(&network, tip).unwrap(),
+            &MockSpendProver,
+            &MockOutputProver,
+            &SpendingKeys::from_unified_spending_key(account.usk().clone()),
+            OvkPolicy::Sender,
+            &canonical,
+            // An ordinary send's expiry must never replace the shared expiry.
+            Some(boundary + 40),
+        )
+    };
+    assert_matches!(
+        build(rolling),
+        Err(Error::ExpiryHeightConflictsWithCanonicalCrossing { .. })
+    );
+    let txids = build(rolling + 1).unwrap();
+    assert_eq!(txids.len(), 1);
     let tx = st.get_tx_from_history(txids[0]).unwrap().unwrap();
     assert_eq!(
         tx.expiry_height(),

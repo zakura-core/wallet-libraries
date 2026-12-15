@@ -357,7 +357,8 @@ fn broadcast_records_change_and_keeps_signed_notes_locked_through_rewinds() {
     db.conn
         .execute("DELETE FROM ironwood_tree_checkpoints", [])
         .unwrap();
-    db.broadcast_candidate(id, &tip, false).unwrap();
+    db.broadcast_candidate(id, BranchId::Nu8.into(), &tip, false)
+        .unwrap();
 
     // Simulate a rewind that unmines the funding, a later proposal taking the
     // lock, and a fork replacing the anchor. Each must fail before recording.
@@ -402,10 +403,13 @@ fn broadcast_records_change_and_keeps_signed_notes_locked_through_rewinds() {
     // The checks before the RPCs change nothing. The last check before broadcast records
     // the note as spent by this transaction and retains the lock, and doing so again is
     // harmless.
-    db.broadcast_candidate(id, &tip, false).unwrap();
+    db.broadcast_candidate(id, BranchId::Nu8.into(), &tip, false)
+        .unwrap();
     assert!(locks(&db.conn)[0].0.is_some());
-    db.broadcast_candidate(id, &tip, true).unwrap();
-    db.broadcast_candidate(id, &tip, true).unwrap();
+    db.broadcast_candidate(id, BranchId::Nu8.into(), &tip, true)
+        .unwrap();
+    db.broadcast_candidate(id, BranchId::Nu8.into(), &tip, true)
+        .unwrap();
     let until = u32::from(quote.pczt.expiry_height()) + SIGNED_SPEND_REWIND_DEPTH as u32;
     let held = (Some(*proposals::lock_owner(id).as_bytes()), Some(until));
     let after = locks(&db.conn);
@@ -519,7 +523,8 @@ fn another_spend_of_the_note_blocks_broadcast() {
             params![nf, [9u8; 32]],
         )
         .unwrap();
-    db.broadcast_candidate(id, &tip, false).unwrap();
+    db.broadcast_candidate(id, BranchId::Nu8.into(), &tip, false)
+        .unwrap();
     db.conn
         .execute(
             "UPDATE transactions SET expiry_height = 0 WHERE txid = ?1",
@@ -527,7 +532,7 @@ fn another_spend_of_the_note_blocks_broadcast() {
         )
         .unwrap();
     assert!(matches!(
-        db.broadcast_candidate(id, &tip, true),
+        db.broadcast_candidate(id, BranchId::Nu8.into(), &tip, true),
         Err(SqliteClientError::PqTransparent(
             PqTransparentWalletError::InputUnavailable
         ))

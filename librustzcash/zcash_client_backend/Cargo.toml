@@ -146,6 +146,7 @@ getset.workspace = true
 
 [dev-dependencies]
 assert_matches.workspace = true
+http-body-util.workspace = true
 incrementalmerkletree = { workspace = true, features = ["test-dependencies"] }
 jubjub.workspace = true
 proptest.workspace = true
@@ -170,7 +171,7 @@ test = true
 default = ["time/default"]
 
 ## Enables the `tonic` gRPC client bindings for connecting to a `lightwalletd` server.
-lightwalletd-tonic = ["dep:tonic", "dep:tonic-prost", "hyper-util?/tokio"]
+lightwalletd-tonic = ["dep:tonic", "dep:tonic-prost", "hyper-util?/tokio", "dep:tokio", "tokio/time"]
 
 ## Enables the `tls-webpki-roots` feature of `tonic`.
 lightwalletd-tonic-tls-webpki-roots = ["lightwalletd-tonic", "tonic?/tls-webpki-roots"]

@@ -17,7 +17,7 @@ use zcash_client_backend::data_api::transparent_ledger::{
     TransparentDisplayDetails, TransparentDisplayOmission, TransparentDisplaySource,
     TransparentDisplayView, TransparentDisplayViewSender, TransparentLedgerMode,
 };
-use zcash_primitives::transaction::{Transaction, TxId};
+use zcash_primitives::transaction::TxId;
 use zcash_protocol::{PoolType, consensus};
 
 use crate::{AccountUuid, error::SqliteClientError};
@@ -226,7 +226,9 @@ fn raw_source<P: consensus::Parameters>(params: &P, raw: Option<&[u8]>) -> Recei
     let Some(raw) = raw else {
         return unknown;
     };
-    let Ok(tx) = Transaction::read(raw, consensus::BranchId::Sapling) else {
+    let Ok(tx) =
+        zcash_client_backend::data_api::read_history_transaction(raw, consensus::BranchId::Sapling)
+    else {
         return unknown;
     };
     let legacy_vin = tx
@@ -738,6 +740,24 @@ mod tests {
             assert!(!a.receive_completes);
             assert_eq!(a.recipient, Attribution::NotEstablished);
         }
+    }
+
+    #[test]
+    fn compatible_branch_keeps_receipt_source_and_rejects_trailing_bytes() {
+        let mut raw = vec![];
+        crate::wallet::v7_tests::v7_transfer(120)
+            .write(&mut raw)
+            .unwrap();
+        raw[8..12].copy_from_slice(&0x01020304u32.to_le_bytes());
+        assert_eq!(
+            raw_source(&Network::MainNetwork, Some(&raw)).pool,
+            SourcePool::Shielded
+        );
+        raw.push(0);
+        assert_eq!(
+            raw_source(&Network::MainNetwork, Some(&raw)),
+            raw_source(&Network::MainNetwork, None)
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use serde::Deserialize;
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::{
-    consensus::{NetworkConstants, NetworkType},
+    consensus::{BranchId, NetworkConstants, NetworkType},
     value::Zatoshis,
 };
 
@@ -193,6 +193,7 @@ impl SavedProposal {
                 .map_err(|_| Error::InvalidIronwood)?;
         }
         let mut request = Pczt {
+            branch: BranchId::Nu8.into(),
             network,
             global: Global {
                 tx_version: global.tx_version,

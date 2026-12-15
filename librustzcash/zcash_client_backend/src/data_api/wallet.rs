@@ -70,7 +70,7 @@ use zcash_keys::{
     keys::{UnifiedFullViewingKey, UnifiedSpendingKey},
 };
 use zcash_primitives::transaction::{
-    Transaction, TxId, TxVersion,
+    Transaction, TransactionBranch, TxId, TxVersion,
     builder::{BuildConfig, BuildResult, Builder, BundlePadding},
     components::sapling::zip212_enforcement,
     fees::FeeRule,
@@ -1296,8 +1296,83 @@ where
     ParamsT: consensus::Parameters + Clone,
     FeeRuleT: FeeRule,
 {
-    // The transaction version is carried on the proposal, chosen when the proposal was
-    // constructed; `None` builds at the version implied by the target height.
+    let target = BlockHeight::from(proposal.min_target_height());
+    // This entry point takes an override for the whole proposal. Preserve its
+    // refusal to override the canonical expiry, even in a mixed proposal.
+    #[cfg(feature = "orchard")]
+    if let Some(requested) = expiry_height
+        && proposal
+            .steps()
+            .iter()
+            .any(|step| step_is_canonical_crossing(params, step, proposal.min_target_height()))
+    {
+        return Err(Error::ExpiryHeightConflictsWithCanonicalCrossing { requested });
+    }
+    create_proposed_transactions_on_branch::<DbT, ParamsT, InputsErrT, FeeRuleT, ChangeErrT, N>(
+        wallet_db,
+        params,
+        consensus::BranchId::for_height(params, target).into(),
+        spend_prover,
+        output_prover,
+        spending_keys,
+        ovk_policy,
+        proposal,
+        expiry_height,
+    )
+}
+
+/// Build and sign all steps on the reviewed branch under the installed target rules.
+/// `ordinary_expiry_height` applies only to ordinary steps. An announced branch
+/// end bounds default, explicit and zero expiry. Canonical ZIP 318 steps always
+/// use their shared expiry, or fail before signing if it crosses that boundary.
+///
+/// For ordinary payments, call [`crate::proto::PaymentBranch::checked_expiry`]
+/// with the fresh target height before signing to enforce the three-block relay
+/// window. Passing `None` here caps the default expiry without enforcing that window.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn create_proposed_transactions_on_branch<DbT, ParamsT, InputsErrT, FeeRuleT, ChangeErrT, N>(
+    wallet_db: &mut DbT,
+    params: &ParamsT,
+    payment: crate::proto::PaymentBranch,
+    spend_prover: &impl SpendProver,
+    output_prover: &impl OutputProver,
+    spending_keys: &SpendingKeys,
+    ovk_policy: OvkPolicy,
+    proposal: &Proposal<FeeRuleT, N>,
+    ordinary_expiry_height: Option<BlockHeight>,
+) -> Result<NonEmpty<TxId>, CreateErrT<DbT, InputsErrT, FeeRuleT, ChangeErrT, N>>
+where
+    DbT: WalletWrite + WalletCommitmentTrees,
+    ParamsT: consensus::Parameters + Clone,
+    FeeRuleT: FeeRule,
+{
+    let branch = payment.branch();
+    let target = proposal.min_target_height();
+    let ordinary_expiry = payment.expiry_override(params, target.into(), ordinary_expiry_height);
+    #[cfg(feature = "orchard")]
+    let ordinary_expiry = ordinary_expiry.filter(|_| {
+        proposal
+            .steps()
+            .iter()
+            .any(|step| !step_is_canonical_crossing(params, step, target))
+    });
+    // Check all crossings before signing even the first step. A branch end is
+    // a bound, never an instruction to change the shared ZIP 318 expiry.
+    #[cfg(feature = "orchard")]
+    if proposal
+        .steps()
+        .iter()
+        .any(|step| step_is_canonical_crossing(params, step, target))
+    {
+        let rolling = zcash_protocol::zip318::expiry_height(
+            &zcash_protocol::zip318::BlockSpacing::for_network(params),
+            target.into(),
+        );
+        let bounded = payment.cap_expiry(rolling);
+        if bounded != rolling {
+            return Err(Error::ExpiryHeightConflictsWithCanonicalCrossing { requested: bounded });
+        }
+    }
     let current_target = wallet_db
         .chain_height()
         .map_err(Error::DataSource)?
@@ -1306,7 +1381,7 @@ where
     proposal.validate_for_current_target(params, current_target)?;
     let proposed_version = proposal.proposed_version();
 
-    if let Some(expiry_height) = expiry_height {
+    if let Some(expiry_height) = ordinary_expiry {
         let min_target_height = BlockHeight::from(proposal.min_target_height());
         if expiry_height != consensus::H0 && expiry_height < min_target_height {
             return Err(Error::ExpiryHeightBelowTargetHeight {
@@ -1315,7 +1390,7 @@ where
             });
         }
     }
-    check_proposal_expiry(params, proposal, expiry_height, current_target)?;
+    check_proposal_expiry(params, proposal, ordinary_expiry, current_target)?;
 
     // The set of transparent `StepOutput`s available and unused from prior steps.
     // When a transparent `StepOutput` is created, it is added to the map. When it
@@ -1331,9 +1406,14 @@ where
 
     let mut step_results = Vec::with_capacity(proposal.steps().len());
     for step in proposal.steps() {
+        let expiry_height = ordinary_expiry;
+        #[cfg(feature = "orchard")]
+        let expiry_height =
+            expiry_height.filter(|_| !step_is_canonical_crossing(params, step, target));
         let step_result: StepResult<_> = create_proposed_transaction(
             wallet_db,
             params,
+            branch,
             spend_prover,
             output_prover,
             spending_keys,
@@ -2456,6 +2536,7 @@ fn has_one_time_marker(
 fn create_proposed_transaction<DbT, ParamsT, InputsErrT, FeeRuleT, ChangeErrT, N>(
     wallet_db: &mut DbT,
     params: &ParamsT,
+    branch: TransactionBranch,
     spend_prover: &impl SpendProver,
     output_prover: &impl OutputProver,
     spending_keys: &SpendingKeys,
@@ -2538,7 +2619,8 @@ where
     let orchard_saks = &[spending_keys.usk.orchard().into()];
     #[cfg(not(feature = "orchard"))]
     let orchard_saks = &[];
-    let build_result = build_state.builder.build(
+    let build_result = build_state.builder.build_on_branch(
+        branch,
         &transparent_signing_set,
         sapling_extsks,
         orchard_saks,

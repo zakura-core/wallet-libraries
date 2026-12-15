@@ -15,7 +15,7 @@ use zcash_primitives::transaction::{
     v7::PqTxOut,
 };
 use zcash_protocol::{
-    consensus::{BlockHeight, NetworkType, Parameters},
+    consensus::{BlockHeight, BranchId, NetworkType, Parameters},
     memo::MemoBytes,
     value::Zatoshis,
 };
@@ -165,6 +165,7 @@ pub struct QuotedPayment {
 
 #[derive(Debug)]
 pub enum PaymentError {
+    /// The payment rules are inactive or the selected branch expires too soon for relay.
     Inactive,
     DuplicateInput,
     /// The inputs combine Ironwood notes with transparent coins. A payment spends one kind
@@ -361,8 +362,32 @@ fn check_relay_size(
 /// coins with any other kind of input or with coins of another policy.
 pub fn propose<P: Parameters + Clone>(
     params: &P,
+    target: BlockHeight,
+    inputs: &[SelectedCoin],
+    recipient: &Destination,
+    amount: PaymentAmount,
+    change: Option<&Change>,
+    rule: &FeeRule,
+) -> Result<QuotedPayment, PaymentError> {
+    propose_on_branch(
+        params,
+        target,
+        BranchId::for_height(params, target).into(),
+        inputs,
+        recipient,
+        amount,
+        change,
+        rule,
+    )
+}
+
+/// Quote a payment for the selected branch using the installed rules at the target height.
+#[allow(clippy::too_many_arguments)]
+pub fn propose_on_branch<P: Parameters + Clone>(
+    params: &P,
 
     target: BlockHeight,
+    payment: crate::proto::PaymentBranch,
     inputs: &[SelectedCoin],
     recipient: &Destination,
     amount: PaymentAmount,
@@ -421,6 +446,11 @@ pub fn propose<P: Parameters + Clone>(
         }
         (None, None, change) => change.map(Change::destination),
     };
+    let expiry = payment
+        .expiry_override(params, target, None)
+        .map(|expiry| payment.checked_expiry(target, expiry))
+        .transpose()
+        .map_err(|_| PaymentError::Inactive)?;
     let build = |value, remainder: Option<(&Destination, Zatoshis)>| {
         let mut b = Builder::new(
             params.clone(),
@@ -433,6 +463,9 @@ pub fn propose<P: Parameters + Clone>(
                 ironwood_padding: BundlePadding::DEFAULT,
             },
         );
+        if let Some(expiry) = expiry {
+            b = b.with_expiry_height(expiry);
+        }
         for input in inputs {
             match input {
                 SelectedCoin::Legacy {
@@ -591,7 +624,8 @@ pub fn propose<P: Parameters + Clone>(
                 .map_err(|_| PaymentError::InvalidOutput)?;
         }
     }
-    let pczt = Pczt::from_parts(parts, target).map_err(PaymentError::Envelope)?;
+    let pczt = Pczt::from_parts_on_branch(parts, target, payment.branch())
+        .map_err(PaymentError::Envelope)?;
     if pczt.fee().map_err(PaymentError::Envelope)? != fee {
         return Err(PaymentError::InvalidAmount);
     }
@@ -871,6 +905,42 @@ mod tests {
             SelectedCoin::PqTransparent { coin, .. } => *coin.commitment(),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn payment_branch_caps_the_reserved_proposal_before_activation() {
+        let net = activated_network();
+        let recipient = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+            net.network_type(),
+            PqScheme::Bonsai,
+            [9; 32],
+        ));
+        let quote = |upgrade_height| {
+            let info = crate::proto::service::LightdInfo {
+                chain_name: "regtest".into(),
+                consensus_branch_id: "01020304".into(),
+                block_height: 10,
+                upgrade_height,
+                ..Default::default()
+            };
+            let payment = info.payment_branch(&net, 10.into()).unwrap();
+            propose_on_branch(
+                &net,
+                11.into(),
+                payment,
+                &[pq_coin(3, 2_000_000)],
+                &recipient,
+                PaymentAmount::Max,
+                None,
+                &FeeRule::standard(),
+            )
+        };
+        // The final valid block must be at least three blocks after target 11.
+        assert!(matches!(quote(14), Err(PaymentError::Inactive)));
+        let at_limit = quote(15).unwrap();
+        assert_eq!(at_limit.pczt.expiry_height(), 14.into());
+        assert_eq!(at_limit.pczt.transaction_branch().raw(), 0x01020304);
+        assert_eq!(quote(20).unwrap().pczt.expiry_height(), 19.into());
     }
 
     #[test]
