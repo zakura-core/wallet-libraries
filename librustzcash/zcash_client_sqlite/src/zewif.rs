@@ -71,7 +71,7 @@ use secrecy::{ExposeSecret, SecretVec};
 use zcash_client_backend::{
     data_api::{
         Account as _, AccountBirthday, AccountPurpose, WalletRead, WalletWrite, Zip32Derivation,
-        chain::ChainState, wallet::decrypt_and_store_transaction,
+        chain::ChainState, read_history_transaction, wallet::decrypt_and_store_transaction,
     },
     wallet::{Exposure, TransparentAddressMetadata},
 };
@@ -79,7 +79,7 @@ use zcash_keys::{
     encoding::AddressCodec,
     keys::{UnifiedFullViewingKey, UnifiedSpendingKey},
 };
-use zcash_primitives::{block::BlockHash, transaction::Transaction};
+use zcash_primitives::block::BlockHash;
 use zcash_protocol::{
     PoolType, ShieldedPool,
     consensus::{
@@ -1360,8 +1360,9 @@ where
                     .unwrap_or(assumed_mempool_height),
             ))
         });
-        let parsed = Transaction::read(raw.as_slice(), BranchId::for_height(params, branch_height))
-            .map_err(|source| ZewifImportError::TransactionParse {
+        let parsed =
+            read_history_transaction(raw.as_slice(), BranchId::for_height(params, branch_height))
+                .map_err(|source| ZewifImportError::TransactionParse {
                 txid: recorded_txid,
                 source,
             })?;
@@ -2523,6 +2524,15 @@ mod tests {
 
     #[test]
     fn raw_transaction_relevant_to_account_is_stored() {
+        check_raw_transaction_import(None);
+    }
+
+    #[test]
+    fn compatible_branch_transaction_is_imported() {
+        check_raw_transaction_import(Some(0x01020304));
+    }
+
+    fn check_raw_transaction_import(branch: Option<u32>) {
         let (_file, mut wdb) = test_wallet_db();
         let ts = test_seed(0);
 
@@ -2534,7 +2544,16 @@ mod tests {
         let (taddr, _) = usk.default_transparent_address();
 
         let height = 2_600_000;
-        let (txid, raw) = transparent_tx_to(&taddr, 100_000, height);
+        let (mut txid, mut raw) = transparent_tx_to(&taddr, 100_000, height);
+        if let Some(id) = branch {
+            // The v5 header commits to the branch immediately after the version group.
+            raw[8..12].copy_from_slice(&id.to_le_bytes());
+            let selected =
+                zcash_primitives::transaction::TransactionBranch::compatible_nu8(id).unwrap();
+            txid = zcash_primitives::transaction::Transaction::read_for_branch(&raw[..], selected)
+                .unwrap()
+                .txid();
+        }
 
         let mut store = ::zewif::SecretStore::new();
         store.add_seed(seed_entry(&ts));
