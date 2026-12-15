@@ -9,6 +9,8 @@ and this library adheres to Rust's notion of
 
 - `CompactTxStreamerClient` can discover the next payment branch and check a signed transaction before broadcast on the wallet's chosen connection. See the [wallet integration guide](../../docs/payment-branch.md).
 
+- PQ transparent quotes reject payments with fewer than three blocks left after the target height for relay.
+
 - Software payments selected from lightwallet metadata now expire before the next announced branch change, including requests that disable expiry.
 
 ## [0.2.0-rc.3] - 2026-12-14

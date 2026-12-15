@@ -165,6 +165,7 @@ pub struct QuotedPayment {
 
 #[derive(Debug)]
 pub enum PaymentError {
+    /// The payment rules are inactive or the selected branch expires too soon for relay.
     Inactive,
     DuplicateInput,
     /// The inputs combine Ironwood notes with transparent coins. A payment spends one kind
@@ -361,7 +362,6 @@ fn check_relay_size(
 /// coins with any other kind of input or with coins of another policy.
 pub fn propose<P: Parameters + Clone>(
     params: &P,
-
     target: BlockHeight,
     inputs: &[SelectedCoin],
     recipient: &Destination,
@@ -446,6 +446,11 @@ pub fn propose_on_branch<P: Parameters + Clone>(
         }
         (None, None, change) => change.map(Change::destination),
     };
+    let expiry = payment
+        .expiry_override(params, target, None)
+        .map(|expiry| payment.checked_expiry(target, expiry))
+        .transpose()
+        .map_err(|_| PaymentError::Inactive)?;
     let build = |value, remainder: Option<(&Destination, Zatoshis)>| {
         let mut b = Builder::new(
             params.clone(),
@@ -458,10 +463,7 @@ pub fn propose_on_branch<P: Parameters + Clone>(
                 ironwood_padding: BundlePadding::DEFAULT,
             },
         );
-        if let Some(expiry) = payment.expiry_override(params, target, None) {
-            if expiry < target {
-                return Err(PaymentError::Inactive);
-            }
+        if let Some(expiry) = expiry {
             b = b.with_expiry_height(expiry);
         }
         for input in inputs {
@@ -908,32 +910,37 @@ mod tests {
     #[test]
     fn payment_branch_caps_the_reserved_proposal_before_activation() {
         let net = activated_network();
-        let server = crate::proto::service::LightdInfo {
-            chain_name: "regtest".into(),
-            consensus_branch_id: "01020304".into(),
-            block_height: 10,
-            upgrade_height: 20,
-            ..Default::default()
-        };
-        let payment = server.payment_branch(&net, 10.into()).unwrap();
         let recipient = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
             net.network_type(),
             PqScheme::Bonsai,
             [9; 32],
         ));
-        let quote = propose_on_branch(
-            &net,
-            11.into(),
-            payment,
-            &[pq_coin(3, 2_000_000)],
-            &recipient,
-            PaymentAmount::Max,
-            None,
-            &FeeRule::standard(),
-        )
-        .unwrap();
-        assert_eq!(quote.pczt.expiry_height(), 19.into());
-        assert_eq!(quote.pczt.transaction_branch(), payment.branch());
+        let quote = |upgrade_height| {
+            let info = crate::proto::service::LightdInfo {
+                chain_name: "regtest".into(),
+                consensus_branch_id: "01020304".into(),
+                block_height: 10,
+                upgrade_height,
+                ..Default::default()
+            };
+            let payment = info.payment_branch(&net, 10.into()).unwrap();
+            propose_on_branch(
+                &net,
+                11.into(),
+                payment,
+                &[pq_coin(3, 2_000_000)],
+                &recipient,
+                PaymentAmount::Max,
+                None,
+                &FeeRule::standard(),
+            )
+        };
+        // The final valid block must be at least three blocks after target 11.
+        assert!(matches!(quote(14), Err(PaymentError::Inactive)));
+        let at_limit = quote(15).unwrap();
+        assert_eq!(at_limit.pczt.expiry_height(), 14.into());
+        assert_eq!(at_limit.pczt.transaction_branch().raw(), 0x01020304);
+        assert_eq!(quote(20).unwrap().pczt.expiry_height(), 19.into());
     }
 
     #[test]
