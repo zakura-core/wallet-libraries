@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.3] - 2026-12-14
+
 ### Changed
 
 - Keep PQ transparent sync and seed restore at external index 0 after settlement.

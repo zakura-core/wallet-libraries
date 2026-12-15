@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.3] - 2026-12-14
+
+### Changed
+
+- Use the matching PQ transparent key and wallet dependencies for fixed single-address discovery.
+
 ## [0.2.0-rc.2] - 2026-12-14
 
 ### Changed

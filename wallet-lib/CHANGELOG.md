@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.3] - 2026-12-14
+
+### Changed
+
+- Use the wallet backend and SQLite release that keeps settled PQ transparent balances visible without another signer request.
+
 ## [0.2.0-rc.2] - 2026-12-14
 
 ### Changed

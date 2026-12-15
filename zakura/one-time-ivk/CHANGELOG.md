@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.3] - 2026-12-14
+
+### Changed
+
+- Align the version with the wallet release. One-time viewing key behavior is unchanged.
+
 ## [0.2.0-rc.2] - 2026-12-14
 
 ### Changed

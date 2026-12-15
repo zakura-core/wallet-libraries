@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.3] - 2026-12-14
+
+### Changed
+
+- Keep the same PCZT wire format as 0.2.0-rc.2. This release aligns the version with the wallet crates.
+
 ## [0.2.0-rc.2] - 2026-12-14
 
 ### Breaking
