@@ -4,12 +4,14 @@ mod common;
 
 use common::{assert_matches_oracle, offset_of};
 use proptest::prelude::*;
+use transparent::{address::Script, bundle::OutPoint, pq::ParameterSet};
 use zcash_primitives::transaction::{
-    Transaction,
+    Authorized, Transaction, TransactionData,
     testing::arb_tx,
     tests::data::{zip_0143, zip_0243, zip_0244},
+    v7::{PqParts, PqTxIn, PqTxOut},
 };
-use zcash_protocol::consensus::BranchId;
+use zcash_protocol::{consensus::BranchId, value::Zatoshis};
 use zcash_transaction_wire::{TransactionView, TxVersion};
 
 fn encode(tx: &Transaction) -> Vec<u8> {
@@ -53,6 +55,44 @@ fn zip_0244_vectors_match_fixed_txids() {
     }
 }
 
+// Common's arb_tx(Nu8) generates no PQ bundle.
+fn arb_v7_pq_tx() -> impl Strategy<Value = Transaction> {
+    (
+        any::<[u8; 32]>(),
+        0..u32::MAX,
+        any::<u8>(),
+        any::<u32>(),
+        any::<[u8; 32]>(),
+        any::<u32>(),
+    )
+        .prop_map(|(hash, index, sig, sequence, commitment, value)| {
+            let input = PqTxIn::from_parts(
+                OutPoint::new(hash, index),
+                Script::read(&[1, sig][..]).unwrap(),
+                sequence,
+            );
+            let output = PqTxOut::new(
+                Zatoshis::from_u64(value.into()).unwrap(),
+                ParameterSet::from_scheme(1).unwrap(),
+                commitment,
+            );
+            TransactionData::<Authorized>::from_parts_v7_with_pq(
+                BranchId::Nu8,
+                0,
+                1u32.into(),
+                None,
+                None,
+                None,
+                None,
+                Default::default(),
+                Some(PqParts::from_parts(vec![input], vec![output])),
+            )
+            .unwrap()
+            .freeze()
+            .unwrap()
+        })
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
 
@@ -67,6 +107,7 @@ proptest! {
             arb_tx(BranchId::Nu6_2),
             arb_tx(BranchId::Nu6_3),
             arb_tx(BranchId::Nu7),
+            arb_tx(BranchId::Nu8),
         ]
     ) {
         let bytes = encode(&tx);
@@ -81,17 +122,35 @@ proptest! {
         prop_assert_eq!(view.version(), TxVersion::V6);
     }
 
+    #[test]
+    fn v7_transactions_match_common(tx in arb_v7_pq_tx()) {
+        let bytes = encode(&tx);
+        let view = assert_matches_oracle(&bytes);
+        prop_assert_eq!(view.version(), TxVersion::V7);
+        let fields = view.v7().unwrap();
+        let input = &fields.pq_inputs()[0];
+        for (field, changes) in [
+            (input.script_sig, false),
+            (input.prevout_txid.as_slice(), true),
+            (fields.pq_outputs()[0].commitment.as_slice(), true),
+        ] {
+            let mut mutated = bytes.clone();
+            mutated[offset_of(&bytes, field)] ^= 1;
+            prop_assert_eq!(assert_matches_oracle(&mutated).txid() != view.txid(), changes);
+        }
+    }
+
     /// ZIP 244 and ZIP 229: authorizing data (proofs, signatures) is outside the
     /// transaction ID and effecting data is inside it. Anchors are effecting in
-    /// v5 but authorizing in v6. Each mutation is checked against Common too.
+    /// v5 but authorizing in v6 and v7. Each mutation is checked against Common too.
     #[test]
     fn authorizing_mutations_keep_txid_effecting_mutations_change_it(
-        tx in prop_oneof![arb_tx(BranchId::Nu5), arb_tx(BranchId::Nu6_3)],
+        tx in prop_oneof![arb_tx(BranchId::Nu5), arb_tx(BranchId::Nu6_3), arb_tx(BranchId::Nu8)],
     ) {
         let bytes = encode(&tx);
         let view = TransactionView::parse_exact(&bytes).unwrap();
         let txid = view.txid();
-        let v6 = view.version() == TxVersion::V6;
+        let authorizing_anchors = matches!(view.version(), TxVersion::V6 | TxVersion::V7);
 
         let mut auth_offsets = vec![];
         let mut effect_offsets = vec![];
@@ -117,13 +176,13 @@ proptest! {
             effect_offsets.push(offset_of(&bytes, bundle.actions[0].enc_ciphertext));
             effect_offsets.push(offset_of(&bytes, bundle.actions[0].out_ciphertext));
         }
-        if v6 {
+        if authorizing_anchors {
             auth_offsets.extend(anchor_offsets);
         } else {
             effect_offsets.extend(anchor_offsets);
         }
         if let Some(input) = view.transparent_inputs().first() {
-            // scriptSig is authorizing data in v5/v6.
+            // scriptSig is authorizing data in v5 through v7.
             if !input.script_sig.is_empty() {
                 auth_offsets.push(offset_of(&bytes, input.script_sig));
             }

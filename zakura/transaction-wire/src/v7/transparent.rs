@@ -2,20 +2,36 @@
 use super::{PqInput, PqOutput, V7Fields, amount, required, sighash};
 use crate::{DecodeError, Reader, TransactionView, TransparentInput, TransparentOutput};
 
+// Common uses a 16-bit index for each input within its own bundle.
+const MAX_V7_INPUT_COUNT: usize = 65_536;
+
+fn input_count(reader: &mut Reader<'_>, field: &'static str) -> Result<usize, DecodeError> {
+    let count = reader.compact_size(field)?;
+    if count > MAX_V7_INPUT_COUNT {
+        return Err(DecodeError::InvalidV7("too many transparent inputs"));
+    }
+    reader.check_count(field, count, 40)?;
+    Ok(count)
+}
+
 pub(super) fn read<'a>(
     view: &mut TransactionView<'a>,
     fields: &mut V7Fields<'a>,
     e: &mut Reader<'a>,
     auth: &mut Option<Reader<'a>>,
 ) -> Result<(), DecodeError> {
-    let n = e.count("legacy inputs", 40)?;
+    let n = input_count(e, "legacy inputs")?;
     view.transparent_inputs = e.elements(n, |r| {
-        Ok(TransparentInput {
+        let input = TransparentInput {
             prevout_txid: r.array("prevout txid")?,
             prevout_index: r.u32_le("prevout index")?,
             sequence: r.u32_le("sequence")?,
             script_sig: &[],
-        })
+        };
+        if input.prevout_txid == &[0; 32] && input.prevout_index == u32::MAX {
+            return Err(DecodeError::InvalidV7("null legacy prevout"));
+        }
+        Ok(input)
     })?;
     let legacy_outputs = e.count("legacy outputs", 9)?;
     view.transparent_outputs = e.elements(legacy_outputs, |r| {
@@ -25,7 +41,7 @@ pub(super) fn read<'a>(
         })
     })?;
     let start = e.position();
-    let pq_ins = e.count("PQ inputs", 40)?;
+    let pq_ins = input_count(e, "PQ inputs")?;
     fields.pq_inputs = e.elements(pq_ins, |r| {
         let input = PqInput {
             prevout_txid: r.array("PQ prevout txid")?,
@@ -84,4 +100,24 @@ pub(super) fn read<'a>(
         }
     }
     Ok(())
+}
+
+#[test]
+fn input_counts_match_common_at_the_index_limit() {
+    for count in [65_536u32, 65_537] {
+        let mut bytes = alloc::vec![0xfe];
+        bytes.extend(count.to_le_bytes());
+        if count == 65_536 {
+            bytes.resize(bytes.len() + 40 * count as usize, 0);
+        }
+        let result = input_count(&mut Reader::new(&bytes), "inputs");
+        if count == 65_536 {
+            assert_eq!(result, Ok(65_536));
+        } else {
+            assert_eq!(
+                result,
+                Err(DecodeError::InvalidV7("too many transparent inputs"))
+            );
+        }
+    }
 }

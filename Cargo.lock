@@ -5993,6 +5993,7 @@ dependencies = [
  "zakura-orchard",
  "zakura-primitives",
  "zakura-protocol",
+ "zakura-transparent",
 ]
 
 [[package]]
