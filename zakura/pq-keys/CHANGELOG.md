@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `PqKeyBatch::encode` and `decode`, `PqThresholdKeys::encode`, `decode`,
+  `policy_hash` and `apply_update`, `encode_policy_update`,
+  `decode_policy_update` and `PqEncodingError`: the byte encodings of ZIP 48
+  Revision 1 key batches, policies and policy updates, and the policy hash, as
+  zcash/zips#1579 proposes them. They are provisional until #1579 merges.
+
 ## [0.2.0-rc.4] - 2026-12-15
 
 ### Changed

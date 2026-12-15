@@ -10,6 +10,9 @@
 //! - [`derive_threshold_key_material`], [`PqThresholdSigner`], [`PqKeyBatch`] and
 //!   [`PqThresholdPolicy`] give a cosigner of a post-quantum threshold wallet its keys, its key
 //!   batch and the rules for accepting a policy, as ZIP 48 Revision 1 specifies.
+//! - [`PqKeyBatch::encode`], [`PqThresholdKeys::encode`], [`encode_policy_update`] and their
+//!   decoders give key batches, policies and policy updates the byte encodings that
+//!   zcash/zips#1579 proposes. They are provisional until #1579 merges.
 //!
 //! Common defines the receiver encoding, commitments, scripts, transaction builder and fees.
 //!
@@ -21,6 +24,7 @@
 mod bonsai;
 mod derivation;
 mod discovery;
+mod encoding;
 mod policy;
 mod signer;
 mod threshold;
@@ -33,6 +37,7 @@ pub use derivation::{
     ZIP_NUMBER, derive_pq_key_material, derive_threshold_key_material,
 };
 pub use discovery::external_discovery_end;
+pub use encoding::{PqEncodingError, decode_policy_update, encode_policy_update};
 pub use policy::{
     InvalidPqKeyIndex, PQ_KEY_WINDOW, PQ_PUBLIC_KEY_BYTES, PQ_SIGNATURE_BYTES, PqKeyIndex,
     PqKeyOrigin, PqKeyPolicy, PqKeyScope, PqProfile, PqPublicKeyRecord, PqScheme,

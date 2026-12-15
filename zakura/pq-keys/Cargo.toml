@@ -11,9 +11,11 @@ keywords = ["zcash", "wallet", "post-quantum"]
 
 [features]
 ## Exposes `testing::FakePqSigner` and the `verify` helper for downstream tests.
-test-dependencies = ["dep:blake2b_simd"]
+test-dependencies = []
 
 [dependencies]
+# The ZIP 48 policy hash.
+blake2b_simd.workspace = true
 secrecy.workspace = true
 zcash_protocol.workspace = true
 zeroize.workspace = true
@@ -23,11 +25,7 @@ zip32.workspace = true
 zip32-kdf = { package = "zip32", version = "0.3", default-features = false, features = ["zeroize"] }
 zpq-blake2-160 = { version = "=0.4.0", default-features = false, features = ["sign", "std"] }
 
-# test-dependencies
-blake2b_simd = { workspace = true, optional = true }
-
 [dev-dependencies]
-blake2b_simd.workspace = true
 proptest.workspace = true
 
 [lints]
