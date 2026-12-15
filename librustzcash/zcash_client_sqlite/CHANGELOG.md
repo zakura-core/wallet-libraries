@@ -7,6 +7,11 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+
+- Keep PQ transparent sync and seed restore at external index 0 after settlement.
+  Continue scanning all saved keys. No database migration is needed.
+
 ## [0.2.0-rc.2] - 2026-12-14
 
 ### Breaking

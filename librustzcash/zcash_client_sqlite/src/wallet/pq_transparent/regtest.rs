@@ -5,6 +5,7 @@ use crate::{
     wallet::init::WalletMigrator,
 };
 use pczt::v3::Pczt;
+use zakura_pq_keys::PQ_KEY_WINDOW;
 
 use secrecy::{ExposeSecret, SecretVec};
 use serde_json::{Value, json};
@@ -945,7 +946,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     node.rpc("reconsiderblock", json!([last_hash]));
     assert_eq!(node.height(), last_height);
 
-    // The first receipt advances discovery only when the node finalizes its block.
+    // Discovery stays fixed before and after finality.
     let first_receipt = start + 1;
     let before_final = first_receipt + 999;
     while node.height() < before_final {
@@ -969,54 +970,6 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let finalized = before_final + 1;
     wait_for_index(&mut client, finalized).await;
     restored.update_chain_tip(finalized.into()).unwrap();
-    let PqTransparentSync::Provision(range) = restored
-        .sync_pq_transparent_account(
-            &mut client,
-            account,
-            crate::wallet::pq_transparent::one_confirmation(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("a finalized receipt at key zero opens key one")
-    };
-    assert_eq!(
-        range,
-        PqKeyIndex::new(1).unwrap()..PqKeyIndex::new(2).unwrap()
-    );
-    // The requested refill has no stored keys against which to compare public bytes.
-    let other_seed = SecretVec::new(vec![91; 32]);
-    let mut other = SeedPqSigner::new(&other_seed, &network(), finalized.into()).unwrap();
-    assert!(
-        restored
-            .provision_pq_transparent_keys(account, &mut other, range.clone())
-            .is_err()
-    );
-    drop(restored);
-    let mut restored =
-        WalletDb::for_path(restored_file.path(), network(), test_clock(), test_rng())
-            .unwrap()
-            .with_transparent_ledger_mode(TransparentLedgerMode::Public);
-    assert_eq!(
-        restored.pq_transparent_refill_range(account).unwrap(),
-        Some(range.clone())
-    );
-    let saved: u32 = restored
-        .conn
-        .query_row(
-            "SELECT COUNT(*) FROM pq_transparent_keys WHERE key_index>=?1",
-            [range.start.index()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(saved, 0);
-    let extension = SeedPqSigner::new(&seed, &network(), finalized.into())
-        .unwrap()
-        .keygen_public(zip32::AccountId::ZERO, policy, range.clone())
-        .unwrap();
-    restored
-        .provision_pq_transparent_keys(account, &mut signer, range)
-        .unwrap();
     let PqTransparentSync::Complete(before) = restored
         .sync_pq_transparent_account(
             &mut client,
@@ -1026,19 +979,16 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         .await
         .unwrap()
     else {
-        panic!("requested keys have been provisioned")
+        panic!("settlement must not request another key")
     };
     let target = BlockHeight::from_u32(finalized + 1);
-    let late =
-        PqTransparentReceiver::from_provisioned_key(&network(), &extension[0], target).unwrap();
-    // Key 0 was issued and paid, and change went back to it. Issuance never moves past
-    // key 0, so the newly watched key 1 is only reachable by another copy of the wallet.
+    assert_eq!(restored.pq_transparent_refill_range(account).unwrap(), None);
     assert_eq!(
         restored.issue_pq_transparent_receiver(account).unwrap(),
         IssuedReceiver::Reused(receivers[0].address())
     );
 
-    // Fund key 1, as another copy of the wallet would, using the ordinary public selector
+    // Fund the same receiver again using the ordinary public selector
     // with a legacy input. It exactly pays the new receiver and needs no change.
     use zcash_client_backend::pq_transparent::payment::{
         self, Destination, PaymentAmount, SelectedCoin,
@@ -1049,7 +999,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         outpoint: OutPoint::new(*funding.txid().as_ref(), 0),
         coin: funding.transparent_bundle().unwrap().vout[0].clone(),
     };
-    let to = Destination::PqTransparent(late);
+    let to = Destination::PqTransparent(receivers[0]);
     let max = payment::propose(
         &network(),
         target,
@@ -1093,7 +1043,7 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
     let late_receipt: (u32,u64) = recovered.conn.query_row(
         "SELECT key_index,value_zat FROM pq_transparent_receipts WHERE txid=?1 AND output_index=0 AND spent_by IS NULL",
         [tx.txid().as_ref()], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
-    assert_eq!(late_receipt, (1, max.into_u64()));
+    assert_eq!(late_receipt, (0, max.into_u64()));
     // Import after the most recent receipt, then correct the birthday at the same chain tip.
     node.rpc("generate", json!([1]));
     let end = node.height();
@@ -1127,18 +1077,6 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
             .unwrap(),
         PqTransparentBalanceStatus::SyncRequired
     ));
-    let PqTransparentSync::Provision(extra) = late_wallet
-        .sync_pq_transparent_account(
-            &mut client,
-            late_account,
-            crate::wallet::pq_transparent::one_confirmation(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("recovering a settled receipt must search beyond the first key");
-    };
-    assert_eq!(extra.start.index(), PQ_KEY_WINDOW);
     let corrected = restore_from_seed(&mut late_wallet, &mut client, late_account, &seed).await;
     assert_eq!(corrected.tip, empty.tip);
     assert_eq!(corrected.total(), balance.total());

@@ -509,6 +509,63 @@ async fn discovery_keeps_finished_rounds_when_cancelled() {
 }
 
 #[tokio::test]
+async fn settled_key_zero_reports_its_balance_without_another_signer_request() {
+    let (file, mut db, account, _, _index, mut client) = wallet_and_index(1, |_| None).await;
+    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    complete(&mut db, &mut client, account).await;
+
+    // Reopen a wallet whose previous sync saved a settled receipt and its scan
+    // checkpoint but stopped to ask the signer for key one.
+    index_payment(&db.conn, id, 0, 12_500_000, 12.into(), false);
+    db.conn
+        .execute(
+            "UPDATE pq_transparent_keys SET settled=1 WHERE account_id=?1 AND key_index=0",
+            [id],
+        )
+        .unwrap();
+    db.conn
+        .execute(
+            "UPDATE pq_transparent_accounts SET initial_scan_required=1 WHERE account_id=?1",
+            [id],
+        )
+        .unwrap();
+    drop(db);
+    let mut db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng())
+        .unwrap()
+        .with_transparent_ledger_mode(TransparentLedgerMode::Public);
+    assert_eq!(db.pq_transparent_refill_range(account).unwrap(), None);
+    let confirmations = crate::wallet::pq_transparent::one_confirmation();
+    assert!(matches!(
+        db.sync_pq_transparent_account(&mut client, account, confirmations).await.unwrap(),
+        PqTransparentSync::Complete(balance) if balance.total().into_u64() == 12_500_000
+    ));
+    assert!(matches!(
+        db.pq_transparent_balance(account, confirmations).unwrap(),
+        PqTransparentBalanceStatus::Complete(balance) if balance.total().into_u64() == 12_500_000
+    ));
+    assert!(matches!(
+        db.issue_pq_transparent_receiver(account).unwrap(),
+        IssuedReceiver::Reused(_)
+    ));
+
+    // A settled payment cannot authorize provisioning another receiver.
+    let seed = SecretVec::new(vec![42; 32]);
+    let mut signer = SeedPqSigner::new(&seed, &network(), TIP.into()).unwrap();
+    let second = PqKeyIndex::new(1).unwrap()..PqKeyIndex::new(2).unwrap();
+    assert!(matches!(
+        db.provision_pq_transparent_keys(account, &mut signer, second),
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::InvalidProvisioningRange
+        ))
+    ));
+    db.update_chain_tip((TIP + 1).into()).unwrap();
+    assert!(matches!(
+        db.pq_transparent_balance(account, confirmations).unwrap(),
+        PqTransparentBalanceStatus::SyncRequired
+    ));
+}
+
+#[tokio::test]
 async fn discovery_checks_the_index_before_taking_its_tip_block() {
     // The wallet has not scanned block 20, so discovery completes at the index's block.
     let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;

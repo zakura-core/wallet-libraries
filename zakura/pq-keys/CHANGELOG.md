@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Keep the PQ transparent discovery window at index 0 after settlement.
+
 ## [0.2.0-rc.2] - 2026-12-14
 
 ### Changed

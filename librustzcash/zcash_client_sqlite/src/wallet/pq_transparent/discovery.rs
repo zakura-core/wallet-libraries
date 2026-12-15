@@ -247,8 +247,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// keeps the keys already read, a cancelled call keeps the rounds already committed, and
     /// the next call resumes with the rest. A key whose last read
     /// is still on the index's chain is read only from the block after it, as legacy
-    /// transparent discovery resumes; any other key is read again from the birthday. An
-    /// unpaid window must also be provisioned and checked to complete seed recovery.
+    /// transparent discovery resumes. Other keys are read again from the birthday.
+    /// Settlement never requires a new key. Seed recovery uses index zero, and sync
+    /// continues to check any additional keys already stored in this wallet.
     ///
     /// The index may be ahead of the wallet, since every read ends at the wallet's tip. The
     /// index must hold that block, or discovery fails before sending any receiver.

@@ -274,7 +274,6 @@ mod tests {
 
     use super::*;
     use crate::derivation::tests::{origin, test_seed};
-    use crate::external_discovery_end;
 
     fn range(start: u32, end: u32) -> Range<PqKeyIndex> {
         PqKeyIndex::new(start).unwrap()..PqKeyIndex::new(end).unwrap()
@@ -407,17 +406,15 @@ mod tests {
         assert_eq!(fake.sign_requests().len(), 2);
     }
 
-    /// Recovery derives a replenish range longer than the signer's batch limit in
-    /// successive batches, and records each batch as it arrives.
+    /// Derive a range longer than the signer's batch limit in successive batches.
     #[test]
-    fn recovery_requests_successive_batches() {
+    fn keygen_requests_successive_batches() {
         let max = NonZeroUsize::new(2).unwrap();
         let mut fake = FakePqSigner::with_capabilities(PqSignerCapabilities {
             max_keygen_batch: Some(max),
             ..FakePqSigner::new(NetworkType::Test).capabilities()
         });
-        // A restore that found a settled payment at index 4 watches indices 0 to 5.
-        let watch_end = external_discovery_end([true; 5]);
+        let watch_end = PqKeyIndex::new(6).unwrap();
         let mut keys = vec![];
         while keys.len() < watch_end.index() as usize {
             let request = PqKeyIndex::new(keys.len() as u32).unwrap()..watch_end;
