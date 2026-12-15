@@ -183,7 +183,7 @@ pub fn check_transaction_consistency<'a>(
             ));
         }
         if let TransparentEvent::Spend(spend) = event {
-            let spent = (spend.spent_txid, spend.spent_output_index);
+            let spent = (spend.spent_txid, spend.spent_output_index, spend.pq);
             if inputs
                 .insert((spend.spending_txid, spend.input_index), spent)
                 .is_some_and(|previous| previous != spent)
@@ -204,7 +204,9 @@ const KIND_SPEND: u8 = 1;
 const FLAG_SPEND: u8 = 1 << 0;
 /// Bit 1 of the flags byte. Valid only on a receive.
 const FLAG_COINBASE: u8 = 1 << 1;
-const KNOWN_FLAGS: u8 = FLAG_SPEND | FLAG_COINBASE;
+/// Bit 6 of the flags byte. Set for post-quantum transparent events.
+pub const FLAG_PQ: u8 = 1 << 6;
+const KNOWN_FLAGS: u8 = FLAG_SPEND | FLAG_COINBASE | FLAG_PQ;
 
 // Field offsets within a record. Packed, with no alignment padding.
 const OFF_FLAGS: usize = 0;
@@ -254,7 +256,7 @@ impl fmt::Debug for Txid {
     }
 }
 
-/// An output created under a wallet-supported script.
+/// An output created under a wallet-supported script or PQ transparent key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReceiveEvent {
     pub metadata: Option<TransactionMetadata>,
@@ -266,13 +268,15 @@ pub struct ReceiveEvent {
     /// Retained for the wallet's maturity policy. Recovering a coinbase receive
     /// does not make it spendable; that decision stays with the wallet.
     pub coinbase: bool,
+    /// True for a ZIP 273 post-quantum transparent output, false for a legacy script output.
+    pub pq: bool,
 }
 
-/// An input consuming an output that was created under a supported script.
+/// An input consuming an output that was created under a supported script or PQ key.
 ///
 /// `spent_txid` and `spent_output_index` identify the consumed outpoint, which
-/// is what lets a wallet remove the right entry from its UTXO map. The script
-/// this event is indexed under is the *consumed output's* script.
+/// is what lets a wallet remove the right entry from its UTXO map. The key
+/// this event is indexed under is the *consumed output's* script or PQ key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpendEvent {
     pub metadata: Option<TransactionMetadata>,
@@ -282,6 +286,8 @@ pub struct SpendEvent {
     pub input_index: u32,
     pub spent_txid: Txid,
     pub spent_output_index: u32,
+    /// True for a ZIP 273 post-quantum transparent spend, false for a legacy script spend.
+    pub pq: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,6 +308,13 @@ pub type ReceiveIdentity = (Txid, u32);
 pub type SpendIdentity = (Txid, u32, Txid, u32);
 
 impl TransparentEvent {
+    pub fn is_pq(&self) -> bool {
+        match self {
+            Self::Receive(e) => e.pq,
+            Self::Spend(e) => e.pq,
+        }
+    }
+
     pub fn metadata(&self) -> Option<TransactionMetadata> {
         match self {
             Self::Receive(e) => e.metadata,
@@ -400,7 +413,7 @@ impl TransparentEvent {
     /// hash-map layout, or the order the indexer happened to see transactions
     /// in. Height first, then position within the block, then the event's own
     /// identity to break ties within one transaction.
-    pub fn sort_key(&self) -> (u32, u16, u8, Txid, u32, Txid, u32) {
+    pub fn sort_key(&self) -> (u32, u16, u8, Txid, u32, Txid, u32, bool) {
         match self {
             TransparentEvent::Receive(event) => (
                 event.height,
@@ -410,6 +423,7 @@ impl TransparentEvent {
                 event.output_index,
                 Txid([0; 32]),
                 0,
+                event.pq,
             ),
             TransparentEvent::Spend(event) => (
                 event.height,
@@ -419,6 +433,7 @@ impl TransparentEvent {
                 event.input_index,
                 event.spent_txid,
                 event.spent_output_index,
+                event.pq,
             ),
         }
     }
@@ -437,7 +452,10 @@ impl TransparentEvent {
         match self {
             TransparentEvent::Receive(event) => {
                 if event.coinbase {
-                    bytes[OFF_FLAGS] = FLAG_COINBASE;
+                    bytes[OFF_FLAGS] |= FLAG_COINBASE;
+                }
+                if event.pq {
+                    bytes[OFF_FLAGS] |= FLAG_PQ;
                 }
                 bytes[OFF_TX_INDEX..OFF_HEIGHT]
                     .copy_from_slice(&event.transaction_index.to_le_bytes());
@@ -447,7 +465,7 @@ impl TransparentEvent {
                 bytes[OFF_INDEX..OFF_SPENT_TXID].copy_from_slice(&event.output_index.to_le_bytes());
             }
             TransparentEvent::Spend(event) => {
-                bytes[OFF_FLAGS] = FLAG_SPEND;
+                bytes[OFF_FLAGS] = FLAG_SPEND | if event.pq { FLAG_PQ } else { 0 };
                 bytes[OFF_TX_INDEX..OFF_HEIGHT]
                     .copy_from_slice(&event.transaction_index.to_le_bytes());
                 bytes[OFF_HEIGHT..OFF_VALUE].copy_from_slice(&event.height.to_le_bytes());
@@ -499,6 +517,7 @@ impl TransparentEvent {
         let spent_output_index =
             u32::from_le_bytes(bytes[OFF_SPENT_INDEX..].try_into().expect("4 bytes"));
         let spend = flags & FLAG_SPEND != 0;
+        let pq = flags & FLAG_PQ != 0;
 
         if !spend {
             if spent_txid != Txid([0; 32]) || spent_output_index != 0 {
@@ -515,6 +534,7 @@ impl TransparentEvent {
                 output_index: index,
                 value,
                 coinbase: flags & FLAG_COINBASE != 0,
+                pq,
             }))
         } else {
             if value != 0 {
@@ -537,6 +557,7 @@ impl TransparentEvent {
                 input_index: index,
                 spent_txid,
                 spent_output_index,
+                pq,
             }))
         }
     }
@@ -725,6 +746,7 @@ mod tests {
             output_index: 0,
             value: 0,
             coinbase: false,
+            pq: false,
         });
         assert_eq!(empty.to_bytes(), Err(EventError::Empty));
         let metadata = TransactionMetadata {
@@ -752,6 +774,7 @@ mod tests {
             output_index: 4,
             value: 5,
             coinbase: false,
+            pq: false,
         });
         let expected = hex::decode(concat!(
             "00",
@@ -796,6 +819,7 @@ mod tests {
             output_index: 1,
             value: 100_000,
             coinbase: false,
+            pq: false,
         })
     }
 
@@ -808,6 +832,7 @@ mod tests {
             input_index: 0,
             spent_txid: Txid([7; 32]),
             spent_output_index: 1,
+            pq: false,
         })
     }
 
@@ -918,6 +943,69 @@ mod tests {
             }
         });
         assert!(a.sort_key() < receive().sort_key());
+    }
+
+    #[test]
+    fn pq_events_round_trip_and_mixed_spends_preserve_consistency() {
+        let pq_receive = TransparentEvent::Receive(ReceiveEvent {
+            metadata: Some(TransactionMetadata {
+                fee: FeeState::Exact(1_000),
+                transparent_input_count: 2,
+                has_shielded_components: false,
+            }),
+            height: 4_000_000,
+            txid: Txid([0xaa; 32]),
+            transaction_index: 1,
+            output_index: 2,
+            value: 50_000,
+            coinbase: false,
+            pq: true,
+        });
+        let pq_coinbase = TransparentEvent::Receive(ReceiveEvent {
+            metadata: Some(TransactionMetadata {
+                fee: FeeState::NotApplicable,
+                transparent_input_count: 0,
+                has_shielded_components: false,
+            }),
+            height: 4_000_001,
+            txid: Txid([0xbb; 32]),
+            transaction_index: 0,
+            output_index: 0,
+            value: 62_500_000,
+            coinbase: true,
+            pq: true,
+        });
+        let mixed_meta = Some(TransactionMetadata {
+            fee: FeeState::Exact(2_000),
+            transparent_input_count: 2,
+            has_shielded_components: false,
+        });
+        let legacy_spend = TransparentEvent::Spend(SpendEvent {
+            metadata: mixed_meta,
+            height: 4_000_002,
+            spending_txid: Txid([0xcc; 32]),
+            transaction_index: 1,
+            input_index: 0,
+            spent_txid: Txid([0x11; 32]),
+            spent_output_index: 0,
+            pq: false,
+        });
+        let pq_spend = TransparentEvent::Spend(SpendEvent {
+            metadata: mixed_meta,
+            height: 4_000_002,
+            spending_txid: Txid([0xcc; 32]),
+            transaction_index: 1,
+            input_index: 1,
+            spent_txid: Txid([0xaa; 32]),
+            spent_output_index: 2,
+            pq: true,
+        });
+        for event in [pq_receive, pq_coinbase, legacy_spend, pq_spend] {
+            let raw = event.to_bytes().unwrap();
+            assert_eq!(raw[OFF_FLAGS] & FLAG_PQ != 0, event.is_pq());
+            assert_eq!(TransparentEvent::from_bytes(&raw), Ok(event));
+        }
+        assert!(check_transaction_consistency([&legacy_spend, &pq_spend]).is_ok());
     }
 
     #[test]

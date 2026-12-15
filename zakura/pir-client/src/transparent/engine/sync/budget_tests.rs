@@ -30,7 +30,9 @@ fn small_fixture() -> &'static Fixture {
                     (1..=2)
                         .map(|tag| {
                             (
-                                ScriptBytes::new(script(tag)),
+                                zakura_pir_protocol::transparent::filter::LookupKey::legacy(
+                                    script(tag),
+                                ),
                                 receive(height as u32, height as u32 * 10 + tag),
                             )
                         })
@@ -508,28 +510,36 @@ fn a_failed_page_batch_charges_every_dispatched_query_before_returning() {
         .unwrap()
         .body
         .len() as u64;
-    let mut transport = ConcurrentRefusal(Transport::new());
-    let mut charges = ByteCharges::default();
-    let mut rows = PirRows {
-        entry: &entry,
-        manifest: &manifest,
-        client: &mut clients.pages,
-        transport: &mut transport,
-        charges: &mut charges,
-        limits: &WorkLimits::UNLIMITED,
-        stop: None,
-    };
-    assert!(matches!(
-        rows.fetch(
-            &mut MemoryStore::new(),
-            &[RowRequest { child, row: 0 }, RowRequest { child, row: 0 }]
-        ),
-        Err(SyncError::Client(ClientError::Overloaded(_)))
-    ));
-    assert_eq!(transport.0.queries, vec![table, table]);
-    assert_eq!(charges.queries(), 2);
-    assert_eq!(charges.query_upload(), 2 * upload);
-    assert_eq!(charges.query_download(), 17 + 23);
+    for limits in [
+        WorkLimits::UNLIMITED,
+        WorkLimits {
+            max_private_bytes: Some(64 << 20),
+            max_queries: Some(2),
+        },
+    ] {
+        let mut transport = ConcurrentRefusal(Transport::new());
+        let mut charges = ByteCharges::default();
+        let mut rows = PirRows {
+            entry: &entry,
+            manifest: &manifest,
+            client: &mut clients.pages,
+            transport: &mut transport,
+            charges: &mut charges,
+            limits: &limits,
+            stop: None,
+        };
+        assert!(matches!(
+            rows.fetch(
+                &mut MemoryStore::new(),
+                &[RowRequest { child, row: 0 }, RowRequest { child, row: 0 }]
+            ),
+            Err(SyncError::Client(ClientError::Overloaded(_)))
+        ));
+        assert_eq!(transport.0.queries, vec![table, table]);
+        assert_eq!(charges.queries(), 2);
+        assert_eq!(charges.query_upload(), 2 * upload);
+        assert_eq!(charges.query_download(), 17 + 23);
+    }
 }
 
 #[test]

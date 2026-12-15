@@ -46,7 +46,7 @@ fn a_page_under_a_source_the_map_no_longer_names_is_completed_once_covered() {
     adapter
         .store
         .add_scripts(&[ScriptEntry {
-            script: script.clone(),
+            script: script.clone().try_into().expect("indexable legacy script"),
             origin: ScriptOrigin::Imported,
             required_from: map.start_height,
         }])
@@ -249,7 +249,7 @@ fn a_revision_exported_before_a_reset_is_held_back_while_it_reopens_a_page() {
     adapter
         .store
         .add_scripts(&[ScriptEntry {
-            script: script.clone(),
+            script: script.clone().try_into().expect("indexable legacy script"),
             origin: ScriptOrigin::Imported,
             required_from: map.start_height,
         }])

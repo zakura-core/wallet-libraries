@@ -123,7 +123,7 @@ mod tests {
         assert_eq!(coverage(&store, None).unwrap(), (199, 199));
         store
             .add_scripts(&[ScriptEntry {
-                script: vec![1],
+                script: vec![1].try_into().expect("indexable legacy script"),
                 origin: ScriptOrigin::Imported,
                 required_from: identity.start_height,
             }])

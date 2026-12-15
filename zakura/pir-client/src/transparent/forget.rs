@@ -80,6 +80,11 @@ impl From<SqliteClientError> for ForgetError {
 /// pass create a companion recording revisions whose facts the forget would remove. Every
 /// failure can be retried.
 ///
+/// The wallet transaction also clears privately scanned PQ transparent
+/// checkpoints and compact wallet state. Callers own separate PQ PIR stores
+/// passed to `sync_pq_transparent_account_private`. This function cannot locate
+/// those stores. Remove them separately to erase cached PQ transparent history.
+///
 /// Forgetting a wallet without private ledger facts changes nothing, which
 /// [`ForgottenTransparentLedger::removed_nothing`] reports.
 pub fn forget_private_recovery<P: consensus::Parameters, CL, R>(

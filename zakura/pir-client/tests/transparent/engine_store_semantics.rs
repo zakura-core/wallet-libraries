@@ -256,7 +256,7 @@ mod durable_progress_reports {
     }
     fn watched(tag: u8, from: u64) -> ScriptEntry {
         ScriptEntry {
-            script: script(tag),
+            script: script(tag).try_into().expect("indexable legacy script"),
             origin: ScriptOrigin::Imported,
             required_from: from,
         }
@@ -609,6 +609,7 @@ fn invalid_saved_events_leave_every_table_unchanged_and_allow_a_valid_retry() {
                     output_index: 0,
                     value: 0,
                     coinbase: false,
+                    pq: false,
                 })
             }
         }

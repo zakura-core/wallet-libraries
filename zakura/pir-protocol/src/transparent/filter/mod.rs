@@ -33,7 +33,10 @@ pub use profile::{
     MAINNET_GENESIS_DISPLAY, NETWORK, PROFILE, RANGE_PROFILE, RANGE_PROFILE_V1, RANGE_PROFILE_V2,
     RANGE_PROFILES, RangeProfile, START_HEIGHT, range_profile,
 };
-pub use script::ScriptBytes;
+pub use script::{
+    LookupKey, PQ_LOOKUP_KEY_BYTES, PQ_LOOKUP_KEY_FORMAT_V0, PQ_TABLE_KEY_BYTES, PqLookupKey,
+    ScriptBytes,
+};
 pub use validate::{FilterLimits, ValidatedFilter, validate_filter, validate_range_filter};
 pub use wire::{
     ChainEntry, FilterDigestEntry, FilterServiceHealth, FilterServiceInfo, Recut, SealParameters,

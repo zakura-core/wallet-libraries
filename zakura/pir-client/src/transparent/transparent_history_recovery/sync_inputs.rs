@@ -20,20 +20,20 @@ use crate::transparent::error::{RecoveryError, failure};
 /// one whose facts the sync stored. It caches no filter: prefetching, and
 /// dropping what an earlier prefetch left unused when the next one starts or
 /// the map is fetched, as [`FilterSource`] requires, stay with the inner source.
-pub(super) struct RecordingFilterSource<'a, F> {
+pub(crate) struct RecordingFilterSource<'a, F> {
     inner: &'a mut F,
     map: Vec<u8>,
 }
 
 impl<'a, F: FilterSource> RecordingFilterSource<'a, F> {
     /// Fetches the map a pass starts from, with what it cost.
-    pub(super) fn fetch(inner: &'a mut F) -> Result<(Self, u64), BoxError> {
+    pub(crate) fn fetch(inner: &'a mut F) -> Result<(Self, u64), BoxError> {
         let (map, cost) = inner.shard_map()?;
         Ok((Self { inner, map }, cost))
     }
 
     /// The last map served.
-    pub(super) fn map(&self) -> &[u8] {
+    pub(crate) fn map(&self) -> &[u8] {
         &self.map
     }
 }
@@ -111,12 +111,12 @@ impl<F: FilterSource> FilterSource for RecordingFilterSource<'_, F> {
 /// Nothing below the floor is exported or cataloged (see `normalize`), and the
 /// target and every shard anchor are checked against the caller's chain alone.
 /// Re-verify these call sites on every wallet-pir pin bump.
-pub(super) struct FloorAcceptingChain<'a, C> {
-    pub(super) chain: &'a C,
+pub(crate) struct FloorAcceptingChain<'a, C> {
+    pub(crate) chain: &'a C,
     /// The floor: every block below it is accepted.
-    pub(super) floor: u64,
-    /// The map's genesis hash, already checked to be mainnet's.
-    pub(super) genesis_hash: &'a str,
+    pub(crate) floor: u64,
+    /// The map's genesis hash, checked against the wallet's source.
+    pub(crate) genesis_hash: &'a str,
 }
 
 impl<C: ChainView> ChainView for FloorAcceptingChain<'_, C> {
@@ -143,12 +143,12 @@ impl<C: ChainView> ChainView for FloorAcceptingChain<'_, C> {
 
 /// The anchor a pass syncs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct SyncTarget {
+pub(crate) struct SyncTarget {
     /// The wallet's target, or the publication's end below it.
-    pub(super) anchor: Anchor,
+    pub(crate) anchor: Anchor,
     /// Whether `anchor` is the publication's end below the wallet's target, so that
     /// even a complete sync is behind.
-    pub(super) clamped: bool,
+    pub(crate) clamped: bool,
 }
 
 /// The anchor a pass syncs to, and whether it was clamped below `target`.
@@ -161,7 +161,7 @@ pub(super) struct SyncTarget {
 /// anchor nor a target below retained events (a lagging replica); and `chain`
 /// accepts the map's terminal block at `t`. Otherwise it passes the target
 /// unchanged.
-pub(super) fn sync_target(
+pub(crate) fn sync_target(
     map: &ShardMap,
     target: &Anchor,
     floor: u64,
@@ -203,7 +203,9 @@ pub(super) fn watched_scripts<A>(watch: &TransparentAddressWatchSet<A>) -> Stati
             .addresses
             .iter()
             .map(|entry| ScriptEntry {
-                script: address_script(entry.address),
+                script: address_script(entry.address)
+                    .try_into()
+                    .expect("indexable legacy script"),
                 origin: ScriptOrigin::Derived,
                 required_from: height_u64(entry.required_from),
             })

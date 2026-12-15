@@ -5,7 +5,7 @@ use zakura_pir_protocol::transparent::filter::error::FilterError;
 use zakura_pir_protocol::transparent::filter::gcs::GcsFilterWriter;
 use zakura_pir_protocol::transparent::filter::hash::{BlockHash, FilterKeys, ShardKey};
 use zakura_pir_protocol::transparent::filter::profile::{M, P};
-use zakura_pir_protocol::transparent::filter::script::ScriptBytes;
+use zakura_pir_protocol::transparent::filter::script::{LookupKey, ScriptBytes};
 
 /// Serialized BIP 158 filter bytes for one block or for one shard.
 ///
@@ -81,6 +81,60 @@ pub fn build_range_filter_with(
     encode_with(shard_key.filter_keys(), elements, m, p)
 }
 
+/// Builds a range filter over typed [`LookupKey`] values (legacy scripts and
+/// domain-separated post-quantum keys).
+pub fn build_range_filter_keys(
+    shard_key: ShardKey,
+    elements: &[LookupKey],
+) -> Result<FilterBytes, FilterError> {
+    encode_keys_with(shard_key.filter_keys(), elements, M, P)
+}
+
+/// Builds a range filter over typed [`LookupKey`] values under a registered
+/// profile's parameters.
+pub fn build_range_filter_keys_for(
+    profile: &zakura_pir_protocol::transparent::filter::profile::RangeProfile,
+    shard_key: ShardKey,
+    elements: &[LookupKey],
+) -> Result<FilterBytes, FilterError> {
+    encode_keys_with(shard_key.filter_keys(), elements, profile.m, profile.p)
+}
+
+/// Builds a range filter over typed [`LookupKey`] values under explicit
+/// Golomb-Rice parameters.
+pub fn build_range_filter_keys_with(
+    shard_key: ShardKey,
+    elements: &[LookupKey],
+    m: u64,
+    p: u8,
+) -> Result<FilterBytes, FilterError> {
+    encode_keys_with(shard_key.filter_keys(), elements, m, p)
+}
+
+fn encode_keys_with(
+    keys: FilterKeys,
+    elements: &[LookupKey],
+    m: u64,
+    p: u8,
+) -> Result<FilterBytes, FilterError> {
+    let deduplicated: BTreeSet<_> = elements
+        .iter()
+        .filter_map(LookupKey::to_table_key)
+        .collect();
+    let mut bytes = Vec::new();
+    GcsFilterWriter::write_sorted_unique(
+        &mut bytes,
+        keys.k0,
+        keys.k1,
+        m,
+        p,
+        deduplicated.len(),
+        deduplicated.iter().map(|key| key.as_ref()),
+    )
+    .map_err(|error| FilterError::Encoding(error.to_string()))?;
+    Ok(FilterBytes(bytes))
+}
+
 fn encode(keys: FilterKeys, elements: &[ScriptBytes]) -> Result<FilterBytes, FilterError> {
     encode_with(keys, elements, M, P)
 }
@@ -101,13 +155,16 @@ fn encode_with(
         .collect();
 
     let mut bytes = Vec::new();
-    let mut writer = GcsFilterWriter::new(&mut bytes, keys.k0, keys.k1, m, p);
-    for element in &deduplicated {
-        writer.add_element(element);
-    }
-    writer
-        .finish()
-        .map_err(|error| FilterError::Encoding(error.to_string()))?;
+    GcsFilterWriter::write_sorted_unique(
+        &mut bytes,
+        keys.k0,
+        keys.k1,
+        m,
+        p,
+        deduplicated.len(),
+        deduplicated,
+    )
+    .map_err(|error| FilterError::Encoding(error.to_string()))?;
     Ok(FilterBytes(bytes))
 }
 
@@ -146,6 +203,24 @@ mod tests {
 
     fn script(tag: u8) -> ScriptBytes {
         ScriptBytes::new(vec![0x76, 0xa9, 0x14, tag])
+    }
+
+    #[test]
+    fn raw_scripts_cannot_match_pq_filter_elements() {
+        use zakura_pir_protocol::transparent::filter::{match_range_keys, match_range_scripts};
+        let key = LookupKey::pq(0, 1, [42; 32]);
+        let raw = ScriptBytes::new(key.to_table_key().unwrap().into_owned());
+        let bytes = build_range_filter_keys(shard_key(), std::slice::from_ref(&key)).unwrap();
+        let filter = validate_filter(bytes.as_slice(), FilterLimits::default()).unwrap();
+        assert!(
+            match_range_scripts(&filter, shard_key(), &[raw.clone()])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            match_range_keys(&filter, shard_key(), &[raw.into(), key]).unwrap(),
+            vec![1]
+        );
     }
 
     /// The point of a shard filter: a script appearing in many of the shard's

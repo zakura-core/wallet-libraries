@@ -14,7 +14,7 @@ use crate::transparent::engine::transport::{
 };
 use std::time::Duration;
 use zakura_pir_protocol::transparent::filter::{
-    BlockHash, FilterLimits, ScriptBytes, ShardKey, ShardMap,
+    BlockHash, FilterLimits, LookupKey, ShardKey, ShardMap,
 };
 use zakura_pir_protocol::transparent::shard::choice::candidate_rows;
 use zakura_pir_protocol::transparent::shard::manifest::ShardManifest;
@@ -323,12 +323,17 @@ pub(super) fn match_filter(
         entry.end_height,
         terminal,
     );
-    let owned: Vec<ScriptBytes> = scripts
+    // ScriptEntry has already excluded every unindexable legacy script.
+    // Only the canonical store representation can reach this boundary.
+    let keys = scripts
         .iter()
-        .map(|script| ScriptBytes::new(script.clone()))
-        .collect();
-    Ok(crate::transparent::filter::match_range_scripts(
-        &validated, key, &owned,
+        .map(|s| {
+            LookupKey::from_table_key(s)
+                .ok_or_else(|| SyncError::Invalid("malformed stored key".into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(crate::transparent::filter::match_range_keys(
+        &validated, key, &keys,
     )?)
 }
 
@@ -636,7 +641,9 @@ pub(super) fn retrieve_shard_into<S: WalletStore, T: ShardTransport>(
             // script landed, which is a function of the script. Candidates are
             // taken over the shard's whole logical row space; each names one row
             // within a segment, and every segment answers it.
-            let wanted = zakura_pir_protocol::transparent::shard::script_tag(salt, script);
+            let lookup_key = LookupKey::from_table_key(script)
+                .ok_or_else(|| SyncError::Invalid("malformed watched lookup key".into()))?;
+            let wanted = zakura_pir_protocol::transparent::shard::lookup_key_tag(salt, &lookup_key);
             let rows = geometry.directory_rows * entry.directory_segments as u64;
             let candidates = candidate_rows(shard_id, script, rows);
             let queried: &[u64] = match choice {
@@ -671,7 +678,14 @@ pub(super) fn retrieve_shard_into<S: WalletStore, T: ShardTransport>(
             if failed {
                 continue;
             }
-            let found = match entry_in(entry, manifest, geometry, &wanted, &replies) {
+            let found = match entry_in(
+                entry,
+                manifest,
+                geometry,
+                &wanted,
+                lookup_key.is_pq(),
+                &replies,
+            ) {
                 Ok(found) => found,
                 Err(SyncError::Content(_)) => {
                     failed_here.push(script.clone());
@@ -680,12 +694,14 @@ pub(super) fn retrieve_shard_into<S: WalletStore, T: ShardTransport>(
                 Err(other) => return Err(other),
             };
             match found {
-                // A filter match with no directory entry is either a false positive
-                // or a script outside the private tables' coverage. Both are
-                // wasted work rather than errors; coverage still advances.
+                // Indexable keys can still match the filter by chance.
                 None => covered.push(script.clone()),
                 Some(found) => {
-                    for event in &found.inline {
+                    // A valid pointer still commits the walk to its linked
+                    // pages. Keep the failed kind across every restart.
+                    let kind_mismatch =
+                        found.inline.iter().any(|e| e.is_pq() != lookup_key.is_pq());
+                    for event in found.inline.iter().filter(|_| !kind_mismatch) {
                         events.push(StoredEvent {
                             script: script.clone(),
                             event: *event,
@@ -696,6 +712,7 @@ pub(super) fn retrieve_shard_into<S: WalletStore, T: ShardTransport>(
                     match found.head() {
                         Some((child, row)) => pending_upsert.push(PendingPages {
                             dummy_queries: None,
+                            kind_mismatch,
                             id: None,
                             shard_id,
                             revision_digest: revision.to_string(),
@@ -798,6 +815,7 @@ pub(super) fn entry_in(
     manifest: &ShardManifest,
     geometry: &zakura_pir_protocol::transparent::shard::layout::Geometry,
     wanted: &[u8],
+    expected_pq: bool,
     replies: &[(u64, Reply)],
 ) -> Result<Option<DirectoryEntry>, SyncError> {
     let shard_id = entry.shard_id;
@@ -835,6 +853,16 @@ pub(super) fn entry_in(
     let Some((_, found)) = found else {
         return Ok(None);
     };
+    if found.head().is_none()
+        && found
+            .inline
+            .iter()
+            .any(|event| event.is_pq() != expected_pq)
+    {
+        return Err(SyncError::Content(format!(
+            "shard {shard_id} holds an inline event whose kind mismatches the watched key"
+        )));
+    }
     if found.inline.iter().any(|event| {
         let height = event_height(event);
         height < entry.start_height || height > entry.end_height

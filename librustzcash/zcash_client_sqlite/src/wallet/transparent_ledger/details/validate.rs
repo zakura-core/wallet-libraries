@@ -138,8 +138,11 @@ fn sender_contradiction(
 
 /// Checks the transparent value balance when the wallet knows the value of every input.
 ///
-/// The shielded pools' net contribution is the fee plus the outputs minus the inputs. With
-/// only the first two outputs given, the fee and those outputs bound it from below.
+/// The shielded pools' net contribution plus any ZIP 233 NSM removal is the fee plus the
+/// outputs minus the inputs. Because the compact display entry omits the NSM removal amount,
+/// `paid > spent` always requires mixed shielded funding, while `paid <= spent` is compatible
+/// with a ZIP 233 removal (both in transparent-only burns and in mixed-funded transactions
+/// where `paid + nsm_burn > spent`).
 fn funding_contradiction(
     facts: &TransparentDisplayFacts,
     inputs: &BTreeMap<([u8; 32], u32), KnownInput>,
@@ -161,12 +164,10 @@ fn funding_contradiction(
         // The shielded pools paid part of it (or, without shielded components, it is
         // unbalanced: mixed funding requires them).
         !facts.shielded_and_transparent_funding
-    } else if !facts.more_than_two_outputs() {
-        // Every output is given: the shielded pools contributed nothing, and a transaction
-        // without shielded components balances exactly.
-        facts.shielded_and_transparent_funding || (!facts.shielded_components && paid != spent)
     } else {
-        false
+        // Without `nsm_burn` in the display entry, `paid <= spent` can reflect a ZIP 233
+        // removal from circulation; mixed funding still requires shielded components.
+        facts.shielded_and_transparent_funding && !facts.shielded_components
     };
     contradicted.then_some(TransparentDisplayContradiction::Funding)
 }

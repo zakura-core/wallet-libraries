@@ -12,9 +12,9 @@ use crate::transparent::filter::envelope::{
 use crate::transparent::filter::error::FilterError;
 use crate::transparent::filter::hash::{BlockHash, ShardKey};
 use crate::transparent::filter::matching::{
-    map_wallet_scripts, map_wallet_scripts_keyed, match_mapped,
+    map_wallet_keys_keyed, map_wallet_scripts, match_mapped,
 };
-use crate::transparent::filter::script::ScriptBytes;
+use crate::transparent::filter::script::{LookupKey, ScriptBytes};
 use crate::transparent::filter::transport::{
     ByteCharges, FilterTransport, RangeRequest, ShardFilterTransport, ShardRangeRequest,
 };
@@ -392,7 +392,7 @@ pub fn sync_shards(
     map: &ShardMap,
     chain: &impl AcceptedChain,
     start_shard: u64,
-    wallet_scripts: &[ScriptBytes],
+    wallet_scripts: &[LookupKey],
     limits: FilterLimits,
 ) -> Result<ShardSyncOutcome, FilterError> {
     map.validate_supported()
@@ -437,7 +437,7 @@ pub fn sync_shards(
 
         for shard in &checked {
             let mapped =
-                map_wallet_scripts_keyed(&shard.filter, shard.key.filter_keys(), wallet_scripts);
+                map_wallet_keys_keyed(&shard.filter, shard.key.filter_keys(), wallet_scripts);
             let indices = match_mapped(&shard.filter, &mapped)?;
             if !indices.is_empty() {
                 matches.push(ShardMatch {
@@ -1033,9 +1033,48 @@ mod tests {
             map,
             chain,
             start_shard,
-            scripts,
+            &scripts
+                .iter()
+                .cloned()
+                .map(LookupKey::Legacy)
+                .collect::<Vec<_>>(),
             FilterLimits::default(),
         )
+    }
+
+    #[test]
+    fn shard_matching_uses_typed_keys_without_shifting_indices() {
+        let (mut map, mut records, chain) = shard_fixture(1);
+        let record = &mut records[0];
+        let key = ShardKey::derive(
+            &map.profile,
+            mainnet_genesis(),
+            0,
+            record.start_height,
+            record.end_height,
+            record.terminal_block_hash,
+        );
+        let pq = LookupKey::pq(0, 1, [7; 32]);
+        let legacy = LookupKey::legacy(pq.to_table_key().unwrap().into_owned());
+        let bytes = zakura_pir_publisher::transparent::filter::build_range_filter_keys_for(
+            &RANGE_PROFILE_V1,
+            key,
+            std::slice::from_ref(&pq),
+        )
+        .unwrap();
+        record.filter = bytes.as_slice().to_vec();
+        map.shards[0].filter_hash =
+            crate::transparent::filter::digest::filter_hash(&record.filter).to_display_hex();
+        let report = sync_shards(
+            &mut VecShardTransport { records },
+            &map,
+            &chain,
+            0,
+            &[legacy, pq],
+            FilterLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(report.matches[0].script_indices, vec![1]);
     }
 
     #[test]

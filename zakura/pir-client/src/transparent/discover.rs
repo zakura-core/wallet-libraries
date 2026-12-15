@@ -169,7 +169,10 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
             remaining
                 .iter()
                 .map(|&at| ScriptEntry {
-                    script: scripts[at].clone(),
+                    script: scripts[at]
+                        .clone()
+                        .try_into()
+                        .expect("indexable legacy script"),
                     origin: ScriptOrigin::Derived,
                     required_from: floor,
                 })
