@@ -7,6 +7,10 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.4] - 2026-12-15
+
+### Changed
+
 - `CompactTxStreamerClient` can discover the next payment branch and check a signed transaction before broadcast on the wallet's chosen connection. See the [wallet integration guide](../../docs/payment-branch.md).
 
 - Branch selection and broadcast checks reject a later server activation when the wallet expects an upgrade in the next block.

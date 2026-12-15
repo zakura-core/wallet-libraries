@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.4] - 2026-12-15
+
+### Changed
+
+- Select the payment branch before signing a v3 PCZT and retain it through migration and signing.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.4] - 2026-12-15
+
+### Changed
+
+- Publish version 13 PIR data for private PQ transparent payment recovery.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed

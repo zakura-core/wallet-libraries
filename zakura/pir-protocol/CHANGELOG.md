@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.4] - 2026-12-15
+
+### Changed
+
+- Add the version 13 layout for NU8 PQ transparent payment recovery and use the updated filter codec.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed
