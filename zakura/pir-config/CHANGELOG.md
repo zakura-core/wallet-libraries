@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0-rc.3 - 2026-12-14
+
+- Use PIR protocol 0.2.0-rc.3.
+
 ## 0.2.0-rc.2 - 2026-12-14
 
 - Use PIR protocol 0.2.0-rc.2.

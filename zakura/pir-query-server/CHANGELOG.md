@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.3] - 2026-12-14
+
+### Changed
+
+- Use the matching PIR protocol, server core and test publisher.
+
 ## [0.2.0-rc.2] - 2026-12-14
 
 ### Changed
