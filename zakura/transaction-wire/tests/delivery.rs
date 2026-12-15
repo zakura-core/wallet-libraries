@@ -160,7 +160,7 @@ impl Maps {
                 (ty, variant, delta)
             })
             .collect();
-        let mut payloads = |r: &mut &[u8]| -> Vec<(u64, u64, Vec<u8>)> {
+        let payloads = |r: &mut &[u8]| -> Vec<(u64, u64, Vec<u8>)> {
             (0..read_compact(r))
                 .map(|_| {
                     let ty = read_compact(r);
