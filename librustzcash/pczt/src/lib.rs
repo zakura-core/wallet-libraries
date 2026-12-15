@@ -624,7 +624,8 @@ impl Pczt {
                 sapling_bundle,
                 orchard_bundle,
                 ironwood_bundle,
-            ),
+            )
+            .map_err(ExtractError::BundleRules)?,
             _ => TransactionData::from_parts(
                 version,
                 consensus_branch_id,
@@ -757,6 +758,9 @@ pub(crate) fn sighash(
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ExtractError {
+    /// The extracted v6 transaction breaks a bundle rule that the transaction data
+    /// checks on construction.
+    BundleRules(zcash_primitives::transaction::v7::BundleRuleError),
     /// The PCZT's transparent inputs have incompatible lock time requirements.
     IncompatibleLockTimes,
     /// An error occurred extracting the Ironwood protocol bundle from the Ironwood PCZT bundle.

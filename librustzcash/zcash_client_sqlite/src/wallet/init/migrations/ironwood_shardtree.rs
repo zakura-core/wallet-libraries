@@ -322,6 +322,7 @@ mod tests {
                 nu6_3: Some(activation),
                 nu7: None,
                 nu8: None,
+                nu9: None,
             },
         }
         .up(&tx)
