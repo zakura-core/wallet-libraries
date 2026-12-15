@@ -96,12 +96,21 @@ pub fn lookup_key_tag(salt: &[u8; 32], key: &LookupKey) -> [u8; SCRIPT_TAG_BYTES
 }
 
 /// The 14-byte tag of a canonical table key (`script` for legacy, `OP_RETURN || key34` for PQ).
-pub fn table_key_tag(salt: &[u8; 32], table_key: &[u8]) -> [u8; SCRIPT_TAG_BYTES] {
-    if table_key.len() == PQ_TABLE_KEY_BYTES && table_key[0] == OP_RETURN {
-        let pq: &[u8; PQ_LOOKUP_KEY_BYTES] = table_key[1..].try_into().expect("34 bytes");
-        pq_key_tag(salt, pq)
-    } else {
-        script_tag(salt, table_key)
+pub fn table_key_tag(
+    salt: &[u8; 32],
+    table_key: &[u8],
+) -> Result<[u8; SCRIPT_TAG_BYTES], super::RecordError> {
+    use super::RecordError;
+    if table_key.len() > super::MAX_SCRIPT_BYTES {
+        return Err(RecordError::ScriptTooLong(table_key.len()));
+    }
+    match table_key {
+        [OP_RETURN, rest @ ..] if table_key.len() == PQ_TABLE_KEY_BYTES => Ok(pq_key_tag(
+            salt,
+            rest.try_into().expect("checked PQ key width"),
+        )),
+        [] | [OP_RETURN, ..] => Err(RecordError::Malformed("invalid table key".into())),
+        script => Ok(script_tag(salt, script)),
     }
 }
 
@@ -292,9 +301,12 @@ mod tests {
         let legacy_tag = lookup_key_tag(&salt, &legacy_same_bytes);
         assert_ne!(pq_tag, legacy_tag);
 
+        for invalid in [&[][..], &[OP_RETURN], &[1; 41]] {
+            assert!(table_key_tag(&salt, invalid).is_err());
+        }
         let pq_table = pq.to_table_key().unwrap();
         let legacy_table = legacy_same_bytes.to_table_key().unwrap();
-        assert_eq!(table_key_tag(&salt, &pq_table), pq_tag);
-        assert_eq!(table_key_tag(&salt, &legacy_table), legacy_tag);
+        assert_eq!(table_key_tag(&salt, &pq_table).unwrap(), pq_tag);
+        assert_eq!(table_key_tag(&salt, &legacy_table).unwrap(), legacy_tag);
     }
 }

@@ -13,7 +13,7 @@ fn normalized_events_preserve_attribution_and_local_shard_anchor_after_reopen() 
     adapter
         .store
         .add_scripts(&[ScriptEntry {
-            script: script.clone(),
+            script: script.clone().try_into().expect("indexable legacy script"),
             origin: ScriptOrigin::Imported,
             required_from: map.start_height,
         }])
@@ -288,7 +288,7 @@ fn empty_replacement_retains_notice_until_wallet_reconciliation_commits() {
             &scripts
                 .iter()
                 .map(|script| ScriptEntry {
-                    script: script.clone(),
+                    script: script.clone().try_into().expect("indexable legacy script"),
                     origin: ScriptOrigin::Imported,
                     required_from: start,
                 })

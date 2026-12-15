@@ -11,7 +11,7 @@ mod page_completion;
 mod preflight;
 mod publication_gate;
 mod receipt;
-mod sync_inputs;
+pub(crate) mod sync_inputs;
 #[cfg(test)]
 mod tests;
 

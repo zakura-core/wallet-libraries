@@ -439,6 +439,7 @@ fn directory_phase<S: WalletStore>(
             }));
         commit.pending_upsert.push(PendingPages {
             dummy_queries: None,
+            kind_mismatch: false,
             id: None,
             shard_id: entry.shard_id,
             revision_digest: entry.manifest_digest.clone(),
@@ -1084,6 +1085,48 @@ fn a_bad_link_on_the_only_run_in_page_shard_zero_owes_no_query() {
     assert_eq!(sent(&bad.round_sizes), sent(&honest.round_sizes));
     assert_eq!(bad.requests.len(), honest.requests.len());
     assert!(bad.requests.iter().all(|request| request.child == 0));
+}
+
+#[test]
+fn wrong_kind_on_a_terminal_head_in_a_later_child_owes_no_link_query() {
+    let victim = script(500);
+    let mut blocks = blocks();
+    blocks.push((
+        1082,
+        (0..8)
+            .map(|n| {
+                (
+                    zakura_pir_protocol::transparent::filter::LookupKey::legacy(victim.clone()),
+                    receive(1082, 910_000 + n),
+                )
+            })
+            .collect(),
+    ));
+    let directories = build(&blocks);
+    let directory = directories.last().unwrap();
+    let manifest = manifest_of(directory);
+    let ((child, row), head, bytes) = rewritten_head(directory, &victim, |mut entry| {
+        for event in &mut entry.events {
+            let TransparentEvent::Receive(receive) = event else {
+                unreachable!()
+            };
+            receive.pq = true;
+        }
+        entry
+    });
+    assert!(child > 0);
+    assert_eq!(head.link.previous(), None);
+    let mut store = MemoryStore::new();
+    let owed = directory_phase(&mut store, directory, &manifest, &[victim]);
+    let mut transport = Direct::new(directory);
+    transport
+        .rewritten
+        .insert((child.into(), row.into()), vec![bytes]);
+    assert_eq!(
+        walk_failing(&mut store, &manifest, &owed, &mut transport).len(),
+        1
+    );
+    assert_eq!(transport.requests.len(), head.fragment_count as usize);
 }
 
 /// A bad link on the oldest run, which its chain promised no older run:
@@ -2245,7 +2288,7 @@ fn activity_recovered_from_a_replacement_revision_advances_the_gap_limit() {
     impl GapLimit {
         fn entry(script: &[u8]) -> ScriptEntry {
             ScriptEntry {
-                script: script.to_vec(),
+                script: script.to_vec().try_into().expect("indexable legacy script"),
                 origin: ScriptOrigin::Derived,
                 required_from: START,
             }
@@ -2282,26 +2325,29 @@ fn activity_recovered_from_a_replacement_revision_advances_the_gap_limit() {
     let (busy, first, second, third) = (script(70), script(71), script(72), script(73));
     let mut events = vec![
         (
-            ScriptBytes::new(first.clone()),
+            zakura_pir_protocol::transparent::filter::LookupKey::legacy(first.clone()),
             receive(START as u32 + 10, 1),
         ),
         (
-            ScriptBytes::new(second.clone()),
+            zakura_pir_protocol::transparent::filter::LookupKey::legacy(second.clone()),
             receive(START as u32 + 60, 2),
         ),
     ];
     for n in 0..4 {
         events.push((
-            ScriptBytes::new(busy.clone()),
+            zakura_pir_protocol::transparent::filter::LookupKey::legacy(busy.clone()),
             receive(START as u32 + 20 + 10 * n, 10 + n),
         ));
     }
-    let revision = |revision: u32, supersedes: String, malformed: Vec<ScriptBytes>| ShardSpec {
-        revision,
-        supersedes,
-        malformed_entries: malformed,
-        ..ShardSpec::first(START, END, false, events.clone())
-    };
+    let revision =
+        |revision: u32,
+         supersedes: String,
+         malformed: Vec<zakura_pir_protocol::transparent::filter::LookupKey>| ShardSpec {
+            revision,
+            supersedes,
+            malformed_entries: malformed,
+            ..ShardSpec::first(START, END, false, events.clone())
+        };
     let dir = tempfile::tempdir().unwrap();
     let (dir_a, dir_b) = (dir.path().join("a"), dir.path().join("b"));
     let map_a = publish(
@@ -2309,7 +2355,9 @@ fn activity_recovered_from_a_replacement_revision_advances_the_gap_limit() {
         &[revision(
             0,
             String::new(),
-            vec![ScriptBytes::new(first.clone())],
+            vec![zakura_pir_protocol::transparent::filter::LookupKey::legacy(
+                first.clone(),
+            )],
         )],
         SEAL,
         synthetic,
@@ -2447,7 +2495,7 @@ fn activity_saved_before_a_budget_stop_reaches_the_gap_limit_rule() {
     impl Extending {
         fn entry(script: &[u8]) -> ScriptEntry {
             ScriptEntry {
-                script: script.to_vec(),
+                script: script.to_vec().try_into().expect("indexable legacy script"),
                 origin: ScriptOrigin::Derived,
                 required_from: START,
             }
@@ -2481,19 +2529,19 @@ fn activity_saved_before_a_budget_stop_reaches_the_gap_limit_rule() {
     let (first, other, broken, next) = (script(81), script(82), script(83), script(84));
     let events = vec![
         (
-            ScriptBytes::new(first.clone()),
+            zakura_pir_protocol::transparent::filter::LookupKey::legacy(first.clone()),
             receive(START as u32 + 10, 1),
         ),
         (
-            ScriptBytes::new(other.clone()),
+            zakura_pir_protocol::transparent::filter::LookupKey::legacy(other.clone()),
             receive(START as u32 + 30, 2),
         ),
         (
-            ScriptBytes::new(broken.clone()),
+            zakura_pir_protocol::transparent::filter::LookupKey::legacy(broken.clone()),
             receive(START as u32 + 40, 3),
         ),
         (
-            ScriptBytes::new(next.clone()),
+            zakura_pir_protocol::transparent::filter::LookupKey::legacy(next.clone()),
             receive(START as u32 + 70, 4),
         ),
     ];
@@ -2501,7 +2549,9 @@ fn activity_saved_before_a_budget_stop_reaches_the_gap_limit_rule() {
     let map = publish(
         &dir.path().join("service"),
         &[ShardSpec {
-            malformed_entries: vec![ScriptBytes::new(broken.clone())],
+            malformed_entries: vec![zakura_pir_protocol::transparent::filter::LookupKey::legacy(
+                broken.clone(),
+            )],
             ..ShardSpec::first(START, END, true, events)
         }],
         SEAL,

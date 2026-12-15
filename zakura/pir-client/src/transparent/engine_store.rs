@@ -43,6 +43,8 @@ struct PendingContext {
     anchor: Anchor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dummy_queries: Option<DummyQueries>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    kind_mismatch: bool,
 }
 
 fn pending_context(pending: &PendingPages) -> Result<Option<String>, StoreError> {
@@ -58,6 +60,7 @@ fn pending_context(pending: &PendingPages) -> Result<Option<String>, StoreError>
             serde_json::to_string(&PendingContext {
                 anchor: anchor.clone(),
                 dummy_queries: pending.dummy_queries,
+                kind_mismatch: pending.kind_mismatch,
             })
             .map_err(|error| StoreError::Io(error.to_string()))
         })
@@ -211,6 +214,9 @@ impl SqliteStore {
     }
 
     fn prepare(&mut self) -> Result<(), StoreError> {
+        self.conn
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(io)?;
         let target_version = SCHEMA_VERSION.to_string();
         // Fence unknown readers before changing journal mode or creating indexes.
         admit(&self.conn)?;
@@ -496,6 +502,43 @@ fn decode_event(bytes: &[u8]) -> Result<TransparentEvent, StoreError> {
     TransparentEvent::from_bytes(bytes).map_err(|error| StoreError::Corrupt(error.to_string()))
 }
 
+#[cfg(feature = "sqlite")]
+impl crate::transparent::pq::PqWalletStore for SqliteStore {
+    fn bind_pq(&mut self, binding: [u8; 32]) -> Result<Option<u32>, StoreError> {
+        let binding = hex::encode(binding);
+        // Never adopt an existing unbound store whose owner is unknown.
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO wallet_meta(key,value)
+             SELECT 'pq_binding', ?1 WHERE NOT EXISTS (SELECT 1 FROM scripts)
+                AND NOT EXISTS (SELECT 1 FROM wallet_meta WHERE key = 'set_identity')",
+                [&binding],
+            )
+            .map_err(io)?;
+        if self.meta("pq_binding")?.as_ref() != Some(&binding) {
+            return Ok(None);
+        }
+        self.meta("pq_epoch")?
+            .as_deref()
+            .unwrap_or("0")
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|e| StoreError::Corrupt(e.to_string()))
+    }
+
+    fn record_pq_epoch(&mut self, epoch: u32) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT INTO wallet_meta(key,value) VALUES ('pq_epoch', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value
+             WHERE CAST(value AS INTEGER) < CAST(excluded.value AS INTEGER)",
+                [epoch.to_string()],
+            )
+            .map(|_| ())
+            .map_err(io)
+    }
+}
+
 impl WalletStore for SqliteStore {
     fn set_identity(&self) -> Result<Option<SetIdentity>, StoreError> {
         match self.meta("set_identity")? {
@@ -540,7 +583,15 @@ impl WalletStore for SqliteStore {
         let rows = statement
             .query_map([], |row| {
                 Ok(ScriptEntry {
-                    script: row.get(0)?,
+                    script: crate::transparent::engine::TableKey::decode(row.get(0)?).map_err(
+                        |reason| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                0,
+                                rusqlite::types::Type::Blob,
+                                reason.into(),
+                            )
+                        },
+                    )?,
                     origin: if row.get::<_, String>(1)? == "imported" {
                         ScriptOrigin::Imported
                     } else {
@@ -565,7 +616,7 @@ impl WalletStore for SqliteStore {
             let known: i64 = tx
                 .query_row(
                     "SELECT COUNT(*) FROM scripts WHERE script = ?1",
-                    params![entry.script],
+                    params![entry.script.as_slice()],
                     |row| row.get(0),
                 )
                 .map_err(io)?;
@@ -573,7 +624,7 @@ impl WalletStore for SqliteStore {
                 "INSERT INTO scripts (script, origin, required_from) VALUES (?1, ?2, ?3) \
                  ON CONFLICT(script) DO UPDATE SET required_from = MIN(required_from, excluded.required_from)",
                 params![
-                    entry.script,
+                    entry.script.as_slice(),
                     match entry.origin {
                         ScriptOrigin::Derived => "derived",
                         ScriptOrigin::Imported => "imported",
@@ -617,6 +668,17 @@ impl WalletStore for SqliteStore {
             })
             .map_err(io)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(io)
+    }
+
+    fn highest_event_height(&self) -> Result<u64, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT MAX(COALESCE((SELECT MAX(height) FROM receives), 0),
+                        COALESCE((SELECT MAX(height) FROM spends), 0))",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(io)
     }
 
     fn events(&self) -> Result<Vec<StoredEvent>, StoreError> {
@@ -677,63 +739,64 @@ impl WalletStore for SqliteStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io)?;
-        let mut assertions = commit
-            .events
-            .iter()
-            .map(|stored| stored.event)
-            .collect::<Vec<_>>();
-        let txids = assertions
-            .iter()
-            .map(TransparentEvent::txid)
-            .collect::<std::collections::BTreeSet<_>>();
-        for txid in txids {
-            let mut query = tx.prepare_cached("SELECT event FROM receives WHERE txid = ?1 UNION ALL SELECT event FROM spends WHERE spending_txid = ?1").map_err(io)?;
-            let rows = query
-                .query_map([txid.0.as_slice()], |row| row.get::<_, Vec<u8>>(0))
-                .map_err(io)?;
-            for row in rows {
-                assertions.push(decode_event(&row.map_err(io)?)?);
-            }
-        }
-        zakura_pir_protocol::transparent::events::check_transaction_consistency(&assertions)
-            .map_err(|e| StoreError::Corrupt(e.to_string()))?;
-        // Contradictions first, before any write, so a refused commit rolls
-        // back to exactly the prior state.
-        check_event_identities(
-            commit
+        if !commit.events.is_empty() {
+            let mut assertions = commit
                 .events
                 .iter()
-                .map(|stored| (stored.script.as_slice(), &stored.event)),
-        )?;
-        // Replay the prospective history inside this transaction before any
-        // write. Aggregate and historical-prefix overflow must refuse the
-        // whole commit, rather than poison a store on the next ledger read.
-        let mut history = commit
-            .events
-            .iter()
-            .map(|stored| (stored.script.clone(), stored.event))
-            .collect::<Vec<_>>();
-        {
-            let mut query = tx
+                .map(|stored| stored.event)
+                .collect::<Vec<_>>();
+            let txids = assertions
+                .iter()
+                .map(TransparentEvent::txid)
+                .collect::<std::collections::BTreeSet<_>>();
+            for txid in txids {
+                let mut query = tx.prepare_cached("SELECT event FROM receives WHERE txid = ?1 UNION ALL SELECT event FROM spends WHERE spending_txid = ?1").map_err(io)?;
+                let rows = query
+                    .query_map([txid.0.as_slice()], |row| row.get::<_, Vec<u8>>(0))
+                    .map_err(io)?;
+                for row in rows {
+                    assertions.push(decode_event(&row.map_err(io)?)?);
+                }
+            }
+            zakura_pir_protocol::transparent::events::check_transaction_consistency(&assertions)
+                .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+            // Contradictions first, before any write, so a refused commit rolls
+            // back to exactly the prior state.
+            check_event_identities(
+                commit
+                    .events
+                    .iter()
+                    .map(|stored| (stored.script.as_slice(), &stored.event)),
+            )?;
+            // Replay the prospective history inside this transaction before any
+            // write. Aggregate and historical-prefix overflow must refuse the
+            // whole commit, rather than poison a store on the next ledger read.
+            let mut history = commit
+                .events
+                .iter()
+                .map(|stored| (stored.script.clone(), stored.event))
+                .collect::<Vec<_>>();
+            {
+                let mut query = tx
                 .prepare_cached(
                     "SELECT script, event FROM receives UNION ALL SELECT script, event FROM spends",
                 )
                 .map_err(io)?;
-            let rows = query
-                .query_map([], |row| {
-                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                })
-                .map_err(io)?;
-            for row in rows {
-                let (script, raw) = row.map_err(io)?;
-                history.push((script, decode_event(&raw)?));
+                let rows = query
+                    .query_map([], |row| {
+                        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    })
+                    .map_err(io)?;
+                for row in rows {
+                    let (script, raw) = row.map_err(io)?;
+                    history.push((script, decode_event(&raw)?));
+                }
             }
-        }
-        crate::transparent::engine::ledger::Ledger::new().replay(&mut history)?;
-        for (stored, encoded) in commit.events.iter().zip(&encoded_events) {
-            match &stored.event {
-                TransparentEvent::Receive(receive) => {
-                    let existing: Option<(Vec<u8>, Vec<u8>)> = tx
+            crate::transparent::engine::ledger::Ledger::new().replay(&mut history)?;
+            for (stored, encoded) in commit.events.iter().zip(&encoded_events) {
+                match &stored.event {
+                    TransparentEvent::Receive(receive) => {
+                        let existing: Option<(Vec<u8>, Vec<u8>)> = tx
                         .query_row(
                             "SELECT script, event FROM receives WHERE txid = ?1 AND output_index = ?2",
                             params![receive.txid.0.as_slice(), receive.output_index as i64],
@@ -741,18 +804,18 @@ impl WalletStore for SqliteStore {
                         )
                         .optional()
                         .map_err(io)?;
-                    if let Some((script, raw)) = existing {
-                        if script != stored.script || raw != *encoded {
-                            return Err(LedgerError::ConflictingReceive(
-                                receive.txid.to_display_hex(),
-                                receive.output_index,
-                            )
-                            .into());
+                        if let Some((script, raw)) = existing {
+                            if script != stored.script || raw != *encoded {
+                                return Err(LedgerError::ConflictingReceive(
+                                    receive.txid.to_display_hex(),
+                                    receive.output_index,
+                                )
+                                .into());
+                            }
                         }
                     }
-                }
-                TransparentEvent::Spend(spend) => {
-                    let existing: Option<SpendRow> = tx
+                    TransparentEvent::Spend(spend) => {
+                        let existing: Option<SpendRow> = tx
                         .query_row(
                             "SELECT spending_txid, input_index, event, script FROM spends WHERE spent_txid = ?1 AND spent_output_index = ?2",
                             params![spend.spent_txid.0.as_slice(), spend.spent_output_index as i64],
@@ -760,17 +823,18 @@ impl WalletStore for SqliteStore {
                         )
                         .optional()
                         .map_err(io)?;
-                    if let Some(existing) = existing {
-                        if existing.spending_txid != spend.spending_txid.0.as_slice()
-                            || existing.input_index as u32 != spend.input_index
-                            || existing.event != *encoded
-                            || existing.script != stored.script
-                        {
-                            return Err(LedgerError::DoubleSpend(
-                                spend.spent_txid.to_display_hex(),
-                                spend.spent_output_index,
-                            )
-                            .into());
+                        if let Some(existing) = existing {
+                            if existing.spending_txid != spend.spending_txid.0.as_slice()
+                                || existing.input_index as u32 != spend.input_index
+                                || existing.event != *encoded
+                                || existing.script != stored.script
+                            {
+                                return Err(LedgerError::DoubleSpend(
+                                    spend.spent_txid.to_display_hex(),
+                                    spend.spent_output_index,
+                                )
+                                .into());
+                            }
                         }
                     }
                 }
@@ -1038,9 +1102,15 @@ impl WalletStore for SqliteStore {
             params![h, accepted.hash],
         )
         .map_err(io)?;
-        // Pending work belongs to a revision; one whose coverage is gone is
-        // gone with it.
-        tx.execute("DELETE FROM pending_work", []).map_err(io)?;
+        // The sync retires withdrawn revisions. Preserve outstanding cover
+        // traffic and walks whose entire target survives this rollback.
+        tx.execute(
+            "DELETE FROM pending_work WHERE target_anchor IS NULL OR
+             (json_extract(target_anchor, '$.dummy_queries') IS NULL AND json_extract(target_anchor, '$.kind_mismatch') IS NULL AND
+              json_extract(target_anchor, '$.height') > ?1)",
+            [h],
+        )
+        .map_err(io)?;
         // Cached runs survive: each is keyed by its page shard's chained
         // identity, which commits to the chain it was published on, so a walk
         // reaches one only through a manifest on the accepted chain.
@@ -1168,6 +1238,9 @@ impl WalletStore for SqliteStore {
                 .transpose()
                 .map_err(|error| StoreError::Corrupt(format!("pending context: {error}")))?;
             let dummy_queries = context.as_ref().and_then(|context| context.dummy_queries);
+            let kind_mismatch = context
+                .as_ref()
+                .is_some_and(|context| context.kind_mismatch);
             let target_anchor = context.map(|context| context.anchor);
             let width = zakura_pir_protocol::transparent::shard::PAGE_ROW_BYTES;
             if fragments.len() % width != 0 {
@@ -1178,6 +1251,7 @@ impl WalletStore for SqliteStore {
             let corrupt = |_| StoreError::Corrupt("pending walk cursor out of range".into());
             pending.push(PendingPages {
                 dummy_queries,
+                kind_mismatch,
                 id: Some(id),
                 shard_id,
                 revision_digest,

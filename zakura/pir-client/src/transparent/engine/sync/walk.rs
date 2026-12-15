@@ -108,14 +108,13 @@ pub(super) fn walk_chains<S: WalletStore, R: RowSource>(
                 )));
             }
             walk.dummies = Some((cover.child, cover.remaining));
-            failures.settle(entry.shard_id, &entry.manifest_digest, &item.script);
-            failures.owed.push((
+            failures.owe(
                 entry.shard_id,
-                entry.manifest_digest.clone(),
-                item.script.clone(),
+                &entry.manifest_digest,
+                &item.script,
                 cover.child,
                 cover.remaining,
-            ));
+            );
         } else if let Some(owed) =
             failures.owes(entry.shard_id, &entry.manifest_digest, &item.script)
         {
@@ -347,10 +346,24 @@ impl Walker<'_> {
             Some((child, row)) => self.locate(child, u64::from(row)).map(|_| ()),
             None => Ok(()),
         });
-        let Err(error) = link else {
-            return Ok(());
+        // A valid head locates the remaining fragments even when an event
+        // carries the wrong kind. Drain that same round before counting it.
+        let key = LookupKey::from_table_key(script)
+            .ok_or_else(|| SyncError::Invalid("malformed watched lookup key".into()))?;
+        let (error, link_query) = match link {
+            Err(error) => (error, self.owed_link_query(store, script, head, cursor)?),
+            Ok(())
+                if head.link.previous().is_none()
+                    && head.events.iter().any(|e| e.is_pq() != key.is_pq()) =>
+            {
+                // The validated terminal link never schedules another head.
+                (
+                    SyncError::Content("page head event kind mismatches watched key".into()),
+                    0,
+                )
+            }
+            Ok(()) => return Ok(()),
         };
-        let link_query = self.owed_link_query(store, script, head, cursor)?;
         Err(Failure {
             error,
             child: cursor.child,
@@ -506,16 +519,6 @@ impl Walker<'_> {
                          its run's fragment count"
                     )));
                 }
-                if candidate
-                    .events
-                    .iter()
-                    .any(|event| event.is_pq() != lookup_key.is_pq())
-                {
-                    return Err(SyncError::Content(format!(
-                        "shard {shard_id} page shard {child}: fragment {ordinal} event kind \
-                         mismatches the watched key"
-                    )));
-                }
                 if found.is_some() {
                     return Err(SyncError::Content(format!(
                         "shard {shard_id} page shard {child} holds fragment {ordinal} twice"
@@ -542,12 +545,17 @@ impl Walker<'_> {
     ) -> Result<(), Failure> {
         let cursor = walk.item.cursor;
         let script = walk.item.script.clone();
+        let key = LookupKey::from_table_key(&script)
+            .ok_or_else(|| SyncError::Invalid("malformed watched key".into()))?;
+        let mismatched =
+            |events: &[TransparentEvent]| events.iter().any(|e| e.is_pq() != key.is_pq());
         if walk.head.is_none() {
             let [answer] = answers else {
                 return Err(SyncError::Invalid("a round lost an answer".into()).into());
             };
             let head = self.fragment(&script, cursor.child, answer, 0, None)?;
             self.check_located(store, &script, &head, &cursor, 1)?;
+            walk.item.kind_mismatch |= mismatched(&head.events);
             walk.item.fragments.push(encode_fragment(&head)?);
             walk.head = Some(head);
             return Ok(self.commit(
@@ -579,6 +587,7 @@ impl Walker<'_> {
             dummies: unsent,
         };
         let mut boundary = validate_page_boundary(None, &head.events).map_err(failing)?;
+        walk.item.kind_mismatch |= mismatched(&head.events);
         let mut run = head.events.clone();
         // Recheck saved boundaries before using them after a restart.
         for (ordinal, raw) in walk.item.fragments.iter().enumerate().skip(1) {
@@ -591,6 +600,14 @@ impl Walker<'_> {
                     Some(head.fragment_count),
                 )
                 .map_err(failing)?;
+            if mismatched(&fragment.events) {
+                if head.link.previous().is_none() {
+                    return Err(failing(SyncError::Content(
+                        "page fragment kind mismatches watched key".into(),
+                    )));
+                }
+                walk.item.kind_mismatch = true;
+            }
             boundary =
                 validate_page_boundary(Some(&boundary), &fragment.events).map_err(failing)?;
             run.extend(fragment.events);
@@ -606,6 +623,14 @@ impl Walker<'_> {
                     Some(head.fragment_count),
                 )
                 .map_err(failing)?;
+            if mismatched(&fragment.events) {
+                if head.link.previous().is_none() {
+                    return Err(failing(SyncError::Content(
+                        "page fragment kind mismatches watched key".into(),
+                    )));
+                }
+                walk.item.kind_mismatch = true;
+            }
             boundary =
                 validate_page_boundary(Some(&boundary), &fragment.events).map_err(failing)?;
             run.extend(fragment.events.iter().copied());
@@ -653,6 +678,7 @@ impl Walker<'_> {
                         });
                     match checked {
                         Ok(head) => {
+                            progressed.kind_mismatch |= mismatched(&head.events);
                             progressed.fragments.push(encode_fragment(&head)?);
                             next_head = Some(head);
                         }
@@ -663,7 +689,11 @@ impl Walker<'_> {
                 self.commit(
                     store,
                     &script,
-                    run,
+                    if progressed.kind_mismatch {
+                        Vec::new()
+                    } else {
+                        run
+                    },
                     Some(progressed.clone()),
                     None,
                     Vec::new(),
@@ -774,7 +804,18 @@ impl Walker<'_> {
                 end_height: entry.end_height,
                 terminal_block_hash: entry.terminal_block_hash.clone(),
                 failed_entries: vec![walk.item.script.clone()],
-                pending_upsert: vec![walk.item.clone()],
+                // A deferred failure may have advanced beyond the bad
+                // link. Retry from the directory to validate it again.
+                pending_upsert: if walk.item.kind_mismatch {
+                    vec![]
+                } else {
+                    vec![walk.item.clone()]
+                },
+                pending_complete: if walk.item.kind_mismatch {
+                    walk.item.id.into_iter().collect()
+                } else {
+                    vec![]
+                },
                 ..Default::default()
             },
         )?;
@@ -801,6 +842,11 @@ impl Walker<'_> {
         run: Vec<TransparentEvent>,
         older: Option<CachedBelow>,
     ) -> Result<(), SyncError> {
+        if walk.item.kind_mismatch {
+            return Err(SyncError::Content(
+                "event kind mismatches watched key".into(),
+            ));
+        }
         let (mut below, older) = match older {
             Some((child, events)) => (Some(self.identities[usize::from(child)].clone()), events),
             None => (None, Vec::new()),

@@ -11,7 +11,7 @@ use zakura_pir_publisher::transparent::filter::BlockHash;
 use zakura_pir_publisher::transparent::{
     DECOUPLED_2K_8K, build_directory_shard, candidate_rows, decode_directory_row, decode_page_row,
     packing::{HistoryLayout, PackedDemand},
-    page_tag_salt, script_tag, tag_salt,
+    page_tag_salt, table_key_tag, tag_salt,
 };
 
 #[derive(Deserialize)]
@@ -31,12 +31,16 @@ struct Tx {
 struct Input {
     txid: String,
     n: u32,
+    #[serde(default)]
+    pq: bool,
     script: String,
 }
 #[derive(Deserialize)]
 struct Output {
     n: u32,
     value_zat: u64,
+    #[serde(default)]
+    pq: bool,
     script: String,
 }
 fn txid(text: &str) -> Txid {
@@ -46,6 +50,19 @@ fn txid(text: &str) -> Txid {
         .expect("32-byte txid");
     bytes.reverse();
     Txid(bytes)
+}
+fn table_key(script: String, pq: bool) -> Option<Vec<u8>> {
+    use zakura_pir_protocol::transparent::filter::PqLookupKey;
+    let script = hex::decode(script).expect("script or PQ lookup key");
+    if pq {
+        return Some(
+            PqLookupKey::from_slice(&script)
+                .expect("34-byte PQ lookup key")
+                .to_table_key()
+                .to_vec(),
+        );
+    }
+    supported(&script).then_some(script)
 }
 fn supported(script: &[u8]) -> bool {
     script.len() == 25 && script.starts_with(&[0x76, 0xa9, 0x14]) && script.ends_with(&[0x88, 0xac])
@@ -70,10 +87,9 @@ fn main() {
         for tx in block.transactions {
             let id = txid(&tx.txid);
             for output in tx.vout {
-                let script = hex::decode(output.script).expect("script");
-                if !supported(&script) {
+                let Some(script) = table_key(output.script, output.pq) else {
                     continue;
-                }
+                };
                 histories
                     .entry(script)
                     .or_default()
@@ -85,14 +101,13 @@ fn main() {
                         output_index: output.n,
                         value: output.value_zat,
                         coinbase: tx.index == 0,
-                        pq: false,
+                        pq: output.pq,
                     }));
             }
             for (index, input) in tx.vin.into_iter().enumerate() {
-                let script = hex::decode(input.script).expect("script");
-                if !supported(&script) {
+                let Some(script) = table_key(input.script, input.pq) else {
                     continue;
-                }
+                };
                 histories
                     .entry(script)
                     .or_default()
@@ -104,7 +119,7 @@ fn main() {
                         input_index: index.try_into().expect("input index"),
                         spent_txid: txid(&input.txid),
                         spent_output_index: input.n,
-                        pq: false,
+                        pq: input.pq,
                     }));
             }
         }
@@ -136,7 +151,8 @@ fn main() {
         .flat_map(|(script, events)| {
             events.iter().map(move |event| {
                 (
-                    zakura_pir_publisher::transparent::filter::LookupKey::legacy(script.clone()),
+                    zakura_pir_publisher::transparent::filter::LookupKey::from_table_key(script)
+                        .expect("supported key"),
                     *event,
                 )
             })
@@ -181,7 +197,7 @@ fn main() {
     let salt = tag_salt(0, &BlockHash(terminal), built.tag_salt_counter);
     let mut verified = 0;
     for (script, expected) in &histories {
-        let tag = script_tag(&salt, script);
+        let tag = table_key_tag(&salt, script).unwrap();
         let candidates = candidate_rows(
             0,
             script,
@@ -206,7 +222,7 @@ fn main() {
                 &child.terminal_block_hash,
                 child.tag_salt_counter,
             );
-            let tag = script_tag(&page_salt, script);
+            let tag = table_key_tag(&page_salt, script).unwrap();
             let first = decode_page_row(child.page_row(&DECOUPLED_2K_8K, u64::from(base)))
                 .expect("first page")
                 .into_iter()
@@ -233,8 +249,8 @@ fn main() {
         serde_json::json!({
             "schema": zakura_pir_publisher::transparent::SCHEMA, "classification": "bounded public-chain sample; actual builder and decoded histories; not full-chain capacity",
             "start_height": first, "end_height": end, "blocks": blocks, "scripts": histories.len(), "events": events.len(),
-            "v9_required_page_rows": baseline_rows, "v12_required_page_rows": child.page_rows,
-            "v9_directory_entry_bytes": histories.len()*192, "v12_directory_entry_bytes": directory_bytes,
+            "v9_required_page_rows": baseline_rows, "v13_required_page_rows": child.page_rows,
+            "v9_directory_entry_bytes": histories.len()*192, "v13_directory_entry_bytes": directory_bytes,
             "directory_segments": built.directory_segments(), "page_segments": child.segments,
             "fragments": child.fragments, "verified_histories": verified, "build_ms": build_ms,
             "page_capacity_gain_percent": (baseline_rows as f64 / child.page_rows as f64 - 1.0)*100.0

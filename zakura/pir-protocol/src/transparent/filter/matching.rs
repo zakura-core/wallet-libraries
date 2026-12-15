@@ -121,7 +121,7 @@ pub fn map_wallet_scripts_keyed(
     let mut mapped: Vec<(u64, usize)> = wallet_scripts
         .iter()
         .enumerate()
-        .filter(|(_, script)| !script.is_empty())
+        .filter(|(_, script)| script.is_filter_element())
         .map(|(index, script)| {
             (
                 zakura_filters::hash_to_range(k0, k1, range, script.as_slice()),

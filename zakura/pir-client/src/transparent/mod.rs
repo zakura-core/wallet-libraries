@@ -74,8 +74,8 @@ pub use pass::{PassError, PassReport};
 pub use plan::{HoldCause, PassLimits, PassPlan, Step, StopCause};
 #[cfg(feature = "sqlite")]
 pub use pq::{
-    PqPirIncompleteReason, PqPirRecoveryLimits, PqPirSyncOutcome, PqPirWaitReason,
-    sync_pq_transparent_account_private,
+    PqPirIncompleteReason, PqPirRecoveryLimits, PqPirSource, PqPirSyncOutcome, PqPirWaitReason,
+    PqWalletStore, sync_pq_transparent_account_private,
 };
 #[cfg(feature = "recovery")]
 pub use progress::{FailedEntries, Outcome, Progress, Retry};

@@ -2283,6 +2283,7 @@ pub(super) const TABLE_PQ_TRANSPARENT_KEYS: &str = "CREATE TABLE pq_transparent_
     scanned_start INTEGER CHECK(scanned_start >= 0),
     scanned_height INTEGER CHECK(scanned_height >= 0),
     scanned_hash BLOB CHECK(length(scanned_hash) = 32),
+    scanned_privately INTEGER NOT NULL DEFAULT 0 CHECK(scanned_privately IN (0, 1)),
     CHECK ((scanned_start IS NULL) = (scanned_height IS NULL)),
     CHECK ((scanned_height IS NULL) = (scanned_hash IS NULL)),
     PRIMARY KEY (account_id, scope, key_index),
@@ -2300,6 +2301,9 @@ pub(super) const TABLE_PQ_TRANSPARENT_RECEIPTS: &str = r#"CREATE TABLE pq_transp
     PRIMARY KEY(txid, output_index),
     FOREIGN KEY(account_id, scope, key_index) REFERENCES pq_transparent_keys(account_id, scope, key_index) ON DELETE CASCADE
 )"#;
+pub(super) const INDEX_PQ_TRANSPARENT_RECEIPTS_SPENDER: &str =
+    "CREATE INDEX idx_pq_transparent_receipts_spender
+    ON pq_transparent_receipts (spent_by) WHERE spent_by IS NOT NULL";
 pub(super) const INDEX_PQ_TRANSPARENT_RECEIPTS_ACCOUNT_KEY: &str =
     "CREATE INDEX idx_pq_transparent_receipts_account_key
     ON pq_transparent_receipts (account_id, scope, key_index, spent_by)";

@@ -373,6 +373,8 @@ pub struct DisplayFacts {
     pub coinbase: bool,
     /// The exact whole-transaction fee; zero for coinbase.
     pub fee: u64,
+    /// Value removed from circulation under ZIP 233, in zatoshis.
+    pub nsm_burn: u64,
     pub has_shielded_components: bool,
     pub spent: Vec<DisplayOutput>,
     pub outputs: Vec<DisplayOutput>,
@@ -389,55 +391,81 @@ impl DisplayFacts {
 
     /// The entry these facts publish.
     pub fn entry(&self) -> Result<DisplayEntry, Error> {
-        let input_count = u32::try_from(self.spent.len()).map_err(|_| bad("input count"))?;
-        let output_count = u32::try_from(self.outputs.len()).map_err(|_| bad("output count"))?;
-        let source = if self.spent.is_empty() {
-            Address::ABSENT
-        } else {
-            self.spent
-                .iter()
-                .map(|s| Address::from_script(&s.script))
-                .find(Address::is_address)
-                .unwrap_or(Address::OTHER)
-        };
-        let first = self.spent.first().map(|s| &s.script);
-        let multiple_source_scripts = self.spent.iter().any(|s| Some(&s.script) != first);
-        // Shielded pools' net contribution = fee + outputs - inputs. Positive
-        // means shielded value paid part of a transaction that also has
-        // transparent inputs.
-        let sum = |outputs: &[DisplayOutput]| -> Result<u128, Error> {
-            outputs.iter().try_fold(0u128, |total, o| {
-                (o.value <= MAX_MONEY)
-                    .then_some(total + u128::from(o.value))
-                    .ok_or_else(|| bad("value bound"))
-            })
-        };
-        let inputs = sum(&self.spent)?;
-        let shielded_and_transparent_funding = !self.spent.is_empty()
-            && self.has_shielded_components
-            && u128::from(self.fee) + sum(&self.outputs)? > inputs;
-        let mut outputs = [None; OUTPUT_SLOTS];
-        for (slot, output) in outputs.iter_mut().zip(&self.outputs) {
-            *slot = Some(EntryOutput {
-                value: output.value,
-                address: Address::from_script(&output.script),
-            });
-        }
-        let entry = DisplayEntry {
-            tag: Tag::of(&self.txid),
-            coinbase: self.coinbase,
-            shielded_components: self.has_shielded_components,
-            multiple_source_scripts,
-            shielded_and_transparent_funding,
-            fee: self.fee,
-            input_count,
-            output_count,
-            source,
-            outputs,
-        };
-        entry.validate()?;
-        Ok(entry)
+        display_entry(
+            &self.txid,
+            self.coinbase,
+            self.fee,
+            self.nsm_burn,
+            self.has_shielded_components,
+            self.spent.iter().map(|o| (o.value, o.script.as_slice())),
+            &self.outputs,
+        )
     }
+}
+
+pub(super) fn display_entry<'a>(
+    txid: &Txid,
+    coinbase: bool,
+    fee: u64,
+    nsm_burn: u64,
+    shielded_components: bool,
+    spent: impl ExactSizeIterator<Item = (u64, &'a [u8])>,
+    destinations: &[DisplayOutput],
+) -> Result<DisplayEntry, Error> {
+    let input_count = u32::try_from(spent.len()).map_err(|_| bad("input count"))?;
+    let output_count = u32::try_from(destinations.len()).map_err(|_| bad("output count"))?;
+    let mut source = if input_count == 0 {
+        Address::ABSENT
+    } else {
+        Address::OTHER
+    };
+    let mut first = None;
+    let mut multiple_source_scripts = false;
+    let mut inputs = 0u64;
+    let add = |total: u64, value: u64| {
+        total
+            .checked_add(value)
+            .filter(|n| *n <= MAX_MONEY)
+            .ok_or_else(|| bad("value bound"))
+    };
+    for (value, script) in spent {
+        inputs = add(inputs, value)?;
+        multiple_source_scripts |= *first.get_or_insert(script) != script;
+        if !source.is_address() {
+            source = Address::from_script(script);
+        }
+    }
+    let required = destinations
+        .iter()
+        .try_fold(add(fee, nsm_burn)?, |sum, o| add(sum, o.value))?;
+    if !coinbase && !shielded_components && required != inputs {
+        return Err(bad(
+            "transparent inputs must cover outputs, fee and NSM burn exactly",
+        ));
+    }
+    let shielded_and_transparent_funding =
+        input_count != 0 && shielded_components && required > inputs;
+    let mut outputs = [None; OUTPUT_SLOTS];
+    for (slot, output) in outputs.iter_mut().zip(destinations) {
+        *slot = Some(EntryOutput {
+            value: output.value,
+            address: Address::from_script(&output.script),
+        });
+    }
+    let entry = DisplayEntry {
+        tag: Tag::of(txid),
+        coinbase,
+        shielded_components,
+        multiple_source_scripts,
+        shielded_and_transparent_funding,
+        fee,
+        input_count,
+        output_count,
+        source,
+        outputs,
+    };
+    entry.validate()?;
+    Ok(entry)
 }
 
 /// Entries in one row of `row_bytes`; the rest of the row is zero padding.
@@ -535,6 +563,7 @@ mod tests {
             txid: Txid([7; 32]),
             coinbase: false,
             fee: 10_000,
+            nsm_burn: 0,
             has_shielded_components: false,
             spent,
             outputs,
@@ -617,7 +646,7 @@ mod tests {
         assert!(e.multiple_source_scripts && !e.is_complete());
         assert_eq!(e.source, Address::from_script(&p2sh(3)));
         round_trip(&e);
-        let only = facts(vec![out(10_011, p2pk)], vec![out(1, p2pkh(2))])
+        let only = facts(vec![out(10_001, p2pk)], vec![out(1, p2pkh(2))])
             .entry()
             .unwrap();
         assert_eq!(only.source, Address::OTHER);
@@ -701,7 +730,7 @@ mod tests {
 
     #[test]
     fn decode_refuses_noncanonical_bytes() {
-        let e = facts(vec![out(30_000, p2pkh(1))], vec![out(10_000, p2pkh(2))])
+        let e = facts(vec![out(20_000, p2pkh(1))], vec![out(10_000, p2pkh(2))])
             .entry()
             .unwrap();
         let good = e.encode().unwrap();

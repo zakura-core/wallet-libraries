@@ -256,7 +256,7 @@ mod durable_progress_reports {
     }
     fn watched(tag: u8, from: u64) -> ScriptEntry {
         ScriptEntry {
-            script: script(tag),
+            script: script(tag).try_into().expect("indexable legacy script"),
             origin: ScriptOrigin::Imported,
             required_from: from,
         }

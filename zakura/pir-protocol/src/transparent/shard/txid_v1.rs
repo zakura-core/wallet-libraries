@@ -3,7 +3,7 @@
 //! as the body of the v2x source record ([`crate::transparent::shard::txid_v2x`]) that display
 //! journals keep and published entries are derived from.
 use crate::transparent::events::{
-    MAX_MONEY, TransactionMetadata, Txid, decode_varint, encode_varint,
+    MAX_MONEY, TransactionMetadata, Txid, decode_varint, encode_varint, varint_len,
 };
 use crate::transparent::shard::txid::{DisplayOutput, Error};
 
@@ -29,6 +29,23 @@ fn read_var(bytes: &[u8], at: &mut usize, max: u64) -> Result<u64, Error> {
 }
 impl TransparentDisplayRecord {
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        self.encode_prefix(1)
+    }
+
+    pub(super) fn encode_prefix(&self, version: u8) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::with_capacity(self.validated_len()?);
+        out.extend([version, self.metadata.flags() | u8::from(self.coinbase)]);
+        self.metadata.encode(&mut out);
+        encode_varint(self.outputs.len() as u64, &mut out);
+        for output in &self.outputs {
+            encode_varint(output.value, &mut out);
+            encode_varint(output.script.len() as u64, &mut out);
+            out.extend_from_slice(&output.script);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn validated_len(&self) -> Result<usize, Error> {
         self.metadata
             .validate(self.coinbase)
             .map_err(|e| Error(e.to_string()))?;
@@ -58,9 +75,7 @@ impl TransparentDisplayRecord {
         if canonical_minimum > 2_000_000 {
             return Err(bad("transaction input size bound"));
         }
-        let mut out = vec![1, self.metadata.flags() | u8::from(self.coinbase)];
-        self.metadata.encode(&mut out);
-        encode_varint(self.outputs.len() as u64, &mut out);
+        let mut length = 2 + self.metadata.encoded_len() + varint_len(self.outputs.len() as u64);
         let mut sum = 0u64;
         for output in &self.outputs {
             sum = sum
@@ -70,24 +85,35 @@ impl TransparentDisplayRecord {
             if output.script.len() > 2_000_000 {
                 return Err(bad("script length"));
             }
+            length += varint_len(output.value)
+                + varint_len(output.script.len() as u64)
+                + output.script.len();
             canonical_minimum +=
                 8 + compact_size(output.script.len() as u64) + output.script.len() as u64;
             if canonical_minimum > 2_000_000 {
                 return Err(bad("transaction output size bound"));
             }
-            encode_varint(output.value, &mut out);
-            encode_varint(output.script.len() as u64, &mut out);
-            out.extend_from_slice(&output.script);
-            if out.len() > MAX_RECORD_BYTES {
-                return Err(bad("record length"));
-            }
         }
-        Ok(out)
+        if length > MAX_RECORD_BYTES {
+            return Err(bad("record length"));
+        }
+        Ok(length)
     }
     pub fn decode(txid: Txid, bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() > MAX_RECORD_BYTES || bytes.len() < 3 || bytes[0] != 1 || bytes[1] & !57 != 0
-        {
-            return Err(bad("version, flags or size"));
+        if bytes.len() > MAX_RECORD_BYTES || bytes.first() != Some(&1) {
+            return Err(bad("version or size"));
+        }
+        let (record, used) = Self::decode_prefix(txid, bytes)?;
+        if used != bytes.len() {
+            return Err(bad("trailing data"));
+        }
+        Ok(record)
+    }
+
+    /// The caller checks the version and owns any extension after the outputs.
+    pub(super) fn decode_prefix(txid: Txid, bytes: &[u8]) -> Result<(Self, usize), Error> {
+        if bytes.len() < 3 || bytes[1] & !57 != 0 {
+            return Err(bad("flags or size"));
         }
         let coinbase = bytes[1] & 1 != 0;
         let (metadata, n) = TransactionMetadata::decode(&bytes[2..], bytes[1] & !1, coinbase)
@@ -110,19 +136,15 @@ impl TransparentDisplayRecord {
             at = end;
             outputs.push(DisplayOutput { value, script });
         }
-        if at != bytes.len() {
-            return Err(bad("trailing data"));
-        }
         let record = Self {
             txid,
             coinbase,
             metadata,
             outputs,
         };
-        if record.encode()? != bytes {
-            return Err(bad("noncanonical record"));
-        }
-        Ok(record)
+        // Metadata and varint decoders already reject noncanonical encodings.
+        record.validated_len()?;
+        Ok((record, at))
     }
 }
 

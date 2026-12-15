@@ -63,6 +63,8 @@ pub enum LedgerError {
     ValueOverflow,
     #[error("transaction metadata contradicts recovered history: {0}")]
     Metadata(#[from] zakura_pir_protocol::transparent::events::EventError),
+    #[error("outpoint {0}:{1} has an impossible spending transaction or height")]
+    InvalidSpend(String, u32),
     #[error("outpoint {0}:{1} was received twice with different contents")]
     ConflictingReceive(String, u32),
     #[error("outpoint {0}:{1} was spent twice, by different transactions")]
@@ -145,7 +147,7 @@ impl TransactionSummary {
 }
 
 /// Canonical chain order and event identity, matching `TransparentEvent::sort_key`.
-type ObservationKey = (u32, u16, u8, Txid, u32, Txid, u32);
+type ObservationKey = (u32, u16, u8, Txid, u32, Txid, u32, bool);
 
 #[derive(Debug, Default)]
 pub struct Ledger {
@@ -232,31 +234,19 @@ impl Ledger {
         &self,
         events: &[(Vec<u8>, TransparentEvent)],
     ) -> Result<(), LedgerError> {
-        let mut receives: BTreeMap<_, _> = self
-            .receives
-            .iter()
-            .map(|(key, utxo)| (*key, utxo.value))
-            .collect();
-        let mut spends: BTreeMap<_, _> = self
-            .spends
-            .iter()
-            .map(|spend| {
-                (
-                    (spend.spent_txid, spend.spent_output_index),
-                    spend.spending_txid,
-                )
-            })
-            .chain(self.unresolved.iter().map(|spend| {
-                (
-                    (spend.event.spent_txid, spend.event.spent_output_index),
-                    spend.event.spending_txid,
-                )
-            }))
-            .collect();
+        let mut ordered = self.observations.clone();
         for (_, event) in events {
+            ordered.insert(event.sort_key(), *event);
+        }
+        let mut receives = BTreeMap::new();
+        let mut spends = BTreeMap::new();
+        for event in ordered.values() {
             match event {
                 TransparentEvent::Receive(event) => {
-                    receives.insert((event.txid, event.output_index), event.value);
+                    receives.insert(
+                        (event.txid, event.output_index),
+                        (event.value, (event.height, event.transaction_index)),
+                    );
                 }
                 TransparentEvent::Spend(event) => {
                     spends.insert(
@@ -266,10 +256,8 @@ impl Ledger {
                 }
             }
         }
-        let mut ordered = self.observations.clone();
-        for (_, event) in events {
-            ordered.insert(event.sort_key(), *event);
-        }
+        // A missing receive can arrive in a later batch. Validate the combined
+        // history before applying any part of this batch.
         let mut unspent = BTreeMap::new();
         let mut running = 0u64;
         for event in ordered.values() {
@@ -285,9 +273,18 @@ impl Ledger {
                     }
                 }
                 TransparentEvent::Spend(event) => {
-                    if let Some(value) =
-                        unspent.remove(&(event.spent_txid, event.spent_output_index))
+                    let outpoint = (event.spent_txid, event.spent_output_index);
+                    if event.spent_txid == event.spending_txid
+                        || receives.get(&outpoint).is_some_and(|(_, position)| {
+                            *position >= (event.height, event.transaction_index)
+                        })
                     {
+                        return Err(LedgerError::InvalidSpend(
+                            event.spent_txid.to_display_hex(),
+                            event.spent_output_index,
+                        ));
+                    }
+                    if let Some(value) = unspent.remove(&outpoint) {
                         running -= value;
                     }
                 }
@@ -296,7 +293,7 @@ impl Ledger {
         let mut received = BTreeMap::<Txid, u64>::new();
         let mut spent = BTreeMap::<Txid, u64>::new();
         let mut balance = 0u64;
-        for (outpoint, value) in receives {
+        for (outpoint, (value, _)) in receives {
             let total = received.entry(outpoint.0).or_default();
             *total = total.checked_add(value).ok_or(LedgerError::ValueOverflow)?;
             if let Some(txid) = spends.get(&outpoint) {
@@ -618,6 +615,52 @@ mod tests {
         let mut ledger = Ledger::new();
         ledger.replay(&mut events).expect("replay");
         ledger
+    }
+
+    #[test]
+    fn impossible_spend_history_is_rejected_before_mutation() {
+        let mut ledger = Ledger::new();
+        assert!(matches!(
+            ledger.replay(&mut [spend(1, 1, 0, 1, 105)]),
+            Err(LedgerError::InvalidSpend(..))
+        ));
+        let early = spend(1, 1, 0, 2, 105);
+        let later = receive(1, 0, 50_000, 120);
+        assert!(matches!(
+            ledger.replay(&mut [later.clone(), early.clone()]),
+            Err(LedgerError::InvalidSpend(..))
+        ));
+        assert!(ledger.unresolved().is_empty());
+        assert_eq!(ledger.confirmed_balance(), 0);
+        ledger.replay(&mut [early]).unwrap();
+        assert!(matches!(
+            ledger.extend(&mut [later]),
+            Err(LedgerError::InvalidSpend(..))
+        ));
+        assert_eq!(ledger.unresolved().len(), 1);
+        assert_eq!(ledger.confirmed_balance(), 0);
+    }
+
+    #[test]
+    fn same_block_spends_require_an_earlier_receive_even_across_batches() {
+        let mut later = receive(1, 0, 50_000, 105);
+        let TransparentEvent::Receive(ref mut event) = later.1 else {
+            unreachable!()
+        };
+        event.transaction_index = 2;
+        let early = spend(1, 1, 0, 2, 105);
+        let mut ledger = Ledger::new();
+        assert!(matches!(
+            ledger.replay(&mut [early.clone(), later.clone()]),
+            Err(LedgerError::InvalidSpend(..))
+        ));
+        ledger.replay(&mut [early]).unwrap();
+        assert!(matches!(
+            ledger.extend(&mut [later]),
+            Err(LedgerError::InvalidSpend(..))
+        ));
+        assert_eq!(ledger.unresolved().len(), 1);
+        assert_eq!(ledger.confirmed_balance(), 0);
     }
 
     #[test]

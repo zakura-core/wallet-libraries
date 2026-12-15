@@ -1,14 +1,14 @@
 //! End-to-end private PQ transparent recovery over real loopback HTTP + Transparent PIR:
 //!
 //! 1. Publishes a `transparent-shard-v13` shard set containing PQ receives (ordinary + coinbase),
-//!    PQ spends, an unmatched PQ spend below `scan_start`, AND a crafted 34-byte legacy script
+//!    PQ spends, and a crafted 34-byte legacy script
 //!    equal to a watched PQ key's raw bytes.
 //! 2. Serves it through the real in-process `zakura-pir-query-server` (`reinspiring` PIR).
 //! 3. Recovers the account under `TransparentLedgerMode::PrivateRequired` using a durable
 //!    `SqliteStore` via `sync_pq_transparent_account_private` with zero PQ address/commitment
 //!    disclosure in any HTTP request.
 //! 4. Verifies exact spendable & pending (immature coinbase) balances, immunity to the crafted
-//!    34-byte legacy script, spend removal, unmatched below-floor spend tolerance, ZIP 333
+//!    34-byte legacy script, spend removal, ZIP 333
 //!    settlement-gated window expansion, durable shard caching (zero re-queries on steady tip),
 //!    budget-limited multi-pass resume, publication-behind-tip `Wait`, and rejection of a server
 //!    that clears `FLAG_PQ` on a PQ event.
@@ -17,16 +17,18 @@ mod fixture;
 
 use std::path::Path;
 
-use fixture::{Loopback, SEAL, Server, ShardSpec, publish, synthetic};
+use fixture::{Loopback, SEAL, Server, ShardSpec, synthetic};
 use regex::Regex;
 use secrecy::SecretVec;
+use zakura_pir_client::transparent::testing::service::publish_for_network;
 use zakura_pir_client::transparent::{
     PqPirIncompleteReason, PqPirRecoveryLimits, PqPirSyncOutcome, PqPirWaitReason,
     TransparentPirHttp, engine_store::SqliteStore, sync_pq_transparent_account_private,
 };
+use zakura_pir_client::transparent::{PqPirSource, engine::WalletStore};
 use zakura_pir_protocol::transparent::{
     events::{ReceiveEvent, SpendEvent, TransparentEvent, Txid},
-    filter::{LookupKey, PQ_LOOKUP_KEY_FORMAT_V0, ScriptBytes},
+    filter::{LookupKey, PQ_LOOKUP_KEY_FORMAT_V0},
 };
 use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqSigner as _, SeedPqSigner};
 use zcash_client_backend::{
@@ -43,7 +45,7 @@ use zcash_client_backend::{
     pq_transparent::PqTransparentReceiver,
 };
 use zcash_client_sqlite::{
-    WalletDb,
+    AccountUuid, WalletDb,
     error::SqliteClientError,
     util::testing::FixedClock,
     wallet::{
@@ -155,15 +157,14 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
     let key2 = lookup_for(2);
 
     // Attacker crafts a 34-byte legacy script whose raw bytes equal key1's `format || scheme || commitment`.
-    let crafted_legacy_script = ScriptBytes::new(key1.raw_bytes().to_vec());
+    let crafted_legacy_script = LookupKey::legacy(key1.raw_bytes());
 
-    let pq_key0_script = ScriptBytes::new(key0.to_table_key().unwrap().into_owned());
-    let pq_key1_script = ScriptBytes::new(key1.to_table_key().unwrap().into_owned());
-    let pq_key2_script = ScriptBytes::new(key2.to_table_key().unwrap().into_owned());
+    let pq_key0_script = key0;
+    let pq_key1_script = key1;
+    let pq_key2_script = key2;
 
     let events = vec![
-        // Key 0: receive 50,000 zat at 110 (spent at 120) + unspent 10,000 zat at 112 +
-        // an unmatched spend of a coin created before `scan_start` (M1: must not brick sync).
+        // Key 0: receive 50,000 zat at 110 (spent at 120) + unspent 10,000 zat at 112.
         (
             pq_key0_script.clone(),
             TransparentEvent::Receive(ReceiveEvent {
@@ -199,19 +200,6 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
                 transaction_index: 1,
                 input_index: 0,
                 spent_txid: Txid([0x10; 32]),
-                spent_output_index: 0,
-                pq: true,
-            }),
-        ),
-        (
-            pq_key0_script,
-            TransparentEvent::Spend(SpendEvent {
-                metadata: None,
-                height: 121,
-                spending_txid: Txid([0x13; 32]),
-                transaction_index: 1,
-                input_index: 0,
-                spent_txid: Txid([0x99; 32]),
                 spent_output_index: 0,
                 pq: true,
             }),
@@ -261,7 +249,7 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
     ];
 
     let pub_dir = tempfile::tempdir().unwrap();
-    publish(
+    publish_for_network(
         pub_dir.path(),
         &[ShardSpec::first(
             u64::from(NU8_HEIGHT),
@@ -272,10 +260,16 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
         SEAL,
         synthetic,
         vec![],
+        "regtest",
+        synthetic(0),
     );
 
     let mut server = Server::start();
     let url = server.serve(pub_dir.path());
+    let source = PqPirSource {
+        origin: &url,
+        genesis: synthetic(0),
+    };
     let mut pir = TransparentPirHttp::new(Loopback::new(&url), 64 << 20);
     let (mut filters, mut transport) = pir.split();
     let store_file = tempfile::NamedTempFile::new().unwrap();
@@ -293,6 +287,7 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
         account,
         confirmations,
         &limits,
+        &source,
         &mut store,
         &mut filters,
         &mut transport,
@@ -321,6 +316,7 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
         account,
         confirmations,
         &tight_limits,
+        &source,
         &mut store,
         &mut filters,
         &mut transport,
@@ -329,10 +325,33 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
     {
         PqPirSyncOutcome::More {
             reason: PqPirIncompleteReason::QueryBudget,
+            queries: Some(2),
+            private_bytes: Some(bytes),
+            commits,
             ..
-        } => {}
+        } => {
+            assert!(bytes > 0 && commits > 0);
+        }
         other => panic!("expected More(QueryBudget), got {other:?}"),
     }
+
+    assert!(
+        sync_pq_transparent_account_private(
+            &mut db,
+            account,
+            confirmations,
+            &limits,
+            &PqPirSource {
+                origin: "https://other.example",
+                ..source
+            },
+            &mut store,
+            &mut filters,
+            &mut transport,
+        )
+        .is_err(),
+        "a different origin cannot adopt this store"
+    );
 
     // 1b. Recover at INITIAL_TIP (130) with full budget: completes with key 0's balance.
     let PqPirSyncOutcome::Complete(balance) = sync_pq_transparent_account_private(
@@ -340,6 +359,7 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
         account,
         confirmations,
         &limits,
+        &source,
         &mut store,
         &mut filters,
         &mut transport,
@@ -364,6 +384,7 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
         account,
         confirmations,
         &limits,
+        &source,
         &mut store,
         &mut filters,
         &mut transport,
@@ -382,7 +403,7 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
         "durable SqliteStore must not re-query unchanged shards on steady tip"
     );
 
-    // 2. Advance past PQ_TRANSPARENT_SETTLEMENT_DEPTH (1,000): key 0 (@110) and key 1 (@115)
+    // 2. Advance past PQ_TRANSPARENT_SETTLEMENT_DEPTH (100): key 0 (@110) and key 1 (@115)
     //    are settled; key 2 (@1,050) is neither mature nor settled.
     assert!(SETTLED_TIP - 115 >= PQ_TRANSPARENT_SETTLEMENT_DEPTH);
     assert!(SETTLED_TIP - 1_050 < PQ_TRANSPARENT_SETTLEMENT_DEPTH);
@@ -393,6 +414,7 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
         account,
         confirmations,
         &limits,
+        &source,
         &mut store,
         &mut filters,
         &mut transport,
@@ -413,6 +435,7 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
         account,
         confirmations,
         &limits,
+        &source,
         &mut store,
         &mut filters,
         &mut transport,
@@ -433,6 +456,7 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
         account,
         confirmations,
         &limits,
+        &source,
         &mut store,
         &mut filters,
         &mut transport,
@@ -457,6 +481,7 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
         account,
         confirmations,
         &limits,
+        &source,
         &mut store,
         &mut filters,
         &mut transport,
@@ -527,8 +552,9 @@ fn pq_transparent_private_pir_recovery_end_to_end() {
     }
 }
 
-#[test]
-fn server_clearing_pq_flag_in_directory_is_rejected_without_applying() {
+type Db = WalletDb<rusqlite::Connection, LocalNetwork, FixedClock, TestRng>;
+
+fn private_wallet(tip: u64) -> (tempfile::NamedTempFile, Db, AccountUuid, LookupKey) {
     let network = regtest_nu8();
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut db = WalletDb::for_path(
@@ -553,7 +579,7 @@ fn server_clearing_pq_flag_in_directory_is_rejected_without_applying() {
     let (account, _) = db
         .create_account("PQ Flag Check", &seed, &birthday, None)
         .unwrap();
-    seed_scanned_blocks(file.path(), &mut db, u64::from(NU8_HEIGHT - 1), INITIAL_TIP);
+    seed_scanned_blocks(file.path(), &mut db, u64::from(NU8_HEIGHT).min(tip), tip);
 
     let mut signer = SeedPqSigner::new(&seed, &network, BlockHeight::from_u32(NU8_HEIGHT)).unwrap();
     db.provision_pq_transparent_keys(
@@ -572,7 +598,201 @@ fn server_clearing_pq_flag_in_directory_is_rejected_without_applying() {
         watch_set.keys[0].scheme,
         watch_set.keys[0].commitment,
     );
-    let pq_key0_script = ScriptBytes::new(key0.to_table_key().unwrap().into_owned());
+    (file, db, account, key0)
+}
+
+fn pq_receive(height: u32, index: u32) -> TransparentEvent {
+    let mut id = [0x11; 32];
+    id[..4].copy_from_slice(&index.to_le_bytes());
+    TransparentEvent::Receive(ReceiveEvent {
+        metadata: None,
+        height,
+        txid: Txid(id),
+        transaction_index: 1,
+        output_index: 0,
+        value: 50_000,
+        coinbase: false,
+        pq: true,
+    })
+}
+
+fn sync_pass(
+    db: &mut Db,
+    account: AccountUuid,
+    store: &mut SqliteStore,
+    url: &str,
+    queries: u64,
+) -> Result<PqPirSyncOutcome, zakura_pir_client::transparent::RecoveryError> {
+    let mut pir = TransparentPirHttp::new(Loopback::new(url), 64 << 20);
+    let (mut filters, mut transport) = pir.split();
+    sync_pq_transparent_account_private(
+        db,
+        account,
+        ConfirmationsPolicy::new_symmetrical_unchecked(1, false),
+        &PqPirRecoveryLimits {
+            shards: 16,
+            queries,
+            private_bytes: 64 << 20,
+        },
+        &PqPirSource {
+            origin: "https://pir.example",
+            genesis: synthetic(0),
+        },
+        store,
+        &mut filters,
+        &mut transport,
+    )
+}
+
+#[test]
+fn advancing_and_shorter_wallet_tips_reconcile_a_tail_before_the_birthday() {
+    for (start, mined) in [(90, 115), (90, 133), (0, 115)] {
+        let (file, mut db, account, key) = private_wallet(130);
+        let store_file = tempfile::NamedTempFile::new().unwrap();
+        let mut store = SqliteStore::open(store_file.path()).unwrap();
+        let mut server = Server::start();
+        let mut publish_tail = |end: u64| {
+            let root = tempfile::tempdir().unwrap();
+            let events = if u64::from(mined) <= end {
+                vec![(key.clone(), pq_receive(mined, 1))]
+            } else {
+                vec![]
+            };
+            publish_for_network(
+                root.path(),
+                &[ShardSpec::first(start, end, false, events)],
+                SEAL,
+                synthetic,
+                vec![],
+                "regtest",
+                synthetic(0),
+            );
+            (server.serve(root.path()), root)
+        };
+        for h in [130, 131, 133] {
+            if h > 130 {
+                seed_scanned_blocks(file.path(), &mut db, 131, h);
+            }
+            let (url, _root) = publish_tail(h);
+            let result = sync_pass(&mut db, account, &mut store, &url, 256).unwrap();
+            assert!(
+                matches!(result, PqPirSyncOutcome::Complete(_)),
+                "{result:?}"
+            );
+            assert_eq!(store.anchor().unwrap().unwrap().height, h);
+        }
+        let (url, _root) = publish_tail(131);
+        assert!(matches!(
+            sync_pass(&mut db, account, &mut store, &url, 256).unwrap(),
+            PqPirSyncOutcome::Wait {
+                covered_through: Some(133),
+                reason: PqPirWaitReason::PublicationBehind { .. }
+            }
+        ));
+        assert_eq!(store.anchor().unwrap().unwrap().height, 133);
+        // Rewind the wallet itself, including its synthetic scan queue.
+        let conn = rusqlite::Connection::open(file.path()).unwrap();
+        conn.execute_batch(
+            "UPDATE blocks SET sapling_commitment_tree_size=0,
+            orchard_commitment_tree_size=0, ironwood_commitment_tree_size=0,
+            sapling_output_count=0, orchard_action_count=0, ironwood_action_count=0;",
+        )
+        .unwrap();
+        db.rewind_to_chain_state(
+            ChainState::empty(131.into(), BlockHash(*synthetic(131).internal_bytes())),
+            Default::default(),
+        )
+        .unwrap();
+        conn.execute_batch(
+            "DELETE FROM blocks WHERE height > 131;
+            DELETE FROM scan_queue WHERE block_range_start > 131;
+            UPDATE scan_queue SET block_range_end = 132 WHERE block_range_end > 132;",
+        )
+        .unwrap();
+        // A single pass can commit the new tip immediately after rollback.
+        // Capture the intermediate anchor in the same transaction as the rewind.
+        let audit = rusqlite::Connection::open(store_file.path()).unwrap();
+        audit.execute_batch(
+            "CREATE TABLE rewinds (height INTEGER, hash TEXT);
+             CREATE TRIGGER capture_rewind AFTER UPDATE OF value ON wallet_meta
+             WHEN NEW.key = 'anchor' AND json_extract(NEW.value, '$.height') < json_extract(OLD.value, '$.height')
+             BEGIN
+                 INSERT INTO rewinds VALUES(json_extract(NEW.value, '$.height'), json_extract(NEW.value, '$.hash'));
+             END;",
+        ).unwrap();
+        let result = sync_pass(&mut db, account, &mut store, &url, 256).unwrap();
+        assert!(
+            matches!(result, PqPirSyncOutcome::Complete(_)),
+            "{result:?}"
+        );
+        let rewind: (u64, String) = audit
+            .query_one("SELECT height, hash FROM rewinds", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        let expected = start.saturating_sub(1);
+        assert_eq!(rewind, (expected, synthetic(expected).to_display_hex()));
+        assert_eq!(store.anchor().unwrap().unwrap().height, 131);
+        assert_eq!(store.events().unwrap().len(), usize::from(mined == 115));
+    }
+}
+
+#[test]
+fn tip_before_activation_needs_no_publication() {
+    let (_file, mut db, account, _) = private_wallet(99);
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let result = sync_pass(&mut db, account, &mut store, "http://127.0.0.1:0", 1).unwrap();
+    assert!(
+        matches!(result, PqPirSyncOutcome::Complete(_)),
+        "{result:?}"
+    );
+    assert!(store.set_identity().unwrap().is_none());
+}
+
+#[test]
+fn full_activation_coverage_refuses_unexplained_spends() {
+    let (_file, mut db, account, key) = private_wallet(130);
+    let root = tempfile::tempdir().unwrap();
+    let spend = TransparentEvent::Spend(SpendEvent {
+        metadata: None,
+        height: 121,
+        spending_txid: Txid([0x13; 32]),
+        transaction_index: 1,
+        input_index: 0,
+        spent_txid: Txid([0x99; 32]),
+        spent_output_index: 0,
+        pq: true,
+    });
+    publish_for_network(
+        root.path(),
+        &[ShardSpec::first(100, 130, true, vec![(key, spend)])],
+        SEAL,
+        synthetic,
+        vec![],
+        "regtest",
+        synthetic(0),
+    );
+    let mut server = Server::start();
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let error = sync_pass(
+        &mut db,
+        account,
+        &mut store,
+        &server.serve(root.path()),
+        256,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("unexplained PQ spend"),
+        "{error}"
+    );
+    assert!(store.anchor().unwrap().is_none());
+}
+
+#[test]
+fn server_clearing_pq_flag_in_directory_is_rejected_without_applying() {
+    let (_file, mut db, account, key0) = private_wallet(INITIAL_TIP);
+    let pq_key0_script = key0;
     let events = vec![(
         pq_key0_script,
         TransparentEvent::Receive(ReceiveEvent {
@@ -591,7 +811,7 @@ fn server_clearing_pq_flag_in_directory_is_rejected_without_applying() {
     // `flags` byte (clearing FLAG_PQ = 0x40) and re-sign the manifest digest so the server
     // serves a syntactically valid row carrying a non-PQ event under key0's PQ tag.
     let pub_dir = tempfile::tempdir().unwrap();
-    let mut map = publish(
+    let mut map = publish_for_network(
         pub_dir.path(),
         &[ShardSpec::first(
             u64::from(NU8_HEIGHT),
@@ -602,6 +822,8 @@ fn server_clearing_pq_flag_in_directory_is_rejected_without_applying() {
         SEAL,
         synthetic,
         vec![],
+        "regtest",
+        synthetic(0),
     );
     let old_digest = map.shards[0].manifest_digest.clone();
     let old_dir = pub_dir.path().join(&old_digest);
@@ -618,32 +840,14 @@ fn server_clearing_pq_flag_in_directory_is_rejected_without_applying() {
         }
     }
     assert!(patched, "must find the single occupied PQ directory row");
-    use sha2::Digest as _;
-    let new_seg_sha = hex::encode(sha2::Sha256::digest(&dir_bytes));
-    let mut manifest: zakura_pir_protocol::transparent::shard::manifest::ShardManifest =
-        serde_json::from_slice(&std::fs::read(old_dir.join("manifest.json")).unwrap()).unwrap();
-    manifest.directory_segments[0].sha256 = new_seg_sha;
-    let new_digest = manifest.digest();
-    let new_dir = pub_dir.path().join(&new_digest);
-    std::fs::create_dir_all(&new_dir).unwrap();
-    for entry in std::fs::read_dir(&old_dir).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name();
-        if name != "manifest.json" && name != "directory.0.bin" {
-            std::fs::copy(entry.path(), new_dir.join(name)).unwrap();
-        }
-    }
-    std::fs::write(new_dir.join("manifest.json"), manifest.canonical_bytes()).unwrap();
-    std::fs::write(new_dir.join("directory.0.bin"), &dir_bytes).unwrap();
-    map.shards[0].manifest_digest = new_digest;
-    std::fs::write(
-        pub_dir.path().join("shards.json"),
-        serde_json::to_vec(&map).unwrap(),
-    )
-    .unwrap();
+    replace_segment(pub_dir.path(), &mut map, "directory.0.bin", &dir_bytes);
 
     let mut server = Server::start();
     let url = server.serve(pub_dir.path());
+    let source = PqPirSource {
+        origin: &url,
+        genesis: synthetic(0),
+    };
     let mut pir = TransparentPirHttp::new(Loopback::new(&url), 64 << 20);
     let (mut filters, mut transport) = pir.split();
     let mut store = SqliteStore::open_in_memory().unwrap();
@@ -654,21 +858,30 @@ fn server_clearing_pq_flag_in_directory_is_rejected_without_applying() {
     };
     let confirmations = ConfirmationsPolicy::new_symmetrical_unchecked(1, false);
 
-    let err = sync_pq_transparent_account_private(
-        &mut db,
-        account,
-        confirmations,
-        &limits,
-        &mut store,
-        &mut filters,
-        &mut transport,
-    )
-    .expect_err("tampered non-PQ event under PQ tag must be refused");
-    assert!(
-        err.to_string().contains("malformed shard content")
-            || err.to_string().contains("mismatches"),
-        "unexpected error: {err}"
-    );
+    for attempt in 1..=4 {
+        let outcome = sync_pq_transparent_account_private(
+            &mut db,
+            account,
+            confirmations,
+            &limits,
+            &source,
+            &mut store,
+            &mut filters,
+            &mut transport,
+        )
+        .unwrap();
+        let entries = match outcome {
+            PqPirSyncOutcome::More {
+                reason: PqPirIncompleteReason::ContentFailed { entries },
+                ..
+            } if attempt < 3 => entries,
+            PqPirSyncOutcome::ContentHeld { entries, .. } if attempt >= 3 => entries,
+            other => panic!("unexpected content result at attempt {attempt}: {other:?}"),
+        };
+        assert_eq!(entries.entries, 1);
+        assert_eq!(entries.held, usize::from(attempt >= 3));
+        assert!(store.anchor().unwrap().is_none());
+    }
 }
 
 #[test]
@@ -703,4 +916,174 @@ fn private_pq_watch_refuses_public_mode() {
         db.pq_transparent_private_watch_set(account),
         Err(SqliteClientError::TransparentRecoveryNotEnabled)
     ));
+}
+
+/// Recompute the fixture's manifest after changing a single segment.
+fn replace_segment(
+    root: &Path,
+    map: &mut zakura_pir_protocol::transparent::filter::ShardMap,
+    name: &str,
+    bytes: &[u8],
+) {
+    use sha2::Digest as _;
+    let digest = hex::encode(sha2::Sha256::digest(bytes));
+    let old = root.join(&map.shards[0].manifest_digest);
+    let mut manifest: zakura_pir_protocol::transparent::shard::manifest::ShardManifest =
+        serde_json::from_slice(&std::fs::read(old.join("manifest.json")).unwrap()).unwrap();
+    match name {
+        "directory.0.bin" => manifest.directory_segments[0].sha256 = digest,
+        "pages-0.0.bin" => manifest.page_children[0].page_segments[0].sha256 = digest,
+        _ => unreachable!(),
+    }
+    map.shards[0].manifest_digest = manifest.digest();
+    let dir = root.join(&map.shards[0].manifest_digest);
+    std::fs::rename(old, &dir).unwrap();
+    std::fs::write(dir.join("manifest.json"), manifest.canonical_bytes()).unwrap();
+    std::fs::write(dir.join(name), bytes).unwrap();
+    std::fs::write(root.join("shards.json"), serde_json::to_vec(&map).unwrap()).unwrap();
+}
+
+// Keep each entry internally consistent so the fixture reaches the
+// client's separate check against the watched lookup key.
+fn clear_pq_flag(events: &mut [TransparentEvent]) {
+    for event in events {
+        let TransparentEvent::Receive(event) = event else {
+            unreachable!()
+        };
+        assert!(event.pq);
+        event.pq = false;
+    }
+}
+
+#[test]
+fn advancing_tip_preserves_honest_and_failed_page_walks_across_reopen() {
+    use zakura_pir_protocol::transparent::shard::{
+        PAGE_ROW_BYTES, decode_page_row, page_row::encode_page_row,
+    };
+    for (ordinal, inline) in [
+        (Some(0), false),
+        (Some(1), false),
+        (None, true),
+        (None, false),
+    ] {
+        let (file, mut db, account, key) = private_wallet(INITIAL_TIP);
+        let events = (0..240)
+            .map(|i| (key.clone(), pq_receive(100 + i % 25, i)))
+            .collect();
+        let root = tempfile::tempdir().unwrap();
+        let mut map = publish_for_network(
+            root.path(),
+            &[ShardSpec::first(100, 180, true, events)],
+            SEAL,
+            synthetic,
+            vec![],
+            "regtest",
+            synthetic(0),
+        );
+        let name = "pages-0.0.bin";
+        let mut bytes =
+            std::fs::read(root.path().join(&map.shards[0].manifest_digest).join(name)).unwrap();
+        let mut fragments = 0;
+        let mut changed = false;
+        for row in bytes.chunks_exact_mut(PAGE_ROW_BYTES) {
+            let mut entries = decode_page_row(row).unwrap();
+            for entry in &mut entries {
+                fragments = fragments.max(entry.fragment_count);
+                if Some(entry.ordinal) == ordinal {
+                    clear_pq_flag(&mut entry.events);
+                    changed = true;
+                }
+            }
+            if !entries.is_empty() {
+                let encoded = encode_page_row(&entries).unwrap();
+                row.fill(0);
+                row[..encoded.len()].copy_from_slice(&encoded);
+            }
+        }
+        assert!(fragments >= 3);
+        assert_eq!(changed, ordinal.is_some());
+        if changed {
+            replace_segment(root.path(), &mut map, name, &bytes);
+        }
+        if inline {
+            let name = "directory.0.bin";
+            let mut bytes =
+                std::fs::read(root.path().join(&map.shards[0].manifest_digest).join(name)).unwrap();
+            let row = bytes
+                .chunks_exact_mut(4096)
+                .find(|row| row[0] != 0)
+                .unwrap();
+            use zakura_pir_protocol::transparent::shard::records::{
+                decode_directory_row, encode_directory_row,
+            };
+            let mut entries = decode_directory_row(row, 1).unwrap();
+            clear_pq_flag(&mut entries[0].inline);
+            row.copy_from_slice(&encode_directory_row(&entries).unwrap());
+            replace_segment(root.path(), &mut map, name, &bytes);
+            changed = true;
+        }
+        let digest = &map.shards[0].manifest_digest;
+        let script = key.to_table_key().unwrap();
+        let mut server = Server::start();
+        let url = server.serve(root.path());
+        let path = root.path().join("recovery.sqlite");
+        for step in 0..=fragments {
+            let h = INITIAL_TIP + u64::from(step);
+            seed_scanned_blocks(file.path(), &mut db, h, h);
+            let mut store = SqliteStore::open(&path).unwrap();
+            let outcome = sync_pass(&mut db, account, &mut store, &url, 1).unwrap();
+            let failures = store.entry_failures(0, digest, &script).unwrap();
+            if step < fragments {
+                assert!(
+                    matches!(
+                        outcome,
+                        PqPirSyncOutcome::More {
+                            reason: PqPirIncompleteReason::QueryBudget,
+                            ..
+                        }
+                    ),
+                    "{outcome:?}"
+                );
+                assert_eq!(failures, 0);
+                if inline {
+                    assert!(store.pending().unwrap()[0].kind_mismatch);
+                    assert!(store.events().unwrap().is_empty());
+                }
+                if let Some(bad) = ordinal
+                    && step > bad
+                {
+                    assert_eq!(
+                        store.pending().unwrap()[0].dummy_queries.unwrap().remaining,
+                        fragments - step
+                    );
+                }
+            } else if changed {
+                assert_eq!(failures, 1);
+                if inline {
+                    assert!(store.events().unwrap().is_empty());
+                }
+                assert!(store.anchor().unwrap().is_none());
+                assert!(store.coverage(&script).unwrap().is_empty());
+            } else {
+                assert_eq!(store.coverage(&script).unwrap()[0].end_height, INITIAL_TIP);
+                assert_eq!(store.events().unwrap().len(), 240);
+            }
+        }
+        let requests = server.requests();
+        let posts: Vec<_> = requests.iter().filter(|r| r.method == "POST").collect();
+        assert_eq!(
+            posts
+                .iter()
+                .filter(|r| r.path.ends_with("/directory"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            posts
+                .iter()
+                .filter(|r| r.path.ends_with("/pages-0"))
+                .count(),
+            fragments as usize
+        );
+    }
 }

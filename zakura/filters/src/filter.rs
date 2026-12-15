@@ -42,34 +42,61 @@ impl<'a, W: Write> GcsFilterWriter<'a, W> {
     /// `count * m` return `InvalidInput`; write failures are propagated. A write
     /// failure may leave a partial filter in the destination.
     pub fn finish(&mut self) -> Result<usize, io::Error> {
-        if self.m == 0 || self.filter.p > 63 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid GCS parameters",
-            ));
-        }
-        let nm = (self.elements.len() as u64)
-            .checked_mul(self.m)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "GCS hash range overflows")
-            })?;
+        Self::write_sorted_unique(
+            self.writer,
+            self.filter.k0,
+            self.filter.k1,
+            self.m,
+            self.filter.p,
+            self.elements.len(),
+            self.elements.iter().map(Vec::as_slice),
+        )
+    }
 
-        // map hashes to [0, n_elements * M)
-        let mut mapped: Vec<_> = self
-            .elements
-            .iter()
-            .map(|e| crate::hash_to_range(self.filter.k0, self.filter.k1, nm, e.as_slice()))
-            .collect();
+    /// Write a sorted set of borrowed elements without copying the keys.
+    /// The element count sets the hash range. Check it before writing any bytes.
+    pub fn write_sorted_unique<'b>(
+        output: &mut W,
+        k0: u64,
+        k1: u64,
+        m: u64,
+        p: u8,
+        count: usize,
+        elements: impl IntoIterator<Item = &'b [u8]>,
+    ) -> io::Result<usize> {
+        let invalid = |reason| io::Error::new(io::ErrorKind::InvalidInput, reason);
+        if m == 0 || p > 63 {
+            return Err(invalid("invalid GCS parameters"));
+        }
+        let nm = (count as u64)
+            .checked_mul(m)
+            .ok_or_else(|| invalid("GCS hash range overflows"))?;
+        let filter = GcsFilter::new(k0, k1, p);
+        let mut mapped = Vec::new();
+        mapped
+            .try_reserve_exact(count)
+            .map_err(|_| invalid("cannot reserve space for GCS elements"))?;
+        let mut previous = &[][..];
+        for element in elements {
+            if element <= previous || mapped.len() >= count {
+                return Err(invalid("expected sorted unique nonempty GCS elements"));
+            }
+            previous = element;
+            mapped.push(crate::hash_to_range(k0, k1, nm, element));
+        }
+        if mapped.len() != count {
+            return Err(invalid("incorrect GCS element count"));
+        }
         mapped.sort_unstable();
 
         // write number of elements as varint
-        let mut wrote = write_compact_size(self.writer, mapped.len() as u64)?;
+        let mut wrote = write_compact_size(output, mapped.len() as u64)?;
 
         // write out deltas of sorted values into a Golomb-Rice coded bit stream
-        let mut writer = BitStreamWriter::new(self.writer);
+        let mut writer = BitStreamWriter::new(output);
         let mut last = 0;
         for data in mapped {
-            wrote += self.filter.golomb_rice_encode(&mut writer, data - last)?;
+            wrote += filter.golomb_rice_encode(&mut writer, data - last)?;
             last = data;
         }
         wrote += writer.flush()?;

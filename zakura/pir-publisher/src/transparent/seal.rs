@@ -52,7 +52,7 @@
 
 use crate::transparent::build::Placement;
 use crate::transparent::events::{TransparentEvent, Txid};
-use crate::transparent::filter::ScriptBytes;
+use crate::transparent::filter::LookupKey;
 use crate::transparent::layout::{Geometry, PackedDemand};
 use crate::transparent::packing::HistoryLayout;
 use crate::transparent::records::MAX_SCRIPT_BYTES;
@@ -158,10 +158,31 @@ pub enum PageBasis {
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SealError {
+    #[error("invalid event in block {height}: {reason}")]
+    InvalidEvent { height: u64, reason: &'static str },
     #[error("invalid seal limits: {0}")]
     Limits(String),
     #[error("block {height} does not follow {expected}")]
     OutOfOrder { height: u64, expected: u64 },
+}
+
+pub(super) fn validate_events(
+    height: u64,
+    events: &[(LookupKey, TransparentEvent)],
+) -> Result<(), SealError> {
+    for (key, event) in events {
+        let reason = if !key.is_filter_element() {
+            "block contains a non-filter lookup key"
+        } else if key.is_pq() != event.is_pq() {
+            "event kind disagrees with lookup key kind"
+        } else if u64::from(event.height()) != height {
+            "event height differs from block height"
+        } else {
+            continue;
+        };
+        return Err(SealError::InvalidEvent { height, reason });
+    }
+    Ok(())
 }
 
 /// What a shard holds, as it accumulates.
@@ -554,21 +575,26 @@ impl Sealer {
     /// belongs to this shard at all.
     fn updated_histories(
         &self,
-        events: &[(ScriptBytes, TransparentEvent)],
+        events: &[(LookupKey, TransparentEvent)],
     ) -> Vec<(Vec<u8>, HistoryLayout)> {
-        let mut added: HashMap<&[u8], Vec<TransparentEvent>> = HashMap::new();
+        let mut added: HashMap<&LookupKey, Vec<TransparentEvent>> = HashMap::new();
         for (script, event) in events {
-            added.entry(script.as_slice()).or_default().push(*event);
+            added.entry(script).or_default().push(*event);
         }
         added
             .into_iter()
             .map(|(script, mut events)| {
                 events.sort_by_key(TransparentEvent::sort_key);
-                let mut history = self.scripts.get(script).cloned().unwrap_or_default();
+                let script = script.to_table_key().expect("validated lookup key");
+                let mut history = self
+                    .scripts
+                    .get(script.as_ref())
+                    .cloned()
+                    .unwrap_or_default();
                 for event in events {
                     history.push(event, self.geometry.inline_events);
                 }
-                (script.to_vec(), history)
+                (script.into_owned(), history)
             })
             .collect()
     }
@@ -576,7 +602,7 @@ impl Sealer {
     /// The occupancy adding `events` would produce, computed on a copy. The
     /// reference [`Self::project`] is tested against.
     #[cfg(test)]
-    fn projected(&self, events: &[(ScriptBytes, TransparentEvent)]) -> Occupancy {
+    fn projected(&self, events: &[(LookupKey, TransparentEvent)]) -> Occupancy {
         let histories = self.updated_histories(events);
         let mut scripts = self.scripts.len() as u64;
         let mut fragments = self.fragments;
@@ -636,7 +662,7 @@ impl Sealer {
     fn project(
         &mut self,
         histories: &[(Vec<u8>, HistoryLayout)],
-        events: &[(ScriptBytes, TransparentEvent)],
+        events: &[(LookupKey, TransparentEvent)],
     ) -> Projection {
         let mut projection = Projection {
             scripts: self.scripts.len() as u64,
@@ -745,7 +771,7 @@ impl Sealer {
     fn absorb(
         &mut self,
         height: u64,
-        events: &[(ScriptBytes, TransparentEvent)],
+        events: &[(LookupKey, TransparentEvent)],
         histories: Vec<(Vec<u8>, HistoryLayout)>,
         projected: Projection,
     ) {
@@ -781,7 +807,7 @@ impl Sealer {
     pub fn push_block(
         &mut self,
         height: u64,
-        events: &[(ScriptBytes, TransparentEvent)],
+        events: &[(LookupKey, TransparentEvent)],
     ) -> Result<Vec<SealedShard>, SealError> {
         let expected = self.next_expected.unwrap_or(self.first_height);
         if height != expected {
@@ -789,6 +815,7 @@ impl Sealer {
         }
 
         let mut sealed = Vec::new();
+        validate_events(height, events)?;
         let mut oversized = None;
         let mut histories = self.updated_histories(events);
         let mut projected = self.project(&histories, events);
@@ -973,13 +1000,13 @@ mod tests {
         policy((1_000_000, 2_000_000), (1_000_000, 2_000_000))
     }
 
-    fn script(tag: u32) -> ScriptBytes {
+    fn script(tag: u32) -> LookupKey {
         let mut bytes = vec![0x76, 0xa9, 0x14];
         bytes.extend_from_slice(&tag.to_le_bytes());
-        ScriptBytes::new(bytes)
+        LookupKey::legacy(bytes)
     }
 
-    fn event(height: u64, tag: u32, nonce: u32) -> (ScriptBytes, TransparentEvent) {
+    fn event(height: u64, tag: u32, nonce: u32) -> (LookupKey, TransparentEvent) {
         let mut txid = [0u8; 32];
         txid[..4].copy_from_slice(&tag.to_le_bytes());
         txid[4..8].copy_from_slice(&nonce.to_le_bytes());
@@ -1130,7 +1157,7 @@ mod tests {
         height: u64,
         first_tag: u32,
         count: u32,
-    ) -> Vec<(ScriptBytes, TransparentEvent)> {
+    ) -> Vec<(LookupKey, TransparentEvent)> {
         (0..count)
             .map(|i| event(height, first_tag + i, 0))
             .collect()
@@ -1614,7 +1641,7 @@ mod tests {
     /// long paged histories and scripts too long to index.
     #[test]
     fn boundaries_equal_a_from_scratch_recount() {
-        type Block = Vec<(ScriptBytes, TransparentEvent)>;
+        type Block = Vec<(LookupKey, TransparentEvent)>;
         let geometry = Geometry::default();
         let directory = {
             let capacity = geometry.directory_rows
@@ -1633,7 +1660,7 @@ mod tests {
                 let mut added: std::collections::BTreeMap<&[u8], Vec<TransparentEvent>> =
                     std::collections::BTreeMap::new();
                 for (script, event) in block.iter() {
-                    added.entry(script.as_slice()).or_default().push(*event);
+                    added.entry(script.raw_bytes()).or_default().push(*event);
                 }
                 for (script, mut events) in added {
                     events.sort_by_key(TransparentEvent::sort_key);
@@ -1696,7 +1723,7 @@ mod tests {
             }
             if height % 23 == 0 {
                 let (_, event) = event(height, 9, 99);
-                block.push((ScriptBytes::new(vec![0x51; MAX_SCRIPT_BYTES + 1]), event));
+                block.push((LookupKey::legacy(vec![0x51; MAX_SCRIPT_BYTES + 1]), event));
             }
             blocks.push((height, block));
         }
@@ -1856,7 +1883,7 @@ mod tests {
     #[test]
     fn an_unindexable_script_contributes_no_packed_rows() {
         let mut sealer = Sealer::new(generous(), 100);
-        let long = ScriptBytes::new(vec![0x51; MAX_SCRIPT_BYTES + 1]);
+        let long = LookupKey::legacy(vec![0x51; MAX_SCRIPT_BYTES + 1]);
         let (_, sample) = event(100, 0, 0);
         let block: Vec<_> = (0..10)
             .map(|i| {

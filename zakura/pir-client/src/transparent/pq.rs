@@ -14,6 +14,7 @@
 //! Note: Tier 2 delivers private PQ transparent balance discovery and spendable coin recovery;
 //! transaction broadcast (`broadcast_pq_transparent_payment`) remains public-only.
 
+use crate::transparent::progress::FailedEntries;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -23,7 +24,7 @@ use zakura_pir_protocol::transparent::{
     filter::{BlockHash, LookupKey, ShardMap},
     recovery::{ChainPoint, RecoveryBlockHash},
 };
-use zcash_client_backend::data_api::{WalletRead as _, wallet::ConfirmationsPolicy};
+use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
 use zcash_client_sqlite::{
     AccountUuid, WalletDb,
     error::{PqTransparentWalletError, SqliteClientError},
@@ -36,23 +37,64 @@ use zcash_protocol::consensus::{self, BlockHeight};
 
 use crate::transparent::chain::WalletChain;
 use crate::transparent::engine::{
-    Anchor, Completion, IncompleteReason, ScriptEntry, ScriptOrigin, StaticScripts, SyncError,
-    WalletStore, WorkLimits,
+    Acceptance, Anchor, ChainView, Completion, IncompleteReason, ScriptEntry, ScriptOrigin,
+    SetIdentity, StaticScripts, StoreError, SyncError, WalletStore, WorkLimits,
     transport::{FilterSource, ShardTransport},
 };
 use crate::transparent::error::{RecoveryError, ensure_valid, failure};
 use crate::transparent::transparent_history_recovery::{
-    check_publication_limits, refuse_parent_filters, service_geometry,
+    SCHEMA, check_publication_limits, refuse_parent_filters, service_geometry,
+    sync_inputs::{FloorAcceptingChain, RecordingFilterSource, sync_target},
 };
 
+/// Include partial passes and unfinished walks when deciding whether a replica
+/// can continue this store. Neither has necessarily committed an anchor.
+fn retained_height(store: &impl WalletStore) -> Result<u64, RecoveryError> {
+    let mut height = store.anchor().map_err(failure)?.map_or(0, |a| a.height);
+    for script in store.scripts().map_err(failure)? {
+        for range in store.coverage(&script.script).map_err(failure)? {
+            height = height.max(range.end_height);
+        }
+    }
+    for item in store.pending().map_err(failure)? {
+        if item.dummy_queries.is_some() || item.kind_mismatch {
+            continue;
+        }
+        if let Some(target) = item.target_anchor {
+            height = height.max(target.height);
+        }
+    }
+    Ok(height.max(store.highest_event_height().map_err(failure)?))
+}
+
+/// Source identity configured independently of the publication.
+#[derive(Clone, Copy, Debug)]
+pub struct PqPirSource<'a> {
+    /// Stable origin of the publication fetched by both transports.
+    pub origin: &'a str,
+    /// The wallet network's expected genesis block.
+    pub genesis: BlockHash,
+}
+
+/// Dedicated store for a single account and publication origin.
+pub trait PqWalletStore: WalletStore {
+    /// Bind an empty store or compare its binding, returning the highest
+    /// accepted re-cut epoch. Return `None` on an incompatible binding.
+    fn bind_pq(&mut self, binding: [u8; 32]) -> Result<Option<u32>, StoreError>;
+    /// Advance the epoch without allowing regression.
+    fn record_pq_epoch(&mut self, epoch: u32) -> Result<(), StoreError>;
+}
+
 /// Finite bounds for one private PQ transparent PIR recovery pass.
+/// The client checks the budgets between work units. The last setup,
+/// directory row pair or page query may take the totals over the limits.
 #[derive(Clone, Copy, Debug)]
 pub struct PqPirRecoveryLimits {
     /// Maximum shard-map entries accepted in one pass.
     pub shards: usize,
-    /// Maximum private PIR queries per pass.
+    /// Soft limit on private PIR queries per pass.
     pub queries: u64,
-    /// Maximum private PIR payload bytes per pass, including setup.
+    /// Soft limit on private PIR payload bytes per pass, including setup.
     pub private_bytes: u64,
 }
 
@@ -60,6 +102,8 @@ pub struct PqPirRecoveryLimits {
 /// and the caller can run another pass immediately or after backoff.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PqPirIncompleteReason {
+    /// A reply failed validation. Retry only until the entry is held.
+    ContentFailed { entries: FailedEntries },
     /// The pass reached `PqPirRecoveryLimits::queries`.
     QueryBudget,
     /// The pass reached `PqPirRecoveryLimits::private_bytes`.
@@ -100,6 +144,17 @@ pub enum PqPirSyncOutcome {
     More {
         covered_through: Option<u64>,
         reason: PqPirIncompleteReason,
+        /// Requests and bytes charged by this pass when a report is available.
+        queries: Option<u64>,
+        private_bytes: Option<u64>,
+        /// Durable commits made by the client during this pass.
+        commits: u64,
+    },
+    /// At least one entry reached the retry limit for its revision.
+    /// A new publication must replace the affected revision before retry.
+    ContentHeld {
+        covered_through: Option<u64>,
+        entries: FailedEntries,
     },
     /// Cannot finish at the current wallet tip yet; retry once the chain or publication
     /// catches up, reusing everything cached in `store`.
@@ -121,20 +176,22 @@ pub enum PqPirSyncOutcome {
 /// Normal operational interruptions (budget limits, overload, publication behind tip, tip
 /// block not yet scanned, or tip advancing mid-pass) return [`PqPirSyncOutcome::More`] or
 /// [`PqPirSyncOutcome::Wait`] with all fetched shards retained in `store`, rather than
-/// failing the pass. Content/protocol violations (such as a server returning a non-PQ event
-/// under a PQ tag) always return `Err` without modifying wallet state.
+/// failing the pass. A failed entry returns `More(ContentFailed)` until its
+/// retry limit, then `ContentHeld`. Neither outcome applies events to the wallet.
+#[allow(clippy::too_many_arguments)]
 pub fn sync_pq_transparent_account_private<P, CL, R, S, F, T>(
     wallet: &mut WalletDb<Connection, P, CL, R>,
     account: AccountUuid,
     confirmations: ConfirmationsPolicy,
     limits: &PqPirRecoveryLimits,
+    source: &PqPirSource<'_>,
     store: &mut S,
     filters: &mut F,
     transport: &mut T,
 ) -> Result<PqPirSyncOutcome, RecoveryError>
 where
     P: consensus::Parameters,
-    S: WalletStore,
+    S: PqWalletStore,
     F: FilterSource,
     T: ShardTransport,
 {
@@ -172,9 +229,55 @@ where
     let target_height_u32 = u32::try_from(watch_set.target.height).map_err(failure)?;
     let floor = u64::from(u32::from(watch_set.scan_start));
 
+    if watch_set.target.height < floor {
+        return match wallet.apply_pq_transparent_private_recovery(
+            &watch_set,
+            &[],
+            &[],
+            confirmations,
+        ) {
+            Ok(PqTransparentSync::Complete(balance)) => Ok(PqPirSyncOutcome::Complete(balance)),
+            Ok(PqTransparentSync::Provision(range)) => Ok(PqPirSyncOutcome::Provision(range)),
+            Err(SqliteClientError::PqTransparent(PqTransparentWalletError::ChainChanged)) => {
+                Ok(PqPirSyncOutcome::Wait {
+                    covered_through: None,
+                    reason: PqPirWaitReason::ChainChanged,
+                })
+            }
+            Err(err) => Err(failure(err)),
+        };
+    }
+
+    zakura_pir_protocol::endpoint::Endpoint::parse(source.origin).map_err(failure)?;
+    let network = match wallet.params().network_type() {
+        consensus::NetworkType::Main => "main",
+        consensus::NetworkType::Test => "test",
+        consensus::NetworkType::Regtest => "regtest",
+    };
+    let genesis = source.genesis.to_display_hex();
+    ensure_valid(
+        network != "main"
+            || genesis == zakura_pir_protocol::transparent::filter::MAINNET_GENESIS_DISPLAY,
+        "unexpected mainnet genesis",
+    )?;
+    let binding = crate::transparent::catalog::companion_binding([
+        account.expose_uuid().as_bytes(),
+        source.origin.as_bytes(),
+        SCHEMA.as_bytes(),
+        format!("{network}/{genesis}").as_bytes(),
+    ]);
+    let Some(epoch) = store.bind_pq(binding).map_err(failure)? else {
+        return Err(RecoveryError::Invalid(
+            "PQ store belongs to another account or source".into(),
+        ));
+    };
     refuse_parent_filters(filters)?;
-    let (raw_map, map_bytes) = filters.shard_map().map_err(failure)?;
-    let map: ShardMap = serde_json::from_slice(&raw_map).map_err(failure)?;
+    let (mut filters, map_bytes) = RecordingFilterSource::fetch(filters).map_err(failure)?;
+    let map: ShardMap = serde_json::from_slice(filters.map()).map_err(failure)?;
+    ensure_valid(
+        map.network == network && map.genesis_hash == genesis,
+        "PQ publication network or genesis mismatch",
+    )?;
     map.validate_supported().map_err(failure)?;
     check_publication_limits(&map, floor, limits.shards)?;
     ensure_valid(
@@ -186,49 +289,98 @@ where
         .last()
         .ok_or_else(|| RecoveryError::Invalid("publication has no shards".into()))?;
 
-    // If the publication ends before the wallet tip, clamp the engine target to
-    // `last.end_height` (when that block is already known to the wallet) so covered shards
-    // still warm and persist into `store`, then return `Wait(PublicationBehind)`.
-    let publication_behind = last.end_height < watch_set.target.height;
-    let effective_target = if publication_behind {
-        if last.end_height < floor {
-            return Ok(PqPirSyncOutcome::Wait {
-                covered_through: None,
-                reason: PqPirWaitReason::PublicationBehind {
-                    publication_end: last.end_height,
-                    wallet_tip: watch_set.target.height,
-                },
-            });
-        }
-        let clamped_height = u32::try_from(last.end_height).map_err(failure)?;
-        let Some(clamped_hash) = wallet
-            .get_block_hash(BlockHeight::from_u32(clamped_height))
-            .map_err(failure)?
-        else {
-            return Ok(PqPirSyncOutcome::Wait {
-                covered_through: None,
-                reason: PqPirWaitReason::PublicationBehind {
-                    publication_end: last.end_height,
-                    wallet_tip: watch_set.target.height,
-                },
-            });
-        };
-        (last.end_height, clamped_hash.0)
-    } else {
-        (watch_set.target.height, target_internal)
+    let wallet_target = Anchor {
+        height: watch_set.target.height,
+        hash: BlockHash::from_internal_bytes(target_internal).to_display_hex(),
     };
-
+    let chain_point = ChainPoint {
+        height: BlockHeight::from_u32(target_height_u32),
+        hash: RecoveryBlockHash(target_internal),
+    };
+    let wallet_chain = WalletChain::new(&*wallet, chain_point);
+    let chain = FloorAcceptingChain {
+        chain: &wallet_chain,
+        floor,
+        genesis_hash: &map.genesis_hash,
+    };
+    let retained = retained_height(store)?;
+    let stored = store.anchor().map_err(failure)?;
+    let effective = sync_target(
+        &map,
+        &wallet_target,
+        floor,
+        stored.as_ref(),
+        retained,
+        &chain,
+    );
+    let behind = |store: &S| -> Result<PqPirSyncOutcome, RecoveryError> {
+        Ok(PqPirSyncOutcome::Wait {
+            covered_through: durable_coverage(store)?,
+            reason: PqPirWaitReason::PublicationBehind {
+                publication_end: last.end_height,
+                wallet_tip: watch_set.target.height,
+            },
+        })
+    };
+    if map.recut_epoch() < epoch || last.end_height < effective.anchor.height {
+        return behind(store);
+    }
+    if store
+        .set_identity()
+        .map_err(failure)?
+        .is_some_and(|set| !set.continues(&SetIdentity::of_schema(&map, SCHEMA)))
+    {
+        return Ok(PqPirSyncOutcome::ResetRequired {
+            reason: "publication lineage changed".into(),
+        });
+    }
+    let target_anchor = effective.anchor;
+    let publication_behind = effective.clamped;
     let geometry = service_geometry(transport)?;
+    if retained > wallet_target.height {
+        // Only the wallet can shorten the chain. Keep every range through the
+        // highest stored endpoint the wallet still accepts.
+        let mut ancestor = None;
+        for script in store.scripts().map_err(failure)? {
+            for range in store.coverage(&script.script).map_err(failure)? {
+                if range.end_height <= wallet_target.height
+                    && ancestor
+                        .as_ref()
+                        .is_none_or(|a: &Anchor| a.height < range.end_height)
+                    && chain.is_accepted(range.end_height, &range.terminal_block_hash)
+                        == Acceptance::Accepted
+                {
+                    ancestor = Some(Anchor {
+                        height: range.end_height,
+                        hash: range.terminal_block_hash,
+                    });
+                }
+            }
+        }
+        let ancestor = ancestor.unwrap_or_else(|| Anchor {
+            height: map.start_height.saturating_sub(1),
+            hash: if map.start_height == 0 {
+                map.genesis_hash.clone()
+            } else {
+                map.shards[0].parent_block_hash.clone()
+            },
+        });
+        store
+            .rollback_above(&ancestor, "shorter wallet chain")
+            .map_err(failure)?;
+    }
     let mut key_index_by_table_key: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
     let mut entries = Vec::with_capacity(watch_set.keys.len());
     for key in &watch_set.keys {
-        let table_key = LookupKey::pq(key.format, key.scheme, key.commitment)
-            .to_table_key()
-            .expect("PQ lookup key always has a canonical table key")
-            .into_owned();
+        let table_key = crate::transparent::engine::TableKey::try_from(LookupKey::pq(
+            key.format,
+            key.scheme,
+            key.commitment,
+        ))
+        .map_err(failure)?;
         ensure_valid(
             key_index_by_table_key
-                .insert(table_key.clone(), key.key_index)
+                .insert(table_key.to_vec(), key.key_index)
                 .is_none(),
             "duplicate PQ watched key",
         )?;
@@ -239,21 +391,13 @@ where
         });
     }
 
-    let target_anchor = Anchor {
-        height: effective_target.0,
-        hash: BlockHash::from_internal_bytes(effective_target.1).to_display_hex(),
-    };
     let work = WorkLimits {
         max_queries: Some(limits.queries),
         max_private_bytes: Some(limits.private_bytes),
     };
-    let chain_point = ChainPoint {
-        height: BlockHeight::from_u32(target_height_u32),
-        hash: RecoveryBlockHash(target_internal),
-    };
     let mut scripts = StaticScripts(entries);
+    let before = store.last_commit().map_err(failure)?;
     let report = {
-        let chain = WalletChain::new(&*wallet, chain_point);
         match crate::transparent::engine::sync_into(
             store,
             &map,
@@ -261,85 +405,115 @@ where
             &geometry,
             &chain,
             &mut scripts,
-            filters,
+            &mut filters,
             transport,
             &work,
             &target_anchor,
         ) {
             Ok(report) => report,
-            Err(
-                err @ (SyncError::MapDiverged(_)
-                | SyncError::SealedRewrite { .. }
-                | SyncError::AnchorRegressed { .. }),
-            ) => {
+            Err(err @ (SyncError::MapDiverged(_) | SyncError::SealedRewrite { .. })) => {
+                let refreshed: ShardMap = serde_json::from_slice(filters.map()).map_err(failure)?;
+                if refreshed.recut_epoch() < epoch {
+                    return behind(store);
+                }
                 return Ok(PqPirSyncOutcome::ResetRequired {
                     reason: err.to_string(),
                 });
             }
-            Err(SyncError::Invalid(msg)) if msg.contains("target below retained events") => {
-                return Ok(PqPirSyncOutcome::ResetRequired { reason: msg });
-            }
-            Err(SyncError::Overloaded { shard_id, .. }) => {
+            Err(SyncError::AnchorRegressed { .. }) => return behind(store),
+            Err(err @ (SyncError::Overloaded { .. } | SyncError::StaleRevision { .. })) => {
+                // A continuation cannot change the validated map's re-cut epoch.
+                store.record_pq_epoch(map.recut_epoch()).map_err(failure)?;
                 return Ok(PqPirSyncOutcome::More {
-                    covered_through: None,
-                    reason: PqPirIncompleteReason::Overloaded { shard_id },
-                });
-            }
-            Err(SyncError::StaleRevision { shard_id, .. }) => {
-                return Ok(PqPirSyncOutcome::More {
-                    covered_through: None,
-                    reason: PqPirIncompleteReason::StaleRevision { shard_id },
+                    covered_through: durable_coverage(store)?,
+                    queries: None,
+                    private_bytes: None,
+                    commits: store.last_commit().map_err(failure)?.saturating_sub(before),
+                    reason: match err {
+                        SyncError::Overloaded { shard_id, .. } => {
+                            PqPirIncompleteReason::Overloaded { shard_id }
+                        }
+                        SyncError::StaleRevision { shard_id, .. } => {
+                            PqPirIncompleteReason::StaleRevision { shard_id }
+                        }
+                        _ => unreachable!(),
+                    },
                 });
             }
             Err(err) => return Err(failure(err)),
         }
     };
     let covered = (report.covered_through > 0).then_some(report.covered_through);
+    let synced: ShardMap = serde_json::from_slice(filters.map()).map_err(failure)?;
+    let publication_end = synced
+        .shards
+        .last()
+        .ok_or_else(|| RecoveryError::Invalid("publication has no shards".into()))?
+        .end_height;
+    check_publication_limits(&synced, floor, limits.shards)?;
+    if !matches!(
+        report.completion,
+        Completion::Incomplete {
+            reason: IncompleteReason::ChainUnknown { .. },
+            ..
+        }
+    ) {
+        store
+            .record_pq_epoch(synced.recut_epoch())
+            .map_err(failure)?;
+    }
+    let more = |reason| {
+        Ok(PqPirSyncOutcome::More {
+            covered_through: covered,
+            queries: Some(report.charges.queries()),
+            private_bytes: Some(
+                report.charges.setup_bytes()
+                    + report.charges.query_upload()
+                    + report.charges.query_download(),
+            ),
+            commits: report.commits,
+            reason,
+        })
+    };
     match report.completion {
         Completion::Complete => {}
-        // All shards through the target were retrieved cleanly with zero content failures;
-        // a spend whose funding receipt sits below `scan_start` is safely ignored on apply,
-        // matching public discovery.
         Completion::Incomplete {
             reason: IncompleteReason::UnresolvedSpends,
             pending: 0,
-        } if report.failed_entries.is_empty() && report.covered_through >= effective_target.0 => {}
+        } if report.failed_entries.is_empty() && report.covered_through >= target_anchor.height => {
+            // The first PQ output cannot predate NU8. Only later birthdays
+            // can legitimately omit the funding receipt.
+            ensure_valid(
+                wallet
+                    .params()
+                    .activation_height(consensus::NetworkUpgrade::Nu8)
+                    .is_some_and(|activation| watch_set.scan_start > activation),
+                "unexplained PQ spend with full activation coverage",
+            )?;
+            store
+                .commit_anchor(
+                    &target_anchor,
+                    report.settled_through,
+                    report.covered_through,
+                )
+                .map_err(failure)?;
+        }
         Completion::Incomplete {
             reason: IncompleteReason::QueryBudget,
             ..
-        } => {
-            return Ok(PqPirSyncOutcome::More {
-                covered_through: covered,
-                reason: PqPirIncompleteReason::QueryBudget,
-            });
-        }
+        } => return more(PqPirIncompleteReason::QueryBudget),
         Completion::Incomplete {
             reason: IncompleteReason::ByteBudget,
             ..
-        } => {
-            return Ok(PqPirSyncOutcome::More {
-                covered_through: covered,
-                reason: PqPirIncompleteReason::ByteBudget,
-            });
-        }
+        } => return more(PqPirIncompleteReason::ByteBudget),
         Completion::Incomplete {
             reason: IncompleteReason::PendingLimit,
             ..
-        } => {
-            return Ok(PqPirSyncOutcome::More {
-                covered_through: covered,
-                reason: PqPirIncompleteReason::PendingLimit,
-            });
-        }
+        } => return more(PqPirIncompleteReason::PendingLimit),
         Completion::Incomplete {
             reason: IncompleteReason::Overloaded { shard_id },
             ..
-        } => {
-            return Ok(PqPirSyncOutcome::More {
-                covered_through: covered,
-                reason: PqPirIncompleteReason::Overloaded { shard_id },
-            });
-        }
+        } => return more(PqPirIncompleteReason::Overloaded { shard_id }),
         Completion::Incomplete {
             reason: IncompleteReason::ChainUnknown { height },
             ..
@@ -356,7 +530,7 @@ where
             return Ok(PqPirSyncOutcome::Wait {
                 covered_through: covered,
                 reason: PqPirWaitReason::PublicationBehind {
-                    publication_end: last.end_height,
+                    publication_end,
                     wallet_tip: watch_set.target.height,
                 },
             });
@@ -365,9 +539,14 @@ where
             reason: IncompleteReason::ContentFailed,
             ..
         } => {
-            return Err(RecoveryError::Failure(
-                "PQ transparent PIR recovery rejected malformed shard content".into(),
-            ));
+            let entries = FailedEntries::of(&report);
+            if entries.held > 0 {
+                return Ok(PqPirSyncOutcome::ContentHeld {
+                    covered_through: covered,
+                    entries,
+                });
+            }
+            return more(PqPirIncompleteReason::ContentFailed { entries });
         }
         Completion::Incomplete { reason, .. } => {
             return Err(RecoveryError::Failure(format!(
@@ -380,7 +559,7 @@ where
         return Ok(PqPirSyncOutcome::Wait {
             covered_through: covered,
             reason: PqPirWaitReason::PublicationBehind {
-                publication_end: last.end_height,
+                publication_end,
                 wallet_tip: watch_set.target.height,
             },
         });
@@ -440,4 +619,10 @@ where
         }
         Err(err) => Err(failure(err)),
     }
+}
+
+fn durable_coverage(store: &impl WalletStore) -> Result<Option<u64>, RecoveryError> {
+    let (covered, _) =
+        crate::transparent::engine::progress::coverage(store, None).map_err(failure)?;
+    Ok((covered > 0).then_some(covered))
 }

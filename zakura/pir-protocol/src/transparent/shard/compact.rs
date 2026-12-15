@@ -1,5 +1,5 @@
 //! Row codec with canonical, bounded transaction metadata. Introduced with
-//! schema v11; schema v12's records and page rows still encode with it.
+//! schema v11; schema v13's records and page rows still encode with it.
 //! References are local to one entry: its first event is always self contained.
 
 use crate::transparent::events::{EVENT_BYTES, FLAG_PQ, TransactionMetadata, TransparentEvent};
@@ -34,6 +34,14 @@ pub fn encoded_len(events: &[TransparentEvent]) -> usize {
 }
 
 pub fn encode(events: &[TransparentEvent], out: &mut Vec<u8>) -> Result<(), RecordError> {
+    if events
+        .windows(2)
+        .any(|pair| pair[0].is_pq() != pair[1].is_pq())
+    {
+        return Err(RecordError::Malformed(
+            "mixed lookup key kinds in one entry".into(),
+        ));
+    }
     for (i, event) in events.iter().enumerate() {
         event.validate_metadata()?;
         // Avoid the journal encoder's debug assertion on its forbidden sentinel.
@@ -121,6 +129,14 @@ pub fn decode(bytes: &[u8], count: usize) -> Result<(Vec<TransparentEvent>, usiz
         if event_len(&event, events.last()) != len + metadata_len {
             return Err(RecordError::Malformed(
                 "noncanonical full outpoint after its receive".into(),
+            ));
+        }
+        if events
+            .first()
+            .is_some_and(|first| first.is_pq() != event.is_pq())
+        {
+            return Err(RecordError::Malformed(
+                "mixed lookup key kinds in one entry".into(),
             ));
         }
         events.push(event);
@@ -278,6 +294,16 @@ pub(crate) mod tests {
             decode(&bytes, 2).unwrap(),
             (vec![pq_receive, pq_spend], bytes.len())
         );
+
+        assert!(encode(&[receive, pq_receive], &mut vec![]).is_err());
+        let mut mixed = vec![];
+        encode(&[receive], &mut mixed).unwrap();
+        encode(&[pq_receive], &mut mixed).unwrap();
+        assert!(decode(&mixed, 2).is_err());
+        assert!(
+            crate::transparent::events::check_transaction_consistency([&spend, &pq_spend]).is_err()
+        );
+        assert_ne!(spend.sort_key(), pq_spend.sort_key());
 
         // Flipping FLAG_PQ on the local spend must be rejected instead of
         // binding a legacy spend to a PQ receive.

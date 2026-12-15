@@ -148,25 +148,60 @@ pub(super) fn load_spendable_receipts<P: Parameters>(
     target: BlockHeight,
     min_confirmations: u32,
 ) -> Result<Vec<SpendableReceipt>, SqliteClientError> {
+    let mut result = Vec::new();
+    visit_receipts(
+        conn,
+        params,
+        account,
+        target,
+        min_confirmations,
+        |receipt| {
+            if let Receipt::Spendable(coin) = receipt {
+                result.push(*coin);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(result)
+}
+
+pub(super) enum Receipt {
+    Spendable(Box<SpendableReceipt>),
+    Locked(u64),
+    Pending(u64),
+}
+
+/// Use the same eligibility checks for balances and coin selection. The visitor
+/// lets a balance calculation drop each decoded transaction before reading the next.
+pub(super) fn visit_receipts<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    account: i64,
+    target: BlockHeight,
+    min_confirmations: u32,
+    mut visit: impl FnMut(Receipt) -> Result<(), SqliteClientError>,
+) -> Result<(), SqliteClientError> {
     let available = wallet::transparent_reservations::unreserved_output("r.txid", "r.output_index");
-    let mut query = conn.prepare_cached(&format!("SELECT r.txid,r.output_index,r.value_zat,k.public_key,k.commitment,k.key_index,t.raw,t.is_coinbase,k.scope,t.mined_height,a.hd_account_index
+    let mut query = conn.prepare_cached(&format!("SELECT r.txid,r.output_index,r.value_zat,k.public_key,k.commitment,k.key_index,t.raw,t.is_coinbase,k.scope,t.mined_height,a.hd_account_index, {available}
         FROM pq_transparent_receipts r JOIN accounts a ON a.id=r.account_id
         JOIN pq_transparent_keys k ON (k.account_id,k.scope,k.key_index)=(r.account_id,r.scope,r.key_index)
         JOIN pq_transparent_accounts p ON p.account_id=a.id
         JOIN pq_transparent_transactions t ON t.txid=r.txid
-        WHERE r.account_id=:account AND p.network=:network AND r.spent_by IS NULL AND t.mined_height<:target_height
-        AND {available}
+        WHERE r.account_id=:account AND p.network=:network AND r.spent_by IS NULL AND r.scope=0
         ORDER BY r.value_zat DESC,r.txid,r.output_index"))?;
     let mut rows = query.query(named_params![
         ":account": account,
         ":target_height": u32::from(target),
         ":network": network_id(params.network_type()),
     ])?;
-    let mut result = Vec::new();
     while let Some(row) = rows.next()? {
         let txid: [u8; 32] = row.get(0)?;
         let index: u32 = row.get(1)?;
         let value: u64 = row.get(2)?;
+        if !row.get::<_, bool>(11)? {
+            visit(Receipt::Locked(value))?;
+            continue;
+        }
         let public_key: [u8; 40] = row.get(3)?;
         let commitment: [u8; 32] = row.get(4)?;
         let index_key: u32 = row.get(5)?;
@@ -191,6 +226,7 @@ pub(super) fn load_spendable_receipts<P: Parameters>(
             .map_err(|_| invalid("Invalid PQ transparent key"))?;
         let (output, funding, is_coinbase) = if raw.is_empty() {
             if !eligible_at(is_coinbase_col, mined, target, min_confirmations) {
+                visit(Receipt::Pending(value))?;
                 continue;
             }
             let zat = Zatoshis::from_u64(value)
@@ -206,6 +242,7 @@ pub(super) fn load_spendable_receipts<P: Parameters>(
             let funding = read_funding(&raw, &txid)?;
             let is_coinbase = funding.is_coinbase();
             if !eligible_at(is_coinbase, mined, target, min_confirmations) {
+                visit(Receipt::Pending(value))?;
                 continue;
             }
             let legacy = funding.transparent_bundle().map_or(0, |b| b.vout.len());
@@ -225,15 +262,15 @@ pub(super) fn load_spendable_receipts<P: Parameters>(
             }
             (output, Some(funding), is_coinbase)
         };
-        result.push(SpendableReceipt {
+        visit(Receipt::Spendable(Box::new(SpendableReceipt {
             outpoint: OutPoint::new(txid, index),
             output,
             funding,
             is_coinbase,
             key,
-        });
+        })))?;
     }
-    Ok(result)
+    Ok(())
 }
 
 /// Decodes the indexed funding transaction and verifies its identity.

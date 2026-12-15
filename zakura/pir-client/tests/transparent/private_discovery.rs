@@ -138,7 +138,7 @@ fn shard(
         revision: 0,
         supersedes: String::new(),
         page_span: 0,
-        events,
+        events: events.into_iter().map(|(s, e)| (s.into(), e)).collect(),
         malformed_entries: Vec::new(),
     }
 }

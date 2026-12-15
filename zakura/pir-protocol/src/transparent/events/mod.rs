@@ -183,7 +183,7 @@ pub fn check_transaction_consistency<'a>(
             ));
         }
         if let TransparentEvent::Spend(spend) = event {
-            let spent = (spend.spent_txid, spend.spent_output_index);
+            let spent = (spend.spent_txid, spend.spent_output_index, spend.pq);
             if inputs
                 .insert((spend.spending_txid, spend.input_index), spent)
                 .is_some_and(|previous| previous != spent)
@@ -413,7 +413,7 @@ impl TransparentEvent {
     /// hash-map layout, or the order the indexer happened to see transactions
     /// in. Height first, then position within the block, then the event's own
     /// identity to break ties within one transaction.
-    pub fn sort_key(&self) -> (u32, u16, u8, Txid, u32, Txid, u32) {
+    pub fn sort_key(&self) -> (u32, u16, u8, Txid, u32, Txid, u32, bool) {
         match self {
             TransparentEvent::Receive(event) => (
                 event.height,
@@ -423,6 +423,7 @@ impl TransparentEvent {
                 event.output_index,
                 Txid([0; 32]),
                 0,
+                event.pq,
             ),
             TransparentEvent::Spend(event) => (
                 event.height,
@@ -432,6 +433,7 @@ impl TransparentEvent {
                 event.input_index,
                 event.spent_txid,
                 event.spent_output_index,
+                event.pq,
             ),
         }
     }

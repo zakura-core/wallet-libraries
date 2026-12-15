@@ -262,8 +262,16 @@ impl DisplacementSealer {
     }
 
     /// Scripts whose per-shard chains each closed directory shard reports.
-    pub fn watch(&mut self, scripts: HashSet<Vec<u8>>) {
-        self.watched = scripts;
+    pub fn watch(&mut self, scripts: HashSet<LookupKey>) -> Result<(), SealError> {
+        self.watched = scripts
+            .iter()
+            .map(|key| {
+                key.to_table_key()
+                    .map(|k| k.into_owned())
+                    .ok_or_else(|| SealError::Limits("invalid watched lookup key".into()))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(())
     }
 
     pub fn next_shard_id(&self) -> u64 {
@@ -280,21 +288,19 @@ impl DisplacementSealer {
 
     /// The directory entries `events` produce, and what each pushes out.
     fn directory_updates(&self, events: &[(LookupKey, TransparentEvent)]) -> Vec<Update> {
-        let mut added: HashMap<Vec<u8>, Vec<TransparentEvent>> = HashMap::new();
+        let mut added: HashMap<&LookupKey, Vec<TransparentEvent>> = HashMap::new();
         for (key, event) in events {
-            let Some(table_key) = key.to_table_key() else {
-                continue;
-            };
-            added
-                .entry(table_key.into_owned())
-                .or_default()
-                .push(*event);
+            added.entry(key).or_default().push(*event);
         }
         let inline = self.geometry.inline_events as usize;
         let mut updates: Vec<Update> = added
             .into_iter()
             .map(|(script, mut events)| {
                 events.sort_by_key(TransparentEvent::sort_key);
+                let script = script
+                    .to_table_key()
+                    .expect("validated lookup key")
+                    .into_owned();
                 let mut entry = self.scripts.get(&script).cloned().unwrap_or_default();
                 let mut pushed = Vec::new();
                 for event in events {
@@ -579,6 +585,7 @@ impl DisplacementSealer {
             return Err(SealError::OutOfOrder { height, expected });
         }
         let mut sealed = Vec::new();
+        super::validate_events(height, events)?;
         let mut updates = self.directory_updates(events);
         let mut projection = self.project_directory(&updates);
         let mut runs = self.project_child(&updates);
@@ -723,12 +730,9 @@ mod tests {
     ) -> Vec<SealedDirectory> {
         let first = blocks[0].0;
         let mut sealer = DisplacementSealer::new(policy, DECOUPLED_2K_8K, first, 0);
-        sealer.watch(
-            watched
-                .iter()
-                .map(|t| script(*t).raw_bytes().to_vec())
-                .collect(),
-        );
+        sealer
+            .watch(watched.iter().map(|t| script(*t)).collect())
+            .unwrap();
         let mut out = Vec::new();
         for (height, events) in blocks {
             out.extend(sealer.push_block(*height, events).unwrap());

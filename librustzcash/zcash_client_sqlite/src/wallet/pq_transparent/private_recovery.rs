@@ -11,6 +11,7 @@ use zcash_client_backend::{
     data_api::{transparent_ledger::TransparentLedgerMode, wallet::ConfirmationsPolicy},
     proto::service::BlockId,
 };
+use zcash_protocol::{consensus::NetworkUpgrade, value::Zatoshis};
 
 /// One provisioned external PQ transparent key to watch privately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,14 +106,29 @@ fn store_compact_transaction(
     mined_height: u32,
     is_coinbase: bool,
 ) -> Result<(), SqliteClientError> {
-    let stored_height: Option<u32> = conn
+    let stored: Option<(u32, Vec<u8>, bool)> = conn
         .query_row(
-            "SELECT mined_height FROM pq_transparent_transactions WHERE txid=?1",
+            "SELECT mined_height, raw, is_coinbase FROM pq_transparent_transactions WHERE txid=?1",
             [txid.as_slice()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if stored_height.is_some_and(|stored| stored != mined_height) {
+    let Some((stored_height, raw, stored_coinbase)) = stored else {
+        conn.execute(
+            "INSERT INTO pq_transparent_transactions(txid, mined_height, raw, is_coinbase)
+             VALUES (?1, ?2, X'', ?3)",
+            params![txid, mined_height, is_coinbase],
+        )?;
+        return Ok(());
+    };
+    // Accounts share transaction rows. Re-mining can change height, never
+    // coinbase status. Retain a full transaction if public discovery stored it.
+    if stored_coinbase != is_coinbase
+        || (!raw.is_empty() && coins::read_funding(&raw, txid)?.is_coinbase() != is_coinbase)
+    {
+        return Err(PqTransparentWalletError::InvalidIndexData.into());
+    }
+    if stored_height != mined_height {
         let read_at_tip: bool = conn.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM pq_transparent_receipts r {}
@@ -126,17 +142,11 @@ fn store_compact_transaction(
             return Err(PqTransparentWalletError::InvalidIndexData.into());
         }
         discovery::forget_other_reads(conn, id, txid, target)?;
+        conn.execute(
+            "UPDATE pq_transparent_transactions SET mined_height=?2 WHERE txid=?1",
+            params![txid, mined_height],
+        )?;
     }
-    // Keep any already-stored raw transaction bytes if present; PIR recovery
-    // stores `raw = X''` with authoritative `mined_height` and `is_coinbase`.
-    conn.execute(
-        "INSERT INTO pq_transparent_transactions(txid, mined_height, raw, is_coinbase)
-         VALUES (?1, ?2, X'', ?3)
-         ON CONFLICT(txid) DO UPDATE SET
-             mined_height = excluded.mined_height,
-             is_coinbase = excluded.is_coinbase",
-        params![txid, mined_height, is_coinbase],
-    )?;
     Ok(())
 }
 
@@ -152,6 +162,31 @@ fn require_private_recovery(
     } else {
         Err(SqliteClientError::TransparentRecoveryNotEnabled)
     }
+}
+
+fn provisioned_keys(
+    conn: &Connection,
+    id: i64,
+    end: u32,
+) -> Result<Vec<PqTransparentWatchedKey>, SqliteClientError> {
+    let mut query = conn.prepare_cached(
+        "SELECT key_index, commitment FROM pq_transparent_keys
+             WHERE account_id=?1 AND scope=0 AND key_index<?2 ORDER BY key_index",
+    )?;
+    let keys = query
+        .query_map(params![id, end], |row| {
+            Ok(PqTransparentWatchedKey {
+                key_index: row.get(0)?,
+                format: 0x00,
+                scheme: 0x01,
+                commitment: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if keys.len() != end as usize {
+        return Err(invalid("missing provisioned PQ transparent keys"));
+    }
+    Ok(keys)
 }
 
 impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
@@ -186,23 +221,7 @@ impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             return Ok(PqTransparentWatchState::TipBlockUnknown(tip_height));
         };
         let scan_start = coverage::scan_start(conn, &self.params, id)?;
-        let mut query = conn.prepare_cached(
-            "SELECT key_index, commitment FROM pq_transparent_keys
-             WHERE account_id=?1 AND scope=0 AND key_index<?2 ORDER BY key_index",
-        )?;
-        let keys = query
-            .query_map(params![id, watched.watch_end.index()], |row| {
-                Ok(PqTransparentWatchedKey {
-                    key_index: row.get(0)?,
-                    format: 0x00,
-                    scheme: 0x01,
-                    commitment: row.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if keys.len() != watched.watch_end.index() as usize {
-            return Err(invalid("missing provisioned PQ transparent keys"));
-        }
+        let keys = provisioned_keys(conn, id, watched.watch_end.index())?;
         Ok(PqTransparentWatchState::Watch(PqTransparentWatchSet {
             account,
             policy_generation: generation,
@@ -248,8 +267,13 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             if scan.start != watch_set.scan_start {
                 return Err(PqTransparentWalletError::ChainChanged.into());
             }
-            let watched_indices: BTreeSet<u32> =
-                watch_set.keys.iter().map(|key| key.key_index).collect();
+            let watched = watched_keys(conn, id, db.params.network_type())?;
+            if watched.refill().is_some() || provisioned_keys(conn, id, watched.watch_end.index())? != watch_set.keys {
+                return Err(PqTransparentWalletError::InvalidIndexData.into());
+            }
+            let key_count = watched.watch_end.index();
+            let mut outpoints = BTreeMap::new();
+            let mut consumed = BTreeSet::new();
             let start_u32 = u32::from(watch_set.scan_start);
             let tip_u32 = u32::try_from(watch_set.target.height)
                 .map_err(|_| invalid("invalid PQ transparent tip height"))?;
@@ -257,7 +281,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let mut receives_by_key: BTreeMap<u32, Vec<PqRecoveredReceive>> = BTreeMap::new();
             let mut tx_facts: BTreeMap<[u8; 32], (u32, bool)> = BTreeMap::new();
             for receive in receives {
-                if !watched_indices.contains(&receive.key_index)
+                if receive.key_index >= key_count
+                    || Zatoshis::from_u64(receive.value_zat).is_err()
+                    || outpoints.insert((receive.txid, receive.output_index), receive).is_some()
                     || receive.mined_height < start_u32
                     || receive.mined_height > tip_u32
                 {
@@ -277,7 +303,14 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
             let mut spends_by_key: BTreeMap<u32, Vec<PqRecoveredSpend>> = BTreeMap::new();
             for spend in spends {
-                if !watched_indices.contains(&spend.key_index)
+                let outpoint = (spend.spent_txid, spend.spent_output_index);
+                if spend.key_index >= key_count
+                    || !consumed.insert(outpoint)
+                    || spend.spent_txid == spend.spending_txid
+                    || outpoints.get(&outpoint).is_some_and(|receive|
+                        receive.key_index != spend.key_index || receive.mined_height > spend.mined_height)
+                    || (!outpoints.contains_key(&outpoint)
+                        && db.params.activation_height(NetworkUpgrade::Nu8) == Some(scan.start))
                     || spend.mined_height < start_u32
                     || spend.mined_height > tip_u32
                 {
@@ -295,7 +328,11 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     .push(*spend);
             }
 
-            let mut written = BTreeSet::new();
+            // Check heights before clearing spent_by or deleting any old receipt.
+            // Those links identify which keys already observed a spend at this tip.
+            for (txid, (height, coinbase)) in tx_facts {
+                store_compact_transaction(conn, id, &watch_set.target, &txid, height, coinbase)?;
+            }
 
             // Pass 1: reconcile stale receipts and insert all receives across every
             // watched key so Pass 2 sees all funding owners regardless of key order.
@@ -305,12 +342,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
 
-                let incoming_outpoints: BTreeSet<([u8; 32], u32)> = key_receives
-                    .iter()
-                    .map(|r| (r.txid, r.output_index))
-                    .collect();
-
-                // Drop receipts that were reorganized away since any previous read.
+                // Keep every incoming outpoint until the upsert checks its owner.
+                // Deleting it here could let a later key claim the same receipt.
                 let existing: Vec<([u8; 32], u32)> = conn
                     .prepare(
                         "SELECT txid, output_index FROM pq_transparent_receipts
@@ -321,7 +354,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 for (txid, output_index) in existing {
-                    if !incoming_outpoints.contains(&(txid, output_index)) {
+                    if !outpoints.contains_key(&(txid, output_index)) {
                         conn.execute(
                             "DELETE FROM pq_transparent_receipts WHERE txid=?1 AND output_index=?2",
                             params![txid, output_index],
@@ -330,25 +363,15 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 }
 
                 for receive in key_receives {
-                    if written.insert(receive.txid) {
-                        store_compact_transaction(
-                            conn,
-                            id,
-                            &watch_set.target,
-                            &receive.txid,
-                            receive.mined_height,
-                            receive.coinbase,
-                        )?;
-                    }
                     let updated = conn.execute(
                         "INSERT INTO pq_transparent_receipts(txid, output_index, account_id, scope, key_index, value_zat, spent_by)
                          VALUES (?1, ?2, ?3, 0, ?4, ?5, NULL)
                          ON CONFLICT(txid, output_index) DO UPDATE SET
-                             value_zat = excluded.value_zat,
                              spent_by = NULL
                          WHERE pq_transparent_receipts.account_id = excluded.account_id
                            AND pq_transparent_receipts.scope = excluded.scope
-                           AND pq_transparent_receipts.key_index = excluded.key_index",
+                           AND pq_transparent_receipts.key_index = excluded.key_index
+                           AND pq_transparent_receipts.value_zat = excluded.value_zat",
                         params![
                             receive.txid,
                             receive.output_index,
@@ -400,18 +423,6 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                             return Err(PqTransparentWalletError::InvalidIndexData.into());
                         }
                         Some((_, _, _, None)) => {
-                            // A payment with no change to the wallet funds no coin, so this is
-                            // the only record of its mined height.
-                            if written.insert(spend.spending_txid) {
-                                store_compact_transaction(
-                                    conn,
-                                    id,
-                                    &watch_set.target,
-                                    &spend.spending_txid,
-                                    spend.mined_height,
-                                    false,
-                                )?;
-                            }
                             conn.execute(
                                 "UPDATE pq_transparent_receipts SET spent_by=?3
                                  WHERE txid=?1 AND output_index=?2",
@@ -435,7 +446,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 });
                 conn.execute(
                     "UPDATE pq_transparent_keys
-                     SET scanned_hash=?3, scanned_height=?4, scanned_start=?5,
+                     SET scanned_hash=?3, scanned_height=?4, scanned_start=?5, scanned_privately=1,
                          issued=issued OR ?6, settled=settled OR ?7
                      WHERE account_id=?1 AND scope=0 AND key_index=?2",
                     params![
@@ -494,7 +505,9 @@ mod tests {
         }
     }
 
-    fn setup_private_wallet() -> (
+    fn setup_private_wallet_at(
+        birthday_height: u32,
+    ) -> (
         WalletDb<Connection, LocalNetwork, crate::util::testing::FixedClock, TestRng>,
         AccountUuid,
         SeedPqSigner<'static>,
@@ -517,7 +530,10 @@ mod tests {
         let seed_bytes = vec![0x77; 32];
         let seed: &'static SecretVec<u8> = Box::leak(Box::new(SecretVec::new(seed_bytes)));
         let birthday = AccountBirthday::from_parts(
-            ChainState::empty(BlockHeight::from_u32(NU8 - 1), BlockHash([0x99; 32])),
+            ChainState::empty(
+                BlockHeight::from_u32(birthday_height - 1),
+                BlockHash([0x99; 32]),
+            ),
             None,
         );
         let (account, _) = db
@@ -547,7 +563,7 @@ mod tests {
 
     #[test]
     fn private_recovery_handles_tip_unknown_reorg_unmatched_spend_stale_policy_and_spending() {
-        let (mut db, account, mut signer, _network) = setup_private_wallet();
+        let (mut db, account, mut signer, _network) = setup_private_wallet_at(NU8);
         let confirmations = super::one_confirmation();
 
         // Tip advanced without block hash row -> Provision first, then TipBlockUnknown.
@@ -576,8 +592,7 @@ mod tests {
         let tx_coinbase = [0x22; 32];
         let tx_reorged = [0x33; 32];
 
-        // Apply ordinary receive + immature coinbase + a receipt that will reorg away +
-        // an unmatched spend (funding receipt below scan_start — M1 must NOT error!).
+        // Include an immature coinbase and a receipt that will reorg away.
         let receives = vec![
             PqRecoveredReceive {
                 key_index: 0,
@@ -611,13 +626,18 @@ mod tests {
             spent_output_index: 0,
             mined_height: 119,
         };
-        let PqTransparentSync::Complete(balance) = db
-            .apply_pq_transparent_private_recovery(
+        // No PQ output can predate NU8 activation.
+        assert!(
+            db.apply_pq_transparent_private_recovery(
                 &watch_set,
                 &receives,
                 &[unmatched_spend],
                 confirmations,
             )
+            .is_err()
+        );
+        let PqTransparentSync::Complete(balance) = db
+            .apply_pq_transparent_private_recovery(&watch_set, &receives, &[], confirmations)
             .unwrap()
         else {
             panic!("expected Complete");
@@ -761,11 +781,182 @@ mod tests {
     }
 
     #[test]
+    fn private_apply_checks_watch_set_and_transaction_identity_before_replacing_links() {
+        let (mut db, account, mut signer, network) = setup_private_wallet_at(NU8);
+        let confirmations = super::one_confirmation();
+        let second_seed = SecretVec::new(vec![0x42; 32]);
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(BlockHeight::from_u32(NU8 - 1), BlockHash([0x99; 32])),
+            None,
+        );
+        let (second, _) = db
+            .create_account("Second", &second_seed, &birthday, None)
+            .unwrap();
+        seed_blocks(&mut db, NU8 - 1, 120);
+        let range = PqKeyIndex::ZERO..external_discovery_end([]);
+        db.provision_pq_transparent_keys(account, &mut signer, range.clone())
+            .unwrap();
+        let PqTransparentWatchState::Watch(watch) =
+            db.pq_transparent_private_watch_set(account).unwrap()
+        else {
+            panic!("watch set")
+        };
+        let funding = PqRecoveredReceive {
+            key_index: 0,
+            txid: [1; 32],
+            output_index: 0,
+            value_zat: 100,
+            mined_height: 105,
+            coinbase: false,
+        };
+        let coinbase = PqRecoveredReceive {
+            txid: [2; 32],
+            coinbase: true,
+            ..funding
+        };
+        let spend = PqRecoveredSpend {
+            key_index: 0,
+            spending_txid: [3; 32],
+            spent_txid: funding.txid,
+            spent_output_index: 0,
+            mined_height: 110,
+        };
+        let receipts = [funding, coinbase];
+        db.apply_pq_transparent_private_recovery(&watch, &receipts, &[spend], confirmations)
+            .unwrap();
+        for invalid in [
+            PqRecoveredSpend {
+                mined_height: 111,
+                ..spend
+            },
+            PqRecoveredSpend {
+                spending_txid: funding.txid,
+                ..spend
+            },
+            PqRecoveredSpend {
+                spending_txid: [4; 32],
+                mined_height: 104,
+                ..spend
+            },
+        ] {
+            assert!(
+                db.apply_pq_transparent_private_recovery(
+                    &watch,
+                    &receipts,
+                    &[invalid],
+                    confirmations
+                )
+                .is_err()
+            );
+        }
+        for invalid in [
+            vec![funding, funding],
+            vec![PqRecoveredReceive {
+                key_index: 1,
+                ..funding
+            }],
+            vec![PqRecoveredReceive {
+                value_zat: 101,
+                ..funding
+            }],
+            vec![PqRecoveredReceive {
+                value_zat: i64::MAX as u64,
+                txid: [5; 32],
+                ..funding
+            }],
+            vec![PqRecoveredReceive {
+                coinbase: false,
+                ..coinbase
+            }],
+        ] {
+            assert!(
+                db.apply_pq_transparent_private_recovery(&watch, &invalid, &[], confirmations)
+                    .is_err()
+            );
+        }
+        for keys in [
+            vec![],
+            vec![watch.keys[0]; 2],
+            vec![PqTransparentWatchedKey {
+                commitment: [0; 32],
+                ..watch.keys[0]
+            }],
+        ] {
+            let altered = PqTransparentWatchSet {
+                keys,
+                ..watch.clone()
+            };
+            assert!(
+                db.apply_pq_transparent_private_recovery(&altered, &[], &[], confirmations)
+                    .is_err()
+            );
+        }
+
+        let mut second_signer = SeedPqSigner::new(&second_seed, &network, NU8.into()).unwrap();
+        db.provision_pq_transparent_keys(second, &mut second_signer, range)
+            .unwrap();
+        let PqTransparentWatchState::Watch(other) =
+            db.pq_transparent_private_watch_set(second).unwrap()
+        else {
+            panic!("second watch set")
+        };
+        let second_coin = PqRecoveredReceive {
+            txid: [8; 32],
+            ..funding
+        };
+        let conflicting = PqRecoveredSpend {
+            spending_txid: coinbase.txid,
+            spent_txid: second_coin.txid,
+            mined_height: coinbase.mined_height,
+            ..spend
+        };
+        assert!(
+            db.apply_pq_transparent_private_recovery(
+                &other,
+                &[second_coin],
+                &[conflicting],
+                confirmations
+            )
+            .is_err()
+        );
+        let state: (bool, u32, u32) = db
+            .conn
+            .query_row(
+                "SELECT (SELECT is_coinbase FROM pq_transparent_transactions WHERE txid=?1),
+                    (SELECT mined_height FROM pq_transparent_transactions WHERE txid=?2),
+                    (SELECT COUNT(*) FROM pq_transparent_receipts)",
+                params![coinbase.txid, spend.spending_txid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (true, 110, 2));
+
+        #[cfg(feature = "transparent-inputs")]
+        {
+            db.apply_transparent_policy(Public).unwrap();
+            db.set_transparent_ledger_mode(Public);
+            let forgotten = db.forget_transparent_ledger().unwrap();
+            assert_eq!(forgotten.outputs, 2);
+            assert_eq!(forgotten.spends, 1);
+            assert!(!forgotten.removed_nothing());
+            assert!(db.forget_transparent_ledger().unwrap().removed_nothing());
+            let remaining: u32 = db.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM pq_transparent_transactions)
+                  + (SELECT COUNT(*) FROM pq_transparent_receipts)
+                  + (SELECT COUNT(*) FROM pq_transparent_keys WHERE scanned_height IS NOT NULL OR scanned_privately=1)",
+            [], |r| r.get(0),
+        ).unwrap();
+            assert_eq!(remaining, 0);
+            assert!(db.has_pq_transparent_keys(account).unwrap());
+        }
+    }
+
+    #[test]
     fn contradictory_cross_key_spend_and_missing_target_hash_are_rejected_atomically() {
-        let (mut db, account, mut signer, _network) = setup_private_wallet();
+        let (mut db, account, mut signer, _network) = setup_private_wallet_at(NU8 + 1);
         let confirmations = super::one_confirmation();
 
-        // Seed blocks through 210 so a receipt at NU8 (100) is settled and opens key 1.
+        // A birthday after activation permits a spend of an earlier PQ output.
         seed_blocks(&mut db, NU8 - 1, 210);
         let PqTransparentWatchState::Provision(r0) =
             db.pq_transparent_private_watch_set(account).unwrap()
@@ -784,7 +975,7 @@ mod tests {
             txid: [0x50; 32],
             output_index: 0,
             value_zat: 10_000,
-            mined_height: NU8,
+            mined_height: NU8 + 1,
             coinbase: false,
         };
         assert!(matches!(

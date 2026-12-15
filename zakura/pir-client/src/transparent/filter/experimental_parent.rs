@@ -1,22 +1,24 @@
 //! Experimental parent filter client operations.
 pub use zakura_pir_protocol::transparent::filter::experimental_parent::*;
-use zakura_pir_protocol::transparent::filter::{FilterError, ScriptBytes, ValidatedFilter};
+use zakura_pir_protocol::transparent::filter::{FilterError, LookupKey, ValidatedFilter};
 /// Operations specific to the client role.
 pub trait ParentClientExt {
-    fn matches(&self, filter: &ValidatedFilter, scripts: &[Vec<u8>]) -> Result<bool, FilterError>;
+    fn matches(&self, filter: &ValidatedFilter, scripts: &[LookupKey])
+    -> Result<bool, FilterError>;
 }
 impl ParentClientExt for Parent {
-    fn matches(&self, filter: &ValidatedFilter, scripts: &[Vec<u8>]) -> Result<bool, FilterError> {
-        let owned: Vec<_> = scripts.iter().cloned().map(ScriptBytes::new).collect();
-        Ok(
-            crate::transparent::filter::matching::map_wallet_scripts_keyed(
-                filter,
-                self.keys()?,
-                &owned,
-            )
-            .iter()
-            .any(|(v, _)| filter.values().binary_search(v).is_ok()),
+    fn matches(
+        &self,
+        filter: &ValidatedFilter,
+        scripts: &[LookupKey],
+    ) -> Result<bool, FilterError> {
+        Ok(crate::transparent::filter::matching::map_wallet_keys_keyed(
+            filter,
+            self.keys()?,
+            scripts,
         )
+        .iter()
+        .any(|(v, _)| filter.values().binary_search(v).is_ok()))
     }
 }
 #[cfg(test)]
@@ -38,7 +40,10 @@ mod tests {
     }
     #[test]
     fn precision_matches_and_strictly_rejects_corruption() {
-        let scripts: BTreeSet<_> = (0u32..500).map(|i| i.to_le_bytes().to_vec()).collect();
+        let scripts: BTreeSet<_> = (0u32..500)
+            .map(|i| LookupKey::legacy(i.to_le_bytes()))
+            .filter(LookupKey::is_filter_element)
+            .collect();
         for m in [100, 1000, 10000] {
             let mut p = parent(m);
             let bytes = p.build(&scripts).unwrap();
@@ -69,6 +74,17 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn parent_matches_a_pq_key_only_in_its_namespace() {
+        let key = LookupKey::pq(0, 1, [3; 32]);
+        let legacy = LookupKey::legacy(key.to_table_key().unwrap().into_owned());
+        let mut p = parent(1000);
+        let bytes = p.build(&BTreeSet::from([key.clone()])).unwrap();
+        let filter = p.validate(&bytes).unwrap();
+        assert!(p.matches(&filter, &[key]).unwrap());
+        assert!(!p.matches(&filter, &[legacy]).unwrap());
+    }
+
     #[test]
     fn canonical_empty_and_identity_separation() {
         let mut p = parent(1000);

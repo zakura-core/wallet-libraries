@@ -38,7 +38,7 @@ use zakura_pir_protocol::transparent::shard::choice::bucket_salts;
 
 use crate::transparent::events::TransparentEvent;
 use crate::transparent::filter::{
-    BlockHash, FilterBytes, FilterError, LookupKey, ShardKey, build_range_filter_keys_for,
+    BlockHash, FilterBytes, FilterError, LookupKey, ShardKey, gcs::GcsFilterWriter,
 };
 use crate::transparent::layout::{
     Geometry, INLINE_EVENTS, MAX_PAGE_CHILDREN, PackedDemand, segments_for,
@@ -51,9 +51,14 @@ use crate::transparent::records::{
 use crate::transparent::seal::{
     Closed, DecoupledPolicy, DisplacementSealer, SealError, SealedDirectory,
 };
-use crate::transparent::tag::{resolve_page_tag_salt, resolve_tag_salt, table_key_tag};
+use crate::transparent::tag::{resolve_page_tag_salt, resolve_tag_salt};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
+// Every key here passed block validation and the directory width check.
+fn table_key_tag(salt: &[u8; 32], script: &[u8]) -> [u8; crate::transparent::SCRIPT_TAG_BYTES] {
+    crate::transparent::tag::table_key_tag(salt, script).expect("validated directory key")
+}
+
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 /// Independently salted candidate rows per script.
@@ -379,28 +384,7 @@ impl DirectoryBuilder {
                 )));
             }
         }
-        if let Some((_, event)) = events
-            .iter()
-            .find(|(_, event)| u64::from(event.height()) != *height)
-        {
-            return Err(BuildError::Invalid(format!(
-                "an event at height {} is in block {height}",
-                event.height()
-            )));
-        }
-        if events.iter().any(|(key, _)| !key.is_filter_element()) {
-            return Err(BuildError::Invalid(
-                "block contains a non-filter lookup key".into(),
-            ));
-        }
-        if events
-            .iter()
-            .any(|(key, event)| key.is_pq() != event.is_pq())
-        {
-            return Err(BuildError::Invalid(
-                "event kind disagrees with lookup key kind".into(),
-            ));
-        }
+        crate::transparent::seal::validate_events(*height, events)?;
         self.start_height.get_or_insert(*height);
         self.last_height = Some(*height);
         self.pending.push_back(block);
@@ -416,10 +400,10 @@ impl DirectoryBuilder {
             let txid = event.txid().0;
             self.txids
                 .insert(u64::from_le_bytes(txid[..8].try_into().expect("8 bytes")));
-            let table_key = key
-                .to_table_key()
-                .expect("push_block validated filter element")
-                .into_owned();
+            let table_key = match key {
+                LookupKey::Legacy(script) => script.0,
+                LookupKey::Pq(key) => key.to_table_key().to_vec(),
+            };
             by_script.entry(table_key).or_default().push(event);
         }
         for (script, mut events) in by_script {
@@ -428,13 +412,21 @@ impl DirectoryBuilder {
                 continue;
             }
             events.sort_by_key(TransparentEvent::sort_key);
-            let state = self.scripts.entry(script.clone()).or_default();
+            let state = match self.scripts.get_mut(&script) {
+                Some(state) => state,
+                None => self.scripts.entry(script.clone()).or_default(),
+            };
             for event in events {
                 state.events += 1;
                 state.inline.push(event);
                 if state.inline.len() > INLINE_EVENTS as usize {
                     let pushed = state.inline.remove(0);
-                    runs.entry(script.clone()).or_default().push(pushed);
+                    match runs.get_mut(&script) {
+                        Some(run) => run.push(pushed),
+                        None => {
+                            runs.insert(script.clone(), vec![pushed]);
+                        }
+                    }
                 }
             }
         }
@@ -581,17 +573,6 @@ impl DirectoryBuilder {
         // tables cannot index. Excluding them would tell a wallet holding one
         // that its script had no activity, which is worse than telling it the
         // script is outside coverage.
-        let filter_elements: Vec<LookupKey> = self
-            .scripts
-            .keys()
-            .chain(self.excluded.iter())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(|table_key| {
-                LookupKey::from_table_key(table_key)
-                    .expect("absorbed keys are canonical table keys")
-            })
-            .collect();
         let key = ShardKey::derive(
             &self.profile,
             self.genesis,
@@ -603,7 +584,30 @@ impl DirectoryBuilder {
         let range = crate::transparent::filter::range_profile(&self.profile).ok_or_else(|| {
             BuildError::Invalid(format!("unknown range profile {:?}", self.profile))
         })?;
-        let filter = build_range_filter_keys_for(range, key, &filter_elements)?;
+        // The two sets are sorted and disjoint by script length.
+        let mut indexed = self.scripts.keys().peekable();
+        let mut excluded = self.excluded.iter().peekable();
+        let elements = std::iter::from_fn(|| {
+            match (indexed.peek(), excluded.peek()) {
+                (Some(a), Some(b)) if a < b => indexed.next(),
+                (_, Some(_)) => excluded.next(),
+                _ => indexed.next(),
+            }
+            .map(Vec::as_slice)
+        });
+        let keys = key.filter_keys();
+        let mut bytes = Vec::new();
+        GcsFilterWriter::write_sorted_unique(
+            &mut bytes,
+            keys.k0,
+            keys.k1,
+            range.m,
+            range.p,
+            self.scripts.len() + self.excluded.len(),
+            elements,
+        )
+        .map_err(|e| FilterError::Encoding(e.to_string()))?;
+        let filter = FilterBytes(bytes);
 
         let indexed: Vec<&[u8]> = self.scripts.keys().map(Vec::as_slice).collect();
         let (tag_salt_counter, salt) =
@@ -814,6 +818,11 @@ impl ShardStream {
         geometry
             .validate_publishable()
             .map_err(BuildError::Invalid)?;
+        if crate::transparent::filter::range_profile(profile).is_none() {
+            return Err(BuildError::Invalid(format!(
+                "unknown range profile {profile:?}"
+            )));
+        }
         Ok(Self {
             geometry,
             policy,
@@ -1249,6 +1258,26 @@ mod tests {
             coinbase: false,
             pq: false,
         })
+    }
+
+    #[test]
+    fn invalid_block_can_be_corrected_at_the_same_height() {
+        let stream = |profile: &str| ShardStream::new(&DECOUPLED_2K_8K, 100, 0, genesis(), profile);
+        assert!(stream("unregistered").is_err());
+        let mut stream = stream(RANGE_PROFILE).unwrap();
+        let terminal = |height| Some(hash_at(1, height));
+        for invalid in [
+            (LookupKey::legacy(vec![0x6a]), event(100, 1)),
+            (LookupKey::pq(0, 1, [0; 32]), event(100, 1)),
+            (script(1), event(101, 1)),
+        ] {
+            assert!(stream.push_block((100, vec![invalid]), &terminal).is_err());
+            assert_eq!(stream.open_start(), None);
+        }
+        stream
+            .push_block((100, vec![(script(1), event(100, 1))]), &terminal)
+            .unwrap();
+        assert_eq!(stream.open_start(), Some(100));
     }
 
     fn spend(height: u32, nonce: u32) -> TransparentEvent {

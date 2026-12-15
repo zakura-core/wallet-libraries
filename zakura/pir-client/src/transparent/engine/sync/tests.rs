@@ -533,7 +533,7 @@ fn a_sync_rechecks_clipped_coverage_against_the_current_publication() {
             .unwrap();
         store
             .add_scripts(&[ScriptEntry {
-                script: vec![1],
+                script: vec![1].try_into().expect("indexable legacy script"),
                 origin: ScriptOrigin::Derived,
                 required_from: 100,
             }])
@@ -670,6 +670,7 @@ fn unfinished_work_keeps_its_events_only_over_an_accepted_target() {
     };
     let item = PendingPages {
         dummy_queries: None,
+        kind_mismatch: false,
         id: Some(1),
         shard_id: 2,
         revision_digest: "11".repeat(32),
@@ -1312,7 +1313,7 @@ fn an_empty_sync_commits_its_accepted_target_but_early_stops_keep_retained_progr
         assert_eq!(store.anchor().unwrap(), Some(target.clone()));
         let mut with_new_script = store.snapshot();
         let mut requested = StaticScripts(vec![ScriptEntry {
-            script: vec![9],
+            script: vec![9].try_into().expect("indexable legacy script"),
             origin: crate::transparent::engine::store::ScriptOrigin::Imported,
             required_from: 100,
         }]);
@@ -1375,7 +1376,7 @@ fn a_sealed_flag_alone_cannot_promote_provisional_history() {
     let mut store = MemoryStore::new();
     store
         .add_scripts(&[ScriptEntry {
-            script: vec![9],
+            script: vec![9].try_into().expect("indexable legacy script"),
             origin: ScriptOrigin::Imported,
             required_from: 100,
         }])
