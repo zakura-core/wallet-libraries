@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use ironwood_hybrid_delivery::{
     CIPHERTEXT_LEN, ENTRY_LEN, HybridAccount, HybridDelivery, HybridReceiver, Incoming, KemKeyPair,
     LegacyReceiver, Outgoing, Receiver, recover_bundle, recover_output,
@@ -14,13 +15,14 @@ use orchard::{
         BuildError, Builder, BundleMetadata, BundleType, UnauthorizedBundle,
         delivery::{
             DeliveryContext, DeliveryOutput, DeliveryScheme, DeliverySchemeError, FixedEntries,
-            NonPaymentEntry,
+            NonPaymentEntry, OutputRole,
         },
     },
-    bundle::{Authorized, BundleVersion, delivery::DeliveryBytes},
+    bundle::{Authorized, BundleVersion, Flags, delivery::DeliveryBytes},
     keys::{DiversifierIndex, FullViewingKey, OutgoingViewingKey, Scope, SpendingKey},
     note::{ExtractedNoteCommitment, TransmittedNoteCiphertext},
     primitives::redpallas::Signature,
+    tree::{MerkleHashOrchard, MerklePath},
     value::NoteValue,
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -351,10 +353,6 @@ fn an_ecdh_only_note_to_a_hybrid_receiver_is_refused() {
     assert_eq!(value_of(at(0)), Some(500));
 }
 
-/// What [`Recording`] saw for one action: the note key, the replacement outgoing key and
-/// the entry.
-type Delivered = (Option<[u8; 32]>, Option<[u8; 32]>, Vec<u8>);
-
 #[test]
 fn a_hybrid_note_to_an_undeclared_address_of_the_account_is_still_hybrid() {
     // Index 1 is not one of Alice's hybrid receivers, but a sender can pair that address
@@ -375,11 +373,25 @@ fn a_hybrid_note_to_an_undeclared_address_of_the_account_is_still_hybrid() {
         if n.address == undeclared && n.note.value().inner() == 600));
 }
 
-/// A scheme that delegates to [`HybridDelivery`] and records the keys it returns.
+/// What [`Recording`] saw for one action.
+#[derive(Debug)]
+struct Delivered {
+    /// Whether the output was one the caller asked for.
+    requested: bool,
+    /// Whether the builder publishes random bytes in place of its note ciphertext.
+    randomized: bool,
+    note_key: Option<[u8; 32]>,
+    /// The replacement outgoing key.
+    ock: Option<[u8; 32]>,
+    entry: Vec<u8>,
+}
+
+/// A scheme that delegates to [`HybridDelivery`] and records what it sees and returns.
+/// It borrows the returned keys, since the replacement type clears itself on drop.
 #[derive(Debug)]
 struct Recording {
     inner: HybridDelivery,
-    keys: Arc<Mutex<Vec<Delivered>>>,
+    seen: Arc<Mutex<Vec<Delivered>>>,
 }
 
 impl DeliveryScheme for Recording {
@@ -389,11 +401,13 @@ impl DeliveryScheme for Recording {
         rng: &mut dyn Rng,
     ) -> Result<DeliveryOutput, DeliverySchemeError> {
         let output = self.inner.deliver(ctx, rng)?;
-        self.keys.lock().unwrap().push((
-            output.note_key.as_ref().map(|k| k.0),
-            output.outgoing.as_ref().map(|o| o.ock.0),
-            output.entry.as_bytes().to_vec(),
-        ));
+        self.seen.lock().unwrap().push(Delivered {
+            requested: matches!(ctx.role, OutputRole::Requested { .. }),
+            randomized: ctx.ciphertext_randomized,
+            note_key: output.note_key.as_ref().map(|k| k.0),
+            ock: output.outgoing.as_ref().map(|o| o.ock.0),
+            entry: output.entry.as_bytes().to_vec(),
+        });
         Ok(output)
     }
 }
@@ -415,24 +429,23 @@ fn two_payments_to_the_same_hybrid_receiver_use_different_keys_and_entries() {
             )
             .unwrap();
     }
-    let keys = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
     builder
         .enable_delivery(Box::new(Recording {
             inner: scheme,
-            keys: keys.clone(),
+            seen: seen.clone(),
         }))
         .unwrap();
     let (bundle, _) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
 
-    let keys = keys.lock().unwrap();
-    assert_eq!(keys.len(), 2);
-    let (note_a, ock_a, entry_a) = &keys[0];
-    let (note_b, ock_b, entry_b) = &keys[1];
-    let (note_a, note_b) = (note_a.unwrap(), note_b.unwrap());
-    let (ock_a, ock_b) = (ock_a.unwrap(), ock_b.unwrap());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let (a, b) = (&seen[0], &seen[1]);
+    let (note_a, note_b) = (a.note_key.unwrap(), b.note_key.unwrap());
+    let (ock_a, ock_b) = (a.ock.unwrap(), b.ock.unwrap());
     assert_ne!(note_a, note_b);
     assert_ne!(ock_a, ock_b);
-    assert_ne!(entry_a, entry_b);
+    assert_ne!(a.entry, b.entry);
     for key in [note_a, note_b] {
         assert_ne!(key, ock_a);
         assert_ne!(key, ock_b);
@@ -479,6 +492,125 @@ fn hybrid_change_to_the_senders_own_receiver_is_found_by_the_sender() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0, meta.output_action_index(1).unwrap());
     assert!(matches!(&found[0].1, Incoming::Hybrid(n) if n.note.value().inner() == 90));
+}
+
+#[test]
+fn a_spend_without_an_output_gets_a_throwaway_entry_for_its_randomized_output() {
+    // With cross-address actions disabled, the builder pairs each external-scope spend
+    // with a zero-valued output whose note ciphertext is random bytes. Only that output
+    // is ever randomized, and it is not a payment the caller asked for, so it gets a
+    // throwaway entry like padding and the build succeeds.
+    let carol = legacy_account(3);
+    let (funding, meta) = build(
+        vec![(
+            Receiver::Legacy(LegacyReceiver::new(address(&carol, 0))),
+            1_000,
+        )],
+        None,
+        rand::rng(),
+    );
+    let position = meta.output_action_index(0).unwrap();
+    let Incoming::Legacy(found) = carol.scan_action(&funding.actions()[position], None) else {
+        panic!("Carol's note")
+    };
+
+    let leaves: Vec<_> = funding
+        .actions()
+        .iter()
+        .map(|a| MerkleHashOrchard::from_cmx(a.cmx()))
+        .collect();
+    let mut tree = CommitmentTree::<MerkleHashOrchard, 32>::empty();
+    for leaf in &leaves[..=position] {
+        tree.append(*leaf).unwrap();
+    }
+    let mut witness = IncrementalWitness::from_tree(tree).unwrap();
+    for leaf in &leaves[position + 1..] {
+        witness.append(*leaf).unwrap();
+    }
+    let mut builder = Builder::new(
+        BundleType::Transactional {
+            bundle_required: false,
+            pad_to_minimum: None,
+        },
+        BundleVersion::ironwood_v3(),
+        Flags::CROSS_ADDRESS_DISABLED,
+        Anchor::from(witness.root()),
+    )
+    .unwrap();
+    builder
+        .add_spend(
+            carol.fvk().clone(),
+            found.note,
+            MerklePath::from(witness.path().unwrap()),
+        )
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    builder
+        .enable_delivery(Box::new(Recording {
+            inner: HybridDelivery::new(),
+            seen: seen.clone(),
+        }))
+        .unwrap();
+    let (bundle, _) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
+
+    assert!(entries(&bundle).iter().all(|e| e.len() == ENTRY_LEN));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), bundle.actions().len());
+    let randomized: Vec<_> = seen.iter().filter(|d| d.randomized).collect();
+    assert_eq!(randomized.len(), 1);
+    assert!(!randomized[0].requested);
+    assert!(randomized[0].note_key.is_none() && randomized[0].ock.is_none());
+}
+
+#[test]
+fn a_hybrid_output_without_an_outgoing_viewing_key_reaches_only_the_recipient() {
+    let alice = hybrid_account(1);
+    let mut builder = bundle_builder(None);
+    let mut scheme = HybridDelivery::new();
+    scheme
+        .add_bundle_output(
+            &mut builder,
+            None,
+            Receiver::Hybrid(alice.hybrid_receiver(0u32).unwrap()),
+            NoteValue::from_raw(70),
+            memo(0),
+        )
+        .unwrap();
+    scheme.enable_on_bundle(&mut builder).unwrap();
+    let (bundle, meta) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
+    let index = meta.output_action_index(0).unwrap();
+
+    let found = alice.scan_bundle(&bundle);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, index);
+    assert!(matches!(&found[0].1, Incoming::Hybrid(n) if n.note.value().inner() == 70));
+    assert!(matches!(
+        recover_output(
+            &sender_ovk(),
+            &bundle.actions()[index],
+            Some(&entries(&bundle)[index])
+        ),
+        Outgoing::Nothing
+    ));
+    assert!(recover_bundle(&sender_ovk(), &bundle).is_empty());
+}
+
+#[test]
+fn an_ecdh_only_note_to_a_hybrid_receiver_is_refused_without_delivery_data() {
+    // An ordinary (4, 0) bundle, with no delivery data at all.
+    let alice = hybrid_account(1);
+    let mut builder = bundle_builder(None);
+    builder
+        .add_output(None, address(&alice, 0), NoteValue::from_raw(500), memo(0))
+        .unwrap();
+    let (bundle, meta) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
+    assert!(bundle.delivery().is_none());
+
+    let found = alice.scan_bundle(&bundle);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, meta.output_action_index(0).unwrap());
+    assert!(matches!(&found[0].1, Incoming::RefusedEcdhOnly(n)
+        if n.address == address(&alice, 0) && n.note.value().inner() == 500));
 }
 
 #[test]
