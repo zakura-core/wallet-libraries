@@ -170,6 +170,11 @@ impl LightdInfo {
         if upgrade != 0 && upgrade < target {
             return Err(BranchError::InvalidMetadata);
         }
+        // A later pending upgrade contradicts a local transition in the next block.
+        // Zero can mean the server omitted the field.
+        if current != next && upgrade > target {
+            return Err(BranchError::Conflict);
+        }
         Ok(PaymentBranch {
             branch: selected,
             // At a compiled activation the target already uses the new branch.
@@ -203,6 +208,21 @@ mod tests {
             consensus_branch_id: format!("{:08x}", u32::from(id)),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn payment_branch_refuses_a_later_server_activation() {
+        let mut server = info(9, BranchId::Nu7);
+        // Older servers may omit the pending upgrade height.
+        assert_eq!(
+            server.payment_branch(&Schedule, 9.into()),
+            Ok(BranchId::Nu8.into())
+        );
+        server.upgrade_height = 20;
+        assert_eq!(
+            server.payment_branch(&Schedule, 9.into()),
+            Err(BranchError::Conflict)
+        );
     }
 
     #[test]

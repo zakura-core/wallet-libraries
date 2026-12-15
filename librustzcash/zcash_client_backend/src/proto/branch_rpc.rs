@@ -266,7 +266,7 @@ mod tests {
 
     #[tokio::test]
     async fn branch_discovery_checks_network_before_a_compiled_activation() {
-        let metadata = |chain: &str| {
+        let metadata = |chain: &str, upgrade_height| {
             (
                 "GetLightdInfo",
                 LightdInfo {
@@ -276,14 +276,22 @@ mod tests {
                         "{:08x}",
                         u32::from(BranchId::for_height(&Schedule, 9.into()))
                     ),
-                    upgrade_height: 10,
+                    upgrade_height,
                     ..Default::default()
                 }
                 .encode_to_vec(),
             )
         };
         let mut client = CompactTxStreamerClient::new(Script(
-            [block(9), metadata("main"), block(9), metadata("regtest")].into(),
+            [
+                block(9),
+                metadata("main", 10),
+                block(9),
+                metadata("regtest", 10),
+                block(9),
+                metadata("regtest", 20),
+            ]
+            .into(),
         ));
         assert!(matches!(
             client.fetch_payment_branch(&Schedule).await,
@@ -292,6 +300,14 @@ mod tests {
         let payment = client.fetch_payment_branch(&Schedule).await.unwrap();
         assert_eq!(payment.branch(), BranchId::Nu8.into());
         assert_eq!(payment.target_height(), 10.into());
+
+        // The broadcast route now reports a later activation than the signer saw.
+        let mut raw = [7, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+        raw[8..].copy_from_slice(&payment.branch().raw().to_le_bytes());
+        assert!(matches!(
+            client.check_transaction_branch(&Schedule, &raw).await,
+            Err(BranchFetchError::Branch(BranchError::Conflict))
+        ));
     }
 
     #[tokio::test]

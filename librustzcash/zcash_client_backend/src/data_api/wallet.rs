@@ -1325,6 +1325,10 @@ where
 /// `ordinary_expiry_height` applies only to ordinary steps. An announced branch
 /// end bounds default, explicit and zero expiry. Canonical ZIP 318 steps always
 /// use their shared expiry, or fail before signing if it crosses that boundary.
+///
+/// For ordinary payments, call [`crate::proto::PaymentBranch::checked_expiry`]
+/// with the fresh target height before signing to enforce the three-block relay
+/// window. Passing `None` here caps the default expiry without enforcing that window.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn create_proposed_transactions_on_branch<DbT, ParamsT, InputsErrT, FeeRuleT, ChangeErrT, N>(
     wallet_db: &mut DbT,
