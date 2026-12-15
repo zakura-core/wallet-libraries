@@ -52,6 +52,12 @@ impl From<(Note, Address, [u8; 512])> for ReceivedNote {
 #[derive(Clone, Debug)]
 pub enum Incoming {
     /// A hybrid note for this account. Accepted.
+    ///
+    /// This is reported whatever address the note was sent to, including an external
+    /// address the account did not declare as a hybrid receiver: a sender who learned
+    /// the account's encapsulation key can use it with any of the account's addresses,
+    /// and the note is still protected by the KEM. [`ReceivedNote::address`] tells which
+    /// address it was.
     Hybrid(ReceivedNote),
     /// An ECDH-only note to one of this account's addresses that is not a hybrid
     /// receiver. Accepted as a legacy note.
@@ -146,6 +152,11 @@ impl HybridAccount {
     /// Both the hybrid and the ECDH-only decryption are always attempted. An entry that
     /// is not 1,088 bytes long is not this scheme's, and only the ECDH-only decryption
     /// can succeed for it.
+    ///
+    /// A note that decrypts as hybrid is [`Incoming::Hybrid`] even when its address is
+    /// not one of the account's hybrid receivers. An ECDH-only note is
+    /// [`Incoming::RefusedEcdhOnly`] at a hybrid receiver and [`Incoming::Legacy`]
+    /// elsewhere.
     pub fn scan_action<T>(&self, action: &Action<T>, entry: Option<&[u8]>) -> Incoming {
         let hybrid = self.try_hybrid(action, entry);
         let ecdh_only = try_note_decryption(

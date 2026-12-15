@@ -329,6 +329,26 @@ fn an_ecdh_only_note_to_a_hybrid_receiver_is_refused() {
 /// the entry.
 type Delivered = (Option<[u8; 32]>, Option<[u8; 32]>, Vec<u8>);
 
+#[test]
+fn a_hybrid_note_to_an_undeclared_address_of_the_account_is_still_hybrid() {
+    // Index 1 is not one of Alice's hybrid receivers, but a sender can pair that address
+    // with her account's encapsulation key.
+    let alice = hybrid_account(1);
+    let declared = alice.hybrid_receiver(0u32).unwrap();
+    let undeclared = address(&alice, 1);
+    assert!(!alice.is_hybrid_address(&undeclared));
+    let mut bytes = undeclared.to_raw_address_bytes().to_vec();
+    bytes.extend_from_slice(declared.encapsulation_key().as_bytes());
+    let receiver = HybridReceiver::from_bytes(&bytes).unwrap();
+
+    let (bundle, meta) = build(vec![(Receiver::Hybrid(receiver), 600)], None, rand::rng());
+    let found = alice.scan_bundle(&bundle);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, meta.output_action_index(0).unwrap());
+    assert!(matches!(&found[0].1, Incoming::Hybrid(n)
+        if n.address == undeclared && n.note.value().inner() == 600));
+}
+
 /// A scheme that delegates to [`HybridDelivery`] and records the keys it returns.
 #[derive(Debug)]
 struct Recording {
