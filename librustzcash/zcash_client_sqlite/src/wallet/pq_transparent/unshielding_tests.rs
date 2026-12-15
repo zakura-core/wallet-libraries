@@ -593,3 +593,172 @@ fn oversized_ironwood_payment_leaves_excess_notes_available() {
     assert_eq!(quote.change_value.into_u64(), 1);
     assert_eq!(spendable(&st).into_u64(), value);
 }
+
+/// An address index served from fixed answers, as a caller with its own transport would
+/// serve [`PqIndex`]. Each `latest_block` call returns the next tip in `tips`.
+#[derive(Clone)]
+struct FakeIndex {
+    chain: &'static str,
+    tips: std::sync::Arc<std::sync::Mutex<Vec<BlockId>>>,
+}
+
+impl FakeIndex {
+    fn new(chain: &'static str, tips: Vec<BlockId>) -> Self {
+        Self {
+            chain,
+            tips: std::sync::Arc::new(std::sync::Mutex::new(tips)),
+        }
+    }
+}
+
+/// A streamed answer the broadcast check never reads for a payment without legacy inputs.
+struct NoAnswer;
+
+impl<T> zcash_client_backend::pq_transparent::history::PqIndexStream<T> for NoAnswer {
+    async fn message(&mut self) -> Result<Option<T>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not read"))
+    }
+}
+
+impl zcash_client_backend::pq_transparent::history::PqIndex for FakeIndex {
+    async fn lightd_info(
+        &mut self,
+    ) -> Result<zcash_client_backend::proto::service::LightdInfo, tonic::Status> {
+        Ok(zcash_client_backend::proto::service::LightdInfo {
+            chain_name: self.chain.into(),
+            pq_transparent_support: true,
+            ..Default::default()
+        })
+    }
+    async fn block(
+        &mut self,
+        _: u64,
+    ) -> Result<zcash_client_backend::proto::compact_formats::CompactBlock, tonic::Status> {
+        Err(tonic::Status::unimplemented("block"))
+    }
+    async fn block_range(
+        &mut self,
+        _: u64,
+        _: u64,
+    ) -> Result<
+        impl zcash_client_backend::pq_transparent::history::PqIndexStream<
+            zcash_client_backend::proto::compact_formats::CompactBlock,
+        >,
+        tonic::Status,
+    > {
+        Err::<NoAnswer, _>(tonic::Status::unimplemented("block_range"))
+    }
+    async fn taddress_transactions(
+        &mut self,
+        _: zcash_client_backend::proto::service::TransparentAddressBlockFilter,
+    ) -> Result<
+        impl zcash_client_backend::pq_transparent::history::PqIndexStream<
+            zcash_client_backend::proto::service::RawTransaction,
+        >,
+        tonic::Status,
+    > {
+        Err::<NoAnswer, _>(tonic::Status::unimplemented("taddress_transactions"))
+    }
+    async fn latest_block(&mut self) -> Result<BlockId, tonic::Status> {
+        let mut tips = self.tips.lock().unwrap();
+        if tips.is_empty() {
+            return Err(tonic::Status::unavailable("no tip"));
+        }
+        Ok(tips.remove(0))
+    }
+    async fn address_utxos(
+        &mut self,
+        _: zcash_client_backend::proto::service::GetAddressUtxosArg,
+    ) -> Result<
+        impl zcash_client_backend::pq_transparent::history::PqIndexStream<
+            zcash_client_backend::proto::service::GetAddressUtxosReply,
+        >,
+        tonic::Status,
+    > {
+        Err::<NoAnswer, _>(tonic::Status::unimplemented("address_utxos"))
+    }
+    async fn transaction(
+        &mut self,
+        _: zcash_client_backend::proto::service::TxFilter,
+    ) -> Result<zcash_client_backend::proto::service::RawTransaction, tonic::Status> {
+        Err(tonic::Status::unimplemented("transaction"))
+    }
+}
+
+#[test]
+fn broadcast_over_any_index_returns_the_stored_bytes_and_keeps_its_checks() {
+    let (mut st, keys, tip) = funded();
+    let to = recipient(&st, &keys);
+    let (id, quote) = propose(&mut st, &tip, &to).unwrap();
+    let network = *st.network();
+    let target = tip_target(&tip);
+    let mut signed = Pczt::parse(&quote.pczt.serialize(), &network, target).unwrap();
+    signed.finalize_io().unwrap();
+    signed
+        .prove(&ProvingKey::build(OrchardCircuitVersion::PostNu6_3).unwrap())
+        .unwrap();
+    let sk = OrchardPoolTester::usk_to_sk(st.test_account().unwrap().usk());
+    signed
+        .sign_ironwood(&SpendAuthorizingKey::from(sk))
+        .unwrap();
+    let db = st.wallet_mut().db_mut();
+    db.store_signed_pq_transparent_payment(id, &signed.serialize(), &[])
+        .unwrap();
+    let stored: Vec<u8> = db
+        .conn
+        .query_row(
+            "SELECT signed_tx FROM pq_transparent_proposals WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let other = BlockId {
+        height: tip.height,
+        hash: vec![7; 32],
+    };
+
+    // An index on another network is refused before the payment is read.
+    let mut wrong = FakeIndex::new("main", vec![tip.clone(), tip.clone()]);
+    assert!(matches!(
+        rt.block_on(db.pq_transparent_payment_for_broadcast_with(id, &mut wrong)),
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::Index(_)
+        ))
+    ));
+    // An index whose tip moves during the checks is refused.
+    let mut moving = FakeIndex::new("regtest", vec![tip.clone(), other.clone()]);
+    assert!(matches!(
+        rt.block_on(db.pq_transparent_payment_for_broadcast_with(id, &mut moving)),
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::ChainChanged
+        ))
+    ));
+    // An index at another block than the wallet's discovery is refused.
+    let mut forked = FakeIndex::new("regtest", vec![other.clone(), other]);
+    assert!(matches!(
+        rt.block_on(db.pq_transparent_payment_for_broadcast_with(id, &mut forked)),
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::DiscoveryIncomplete
+        ))
+    ));
+    // An index failing a request fails the broadcast.
+    let mut silent = FakeIndex::new("regtest", vec![tip.clone()]);
+    assert!(matches!(
+        rt.block_on(db.pq_transparent_payment_for_broadcast_with(id, &mut silent)),
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::Index(_)
+        ))
+    ));
+    // A consistent index gets exactly the stored signed bytes, on every retry.
+    for _ in 0..2 {
+        let mut index = FakeIndex::new("regtest", vec![tip.clone(), tip.clone()]);
+        let raw = rt
+            .block_on(db.pq_transparent_payment_for_broadcast_with(id, &mut index))
+            .unwrap();
+        assert_eq!(raw, stored);
+    }
+}

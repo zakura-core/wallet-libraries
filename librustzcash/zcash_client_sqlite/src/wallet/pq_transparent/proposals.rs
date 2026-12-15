@@ -14,10 +14,9 @@ use transparent::{
 };
 use uuid::Uuid;
 use zcash_client_backend::{
-    pq_transparent::history::{check_index, index_message, index_response},
+    pq_transparent::history::{PqIndex, PqIndexStream, check_index_with},
     proto::service::{
-        BlockId, ChainSpec, GetAddressUtxosArg, TxFilter,
-        compact_tx_streamer_client::CompactTxStreamerClient,
+        BlockId, GetAddressUtxosArg, TxFilter, compact_tx_streamer_client::CompactTxStreamerClient,
     },
     wallet::{LockOwner, OutputRef},
 };
@@ -157,19 +156,27 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
         client: &mut CompactTxStreamerClient<Channel>,
     ) -> Result<Vec<u8>, SqliteClientError> {
+        self.pq_transparent_payment_for_broadcast_with(id, client)
+            .await
+    }
+
+    /// [`Self::pq_transparent_payment_for_broadcast`] over any [`PqIndex`], so a caller can
+    /// serve the index over another transport. The caller submits the returned bytes.
+    pub async fn pq_transparent_payment_for_broadcast_with(
+        &mut self,
+        id: Uuid,
+        client: &mut impl PqIndex,
+    ) -> Result<Vec<u8>, SqliteClientError> {
         // The funding check below sends the payment's legacy addresses and its txid to the
         // service, so it runs only where public discovery is allowed.
         let generation = super::discovery::require_public_discovery(
             self.conn.borrow(),
             self.transparent_ledger_mode,
         )?;
-        check_index(client, self.params.network_type())
+        check_index_with(client, self.params.network_type())
             .await
             .map_err(index)?;
-        let tip = index_response(client.get_latest_block(ChainSpec {}))
-            .await
-            .map_err(index)?
-            .into_inner();
+        let tip = client.latest_block().await.map_err(index)?;
         let (proposal, raw) = self.broadcast_candidate(id, &tip, false)?;
         if !proposal.transparent().inputs().is_empty() {
             verify_legacy_funding(&self.params, client, &tip, &proposal, &raw, || {
@@ -177,12 +184,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             })
             .await?;
         }
-        if index_response(client.get_latest_block(ChainSpec {}))
-            .await
-            .map_err(index)?
-            .into_inner()
-            != tip
-        {
+        if client.latest_block().await.map_err(index)? != tip {
             return Err(PqTransparentWalletError::ChainChanged.into());
         }
         // Another wallet handle may have updated the account while the RPCs were in flight.
@@ -266,7 +268,7 @@ fn index(status: Status) -> SqliteClientError {
 /// the same network index used for discovery, including the authorized value and script.
 async fn verify_legacy_funding<P: Parameters>(
     params: &P,
-    client: &mut CompactTxStreamerClient<Channel>,
+    client: &mut impl PqIndex,
     tip: &BlockId,
     proposal: &Pczt,
     raw: &[u8],
@@ -289,16 +291,16 @@ async fn verify_legacy_funding<P: Parameters>(
         );
     }
     check_dispatch()?;
-    let mut utxos = index_response(client.get_address_utxos_stream(GetAddressUtxosArg {
-        addresses: addresses.into_iter().collect(),
-        start_height: 0,
-        max_entries: 0,
-    }))
-    .await
-    .map_err(index)?
-    .into_inner();
+    let mut utxos = client
+        .address_utxos(GetAddressUtxosArg {
+            addresses: addresses.into_iter().collect(),
+            start_height: 0,
+            max_entries: 0,
+        })
+        .await
+        .map_err(index)?;
     let mut recent_funding = BTreeMap::new();
-    while let Some(row) = index_message(utxos.message()).await.map_err(index)? {
+    while let Some(row) = utxos.message().await.map_err(index)? {
         let (Ok(hash), Ok(index)) = (row.txid.try_into(), u32::try_from(row.index)) else {
             return Err(PqTransparentWalletError::InvalidIndexData.into());
         };
@@ -320,17 +322,18 @@ async fn verify_legacy_funding<P: Parameters>(
             missing.remove(&key);
         }
     }
+    drop(utxos);
     let target = BlockHeight::try_from(tip.height + 1)
         .map_err(|_| PqTransparentWalletError::InvalidIndexData)?;
     for (txid, height) in recent_funding {
         check_dispatch()?;
-        let found = index_response(client.get_transaction(TxFilter {
-            hash: txid.as_ref().to_vec(),
-            ..Default::default()
-        }))
-        .await
-        .map_err(index)?
-        .into_inner();
+        let found = client
+            .transaction(TxFilter {
+                hash: txid.as_ref().to_vec(),
+                ..Default::default()
+            })
+            .await
+            .map_err(index)?;
         if found.height != height
             || !coins::eligible_at(
                 &coins::read_funding(&found.data, txid.as_ref())?,
@@ -345,13 +348,13 @@ async fn verify_legacy_funding<P: Parameters>(
     if !missing.is_empty() {
         let id = Transaction::read(raw, BranchId::Nu8)?.txid();
         check_dispatch()?;
-        let mined = index_response(client.get_transaction(TxFilter {
-            hash: id.as_ref().to_vec(),
-            ..Default::default()
-        }))
-        .await
-        .map_err(index)?
-        .into_inner();
+        let mined = client
+            .transaction(TxFilter {
+                hash: id.as_ref().to_vec(),
+                ..Default::default()
+            })
+            .await
+            .map_err(index)?;
         if !(1..=tip.height).contains(&mined.height)
             || Transaction::read(mined.data.as_slice(), BranchId::Nu8)?.txid() != id
         {
@@ -593,4 +596,220 @@ pub(super) fn check_pq_funding(
         return Err(PqTransparentWalletError::InputImmature.into());
     }
     Ok(funding)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+        rc::Rc,
+    };
+
+    use transparent::bundle::{OutPoint, TxOut};
+    use zcash_client_backend::{
+        pq_transparent::{
+            PqTransparentReceiver,
+            history::PqIndexStream,
+            payment::{self, Destination, PaymentAmount, SelectedCoin},
+        },
+        proto::{
+            compact_formats::CompactBlock,
+            service::{
+                GetAddressUtxosReply, LightdInfo, RawTransaction, TransparentAddressBlockFilter,
+            },
+        },
+    };
+    use zcash_primitives::transaction::fees::zip317::FeeRule;
+    use zcash_protocol::value::Zatoshis;
+
+    use super::*;
+
+    const TIP: u64 = 200;
+
+    struct Answers<T>(VecDeque<Result<T, Status>>, Rc<Cell<usize>>);
+
+    impl<T> PqIndexStream<T> for Answers<T> {
+        async fn message(&mut self) -> Result<Option<T>, Status> {
+            self.1.set(self.1.get() + 1);
+            self.0.pop_front().transpose()
+        }
+    }
+
+    /// An index answering the legacy funding reads with fixed UTXO rows and transactions.
+    #[derive(Clone, Default)]
+    struct FundingIndex {
+        utxos: Rc<RefCell<Vec<Result<GetAddressUtxosReply, Status>>>>,
+        transactions: Rc<RefCell<Vec<RawTransaction>>>,
+        utxo_reads: Rc<Cell<usize>>,
+        transaction_reads: Rc<Cell<usize>>,
+    }
+
+    impl PqIndex for FundingIndex {
+        async fn lightd_info(&mut self) -> Result<LightdInfo, Status> {
+            Err(Status::unimplemented("lightd_info"))
+        }
+        async fn block(&mut self, _: u64) -> Result<CompactBlock, Status> {
+            Err(Status::unimplemented("block"))
+        }
+        async fn block_range(
+            &mut self,
+            _: u64,
+            _: u64,
+        ) -> Result<impl PqIndexStream<CompactBlock>, Status> {
+            Err::<Answers<_>, _>(Status::unimplemented("block_range"))
+        }
+        async fn taddress_transactions(
+            &mut self,
+            _: TransparentAddressBlockFilter,
+        ) -> Result<impl PqIndexStream<RawTransaction>, Status> {
+            Err::<Answers<_>, _>(Status::unimplemented("taddress_transactions"))
+        }
+        async fn latest_block(&mut self) -> Result<BlockId, Status> {
+            Err(Status::unimplemented("latest_block"))
+        }
+        async fn address_utxos(
+            &mut self,
+            _: GetAddressUtxosArg,
+        ) -> Result<impl PqIndexStream<GetAddressUtxosReply>, Status> {
+            Ok(Answers(self.utxos.take().into(), self.utxo_reads.clone()))
+        }
+        async fn transaction(&mut self, _: TxFilter) -> Result<RawTransaction, Status> {
+            self.transaction_reads.set(self.transaction_reads.get() + 1);
+            Ok(RefCell::borrow_mut(&self.transactions).remove(0))
+        }
+    }
+
+    /// A saved payment spending one P2PKH coin, and the UTXO row the index reports for it.
+    fn legacy_payment() -> (Pczt, GetAddressUtxosReply) {
+        let network = super::super::tests::network();
+        let key = secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap();
+        let public_key = secp256k1::PublicKey::from_secret_key(&key);
+        let address = TransparentAddress::from_pubkey(&public_key);
+        let coin = SelectedCoin::Legacy {
+            public_key,
+            outpoint: OutPoint::new([1; 32], 0),
+            coin: TxOut::new(Zatoshis::const_from_u64(1_000_000), address.script().into()),
+        };
+        let recipient = PqTransparentReceiver::from_commitment(
+            network.network_type(),
+            zcash_address::unified::PqScheme::Bonsai,
+            [5; 32],
+        );
+        let proposal = payment::propose(
+            &network,
+            BlockHeight::from_u32(TIP as u32 + 1),
+            &[coin],
+            &Destination::PqTransparent(recipient),
+            PaymentAmount::Max,
+            None,
+            &FeeRule::standard(),
+        )
+        .unwrap()
+        .pczt;
+        let input = &proposal.transparent().inputs()[0];
+        let row = GetAddressUtxosReply {
+            address: zcash_keys::encoding::encode_transparent_address_p(&network, &address),
+            txid: input.prevout_txid().as_ref().to_vec(),
+            index: 0,
+            script: Script::from(input.script_pubkey()).0.0,
+            value_zat: 1_000_000,
+            height: 50,
+            pq: None,
+        };
+        (proposal, row)
+    }
+
+    fn verify(index: &mut FundingIndex, proposal: &Pczt) -> Result<(), SqliteClientError> {
+        let tip = BlockId {
+            height: TIP,
+            hash: vec![9; 32],
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(verify_legacy_funding(
+                &super::super::tests::network(),
+                index,
+                &tip,
+                proposal,
+                &[],
+                || Ok(()),
+            ))
+    }
+
+    #[test]
+    fn legacy_funding_is_checked_over_any_index() {
+        let (proposal, row) = legacy_payment();
+
+        // A mature coin that the index holds with the authorized value and script.
+        let mut index = FundingIndex::default();
+        index.utxos.replace(vec![Ok(row.clone())]);
+        verify(&mut index, &proposal).unwrap();
+        assert_eq!(index.transaction_reads.get(), 0);
+
+        // A recent coin is read to rule out immature coinbase; one the index places at
+        // another height is refused.
+        let mut index = FundingIndex::default();
+        let recent = GetAddressUtxosReply {
+            height: TIP - 10,
+            ..row.clone()
+        };
+        index.utxos.replace(vec![Ok(recent)]);
+        index.transactions.replace(vec![RawTransaction {
+            data: vec![],
+            height: TIP - 11,
+        }]);
+        assert!(matches!(
+            verify(&mut index, &proposal),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::InputImmature
+            ))
+        ));
+        assert_eq!(index.transaction_reads.get(), 1);
+
+        // A failed UTXO read fails the check.
+        let mut index = FundingIndex::default();
+        index
+            .utxos
+            .replace(vec![Err(Status::unavailable("index went away"))]);
+        assert!(matches!(
+            verify(&mut index, &proposal),
+            Err(SqliteClientError::PqTransparent(
+                PqTransparentWalletError::Index(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn a_mismatched_utxo_is_refused_before_a_later_stream_error() {
+        let (proposal, row) = legacy_payment();
+        for mismatch in [
+            GetAddressUtxosReply {
+                value_zat: 999_999,
+                ..row.clone()
+            },
+            GetAddressUtxosReply {
+                height: TIP + 1,
+                ..row.clone()
+            },
+            GetAddressUtxosReply {
+                script: vec![0x51],
+                ..row.clone()
+            },
+        ] {
+            let mut index = FundingIndex::default();
+            index
+                .utxos
+                .replace(vec![Ok(mismatch), Err(Status::unavailable("never read"))]);
+            assert!(matches!(
+                verify(&mut index, &proposal),
+                Err(SqliteClientError::PqTransparent(
+                    PqTransparentWalletError::InputUnavailable
+                ))
+            ));
+            assert_eq!(index.utxo_reads.get(), 1);
+        }
+    }
 }
