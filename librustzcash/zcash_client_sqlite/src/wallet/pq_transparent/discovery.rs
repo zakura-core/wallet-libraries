@@ -139,28 +139,22 @@ pub(super) fn balance<P: Parameters>(
     }))
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum DiscoveryMode {
-    Fixed,
-    LegacyRecovery,
-}
-
 /// Enables offline issuance only after checking the entire recovery window in this transaction.
 pub(super) fn finish_discovery<P: Parameters>(
     conn: &Connection,
     params: &P,
     id: i64,
     min_confirmations: u32,
-    mode: DiscoveryMode,
 ) -> Result<PqTransparentSync, SqliteClientError> {
-    let watched = watched_keys(conn, id, params.network_type())?;
-    let end = match mode {
-        DiscoveryMode::Fixed => watched.watch_end,
-        DiscoveryMode::LegacyRecovery => watched.legacy_end,
-    };
-    if watched.stored_end < end {
-        return Ok(PqTransparentSync::Provision(watched.stored_end..end));
+    if let Some(range) = watched_keys(conn, id, params.network_type())?.refill() {
+        return Ok(PqTransparentSync::Provision(range));
     }
+    // Unblock the balance read inside this transaction only. If coverage is
+    // stale or any write fails the caller rolls back both state changes.
+    conn.execute(
+        "UPDATE pq_transparent_recovery SET active=0 WHERE account_id=?1 AND active=1",
+        [id],
+    )?;
     match balance(conn, params, id, min_confirmations)? {
         PqTransparentBalanceStatus::Complete(balance) => {
             conn.execute(
@@ -259,8 +253,9 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// keeps the keys already read, a cancelled call keeps the rounds already committed, and
     /// the next call resumes with the rest. A key whose last read
     /// is still on the index's chain is read only from the block after it, as legacy
-    /// transparent discovery resumes; any other key is read again from the birthday. Settlement at index zero
-    /// does not require another key. All previously stored keys remain watched.
+    /// transparent discovery resumes. Other keys are read again from the birthday.
+    /// All stored keys remain watched. Settlement alone never starts recovery.
+    /// An unfinished recovery resumes here, including after a restart.
     /// For seeds that may have used higher indices, use
     /// [`Self::recover_legacy_pq_transparent_account`] instead.
     ///
@@ -276,30 +271,57 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         account: AccountUuid,
         confirmations: ConfirmationsPolicy,
     ) -> Result<PqTransparentSync, Status> {
-        self.sync_pq_transparent(client, account, confirmations, DiscoveryMode::Fixed)
+        self.sync_pq_transparent(client, account, confirmations, None)
             .await
     }
 
-    /// Recovers an account that may have issued higher indices under the earlier ZIP 333
-    /// draft. The seed alone cannot distinguish such accounts. This uses the same public
-    /// address queries as [`Self::sync_pq_transparent_account`].
+    /// Starts or resumes earlier-draft recovery using ZIP 333's sliding window of one.
+    /// Use this when higher indices may have been issued. The seed alone cannot
+    /// distinguish these accounts. For missing settlements, see
+    /// [`Self::recover_legacy_pq_transparent_account_through`].
     ///
-    /// Provision each returned range and repeat this method until it returns
-    /// [`PqTransparentSync::Complete`]. Ordinary sync does not search for missing
-    /// higher keys and cannot establish that this recovery is complete.
+    /// Provision each requested key and sync until [`PqTransparentSync::Complete`].
+    /// The request survives interruptions. Ordinary sync resumes the same search.
+    /// The same public discovery restrictions and errors as
+    /// [`Self::sync_pq_transparent_account`] apply.
     pub async fn recover_legacy_pq_transparent_account(
         &mut self,
         client: &mut CompactTxStreamerClient<Channel>,
         account: AccountUuid,
         confirmations: ConfirmationsPolicy,
     ) -> Result<PqTransparentSync, Status> {
-        self.sync_pq_transparent(
+        self.recover_legacy_pq_transparent_account_through(
             client,
             account,
             confirmations,
-            DiscoveryMode::LegacyRecovery,
+            PqKeyIndex::ZERO,
         )
         .await
+    }
+
+    /// Also search through `last` (inclusive), even if a reorganization removed
+    /// an earlier payment. Choose a trusted upper bound on previously issued indices.
+    /// A smaller retry cannot shorten the search. The usual sliding window may
+    /// require more keys. Completion cannot rule out payments beyond both bounds.
+    ///
+    /// Each additional key requires signer provisioning and sends another receiver
+    /// to the public index. Use the same provisioning loop as
+    /// [`Self::recover_legacy_pq_transparent_account`]. The reserved exclusive end
+    /// [`PqKeyIndex::MAX`] is rejected as an index before making a request.
+    pub async fn recover_legacy_pq_transparent_account_through(
+        &mut self,
+        client: &mut CompactTxStreamerClient<Channel>,
+        account: AccountUuid,
+        confirmations: ConfirmationsPolicy,
+        last: PqKeyIndex,
+    ) -> Result<PqTransparentSync, Status> {
+        if last == PqKeyIndex::MAX {
+            return Err(Status::invalid_argument(
+                "PQ transparent recovery index out of range",
+            ));
+        }
+        self.sync_pq_transparent(client, account, confirmations, Some(last.saturating_add(1)))
+            .await
     }
 
     async fn sync_pq_transparent(
@@ -307,7 +329,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         client: &mut CompactTxStreamerClient<Channel>,
         account: AccountUuid,
         confirmations: ConfirmationsPolicy,
-        mode: DiscoveryMode,
+        recovery_end: Option<PqKeyIndex>,
     ) -> Result<PqTransparentSync, Status> {
         let wallet_error = |e: SqliteClientError| Status::failed_precondition(e.to_string());
         let conn = self.conn.borrow_mut();
@@ -326,6 +348,29 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             .map_err(db_error)?;
         let hd = zip32::AccountId::try_from(hd)
             .map_err(|_| Status::data_loss("invalid account derivation index"))?;
+        if let Some(end) = recovery_end {
+            // Remember the search before the first network await, even if the
+            // signer has not yet supplied key zero. Recheck the account under lock.
+            self.transactionally(|db| -> Result<(), SqliteClientError> {
+                let conn = db.conn.0;
+                let account_ref = wallet::get_account_ref(conn, account)?;
+                let network = db.params.network_type();
+                initialize_pq_account(conn, account_ref, network, true)?;
+                validate_account(conn, account_ref.0, network)?;
+                conn.execute(
+                    "INSERT INTO pq_transparent_recovery (account_id, minimum_end, active)
+                     VALUES (?1, ?2, 1) ON CONFLICT(account_id) DO UPDATE SET
+                     minimum_end=MAX(minimum_end, excluded.minimum_end), active=1",
+                    params![account_ref.0, end.index()],
+                )?;
+                conn.execute(
+                    "UPDATE pq_transparent_accounts SET initial_scan_required=1 WHERE account_id=?1",
+                    [account_ref.0],
+                )?;
+                Ok(())
+            }).map_err(wallet_error)?;
+        }
+        let conn: &Connection = self.conn.borrow();
         // Every key is read at the wallet's tip. Before the wallet has scanned that block, the
         // index's block at its height stands for it, as `Scan::begin` allows.
         let height = BlockHeight::from_u32(u32::from(target) - 1);
@@ -438,7 +483,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     .transactionally(|db| {
                         let conn = db.conn.0;
                         scan.verify(conn, db.params, id, &tip)?;
-                        finish_discovery(conn, db.params, id, min_confirmations, mode)
+                        finish_discovery(conn, db.params, id, min_confirmations)
                     })
                     .map_err(wallet_error);
             }
@@ -573,7 +618,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 if failure.is_some() || unread {
                     Ok(None)
                 } else {
-                    finish_discovery(conn, db.params, id, min_confirmations, mode).map(Some)
+                    finish_discovery(conn, db.params, id, min_confirmations).map(Some)
                 }
             });
             if let Some(e) = failure {

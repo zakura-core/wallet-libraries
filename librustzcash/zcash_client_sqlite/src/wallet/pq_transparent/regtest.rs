@@ -997,7 +997,10 @@ async fn mines_pq_transparent_payments_and_restores_spent_history_from_seed() {
         WalletDb::for_path(restored_file.path(), network(), test_clock(), test_rng())
             .unwrap()
             .with_transparent_ledger_mode(TransparentLedgerMode::Public);
-    assert_eq!(restored.pq_transparent_refill_range(account).unwrap(), None);
+    assert_eq!(
+        restored.pq_transparent_refill_range(account).unwrap(),
+        Some(range.clone())
+    );
     let saved: u32 = restored
         .conn
         .query_row(

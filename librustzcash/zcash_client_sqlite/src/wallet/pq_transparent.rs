@@ -223,7 +223,9 @@ struct WatchedKeys {
 
 impl WatchedKeys {
     fn refill(&self) -> Option<std::ops::Range<PqKeyIndex>> {
-        (self.stored_end < self.watch_end).then_some(self.stored_end..self.watch_end)
+        // A wider recovery still asks the signer for one key at a time.
+        (self.stored_end < self.watch_end)
+            .then_some(self.stored_end..self.stored_end.saturating_add(PQ_KEY_WINDOW))
     }
 }
 
@@ -246,10 +248,23 @@ fn watched_keys(
         settled.push(row.get::<_, bool>(1)?);
     }
     let stored_end = PqKeyIndex::try_from(settled.len() as u32).map_err(invalid)?;
-    // Continue scanning every key saved by an older wallet. Only explicit recovery
-    // needs to look beyond those keys after a payment settles.
-    let watch_end = stored_end.max(external_discovery_end([]));
-    let legacy_end = legacy_external_discovery_end(settled);
+    // A completed search still explains stored keys beyond a gap in today's
+    // settlement history. Only an unfinished search can require another key.
+    let (minimum_end, active) = conn
+        .query_row(
+            "SELECT minimum_end, active FROM pq_transparent_recovery WHERE account_id=?1",
+            [id],
+            |row| Ok((row.get::<_, u32>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()?
+        .unwrap_or((1, false));
+    let minimum_end = PqKeyIndex::try_from(minimum_end).map_err(invalid)?;
+    let legacy_end = minimum_end.max(legacy_external_discovery_end(settled));
+    let watch_end = if active {
+        legacy_end
+    } else {
+        stored_end.max(external_discovery_end([]))
+    };
     if stored_end > legacy_end {
         return Err(invalid(
             "stored PQ transparent keys exceed the recovery window",
@@ -365,7 +380,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         })
     }
 
-    /// Returns the missing part of the fixed external window for ordinary sync.
+    /// Returns the next missing key, including any explicitly started recovery.
     /// A signer can derive the requested range without holding a database lock.
     pub fn pq_transparent_refill_range(
         &self,
@@ -387,7 +402,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     }
 
     /// Obtains a batch from the selected signer session without holding a database lock.
-    /// Higher indices are accepted for earlier-draft recovery up to its sliding window end.
+    /// Earlier-draft recovery also permits keys through an explicitly requested index.
     /// A wrong seed, an unexpected range or origin, or a changed key rolls back the batch.
     pub fn provision_pq_transparent_keys<S: PqProvisioningSigner>(
         &mut self,
@@ -1413,10 +1428,7 @@ mod tests {
         coverage::Scan::begin(&db.conn, &network, id, &tip).unwrap();
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
             WHERE account_id=?2 AND key_index<9", params![tip.hash, id]).unwrap();
-        assert!(
-            discovery::finish_discovery(&db.conn, &network, id, 1, discovery::DiscoveryMode::Fixed)
-                .is_err()
-        );
+        assert!(discovery::finish_discovery(&db.conn, &network, id, 1).is_err());
         drop(db);
         let mut db = open();
         assert_eq!(
@@ -1427,7 +1439,7 @@ mod tests {
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
             WHERE account_id=?2 AND key_index=9", params![tip.hash, id]).unwrap();
         assert!(
-            matches!(discovery::finish_discovery(&db.conn, &network, id, 1, discovery::DiscoveryMode::Fixed).unwrap(),
+            matches!(discovery::finish_discovery(&db.conn, &network, id, 1).unwrap(),
             PqTransparentSync::Complete(balance) if balance.total().into_u64() == 75)
         );
         drop(db);

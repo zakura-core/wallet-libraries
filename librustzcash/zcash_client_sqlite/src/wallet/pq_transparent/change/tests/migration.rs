@@ -3,7 +3,7 @@
 //! legacy address from its first coin. Regtest also exercised legacy funding.
 use super::*;
 use crate::wallet::{
-    init::migrations::PQ_TRANSPARENT_PCZT_V3,
+    init::migrations::{PQ_TRANSPARENT_PCZT_V3, PQ_TRANSPARENT_RECOVERY},
     pq_transparent::{SIGNED_SPEND_REWIND_DEPTH, tests::discovery_tip::start_index},
 };
 use zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode;
@@ -19,7 +19,17 @@ fn pending() -> (Wallet, Uuid) {
         "UPDATE pq_transparent_proposals SET envelope=?1, signed_tx=?2, expiry_height=133 WHERE id=?3",
         params![REQUEST, SIGNED, id],
     ).unwrap();
-    // The schema is identical on both sides of this data migration.
+    // Return to the schema just before the PCZT conversion.
+    conn.execute_batch("DROP TABLE pq_transparent_recovery")
+        .unwrap();
+    assert_eq!(
+        conn.execute(
+            "DELETE FROM schemer_migrations WHERE id=?1",
+            [PQ_TRANSPARENT_RECOVERY]
+        )
+        .unwrap(),
+        1
+    );
     assert_eq!(
         conn.execute(
             "DELETE FROM schemer_migrations WHERE id=?1",

@@ -11,7 +11,11 @@ and this library adheres to Rust's notion of
 
 - Report settled PQ transparent balances without requiring a new signer key.
   Continue scanning all saved keys. For seeds that may have used higher indices,
-  use `recover_legacy_pq_transparent_account` until recovery completes.
+  start `recover_legacy_pq_transparent_account`. Ordinary sync resumes interrupted
+  searches. Use `recover_legacy_pq_transparent_account_through` with the last
+  possibly issued index if a reorganization removed an earlier payment.
+- A new SQLite migration records recovery progress per account. It leaves existing
+  keys and payments untouched. Older wallet versions cannot open upgraded databases.
 
 ## [0.2.0-rc.2] - 2026-12-14
 

@@ -279,9 +279,20 @@ built on the old path is deployed. One published release (zakura-client-sqlite
 6. **Restore.** For accounts known to have used only index 0, use
    `sync_pq_transparent_account`. A seed alone cannot establish this. If an older
    wallet may have issued higher indices, call `recover_legacy_pq_transparent_account`.
-   Provision the range returned by `Provision` and repeat that recovery call until
-   it returns `Complete`, including after an interruption. Ordinary sync alone
-   cannot confirm that all earlier receivers have been found.
+   Supply each requested public key and sync until `Complete`. SQLite saves the
+   account's recovery request before contacting the index. Ordinary sync resumes
+   it across restarts. Balance reads, spending and receiver issuance require a
+   successful scan of the entire requested range at one tip.
+
+   A deep reorganization can remove the payment that let an earlier wallet issue
+   key 1. A seed restore then sees no settlement at key 0. If you know the highest
+   index that may have been issued, pass it to
+   `recover_legacy_pq_transparent_account_through`. For example, passing 1
+   includes keys 0 and 1 even across a gap. Each extra key needs signer interaction
+   and reveals another address to the public index. A smaller retry cannot undo
+   this request. Payments beyond both the requested range and the sliding window
+   can still be missed. After completion, sync watches all stored keys without
+   asking for another key when a payment settles.
 
 ## Rules the wallet keeps
 
@@ -294,7 +305,7 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 3. **Keep watching all stored keys.** Every saved key must have coverage at the
    same tip before the wallet reports a complete balance.
 4. **Earlier-draft recovery uses W = 1.** Starting at index 0, watch through the
-   first unsettled key. A settlement beyond a gap cannot extend the range.
+   first unsettled key. Only an explicit search bound extends this range across a gap.
 5. **W does not change any key.** The window is outside the derivation path. The scope level is inside it, fixed at 0.
 6. **NU8 activation controls availability on each network.** At the proposed mining height, the wallet checks the configured network's NU8 schedule before issuing a receiver, constructing a signing request, or sending a payment. The network also binds key derivation (through its coin type only, so Testnet and Regtest share keys and Mainnet keys are separate) and address encoding. PQ spends on every network sign the transaction digest with the fixed `ZcashT` context. ZIP 333 fixes the context string and ZIP number. Changing either would change every key.
 7. **Funds never drop to ECDSA.** Change from a payment that spends PQ coins goes back to
