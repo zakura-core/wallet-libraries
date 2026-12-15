@@ -6,10 +6,11 @@ use crate::{DecodeError, Reader, TransactionView, TransparentInput, TransparentO
 const MAX_V7_INPUT_COUNT: usize = 65_536;
 
 fn input_count(reader: &mut Reader<'_>, field: &'static str) -> Result<usize, DecodeError> {
-    let count = reader.count(field, 40)?;
+    let count = reader.compact_size(field)?;
     if count > MAX_V7_INPUT_COUNT {
         return Err(DecodeError::InvalidV7("too many transparent inputs"));
     }
+    reader.check_count(field, count, 40)?;
     Ok(count)
 }
 
@@ -106,8 +107,17 @@ fn input_counts_match_common_at_the_index_limit() {
     for count in [65_536u32, 65_537] {
         let mut bytes = alloc::vec![0xfe];
         bytes.extend(count.to_le_bytes());
-        bytes.resize(bytes.len() + 40 * count as usize, 0);
+        if count == 65_536 {
+            bytes.resize(bytes.len() + 40 * count as usize, 0);
+        }
         let result = input_count(&mut Reader::new(&bytes), "inputs");
-        assert_eq!(result.is_ok(), count == 65_536);
+        if count == 65_536 {
+            assert_eq!(result, Ok(65_536));
+        } else {
+            assert_eq!(
+                result,
+                Err(DecodeError::InvalidV7("too many transparent inputs"))
+            );
+        }
     }
 }

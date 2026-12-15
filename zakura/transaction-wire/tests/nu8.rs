@@ -265,19 +265,23 @@ fn v7_future_branch_ids_decode_and_match_independent_zip248_txid() {
 fn v7_coinbase_uses_its_own_bundle_instead_of_null_inputs() {
     let bytes = hex::decode(include_str!("fixtures/v7/mixed.hex").trim()).unwrap();
     let view = TransactionView::parse_exact(&bytes).unwrap();
-    for prevout in [
-        view.transparent_inputs()[0].prevout_txid,
-        view.v7().unwrap().pq_inputs()[0].prevout_txid,
+    for (prevout, error) in [
+        (
+            view.transparent_inputs()[0].prevout_txid,
+            "null legacy prevout",
+        ),
+        (
+            view.v7().unwrap().pq_inputs()[0].prevout_txid,
+            "null PQ prevout",
+        ),
     ] {
         let offset = common::offset_of(&bytes, prevout);
         let mut changed = bytes.clone();
         changed[offset..offset + 32].fill(0);
         changed[offset + 32..offset + 36].fill(0xff);
-        assert!(matches!(
-            TransactionView::parse_exact(&changed),
-            Err(DecodeError::InvalidV7(
-                "null legacy prevout" | "null PQ prevout"
-            ))
-        ));
+        assert_eq!(
+            TransactionView::parse_exact(&changed).unwrap_err(),
+            DecodeError::InvalidV7(error)
+        );
     }
 }

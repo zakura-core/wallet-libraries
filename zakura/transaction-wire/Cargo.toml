@@ -32,6 +32,7 @@ zcash_protocol.workspace = true
 [dev-dependencies]
 hex = "0.4"
 orchard.workspace = true
+transparent.workspace = true
 proptest = ">=1,<1.7"
 zcash_primitives = { workspace = true, features = ["backend-halo2", "std", "test-dependencies"] }
 zcash_protocol = { workspace = true, features = ["std"] }
