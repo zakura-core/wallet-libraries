@@ -55,6 +55,8 @@ CONFIGS = {
     "pir-config": (["-p", "zakura-pir-config"], []),
     # Encoding-independent PQ key derivation, signer interface and pool.
     "pq-keys": (["-p", "zakura-pq-keys"], ["test-dependencies"]),
+    # Prototype hybrid ML-KEM-768 Ironwood delivery (NU9 regtest), unpublished.
+    "ironwood-hybrid-delivery": (["-p", "zakura-ironwood-hybrid-delivery"], []),
     # Unpublished single-key PQ transparent payments on Regtest.
     "pq-transparent-regtest": (["-p", "zakura-pczt", "-p", "zakura-client-backend", "-p", "zakura-client-sqlite"], ["zakura-client-sqlite/orchard", "zakura-client-backend/lightwalletd-tonic-transport"]),
     # Role lanes cover formats and server-only helpers independently.

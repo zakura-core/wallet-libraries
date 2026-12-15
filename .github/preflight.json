@@ -72,6 +72,19 @@
       ]
     },
     {
+      "name": "ironwood-hybrid-delivery",
+      "paths": [
+        "zakura/ironwood-hybrid-delivery/**"
+      ],
+      "argv": [
+        "python3",
+        "scripts/dev.py",
+        "test",
+        "--config",
+        "ironwood-hybrid-delivery"
+      ]
+    },
+    {
       "name": "pq-keys",
       "paths": [
         "zakura/pq-keys/**"

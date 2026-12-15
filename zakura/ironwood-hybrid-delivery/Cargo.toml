@@ -1,0 +1,36 @@
+[package]
+name = "zakura-ironwood-hybrid-delivery"
+description = "Prototype hybrid ML-KEM-768 and ECDH note encryption carried in Ironwood delivery data (regtest only, unpublished)"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Prototype: this crate is not published and its wire convention is not a standard.
+publish = false
+
+[lib]
+name = "ironwood_hybrid_delivery"
+
+[dependencies]
+blake2b_simd.workspace = true
+# ML-KEM-768 (FIPS 203). Exact pin: the derived keys and ciphertexts are frozen in tests.
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"] }
+orchard = { workspace = true, features = ["std", "wallet", "zip32-addresses"] }
+rand.workspace = true
+zcash_note_encryption.workspace = true
+zcash_primitives = { workspace = true, features = ["std", "wallet"] }
+zcash_protocol.workspace = true
+zeroize = { workspace = true, features = ["alloc"] }
+zip32.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+# Building (unproven) bundles needs the prover feature; no test creates a proof.
+orchard = { workspace = true, features = ["std", "wallet", "zip32-addresses", "prover"] }
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
+zcash_primitives = { workspace = true, features = ["std", "wallet", "backend-halo2"] }
+zcash_transaction_wire = { package = "zakura-transaction-wire", path = "../transaction-wire" }
+
+[lints]
+workspace = true
