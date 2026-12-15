@@ -27,7 +27,7 @@ Hardware wallets have [their own plan](pq-transparent-hardware-signers.md).
   shielded bundle.
 - **Payment and recovery tests are on main.** The SQLite tests cover coin selection
   and reservations. The funded Regtest test covers funding, spending, and restoring
-  from the seed past the initial key window. It is opt-in and needs a disposable node
+  index 0 from the seed after settlement. It is opt-in and needs a disposable node
   and indexer.
 - **Private mode blocks public PQ discovery.** The wallet only queries lightwalletd
   for watched PQ addresses when public discovery is enabled. PQ discovery in private
@@ -58,7 +58,7 @@ compact blocks with no PQ data.
 Regtest node and its indexer (ztreamer) with the test's genesis, NU8 at height 103 and a
 funded miner, sets the test's environment, and runs it. Document the launcher in
 [`docs/development.md`](development.md). The existing test mines through finality to
-exercise advancement of the key window. Run it locally for relevant changes
+check that the key window stays fixed. Run it locally for relevant changes
 (decision 4).
 
 ## Moving value between PQ coins and Ironwood

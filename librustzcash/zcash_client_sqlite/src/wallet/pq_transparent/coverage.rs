@@ -131,8 +131,7 @@ pub(super) fn complete_tip<P: Parameters>(
     let tip = conn
         .query_row(
             "SELECT target_height,target_hash FROM pq_transparent_accounts
-        WHERE account_id=?1 AND target_hash IS NOT NULL
-          AND NOT EXISTS (SELECT 1 FROM pq_transparent_recovery WHERE account_id=?1 AND active=1)",
+        WHERE account_id=?1 AND target_hash IS NOT NULL",
             [id],
             |r| {
                 Ok(BlockId {

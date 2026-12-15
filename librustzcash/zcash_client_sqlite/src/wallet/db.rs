@@ -2272,12 +2272,6 @@ pub(super) const TABLE_PQ_TRANSPARENT_ACCOUNTS: &str = "CREATE TABLE pq_transpar
     CHECK ((target_height IS NULL) = (target_hash IS NULL))
 )";
 
-pub(super) const TABLE_PQ_TRANSPARENT_RECOVERY: &str = "CREATE TABLE pq_transparent_recovery (
-    account_id INTEGER PRIMARY KEY REFERENCES pq_transparent_accounts(account_id) ON DELETE CASCADE,
-    minimum_end INTEGER NOT NULL CHECK(minimum_end BETWEEN 1 AND 2147483647),
-    active INTEGER NOT NULL CHECK(active IN (0, 1))
-)";
-
 pub(super) const TABLE_PQ_TRANSPARENT_KEYS: &str = "CREATE TABLE pq_transparent_keys (
     account_id INTEGER NOT NULL REFERENCES pq_transparent_accounts(account_id) ON DELETE CASCADE,
     scope INTEGER NOT NULL CHECK(scope IN (0, 1)),

@@ -9,7 +9,7 @@ pub const PQ_PUBLIC_KEY_BYTES: usize = zpq_blake2_160::PUBLIC_KEY_BYTES;
 /// Bytes in one PQ signature, without any sighash-type byte.
 pub const PQ_SIGNATURE_BYTES: usize = zpq_blake2_160::SIGNATURE_BYTES;
 
-/// Width of ZIP 333's fixed external window and the earlier draft's recovery window.
+/// Width of ZIP 333's fixed external window under the initial restrictions.
 pub const PQ_KEY_WINDOW: u32 = 1;
 
 /// The scope of a key: the hardened level of the derivation path between the account and

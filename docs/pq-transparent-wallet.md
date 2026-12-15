@@ -90,7 +90,6 @@ flowchart LR
   S1 -- "public keys, in batches" --> T1
   P -- "next index" --> T1
   D -- "payments to watched addresses" --> T2
-  T2 -- "settlement extends earlier-draft recovery only" --> P
   T2 -- "chosen coins" --> B
   B -- "signing request with key origins" --> S2
   S2 -- "signatures" --> B
@@ -276,23 +275,9 @@ built on the old path is deployed. One published release (zakura-client-sqlite
    That origin is in scope 0, and zcash/zips#1521 lets a signer present an output as
    change only when its origin is in scope 1, so the signer shows this output as a
    payment to the user's own address rather than as change.
-6. **Restore.** For accounts known to have used only index 0, use
-   `sync_pq_transparent_account`. A seed alone cannot establish this. If an older
-   wallet may have issued higher indices, call `recover_legacy_pq_transparent_account`.
-   Supply each requested public key and sync until `Complete`. SQLite saves the
-   account's recovery request before contacting the index. Ordinary sync resumes
-   it across restarts. Balance reads, spending and receiver issuance require a
-   successful scan of the entire requested range at one tip.
-
-   A deep reorganization can remove the payment that let an earlier wallet issue
-   key 1. A seed restore then sees no settlement at key 0. If you know the highest
-   index that may have been issued, pass it to
-   `recover_legacy_pq_transparent_account_through`. For example, passing 1
-   includes keys 0 and 1 even across a gap. Each extra key needs signer interaction
-   and reveals another address to the public index. A smaller retry cannot undo
-   this request. Payments beyond both the requested range and the sliding window
-   can still be missed. After completion, sync watches all stored keys without
-   asking for another key when a payment settles.
+6. **Restore.** Sync from the account birthday using external index 0. A seed-only
+   restore does not search higher indices. When reopening a database, the wallet
+   continues scanning every saved key.
 
 ## Rules the wallet keeps
 
@@ -304,8 +289,8 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 2. **The external window stays at `[0, 1)`.** Issuance and settlement never advance it.
 3. **Keep watching all stored keys.** Every saved key must have coverage at the
    same tip before the wallet reports a complete balance.
-4. **Earlier-draft recovery uses W = 1.** Starting at index 0, watch through the
-   first unsettled key. Only an explicit search bound extends this range across a gap.
+4. **Restore starts at the account birthday.** Include the first payment to index 0
+   even if it settled long ago.
 5. **W does not change any key.** The window is outside the derivation path. The scope level is inside it, fixed at 0.
 6. **NU8 activation controls availability on each network.** At the proposed mining height, the wallet checks the configured network's NU8 schedule before issuing a receiver, constructing a signing request, or sending a payment. The network also binds key derivation (through its coin type only, so Testnet and Regtest share keys and Mainnet keys are separate) and address encoding. PQ spends on every network sign the transaction digest with the fixed `ZcashT` context. ZIP 333 fixes the context string and ZIP number. Changing either would change every key.
 7. **Funds never drop to ECDSA.** Change from a payment that spends PQ coins goes back to
@@ -340,9 +325,9 @@ Breaking any one of these loses funds on restore or makes a coin unspendable.
 
 | # | Decision | Why | In the code today |
 | --- | --- | --- | --- |
-| 1 | **A receipt settles at 100 confirmations.** | ZIP 333 counts both the receipt block and the last scanned block. | Settlement extends discovery only during earlier-draft recovery. |
+| 1 | **A receipt settles at 100 confirmations.** | ZIP 333 counts both the receipt block and the last scanned block. | Settlement leaves the discovery window fixed. |
 | 2 | **Change goes back to a key the payment spends from.** No change keys and no change range. The derivation path has a scope level, and only scope 0 (external) is enabled. | Each Bonsai key costs about 10 s of key setup on a Ledger Nano S Plus, at first use and again on restore, and every fresh change key would use a slot of the small window of unsettled keys. Paying change back to a spent key needs no new key, no window slot and no reservation. A signer can check it because it commits to a key the signer is already signing with, and a restored or watch-only wallet finds it at a receiver it already watches. The cost is privacy: the change output is visibly the sender's. A payment that spends no PQ coin has no PQ change (rule 7). The scope level is in the path now so that a change scope can be added later without changing any key. Proposed for the initial launch on zcash/zips#1521. | Done: every key is derived at scope 0 and the signing request names the scope. `spent_key_change` in `payment.rs` picks the spent key with the lowest key index, and the change output carries that key's origin. Selection uses the spent key directly, and storing the signed payment issues nothing. |
-| 3 | **Ordinary sync watches index 0 and all saved keys.** | A settled receipt must remain visible without asking a signer for key 1. | Only earlier-draft recovery uses `legacy_external_discovery_end`. |
+| 3 | **Ordinary sync watches index 0 and all saved keys.** | A settled receipt must remain visible without asking a signer for key 1. | Only index 0 is provisioned. |
 | 4 | **The wallet does not count signatures.** | A key signs once per coin paid to its address, so its 2^21-signature budget takes about two million payments to one address. Counting adds stored state for a case that does not occur. | Done: nothing counts. |
 | 5 | **Pair PQ with Ironwood only when the matching Orchard receiver is available**. Otherwise issue PQ only. | With a paired address, a sender without PQ support can pay a shielded output. Ironwood has no receiver of its own: it uses the Orchard-protocol receiver (typecode `0x03`), and since NU6.3 a sender pays that receiver into Ironwood, because Orchard takes no deposits. zcash/zips#1518 and Common allow exactly this pair beside the PQ receiver. | Use `issue_pq_transparent_address` for the paired address and `issue_pq_transparent_receiver` for PQ-only issuance. Both issue key 0 after NU8 activates. |
 

@@ -253,7 +253,6 @@ mod tests {
             "pq_transparent_proposals",
             "transparent_outpoint_reservations",
             "pq_transparent_receipts",
-            "pq_transparent_recovery",
             "pq_transparent_transactions",
             "ironwood_journal_coverage",
             "ironwood_nullifier_scan_blocks",

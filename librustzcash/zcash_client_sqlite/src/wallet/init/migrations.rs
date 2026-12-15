@@ -52,11 +52,8 @@ mod pq_transparent_key_path_reset;
 mod pq_transparent_keys;
 mod pq_transparent_payments;
 mod pq_transparent_pczt_v3;
-mod pq_transparent_recovery;
 #[cfg(test)]
 pub(crate) use pq_transparent_pczt_v3::MIGRATION_ID as PQ_TRANSPARENT_PCZT_V3;
-#[cfg(test)]
-pub(crate) use pq_transparent_recovery::MIGRATION_ID as PQ_TRANSPARENT_RECOVERY;
 mod pq_transparent_schema_repair;
 mod received_notes_nullable_nf;
 mod receiving_key_scopes;
@@ -188,7 +185,6 @@ pub mod ids {
         pq_transparent_keys::MIGRATION_ID as PQ_TRANSPARENT_KEYS,
         pq_transparent_payments::MIGRATION_ID as PQ_TRANSPARENT_PAYMENTS,
         pq_transparent_pczt_v3::MIGRATION_ID as PQ_TRANSPARENT_PCZT_V3,
-        pq_transparent_recovery::MIGRATION_ID as PQ_TRANSPARENT_RECOVERY,
         pq_transparent_schema_repair::MIGRATION_ID as PQ_TRANSPARENT_SCHEMA_REPAIR,
         received_notes_nullable_nf::MIGRATION_ID as RECEIVED_NOTES_NULLABLE_NF,
         receiving_key_scopes::MIGRATION_ID as RECEIVING_KEY_SCOPES,
@@ -455,7 +451,6 @@ pub(super) fn all_migrations<
         Box::new(pq_transparent_pczt_v3::Migration {
             network: params.network_type(),
         }),
-        Box::new(pq_transparent_recovery::Migration),
         Box::new(orchard_ironwood_migration_tables::Migration),
         Box::new(tree_retained_checkpoints::Migration),
         Box::new(note_locking::Migration),
@@ -770,7 +765,7 @@ pub(crate) fn forget_txid_enhancement(conn: &rusqlite::Connection) {
 }
 
 /// Leaf migrations as of the current repository state.
-pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_recovery::MIGRATION_ID];
+pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_pczt_v3::MIGRATION_ID];
 
 pub(super) fn verify_network_compatibility<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
@@ -886,7 +881,6 @@ pub(crate) mod tests {
             ids::PQ_TRANSPARENT_COIN_STORAGE,
             ids::PQ_TRANSPARENT_KEY_PATH_RESET,
             ids::PQ_TRANSPARENT_PCZT_V3,
-            ids::PQ_TRANSPARENT_RECOVERY,
             ids::DROP_ZIP318_POOL_MIGRATION,
             ids::ENSURE_DEFAULT_TRANSPARENT_ADDRESS,
             ids::ENSURE_ORCHARD_UA_RECEIVER,

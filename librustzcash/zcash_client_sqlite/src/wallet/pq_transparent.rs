@@ -4,8 +4,7 @@ use std::borrow::BorrowMut;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use zakura_pq_keys::{
-    PQ_KEY_WINDOW, PqKeyIndex, PqKeyPolicy, PqProvisioningSigner, PqPublicKeyRecord,
-    external_discovery_end, legacy_external_discovery_end,
+    PqKeyIndex, PqKeyPolicy, PqProvisioningSigner, PqPublicKeyRecord, external_discovery_end,
 };
 use zcash_client_backend::pq_transparent::{PqTransparentReceiver, check_activation};
 use zcash_protocol::consensus::{BlockHeight, NetworkType, Parameters};
@@ -218,14 +217,11 @@ fn validate_account(
 struct WatchedKeys {
     stored_end: PqKeyIndex,
     watch_end: PqKeyIndex,
-    legacy_end: PqKeyIndex,
 }
 
 impl WatchedKeys {
     fn refill(&self) -> Option<std::ops::Range<PqKeyIndex>> {
-        // A wider recovery still asks the signer for one key at a time.
-        (self.stored_end < self.watch_end)
-            .then_some(self.stored_end..self.stored_end.saturating_add(PQ_KEY_WINDOW))
+        (self.stored_end < self.watch_end).then_some(self.stored_end..self.watch_end)
     }
 }
 
@@ -235,45 +231,23 @@ fn watched_keys(
     network: NetworkType,
 ) -> Result<WatchedKeys, SqliteClientError> {
     validate_account(conn, id, network)?;
-    let mut query = conn.prepare_cached(
-        "SELECT key_index, settled FROM pq_transparent_keys
-         WHERE account_id=?1 AND scope=0 ORDER BY key_index",
+    // The primary key makes indices unique. For a contiguous prefix starting
+    // at zero, the count must equal one past the highest stored index.
+    let (count, end): (u32, u32) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(key_index) + 1, 0) FROM pq_transparent_keys
+         WHERE account_id=?1 AND scope=0",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let mut rows = query.query([id])?;
-    let mut settled = Vec::new();
-    while let Some(row) = rows.next()? {
-        if row.get::<_, usize>(0)? != settled.len() {
-            return Err(invalid("gap in stored PQ transparent keys"));
-        }
-        settled.push(row.get::<_, bool>(1)?);
+    if count != end {
+        return Err(invalid("gap in stored PQ transparent keys"));
     }
-    let stored_end = PqKeyIndex::try_from(settled.len() as u32).map_err(invalid)?;
-    // A completed search still explains stored keys beyond a gap in today's
-    // settlement history. Only an unfinished search can require another key.
-    let (minimum_end, active) = conn
-        .query_row(
-            "SELECT minimum_end, active FROM pq_transparent_recovery WHERE account_id=?1",
-            [id],
-            |row| Ok((row.get::<_, u32>(0)?, row.get::<_, bool>(1)?)),
-        )
-        .optional()?
-        .unwrap_or((1, false));
-    let minimum_end = PqKeyIndex::try_from(minimum_end).map_err(invalid)?;
-    let legacy_end = minimum_end.max(legacy_external_discovery_end(settled));
-    let watch_end = if active {
-        legacy_end
-    } else {
-        stored_end.max(external_discovery_end([]))
-    };
-    if stored_end > legacy_end {
-        return Err(invalid(
-            "stored PQ transparent keys exceed the recovery window",
-        ));
-    }
+    let stored_end = PqKeyIndex::try_from(end).map_err(invalid)?;
+    // A saved key remains watched even if it lies outside the issuance window.
+    let watch_end = stored_end.max(external_discovery_end([]));
     Ok(WatchedKeys {
         stored_end,
         watch_end,
-        legacy_end,
     })
 }
 
@@ -380,7 +354,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         })
     }
 
-    /// Returns the next missing key, including any explicitly started recovery.
+    /// Returns the unprovisioned part of this account's recoverable key window.
     /// A signer can derive the requested range without holding a database lock.
     pub fn pq_transparent_refill_range(
         &self,
@@ -401,8 +375,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         }
     }
 
-    /// Obtains a batch from the selected signer session without holding a database lock.
-    /// Earlier-draft recovery also permits keys through an explicitly requested index.
+    /// Obtains external key zero without holding a database lock. Other ranges are rejected before contacting the signer.
     /// A wrong seed, an unexpected range or origin, or a changed key rolls back the batch.
     pub fn provision_pq_transparent_keys<S: PqProvisioningSigner>(
         &mut self,
@@ -422,7 +395,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let hd = zip32::AccountId::try_from(hd).map_err(|_| invalid("invalid HD account index"))?;
-        if range.is_empty() || range.end.index() - range.start.index() > PQ_KEY_WINDOW {
+        if range != (PqKeyIndex::ZERO..external_discovery_end([])) {
             return Err(PqTransparentWalletError::InvalidProvisioningRange.into());
         }
         let policy = PqKeyPolicy::first_slice();
@@ -448,10 +421,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 scope: zakura_pq_keys::PqKeyScope::External, index: range.start,
             };
             initialize_pq_account(conn, crate::AccountRef(id), first.network, true)?;
-            let watched = watched_keys(conn, id, db.params.network_type())?;
-            if range.start > watched.stored_end || range.end > watched.legacy_end {
-                return Err(PqTransparentWalletError::InvalidProvisioningRange.into());
-            }
+            watched_keys(conn, id, db.params.network_type())?;
             for (key, index) in keys.iter().zip(range.start.index()..range.end.index()) {
                 if key.origin != (zakura_pq_keys::PqKeyOrigin { index: PqKeyIndex::new(index).expect("validated range"), ..first }) {
                     return Err(PqTransparentWalletError::SignerMismatch.into());
@@ -830,10 +800,7 @@ mod tests {
         }
     }
 
-    /// Records an indexed PQ output with a decodable v7 funding transaction and its real outpoint.
-    /// Provisions keys `0..end` the way a wallet reaches them under the one-key window:
-    /// another copy of the seed was paid at each key below `end - 1` and each payment
-    /// settled, so the window grew one key at a time. Keys `0..end - 1` count as issued.
+    /// Simulate a database with additional keys saved by an earlier build.
     pub(super) fn provision_through<C, P, CL, R, S>(
         db: &mut WalletDb<C, P, CL, R>,
         account: AccountUuid,
@@ -843,31 +810,42 @@ mod tests {
         C: BorrowMut<Connection>,
         P: Parameters,
         S: PqProvisioningSigner,
-        S::Error: std::fmt::Display,
+        S::Error: std::fmt::Display + std::fmt::Debug,
     {
-        let id = |db: &WalletDb<C, P, CL, R>| {
-            wallet::get_account_ref(db.conn.borrow(), account)
-                .unwrap()
-                .0
-        };
-        for index in 0..end {
-            if index > 0 {
-                let id = id(db);
-                db.conn
-                    .borrow()
-                    .execute(
-                        "UPDATE pq_transparent_keys SET issued=1, settled=1
-                         WHERE account_id=?1 AND scope=0 AND key_index=?2",
-                        params![id, index - 1],
-                    )
-                    .unwrap();
-            }
-            let key = |n| PqKeyIndex::new(n).unwrap();
-            db.provision_pq_transparent_keys(account, signer, key(index)..key(index + 1))
+        assert!(end > 0);
+        let key = |n| PqKeyIndex::new(n).unwrap();
+        db.provision_pq_transparent_keys(account, signer, key(0)..key(1))
+            .unwrap();
+        let conn = db.conn.borrow();
+        let id = wallet::get_account_ref(conn, account).unwrap().0;
+        let hd: u32 = conn
+            .query_row(
+                "SELECT hd_account_index FROM accounts WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let hd = zip32::AccountId::try_from(hd).unwrap();
+        let target = active_target(conn, &db.params).unwrap();
+        for index in 1..end {
+            let keys = signer
+                .keygen_public(hd, PqKeyPolicy::first_slice(), key(index)..key(index + 1))
                 .unwrap();
+            let receiver =
+                PqTransparentReceiver::from_provisioned_key(&db.params, &keys[0], target).unwrap();
+            conn.execute(
+                "INSERT INTO pq_transparent_keys (account_id, scope, key_index, public_key, commitment)
+                 VALUES (?1, 0, ?2, ?3, ?4)",
+                params![id, index, keys[0].public_key.as_slice(), receiver.commitment().as_slice()],
+            ).unwrap();
         }
+        conn.execute(
+            "UPDATE pq_transparent_keys SET issued=1, settled=1 WHERE account_id=?1 AND key_index<?2",
+            params![id, end-1],
+        ).unwrap();
     }
 
+    /// Records an indexed PQ output with a decodable v7 funding transaction and its real outpoint.
     pub(super) fn index_payment(
         conn: &Connection,
         account: i64,

@@ -53,7 +53,6 @@ pub(in crate::wallet::pq_transparent) struct Index {
     /// The first height of each history read.
     history_starts: Vec<u64>,
     history_ends: Vec<BlockId>,
-    payments: BTreeMap<String, RawTransaction>,
 }
 
 #[derive(Clone)]
@@ -219,8 +218,7 @@ impl ServerStreamingService<TransparentAddressBlockFilter> for History {
         let stream = if index.history_ends.len() >= index.stall_from {
             Box::pin(tokio_stream::pending()) as Self::ResponseStream
         } else {
-            let payment = index.payments.get(&req.address).cloned();
-            Box::pin(tokio_stream::iter(payment.into_iter().map(Ok)))
+            Box::pin(tokio_stream::empty())
         };
         Box::pin(async { Ok(Response::new(stream)) })
     }
@@ -282,7 +280,6 @@ pub(in crate::wallet::pq_transparent) async fn start_index(
         range_starts: vec![],
         history_starts: vec![],
         history_ends: vec![],
-        payments: BTreeMap::new(),
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -551,272 +548,21 @@ async fn settled_key_zero_reports_its_balance_without_another_signer_request() {
         IssuedReceiver::Reused(_)
     ));
 
-    // Only recovery of accounts from the earlier draft asks for another key.
-    assert!(matches!(
-        db.recover_legacy_pq_transparent_account(&mut client, account, confirmations).await.unwrap(),
-        PqTransparentSync::Provision(range) if range.start.index() == 1 && range.end.index() == 2
-    ));
-    assert!(matches!(
-        db.pq_transparent_balance(account, confirmations).unwrap(),
-        PqTransparentBalanceStatus::SyncRequired
-    ));
-    drop(db);
-    let mut db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng())
-        .unwrap()
-        .with_transparent_ledger_mode(TransparentLedgerMode::Public);
-    WalletMigrator::new().init_or_migrate(&mut db).unwrap();
-    let missing = PqKeyIndex::new(1).unwrap()..PqKeyIndex::new(2).unwrap();
-    assert_eq!(
-        db.pq_transparent_refill_range(account).unwrap(),
-        Some(missing.clone())
-    );
-    assert!(matches!(
-        db.sync_pq_transparent_account(&mut client, account, confirmations).await.unwrap(),
-        PqTransparentSync::Provision(range) if range == missing
-    ));
-    assert!(matches!(
-        db.issue_pq_transparent_receiver(account).unwrap(),
-        IssuedReceiver::SyncRequired
-    ));
+    // A settled payment cannot authorize provisioning another receiver.
     let seed = SecretVec::new(vec![42; 32]);
     let mut signer = SeedPqSigner::new(&seed, &network(), TIP.into()).unwrap();
-    db.provision_pq_transparent_keys(account, &mut signer, missing)
-        .unwrap();
+    let second = PqKeyIndex::new(1).unwrap()..PqKeyIndex::new(2).unwrap();
     assert!(matches!(
-        db.pq_transparent_balance(account, confirmations).unwrap(),
-        PqTransparentBalanceStatus::SyncRequired
+        db.provision_pq_transparent_keys(account, &mut signer, second),
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::InvalidProvisioningRange
+        ))
     ));
-    assert_eq!(complete(&mut db, &mut client, account).await, block(TIP, 7));
-    assert!(matches!(
-        db.pq_transparent_balance(account, confirmations).unwrap(),
-        PqTransparentBalanceStatus::Complete(balance) if balance.total().into_u64() == 12_500_000
-    ));
-    // Once recovery finishes, later settlements do not reopen the sliding window.
-    db.conn.execute("UPDATE pq_transparent_keys SET issued=1, settled=1 WHERE account_id=?1 AND key_index=1", [id]).unwrap();
-    assert_eq!(db.pq_transparent_refill_range(account).unwrap(), None);
     db.update_chain_tip((TIP + 1).into()).unwrap();
     assert!(matches!(
         db.pq_transparent_balance(account, confirmations).unwrap(),
         PqTransparentBalanceStatus::SyncRequired
     ));
-}
-
-#[tokio::test]
-async fn extended_recovery_finds_an_issued_key_after_its_predecessor_payment_disappears() {
-    let seed = SecretVec::new(vec![42; 32]);
-    let mut signer = SeedPqSigner::new(&seed, &network(), TIP.into()).unwrap();
-    let key = |n| PqKeyIndex::new(n).unwrap();
-    // The old wallet saw a settlement at zero and issued key one. Only the
-    // transaction paying key one survives on the replacement chain.
-    let (_old_file, mut old, old_account, _, _, _) = wallet_and_index(1, |_| None).await;
-    provision_through(&mut old, old_account, &mut signer, 2);
-    let id = wallet::get_account_ref(&old.conn, old_account).unwrap().0;
-    let txid = index_payment(&old.conn, id, 1, 75, 12.into(), false);
-    let data = old
-        .conn
-        .query_row(
-            "SELECT raw FROM pq_transparent_transactions WHERE txid=?1",
-            [txid.as_ref()],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let commitment = old
-        .conn
-        .query_row(
-            "SELECT commitment FROM pq_transparent_keys WHERE account_id=?1 AND key_index=1",
-            [id],
-            |r| r.get(0),
-        )
-        .unwrap();
-
-    let (file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
-    let confirmations = crate::wallet::pq_transparent::one_confirmation();
-    index.lock().unwrap().payments.insert(
-        pq_only_address(&network(), commitment),
-        RawTransaction { data, height: 12 },
-    );
-    assert!(
-        db.recover_legacy_pq_transparent_account_through(
-            &mut client,
-            account,
-            confirmations,
-            PqKeyIndex::MAX
-        )
-        .await
-        .is_err()
-    );
-    assert_eq!(index.lock().unwrap().info_calls, 0);
-    assert!(matches!(
-        db.recover_legacy_pq_transparent_account(&mut client, account, confirmations).await.unwrap(),
-        PqTransparentSync::Complete(balance) if balance.total().into_u64() == 0
-    ));
-    assert!(
-        db.provision_pq_transparent_keys(account, &mut signer, key(1)..key(2))
-            .is_err()
-    );
-
-    // Even a failure before the first history request must retain the larger
-    // bound. Neither a restart nor a narrower retry may drop it.
-    index.lock().unwrap().pq_support = false;
-    assert!(
-        db.recover_legacy_pq_transparent_account_through(
-            &mut client,
-            account,
-            confirmations,
-            key(2)
-        )
-        .await
-        .is_err()
-    );
-    drop(db);
-    let mut db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng())
-        .unwrap()
-        .with_transparent_ledger_mode(TransparentLedgerMode::Public);
-    assert!(matches!(
-        db.pq_transparent_balance(account, confirmations).unwrap(),
-        PqTransparentBalanceStatus::SyncRequired
-    ));
-    index.lock().unwrap().pq_support = true;
-    assert!(matches!(
-        db.recover_legacy_pq_transparent_account(&mut client, account, confirmations).await.unwrap(),
-        PqTransparentSync::Provision(range) if range == (key(1)..key(2))
-    ));
-    assert!(
-        db.provision_pq_transparent_keys(account, &mut signer, key(2)..key(3))
-            .is_err()
-    );
-    db.provision_pq_transparent_keys(account, &mut signer, key(1)..key(2))
-        .unwrap();
-    assert!(matches!(
-        db.sync_pq_transparent_account(&mut client, account, confirmations).await.unwrap(),
-        PqTransparentSync::Provision(range) if range == (key(2)..key(3))
-    ));
-    assert!(matches!(
-        db.pq_transparent_balance(account, confirmations).unwrap(),
-        PqTransparentBalanceStatus::SyncRequired
-    ));
-    db.provision_pq_transparent_keys(account, &mut signer, key(2)..key(3))
-        .unwrap();
-    assert!(matches!(
-        db.sync_pq_transparent_account(&mut client, account, confirmations).await.unwrap(),
-        PqTransparentSync::Complete(balance) if balance.total().into_u64() == 75
-    ));
-    assert!(
-        db.provision_pq_transparent_keys(account, &mut signer, key(3)..key(4))
-            .is_err()
-    );
-    assert!(matches!(
-        db.issue_pq_transparent_receiver(account).unwrap(),
-        IssuedReceiver::Fresh(_)
-    ));
-    drop(db);
-    let mut db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng()).unwrap();
-    assert!(
-        matches!(db.pq_transparent_balance(account, confirmations).unwrap(), PqTransparentBalanceStatus::Complete(balance) if balance.total().into_u64() == 75)
-    );
-}
-
-#[tokio::test]
-async fn recovery_remains_pending_when_completion_rolls_back() {
-    let (_file, mut db, account, _, _index, mut client) = wallet_and_index(1, |_| None).await;
-    complete(&mut db, &mut client, account).await;
-    let confirmations = crate::wallet::pq_transparent::one_confirmation();
-    db.conn
-        .execute_batch(
-            "CREATE TEMP TRIGGER fail_completion BEFORE UPDATE OF initial_scan_required
-         ON pq_transparent_accounts WHEN NEW.initial_scan_required=0
-         BEGIN SELECT RAISE(ABORT, 'simulated completion failure'); END;",
-        )
-        .unwrap();
-    assert!(
-        db.recover_legacy_pq_transparent_account(&mut client, account, confirmations)
-            .await
-            .is_err()
-    );
-    assert!(matches!(
-        db.pq_transparent_balance(account, confirmations).unwrap(),
-        PqTransparentBalanceStatus::SyncRequired
-    ));
-    db.conn
-        .execute_batch("DROP TRIGGER fail_completion")
-        .unwrap();
-    assert_eq!(complete(&mut db, &mut client, account).await, block(TIP, 7));
-}
-
-#[tokio::test]
-async fn recovery_before_the_first_key_is_isolated_to_the_requested_account() {
-    let (_file, mut db, first, _, _index, mut client) = wallet_and_index(1, |_| None).await;
-    let confirmations = crate::wallet::pq_transparent::one_confirmation();
-    let seed = SecretVec::new(vec![81; 32]);
-    let birthday =
-        AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
-    let (account, _) = db.create_account("Other", &seed, &birthday, None).unwrap();
-    // Adding an account can rewind existing scans. Establish coverage after
-    // the import so that only the recovery request separates these reads.
-    db.update_chain_tip(TIP.into()).unwrap();
-    complete(&mut db, &mut client, first).await;
-    assert!(matches!(
-        db.pq_transparent_balance(first, confirmations).unwrap(),
-        PqTransparentBalanceStatus::Complete(_)
-    ));
-    let one = PqKeyIndex::new(1).unwrap();
-    assert!(matches!(
-        db.recover_legacy_pq_transparent_account_through(&mut client, account, confirmations, one).await.unwrap(),
-        PqTransparentSync::Provision(range) if range == (PqKeyIndex::ZERO..one)
-    ));
-    let mut signer = SeedPqSigner::new(&seed, &network(), TIP.into()).unwrap();
-    db.provision_pq_transparent_keys(account, &mut signer, PqKeyIndex::ZERO..one)
-        .unwrap();
-    assert_eq!(
-        db.pq_transparent_refill_range(account).unwrap(),
-        Some(one..one.saturating_add(1))
-    );
-    assert!(matches!(
-        db.pq_transparent_balance(first, confirmations).unwrap(),
-        PqTransparentBalanceStatus::Complete(_)
-    ));
-    db.delete_account(account).unwrap();
-    let count: u32 = db
-        .conn
-        .query_row("SELECT COUNT(*) FROM pq_transparent_recovery", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(count, 0);
-}
-
-#[tokio::test]
-async fn recovery_upgrade_preserves_ordinary_coverage_and_does_not_start_a_search() {
-    let (_file, mut db, account, _, _index, mut client) = wallet_and_index(1, |_| None).await;
-    complete(&mut db, &mut client, account).await;
-    let id = wallet::get_account_ref(&db.conn, account).unwrap().0;
-    index_payment(&db.conn, id, 0, 75, 12.into(), false);
-    db.conn
-        .execute(
-            "UPDATE pq_transparent_keys SET settled=1 WHERE account_id=?1",
-            [id],
-        )
-        .unwrap();
-    // Recreate the rc.2 schema, which lacks just this empty table.
-    db.conn
-        .execute_batch("DROP TABLE pq_transparent_recovery")
-        .unwrap();
-    assert_eq!(
-        db.conn
-            .execute(
-                "DELETE FROM schemer_migrations WHERE id=?1",
-                [crate::wallet::init::migrations::PQ_TRANSPARENT_RECOVERY]
-            )
-            .unwrap(),
-        1
-    );
-    for _ in 0..2 {
-        WalletMigrator::new().init_or_migrate(&mut db).unwrap();
-        assert_eq!(db.pq_transparent_refill_range(account).unwrap(), None);
-        assert!(
-            matches!(db.pq_transparent_balance(account, crate::wallet::pq_transparent::one_confirmation()).unwrap(), PqTransparentBalanceStatus::Complete(balance) if balance.total().into_u64() == 75)
-        );
-    }
 }
 
 #[tokio::test]
