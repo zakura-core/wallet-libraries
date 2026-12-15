@@ -53,8 +53,16 @@ own transport can validate a response using `LightdInfo::payment_branch`.
 
 Run `client.check_transaction_branch(network, &raw).await?` on the actual
 broadcast route with the original signed bytes before each submission. This
-only checks the branch header. Keep your existing transaction validation,
-expiry and input checks. A failed check sent no transaction. Handle a lost
+only checks the branch header. Keep your transaction, expiry and input checks.
+
+`data_api::wallet::validate_transaction_for_target` compares the signed ID
+with the installed upgrade schedule. It returns `ObsoleteConsensusBranch`
+for an unfamiliar ID even if you selected it under NU8 rules. If your
+submission path requires this check, hold the payment until the installed
+schedule recognizes the branch. Never treat a matching header as a substitute
+for the other checks.
+
+A failed check sent no transaction. Handle a lost
 response after submission separately. Never change or re-sign saved bytes
 automatically. For history, `data_api::read_history_transaction` decodes
 compatible transactions without authorizing any payment.

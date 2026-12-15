@@ -76,6 +76,10 @@ fn check(
 /// height of zero (no expiry) or at least `target_height`, and its shielded bundles fit the
 /// NU7 per-pool and combined block budgets when NU7 is active at `target_height`.
 ///
+/// This check always uses the installed branch schedule. It returns
+/// [`AcceptanceError::ObsoleteConsensusBranch`] for an unfamiliar branch ID even when
+/// the wallet explicitly selected it for a compatible NU8 payment.
+///
 /// At NU8, visible outside funding is refused if the transaction has Sapling outputs.
 /// A finished transaction hides individual Orchard and Ironwood note values. A zero or
 /// negative net balance does not prove the absence of spends. Establish this rule while
