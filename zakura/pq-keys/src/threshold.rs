@@ -420,7 +420,7 @@ impl PqThresholdKeys {
 ///
 /// The only ways to hold one are [`accept`](Self::accept) and
 /// [`accept_update`](Self::accept_update), which apply ZIP 48's acceptance rules and check
-/// this wallet's own key at every index the policy defines. Storage, address issuance and
+/// every key in this wallet's batch, including keys for future addresses. Storage, issuance and
 /// the threshold body are the caller's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqThresholdPolicy {
@@ -430,9 +430,9 @@ pub struct PqThresholdPolicy {
 
 impl PqThresholdPolicy {
     /// Accepts an initial policy of `threshold` and `batches`, of which `batches[own]` is
-    /// this wallet's. It checks what [`PqThresholdKeys::new`] checks, and that for every
-    /// index the policy defines, the key of `batches[own]` is the key `signer` derives for
-    /// that batch's account and profile, and the signer's seed fingerprint is the batch's.
+    /// this wallet's. In addition to the checks in [`PqThresholdKeys::new`], the signer
+    /// must match the batch's seed fingerprint and derive every key in `batches[own]`
+    /// for its account and profile, even if other cosigners supplied fewer keys.
     pub fn accept<S: PqThresholdSigner>(
         threshold: u8,
         batches: Vec<PqKeyBatch>,
@@ -447,7 +447,7 @@ impl PqThresholdPolicy {
             }));
         }
         let policy = Self { keys, own };
-        policy.check_own_keys(signer, policy.defined_indices())?;
+        policy.check_own_keys(signer, 0)?;
         Ok(policy)
     }
 
@@ -461,9 +461,8 @@ impl PqThresholdPolicy {
     /// indices the cosigner's earlier batches cover, so passing one on its own, or one that
     /// leaves a gap, changes the batch's start and is rejected.
     ///
-    /// The own key is then checked, as in [`accept`](Self::accept), at every index the
-    /// update newly defines. The indices this policy already defines were checked when it
-    /// was accepted, and the update keeps their keys.
+    /// The signer checks only keys appended to this wallet's batch. Previously checked
+    /// keys cannot change, even when another cosigner's batch now completes an address.
     ///
     /// On failure this policy is unchanged.
     pub fn accept_update<S: PqThresholdSigner>(
@@ -479,8 +478,8 @@ impl PqThresholdPolicy {
                 .map_err(PqThresholdError::Policy)?,
             own: self.own,
         };
-        let newly_defined = self.defined_indices().end..updated.defined_indices().end;
-        updated.check_own_keys(signer, newly_defined)?;
+        let first_new = self.batches()[self.own].indices().end;
+        updated.check_own_keys(signer, first_new)?;
         *self = updated;
         Ok(())
     }
@@ -515,17 +514,18 @@ impl PqThresholdPolicy {
         self.keys.keys_at(index)
     }
 
-    /// Checks that `signer` derives this wallet's own key at every index in `indices`.
+    /// Check the entire new part of our batch before its keys become immutable.
     fn check_own_keys<S: PqThresholdSigner>(
         &self,
         signer: &mut S,
-        indices: Range<u32>,
+        first_new: u32,
     ) -> Result<(), PqThresholdError<S::Error>> {
+        let own = &self.batches()[self.own];
+        let indices = first_new..own.indices().end;
         if indices.is_empty() {
             return Ok(());
         }
-        let own = &self.batches()[self.own];
-        let start = PqKeyIndex::new(indices.start).expect("a defined index");
+        let start = PqKeyIndex::new(indices.start).expect("an index in the cosigner's batch");
         let (fingerprint, derived) =
             provision_range(signer, own.account, own.profile, start, indices.len())?;
         if fingerprint != own.seed_fingerprint {
@@ -671,7 +671,7 @@ pub enum PqPolicyError {
     },
     /// The own signer's seed is not the one the own batch names.
     OwnSeedMismatch,
-    /// The own batch's key at a defined index is not the key the own signer derives.
+    /// A key in this wallet's batch differs from the key its signer derives.
     OwnKeyMismatch {
         /// The first index whose key differs.
         index: u32,
@@ -1239,21 +1239,22 @@ mod tests {
         );
     }
 
-    /// The policy defines only the indices every batch covers, and the wallet checks its
-    /// own key at each of them but not beyond.
+    /// The wallet checks its whole batch even when only a prefix defines addresses.
     #[test]
-    fn defined_indices_are_those_every_batch_covers() {
+    fn pending_keys_are_checked_before_accepting_a_policy() {
         let mut signers: Vec<_> = (1..=3).map(cosigner).collect();
         let batches = vec![
             export(&mut signers[0], 0, 5),
             export(&mut signers[1], 0, 3),
             export(&mut signers[2], 0, 4),
         ];
-        // The own batch's keys at indices 3 and 4 are not defined, so a wrong key there is
-        // not checked.
-        let mut own = batches.clone();
-        own[0] = replace_key(&batches[0], 4, [0xaa; PQ_PUBLIC_KEY_BYTES]);
-        let policy = PqThresholdPolicy::accept(2, own, 0, &mut signers[0]).unwrap();
+        let mut wrong = batches.clone();
+        wrong[0] = replace_key(&batches[0], 4, [0xaa; PQ_PUBLIC_KEY_BYTES]);
+        assert_eq!(
+            PqThresholdPolicy::accept(2, wrong, 0, &mut signers[0]).map_err(policy_error),
+            Err(PqPolicyError::OwnKeyMismatch { index: 4 })
+        );
+        let policy = PqThresholdPolicy::accept(2, batches.clone(), 0, &mut signers[0]).unwrap();
         assert_eq!(policy.defined_indices(), 0..3);
         assert_eq!(
             policy.keys_at(index(2)).unwrap(),
@@ -1270,9 +1271,49 @@ mod tests {
                 account: AccountId::ZERO,
                 profile: REGULAR,
                 start: index(0),
-                count: 3
+                count: 5
             })
         );
+    }
+
+    #[test]
+    fn pending_keys_are_checked_once_when_appended() {
+        let (mut signers, mut batches) = cosigners(3);
+        let mut policy = PqThresholdPolicy::accept(2, batches.clone(), 1, &mut signers[1]).unwrap();
+        let held = policy.clone();
+        batches[1].extend(&export(&mut signers[1], 3, 2)).unwrap();
+        let mut wrong = batches.clone();
+        wrong[1] = replace_key(&batches[1], 3, [0xaa; PQ_PUBLIC_KEY_BYTES]);
+        assert_eq!(
+            policy
+                .accept_update(2, wrong, &mut signers[1])
+                .map_err(policy_error),
+            Err(PqPolicyError::OwnKeyMismatch { index: 3 })
+        );
+        assert_eq!(policy, held);
+
+        let calls_before = signers[1].threshold_keygen_calls().len();
+        policy
+            .accept_update(2, batches.clone(), &mut signers[1])
+            .unwrap();
+        assert_eq!(policy.defined_indices(), 0..3);
+        assert_eq!(
+            signers[1].threshold_keygen_calls()[calls_before..],
+            [PqThresholdKeygenCall {
+                account: AccountId::ZERO,
+                profile: REGULAR,
+                start: index(3),
+                count: 2
+            }]
+        );
+
+        // The other cosigners catch up without another request to our signer.
+        for i in [0, 2] {
+            batches[i].extend(&export(&mut signers[i], 3, 2)).unwrap();
+        }
+        policy.accept_update(2, batches, &mut signers[1]).unwrap();
+        assert_eq!(policy.defined_indices(), 0..5);
+        assert_eq!(signers[1].threshold_keygen_calls().len(), calls_before + 1);
     }
 
     /// The wallet rejects a policy whose own batch holds a key its signer does not derive at
@@ -1290,8 +1331,7 @@ mod tests {
         assert!(PqThresholdPolicy::accept(2, wrong, 0, &mut signers[0]).is_ok());
     }
 
-    /// An update that only adds keys above the held indices is accepted, and the wallet
-    /// checks its own key only at the newly defined indices.
+    /// The wallet checks only the keys added to its own batch.
     #[test]
     fn update_accepts_keys_above_the_held_ones() {
         let (mut signers, batches) = cosigners(3);
@@ -1323,8 +1363,7 @@ mod tests {
             }]
         );
 
-        // An update in which only one cosigner extends defines no new index, and needs no
-        // own-key check.
+        // Only another cosigner extends its batch, so our signer has no work to do.
         let mut uneven = updated.clone();
         uneven[0].extend(&export(&mut signers[0], 5, 1)).unwrap();
         let calls_before = signers[1].threshold_keygen_calls().len();

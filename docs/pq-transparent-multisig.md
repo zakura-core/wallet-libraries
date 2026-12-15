@@ -101,8 +101,9 @@ over a separate trusted channel. The draft leaves the batch and policy byte
 encodings open, so applications need an agreed format for this exchange.
 
 **Coordinator** and **cosigners** use the same ordered list. The coordinator
-checks the public policy. Each cosigner additionally checks its own keys with
-its signer. Alice's slot is 0, Bob's is 1 and Charlie's is 2.
+checks the public policy. Each cosigner checks every key in its own batch with
+its signer, even when other cosigners have supplied fewer keys. Alice's slot
+is 0, Bob's is 1 and Charlie's is 2.
 
 ```rust
 // Coordinator
