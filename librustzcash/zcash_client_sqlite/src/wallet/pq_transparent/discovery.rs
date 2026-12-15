@@ -860,6 +860,10 @@ pub(in crate::wallet) fn delete_account_rows(
         [account_uuid],
     )?;
     conn.execute(
+        &format!("DELETE FROM pq_transparent_recovery WHERE account_id IN {account}"),
+        [account_uuid],
+    )?;
+    conn.execute(
         &format!("DELETE FROM pq_transparent_accounts WHERE account_id IN {account}"),
         [account_uuid],
     )?;
@@ -1280,6 +1284,12 @@ mod tests {
             .unwrap();
         }
 
+        conn.execute(
+            "INSERT INTO pq_transparent_recovery (account_id, minimum_end, active)
+             VALUES (?1, 2, 1), (?2, 1, 0)",
+            params![deleted_id, kept_id],
+        )
+        .unwrap();
         db.delete_account(deleted).unwrap();
 
         let conn = &db.conn;
@@ -1288,6 +1298,7 @@ mod tests {
         };
         for table in [
             "pq_transparent_accounts",
+            "pq_transparent_recovery",
             "pq_transparent_keys",
             "pq_transparent_receipts",
             "pq_transparent_proposals",
@@ -1386,6 +1397,12 @@ mod tests {
             .unwrap();
         }
 
+        conn.execute(
+            "INSERT INTO pq_transparent_recovery (account_id, minimum_end, active)
+             VALUES (?1, 2, 1), (?2, 1, 0)",
+            params![deleted_id, kept_id],
+        )
+        .unwrap();
         db.delete_account(deleted).unwrap();
 
         let conn = &db.conn;
@@ -1394,6 +1411,7 @@ mod tests {
         };
         for table in [
             "pq_transparent_accounts",
+            "pq_transparent_recovery",
             "pq_transparent_keys",
             "pq_transparent_receipts",
             "pq_transparent_proposals",
