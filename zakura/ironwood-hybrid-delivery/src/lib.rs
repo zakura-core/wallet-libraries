@@ -185,8 +185,11 @@
 //!
 //! - *An observer of the chain today* sees one 1,088-byte ML-KEM ciphertext per action,
 //!   whatever the action is, and so cannot tell hybrid payments from legacy payments or
-//!   padding by their entries. This relies on ML-KEM-768 ciphertexts not revealing which
-//!   key they were made for, which this prototype assumes without further analysis.
+//!   padding by their entries, nor link an entry to the recipient's encapsulation key.
+//!   That rests on ML-KEM-768 ciphertexts not revealing which key they were made for
+//!   (anonymity, also called key privacy). Anonymity results exist for Kyber, the
+//!   scheme ML-KEM came from; that they carry over to ML-KEM exactly as standardized in
+//!   FIPS 203 is an assumption of this prototype, not something it shows.
 //! - *An attacker who later breaks the elliptic-curve key agreement* can compute the
 //!   native note key of an action, but for a hybrid note that is not enough: `K` also
 //!   depends on `ss`, which needs the recipient's KEM decapsulation key. Legacy outputs,
@@ -204,9 +207,18 @@
 //! - The refusal happens only in this crate's scanner. A wallet's ordinary scanner,
 //!   given the hybrid incoming viewing key, would decrypt an ECDH-only note to a hybrid
 //!   receiver and treat it as spendable.
-//! - A hybrid note to an address that is not from the hybrid key (for example, a sender
-//!   who pairs an ordinary address of the account with its encapsulation key) is not
-//!   found by this scanner.
+//! - A note paid to a hybrid address in another pool, or in a bundle type or variant
+//!   this scanner does not read (for example an ECDH-only note in the Orchard pool), is
+//!   neither credited nor refused: the scanner reads only Ironwood bundles, so the
+//!   wallet does not show it at all.
+//! - The holder of only an incoming viewing key (for example a payment processor) cannot
+//!   detect hybrid payments: finding them needs the KEM secret, which the hybrid viewing
+//!   key holds and the incoming viewing key does not.
+//! - A hybrid note to an ordinary address of the account (for example, from a sender who
+//!   pairs that address with the account's encapsulation key) is lost in practice. The
+//!   hybrid scanner tries only the hybrid key's addresses, and an ordinary scanner has no
+//!   KEM secret; recovering it would need a scanner that combines the ordinary incoming
+//!   viewing key with the account's KEM key, which nothing here provides.
 //! - Compact (light-client) scanning: compact trial decryption uses the native note key
 //!   and compact blocks carry no delivery data, so hybrid notes are found only from full
 //!   transactions.
