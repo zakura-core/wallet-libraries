@@ -182,6 +182,20 @@ fn ecdh_only(payments: &[(Address, u64)]) -> (UnauthorizedBundle<ZatBalance>, Bu
     builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap()
 }
 
+/// Builds an ordinary Ironwood bundle, with no delivery data, that pays each address an
+/// ECDH-only note: what a coinbase transaction carries.
+fn ordinary(payments: &[(Address, u64)]) -> UnauthorizedBundle<ZatBalance> {
+    let mut builder = bundle_builder(None);
+    for (n, (address, value)) in payments.iter().enumerate() {
+        builder
+            .add_output(None, *address, NoteValue::from_raw(*value), memo(n as u8))
+            .unwrap();
+    }
+    let (bundle, _) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
+    assert!(bundle.delivery().is_none());
+    bundle
+}
+
 fn kem_len() -> DeliveryLen {
     DeliveryLen::new(ENTRY_LEN).unwrap()
 }
@@ -434,8 +448,9 @@ fn a_changed_ephemeral_key_commitment_or_ciphertext_hides_the_note() {
 }
 
 /// An ECDH-only note to a hybrid address of either scope is refused in an ordinary
-/// transaction and credited in a coinbase transaction, and no list of issued receivers
-/// is needed to tell: index 7 was never handed out.
+/// transaction and credited in a coinbase transaction (whose bundle has no delivery
+/// data), and no list of issued receivers is needed to tell: index 7 was never handed
+/// out.
 #[test]
 fn an_ecdh_only_note_to_a_hybrid_address_is_refused_unless_coinbase() {
     let alice = Wallet::from_seed(1);
@@ -456,14 +471,20 @@ fn an_ecdh_only_note_to_a_hybrid_address_is_refused_unless_coinbase() {
     assert!(matches!(at(&found, 1), Incoming::Refused(n)
         if n.address == internal && n.scope == Scope::Internal && n.note.value().inner() == 700));
 
-    let found = alice.view().scan_bundle(&bundle, true);
-    assert_eq!(found.len(), 2);
-    for n in 0..2 {
-        let found = at(&found, n);
-        assert!(matches!(found, Incoming::CoinbaseEcdhOnly(_)));
-        assert!(found.is_credited());
-    }
-    assert_eq!(value(&at(&alice.view().scan_bundle(&bundle, true), 0)), 500);
+    let coinbase = ordinary(&[(external, 500), (internal, 700)]);
+    let mut found: Vec<_> = alice
+        .view()
+        .scan_bundle(&coinbase, true)
+        .into_iter()
+        .map(|(_, found)| {
+            assert!(matches!(found, Incoming::CoinbaseEcdhOnly(_)));
+            assert!(found.is_credited());
+            let note = found.note().unwrap();
+            (value(&found), note.scope)
+        })
+        .collect();
+    found.sort_by_key(|&(value, _)| value);
+    assert_eq!(found, [(500, Scope::External), (700, Scope::Internal)]);
 }
 
 #[test]
@@ -731,7 +752,7 @@ fn a_wallet_restored_from_its_seed_reaches_the_same_result() {
             false,
         ),
         (
-            ecdh_only(&[(original.hybrid_address(6, Scope::External), 55)]).0,
+            ordinary(&[(original.hybrid_address(6, Scope::External), 55)]),
             true,
         ),
         // Someone else's payment.
@@ -1216,4 +1237,30 @@ fn a_fixed_randomness_payment_has_known_bytes_and_decrypts() {
         recover_output(&sender().ovk(), action, Some(entry)),
         Outgoing::Hybrid(_)
     ));
+}
+
+/// The coinbase exemption needs both the caller's word and a bundle without delivery
+/// data. Consensus forbids the delivery variant in a coinbase transaction, so an
+/// ECDH-only note in a delivery bundle is refused even if the caller says the
+/// transaction is a coinbase.
+#[test]
+fn a_delivery_bundle_is_never_treated_as_a_coinbase() {
+    let alice = Wallet::from_seed(1);
+    let address = alice.hybrid_address(0, Scope::External);
+    let kind = |bundle: &UnauthorizedBundle<ZatBalance>, is_coinbase| {
+        let found = alice.view().scan_bundle(bundle, is_coinbase);
+        assert_eq!(found.len(), 1);
+        match &found[0].1 {
+            Incoming::Hybrid(_) => "hybrid",
+            Incoming::CoinbaseEcdhOnly(_) => "coinbase",
+            Incoming::Refused(_) => "refused",
+            Incoming::Nothing => "nothing",
+        }
+    };
+    let (delivery, _) = ecdh_only(&[(address, 10)]);
+    assert_eq!(kind(&delivery, false), "refused");
+    assert_eq!(kind(&delivery, true), "refused");
+    let plain = ordinary(&[(address, 10)]);
+    assert_eq!(kind(&plain, false), "refused");
+    assert_eq!(kind(&plain, true), "coinbase");
 }

@@ -75,8 +75,10 @@
 //! note ([`Incoming::Refused`], not credited, with the note so that a wallet can show it
 //! and later sweep it with the hybrid spending key), or nothing. A coinbase transaction
 //! cannot carry the delivery variant, so an ECDH-only note from a coinbase transaction
-//! is exempt and credited ([`Incoming::CoinbaseEcdhOnly`]); the caller says whether the
-//! transaction is a coinbase.
+//! is exempt and credited ([`Incoming::CoinbaseEcdhOnly`]). The caller says whether the
+//! transaction is a coinbase, and the exemption also requires that the action have no
+//! delivery entry: a bundle with delivery data cannot be a coinbase bundle, so its
+//! ECDH-only notes are refused even if the caller says otherwise.
 //!
 //! The hybrid full viewing key alone is enough to scan, so a viewing-only wallet finds
 //! and reads hybrid notes. A sender recovers what it sent with only its outgoing viewing

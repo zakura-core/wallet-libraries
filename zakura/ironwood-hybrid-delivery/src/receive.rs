@@ -44,9 +44,9 @@ pub enum Incoming {
     /// A hybrid note to one of the hybrid key's addresses, of either scope. Credited to
     /// the spendable balance.
     Hybrid(ReceivedNote),
-    /// An ECDH-only note from a coinbase transaction to one of the hybrid key's
-    /// addresses. Credited: a coinbase transaction cannot carry the delivery variant, so
-    /// it cannot pay a hybrid note.
+    /// An ECDH-only note from a coinbase transaction, in a bundle without delivery data,
+    /// to one of the hybrid key's addresses. Credited: a coinbase transaction cannot
+    /// carry the delivery variant, so it cannot pay a hybrid note.
     CoinbaseEcdhOnly(ReceivedNote),
     /// An ECDH-only note from any other transaction to one of the hybrid key's
     /// addresses. Refused: it lacks the post-quantum protection the receiver asked for,
@@ -127,8 +127,13 @@ impl HybridFullViewingKey {
     ///
     /// Every address of the hybrid key is a hybrid receiver, so a note that only
     /// ordinary decryption opens is an ECDH-only payment to a hybrid receiver: it is
-    /// [`Incoming::Refused`], unless `is_coinbase`, when it is
-    /// [`Incoming::CoinbaseEcdhOnly`]. No list of issued receivers is needed.
+    /// [`Incoming::Refused`], unless `is_coinbase` and the action has no delivery entry,
+    /// when it is [`Incoming::CoinbaseEcdhOnly`]. No list of issued receivers is needed.
+    ///
+    /// The coinbase exemption is not taken on the caller's word alone: consensus
+    /// forbids the delivery variant in a coinbase transaction, so an action with a
+    /// delivery entry is never treated as a coinbase output, whatever `is_coinbase`
+    /// says.
     pub fn scan_action<T>(
         &self,
         action: &Action<T>,
@@ -155,7 +160,7 @@ impl HybridFullViewingKey {
             }
         }
         match ecdh_only {
-            Some(note) if is_coinbase => Incoming::CoinbaseEcdhOnly(note),
+            Some(note) if is_coinbase && entry.is_none() => Incoming::CoinbaseEcdhOnly(note),
             Some(note) => Incoming::Refused(note),
             None => Incoming::Nothing,
         }
