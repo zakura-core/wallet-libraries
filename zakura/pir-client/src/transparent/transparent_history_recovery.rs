@@ -23,8 +23,10 @@ use std::{any::Any, path::Path, time::Duration};
 use zakura_pir_protocol::transparent::filter::ShardMap;
 use zakura_pir_protocol::transparent::recovery::TransparentAddressWatchSet;
 
+#[cfg(feature = "sqlite")]
+pub(crate) use preflight::service_geometry;
 pub(crate) use preflight::{
-    check_publication_limits, ensure_mainnet_publication, refuse_parent_filters, service_geometry,
+    check_publication_limits, ensure_mainnet_publication, legacy_geometry, refuse_parent_filters,
 };
 
 #[cfg(doc)]
@@ -36,11 +38,9 @@ use crate::transparent::progress::{FailedEntries, Outcome, Progress};
 use preflight::{accepted_target, watch_floor};
 use sync_inputs::{FloorAcceptingChain, RecordingFilterSource, watched_scripts};
 
-/// The only shard schema this adapter reads.
-///
-/// Every companion is bound to it, and a pass refuses a service whose init
-/// names another schema before requesting any manifest or private query.
-pub const SCHEMA: &str = "transparent-shard-v13";
+/// Current schema and companion format. A companion keeps its identity
+/// across cutover. Its publication set binds each sync to the served schema.
+pub const SCHEMA: &str = zakura_pir_protocol::transparent::shard::SCHEMA;
 
 /// Identity and finite resource bounds for one account's recovery passes.
 ///
@@ -202,14 +202,28 @@ impl TransparentHistoryRecovery {
         // Refusals before any filter or private retrieval, in the documented order.
         self.check_watch_set(watch)?;
         refuse_parent_filters(filters)?;
-        let (mut filters, map_fetch_bytes) =
-            RecordingFilterSource::fetch(filters).map_err(failure)?;
-        let map: ShardMap = serde_json::from_slice(filters.map()).map_err(failure)?;
         let floor = watch_floor(watch, target.height);
-        self.check_limits(&map, floor)?;
-        ensure_mainnet_publication(&map)?;
-        let geometry = service_geometry(transport)?;
-        if let Some(lagging_replica) = self.gate_publication_set(&map, chain)? {
+        // A cutover can race the two requests. Retry both once before
+        // binding or resetting the store, even when the filters match.
+        let mut map_fetch_bytes = 0u64;
+        let mut retried = false;
+        let (mut filters, map, geometry, schema) = loop {
+            let (source, cost) = RecordingFilterSource::fetch(filters).map_err(failure)?;
+            map_fetch_bytes = map_fetch_bytes.saturating_add(cost);
+            let map: ShardMap = serde_json::from_slice(source.map()).map_err(failure)?;
+            self.check_limits(&map, floor)?;
+            ensure_mainnet_publication(&map)?;
+            if let Some((geometry, schema)) =
+                legacy_geometry(transport, &map, source.map(), target.height)?
+            {
+                break (source, map, geometry, schema);
+            }
+            if retried {
+                return Err(failure("init and shard map disagree"));
+            }
+            retried = true;
+        };
+        if let Some(lagging_replica) = self.gate_publication_set(&map, schema.name(), chain)? {
             return Ok(lagging_replica);
         }
 
@@ -225,7 +239,7 @@ impl TransparentHistoryRecovery {
             max_queries: Some(self.config.queries),
             max_private_bytes: Some(self.config.private_bytes),
         };
-        let synced = match crate::transparent::engine::sync_into(
+        let synced = match crate::transparent::engine::sync::sync_into_tracking(
             &mut self.store,
             &map,
             map_fetch_bytes,
@@ -236,6 +250,8 @@ impl TransparentHistoryRecovery {
             transport,
             &limits,
             &sync_target.anchor,
+            Some(schema),
+            &mut None,
         ) {
             Ok(report) => Some(report),
             Err(SyncError::SealedRewrite { .. }) => return self.refused_rewrite_batch(&map),

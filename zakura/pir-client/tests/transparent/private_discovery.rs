@@ -165,6 +165,10 @@ const SPENT_LATE: u8 = 0x15;
 
 impl Publication {
     fn start() -> Self {
+        Self::publish(false)
+    }
+
+    fn publish(v12: bool) -> Self {
         let paid = |tag, height, id| (script(candidate(tag)), receive(height, txid(id)));
         let shards = [
             shard(
@@ -190,7 +194,16 @@ impl Publication {
             shard(H0 + 600, END, false, vec![paid(PAID_TAIL, H0 + 650, 5)], 3),
         ];
         let dir = tempfile::tempdir().unwrap();
-        let map = fixture::publish(dir.path(), &shards, SEAL, synthetic, vec![]);
+        let map = if v12 {
+            zakura_pir_client::transparent::testing::service::publish_v12(
+                dir.path(),
+                &shards,
+                SEAL,
+                synthetic,
+            )
+        } else {
+            fixture::publish(dir.path(), &shards, SEAL, synthetic, vec![])
+        };
         let mut server = Server::start();
         let url = server.serve(dir.path());
         Self {
@@ -504,4 +517,25 @@ fn a_pass_stopped_by_its_budget_with_nothing_confirmed_is_incomplete() {
     assert!(discovery.progress.covered_through < END);
     // Nothing is reported; the rest is unknown, which only the outcome says.
     assert_eq!(discovery.active, Vec::<usize>::new());
+}
+
+#[test]
+fn v12_discovery_matches_the_rc3_publication() {
+    use sha2::{Digest, Sha256};
+    let _heavy = HEAVY.lock().unwrap_or_else(PoisonError::into_inner);
+    let publication = Publication::publish(true);
+    // The rc.3 publisher at d441c849 produced this map for the same candidates.
+    // Its manifest digests commit to the v12 filters and directory rows.
+    assert_eq!(
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(&publication.map).unwrap()
+        )),
+        "9c9333e24ad54c6b022d2a295440917fad37a1438c7f1c34443cfa5127e13ffe"
+    );
+    let discovery = publication
+        .discover(&[PAID_SEALED, PAID_TAIL, IDLE, PAID_EARLY, SPENT_LATE], H0)
+        .unwrap();
+    assert_eq!(discovery.active, vec![0, 1, 3, 4]);
+    assert_eq!(discovery.progress.outcome, Outcome::Complete);
+    assert_eq!(discovery.progress.covered_through, END);
 }

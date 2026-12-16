@@ -479,7 +479,9 @@ pub(super) fn look_ahead<S: WalletStore, F: FilterSource, T: ShardTransport>(
                     planned.iter().find(|p| p.entry.shard_id == shard_id),
                 ) {
                     let previous = previous_digest_of(map, shard_id);
-                    if let Ok(manifest) = verify_manifest(raw, shard.entry, &previous, map) {
+                    if let Ok(manifest) = verify_manifest(raw, shard.entry, &previous, map)
+                        && manifest.schema == geometry.schema
+                    {
                         manifests.insert(shard_id, manifest);
                     }
                 }

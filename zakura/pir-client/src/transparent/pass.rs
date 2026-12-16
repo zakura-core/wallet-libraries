@@ -126,7 +126,8 @@ impl TransparentHistoryRecovery {
     /// shard limit, its declarations at any height within
     /// [`MAX_SUPERSEDED`](zakura_pir_protocol::transparent::filter::wire::MAX_SUPERSEDED), and it must name Zcash
     /// mainnet's network and genesis block; and the service's init must name
-    /// [`SCHEMA`](crate::transparent::SCHEMA). A failed check is [`PassError::Invalid`] without further
+    /// [`SCHEMA`](crate::transparent::SCHEMA) or v12 when the target and
+    /// publication both precede NU8. A failed check is [`PassError::Invalid`] without further
     /// requests. A watch set with no addresses needs nothing retrieved: once its target is
     /// accepted, the pass sends no request and holds a batch with no commits,
     /// [`Outcome::Complete`](crate::transparent::Outcome::Complete) at the target.
@@ -138,6 +139,11 @@ impl TransparentHistoryRecovery {
     /// [`Outcome::Behind`](crate::transparent::Outcome::Behind). Otherwise the pass is
     /// [`Outcome::Behind`](crate::transparent::Outcome::Behind) at once. Commits keep the watch set's context
     /// either way.
+    ///
+    /// If init advertises a different map digest, the wallet fetches both
+    /// documents once more before touching saved coverage. A second mismatch
+    /// returns [`PassError::Failure`]. A mismatch on refresh leaves the batch
+    /// pending until a new pass can start with a consistent publication.
     ///
     /// The batch is built from the shard map the sync finished with, which is the first one fetched
     /// unless the sync refreshed it; no further map is fetched. Its [`BatchState`] says whether the

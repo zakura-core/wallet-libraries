@@ -26,7 +26,7 @@ use crate::transparent::convert::address_script;
 use crate::transparent::error::{RecoveryError, ensure_valid, failure};
 use crate::transparent::progress::{Outcome, Progress};
 use crate::transparent::transparent_history_recovery::{
-    check_publication_limits, ensure_mainnet_publication, refuse_parent_filters, service_geometry,
+    check_publication_limits, ensure_mainnet_publication, legacy_geometry, refuse_parent_filters,
 };
 
 /// Finite bounds for one discovery.
@@ -63,7 +63,8 @@ pub struct Discovery {
 /// `filters` must not use the parent filter experiment; the shard map must be
 /// well formed, within the shard limit, name Zcash mainnet's network and
 /// genesis block, and start at or below `floor`; and the service's init must
-/// name [`crate::transparent::SCHEMA`]. A failed check returns [`RecoveryError::Invalid`]
+/// name [`crate::transparent::SCHEMA`] or v12 for a pre-NU8 publication.
+/// A failed check returns [`RecoveryError::Invalid`]
 /// without further requests. A floor above the publication's end is
 /// [`Outcome::Behind`] with nothing found, after only the map was fetched.
 ///
@@ -147,7 +148,8 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
         height: last.end_height,
         hash: last.terminal_block_hash.clone(),
     };
-    let geometry = service_geometry(transport)?;
+    let (geometry, schema) = legacy_geometry(transport, &map, &raw_map, target.height)?
+        .ok_or_else(|| failure("init and shard map disagree"))?;
     let chain = PublicationChain::of(&map);
     let work = WorkLimits {
         max_queries: Some(limits.queries),
@@ -178,7 +180,7 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
                 })
                 .collect(),
         );
-        let report = match crate::transparent::engine::sync_into(
+        let report = match crate::transparent::engine::sync::sync_into_tracking(
             &mut store,
             &map,
             map_bytes,
@@ -189,6 +191,8 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
             transport,
             &work,
             &target,
+            Some(schema),
+            &mut None,
         ) {
             Ok(report) => report,
             // A map refreshed mid-pass that does not continue the first: a later
@@ -423,7 +427,7 @@ mod tests {
             ),
         ] {
             let mut filters = CountingFilters::serving(serde_json::to_vec(&published).unwrap());
-            let mut shards = CountingShards::serving(SCHEMA);
+            let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
             assert!(matches!(
                 discover(&candidates(2), floor, &limits, &mut filters, &mut shards),
                 Err(RecoveryError::Invalid(_))
@@ -450,6 +454,20 @@ mod tests {
             }
         );
         assert_eq!((filters.maps, filters.filters, shards.calls()), (1, 0, 0));
+    }
+
+    #[test]
+    fn discovery_requires_the_exact_map_digest_before_reading_filters() {
+        for digests in [vec![], vec!["00".repeat(32)]] {
+            let mut filters = CountingFilters::default();
+            let mut shards = CountingShards::serving(SCHEMA);
+            shards.digests = digests;
+            assert!(matches!(
+                discover(&candidates(2), floor(), &LIMITS, &mut filters, &mut shards),
+                Err(RecoveryError::Failure(_))
+            ));
+            assert_eq!((filters.maps, filters.filters, shards.calls()), (1, 0, 1));
+        }
     }
 
     #[test]

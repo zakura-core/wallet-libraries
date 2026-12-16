@@ -398,7 +398,7 @@ fn a_map_for_another_network_or_genesis_is_refused_before_retrieval() {
             TransparentHistoryRecovery::open(dir.path().join("companion.sqlite"), config())
                 .unwrap();
         let mut filters = CountingFilters::serving(serde_json::to_vec(&served).unwrap());
-        let mut shards = CountingShards::serving(SCHEMA);
+        let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
         assert!(matches!(
             adapter.recover(
                 &watch(),

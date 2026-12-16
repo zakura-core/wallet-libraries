@@ -198,7 +198,7 @@ impl TableClient {
         served: &NativeScheme,
         served_dithered: Option<&NativeScheme>,
     ) -> Result<Self, ClientError> {
-        if !zakura_pir_protocol::transparent::shard::manifest::supported_schema(schema) {
+        if !crate::transparent::engine::readable_schema(schema) {
             return Err(ClientError::Session("unsupported schema".into()));
         }
         let kind = table.kind();

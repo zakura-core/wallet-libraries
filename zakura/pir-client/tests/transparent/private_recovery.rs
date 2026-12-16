@@ -1000,6 +1000,96 @@ fn tail_revision(batch: &Seen) -> RecoveryRevision {
 }
 
 #[test]
+fn mixed_v12_and_v13_maps_never_bind_the_companion() {
+    use zakura_pir_client::transparent::testing::service::publish_v12;
+    use zakura_pir_client::transparent::{HttpExchange, HttpFailure, HttpReply, HttpRequest};
+
+    struct Mixed {
+        maps: Loopback,
+        service: Loopback,
+    }
+    impl HttpExchange for Mixed {
+        fn send(&self, request: &HttpRequest) -> Result<HttpReply, HttpFailure> {
+            if request.path == "/transparent/v1/filters/shards" {
+                self.maps.send(request)
+            } else {
+                self.service.send(request)
+            }
+        }
+    }
+
+    let _heavy = HEAVY.lock().unwrap_or_else(PoisonError::into_inner);
+    for legacy_init in [true, false] {
+        let tip = H0 + 399;
+        let mut f = Fixture::new(H0 + 250, tip);
+        let shards = [sealed(H0, tip, noise(H0, tip, 0))];
+        let old = f.dir.path().join("v12");
+        let new = f.dir.path().join("v13");
+        publish_v12(&old, &shards, SEAL, |at| f.block(at));
+        fixture::publish(&new, &shards, SEAL, |at| f.block(at), vec![]);
+        let (maps, service) = if legacy_init {
+            (&new, &old)
+        } else {
+            (&old, &new)
+        };
+        let mut other = Server::start();
+        f.url = Some(f.server.serve(service));
+        let mixed = Mixed {
+            maps: Loopback::new(&other.serve(maps)),
+            service: f.exchange(),
+        };
+        let before = f.companion_dump();
+        let watch = f.watch();
+        let chain = WalletChain::new(f.st.wallet().db(), watch.target.unwrap());
+        let result =
+            f.companion
+                .as_mut()
+                .unwrap()
+                .pass(&watch, &chain, mixed, RESPONSE_LIMIT, &|| false);
+        assert!(matches!(result, Err(PassError::Failure(_))), "{result:?}");
+        assert_eq!(other.requests().len(), 2);
+        assert_eq!(f.companion_dump(), before);
+        f.open();
+        f.sync_until_complete(3);
+    }
+}
+
+#[test]
+fn v12_recovery_continues_on_v13_after_reopening_the_wallet_companion() {
+    use zakura_pir_client::transparent::testing::service::publish_v12;
+
+    let _heavy = HEAVY.lock().unwrap_or_else(PoisonError::into_inner);
+    let tip = H0 + 649;
+    let mut f = Fixture::new(H0 + 250, tip);
+    let owned = Owned {
+        a0: f.derived(TransparentKeyScope::EXTERNAL, 0),
+        a1: f.derived(TransparentKeyScope::EXTERNAL, 1),
+        last: f.last_external(),
+    };
+    let shards = lifecycle(&owned, tip, 0, false);
+    let dir = f.dir.path().join("v12");
+    publish_v12(&dir, &shards, SEAL, |at| f.block(at));
+    f.url = Some(f.server.serve(&dir));
+    f.sync_until_complete(3);
+    let expected = BTreeSet::from([txid(2).0, txid(3).0]);
+    assert_eq!(candidate_receives(&f), expected);
+    assert!(directory_queries(&f, 1, 0) > 0);
+    f.trust_service();
+    f.drive();
+    f.activate();
+    let unspent = vec![outpoint(txid(3), 1)];
+    assert_eq!(f.spendable().unwrap(), unspent);
+
+    f.open();
+    let before = f.server.requests().len();
+    f.publish(&shards, SEAL);
+    f.sync_until_complete(3);
+    assert!(directory_queries(&f, 1, before) > 0);
+    assert_eq!(f.authority(), TransparentAuthority::Private);
+    assert_eq!(f.spendable().unwrap(), unspent);
+}
+
+#[test]
 fn private_mode_lifecycle_against_an_in_process_shard_service() {
     let _heavy = HEAVY.lock().unwrap_or_else(PoisonError::into_inner);
     let birthday = H0 + 250;

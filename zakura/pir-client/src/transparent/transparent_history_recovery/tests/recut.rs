@@ -140,7 +140,7 @@ fn a_sealed_rewrite_the_sync_refuses_is_withdrawn_before_any_retrieval() {
     // The sync finds sealed coverage the map rewrites over blocks the
     // wallet's chain still accepts, and refuses it before reading.
     let mut filters = CountingFilters::serving(serde_json::to_vec(&undeclared).unwrap());
-    let mut shards = CountingShards::serving(SCHEMA);
+    let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
     let batch = adapter
         .recover(&watch, &chain, &mut filters, &mut shards)
         .unwrap();
@@ -333,7 +333,7 @@ fn a_lagging_replica_behind_a_re_cut_is_pending() {
     // and the pass, seeing an epoch below the one it recorded, takes it
     // for a lagging replica: pending and behind, touching nothing.
     let mut filters = CountingFilters::serving(serde_json::to_vec(&before).unwrap());
-    let mut shards = CountingShards::serving(SCHEMA);
+    let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
     let lagging = adapter
         .recover(&watch, &chain, &mut filters, &mut shards)
         .unwrap();
@@ -355,6 +355,7 @@ fn a_lagging_replica_behind_a_re_cut_is_pending() {
     // A publication change restarts the store, and with it the epoch.
     let resealed = resealing(&after, 1);
     let mut filters = CountingFilters::serving(serde_json::to_vec(&resealed).unwrap());
+    let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
     assert!(matches!(
         adapter.recover(&watch, &accepting(&[&resealed]), &mut filters, &mut shards),
         Err(RecoveryError::PublicationChanged)
@@ -841,7 +842,7 @@ fn a_refused_declaration_does_not_raise_the_epoch() {
     assert_eq!(honest.state, BatchState::Ready);
     assert_eq!(catalog::recut_epoch(&adapter.catalog).unwrap(), 1);
     let mut filters = CountingFilters::serving(serde_json::to_vec(&after).unwrap());
-    let mut shards = CountingShards::serving(SCHEMA);
+    let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
     let synced = adapter
         .recover(&watch, &chain, &mut filters, &mut shards)
         .unwrap();
@@ -867,7 +868,7 @@ fn a_companion_that_read_the_re_cut_map_holds_older_maps_behind() {
     // what the store read. The pass waits for it before the sync, and
     // touches nothing.
     let mut filters = CountingFilters::serving(serde_json::to_vec(&before).unwrap());
-    let mut shards = CountingShards::serving(SCHEMA);
+    let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
     let lagging = adapter
         .recover(&watch, &chain, &mut filters, &mut shards)
         .unwrap();
@@ -921,7 +922,7 @@ fn a_forged_epoch_never_holds_an_honest_map_back() {
     // so it syncs and is ready.
     let recovered = |adapter: &mut TransparentHistoryRecovery, map: &ShardMap| {
         let mut filters = CountingFilters::serving(serde_json::to_vec(map).unwrap());
-        let mut shards = CountingShards::serving(SCHEMA);
+        let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
         let batch = adapter
             .recover(
                 &watch(),

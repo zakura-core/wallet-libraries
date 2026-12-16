@@ -159,6 +159,44 @@ pub fn publish_for_network(
     network: &str,
     genesis: BlockHash,
 ) -> ShardMap {
+    publish_schema(dir, shards, seal, hash, recuts, (network, genesis), SCHEMA)
+}
+
+/// Reproduce a pre-NU8 mainnet service for client compatibility tests.
+pub fn publish_v12(
+    dir: &Path,
+    shards: &[ShardSpec],
+    seal: SealParameters,
+    hash: impl Fn(u64) -> BlockHash,
+) -> ShardMap {
+    use zakura_pir_protocol::transparent::filter::{MAINNET_GENESIS_DISPLAY, NETWORK};
+    assert!(
+        shards
+            .iter()
+            .flat_map(|s| &s.events)
+            .all(|(key, event)| !key.is_pq() && !event.is_pq())
+    );
+    let genesis = BlockHash::from_display_hex(MAINNET_GENESIS_DISPLAY).unwrap();
+    publish_schema(
+        dir,
+        shards,
+        seal,
+        hash,
+        vec![],
+        (NETWORK, genesis),
+        crate::transparent::engine::V12,
+    )
+}
+
+fn publish_schema(
+    dir: &Path,
+    shards: &[ShardSpec],
+    seal: SealParameters,
+    hash: impl Fn(u64) -> BlockHash,
+    recuts: Vec<Recut>,
+    (network, genesis): (&str, BlockHash),
+    schema: &str,
+) -> ShardMap {
     let mut entries = Vec::new();
     let mut parent_digest = String::new();
     for (shard_id, spec) in shards.iter().enumerate() {
@@ -199,7 +237,7 @@ pub fn publish_for_network(
             .collect();
         let directory_bytes = geometry.directory_bytes_per_segment();
         let manifest = ShardManifest {
-            schema: SCHEMA.to_string(),
+            schema: schema.to_string(),
             profile: PROFILE.to_string(),
             geometry: geometry.name.to_string(),
             network: network.to_string(),

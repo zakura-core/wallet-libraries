@@ -154,7 +154,7 @@ fn declarations_below_the_floor_count_against_a_separate_limit() {
         TransparentHistoryRecovery::open(dir.path().join("companion.sqlite"), config()).unwrap();
     adapter.check_limits(&at_limit, floor).unwrap();
     let mut filters = CountingFilters::serving(serde_json::to_vec(&over).unwrap());
-    let mut shards = CountingShards::serving(SCHEMA);
+    let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
     assert!(matches!(
         adapter.recover(&watch, &chain, &mut filters, &mut shards),
         Err(RecoveryError::Invalid(message))

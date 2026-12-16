@@ -170,3 +170,55 @@ fn a_service_with_another_schema_is_refused() {
     // Nothing reached the companion: it is still bound to no publication.
     assert!(adapter.store.set_identity().unwrap().is_none());
 }
+
+#[test]
+fn v12_requires_a_pre_nu8_target_and_publication() {
+    use crate::transparent::engine::V12;
+    let mut publication = map();
+    let activation = 3_685_000;
+    publication.shards.last_mut().unwrap().end_height = activation - 1;
+    let raw = serde_json::to_vec(&publication).unwrap();
+    let mut shards = CountingShards::for_map(V12, &raw);
+    let (_, schema) = legacy_geometry(&mut shards, &publication, &raw, activation - 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(schema.name(), V12);
+    assert!(legacy_geometry(&mut shards, &publication, &raw, activation).is_err());
+    publication.shards.last_mut().unwrap().end_height = activation;
+    let raw = serde_json::to_vec(&publication).unwrap();
+    let mut shards = CountingShards::for_map(V12, &raw);
+    assert!(legacy_geometry(&mut shards, &publication, &raw, activation - 1).is_err());
+    assert!(
+        legacy_geometry(
+            &mut CountingShards::for_map(SCHEMA, &raw),
+            &publication,
+            &raw,
+            activation
+        )
+        .is_ok()
+    );
+    #[cfg(feature = "sqlite")]
+    assert!(service_geometry(&mut shards).is_err());
+    assert_eq!(shards.calls(), shards.inits);
+}
+
+#[test]
+fn v12_cannot_replace_an_existing_v13_set() {
+    use crate::transparent::engine::V12;
+    let dir = tempfile::tempdir().unwrap();
+    let mut adapter = covering(&dir.path().join("companion.sqlite"), &map());
+    let before = store_rows(&adapter);
+    let mut filters = CountingFilters::default();
+    let mut shards = CountingShards::serving(V12);
+    assert!(matches!(
+        adapter.recover(
+            &watch(),
+            &StaticChain::from_map(&map()),
+            &mut filters,
+            &mut shards
+        ),
+        Err(RecoveryError::Invalid(_))
+    ));
+    assert_eq!(store_rows(&adapter), before);
+    assert_eq!((filters.filters, shards.calls()), (0, 1));
+}

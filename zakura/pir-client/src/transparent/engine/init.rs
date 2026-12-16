@@ -14,7 +14,23 @@ use crate::transparent::engine::transport::BoxError;
 /// does not reproduce. The dithered schemes are optional: a service that
 /// predates them publishes none, and one that does not reproduce is not used.
 pub fn parse_init(raw: &[u8]) -> Result<ServiceGeometry, BoxError> {
+    parse_geometry(serde_json::from_slice(raw)?)
+}
+
+/// A filter miss can commit coverage without fetching a manifest. Bind the
+/// schema to the exact map bytes before the wallet can use that coverage.
+pub(crate) fn init_for_map(raw: &[u8], digest: &str) -> Result<Option<ServiceGeometry>, BoxError> {
     let init: serde_json::Value = serde_json::from_slice(raw)?;
+    let advertised = init["map_sha256"]
+        .as_str()
+        .ok_or("init carries no map digest")?;
+    if advertised != digest {
+        return Ok(None);
+    }
+    parse_geometry(init).map(Some)
+}
+
+fn parse_geometry(init: serde_json::Value) -> Result<ServiceGeometry, BoxError> {
     let schema = init["schema"]
         .as_str()
         .ok_or("init carries no schema")?

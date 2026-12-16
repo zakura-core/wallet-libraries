@@ -165,7 +165,7 @@ fn a_publication_change_resets_the_store_and_keeps_the_catalog() {
     let mut adapter =
         TransparentHistoryRecovery::open(dir.path().join("companion.sqlite"), config()).unwrap();
     let mut filters = CountingFilters::serving(serde_json::to_vec(&resealed).unwrap());
-    let mut shards = CountingShards::serving(SCHEMA);
+    let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
     assert!(matches!(
         adapter.recover(
             &watch(),

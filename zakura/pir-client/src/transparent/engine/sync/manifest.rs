@@ -193,7 +193,7 @@ pub(super) fn verify_manifest(
     if manifest.digest() != entry.manifest_digest {
         return Err(mismatch("digest"));
     }
-    if !zakura_pir_protocol::transparent::shard::manifest::supported_schema(&manifest.schema) {
+    if !crate::transparent::engine::readable_schema(&manifest.schema) {
         return Err(SyncError::Schema {
             served: manifest.schema.clone(),
             expected: zakura_pir_protocol::transparent::shard::SCHEMA,

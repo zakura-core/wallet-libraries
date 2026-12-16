@@ -191,6 +191,7 @@ impl TransparentSync {
             &mut self.transport,
             &request.limits,
             &request.target_anchor,
+            None,
             &mut adopted_map,
         );
         if let Some(map) = adopted_map {

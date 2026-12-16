@@ -23,6 +23,39 @@ impl FilterSource for Republishing {
 }
 
 #[test]
+fn a_map_racing_init_retries_before_resetting_existing_coverage() {
+    let published = map();
+    let dir = tempfile::tempdir().unwrap();
+    let mut adapter = covering(&dir.path().join("companion.sqlite"), &published);
+    let mut other = published.clone();
+    other
+        .seal
+        .get_mut(&published.shards[0].geometry)
+        .unwrap()
+        .max_scripts += 1;
+    let mut filters = Republishing {
+        maps: vec![
+            serde_json::to_vec(&other).unwrap(),
+            serde_json::to_vec_pretty(&published).unwrap(),
+        ],
+        served: 0,
+        filters: 0,
+    };
+    let mut shards = CountingShards::for_map(SCHEMA, &filters.maps[1]);
+    let batch = adapter
+        .recover(
+            &watch(),
+            &StaticChain::from_map(&published),
+            &mut filters,
+            &mut shards,
+        )
+        .unwrap();
+    assert_eq!((filters.served, shards.inits, filters.filters), (2, 2, 0));
+    assert_eq!(batch.state, BatchState::Ready);
+    assert_eq!(batch.progress.outcome, Outcome::Complete);
+}
+
+#[test]
 fn a_publication_diverging_from_the_sync_is_pending_and_keeps_the_companion() {
     let first = map();
     let behind_by_divergence = Progress {
@@ -59,7 +92,7 @@ fn a_publication_diverging_from_the_sync_is_pending_and_keeps_the_companion() {
             served: 0,
             filters: 0,
         };
-        let mut shards = CountingShards::serving(SCHEMA);
+        let mut shards = CountingShards::for_map(SCHEMA, &filters.maps[0]);
         let batch = adapter
             .recover(
                 &watch(),
@@ -127,7 +160,7 @@ fn a_publication_diverging_from_the_sync_is_pending_and_keeps_the_companion() {
     let mut behind = first.clone();
     behind.shards.pop();
     let mut filters = CountingFilters::serving(serde_json::to_vec(&behind).unwrap());
-    let mut shards = CountingShards::serving(SCHEMA);
+    let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
     let batch = adapter
         .recover(
             &watch(),
@@ -186,7 +219,28 @@ fn normalization_uses_the_map_the_sync_finished_with() {
         served: 0,
         filters: 0,
     };
-    let mut shards = CountingShards::serving(SCHEMA);
+    let mut shards = CountingShards::for_map(SCHEMA, &filters.maps[0]);
+    // A stale init still advertises the first map. The refreshed map
+    // would otherwise be a valid continuation. Do not adopt it yet.
+    let before = store_rows(&adapter);
+    let pending = adapter
+        .recover(
+            &watch(),
+            &StaticChain::from_map(&first),
+            &mut filters,
+            &mut shards,
+        )
+        .unwrap();
+    assert_eq!(pending.state, BatchState::Pending);
+    assert_eq!(shards.inits, 2);
+    assert_eq!(store_rows(&adapter), before);
+
+    filters.served = 0;
+    filters.filters = 0;
+    let mut shards = CountingShards::for_map(SCHEMA, &filters.maps[0]);
+    shards
+        .digests
+        .push(CountingShards::digest(&filters.maps[1]));
     let batch = adapter
         .recover(
             &watch(),
