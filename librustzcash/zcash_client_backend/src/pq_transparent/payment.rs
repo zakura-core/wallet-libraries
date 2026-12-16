@@ -119,8 +119,7 @@ pub enum Destination {
 
 /// Wallet-owned change that the caller chooses for a payment that spends no PQ transparent
 /// coin. A payment that spends one takes no caller change: [`propose`] pays it back to a key
-/// or threshold address the payment spends from. ZIP 333 and ZIP 48 allow change to a PQ
-/// transparent receiver only in that case, so no caller change is PQ transparent.
+/// or threshold address the payment spends from.
 pub enum Change {
     Legacy {
         network: NetworkType,
@@ -364,8 +363,9 @@ fn check_relay_size(
 /// spends Ironwood notes. When it spends a PQ transparent coin, change goes back to the
 /// receiver of the spent key with the lowest key index (see [`spent_key_change`]) and the
 /// caller passes no `change`. When it spends threshold coins, change goes back to the spent
-/// threshold address with the lowest index, and the caller passes no `change`: ZIP 48 has
-/// no change keys. A payment of legacy coins alone takes the caller's `change`.
+/// threshold address with the lowest index. The caller must confirm that the agreed
+/// policy is backed up through this index and pass no `change`.
+/// A payment of legacy coins alone takes the caller's `change`.
 /// A payment never spends notes and transparent coins together, and never spends threshold
 /// coins with any other kind of input or with coins of another policy.
 pub fn propose<P: Parameters + Clone>(
@@ -694,7 +694,7 @@ pub fn propose_on_branch<P: Parameters + Clone>(
 
 /// Where a payment that spends threshold coins pays its change: back to the spent threshold
 /// address with the lowest index, which every cosigner recognizes as change from its own
-/// policy (ZIP 48 Revision 1). `None` when the payment spends no threshold coin.
+/// policy. `None` when the payment spends no threshold coin.
 ///
 /// Fails with [`PaymentError::InvalidInput`] if the coins belong to more than one policy,
 /// or to an address of another network.

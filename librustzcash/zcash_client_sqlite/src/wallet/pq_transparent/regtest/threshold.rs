@@ -208,7 +208,7 @@ fn exchange_keys(start: u32, k: u8, n: usize) -> (Vec<ThresholdAddress>, Vec<Cos
 
     // Coordinator. These public batches suffice to derive every address
     // and build an unsigned payment without any cosigner seed.
-    let keys = PqThresholdKeys::new(k, batches.clone()).unwrap();
+    let keys = PqThresholdKeys::new(chain, k, batches.clone()).unwrap();
 
     // Cosigners. Each participant checks its own slot against its signer
     // before accepting the same ordered batches and threshold.

@@ -61,8 +61,11 @@ fn inspect<P: Parameters, E>(
     pczt: &Pczt,
     funding: &[Transaction],
 ) -> Result<(PreparedThresholdSigning, ThresholdSpendReview), ThresholdSignError<E>> {
-    let mut staged = checked_copy(params, target, pczt, funding)?;
     let network = params.network_type();
+    if policy.keys().parameters().network() != network {
+        return Err(ThresholdSignError::WrongNetwork);
+    }
+    let mut staged = checked_copy(params, target, pczt, funding)?;
     let slot = policy.own_cosigner();
     let own = &policy.batches()[slot];
     let fingerprint = own.seed_fingerprint().to_bytes();
