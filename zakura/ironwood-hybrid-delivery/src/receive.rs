@@ -213,7 +213,9 @@ fn entry<T: Authorization, V>(bundle: &Bundle<T, V>, index: usize) -> Option<&[u
 /// output as usual. No KEM secret, and nothing about the recipient, is needed.
 ///
 /// The address in the result is the recipient's. For a hybrid output it says nothing
-/// about the recipient's encapsulation key, which the outgoing ciphertext does not hold.
+/// about the recipient's encapsulation key, which the outgoing ciphertext does not hold,
+/// and success does not prove that the recipient can open the note (see the crate
+/// documentation, "Note encryption").
 pub fn recover_output<T>(
     ovk: &OutgoingViewingKey,
     action: &Action<T>,
@@ -253,6 +255,7 @@ pub fn recover_bundle<T: Authorization, V>(
 #[cfg(test)]
 mod tests {
     use blake2b_simd::Params;
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::AeadInOut};
     use orchard::{
         Anchor,
         builder::{Builder, BundleType},
@@ -266,8 +269,8 @@ mod tests {
         value::NoteValue,
     };
     use zcash_note_encryption::{
-        Domain, EphemeralKeyBytes, NoteCipherKey, decrypt_outgoing_plaintext_with_key,
-        derive_note_key, try_note_decryption_with_key,
+        Domain, EphemeralKeyBytes, NOTE_PLAINTEXT_SIZE, NoteValidity, OUT_PLAINTEXT_SIZE,
+        check_note_validity,
     };
     use zcash_protocol::value::ZatBalance;
     use zip32::AccountId;
@@ -285,6 +288,23 @@ mod tests {
             state.update(part);
         }
         state.finalize().as_bytes().try_into().unwrap()
+    }
+
+    /// Opens `ciphertext` as note encryption seals it: ChaCha20-Poly1305 under `key`,
+    /// with an all-zero nonce and no associated data. `None` if the tag does not verify.
+    fn open<const N: usize>(key: &[u8; 32], ciphertext: &[u8]) -> Option<[u8; N]> {
+        let (body, tag) = ciphertext.split_at(N);
+        let mut plaintext: [u8; N] = body.try_into().unwrap();
+        ChaCha20Poly1305::new_from_slice(key)
+            .unwrap()
+            .decrypt_inout_detached(
+                (&[0u8; 12]).into(),
+                &[],
+                (&mut plaintext[..]).into(),
+                tag.try_into().unwrap(),
+            )
+            .ok()?;
+        Some(plaintext)
     }
 
     /// One hybrid payment from `sender_ovk` to the recipient's external receiver 0, and
@@ -319,9 +339,10 @@ mod tests {
 
     /// Re-derives the note key `K` and the outgoing cipher key `ock'` of a hybrid output
     /// with this test's own BLAKE2b, from the formulas in the crate documentation, and
-    /// checks that `K` opens the note and `ock'` opens the outgoing ciphertext, which
-    /// holds `pk_d ‖ K`. Only the native note key and outgoing cipher key come from the
-    /// note encryption library.
+    /// opens both ciphertexts with this test's own ChaCha20-Poly1305: `K` must open the
+    /// note and `ock'` the outgoing ciphertext, which holds `pk_d ‖ K`. Only the native
+    /// (ECDH) note key and the native outgoing cipher key come from the library, through
+    /// the note encryption domain's own key agreement and key derivation steps.
     #[test]
     fn the_library_derives_the_documented_keys() {
         let recipient = HybridSpendingKey::from_seed(&[2; 32], 1, AccountId::ZERO).unwrap();
@@ -334,9 +355,11 @@ mod tests {
 
         let entry_hash = blake2b(b"ZTxIdIrnDlvEHash", &[entry]);
         let context_hash = blake2b(b"ZcashIwDlvHybCtx", &[HYBRID_CONTEXT]);
-        let native_key = derive_note_key::<IronwoodDomain, _>(&ivk, action).unwrap();
-        let ss = recipient.fvk().kem().decapsulate(entry.try_into().unwrap());
         let epk = EphemeralKeyBytes(action.encrypted_note().epk_bytes);
+        let prepared_epk = IronwoodDomain::prepare_epk(IronwoodDomain::epk(&epk).unwrap());
+        let native_key =
+            IronwoodDomain::kdf(IronwoodDomain::ka_agree_dec(&ivk, &prepared_epk), &epk);
+        let ss = recipient.fvk().kem().decapsulate(entry.try_into().unwrap());
         let key = blake2b(
             b"ZcashIwDlvHybKDF",
             &[
@@ -348,9 +371,19 @@ mod tests {
                 &context_hash,
             ],
         );
+        // The native key alone does not open the note.
+        let native: [u8; 32] = native_key.as_bytes()[..32].try_into().unwrap();
+        let enc = &action.encrypted_note().enc_ciphertext;
+        assert!(open::<NOTE_PLAINTEXT_SIZE>(&native, enc).is_none());
+        let plaintext = open::<NOTE_PLAINTEXT_SIZE>(&key, enc).expect("K opens the note");
         let domain = IronwoodDomain::for_action(action);
-        let (note, address, _) =
-            try_note_decryption_with_key(&domain, &ivk, action, &NoteCipherKey(key)).unwrap();
+        let (note, address) = domain
+            .parse_note_plaintext_without_memo_ivk(&ivk, &plaintext)
+            .unwrap();
+        assert!(matches!(
+            check_note_validity::<IronwoodDomain>(&note, &epk, &action.cmx().to_bytes()),
+            NoteValidity::Valid
+        ));
         assert_eq!(
             address,
             recipient.fvk().fvk().address_at(0u32, Scope::External)
@@ -363,17 +396,16 @@ mod tests {
             b"ZcashIwDlvHybOck",
             &[native_ock.as_ref(), &entry_hash, &context_hash],
         );
-        let plaintext = decrypt_outgoing_plaintext_with_key(
-            &zcash_note_encryption::OutgoingCipherKey(ock),
-            &action.encrypted_note().out_ciphertext,
-        )
-        .unwrap();
+        let out = &action.encrypted_note().out_ciphertext;
+        assert!(open::<OUT_PLAINTEXT_SIZE>(&native_ock.0, out).is_none());
+        let plaintext =
+            open::<OUT_PLAINTEXT_SIZE>(&ock, out).expect("ock' opens the outgoing ciphertext");
         // A raw address is the 11-byte diversifier, then `pk_d`.
         assert_eq!(
-            plaintext.0[..PK_D_LEN],
+            plaintext[..PK_D_LEN],
             address.to_raw_address_bytes()[DIVERSIFIER_LEN..]
         );
-        assert_eq!(plaintext.0[PK_D_LEN..], key);
+        assert_eq!(plaintext[PK_D_LEN..], key);
         assert_eq!(entry.len(), ENTRY_LEN);
     }
 

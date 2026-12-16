@@ -108,6 +108,19 @@
 //! sender recovering its own outputs with only its outgoing viewing key must supply it
 //! before it knows anything about the recipient.
 //!
+//! `ock'` does not depend on `ss`, for the same reason. So the same note, entry and
+//! context must never be encrypted twice with different contributions: `ock'` would then
+//! seal two different plaintexts under its fixed nonce. This crate never re-encrypts a
+//! note. Every output gets a fresh encapsulation, so `ss` is tied to its own entry, and
+//! Common's builder draws a fresh note for every build. Any later path that re-encrypts a
+//! note deterministically must keep this property.
+//!
+//! Recovering a hybrid note with the outgoing viewing key reads `K` from
+//! `outCiphertext`, and nothing checks that the recipient can derive the same `K`. So a
+//! successful [`recover_output`] does not prove that the recipient can open the note
+//! (ordinary recovery does prove that, through `esk`). Do not treat it as proof of
+//! delivery.
+//!
 //! # Threat model and limits
 //!
 //! The scheme aims to keep a hybrid note's contents (value, memo, recipient) secret from

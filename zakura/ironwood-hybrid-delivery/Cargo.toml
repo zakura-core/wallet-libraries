@@ -26,6 +26,8 @@ zip32.workspace = true
 
 [dev-dependencies]
 bs58.workspace = true
+# A test opens hybrid ciphertexts itself, with keys it derives independently.
+chacha20poly1305 = { version = "0.11", default-features = false }
 hex.workspace = true
 incrementalmerkletree = { workspace = true, features = ["legacy-api"] }
 # Building (unproven) bundles needs the prover feature; no unit test creates a proof.
@@ -37,9 +39,6 @@ secp256k1.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 transparent = { workspace = true, features = ["transparent-inputs"] }
-# The key-level note encryption functions let a test re-derive the library's hybrid keys
-# independently.
-zcash_note_encryption = { workspace = true, features = ["unstable-note-cipher-key"] }
 zcash_primitives = { workspace = true, features = ["std", "wallet", "backend-halo2", "circuits", "non-standard-fees", "transparent-inputs"] }
 zcash_protocol = { workspace = true, features = ["local-consensus"] }
 zcash_transaction_wire = { package = "zakura-transaction-wire", path = "../transaction-wire" }
