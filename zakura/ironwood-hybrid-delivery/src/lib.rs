@@ -46,14 +46,17 @@
 //!   recover. A checksummed user-facing encoding is future work.
 //!
 //! The KEM seed and the outgoing viewing key come from the spending key, not from the
-//! full viewing key. Two reasons are certain: the full viewing key is the key wallets
-//! export and share (with viewing-only wallets, auditors and services), and its parts
-//! `ak`, `nk` and `rivk` are bound together by commitments whose security rests on
-//! discrete logarithms and are witnesses of every Ironwood spend proof, which the
-//! spending key never enters. Secrets derived from those parts would be exposed
-//! wherever the full viewing key goes, and might also rest on the proof system's zero
-//! knowledge; whether that zero knowledge is statistical, which would remove the
-//! second concern, is not established here. One limit applies either way: under ZIP
+//! full viewing key. The full viewing key is the key wallets export and share (with
+//! viewing-only wallets, auditors and services), and its parts `ak`, `nk` and `rivk`
+//! are bound together by commitments whose binding rests on discrete logarithms and are
+//! witnesses of every Ironwood spend proof, which the spending key never enters. The
+//! proof-witness part matters little: the Halo 2 book (Protocol Description,
+//! "Zero-knowledge and Completeness") claims that the proof system's zero knowledge is
+//! perfect for an honest verifier and does not rest on discrete logarithms, so to that
+//! extent proofs do not reveal `ak`, `nk` or `rivk` to a later discrete-logarithm
+//! attacker; the non-interactive form of the proofs is not analysed here. What remains
+//! is keeping the secrets independent of a key that is exported and shared, and of
+//! commitments whose binding rests on discrete logarithms. One limit applies: under ZIP
 //! 2005's Recovery Protocol the spending key itself is a witness, so once any note of
 //! the account is recovered that way, all of its hybrid notes and sent outputs also
 //! rest on that protocol's zero knowledge. The outgoing viewing key follows the same
