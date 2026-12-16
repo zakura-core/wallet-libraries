@@ -22,8 +22,9 @@
 //! chain data (hybrid notes and change found, the ECDH-only note refused) and recover
 //! the sent notes with the outgoing viewing key; restore every wallet from its seed
 //! alone and check it finds the same; spend the restored hybrid note to the legacy
-//! receiver with hybrid change; restart the node and check both payments are still
-//! there.
+//! receiver with hybrid change; sweep the refused ECDH-only note into a hybrid note to
+//! its owner's own change receiver (proved, mined and read back); restart the node and
+//! check that all three transactions are still there.
 
 use std::{
     fs,
@@ -535,7 +536,8 @@ fn fee_rule(node: &Node) -> (u64, zip317::FeeRule) {
 /// What a transaction spends.
 enum Input<'a> {
     Coinbase(OutPoint, TxOut),
-    /// A hybrid note found under the wallet's hybrid key.
+    /// A note found under the wallet's hybrid key: a hybrid note, or a refused
+    /// ECDH-only note being swept.
     Note(&'a Wallet, &'a Found, &'a Chain),
 }
 
@@ -928,6 +930,42 @@ fn hybrid_delivery_on_a_live_regtest_node() {
     );
     assert_eq!(value(&alice_after[1]), 1_000_000 - 400_000 - spend_fee);
 
+    // Bob sweeps the refused ECDH-only note: he spends it with his hybrid spending key
+    // into a hybrid note to his own internal receiver, which comes back credited.
+    let (chain, bob_now) = Chain::scan(&node, &bob);
+    let refused = bob_now
+        .iter()
+        .find(|f| matches!(f.kind, Kind::Hybrid(Incoming::Refused(_))))
+        .expect("Bob's refused note");
+    assert_eq!(refused.position, paid_action(3));
+    let (sweep, sweep_actions, sweep_fee) = build(
+        &node,
+        &Input::Note(&bob, refused, &chain),
+        bob.view().ovk(Scope::External),
+        &[],
+        change_of(&bob),
+    );
+    let swept_at = node.mine_transaction(&sweep);
+    assert_eq!(node.raw_transaction(&sweep), bytes(&sweep));
+    let (_, bob_after) = Chain::scan(&node, &bob);
+    assert_eq!(bob_after.len(), 3);
+    let swept = &bob_after[2];
+    assert!(swept.is_hybrid(Scope::Internal));
+    assert!(matches!(&swept.kind, Kind::Hybrid(found) if found.is_credited()));
+    assert_eq!(
+        (swept.height, swept.position, value(swept)),
+        (
+            swept_at,
+            chain.leaves.len() + sweep_actions[0],
+            500_000 - sweep_fee
+        )
+    );
+    eprintln!(
+        "sweep {} of Bob's refused note mined at {swept_at}: {} credited as hybrid change",
+        sweep.txid(),
+        value(swept),
+    );
+
     eprintln!(
         "scanned from chain data: Alice {} (hybrid), Bob {} (hybrid) and {} (refused), \
          Carol {} and {} (legacy), funder change {}, Alice change {}",
@@ -940,11 +978,11 @@ fn hybrid_delivery_on_a_live_regtest_node() {
         value(&alice_after[1]),
     );
 
-    // Both payments survive a restart.
+    // The payments and the sweep survive a restart.
     let tip = node.height();
     node.restart();
     assert_eq!(node.height(), tip);
-    for (tx, height) in [(&payment, paid_at), (&spend, spent_at)] {
+    for (tx, height) in [(&payment, paid_at), (&spend, spent_at), (&sweep, swept_at)] {
         assert_eq!(node.raw_transaction(tx), bytes(tx));
         assert!(
             node.block(height)
@@ -953,6 +991,6 @@ fn hybrid_delivery_on_a_live_regtest_node() {
                 .any(|mined| mined.txid() == tx.txid())
         );
     }
-    eprintln!("restarted at tip {tip}; both transactions read back unchanged");
+    eprintln!("restarted at tip {tip}; all three transactions read back unchanged");
     node.stop();
 }

@@ -5,15 +5,19 @@
 
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use ironwood_hybrid_delivery::{
-    CIPHERTEXT_LEN, ENTRY_LEN, HYBRID_RECEIVER_KIND, HybridDelivery, HybridReceiver,
-    HybridSpendingKey, HybridViewingKey, Incoming, InvalidReceiver, LEGACY_RECEIVER_KIND,
-    LegacyReceiver, Outgoing, Receiver, recover_bundle, recover_output,
+    CIPHERTEXT_LEN, ENCAPSULATION_KEY_LEN, ENTRY_LEN, HYBRID_CONTEXT, HYBRID_RECEIVER_KIND,
+    HybridDelivery, HybridReceiver, HybridSpendingKey, HybridViewingKey, Incoming, InvalidReceiver,
+    LEGACY_RECEIVER_KIND, LegacyReceiver, Outgoing, Receiver, recover_bundle, recover_output,
 };
+use libcrux_ml_kem::mlkem768;
 use orchard::{
     Action, Address, Anchor, Bundle, Note, Proof,
     builder::{
         BuildError, Builder, BundleMetadata, BundleType, UnauthorizedBundle,
-        delivery::{FixedEntries, NonPaymentEntry},
+        delivery::{
+            DeliveryContext, DeliveryOutput, DeliveryScheme, DeliverySchemeError, FixedEntries,
+            NonPaymentEntry, OutputRole,
+        },
     },
     bundle::{
         Authorization, Authorized, BundleVersion,
@@ -21,7 +25,7 @@ use orchard::{
     },
     keys::{FullViewingKey, OutgoingViewingKey, PreparedIncomingViewingKey, Scope, SpendingKey},
     note::{ExtractedNoteCommitment, TransmittedNoteCiphertext},
-    note_encryption::IronwoodDomain,
+    note_encryption::{HybridContext, HybridContribution, IronwoodDomain},
     primitives::redpallas::Signature,
     tree::{MerkleHashOrchard, MerklePath},
     value::NoteValue,
@@ -1240,4 +1244,127 @@ fn receiver_encodings_cannot_be_confused_by_truncation_or_kind() {
     }
     let raw = alice.legacy_address(0).to_raw_address_bytes();
     assert!(Receiver::from_bytes(&raw).is_err());
+}
+
+/// A sender's own scheme whose entries are one byte longer than an ML-KEM-768
+/// ciphertext: a genuine encapsulation to the receiver's key followed by a zero byte,
+/// with the shared secret as the hybrid contribution.
+#[derive(Debug)]
+struct LongerEntries {
+    key: [u8; ENCAPSULATION_KEY_LEN],
+}
+
+impl DeliveryScheme for LongerEntries {
+    fn entry_len(&self) -> DeliveryLen {
+        DeliveryLen::new(ENTRY_LEN + 1).unwrap()
+    }
+
+    fn deliver(
+        &mut self,
+        ctx: &DeliveryContext<'_>,
+        rng: &mut dyn Rng,
+    ) -> Result<DeliveryOutput, DeliverySchemeError> {
+        let mut randomness = [0; 32];
+        rng.fill_bytes(&mut randomness);
+        let (ct, ss) =
+            mlkem768::encapsulate(&mlkem768::MlKem768PublicKey::from(&self.key), randomness);
+        let mut entry = ct.as_slice().to_vec();
+        entry.push(0);
+        let entry = DeliveryEntry::from_bytes(entry)?;
+        Ok(match ctx.role {
+            OutputRole::Requested { .. } => DeliveryOutput::hybrid(
+                entry,
+                HybridContribution::from_bytes(ss),
+                HybridContext::new(HYBRID_CONTEXT.to_vec()).unwrap(),
+            ),
+            OutputRole::NonPayment => DeliveryOutput::entry_only(entry),
+        })
+    }
+}
+
+/// Entries of another length than 1,088 bytes are not this scheme's: the scanner does
+/// not decapsulate them and tries only ordinary trial decryption. So an ECDH-only note
+/// to a hybrid address in such a bundle is refused, as in any other bundle, and a hybrid
+/// note made by another scheme (here, a genuine encapsulation to the receiver's key with
+/// one byte appended) is not found at all.
+#[test]
+fn entries_of_another_length_are_not_decapsulated() {
+    let alice = Wallet::from_seed(1);
+    let address = alice.hybrid_address(0, Scope::External);
+
+    let mut builder = bundle_builder(None);
+    builder
+        .add_output(None, address, NoteValue::from_raw(10), memo(0))
+        .unwrap();
+    builder
+        .enable_delivery(Box::new(
+            FixedEntries::new(
+                DeliveryLen::new(32).unwrap(),
+                vec![DeliveryEntry::from_bytes(vec![0x42; 32]).unwrap()],
+                NonPaymentEntry::Random,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    let (short, _) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
+    assert_eq!(short.delivery().unwrap().entry_len().get(), 32);
+    assert!(matches!(
+        alice.view().scan_bundle(&short, false)[..],
+        [(_, Incoming::Refused(ref n))] if n.note.value().inner() == 10
+    ));
+
+    let mut builder = bundle_builder(None);
+    builder
+        .add_output(
+            Some(sender().ovk()),
+            address,
+            NoteValue::from_raw(20),
+            memo(0),
+        )
+        .unwrap();
+    builder
+        .enable_delivery(Box::new(LongerEntries {
+            key: *alice.view().encapsulation_key().as_bytes(),
+        }))
+        .unwrap();
+    let (long, meta) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
+    assert_eq!(long.delivery().unwrap().entry_len().get(), ENTRY_LEN + 1);
+    assert!(alice.view().scan_bundle(&long, false).is_empty());
+    // The note is a real hybrid note: its sender recovers it.
+    let index = meta.output_action_index(0).unwrap();
+    assert!(matches!(
+        recover_output(&sender().ovk(), &long.actions()[index], Some(&entries(&long)[index])),
+        Outgoing::Hybrid(ref n) if n.note.value().inner() == 20
+    ));
+}
+
+/// Recovering a hybrid note with the outgoing viewing key does not prove that the
+/// recipient can open it. A receiver that pairs Alice's address with someone else's
+/// encapsulation key (a substituted key) parses and is paid; the sender recovers the
+/// note, addressed to Alice, but Alice finds nothing, and neither does the owner of the
+/// substituted key, whose addresses it is not.
+#[test]
+fn sender_recovery_succeeds_where_a_substituted_key_hides_the_note_from_the_recipient() {
+    let alice = Wallet::from_seed(1);
+    let mallory = Wallet::from_seed(7);
+    let mut bytes = alice.view().receiver(0u32).to_bytes();
+    bytes[1 + 43..].copy_from_slice(mallory.view().encapsulation_key().as_bytes());
+    let substituted = HybridReceiver::from_bytes(&bytes).unwrap();
+    assert_ne!(substituted, alice.view().receiver(0u32));
+
+    let (bundle, meta) = build(vec![(Receiver::Hybrid(substituted), 30)], None, rand::rng());
+    let index = meta.output_action_index(0).unwrap();
+    let action = &bundle.actions()[index];
+    let entry = &entries(&bundle)[index];
+    assert!(matches!(
+        recover_output(&sender().ovk(), action, Some(entry)),
+        Outgoing::Hybrid(ref n)
+            if n.address == alice.hybrid_address(0, Scope::External)
+                && n.note.value().inner() == 30
+    ));
+    assert!(matches!(
+        alice.view().scan_action(action, Some(entry), false),
+        Incoming::Nothing
+    ));
+    assert!(mallory.view().scan_bundle(&bundle, false).is_empty());
 }
