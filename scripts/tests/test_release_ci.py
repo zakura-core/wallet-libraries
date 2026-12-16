@@ -16,7 +16,7 @@ class ReleaseAccessTests(unittest.TestCase):
                         "GITHUB_ACTOR": "p0mvn", "GITHUB_TRIGGERING_ACTOR": "p0mvn"}
 
     def test_publishers_own_the_release_controls(self):
-        self.assertEqual(ci.PUBLISHERS, {"p0mvn", "ebfull", "czarcas7ic", "ValarDragon"})
+        self.assertEqual(ci.PUBLISHERS, {"p0mvn", "ebfull", "czarcas7ic", "ValarDragon", "evan-forbes"})
         owners = {}
         for line in (Path(__file__).parents[2] / ".github/CODEOWNERS").read_text().splitlines():
             if line.strip() and not line.lstrip().startswith("#"):
