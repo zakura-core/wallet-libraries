@@ -7,6 +7,7 @@
 mod common;
 
 use common::offset_of;
+use zcash_protocol::consensus::BranchId;
 use zcash_transaction_wire::{
     DecodeError, MAX_DELIVERY_LEN, MIN_DELIVERY_LEN, TransactionView, ironwood_delivery_digest,
     ironwood_delivery_entry_hash,
@@ -634,5 +635,53 @@ fn every_delivery_byte_and_the_length_are_committed_by_the_transaction_id() {
             txid(&maps().with_delivery_tail(&tail(other_len, &[1, 2]))),
             original
         );
+    }
+}
+
+/// A minimal v7 coinbase payload: a nonzero height, a zero amount, no lockbox
+/// deposits, no miner data and no miner signals.
+fn coinbase_payload() -> Vec<u8> {
+    let mut payload = 5u32.to_le_bytes().to_vec();
+    payload.extend([0; 8]);
+    payload.extend([0, 0, 0]);
+    payload
+}
+
+/// Consensus forbids the delivery variant in a coinbase transaction (Common's
+/// `BundleRuleError::CoinbaseBundleVariant`), and so does this reader.
+#[test]
+fn a_coinbase_transaction_with_delivery_data_is_rejected() {
+    for (wire, _, _) in VECTORS {
+        let mut maps = Maps::split(&bytes(wire));
+        assert!(maps.effects.iter().all(|(ty, _, _)| *ty != 1));
+        maps.effects.push((1, 0, coinbase_payload()));
+        maps.effects.sort_by_key(|(ty, _, _)| *ty);
+        assert_eq!(err(&maps.encode()), DecodeError::DeliveryInCoinbase);
+    }
+}
+
+/// Replaces the consensus branch ID in the header (bytes 8 to 12).
+fn with_branch(wire: &str, branch_id: u32) -> Vec<u8> {
+    let mut raw = bytes(wire);
+    raw[8..12].copy_from_slice(&branch_id.to_le_bytes());
+    raw
+}
+
+/// The variant is rejected under NU8, the one known branch that allows v7 but not
+/// the variant, accepted under NU9, and accepted under a branch ID this reader does
+/// not know, which may be a later upgrade.
+#[test]
+fn the_delivery_variant_is_rejected_before_nu9() {
+    let nu8 = u32::from(BranchId::Nu8);
+    let nu9 = u32::from(BranchId::Nu9);
+    for (wire, _, _) in VECTORS {
+        assert_eq!(bytes(wire)[8..12], nu9.to_le_bytes());
+        assert_eq!(
+            err(&with_branch(wire, nu8)),
+            DecodeError::DeliveryNotActiveInBranch { branch_id: nu8 }
+        );
+        let unknown = 0x7a6b_5c4d;
+        assert!(BranchId::try_from(unknown).is_err());
+        assert!(TransactionView::parse_exact(&with_branch(wire, unknown)).is_ok());
     }
 }

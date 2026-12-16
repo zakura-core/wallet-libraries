@@ -2,7 +2,10 @@
 //! effecting and authorizing payloads into the same views used by older formats.
 use crate::{ActionPool, DecodeError, Reader, TransactionView, read_balance};
 use alloc::vec::Vec;
-use zcash_protocol::value::{ZatBalance, Zatoshis};
+use zcash_protocol::{
+    consensus::BranchId,
+    value::{ZatBalance, Zatoshis},
+};
 
 mod shielded;
 mod transparent;
@@ -146,7 +149,7 @@ pub(super) fn read<'a>(
     view: &mut TransactionView<'a>,
     r: &mut Reader<'a>,
 ) -> Result<(), DecodeError> {
-    view.read_branch_id(r)?;
+    let branch = view.read_branch_id(r)?;
     view.expiry_height = Some(r.u32_le("expiry height")?);
     let mut deltas = [ZatBalance::zero(); 7];
     let mut delta_variants = [0; 7];
@@ -214,6 +217,11 @@ pub(super) fn read<'a>(
                     ActionPool::Ironwood
                 };
                 let delivery = variant == DELIVERY_VARIANT;
+                if delivery && let Some(branch) = branch.filter(|b| !delivery_active(*b)) {
+                    return Err(DecodeError::DeliveryNotActiveInBranch {
+                        branch_id: u32::from(branch),
+                    });
+                }
                 let bundle =
                     shielded::actions(&mut e, required(&mut a)?, deltas[ty], pool, delivery)?;
                 match pool {
@@ -227,6 +235,11 @@ pub(super) fn read<'a>(
             return Err(DecodeError::InvalidV7("trailing bytes in bundle"));
         }
     }
+    // The coinbase payload sorts before the Ironwood one, so both are known by now.
+    if fields.coinbase_height.is_some() && view.ironwood.as_ref().is_some_and(|b| b.has_delivery())
+    {
+        return Err(DecodeError::DeliveryInCoinbase);
+    }
     if fields.coinbase_height.is_none() && view.expiry_height.is_some_and(|h| h >= 500_000_000) {
         return Err(DecodeError::InvalidV7(
             "non-coinbase expiry height is out of range",
@@ -234,6 +247,29 @@ pub(super) fn read<'a>(
     }
     view.v7 = Some(fields);
     Ok(())
+}
+/// Whether a known consensus branch activates the Ironwood delivery variant, as
+/// Common's bundle registry decides it. Unknown branch IDs are accepted as future
+/// upgrades, as for transaction versions; a caller that needs activation checked
+/// against the block height must check the branch ID itself.
+fn delivery_active(branch: BranchId) -> bool {
+    use BranchId::*;
+    !matches!(
+        branch,
+        Sprout
+            | Overwinter
+            | Sapling
+            | Blossom
+            | Heartwood
+            | Canopy
+            | Nu5
+            | Nu6
+            | Nu6_1
+            | Nu6_2
+            | Nu6_3
+            | Nu7
+            | Nu8
+    )
 }
 fn required<'r, 'a>(a: &'r mut Option<Reader<'a>>) -> Result<&'r mut Reader<'a>, DecodeError> {
     a.as_mut()

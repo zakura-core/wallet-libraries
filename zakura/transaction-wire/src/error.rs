@@ -57,6 +57,12 @@ pub enum DecodeError {
     /// The Ironwood delivery variant declares a `deliveryLen` of `len` bytes, outside
     /// [`crate::MIN_DELIVERY_LEN`]`..=`[`crate::MAX_DELIVERY_LEN`].
     DeliveryLenOutOfRange { len: usize },
+    /// A coinbase transaction carries the Ironwood delivery variant, which consensus
+    /// forbids in a coinbase transaction.
+    DeliveryInCoinbase,
+    /// The Ironwood delivery variant appears under a known consensus branch that does
+    /// not activate it (any branch before NU9).
+    DeliveryNotActiveInBranch { branch_id: u32 },
 }
 
 impl fmt::Display for DecodeError {
@@ -125,6 +131,13 @@ impl fmt::Display for DecodeError {
                 "delivery entries of {len} bytes; {} to {} are allowed",
                 crate::MIN_DELIVERY_LEN,
                 crate::MAX_DELIVERY_LEN
+            ),
+            DecodeError::DeliveryInCoinbase => {
+                f.write_str("a coinbase transaction has the Ironwood delivery variant")
+            }
+            DecodeError::DeliveryNotActiveInBranch { branch_id } => write!(
+                f,
+                "the Ironwood delivery variant is not active in consensus branch {branch_id:#010x}"
             ),
         }
     }

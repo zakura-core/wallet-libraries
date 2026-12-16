@@ -19,7 +19,10 @@
 //! - proofs or signatures;
 //! - contextual consensus rules: whether the branch ID matches the block height,
 //!   whether value balances sum to a non-negative fee, coinbase rules, script
-//!   validity, expiry, or whether inputs exist.
+//!   validity, expiry, or whether inputs exist. Two exceptions concern the
+//!   prototype Ironwood delivery variant `(4, 2)`: it is rejected in a coinbase
+//!   transaction, and under a known consensus branch that predates NU9. Under an
+//!   unknown branch ID it is accepted.
 //!
 //! Callers must not treat a parsed transaction as a valid one. A transaction
 //! that reaches this reader from a node's block or mempool was already
