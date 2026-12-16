@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.6] - 2026-12-16
+
+### Changed
+
+- Align the crate version with the wallet release. One-time viewing key behavior is unchanged.
+
 ## [0.2.0-rc.5] - 2026-12-16
 
 ### Changed

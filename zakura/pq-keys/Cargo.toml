@@ -1,7 +1,7 @@
 [package]
 name = "zakura-pq-keys"
 description = "Post-quantum transparent keys under ZIP 333 and ZIP 48 threshold wallets: seed derivation, signer interface, key pool and cosigner key batches, independent of the output encoding"
-version = "0.2.0-rc.5"
+version = "0.2.0-rc.6"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

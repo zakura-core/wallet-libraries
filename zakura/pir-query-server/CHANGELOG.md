@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.6] - 2026-12-16
+
+### Changed
+
+- Use PIR protocol and server core 0.2.0-rc.6.
+
 ## [0.2.0-rc.5] - 2026-12-16
 
 ### Changed
