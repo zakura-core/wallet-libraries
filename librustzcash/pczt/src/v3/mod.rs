@@ -472,7 +472,26 @@ impl Pczt {
     /// a signer could only take from the wallet. Every signature commits to the NU8
     /// consensus branch ID, so it verifies only where NU8 is active.
     pub fn parse_on_device(bytes: &[u8], network: NetworkType) -> Result<Self, Error> {
-        let result = Self::decode(bytes, network)?;
+        Self::parse_on_device_with_branch(bytes, network, |_| Some(BranchId::Nu8.into()))
+    }
+
+    /// Decodes a v7 request using an offline signer's branch policy.
+    ///
+    /// The ID supplied to `select` comes from the untrusted request. Return
+    /// `None` to refuse it. The selected branch must support v7 and match the
+    /// exact ID in the request. Signatures commit to that ID even when the
+    /// signer explicitly allows an unfamiliar ID under installed rules.
+    ///
+    /// Like [`Self::parse_on_device`], this cannot check activation or expiry
+    /// against a chain tip. The online wallet must check both and confirm
+    /// the branch is current before broadcasting.
+    pub fn parse_on_device_with_branch(
+        bytes: &[u8],
+        network: NetworkType,
+        select: impl FnOnce(u32) -> Option<TransactionBranch>,
+    ) -> Result<Self, Error> {
+        let mut result = Self::decode(bytes, network)?;
+        result.branch = select(result.global.consensus_branch_id).ok_or(Error::InvalidVersion)?;
         result.validate(None)?;
         Ok(result)
     }
