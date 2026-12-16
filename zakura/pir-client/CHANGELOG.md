@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.2.0-rc.5] - 2026-12-16
+## [0.2.0-rc.6] - 2026-12-16
 
 ### Changed
 
@@ -10,6 +10,11 @@
   PQ transparent recovery still requires v13.
 - Check the shard map digest against the service's init response before saving
   coverage so a publication change cannot stall recovery after a restart.
+
+## [0.2.0-rc.5] - 2026-12-16
+
+### Changed
+
 - Align dependencies with the wallet 0.2.0-rc.5 release.
 
 ## [0.2.0-rc.4] - 2026-12-15

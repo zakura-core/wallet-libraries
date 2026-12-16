@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.6] - 2026-12-16
+
 ### Changed
 
 - `PqKeyBatch::new` takes `PqThresholdParameters` and `PqThresholdKeys::new`

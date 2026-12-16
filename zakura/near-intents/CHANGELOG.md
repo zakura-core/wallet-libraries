@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.6] - 2026-12-16
+
+### Changed
+
+- Use the matching one-time viewing key release.
+
 ## [0.2.0-rc.5] - 2026-12-16
 
 ### Changed

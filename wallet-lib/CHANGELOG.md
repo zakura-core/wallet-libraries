@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.6] - 2026-12-16
+
+### Changed
+
+- Use the wallet backend and PQ keys that validate ZIP 48 policy networks.
+
 ## [0.2.0-rc.5] - 2026-12-16
 
 ### Changed

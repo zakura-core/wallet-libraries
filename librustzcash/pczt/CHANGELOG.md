@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.6] - 2026-12-16
+
+### Changed
+
+- Use Common 7.0.1-rc.2 for the Orchard types in version 3 PCZTs.
+
 ## [0.2.0-rc.5] - 2026-12-16
 
 ### Changed
