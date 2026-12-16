@@ -90,6 +90,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 network: db.params.network_type(),
                 address: fvk.address_at(0u32, orchard::keys::Scope::Internal),
                 ovk: Some(fvk.to_ovk(orchard::keys::Scope::Internal)),
+                user_address: None,
             };
             checked_discovery(conn, id, db.params, target, indexed_tip)?;
             let mut coins: Vec<_> = spendable_coins(

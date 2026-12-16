@@ -8,6 +8,7 @@ use transparent::{
     bundle::{OutPoint, TxOut},
     pq::ParameterSet,
 };
+use zcash_address::ZcashAddress;
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317::FeeRule,
@@ -103,10 +104,16 @@ pub enum Destination {
     PqTransparent(PqTransparentReceiver),
     /// An Orchard-protocol receiver paid into the Ironwood pool. `ovk` lets its holder
     /// recover the output later; the wallet's own internal outputs need none.
+    ///
+    /// `user_address` is the address the user entered, when there is one. It must be an
+    /// address of `network` that contains `address`. The PCZT carries it so a signer shows
+    /// the user that address instead of one it encodes from the receiver alone. The
+    /// wallet's own internal outputs have none.
     Ironwood {
         network: NetworkType,
         address: orchard::Address,
         ovk: Option<orchard::keys::OutgoingViewingKey>,
+        user_address: Option<ZcashAddress>,
     },
 }
 
@@ -143,6 +150,7 @@ impl Change {
                 network: *network,
                 address: *address,
                 ovk: ovk.clone(),
+                user_address: None,
             },
         }
     }
@@ -400,6 +408,24 @@ pub fn propose_on_branch<P: Parameters + Clone>(
     {
         return Err(PaymentError::InvalidOutput);
     }
+    // Signers refuse a user address that does not hold the receiver, so refuse it at the quote.
+    if let Destination::Ironwood {
+        network,
+        address,
+        user_address: Some(user_address),
+        ..
+    } = recipient
+    {
+        let receiver = zcash_address::unified::Receiver::Orchard(address.to_raw_address_bytes());
+        if !user_address.matches_receiver(&receiver)
+            || user_address
+                .clone()
+                .convert_if_network::<zcash_keys::address::Address>(*network)
+                .is_err()
+        {
+            return Err(PaymentError::InvalidOutput);
+        }
+    }
     let mut ids = BTreeSet::new();
     if inputs.iter().any(|c| !ids.insert(c.id())) {
         return Err(PaymentError::DuplicateInput);
@@ -558,10 +584,32 @@ pub fn propose_on_branch<P: Parameters + Clone>(
         }
         (fee, Some((to, remainder)))
     };
-    let mut parts = build(value, remainder)?
+    let result = build(value, remainder)?
         .build_for_pczt(rand::rng(), rule)
-        .map_err(|_| PaymentError::Build)?
-        .pczt_parts;
+        .map_err(|_| PaymentError::Build)?;
+    let mut parts = result.pczt_parts;
+    if let Destination::Ironwood {
+        user_address: Some(user_address),
+        ..
+    } = recipient
+    {
+        // The recipient is the first Ironwood output added, before any change.
+        let index = result
+            .ironwood_meta
+            .output_action_index(0)
+            .ok_or(PaymentError::InvalidOutput)?;
+        parts
+            .ironwood
+            .as_mut()
+            .ok_or(PaymentError::InvalidOutput)?
+            .update_with(|mut bundle| {
+                bundle.update_action_with(index, |mut action| {
+                    action.set_output_user_address(user_address.encode());
+                    Ok(())
+                })
+            })
+            .map_err(|_| PaymentError::InvalidOutput)?;
+    }
     if let Some(section) = parts.pq_transparent.as_mut() {
         // Common retains the order of PQ inputs within the transparent bundle.
         let mut built = section.inputs_mut().iter_mut();
@@ -1030,6 +1078,76 @@ mod tests {
             ),
             Err(PaymentError::PqTransparentChangeRequired)
         ));
+    }
+
+    /// A payment to an address the user entered carries it on the recipient's Ironwood
+    /// action, where a signer's review accepts it. An address that does not hold the
+    /// receiver, or belongs to another network, is refused at the quote.
+    #[test]
+    fn ironwood_recipient_carries_the_entered_address() {
+        use zcash_address::unified::{self, Encoding, Receiver, Revision, Uitem};
+
+        let net = activated_network();
+        let mut receivers = zcash_address::test_vectors::UNIFIED
+            .iter()
+            .filter_map(|vector| Some((vector.sapling_raw_addr?, vector.orchard_raw_addr?)));
+        let (sapling, orchard) = receivers.next().unwrap();
+        let (_, other) = receivers.find(|(_, o)| *o != orchard).unwrap();
+        let entered = |network, orchard| {
+            let ua = unified::Address::try_from_items(
+                Revision::R0,
+                vec![
+                    Uitem::Data(Receiver::Sapling(sapling)),
+                    Uitem::Data(Receiver::Orchard(orchard)),
+                ],
+            )
+            .unwrap()
+            .encode(&network);
+            ZcashAddress::try_from_encoded(&ua).unwrap()
+        };
+        let to = |user_address| Destination::Ironwood {
+            network: net.network_type(),
+            address: orchard::Address::from_raw_address_bytes(&orchard).unwrap(),
+            ovk: None,
+            user_address: Some(user_address),
+        };
+        let quote = |recipient: &Destination| {
+            propose(
+                &net,
+                2.into(),
+                &[pq_coin(3, 2_000_000)],
+                recipient,
+                PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+                None,
+                &FeeRule::standard(),
+            )
+        };
+
+        let user_address = entered(net.network_type(), orchard);
+        let mut pczt = Pczt::parse(
+            &quote(&to(user_address.clone())).unwrap().pczt.serialize(),
+            &net,
+            2.into(),
+        )
+        .unwrap();
+        pczt.finalize_io().unwrap();
+        let review = pczt.review_shielded().unwrap();
+        let shown: Vec<_> = review
+            .ironwood
+            .iter()
+            .filter_map(|action| action.user_address.map(|a| (action.recipient, a)))
+            .collect();
+        assert_eq!(shown, [(orchard, user_address.encode().as_str())]);
+
+        for wrong in [
+            entered(net.network_type(), other),
+            entered(NetworkType::Main, orchard),
+        ] {
+            assert!(matches!(
+                quote(&to(wrong)),
+                Err(PaymentError::InvalidOutput)
+            ));
+        }
     }
 
     #[test]
