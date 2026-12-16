@@ -26,7 +26,7 @@ pub enum BranchError {
     BranchChanged,
     /// The remaining window is too short for relay.
     ExpiringSoon,
-    /// The transaction has an incomplete header.
+    /// The transaction is malformed or uses an unsupported format.
     InvalidHeader,
 }
 
@@ -37,7 +37,7 @@ impl fmt::Display for BranchError {
             Self::UnsupportedDevice => "Hardware signing requires a supported network upgrade.",
             Self::BranchChanged => "Network upgrade changed. Review the payment again.",
             Self::ExpiringSoon => "The payment would expire too soon for relay",
-            Self::InvalidHeader => "Incomplete transaction header",
+            Self::InvalidHeader => "Invalid or unsupported transaction format",
             Self::StaleTip => "Refresh wallet sync before sending",
             Self::InvalidMetadata => "Invalid network upgrade information",
             Self::Conflict => "Server branch conflicts with the wallet upgrade schedule",

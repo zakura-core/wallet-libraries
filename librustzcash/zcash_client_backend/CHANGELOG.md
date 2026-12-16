@@ -17,6 +17,10 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- Before broadcast, reject malformed or unsupported transaction encodings and
+  compare the exact signed branch ID of every V5–V7 transaction with the server's
+  next-block selection, including known branches before NU8.
+
 - ZIP 48 review and signing now reject the entire PCZT if any input spends a
   policy address but omits or misstates the reviewing cosigner's key origin.
 
