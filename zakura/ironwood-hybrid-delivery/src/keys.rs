@@ -357,6 +357,42 @@ mod tests {
         );
     }
 
+    /// The hybrid full viewing key `ak ‖ nk ‖ rivk` and the raw addresses at diversifier
+    /// index 0 for the seed of 32 bytes of `0x01`, coin type 1, account 0. The full
+    /// viewing key comes from the hybrid spending key by the original Orchard derivation
+    /// (`FullViewingKey::from(&sk)`, not the one with `use_qsk = true`); this pins it.
+    /// The values were also computed with the unmodified upstream `orchard` 0.17.0 crate
+    /// (`SpendingKey::from_bytes`, `FullViewingKey::from`, `address_at`), not only with
+    /// Common's fork.
+    #[test]
+    fn hybrid_full_viewing_key_and_addresses_known_answers() {
+        let key = HybridSpendingKey::from_seed(&SEED, REGTEST_COIN_TYPE, AccountId::ZERO).unwrap();
+        let fvk = key.viewing_key().fvk();
+        assert_eq!(
+            hex::encode(fvk.to_bytes()),
+            "f58f1b0e3011f93d66e5876cc4b4d17dad8fb84513e67b9d278878dc83a19735\
+             a9f5042bcb8f4050e14f9d2323e47025a8d8cd39de60bbc86a827d7e2a44082c\
+             94650c2b52918a847286d22ac3852a4bcc1dd804f3c177b394aaa7671af8590b"
+        );
+        assert_eq!(
+            hex::encode(fvk.address_at(0u32, Scope::External).to_raw_address_bytes()),
+            "906537a46daa8de3266bb3e214d5b22d72b438d2be8c535f0a0fbce53b7b7fdc466ba624773012e2cb741d"
+        );
+        assert_eq!(
+            hex::encode(fvk.address_at(0u32, Scope::Internal).to_raw_address_bytes()),
+            "99d56c3bd6eeae08c350bca3807692f273597b9b66d114f6379d2691f73a22ec31d39e42444741bf611ca2"
+        );
+        // The hybrid receivers carry these addresses.
+        assert_eq!(
+            key.viewing_key().receiver(0u32).to_bytes()[1..44],
+            fvk.address_at(0u32, Scope::External).to_raw_address_bytes()
+        );
+        assert_eq!(
+            key.viewing_key().change_receiver().to_bytes()[1..44],
+            fvk.address_at(0u32, Scope::Internal).to_raw_address_bytes()
+        );
+    }
+
     #[test]
     fn seeds_and_coin_types_are_checked_as_for_zip_32() {
         let derive = |seed: &[u8], coin_type| {
