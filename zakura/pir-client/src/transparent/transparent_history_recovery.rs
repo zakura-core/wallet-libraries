@@ -23,8 +23,10 @@ use std::{any::Any, path::Path, time::Duration};
 use zakura_pir_protocol::transparent::filter::ShardMap;
 use zakura_pir_protocol::transparent::recovery::TransparentAddressWatchSet;
 
+#[cfg(feature = "sqlite")]
+pub(crate) use preflight::service_geometry;
 pub(crate) use preflight::{
-    check_publication_limits, ensure_mainnet_publication, refuse_parent_filters, service_geometry,
+    check_publication_limits, ensure_mainnet_publication, legacy_geometry, refuse_parent_filters,
 };
 
 #[cfg(doc)]
@@ -36,11 +38,9 @@ use crate::transparent::progress::{FailedEntries, Outcome, Progress};
 use preflight::{accepted_target, watch_floor};
 use sync_inputs::{FloorAcceptingChain, RecordingFilterSource, watched_scripts};
 
-/// The only shard schema this adapter reads.
-///
-/// Every companion is bound to it, and a pass refuses a service whose init
-/// names another schema before requesting any manifest or private query.
-pub const SCHEMA: &str = "transparent-shard-v13";
+/// Current schema and companion format. A companion keeps its identity
+/// across cutover. Its publication set binds each sync to the served schema.
+pub const SCHEMA: &str = zakura_pir_protocol::transparent::shard::SCHEMA;
 
 /// Identity and finite resource bounds for one account's recovery passes.
 ///
@@ -208,8 +208,8 @@ impl TransparentHistoryRecovery {
         let floor = watch_floor(watch, target.height);
         self.check_limits(&map, floor)?;
         ensure_mainnet_publication(&map)?;
-        let geometry = service_geometry(transport)?;
-        if let Some(lagging_replica) = self.gate_publication_set(&map, chain)? {
+        let (geometry, schema) = legacy_geometry(transport, &map, target.height)?;
+        if let Some(lagging_replica) = self.gate_publication_set(&map, schema.name(), chain)? {
             return Ok(lagging_replica);
         }
 
@@ -225,7 +225,7 @@ impl TransparentHistoryRecovery {
             max_queries: Some(self.config.queries),
             max_private_bytes: Some(self.config.private_bytes),
         };
-        let synced = match crate::transparent::engine::sync_into(
+        let synced = match crate::transparent::engine::sync::sync_into_tracking(
             &mut self.store,
             &map,
             map_fetch_bytes,
@@ -236,6 +236,8 @@ impl TransparentHistoryRecovery {
             transport,
             &limits,
             &sync_target.anchor,
+            schema,
+            &mut None,
         ) {
             Ok(report) => Some(report),
             Err(SyncError::SealedRewrite { .. }) => return self.refused_rewrite_batch(&map),

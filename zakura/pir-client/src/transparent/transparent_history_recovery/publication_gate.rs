@@ -24,16 +24,20 @@ impl TransparentHistoryRecovery {
     pub(super) fn gate_publication_set<A>(
         &mut self,
         map: &ShardMap,
+        schema: &str,
         chain: &impl ChainView,
     ) -> Result<Option<RecoveryBatch<A>>, RecoveryError> {
         map.validate_supported().map_err(failure)?;
-        let set = SetIdentity::of_schema(map, SCHEMA);
-        if !self
-            .store
-            .set_identity()
-            .map_err(failure)?
-            .is_some_and(|bound| !bound.continues(&set))
-        {
+        let set = SetIdentity::of_schema(map, schema);
+        let Some(bound) = self.store.set_identity().map_err(failure)? else {
+            return Ok(None);
+        };
+        if bound.shard_schema == SCHEMA && schema != SCHEMA {
+            return Err(RecoveryError::Invalid(
+                "cannot downgrade v13 history to v12".into(),
+            ));
+        }
+        if bound.continues(&set) {
             return Ok(None);
         }
         // As the reference client refuses a map ending below the anchor the

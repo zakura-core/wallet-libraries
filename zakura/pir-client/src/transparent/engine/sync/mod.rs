@@ -648,6 +648,7 @@ pub fn sync_into<S: WalletStore>(
         transport,
         limits,
         target_anchor,
+        super::HistorySchema::Current,
         &mut None,
     )
 }
@@ -665,12 +666,13 @@ pub(crate) fn sync_into_tracking<S: WalletStore>(
     transport: &mut impl ShardTransport,
     limits: &WorkLimits,
     target_anchor: &Anchor,
+    schema: super::HistorySchema,
     adopted_map: &mut Option<ShardMap>,
 ) -> Result<SyncReport, SyncError> {
-    if !zakura_pir_protocol::transparent::shard::manifest::supported_schema(&geometry.schema) {
+    if geometry.schema != schema.name() {
         return Err(SyncError::Schema {
             served: geometry.schema.clone(),
-            expected: zakura_pir_protocol::transparent::shard::SCHEMA,
+            expected: schema.name(),
         });
     }
     map.validate_supported().map_err(|error| {
@@ -1276,6 +1278,13 @@ pub(crate) fn sync_into_tracking<S: WalletStore>(
                     }
                     let (covered, _) = coverage_summary(store, target_anchor.height)?;
                     let (fresh, digest) = refresh_map(&active, covered, filters, &mut charges)?;
+                    if fresh
+                        .shards
+                        .last()
+                        .is_some_and(|last| !schema.accepts(last.end_height))
+                    {
+                        return Err(SyncError::MapDiverged("v12 publication crossed NU8".into()));
+                    }
                     check_target_hash(&fresh, target_anchor)?;
                     if fresh
                         .shards

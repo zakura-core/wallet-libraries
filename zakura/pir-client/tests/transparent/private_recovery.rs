@@ -1000,6 +1000,41 @@ fn tail_revision(batch: &Seen) -> RecoveryRevision {
 }
 
 #[test]
+fn v12_recovery_continues_on_v13_after_reopening_the_wallet_companion() {
+    use zakura_pir_client::transparent::testing::service::publish_v12;
+
+    let _heavy = HEAVY.lock().unwrap_or_else(PoisonError::into_inner);
+    let tip = H0 + 649;
+    let mut f = Fixture::new(H0 + 250, tip);
+    let owned = Owned {
+        a0: f.derived(TransparentKeyScope::EXTERNAL, 0),
+        a1: f.derived(TransparentKeyScope::EXTERNAL, 1),
+        last: f.last_external(),
+    };
+    let shards = lifecycle(&owned, tip, 0, false);
+    let dir = f.dir.path().join("v12");
+    publish_v12(&dir, &shards, SEAL, |at| f.block(at));
+    f.url = Some(f.server.serve(&dir));
+    f.sync_until_complete(3);
+    let expected = BTreeSet::from([txid(2).0, txid(3).0]);
+    assert_eq!(candidate_receives(&f), expected);
+    assert!(directory_queries(&f, 1, 0) > 0);
+    f.trust_service();
+    f.drive();
+    f.activate();
+    let unspent = vec![outpoint(txid(3), 1)];
+    assert_eq!(f.spendable().unwrap(), unspent);
+
+    f.open();
+    let before = f.server.requests().len();
+    f.publish(&shards, SEAL);
+    f.sync_until_complete(3);
+    assert!(directory_queries(&f, 1, before) > 0);
+    assert_eq!(f.authority(), TransparentAuthority::Private);
+    assert_eq!(f.spendable().unwrap(), unspent);
+}
+
+#[test]
 fn private_mode_lifecycle_against_an_in_process_shard_service() {
     let _heavy = HEAVY.lock().unwrap_or_else(PoisonError::into_inner);
     let birthday = H0 + 250;

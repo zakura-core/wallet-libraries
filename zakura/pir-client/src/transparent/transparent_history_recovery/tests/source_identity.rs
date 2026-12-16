@@ -206,7 +206,7 @@ fn unsupported_publications_do_not_reset_a_bound_companion() {
         mutate(&mut invalid);
         assert!(
             adapter
-                .gate_publication_set::<u32>(&invalid, &StaticChain::from_map(&map))
+                .gate_publication_set::<u32>(&invalid, SCHEMA, &StaticChain::from_map(&map))
                 .is_err()
         );
         assert_eq!(adapter.store.set_identity().unwrap(), identity);

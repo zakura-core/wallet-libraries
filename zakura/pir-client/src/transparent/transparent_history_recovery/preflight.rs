@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use crate::transparent::engine::transport::{FilterSource, ShardTransport};
-use crate::transparent::engine::{Acceptance, Anchor, ChainView, ServiceGeometry, WalletStore};
+use crate::transparent::engine::{
+    Acceptance, Anchor, ChainView, HistorySchema, ServiceGeometry, WalletStore,
+};
 use zakura_pir_protocol::transparent::filter::{
     MAINNET_GENESIS_DISPLAY, NETWORK, ShardMap, wire::MAX_SUPERSEDED,
 };
@@ -31,6 +33,45 @@ pub(super) fn accepted_target<A: Copy>(
         "target is not independently accepted",
     )?;
     Ok(target)
+}
+
+/// Legacy scripts use the same filter bytes, tags and compact records on
+/// both services. Only v13 can describe a publication containing PQ events.
+pub(crate) fn legacy_geometry(
+    transport: &mut impl ShardTransport,
+    map: &ShardMap,
+    target: u64,
+) -> Result<(ServiceGeometry, HistorySchema), RecoveryError> {
+    use crate::transparent::engine::V12;
+    use zcash_protocol::consensus::{MAIN_NETWORK, NetworkUpgrade, Parameters as _};
+
+    let geometry = read_geometry(transport)?;
+    let schema = match geometry.schema.as_str() {
+        SCHEMA => HistorySchema::Current,
+        V12 => {
+            let activation = MAIN_NETWORK
+                .activation_height(NetworkUpgrade::Nu8)
+                .ok_or_else(|| RecoveryError::Invalid("unknown mainnet NU8 height".into()))?;
+            let schema = HistorySchema::Legacy {
+                activation: height_u64(activation),
+            };
+            ensure_valid(
+                schema.accepts(target)
+                    && map
+                        .shards
+                        .last()
+                        .is_some_and(|last| schema.accepts(last.end_height)),
+                "NU8 transparent history requires v13",
+            )?;
+            schema
+        }
+        _ => {
+            return Err(RecoveryError::Invalid(
+                "service serves an unsupported shard schema".into(),
+            ));
+        }
+    };
+    Ok((geometry, schema))
 }
 
 /// Refuses a filter source using the parent filter experiment, whose selective child
@@ -137,13 +178,17 @@ pub(crate) fn check_publication_limits(
     )
 }
 
-/// The service's geometry from its init, refusing a service whose init names a
-/// schema other than [`SCHEMA`].
+fn read_geometry(transport: &mut impl ShardTransport) -> Result<ServiceGeometry, RecoveryError> {
+    let (raw_init, _) = transport.init().map_err(failure)?;
+    crate::transparent::engine::parse_init(&raw_init).map_err(failure)
+}
+
+/// PQ transparent recovery always requires the current schema.
+#[cfg(feature = "sqlite")]
 pub(crate) fn service_geometry(
     transport: &mut impl ShardTransport,
 ) -> Result<ServiceGeometry, RecoveryError> {
-    let (raw_init, _) = transport.init().map_err(failure)?;
-    let geometry = crate::transparent::engine::parse_init(&raw_init).map_err(failure)?;
+    let geometry = read_geometry(transport)?;
     ensure_valid(
         geometry.schema == SCHEMA,
         "service serves an unsupported shard schema",

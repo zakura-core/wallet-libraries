@@ -15,10 +15,10 @@ use zakura_pir_protocol::transparent::recovery::{
 use zcash_protocol::TxId;
 use zcash_protocol::{consensus::BlockHeight, value::Zatoshis};
 
+use super::TransparentHistoryRecovery;
 use super::commit_builder::{CommitBuilder, RevisionCommits, accepted_shard_anchor};
 use super::page_completion::{page_continuation_id, page_covered, stranded_page_completions};
 use super::preflight::watch_floor;
-use super::{SCHEMA, TransparentHistoryRecovery};
 use crate::transparent::batch::{BatchState, RecoveryBatch, unready_batch};
 use crate::transparent::catalog::{self, CatalogPass, Published};
 use crate::transparent::convert::{
@@ -70,7 +70,7 @@ impl TransparentHistoryRecovery {
             return self.issue_ready_batch(vec![], vec![], progress);
         };
         map.validate_supported().map_err(failure)?;
-        let set = SetIdentity::of_schema(&map, SCHEMA);
+        let set = SetIdentity::of_schema(&map, &bound.shard_schema);
         if !bound.continues(&set) {
             // `recover` checked the set before its sync, which refreshes only to
             // maps continuing the first, so this is never the map a sync ended

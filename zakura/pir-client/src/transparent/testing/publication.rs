@@ -15,7 +15,7 @@ use zakura_pir_protocol::transparent::filter::ShardMap;
 use zakura_pir_protocol::transparent::shard::display::setup_seed_in;
 use zakura_pir_protocol::transparent::shard::layout::Geometry;
 use zakura_pir_protocol::transparent::shard::manifest::{
-    SCHEMA, ShardManifest, pages_table, parse_pages_table, query_binding,
+    SCHEMA, ShardManifest, pages_table, parse_pages_table, query_binding_for_schema,
 };
 
 use super::native::{self, Segment};
@@ -167,6 +167,7 @@ type SegmentKey = (&'static str, &'static str, [u8; 32]);
 /// every current revision and the superseded ones still held, and the native
 /// tables, built as queries first reach them.
 struct FixturePublication {
+    schema: String,
     map: ShardMap,
     map_json: Vec<u8>,
     map_digest: String,
@@ -237,7 +238,13 @@ impl FixturePublication {
             held.sort_by_key(|(_, revision)| std::cmp::Reverse(revision.manifest.revision));
             revisions.extend(held.into_iter().take(RETAIN_REVISIONS));
         }
+        let schema = revisions
+            .values()
+            .next()
+            .map_or(SCHEMA, |revision| revision.manifest.schema.as_str());
+        assert!(revisions.values().all(|r| r.manifest.schema == schema));
         Self {
+            schema: schema.to_owned(),
             map,
             map_json,
             map_digest,
@@ -339,7 +346,7 @@ impl FixturePublication {
                     _ => (geometry.page_rows, geometry.page_row_bytes),
                 };
                 Arc::new(
-                    TableProfile::new(SCHEMA, geometry.name, kind, rows, row_bytes as u32)
+                    TableProfile::new(&self.schema, geometry.name, kind, rows, row_bytes as u32)
                         .expect("a native table profile"),
                 )
             })
@@ -370,11 +377,11 @@ impl FixturePublication {
                     "directory_rows": geometry.directory_rows,
                     "directory_row_bytes": geometry.directory_row_bytes as u32,
                     "directory_scheme": directory.scheme,
-                    "directory_setup_seed": setup_seed_in(SCHEMA, geometry.name, "directory"),
+                    "directory_setup_seed": setup_seed_in(&self.schema, geometry.name, "directory"),
                     "page_rows": geometry.page_rows,
                     "page_row_bytes": geometry.page_row_bytes as u32,
                     "pages_scheme": pages.scheme,
-                    "pages_setup_seed": setup_seed_in(SCHEMA, geometry.name, "pages"),
+                    "pages_setup_seed": setup_seed_in(&self.schema, geometry.name, "pages"),
                 });
                 if let Some(scheme) = &directory.dithered_scheme {
                     init["directory_scheme_dq44"] = serde_json::json!(scheme);
@@ -388,7 +395,7 @@ impl FixturePublication {
         Reply::json(
             200,
             serde_json::json!({
-                "schema": SCHEMA,
+                "schema": self.schema,
                 "profile": self.map.profile,
                 "network": self.map.network,
                 "genesis_hash": self.map.genesis_hash,
@@ -498,7 +505,7 @@ impl FixturePublication {
         }
         let profile = self.profile(revision.geometry, table.kind());
         let query_rows = revision.query_rows(table, profile.rows);
-        let binding = query_binding(digest, &table.name());
+        let binding = query_binding_for_schema(&self.schema, digest, &table.name());
         let (keys, query) = match native::parse(&profile, binding, body, query_rows) {
             Ok(parsed) => parsed,
             Err(error) => return Reply::bad(error),

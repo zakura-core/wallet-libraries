@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Recover and discover legacy transparent addresses on v12 publications before
+  mainnet NU8. PQ transparent recovery still requires v13.
+
 ## [0.2.0-rc.4] - 2026-12-15
 
 ### Changed
