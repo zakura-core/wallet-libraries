@@ -107,27 +107,6 @@ def workspace_source(package):
     raise SystemExit(f"no {package} dependency in the workspace manifest")
 
 
-def workspace_patches():
-    """The root manifest's `[patch.crates-io]` table as TOML, or "" if it has none.
-
-    Cargo applies patches only from the root of a workspace, and each consumer is its own
-    workspace, so the current consumer must repeat the wallet's patches to build against
-    the same crates. Relative `path` entries are made absolute, since the consumer lives
-    elsewhere.
-    """
-    manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
-    patches = manifest.get("patch", {}).get("crates-io", {})
-    if not patches:
-        return ""
-    lines = ["[patch.crates-io]"]
-    for package, dependency in patches.items():
-        if "path" in dependency:
-            dependency = {**dependency, "path": str((ROOT / dependency["path"]).resolve())}
-        fields = ", ".join(f"{key} = {json.dumps(value)}" for key, value in dependency.items())
-        lines.append(f"{json.dumps(package)} = {{ {fields} }}")
-    return "\n".join(lines) + "\n"
-
-
 def published_version(writer):
     """The crate version of a published writer: 0.1.0 release candidates go by their suffix."""
     return writer if writer[0].isdigit() else f"0.1.0-{writer}"
@@ -172,10 +151,6 @@ def consumer(root, version):
         manifest += 'pczt = { package = "zakura-pczt", version = "=0.1.0-rc4", features = ["io-finalizer"] }\n'
     elif version in COMMON:
         manifest += f'pczt = {{ package = "zakura-pczt", version = "={COMMON[version][1]}", features = ["io-finalizer"] }}\n'
-    # Only the current consumer builds the wallet's own tree, so only it takes the wallet's
-    # patches; the published writers must build their released crates.
-    if version == "current":
-        manifest += workspace_patches()
     (dest / "Cargo.toml").write_text(manifest)
     # The alpha writer needs its published Sapling and Orchard APIs. The current
     # workspace locks Git sources, so it cannot pin the writer's registry crates.

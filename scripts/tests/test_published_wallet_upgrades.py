@@ -14,7 +14,7 @@ spec.loader.exec_module(upgrades)
 
 
 class ConsumerDependenciesTests(unittest.TestCase):
-    def consumer_manifest(self, root, version, common_source, patches=""):
+    def consumer_dependencies(self, root, version, common_source):
         workspace = root / "workspace"
         probe = workspace / "scripts/probes/published_wallet_upgrades.rs"
         probe.parent.mkdir(parents=True)
@@ -29,14 +29,11 @@ class ConsumerDependenciesTests(unittest.TestCase):
             "[workspace.dependencies]\n" + "\n".join(
                 f'{alias} = {{ package = "{package}", {common_source} }}'
                 for alias, package in packages.items()
-            ) + "\n" + patches
+            )
         )
         with patch.object(upgrades, "ROOT", workspace):
             consumer = upgrades.consumer(root / "consumers", version)
-        return tomllib.loads((consumer / "Cargo.toml").read_text())
-
-    def consumer_dependencies(self, root, version, common_source):
-        return self.consumer_manifest(root, version, common_source)["dependencies"]
+        return tomllib.loads((consumer / "Cargo.toml").read_text())["dependencies"]
 
     def test_current_consumer_keeps_the_wallets_git_revision(self):
         revision = "7c6982448b5d52bf16d1c769bbd61551564f55bb"
@@ -75,37 +72,6 @@ class ConsumerDependenciesTests(unittest.TestCase):
                 )
             for alias in ("zcash_primitives", "zcash_protocol", "transparent"):
                 self.assertEqual(dependencies[alias]["version"], "=4.0.0-rc0")
-
-    PATCHES = (
-        "[patch.crates-io]\n"
-        'zakura-protocol = { git = "https://github.com/zakura-core/common", rev = "cf6f9e3c" }\n'
-        'zakura-primitives = { path = "../common/crates/zcash_primitives" }\n'
-    )
-
-    def test_current_consumer_inherits_the_workspace_patches(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            manifest = self.consumer_manifest(root, "current", 'version = "7.0.1-rc.3"', self.PATCHES)
-            patches = manifest["patch"]["crates-io"]
-            self.assertEqual(
-                patches["zakura-protocol"],
-                {"git": "https://github.com/zakura-core/common", "rev": "cf6f9e3c"},
-            )
-            # The consumer lives elsewhere, so a path patch is resolved from the workspace.
-            self.assertEqual(
-                patches["zakura-primitives"],
-                {"path": str((root / "common/crates/zcash_primitives").resolve())},
-            )
-
-    def test_published_writer_does_not_take_the_workspace_patches(self):
-        with tempfile.TemporaryDirectory() as directory:
-            manifest = self.consumer_manifest(Path(directory), "rc9", 'version = "7.0.1-rc.3"', self.PATCHES)
-        self.assertNotIn("patch", manifest)
-
-    def test_current_consumer_has_no_patches_when_the_workspace_has_none(self):
-        with tempfile.TemporaryDirectory() as directory:
-            manifest = self.consumer_manifest(Path(directory), "current", 'version = "7.0.1-rc.3"')
-        self.assertNotIn("patch", manifest)
 
     def test_alpha_writer_uses_the_lockfile_from_its_release(self):
         release_lock = b'version = 4\n# published alpha dependencies\n'

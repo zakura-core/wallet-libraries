@@ -29,7 +29,7 @@ Use ‘PQ transparent’ for outputs, receivers, coins, payments, balances, and 
 - `zakura/ironwood-hybrid-delivery`: package `zakura-ironwood-hybrid-delivery`,
   an unpublished prototype of hybrid ML-KEM-768 Ironwood notes in NU9 delivery
   data (regtest only). It builds against the unreleased Common commit pinned
-  in `manifests/sources.toml` `[patch.crates-io]`.
+  in `manifests/sources.toml` `[common_git]`.
 - Node chain readers live in wallet-pir; never add node or wallet-pir packages
   to this repository's dependency graph.
 - `wallet-lib/`: package `zakura-wallet-lib`; its `zakura` and `lrz` backends

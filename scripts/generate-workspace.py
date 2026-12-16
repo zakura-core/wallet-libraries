@@ -28,11 +28,6 @@ Four rules are applied to `[workspace.dependencies]`:
 `workspace.package.repository` is rewritten to this repository so published
 crates do not advertise the upstream librustzcash URL, and
 `workspace.package.rust-version` is set to the Zakura release family's MSRV.
-
-An optional `[patch.crates-io]` table in the manifest is copied to the end of
-the generated manifest. It points the whole graph at an unreleased Common
-checkout (every Common package together, so no two copies of one type mix),
-for prototypes that need Common APIs before they are published.
 """
 
 from __future__ import annotations
@@ -209,17 +204,6 @@ def main(argv: list[str]) -> int:
         }
         facade.append(f"{alias} = {render(fields)}")
     text = text[:start] + dependencies + "\n" + "\n".join(facade) + "\n" + text[end:]
-
-    crates_io_patches = manifest.get("patch", {}).get("crates-io", {})
-    if crates_io_patches:
-        if "[patch." in text:
-            print("the upstream manifest already has a patch section", file=sys.stderr)
-            return 1
-        lines = [
-            f"{package} = {render({key: json.dumps(value) for key, value in source.items()})}"
-            for package, source in crates_io_patches.items()
-        ]
-        text = text.rstrip("\n") + "\n\n[patch.crates-io]\n" + "\n".join(lines) + "\n"
 
     (repo_root / "Cargo.toml").write_text(BANNER + "\n" + text)
     return 0
