@@ -830,6 +830,21 @@ where
     Ok(())
 }
 
+/// Return the branch limit only if it would shorten the shared ZIP 318 expiry.
+#[cfg(feature = "orchard")]
+fn crossing_expiry_conflict(
+    params: &impl consensus::Parameters,
+    target: TargetHeight,
+    payment: crate::proto::PaymentBranch,
+) -> Option<BlockHeight> {
+    let rolling = zcash_protocol::zip318::expiry_height(
+        &zcash_protocol::zip318::BlockSpacing::for_network(params),
+        target.into(),
+    );
+    let bounded = payment.cap_expiry(rolling);
+    (bounded != rolling).then_some(bounded)
+}
+
 /// Returns whether `step` must be built as a canonical ZIP 318 crossing: its Ironwood bundle was
 /// costed unpadded (see [`Step::is_built_as_canonical_crossing`]) and it pays the canonical fee
 /// at `target_height`.
@@ -1363,15 +1378,9 @@ where
         .steps()
         .iter()
         .any(|step| step_is_canonical_crossing(params, step, target))
+        && let Some(requested) = crossing_expiry_conflict(params, target, payment)
     {
-        let rolling = zcash_protocol::zip318::expiry_height(
-            &zcash_protocol::zip318::BlockSpacing::for_network(params),
-            target.into(),
-        );
-        let bounded = payment.cap_expiry(rolling);
-        if bounded != rolling {
-            return Err(Error::ExpiryHeightConflictsWithCanonicalCrossing { requested: bounded });
-        }
+        return Err(Error::ExpiryHeightConflictsWithCanonicalCrossing { requested });
     }
     let current_target = wallet_db
         .chain_height()
@@ -2878,6 +2887,8 @@ where
 /// Like [`create_pczt_from_proposal`], but commit to the selected payment branch
 /// before finalizing any signatures. The caller must recheck that branch on
 /// the submission connection and retain the original request for retries.
+/// A canonical ZIP 318 crossing requires `None` for the expiry and fails if
+/// the next upgrade would shorten its shared rolling expiry.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 #[cfg(feature = "pczt")]
 pub fn create_pczt_from_proposal_on_branch<DbT, ParamsT, InputsErrT, FeeRuleT, ChangeErrT, N>(
@@ -2896,8 +2907,6 @@ where
     FeeRuleT: FeeRule,
     <DbT as WalletRead>::AccountId: serde::Serialize,
 {
-    let expiry_height =
-        payment.expiry_override(params, proposal.min_target_height().into(), expiry_height);
     let account = wallet_db
         .get_account(account_id)
         .map_err(Error::DataSource)?
@@ -2911,6 +2920,18 @@ where
     }
     let fee_rule = proposal.fee_rule();
     let min_target_height = proposal.min_target_height();
+    let proposal_step = proposal.steps().first();
+    // A branch limit must never replace the shared ZIP 318 expiry with an ordinary one.
+    let expiry_height = if step_is_canonical_crossing(params, proposal_step, min_target_height) {
+        if let Some(requested) =
+            expiry_height.or_else(|| crossing_expiry_conflict(params, min_target_height, payment))
+        {
+            return Err(Error::ExpiryHeightConflictsWithCanonicalCrossing { requested });
+        }
+        None
+    } else {
+        payment.expiry_override(params, min_target_height.into(), expiry_height)
+    };
 
     if let Some(expiry_height) = expiry_height {
         let min_target_height = BlockHeight::from(min_target_height);
@@ -2923,8 +2944,6 @@ where
     }
 
     let prior_step_results = &[];
-    let proposal_step = proposal.steps().first();
-
     let unused_transparent_outputs = &mut HashMap::new();
     // Build at the version the proposal requested, falling back to the version the builder picks
     // for the target height: version 6 from NU6.3 onward, except that at NU8 a transaction with
@@ -2959,17 +2978,6 @@ where
         // since overriding it via the builder would be redundant with that existing mechanism.
         None,
     )?;
-
-    // This path applies its expiry AFTER the builder has run, so the refusal inside
-    // `build_proposed_transaction`, which saw `None` above, cannot see the caller's argument.
-    // Without this, an override would silently overwrite the ZIP 318 rolling expiry that
-    // `build_proposed_transaction` set.
-    #[cfg(feature = "orchard")]
-    if let Some(requested) = expiry_height
-        && step_is_canonical_crossing(params, proposal_step, min_target_height)
-    {
-        return Err(Error::ExpiryHeightConflictsWithCanonicalCrossing { requested });
-    }
 
     // Build the transaction with the specified fee rule
     let mut build_result = build_state
