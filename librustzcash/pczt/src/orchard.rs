@@ -1835,7 +1835,8 @@ pub(crate) fn bundle_version_for_revision(
 #[cfg(feature = "orchard")]
 pub(crate) fn orchard_bundle_version(global: &crate::common::Global) -> Option<BundleVersion> {
     global
-        .branch_rules()?
+        .transaction_branch()?
+        .rules()
         .orchard_protocol_revision()
         .and_then(|revision| bundle_version_for_revision(revision, orchard::ValuePool::Orchard))
 }

@@ -466,7 +466,7 @@ impl Pczt {
         if self.global.consensus_branch_id != branch.raw() {
             return None;
         }
-        self.global.compatible_nu8 = branch.raw() != u32::from(branch.rules());
+        self.global.selected_branch = Some(branch);
         Some(self)
     }
 
@@ -568,12 +568,11 @@ impl Pczt {
             ironwood,
         } = self;
 
-        let consensus_branch_id = global
-            .branch_rules()
+        let branch = global
+            .transaction_branch()
             .ok_or(ExtractError::UnknownConsensusBranchId)?;
-        let branch = TransactionBranch::compatible_nu8(global.consensus_branch_id)
-            .unwrap_or_else(|| consensus_branch_id.into());
-        let orchard_protocol_revision = consensus_branch_id
+        let orchard_protocol_revision = branch
+            .rules()
             .orchard_protocol_revision()
             // The v5 and v6 transaction formats do not exist prior to NU5, so no
             // transaction could be extracted under such a branch in any case.
@@ -829,17 +828,35 @@ mod extraction_tests {
                     .unwrap()
                     .build()
                     .unwrap();
+            let known_copy = pczt.clone().with_expected_branch(known.into()).unwrap();
+            assert!(pczt.global.clone().merge(known_copy.global).is_some());
             assert!(pczt.clone().with_expected_branch(selected).is_none());
             pczt.global.consensus_branch_id = selected.raw();
             let selected_pczt = pczt.with_expected_branch(selected).unwrap();
-            let bytes = selected_pczt.serialize().unwrap();
+            let bytes = selected_pczt.clone().serialize().unwrap();
             let parsed = crate::Pczt::parse(&bytes).unwrap();
             assert!(matches!(
                 parsed.clone().into_effects(),
                 Err(ExtractError::UnknownConsensusBranchId)
             ));
+            assert!(parsed.global().transaction_branch().is_none());
+            assert!(
+                parsed
+                    .global
+                    .clone()
+                    .merge(selected_pczt.global.clone())
+                    .is_none()
+            );
             assert!(parsed.clone().with_expected_branch(other).is_none());
             let restored = parsed.with_expected_branch(selected).unwrap();
+            assert_eq!(restored.global().transaction_branch(), Some(selected));
+            assert!(
+                restored
+                    .global
+                    .clone()
+                    .merge(selected_pczt.global)
+                    .is_some()
+            );
             assert_eq!(restored.clone().serialize().unwrap(), bytes);
             assert_eq!(
                 restored.into_effects().unwrap().transaction_branch(),

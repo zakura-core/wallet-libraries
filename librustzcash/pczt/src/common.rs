@@ -4,6 +4,8 @@ use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 use getset::Getters;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "orchard")]
+use zcash_primitives::transaction::TransactionBranch;
 
 use crate::roles::combiner::merge_map;
 
@@ -122,9 +124,10 @@ pub struct Global {
     #[getset(get = "pub")]
     pub(crate) consensus_branch_id: u32,
 
-    // Only a wallet can opt into NU8 compatibility. Serialized data cannot.
+    // The wallet supplies the rules for an unfamiliar ID after decoding.
+    #[cfg(feature = "orchard")]
     #[serde(skip)]
-    pub(crate) compatible_nu8: bool,
+    pub(crate) selected_branch: Option<TransactionBranch>,
 
     /// The transaction locktime to use if no inputs specify a required locktime.
     ///
@@ -201,13 +204,17 @@ pub struct Global {
 }
 
 impl Global {
-    /// Installed rules selected for this request. An unrecognized wire ID alone
-    /// does not opt a wallet into NU8 compatibility.
-    pub fn branch_rules(&self) -> Option<zcash_protocol::consensus::BranchId> {
+    /// Resolve the exact signing ID and its rules. An unfamiliar ID requires
+    /// a matching branch supplied by the wallet after decoding.
+    #[cfg(feature = "orchard")]
+    pub fn transaction_branch(&self) -> Option<TransactionBranch> {
         use zcash_protocol::consensus::BranchId;
-        BranchId::try_from(self.consensus_branch_id)
-            .ok()
-            .or_else(|| self.compatible_nu8.then_some(BranchId::Nu8))
+        match self.selected_branch {
+            Some(branch) => (branch.raw() == self.consensus_branch_id).then_some(branch),
+            None => BranchId::try_from(self.consensus_branch_id)
+                .ok()
+                .map(Into::into),
+        }
     }
 
     /// Returns whether transparent inputs can be added to or removed from the
@@ -235,11 +242,16 @@ impl Global {
     }
 
     pub(crate) fn merge(mut self, other: Self) -> Option<Self> {
+        #[cfg(feature = "orchard")]
+        if self.transaction_branch() != other.transaction_branch() {
+            return None;
+        }
         let Self {
             tx_version,
             version_group_id,
             consensus_branch_id,
-            compatible_nu8,
+            #[cfg(feature = "orchard")]
+                selected_branch: _,
             fallback_lock_time,
             expiry_height,
             coin_type,
@@ -250,7 +262,6 @@ impl Global {
         if self.tx_version != tx_version
             || self.version_group_id != version_group_id
             || self.consensus_branch_id != consensus_branch_id
-            || self.compatible_nu8 != compatible_nu8
             || self.fallback_lock_time != fallback_lock_time
             || self.expiry_height != expiry_height
             || self.coin_type != coin_type
@@ -417,7 +428,8 @@ mod tests {
             tx_version: 0,
             version_group_id: 0,
             consensus_branch_id: 0,
-            compatible_nu8: false,
+            #[cfg(feature = "orchard")]
+            selected_branch: None,
             fallback_lock_time: None,
             expiry_height: 0,
             coin_type: 0,

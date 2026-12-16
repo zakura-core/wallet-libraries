@@ -158,8 +158,8 @@ pub fn validate_pczt_for_target(
         target_height,
         Candidate {
             declared_branch: global
-                .branch_rules()
-                .map(u32::from)
+                .transaction_branch()
+                .map(|branch| u32::from(branch.rules()))
                 .unwrap_or(*global.consensus_branch_id()),
             version: TxVersion::read(std::io::Cursor::new(encoded)).ok(),
             version_header,
