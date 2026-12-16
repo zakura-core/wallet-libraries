@@ -1,17 +1,20 @@
-//! Finding notes under the hybrid viewing key, and recovering sent outputs with an
-//! outgoing viewing key.
+//! Finding notes under the hybrid viewing key, and recovering sent outputs with the
+//! hybrid outgoing viewing key.
 
 use orchard::{
     Action, Address, Bundle, Note,
     bundle::Authorization,
-    keys::{OutgoingViewingKey, PreparedIncomingViewingKey, Scope},
+    keys::{PreparedIncomingViewingKey, Scope},
     note_encryption::{
         HybridContribution, IronwoodDomain, try_hybrid_note_decryption, try_hybrid_output_recovery,
     },
 };
 use zcash_note_encryption::{try_note_decryption, try_output_recovery_with_ovk};
 
-use crate::{ENTRY_LEN, hybrid_context, keys::HybridViewingKey};
+use crate::{
+    ENTRY_LEN, hybrid_context,
+    keys::{HybridOutgoingViewingKey, HybridViewingKey},
+};
 
 /// A decrypted note.
 #[derive(Clone, Debug)]
@@ -183,14 +186,10 @@ impl HybridViewingKey {
             .collect()
     }
 
-    /// Recovers an output this key sent, with its external then its internal outgoing
-    /// viewing key ([`recover_output`]).
+    /// Recovers an output this key sent, with its hybrid outgoing viewing key
+    /// ([`recover_output`]).
     pub fn recover_output<T>(&self, action: &Action<T>, entry: Option<&[u8]>) -> Outgoing {
-        SCOPES
-            .into_iter()
-            .map(|scope| recover_output(&self.ovk(scope), action, entry))
-            .find(|found| !matches!(found, Outgoing::Nothing))
-            .unwrap_or(Outgoing::Nothing)
+        recover_output(&self.ovk(), action, entry)
     }
 
     /// Recovers every output of `bundle` this key sent, with its action index.
@@ -212,7 +211,7 @@ fn entry<T: Authorization, V>(bundle: &Bundle<T, V>, index: usize) -> Option<&[u
     bundle.delivery().and_then(|entries| entries.entry(index))
 }
 
-/// Recovers an output with the sender's outgoing viewing key `ovk`, the action's
+/// Recovers an output with the sender's hybrid outgoing viewing key `ovk`, the action's
 /// delivery `entry` and the scheme's fixed context ([`crate::HYBRID_CONTEXT`]): a hybrid
 /// output through the note key carried in its outgoing ciphertext, or an ECDH-only
 /// output as usual. No KEM secret, and nothing about the recipient, is needed.
@@ -222,10 +221,11 @@ fn entry<T: Authorization, V>(bundle: &Bundle<T, V>, index: usize) -> Option<&[u
 /// and success does not prove that the recipient can open the note (see the crate
 /// documentation, "Note encryption").
 pub fn recover_output<T>(
-    ovk: &OutgoingViewingKey,
+    ovk: &HybridOutgoingViewingKey,
     action: &Action<T>,
     entry: Option<&[u8]>,
 ) -> Outgoing {
+    let ovk = ovk.as_ovk();
     if let Some(entry) = entry
         && let Some(found) = try_hybrid_output_recovery(ovk, action, entry, &hybrid_context())
     {
@@ -245,7 +245,7 @@ pub fn recover_output<T>(
 
 /// Recovers every output of `bundle` that `ovk` can open, with its action index.
 pub fn recover_bundle<T: Authorization, V>(
-    ovk: &OutgoingViewingKey,
+    ovk: &HybridOutgoingViewingKey,
     bundle: &Bundle<T, V>,
 ) -> Vec<(usize, Outgoing)> {
     bundle
@@ -265,9 +265,7 @@ mod tests {
         Anchor,
         builder::{Builder, BundleType},
         bundle::BundleVersion,
-        keys::{
-            FullViewingKey, OutgoingViewingKey, PreparedIncomingViewingKey, Scope, SpendingKey,
-        },
+        keys::{PreparedIncomingViewingKey, Scope},
         note_encryption::{
             HybridContext, HybridContribution, IronwoodDomain, try_hybrid_note_decryption,
         },
@@ -280,7 +278,10 @@ mod tests {
     use zcash_protocol::value::ZatBalance;
     use zip32::AccountId;
 
-    use crate::{ENTRY_LEN, HYBRID_CONTEXT, HybridDelivery, HybridSpendingKey, Receiver};
+    use crate::{
+        ENTRY_LEN, HYBRID_CONTEXT, HybridDelivery, HybridOutgoingViewingKey, HybridSpendingKey,
+        Receiver,
+    };
 
     /// The size of an encoded transmission key, the first half of an outgoing plaintext.
     const PK_D_LEN: usize = 32;
@@ -316,7 +317,7 @@ mod tests {
     /// the action index it landed at.
     fn pay(
         recipient: &HybridSpendingKey,
-        sender_ovk: OutgoingViewingKey,
+        sender_ovk: &HybridOutgoingViewingKey,
     ) -> (orchard::builder::UnauthorizedBundle<ZatBalance>, usize) {
         let version = BundleVersion::ironwood_v3();
         let mut builder = Builder::new(
@@ -345,13 +346,19 @@ mod tests {
     /// opens both ciphertexts with this test's own ChaCha20-Poly1305: `K` must open the
     /// note and `ock'` the outgoing ciphertext, which holds `pk_d ‖ K`. Only the native
     /// (ECDH) note key and the native outgoing cipher key come from the library, through
-    /// the note encryption domain's own key agreement and key derivation steps.
+    /// the note encryption domain's own key agreement and key derivation steps; the
+    /// outgoing viewing key they start from is this test's own BLAKE2b of the sender's
+    /// hybrid spending key.
     #[test]
     fn the_library_derives_the_documented_keys() {
         let recipient = HybridSpendingKey::from_seed(&[2; 32], 1, AccountId::ZERO).unwrap();
-        let sender = FullViewingKey::from(&SpendingKey::from_bytes([9; 32]).unwrap());
-        let ovk = sender.to_ovk(Scope::External);
-        let (bundle, index) = pay(&recipient, ovk.clone());
+        let sender = HybridSpendingKey::from_seed(&[9; 32], 1, AccountId::ZERO).unwrap();
+        let (bundle, index) = pay(&recipient, &sender.viewing_key().ovk());
+        let ovk = blake2b(
+            b"ZakuraIwHybOvk__",
+            &[&sender.spending_key().to_bytes()[..]],
+        );
+        let ovk = orchard::keys::OutgoingViewingKey::from(ovk);
         let action = &bundle.actions()[index];
         let entry = bundle.delivery().unwrap().entry(index).unwrap();
         let ivk =
@@ -432,8 +439,8 @@ mod tests {
         );
 
         let recipient = HybridSpendingKey::from_seed(&[2; 32], 1, AccountId::ZERO).unwrap();
-        let sender = FullViewingKey::from(&SpendingKey::from_bytes([9; 32]).unwrap());
-        let (bundle, index) = pay(&recipient, sender.to_ovk(Scope::External));
+        let sender = HybridSpendingKey::from_seed(&[9; 32], 1, AccountId::ZERO).unwrap();
+        let (bundle, index) = pay(&recipient, &sender.viewing_key().ovk());
         let action = &bundle.actions()[index];
         let entry = bundle.delivery().unwrap().entry(index).unwrap();
         let ivk =

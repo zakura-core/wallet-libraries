@@ -1,5 +1,6 @@
-//! The account's ML-KEM-768 key pair, its derivation from the hybrid spending key, and
-//! encapsulation, including the throwaway encapsulations of non-hybrid actions.
+//! The account's ML-KEM-768 key pair and hybrid outgoing viewing key, their derivation
+//! from the hybrid spending key, and encapsulation, including the throwaway
+//! encapsulations of non-hybrid actions.
 
 use core::fmt;
 
@@ -15,6 +16,13 @@ pub const CIPHERTEXT_LEN: usize = 1088;
 
 /// The personalization of the KEM seed derived from the hybrid spending key.
 pub const KEM_SEED_PERSONALIZATION: &[u8; 16] = b"ZakuraIwHybKemSd";
+
+/// The personalization of the hybrid outgoing viewing key derived from the hybrid
+/// spending key.
+pub const OUTGOING_KEY_PERSONALIZATION: &[u8; 16] = b"ZakuraIwHybOvk__";
+
+/// The length of a hybrid outgoing viewing key.
+pub const OUTGOING_KEY_LEN: usize = 32;
 
 /// The length of a KEM seed: the 64 bytes `d ‖ z` of ML-KEM-768 key generation
 /// randomness (FIPS 203 `KeyGen_internal(d, z)`).
@@ -36,6 +44,22 @@ pub(crate) fn kem_seed(sk_hybrid: &[u8; SPENDING_KEY_LEN]) -> Zeroizing<[u8; KEM
     let mut seed = Zeroizing::new([0; KEM_SEED_LEN]);
     seed.copy_from_slice(hash.as_bytes());
     seed
+}
+
+/// `ovk_hybrid = BLAKE2b-256("ZakuraIwHybOvk__", sk_hybrid)`: the one outgoing viewing key
+/// of the account whose 32-byte hybrid spending key is `sk_hybrid`, used for every output
+/// the account sends with hybrid delivery. Like the KEM seed, it comes from the spending
+/// key, not from the full viewing key (see the crate documentation, "Keys").
+pub(crate) fn hybrid_outgoing_key(
+    sk_hybrid: &[u8; SPENDING_KEY_LEN],
+) -> Zeroizing<[u8; OUTGOING_KEY_LEN]> {
+    let hash = Params::new()
+        .hash_length(OUTGOING_KEY_LEN)
+        .personal(OUTGOING_KEY_PERSONALIZATION)
+        .hash(sk_hybrid);
+    let mut key = Zeroizing::new([0; OUTGOING_KEY_LEN]);
+    key.copy_from_slice(hash.as_bytes());
+    key
 }
 
 /// The bytes are not a valid ML-KEM-768 encapsulation key.
@@ -159,7 +183,7 @@ pub(crate) fn throwaway_ciphertext(rng: &mut dyn Rng) -> [u8; CIPHERTEXT_LEN] {
 mod tests {
     use zip32::AccountId;
 
-    use super::{KemKeyPair, SPENDING_KEY_LEN, kem_seed};
+    use super::{KemKeyPair, SPENDING_KEY_LEN, hybrid_outgoing_key, kem_seed};
     use crate::HybridSpendingKey;
 
     /// The known answer recomputed with Python's `hashlib.blake2b(bytes([1]) * 32,
@@ -171,6 +195,17 @@ mod tests {
             hex::encode(*kem_seed(&[0x01; SPENDING_KEY_LEN])),
             "cf83da5a0f7d74cb695b1049196dd7713cb9ad21cb39b0771527301033fadb95\
              51f7865e294e0c757ab90130a1bd4a2cae530f5f1eddd40c1b907a3c00357c50"
+        );
+    }
+
+    /// The known answer recomputed with Python's `hashlib.blake2b(bytes([1]) * 32,
+    /// digest_size=32, person=b"ZakuraIwHybOvk__")`: the hybrid outgoing viewing key of
+    /// the hybrid spending key of 32 bytes of `0x01`.
+    #[test]
+    fn hybrid_outgoing_key_known_answer() {
+        assert_eq!(
+            hex::encode(*hybrid_outgoing_key(&[0x01; SPENDING_KEY_LEN])),
+            "15d9e029836bb52ccc8e801a1a4195f0385806d8cbf38b92e5a9867428a419bf"
         );
     }
 
@@ -195,6 +230,11 @@ mod tests {
             hex::encode(*kem_seed(sk)),
             "6b7662a4106674e915f088ca8b6f4f0527b253f7cad07763750ead667cb3021e\
              adbafc1646fc48ac913ebf85a0f0fe2931f1f548091c5b59cbb800aaef27a538"
+        );
+        // Likewise, with `digest_size=32, person=b"ZakuraIwHybOvk__"`.
+        assert_eq!(
+            hex::encode(*hybrid_outgoing_key(sk)),
+            "e329553ad30210330661f01c0fa117bab1659db05d727b203eb7d73037e7004f"
         );
         // Unpersonalized BLAKE2b-256 of the 1,184-byte encapsulation key.
         assert_eq!(

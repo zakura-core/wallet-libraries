@@ -20,7 +20,7 @@
 //! change; check that every transaction pays five logical actions per action for its
 //! 1,088-byte entries; mine it and read it back byte for byte; scan every wallet from
 //! chain data (hybrid notes and change found, the ECDH-only note refused) and recover
-//! the sent notes with the outgoing viewing key; restore every wallet from its seed
+//! the sent notes with the hybrid outgoing viewing key; restore every wallet from its seed
 //! alone and check it finds the same; spend the restored hybrid note to the legacy
 //! receiver with hybrid change; sweep the refused ECDH-only note into a hybrid note to
 //! its owner's own change receiver (proved, mined and read back); restart the node and
@@ -36,15 +36,12 @@ use std::{
 
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use ironwood_hybrid_delivery::{
-    ENTRY_LEN, HybridDelivery, HybridSpendingKey, HybridViewingKey, Incoming, LegacyReceiver,
-    Outgoing, ReceivedNote, Receiver, recover_output,
+    ENTRY_LEN, HybridDelivery, HybridOutgoingViewingKey, HybridSpendingKey, HybridViewingKey,
+    Incoming, LegacyReceiver, Outgoing, ReceivedNote, Receiver, recover_output,
 };
 use orchard::{
     Address, Anchor, Note,
-    keys::{
-        FullViewingKey, OutgoingViewingKey, PreparedIncomingViewingKey, Scope, SpendAuthorizingKey,
-        SpendingKey,
-    },
+    keys::{FullViewingKey, PreparedIncomingViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
     note_encryption::IronwoodDomain,
     tree::{MerkleHashOrchard, MerklePath},
 };
@@ -541,10 +538,11 @@ enum Input<'a> {
     Note(&'a Wallet, &'a Found, &'a Chain),
 }
 
-/// Builds a v7 transaction spending `input` and paying each receiver with `ovk`, with
-/// the rest less the fee going to `change` (if any) with `change_ovk`, every Ironwood
-/// output encrypted by [`HybridDelivery`]. Returns it with the action index of each
-/// payment, in order, then of the change, and the fee it pays.
+/// Builds a v7 transaction spending `input` and paying each receiver, with the rest
+/// less the fee going to `change` (if any), every Ironwood output encrypted by
+/// [`HybridDelivery`] and recoverable with the sender's hybrid outgoing viewing key
+/// `ovk`. Returns it with the action index of each payment, in order, then of the
+/// change, and the fee it pays.
 ///
 /// The fee is the transaction builder's, which counts each action of the delivery bundle
 /// as one logical action plus one per started 272 bytes of its entry; the function
@@ -552,9 +550,9 @@ enum Input<'a> {
 fn build(
     node: &Node,
     input: &Input<'_>,
-    ovk: OutgoingViewingKey,
+    ovk: &HybridOutgoingViewingKey,
     payments: &[(Receiver, u64)],
-    change: Option<(Receiver, OutgoingViewingKey)>,
+    change: Option<Receiver>,
 ) -> (Transaction, Vec<usize>, u64) {
     let target = BlockHeight::from_u32(node.height() + 1);
     let (marginal, rule) = fee_rule(node);
@@ -605,13 +603,9 @@ fn build(
         let mut delivery = HybridDelivery::enable::<zip317::FeeError>(&mut builder).unwrap();
         let outputs = payments
             .iter()
-            .map(|(receiver, value)| (receiver.clone(), ovk.clone(), *value))
-            .chain(
-                change
-                    .clone()
-                    .map(|(receiver, ovk)| (receiver, ovk, change_value)),
-            );
-        for (n, (receiver, ovk, value)) in outputs.enumerate() {
+            .map(|(receiver, value)| (receiver.clone(), *value))
+            .chain(change.clone().map(|receiver| (receiver, change_value)));
+        for (n, (receiver, value)) in outputs.enumerate() {
             let memo = MemoBytes::from_bytes(format!("regtest output {n}").as_bytes()).unwrap();
             delivery
                 .add_output::<zip317::FeeError>(
@@ -721,12 +715,7 @@ fn hybrid_delivery_on_a_live_regtest_node() {
     let alice = Wallet::from_seed([2; 32], true);
     let bob = Wallet::from_seed([3; 32], true);
     let carol = Wallet::from_seed([4; 32], false);
-    let change_of = |wallet: &Wallet| {
-        Some((
-            Receiver::Hybrid(wallet.view().change_receiver()),
-            wallet.view().ovk(Scope::Internal),
-        ))
-    };
+    let change_of = |wallet: &Wallet| Some(Receiver::Hybrid(wallet.view().change_receiver()));
 
     // Fund the hybrid wallet's change receiver from the first block's coinbase coin.
     let coinbase = node.block(1).vtx().first().clone();
@@ -742,13 +731,7 @@ fn hybrid_delivery_on_a_live_regtest_node() {
         OutPoint::new(*coinbase.txid().as_ref(), index as u32),
         coin.clone(),
     );
-    let (funding, _, _) = build(
-        &node,
-        &input,
-        funder.view().ovk(Scope::External),
-        &[],
-        change_of(&funder),
-    );
+    let (funding, _, _) = build(&node, &input, &funder.view().ovk(), &[], change_of(&funder));
     let funded_at = node.mine_transaction(&funding);
     eprintln!(
         "funding {} mined at {funded_at}: {} zatoshis from the coinbase of block 1",
@@ -775,7 +758,7 @@ fn hybrid_delivery_on_a_live_regtest_node() {
     let (payment, actions, _) = build(
         &node,
         &Input::Note(&funder, &found[0], &chain),
-        funder.view().ovk(Scope::External),
+        &funder.view().ovk(),
         &payments,
         change_of(&funder),
     );
@@ -852,7 +835,7 @@ fn hybrid_delivery_on_a_live_regtest_node() {
     assert_eq!(funder_found.len(), 2);
     assert!(funder_found.iter().all(|f| f.is_hybrid(Scope::Internal)));
     assert_eq!(funder_found[1].position, paid_action(4));
-    // And recovers what it sent with its outgoing viewing keys alone.
+    // And recovers what it sent with its hybrid outgoing viewing key alone.
     let outgoing = funder
         .view()
         .recover_bundle(payment.ironwood_bundle().unwrap());
@@ -871,12 +854,12 @@ fn hybrid_delivery_on_a_live_regtest_node() {
     assert!(
         matches!(sent_to(4), Outgoing::Hybrid(n) if n.note.value().inner() == value(&funder_found[1]))
     );
-    // With only the external outgoing viewing key, the entry and the fixed context, the
+    // With only the hybrid outgoing viewing key, the entry and the fixed context, the
     // payment to Alice is recovered.
     let alice_action = &payment.ironwood_bundle().unwrap().actions()[actions[0]];
     assert!(matches!(
         recover_output(
-            &funder.view().ovk(Scope::External),
+            &funder.view().ovk(),
             alice_action,
             Some(&sent[actions[0]])
         ),
@@ -905,7 +888,7 @@ fn hybrid_delivery_on_a_live_regtest_node() {
     let (spend, spend_actions, spend_fee) = build(
         &node,
         &Input::Note(&alice, &alice_found[0], &chain),
-        alice.view().ovk(Scope::External),
+        &alice.view().ovk(),
         &[(carol.receiver(), 400_000)],
         change_of(&alice),
     );
@@ -941,7 +924,7 @@ fn hybrid_delivery_on_a_live_regtest_node() {
     let (sweep, sweep_actions, sweep_fee) = build(
         &node,
         &Input::Note(&bob, refused, &chain),
-        bob.view().ovk(Scope::External),
+        &bob.view().ovk(),
         &[],
         change_of(&bob),
     );

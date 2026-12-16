@@ -21,7 +21,7 @@ use zcash_primitives::transaction::builder::{Builder, Error as BuilderError};
 use zcash_protocol::{consensus::Parameters, memo::MemoBytes, value::Zatoshis};
 
 use crate::{
-    ENTRY_LEN, hybrid_context,
+    ENTRY_LEN, HybridOutgoingViewingKey, hybrid_context,
     kem::{ENCAPSULATION_KEY_LEN, EncapsulationKey, throwaway_ciphertext},
 };
 
@@ -283,31 +283,57 @@ pub(crate) struct Scheme {
 /// The scheme is `Send + Sync` and keeps no random number generator: it uses the one the
 /// builder passes in.
 ///
-/// Turning delivery on gives the handle, through which outputs are added:
+/// Turning delivery on gives the handle, through which outputs are added, each
+/// recoverable with the account's hybrid outgoing viewing key:
 ///
 /// ```
-/// # use ironwood_hybrid_delivery::{HybridDelivery, Receiver};
-/// # fn pay(builder: &mut orchard::builder::Builder, receiver: Receiver) {
+/// # use ironwood_hybrid_delivery::{HybridDelivery, HybridViewingKey, Receiver};
+/// # fn pay(builder: &mut orchard::builder::Builder, view: &HybridViewingKey, receiver: Receiver) {
 /// let mut delivery = HybridDelivery::enable_on_bundle(builder).unwrap();
 /// delivery
-///     .add_output(None, receiver, orchard::value::NoteValue::from_raw(1), [0; 512])
+///     .add_output(Some(&view.ovk()), receiver, orchard::value::NoteValue::from_raw(1), [0; 512])
 ///     .unwrap();
 /// # }
 /// ```
 ///
-/// There is no way to record an output without turning delivery on first:
+/// Each example below has its generic parameters written out, so that it fails for the
+/// one reason given and not because a type could not be inferred.
 ///
-/// ```compile_fail
+/// There is no way to get a handle without turning delivery on (no such function):
+///
+/// ```compile_fail,E0599
+/// # use ironwood_hybrid_delivery::HybridDelivery;
+/// let delivery = HybridDelivery::<'_, orchard::builder::Builder>::default();
+/// ```
+///
+/// An output is added through the handle, not the builder (mismatched types):
+///
+/// ```compile_fail,E0308
 /// # use ironwood_hybrid_delivery::{HybridDelivery, Receiver};
 /// # fn pay(builder: &mut orchard::builder::Builder, receiver: Receiver) {
-/// let mut delivery = HybridDelivery::default();
+/// HybridDelivery::<'_, orchard::builder::Builder>::add_output(
+///     builder,
+///     None,
+///     receiver,
+///     orchard::value::NoteValue::from_raw(1),
+///     [0; 512],
+/// );
 /// # }
 /// ```
 ///
-/// ```compile_fail
-/// # use ironwood_hybrid_delivery::{HybridDelivery, Receiver};
-/// # fn pay(builder: &mut orchard::builder::Builder, receiver: Receiver) {
-/// HybridDelivery::add_output(builder, None, receiver, orchard::value::NoteValue::from_raw(1), [0; 512]);
+/// The handle takes only the hybrid outgoing viewing key, never one of the full viewing
+/// key's (mismatched types):
+///
+/// ```compile_fail,E0308
+/// # use ironwood_hybrid_delivery::{HybridDelivery, HybridViewingKey, Receiver};
+/// # use orchard::keys::{OutgoingViewingKey, Scope};
+/// # fn pay(
+/// #     delivery: &mut HybridDelivery<'_, orchard::builder::Builder>,
+/// #     view: &HybridViewingKey,
+/// #     receiver: Receiver,
+/// # ) {
+/// let ovk: OutgoingViewingKey = view.fvk().to_ovk(Scope::External);
+/// delivery.add_output(Some(&ovk), receiver, orchard::value::NoteValue::from_raw(1), [0; 512]);
 /// # }
 /// ```
 #[must_use = "outputs are added through the handle"]
@@ -352,13 +378,13 @@ impl<'a, P: Parameters, U> HybridDelivery<'a, Builder<P, U>> {
     /// encrypted.
     pub fn add_output<FE>(
         &mut self,
-        ovk: Option<OutgoingViewingKey>,
+        ovk: Option<&HybridOutgoingViewingKey>,
         receiver: Receiver,
         value: Zatoshis,
         memo: MemoBytes,
     ) -> Result<(), BuilderError<FE>> {
         self.builder
-            .add_ironwood_output(ovk, receiver.address(), value, memo)?;
+            .add_ironwood_output(native(ovk), receiver.address(), value, memo)?;
         lock(&self.recorded).requested.push(receiver);
         Ok(())
     }
@@ -391,13 +417,13 @@ impl<'a> HybridDelivery<'a, orchard::builder::Builder> {
     /// Adds an output paying `receiver`, and records how its note is to be encrypted.
     pub fn add_output(
         &mut self,
-        ovk: Option<OutgoingViewingKey>,
+        ovk: Option<&HybridOutgoingViewingKey>,
         receiver: Receiver,
         value: NoteValue,
         memo: [u8; 512],
     ) -> Result<(), OutputError> {
         self.builder
-            .add_output(ovk, receiver.address(), value, memo)?;
+            .add_output(native(ovk), receiver.address(), value, memo)?;
         lock(&self.recorded).requested.push(receiver);
         Ok(())
     }
@@ -409,16 +435,24 @@ impl<'a> HybridDelivery<'a, orchard::builder::Builder> {
     pub fn add_change_output(
         &mut self,
         fvk: FullViewingKey,
-        ovk: Option<OutgoingViewingKey>,
+        ovk: Option<&HybridOutgoingViewingKey>,
         receiver: Receiver,
         value: NoteValue,
         memo: [u8; 512],
     ) -> Result<(), OutputError> {
         self.builder
-            .add_change_output(fvk, ovk, receiver.address(), value, memo)?;
+            .add_change_output(fvk, native(ovk), receiver.address(), value, memo)?;
         lock(&self.recorded).change.push(receiver);
         Ok(())
     }
+}
+
+/// The outgoing viewing key the builder is given for an output added through the handle:
+/// the account's hybrid outgoing viewing key, or none (the output is then not
+/// recoverable by its sender). The handle never takes another outgoing viewing key, so it
+/// never passes one of the full viewing key's to the builder.
+fn native(ovk: Option<&HybridOutgoingViewingKey>) -> Option<OutgoingViewingKey> {
+    ovk.map(|ovk| ovk.as_ovk().clone())
 }
 
 fn entry(ciphertext: [u8; ENTRY_LEN]) -> Result<DeliveryEntry, DeliverySchemeError> {
@@ -554,8 +588,8 @@ mod tests {
         HybridSpendingKey::from_seed(&[seed; 32], 1, AccountId::ZERO).unwrap()
     }
 
-    fn sender_ovk() -> orchard::keys::OutgoingViewingKey {
-        FullViewingKey::from(&SpendingKey::from_bytes([9; 32]).unwrap()).to_ovk(Scope::External)
+    fn sender_ovk() -> crate::HybridOutgoingViewingKey {
+        hybrid_key(9).viewing_key().ovk()
     }
 
     fn bundle_builder(pad_to_minimum: Option<u8>, flags: Option<Flags>, anchor: Anchor) -> Builder {
@@ -610,7 +644,7 @@ mod tests {
         ] {
             delivery
                 .add_output(
-                    Some(sender_ovk()),
+                    Some(&sender_ovk()),
                     receiver,
                     NoteValue::from_raw(value),
                     [0; 512],
@@ -677,7 +711,7 @@ mod tests {
         let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
         delivery
             .add_output(
-                Some(sender_ovk()),
+                Some(&sender_ovk()),
                 Receiver::Hybrid(alice.viewing_key().receiver(0u32)),
                 NoteValue::from_raw(1_000),
                 [0; 512],

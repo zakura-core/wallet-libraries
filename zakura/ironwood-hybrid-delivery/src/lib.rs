@@ -30,18 +30,33 @@
 //!   over the 32 bytes of the hybrid spending key, used as the 64 bytes of ML-KEM-768
 //!   key generation randomness (FIPS 203 `KeyGen_internal(d, z)`). One pair per account,
 //!   used for both the external and the internal scope.
-//! - **Hybrid viewing key** ([`HybridViewingKey`]): the pair (hybrid full viewing key,
-//!   KEM seed), encoded as `ak ‖ nk ‖ rivk ‖ d ‖ z` (96 + 64 = 160 bytes,
-//!   [`HybridViewingKey::ENCODED_LEN`]). This is what a viewing-only wallet imports.
+//! - **Hybrid outgoing viewing key** ([`HybridOutgoingViewingKey`]):
+//!   `ovk_hybrid = BLAKE2b-256("ZakuraIwHybOvk__", sk_hybrid)`, 32 bytes. One key for
+//!   the account, used for every output it sends with hybrid delivery (payments and
+//!   change, to hybrid and legacy receivers alike) in place of the full viewing key's
+//!   two outgoing viewing keys, which this crate never uses.
+//! - **Hybrid viewing key** ([`HybridViewingKey`]): the hybrid full viewing key, the KEM
+//!   seed and the hybrid outgoing viewing key, encoded as
+//!   `ak ‖ nk ‖ rivk ‖ d ‖ z ‖ ovk_hybrid` (96 + 64 + 32 = 192 bytes,
+//!   [`HybridViewingKey::ENCODED_LEN`]). This is what a viewing-only wallet imports. The
+//!   encoding has no checksum, and nothing binds its three parts together (each comes
+//!   from the spending key, which it does not hold), so a corrupted import is not
+//!   detected: with a wrong KEM seed the wallet would hand out receivers the owner
+//!   cannot read, and with a wrong outgoing viewing key it would send outputs it cannot
+//!   recover. A checksummed user-facing encoding is future work.
 //!
-//! The KEM seed comes from the spending key, not from the full viewing key, because
-//! `ak`, `nk` and `rivk` are witnesses of every Ironwood spend proof. A KEM key derived
-//! from them would keep hybrid notes confidential only as long as the proof system's
-//! zero knowledge holds against the future adversary, as well as ML-KEM; the spending
-//! key never enters a proof. The cost is that the full viewing key alone no longer
-//! finds or reads hybrid notes: a viewing-only wallet needs the 160-byte hybrid viewing
-//! key. Deriving the KEM key from the full viewing key instead (as one upstream
-//! post-quantum draft does) keeps viewing keys as they are; that remains an open
+//! The KEM seed and the outgoing viewing key come from the spending key, not from the
+//! full viewing key, because `ak`, `nk` and `rivk` are witnesses of every Ironwood spend
+//! proof. A KEM key derived from them would keep hybrid notes confidential only as long
+//! as the proof system's zero knowledge holds against the future adversary, as well as
+//! ML-KEM; the spending key never enters a proof. The same holds for sent notes: the
+//! full viewing key's outgoing viewing key is derived from `ak`, `nk` and `rivk`, and
+//! recovering a sent hybrid note needs only an outgoing viewing key and public data, so
+//! with it an adversary who learned them from proofs would read every hybrid note the
+//! account sends. The cost is that the full viewing key alone no longer finds, reads or
+//! recovers hybrid notes: a viewing-only wallet needs the 192-byte hybrid viewing key.
+//! Deriving these keys from the full viewing key instead (as one upstream post-quantum
+//! draft does for the KEM key) keeps viewing keys as they are; that remains an open
 //! choice, with the reason above against it.
 //!
 //! Because every address of the hybrid key is a hybrid receiver, a note that ordinary
@@ -100,10 +115,14 @@
 //!   for it, or if one address is paid both as a hybrid and as a legacy receiver.
 //! - [`HybridReceiver`] has no accessor for its bare address, and a [`Receiver`] parsed
 //!   from a hybrid encoding is hybrid or an error, never a legacy receiver.
+//! - The handle takes only a [`HybridOutgoingViewingKey`] (or none), which only
+//!   [`HybridViewingKey::ovk`] gives out, so no output added through it is recoverable
+//!   with an outgoing viewing key of the full viewing key.
 //!
 //! This protects against mistakes, not against a sender who means to pay the raw
 //! address with an ordinary builder, or who replaces the builder's scheme after enabling
-//! it; the recipient refuses an ECDH-only note to a hybrid receiver.
+//! it; the recipient refuses an ECDH-only note to a hybrid receiver. A wallet with no
+//! hybrid key of its own passes no outgoing viewing key and cannot recover what it sends.
 //!
 //! # Receiving
 //!
@@ -119,9 +138,10 @@
 //! ECDH-only notes are refused even if the caller says otherwise.
 //!
 //! The hybrid viewing key is enough to scan, so a viewing-only wallet holding it finds
-//! and reads hybrid notes; the full viewing key alone finds only ECDH-only notes. A sender recovers what it sent with only its outgoing viewing
-//! key, the entry and the fixed context ([`recover_output`]); no KEM secret and nothing
-//! about the recipient is needed.
+//! and reads hybrid notes; the full viewing key alone finds only ECDH-only notes. A
+//! sender recovers what it sent with only its hybrid outgoing viewing key, the entry and
+//! the fixed context ([`recover_output`]); no KEM secret and nothing about the
+//! recipient is needed. The full viewing key alone recovers none of it.
 //!
 //! # Note encryption
 //!
@@ -129,7 +149,8 @@
 //! (`orchard::note_encryption`, "Hybrid encryption"). With the shared secret `ss` as the
 //! contribution, `ct` as the entry, [`HYBRID_CONTEXT`] as the context, the native note
 //! key `native_key = KDF(KA.Agree(esk, pk_d), epk)` and the native outgoing cipher key
-//! `ock`:
+//! `ock`, derived as usual from the sender's outgoing viewing key, which for this crate
+//! is `ovk_hybrid`:
 //!
 //! ```text
 //! entry_hash   = BLAKE2b-256("ZTxIdIrnDlvEHash", ct)
@@ -174,10 +195,11 @@
 //! The alternatives are one KEM key pair per address index, at the cost of one
 //! decapsulation per receiver for every scanned action, or a diversifiable KEM.
 //!
-//! **Who can derive the KEM key.** The holder of the seed, of the hybrid spending key,
-//! or of the hybrid viewing key can. The holder of the full viewing key alone cannot, nor
-//! can the holder of an incoming viewing key (for example a payment processor), which
-//! gives neither the spending key nor the KEM seed. This matters because an attacker
+//! **Who can derive the KEM key and the hybrid outgoing viewing key.** The holder of the
+//! seed, of the hybrid spending key, or of the hybrid viewing key can. The holder of the
+//! full viewing key alone cannot, nor can the holder of an incoming viewing key (for
+//! example a payment processor): neither gives the spending key, the KEM seed or the
+//! hybrid outgoing viewing key. This matters because an attacker
 //! who breaks discrete logarithms can compute the incoming viewing key from an address
 //! (`pk_d = [ivk] g_d`).
 //!
@@ -194,8 +216,15 @@
 //!   native note key of an action, but for a hybrid note that is not enough: `K` also
 //!   depends on `ss`, which needs the recipient's KEM decapsulation key. Legacy outputs,
 //!   and the standard fields of every action, stay exposed to such an attacker.
-//! - *The holder of the outgoing viewing key* decrypts the hybrid notes it sent. That
-//!   path rests on the outgoing viewing key, a symmetric secret, not on the KEM.
+//! - *The holder of the hybrid outgoing viewing key* (the seed, the hybrid spending key
+//!   or the hybrid viewing key) decrypts every note the account sent with hybrid
+//!   delivery. That path does not rest on the KEM: it rests on `ovk_hybrid` staying
+//!   secret, and on BLAKE2b and ChaCha20-Poly1305, which keep `outCiphertext` closed
+//!   without it. `ovk_hybrid` is a hash of the hybrid spending key, which never enters a
+//!   proof, so learning `ak`, `nk` and `rivk` (from proofs, or from the full viewing key)
+//!   does not give it. Breaking the elliptic-curve key agreement does not give it
+//!   either; that attacker reads legacy outputs through their native note key, as above,
+//!   not through the outgoing ciphertext.
 //!
 //! **Not covered.**
 //!
@@ -228,8 +257,10 @@
 //!
 //! **Clearing secrets from memory.** Best effort, where the types allow it. Cleared:
 //! the KEM decapsulation key (when the [`KemKeyPair`] is dropped), KEM shared secrets
-//! and contributions, the derived spending key buffer, the KEM seed (held in the hybrid
-//! viewing key) and the exported hybrid viewing key encoding. Not cleared: the copies of the
+//! and contributions, the derived spending key buffer, the KEM seed and the hybrid
+//! outgoing viewing key (held in the hybrid viewing key, and the latter also in
+//! [`HybridOutgoingViewingKey`], which clears its copy on drop) and the exported hybrid
+//! viewing key encoding. Not cleared: the copies of the
 //! randomness that the ML-KEM library takes by value and its internal state, BLAKE2b
 //! hash states, the zip32 crate's registered key and chain codes, the Ironwood spending
 //! and viewing key types, and any copies the compiler makes when values move.
@@ -244,11 +275,11 @@ use orchard::note_encryption::HybridContext;
 
 pub use kem::{
     CIPHERTEXT_LEN, ENCAPSULATION_KEY_LEN, EncapsulationKey, InvalidEncapsulationKey, KEM_SEED_LEN,
-    KEM_SEED_PERSONALIZATION, KemKeyPair,
+    KEM_SEED_PERSONALIZATION, KemKeyPair, OUTGOING_KEY_LEN, OUTGOING_KEY_PERSONALIZATION,
 };
 pub use keys::{
-    FULL_VIEWING_KEY_LEN, HYBRID_KEY_CONTEXT, HybridSpendingKey, HybridViewingKey, KeyError,
-    PLACEHOLDER_ZIP_NUMBER,
+    FULL_VIEWING_KEY_LEN, HYBRID_KEY_CONTEXT, HybridOutgoingViewingKey, HybridSpendingKey,
+    HybridViewingKey, KeyError, PLACEHOLDER_ZIP_NUMBER,
 };
 pub use receive::{Incoming, Outgoing, ReceivedNote, SentNote, recover_bundle, recover_output};
 pub use send::{

@@ -6,8 +6,9 @@
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use ironwood_hybrid_delivery::{
     CIPHERTEXT_LEN, ENCAPSULATION_KEY_LEN, ENTRY_LEN, HYBRID_CONTEXT, HYBRID_RECEIVER_KIND,
-    HybridDelivery, HybridReceiver, HybridSpendingKey, HybridViewingKey, Incoming, InvalidReceiver,
-    LEGACY_RECEIVER_KIND, LegacyReceiver, Outgoing, Receiver, recover_bundle, recover_output,
+    HybridDelivery, HybridOutgoingViewingKey, HybridReceiver, HybridSpendingKey, HybridViewingKey,
+    Incoming, InvalidReceiver, KEM_SEED_LEN, LEGACY_RECEIVER_KIND, LegacyReceiver,
+    OUTGOING_KEY_LEN, Outgoing, Receiver, recover_bundle, recover_output,
 };
 use libcrux_ml_kem::mlkem768;
 use orchard::{
@@ -25,13 +26,15 @@ use orchard::{
     },
     keys::{FullViewingKey, OutgoingViewingKey, PreparedIncomingViewingKey, Scope, SpendingKey},
     note::{ExtractedNoteCommitment, TransmittedNoteCiphertext},
-    note_encryption::{HybridContext, HybridContribution, IronwoodDomain},
+    note_encryption::{
+        HybridContext, HybridContribution, IronwoodDomain, try_hybrid_output_recovery,
+    },
     primitives::redpallas::Signature,
     tree::{MerkleHashOrchard, MerklePath},
     value::NoteValue,
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use zcash_note_encryption::try_note_decryption;
+use zcash_note_encryption::{try_note_decryption, try_output_recovery_with_ovk};
 use zcash_primitives::transaction::{
     TransactionData,
     builder::{BuildConfig, Builder as TxBuilder, BundlePadding},
@@ -89,8 +92,20 @@ impl Wallet {
         self.view().fvk().address_at(j, scope)
     }
 
-    fn ovk(&self) -> OutgoingViewingKey {
-        self.view().ovk(Scope::External)
+    /// The hybrid outgoing viewing key, for every output the account sends.
+    fn ovk(&self) -> HybridOutgoingViewingKey {
+        self.view().ovk()
+    }
+
+    /// The same key as the Ironwood builder takes it, read from the end of the exported
+    /// hybrid viewing key, for tests that use the builder without the handle.
+    fn raw_ovk(&self) -> OutgoingViewingKey {
+        let exported = self.view().to_bytes();
+        let key: [u8; OUTGOING_KEY_LEN] = exported
+            [HybridViewingKey::ENCODED_LEN - OUTGOING_KEY_LEN..]
+            .try_into()
+            .unwrap();
+        OutgoingViewingKey::from(key)
     }
 
     /// An ECDH-only note the ordinary key opens, as the wallet's ordinary scanner finds
@@ -131,7 +146,7 @@ fn memo(tag: u8) -> [u8; 512] {
 /// [`HybridDelivery`], with the change receivers last, padded to `pad_to_minimum`
 /// actions.
 fn build_from(
-    ovk: OutgoingViewingKey,
+    ovk: HybridOutgoingViewingKey,
     payments: Vec<(Receiver, u64)>,
     pad_to_minimum: Option<u8>,
     rng: impl Rng,
@@ -141,7 +156,7 @@ fn build_from(
     for (n, (receiver, value)) in payments.into_iter().enumerate() {
         delivery
             .add_output(
-                Some(ovk.clone()),
+                Some(&ovk),
                 receiver,
                 NoteValue::from_raw(value),
                 memo(n as u8),
@@ -151,7 +166,7 @@ fn build_from(
     builder.build(rng).unwrap().unwrap()
 }
 
-/// [`build_from`] with the sender's outgoing viewing key.
+/// [`build_from`] with the sender's hybrid outgoing viewing key.
 fn build(
     payments: Vec<(Receiver, u64)>,
     pad_to_minimum: Option<u8>,
@@ -313,7 +328,7 @@ fn hybrid_notes_are_invisible_without_the_delivery_entry() {
     }
 }
 
-/// The sender recovers what it sent with only its outgoing viewing key, each action's
+/// The sender recovers what it sent with only its hybrid outgoing viewing key, each action's
 /// entry and the fixed context: no KEM secret and nothing about the recipient.
 #[test]
 fn the_sender_recovers_its_notes_with_only_its_outgoing_viewing_key() {
@@ -558,7 +573,7 @@ fn a_refused_note_can_be_swept_into_a_hybrid_note() {
     let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
     delivery
         .add_output(
-            Some(alice.view().ovk(Scope::Internal)),
+            Some(&alice.ovk()),
             Receiver::Hybrid(alice.view().change_receiver()),
             NoteValue::from_raw(900),
             memo(9),
@@ -583,7 +598,7 @@ fn hybrid_change_is_found_under_the_internal_scope() {
     let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
     delivery
         .add_output(
-            Some(payer.ovk()),
+            Some(&payer.ovk()),
             alice.hybrid(0),
             NoteValue::from_raw(10),
             memo(0),
@@ -592,7 +607,7 @@ fn hybrid_change_is_found_under_the_internal_scope() {
     delivery
         .add_change_output(
             payer.view().fvk().clone(),
-            Some(payer.view().ovk(Scope::Internal)),
+            Some(&payer.ovk()),
             Receiver::Hybrid(payer.view().change_receiver()),
             NoteValue::from_raw(90),
             memo(1),
@@ -613,22 +628,24 @@ fn hybrid_change_is_found_under_the_internal_scope() {
     let action = &bundle.actions()[change];
     assert!(try_note_decryption(&IronwoodDomain::for_action(action), &internal, action).is_none());
 
-    // The payer recovers both outputs, the payment with its external outgoing viewing
-    // key and the change with its internal one.
+    // The payer recovers both outputs, the payment and the change, with its one hybrid
+    // outgoing viewing key.
     let sent = payer.view().recover_bundle(&bundle);
     assert_eq!(sent.len(), 2);
     assert!(sent.iter().all(|(_, o)| matches!(o, Outgoing::Hybrid(_))));
 }
 
-/// A wallet holding only the hybrid viewing key (the full viewing key and the KEM seed),
-/// with no seed and no spending key, finds hybrid payments and change and refuses an
-/// ECDH-only note. The full viewing key alone reads no hybrid note.
+/// A wallet holding only the hybrid viewing key (the full viewing key, the KEM seed and
+/// the hybrid outgoing viewing key), with no seed and no spending key, finds hybrid
+/// payments and change, refuses an ECDH-only note, and recovers what the account sent.
+/// The full viewing key alone reads no hybrid note, received or sent.
 #[test]
 fn a_viewing_only_wallet_finds_hybrid_payments_and_change() {
     let wallet = Wallet::from_seed(4);
     let exported = wallet.view().to_bytes();
     assert_eq!(exported.len(), HybridViewingKey::ENCODED_LEN);
-    assert_eq!(HybridViewingKey::ENCODED_LEN, 96 + 64);
+    assert_eq!(HybridViewingKey::ENCODED_LEN, 96 + 64 + 32);
+    assert_eq!(KEM_SEED_LEN + OUTGOING_KEY_LEN, 96);
     assert_eq!(exported[..96], wallet.view().fvk().to_bytes());
     let viewing = HybridViewingKey::from_bytes(&exported).unwrap();
     assert_eq!(
@@ -637,18 +654,27 @@ fn a_viewing_only_wallet_finds_hybrid_payments_and_change() {
     );
     assert_eq!(viewing.receiver(3u32), wallet.view().receiver(3u32));
 
-    // Someone pays receiver 3, and the wallet pays itself change in another bundle.
+    // Someone pays receiver 3. In another bundle the wallet pays someone else a hybrid
+    // and a legacy payment, and itself change.
     let (payment, meta) = build(
         vec![(Receiver::Hybrid(viewing.receiver(3u32)), 40)],
         None,
         rand::rng(),
     );
     let (change, change_meta) = build_from(
-        wallet.view().ovk(Scope::Internal),
-        vec![(Receiver::Hybrid(viewing.change_receiver()), 60)],
+        wallet.ovk(),
+        vec![
+            (sender().hybrid(0), 7),
+            (
+                Receiver::Legacy(LegacyReceiver::new(sender().legacy_address(0))),
+                5,
+            ),
+            (Receiver::Hybrid(viewing.change_receiver()), 60),
+        ],
         None,
         rand::rng(),
     );
+    let change_index = change_meta.output_action_index(2).unwrap();
     let (refused, refused_meta) = ecdh_only(&[(wallet.hybrid_address(5, Scope::External), 80)]);
 
     let found = viewing.scan_bundle(&payment, false);
@@ -659,13 +685,23 @@ fn a_viewing_only_wallet_finds_hybrid_payments_and_change() {
 
     let found = viewing.scan_bundle(&change, false);
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].0, change_meta.output_action_index(0).unwrap());
+    assert_eq!(found[0].0, change_index);
     assert!(matches!(&found[0].1, Incoming::Hybrid(n)
         if n.scope == Scope::Internal && n.note.value().inner() == 60));
-    assert!(matches!(
-        viewing.recover_bundle(&change)[..],
-        [(_, Outgoing::Hybrid(_))]
-    ));
+    // The viewing-only wallet recovers all three outputs the account sent.
+    let sent = viewing.recover_bundle(&change);
+    let value = |index: usize| {
+        let index = change_meta.output_action_index(index).unwrap();
+        match &sent.iter().find(|(i, _)| *i == index).unwrap().1 {
+            Outgoing::Hybrid(n) => ("hybrid", n.note.value().inner()),
+            Outgoing::Legacy(n) => ("legacy", n.note.value().inner()),
+            Outgoing::Nothing => unreachable!(),
+        }
+    };
+    assert_eq!(sent.len(), 3);
+    assert_eq!(value(0), ("hybrid", 7));
+    assert_eq!(value(1), ("legacy", 5));
+    assert_eq!(value(2), ("hybrid", 60));
 
     let found = viewing.scan_bundle(&refused, false);
     assert_eq!(found.len(), 1);
@@ -683,19 +719,37 @@ fn a_viewing_only_wallet_finds_hybrid_payments_and_change() {
             meta.output_action_index(0).unwrap(),
             Scope::External,
         ),
-        (
-            &change,
-            change_meta.output_action_index(0).unwrap(),
-            Scope::Internal,
-        ),
+        (&change, change_index, Scope::Internal),
     ] {
         let ivk = PreparedIncomingViewingKey::new(&fvk.to_ivk(scope));
         let action = &bundle.actions()[index];
         assert!(try_note_decryption(&IronwoodDomain::for_action(action), &ivk, action).is_none());
     }
+    // Nor do the full viewing key's outgoing viewing keys, of either scope, recover any
+    // output the account sent, hybrid or legacy: every one was sent with the hybrid
+    // outgoing viewing key, which is neither of them.
+    let context = HybridContext::new(HYBRID_CONTEXT.to_vec()).unwrap();
+    for scope in [Scope::External, Scope::Internal] {
+        let ovk = fvk.to_ovk(scope);
+        assert_ne!(ovk.as_ref(), wallet.raw_ovk().as_ref());
+        for (action, entry) in change.actions().iter().zip(entries(&change)) {
+            assert!(try_hybrid_output_recovery(&ovk, action, &entry[..], &context).is_none());
+            assert!(
+                try_output_recovery_with_ovk(
+                    &IronwoodDomain::for_action(action),
+                    &ovk,
+                    action,
+                    action.cv_net(),
+                    &action.encrypted_note().out_ciphertext,
+                )
+                .is_none()
+            );
+        }
+    }
     let mut guessed = [0; HybridViewingKey::ENCODED_LEN];
     guessed[..96].copy_from_slice(&fvk.to_bytes());
-    guessed[96..].copy_from_slice(
+    guessed[160..].copy_from_slice(fvk.to_ovk(Scope::External).as_ref());
+    guessed[96..160].copy_from_slice(
         blake2b_simd::Params::new()
             .hash_length(64)
             .personal(b"ZakuraIwHybKemSd")
@@ -709,6 +763,7 @@ fn a_viewing_only_wallet_finds_hybrid_payments_and_change() {
     );
     assert!(fvk_only.scan_bundle(&payment, false).is_empty());
     assert!(fvk_only.scan_bundle(&change, false).is_empty());
+    assert!(fvk_only.recover_bundle(&change).is_empty());
     assert!(matches!(
         fvk_only.scan_bundle(&refused, false)[..],
         [(_, Incoming::Refused(_))]
@@ -776,7 +831,7 @@ fn a_wallet_restored_from_its_seed_reaches_the_same_result() {
         ),
         (
             build_from(
-                original.view().ovk(Scope::Internal),
+                original.ovk(),
                 vec![(Receiver::Hybrid(original.view().change_receiver()), 33)],
                 None,
                 rand::rng(),
@@ -1088,7 +1143,7 @@ fn the_transaction_fee_counts_five_logical_actions_per_action() {
     ] {
         delivery
             .add_output::<zip317::FeeError>(
-                Some(payer.ovk()),
+                Some(&payer.ovk()),
                 receiver,
                 Zatoshis::from_u64(value).unwrap(),
                 MemoBytes::empty(),
@@ -1146,9 +1201,10 @@ fn a_fixed_randomness_payment_has_known_bytes_and_decrypts() {
         hash_hex(&action.encrypted_note().enc_ciphertext),
         "ba7b03331209bfcbf00848c90e23d235352492e1a35009519ecfd5947962604c"
     );
+    // The outgoing ciphertext also depends on the sender's hybrid outgoing viewing key.
     assert_eq!(
         hash_hex(&action.encrypted_note().out_ciphertext),
-        "dcc7015acf8c8254148fb6db3e80fe108a09b44673dd254de3584c1fddfde151"
+        "aa95e6bfb7d3634b6642efb8c7fb8daac4ecde8f908612a39e04ad8bd172f261"
     );
     assert!(matches!(
         alice.view().scan_action(action, Some(entry), false),
@@ -1316,7 +1372,7 @@ fn entries_of_another_length_are_not_decapsulated() {
     let mut builder = bundle_builder(None);
     builder
         .add_output(
-            Some(sender().ovk()),
+            Some(sender().raw_ovk()),
             address,
             NoteValue::from_raw(20),
             memo(0),

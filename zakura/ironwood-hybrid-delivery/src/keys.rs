@@ -13,7 +13,10 @@ use zip32::{
 };
 
 use crate::{
-    kem::{EncapsulationKey, KEM_SEED_LEN, KemKeyPair, SPENDING_KEY_LEN, kem_seed},
+    kem::{
+        EncapsulationKey, KEM_SEED_LEN, KemKeyPair, OUTGOING_KEY_LEN, SPENDING_KEY_LEN,
+        hybrid_outgoing_key, kem_seed,
+    },
     send::HybridReceiver,
 };
 
@@ -128,7 +131,11 @@ impl HybridSpendingKey {
         let sk = Option::<SpendingKey>::from(SpendingKey::from_bytes(*bytes))
             .ok_or(KeyError::InvalidSpendingKey)?;
         Ok(Self {
-            viewing: HybridViewingKey::new(FullViewingKey::from(&sk), kem_seed(&bytes)),
+            viewing: HybridViewingKey::new(
+                FullViewingKey::from(&sk),
+                kem_seed(&bytes),
+                hybrid_outgoing_key(&bytes),
+            ),
             sk,
         })
     }
@@ -145,17 +152,48 @@ impl HybridSpendingKey {
     }
 }
 
-/// The account's hybrid viewing key: the hybrid full viewing key and the 64-byte KEM
-/// seed, from which the account's ML-KEM-768 key pair is derived.
+/// The account's hybrid outgoing viewing key, `ovk_hybrid`: the one key with which the
+/// account encrypts what it needs to recover its own outputs, for every output it sends
+/// with hybrid delivery (payments and change, hybrid and legacy receivers alike).
+///
+/// It is derived from the hybrid spending key, not from the full viewing key, and the
+/// only way to get one is [`HybridViewingKey::ovk`]; so an output added through
+/// [`crate::HybridDelivery`] can never be recoverable with an outgoing viewing key of the
+/// full viewing key (see the [crate documentation](crate#keys)).
+#[derive(Clone)]
+pub struct HybridOutgoingViewingKey(OutgoingViewingKey);
+
+impl fmt::Debug for HybridOutgoingViewingKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HybridOutgoingViewingKey")
+            .finish_non_exhaustive()
+    }
+}
+
+impl HybridOutgoingViewingKey {
+    fn new(bytes: &[u8; OUTGOING_KEY_LEN]) -> Self {
+        Self(OutgoingViewingKey::from(*bytes))
+    }
+
+    /// The key as the Ironwood builder and note decryption take it.
+    pub(crate) fn as_ovk(&self) -> &OutgoingViewingKey {
+        &self.0
+    }
+}
+
+/// The account's hybrid viewing key: the hybrid full viewing key, the 64-byte KEM
+/// seed, from which the account's ML-KEM-768 key pair is derived, and the hybrid
+/// outgoing viewing key.
 ///
 /// It is all a wallet needs to find, read and recover hybrid notes: a viewing-only
 /// wallet imports it with [`Self::from_bytes`]. The full viewing key alone is not
-/// enough, because the KEM seed is derived from the spending key, not from the full
-/// viewing key (see the [crate documentation](crate#keys)).
+/// enough, because the KEM seed and the outgoing viewing key are derived from the
+/// spending key, not from the full viewing key (see the [crate documentation](crate#keys)).
 #[derive(Clone)]
 pub struct HybridViewingKey {
     fvk: FullViewingKey,
     kem_seed: Zeroizing<[u8; KEM_SEED_LEN]>,
+    ovk: Zeroizing<[u8; OUTGOING_KEY_LEN]>,
     kem: std::sync::Arc<KemKeyPair>,
     pub(crate) prepared_external: PreparedIncomingViewingKey,
     pub(crate) prepared_internal: PreparedIncomingViewingKey,
@@ -171,38 +209,56 @@ impl fmt::Debug for HybridViewingKey {
 
 impl HybridViewingKey {
     /// The length of the raw encoding: the 96-byte raw full viewing key encoding
-    /// `ak ‖ nk ‖ rivk`, then the 64-byte KEM seed.
-    pub const ENCODED_LEN: usize = FULL_VIEWING_KEY_LEN + KEM_SEED_LEN;
+    /// `ak ‖ nk ‖ rivk`, the 64-byte KEM seed `d ‖ z`, then the 32-byte hybrid outgoing
+    /// viewing key.
+    pub const ENCODED_LEN: usize = FULL_VIEWING_KEY_LEN + KEM_SEED_LEN + OUTGOING_KEY_LEN;
 
-    fn new(fvk: FullViewingKey, kem_seed: Zeroizing<[u8; KEM_SEED_LEN]>) -> Self {
+    fn new(
+        fvk: FullViewingKey,
+        kem_seed: Zeroizing<[u8; KEM_SEED_LEN]>,
+        ovk: Zeroizing<[u8; OUTGOING_KEY_LEN]>,
+    ) -> Self {
         Self {
             kem: std::sync::Arc::new(KemKeyPair::from_kem_seed(&kem_seed)),
             prepared_external: PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::External)),
             prepared_internal: PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::Internal)),
             kem_seed,
+            ovk,
             fvk,
         }
     }
 
-    /// Parses the raw encoding `fvk ‖ kem_seed`, as exported from [`Self::to_bytes`].
-    /// `None` if the first 96 bytes are not a valid full viewing key. Nothing ties the
-    /// KEM seed to the full viewing key, so a wrong seed is not detected here: the
-    /// wallet would hand out receivers with the wrong encapsulation key and find no
-    /// hybrid notes.
+    /// Parses the raw encoding `fvk ‖ kem_seed ‖ ovk_hybrid`, as exported from
+    /// [`Self::to_bytes`]. `None` if the first 96 bytes are not a valid full viewing key.
+    ///
+    /// The encoding has no checksum, and nothing ties its three parts together: they are
+    /// each derived from the spending key, which the encoding does not hold. So a
+    /// corrupted KEM seed or outgoing viewing key is not detected here. With a wrong KEM
+    /// seed the wallet would hand out receivers with an encapsulation key the owner
+    /// cannot decapsulate for, and payments to them would be found by no one; with a
+    /// wrong outgoing viewing key it would send outputs it cannot recover. A user-facing
+    /// encoding must add a checksum that covers all three parts; that is future work.
     pub fn from_bytes(bytes: &[u8; Self::ENCODED_LEN]) -> Option<Self> {
-        let (fvk, seed) = bytes.split_at(FULL_VIEWING_KEY_LEN);
+        let (fvk, rest) = bytes.split_at(FULL_VIEWING_KEY_LEN);
+        let (seed, ovk) = rest.split_at(KEM_SEED_LEN);
         let fvk = FullViewingKey::from_bytes(fvk.try_into().expect("split at the fvk length"))?;
         let mut kem_seed = Zeroizing::new([0; KEM_SEED_LEN]);
         kem_seed.copy_from_slice(seed);
-        Some(Self::new(fvk, kem_seed))
+        let mut outgoing = Zeroizing::new([0; OUTGOING_KEY_LEN]);
+        outgoing.copy_from_slice(ovk);
+        Some(Self::new(fvk, kem_seed, outgoing))
     }
 
-    /// The raw encoding `fvk ‖ kem_seed`. It is secret, like a full viewing key, and
-    /// more: it lets its holder read every hybrid note of the account.
+    /// The raw encoding `fvk ‖ kem_seed ‖ ovk_hybrid`. It is secret, like a full viewing
+    /// key, and more: it lets its holder read every hybrid note the account receives and
+    /// sends.
     pub fn to_bytes(&self) -> Zeroizing<[u8; Self::ENCODED_LEN]> {
         let mut bytes = Zeroizing::new([0; Self::ENCODED_LEN]);
-        bytes[..FULL_VIEWING_KEY_LEN].copy_from_slice(&self.fvk.to_bytes());
-        bytes[FULL_VIEWING_KEY_LEN..].copy_from_slice(&self.kem_seed[..]);
+        let (fvk, rest) = bytes.split_at_mut(FULL_VIEWING_KEY_LEN);
+        let (seed, ovk) = rest.split_at_mut(KEM_SEED_LEN);
+        fvk.copy_from_slice(&self.fvk.to_bytes());
+        seed.copy_from_slice(&self.kem_seed[..]);
+        ovk.copy_from_slice(&self.ovk[..]);
         bytes
     }
 
@@ -211,9 +267,11 @@ impl HybridViewingKey {
         &self.fvk
     }
 
-    /// The outgoing viewing key of `scope`: external for payments, internal for change.
-    pub fn ovk(&self, scope: Scope) -> OutgoingViewingKey {
-        self.fvk.to_ovk(scope)
+    /// The hybrid outgoing viewing key, for every output the account sends with hybrid
+    /// delivery, payments and change alike. It is not an outgoing viewing key of the full
+    /// viewing key, of either scope.
+    pub fn ovk(&self) -> HybridOutgoingViewingKey {
+        HybridOutgoingViewingKey::new(&self.ovk)
     }
 
     /// The account's one ML-KEM-768 encapsulation key, which every hybrid receiver of
