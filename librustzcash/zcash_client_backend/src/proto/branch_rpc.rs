@@ -313,6 +313,7 @@ mod tests {
             .unwrap(),
             TxVersion::V6 => {
                 TransactionData::from_parts_v6(branch, 0, 25.into(), transparent, None, None, None)
+                    .unwrap()
             }
             _ => TransactionData::from_parts(
                 version,
