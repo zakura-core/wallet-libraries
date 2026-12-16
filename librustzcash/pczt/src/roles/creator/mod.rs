@@ -260,6 +260,7 @@ impl Creator {
                 tx_version: self.tx_version,
                 version_group_id: self.version_group_id,
                 consensus_branch_id: self.consensus_branch_id.into(),
+                compatible_nu8: false,
                 fallback_lock_time: self.fallback_lock_time,
                 expiry_height: self.expiry_height,
                 coin_type: self.coin_type,
@@ -325,6 +326,7 @@ impl Creator {
                 tx_version,
                 version_group_id: parts.version.version_group_id(),
                 consensus_branch_id: parts.consensus_branch_id.into(),
+                compatible_nu8: false,
                 fallback_lock_time: Some(parts.lock_time),
                 expiry_height: parts.expiry_height.into(),
                 coin_type: parts.params.network_type().coin_type(),
@@ -348,6 +350,24 @@ impl Creator {
                 .map(OrchardBundle::serialize_from)
                 .unwrap_or(crate::orchard::EMPTY_IRONWOOD),
         })
+    }
+
+    /// Select the exact payment branch before IO finalization signs any dummy
+    /// spends. The builder must already have used the same network rules.
+    #[cfg(feature = "zcp-builder")]
+    pub fn build_from_parts_on_branch<P: zcash_protocol::consensus::Parameters>(
+        parts: zcash_primitives::transaction::builder::PcztParts<P>,
+        branch: zcash_primitives::transaction::TransactionBranch,
+    ) -> Option<Pczt> {
+        if parts.consensus_branch_id != branch.rules()
+            || !parts.version.valid_in_branch(branch.rules())
+        {
+            return None;
+        }
+        let mut pczt = Self::build_from_parts(parts)?;
+        pczt.global.consensus_branch_id = branch.raw();
+        pczt.global.compatible_nu8 = branch.raw() != u32::from(branch.rules());
+        Some(pczt)
     }
 }
 

@@ -122,6 +122,10 @@ pub struct Global {
     #[getset(get = "pub")]
     pub(crate) consensus_branch_id: u32,
 
+    // Only a wallet can opt into NU8 compatibility. Serialized data cannot.
+    #[serde(skip)]
+    pub(crate) compatible_nu8: bool,
+
     /// The transaction locktime to use if no inputs specify a required locktime.
     ///
     /// - This is set by the Creator.
@@ -197,6 +201,15 @@ pub struct Global {
 }
 
 impl Global {
+    /// Installed rules selected for this request. An unrecognized wire ID alone
+    /// does not opt a wallet into NU8 compatibility.
+    pub fn branch_rules(&self) -> Option<zcash_protocol::consensus::BranchId> {
+        use zcash_protocol::consensus::BranchId;
+        BranchId::try_from(self.consensus_branch_id)
+            .ok()
+            .or_else(|| self.compatible_nu8.then_some(BranchId::Nu8))
+    }
+
     /// Returns whether transparent inputs can be added to or removed from the
     /// transaction.
     pub fn inputs_modifiable(&self) -> bool {
@@ -226,6 +239,7 @@ impl Global {
             tx_version,
             version_group_id,
             consensus_branch_id,
+            compatible_nu8,
             fallback_lock_time,
             expiry_height,
             coin_type,
@@ -236,6 +250,7 @@ impl Global {
         if self.tx_version != tx_version
             || self.version_group_id != version_group_id
             || self.consensus_branch_id != consensus_branch_id
+            || self.compatible_nu8 != compatible_nu8
             || self.fallback_lock_time != fallback_lock_time
             || self.expiry_height != expiry_height
             || self.coin_type != coin_type
@@ -402,6 +417,7 @@ mod tests {
             tx_version: 0,
             version_group_id: 0,
             consensus_branch_id: 0,
+            compatible_nu8: false,
             fallback_lock_time: None,
             expiry_height: 0,
             coin_type: 0,
