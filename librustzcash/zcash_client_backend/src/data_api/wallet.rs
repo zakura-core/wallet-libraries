@@ -3532,7 +3532,8 @@ pub fn redact_pczt_for_batch_signer(pczt: &pczt::Pczt) -> pczt::Pczt {
 /// Returns the transaction ID for the resulting transaction.
 ///
 /// `params` must identify this wallet's network. Synchronize the wallet's chain tip
-/// before calling: the PCZT is checked with [`validate_pczt_for_target`] at tip + 1 before
+/// before calling. For an unfamiliar branch use [`extract_and_store_transaction_from_pczt_on_branch`].
+/// This function checks the installed schedule with [`validate_pczt_for_target`] at tip + 1 before
 /// any cryptographic work, and a refusal is returned as [`Error::Acceptance`]. Rebuild and
 /// re-sign a refused transaction. On success the transaction is stored with
 /// [`WalletWrite::store_transactions_to_be_sent`], its inputs are marked spent, and their
@@ -3574,6 +3575,37 @@ where
         #[cfg(feature = "orchard")]
         orchard_vk,
     )
+}
+
+/// Like [`extract_and_store_transaction_from_pczt`], including its storage effects,
+/// but also supports a compatible branch selected by a trusted lightwallet server.
+///
+/// Fetch fresh `info` from the submission connection after syncing the wallet.
+/// A network or tip mismatch, an unresolved upgrade, or a different signing ID
+/// returns [`Error::Acceptance`] before finalization. Recheck the exact branch
+/// immediately before broadcast, since the chain may advance after storage.
+#[cfg(feature = "pczt")]
+pub fn extract_and_store_transaction_from_pczt_on_branch<DbT, N>(
+    wallet_db: &mut DbT,
+    params: &impl consensus::Parameters,
+    info: &crate::proto::service::LightdInfo,
+    pczt: pczt::Pczt,
+    sapling_vk: Option<(
+        &sapling::circuit::SpendVerifyingKey,
+        &sapling::circuit::OutputVerifyingKey,
+    )>,
+    #[cfg(feature = "orchard")] orchard_vk: Option<&orchard::circuit::VerifyingKey>,
+) -> Result<TxId, ExtractErrT<DbT, N>>
+where
+    DbT: WalletWrite + WalletCommitmentTrees,
+    <DbT as WalletRead>::AccountId: serde::de::DeserializeOwned,
+{
+    let tip = wallet_db
+        .chain_height()
+        .map_err(Error::DataSource)?
+        .ok_or(Error::ScanRequired)?;
+    let pczt = acceptance::accept_pczt_on_branch(params, tip, info, pczt)?;
+    finalize_and_store_outgoing_pczt(wallet_db, pczt, sapling_vk, orchard_vk)
 }
 
 /// Finalizes, extracts and stores a PCZT already accepted for sending; see
