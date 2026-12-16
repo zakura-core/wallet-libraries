@@ -164,11 +164,16 @@ fn assert_actions_match(
     );
     assert_eq!(w.actions.len(), t.actions().len());
     assert_eq!(w.has_delivery(), t.delivery().is_some(), "delivery variant");
+    assert_eq!(
+        w.delivery_len,
+        t.delivery().map(|d| d.entry_len().get()),
+        "delivery entry length"
+    );
     for (i, (wa, ta)) in w.actions.iter().zip(t.actions().iter()).enumerate() {
         assert_eq!(
             wa.delivery,
-            t.delivery().map(|d| d[i].as_bytes()),
-            "delivery data of action {i}"
+            t.delivery().and_then(|d| d.entry(i)),
+            "delivery entry of action {i}"
         );
         assert_eq!(wa.cv, &ta.cv_net().to_bytes());
         assert_eq!(wa.nullifier, &ta.nullifier().to_bytes());

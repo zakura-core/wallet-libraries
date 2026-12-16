@@ -109,7 +109,7 @@ fs-mistrust = { package = "zakura-fs-mistrust", version = "=0.16.0-zakura.1" }
 tor-rtcompat = { package = "zakura-tor-rtcompat", version = "=0.47.0-zakura.1" }
 
 # Prototype only: build against the unreleased Common checkout that carries the
-# NU9 Ironwood delivery APIs (common-pin-wallet at f7bc9ba6, a sibling of this
+# NU9 Ironwood delivery APIs (common-pin-wallet at 94bbd724, a sibling of this
 # checkout). Every Common package is patched together so one copy of each type
 # enters the graph. Remove this table once those APIs are published.
 [patch.crates-io]

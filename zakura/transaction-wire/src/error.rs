@@ -54,9 +54,9 @@ pub enum DecodeError {
         first: usize,
         second: usize,
     },
-    /// The delivery data of the Ironwood action at index `action` declares `len`
-    /// bytes, more than [`crate::MAX_DELIVERY_LEN`].
-    DeliveryTooLong { action: usize, len: usize },
+    /// The Ironwood delivery variant declares a `deliveryLen` of `len` bytes, outside
+    /// [`crate::MIN_DELIVERY_LEN`]`..=`[`crate::MAX_DELIVERY_LEN`].
+    DeliveryLenOutOfRange { len: usize },
 }
 
 impl fmt::Display for DecodeError {
@@ -120,9 +120,10 @@ impl fmt::Display for DecodeError {
                 f,
                 "v7 bundle type {bundle_type} appears as variant {first} and variant {second}"
             ),
-            DecodeError::DeliveryTooLong { action, len } => write!(
+            DecodeError::DeliveryLenOutOfRange { len } => write!(
                 f,
-                "delivery data of action {action} is {len} bytes; at most {} are allowed",
+                "delivery entries of {len} bytes; {} to {} are allowed",
+                crate::MIN_DELIVERY_LEN,
                 crate::MAX_DELIVERY_LEN
             ),
         }
