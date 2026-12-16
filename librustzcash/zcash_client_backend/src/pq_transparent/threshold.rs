@@ -1267,6 +1267,7 @@ mod tests {
                 network: NetworkType::Test,
                 address: fvk.address(Diversifier::from_bytes([0; 11]), Scope::External),
                 ovk: None,
+                user_address: None,
             },
             PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
             None,

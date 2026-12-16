@@ -7,7 +7,7 @@ use tonic::{
     client::GrpcService,
     codegen::{Body, Bytes, StdError},
 };
-use zcash_primitives::transaction::TransactionBranch;
+use zcash_primitives::transaction::{TransactionBranch, TxVersion};
 use zcash_protocol::consensus::{BlockHeight, BranchId, Parameters};
 
 use super::{
@@ -160,26 +160,41 @@ where
         Err(BranchError::StaleTip.into())
     }
 
-    /// Check a previously validated transaction header against this broadcast route.
-    /// This does not submit, re-sign or validate the rest of the transaction.
-    /// Legacy transactions and installed pre-NU8 branches retain their existing policy.
+    /// Decode exactly one transaction and compare its signed branch with this route.
+    /// Legacy transactions have no embedded branch ID. This checks encoding, not
+    /// signatures, proofs, input availability or compatibility with future rule changes.
     pub async fn check_transaction_branch(
         &mut self,
         network: &impl Parameters,
         raw: &[u8],
     ) -> Result<(), BranchFetchError> {
-        let Some([5..=7, 0, 0, 128]) = raw.get(..4) else {
+        let Some(signed) = broadcast_branch(raw)? else {
             return Ok(());
         };
-        let id = raw.get(8..12).ok_or(BranchError::InvalidHeader)?;
-        let signed = u32::from_le_bytes(id.try_into().map_err(|_| BranchError::InvalidHeader)?);
-        if BranchId::try_from(signed).is_ok() && signed != u32::from(BranchId::Nu8) {
-            return Ok(());
-        }
         if self.fetch_payment_branch(network).await?.branch().raw() != signed {
             return Err(BranchError::BranchChanged.into());
         }
         Ok(())
+    }
+}
+
+// Decode before contacting the server. The legacy branch argument is unused
+// for V5 and later, where the ID comes from the transaction itself.
+fn broadcast_branch(raw: &[u8]) -> Result<Option<u32>, BranchError> {
+    let tx = crate::data_api::read_history_transaction(raw, BranchId::Sprout)
+        .map_err(|_| BranchError::InvalidHeader)?;
+    match tx.version() {
+        TxVersion::Sprout(1 | 2) | TxVersion::V3 | TxVersion::V4 => Ok(None),
+        TxVersion::Sprout(_) => Err(BranchError::InvalidHeader),
+        TxVersion::V5 | TxVersion::V6 | TxVersion::V7 => {
+            let branch = tx.transaction_branch();
+            if !tx.version().valid_in_branch(branch.rules())
+                || tx.check_v7_transaction_rules().is_err()
+            {
+                return Err(BranchError::InvalidHeader);
+            }
+            Ok(Some(branch.raw()))
+        }
     }
 }
 
@@ -264,6 +279,99 @@ mod tests {
         )
     }
 
+    fn encoded(version: TxVersion, id: u32) -> Vec<u8> {
+        use transparent::{
+            address::Script,
+            bundle::{self, OutPoint, TxIn, TxOut},
+        };
+        use zcash_primitives::transaction::{Authorized, TransactionData};
+        use zcash_protocol::value::Zatoshis;
+        let branch = BranchId::Nu8;
+        let transparent = Some(bundle::Bundle {
+            vin: vec![TxIn::from_parts(
+                OutPoint::new([1; 32], 0),
+                Script::default(),
+                u32::MAX,
+            )],
+            vout: vec![TxOut::new(
+                Zatoshis::from_u64(1).unwrap(),
+                Script::default(),
+            )],
+            authorization: bundle::Authorized,
+        });
+        let data = match version {
+            TxVersion::V7 => TransactionData::<Authorized>::from_parts_v7(
+                branch,
+                0,
+                25.into(),
+                transparent,
+                None,
+                None,
+                None,
+                Default::default(),
+            )
+            .unwrap(),
+            TxVersion::V6 => {
+                TransactionData::from_parts_v6(branch, 0, 25.into(), transparent, None, None, None)
+            }
+            _ => TransactionData::from_parts(
+                version,
+                branch,
+                0,
+                25.into(),
+                transparent,
+                None,
+                None,
+                None,
+            ),
+        };
+        let mut raw = vec![];
+        data.freeze().unwrap().write(&mut raw).unwrap();
+        if matches!(version, TxVersion::V5 | TxVersion::V6 | TxVersion::V7) {
+            raw[8..12].copy_from_slice(&id.to_le_bytes());
+        }
+        raw
+    }
+
+    #[test]
+    fn broadcast_decodes_supported_formats_and_preserves_the_wire_id() {
+        for version in [TxVersion::V5, TxVersion::V6, TxVersion::V7] {
+            for id in [u32::from(BranchId::Nu8), 0x01020304] {
+                let raw = encoded(version, id);
+                assert_eq!(broadcast_branch(&raw), Ok(Some(id)));
+                assert_eq!(
+                    broadcast_branch(&raw[..raw.len() - 1]),
+                    Err(BranchError::InvalidHeader)
+                );
+                let mut trailing = raw;
+                trailing.push(0);
+                assert_eq!(broadcast_branch(&trailing), Err(BranchError::InvalidHeader));
+            }
+        }
+        assert_eq!(broadcast_branch(&encoded(TxVersion::V4, 0)), Ok(None));
+    }
+
+    #[tokio::test]
+    async fn malformed_payments_fail_before_any_rpc() {
+        let mut client = CompactTxStreamerClient::new(Script(VecDeque::new()));
+        let mut future = encoded(TxVersion::V5, 0x01020304);
+        future[0] = 8;
+        let mut wrong_group = encoded(TxVersion::V5, 0x01020304);
+        wrong_group[4] ^= 1;
+        for raw in [
+            vec![],
+            future,
+            wrong_group,
+            encoded(TxVersion::V6, BranchId::Nu5.into()),
+            encoded(TxVersion::V7, BranchId::Nu7.into()),
+        ] {
+            assert!(matches!(
+                client.check_transaction_branch(&Schedule, &raw).await,
+                Err(BranchFetchError::Branch(BranchError::InvalidHeader))
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn branch_discovery_checks_network_before_a_compiled_activation() {
         let metadata = |chain: &str, upgrade_height| {
@@ -302,8 +410,7 @@ mod tests {
         assert_eq!(payment.target_height(), 10.into());
 
         // The broadcast route now reports a later activation than the signer saw.
-        let mut raw = [7, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0];
-        raw[8..].copy_from_slice(&payment.branch().raw().to_le_bytes());
+        let raw = encoded(TxVersion::V7, payment.branch().raw());
         assert!(matches!(
             client.check_transaction_branch(&Schedule, &raw).await,
             Err(BranchFetchError::Branch(BranchError::Conflict))
@@ -341,22 +448,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn branch_check_compares_the_signed_header_on_the_selected_route() {
-        let mut client =
-            CompactTxStreamerClient::new(Script([block(20), info(20), block(20), info(20)].into()));
-        let mut raw = [7, 0, 0, 128, 0, 0, 0, 0, 4, 3, 2, 1];
+    async fn branch_check_compares_the_signed_id_on_the_selected_route() {
+        let mut client = CompactTxStreamerClient::new(Script([block(20), info(20)].into()));
+        let raw = encoded(TxVersion::V7, 0x01020304);
         client
             .check_transaction_branch(&Schedule, &raw)
             .await
             .unwrap();
-        raw[8..].copy_from_slice(&u32::from(BranchId::Nu8).to_le_bytes());
-        assert!(matches!(
-            client.check_transaction_branch(&Schedule, &raw).await,
-            Err(BranchFetchError::Branch(BranchError::BranchChanged))
-        ));
         assert!(matches!(
             client.check_transaction_branch(&Schedule, &raw[..9]).await,
             Err(BranchFetchError::Branch(BranchError::InvalidHeader))
         ));
+
+        // A recognized older branch cannot skip the check. Two unfamiliar IDs
+        // must also differ even though they both select NU8 rules.
+        for (version, signed) in [
+            (TxVersion::V6, u32::from(BranchId::Nu7)),
+            (TxVersion::V7, u32::from(BranchId::Nu8)),
+            (TxVersion::V7, 0x01020305),
+        ] {
+            let mut client = CompactTxStreamerClient::new(Script([block(20), info(20)].into()));
+            assert!(matches!(
+                client
+                    .check_transaction_branch(&Schedule, &encoded(version, signed))
+                    .await,
+                Err(BranchFetchError::Branch(BranchError::BranchChanged))
+            ));
+        }
     }
 }

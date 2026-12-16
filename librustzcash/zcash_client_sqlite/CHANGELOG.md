@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.5] - 2026-12-16
+
+### Changed
+
+- `WalletDb::propose_pq_transparent_spend` takes the backend's `Destination`, so callers that build `Destination::Ironwood` now pass its new `user_address` field. See the zakura-client-backend 0.2.0-rc.5 notes.
+
 ## [0.2.0-rc.4] - 2026-12-15
 
 ### Changed
