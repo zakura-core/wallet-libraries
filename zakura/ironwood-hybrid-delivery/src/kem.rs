@@ -187,19 +187,19 @@ mod tests {
             .hash(key.viewing_key().encapsulation_key().as_bytes());
         assert_eq!(
             hex::encode(sk),
-            "a4e270d1d3c7435fba30f53f8b8dad8d1b144c67251ebe60e5bfc0a9482ec90f"
+            "501e91d17db00d17b140177d70873f60e83b46d72480fc53d22ed3514bd8ae4f"
         );
         // This step is checked independently: Python's `hashlib.blake2b` of the spending
         // key above, with `digest_size=64, person=b"ZakuraIwHybKemSd"`.
         assert_eq!(
             hex::encode(*kem_seed(sk)),
-            "abb24112f64022aa2d852ffa98aa594484c25db9fa982c3e088371c49f753a8e\
-             27228cadd704f5dbf3bbca112bab03b5bdd84e4516e5da0481cee7fd1122fbca"
+            "6b7662a4106674e915f088ca8b6f4f0527b253f7cad07763750ead667cb3021e\
+             adbafc1646fc48ac913ebf85a0f0fe2931f1f548091c5b59cbb800aaef27a538"
         );
         // Unpersonalized BLAKE2b-256 of the 1,184-byte encapsulation key.
         assert_eq!(
             hex::encode(ek_hash.as_bytes()),
-            "ee922d36ce14cc16e5fc128d8eecdbef52adb237b0405097d42818c6ecc59987"
+            "4292406d4245bea36ab7b723651170cd88fef2413938bb527f6ce9237b5a54b1"
         );
     }
 

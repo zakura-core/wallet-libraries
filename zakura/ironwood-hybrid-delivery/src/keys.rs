@@ -3,11 +3,14 @@
 
 use core::fmt;
 
-use blake2b_simd::Params;
 use orchard::keys::{
     FullViewingKey, OutgoingViewingKey, PreparedIncomingViewingKey, Scope, SpendingKey,
 };
 use zeroize::Zeroizing;
+use zip32::{
+    ChildIndex,
+    registered::{PathElement, SecretKey},
+};
 
 use crate::{
     kem::{EncapsulationKey, KEM_SEED_LEN, KemKeyPair, SPENDING_KEY_LEN, kem_seed},
@@ -18,8 +21,13 @@ use crate::{
 /// rivk`.
 pub const FULL_VIEWING_KEY_LEN: usize = 96;
 
-/// The personalization of the hybrid spending key derived from a seed.
-pub const HYBRID_SPENDING_KEY_PERSONALIZATION: &[u8; 16] = b"ZakuraIwHybridSk";
+/// The ZIP 32 registered key derivation context string of hybrid spending keys.
+pub const HYBRID_KEY_CONTEXT: &[u8] = b"Zakura Ironwood hybrid ML-KEM-768 note delivery";
+
+/// The ZIP number under which hybrid spending keys are derived with ZIP 32 registered
+/// key derivation. **A placeholder:** no ZIP number has been assigned to this scheme.
+/// It must be replaced once one is, which changes every hybrid key and address.
+pub const PLACEHOLDER_ZIP_NUMBER: u16 = 0xffff;
 
 /// The shortest seed accepted, as for ZIP 32 master keys.
 const MIN_SEED_LEN: usize = 32;
@@ -54,10 +62,11 @@ impl fmt::Display for KeyError {
 
 impl std::error::Error for KeyError {}
 
-/// `sk_hybrid = BLAKE2b-256("ZakuraIwHybridSk", seed ‖ LE32(coin_type) ‖ LE32(account))`.
-///
-/// The seed is the only variable-length input and the two integers after it have fixed
-/// widths, so the input is unambiguous.
+/// `sk_hybrid`: the key material (the first 32 bytes, `I_L`) of the ZIP 32 registered
+/// key at `[coin_type', account']` under [`PLACEHOLDER_ZIP_NUMBER`], with the context
+/// string [`HYBRID_KEY_CONTEXT`]; that is,
+/// `zip32::registered::SecretKey::from_subpath(HYBRID_KEY_CONTEXT, seed,
+/// PLACEHOLDER_ZIP_NUMBER, &[coin_type', account']).data()`.
 pub(crate) fn hybrid_spending_key_bytes(
     seed: &[u8],
     coin_type: u32,
@@ -69,17 +78,20 @@ pub(crate) fn hybrid_spending_key_bytes(
     if coin_type >= COIN_TYPE_BOUND {
         return Err(KeyError::CoinType);
     }
-    let hash = Params::new()
-        .hash_length(SPENDING_KEY_LEN)
-        .personal(HYBRID_SPENDING_KEY_PERSONALIZATION)
-        .to_state()
-        .update(seed)
-        .update(&coin_type.to_le_bytes())
-        .update(&u32::from(account).to_le_bytes())
-        .finalize();
-    let mut sk = Zeroizing::new([0; SPENDING_KEY_LEN]);
-    sk.copy_from_slice(hash.as_bytes());
-    Ok(sk)
+    let key = SecretKey::from_subpath(
+        HYBRID_KEY_CONTEXT,
+        seed,
+        PLACEHOLDER_ZIP_NUMBER,
+        &[
+            PathElement::new(ChildIndex::hardened(coin_type), &[]),
+            PathElement::new(ChildIndex::from(account), &[]),
+        ],
+    )
+    // The seed length and the context string, the only inputs that can fail, are
+    // checked above.
+    .map_err(|_| KeyError::SeedLength)?;
+    // zip32 does not clear its own copy of the key.
+    Ok(Zeroizing::new(*key.data()))
 }
 
 /// The account's hybrid spending key: an Ironwood spending key used only for hybrid
@@ -103,9 +115,10 @@ impl fmt::Debug for HybridSpendingKey {
 
 impl HybridSpendingKey {
     /// Derives the hybrid spending key of `account` from the wallet `seed`, for the
-    /// network with ZIP 32 coin type `coin_type`, as `SpendingKey::from_bytes` of
-    /// `BLAKE2b-256("ZakuraIwHybridSk", seed ‖ LE32(coin_type) ‖ LE32(account))`, and its
-    /// hybrid viewing key.
+    /// network with ZIP 32 coin type `coin_type`, and its hybrid viewing key: the
+    /// spending key is `SpendingKey::from_bytes` of the ZIP 32 registered key at
+    /// `[coin_type', account']` under [`PLACEHOLDER_ZIP_NUMBER`] with the context string
+    /// [`HYBRID_KEY_CONTEXT`] (see the [crate documentation](crate#keys)).
     pub fn from_seed(
         seed: &[u8],
         coin_type: u32,
@@ -244,9 +257,17 @@ mod tests {
     /// Mainnet's coin type.
     const MAINNET_COIN_TYPE: u32 = 133;
 
-    /// Known answers recomputed with Python's `hashlib.blake2b(seed + coin_type
-    /// .to_bytes(4, "little") + account.to_bytes(4, "little"), digest_size=32,
-    /// person=b"ZakuraIwHybridSk")`.
+    /// Known answers recomputed with an independent Python implementation of ZIP 32
+    /// registered key derivation (hashlib's BLAKE2b only):
+    ///
+    /// ```text
+    /// I    = BLAKE2b-512("ZIPRegistered_KD", [len(ctx)] ‖ ctx ‖ [len(seed)] ‖ seed)
+    /// CKDh((sk, c), i) = I of BLAKE2b-512("Zcash_ExpandSeed", c ‖ [0xAC] ‖ sk ‖ LE32(i))
+    /// path = 0xffff', coin_type', account'      (i' = i + 2^31)
+    /// ```
+    ///
+    /// where each `I` splits into the key `sk = I[..32]` and chain code `c = I[32..]`,
+    /// and the result is the final `sk`.
     #[test]
     fn hybrid_spending_key_known_answers() {
         let sk = |coin_type, account| {
@@ -257,11 +278,11 @@ mod tests {
         };
         assert_eq!(
             sk(REGTEST_COIN_TYPE, 0),
-            "a4e270d1d3c7435fba30f53f8b8dad8d1b144c67251ebe60e5bfc0a9482ec90f"
+            "501e91d17db00d17b140177d70873f60e83b46d72480fc53d22ed3514bd8ae4f"
         );
         assert_eq!(
             sk(MAINNET_COIN_TYPE, 2),
-            "a07ec616f04ff8385db9f5bb68644add87a9fd5bd5211911316b17fbc52bd3e4"
+            "1b3366901025c55c97af2d3b2b5b0d5be538ef1341c09c66364477a6a24f70e1"
         );
         // The spending key is those bytes.
         let key = HybridSpendingKey::from_seed(&SEED, REGTEST_COIN_TYPE, AccountId::ZERO).unwrap();

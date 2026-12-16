@@ -9,18 +9,21 @@
 //! # Keys
 //!
 //! An account keeps its hybrid receivers apart from its ordinary ones. All hashes are
-//! BLAKE2b with the 16-byte personalization shown; `LE32` is a 32-bit little-endian
-//! integer.
+//! BLAKE2b with the 16-byte personalization shown.
 //!
-//! - **Hybrid spending key** ([`HybridSpendingKey::from_seed`]):
-//!   `sk_hybrid = BLAKE2b-256("ZakuraIwHybridSk", seed ‖ LE32(coin_type) ‖
-//!   LE32(account))`, used as the 32 bytes of an Ironwood (Orchard) spending key, from
-//!   the same seed, coin type and account as the ordinary ZIP 32 key
-//!   `m_Orchard / 32' / coin_type' / account'`. It is on no ZIP 32 path, so no wallet
-//!   derives ordinary addresses from it; and every address of its full viewing key is a
-//!   hybrid receiver. The seed must be 32 to 252 bytes long and the coin type below
-//!   2^31, as for ZIP 32; derivation fails, with negligible probability, if the bytes
-//!   are not a valid spending key.
+//! - **Hybrid spending key** ([`HybridSpendingKey::from_seed`]): `sk_hybrid` is the key
+//!   (the first 32 bytes) of the ZIP 32 *registered* key derived from the wallet seed
+//!   with the context string [`HYBRID_KEY_CONTEXT`] at the path
+//!   `ZIP' / coin_type' / account'`, where `ZIP` is [`PLACEHOLDER_ZIP_NUMBER`] (65535,
+//!   a placeholder until a ZIP number is assigned); in code,
+//!   `zip32::registered::SecretKey::from_subpath(HYBRID_KEY_CONTEXT, seed, 65535,
+//!   &[coin_type', account']).data()`. It is used as an Ironwood (Orchard) spending
+//!   key, from the same seed, coin type and account as the ordinary ZIP 32 key
+//!   `m_Orchard / 32' / coin_type' / account'`, but in a separate registered tree, so no
+//!   wallet derives ordinary addresses from it, and every address of its full viewing
+//!   key is a hybrid receiver. The seed must be 32 to 252 bytes long and the coin type
+//!   below 2^31, as for ZIP 32; derivation fails, with negligible probability, if the
+//!   bytes are not a valid spending key.
 //! - **Hybrid full viewing key**: the ordinary Orchard full viewing key of
 //!   `sk_hybrid`, `(ak, nk, rivk)`, with its two scopes.
 //! - **KEM seed and key pair**: `d ‖ z = BLAKE2b-512("ZakuraIwHybKemSd", sk_hybrid)`
@@ -193,6 +196,11 @@
 //!
 //! **Not covered.**
 //!
+//! - Portability. Hybrid funds belong to the hybrid spending key, which only a wallet
+//!   that implements this derivation (with the same placeholder ZIP number and context
+//!   string) derives. No existing ZIP 32 wallet, hardware wallet or account export (a
+//!   unified full viewing key, for example) finds them: restoring the seed in such a
+//!   wallet shows none of them.
 //! - The refusal happens only in this crate's scanner. A wallet's ordinary scanner,
 //!   given the hybrid incoming viewing key, would decrypt an ECDH-only note to a hybrid
 //!   receiver and treat it as spendable.
@@ -211,8 +219,8 @@
 //! and contributions, the derived spending key buffer, the KEM seed (held in the hybrid
 //! viewing key) and the exported hybrid viewing key encoding. Not cleared: the copies of the
 //! randomness that the ML-KEM library takes by value and its internal state, BLAKE2b
-//! hash states, the Ironwood spending and viewing key types, and any copies the
-//! compiler makes when values move.
+//! hash states, the zip32 crate's registered key and chain codes, the Ironwood spending
+//! and viewing key types, and any copies the compiler makes when values move.
 #![deny(missing_docs)]
 
 mod kem;
@@ -227,8 +235,8 @@ pub use kem::{
     KEM_SEED_PERSONALIZATION, KemKeyPair,
 };
 pub use keys::{
-    FULL_VIEWING_KEY_LEN, HYBRID_SPENDING_KEY_PERSONALIZATION, HybridSpendingKey, HybridViewingKey,
-    KeyError,
+    FULL_VIEWING_KEY_LEN, HYBRID_KEY_CONTEXT, HybridSpendingKey, HybridViewingKey, KeyError,
+    PLACEHOLDER_ZIP_NUMBER,
 };
 pub use receive::{Incoming, Outgoing, ReceivedNote, SentNote, recover_bundle, recover_output};
 pub use send::{

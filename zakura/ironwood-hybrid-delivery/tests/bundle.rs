@@ -1136,15 +1136,15 @@ fn a_fixed_randomness_payment_has_known_bytes_and_decrypts() {
     let entry = &entries(&bundle)[0];
     assert_eq!(
         hash_hex(entry),
-        "9675196fe1691557e5f9c43a36c54121b3e616c34cbeef40b0ddacfae7c2a353"
+        "db98cb958ba5db1eb593fedd0db228a498d2dd3fcc19263656f3c6ccbc5177aa"
     );
     assert_eq!(
         hash_hex(&action.encrypted_note().enc_ciphertext),
-        "f01f632be2ccfa7c8fc1cc628f14476c4ebed1a62d8928791fb97b161bd437e6"
+        "ba7b03331209bfcbf00848c90e23d235352492e1a35009519ecfd5947962604c"
     );
     assert_eq!(
         hash_hex(&action.encrypted_note().out_ciphertext),
-        "272b91215a1b01f1db0408406d763160227f0c97dfb51b49cdd55eab7a01f84d"
+        "dcc7015acf8c8254148fb6db3e80fe108a09b44673dd254de3584c1fddfde151"
     );
     assert!(matches!(
         alice.view().scan_action(action, Some(entry), false),
