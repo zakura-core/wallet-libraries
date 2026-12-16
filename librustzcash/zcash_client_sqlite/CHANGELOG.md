@@ -9,9 +9,17 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `ThresholdStore` can persist the local cosigner's signing history. A retry
+  of the same digest keeps the original charge, including after restart.
+
 - A cosigner can use `wallet::pq_transparent::threshold::ThresholdStore` in a
   separate file to save policies and issued indices, recover commitments and
   require backup confirmation before issuance or change.
+
+### Changed
+
+- `StoreError` includes `BudgetUnavailable` when a key has no usable history
+  or has exhausted its signing budget.
 
 ## [0.2.0-rc.5] - 2026-12-16
 

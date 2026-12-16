@@ -115,3 +115,85 @@ fn volatile_storage_cannot_confirm_issuance() {
         Err(StoreError::TransientDatabase)
     ));
 }
+
+#[test]
+fn signing_reservations_survive_restart_and_refuse_new_digests_at_the_limit() {
+    use transparent::pq::output::SIGNING_CONTEXT;
+    use zakura_pq_keys::{PqThresholdKeyOrigin, PqThresholdSignRequest};
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let id = Uuid::new_v4();
+    let alice = SecretVec::new(vec![7; 32]);
+    let bob = SecretVec::new(vec![8; 32]);
+    let local = batch(&alice, 1);
+    let index = PqKeyIndex::ZERO;
+    let mut request = PqThresholdSignRequest {
+        origin: PqThresholdKeyOrigin {
+            network: NetworkType::Test,
+            account: local.account(),
+            profile: local.profile(),
+            index,
+        },
+        public_key: *local.key(index).unwrap(),
+        message: vec![1; 32],
+        ctx: SIGNING_CONTEXT.to_vec(),
+    };
+    let policy =
+        ValidatedThresholdPolicy::accept(2, vec![local, batch(&bob, 1)], 0, &mut signer(&alice))
+            .unwrap();
+    let mut store = ThresholdStore::open(file.path()).unwrap();
+    store.save(id, &policy).unwrap();
+    assert!(store.reserve_signature(id, &request).is_err());
+    assert!(
+        store
+            .initialize_signing_history(id, &policy, index, &[[1; 32], [1; 32]])
+            .is_err()
+    );
+    store
+        .initialize_signing_history(id, &policy, index, &[[1; 32]])
+        .unwrap();
+    assert!(
+        store
+            .initialize_signing_history(id, &policy, index, &[])
+            .is_err()
+    );
+    store.reserve_signature(id, &request).unwrap();
+    let remaining: u32 = store
+        .conn
+        .query_row("SELECT remaining FROM threshold_budgets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(remaining, PqProfile::Regular.signing_budget() - 1);
+    // Exercise the boundary without generating millions of signatures.
+    store
+        .conn
+        .execute("UPDATE threshold_budgets SET remaining=1", [])
+        .unwrap();
+    request.message = vec![2; 32];
+    assert!(store.reserve_signature(Uuid::new_v4(), &request).is_err());
+    let mut wrong = request.clone();
+    wrong.origin.network = NetworkType::Regtest;
+    assert!(store.reserve_signature(id, &wrong).is_err());
+    wrong = request.clone();
+    wrong.origin.profile = PqProfile::HighVolume;
+    assert!(store.reserve_signature(id, &wrong).is_err());
+    wrong = request.clone();
+    wrong.ctx.clear();
+    assert!(store.reserve_signature(id, &wrong).is_err());
+    let mut other = ThresholdStore::open(file.path()).unwrap();
+    store.reserve_signature(id, &request).unwrap();
+    drop(store);
+    other.reserve_signature(id, &request).unwrap();
+    request.message = vec![3; 32];
+    assert!(matches!(
+        other.reserve_signature(id, &request),
+        Err(StoreError::BudgetUnavailable)
+    ));
+    drop(other);
+    let mut reopened = ThresholdStore::open(file.path()).unwrap();
+    assert!(matches!(
+        reopened.reserve_signature(id, &request),
+        Err(StoreError::BudgetUnavailable)
+    ));
+    request.message = vec![2; 32];
+    reopened.reserve_signature(id, &request).unwrap();
+}

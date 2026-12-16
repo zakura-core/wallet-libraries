@@ -285,8 +285,27 @@ keys allow 2²⁸. Identical retries consume no additional budget. Never release
 a reservation after a lost response. If you cannot establish the complete
 history, refuse signing. A chain rescan misses signatures never published.
 
-The example uses disposable in-memory reservations. Production callers need
-atomic, durable accounting. The seed helper requires this callback too.
+The Regtest example uses disposable in-memory reservations. For a local
+cosigner, the optional SQLite store supports durable reservations. Initialize
+each local key once from its complete, trusted set of prior digests. Pass an
+empty set only when you know that key has never signed.
+
+```rust
+store.initialize_signing_history(id, &checked, index, &prior_digests)?;
+```
+
+On subsequent starts reuse the same file. For every signing path, including
+the seed helper, pass this callback after reconciling the signing history:
+
+```rust
+let reserve = |request: &PqThresholdSignRequest| store.reserve_signature(id, request).is_ok();
+```
+
+If the approval callback also needs database access, open another handle to
+the same file. All signers using a given key must share one authoritative
+history. Do not sign from a restored snapshot until you establish that it
+contains every reservation, including those made after the backup. A copy
+of the public policy alone cannot establish the remaining budget.
 
 ### Local seed
 

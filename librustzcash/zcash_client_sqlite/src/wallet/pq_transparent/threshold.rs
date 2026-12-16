@@ -17,6 +17,7 @@ use zip32::{AccountId, fingerprint::SeedFingerprint};
 
 use super::network_id;
 
+mod history;
 #[cfg(test)]
 mod tests;
 
@@ -35,6 +36,8 @@ pub enum StoreError {
     BackupRequired,
     /// This receive index was already issued.
     AlreadyIssued,
+    /// Unknown signing history, mismatched request or exhausted key.
+    BudgetUnavailable,
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -53,6 +56,7 @@ impl std::fmt::Display for StoreError {
             Self::BackupRequired => {
                 f.write_str("confirm policy and backup before using this address")
             }
+            Self::BudgetUnavailable => f.write_str("no signing budget available for this key"),
             Self::AlreadyIssued => f.write_str("receive index already issued"),
         }
     }
@@ -92,6 +96,15 @@ impl ThresholdStore {
                 public_key BLOB NOT NULL UNIQUE, PRIMARY KEY(id, slot, idx),
                 FOREIGN KEY(id, slot) REFERENCES threshold_batches
             );
+            CREATE TABLE IF NOT EXISTS threshold_budgets (
+                public_key BLOB PRIMARY KEY NOT NULL REFERENCES threshold_keys(public_key),
+                remaining INTEGER NOT NULL CHECK(remaining>=0)
+            );
+            CREATE TABLE IF NOT EXISTS threshold_digests (
+                public_key BLOB NOT NULL REFERENCES threshold_budgets,
+                digest BLOB NOT NULL CHECK(length(digest)=32),
+                PRIMARY KEY(public_key,digest)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS threshold_exports (
                 public_key BLOB PRIMARY KEY NOT NULL, id BLOB NOT NULL
             );
