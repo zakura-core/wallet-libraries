@@ -160,6 +160,13 @@ impl HybridSpendingKey {
 /// only way to get one is [`HybridViewingKey::ovk`]; so an output added through
 /// [`crate::HybridDelivery`] can never be recoverable with an outgoing viewing key of the
 /// full viewing key (see the [crate documentation](crate#keys)).
+///
+/// The one key covers both payments and change, so whoever holds it recovers the
+/// account's change as well as its payments, whereas Orchard keeps change under a
+/// separate internal outgoing viewing key. Nothing is lost today, because the key is
+/// exported only inside the hybrid viewing key, whose internal incoming viewing key
+/// already reveals the change; a future export of this key on its own would need a
+/// separate key for change.
 #[derive(Clone)]
 pub struct HybridOutgoingViewingKey(OutgoingViewingKey);
 

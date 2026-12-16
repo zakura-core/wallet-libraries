@@ -226,6 +226,13 @@
 //!   either; that attacker reads legacy outputs through their native note key, as above,
 //!   not through the outgoing ciphertext.
 //!
+//!   The one key covers both payments and change, so whoever holds it recovers the
+//!   account's change as well as its payments, whereas Orchard keeps change under a
+//!   separate internal outgoing viewing key. Nothing is lost today, because the key is
+//!   exported only inside the hybrid viewing key, whose internal incoming viewing key
+//!   already reveals the change; a future export of this key on its own would need a
+//!   separate key for change.
+//!
 //! **Not covered.**
 //!
 //! - Portability. Hybrid funds belong to the hybrid spending key, which only a wallet
