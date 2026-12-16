@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- A cosigner can use `wallet::pq_transparent::threshold::ThresholdStore` in a
+  separate file to save policies and issued indices, recover commitments and
+  require backup confirmation before issuance or change.
+
 ## [0.2.0-rc.5] - 2026-12-16
 
 ### Changed

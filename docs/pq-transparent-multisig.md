@@ -144,6 +144,29 @@ every cosigner's key at that index. Persist each issued index **before**
 displaying its address. On restore, check the saved batches against the
 wallet's network again. Protect the backup because it reveals every address.
 
+### Optional local storage for a cosigner
+
+Use `zcash_client_sqlite::wallet::pq_transparent::threshold::ThresholdStore`
+with a dedicated, protected SQLite file shared by all policies of this signer.
+Keep a stable, application-assigned UUID per policy. Before sending a batch,
+call `reserve_export(id, &batch)` to prevent reuse across policies in this store.
+Keep reservations even if setup is abandoned.
+
+1. Save the validated candidate with `store.save(id, &checked)?` before adopting it.
+2. Show the agreed threshold and cosigner count and obtain confirmation that
+   the user backed up this exact policy, including pending keys. Only then call
+   `store.confirm_backup(id, &checked, k, n)?`.
+3. Display a fresh address only after `store.issue(id, &checked, index)?` succeeds.
+   Call `store.check_change(id, &checked, address)?` before using a change address.
+4. On restart, call `store.restore(id, &mut signer)?` and scan all returned
+   commitments, including unissued and newly defined addresses. Recover the
+   display history with `store.issued_indices(id)?`.
+
+An extension preserves the old backup coverage. Newly defined indices must
+wait for confirmation of the extended backup. Keep an independent policy backup
+and reconcile issuance and export history before resuming after data loss.
+The application still authenticates participants and scans the chain.
+
 ### Extend without replacing existing keys
 
 Merge each authenticated batch with `PqKeyBatch::extend`. A retry of indices
