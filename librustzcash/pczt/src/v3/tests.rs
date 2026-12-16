@@ -1219,3 +1219,71 @@ fn only_the_selected_wallet_branch_can_sign_and_extract_a_future_payment() {
     assert_eq!(tx.transaction_branch(), branch);
     assert_eq!(BranchId::for_height(&network(), target), BranchId::Nu8);
 }
+
+#[test]
+fn offline_signing_commits_to_the_exact_branch_selected_by_the_device() {
+    let (parts, _, key) = two_input_payment();
+    let target = 12.into();
+    let branch = TransactionBranch::compatible_nu8(0x01020304).unwrap();
+    let other = TransactionBranch::compatible_nu8(0x01020305).unwrap();
+    let request = Pczt::from_parts_on_branch(parts, target, branch)
+        .unwrap()
+        .serialize();
+    let device = |bytes: &[u8], network| {
+        Pczt::parse_on_device_with_branch(bytes, network, TransactionBranch::compatible_nu8)
+    };
+    let net = NetworkType::Regtest;
+    assert!(Pczt::parse_on_device_with_branch(&request, net, |_| None).is_err());
+    assert!(Pczt::parse_on_device_with_branch(&request, net, |_| Some(other)).is_err());
+    assert!(matches!(
+        device(&request, NetworkType::Main),
+        Err(Error::WrongNetwork)
+    ));
+
+    let mut signed = device(&request, net).unwrap();
+    assert_eq!(signed.serialize(), request);
+    signed.sign_legacy_batch([(0, &key), (1, &key)]).unwrap();
+    let reply = signed.serialize();
+    assert!(Pczt::parse_on_device(&reply, net).is_err());
+    let wallet = Pczt::parse_on_branch(&reply, &network(), target, branch).unwrap();
+    assert_eq!(
+        wallet
+            .finalize()
+            .unwrap()
+            .extract()
+            .unwrap()
+            .transaction_branch(),
+        branch
+    );
+
+    // A different wallet choice cannot make these signatures valid on another branch.
+    signed.global.consensus_branch_id = other.raw();
+    let changed = Pczt::parse_on_branch(&signed.serialize(), &network(), target, other).unwrap();
+    assert!(matches!(
+        changed.finalize().unwrap().extract(),
+        Err(Error::InvalidSignature)
+    ));
+}
+
+#[test]
+fn offline_branch_selection_still_requires_a_supported_v7_header() {
+    let (parts, _, _) = two_input_payment();
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    let parse = |request: &Pczt| {
+        Pczt::parse_on_device_with_branch(&request.serialize(), NetworkType::Regtest, |raw| {
+            BranchId::try_from(raw)
+                .map(TransactionBranch::from)
+                .ok()
+                .or_else(|| TransactionBranch::compatible_nu8(raw))
+        })
+    };
+    assert!(parse(&request).is_ok());
+    request.global.consensus_branch_id = BranchId::Nu7.into();
+    assert!(matches!(parse(&request), Err(Error::InvalidVersion)));
+    request.global.consensus_branch_id = 0x01020304;
+    request.global.version_group_id ^= 1;
+    assert!(matches!(parse(&request), Err(Error::InvalidVersion)));
+    request.global.version_group_id ^= 1;
+    request.global.tx_version += 1;
+    assert!(matches!(parse(&request), Err(Error::InvalidVersion)));
+}

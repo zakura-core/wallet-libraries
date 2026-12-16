@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- Offline signers can select a branch explicitly with
+  `v3::Pczt::parse_on_device_with_branch`. The existing device parser still
+  requires the NU8 branch ID.
+
 ## [0.2.0-rc.7] - 2026-12-16
 
 ### Added
