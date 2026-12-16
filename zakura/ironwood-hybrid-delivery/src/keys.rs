@@ -1,4 +1,4 @@
-//! The hybrid spending key and full viewing key of an account, kept apart from its
+//! The hybrid spending key and hybrid viewing key of an account, kept apart from its
 //! ordinary Ironwood keys, and the hybrid receivers derived from them.
 
 use core::fmt;
@@ -10,9 +10,13 @@ use orchard::keys::{
 use zeroize::Zeroizing;
 
 use crate::{
-    kem::{EncapsulationKey, FULL_VIEWING_KEY_LEN, KemKeyPair},
+    kem::{EncapsulationKey, KEM_SEED_LEN, KemKeyPair, SPENDING_KEY_LEN, kem_seed},
     send::HybridReceiver,
 };
+
+/// The length of a raw Orchard (and Ironwood) full viewing key encoding: `ak ‖ nk ‖
+/// rivk`.
+pub const FULL_VIEWING_KEY_LEN: usize = 96;
 
 /// The personalization of the hybrid spending key derived from a seed.
 pub const HYBRID_SPENDING_KEY_PERSONALIZATION: &[u8; 16] = b"ZakuraIwHybridSk";
@@ -23,8 +27,6 @@ const MIN_SEED_LEN: usize = 32;
 const MAX_SEED_LEN: usize = 252;
 /// Coin types are hardened ZIP 32 indices, so they are below this bound.
 const COIN_TYPE_BOUND: u32 = 1 << 31;
-/// The size of a spending key.
-const SPENDING_KEY_LEN: usize = 32;
 
 /// Why a hybrid spending key could not be derived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,13 +90,13 @@ pub(crate) fn hybrid_spending_key_bytes(
 #[derive(Clone)]
 pub struct HybridSpendingKey {
     sk: SpendingKey,
-    fvk: HybridFullViewingKey,
+    viewing: HybridViewingKey,
 }
 
 impl fmt::Debug for HybridSpendingKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HybridSpendingKey")
-            .field("fvk", &self.fvk)
+            .field("viewing", &self.viewing)
             .finish_non_exhaustive()
     }
 }
@@ -102,7 +104,8 @@ impl fmt::Debug for HybridSpendingKey {
 impl HybridSpendingKey {
     /// Derives the hybrid spending key of `account` from the wallet `seed`, for the
     /// network with ZIP 32 coin type `coin_type`, as `SpendingKey::from_bytes` of
-    /// `BLAKE2b-256("ZakuraIwHybridSk", seed ‖ LE32(coin_type) ‖ LE32(account))`.
+    /// `BLAKE2b-256("ZakuraIwHybridSk", seed ‖ LE32(coin_type) ‖ LE32(account))`, and its
+    /// hybrid viewing key.
     pub fn from_seed(
         seed: &[u8],
         coin_type: u32,
@@ -112,7 +115,7 @@ impl HybridSpendingKey {
         let sk = Option::<SpendingKey>::from(SpendingKey::from_bytes(*bytes))
             .ok_or(KeyError::InvalidSpendingKey)?;
         Ok(Self {
-            fvk: HybridFullViewingKey::from_fvk(FullViewingKey::from(&sk)),
+            viewing: HybridViewingKey::new(FullViewingKey::from(&sk), kem_seed(&bytes)),
             sk,
         })
     }
@@ -123,55 +126,71 @@ impl HybridSpendingKey {
         &self.sk
     }
 
-    /// The hybrid full viewing key.
-    pub fn fvk(&self) -> &HybridFullViewingKey {
-        &self.fvk
+    /// The hybrid viewing key.
+    pub fn viewing_key(&self) -> &HybridViewingKey {
+        &self.viewing
     }
 }
 
-/// The account's hybrid full viewing key and the ML-KEM-768 key pair derived from it.
+/// The account's hybrid viewing key: the hybrid full viewing key and the 64-byte KEM
+/// seed, from which the account's ML-KEM-768 key pair is derived.
 ///
 /// It is all a wallet needs to find, read and recover hybrid notes: a viewing-only
-/// wallet builds it from the full viewing key alone ([`Self::from_fvk`]).
+/// wallet imports it with [`Self::from_bytes`]. The full viewing key alone is not
+/// enough, because the KEM seed is derived from the spending key, not from the full
+/// viewing key (see the [crate documentation](crate#keys)).
 #[derive(Clone)]
-pub struct HybridFullViewingKey {
+pub struct HybridViewingKey {
     fvk: FullViewingKey,
+    kem_seed: Zeroizing<[u8; KEM_SEED_LEN]>,
     kem: std::sync::Arc<KemKeyPair>,
     pub(crate) prepared_external: PreparedIncomingViewingKey,
     pub(crate) prepared_internal: PreparedIncomingViewingKey,
 }
 
-impl fmt::Debug for HybridFullViewingKey {
+impl fmt::Debug for HybridViewingKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HybridFullViewingKey")
+        f.debug_struct("HybridViewingKey")
             .field("kem", &self.kem)
             .finish_non_exhaustive()
     }
 }
 
-impl HybridFullViewingKey {
-    /// The hybrid key of the full viewing key `fvk`, which must be one the wallet keeps
-    /// only for hybrid receivers (as [`HybridSpendingKey::fvk`] returns it). Its
-    /// ML-KEM-768 key pair is derived as
-    /// [`KemKeyPair::from_full_viewing_key`] describes.
-    pub fn from_fvk(fvk: FullViewingKey) -> Self {
+impl HybridViewingKey {
+    /// The length of the raw encoding: the 96-byte raw full viewing key encoding
+    /// `ak ‖ nk ‖ rivk`, then the 64-byte KEM seed.
+    pub const ENCODED_LEN: usize = FULL_VIEWING_KEY_LEN + KEM_SEED_LEN;
+
+    fn new(fvk: FullViewingKey, kem_seed: Zeroizing<[u8; KEM_SEED_LEN]>) -> Self {
         Self {
-            kem: std::sync::Arc::new(KemKeyPair::from_full_viewing_key(&fvk)),
+            kem: std::sync::Arc::new(KemKeyPair::from_kem_seed(&kem_seed)),
             prepared_external: PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::External)),
             prepared_internal: PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::Internal)),
+            kem_seed,
             fvk,
         }
     }
 
-    /// Parses the 96-byte raw full viewing key encoding, as exported from
-    /// [`Self::to_bytes`].
-    pub fn from_bytes(bytes: &[u8; FULL_VIEWING_KEY_LEN]) -> Option<Self> {
-        FullViewingKey::from_bytes(bytes).map(Self::from_fvk)
+    /// Parses the raw encoding `fvk ‖ kem_seed`, as exported from [`Self::to_bytes`].
+    /// `None` if the first 96 bytes are not a valid full viewing key. Nothing ties the
+    /// KEM seed to the full viewing key, so a wrong seed is not detected here: the
+    /// wallet would hand out receivers with the wrong encapsulation key and find no
+    /// hybrid notes.
+    pub fn from_bytes(bytes: &[u8; Self::ENCODED_LEN]) -> Option<Self> {
+        let (fvk, seed) = bytes.split_at(FULL_VIEWING_KEY_LEN);
+        let fvk = FullViewingKey::from_bytes(fvk.try_into().expect("split at the fvk length"))?;
+        let mut kem_seed = Zeroizing::new([0; KEM_SEED_LEN]);
+        kem_seed.copy_from_slice(seed);
+        Some(Self::new(fvk, kem_seed))
     }
 
-    /// The 96-byte raw full viewing key encoding.
-    pub fn to_bytes(&self) -> [u8; FULL_VIEWING_KEY_LEN] {
-        self.fvk.to_bytes()
+    /// The raw encoding `fvk ‖ kem_seed`. It is secret, like a full viewing key, and
+    /// more: it lets its holder read every hybrid note of the account.
+    pub fn to_bytes(&self) -> Zeroizing<[u8; Self::ENCODED_LEN]> {
+        let mut bytes = Zeroizing::new([0; Self::ENCODED_LEN]);
+        bytes[..FULL_VIEWING_KEY_LEN].copy_from_slice(&self.fvk.to_bytes());
+        bytes[FULL_VIEWING_KEY_LEN..].copy_from_slice(&self.kem_seed[..]);
+        bytes
     }
 
     /// The Ironwood full viewing key.
@@ -273,11 +292,11 @@ mod tests {
         let ordinary = FullViewingKey::from(&ordinary);
         let hybrid =
             HybridSpendingKey::from_seed(&SEED, REGTEST_COIN_TYPE, AccountId::ZERO).unwrap();
-        assert_ne!(ordinary.to_bytes(), hybrid.fvk().to_bytes());
+        assert_ne!(ordinary.to_bytes(), hybrid.viewing_key().fvk().to_bytes());
         for from in [Scope::External, Scope::Internal] {
             for to in [Scope::External, Scope::Internal] {
                 for j in 0u32..4 {
-                    let hybrid_address = hybrid.fvk().fvk().address_at(j, from);
+                    let hybrid_address = hybrid.viewing_key().fvk().address_at(j, from);
                     assert!(
                         ordinary
                             .to_ivk(to)
@@ -287,7 +306,7 @@ mod tests {
                     let ordinary_address = ordinary.address_at(j, from);
                     assert!(
                         hybrid
-                            .fvk()
+                            .viewing_key()
                             .fvk()
                             .to_ivk(to)
                             .diversifier_index(&ordinary_address)

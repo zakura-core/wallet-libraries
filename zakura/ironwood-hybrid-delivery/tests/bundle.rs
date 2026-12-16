@@ -5,8 +5,8 @@
 
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use ironwood_hybrid_delivery::{
-    CIPHERTEXT_LEN, ENTRY_LEN, HYBRID_RECEIVER_KIND, HybridDelivery, HybridFullViewingKey,
-    HybridReceiver, HybridSpendingKey, Incoming, InvalidReceiver, LEGACY_RECEIVER_KIND,
+    CIPHERTEXT_LEN, ENTRY_LEN, HYBRID_RECEIVER_KIND, HybridDelivery, HybridReceiver,
+    HybridSpendingKey, HybridViewingKey, Incoming, InvalidReceiver, LEGACY_RECEIVER_KIND,
     LegacyReceiver, Outgoing, Receiver, recover_bundle, recover_output,
 };
 use orchard::{
@@ -66,8 +66,8 @@ impl Wallet {
         }
     }
 
-    fn view(&self) -> &HybridFullViewingKey {
-        self.hybrid.fvk()
+    fn view(&self) -> &HybridViewingKey {
+        self.hybrid.viewing_key()
     }
 
     /// The external hybrid receiver at index `j`.
@@ -616,13 +616,17 @@ fn hybrid_change_is_found_under_the_internal_scope() {
     assert!(sent.iter().all(|(_, o)| matches!(o, Outgoing::Hybrid(_))));
 }
 
-/// A wallet holding only the hybrid full viewing key, with no seed and no spending key,
-/// finds hybrid payments and change and refuses an ECDH-only note.
+/// A wallet holding only the hybrid viewing key (the full viewing key and the KEM seed),
+/// with no seed and no spending key, finds hybrid payments and change and refuses an
+/// ECDH-only note. The full viewing key alone reads no hybrid note.
 #[test]
 fn a_viewing_only_wallet_finds_hybrid_payments_and_change() {
     let wallet = Wallet::from_seed(4);
     let exported = wallet.view().to_bytes();
-    let viewing = HybridFullViewingKey::from_bytes(&exported).unwrap();
+    assert_eq!(exported.len(), HybridViewingKey::ENCODED_LEN);
+    assert_eq!(HybridViewingKey::ENCODED_LEN, 96 + 64);
+    assert_eq!(exported[..96], wallet.view().fvk().to_bytes());
+    let viewing = HybridViewingKey::from_bytes(&exported).unwrap();
     assert_eq!(
         viewing.encapsulation_key(),
         wallet.view().encapsulation_key()
@@ -663,6 +667,48 @@ fn a_viewing_only_wallet_finds_hybrid_payments_and_change() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0, refused_meta.output_action_index(0).unwrap());
     assert!(matches!(&found[0].1, Incoming::Refused(n) if n.note.value().inner() == 80));
+
+    // The full viewing key alone: ordinary trial decryption opens neither hybrid note,
+    // and with any KEM seed but the account's (here, one hashed from the full viewing
+    // key, the other possible derivation) the scanner finds no hybrid note either. It
+    // still finds the ECDH-only note, which needs no KEM secret.
+    let fvk = wallet.view().fvk();
+    for (bundle, index, scope) in [
+        (
+            &payment,
+            meta.output_action_index(0).unwrap(),
+            Scope::External,
+        ),
+        (
+            &change,
+            change_meta.output_action_index(0).unwrap(),
+            Scope::Internal,
+        ),
+    ] {
+        let ivk = PreparedIncomingViewingKey::new(&fvk.to_ivk(scope));
+        let action = &bundle.actions()[index];
+        assert!(try_note_decryption(&IronwoodDomain::for_action(action), &ivk, action).is_none());
+    }
+    let mut guessed = [0; HybridViewingKey::ENCODED_LEN];
+    guessed[..96].copy_from_slice(&fvk.to_bytes());
+    guessed[96..].copy_from_slice(
+        blake2b_simd::Params::new()
+            .hash_length(64)
+            .personal(b"ZakuraIwHybKemSd")
+            .hash(&fvk.to_bytes())
+            .as_bytes(),
+    );
+    let fvk_only = HybridViewingKey::from_bytes(&guessed).unwrap();
+    assert_ne!(
+        fvk_only.encapsulation_key(),
+        wallet.view().encapsulation_key()
+    );
+    assert!(fvk_only.scan_bundle(&payment, false).is_empty());
+    assert!(fvk_only.scan_bundle(&change, false).is_empty());
+    assert!(matches!(
+        fvk_only.scan_bundle(&refused, false)[..],
+        [(_, Incoming::Refused(_))]
+    ));
 }
 
 /// What a scan found, comparable between wallets.
@@ -678,7 +724,7 @@ struct Summary {
 }
 
 fn summarize(
-    view: &HybridFullViewingKey,
+    view: &HybridViewingKey,
     bundles: &[(UnauthorizedBundle<ZatBalance>, bool)],
 ) -> Vec<Summary> {
     bundles
@@ -772,7 +818,7 @@ fn a_wallet_restored_from_its_seed_reaches_the_same_result() {
     );
 
     let restored = HybridSpendingKey::from_seed(&[5; 32], COIN_TYPE, AccountId::ZERO).unwrap();
-    assert_eq!(summarize(restored.fvk(), &bundles), before);
+    assert_eq!(summarize(restored.viewing_key(), &bundles), before);
 }
 
 #[test]
@@ -916,7 +962,7 @@ fn delivery_is_on_before_any_output_is_added() {
 fn the_scheme_is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<HybridReceiver>();
-    assert_send_sync::<HybridFullViewingKey>();
+    assert_send_sync::<HybridViewingKey>();
 }
 
 /// Every hybrid receiver of an account, external or change, carries the account's one
@@ -1090,15 +1136,15 @@ fn a_fixed_randomness_payment_has_known_bytes_and_decrypts() {
     let entry = &entries(&bundle)[0];
     assert_eq!(
         hash_hex(entry),
-        "43f972595da663a9113d4d3ede090a4c6938be94f423393629cc122ec1dd30da"
+        "9675196fe1691557e5f9c43a36c54121b3e616c34cbeef40b0ddacfae7c2a353"
     );
     assert_eq!(
         hash_hex(&action.encrypted_note().enc_ciphertext),
-        "33d70410bb7ddbf2e44365523896b8064d1fc2a2b9a21a04667464b1a39549e9"
+        "f01f632be2ccfa7c8fc1cc628f14476c4ebed1a62d8928791fb97b161bd437e6"
     );
     assert_eq!(
         hash_hex(&action.encrypted_note().out_ciphertext),
-        "282c50247ef05f5b5a8bd1c655a6030da1953382a8c77ffe6df3b9650d66a756"
+        "272b91215a1b01f1db0408406d763160227f0c97dfb51b49cdd55eab7a01f84d"
     );
     assert!(matches!(
         alice.view().scan_action(action, Some(entry), false),

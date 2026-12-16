@@ -404,7 +404,7 @@ impl<'a> HybridDelivery<'a, orchard::builder::Builder> {
 
     /// Adds a wallet-controlled change output paying `receiver`, an address of `fvk`, and
     /// records how its note is to be encrypted. Pay change to the account's own hybrid
-    /// change receiver ([`crate::HybridFullViewingKey::change_receiver`]) to keep it
+    /// change receiver ([`crate::HybridViewingKey::change_receiver`]) to keep it
     /// protected.
     pub fn add_change_output(
         &mut self,
@@ -601,8 +601,8 @@ mod tests {
         let mut builder = bundle_builder(Some(4), None, Anchor::empty_tree());
         let (mut delivery, seen) = watched(&mut builder);
         for (receiver, value) in [
-            (Receiver::Hybrid(alice.fvk().receiver(0u32)), 10u64),
-            (Receiver::Hybrid(alice.fvk().receiver(0u32)), 20),
+            (Receiver::Hybrid(alice.viewing_key().receiver(0u32)), 10u64),
+            (Receiver::Hybrid(alice.viewing_key().receiver(0u32)), 20),
             (
                 Receiver::Legacy(LegacyReceiver::new(carol.address_at(0u32, Scope::External))),
                 30,
@@ -636,7 +636,7 @@ mod tests {
 
         // The two payments to the same receiver have different entries, and both arrive.
         let mut values: Vec<_> = alice
-            .fvk()
+            .viewing_key()
             .scan_bundle(&bundle, false)
             .iter()
             .map(|(_, found)| found.note().unwrap().note.value().inner())
@@ -678,14 +678,14 @@ mod tests {
         delivery
             .add_output(
                 Some(sender_ovk()),
-                Receiver::Hybrid(alice.fvk().receiver(0u32)),
+                Receiver::Hybrid(alice.viewing_key().receiver(0u32)),
                 NoteValue::from_raw(1_000),
                 [0; 512],
             )
             .unwrap();
         let (funding, meta) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
         let position = meta.output_action_index(0).unwrap();
-        let Incoming::Hybrid(found) = alice.fvk().scan_action(
+        let Incoming::Hybrid(found) = alice.viewing_key().scan_action(
             &funding.actions()[position],
             Some(&entries(&funding)[position]),
             false,
@@ -696,7 +696,7 @@ mod tests {
         let (anchor, path) = path_in(&funding, position);
         let mut builder = bundle_builder(None, Some(Flags::CROSS_ADDRESS_DISABLED), anchor);
         builder
-            .add_spend(alice.fvk().fvk().clone(), found.note, path)
+            .add_spend(alice.viewing_key().fvk().clone(), found.note, path)
             .unwrap();
         let (delivery, seen) = watched(&mut builder);
         drop(delivery);

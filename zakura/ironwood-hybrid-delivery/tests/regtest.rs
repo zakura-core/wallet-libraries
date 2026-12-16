@@ -35,7 +35,7 @@ use std::{
 
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use ironwood_hybrid_delivery::{
-    ENTRY_LEN, HybridDelivery, HybridFullViewingKey, HybridSpendingKey, Incoming, LegacyReceiver,
+    ENTRY_LEN, HybridDelivery, HybridSpendingKey, HybridViewingKey, Incoming, LegacyReceiver,
     Outgoing, ReceivedNote, Receiver, recover_output,
 };
 use orchard::{
@@ -371,8 +371,8 @@ impl Wallet {
         Self::from_seed(self.seed, self.hands_out_hybrid)
     }
 
-    fn view(&self) -> &HybridFullViewingKey {
-        self.hybrid.fvk()
+    fn view(&self) -> &HybridViewingKey {
+        self.hybrid.viewing_key()
     }
 
     fn ordinary_fvk(&self) -> FullViewingKey {

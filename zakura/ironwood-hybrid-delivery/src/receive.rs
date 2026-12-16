@@ -1,4 +1,4 @@
-//! Finding notes under the hybrid full viewing key, and recovering sent outputs with an
+//! Finding notes under the hybrid viewing key, and recovering sent outputs with an
 //! outgoing viewing key.
 
 use orchard::{
@@ -11,7 +11,7 @@ use orchard::{
 };
 use zcash_note_encryption::{try_note_decryption, try_output_recovery_with_ovk};
 
-use crate::{ENTRY_LEN, hybrid_context, keys::HybridFullViewingKey};
+use crate::{ENTRY_LEN, hybrid_context, keys::HybridViewingKey};
 
 /// A decrypted note.
 #[derive(Clone, Debug)]
@@ -38,7 +38,7 @@ impl ReceivedNote {
     }
 }
 
-/// What the holder of a hybrid full viewing key finds in one action.
+/// What the holder of a hybrid viewing key finds in one action.
 #[derive(Clone, Debug)]
 pub enum Incoming {
     /// A hybrid note to one of the hybrid key's addresses, of either scope. Credited to
@@ -108,7 +108,7 @@ pub enum Outgoing {
 /// The scopes the scanner tries, in order.
 const SCOPES: [Scope; 2] = [Scope::External, Scope::Internal];
 
-impl HybridFullViewingKey {
+impl HybridViewingKey {
     fn prepared(&self, scope: Scope) -> &PreparedIncomingViewingKey {
         match scope {
             Scope::External => &self.prepared_external,
@@ -330,7 +330,7 @@ mod tests {
         delivery
             .add_output(
                 Some(sender_ovk),
-                Receiver::Hybrid(recipient.fvk().receiver(0u32)),
+                Receiver::Hybrid(recipient.viewing_key().receiver(0u32)),
                 NoteValue::from_raw(5),
                 [0; 512],
             )
@@ -354,7 +354,8 @@ mod tests {
         let (bundle, index) = pay(&recipient, ovk.clone());
         let action = &bundle.actions()[index];
         let entry = bundle.delivery().unwrap().entry(index).unwrap();
-        let ivk = PreparedIncomingViewingKey::new(&recipient.fvk().fvk().to_ivk(Scope::External));
+        let ivk =
+            PreparedIncomingViewingKey::new(&recipient.viewing_key().fvk().to_ivk(Scope::External));
 
         let entry_hash = blake2b(b"ZTxIdIrnDlvEHash", &[entry]);
         let context_hash = blake2b(b"ZcashIwDlvHybCtx", &[HYBRID_CONTEXT]);
@@ -362,7 +363,10 @@ mod tests {
         let prepared_epk = IronwoodDomain::prepare_epk(IronwoodDomain::epk(&epk).unwrap());
         let native_key =
             IronwoodDomain::kdf(IronwoodDomain::ka_agree_dec(&ivk, &prepared_epk), &epk);
-        let ss = recipient.fvk().kem().decapsulate(entry.try_into().unwrap());
+        let ss = recipient
+            .viewing_key()
+            .kem()
+            .decapsulate(entry.try_into().unwrap());
         let key = blake2b(
             b"ZcashIwDlvHybKDF",
             &[
@@ -389,7 +393,10 @@ mod tests {
         ));
         assert_eq!(
             address,
-            recipient.fvk().fvk().address_at(0u32, Scope::External)
+            recipient
+                .viewing_key()
+                .fvk()
+                .address_at(0u32, Scope::External)
         );
         assert_eq!(note.value(), NoteValue::from_raw(5));
 
@@ -429,8 +436,12 @@ mod tests {
         let (bundle, index) = pay(&recipient, sender.to_ovk(Scope::External));
         let action = &bundle.actions()[index];
         let entry = bundle.delivery().unwrap().entry(index).unwrap();
-        let ivk = PreparedIncomingViewingKey::new(&recipient.fvk().fvk().to_ivk(Scope::External));
-        let ss = recipient.fvk().kem().decapsulate(entry.try_into().unwrap());
+        let ivk =
+            PreparedIncomingViewingKey::new(&recipient.viewing_key().fvk().to_ivk(Scope::External));
+        let ss = recipient
+            .viewing_key()
+            .kem()
+            .decapsulate(entry.try_into().unwrap());
         let opens = |context: &[u8]| {
             try_hybrid_note_decryption(
                 &ivk,

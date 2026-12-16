@@ -21,13 +21,25 @@
 //!   hybrid receiver. The seed must be 32 to 252 bytes long and the coin type below
 //!   2^31, as for ZIP 32; derivation fails, with negligible probability, if the bytes
 //!   are not a valid spending key.
-//! - **Hybrid full viewing key** ([`HybridFullViewingKey`]): the ordinary Orchard full
-//!   viewing key of `sk_hybrid`, `(ak, nk, rivk)`, with its two scopes.
-//! - **KEM key pair** ([`KemKeyPair::from_full_viewing_key`]):
-//!   `d ‖ z = BLAKE2b-512("ZakuraIwHybKemSd", ak ‖ nk ‖ rivk)` over the 96-byte raw
-//!   encoding of the hybrid full viewing key, used as the 64 bytes of ML-KEM-768 key
-//!   generation randomness (FIPS 203 `KeyGen_internal(d, z)`). One pair per account,
+//! - **Hybrid full viewing key**: the ordinary Orchard full viewing key of
+//!   `sk_hybrid`, `(ak, nk, rivk)`, with its two scopes.
+//! - **KEM seed and key pair**: `d ‖ z = BLAKE2b-512("ZakuraIwHybKemSd", sk_hybrid)`
+//!   over the 32 bytes of the hybrid spending key, used as the 64 bytes of ML-KEM-768
+//!   key generation randomness (FIPS 203 `KeyGen_internal(d, z)`). One pair per account,
 //!   used for both the external and the internal scope.
+//! - **Hybrid viewing key** ([`HybridViewingKey`]): the pair (hybrid full viewing key,
+//!   KEM seed), encoded as `ak ‖ nk ‖ rivk ‖ d ‖ z` (96 + 64 = 160 bytes,
+//!   [`HybridViewingKey::ENCODED_LEN`]). This is what a viewing-only wallet imports.
+//!
+//! The KEM seed comes from the spending key, not from the full viewing key, because
+//! `ak`, `nk` and `rivk` are witnesses of every Ironwood spend proof. A KEM key derived
+//! from them would keep hybrid notes confidential only as long as the proof system's
+//! zero knowledge holds against the future adversary, as well as ML-KEM; the spending
+//! key never enters a proof. The cost is that the full viewing key alone no longer
+//! finds or reads hybrid notes: a viewing-only wallet needs the 160-byte hybrid viewing
+//! key. Deriving the KEM key from the full viewing key instead (as one upstream
+//! post-quantum draft does) keeps viewing keys as they are; that remains an open
+//! choice, with the reason above against it.
 //!
 //! Because every address of the hybrid key is a hybrid receiver, a note that ordinary
 //! trial decryption opens under the hybrid incoming viewing key is, by construction, an
@@ -51,8 +63,8 @@
 //! type must add one (as the Bech32m encoding of unified addresses does).
 //!
 //! The wallet gives payers external-scope receivers
-//! ([`HybridFullViewingKey::receiver`]) and pays its own change to the internal-scope
-//! receiver at index 0 ([`HybridFullViewingKey::change_receiver`]).
+//! ([`HybridViewingKey::receiver`]) and pays its own change to the internal-scope
+//! receiver at index 0 ([`HybridViewingKey::change_receiver`]).
 //!
 //! # Sending
 //!
@@ -92,7 +104,7 @@
 //!
 //! # Receiving
 //!
-//! [`HybridFullViewingKey::scan_action`] decapsulates the action's entry once and, for
+//! [`HybridViewingKey::scan_action`] decapsulates the action's entry once and, for
 //! the external then the internal scope, tries hybrid decryption and ordinary trial
 //! decryption. It reports a hybrid note ([`Incoming::Hybrid`], credited), an ECDH-only
 //! note ([`Incoming::Refused`], not credited, with the note so that a wallet can show it
@@ -103,8 +115,8 @@
 //! delivery entry: a bundle with delivery data cannot be a coinbase bundle, so its
 //! ECDH-only notes are refused even if the caller says otherwise.
 //!
-//! The hybrid full viewing key alone is enough to scan, so a viewing-only wallet finds
-//! and reads hybrid notes. A sender recovers what it sent with only its outgoing viewing
+//! The hybrid viewing key is enough to scan, so a viewing-only wallet holding it finds
+//! and reads hybrid notes; the full viewing key alone finds only ECDH-only notes. A sender recovers what it sent with only its outgoing viewing
 //! key, the entry and the fixed context ([`recover_output`]); no KEM secret and nothing
 //! about the recipient is needed.
 //!
@@ -159,11 +171,12 @@
 //! The alternatives are one KEM key pair per address index, at the cost of one
 //! decapsulation per receiver for every scanned action, or a diversifiable KEM.
 //!
-//! **Who can derive the KEM key.** The holder of the hybrid full viewing key (or the
-//! seed) can. The holder of an incoming viewing key cannot: it is a one-way commitment
-//! to `ak` and `nk` under `rivk`, and gives neither `nk` nor `rivk`. This matters
-//! because an attacker who breaks discrete logarithms can compute the incoming viewing
-//! key from an address (`pk_d = [ivk] g_d`).
+//! **Who can derive the KEM key.** The holder of the seed, of the hybrid spending key,
+//! or of the hybrid viewing key can. The holder of the full viewing key alone cannot, nor
+//! can the holder of an incoming viewing key (for example a payment processor), which
+//! gives neither the spending key nor the KEM seed. This matters because an attacker
+//! who breaks discrete logarithms can compute the incoming viewing key from an address
+//! (`pk_d = [ivk] g_d`).
 //!
 //! **What each party can do.**
 //!
@@ -195,8 +208,8 @@
 //!
 //! **Clearing secrets from memory.** Best effort, where the types allow it. Cleared:
 //! the KEM decapsulation key (when the [`KemKeyPair`] is dropped), KEM shared secrets
-//! and contributions, the derived spending key and KEM seed buffers, and the copy of the
-//! full viewing key encoding hashed for the KEM seed. Not cleared: the copies of the
+//! and contributions, the derived spending key buffer, the KEM seed (held in the hybrid
+//! viewing key) and the exported hybrid viewing key encoding. Not cleared: the copies of the
 //! randomness that the ML-KEM library takes by value and its internal state, BLAKE2b
 //! hash states, the Ironwood spending and viewing key types, and any copies the
 //! compiler makes when values move.
@@ -210,11 +223,12 @@ mod send;
 use orchard::note_encryption::HybridContext;
 
 pub use kem::{
-    CIPHERTEXT_LEN, ENCAPSULATION_KEY_LEN, EncapsulationKey, FULL_VIEWING_KEY_LEN,
-    InvalidEncapsulationKey, KEM_SEED_PERSONALIZATION, KemKeyPair,
+    CIPHERTEXT_LEN, ENCAPSULATION_KEY_LEN, EncapsulationKey, InvalidEncapsulationKey, KEM_SEED_LEN,
+    KEM_SEED_PERSONALIZATION, KemKeyPair,
 };
 pub use keys::{
-    HYBRID_SPENDING_KEY_PERSONALIZATION, HybridFullViewingKey, HybridSpendingKey, KeyError,
+    FULL_VIEWING_KEY_LEN, HYBRID_SPENDING_KEY_PERSONALIZATION, HybridSpendingKey, HybridViewingKey,
+    KeyError,
 };
 pub use receive::{Incoming, Outgoing, ReceivedNote, SentNote, recover_bundle, recover_output};
 pub use send::{
