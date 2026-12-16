@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `PqKeyBatch::new` takes `PqThresholdParameters` and `PqThresholdKeys::new`
+  takes the wallet network. Recheck the exact network when restoring a policy.
+- `PqKeyBatch::extend` accepts matching overlaps and appends only new keys.
+  Batch and policy errors now distinguish conflicting keys and invalid parameters.
+
 ## [0.2.0-rc.5] - 2026-12-16
 
 ### Fixed

@@ -7,6 +7,11 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+
+- Reject a threshold policy from another network during address derivation,
+  review and signing, including between Testnet and Regtest.
+
 ## [0.2.0-rc.5] - 2026-12-16
 
 ### Changed

@@ -4,9 +4,9 @@ Use this guide to build a **2-of-3** payment flow. Alice, Bob and Charlie each
 hold a separate key. Any two can authorize a spend. A coordinator with no seed
 can generate addresses, propose payments, collect signatures and broadcast.
 
-Use an NU8-enabled Testnet or Regtest network. Mainnet derivation and issuance
-are disabled while the [ZIP 48 Revision 1 proposal](https://github.com/zcash/zips/pull/1542)
-has a provisional derivation context.
+Use an NU8-enabled Testnet or Regtest network. This implementation of
+[ZIP 48 Revision 1](https://github.com/zcash/zips/pull/1542) exports external
+batches only. Mainnet derivation and issuance remain disabled.
 
 ## What crosses each boundary
 
@@ -96,8 +96,13 @@ let batch = PqKeyBatch::export(
 
 A batch contains one public key per index. There is no extended public key
 from which the coordinator can derive more. Authenticate the batches before
-importing them. Agree on the network, threshold and ordered list of batches
-over a separate trusted channel. The draft leaves the batch and policy byte
+importing them, including retries. Agree on the exact network, threshold,
+cosigner count and ordered list of batches over a separate trusted channel.
+Testnet and Regtest share coin type 1, so retain the network in the backup.
+On import, validate the received network, format and scheme with
+`PqThresholdParameters::new` and pass the result to `PqKeyBatch::new`.
+All batches must use format 0 and scheme 1 (Bonsai). Each cosigner can
+choose a different mode. The draft leaves the batch and policy byte
 encodings open, so applications need an agreed format for this exchange.
 
 **Coordinator** and **cosigners** use the same ordered list. The coordinator
@@ -108,7 +113,7 @@ is 0, Bob's is 1 and Charlie's is 2.
 ```rust
 // Coordinator
 let batches = vec![alice_batch, bob_batch, charlie_batch];
-let keys = PqThresholdKeys::new(2, batches.clone())?;
+let keys = PqThresholdKeys::new(net.network_type(), 2, batches.clone())?;
 let addresses = ThresholdAddress::derive_range(
     net.network_type(), &keys, keys.defined_indices(),
 )?;
@@ -130,13 +135,19 @@ Before accepting the policy, each participant derives all defined addresses
 and checks the resulting commitments. For a cosigner use `policy.keys()`.
 Back up the complete public policy alongside the information needed to
 restore each local signer. A seed alone cannot recover the other public keys.
-Confirm backup coverage and persist each issued index **before** displaying
-`addresses[0].address()`. Protect the backup because it reveals every address.
+Before displaying an address or using it for change, verify the agreed
+threshold and cosigner count and obtain confirmation that the backup includes
+every cosigner's key at that index. Persist each issued index **before**
+displaying its address. On restore, check the saved batches against the
+wallet's network again. Protect the backup because it reveals every address.
 
 ### Extend without replacing existing keys
 
-Append each authenticated continuation with `PqKeyBatch::extend`. Supply the
-complete resulting lists, including unchanged batches, in the original order.
+Merge each authenticated batch with `PqKeyBatch::extend`. A retry of indices
+5–14 when 0–9 are stored must match 5–9 and appends only 10–14. A complete
+replay changes nothing. A gap, conflicting key or metadata mismatch rejects
+the batch without changing the held keys. Supply the complete resulting
+lists, including unchanged batches, in the original order.
 
 ```rust
 // Coordinator, with one authenticated continuation per participant
@@ -187,7 +198,8 @@ let unsigned = quote.pczt.serialize();
 ```
 
 Use coins from one threshold policy only. Pass `None` for change. The builder
-returns change to the spent policy address with the lowest index. Inspect
+returns change to the spent policy address with the lowest index. Check
+backup coverage for that index even if your wallet never displayed it. Inspect
 `quote.recipient_value`, `quote.change_value` and `quote.fee` before sending
 the same unsigned bytes and funding transactions to each cosigner.
 
@@ -220,9 +232,10 @@ Compare the payment with instructions obtained independently of the PCZT.
 - Match each payment's scheme, commitment and value against the intended
   recipient. Check the fee and all other value movements.
 - Inspect the change flag beside each output. Both outputs can be PQ
-  transparent. Only an authenticated address spent by this transaction
-  qualifies as change. Even another address of the same policy is a payment
-  if the transaction does not spend from it.
+  transparent. This wallet recognizes only a verified spent address as
+  change. Match each flagged output to the address in `preview.inputs()`
+  and decline if the backup does not cover its index. Treat other addresses
+  of the same policy as payments.
 - Check the funding transactions against your chain view. Verifying the
   supplied transactions alone cannot establish confirmation or unspent status.
 

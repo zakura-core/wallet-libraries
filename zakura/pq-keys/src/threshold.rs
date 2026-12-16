@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use zcash_protocol::consensus::NetworkType;
 use zip32::{AccountId, fingerprint::SeedFingerprint};
 
-use crate::policy::{PQ_PUBLIC_KEY_BYTES, PqKeyIndex, PqProfile};
+use crate::policy::{PQ_PUBLIC_KEY_BYTES, PqKeyIndex, PqProfile, PqScheme};
 use crate::signer::{PqSignature, PqSigner, SeedPqSigner};
 
 /// ZIP 48 Revision 1's `PQScriptType`, the hardened level after the account in a threshold
@@ -33,10 +33,51 @@ pub const PQ_MAX_COSIGNERS: usize = 20;
 /// One cosigner public key, as encoded in a key batch and a threshold body.
 pub type PqPublicKey = [u8; PQ_PUBLIC_KEY_BYTES];
 
-/// The public origin of one threshold cosigner key. It holds no secret.
-///
-/// The scheme is always Bonsai and the script type always [`PQ_THRESHOLD_SCRIPT_TYPE`], the
-/// only values ZIP 48 Revision 1 allows, so neither is a field.
+/// The network and ZIP 273 output parameters shared by all cosigners.
+/// Testnet and Regtest share a coin type but require separate policies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PqThresholdParameters {
+    network: NetworkType,
+    format: u8,
+    scheme: PqScheme,
+}
+
+impl PqThresholdParameters {
+    /// Checks the format and scheme of a received batch. Only format 0 with
+    /// Bonsai is supported by the current key and signature types.
+    pub fn new(network: NetworkType, format: u8, scheme: u8) -> Result<Self, PqKeyBatchError> {
+        if format != 0 || scheme != PqScheme::Bonsai.code() {
+            return Err(PqKeyBatchError::UnsupportedParameters { format, scheme });
+        }
+        Ok(Self::bonsai(network))
+    }
+
+    /// The parameters used when exporting Bonsai keys.
+    pub fn bonsai(network: NetworkType) -> Self {
+        Self {
+            network,
+            format: 0,
+            scheme: PqScheme::Bonsai,
+        }
+    }
+
+    /// The exact network, independent of the derivation coin type.
+    pub fn network(self) -> NetworkType {
+        self.network
+    }
+
+    /// The ZIP 273 output format.
+    pub fn format(self) -> u8 {
+        self.format
+    }
+
+    /// The signature scheme within the output format.
+    pub fn scheme(self) -> PqScheme {
+        self.scheme
+    }
+}
+
+/// The public origin of one external Bonsai threshold key. It holds no secret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PqThresholdKeyOrigin {
     /// The network the key belongs to. It enters the derivation as the coin type.
@@ -60,7 +101,7 @@ pub trait PqThresholdSigner: PqSigner {
     ///
     /// A `count` above [`PqSignerCapabilities::max_keygen_batch`](crate::PqSignerCapabilities)
     /// fails, as does a range that reaches index 2^31, a profile the signer does not
-    /// support, and a Mainnet signer while ZIP 48's context string is provisional.
+    /// support, and a Mainnet signer while Mainnet support is disabled.
     fn provision_threshold_keys(
         &mut self,
         account: AccountId,
@@ -111,6 +152,7 @@ pub struct PqThresholdSignRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqKeyBatch {
     seed_fingerprint: SeedFingerprint,
+    parameters: PqThresholdParameters,
     account: AccountId,
     script_type: u32,
     profile: PqProfile,
@@ -122,6 +164,7 @@ impl PqKeyBatch {
     /// Builds a batch from its fields, such as one received from another cosigner.
     pub fn new(
         seed_fingerprint: SeedFingerprint,
+        parameters: PqThresholdParameters,
         account: AccountId,
         script_type: u32,
         profile: PqProfile,
@@ -134,6 +177,7 @@ impl PqKeyBatch {
         check_range(start, keys.len())?;
         Ok(Self {
             seed_fingerprint,
+            parameters,
             account,
             script_type,
             profile,
@@ -148,7 +192,7 @@ impl PqKeyBatch {
     /// The keys are derived in successive calls of at most the signer's
     /// [`max_keygen_batch`](crate::PqSignerCapabilities::max_keygen_batch), or of
     /// [`SeedPqSigner::MAX_KEYGEN_BATCH`] when the signer sets no limit. The export fails if
-    /// the signer returns the wrong number of keys or reports another seed partway through.
+    /// the signer returns the wrong number of keys or changes seed or network partway through.
     pub fn export<S: PqThresholdSigner>(
         signer: &mut S,
         account: AccountId,
@@ -157,9 +201,12 @@ impl PqKeyBatch {
         count: usize,
     ) -> Result<Self, PqThresholdError<S::Error>> {
         check_range(start, count).map_err(PqThresholdError::Batch)?;
-        let (seed_fingerprint, keys) = provision_range(signer, account, profile, start, count)?;
+        let parameters = PqThresholdParameters::bonsai(signer.capabilities().network);
+        let (seed_fingerprint, keys) =
+            provision_range(signer, parameters.network, account, profile, start, count)?;
         Self::new(
             seed_fingerprint,
+            parameters,
             account,
             PQ_THRESHOLD_SCRIPT_TYPE,
             profile,
@@ -172,6 +219,11 @@ impl PqKeyBatch {
     /// The ZIP 32 seed fingerprint of the cosigner's seed.
     pub fn seed_fingerprint(&self) -> SeedFingerprint {
         self.seed_fingerprint
+    }
+
+    /// The network and output parameters to authenticate along with the keys.
+    pub fn parameters(&self) -> PqThresholdParameters {
+        self.parameters
     }
 
     /// The account the cosigner chose for the policy.
@@ -222,33 +274,37 @@ impl PqKeyBatch {
         self.key(PqKeyIndex::new(index)?)
     }
 
-    /// Appends `next`, a batch the same cosigner exported to continue this one: it must have
-    /// the same seed fingerprint, account, script type and profile, and start at the index
-    /// after this batch's last, so that the indices the cosigner's batches cover never have a
-    /// gap, as ZIP 48 requires. On failure the batch is unchanged.
+    fn same_cosigner(&self, other: &Self) -> bool {
+        self.seed_fingerprint == other.seed_fingerprint
+            && self.parameters == other.parameters
+            && self.account == other.account
+            && self.script_type == other.script_type
+            && self.profile == other.profile
+    }
+
+    /// Appends only new keys from an authenticated batch. Matching retries are
+    /// harmless. A changed cosigner, gap, earlier start or conflicting key
+    /// leaves the original batch unchanged.
     pub fn extend(&mut self, next: &PqKeyBatch) -> Result<(), PqKeyBatchError> {
-        if (
-            next.seed_fingerprint,
-            next.account,
-            next.script_type,
-            next.profile,
-        ) != (
-            self.seed_fingerprint,
-            self.account,
-            self.script_type,
-            self.profile,
-        ) {
+        if !self.same_cosigner(next) {
             return Err(PqKeyBatchError::NotAContinuation);
         }
-        let expected = self.indices().end;
-        if next.start.index() != expected {
+        let start = next.start.index();
+        let held = self.indices();
+        if start < held.start || start > held.end {
             return Err(PqKeyBatchError::NotContiguous {
-                expected,
-                start: next.start.index(),
+                expected: held.end,
+                start,
             });
         }
-        // Contiguity and `next`'s own range check keep the combined range below 2^31.
-        self.keys.extend_from_slice(&next.keys);
+        let existing = &self.keys[(start - held.start) as usize..];
+        if let Some(offset) = existing.iter().zip(&next.keys).position(|(a, b)| a != b) {
+            return Err(PqKeyBatchError::ConflictingKey {
+                index: start + offset as u32,
+            });
+        }
+        let overlap = existing.len().min(next.keys.len());
+        self.keys.extend_from_slice(&next.keys[overlap..]);
         Ok(())
     }
 }
@@ -272,6 +328,7 @@ fn check_range(start: PqKeyIndex, count: usize) -> Result<(), PqKeyBatchError> {
 /// returns the keys asked for under one seed.
 fn provision_range<S: PqThresholdSigner>(
     signer: &mut S,
+    network: NetworkType,
     account: AccountId,
     profile: PqProfile,
     start: PqKeyIndex,
@@ -291,7 +348,10 @@ fn provision_range<S: PqThresholdSigner>(
         let (fp, mut derived) = signer
             .provision_threshold_keys(account, profile, from, len)
             .map_err(PqThresholdError::Signer)?;
-        if derived.len() != len || *fingerprint.get_or_insert(fp) != fp {
+        if signer.capabilities().network != network
+            || derived.len() != len
+            || *fingerprint.get_or_insert(fp) != fp
+        {
             return Err(PqThresholdError::SignerResponse);
         }
         keys.append(&mut derived);
@@ -299,8 +359,8 @@ fn provision_range<S: PqThresholdSigner>(
     Ok((fingerprint.expect("count is at least 1"), keys))
 }
 
-/// The public part of a PQ wallet policy: a threshold `k` and one key batch per cosigner, in
-/// an order that identifies the cosigners.
+/// The public part of a PQ wallet policy holds a network, output parameters,
+/// a threshold `k` and one key batch per cosigner in agreed order.
 ///
 /// Anyone who holds the batches can check these and use them to compute the policy's
 /// threshold bodies and addresses, such as the party that builds a transaction and holds no
@@ -316,13 +376,18 @@ impl PqThresholdKeys {
     /// The keys of a policy of `threshold` and `batches`. It checks what needs no seed:
     ///
     /// - there are 2 to [`PQ_MAX_COSIGNERS`] batches and `1 <= threshold <= n`;
+    /// - all batches agree on the output parameters and match the wallet's network;
     /// - no public key occurs twice, in one batch or in two;
     /// - every batch starts at index 0.
     ///
     /// Nothing here can check that a batch's keys were honestly derived; only each cosigner's
     /// own signer can, which [`PqThresholdPolicy::accept`] does for the wallet's own batch.
-    pub fn new(threshold: u8, batches: Vec<PqKeyBatch>) -> Result<Self, PqPolicyError> {
-        check_policy(threshold, &batches)?;
+    pub fn new(
+        network: NetworkType,
+        threshold: u8,
+        batches: Vec<PqKeyBatch>,
+    ) -> Result<Self, PqPolicyError> {
+        check_policy(network, threshold, &batches)?;
         if let Some((cosigner, batch)) = batches
             .iter()
             .enumerate()
@@ -352,19 +417,7 @@ impl PqThresholdKeys {
             return Err(PqPolicyError::ChangedCosigners);
         }
         for (cosigner, (held, new)) in self.batches.iter().zip(&batches).enumerate() {
-            if (
-                new.seed_fingerprint,
-                new.account,
-                new.script_type,
-                new.profile,
-                new.start,
-            ) != (
-                held.seed_fingerprint,
-                held.account,
-                held.script_type,
-                held.profile,
-                held.start,
-            ) {
+            if !held.same_cosigner(new) || held.start != new.start {
                 return Err(PqPolicyError::ChangedCosigner { cosigner });
             }
             if let Some(index) = held
@@ -374,7 +427,12 @@ impl PqThresholdKeys {
                 return Err(PqPolicyError::ChangedKey { cosigner, index });
             }
         }
-        Self::new(threshold, batches)
+        Self::new(self.parameters().network, threshold, batches)
+    }
+
+    /// The network, format and scheme checked across every batch at acceptance.
+    pub fn parameters(&self) -> PqThresholdParameters {
+        self.batches[0].parameters
     }
 
     /// Whether any cosigner has supplied this key, including beyond the shared range.
@@ -439,7 +497,8 @@ impl PqThresholdPolicy {
         own: usize,
         signer: &mut S,
     ) -> Result<Self, PqThresholdError<S::Error>> {
-        let keys = PqThresholdKeys::new(threshold, batches).map_err(PqThresholdError::Policy)?;
+        let keys = PqThresholdKeys::new(signer.capabilities().network, threshold, batches)
+            .map_err(PqThresholdError::Policy)?;
         if own >= keys.batches.len() {
             return Err(PqThresholdError::Policy(PqPolicyError::OwnCosigner {
                 own,
@@ -457,9 +516,7 @@ impl PqThresholdPolicy {
     /// profile and start, and every key this policy holds. It must not repeat a key.
     ///
     /// Each batch of the update is the cosigner's whole batch from index 0, with its further
-    /// batches appended by [`PqKeyBatch::extend`]. A further batch must start right after the
-    /// indices the cosigner's earlier batches cover, so passing one on its own, or one that
-    /// leaves a gap, changes the batch's start and is rejected.
+    /// batches merged by [`PqKeyBatch::extend`]. An identical retry leaves the list unchanged.
     ///
     /// The signer checks only keys appended to this wallet's batch. Previously checked
     /// keys cannot change, even when another cosigner's batch now completes an address.
@@ -521,13 +578,22 @@ impl PqThresholdPolicy {
         first_new: u32,
     ) -> Result<(), PqThresholdError<S::Error>> {
         let own = &self.batches()[self.own];
+        if signer.capabilities().network != own.parameters.network {
+            return Err(PqThresholdError::Policy(PqPolicyError::WrongNetwork));
+        }
         let indices = first_new..own.indices().end;
         if indices.is_empty() {
             return Ok(());
         }
         let start = PqKeyIndex::new(indices.start).expect("an index in the cosigner's batch");
-        let (fingerprint, derived) =
-            provision_range(signer, own.account, own.profile, start, indices.len())?;
+        let (fingerprint, derived) = provision_range(
+            signer,
+            own.parameters.network,
+            own.account,
+            own.profile,
+            start,
+            indices.len(),
+        )?;
         if fingerprint != own.seed_fingerprint {
             return Err(PqThresholdError::Policy(PqPolicyError::OwnSeedMismatch));
         }
@@ -545,7 +611,11 @@ impl PqThresholdPolicy {
 
 /// The rules every policy meets, initial or updated: the cosigner count, the threshold, and
 /// no repeated key.
-fn check_policy(threshold: u8, batches: &[PqKeyBatch]) -> Result<(), PqPolicyError> {
+fn check_policy(
+    network: NetworkType,
+    threshold: u8,
+    batches: &[PqKeyBatch],
+) -> Result<(), PqPolicyError> {
     let cosigners = batches.len();
     if !(2..=PQ_MAX_COSIGNERS).contains(&cosigners) {
         return Err(PqPolicyError::CosignerCount(cosigners));
@@ -556,8 +626,15 @@ fn check_policy(threshold: u8, batches: &[PqKeyBatch]) -> Result<(), PqPolicyErr
             cosigners,
         });
     }
+    let parameters = batches[0].parameters;
+    if parameters.network != network {
+        return Err(PqPolicyError::WrongNetwork);
+    }
     let mut seen = HashSet::new();
     for (cosigner, batch) in batches.iter().enumerate() {
+        if batch.parameters != parameters {
+            return Err(PqPolicyError::InconsistentParameters);
+        }
         for (index, key) in batch.indices().zip(&batch.keys) {
             if !seen.insert(key) {
                 return Err(PqPolicyError::DuplicateKey { cosigner, index });
@@ -570,6 +647,18 @@ fn check_policy(threshold: u8, batches: &[PqKeyBatch]) -> Result<(), PqPolicyErr
 /// A key batch that is malformed, or that does not continue the batch it extends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PqKeyBatchError {
+    /// The signer does not implement the requested ZIP 273 combination.
+    UnsupportedParameters {
+        /// Output format byte.
+        format: u8,
+        /// Signature scheme byte.
+        scheme: u8,
+    },
+    /// A retry changes an existing public key.
+    ConflictingKey {
+        /// The first differing index.
+        index: u32,
+    },
     /// The batch holds no key.
     Empty,
     /// The script type is not [`PQ_THRESHOLD_SCRIPT_TYPE`].
@@ -581,9 +670,9 @@ pub enum PqKeyBatchError {
         /// The number of keys.
         count: usize,
     },
-    /// The continuation differs in seed fingerprint, account, script type or profile.
+    /// The continuation has different metadata.
     NotAContinuation,
-    /// The continuation does not start right after the batch it extends.
+    /// The continuation starts before the held range or leaves a gap.
     NotContiguous {
         /// The index after the extended batch's last.
         expected: u32,
@@ -595,6 +684,13 @@ pub enum PqKeyBatchError {
 impl core::fmt::Display for PqKeyBatchError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::UnsupportedParameters { format, scheme } => write!(
+                f,
+                "unsupported PQ output format {format} and scheme {scheme}"
+            ),
+            Self::ConflictingKey { index } => {
+                write!(f, "key batch changes the key at index {index}")
+            }
             Self::Empty => f.write_str("key batch holds no key"),
             Self::ScriptType(t) => write!(
                 f,
@@ -606,12 +702,12 @@ impl core::fmt::Display for PqKeyBatchError {
                     "key batch of {count} keys from index {start} reaches 2^31"
                 )
             }
-            Self::NotAContinuation => f.write_str(
-                "key batch differs in seed fingerprint, account, script type or profile",
-            ),
+            Self::NotAContinuation => {
+                f.write_str("key batch metadata differs from the accepted batch")
+            }
             Self::NotContiguous { expected, start } => write!(
                 f,
-                "key batch starts at index {start}, not at the next index {expected}"
+                "key batch at index {start} cannot extend a list ending before {expected}"
             ),
         }
     }
@@ -622,6 +718,10 @@ impl std::error::Error for PqKeyBatchError {}
 /// A policy, or an update of one, that ZIP 48 requires a wallet to reject.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PqPolicyError {
+    /// The batch or signer belongs to another network.
+    WrongNetwork,
+    /// Cosigners must agree on one network, output format and signature scheme.
+    InconsistentParameters,
     /// The policy has fewer than 2 or more than [`PQ_MAX_COSIGNERS`] cosigners.
     CosignerCount(usize),
     /// The threshold is 0 or above the number of cosigners.
@@ -681,6 +781,10 @@ pub enum PqPolicyError {
 impl core::fmt::Display for PqPolicyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::WrongNetwork => f.write_str("threshold policy network mismatch"),
+            Self::InconsistentParameters => {
+                f.write_str("threshold batches use different networks or output parameters")
+            }
             Self::CosignerCount(n) => write!(
                 f,
                 "policy has {n} cosigners, outside 2 to {PQ_MAX_COSIGNERS}"
@@ -738,7 +842,7 @@ pub enum PqThresholdError<E> {
     /// The signer failed.
     Signer(E),
     /// The signer returned a different number of keys than asked for, or reported another
-    /// seed partway through a range.
+    /// seed or network partway through a range.
     SignerResponse,
 }
 
@@ -749,7 +853,7 @@ impl<E: core::fmt::Display> core::fmt::Display for PqThresholdError<E> {
             Self::Policy(e) => write!(f, "{e}"),
             Self::Signer(e) => write!(f, "signer failed: {e}"),
             Self::SignerResponse => {
-                f.write_str("signer returned the wrong number of keys or changed seeds mid-range")
+                f.write_str("signer returned the wrong number of keys or changed seed or network")
             }
         }
     }
@@ -809,6 +913,7 @@ mod tests {
         keys[(at - batch.start().index()) as usize] = key;
         PqKeyBatch::new(
             batch.seed_fingerprint(),
+            batch.parameters(),
             batch.account(),
             batch.script_type(),
             batch.profile(),
@@ -904,7 +1009,7 @@ mod tests {
         );
     }
 
-    /// ZIP 48 Revision 1 forbids Mainnet threshold keys while its context string is provisional.
+    /// Threshold exports are currently disabled on Mainnet.
     #[test]
     fn export_refuses_mainnet() {
         let mut signer = FakePqSigner::new(NetworkType::Main);
@@ -952,13 +1057,17 @@ mod tests {
         );
     }
 
-    /// A signer that changes seeds partway through, or returns too few keys, fails the
-    /// export rather than producing a batch of mixed or misplaced keys.
+    /// The whole export must use one seed and network and return the requested keys.
     #[test]
     fn export_rejects_an_inconsistent_signer() {
+        enum Fault {
+            Seed,
+            Network,
+            ShortBatch,
+        }
         struct Faulty {
             inner: FakePqSigner,
-            switch_seed: bool,
+            fault: Fault,
         }
         impl PqSigner for Faulty {
             type Error = PqSignerError;
@@ -991,11 +1100,14 @@ mod tests {
                 let (fp, mut keys) = self
                     .inner
                     .provision_threshold_keys(account, profile, start, count)?;
-                if self.switch_seed && start.index() > 0 {
-                    return Ok((fingerprint(0xee), keys));
-                }
-                if !self.switch_seed {
-                    keys.pop();
+                if start.index() > 0 {
+                    match self.fault {
+                        Fault::Seed => return Ok((fingerprint(0xee), keys)),
+                        Fault::Network => self.inner = FakePqSigner::new(NetworkType::Regtest),
+                        Fault::ShortBatch => {
+                            keys.pop();
+                        }
+                    }
                 }
                 Ok((fp, keys))
             }
@@ -1006,13 +1118,13 @@ mod tests {
                 unreachable!()
             }
         }
-        for switch_seed in [true, false] {
+        for fault in [Fault::Seed, Fault::Network, Fault::ShortBatch] {
             let mut signer = Faulty {
                 inner: FakePqSigner::with_capabilities(PqSignerCapabilities {
                     max_keygen_batch: NonZeroUsize::new(2),
                     ..FakePqSigner::new(NetworkType::Test).capabilities()
                 }),
-                switch_seed,
+                fault,
             };
             assert_eq!(
                 PqKeyBatch::export(&mut signer, AccountId::ZERO, REGULAR, index(0), 4),
@@ -1027,6 +1139,7 @@ mod tests {
         let new = |script_type, start, keys| {
             PqKeyBatch::new(
                 fingerprint(1),
+                PqThresholdParameters::bonsai(NetworkType::Test),
                 AccountId::ZERO,
                 script_type,
                 REGULAR,
@@ -1052,17 +1165,103 @@ mod tests {
         assert!(new(PQ_THRESHOLD_SCRIPT_TYPE, PqKeyIndex::MAX, vec![key]).is_ok());
     }
 
-    /// A continuation batch extends the batch it follows; one that skips or repeats an
-    /// index, or comes from another seed, account or profile, does not.
     #[test]
-    fn extend_appends_only_a_continuation() {
+    fn threshold_parameters_require_format_zero_and_bonsai() {
+        let params = PqThresholdParameters::new(NetworkType::Regtest, 0, 1).unwrap();
+        assert_eq!(params.network(), NetworkType::Regtest);
+        assert_eq!(params.format(), 0);
+        assert_eq!(params.scheme(), PqScheme::Bonsai);
+        for (format, scheme) in [(1, 1), (0, 0), (0, 2)] {
+            assert_eq!(
+                PqThresholdParameters::new(NetworkType::Test, format, scheme),
+                Err(PqKeyBatchError::UnsupportedParameters { format, scheme })
+            );
+        }
+    }
+
+    #[test]
+    fn policy_checks_the_exact_network_even_without_new_own_keys() {
+        let (mut signers, mut batches) = cosigners(2);
+        let mut other =
+            FakePqSigner::new(NetworkType::Regtest).with_seed_fingerprint(fingerprint(1));
+        let mut policy = PqThresholdPolicy::accept(2, batches.clone(), 0, &mut signers[0]).unwrap();
+        let held = policy.clone();
+        assert_eq!(policy.keys().parameters().network(), NetworkType::Test);
+        assert_eq!(
+            PqThresholdKeys::new(NetworkType::Regtest, 2, batches.clone()),
+            Err(PqPolicyError::WrongNetwork)
+        );
+        assert_eq!(
+            PqThresholdPolicy::accept(2, batches.clone(), 0, &mut other).map_err(policy_error),
+            Err(PqPolicyError::WrongNetwork)
+        );
+        batches[1].extend(&export(&mut signers[1], 2, 1)).unwrap();
+        assert_eq!(
+            policy
+                .accept_update(2, batches.clone(), &mut other)
+                .map_err(policy_error),
+            Err(PqPolicyError::WrongNetwork)
+        );
+        assert_eq!(policy, held);
+
+        let foreign = export(&mut other, 0, 2);
+        assert_eq!(foreign.parameters().network(), NetworkType::Regtest);
+        assert_eq!(
+            batches[0].extend(&foreign),
+            Err(PqKeyBatchError::NotAContinuation)
+        );
+        batches[1] = foreign.clone();
+        assert_eq!(
+            PqThresholdKeys::new(NetworkType::Test, 2, batches.clone()),
+            Err(PqPolicyError::InconsistentParameters)
+        );
+        batches[0] = foreign;
+        assert_eq!(
+            PqThresholdKeys::new(NetworkType::Test, 2, batches.clone()),
+            Err(PqPolicyError::WrongNetwork)
+        );
+        assert_eq!(
+            policy
+                .accept_update(2, batches, &mut signers[0])
+                .map_err(policy_error),
+            Err(PqPolicyError::ChangedCosigner { cosigner: 0 })
+        );
+        assert_eq!(policy, held);
+    }
+
+    #[test]
+    fn retries_compare_every_held_key_before_appending() {
+        let mut signer = cosigner(1);
+        let mut held = export(&mut signer, 0, 10);
+        let original = held.clone();
+        for (start, count) in [(0, 10), (3, 2), (9, 1)] {
+            held.extend(&export(&mut signer, start, count)).unwrap();
+            assert_eq!(held, original);
+        }
+        let next = export(&mut signer, 5, 10);
+        let conflict = replace_key(&next, 7, [0; PQ_PUBLIC_KEY_BYTES]);
+        assert_eq!(
+            held.extend(&conflict),
+            Err(PqKeyBatchError::ConflictingKey { index: 7 })
+        );
+        assert_eq!(held, original);
+        held.extend(&next).unwrap();
+        assert_eq!(held, export(&mut signer, 0, 15));
+        let mut offset = export(&mut signer, 5, 5);
+        offset.extend(&export(&mut signer, 8, 4)).unwrap();
+        assert_eq!(offset, export(&mut signer, 5, 7));
+        assert!(offset.extend(&original).is_err());
+    }
+
+    #[test]
+    fn extend_rejects_gaps_and_changed_metadata() {
         let mut signer = cosigner(1);
         let first = export(&mut signer, 0, 4);
         let mut extended = first.clone();
         extended.extend(&export(&mut signer, 4, 3)).unwrap();
         assert_eq!(extended, export(&mut signer, 0, 7));
 
-        for (start, expected) in [(3, 4), (5, 4)] {
+        for (start, expected) in [(5, 4), (6, 4)] {
             let mut batch = first.clone();
             assert_eq!(
                 batch.extend(&export(&mut signer, start, 2)),
@@ -1476,8 +1675,7 @@ mod tests {
         );
     }
 
-    /// A cosigner's further batch must start right after the indices its earlier batches
-    /// cover. An update that carries a further batch on its own, with or without a gap, moves
+    /// An update that carries a further batch on its own, with or without a gap, moves
     /// the batch's start and is rejected; and own keys packed together across a gap land at
     /// the wrong indices, which the own-key check catches.
     #[test]
@@ -1509,6 +1707,7 @@ mod tests {
         let mut gapped = extended.clone();
         gapped[0] = PqKeyBatch::new(
             batches[0].seed_fingerprint(),
+            batches[0].parameters(),
             AccountId::ZERO,
             PQ_THRESHOLD_SCRIPT_TYPE,
             REGULAR,
@@ -1564,7 +1763,7 @@ mod tests {
     #[test]
     fn threshold_keys_apply_the_seedless_policy_rules() {
         let (mut signers, batches) = cosigners(3);
-        let keys = PqThresholdKeys::new(2, batches.clone()).unwrap();
+        let keys = PqThresholdKeys::new(NetworkType::Test, 2, batches.clone()).unwrap();
         assert_eq!(keys.threshold(), 2);
         assert_eq!(keys.batches(), &batches[..]);
         assert_eq!(keys.defined_indices(), 0..3);
@@ -1580,12 +1779,12 @@ mod tests {
         assert_eq!(policy.keys(), &keys);
 
         assert_eq!(
-            PqThresholdKeys::new(1, batches[..1].to_vec()),
+            PqThresholdKeys::new(NetworkType::Test, 1, batches[..1].to_vec()),
             Err(PqPolicyError::CosignerCount(1))
         );
         for threshold in [0, 4] {
             assert_eq!(
-                PqThresholdKeys::new(threshold, batches.clone()),
+                PqThresholdKeys::new(NetworkType::Test, threshold, batches.clone()),
                 Err(PqPolicyError::Threshold {
                     threshold,
                     cosigners: 3
@@ -1595,7 +1794,7 @@ mod tests {
         let mut repeated = batches.clone();
         repeated[2] = replace_key(&batches[2], 1, *batches[0].key(index(2)).unwrap());
         assert_eq!(
-            PqThresholdKeys::new(2, repeated),
+            PqThresholdKeys::new(NetworkType::Test, 2, repeated),
             Err(PqPolicyError::DuplicateKey {
                 cosigner: 2,
                 index: 1
@@ -1604,7 +1803,7 @@ mod tests {
         let mut late = batches.clone();
         late[1] = export(&mut signers[1], 3, 3);
         assert_eq!(
-            PqThresholdKeys::new(2, late),
+            PqThresholdKeys::new(NetworkType::Test, 2, late),
             Err(PqPolicyError::InitialStart {
                 cosigner: 1,
                 start: 3
