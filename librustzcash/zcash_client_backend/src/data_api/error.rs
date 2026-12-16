@@ -207,6 +207,9 @@ impl<AccountId: Hash + Eq + Debug, E: error::Error + 'static> error::Error
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AcceptanceError {
+    /// The server response cannot establish the branch committed to by the PCZT.
+    #[cfg(feature = "pczt")]
+    PaymentBranch(crate::proto::BranchError),
     /// The transaction commits to a consensus branch other than the one active at the
     /// candidate height, so its signatures cannot be mined.
     ObsoleteConsensusBranch {
@@ -239,6 +242,8 @@ pub enum AcceptanceError {
 impl fmt::Display for AcceptanceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "pczt")]
+            AcceptanceError::PaymentBranch(e) => write!(f, "{e}"),
             AcceptanceError::ObsoleteConsensusBranch { declared, current } => write!(
                 f,
                 "The transaction commits to consensus branch {declared:#010x}, but {current:?} \

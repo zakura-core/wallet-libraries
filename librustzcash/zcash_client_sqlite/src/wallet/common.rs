@@ -1601,6 +1601,110 @@ mod nu7_expiry_tests {
 
     #[test]
     #[cfg(feature = "pczt-tests")]
+    fn compatible_pczt_requires_the_exact_branch_before_storage() {
+        use crate::testing::db::TestDbFactory;
+        use zcash_client_backend::data_api::{
+            WalletWrite,
+            error::{AcceptanceError, Error},
+            testing::TestBuilder,
+            wallet::extract_and_store_transaction_from_pczt,
+        };
+        use zcash_primitives::transaction::{TransactionBranch, TxVersion, builder::PcztParts};
+        use zcash_protocol::consensus::BranchId;
+
+        let tip = BlockHeight::from_u32(100_020);
+        let mut st = TestBuilder::new()
+            .with_network(zcash_protocol::local_consensus::LocalNetwork {
+                nu7: Some(tip - 10),
+                nu8: Some(tip),
+                ..TestBuilder::DEFAULT_NETWORK
+            })
+            .with_data_store_factory(TestDbFactory::default())
+            .with_account_from_sapling_activation(zcash_primitives::block::BlockHash([0; 32]))
+            .build();
+        let params = st.network().clone();
+        st.wallet_mut().update_chain_tip(tip).unwrap();
+        let selected = TransactionBranch::compatible_nu8(0x01020304).unwrap();
+        let saved = pczt::roles::creator::Creator::build_from_parts_on_branch(
+            PcztParts {
+                params: params.clone(),
+                version: TxVersion::V6,
+                consensus_branch_id: BranchId::Nu8,
+                lock_time: 0,
+                expiry_height: tip + 120,
+                fee: Zatoshis::ZERO,
+                zip233_amount: Zatoshis::ZERO,
+                transparent: None,
+                sapling: None,
+                orchard: None,
+                ironwood: None,
+                pq_transparent: None,
+            },
+            selected,
+        )
+        .unwrap();
+        let result = extract_and_store_transaction_from_pczt::<_, crate::ReceivedNoteId>(
+            st.wallet_mut(),
+            &params,
+            saved.clone(),
+            None,
+            None,
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Acceptance(
+                AcceptanceError::ObsoleteConsensusBranch {
+                    declared: 0x01020304,
+                    current: BranchId::Nu8
+                }
+            ))
+        ));
+
+        use zcash_client_backend::{
+            data_api::{
+                error::PcztError, wallet::extract_and_store_transaction_from_pczt_on_branch,
+            },
+            proto::{BranchError, service::LightdInfo},
+        };
+        let mut store = |height, id: &str| {
+            let info = LightdInfo {
+                chain_name: "regtest".into(),
+                block_height: height,
+                consensus_branch_id: id.into(),
+                ..Default::default()
+            };
+            extract_and_store_transaction_from_pczt_on_branch::<_, crate::ReceivedNoteId>(
+                st.wallet_mut(),
+                &params,
+                &info,
+                saved.clone(),
+                None,
+                None,
+            )
+        };
+        let height = u64::from(u32::from(tip));
+        assert!(matches!(
+            store(height, "01020305"),
+            Err(Error::Acceptance(AcceptanceError::PaymentBranch(
+                BranchError::BranchChanged
+            )))
+        ));
+        assert!(matches!(
+            store(height - 1, "01020304"),
+            Err(Error::Acceptance(AcceptanceError::PaymentBranch(
+                BranchError::StaleTip
+            )))
+        ));
+        // Only the matching branch reaches finalization. This empty request
+        // deliberately lacks the proposal metadata needed to store a payment.
+        assert!(matches!(
+            store(height, "01020304"),
+            Err(Error::Pczt(PcztError::Invalid(_)))
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "pczt-tests")]
     fn nu7_public_finalization_rejects_obsolete_branch_before_crypto_or_storage() {
         use crate::testing::db::TestDbFactory;
         use zcash_client_backend::data_api::{WalletWrite, testing::TestBuilder};
