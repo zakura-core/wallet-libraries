@@ -1,71 +1,112 @@
 //! **Prototype.** Hybrid ML-KEM-768 and ECDH note encryption for Ironwood, carried in
-//! the per-action delivery data of the v7 Ironwood delivery bundle `(4, 2)`.
+//! the delivery entries of the v7 Ironwood delivery bundle `(4, 2)`.
 //!
 //! This crate is a regtest-only proof of concept for the prototype NU9 network upgrade.
 //! Its conventions are a wallet-level agreement, not a protocol standard, and may change
 //! without notice. Consensus treats every delivery entry as opaque bytes; nothing here
 //! is checked by a node.
 //!
-//! # What it does
+//! # Keys
 //!
-//! A *hybrid receiver* ([`HybridReceiver`]) is an Ironwood payment address together
-//! with one ML-KEM-768 encapsulation key (1,184 bytes). A wallet account has a single
-//! KEM key pair, derived from its seed ([`KemKeyPair::from_seed`]); every hybrid receiver
-//! of the account shares it, and the KEM key is not diversified.
+//! An account keeps its hybrid receivers apart from its ordinary ones. All hashes are
+//! BLAKE2b with the 16-byte personalization shown; `LE32` is a 32-bit little-endian
+//! integer.
 //!
-//! Every action of a bundle built with [`HybridDelivery`] carries exactly
-//! [`ENTRY_LEN`] (1,088) bytes of delivery data: an ML-KEM-768 ciphertext, with no type
-//! code or other cleartext marker.
+//! - **Hybrid spending key** ([`HybridSpendingKey::from_seed`]):
+//!   `sk_hybrid = BLAKE2b-256("ZakuraIwHybridSk", seed ‖ LE32(coin_type) ‖
+//!   LE32(account))`, used as the 32 bytes of an Ironwood (Orchard) spending key, from
+//!   the same seed, coin type and account as the ordinary ZIP 32 key
+//!   `m_Orchard / 32' / coin_type' / account'`. It is on no ZIP 32 path, so no wallet
+//!   derives ordinary addresses from it; and every address of its full viewing key is a
+//!   hybrid receiver. The seed must be 32 to 252 bytes long and the coin type below
+//!   2^31, as for ZIP 32; derivation fails, with negligible probability, if the bytes
+//!   are not a valid spending key.
+//! - **Hybrid full viewing key** ([`HybridFullViewingKey`]): the ordinary Orchard full
+//!   viewing key of `sk_hybrid`, `(ak, nk, rivk)`, with its two scopes.
+//! - **KEM key pair** ([`KemKeyPair::from_full_viewing_key`]):
+//!   `d ‖ z = BLAKE2b-512("ZakuraIwHybKemSd", ak ‖ nk ‖ rivk)` over the 96-byte raw
+//!   encoding of the hybrid full viewing key, used as the 64 bytes of ML-KEM-768 key
+//!   generation randomness (FIPS 203 `KeyGen_internal(d, z)`). One pair per account,
+//!   used for both the external and the internal scope.
+//!
+//! Because every address of the hybrid key is a hybrid receiver, a note that ordinary
+//! trial decryption opens under the hybrid incoming viewing key is, by construction, an
+//! ECDH-only payment to a hybrid receiver. The wallet recognises it without a stored
+//! list of issued receivers, including after a restore from the seed alone.
+//!
+//! # Receivers
+//!
+//! A [`HybridReceiver`] is encoded as the 43-byte raw Ironwood address followed by the
+//! 1,184-byte ML-KEM-768 encapsulation key ([`HybridReceiver::ENCODED_LEN`], 1,227
+//! bytes). The wallet gives payers external-scope receivers
+//! ([`HybridFullViewingKey::receiver`]) and pays its own change to the internal-scope
+//! receiver at index 0 ([`HybridFullViewingKey::change_receiver`]).
+//!
+//! # Sending
+//!
+//! Every action of a bundle built with [`HybridDelivery`] carries one [`ENTRY_LEN`]
+//! (1,088) byte delivery entry: an ML-KEM-768 ciphertext, with no type code or other
+//! cleartext marker.
 //!
 //! - Paying a hybrid receiver encapsulates to its key, giving a ciphertext `ct` and a
-//!   shared secret `ss`, and encrypts the note under a key that binds both the standard
-//!   ECDH note key and `ss` (see [Key derivation](#key-derivation)). The entry is `ct`.
+//!   32-byte shared secret `ss`. The entry is `ct`; the builder encrypts the note under
+//!   keys that bind `ss`, `ct` and the fixed context [`HYBRID_CONTEXT`] (see
+//!   [Note encryption](#note-encryption)).
 //! - Paying a legacy (ECDH-only) receiver, and every action that is not a payment
-//!   (padding), uses a genuine ML-KEM-768 ciphertext encapsulated to a freshly generated
-//!   throwaway key whose secret is discarded. The note encryption is the standard one.
-//!   Random filler is never used, because random bytes can be told apart from a real
-//!   ciphertext.
+//!   (padding, and the zero-valued outputs the builder pairs with spends, including
+//!   those whose note ciphertext it randomizes), uses a genuine ML-KEM-768 ciphertext
+//!   encapsulated to a freshly generated throwaway key whose secrets are discarded. The
+//!   note is an ordinary Ironwood note. Random filler is never used, because random
+//!   bytes can be told apart from a real ciphertext.
 //!
-//! The sending API takes a [`Receiver`], which is either hybrid or legacy, and it does
-//! not offer a way to pay a [`HybridReceiver`] with an ECDH-only note. That is a
-//! convenience, not a protection: [`HybridReceiver::to_bytes`] starts with the raw
-//! address, and any sender can pay that address with an ordinary note by using a
-//! transaction builder directly. The protection is on the receiving side, which refuses
-//! such a note.
+//! The sending API takes a [`Receiver`], hybrid or legacy. A hybrid receiver is always
+//! paid with a hybrid note: [`HybridReceiver`] has no accessor for its bare address, a
+//! [`Receiver`] parsed from a hybrid encoding is hybrid or an error, never a legacy
+//! receiver at the same address, and [`HybridDelivery`] refuses to build a bundle that
+//! pays one address both ways. That protects against mistakes, not against a sender who
+//! means to pay the raw address with an ordinary transaction builder; the recipient
+//! refuses such a note.
 //!
-//! The receiving side ([`HybridAccount::scan_action`]) tries both decryptions for every
-//! action and reports a hybrid note, a legacy note at an address that is not one of the
-//! account's hybrid receivers, a *refused* ECDH-only note sent to a hybrid receiver's
-//! address (which a wallet should surface and must not count as spendable balance of the
-//! hybrid account), or nothing. The refusal happens only in this crate's
-//! [`HybridAccount::scan_action`] and [`HybridAccount::scan_bundle`]: a wallet's ordinary
-//! scanner decrypts such a note with its incoming viewing key and treats it as
-//! spendable until this crate is wired into it. The sender recovers its own outputs of
-//! both kinds with its outgoing viewing key ([`recover_output`]) without holding any KEM
-//! secret.
+//! # Receiving
 //!
-//! # Key derivation
+//! [`HybridFullViewingKey::scan_action`] decapsulates the action's entry once and, for
+//! the external then the internal scope, tries hybrid decryption and ordinary trial
+//! decryption. It reports a hybrid note ([`Incoming::Hybrid`], credited), an ECDH-only
+//! note ([`Incoming::Refused`], not credited, with the note so that a wallet can show it
+//! and later sweep it with the hybrid spending key), or nothing. A coinbase transaction
+//! cannot carry the delivery variant, so an ECDH-only note from a coinbase transaction
+//! is exempt and credited ([`Incoming::CoinbaseEcdhOnly`]); the caller says whether the
+//! transaction is a coinbase.
 //!
-//! All hashes are BLAKE2b with the given 16-byte personalization. `LE32` is a 32-bit
-//! little-endian integer.
+//! The hybrid full viewing key alone is enough to scan, so a viewing-only wallet finds
+//! and reads hybrid notes. A sender recovers what it sent with only its outgoing viewing
+//! key, the entry and the fixed context ([`recover_output`]); no KEM secret and nothing
+//! about the recipient is needed.
 //!
-//! - KEM key pair: `r = BLAKE2b-512("ZakuraIwKemSeed_", seed ‖ LE32(coin_type) ‖
-//!   LE32(account))`, then `(dk, ek) = ML-KEM-768.KeyGen` with the 64 bytes `r` as its
-//!   key generation randomness (FIPS 203 `d ‖ z`, in that order).
-//! - Encapsulation key hash: `H(ek) = BLAKE2b-256("ZakuraIwKemEkH__", ek)`.
-//! - Note key: `K = BLAKE2b-256("ZakuraIwHybNtKey", native_key ‖ ss ‖ "ML-KEM-768" ‖
-//!   H(ek) ‖ ephemeralKey ‖ cmx ‖ ct)`, where `native_key` is the standard note key
-//!   `KDF(KA.Agree(esk, pk_d), ephemeralKey)` and every field has a fixed width (32, 32,
-//!   10, 32, 32, 32 and 1,088 bytes). `K` replaces the native key for `encCiphertext`.
-//! - Outgoing key: `ock' = BLAKE2b-256("ZakuraIwHybOutK_", ock ‖ "ML-KEM-768" ‖ ct)`,
-//!   where `ock` is the standard outgoing cipher key. For a hybrid output with an
-//!   outgoing viewing key, `outCiphertext` encrypts `pk_d ‖ K` (64 bytes, in place of
-//!   `pk_d ‖ esk`) under `ock'`, so the holder of the outgoing viewing key recovers `K`
-//!   and then the note.
+//! # Note encryption
 //!
-//! Each action has its own `native_key`, `ephemeralKey` and `cmx`, so no two note keys
-//! or outgoing keys in a bundle repeat, and the two derivations are domain separated.
-//! This matters because note encryption uses a fixed nonce.
+//! Common's builder derives the keys itself from what the scheme contributes
+//! (`orchard::note_encryption`, "Hybrid encryption"). With the shared secret `ss` as the
+//! contribution, `ct` as the entry, [`HYBRID_CONTEXT`] as the context, the native note
+//! key `native_key = KDF(KA.Agree(esk, pk_d), epk)` and the native outgoing cipher key
+//! `ock`:
+//!
+//! ```text
+//! entry_hash   = BLAKE2b-256("ZTxIdIrnDlvEHash", ct)
+//! context_hash = BLAKE2b-256("ZcashIwDlvHybCtx", "ironwood-hybrid-mlkem768-v1")
+//! K    = BLAKE2b-256("ZcashIwDlvHybKDF", native_key ‖ ephemeralKey ‖ ss ‖ cmx
+//!                                        ‖ entry_hash ‖ context_hash)
+//! ock' = BLAKE2b-256("ZcashIwDlvHybOck", ock ‖ entry_hash ‖ context_hash)
+//! ```
+//!
+//! `encCiphertext` is the note plaintext under `K`, and `outCiphertext` is `pk_d ‖ K`
+//! under `ock'`. The encapsulation key is not hashed separately: ML-KEM derives `ss`
+//! from a hash of it, so `ss` already depends on it.
+//!
+//! The context is one public label for the scheme and its version, the same for every
+//! output and every recipient. It cannot depend on the recipient's KEM key, because a
+//! sender recovering its own outputs with only its outgoing viewing key must supply it
+//! before it knows anything about the recipient.
 //!
 //! # Threat model and limits
 //!
@@ -74,17 +115,17 @@
 //! agreement. It changes nothing else: nullifiers, value commitments, spend
 //! authorization and the proof system are as classical as before.
 //!
-//! **One KEM key per account.** Every hybrid receiver of an account publishes the same
-//! 1,184-byte ML-KEM encapsulation key. Anyone who sees two hybrid receivers of one
-//! account can tell that they belong to the same wallet, unlike ordinary diversified
-//! addresses, which cannot be linked. This prototype keeps one key per account. The
-//! alternatives are one KEM key pair per address index, at the cost of one
-//! decapsulation per hybrid receiver for every scanned action, or a diversifiable KEM.
+//! **One KEM key per account.** Every hybrid receiver of an account, of either scope,
+//! publishes the same 1,184-byte encapsulation key, so anyone who sees two of them can
+//! tell that they belong to the same account, unlike ordinary diversified addresses.
+//! The alternatives are one KEM key pair per address index, at the cost of one
+//! decapsulation per receiver for every scanned action, or a diversifiable KEM.
 //!
-//! **The KEM secret comes from the seed.** [`KemKeyPair::from_seed`] derives it from the
-//! wallet seed, not from the viewing-key hierarchy. A wallet holding only viewing keys
-//! cannot find hybrid notes unless it is separately given the KEM decapsulation key, and
-//! this crate offers no way to export or import that key on its own.
+//! **Who can derive the KEM key.** The holder of the hybrid full viewing key (or the
+//! seed) can. The holder of an incoming viewing key cannot: it is a one-way commitment
+//! to `ak` and `nk` under `rivk`, and gives neither `nk` nor `rivk`. This matters
+//! because an attacker who breaks discrete logarithms can compute the incoming viewing
+//! key from an address (`pk_d = [ivk] g_d`).
 //!
 //! **What each party can do.**
 //!
@@ -92,57 +133,62 @@
 //!   whatever the action is, and so cannot tell hybrid payments from legacy payments or
 //!   padding by their entries. This relies on ML-KEM-768 ciphertexts not revealing which
 //!   key they were made for, which this prototype assumes without further analysis.
-//!   Everything else the observer sees is what a standard Ironwood bundle shows.
 //! - *An attacker who later breaks the elliptic-curve key agreement* can compute the
-//!   standard ECDH note key of an action, but for a hybrid note that is not enough: the
-//!   note key also depends on the ML-KEM shared secret, which needs the recipient's KEM
-//!   decapsulation key. Legacy outputs, and the standard fields of every action, stay
-//!   exposed to such an attacker exactly as they are today.
-//! - *The holder of the outgoing viewing key* decrypts the hybrid notes it sent, as in
-//!   the standard protocol. That path does not use the KEM: it rests on the outgoing
-//!   viewing key, a symmetric secret, which the elliptic-curve attacker above does not
-//!   learn.
-//! - *The sender* knows the note it made, whatever the encryption.
+//!   native note key of an action, but for a hybrid note that is not enough: `K` also
+//!   depends on `ss`, which needs the recipient's KEM decapsulation key. Legacy outputs,
+//!   and the standard fields of every action, stay exposed to such an attacker.
+//! - *The holder of the outgoing viewing key* decrypts the hybrid notes it sent. That
+//!   path rests on the outgoing viewing key, a symmetric secret, not on the KEM.
 //!
-//! **Not claimed.**
+//! **Not covered.**
 //!
-//! - Timing uniformity. Receiving always performs both trial decryptions and always
-//!   decapsulates a 1,088-byte entry (ML-KEM uses implicit rejection, so decapsulation
-//!   always yields a secret), and the reported outcome depends only on which decryption
-//!   succeeded; but no constant-time analysis was done.
-//! - Compact (light-client) scanning. Compact trial decryption cannot find a hybrid
-//!   note: it uses the native note key, and compact blocks carry no delivery data. A
-//!   wallet that wants hybrid notes must scan full transactions.
-//! - Internal-scope scanning. Only external-scope addresses are scanned, so change must
-//!   be paid to an external hybrid receiver of the account to be found here.
+//! - The refusal happens only in this crate's scanner. A wallet's ordinary scanner,
+//!   given the hybrid incoming viewing key, would decrypt an ECDH-only note to a hybrid
+//!   receiver and treat it as spendable.
+//! - A hybrid note to an address that is not from the hybrid key (for example, a sender
+//!   who pairs an ordinary address of the account with its encapsulation key) is not
+//!   found by this scanner.
+//! - Compact (light-client) scanning: compact trial decryption uses the native note key
+//!   and compact blocks carry no delivery data, so hybrid notes are found only from full
+//!   transactions.
+//! - Partially created transactions (PCZTs), and so hardware wallets, cannot carry
+//!   delivery data; unified-address typecodes for hybrid receivers; wallet database
+//!   integration; timing uniformity (no constant-time analysis was done).
 //!
 //! **Clearing secrets from memory.** Best effort, where the types allow it. Cleared:
-//! the KEM decapsulation key (when the [`KemKeyPair`] is dropped), KEM shared secrets,
-//! this crate's buffers of key generation and encapsulation randomness, note keys (the
-//! upstream note key type clears itself), the outgoing key and plaintext handed to the
-//! builder (the upstream replacement type clears itself), and the outgoing keys and
-//! recovered plaintext inside [`recover_output`]. Not cleared: the copies of the
+//! the KEM decapsulation key (when the [`KemKeyPair`] is dropped), KEM shared secrets
+//! and contributions, the derived spending key and KEM seed buffers, and the copy of the
+//! full viewing key encoding hashed for the KEM seed. Not cleared: the copies of the
 //! randomness that the ML-KEM library takes by value and its internal state, BLAKE2b
-//! hash states and outputs (which hold seed-derived values), and any copies the compiler
-//! makes when values move.
+//! hash states, the Ironwood spending and viewing key types, and any copies the
+//! compiler makes when values move.
 #![deny(missing_docs)]
 
-mod derive;
 mod kem;
+mod keys;
 mod receive;
 mod send;
 
+use orchard::note_encryption::HybridContext;
+
 pub use kem::{
-    CIPHERTEXT_LEN, ENCAPSULATION_KEY_LEN, EncapsulationKey, InvalidEncapsulationKey, KemKeyPair,
-    SeedError,
+    CIPHERTEXT_LEN, ENCAPSULATION_KEY_LEN, EncapsulationKey, FULL_VIEWING_KEY_LEN,
+    InvalidEncapsulationKey, KEM_SEED_PERSONALIZATION, KemKeyPair,
 };
-pub use receive::{
-    HybridAccount, Incoming, Outgoing, ReceivedNote, recover_bundle, recover_output,
+pub use keys::{
+    HYBRID_SPENDING_KEY_PERSONALIZATION, HybridFullViewingKey, HybridSpendingKey, KeyError,
 };
+pub use receive::{Incoming, Outgoing, ReceivedNote, SentNote, recover_bundle, recover_output};
 pub use send::{HybridDelivery, HybridReceiver, InvalidReceiver, LegacyReceiver, Receiver};
 
 /// The length of every delivery entry this scheme writes: one ML-KEM-768 ciphertext.
 pub const ENTRY_LEN: usize = CIPHERTEXT_LEN;
 
-/// The scheme label bound into the key derivations.
-pub const SCHEME_LABEL: &[u8; 10] = b"ML-KEM-768";
+/// The public context bound into every hybrid output's keys: the scheme's name and
+/// version, the same for every output and every recipient.
+pub const HYBRID_CONTEXT: &[u8] = b"ironwood-hybrid-mlkem768-v1";
+
+/// [`HYBRID_CONTEXT`] as the library takes it.
+pub(crate) fn hybrid_context() -> HybridContext {
+    HybridContext::new(HYBRID_CONTEXT.to_vec()).expect("the context is shorter than the bound")
+}

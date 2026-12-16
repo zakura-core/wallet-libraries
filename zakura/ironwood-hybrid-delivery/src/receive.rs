@@ -1,45 +1,90 @@
-//! Finding hybrid and legacy notes as a recipient, and recovering sent outputs with an
+//! Finding notes under the hybrid full viewing key, and recovering sent outputs with an
 //! outgoing viewing key.
-
-use core::fmt;
 
 use orchard::{
     Action, Address, Bundle, Note,
     bundle::Authorization,
-    keys::{
-        DiversifiedTransmissionKey, DiversifierIndex, FullViewingKey, IncomingViewingKey,
-        OutgoingViewingKey, PreparedIncomingViewingKey, Scope,
-    },
+    keys::{OutgoingViewingKey, PreparedIncomingViewingKey, Scope},
     note_encryption::{
-        IronwoodDomain, native_note_key, native_ock, try_note_decryption_with_key,
-        try_output_recovery_with_key,
+        HybridContribution, IronwoodDomain, try_hybrid_note_decryption, try_hybrid_output_recovery,
     },
 };
-use zcash_note_encryption::{
-    EphemeralKeyBytes, decrypt_outgoing_plaintext_with_key, try_note_decryption,
-    try_output_recovery_with_ovk,
-};
-use zeroize::Zeroize;
+use zcash_note_encryption::{try_note_decryption, try_output_recovery_with_ovk};
 
-use crate::{
-    ENTRY_LEN,
-    derive::{NoteKeyInputs, note_key, outgoing_key, split_outgoing_plaintext},
-    kem::KemKeyPair,
-    send::HybridReceiver,
-};
+use crate::{ENTRY_LEN, hybrid_context, keys::HybridFullViewingKey};
 
 /// A decrypted note.
 #[derive(Clone, Debug)]
 pub struct ReceivedNote {
-    /// The note.
+    /// The note. With the hybrid spending key and the note's position in the commitment
+    /// tree, it is all that is needed to spend it.
     pub note: Note,
     /// The address it was sent to.
+    pub address: Address,
+    /// The scope of that address: external for payments, internal for change.
+    pub scope: Scope,
+    /// Its memo field.
+    pub memo: [u8; 512],
+}
+
+impl ReceivedNote {
+    fn new((note, address, memo): (Note, Address, [u8; 512]), scope: Scope) -> Self {
+        Self {
+            note,
+            address,
+            scope,
+            memo,
+        }
+    }
+}
+
+/// What the holder of a hybrid full viewing key finds in one action.
+#[derive(Clone, Debug)]
+pub enum Incoming {
+    /// A hybrid note to one of the hybrid key's addresses, of either scope. Credited to
+    /// the spendable balance.
+    Hybrid(ReceivedNote),
+    /// An ECDH-only note from a coinbase transaction to one of the hybrid key's
+    /// addresses. Credited: a coinbase transaction cannot carry the delivery variant, so
+    /// it cannot pay a hybrid note.
+    CoinbaseEcdhOnly(ReceivedNote),
+    /// An ECDH-only note from any other transaction to one of the hybrid key's
+    /// addresses. Refused: it lacks the post-quantum protection the receiver asked for,
+    /// and a sender following this scheme never makes one. A wallet must not count it
+    /// as spendable balance; it should show it, and may later sweep it (spend it with
+    /// the hybrid spending key, for example to a hybrid receiver of its own).
+    Refused(ReceivedNote),
+    /// Nothing for this key.
+    Nothing,
+}
+
+impl Incoming {
+    /// The note found, if any.
+    pub fn note(&self) -> Option<&ReceivedNote> {
+        match self {
+            Incoming::Hybrid(n) | Incoming::CoinbaseEcdhOnly(n) | Incoming::Refused(n) => Some(n),
+            Incoming::Nothing => None,
+        }
+    }
+
+    /// Whether the note counts toward the spendable balance.
+    pub fn is_credited(&self) -> bool {
+        matches!(self, Incoming::Hybrid(_) | Incoming::CoinbaseEcdhOnly(_))
+    }
+}
+
+/// A note recovered by its sender.
+#[derive(Clone, Debug)]
+pub struct SentNote {
+    /// The note.
+    pub note: Note,
+    /// The recipient's address.
     pub address: Address,
     /// Its memo field.
     pub memo: [u8; 512],
 }
 
-impl From<(Note, Address, [u8; 512])> for ReceivedNote {
+impl From<(Note, Address, [u8; 512])> for SentNote {
     fn from((note, address, memo): (Note, Address, [u8; 512])) -> Self {
         Self {
             note,
@@ -49,209 +94,142 @@ impl From<(Note, Address, [u8; 512])> for ReceivedNote {
     }
 }
 
-/// What a recipient finds in one action.
-#[derive(Clone, Debug)]
-pub enum Incoming {
-    /// A hybrid note for this account. Accepted.
-    ///
-    /// This is reported whatever address the note was sent to, including an external
-    /// address the account did not declare as a hybrid receiver: a sender who learned
-    /// the account's encapsulation key can use it with any of the account's addresses,
-    /// and the note is still protected by the KEM. [`ReceivedNote::address`] tells which
-    /// address it was.
-    Hybrid(ReceivedNote),
-    /// An ECDH-only note to one of this account's addresses that is not a hybrid
-    /// receiver. Accepted as a legacy note.
-    Legacy(ReceivedNote),
-    /// An ECDH-only note sent to one of this account's hybrid receivers. Refused: a
-    /// sender following this scheme never makes one, and it lacks the post-quantum
-    /// protection the receiver asked for. A wallet should surface it and must not count
-    /// it as spendable balance of the hybrid account.
-    ///
-    /// Only this crate's scan reports the refusal. A wallet's ordinary scanner decrypts
-    /// the same note with the incoming viewing key and treats it as spendable.
-    RefusedEcdhOnly(ReceivedNote),
-    /// Nothing for this account.
-    Nothing,
-}
-
 /// What a sender recovers from one action with its outgoing viewing key.
 #[derive(Clone, Debug)]
 pub enum Outgoing {
     /// A hybrid output.
-    Hybrid(ReceivedNote),
+    Hybrid(SentNote),
     /// An ECDH-only output.
-    Legacy(ReceivedNote),
+    Legacy(SentNote),
     /// Nothing this outgoing viewing key can open.
     Nothing,
 }
 
-/// A wallet account's viewing keys, its KEM key pair, and the diversifier indices of its
-/// external addresses that it publishes as hybrid receivers.
-pub struct HybridAccount {
-    fvk: FullViewingKey,
-    ivk: IncomingViewingKey,
-    prepared_ivk: PreparedIncomingViewingKey,
-    kem: KemKeyPair,
-    hybrid_indices: Vec<DiversifierIndex>,
-}
+/// The scopes the scanner tries, in order.
+const SCOPES: [Scope; 2] = [Scope::External, Scope::Internal];
 
-impl fmt::Debug for HybridAccount {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HybridAccount")
-            .field("kem", &self.kem)
-            .field("hybrid_indices", &self.hybrid_indices.len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl HybridAccount {
-    /// An account whose external addresses at `hybrid_indices` are hybrid receivers.
-    /// Its other external addresses receive legacy notes.
-    pub fn new(
-        fvk: FullViewingKey,
-        kem: KemKeyPair,
-        hybrid_indices: impl IntoIterator<Item = DiversifierIndex>,
-    ) -> Self {
-        let ivk = fvk.to_ivk(Scope::External);
-        Self {
-            prepared_ivk: PreparedIncomingViewingKey::new(&ivk),
-            ivk,
-            fvk,
-            kem,
-            hybrid_indices: hybrid_indices.into_iter().collect(),
+impl HybridFullViewingKey {
+    fn prepared(&self, scope: Scope) -> &PreparedIncomingViewingKey {
+        match scope {
+            Scope::External => &self.prepared_external,
+            Scope::Internal => &self.prepared_internal,
         }
-    }
-
-    /// The account's full viewing key.
-    pub fn fvk(&self) -> &FullViewingKey {
-        &self.fvk
-    }
-
-    /// The hybrid receiver at diversifier index `j`, or `None` if `j` is not one of the
-    /// account's hybrid indices.
-    pub fn hybrid_receiver(&self, j: impl Into<DiversifierIndex>) -> Option<HybridReceiver> {
-        let j = j.into();
-        self.hybrid_indices.contains(&j).then(|| {
-            HybridReceiver::new(
-                self.fvk.address_at(j, Scope::External),
-                self.kem.encapsulation_key().clone(),
-            )
-        })
-    }
-
-    /// Whether `address` is one of the account's hybrid receivers.
-    pub fn is_hybrid_address(&self, address: &Address) -> bool {
-        self.ivk
-            .diversifier_index(address)
-            .is_some_and(|j| self.hybrid_indices.contains(&j))
     }
 
     /// Trial-decrypts one action, whose delivery entry is `entry` (`None` outside the
-    /// delivery variant).
+    /// delivery variant), from a transaction that is a coinbase if `is_coinbase`.
     ///
-    /// Both the hybrid and the ECDH-only decryption are always attempted. An entry that
-    /// is not 1,088 bytes long is not this scheme's, and only the ECDH-only decryption
-    /// can succeed for it.
+    /// For each scope, external then internal, both the hybrid decryption and ordinary
+    /// trial decryption are attempted. Decapsulation always runs on a 1,088-byte entry
+    /// and yields a secret whether or not the entry was made for this key (ML-KEM uses
+    /// implicit rejection); an entry of another length is not this scheme's, and only
+    /// ordinary decryption can succeed for it.
     ///
-    /// A note that decrypts as hybrid is [`Incoming::Hybrid`] even when its address is
-    /// not one of the account's hybrid receivers. An ECDH-only note is
-    /// [`Incoming::RefusedEcdhOnly`] at a hybrid receiver and [`Incoming::Legacy`]
-    /// elsewhere.
-    pub fn scan_action<T>(&self, action: &Action<T>, entry: Option<&[u8]>) -> Incoming {
-        let hybrid = self.try_hybrid(action, entry);
-        let ecdh_only = try_note_decryption(
-            &IronwoodDomain::for_action(action),
-            &self.prepared_ivk,
-            action,
-        );
-        match (hybrid, ecdh_only) {
-            (Some(found), _) => Incoming::Hybrid(found.into()),
-            (None, Some(found)) if self.is_hybrid_address(&found.1) => {
-                Incoming::RefusedEcdhOnly(found.into())
-            }
-            (None, Some(found)) => Incoming::Legacy(found.into()),
-            (None, None) => Incoming::Nothing,
-        }
-    }
-
-    fn try_hybrid<T>(
+    /// Every address of the hybrid key is a hybrid receiver, so a note that only
+    /// ordinary decryption opens is an ECDH-only payment to a hybrid receiver: it is
+    /// [`Incoming::Refused`], unless `is_coinbase`, when it is
+    /// [`Incoming::CoinbaseEcdhOnly`]. No list of issued receivers is needed.
+    pub fn scan_action<T>(
         &self,
         action: &Action<T>,
         entry: Option<&[u8]>,
-    ) -> Option<(Note, Address, [u8; 512])> {
-        let ciphertext: &[u8; ENTRY_LEN] = entry?.try_into().ok()?;
-        // Decapsulation always yields a secret (implicit rejection); a wrong one only
-        // makes the decryption below fail.
-        let shared_secret = self.kem.decapsulate(ciphertext);
-        let native_key = native_note_key(&self.prepared_ivk, action)?;
-        let key = note_key(&NoteKeyInputs {
-            native_key: &native_key,
-            shared_secret: &shared_secret,
-            ek_hash: &self.kem.encapsulation_key().hash(),
-            ephemeral_key: &EphemeralKeyBytes(action.encrypted_note().epk_bytes),
-            cmx: &action.cmx().to_bytes(),
-            ciphertext,
-        });
-        try_note_decryption_with_key(&self.prepared_ivk, action, &key)
+        is_coinbase: bool,
+    ) -> Incoming {
+        let ciphertext = entry.and_then(|e| <&[u8; ENTRY_LEN]>::try_from(e).ok());
+        let shared_secret = ciphertext.map(|ct| self.kem().decapsulate(ct));
+        let context = hybrid_context();
+        let mut ecdh_only = None;
+        for scope in SCOPES {
+            let ivk = self.prepared(scope);
+            if let (Some(entry), Some(secret)) = (entry, &shared_secret) {
+                let contribution = HybridContribution::from_bytes(**secret);
+                if let Some(found) =
+                    try_hybrid_note_decryption(ivk, action, entry, &contribution, &context)
+                {
+                    return Incoming::Hybrid(ReceivedNote::new(found, scope));
+                }
+            }
+            if ecdh_only.is_none() {
+                ecdh_only = try_note_decryption(&IronwoodDomain::for_action(action), ivk, action)
+                    .map(|found| ReceivedNote::new(found, scope));
+            }
+        }
+        match ecdh_only {
+            Some(note) if is_coinbase => Incoming::CoinbaseEcdhOnly(note),
+            Some(note) => Incoming::Refused(note),
+            None => Incoming::Nothing,
+        }
     }
 
-    /// Trial-decrypts every action of `bundle`, returning the index and outcome of each
-    /// action that holds something for this account.
+    /// Trial-decrypts every action of `bundle`, from a transaction that is a coinbase if
+    /// `is_coinbase`, returning the index and outcome of each action that holds something
+    /// for this key.
     pub fn scan_bundle<T: Authorization, V>(
         &self,
         bundle: &Bundle<T, V>,
+        is_coinbase: bool,
     ) -> Vec<(usize, Incoming)> {
         bundle
             .actions()
             .iter()
             .enumerate()
-            .map(|(i, action)| (i, self.scan_action(action, entry(bundle, i))))
+            .map(|(i, action)| (i, self.scan_action(action, entry(bundle, i), is_coinbase)))
             .filter(|(_, found)| !matches!(found, Incoming::Nothing))
+            .collect()
+    }
+
+    /// Recovers an output this key sent, with its external then its internal outgoing
+    /// viewing key ([`recover_output`]).
+    pub fn recover_output<T>(&self, action: &Action<T>, entry: Option<&[u8]>) -> Outgoing {
+        SCOPES
+            .into_iter()
+            .map(|scope| recover_output(&self.ovk(scope), action, entry))
+            .find(|found| !matches!(found, Outgoing::Nothing))
+            .unwrap_or(Outgoing::Nothing)
+    }
+
+    /// Recovers every output of `bundle` this key sent, with its action index.
+    pub fn recover_bundle<T: Authorization, V>(
+        &self,
+        bundle: &Bundle<T, V>,
+    ) -> Vec<(usize, Outgoing)> {
+        bundle
+            .actions()
+            .iter()
+            .enumerate()
+            .map(|(i, action)| (i, self.recover_output(action, entry(bundle, i))))
+            .filter(|(_, found)| !matches!(found, Outgoing::Nothing))
             .collect()
     }
 }
 
 fn entry<T: Authorization, V>(bundle: &Bundle<T, V>, index: usize) -> Option<&[u8]> {
-    bundle
-        .delivery()
-        .and_then(|entries| entries.get(index))
-        .map(|e| e.as_bytes())
+    bundle.delivery().and_then(|entries| entries.entry(index))
 }
 
-/// Recovers an output with the sender's outgoing viewing key: a hybrid output through
-/// the note key carried in its outgoing ciphertext, or an ECDH-only output as usual. No
-/// KEM secret is needed.
+/// Recovers an output with the sender's outgoing viewing key `ovk`, the action's
+/// delivery `entry` and the scheme's fixed context ([`crate::HYBRID_CONTEXT`]): a hybrid
+/// output through the note key carried in its outgoing ciphertext, or an ECDH-only
+/// output as usual. No KEM secret, and nothing about the recipient, is needed.
+///
+/// The address in the result is the recipient's. For a hybrid output it says nothing
+/// about the recipient's encapsulation key, which the outgoing ciphertext does not hold.
 pub fn recover_output<T>(
     ovk: &OutgoingViewingKey,
     action: &Action<T>,
     entry: Option<&[u8]>,
 ) -> Outgoing {
-    let out_ciphertext = &action.encrypted_note().out_ciphertext;
-    if let Some(ciphertext) = entry.and_then(|e| <&[u8; ENTRY_LEN]>::try_from(e).ok()) {
-        // Neither outgoing cipher key type clears itself, so both are cleared here.
-        let mut standard_ock = native_ock(ovk, action);
-        let mut ock = outgoing_key(&standard_ock, ciphertext);
-        standard_ock.0.zeroize();
-        let recovered =
-            decrypt_outgoing_plaintext_with_key(&ock, out_ciphertext).and_then(|mut plaintext| {
-                // The plaintext holds the note key; the split-off copy clears itself.
-                let (pk_d, key) = split_outgoing_plaintext(&plaintext);
-                plaintext.0.zeroize();
-                let pk_d = Option::from(DiversifiedTransmissionKey::from_bytes(&pk_d))?;
-                try_output_recovery_with_key(&pk_d, action, &key)
-            });
-        ock.0.zeroize();
-        if let Some(found) = recovered {
-            return Outgoing::Hybrid(found.into());
-        }
+    if let Some(entry) = entry
+        && let Some(found) = try_hybrid_output_recovery(ovk, action, entry, &hybrid_context())
+    {
+        return Outgoing::Hybrid(found.into());
     }
     match try_output_recovery_with_ovk(
         &IronwoodDomain::for_action(action),
         ovk,
         action,
         action.cv_net(),
-        out_ciphertext,
+        &action.encrypted_note().out_ciphertext,
     ) {
         Some(found) => Outgoing::Legacy(found.into()),
         None => Outgoing::Nothing,
@@ -274,34 +252,50 @@ pub fn recover_bundle<T: Authorization, V>(
 
 #[cfg(test)]
 mod tests {
+    use blake2b_simd::Params;
     use orchard::{
         Anchor,
         builder::{Builder, BundleType},
         bundle::BundleVersion,
-        keys::SpendingKey,
+        keys::{
+            FullViewingKey, OutgoingViewingKey, PreparedIncomingViewingKey, Scope, SpendingKey,
+        },
+        note_encryption::{
+            HybridContext, HybridContribution, IronwoodDomain, try_hybrid_note_decryption,
+        },
         value::NoteValue,
+    };
+    use zcash_note_encryption::{
+        Domain, EphemeralKeyBytes, NoteCipherKey, decrypt_outgoing_plaintext_with_key,
+        derive_note_key, try_note_decryption_with_key,
     };
     use zcash_protocol::value::ZatBalance;
     use zip32::AccountId;
 
-    use super::*;
-    use crate::{HybridDelivery, send::Receiver};
+    use crate::{ENTRY_LEN, HYBRID_CONTEXT, HybridDelivery, HybridSpendingKey, Receiver};
 
-    /// With the ECDH note key and the KEM shared secret held fixed, a note key derived
-    /// with a different ephemeral key or note commitment differs and does not open the
-    /// note. So those two fields are bound by the derivation itself, not only through
-    /// the ECDH key and the note commitment check.
-    #[test]
-    fn the_note_key_binds_the_ephemeral_key_and_commitment() {
-        let fvk = FullViewingKey::from(&SpendingKey::from_bytes([1; 32]).unwrap());
-        let kem = KemKeyPair::from_seed(&[1; 32], 1, AccountId::ZERO).unwrap();
-        let account = HybridAccount::new(fvk, kem, [DiversifierIndex::from(0u32)]);
+    /// The size of an encoded transmission key, the first half of an outgoing plaintext.
+    const PK_D_LEN: usize = 32;
+    /// The size of a diversifier, the first part of a raw address.
+    const DIVERSIFIER_LEN: usize = 11;
+
+    fn blake2b(personal: &[u8; 16], parts: &[&[u8]]) -> [u8; 32] {
+        let mut state = Params::new().hash_length(32).personal(personal).to_state();
+        for part in parts {
+            state.update(part);
+        }
+        state.finalize().as_bytes().try_into().unwrap()
+    }
+
+    /// One hybrid payment from `sender_ovk` to the recipient's external receiver 0, and
+    /// the action index it landed at.
+    fn pay(
+        recipient: &HybridSpendingKey,
+        sender_ovk: OutgoingViewingKey,
+    ) -> (orchard::builder::UnauthorizedBundle<ZatBalance>, usize) {
         let version = BundleVersion::ironwood_v3();
         let mut builder = Builder::new(
-            BundleType::Transactional {
-                bundle_required: false,
-                pad_to_minimum: None,
-            },
+            BundleType::DEFAULT,
             version,
             version.default_flags(),
             Anchor::empty_tree(),
@@ -311,8 +305,8 @@ mod tests {
         scheme
             .add_bundle_output(
                 &mut builder,
-                None,
-                Receiver::Hybrid(account.hybrid_receiver(0u32).unwrap()),
+                Some(sender_ovk),
+                Receiver::Hybrid(recipient.fvk().receiver(0u32)),
                 NoteValue::from_raw(5),
                 [0; 512],
             )
@@ -320,47 +314,100 @@ mod tests {
         scheme.enable_on_bundle(&mut builder).unwrap();
         let (bundle, meta) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
         let index = meta.output_action_index(0).unwrap();
+        (bundle, index)
+    }
+
+    /// Re-derives the note key `K` and the outgoing cipher key `ock'` of a hybrid output
+    /// with this test's own BLAKE2b, from the formulas in the crate documentation, and
+    /// checks that `K` opens the note and `ock'` opens the outgoing ciphertext, which
+    /// holds `pk_d ‖ K`. Only the native note key and outgoing cipher key come from the
+    /// note encryption library.
+    #[test]
+    fn the_library_derives_the_documented_keys() {
+        let recipient = HybridSpendingKey::from_seed(&[2; 32], 1, AccountId::ZERO).unwrap();
+        let sender = FullViewingKey::from(&SpendingKey::from_bytes([9; 32]).unwrap());
+        let ovk = sender.to_ovk(Scope::External);
+        let (bundle, index) = pay(&recipient, ovk.clone());
         let action = &bundle.actions()[index];
-        let ciphertext: &[u8; ENTRY_LEN] = bundle.delivery().unwrap()[index]
-            .as_bytes()
-            .try_into()
-            .unwrap();
+        let entry = bundle.delivery().unwrap().entry(index).unwrap();
+        let ivk = PreparedIncomingViewingKey::new(&recipient.fvk().fvk().to_ivk(Scope::External));
 
-        let native_key = native_note_key(&account.prepared_ivk, action).unwrap();
-        let shared_secret = account.kem.decapsulate(ciphertext);
-        let ek_hash = account.kem.encapsulation_key().hash();
+        let entry_hash = blake2b(b"ZTxIdIrnDlvEHash", &[entry]);
+        let context_hash = blake2b(b"ZcashIwDlvHybCtx", &[HYBRID_CONTEXT]);
+        let native_key = derive_note_key::<IronwoodDomain, _>(&ivk, action).unwrap();
+        let ss = recipient.fvk().kem().decapsulate(entry.try_into().unwrap());
         let epk = EphemeralKeyBytes(action.encrypted_note().epk_bytes);
-        let cmx = action.cmx().to_bytes();
-        let inputs = NoteKeyInputs {
-            native_key: &native_key,
-            shared_secret: &shared_secret,
-            ek_hash: &ek_hash,
-            ephemeral_key: &epk,
-            cmx: &cmx,
-            ciphertext,
-        };
-        let key = note_key(&inputs);
-        assert!(try_note_decryption_with_key(&account.prepared_ivk, action, &key).is_some());
+        let key = blake2b(
+            b"ZcashIwDlvHybKDF",
+            &[
+                &native_key.as_bytes()[..32],
+                &epk.0,
+                &ss[..],
+                &action.cmx().to_bytes(),
+                &entry_hash,
+                &context_hash,
+            ],
+        );
+        let domain = IronwoodDomain::for_action(action);
+        let (note, address, _) =
+            try_note_decryption_with_key(&domain, &ivk, action, &NoteCipherKey(key)).unwrap();
+        assert_eq!(
+            address,
+            recipient.fvk().fvk().address_at(0u32, Scope::External)
+        );
+        assert_eq!(note.value(), NoteValue::from_raw(5));
 
-        let mut other_epk = epk.0;
-        other_epk[0] ^= 1;
-        let other_epk = EphemeralKeyBytes(other_epk);
-        let mut other_cmx = cmx;
-        other_cmx[0] ^= 1;
-        let altered = [
-            NoteKeyInputs {
-                ephemeral_key: &other_epk,
-                ..inputs
-            },
-            NoteKeyInputs {
-                cmx: &other_cmx,
-                ..inputs
-            },
-        ];
-        for inputs in &altered {
-            let other = note_key(inputs);
-            assert_ne!(other.0, key.0);
-            assert!(try_note_decryption_with_key(&account.prepared_ivk, action, &other).is_none());
-        }
+        let native_ock =
+            IronwoodDomain::derive_ock(&ovk, action.cv_net(), &action.cmx().to_bytes(), &epk);
+        let ock = blake2b(
+            b"ZcashIwDlvHybOck",
+            &[native_ock.as_ref(), &entry_hash, &context_hash],
+        );
+        let plaintext = decrypt_outgoing_plaintext_with_key(
+            &zcash_note_encryption::OutgoingCipherKey(ock),
+            &action.encrypted_note().out_ciphertext,
+        )
+        .unwrap();
+        // A raw address is the 11-byte diversifier, then `pk_d`.
+        assert_eq!(
+            plaintext.0[..PK_D_LEN],
+            address.to_raw_address_bytes()[DIVERSIFIER_LEN..]
+        );
+        assert_eq!(plaintext.0[PK_D_LEN..], key);
+        assert_eq!(entry.len(), ENTRY_LEN);
+    }
+
+    /// The context is the fixed label: the note opens with it and with no other, not
+    /// even the empty context.
+    #[test]
+    fn the_context_is_the_fixed_label() {
+        assert_eq!(HYBRID_CONTEXT, b"ironwood-hybrid-mlkem768-v1");
+        // Recomputed with Python's `hashlib.blake2b(b"ironwood-hybrid-mlkem768-v1",
+        // digest_size=32, person=b"ZcashIwDlvHybCtx")`.
+        assert_eq!(
+            hex::encode(blake2b(b"ZcashIwDlvHybCtx", &[HYBRID_CONTEXT])),
+            "8d4558b61b4931bf854d687bb130f9c78d26b09b0db2060187be02f5764995f4"
+        );
+
+        let recipient = HybridSpendingKey::from_seed(&[2; 32], 1, AccountId::ZERO).unwrap();
+        let sender = FullViewingKey::from(&SpendingKey::from_bytes([9; 32]).unwrap());
+        let (bundle, index) = pay(&recipient, sender.to_ovk(Scope::External));
+        let action = &bundle.actions()[index];
+        let entry = bundle.delivery().unwrap().entry(index).unwrap();
+        let ivk = PreparedIncomingViewingKey::new(&recipient.fvk().fvk().to_ivk(Scope::External));
+        let ss = recipient.fvk().kem().decapsulate(entry.try_into().unwrap());
+        let opens = |context: &[u8]| {
+            try_hybrid_note_decryption(
+                &ivk,
+                action,
+                entry,
+                &HybridContribution::from_bytes(*ss),
+                &HybridContext::new(context.to_vec()).unwrap(),
+            )
+            .is_some()
+        };
+        assert!(opens(HYBRID_CONTEXT));
+        assert!(!opens(b"ironwood-hybrid-mlkem768-v2"));
+        assert!(!opens(b""));
     }
 }

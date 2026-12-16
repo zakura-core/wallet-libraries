@@ -14,11 +14,16 @@
 //! upgrade activates at height 1). The wallet is funded once the first coinbase coin
 //! matures, at height 101 or at NU9 activation, whichever is later.
 //!
-//! The scenario: fund a hybrid Ironwood wallet from a matured coinbase coin; pay two
-//! hybrid receivers and one legacy receiver in one transaction with delivery data; mine
-//! it and read it back byte for byte; recover every wallet from its seed by rescanning
-//! the chain; spend a recovered hybrid note to a legacy address; restart the node and
-//! check both payments are still there.
+//! The scenario: fund a hybrid Ironwood wallet's internal (change) receiver from a
+//! matured coinbase coin; in one transaction with delivery data, pay two hybrid
+//! receivers, one legacy receiver and an ECDH-only note to a hybrid address, with hybrid
+//! change; check that every transaction pays five logical actions per action for its
+//! 1,088-byte entries; mine it and read it back byte for byte; scan every wallet from
+//! chain data (hybrid notes and change found, the ECDH-only note refused) and recover
+//! the sent notes with the outgoing viewing key; restore every wallet from its seed
+//! alone and check it finds the same; spend the restored hybrid note to the legacy
+//! receiver with hybrid change; restart the node and check both payments are still
+//! there.
 
 use std::{
     fs,
@@ -30,15 +35,16 @@ use std::{
 
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use ironwood_hybrid_delivery::{
-    ENTRY_LEN, HybridAccount, HybridDelivery, Incoming, KemKeyPair, LegacyReceiver, Outgoing,
-    ReceivedNote, Receiver, recover_bundle,
+    ENTRY_LEN, HybridDelivery, HybridFullViewingKey, HybridSpendingKey, Incoming, LegacyReceiver,
+    Outgoing, ReceivedNote, Receiver, recover_output,
 };
 use orchard::{
-    Address, Anchor,
+    Address, Anchor, Note,
     keys::{
-        DiversifierIndex, FullViewingKey, OutgoingViewingKey, Scope, SpendAuthorizingKey,
+        FullViewingKey, OutgoingViewingKey, PreparedIncomingViewingKey, Scope, SpendAuthorizingKey,
         SpendingKey,
     },
+    note_encryption::IronwoodDomain,
     tree::{MerkleHashOrchard, MerklePath},
 };
 use sapling::prover::mock::{MockOutputProver, MockSpendProver};
@@ -48,6 +54,7 @@ use transparent::{
     builder::TransparentSigningSet,
     bundle::{OutPoint, TxOut},
 };
+use zcash_note_encryption::try_note_decryption;
 use zcash_primitives::{
     block::Block,
     transaction::{
@@ -71,6 +78,9 @@ const COIN_TYPE: u32 = 1;
 const NU9_HEIGHT: u32 = 5;
 /// Blocks a coinbase output must wait before it can be spent.
 const COINBASE_MATURITY: u32 = 100;
+/// The logical actions the fee counts for each action with a 1,088-byte entry: the
+/// action and four 272-byte chunks of its entry.
+const LOGICAL_ACTIONS_PER_KEM_ACTION: usize = 5;
 
 fn nu9_height() -> u32 {
     let height = std::env::var("IRONWOOD_HYBRID_REGTEST_NU9_HEIGHT")
@@ -336,68 +346,111 @@ fn bytes(tx: &Transaction) -> Vec<u8> {
     raw
 }
 
-/// A wallet derived from a seed: its spending key and its hybrid account, whose external
-/// address at index 0 is a hybrid receiver.
+/// A wallet derived from a seed: its ordinary ZIP 32 Ironwood key, for legacy
+/// receivers, and its hybrid key. A hybrid wallet hands out hybrid receivers.
 struct Wallet {
-    sk: SpendingKey,
-    account: HybridAccount,
+    seed: [u8; 32],
+    ordinary: SpendingKey,
+    hybrid: HybridSpendingKey,
+    hands_out_hybrid: bool,
 }
 
 impl Wallet {
-    fn from_seed(seed: [u8; 32], hybrid: bool) -> Self {
-        let sk = SpendingKey::from_zip32_seed(&seed, COIN_TYPE, AccountId::ZERO).unwrap();
-        let kem = KemKeyPair::from_seed(&seed, COIN_TYPE, AccountId::ZERO).unwrap();
-        let hybrid_indices = hybrid.then_some(DiversifierIndex::from(0u32)).into_iter();
-        let account = HybridAccount::new(FullViewingKey::from(&sk), kem, hybrid_indices);
-        Self { sk, account }
-    }
-
-    fn fvk(&self) -> &FullViewingKey {
-        self.account.fvk()
-    }
-
-    fn ovk(&self) -> OutgoingViewingKey {
-        self.fvk().to_ovk(Scope::External)
-    }
-
-    fn address(&self) -> Address {
-        self.fvk().address_at(0u32, Scope::External)
-    }
-
-    fn receiver(&self) -> Receiver {
-        match self.account.hybrid_receiver(0u32) {
-            Some(hybrid) => Receiver::Hybrid(hybrid),
-            None => Receiver::Legacy(LegacyReceiver::new(self.address())),
+    /// Derives every key from the seed alone, as a restore does.
+    fn from_seed(seed: [u8; 32], hands_out_hybrid: bool) -> Self {
+        Self {
+            seed,
+            ordinary: SpendingKey::from_zip32_seed(&seed, COIN_TYPE, AccountId::ZERO).unwrap(),
+            hybrid: HybridSpendingKey::from_seed(&seed, COIN_TYPE, AccountId::ZERO).unwrap(),
+            hands_out_hybrid,
         }
+    }
+
+    /// The same wallet rebuilt from its seed, with nothing else carried over.
+    fn restored(&self) -> Self {
+        Self::from_seed(self.seed, self.hands_out_hybrid)
+    }
+
+    fn view(&self) -> &HybridFullViewingKey {
+        self.hybrid.fvk()
+    }
+
+    fn ordinary_fvk(&self) -> FullViewingKey {
+        FullViewingKey::from(&self.ordinary)
+    }
+
+    /// The receiver the wallet hands out: its hybrid receiver 0, or its ordinary address
+    /// 0.
+    fn receiver(&self) -> Receiver {
+        if self.hands_out_hybrid {
+            Receiver::Hybrid(self.view().receiver(0u32))
+        } else {
+            Receiver::Legacy(LegacyReceiver::new(
+                self.ordinary_fvk().address_at(0u32, Scope::External),
+            ))
+        }
+    }
+
+    fn hybrid_address(&self, j: u32) -> Address {
+        self.view().fvk().address_at(j, Scope::External)
     }
 }
 
-/// The chain's Ironwood note commitments in order, and the notes found in it.
+/// What one wallet found in one action.
+#[derive(Clone, Debug)]
+enum Kind {
+    /// Under the hybrid key.
+    Hybrid(Incoming),
+    /// An ordinary note under the ordinary key.
+    Legacy(ReceivedNote),
+}
+
+/// A note one wallet found, with its position in the commitment tree.
+#[derive(Clone, Debug)]
+struct Found {
+    height: u32,
+    position: usize,
+    kind: Kind,
+}
+
+impl Found {
+    fn note(&self) -> &Note {
+        match &self.kind {
+            Kind::Hybrid(found) => &found.note().expect("only found notes are kept").note,
+            Kind::Legacy(found) => &found.note,
+        }
+    }
+
+    fn is_hybrid(&self, scope: Scope) -> bool {
+        matches!(&self.kind, Kind::Hybrid(Incoming::Hybrid(n)) if n.scope == scope)
+    }
+
+    /// A comparable summary: where it is, what it is and what it holds.
+    fn summary(&self) -> (u32, usize, String, u64) {
+        let kind = match &self.kind {
+            Kind::Hybrid(Incoming::Hybrid(n)) => format!("hybrid {:?}", n.scope),
+            Kind::Hybrid(Incoming::Refused(n)) => format!("refused {:?}", n.scope),
+            Kind::Hybrid(Incoming::CoinbaseEcdhOnly(_)) => "coinbase".into(),
+            Kind::Hybrid(Incoming::Nothing) => unreachable!("only found notes are kept"),
+            Kind::Legacy(_) => "legacy".into(),
+        };
+        (self.height, self.position, kind, value(self))
+    }
+}
+
+/// The chain's Ironwood note commitments in order.
 #[derive(Default)]
 struct Chain {
     leaves: Vec<MerkleHashOrchard>,
 }
 
-/// A note one wallet found, with its position in the commitment tree.
-struct Found {
-    height: u32,
-    position: usize,
-    kind: Incoming,
-}
-
-impl Found {
-    fn note(&self) -> &ReceivedNote {
-        match &self.kind {
-            Incoming::Hybrid(n) | Incoming::Legacy(n) | Incoming::RefusedEcdhOnly(n) => n,
-            Incoming::Nothing => unreachable!("only found notes are kept"),
-        }
-    }
-}
-
 impl Chain {
     /// Reads every block from height 1 to the tip, appending Ironwood commitments and
-    /// returning what `account` finds.
-    fn scan(node: &Node, account: &HybridAccount) -> (Self, Vec<Found>) {
+    /// returning what `wallet` finds under its hybrid and its ordinary key, from chain
+    /// data alone.
+    fn scan(node: &Node, wallet: &Wallet) -> (Self, Vec<Found>) {
+        let ordinary =
+            PreparedIncomingViewingKey::new(&wallet.ordinary_fvk().to_ivk(Scope::External));
         let mut chain = Self::default();
         let mut found = Vec::new();
         for height in 1..=node.height() {
@@ -406,12 +459,28 @@ impl Chain {
                     continue;
                 };
                 let first = chain.leaves.len();
-                for (index, kind) in account.scan_bundle(bundle) {
+                for (index, incoming) in wallet.view().scan_bundle(bundle, tx.is_coinbase()) {
                     found.push(Found {
                         height,
                         position: first + index,
-                        kind,
+                        kind: Kind::Hybrid(incoming),
                     });
+                }
+                for (index, action) in bundle.actions().iter().enumerate() {
+                    if let Some((note, address, memo)) =
+                        try_note_decryption(&IronwoodDomain::for_action(action), &ordinary, action)
+                    {
+                        found.push(Found {
+                            height,
+                            position: first + index,
+                            kind: Kind::Legacy(ReceivedNote {
+                                note,
+                                address,
+                                scope: Scope::External,
+                                memo,
+                            }),
+                        });
+                    }
                 }
                 chain.leaves.extend(
                     bundle
@@ -421,6 +490,7 @@ impl Chain {
                 );
             }
         }
+        found.sort_by_key(|f| f.position);
         (chain, found)
     }
 
@@ -447,41 +517,48 @@ impl Chain {
     }
 }
 
-fn fee_rule(node: &Node) -> zip317::FeeRule {
+/// The node's marginal fee per logical action, and the ZIP 317 rule with it.
+fn fee_rule(node: &Node) -> (u64, zip317::FeeRule) {
     let marginal = node.rpc("getstandardfee", json!([]))["standard_fee"]
         .as_u64()
         .unwrap();
-    zip317::FeeRule::non_standard(
+    let rule = zip317::FeeRule::non_standard(
         Zatoshis::from_u64(marginal).unwrap(),
         zip317::GRACE_ACTIONS,
         zip317::TRANSPARENT_INPUT_BYTES_PER_ACTION,
         zip317::P2PKH_STANDARD_OUTPUT_SIZE,
     )
-    .unwrap()
+    .unwrap();
+    (marginal, rule)
 }
 
 /// What a transaction spends.
 enum Input<'a> {
     Coinbase(OutPoint, TxOut),
+    /// A hybrid note found under the wallet's hybrid key.
     Note(&'a Wallet, &'a Found, &'a Chain),
 }
 
-/// Builds a v7 transaction spending `input` and paying each receiver, with the rest less
-/// the fee going to `change` (if any), every Ironwood output encrypted by
-/// [`HybridDelivery`]. Returns it with the action index of each payment, in order, then
-/// of the change.
+/// Builds a v7 transaction spending `input` and paying each receiver with `ovk`, with
+/// the rest less the fee going to `change` (if any) with `change_ovk`, every Ironwood
+/// output encrypted by [`HybridDelivery`]. Returns it with the action index of each
+/// payment, in order, then of the change, and the fee it pays.
+///
+/// The fee is the transaction builder's, which counts each action of the delivery bundle
+/// as one logical action plus one per started 272 bytes of its entry; the function
+/// checks it against [`zip317::ironwood_logical_actions`] and the node's marginal fee.
 fn build(
     node: &Node,
     input: &Input<'_>,
     ovk: OutgoingViewingKey,
     payments: &[(Receiver, u64)],
-    change: Option<Receiver>,
-) -> (Transaction, Vec<usize>) {
+    change: Option<(Receiver, OutgoingViewingKey)>,
+) -> (Transaction, Vec<usize>, u64) {
     let target = BlockHeight::from_u32(node.height() + 1);
-    let rule = fee_rule(node);
+    let (marginal, rule) = fee_rule(node);
     let anchor = match input {
-        // Only the commitments are needed here, so any account will do for the scan.
-        Input::Coinbase(..) => Chain::scan(node, &Wallet::from_seed([0; 32], false).account).0,
+        // Only the commitments are needed here, so any wallet will do for the scan.
+        Input::Coinbase(..) => Chain::scan(node, &Wallet::from_seed([0; 32], false)).0,
         Input::Note(.., chain) => Chain {
             leaves: chain.leaves.clone(),
         },
@@ -489,7 +566,7 @@ fn build(
     .anchor();
     let available = match input {
         Input::Coinbase(_, coin) => coin.value(),
-        Input::Note(_, found, _) => Zatoshis::from_u64(found.note().note.value().inner()).unwrap(),
+        Input::Note(_, found, _) => Zatoshis::from_u64(found.note().value().inner()).unwrap(),
     };
     let paid: u64 = payments.iter().map(|(_, v)| v).sum();
 
@@ -517,8 +594,8 @@ fn build(
                 .unwrap(),
             Input::Note(wallet, found, chain) => builder
                 .add_ironwood_spend::<zip317::FeeError>(
-                    wallet.fvk().clone(),
-                    found.note().note,
+                    wallet.view().fvk().clone(),
+                    *found.note(),
                     chain.path(found.position),
                 )
                 .unwrap(),
@@ -526,14 +603,18 @@ fn build(
         let mut scheme = HybridDelivery::new();
         let outputs = payments
             .iter()
-            .cloned()
-            .chain(change.clone().map(|c| (c, change_value)));
-        for (n, (receiver, value)) in outputs.enumerate() {
+            .map(|(receiver, value)| (receiver.clone(), ovk.clone(), *value))
+            .chain(
+                change
+                    .clone()
+                    .map(|(receiver, ovk)| (receiver, ovk, change_value)),
+            );
+        for (n, (receiver, ovk, value)) in outputs.enumerate() {
             let memo = MemoBytes::from_bytes(format!("regtest output {n}").as_bytes()).unwrap();
             scheme
                 .add_ironwood_output::<_, _, zip317::FeeError>(
                     &mut builder,
-                    Some(ovk.clone()),
+                    Some(ovk),
                     receiver,
                     Zatoshis::from_u64(value).unwrap(),
                     memo,
@@ -557,7 +638,7 @@ fn build(
     let mut signing = TransparentSigningSet::new();
     signing.add_key(miner_key());
     let saks = match input {
-        Input::Note(wallet, ..) => vec![SpendAuthorizingKey::from(&wallet.sk)],
+        Input::Note(wallet, ..) => vec![SpendAuthorizingKey::from(wallet.hybrid.spending_key())],
         Input::Coinbase(..) => vec![],
     };
     let result = make(change_value)
@@ -571,11 +652,29 @@ fn build(
             &rule,
         )
         .unwrap();
+    let tx = result.transaction().clone();
+
+    // The fee pays for every action as five logical actions (the action and four
+    // 272-byte chunks of its 1,088-byte entry), plus one for a transparent input.
+    let bundle = tx.ironwood_bundle().unwrap();
+    let entry_len = bundle.delivery().expect("the delivery variant").entry_len();
+    assert_eq!(entry_len.get(), ENTRY_LEN);
+    let actions = bundle.actions().len();
+    let ironwood_logical = zip317::ironwood_logical_actions(actions, Some(entry_len));
+    assert_eq!(ironwood_logical, actions * LOGICAL_ACTIONS_PER_KEM_ACTION);
+    let transparent_logical = usize::from(matches!(input, Input::Coinbase(..)));
+    let logical = (ironwood_logical + transparent_logical).max(zip317::GRACE_ACTIONS);
+    assert_eq!(fee, marginal * u64::try_from(logical).unwrap());
+    eprintln!(
+        "built {}: {actions} actions, {ironwood_logical} Ironwood logical actions, fee {fee}",
+        tx.txid()
+    );
+
     let outputs = payments.len() + usize::from(change.is_some());
-    let actions = (0..outputs)
+    let positions = (0..outputs)
         .map(|n| result.ironwood_meta().output_action_index(n).unwrap())
         .collect();
-    (result.transaction().clone(), actions)
+    (tx, positions, fee)
 }
 
 /// The delivery entries of a transaction's Ironwood bundle.
@@ -584,13 +683,13 @@ fn entries(tx: &Transaction) -> Vec<Vec<u8>> {
         .unwrap()
         .delivery()
         .expect("the delivery variant")
-        .iter()
-        .map(|e| e.as_bytes().to_vec())
+        .entries()
+        .map(<[u8]>::to_vec)
         .collect()
 }
 
 fn value(found: &Found) -> u64 {
-    found.note().note.value().inner()
+    found.note().value().inner()
 }
 
 #[test]
@@ -624,8 +723,14 @@ fn hybrid_delivery_on_a_live_regtest_node() {
     let alice = Wallet::from_seed([2; 32], true);
     let bob = Wallet::from_seed([3; 32], true);
     let carol = Wallet::from_seed([4; 32], false);
+    let change_of = |wallet: &Wallet| {
+        Some((
+            Receiver::Hybrid(wallet.view().change_receiver()),
+            wallet.view().ovk(Scope::Internal),
+        ))
+    };
 
-    // Fund the hybrid wallet from the first block's coinbase coin.
+    // Fund the hybrid wallet's change receiver from the first block's coinbase coin.
     let coinbase = node.block(1).vtx().first().clone();
     let (index, coin) = coinbase
         .transparent_bundle()
@@ -639,7 +744,13 @@ fn hybrid_delivery_on_a_live_regtest_node() {
         OutPoint::new(*coinbase.txid().as_ref(), index as u32),
         coin.clone(),
     );
-    let (funding, _) = build(&node, &input, funder.ovk(), &[], Some(funder.receiver()));
+    let (funding, _, _) = build(
+        &node,
+        &input,
+        funder.view().ovk(Scope::External),
+        &[],
+        change_of(&funder),
+    );
     let funded_at = node.mine_transaction(&funding);
     eprintln!(
         "funding {} mined at {funded_at}: {} zatoshis from the coinbase of block 1",
@@ -647,22 +758,28 @@ fn hybrid_delivery_on_a_live_regtest_node() {
         u64::from(coin.value()),
     );
 
-    // Pay two hybrid receivers and one legacy receiver in one transaction.
-    let (chain, found) = Chain::scan(&node, &funder.account);
+    // Pay two hybrid receivers, one legacy receiver, and an ECDH-only note to one of
+    // Bob's hybrid addresses (as a sender who ignores its key would), with hybrid change
+    // to the funder's internal receiver, in one transaction.
+    let (chain, found) = Chain::scan(&node, &funder);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].height, funded_at);
-    assert!(matches!(found[0].kind, Incoming::Hybrid(_)));
+    assert!(found[0].is_hybrid(Scope::Internal));
     let payments = [
         (alice.receiver(), 1_000_000),
         (bob.receiver(), 2_000_000),
         (carol.receiver(), 3_000_000),
+        (
+            Receiver::Legacy(LegacyReceiver::new(bob.hybrid_address(1))),
+            500_000,
+        ),
     ];
-    let (payment, actions) = build(
+    let (payment, actions, _) = build(
         &node,
         &Input::Note(&funder, &found[0], &chain),
-        funder.ovk(),
+        funder.view().ovk(Scope::External),
         &payments,
-        Some(funder.receiver()),
+        change_of(&funder),
     );
     let paid_at = node.mine_transaction(&payment);
 
@@ -673,7 +790,7 @@ fn hybrid_delivery_on_a_live_regtest_node() {
     let view = TransactionView::parse_exact(&raw).unwrap();
     assert_eq!(view.txid(), *payment.txid().as_ref());
     let ironwood = view.ironwood().unwrap();
-    assert!(ironwood.has_delivery());
+    assert_eq!(ironwood.delivery_len, Some(ENTRY_LEN));
     let sent = entries(&payment);
     assert_eq!(ironwood.actions.len(), sent.len());
     for (action, entry) in ironwood.actions.iter().zip(&sent) {
@@ -696,46 +813,52 @@ fn hybrid_delivery_on_a_live_regtest_node() {
         sent.iter().map(Vec::len).collect::<Vec<_>>(),
     );
 
-    // Recover every wallet from its seed alone by rescanning the chain.
-    let recovered = |seed, hybrid| Wallet::from_seed(seed, hybrid);
-    let (alice, bob, carol, funder) = (
-        recovered([2; 32], true),
-        recovered([3; 32], true),
-        recovered([4; 32], false),
-        recovered([1; 32], true),
-    );
-    // The payment's actions follow every commitment that was in the tree before it.
+    // Each wallet scans the chain data.
     let paid_action = |n: usize| chain.leaves.len() + actions[n];
-    let (_, alice_found) = Chain::scan(&node, &alice.account);
+    let (_, alice_found) = Chain::scan(&node, &alice);
     assert_eq!(alice_found.len(), 1);
-    assert!(matches!(alice_found[0].kind, Incoming::Hybrid(_)));
+    assert!(alice_found[0].is_hybrid(Scope::External));
     assert_eq!(
-        (alice_found[0].height, value(&alice_found[0])),
-        (paid_at, 1_000_000)
+        (
+            alice_found[0].height,
+            alice_found[0].position,
+            value(&alice_found[0])
+        ),
+        (paid_at, paid_action(0), 1_000_000)
     );
-    assert_eq!(alice_found[0].position, paid_action(0));
-    let (_, bob_found) = Chain::scan(&node, &bob.account);
-    assert_eq!(bob_found.len(), 1);
-    assert!(matches!(bob_found[0].kind, Incoming::Hybrid(_)));
-    assert_eq!(value(&bob_found[0]), 2_000_000);
-    assert_eq!(bob_found[0].position, paid_action(1));
-    let (_, carol_found) = Chain::scan(&node, &carol.account);
+    let (_, bob_found) = Chain::scan(&node, &bob);
+    assert_eq!(bob_found.len(), 2);
+    let bob_hybrid = bob_found
+        .iter()
+        .find(|f| f.position == paid_action(1))
+        .unwrap();
+    assert!(bob_hybrid.is_hybrid(Scope::External));
+    assert_eq!(value(bob_hybrid), 2_000_000);
+    let bob_refused = bob_found
+        .iter()
+        .find(|f| f.position == paid_action(3))
+        .unwrap();
+    assert!(matches!(&bob_refused.kind,
+        Kind::Hybrid(found @ Incoming::Refused(n))
+            if !found.is_credited() && n.address == bob.hybrid_address(1)
+                && n.note.value().inner() == 500_000));
+    let (_, carol_found) = Chain::scan(&node, &carol);
     assert_eq!(carol_found.len(), 1);
-    assert!(matches!(carol_found[0].kind, Incoming::Legacy(_)));
-    assert_eq!(value(&carol_found[0]), 3_000_000);
-    assert_eq!(carol_found[0].position, paid_action(2));
-    // The funder finds its funding note and its change, both hybrid.
-    let (_, funder_found) = Chain::scan(&node, &funder.account);
-    assert_eq!(funder_found.len(), 2);
-    assert!(
-        funder_found
-            .iter()
-            .all(|f| matches!(f.kind, Incoming::Hybrid(_)))
+    assert!(matches!(carol_found[0].kind, Kind::Legacy(_)));
+    assert_eq!(
+        (carol_found[0].position, value(&carol_found[0])),
+        (paid_action(2), 3_000_000)
     );
-    assert_eq!(funder_found[1].position, paid_action(3));
-    // And recovers what it sent with its outgoing viewing key.
-    let outgoing = recover_bundle(&funder.ovk(), payment.ironwood_bundle().unwrap());
-    assert_eq!(outgoing.len(), 4);
+    // The funder finds its funding note and its change, both hybrid internal notes.
+    let (_, funder_found) = Chain::scan(&node, &funder);
+    assert_eq!(funder_found.len(), 2);
+    assert!(funder_found.iter().all(|f| f.is_hybrid(Scope::Internal)));
+    assert_eq!(funder_found[1].position, paid_action(4));
+    // And recovers what it sent with its outgoing viewing keys alone.
+    let outgoing = funder
+        .view()
+        .recover_bundle(payment.ironwood_bundle().unwrap());
+    assert_eq!(outgoing.len(), 5);
     let sent_to = |n: usize| {
         &outgoing
             .iter()
@@ -743,41 +866,82 @@ fn hybrid_delivery_on_a_live_regtest_node() {
             .expect("recovered")
             .1
     };
-    assert!(matches!(sent_to(0), Outgoing::Hybrid(n) if n.address == alice.address()));
-    assert!(matches!(sent_to(1), Outgoing::Hybrid(n) if n.address == bob.address()));
-    assert!(matches!(sent_to(2), Outgoing::Legacy(n) if n.address == carol.address()));
-    assert!(matches!(sent_to(3), Outgoing::Hybrid(n) if n.address == funder.address()));
+    assert!(matches!(sent_to(0), Outgoing::Hybrid(n) if n.address == alice.hybrid_address(0)));
+    assert!(matches!(sent_to(1), Outgoing::Hybrid(n) if n.address == bob.hybrid_address(0)));
+    assert!(matches!(sent_to(2), Outgoing::Legacy(_)));
+    assert!(matches!(sent_to(3), Outgoing::Legacy(n) if n.address == bob.hybrid_address(1)));
+    assert!(
+        matches!(sent_to(4), Outgoing::Hybrid(n) if n.note.value().inner() == value(&funder_found[1]))
+    );
+    // With only the external outgoing viewing key, the entry and the fixed context, the
+    // payment to Alice is recovered.
+    let alice_action = &payment.ironwood_bundle().unwrap().actions()[actions[0]];
+    assert!(matches!(
+        recover_output(
+            &funder.view().ovk(Scope::External),
+            alice_action,
+            Some(&sent[actions[0]])
+        ),
+        Outgoing::Hybrid(n) if n.note.value().inner() == 1_000_000
+    ));
 
-    // Alice spends her recovered hybrid note to Carol's legacy address, change to herself.
-    let (chain, alice_found) = Chain::scan(&node, &alice.account);
-    let (spend, _) = build(
+    // Restored from their seeds alone, every wallet finds the same, Bob's refusal
+    // included.
+    for (wallet, before) in [
+        (&alice, &alice_found),
+        (&bob, &bob_found),
+        (&carol, &carol_found),
+        (&funder, &funder_found),
+    ] {
+        let (_, after) = Chain::scan(&node, &wallet.restored());
+        assert_eq!(
+            after.iter().map(Found::summary).collect::<Vec<_>>(),
+            before.iter().map(Found::summary).collect::<Vec<_>>(),
+        );
+    }
+
+    // Alice, restored from her seed, spends her hybrid note to Carol's legacy receiver,
+    // with hybrid change to her own internal receiver.
+    let alice = alice.restored();
+    let (chain, alice_found) = Chain::scan(&node, &alice);
+    let (spend, spend_actions, spend_fee) = build(
         &node,
         &Input::Note(&alice, &alice_found[0], &chain),
-        alice.ovk(),
+        alice.view().ovk(Scope::External),
         &[(carol.receiver(), 400_000)],
-        Some(alice.receiver()),
+        change_of(&alice),
     );
     let spent_at = node.mine_transaction(&spend);
     eprintln!(
-        "spend {} of Alice's recovered hybrid note mined at {spent_at}",
+        "spend {} of Alice's hybrid note mined at {spent_at}",
         spend.txid()
     );
-    let (_, carol_found) = Chain::scan(&node, &carol.account);
+    let (_, carol_found) = Chain::scan(&node, &carol);
     assert_eq!(carol_found.len(), 2);
-    assert!(matches!(carol_found[1].kind, Incoming::Legacy(_)));
+    assert!(matches!(carol_found[1].kind, Kind::Legacy(_)));
     assert_eq!(
         (carol_found[1].height, value(&carol_found[1])),
         (spent_at, 400_000)
     );
+    let (_, alice_after) = Chain::scan(&node, &alice);
+    assert_eq!(alice_after.len(), 2);
+    assert!(alice_after[1].is_hybrid(Scope::Internal));
+    assert_eq!(
+        alice_after[1].position,
+        chain.leaves.len() + spend_actions[1]
+    );
+    assert_eq!(value(&alice_after[1]), 1_000_000 - 400_000 - spend_fee);
 
     eprintln!(
-        "recovered from seed: Alice {} (hybrid), Bob {} (hybrid), Carol {} and {} (legacy), \
-         funder {} outputs recovered with its outgoing viewing key",
+        "scanned from chain data: Alice {} (hybrid), Bob {} (hybrid) and {} (refused), \
+         Carol {} and {} (legacy), funder change {}, Alice change {}",
         value(&alice_found[0]),
-        value(&bob_found[0]),
+        value(bob_hybrid),
+        value(bob_refused),
         value(&carol_found[0]),
         value(&carol_found[1]),
-        outgoing.len(),
+        value(&funder_found[1]),
+        value(&alice_after[1]),
     );
 
     // Both payments survive a restart.

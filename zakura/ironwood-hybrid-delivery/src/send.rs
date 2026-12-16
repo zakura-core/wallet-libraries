@@ -7,12 +7,12 @@ use orchard::{
     builder::{
         BuildError, OutputError,
         delivery::{
-            DeliveryContext, DeliveryOutput, DeliveryScheme, DeliverySchemeError,
-            OutgoingReplacement, OutputRole,
+            DeliveryContext, DeliveryOutput, DeliveryScheme, DeliverySchemeError, OutputRole,
         },
     },
-    bundle::delivery::DeliveryBytes,
+    bundle::delivery::{DeliveryEntry, DeliveryLen},
     keys::{FullViewingKey, OutgoingViewingKey},
+    note_encryption::HybridContribution,
     value::NoteValue,
 };
 use rand::Rng;
@@ -20,17 +20,18 @@ use zcash_primitives::transaction::builder::{Builder, Error as BuilderError};
 use zcash_protocol::{consensus::Parameters, memo::MemoBytes, value::Zatoshis};
 
 use crate::{
-    derive::{NoteKeyInputs, note_key, outgoing_key, outgoing_plaintext},
+    ENTRY_LEN, hybrid_context,
     kem::{ENCAPSULATION_KEY_LEN, EncapsulationKey, throwaway_ciphertext},
 };
 
 /// The length of an encoded raw Ironwood address.
 const ADDRESS_LEN: usize = 43;
 
-/// The bytes are not an encoded [`HybridReceiver`].
+/// The bytes are not an encoded [`HybridReceiver`] or [`Receiver`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvalidReceiver {
-    /// The encoding is not [`HybridReceiver::ENCODED_LEN`] bytes long.
+    /// The encoding is neither a 43-byte address nor [`HybridReceiver::ENCODED_LEN`]
+    /// bytes long.
     Length,
     /// The first 43 bytes are not a valid Ironwood address.
     Address,
@@ -41,8 +42,10 @@ pub enum InvalidReceiver {
 impl fmt::Display for InvalidReceiver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            InvalidReceiver::Length => "a hybrid receiver is 1,227 bytes long",
-            InvalidReceiver::Address => "the hybrid receiver's address is not valid",
+            InvalidReceiver::Length => {
+                "a receiver is a 43-byte address or a 1,227-byte hybrid receiver"
+            }
+            InvalidReceiver::Address => "the receiver's address is not valid",
             InvalidReceiver::EncapsulationKey => {
                 "the hybrid receiver's ML-KEM-768 encapsulation key is not valid"
             }
@@ -55,10 +58,11 @@ impl std::error::Error for InvalidReceiver {}
 /// An Ironwood payment address together with an ML-KEM-768 encapsulation key.
 /// [`HybridDelivery`] always pays it with a hybrid note.
 ///
-/// This crate does not offer a way to pay it with an ECDH-only note, but that does not
-/// prevent one: [`Self::to_bytes`] starts with the raw address, which any transaction
-/// builder can pay directly. The recipient's scan refuses such a note
-/// ([`crate::Incoming::RefusedEcdhOnly`]).
+/// It has no accessor for its address alone, and a [`Receiver`] parsed from its encoding
+/// is hybrid or an error, never a legacy receiver; so this crate gives no way to pay it
+/// with an ECDH-only note by accident. That does not prevent one on purpose:
+/// [`Self::to_bytes`] starts with the raw address, which any transaction builder can
+/// pay directly. The recipient's scan refuses such a note ([`crate::Incoming::Refused`]).
 #[derive(Clone, PartialEq, Eq)]
 pub struct HybridReceiver {
     address: Address,
@@ -136,6 +140,21 @@ pub enum Receiver {
 }
 
 impl Receiver {
+    /// Parses a receiver by its length: a 43-byte raw Ironwood address is legacy, and a
+    /// [`HybridReceiver::ENCODED_LEN`]-byte encoding is hybrid. A hybrid encoding whose
+    /// encapsulation key is invalid is an error, never a legacy receiver at its address.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, InvalidReceiver> {
+        match bytes.len() {
+            ADDRESS_LEN => Option::from(Address::from_raw_address_bytes(
+                bytes.try_into().expect("checked the length"),
+            ))
+            .map(|address| Receiver::Legacy(LegacyReceiver(address)))
+            .ok_or(InvalidReceiver::Address),
+            HybridReceiver::ENCODED_LEN => HybridReceiver::from_bytes(bytes).map(Receiver::Hybrid),
+            _ => Err(InvalidReceiver::Length),
+        }
+    }
+
     fn address(&self) -> Address {
         match self {
             Receiver::Hybrid(r) => r.address,
@@ -151,8 +170,9 @@ impl Receiver {
 /// [`Self::add_bundle_output`] and [`Self::add_bundle_change_output`] for a bare bundle
 /// builder), then hand the scheme to the
 /// builder with [`Self::enable`] (or [`Self::enable_on_bundle`]). The scheme refuses to
-/// build if the builder asks for an output it did not record, or if an output's address
-/// differs from the receiver recorded for it.
+/// build if the builder asks for an output it did not record, if an output's address
+/// differs from the receiver recorded for it, or if one address is paid both as a hybrid
+/// and as a legacy receiver.
 ///
 /// The scheme is `Send + Sync` and keeps no random number generator: it uses the one the
 /// builder passes in.
@@ -212,7 +232,8 @@ impl HybridDelivery {
 
     /// Adds a wallet-controlled change output paying `receiver`, an address of `fvk`, to
     /// a bare Ironwood bundle builder, and records how its note is to be encrypted. Pay
-    /// change to the account's own hybrid receiver to keep it post-quantum protected.
+    /// change to the account's own hybrid change receiver
+    /// ([`crate::HybridFullViewingKey::change_receiver`]) to keep it protected.
     pub fn add_bundle_change_output(
         &mut self,
         builder: &mut orchard::builder::Builder,
@@ -235,6 +256,14 @@ impl HybridDelivery {
         }
     }
 
+    /// Whether some output of this scheme pays `address` as a hybrid receiver.
+    fn pays_hybrid(&self, address: &Address) -> bool {
+        self.requested
+            .iter()
+            .chain(&self.change)
+            .any(|r| matches!(r, Receiver::Hybrid(h) if h.address == *address))
+    }
+
     /// Makes a bare Ironwood bundle builder use this scheme.
     pub fn enable_on_bundle(
         self,
@@ -244,19 +273,27 @@ impl HybridDelivery {
     }
 }
 
-fn entry(ciphertext: [u8; crate::ENTRY_LEN]) -> DeliveryBytes {
-    DeliveryBytes::from_bytes(ciphertext.to_vec()).expect("1,088 bytes is within the limit")
+fn entry(ciphertext: [u8; ENTRY_LEN]) -> Result<DeliveryEntry, DeliverySchemeError> {
+    Ok(DeliveryEntry::from_bytes(ciphertext.to_vec())?)
 }
 
 impl DeliveryScheme for HybridDelivery {
+    fn entry_len(&self) -> DeliveryLen {
+        DeliveryLen::new(ENTRY_LEN).expect("1,088 bytes is a valid delivery entry length")
+    }
+
     fn deliver(
         &mut self,
         ctx: &DeliveryContext<'_>,
         rng: &mut dyn Rng,
     ) -> Result<DeliveryOutput, DeliverySchemeError> {
         let receiver = match ctx.role {
+            // Padding, and the zero-valued outputs the builder pairs with spends: a
+            // genuine ciphertext to a throwaway key, and an ordinary note.
             OutputRole::NonPayment => {
-                return Ok(DeliveryOutput::entry_only(entry(throwaway_ciphertext(rng))));
+                return Ok(DeliveryOutput::entry_only(entry(throwaway_ciphertext(
+                    rng,
+                ))?));
             }
             OutputRole::Requested { index } => self.receiver(index).ok_or_else(|| {
                 DeliverySchemeError::new(format!(
@@ -270,8 +307,15 @@ impl DeliveryScheme for HybridDelivery {
             ));
         }
         let receiver = match receiver {
-            Receiver::Legacy(_) => {
-                return Ok(DeliveryOutput::entry_only(entry(throwaway_ciphertext(rng))));
+            Receiver::Legacy(legacy) => {
+                if self.pays_hybrid(&legacy.0) {
+                    return Err(DeliverySchemeError::new(
+                        "an address is paid both as a hybrid and as a legacy receiver",
+                    ));
+                }
+                return Ok(DeliveryOutput::entry_only(entry(throwaway_ciphertext(
+                    rng,
+                ))?));
             }
             Receiver::Hybrid(receiver) => receiver,
         };
@@ -285,22 +329,10 @@ impl DeliveryScheme for HybridDelivery {
         }
 
         let (ciphertext, shared_secret) = receiver.key.encapsulate(rng);
-        let key = note_key(&NoteKeyInputs {
-            native_key: ctx.native_key,
-            shared_secret: &shared_secret,
-            ek_hash: &receiver.key.hash(),
-            ephemeral_key: ctx.ephemeral_key,
-            cmx: &ctx.cmx.to_bytes(),
-            ciphertext: &ciphertext,
-        });
-        let outgoing = ctx.ock.map(|ock| OutgoingReplacement {
-            ock: outgoing_key(ock, &ciphertext),
-            plaintext: outgoing_plaintext(ctx.recipient.pk_d().to_bytes(), &key),
-        });
-        Ok(DeliveryOutput {
-            entry: entry(ciphertext),
-            note_key: Some(key),
-            outgoing,
-        })
+        Ok(DeliveryOutput::hybrid(
+            entry(ciphertext)?,
+            HybridContribution::from_bytes(*shared_secret),
+            hybrid_context(),
+        ))
     }
 }

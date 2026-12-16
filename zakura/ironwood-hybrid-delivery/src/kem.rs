@@ -1,10 +1,11 @@
-//! The account's ML-KEM-768 key pair, its derivation from the wallet seed, and
-//! encapsulation, including the throwaway encapsulations of non-hybrid actions.
+//! The account's ML-KEM-768 key pair, its derivation from the hybrid full viewing key,
+//! and encapsulation, including the throwaway encapsulations of non-hybrid actions.
 
 use core::fmt;
 
 use blake2b_simd::Params;
 use libcrux_ml_kem::{ENCAPS_SEED_SIZE, KEY_GENERATION_SEED_SIZE, mlkem768 as kem};
+use orchard::keys::FullViewingKey;
 use rand::Rng;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -13,30 +14,30 @@ pub const ENCAPSULATION_KEY_LEN: usize = 1184;
 /// The length of an ML-KEM-768 ciphertext.
 pub const CIPHERTEXT_LEN: usize = 1088;
 
-const KEM_SEED_PERSONALIZATION: &[u8; 16] = b"ZakuraIwKemSeed_";
-const EK_HASH_PERSONALIZATION: &[u8; 16] = b"ZakuraIwKemEkH__";
+/// The personalization of the KEM key generation seed derived from a hybrid full
+/// viewing key.
+pub const KEM_SEED_PERSONALIZATION: &[u8; 16] = b"ZakuraIwHybKemSd";
 
-/// The shortest and longest seeds accepted, as for ZIP 32 master keys.
-const MIN_SEED_LEN: usize = 32;
-const MAX_SEED_LEN: usize = 252;
+/// The length of a raw Orchard (and Ironwood) full viewing key encoding: `ak ‖ nk ‖
+/// rivk`.
+pub const FULL_VIEWING_KEY_LEN: usize = 96;
 
 /// A shared secret produced by encapsulation or decapsulation.
 pub(crate) type SharedSecret = Zeroizing<[u8; 32]>;
 
-/// The seed passed to [`KemKeyPair::from_seed`] is not 32 to 252 bytes long.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SeedError;
-
-impl fmt::Display for SeedError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "the seed must be {MIN_SEED_LEN} to {MAX_SEED_LEN} bytes long"
-        )
-    }
+/// `d ‖ z = BLAKE2b-512("ZakuraIwHybKemSd", fvk)`: the 64 bytes of ML-KEM-768 key
+/// generation randomness for the hybrid full viewing key whose raw encoding is `fvk`.
+pub(crate) fn kem_seed(
+    fvk: &[u8; FULL_VIEWING_KEY_LEN],
+) -> Zeroizing<[u8; KEY_GENERATION_SEED_SIZE]> {
+    let hash = Params::new()
+        .hash_length(KEY_GENERATION_SEED_SIZE)
+        .personal(KEM_SEED_PERSONALIZATION)
+        .hash(fvk);
+    let mut seed = Zeroizing::new([0; KEY_GENERATION_SEED_SIZE]);
+    seed.copy_from_slice(hash.as_bytes());
+    seed
 }
-
-impl std::error::Error for SeedError {}
 
 /// The bytes are not a valid ML-KEM-768 encapsulation key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,15 +58,10 @@ pub struct EncapsulationKey(Box<[u8; ENCAPSULATION_KEY_LEN]>);
 
 impl fmt::Debug for EncapsulationKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("EncapsulationKey")
-            .field(&hex_prefix(&self.hash()))
-            .finish()
+        // The key is public; its first bytes are enough to tell keys apart.
+        let prefix: String = self.0[..8].iter().map(|b| format!("{b:02x}")).collect();
+        f.debug_tuple("EncapsulationKey").field(&prefix).finish()
     }
-}
-
-/// The first bytes of a digest, enough to tell keys apart in debug output.
-fn hex_prefix(bytes: &[u8; 32]) -> String {
-    bytes[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl EncapsulationKey {
@@ -82,18 +78,6 @@ impl EncapsulationKey {
     /// The encoded key.
     pub fn as_bytes(&self) -> &[u8; ENCAPSULATION_KEY_LEN] {
         &self.0
-    }
-
-    /// `H(ek) = BLAKE2b-256("ZakuraIwKemEkH__", ek)`, the commitment to this key that the
-    /// note key derivation binds.
-    pub fn hash(&self) -> [u8; 32] {
-        Params::new()
-            .hash_length(32)
-            .personal(EK_HASH_PERSONALIZATION)
-            .hash(&self.0[..])
-            .as_bytes()
-            .try_into()
-            .expect("32-byte hash")
     }
 
     /// Encapsulates to this key with randomness from `rng`, returning the ciphertext and
@@ -130,31 +114,19 @@ impl Drop for KemKeyPair {
 }
 
 impl KemKeyPair {
-    /// Derives the account's key pair from the wallet seed:
-    /// `r = BLAKE2b-512("ZakuraIwKemSeed_", seed ‖ LE32(coin_type) ‖ LE32(account))`,
-    /// used as the 64 bytes of ML-KEM-768 key generation randomness (`d ‖ z`).
+    /// Derives the account's key pair from its hybrid full viewing key:
+    /// `d ‖ z = BLAKE2b-512("ZakuraIwHybKemSd", fvk.to_bytes())`, the 64 bytes of
+    /// ML-KEM-768 key generation randomness (FIPS 203 `d` then `z`), where
+    /// `fvk.to_bytes()` is the 96-byte raw encoding `ak ‖ nk ‖ rivk`.
     ///
-    /// The seed is variable-length and the two integers after it have fixed widths, so
-    /// the input is unambiguous. The seed must be 32 to 252 bytes long, as for ZIP 32.
-    pub fn from_seed(
-        seed: &[u8],
-        coin_type: u32,
-        account: zip32::AccountId,
-    ) -> Result<Self, SeedError> {
-        if !(MIN_SEED_LEN..=MAX_SEED_LEN).contains(&seed.len()) {
-            return Err(SeedError);
-        }
-        let mut state = Params::new()
-            .hash_length(KEY_GENERATION_SEED_SIZE)
-            .personal(KEM_SEED_PERSONALIZATION)
-            .to_state();
-        state
-            .update(seed)
-            .update(&coin_type.to_le_bytes())
-            .update(&u32::from(account).to_le_bytes());
-        let mut randomness = Zeroizing::new([0; KEY_GENERATION_SEED_SIZE]);
-        randomness.copy_from_slice(state.finalize().as_bytes());
-        Ok(Self::from_randomness(randomness))
+    /// Anyone holding the full viewing key can derive the pair, so a viewing-only wallet
+    /// finds hybrid notes. The incoming viewing key is not enough: it is a one-way
+    /// commitment to `ak` and `nk` under `rivk`, and gives neither `nk` nor `rivk`.
+    pub fn from_full_viewing_key(fvk: &FullViewingKey) -> Self {
+        let mut encoding = fvk.to_bytes();
+        let seed = kem_seed(&encoding);
+        encoding.zeroize();
+        Self::from_randomness(seed)
     }
 
     fn from_randomness(randomness: Zeroizing<[u8; KEY_GENERATION_SEED_SIZE]>) -> Self {
@@ -191,4 +163,84 @@ pub(crate) fn throwaway_ciphertext(rng: &mut dyn Rng) -> [u8; CIPHERTEXT_LEN] {
     let keys = KemKeyPair::from_randomness(randomness);
     let (ciphertext, _discarded) = keys.encapsulation_key().encapsulate(rng);
     ciphertext
+}
+
+#[cfg(test)]
+mod tests {
+    use orchard::keys::FullViewingKey;
+    use zip32::AccountId;
+
+    use super::{FULL_VIEWING_KEY_LEN, KemKeyPair, kem_seed};
+    use crate::HybridSpendingKey;
+
+    /// The known-answer full viewing key encoding: 32 bytes of `0x01`, 32 of `0x02` and
+    /// 32 of `0x03`. The seed derivation hashes the bytes; they need not be a valid key.
+    fn kat_encoding() -> [u8; FULL_VIEWING_KEY_LEN] {
+        let mut encoding = [0; FULL_VIEWING_KEY_LEN];
+        encoding[..32].fill(0x01);
+        encoding[32..64].fill(0x02);
+        encoding[64..].fill(0x03);
+        encoding
+    }
+
+    /// The known answer recomputed with Python's `hashlib.blake2b(encoding,
+    /// digest_size=64, person=b"ZakuraIwHybKemSd")`.
+    #[test]
+    fn kem_seed_known_answer() {
+        assert_eq!(
+            hex::encode(*kem_seed(&kat_encoding())),
+            "1f285e84f4c5ed4e951c2dff6a5a448d09cc8454127b00ed7a29c293b3212fa4\
+             28f8eaa080fc11ec40cb4ae9e3bc4d6d8c2123670303daf91bdeea7805b941de"
+        );
+    }
+
+    /// A regression snapshot of the whole chain from a seed to the encapsulation key,
+    /// taken from a first run, not computed independently: the full viewing key needs
+    /// Pallas arithmetic and the encapsulation key ML-KEM, which the Python check above
+    /// does not reimplement. It catches a change in either library.
+    #[test]
+    fn seed_to_encapsulation_key_snapshot() {
+        let key = HybridSpendingKey::from_seed(&[0x01; 32], 1, AccountId::ZERO).unwrap();
+        let fvk = key.fvk().to_bytes();
+        let ek = KemKeyPair::from_full_viewing_key(key.fvk().fvk());
+        let ek_hash = blake2b_simd::Params::new()
+            .hash_length(32)
+            .hash(ek.encapsulation_key().as_bytes());
+        assert_eq!(
+            hex::encode(fvk),
+            "ffe7116d110330bc8d50945bee83ff36218808ec59bc21b8e63db47ad396e812\
+             6e03cd9000c1b9004e1f55f317c191084a07524db69889560a7173d5bfa2e60f\
+             1b78bbf752d6111504ab0df2b961e2641b506a6541a2d6b54abd2f36cfa0141a"
+        );
+        // This step is checked independently: Python's `hashlib.blake2b` of the encoding
+        // above, with `digest_size=64, person=b"ZakuraIwHybKemSd"`.
+        assert_eq!(
+            hex::encode(*kem_seed(&fvk)),
+            "2de27370c6eaf71a80a9d84efca1f971d4942068e4c9fd0195e3f508ea2fe112\
+             6b500df97daf1fe77adf11288ee1cf53b02fbe417108b9100ad5b0af9ae6875c"
+        );
+        // Unpersonalized BLAKE2b-256 of the 1,184-byte encapsulation key.
+        assert_eq!(
+            hex::encode(ek_hash.as_bytes()),
+            "4622ee40b84d887b2120f8a31235e44d43628b7eec0603b703b6a73ddbf0a4d4"
+        );
+    }
+
+    /// The pair depends on every part of the full viewing key, and only on it.
+    #[test]
+    fn the_pair_is_a_function_of_the_full_viewing_key() {
+        let key = HybridSpendingKey::from_seed(&[0x01; 32], 1, AccountId::ZERO).unwrap();
+        let fvk = key.fvk().fvk();
+        let again = FullViewingKey::from_bytes(&fvk.to_bytes()).unwrap();
+        assert_eq!(
+            KemKeyPair::from_full_viewing_key(fvk).encapsulation_key(),
+            KemKeyPair::from_full_viewing_key(&again).encapsulation_key()
+        );
+        let seed = kem_seed(&fvk.to_bytes());
+        for at in [0, 32, 64, FULL_VIEWING_KEY_LEN - 1] {
+            let mut changed = fvk.to_bytes();
+            changed[at] ^= 1;
+            assert_ne!(*kem_seed(&changed), *seed);
+        }
+    }
 }

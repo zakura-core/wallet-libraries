@@ -1,0 +1,300 @@
+//! The hybrid spending key and full viewing key of an account, kept apart from its
+//! ordinary Ironwood keys, and the hybrid receivers derived from them.
+
+use core::fmt;
+
+use blake2b_simd::Params;
+use orchard::keys::{
+    FullViewingKey, OutgoingViewingKey, PreparedIncomingViewingKey, Scope, SpendingKey,
+};
+use zeroize::Zeroizing;
+
+use crate::{
+    kem::{EncapsulationKey, FULL_VIEWING_KEY_LEN, KemKeyPair},
+    send::HybridReceiver,
+};
+
+/// The personalization of the hybrid spending key derived from a seed.
+pub const HYBRID_SPENDING_KEY_PERSONALIZATION: &[u8; 16] = b"ZakuraIwHybridSk";
+
+/// The shortest seed accepted, as for ZIP 32 master keys.
+const MIN_SEED_LEN: usize = 32;
+/// The longest seed accepted, as for ZIP 32 master keys.
+const MAX_SEED_LEN: usize = 252;
+/// Coin types are hardened ZIP 32 indices, so they are below this bound.
+const COIN_TYPE_BOUND: u32 = 1 << 31;
+/// The size of a spending key.
+const SPENDING_KEY_LEN: usize = 32;
+
+/// Why a hybrid spending key could not be derived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyError {
+    /// The seed is not 32 to 252 bytes long.
+    SeedLength,
+    /// The coin type is not below 2^31.
+    CoinType,
+    /// The derived bytes are not a valid Ironwood spending key. This happens with
+    /// negligible probability; the wallet cannot offer hybrid receivers for the account.
+    InvalidSpendingKey,
+}
+
+impl fmt::Display for KeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            KeyError::SeedLength => "the seed must be 32 to 252 bytes long",
+            KeyError::CoinType => "the coin type must be below 2^31",
+            KeyError::InvalidSpendingKey => {
+                "the derived hybrid spending key is not a valid Ironwood spending key"
+            }
+        })
+    }
+}
+
+impl std::error::Error for KeyError {}
+
+/// `sk_hybrid = BLAKE2b-256("ZakuraIwHybridSk", seed ‖ LE32(coin_type) ‖ LE32(account))`.
+///
+/// The seed is the only variable-length input and the two integers after it have fixed
+/// widths, so the input is unambiguous.
+pub(crate) fn hybrid_spending_key_bytes(
+    seed: &[u8],
+    coin_type: u32,
+    account: zip32::AccountId,
+) -> Result<Zeroizing<[u8; SPENDING_KEY_LEN]>, KeyError> {
+    if !(MIN_SEED_LEN..=MAX_SEED_LEN).contains(&seed.len()) {
+        return Err(KeyError::SeedLength);
+    }
+    if coin_type >= COIN_TYPE_BOUND {
+        return Err(KeyError::CoinType);
+    }
+    let hash = Params::new()
+        .hash_length(SPENDING_KEY_LEN)
+        .personal(HYBRID_SPENDING_KEY_PERSONALIZATION)
+        .to_state()
+        .update(seed)
+        .update(&coin_type.to_le_bytes())
+        .update(&u32::from(account).to_le_bytes())
+        .finalize();
+    let mut sk = Zeroizing::new([0; SPENDING_KEY_LEN]);
+    sk.copy_from_slice(hash.as_bytes());
+    Ok(sk)
+}
+
+/// The account's hybrid spending key: an Ironwood spending key used only for hybrid
+/// receivers, separate from the account's ordinary ZIP 32 key.
+///
+/// See the [crate documentation](crate#keys) for the derivation and why it is kept
+/// apart.
+#[derive(Clone)]
+pub struct HybridSpendingKey {
+    sk: SpendingKey,
+    fvk: HybridFullViewingKey,
+}
+
+impl fmt::Debug for HybridSpendingKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HybridSpendingKey")
+            .field("fvk", &self.fvk)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HybridSpendingKey {
+    /// Derives the hybrid spending key of `account` from the wallet `seed`, for the
+    /// network with ZIP 32 coin type `coin_type`, as `SpendingKey::from_bytes` of
+    /// `BLAKE2b-256("ZakuraIwHybridSk", seed ‖ LE32(coin_type) ‖ LE32(account))`.
+    pub fn from_seed(
+        seed: &[u8],
+        coin_type: u32,
+        account: zip32::AccountId,
+    ) -> Result<Self, KeyError> {
+        let bytes = hybrid_spending_key_bytes(seed, coin_type, account)?;
+        let sk = Option::<SpendingKey>::from(SpendingKey::from_bytes(*bytes))
+            .ok_or(KeyError::InvalidSpendingKey)?;
+        Ok(Self {
+            fvk: HybridFullViewingKey::from_fvk(FullViewingKey::from(&sk)),
+            sk,
+        })
+    }
+
+    /// The Ironwood spending key, with which hybrid notes (and refused ECDH-only notes)
+    /// are spent.
+    pub fn spending_key(&self) -> &SpendingKey {
+        &self.sk
+    }
+
+    /// The hybrid full viewing key.
+    pub fn fvk(&self) -> &HybridFullViewingKey {
+        &self.fvk
+    }
+}
+
+/// The account's hybrid full viewing key and the ML-KEM-768 key pair derived from it.
+///
+/// It is all a wallet needs to find, read and recover hybrid notes: a viewing-only
+/// wallet builds it from the full viewing key alone ([`Self::from_fvk`]).
+#[derive(Clone)]
+pub struct HybridFullViewingKey {
+    fvk: FullViewingKey,
+    kem: std::sync::Arc<KemKeyPair>,
+    pub(crate) prepared_external: PreparedIncomingViewingKey,
+    pub(crate) prepared_internal: PreparedIncomingViewingKey,
+}
+
+impl fmt::Debug for HybridFullViewingKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HybridFullViewingKey")
+            .field("kem", &self.kem)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HybridFullViewingKey {
+    /// The hybrid key of the full viewing key `fvk`, which must be one the wallet keeps
+    /// only for hybrid receivers (as [`HybridSpendingKey::fvk`] returns it). Its
+    /// ML-KEM-768 key pair is derived as
+    /// [`KemKeyPair::from_full_viewing_key`] describes.
+    pub fn from_fvk(fvk: FullViewingKey) -> Self {
+        Self {
+            kem: std::sync::Arc::new(KemKeyPair::from_full_viewing_key(&fvk)),
+            prepared_external: PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::External)),
+            prepared_internal: PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::Internal)),
+            fvk,
+        }
+    }
+
+    /// Parses the 96-byte raw full viewing key encoding, as exported from
+    /// [`Self::to_bytes`].
+    pub fn from_bytes(bytes: &[u8; FULL_VIEWING_KEY_LEN]) -> Option<Self> {
+        FullViewingKey::from_bytes(bytes).map(Self::from_fvk)
+    }
+
+    /// The 96-byte raw full viewing key encoding.
+    pub fn to_bytes(&self) -> [u8; FULL_VIEWING_KEY_LEN] {
+        self.fvk.to_bytes()
+    }
+
+    /// The Ironwood full viewing key.
+    pub fn fvk(&self) -> &FullViewingKey {
+        &self.fvk
+    }
+
+    /// The outgoing viewing key of `scope`: external for payments, internal for change.
+    pub fn ovk(&self, scope: Scope) -> OutgoingViewingKey {
+        self.fvk.to_ovk(scope)
+    }
+
+    /// The account's one ML-KEM-768 encapsulation key, which every hybrid receiver of
+    /// the account carries.
+    pub fn encapsulation_key(&self) -> &EncapsulationKey {
+        self.kem.encapsulation_key()
+    }
+
+    pub(crate) fn kem(&self) -> &KemKeyPair {
+        &self.kem
+    }
+
+    /// The external-scope hybrid receiver at diversifier index `j`, to give to payers.
+    pub fn receiver(&self, j: impl Into<orchard::keys::DiversifierIndex>) -> HybridReceiver {
+        HybridReceiver::new(
+            self.fvk.address_at(j, Scope::External),
+            self.encapsulation_key().clone(),
+        )
+    }
+
+    /// The internal-scope hybrid receiver to which the wallet pays its own change.
+    pub fn change_receiver(&self) -> HybridReceiver {
+        HybridReceiver::new(
+            self.fvk.address_at(0u32, Scope::Internal),
+            self.encapsulation_key().clone(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use orchard::keys::{FullViewingKey, Scope, SpendingKey};
+    use zip32::AccountId;
+
+    use super::{HybridSpendingKey, KeyError, hybrid_spending_key_bytes};
+
+    /// The seed of the known answers: 32 bytes of `0x01`.
+    const SEED: [u8; 32] = [0x01; 32];
+    /// Regtest's coin type.
+    const REGTEST_COIN_TYPE: u32 = 1;
+    /// Mainnet's coin type.
+    const MAINNET_COIN_TYPE: u32 = 133;
+
+    /// Known answers recomputed with Python's `hashlib.blake2b(seed + coin_type
+    /// .to_bytes(4, "little") + account.to_bytes(4, "little"), digest_size=32,
+    /// person=b"ZakuraIwHybridSk")`.
+    #[test]
+    fn hybrid_spending_key_known_answers() {
+        let sk = |coin_type, account| {
+            hex::encode(
+                *hybrid_spending_key_bytes(&SEED, coin_type, AccountId::try_from(account).unwrap())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            sk(REGTEST_COIN_TYPE, 0),
+            "a4e270d1d3c7435fba30f53f8b8dad8d1b144c67251ebe60e5bfc0a9482ec90f"
+        );
+        assert_eq!(
+            sk(MAINNET_COIN_TYPE, 2),
+            "a07ec616f04ff8385db9f5bb68644add87a9fd5bd5211911316b17fbc52bd3e4"
+        );
+        // The spending key is those bytes.
+        let key = HybridSpendingKey::from_seed(&SEED, REGTEST_COIN_TYPE, AccountId::ZERO).unwrap();
+        assert_eq!(
+            hex::encode(key.spending_key().to_bytes()),
+            sk(REGTEST_COIN_TYPE, 0)
+        );
+    }
+
+    #[test]
+    fn seeds_and_coin_types_are_checked_as_for_zip_32() {
+        let derive = |seed: &[u8], coin_type| {
+            HybridSpendingKey::from_seed(seed, coin_type, AccountId::ZERO).map(|_| ())
+        };
+        assert_eq!(derive(&[1; 31], 1), Err(KeyError::SeedLength));
+        assert_eq!(derive(&[1; 253], 1), Err(KeyError::SeedLength));
+        assert_eq!(derive(&[1; 252], 1), Ok(()));
+        assert_eq!(derive(&[1; 32], 1 << 31), Err(KeyError::CoinType));
+    }
+
+    /// The hybrid key is not the account's ordinary key, and neither scope of the
+    /// ordinary key recognises a hybrid address, nor the other way round: ordinary
+    /// addresses are never hybrid receivers.
+    #[test]
+    fn hybrid_and_ordinary_addresses_are_disjoint() {
+        let ordinary =
+            SpendingKey::from_zip32_seed(&SEED, REGTEST_COIN_TYPE, AccountId::ZERO).unwrap();
+        let ordinary = FullViewingKey::from(&ordinary);
+        let hybrid =
+            HybridSpendingKey::from_seed(&SEED, REGTEST_COIN_TYPE, AccountId::ZERO).unwrap();
+        assert_ne!(ordinary.to_bytes(), hybrid.fvk().to_bytes());
+        for from in [Scope::External, Scope::Internal] {
+            for to in [Scope::External, Scope::Internal] {
+                for j in 0u32..4 {
+                    let hybrid_address = hybrid.fvk().fvk().address_at(j, from);
+                    assert!(
+                        ordinary
+                            .to_ivk(to)
+                            .diversifier_index(&hybrid_address)
+                            .is_none()
+                    );
+                    let ordinary_address = ordinary.address_at(j, from);
+                    assert!(
+                        hybrid
+                            .fvk()
+                            .fvk()
+                            .to_ivk(to)
+                            .diversifier_index(&ordinary_address)
+                            .is_none()
+                    );
+                }
+            }
+        }
+    }
+}
