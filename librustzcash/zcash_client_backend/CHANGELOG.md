@@ -7,6 +7,11 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- `create_pczt_from_proposal_on_branch` applies the selected branch and expiry
+  before a hardware wallet request is finalized.
+
 ## [0.2.0-rc.6] - 2026-12-16
 
 ### Added

@@ -137,6 +137,8 @@ pub fn validate_transaction_for_target(
 /// the authoritative PCZT must retain the note openings and viewing keys that establish
 /// that the actions spend zero value. A redacted signer view is insufficient.
 ///
+/// A PCZT explicitly bound to a compatible branch is checked against its installed
+/// rules. The caller must still compare its exact ID with the live payment branch.
 /// The same limits apply: this does not check proofs, signatures, input availability or
 /// network freshness. Its bundle counts are the PCZT's final, padded counts.
 #[cfg(feature = "pczt")]
@@ -155,7 +157,10 @@ pub fn validate_pczt_for_target(
         params,
         target_height,
         Candidate {
-            declared_branch: *global.consensus_branch_id(),
+            declared_branch: global
+                .branch_rules()
+                .map(u32::from)
+                .unwrap_or(*global.consensus_branch_id()),
             version: TxVersion::read(std::io::Cursor::new(encoded)).ok(),
             version_header,
             expiry_height: *global.expiry_height(),

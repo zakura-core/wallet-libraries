@@ -2862,6 +2862,42 @@ where
     FeeRuleT: FeeRule,
     <DbT as WalletRead>::AccountId: serde::Serialize,
 {
+    let branch = consensus::BranchId::for_height(params, proposal.min_target_height().into());
+    create_pczt_from_proposal_on_branch::<_, _, InputsErrT, _, ChangeErrT, _>(
+        wallet_db,
+        params,
+        branch.into(),
+        account_id,
+        ovk_policy,
+        proposal,
+        expiry_height,
+        orchard_pool_padding,
+    )
+}
+
+/// Like [`create_pczt_from_proposal`], but commit to the selected payment branch
+/// before finalizing any signatures. The caller must recheck that branch on
+/// the submission connection and retain the original request for retries.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[cfg(feature = "pczt")]
+pub fn create_pczt_from_proposal_on_branch<DbT, ParamsT, InputsErrT, FeeRuleT, ChangeErrT, N>(
+    wallet_db: &mut DbT,
+    params: &ParamsT,
+    payment: crate::proto::PaymentBranch,
+    account_id: <DbT as WalletRead>::AccountId,
+    ovk_policy: OvkPolicy,
+    proposal: &Proposal<FeeRuleT, N>,
+    expiry_height: Option<BlockHeight>,
+    orchard_pool_padding: BundlePadding,
+) -> Result<pczt::Pczt, CreateErrT<DbT, InputsErrT, FeeRuleT, ChangeErrT, N>>
+where
+    DbT: WalletWrite + WalletCommitmentTrees,
+    ParamsT: consensus::Parameters + Clone,
+    FeeRuleT: FeeRule,
+    <DbT as WalletRead>::AccountId: serde::Serialize,
+{
+    let expiry_height =
+        payment.expiry_override(params, proposal.min_target_height().into(), expiry_height);
     let account = wallet_db
         .get_account(account_id)
         .map_err(Error::DataSource)?
@@ -2944,7 +2980,8 @@ where
         build_result.pczt_parts.expiry_height = expiry_height;
     }
 
-    let created = Creator::build_from_parts(build_result.pczt_parts).ok_or(PcztError::Build)?;
+    let created = Creator::build_from_parts_on_branch(build_result.pczt_parts, payment.branch())
+        .ok_or(PcztError::Build)?;
 
     let io_finalized = IoFinalizer::new(created).finalize_io()?;
 

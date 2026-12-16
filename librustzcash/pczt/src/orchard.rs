@@ -25,10 +25,7 @@ use {
     },
 };
 #[cfg(feature = "orchard")]
-use {
-    orchard::ValuePool,
-    zcash_protocol::consensus::{BranchId, OrchardProtocolRevision},
-};
+use {orchard::ValuePool, zcash_protocol::consensus::OrchardProtocolRevision};
 
 use crate::{
     common::{Global, Zip32Derivation},
@@ -1833,12 +1830,12 @@ pub(crate) fn bundle_version_for_revision(
 }
 
 /// Returns the Orchard-pool [`BundleVersion`] implied by the given PCZT global data,
-/// or `None` if the PCZT's consensus branch ID is unrecognized or predates NU5 (under
+/// or `None` if the PCZT has no selected rules or predates NU5 (under
 /// which the Orchard protocol is not supported).
 #[cfg(feature = "orchard")]
 pub(crate) fn orchard_bundle_version(global: &crate::common::Global) -> Option<BundleVersion> {
-    BranchId::try_from(global.consensus_branch_id)
-        .ok()?
+    global
+        .branch_rules()?
         .orchard_protocol_revision()
         .and_then(|revision| bundle_version_for_revision(revision, orchard::ValuePool::Orchard))
 }

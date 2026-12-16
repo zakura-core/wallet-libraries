@@ -7,6 +7,11 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- Preserve a wallet-selected V5 or V6 branch ID through signing and extraction.
+  Serialized requests require explicit selection again after parsing.
+
 ## [0.2.0-rc.6] - 2026-12-16
 
 ### Changed
