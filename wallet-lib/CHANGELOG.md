@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.5] - 2026-12-16
+
+### Changed
+
+- Use the wallet backend and PQ key releases that carry the entered address of a PQ transparent payment to Ironwood and check ZIP 48 cosigner keys and origins.
+
 ## [0.2.0-rc.4] - 2026-12-15
 
 ### Changed

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.5] - 2026-12-16
+
+### Changed
+
+- Align dependencies with the wallet 0.2.0-rc.5 release.
+
 ## [0.2.0-rc.4] - 2026-12-15
 
 ### Changed

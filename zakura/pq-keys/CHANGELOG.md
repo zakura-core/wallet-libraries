@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.5] - 2026-12-16
+
 ### Fixed
 
 - Verify every new key in a PQ transparent cosigner's own batch before accepting
