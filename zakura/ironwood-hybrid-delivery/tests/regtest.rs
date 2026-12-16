@@ -600,7 +600,7 @@ fn build(
                 )
                 .unwrap(),
         }
-        let mut scheme = HybridDelivery::new();
+        let mut delivery = HybridDelivery::enable::<zip317::FeeError>(&mut builder).unwrap();
         let outputs = payments
             .iter()
             .map(|(receiver, value)| (receiver.clone(), ovk.clone(), *value))
@@ -611,9 +611,8 @@ fn build(
             );
         for (n, (receiver, ovk, value)) in outputs.enumerate() {
             let memo = MemoBytes::from_bytes(format!("regtest output {n}").as_bytes()).unwrap();
-            scheme
-                .add_ironwood_output::<_, _, zip317::FeeError>(
-                    &mut builder,
+            delivery
+                .add_output::<zip317::FeeError>(
                     Some(ovk),
                     receiver,
                     Zatoshis::from_u64(value).unwrap(),
@@ -621,9 +620,6 @@ fn build(
                 )
                 .unwrap();
         }
-        scheme
-            .enable::<_, _, zip317::FeeError>(&mut builder)
-            .unwrap();
         builder
     };
     let fee = make(1).get_fee(&rule).unwrap().into_u64();

@@ -59,13 +59,24 @@
 //!   note is an ordinary Ironwood note. Random filler is never used, because random
 //!   bytes can be told apart from a real ciphertext.
 //!
-//! The sending API takes a [`Receiver`], hybrid or legacy. A hybrid receiver is always
-//! paid with a hybrid note: [`HybridReceiver`] has no accessor for its bare address, a
-//! [`Receiver`] parsed from a hybrid encoding is hybrid or an error, never a legacy
-//! receiver at the same address, and [`HybridDelivery`] refuses to build a bundle that
-//! pays one address both ways. That protects against mistakes, not against a sender who
-//! means to pay the raw address with an ordinary transaction builder; the recipient
-//! refuses such a note.
+//! The sending API takes a [`Receiver`], hybrid or legacy, and pays it only through a
+//! [`HybridDelivery`] handle. [`HybridDelivery::enable`] (transaction builder) and
+//! [`HybridDelivery::enable_on_bundle`] (bare bundle builder) install the hybrid scheme
+//! in the builder first, so that the bundle will be of the delivery variant, and only
+//! then return the handle; there is no other way to add an output that pays a
+//! [`Receiver`]. What this enforces:
+//!
+//! - A hybrid receiver's output cannot be added to a builder without delivery turned
+//!   on, so forgetting a step cannot produce an ECDH-only note to a hybrid receiver.
+//! - The build fails if an Ironwood output was added to the builder directly instead
+//!   of through the handle, if an output's address differs from the receiver recorded
+//!   for it, or if one address is paid both as a hybrid and as a legacy receiver.
+//! - [`HybridReceiver`] has no accessor for its bare address, and a [`Receiver`] parsed
+//!   from a hybrid encoding is hybrid or an error, never a legacy receiver.
+//!
+//! This protects against mistakes, not against a sender who means to pay the raw
+//! address with an ordinary builder, or who replaces the builder's scheme after enabling
+//! it; the recipient refuses an ECDH-only note to a hybrid receiver.
 //!
 //! # Receiving
 //!

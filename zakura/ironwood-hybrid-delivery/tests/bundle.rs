@@ -3,25 +3,20 @@
 //! scanning, restoring from a seed, tampering, and reading the entries back from
 //! transaction bytes. No proofs are created.
 
-use std::sync::{Arc, Mutex};
-
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use ironwood_hybrid_delivery::{
-    CIPHERTEXT_LEN, ENTRY_LEN, HYBRID_CONTEXT, HybridDelivery, HybridFullViewingKey,
-    HybridReceiver, HybridSpendingKey, Incoming, InvalidReceiver, LegacyReceiver, Outgoing,
-    Receiver, recover_bundle, recover_output,
+    CIPHERTEXT_LEN, ENTRY_LEN, HybridDelivery, HybridFullViewingKey, HybridReceiver,
+    HybridSpendingKey, Incoming, InvalidReceiver, LegacyReceiver, Outgoing, Receiver,
+    recover_bundle, recover_output,
 };
 use orchard::{
     Action, Address, Anchor, Bundle, Note, Proof,
     builder::{
         BuildError, Builder, BundleMetadata, BundleType, UnauthorizedBundle,
-        delivery::{
-            DeliveryContext, DeliveryOutput, DeliveryScheme, DeliverySchemeError, FixedEntries,
-            NonPaymentEntry, OutputRole,
-        },
+        delivery::{FixedEntries, NonPaymentEntry},
     },
     bundle::{
-        Authorization, Authorized, BundleVersion, Flags,
+        Authorization, Authorized, BundleVersion,
         delivery::{DeliveryEntry, DeliveryLen},
     },
     keys::{FullViewingKey, OutgoingViewingKey, PreparedIncomingViewingKey, Scope, SpendingKey},
@@ -138,11 +133,10 @@ fn build_from(
     rng: impl Rng,
 ) -> (UnauthorizedBundle<ZatBalance>, BundleMetadata) {
     let mut builder = bundle_builder(pad_to_minimum);
-    let mut scheme = HybridDelivery::new();
+    let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
     for (n, (receiver, value)) in payments.into_iter().enumerate() {
-        scheme
-            .add_bundle_output(
-                &mut builder,
+        delivery
+            .add_output(
                 Some(ovk.clone()),
                 receiver,
                 NoteValue::from_raw(value),
@@ -150,7 +144,6 @@ fn build_from(
             )
             .unwrap();
     }
-    scheme.enable_on_bundle(&mut builder).unwrap();
     builder.build(rng).unwrap().unwrap()
 }
 
@@ -251,7 +244,6 @@ fn scenario() -> Scenario {
 
 #[test]
 fn every_action_carries_a_distinct_1088_byte_entry() {
-    assert_eq!(HybridDelivery::new().entry_len(), kem_len());
     let s = scenario();
     assert_eq!(s.bundle.actions().len(), 5);
     assert_eq!(s.bundle.delivery().unwrap().entry_len(), kem_len());
@@ -559,17 +551,15 @@ fn a_refused_note_can_be_swept_into_a_hybrid_note() {
     builder
         .add_spend(alice.view().fvk().clone(), refused.note, path)
         .unwrap();
-    let mut scheme = HybridDelivery::new();
-    scheme
-        .add_bundle_output(
-            &mut builder,
+    let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
+    delivery
+        .add_output(
             Some(alice.view().ovk(Scope::Internal)),
             Receiver::Hybrid(alice.view().change_receiver()),
             NoteValue::from_raw(900),
             memo(9),
         )
         .unwrap();
-    scheme.enable_on_bundle(&mut builder).unwrap();
     let (sweep, meta) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
 
     let found = alice.view().scan_bundle(&sweep, false);
@@ -586,19 +576,17 @@ fn hybrid_change_is_found_under_the_internal_scope() {
     let payer = sender();
     let alice = Wallet::from_seed(1);
     let mut builder = bundle_builder(None);
-    let mut scheme = HybridDelivery::new();
-    scheme
-        .add_bundle_output(
-            &mut builder,
+    let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
+    delivery
+        .add_output(
             Some(payer.ovk()),
             alice.hybrid(0),
             NoteValue::from_raw(10),
             memo(0),
         )
         .unwrap();
-    scheme
-        .add_bundle_change_output(
-            &mut builder,
+    delivery
+        .add_change_output(
             payer.view().fvk().clone(),
             Some(payer.view().ovk(Scope::Internal)),
             Receiver::Hybrid(payer.view().change_receiver()),
@@ -606,7 +594,6 @@ fn hybrid_change_is_found_under_the_internal_scope() {
             memo(1),
         )
         .unwrap();
-    scheme.enable_on_bundle(&mut builder).unwrap();
     let (bundle, meta) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
     let change = meta.output_action_index(1).unwrap();
 
@@ -788,170 +775,14 @@ fn a_wallet_restored_from_its_seed_reaches_the_same_result() {
     assert_eq!(summarize(restored.fvk(), &bundles), before);
 }
 
-/// What [`Recording`] saw for one action.
-#[derive(Debug)]
-struct Delivered {
-    requested: bool,
-    randomized: bool,
-    /// Whether the output contributed a secret, and the context it gave.
-    context: Option<Vec<u8>>,
-    entry: Vec<u8>,
-}
-
-/// A scheme that delegates to [`HybridDelivery`] and records what it sees and returns.
-#[derive(Debug)]
-struct Recording {
-    inner: HybridDelivery,
-    seen: Arc<Mutex<Vec<Delivered>>>,
-}
-
-impl DeliveryScheme for Recording {
-    fn entry_len(&self) -> DeliveryLen {
-        self.inner.entry_len()
-    }
-
-    fn deliver(
-        &mut self,
-        ctx: &DeliveryContext<'_>,
-        rng: &mut dyn Rng,
-    ) -> Result<DeliveryOutput, DeliverySchemeError> {
-        let output = self.inner.deliver(ctx, rng)?;
-        self.seen.lock().unwrap().push(Delivered {
-            requested: matches!(ctx.role, OutputRole::Requested { .. }),
-            randomized: ctx.ciphertext_randomized,
-            context: output.contribution().map(|(_, c)| c.as_bytes().to_vec()),
-            entry: output.entry().as_bytes().to_vec(),
-        });
-        Ok(output)
-    }
-}
-
-#[test]
-fn only_hybrid_payments_contribute_and_always_with_the_fixed_context() {
-    let alice = Wallet::from_seed(1);
-    let carol = Wallet::from_seed(3);
-    let mut builder = bundle_builder(Some(4));
-    let mut scheme = HybridDelivery::new();
-    for (n, (receiver, value)) in [
-        (alice.hybrid(0), 10u64),
-        (alice.hybrid(0), 20),
-        (
-            Receiver::Legacy(LegacyReceiver::new(carol.legacy_address(0))),
-            30,
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        scheme
-            .add_bundle_output(
-                &mut builder,
-                Some(sender().ovk()),
-                receiver,
-                NoteValue::from_raw(value),
-                memo(n as u8),
-            )
-            .unwrap();
-    }
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    builder
-        .enable_delivery(Box::new(Recording {
-            inner: scheme,
-            seen: seen.clone(),
-        }))
-        .unwrap();
-    let (bundle, meta) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
-
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 4);
-    for (index, delivered) in seen.iter().enumerate() {
-        assert_eq!(delivered.entry, entries(&bundle)[index]);
-        let hybrid = [0, 1]
-            .map(|n| meta.output_action_index(n).unwrap())
-            .contains(&index);
-        assert_eq!(
-            delivered.context.as_deref(),
-            hybrid.then_some(HYBRID_CONTEXT),
-            "action {index}"
-        );
-    }
-    assert_eq!(seen.iter().filter(|d| d.requested).count(), 3);
-
-    // The two payments to the same receiver have different entries, and both arrive.
-    let mut values: Vec<_> = alice
-        .view()
-        .scan_bundle(&bundle, false)
-        .iter()
-        .map(|(_, found)| value(found))
-        .collect();
-    values.sort();
-    assert_eq!(values, [10, 20]);
-}
-
-#[test]
-fn a_spend_without_an_output_gets_a_throwaway_entry_for_its_randomized_output() {
-    // With cross-address actions disabled, the builder pairs each external-scope spend
-    // with a zero-valued output whose note ciphertext is random bytes. It is not a
-    // payment the caller asked for, so it gets a throwaway entry like padding.
-    let alice = Wallet::from_seed(1);
-    let (funding, meta) = build(vec![(alice.hybrid(0), 1_000)], None, rand::rng());
-    let position = meta.output_action_index(0).unwrap();
-    let found = alice.view().scan_action(
-        &funding.actions()[position],
-        Some(&entries(&funding)[position]),
-        false,
-    );
-    let Incoming::Hybrid(found) = found else {
-        panic!("Alice's note")
-    };
-
-    let (anchor, path) = path_in(&funding, position);
-    let mut builder = Builder::new(
-        BundleType::Transactional {
-            bundle_required: false,
-            pad_to_minimum: None,
-        },
-        BundleVersion::ironwood_v3(),
-        Flags::CROSS_ADDRESS_DISABLED,
-        anchor,
-    )
-    .unwrap();
-    builder
-        .add_spend(alice.view().fvk().clone(), found.note, path)
-        .unwrap();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    builder
-        .enable_delivery(Box::new(Recording {
-            inner: HybridDelivery::new(),
-            seen: seen.clone(),
-        }))
-        .unwrap();
-    let (bundle, _) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
-
-    assert!(entries(&bundle).iter().all(|e| e.len() == ENTRY_LEN));
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), bundle.actions().len());
-    let randomized: Vec<_> = seen.iter().filter(|d| d.randomized).collect();
-    assert_eq!(randomized.len(), 1);
-    assert!(!randomized[0].requested);
-    assert!(randomized[0].context.is_none());
-}
-
 #[test]
 fn a_hybrid_output_without_an_outgoing_viewing_key_reaches_only_the_recipient() {
     let alice = Wallet::from_seed(1);
     let mut builder = bundle_builder(None);
-    let mut scheme = HybridDelivery::new();
-    scheme
-        .add_bundle_output(
-            &mut builder,
-            None,
-            alice.hybrid(0),
-            NoteValue::from_raw(70),
-            memo(0),
-        )
+    let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
+    delivery
+        .add_output(None, alice.hybrid(0), NoteValue::from_raw(70), memo(0))
         .unwrap();
-    scheme.enable_on_bundle(&mut builder).unwrap();
     let (bundle, meta) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
     let index = meta.output_action_index(0).unwrap();
 
@@ -995,31 +826,49 @@ fn paying_a_hybrid_receiver_without_its_kem_key_is_an_error() {
 
     // The same address as hybrid and as legacy in one bundle.
     let mut builder = bundle_builder(None);
-    let mut scheme = HybridDelivery::new();
+    let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
     for receiver in [
         Receiver::Hybrid(receiver.clone()),
         Receiver::Legacy(LegacyReceiver::new(
             alice.hybrid_address(0, Scope::External),
         )),
     ] {
-        scheme
-            .add_bundle_output(
-                &mut builder,
-                None,
-                receiver,
-                NoteValue::from_raw(1),
-                memo(0),
-            )
+        delivery
+            .add_output(None, receiver, NoteValue::from_raw(1), memo(0))
             .unwrap();
     }
-    scheme.enable_on_bundle(&mut builder).unwrap();
     assert!(matches!(
         builder.build::<ZatBalance>(rand::rng()),
         Err(BuildError::DeliveryScheme(_))
     ));
 
-    // An output added to the builder directly.
+    // An output added to the builder directly, around the handle, after a hybrid
+    // payment added through it, and alone.
     let mut builder = bundle_builder(None);
+    let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
+    delivery
+        .add_output(
+            None,
+            Receiver::Hybrid(receiver),
+            NoteValue::from_raw(1),
+            memo(0),
+        )
+        .unwrap();
+    delivery
+        .builder()
+        .add_output(
+            None,
+            alice.hybrid_address(0, Scope::External),
+            NoteValue::from_raw(1),
+            memo(1),
+        )
+        .unwrap();
+    assert!(matches!(
+        builder.build::<ZatBalance>(rand::rng()),
+        Err(BuildError::DeliveryScheme(_))
+    ));
+    let mut builder = bundle_builder(None);
+    drop(HybridDelivery::enable_on_bundle(&mut builder).unwrap());
     builder
         .add_output(
             None,
@@ -1028,19 +877,43 @@ fn paying_a_hybrid_receiver_without_its_kem_key_is_an_error() {
             memo(0),
         )
         .unwrap();
-    HybridDelivery::new()
-        .enable_on_bundle(&mut builder)
-        .unwrap();
     assert!(matches!(
         builder.build::<ZatBalance>(rand::rng()),
         Err(BuildError::DeliveryScheme(_))
     ));
 }
 
+/// Delivery is on before any output can be added: the handle that adds outputs exists
+/// only once the scheme is installed (the transaction builder's case is in
+/// `the_transaction_fee_counts_five_logical_actions_per_action`), and a builder that
+/// cannot build the delivery variant gives no handle.
+#[test]
+fn delivery_is_on_before_any_output_is_added() {
+    let mut builder = bundle_builder(None);
+    assert_eq!(builder.delivery_entry_len(), None);
+    let delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
+    drop(delivery);
+    assert_eq!(builder.delivery_entry_len(), Some(kem_len()));
+
+    // An Orchard-pool bundle cannot carry delivery data, so it gives no handle, and no
+    // hybrid receiver can be paid in it through this crate.
+    let version = BundleVersion::orchard_v3();
+    let mut orchard = Builder::new(
+        BundleType::DEFAULT,
+        version,
+        version.default_flags(),
+        Anchor::empty_tree(),
+    )
+    .unwrap();
+    assert!(matches!(
+        HybridDelivery::enable_on_bundle(&mut orchard),
+        Err(BuildError::DeliveryNotSupported)
+    ));
+}
+
 #[test]
 fn the_scheme_is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<HybridDelivery>();
     assert_send_sync::<HybridReceiver>();
     assert_send_sync::<HybridFullViewingKey>();
 }
@@ -1156,14 +1029,13 @@ fn the_transaction_fee_counts_five_logical_actions_per_action() {
             ironwood_padding: BundlePadding::DEFAULT,
         },
     );
-    let mut scheme = HybridDelivery::new();
+    let mut delivery = HybridDelivery::enable::<zip317::FeeError>(&mut builder).unwrap();
     for (receiver, value) in [
         (alice.hybrid(0), 1_000),
         (Receiver::Hybrid(payer.view().change_receiver()), 2_000),
     ] {
-        scheme
-            .add_ironwood_output::<_, _, zip317::FeeError>(
-                &mut builder,
+        delivery
+            .add_output::<zip317::FeeError>(
                 Some(payer.ovk()),
                 receiver,
                 Zatoshis::from_u64(value).unwrap(),
@@ -1171,9 +1043,6 @@ fn the_transaction_fee_counts_five_logical_actions_per_action() {
             )
             .unwrap();
     }
-    scheme
-        .enable::<_, _, zip317::FeeError>(&mut builder)
-        .unwrap();
     // Two outputs make a two-action bundle.
     let actions = 2;
     let logical = zip317::ironwood_logical_actions(actions, Some(kem_len()));

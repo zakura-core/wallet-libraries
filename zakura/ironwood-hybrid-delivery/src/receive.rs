@@ -326,17 +326,15 @@ mod tests {
             Anchor::empty_tree(),
         )
         .unwrap();
-        let mut scheme = HybridDelivery::new();
-        scheme
-            .add_bundle_output(
-                &mut builder,
+        let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
+        delivery
+            .add_output(
                 Some(sender_ovk),
                 Receiver::Hybrid(recipient.fvk().receiver(0u32)),
                 NoteValue::from_raw(5),
                 [0; 512],
             )
             .unwrap();
-        scheme.enable_on_bundle(&mut builder).unwrap();
         let (bundle, meta) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
         let index = meta.output_action_index(0).unwrap();
         (bundle, index)
