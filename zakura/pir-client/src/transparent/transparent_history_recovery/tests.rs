@@ -227,7 +227,7 @@ fn cover(adapter: &mut TransparentHistoryRecovery, map: &ShardMap) {
 /// filter or private request, with the store reset.
 fn publication_change(adapter: &mut TransparentHistoryRecovery, map: &ShardMap) {
     let mut filters = CountingFilters::serving(serde_json::to_vec(map).unwrap());
-    let mut shards = CountingShards::serving(SCHEMA);
+    let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
     assert!(matches!(
         adapter.recover(
             &watch(),

@@ -175,18 +175,24 @@ fn a_service_with_another_schema_is_refused() {
 fn v12_requires_a_pre_nu8_target_and_publication() {
     use crate::transparent::engine::V12;
     let mut publication = map();
-    let mut shards = CountingShards::serving(V12);
     let activation = 3_685_000;
     publication.shards.last_mut().unwrap().end_height = activation - 1;
-    let (_, schema) = legacy_geometry(&mut shards, &publication, activation - 1).unwrap();
+    let raw = serde_json::to_vec(&publication).unwrap();
+    let mut shards = CountingShards::for_map(V12, &raw);
+    let (_, schema) = legacy_geometry(&mut shards, &publication, &raw, activation - 1)
+        .unwrap()
+        .unwrap();
     assert_eq!(schema.name(), V12);
-    assert!(legacy_geometry(&mut shards, &publication, activation).is_err());
+    assert!(legacy_geometry(&mut shards, &publication, &raw, activation).is_err());
     publication.shards.last_mut().unwrap().end_height = activation;
-    assert!(legacy_geometry(&mut shards, &publication, activation - 1).is_err());
+    let raw = serde_json::to_vec(&publication).unwrap();
+    let mut shards = CountingShards::for_map(V12, &raw);
+    assert!(legacy_geometry(&mut shards, &publication, &raw, activation - 1).is_err());
     assert!(
         legacy_geometry(
-            &mut CountingShards::serving(SCHEMA),
+            &mut CountingShards::for_map(SCHEMA, &raw),
             &publication,
+            &raw,
             activation
         )
         .is_ok()

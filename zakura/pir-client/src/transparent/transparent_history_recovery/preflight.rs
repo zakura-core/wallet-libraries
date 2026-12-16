@@ -40,12 +40,20 @@ pub(super) fn accepted_target<A: Copy>(
 pub(crate) fn legacy_geometry(
     transport: &mut impl ShardTransport,
     map: &ShardMap,
+    raw_map: &[u8],
     target: u64,
-) -> Result<(ServiceGeometry, HistorySchema), RecoveryError> {
+) -> Result<Option<(ServiceGeometry, HistorySchema)>, RecoveryError> {
     use crate::transparent::engine::V12;
     use zcash_protocol::consensus::{MAIN_NETWORK, NetworkUpgrade, Parameters as _};
 
-    let geometry = read_geometry(transport)?;
+    use sha2::{Digest, Sha256};
+    let (raw_init, _) = transport.init().map_err(failure)?;
+    let digest = hex::encode(Sha256::digest(raw_map));
+    let Some(geometry) =
+        crate::transparent::engine::init::init_for_map(&raw_init, &digest).map_err(failure)?
+    else {
+        return Ok(None);
+    };
     let schema = match geometry.schema.as_str() {
         SCHEMA => HistorySchema::Current,
         V12 => {
@@ -71,7 +79,7 @@ pub(crate) fn legacy_geometry(
             ));
         }
     };
-    Ok((geometry, schema))
+    Ok(Some((geometry, schema)))
 }
 
 /// Refuses a filter source using the parent filter experiment, whose selective child
@@ -178,17 +186,13 @@ pub(crate) fn check_publication_limits(
     )
 }
 
-fn read_geometry(transport: &mut impl ShardTransport) -> Result<ServiceGeometry, RecoveryError> {
-    let (raw_init, _) = transport.init().map_err(failure)?;
-    crate::transparent::engine::parse_init(&raw_init).map_err(failure)
-}
-
 /// PQ transparent recovery always requires the current schema.
 #[cfg(feature = "sqlite")]
 pub(crate) fn service_geometry(
     transport: &mut impl ShardTransport,
 ) -> Result<ServiceGeometry, RecoveryError> {
-    let geometry = read_geometry(transport)?;
+    let (raw_init, _) = transport.init().map_err(failure)?;
+    let geometry = crate::transparent::engine::parse_init(&raw_init).map_err(failure)?;
     ensure_valid(
         geometry.schema == SCHEMA,
         "service serves an unsupported shard schema",

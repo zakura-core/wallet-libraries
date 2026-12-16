@@ -148,7 +148,8 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
         height: last.end_height,
         hash: last.terminal_block_hash.clone(),
     };
-    let (geometry, schema) = legacy_geometry(transport, &map, target.height)?;
+    let (geometry, schema) = legacy_geometry(transport, &map, &raw_map, target.height)?
+        .ok_or_else(|| failure("init and shard map disagree"))?;
     let chain = PublicationChain::of(&map);
     let work = WorkLimits {
         max_queries: Some(limits.queries),
@@ -190,7 +191,7 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
             transport,
             &work,
             &target,
-            schema,
+            Some(schema),
             &mut None,
         ) {
             Ok(report) => report,
@@ -426,7 +427,7 @@ mod tests {
             ),
         ] {
             let mut filters = CountingFilters::serving(serde_json::to_vec(&published).unwrap());
-            let mut shards = CountingShards::serving(SCHEMA);
+            let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
             assert!(matches!(
                 discover(&candidates(2), floor, &limits, &mut filters, &mut shards),
                 Err(RecoveryError::Invalid(_))
@@ -453,6 +454,20 @@ mod tests {
             }
         );
         assert_eq!((filters.maps, filters.filters, shards.calls()), (1, 0, 0));
+    }
+
+    #[test]
+    fn discovery_requires_the_exact_map_digest_before_reading_filters() {
+        for digests in [vec![], vec!["00".repeat(32)]] {
+            let mut filters = CountingFilters::default();
+            let mut shards = CountingShards::serving(SCHEMA);
+            shards.digests = digests;
+            assert!(matches!(
+                discover(&candidates(2), floor(), &LIMITS, &mut filters, &mut shards),
+                Err(RecoveryError::Failure(_))
+            ));
+            assert_eq!((filters.maps, filters.filters, shards.calls()), (1, 0, 1));
+        }
     }
 
     #[test]

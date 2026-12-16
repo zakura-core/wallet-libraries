@@ -1000,6 +1000,61 @@ fn tail_revision(batch: &Seen) -> RecoveryRevision {
 }
 
 #[test]
+fn mixed_v12_and_v13_maps_never_bind_the_companion() {
+    use zakura_pir_client::transparent::testing::service::publish_v12;
+    use zakura_pir_client::transparent::{HttpExchange, HttpFailure, HttpReply, HttpRequest};
+
+    struct Mixed {
+        maps: Loopback,
+        service: Loopback,
+    }
+    impl HttpExchange for Mixed {
+        fn send(&self, request: &HttpRequest) -> Result<HttpReply, HttpFailure> {
+            if request.path == "/transparent/v1/filters/shards" {
+                self.maps.send(request)
+            } else {
+                self.service.send(request)
+            }
+        }
+    }
+
+    let _heavy = HEAVY.lock().unwrap_or_else(PoisonError::into_inner);
+    for legacy_init in [true, false] {
+        let tip = H0 + 399;
+        let mut f = Fixture::new(H0 + 250, tip);
+        let shards = [sealed(H0, tip, noise(H0, tip, 0))];
+        let old = f.dir.path().join("v12");
+        let new = f.dir.path().join("v13");
+        publish_v12(&old, &shards, SEAL, |at| f.block(at));
+        fixture::publish(&new, &shards, SEAL, |at| f.block(at), vec![]);
+        let (maps, service) = if legacy_init {
+            (&new, &old)
+        } else {
+            (&old, &new)
+        };
+        let mut other = Server::start();
+        f.url = Some(f.server.serve(service));
+        let mixed = Mixed {
+            maps: Loopback::new(&other.serve(maps)),
+            service: f.exchange(),
+        };
+        let before = f.companion_dump();
+        let watch = f.watch();
+        let chain = WalletChain::new(f.st.wallet().db(), watch.target.unwrap());
+        let result =
+            f.companion
+                .as_mut()
+                .unwrap()
+                .pass(&watch, &chain, mixed, RESPONSE_LIMIT, &|| false);
+        assert!(matches!(result, Err(PassError::Failure(_))), "{result:?}");
+        assert_eq!(other.requests().len(), 2);
+        assert_eq!(f.companion_dump(), before);
+        f.open();
+        f.sync_until_complete(3);
+    }
+}
+
+#[test]
 fn v12_recovery_continues_on_v13_after_reopening_the_wallet_companion() {
     use zakura_pir_client::transparent::testing::service::publish_v12;
 

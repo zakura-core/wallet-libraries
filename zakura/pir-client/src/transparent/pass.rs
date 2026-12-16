@@ -140,6 +140,11 @@ impl TransparentHistoryRecovery {
     /// [`Outcome::Behind`](crate::transparent::Outcome::Behind) at once. Commits keep the watch set's context
     /// either way.
     ///
+    /// If init advertises a different map digest, the wallet fetches both
+    /// documents once more before touching saved coverage. A second mismatch
+    /// returns [`PassError::Failure`]. A mismatch on refresh leaves the batch
+    /// pending until a new pass can start with a consistent publication.
+    ///
     /// The batch is built from the shard map the sync finished with, which is the first one fetched
     /// unless the sync refreshed it; no further map is fetched. Its [`BatchState`] says whether the
     /// commits may be applied.

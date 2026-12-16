@@ -56,17 +56,26 @@ impl FilterSource for CountingFilters {
 #[derive(Default)]
 pub(crate) struct CountingShards {
     pub(crate) schema: &'static str,
+    pub(crate) digests: Vec<String>,
     pub(crate) inits: usize,
     pub(crate) manifests: usize,
     pub(crate) setups: usize,
     pub(crate) queries: usize,
 }
 impl CountingShards {
-    pub(crate) fn serving(schema: &'static str) -> Self {
+    pub(crate) fn digest(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(bytes))
+    }
+    pub(crate) fn for_map(schema: &'static str, map: &[u8]) -> Self {
         Self {
             schema,
+            digests: vec![Self::digest(map)],
             ..Default::default()
         }
+    }
+    pub(crate) fn serving(schema: &'static str) -> Self {
+        Self::for_map(schema, MAP)
     }
     pub(crate) fn calls(&self) -> usize {
         self.inits + self.manifests + self.setups + self.queries
@@ -77,6 +86,7 @@ impl ShardTransport for CountingShards {
         self.inits += 1;
         let init = serde_json::to_vec(&serde_json::json!({
             "schema": self.schema,
+            "map_sha256": self.digests.get(self.inits - 1).or(self.digests.last()),
             "geometries": [],
         }))?;
         let cost = init.len() as u64;

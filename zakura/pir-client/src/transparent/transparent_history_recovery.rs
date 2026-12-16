@@ -202,13 +202,27 @@ impl TransparentHistoryRecovery {
         // Refusals before any filter or private retrieval, in the documented order.
         self.check_watch_set(watch)?;
         refuse_parent_filters(filters)?;
-        let (mut filters, map_fetch_bytes) =
-            RecordingFilterSource::fetch(filters).map_err(failure)?;
-        let map: ShardMap = serde_json::from_slice(filters.map()).map_err(failure)?;
         let floor = watch_floor(watch, target.height);
-        self.check_limits(&map, floor)?;
-        ensure_mainnet_publication(&map)?;
-        let (geometry, schema) = legacy_geometry(transport, &map, target.height)?;
+        // A cutover can race the two requests. Retry both once before
+        // binding or resetting the store, even when the filters match.
+        let mut map_fetch_bytes = 0u64;
+        let mut retried = false;
+        let (mut filters, map, geometry, schema) = loop {
+            let (source, cost) = RecordingFilterSource::fetch(filters).map_err(failure)?;
+            map_fetch_bytes = map_fetch_bytes.saturating_add(cost);
+            let map: ShardMap = serde_json::from_slice(source.map()).map_err(failure)?;
+            self.check_limits(&map, floor)?;
+            ensure_mainnet_publication(&map)?;
+            if let Some((geometry, schema)) =
+                legacy_geometry(transport, &map, source.map(), target.height)?
+            {
+                break (source, map, geometry, schema);
+            }
+            if retried {
+                return Err(failure("init and shard map disagree"));
+            }
+            retried = true;
+        };
         if let Some(lagging_replica) = self.gate_publication_set(&map, schema.name(), chain)? {
             return Ok(lagging_replica);
         }
@@ -236,7 +250,7 @@ impl TransparentHistoryRecovery {
             transport,
             &limits,
             &sync_target.anchor,
-            schema,
+            Some(schema),
             &mut None,
         ) {
             Ok(report) => Some(report),

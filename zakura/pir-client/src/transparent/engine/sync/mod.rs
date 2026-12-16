@@ -648,7 +648,7 @@ pub fn sync_into<S: WalletStore>(
         transport,
         limits,
         target_anchor,
-        super::HistorySchema::Current,
+        None,
         &mut None,
     )
 }
@@ -666,9 +666,10 @@ pub(crate) fn sync_into_tracking<S: WalletStore>(
     transport: &mut impl ShardTransport,
     limits: &WorkLimits,
     target_anchor: &Anchor,
-    schema: super::HistorySchema,
+    recovery_schema: Option<super::HistorySchema>,
     adopted_map: &mut Option<ShardMap>,
 ) -> Result<SyncReport, SyncError> {
+    let schema = recovery_schema.unwrap_or(super::HistorySchema::Current);
     if geometry.schema != schema.name() {
         return Err(SyncError::Schema {
             served: geometry.schema.clone(),
@@ -1284,6 +1285,18 @@ pub(crate) fn sync_into_tracking<S: WalletStore>(
                         .is_some_and(|last| !schema.accepts(last.end_height))
                     {
                         return Err(SyncError::MapDiverged("v12 publication crossed NU8".into()));
+                    }
+                    if recovery_schema.is_some() {
+                        let (raw, _) = transport.init().map_err(|err| {
+                            SyncError::Transport(super::transport::describe_error(err.as_ref()))
+                        })?;
+                        let init = super::init::init_for_map(&raw, &digest)
+                            .map_err(|err| SyncError::Invalid(err.to_string()))?;
+                        if init.is_none_or(|init| init.schema != geometry.schema) {
+                            return Err(SyncError::MapDiverged(
+                                "publication changed during refresh".into(),
+                            ));
+                        }
                     }
                     check_target_hash(&fresh, target_anchor)?;
                     if fresh
