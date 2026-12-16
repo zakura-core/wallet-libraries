@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.8] - 2026-12-16
+
+### Changed
+
+- Use the client backend, SQLite and PCZT 0.2.0-rc.8.
+
 ## [0.2.0-rc.7] - 2026-12-16
 
 ### Changed
