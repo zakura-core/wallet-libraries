@@ -72,6 +72,21 @@
       ]
     },
     {
+      "name": "payment-branch",
+      "paths": [
+        "librustzcash/zcash_client_backend/src/proto/branch.rs",
+        "librustzcash/zcash_client_backend/src/proto/branch_rpc.rs"
+      ],
+      "argv": [
+        "python3",
+        "scripts/dev.py",
+        "test",
+        "--config",
+        "pq-transparent-regtest",
+        "proto::branch"
+      ]
+    },
+    {
       "name": "ironwood-hybrid-delivery",
       "paths": [
         "zakura/ironwood-hybrid-delivery/**"
