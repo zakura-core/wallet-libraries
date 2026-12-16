@@ -46,18 +46,25 @@
 //!   recover. A checksummed user-facing encoding is future work.
 //!
 //! The KEM seed and the outgoing viewing key come from the spending key, not from the
-//! full viewing key, because `ak`, `nk` and `rivk` are witnesses of every Ironwood spend
-//! proof. A KEM key derived from them would keep hybrid notes confidential only as long
-//! as the proof system's zero knowledge holds against the future adversary, as well as
-//! ML-KEM; the spending key never enters a proof. The same holds for sent notes: the
-//! full viewing key's outgoing viewing key is derived from `ak`, `nk` and `rivk`, and
-//! recovering a sent hybrid note needs only an outgoing viewing key and public data, so
-//! with it an adversary who learned them from proofs would read every hybrid note the
-//! account sends. The cost is that the full viewing key alone no longer finds, reads or
-//! recovers hybrid notes: a viewing-only wallet needs the 192-byte hybrid viewing key.
-//! Deriving these keys from the full viewing key instead (as one upstream post-quantum
-//! draft does for the KEM key) keeps viewing keys as they are; that remains an open
-//! choice, with the reason above against it.
+//! full viewing key. Two reasons are certain: the full viewing key is the key wallets
+//! export and share (with viewing-only wallets, auditors and services), and its parts
+//! `ak`, `nk` and `rivk` are bound together by commitments whose security rests on
+//! discrete logarithms and are witnesses of every Ironwood spend proof, which the
+//! spending key never enters. Secrets derived from those parts would be exposed
+//! wherever the full viewing key goes, and might also rest on the proof system's zero
+//! knowledge; whether that zero knowledge is statistical, which would remove the
+//! second concern, is not established here. One limit applies either way: under ZIP
+//! 2005's Recovery Protocol the spending key itself is a witness, so once any note of
+//! the account is recovered that way, all of its hybrid notes and sent outputs also
+//! rest on that protocol's zero knowledge. The outgoing viewing key follows the same
+//! reasoning: the full viewing key's own is derived from `ak`, `nk` and `rivk`, and
+//! recovering a sent hybrid note needs only an outgoing viewing key and public data.
+//!
+//! The cost is that the full viewing key alone no longer finds, reads or recovers hybrid
+//! notes: a viewing-only wallet needs the 192-byte hybrid viewing key. Deriving these
+//! keys from the full viewing key instead (as one upstream post-quantum draft does for
+//! the KEM key) keeps viewing keys as they are; that remains an open choice, with the
+//! reasons above against it.
 //!
 //! Because every address of the hybrid key is a hybrid receiver, a note that ordinary
 //! trial decryption opens under the hybrid incoming viewing key is, by construction, an
@@ -99,7 +106,11 @@
 //!   those whose note ciphertext it randomizes), uses a genuine ML-KEM-768 ciphertext
 //!   encapsulated to a freshly generated throwaway key whose secrets are discarded. The
 //!   note is an ordinary Ironwood note. Random filler is never used, because random
-//!   bytes can be told apart from a real ciphertext.
+//!   bytes can be told apart from a real ciphertext: each of its 768 ten-bit
+//!   coefficients compresses a value modulo q = 3329 = 3 · 1024 + 257, so 257 of the
+//!   1,024 ten-bit values have four preimages and the other 767 three, making those 257
+//!   a third more likely than in random bytes, a bias that a single entry usually
+//!   reveals.
 //!
 //! The sending API takes a [`Receiver`], hybrid or legacy, and pays it only through a
 //! [`HybridDelivery`] handle. [`HybridDelivery::enable`] (transaction builder) and
@@ -220,9 +231,10 @@
 //!   or the hybrid viewing key) decrypts every note the account sent with hybrid
 //!   delivery. That path does not rest on the KEM: it rests on `ovk_hybrid` staying
 //!   secret, and on BLAKE2b and ChaCha20-Poly1305, which keep `outCiphertext` closed
-//!   without it. `ovk_hybrid` is a hash of the hybrid spending key, which never enters a
-//!   proof, so learning `ak`, `nk` and `rivk` (from proofs, or from the full viewing key)
-//!   does not give it. Breaking the elliptic-curve key agreement does not give it
+//!   without it. `ovk_hybrid` is a hash of the hybrid spending key, which never enters an
+//!   Ironwood spend proof (but see the Recovery Protocol limit under [Keys](#keys)), so
+//!   learning `ak`, `nk` and `rivk` (from proofs, or from the full viewing key) does not
+//!   give it. Breaking the elliptic-curve key agreement does not give it
 //!   either; that attacker reads legacy outputs through their native note key, as above,
 //!   not through the outgoing ciphertext.
 //!

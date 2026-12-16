@@ -25,11 +25,20 @@ The v7 encodings come from the ZIP 248 transaction vectors and PQ transparent ve
 [Common](https://github.com/zakura-core/common/tree/eb96225c88a9bb1d4315c07f97baa9277d0aeca9/crates/zcash_primitives/src/transaction/v7/tests).
 Their expected transaction IDs were checked with Common's independent Python oracle.
 
-`v7/delivery_*.hex` are the three prototype Ironwood delivery `(4, 2)` vectors
+`v7/delivery_*.hex` are the four prototype Ironwood delivery `(4, 2)` vectors
 (NU9 placeholder branch `0x3d9f4c21`) from Common's
 `crates/zcash_primitives/src/transaction/v7/tests/delivery_vectors.rs` at commit
-`ba916d49`, also checked there against the Python oracle. Their delivery lengths
-are 253 and 2048 (`delivery_all_pools`, with transparent, Sapling, Orchard and
-Ironwood bundles), 0 and 0 (`delivery_empty_entries`), and 32 and 1600
-(`delivery_mixed_lengths`). The variant number and branch ID are placeholders, so
-these vectors change when they are assigned.
+`c61e8979` (unchanged at `069be93d`), also checked there against the Python
+oracle. Each has two Ironwood actions, and every entry in a bundle has the same
+length, as the variant requires (zero-length entries are not allowed):
+
+- `delivery_shortest`: 1-byte entries; transparent inputs shielded to Ironwood.
+- `delivery_three_byte_length`: 253-byte entries, the shortest length whose
+  CompactSize takes three bytes; transparent inputs shielded to Ironwood.
+- `delivery_kem_length`: 1,088-byte entries, the length of an ML-KEM-768
+  ciphertext; transparent, Sapling, Orchard and Ironwood bundles.
+- `delivery_longest`: 2,048-byte entries, the longest allowed; transparent,
+  Sapling, Orchard and Ironwood bundles.
+
+The variant number and branch ID are placeholders, so these vectors change when
+they are assigned.
