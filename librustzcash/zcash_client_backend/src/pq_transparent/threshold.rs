@@ -30,7 +30,9 @@
 //!
 //! This backend currently supports external batches on Testnet and Regtest.
 
+mod policy;
 mod signing;
+pub use policy::{AcceptanceError, ValidatedThresholdPolicy};
 pub use signing::{
     PreparedThresholdSigning, ThresholdInputProgress, ThresholdSigningProgress,
     apply_threshold_signatures, prepare_threshold_signing, review_threshold_payment,
@@ -446,6 +448,7 @@ pub fn finalize_and_extract(pczt: Pczt, funding: &[Transaction]) -> Result<Trans
 #[cfg(test)]
 mod tests {
     mod high_volume;
+    mod policy;
 
     use super::*;
     use crate::pq_transparent::payment::{

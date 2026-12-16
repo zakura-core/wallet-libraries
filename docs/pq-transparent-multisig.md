@@ -66,13 +66,13 @@ for `?`. Use the same network and proposal context throughout a signing round.
 ```rust
 use pczt::v3::Pczt;
 use zakura_pq_keys::{
-    PqKeyBatch, PqKeyIndex, PqProfile, PqThresholdKeys, PqThresholdPolicy,
+    PqKeyBatch, PqKeyIndex, PqProfile, PqThresholdKeys,
     PqThresholdSignRequest, PqThresholdSigner,
 };
 use zcash_client_backend::pq_transparent::{
     payment::{self, Destination, PaymentAmount, SelectedCoin},
     threshold::{
-        ThresholdAddress, ThresholdSpendReview, apply_threshold_signatures,
+        ThresholdAddress, ThresholdSpendReview, ValidatedThresholdPolicy, apply_threshold_signatures,
         combine, finalize_and_extract, prepare_threshold_signing,
         review_threshold_payment, sign_threshold_inputs,
         sign_threshold_inputs_with, threshold_signing_progress,
@@ -123,7 +123,9 @@ let commitments: Vec<_> = addresses.iter()
     .collect();
 
 // Alice, after receiving and authenticating the same batches
-let policy = PqThresholdPolicy::accept(2, batches.clone(), 0, &mut signer)?;
+let checked = ValidatedThresholdPolicy::accept(2, batches.clone(), 0, &mut signer)?;
+let policy = checked.policy().clone();
+assert_eq!(checked.commitments(), commitments.as_slice());
 ```
 
 At index 0 the script requires two signatures from Alice's, Bob's and
@@ -132,7 +134,8 @@ cosigner slots for policy updates. The shortest batch determines how many
 addresses exist.
 
 Before accepting the policy, each participant derives all defined addresses
-and checks the resulting commitments. For a cosigner use `policy.keys()`.
+and checks the resulting commitments. For a cosigner, `ValidatedThresholdPolicy`
+performs these checks before returning.
 Back up the complete public policy alongside the information needed to
 restore each local signer. A seed alone cannot recover the other public keys.
 Before displaying an address or using it for change, verify the agreed
@@ -165,8 +168,7 @@ let new_addresses = ThresholdAddress::derive_range(
 )?;
 
 // Each cosigner also checks its own new keys on a candidate copy.
-let mut next_policy = policy.clone();
-next_policy.accept_update(2, extended_batches, &mut signer)?;
+let next = checked.updated(2, extended_batches, &mut signer)?;
 ```
 
 Adopt the candidate only after every check succeeds. Keep the previous

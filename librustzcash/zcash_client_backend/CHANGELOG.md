@@ -7,6 +7,11 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- `ValidatedThresholdPolicy` verifies a cosigner's contribution and computes all
+  newly defined commitments before returning an initial or updated policy.
+
 ### Changed
 
 - Reject a threshold policy from another network during address derivation,
