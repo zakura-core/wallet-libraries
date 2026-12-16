@@ -398,6 +398,9 @@ pub enum PqTransparentWalletError {
     SignerMismatch,
     /// The signer failed to supply keys.
     Signer(String),
+    /// A PQ transparent coin was discovered without full raw funding transaction bytes,
+    /// so an operation requiring the full funding transaction cannot use it.
+    FundingTransactionUnavailable,
 }
 
 impl fmt::Display for PqTransparentWalletError {
@@ -473,6 +476,10 @@ impl fmt::Display for PqTransparentWalletError {
                 "the signer's PQ transparent keys do not match this account"
             ),
             Self::Signer(error) => write!(f, "PQ transparent signer: {error}"),
+            Self::FundingTransactionUnavailable => write!(
+                f,
+                "full raw funding transaction bytes are unavailable for a privately recovered PQ transparent coin"
+            ),
         }
     }
 }

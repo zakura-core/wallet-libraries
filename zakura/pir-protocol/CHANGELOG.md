@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.7] - 2026-12-16
+
+### Changed
+
+- Align with the wallet 0.2.0-rc.7 release.
+
+## [0.2.0-rc.6] - 2026-12-16
+
+### Changed
+
+- Align the crate version with the wallet release. The PIR wire format is unchanged.
+
+## [0.2.0-rc.5] - 2026-12-16
+
+### Changed
+
+- Align the version with the wallet release. The PIR protocol is unchanged.
+
+## [0.2.0-rc.4] - 2026-12-15
+
+### Changed
+
+- Add the version 13 layout for NU8 PQ transparent payment recovery and use the updated filter codec.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed

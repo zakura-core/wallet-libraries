@@ -1811,6 +1811,7 @@ mod tests {
         let entries: Vec<_> = (0u8..4)
             .map(|i| {
                 txid::DisplayFacts {
+                    nsm_burn: 0,
                     txid: Txid([i; 32]),
                     coinbase: false,
                     fee: 1,
@@ -2451,6 +2452,7 @@ mod tests {
     fn noncompact_tables_accepted_by_the_server_reach_setup() {
         let geometry = &display::TXID_2K8;
         let entry = txid::DisplayFacts {
+            nsm_burn: 0,
             txid: Txid([0; 32]),
             coinbase: false,
             fee: 1,

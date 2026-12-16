@@ -81,8 +81,8 @@ pub(super) fn held_indices<P: Parameters>(
         // outputs even if the saved request predates the current PCZT encoding.
         let bytes: Vec<u8> = row.get(0)?;
         if row.get::<_, bool>(1)? {
-            let tx = zcash_primitives::transaction::Transaction::read(
-                bytes.as_slice(),
+            let tx = zcash_client_backend::data_api::read_history_transaction(
+                &bytes,
                 zcash_protocol::consensus::BranchId::Nu8,
             )?;
             if let Some(pq) = tx.pq_parts() {
@@ -90,11 +90,10 @@ pub(super) fn held_indices<P: Parameters>(
             }
             continue;
         }
-        // Only requests the current signer accepts can still become signed.
-        let Ok(payment) = Pczt::parse(&bytes, params, target) else {
+        let Ok(outputs) = Pczt::reserved_pq_outputs(&bytes, params, target) else {
             continue;
         };
-        held.extend(own_outputs(conn, account, &payment)?);
+        held.extend(owned_key_indices(conn, account, outputs.iter())?);
     }
     Ok(held)
 }
@@ -538,6 +537,7 @@ mod tests {
             network: network().network_type(),
             address: fvk.address_at(0u32, orchard::keys::Scope::External),
             ovk: None,
+            user_address: None,
         };
         let legacy = Destination::Legacy {
             network: network().network_type(),

@@ -61,6 +61,29 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
         confirmations: ConfirmationsPolicy,
         rule: &FeeRule,
     ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
+        self.propose_ironwood_payment_on_branch(
+            account,
+            zcash_protocol::consensus::BranchId::Nu8.into(),
+            indexed_tip,
+            recipient,
+            amount,
+            confirmations,
+            rule,
+        )
+    }
+
+    /// Reserve Ironwood notes and bind the signing request to the reviewed branch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_ironwood_payment_on_branch(
+        &mut self,
+        account: AccountUuid,
+        branch: zcash_client_backend::proto::PaymentBranch,
+        indexed_tip: &BlockId,
+        recipient: &Destination,
+        amount: PaymentAmount,
+        confirmations: ConfirmationsPolicy,
+        rule: &FeeRule,
+    ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
         if !matches!(recipient, Destination::PqTransparent(_)) {
             return Err(PqTransparentWalletError::Payment(PaymentError::InvalidOutput).into());
         }
@@ -91,9 +114,10 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 ovk: Some(fvk.to_ovk(Scope::Internal)),
             };
             let quote = |coins: &[SelectedCoin]| {
-                payment::propose(
+                payment::propose_on_branch(
                     db.params,
                     target,
+                    branch,
                     coins,
                     recipient,
                     amount,

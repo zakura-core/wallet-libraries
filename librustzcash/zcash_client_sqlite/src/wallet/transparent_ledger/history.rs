@@ -18,7 +18,7 @@ use zcash_client_backend::data_api::transparent_ledger::{
     AccountMovement, DetailCompleteness, EffectCompleteness, FeeState, HistoryClassification,
     TransactionHistoryDetails, TransparentLedgerMode,
 };
-use zcash_primitives::transaction::{Transaction, TxId};
+use zcash_primitives::transaction::TxId;
 use zcash_protocol::{
     PoolType,
     consensus::{self, BranchId},
@@ -124,7 +124,10 @@ pub(crate) fn transaction_history_details<P: consensus::Parameters>(
             )?;
             // Only inspect nullifiers. The pre-v5 branch ID affects the decoded transaction's
             // identity, which is unused here, so even a zero-expiry payload can be inspected.
-            Some(Transaction::read(&raw[..], BranchId::Sprout)?)
+            Some(zcash_client_backend::data_api::read_history_transaction(
+                &raw,
+                BranchId::Sprout,
+            )?)
         } else {
             None
         };

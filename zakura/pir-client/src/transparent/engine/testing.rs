@@ -40,6 +40,7 @@ pub fn receive(tag: u8, index: u32, value: u64, height: u32) -> StoredEvent {
             output_index: index,
             value,
             coinbase: false,
+            pq: false,
         }),
         shard_id: 0,
         revision_digest: "r0".into(),
@@ -57,6 +58,7 @@ pub fn spend(script_tag: u8, spent: u8, spent_index: u32, spender: u8, height: u
             input_index: 0,
             spent_txid: txid(spent),
             spent_output_index: spent_index,
+            pq: false,
         }),
         shard_id: 0,
         revision_digest: "r0".into(),
@@ -117,6 +119,7 @@ pub fn commit(
 pub fn pending(script_tag: u8, revision: &str) -> PendingPages {
     PendingPages {
         dummy_queries: None,
+        kind_mismatch: false,
         id: None,
         shard_id: 1,
         revision_digest: revision.into(),
@@ -307,6 +310,7 @@ fn rollback_removes_only_the_suffix<S: WalletStore>(make: &impl Fn() -> S) {
         .unwrap();
     assert_eq!(store.pending().unwrap().len(), 1);
     assert_eq!(store.ledger().unwrap().confirmed_balance(), 3_000);
+    assert_eq!(store.highest_event_height().unwrap(), 220);
 
     store
         .rollback_above(
@@ -319,6 +323,7 @@ fn rollback_removes_only_the_suffix<S: WalletStore>(make: &impl Fn() -> S) {
         .unwrap();
     let events = store.events().unwrap();
     assert_eq!(events.len(), 2, "the spend above the cut is gone");
+    assert_eq!(store.highest_event_height().unwrap(), 150);
     assert_eq!(store.ledger().unwrap().confirmed_balance(), 8_000);
     for tag in [1u8, 2] {
         let ranges = store.coverage(&script(tag)).unwrap();
@@ -461,7 +466,7 @@ fn required_from_is_never_raised_and_the_set_is_bound_once<S: WalletStore>(make:
     store.bind_set(&identity()).unwrap();
     let added = store
         .add_scripts(&[ScriptEntry {
-            script: script(1),
+            script: script(1).try_into().expect("indexable legacy script"),
             origin: ScriptOrigin::Derived,
             required_from: 100,
         }])
@@ -470,12 +475,12 @@ fn required_from_is_never_raised_and_the_set_is_bound_once<S: WalletStore>(make:
     let added = store
         .add_scripts(&[
             ScriptEntry {
-                script: script(1),
+                script: script(1).try_into().expect("indexable legacy script"),
                 origin: ScriptOrigin::Derived,
                 required_from: 500,
             },
             ScriptEntry {
-                script: script(2),
+                script: script(2).try_into().expect("indexable legacy script"),
                 origin: ScriptOrigin::Imported,
                 required_from: 0,
             },
@@ -483,9 +488,15 @@ fn required_from_is_never_raised_and_the_set_is_bound_once<S: WalletStore>(make:
         .unwrap();
     assert_eq!(added, 1, "only the new script counts");
     let scripts = store.scripts().unwrap();
-    let one = scripts.iter().find(|e| e.script == script(1)).unwrap();
+    let one = scripts
+        .iter()
+        .find(|e| e.script.as_slice() == script(1))
+        .unwrap();
     assert_eq!(one.required_from, 100, "never raised");
-    let two = scripts.iter().find(|e| e.script == script(2)).unwrap();
+    let two = scripts
+        .iter()
+        .find(|e| e.script.as_slice() == script(2))
+        .unwrap();
     assert_eq!(two.origin, ScriptOrigin::Imported);
 
     // The same lineage with a new geometry continues; another chain does not.

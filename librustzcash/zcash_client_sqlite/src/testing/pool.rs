@@ -86,6 +86,79 @@ pub(crate) fn send_max_spends_inputs_across_pools<
 
 #[cfg(all(test, feature = "orchard"))]
 #[test]
+fn compatible_branch_payment_keeps_the_selected_id_in_storage() {
+    use ::sapling::prover::mock::{MockOutputProver, MockSpendProver};
+    use std::convert::Infallible;
+    use zcash_client_backend::{
+        data_api::{
+            WalletRead,
+            error::AcceptanceError,
+            testing::TestBuilder,
+            wallet::{
+                SpendingKeys, create_proposed_transactions_on_branch,
+                validate_transaction_for_target,
+            },
+        },
+        proto::service::LightdInfo,
+        wallet::OvkPolicy,
+    };
+    use zcash_primitives::block::BlockHash;
+    use zcash_protocol::{consensus::BranchId, local_consensus::LocalNetwork};
+
+    let network = LocalNetwork {
+        nu7: Some(100_000.into()),
+        nu8: Some(100_000.into()),
+        ..TestBuilder::<(), ()>::DEFAULT_NETWORK
+    };
+    let mut st = TestDsl::from(
+        TestBuilder::new()
+            .with_network(network)
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32])),
+    )
+    .build::<OrchardPoolTester>();
+    st.add_a_single_note_checking_balance(Zatoshis::const_from_u64(60_000));
+    st.add_empty_blocks(1);
+    let recipient = OrchardPoolTester::sk_default_address(&OrchardPoolTester::sk(&[7; 32]));
+    let proposal = st.propose_transfer_to(&recipient, Zatoshis::const_from_u64(10_000));
+    let target = BlockHeight::from(proposal.min_target_height());
+    let tip = target - 1;
+    let payment = LightdInfo {
+        chain_name: "regtest".into(),
+        block_height: u32::from(tip).into(),
+        consensus_branch_id: "01020304".into(),
+        ..Default::default()
+    }
+    .payment_branch(&network, tip)
+    .unwrap();
+    let keys = SpendingKeys::from_unified_spending_key(st.get_account().usk().clone());
+    let ids = create_proposed_transactions_on_branch::<_, _, Infallible, _, Infallible, _>(
+        st.wallet_mut(),
+        &network,
+        payment,
+        &MockSpendProver,
+        &MockOutputProver,
+        &keys,
+        OvkPolicy::Sender,
+        &proposal,
+        None,
+    )
+    .unwrap();
+    let tx = st.wallet().get_transaction(ids[0]).unwrap().unwrap();
+    assert_eq!(tx.txid(), ids[0]);
+    assert_eq!(tx.transaction_branch().raw(), 0x01020304);
+    assert!(matches!(
+        validate_transaction_for_target(&network, target, &tx),
+        Err(AcceptanceError::ObsoleteConsensusBranch {
+            declared: 0x01020304,
+            current: BranchId::Nu8,
+        })
+    ));
+}
+
+#[cfg(all(test, feature = "orchard"))]
+#[test]
 fn nu8_sapling_payments_use_only_the_eligible_pool() {
     use zcash_client_backend::{
         data_api::{

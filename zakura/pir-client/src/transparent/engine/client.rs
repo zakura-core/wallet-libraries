@@ -198,7 +198,7 @@ impl TableClient {
         served: &NativeScheme,
         served_dithered: Option<&NativeScheme>,
     ) -> Result<Self, ClientError> {
-        if !zakura_pir_protocol::transparent::shard::manifest::supported_schema(schema) {
+        if !crate::transparent::engine::readable_schema(schema) {
             return Err(ClientError::Session("unsupported schema".into()));
         }
         let kind = table.kind();
@@ -237,6 +237,11 @@ impl TableClient {
             Some(scheme) if self.dithered => scheme.query_bits,
             _ => self.profile.scheme.query_bits,
         }
+    }
+
+    /// A validated reply binds each segment to its revision and setup epoch.
+    pub(crate) fn response_bytes(&self, segments: u32) -> u64 {
+        (16 + self.profile.scheme.response_bytes as u64) * u64::from(segments)
     }
 
     fn check_kind(&self, table: Table) -> Result<(), ClientError> {

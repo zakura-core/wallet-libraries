@@ -106,13 +106,12 @@ impl<T: ShardTransport> RowSource for PirRows<'_, T> {
             .set_identity()?
             .map(|identity| identity.digest())
             .unwrap_or_default();
-        if self.limits.max_private_bytes.is_none() && self.transport.concurrency() > 1 {
-            let remaining = self
-                .limits
-                .max_queries
-                .map(|limit| limit.saturating_sub(self.charges.queries()) as usize)
-                .unwrap_or(requests.len());
-            let requests = &requests[..requests.len().min(remaining)];
+        if self.transport.concurrency() > 1 {
+            let mut count = requests.len().min(sendable);
+            if self.limits.max_private_bytes.is_some() {
+                count = count.min(self.transport.concurrency());
+            }
+            let requests = &requests[..count];
             // Each request: its table, segment count, query rows and row within.
             let mut planned = Vec::with_capacity(requests.len());
             for request in requests {
@@ -132,10 +131,11 @@ impl<T: ShardTransport> RowSource for PirRows<'_, T> {
                     self.client,
                     self.transport,
                     self.charges,
-                    None,
+                    Some(self.limits),
                 );
                 // Nothing of the round is sent yet: a stopped setup stops it whole.
-                if unless_budget(&mut self.stop, opened)?.is_none() {
+                if unless_budget(&mut self.stop, opened)? != Some(true) || self.stopped().is_some()
+                {
                     return Ok(Vec::new());
                 }
                 let (_, within) = zakura_pir_protocol::transparent::shard::layout::split_row(
@@ -170,12 +170,28 @@ impl<T: ShardTransport> RowSource for PirRows<'_, T> {
                 return Ok(answers);
             }
             let mut queries = Vec::with_capacity(planned.len());
-            for (table, _, query_rows, within) in &planned {
-                queries.push(
-                    self.client
-                        .prepare_prefix(revision, *table, *query_rows, *within)?,
-                );
+            let mut remaining = self.limits.max_private_bytes.map(|limit| {
+                limit
+                    .saturating_sub(self.charges.setup_bytes())
+                    .saturating_sub(self.charges.query_upload())
+                    .saturating_sub(self.charges.query_download())
+            });
+            for (table, segments, query_rows, within) in &planned {
+                let query = self
+                    .client
+                    .prepare_prefix(revision, *table, *query_rows, *within)?;
+                if let Some(bytes) = &mut remaining {
+                    let cost = query.body.len() as u64 + self.client.response_bytes(*segments);
+                    // Only the first query may cross the soft limit, just as
+                    // in a serial round. Leave the suffix for the next round.
+                    if cost > *bytes && !queries.is_empty() {
+                        break;
+                    }
+                    *bytes = bytes.saturating_sub(cost);
+                }
+                queries.push(query);
             }
+            planned.truncate(queries.len());
             let batch: Vec<ShardRequest<'_>> = planned
                 .iter()
                 .zip(&queries)

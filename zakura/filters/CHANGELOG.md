@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.0.1-rc2] - 2026-12-15
+
+### Changed
+
+- Write sorted, unique filter elements without copying their keys.
+
 ## [0.0.1-rc1] - 2026-11-11
 
 ### Added

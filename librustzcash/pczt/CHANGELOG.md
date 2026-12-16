@@ -7,6 +7,45 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.8] - 2026-12-16
+
+### Added
+
+- Offline signers can select a branch explicitly with
+  `v3::Pczt::parse_on_device_with_branch`. The existing device parser still
+  requires the NU8 branch ID.
+
+## [0.2.0-rc.7] - 2026-12-16
+
+### Added
+
+- Preserve a wallet-selected V5 or V6 branch ID through signing and extraction.
+  Serialized requests require explicit selection again after parsing.
+- Standalone Orchard provers can restore the selected branch without enabling
+  signing or transaction extraction.
+
+### Changed
+
+- Use Common 7.0.1-rc.3 for transaction assembly.
+
+## [0.2.0-rc.6] - 2026-12-16
+
+### Changed
+
+- Use Common 7.0.1-rc.2 for the Orchard types in version 3 PCZTs.
+
+## [0.2.0-rc.5] - 2026-12-16
+
+### Changed
+
+- Keep the same PCZT wire format as 0.2.0-rc.4. This release aligns the version with the wallet crates.
+
+## [0.2.0-rc.4] - 2026-12-15
+
+### Changed
+
+- Select the payment branch before signing a v3 PCZT and retain it through migration and signing.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed

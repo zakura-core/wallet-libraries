@@ -10,6 +10,7 @@ mod tests {
         let entries: Vec<_> = (0u8..20)
             .map(|i| {
                 DisplayFacts {
+                    nsm_burn: 0,
                     txid: Txid([i; 32]),
                     coinbase: false,
                     fee: 1,

@@ -191,6 +191,7 @@ impl TransparentSync {
             &mut self.transport,
             &request.limits,
             &request.target_anchor,
+            None,
             &mut adopted_map,
         );
         if let Some(map) = adopted_map {
@@ -341,7 +342,7 @@ mod tests {
             accepted_headers: vec![(99, "02".repeat(32)), (199, "03".repeat(32))],
             scripts: if scripts {
                 vec![ScriptEntry {
-                    script: vec![1],
+                    script: vec![1].try_into().expect("indexable legacy script"),
                     origin: ScriptOrigin::Imported,
                     required_from: 100,
                 }]

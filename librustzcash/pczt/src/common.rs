@@ -4,6 +4,8 @@ use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 use getset::Getters;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "orchard")]
+use zcash_primitives::transaction::TransactionBranch;
 
 use crate::roles::combiner::merge_map;
 
@@ -122,6 +124,11 @@ pub struct Global {
     #[getset(get = "pub")]
     pub(crate) consensus_branch_id: u32,
 
+    // The wallet supplies the rules for an unfamiliar ID after decoding.
+    #[cfg(feature = "orchard")]
+    #[serde(skip)]
+    pub(crate) selected_branch: Option<TransactionBranch>,
+
     /// The transaction locktime to use if no inputs specify a required locktime.
     ///
     /// - This is set by the Creator.
@@ -197,6 +204,19 @@ pub struct Global {
 }
 
 impl Global {
+    /// Resolve the exact signing ID and its rules. An unfamiliar ID requires
+    /// a matching branch supplied by the wallet after decoding.
+    #[cfg(feature = "orchard")]
+    pub fn transaction_branch(&self) -> Option<TransactionBranch> {
+        use zcash_protocol::consensus::BranchId;
+        match self.selected_branch {
+            Some(branch) => (branch.raw() == self.consensus_branch_id).then_some(branch),
+            None => BranchId::try_from(self.consensus_branch_id)
+                .ok()
+                .map(Into::into),
+        }
+    }
+
     /// Returns whether transparent inputs can be added to or removed from the
     /// transaction.
     pub fn inputs_modifiable(&self) -> bool {
@@ -222,10 +242,16 @@ impl Global {
     }
 
     pub(crate) fn merge(mut self, other: Self) -> Option<Self> {
+        #[cfg(feature = "orchard")]
+        if self.transaction_branch() != other.transaction_branch() {
+            return None;
+        }
         let Self {
             tx_version,
             version_group_id,
             consensus_branch_id,
+            #[cfg(feature = "orchard")]
+                selected_branch: _,
             fallback_lock_time,
             expiry_height,
             coin_type,
@@ -402,6 +428,8 @@ mod tests {
             tx_version: 0,
             version_group_id: 0,
             consensus_branch_id: 0,
+            #[cfg(feature = "orchard")]
+            selected_branch: None,
             fallback_lock_time: None,
             expiry_height: 0,
             coin_type: 0,

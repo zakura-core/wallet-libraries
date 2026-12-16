@@ -90,6 +90,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 network: db.params.network_type(),
                 address: fvk.address_at(0u32, orchard::keys::Scope::Internal),
                 ovk: Some(fvk.to_ovk(orchard::keys::Scope::Internal)),
+                user_address: None,
             };
             checked_discovery(conn, id, db.params, target, indexed_tip)?;
             let mut coins: Vec<_> = spendable_coins(
@@ -203,10 +204,10 @@ fn spendable_coins<P: Parameters>(
 ) -> Result<Vec<Candidate>, SqliteClientError> {
     let origin = key_origin(conn, params, id)?;
     Ok(
-        coins::load_spendable_coins(conn, params, id, target, min_confirmations)?
+        coins::load_spendable_receipts(conn, params, id, target, min_confirmations)?
             .into_iter()
             .map(|spendable| Candidate {
-                is_coinbase: spendable.funding.is_coinbase(),
+                is_coinbase: spendable.is_coinbase,
                 coin: SelectedCoin::PqTransparent {
                     outpoint: spendable.outpoint,
                     public_key: spendable.key.public_key,

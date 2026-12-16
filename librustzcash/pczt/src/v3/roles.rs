@@ -20,11 +20,7 @@ use zcash_primitives::transaction::{
     sighash::{SignableInput, V7ShieldedSighashes, V7SignatureHashes},
     v7::{ShieldedBundleType, V7Fields},
 };
-use zcash_protocol::{
-    consensus::{BranchId, NetworkType},
-    constants::V7_TX_VERSION,
-    value::ZatBalance,
-};
+use zcash_protocol::{consensus::NetworkType, constants::V7_TX_VERSION, value::ZatBalance};
 #[cfg(feature = "v3")]
 use {
     super::{legacy, legacy_wire, sapling_wire},
@@ -128,7 +124,7 @@ impl Pczt {
         let effects = self.effects()?;
         let expected = to_txid(
             super::TxVersion::V7,
-            BranchId::Nu8,
+            self.branch,
             &effects.digest(TxIdDigester),
         );
         if signed.txid() != expected {
@@ -140,7 +136,7 @@ impl Pczt {
     fn effects(&self) -> Result<TransactionData<Effects>, Error> {
         let req = AnchorRequirement::for_pre_authorization(V7_TX_VERSION);
         TransactionData::from_parts_v7_with_pq(
-            BranchId::Nu8,
+            self.branch,
             self.lock_time()?,
             self.global.expiry_height.into(),
             self.legacy
@@ -1240,7 +1236,7 @@ impl Pczt {
         };
 
         let tx = TransactionData::<Authorized>::from_parts_v7_with_pq(
-            BranchId::Nu8,
+            self.branch,
             self.lock_time()?,
             self.global.expiry_height.into(),
             self.legacy

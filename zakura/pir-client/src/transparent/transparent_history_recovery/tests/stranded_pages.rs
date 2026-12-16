@@ -46,7 +46,7 @@ fn a_page_under_a_source_the_map_no_longer_names_is_completed_once_covered() {
     adapter
         .store
         .add_scripts(&[ScriptEntry {
-            script: script.clone(),
+            script: script.clone().try_into().expect("indexable legacy script"),
             origin: ScriptOrigin::Imported,
             required_from: map.start_height,
         }])
@@ -198,7 +198,7 @@ fn a_reset_store_that_stops_before_binding_is_pending() {
     chain.hashes.insert(t, "aa".repeat(32));
     let behind = |adapter: &mut TransparentHistoryRecovery| {
         let mut filters = CountingFilters::serving(serde_json::to_vec(&resealed).unwrap());
-        let mut shards = CountingShards::serving(SCHEMA);
+        let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
         let batch = adapter
             .recover(&watch, &chain, &mut filters, &mut shards)
             .unwrap();
@@ -249,7 +249,7 @@ fn a_revision_exported_before_a_reset_is_held_back_while_it_reopens_a_page() {
     adapter
         .store
         .add_scripts(&[ScriptEntry {
-            script: script.clone(),
+            script: script.clone().try_into().expect("indexable legacy script"),
             origin: ScriptOrigin::Imported,
             required_from: map.start_height,
         }])
@@ -340,7 +340,7 @@ fn a_map_under_the_previous_set_below_the_anchor_does_not_reset_the_store() {
     let mut lagging = map.clone();
     lagging.shards.pop();
     let mut filters = CountingFilters::serving(serde_json::to_vec(&lagging).unwrap());
-    let mut shards = CountingShards::serving(SCHEMA);
+    let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
     let batch = adapter
         .recover(
             &watch(),
@@ -378,7 +378,7 @@ fn a_map_under_the_previous_set_below_the_anchor_does_not_reset_the_store() {
     reorged.hashes.insert(t + 10, target.hash.to_string());
     reorged.hashes.insert(t, "aa".repeat(32));
     let mut filters = CountingFilters::serving(serde_json::to_vec(&lagging).unwrap());
-    let mut shards = CountingShards::serving(SCHEMA);
+    let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
     assert!(matches!(
         adapter.recover(&watch, &reorged, &mut filters, &mut shards),
         Err(RecoveryError::PublicationChanged)

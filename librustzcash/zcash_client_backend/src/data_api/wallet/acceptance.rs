@@ -76,6 +76,10 @@ fn check(
 /// height of zero (no expiry) or at least `target_height`, and its shielded bundles fit the
 /// NU7 per-pool and combined block budgets when NU7 is active at `target_height`.
 ///
+/// This check always uses the installed branch schedule. It returns
+/// [`AcceptanceError::ObsoleteConsensusBranch`] for an unfamiliar branch ID even when
+/// the wallet explicitly selected it for a compatible NU8 payment.
+///
 /// At NU8, visible outside funding is refused if the transaction has Sapling outputs.
 /// A finished transaction hides individual Orchard and Ironwood note values. A zero or
 /// negative net balance does not prove the absence of spends. Establish this rule while
@@ -95,7 +99,7 @@ pub fn validate_transaction_for_target(
         params,
         target_height,
         Candidate {
-            declared_branch: u32::from(transaction.consensus_branch_id()),
+            declared_branch: transaction.transaction_branch().raw(),
             version: Some(version),
             version_header: version.header(),
             expiry_height: u32::from(transaction.expiry_height()),
@@ -133,6 +137,8 @@ pub fn validate_transaction_for_target(
 /// the authoritative PCZT must retain the note openings and viewing keys that establish
 /// that the actions spend zero value. A redacted signer view is insufficient.
 ///
+/// This requires the exact ID from the installed schedule, even for a restored PCZT.
+/// For compatible payments use [`super::extract_and_store_transaction_from_pczt_on_branch`].
 /// The same limits apply: this does not check proofs, signatures, input availability or
 /// network freshness. Its bundle counts are the PCZT's final, padded counts.
 #[cfg(feature = "pczt")]
@@ -140,6 +146,42 @@ pub fn validate_pczt_for_target(
     params: &impl consensus::Parameters,
     target_height: BlockHeight,
     pczt: &pczt::Pczt,
+) -> Result<(), AcceptanceError> {
+    check_pczt(
+        params,
+        target_height,
+        pczt,
+        *pczt.global().consensus_branch_id(),
+    )
+}
+
+/// Resolve the next branch at the wallet's tip before applying its installed rules.
+#[cfg(feature = "pczt")]
+pub(super) fn accept_pczt_on_branch(
+    params: &impl consensus::Parameters,
+    tip: BlockHeight,
+    info: &crate::proto::service::LightdInfo,
+    pczt: pczt::Pczt,
+) -> Result<pczt::Pczt, AcceptanceError> {
+    let branch = info
+        .payment_branch(params, tip)
+        .map_err(AcceptanceError::PaymentBranch)?
+        .branch();
+    let pczt = pczt
+        .with_expected_branch(branch)
+        .ok_or(AcceptanceError::PaymentBranch(
+            crate::proto::BranchError::BranchChanged,
+        ))?;
+    check_pczt(params, tip + 1, &pczt, branch.rules().into())?;
+    Ok(pczt)
+}
+
+#[cfg(feature = "pczt")]
+fn check_pczt(
+    params: &impl consensus::Parameters,
+    target_height: BlockHeight,
+    pczt: &pczt::Pczt,
+    declared_branch: u32,
 ) -> Result<(), AcceptanceError> {
     let global = pczt.global();
     // PCZTs only represent overwintered transaction formats.
@@ -151,7 +193,7 @@ pub fn validate_pczt_for_target(
         params,
         target_height,
         Candidate {
-            declared_branch: *global.consensus_branch_id(),
+            declared_branch,
             version: TxVersion::read(std::io::Cursor::new(encoded)).ok(),
             version_header,
             expiry_height: *global.expiry_height(),

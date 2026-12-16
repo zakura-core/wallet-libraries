@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.8] - 2026-12-16
+
+### Changed
+
+- Use the client backend and SQLite 0.2.0-rc.8 for wallet integration.
+
+## [0.2.0-rc.7] - 2026-12-16
+
+### Changed
+
+- Align with the wallet 0.2.0-rc.7 release.
+
+## [0.2.0-rc.6] - 2026-12-16
+
+### Changed
+
+- Discover and recover legacy transparent addresses on v12 before mainnet NU8.
+  PQ transparent recovery still requires v13.
+- Check the shard map digest against the service's init response before saving
+  coverage so a publication change cannot stall recovery after a restart.
+
+## [0.2.0-rc.5] - 2026-12-16
+
+### Changed
+
+- Align dependencies with the wallet 0.2.0-rc.5 release.
+
+## [0.2.0-rc.4] - 2026-12-15
+
+### Changed
+
+- Recover PQ transparent payments privately with the version 13 PIR layout.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed

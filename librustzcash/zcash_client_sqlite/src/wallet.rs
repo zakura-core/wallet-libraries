@@ -3221,11 +3221,16 @@ fn parse_tx<P: consensus::Parameters>(
     if let Some(height) =
         block_height.or_else(|| expiry_height.filter(|h| h > &BlockHeight::from(0)))
     {
-        Transaction::read(tx_bytes, BranchId::for_height(params, height))
-            .map(|t| (height, t))
-            .map_err(SqliteClientError::from)
+        zcash_client_backend::data_api::read_history_transaction(
+            tx_bytes,
+            BranchId::for_height(params, height),
+        )
+        .map(|t| (height, t))
+        .map_err(SqliteClientError::from)
     } else {
-        let tx = Transaction::read(tx_bytes, BranchId::Sprout).map_err(SqliteClientError::from)?;
+        let tx =
+            zcash_client_backend::data_api::read_history_transaction(tx_bytes, BranchId::Sprout)
+                .map_err(SqliteClientError::from)?;
 
         let expiry_height = tx.expiry_height();
         if expiry_height > BlockHeight::from(0) && tx.version().has_orchard() {

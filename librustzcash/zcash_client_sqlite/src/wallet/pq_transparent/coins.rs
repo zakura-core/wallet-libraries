@@ -6,7 +6,10 @@ use transparent::bundle::OutPoint;
 use zakura_pq_keys::PqKeyOrigin;
 use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
 use zcash_primitives::transaction::{Transaction, v7::PqTxOut};
-use zcash_protocol::consensus::{BranchId, COINBASE_MATURITY_BLOCKS};
+use zcash_protocol::{
+    consensus::{BranchId, COINBASE_MATURITY_BLOCKS},
+    value::Zatoshis,
+};
 
 /// A verified funding output and the public key origin used to authorize its spend.
 pub struct SpendablePqTransparentCoin {
@@ -20,9 +23,32 @@ pub struct SpendablePqTransparentCoin {
     pub key: PqPublicKeyRecord,
 }
 
+/// Spendable PQ transparent receipt representation supporting both full-transaction indexed
+/// coins (`funding: Some(_)`) and zero-disclosure PIR / compact-scanned coins (`funding: None`).
+pub struct SpendablePqTransparentReceipt {
+    /// Consensus identity including the legacy output offset.
+    pub outpoint: OutPoint,
+    /// The output committed by the funding transaction.
+    pub output: PqTxOut,
+    /// Complete funding transaction when discovered with raw transaction bytes; `None` for
+    /// zero-disclosure PIR / compact-block recovery.
+    pub funding: Option<Transaction>,
+    /// Whether the funding transaction is a coinbase transaction.
+    pub is_coinbase: bool,
+    /// Account and index of the signing key.
+    pub key: PqPublicKeyRecord,
+}
+
+pub(super) type SpendableReceipt = SpendablePqTransparentReceipt;
+
 impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Returns mature, unreserved receipts with the confirmations `confirmations` requires
     /// of transparent coins, in descending value order.
+    ///
+    /// Fails with [`PqTransparentWalletError::FundingTransactionUnavailable`] if any eligible
+    /// coin was discovered via zero-disclosure PIR or compact scanning without raw funding
+    /// transaction bytes; use [`Self::spendable_pq_transparent_receipts`] when full funding
+    /// transactions are not required.
     pub fn spendable_pq_transparent_coins(
         &self,
         account: AccountUuid,
@@ -38,6 +64,32 @@ impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         }
         check_activation(&self.params, height).map_err(|_| PqTransparentWalletError::Inactive)?;
         load_spendable_coins(
+            &conn,
+            &self.params,
+            id,
+            height,
+            min_confirmations(confirmations, false),
+        )
+    }
+
+    /// Returns mature, unreserved PQ transparent receipts with the confirmations
+    /// `confirmations` requires, in descending value order, including coins recovered via
+    /// zero-disclosure Transparent PIR or compact scanning (`funding: None`).
+    pub fn spendable_pq_transparent_receipts(
+        &self,
+        account: AccountUuid,
+        height: BlockHeight,
+        confirmations: ConfirmationsPolicy,
+    ) -> Result<Vec<SpendablePqTransparentReceipt>, SqliteClientError> {
+        let conn = self.conn.borrow().unchecked_transaction()?;
+        let id = wallet::get_account_ref(&conn, account)?.0;
+        if !coverage::complete_tip(&conn, &self.params, id)?
+            .is_some_and(|tip| tip.height.checked_add(1) == Some(u64::from(u32::from(height))))
+        {
+            return Err(PqTransparentWalletError::DiscoveryIncomplete.into());
+        }
+        check_activation(&self.params, height).map_err(|_| PqTransparentWalletError::Inactive)?;
+        load_spendable_receipts(
             &conn,
             &self.params,
             id,
@@ -62,7 +114,8 @@ pub(super) fn min_confirmations(confirmations: ConfirmationsPolicy, shielding: b
     u32::from(confirmations.untrusted())
 }
 
-/// Reads and validates the funding of every candidate in the caller's wallet snapshot.
+/// Reads and validates the funding of every candidate in the caller's wallet snapshot,
+/// requiring full funding transaction bytes on every eligible coin.
 pub(super) fn load_spendable_coins<P: Parameters>(
     conn: &Connection,
     params: &P,
@@ -70,43 +123,94 @@ pub(super) fn load_spendable_coins<P: Parameters>(
     target: BlockHeight,
     min_confirmations: u32,
 ) -> Result<Vec<SpendablePqTransparentCoin>, SqliteClientError> {
+    load_spendable_receipts(conn, params, account, target, min_confirmations)?
+        .into_iter()
+        .map(|receipt| {
+            let funding = receipt
+                .funding
+                .ok_or(PqTransparentWalletError::FundingTransactionUnavailable)?;
+            Ok(SpendablePqTransparentCoin {
+                outpoint: receipt.outpoint,
+                output: receipt.output,
+                funding,
+                key: receipt.key,
+            })
+        })
+        .collect()
+}
+
+/// Reads and validates every eligible receipt in the caller's wallet snapshot, supporting
+/// both full-transaction indexed coins and zero-disclosure PIR/compact-scanned coins (`raw = X''`).
+pub(super) fn load_spendable_receipts<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    account: i64,
+    target: BlockHeight,
+    min_confirmations: u32,
+) -> Result<Vec<SpendableReceipt>, SqliteClientError> {
+    let mut result = Vec::new();
+    visit_receipts(
+        conn,
+        params,
+        account,
+        target,
+        min_confirmations,
+        |receipt| {
+            if let Receipt::Spendable(coin) = receipt {
+                result.push(*coin);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(result)
+}
+
+pub(super) enum Receipt {
+    Spendable(Box<SpendableReceipt>),
+    Locked(u64),
+    Pending(u64),
+}
+
+/// Use the same eligibility checks for balances and coin selection. The visitor
+/// lets a balance calculation drop each decoded transaction before reading the next.
+pub(super) fn visit_receipts<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    account: i64,
+    target: BlockHeight,
+    min_confirmations: u32,
+    mut visit: impl FnMut(Receipt) -> Result<(), SqliteClientError>,
+) -> Result<(), SqliteClientError> {
     let available = wallet::transparent_reservations::unreserved_output("r.txid", "r.output_index");
-    let mut query = conn.prepare_cached(&format!("SELECT r.txid,r.output_index,r.value_zat,k.public_key,k.commitment,k.key_index,t.raw,k.scope,t.mined_height,a.hd_account_index
+    let mut query = conn.prepare_cached(&format!("SELECT r.txid,r.output_index,r.value_zat,k.public_key,k.commitment,k.key_index,t.raw,t.is_coinbase,k.scope,t.mined_height,a.hd_account_index, {available}
         FROM pq_transparent_receipts r JOIN accounts a ON a.id=r.account_id
         JOIN pq_transparent_keys k ON (k.account_id,k.scope,k.key_index)=(r.account_id,r.scope,r.key_index)
         JOIN pq_transparent_accounts p ON p.account_id=a.id
         JOIN pq_transparent_transactions t ON t.txid=r.txid
-        WHERE r.account_id=:account AND p.network=:network AND r.spent_by IS NULL AND t.mined_height<:target_height
-        AND {available}
+        WHERE r.account_id=:account AND p.network=:network AND r.spent_by IS NULL AND r.scope=0
         ORDER BY r.value_zat DESC,r.txid,r.output_index"))?;
     let mut rows = query.query(named_params![
         ":account": account,
         ":target_height": u32::from(target),
         ":network": network_id(params.network_type()),
     ])?;
-    let mut result = Vec::new();
     while let Some(row) = rows.next()? {
         let txid: [u8; 32] = row.get(0)?;
         let index: u32 = row.get(1)?;
         let value: u64 = row.get(2)?;
+        if !row.get::<_, bool>(11)? {
+            visit(Receipt::Locked(value))?;
+            continue;
+        }
         let public_key: [u8; 40] = row.get(3)?;
         let commitment: [u8; 32] = row.get(4)?;
         let index_key: u32 = row.get(5)?;
         let raw: Vec<u8> = row.get(6)?;
-        let scope = zakura_pq_keys::PqKeyScope::from_code(row.get(7)?)
+        let is_coinbase_col: bool = row.get(7)?;
+        let scope = zakura_pq_keys::PqKeyScope::from_code(row.get(8)?)
             .ok_or_else(|| invalid("unsupported PQ transparent key scope"))?;
-        let mined: u32 = row.get(8)?;
-        let hd: u32 = row.get(9)?;
-        let funding = read_funding(&raw, &txid)?;
-        if !eligible_at(&funding, mined, target, min_confirmations) {
-            continue;
-        }
-        let legacy = funding.transparent_bundle().map_or(0, |b| b.vout.len());
-        let output = (index as usize)
-            .checked_sub(legacy)
-            .and_then(|j| funding.pq_parts()?.outputs().get(j))
-            .copied()
-            .ok_or_else(|| invalid("Missing PQ transparent funding output"))?;
+        let mined: u32 = row.get(9)?;
+        let hd: u32 = row.get(10)?;
         let key = PqPublicKeyRecord {
             public_key,
             origin: PqKeyOrigin {
@@ -120,30 +224,59 @@ pub(super) fn load_spendable_coins<P: Parameters>(
         };
         let receiver = PqTransparentReceiver::from_provisioned_key(params, &key, target)
             .map_err(|_| invalid("Invalid PQ transparent key"))?;
-        if u64::from(output.value()) != value
-            || output.commitment() != &commitment
-            || output.commitment() != receiver.commitment()
-            || output.parameters() != transparent::pq::ParameterSet::Bonsai
-        {
-            return Err(invalid(
-                "PQ transparent receipt does not match its funding transaction or signing key",
-            ));
-        }
-        result.push(SpendablePqTransparentCoin {
+        let (output, funding, is_coinbase) = if raw.is_empty() {
+            if !eligible_at(is_coinbase_col, mined, target, min_confirmations) {
+                visit(Receipt::Pending(value))?;
+                continue;
+            }
+            let zat = Zatoshis::from_u64(value)
+                .map_err(|_| invalid("Invalid PQ transparent receipt value"))?;
+            let output = PqTxOut::new(zat, transparent::pq::ParameterSet::Bonsai, commitment);
+            if output.commitment() != receiver.commitment() {
+                return Err(invalid(
+                    "PQ transparent receipt does not match its signing key",
+                ));
+            }
+            (output, None, is_coinbase_col)
+        } else {
+            let funding = read_funding(&raw, &txid)?;
+            let is_coinbase = funding.is_coinbase();
+            if !eligible_at(is_coinbase, mined, target, min_confirmations) {
+                visit(Receipt::Pending(value))?;
+                continue;
+            }
+            let legacy = funding.transparent_bundle().map_or(0, |b| b.vout.len());
+            let output = (index as usize)
+                .checked_sub(legacy)
+                .and_then(|j| funding.pq_parts()?.outputs().get(j))
+                .copied()
+                .ok_or_else(|| invalid("Missing PQ transparent funding output"))?;
+            if u64::from(output.value()) != value
+                || output.commitment() != &commitment
+                || output.commitment() != receiver.commitment()
+                || output.parameters() != transparent::pq::ParameterSet::Bonsai
+            {
+                return Err(invalid(
+                    "PQ transparent receipt does not match its funding transaction or signing key",
+                ));
+            }
+            (output, Some(funding), is_coinbase)
+        };
+        visit(Receipt::Spendable(Box::new(SpendableReceipt {
             outpoint: OutPoint::new(txid, index),
             output,
             funding,
+            is_coinbase,
             key,
-        });
+        })))?;
     }
-    Ok(result)
+    Ok(())
 }
 
 /// Decodes the indexed funding transaction and verifies its identity.
 pub(super) fn read_funding(raw: &[u8], txid: &[u8; 32]) -> Result<Transaction, SqliteClientError> {
-    let mut bytes = raw;
-    let funding = Transaction::read(&mut bytes, BranchId::Nu8)?;
-    if !bytes.is_empty() || funding.txid().as_ref() != txid {
+    let funding = zcash_client_backend::data_api::read_history_transaction(raw, BranchId::Nu8)?;
+    if funding.txid().as_ref() != txid {
         return Err(invalid(
             "indexed funding transaction does not match its outpoint",
         ));
@@ -154,7 +287,7 @@ pub(super) fn read_funding(raw: &[u8], txid: &[u8; 32]) -> Result<Transaction, S
 /// Whether a coin mined at `mined` is spendable at `target`: mined below it, with at least
 /// `min_confirmations`, and mature if it is coinbase.
 pub(super) fn eligible_at(
-    funding: &Transaction,
+    is_coinbase: bool,
     mined: u32,
     target: BlockHeight,
     min_confirmations: u32,
@@ -162,5 +295,5 @@ pub(super) fn eligible_at(
     let target = u32::from(target);
     mined < target
         && target - mined >= min_confirmations
-        && (!funding.is_coinbase() || target - mined >= COINBASE_MATURITY_BLOCKS)
+        && (!is_coinbase || target - mined >= COINBASE_MATURITY_BLOCKS)
 }

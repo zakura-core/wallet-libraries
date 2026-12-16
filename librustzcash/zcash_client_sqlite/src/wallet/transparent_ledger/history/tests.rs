@@ -119,6 +119,56 @@ mod ironwood {
     type State = TestState<BlockCache, TestDb, LocalNetwork>;
 
     #[test]
+    fn compatible_branch_pending_receipt_keeps_history_readable() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let account = st.test_account().unwrap().id();
+        let fvk = OrchardPoolTester::test_account_fvk(&st);
+        let (height, _, _) = st.generate_next_block(
+            &fvk,
+            AddressType::DefaultExternal,
+            Zatoshis::const_from_u64(20_000),
+        );
+        st.scan_cached_blocks(height, 1);
+
+        // Model a receiver with a recorded output and a full, still unmined payload.
+        let mut raw = vec![];
+        crate::wallet::v7_tests::v7_transfer(u32::from(height) + 20)
+            .write(&mut raw)
+            .unwrap();
+        raw[8..12].copy_from_slice(&0x01020304u32.to_le_bytes());
+        let txid = zcash_client_backend::data_api::read_history_transaction(&raw, BranchId::Sprout)
+            .unwrap()
+            .txid();
+        let conn = st.wallet().conn();
+        assert_eq!(
+            conn.execute(
+                "UPDATE transactions SET txid = ?1, raw = ?2, mined_height = NULL, block = NULL
+             WHERE mined_height = ?3",
+                rusqlite::params![txid.as_ref(), &raw, u32::from(height)],
+            )
+            .unwrap(),
+            1
+        );
+        let read = || {
+            st.wallet()
+                .db()
+                .transaction_history_details(account, &[txid])
+        };
+        assert_eq!(read().unwrap()[0].account_movement.received, 20_000);
+        // Ensure the unmined path actually parsed the bytes.
+        conn.execute(
+            "UPDATE transactions SET raw = X'00' WHERE txid = ?1",
+            [txid.as_ref()],
+        )
+        .unwrap();
+        assert!(read().is_err());
+    }
+
+    #[test]
     fn batched_history_preserves_requested_order_duplicates_and_missing_transactions() {
         let mut st = TestBuilder::new()
             .with_data_store_factory(TestDbFactory::default())

@@ -27,7 +27,7 @@ use transparent::{
     keys::{IncomingViewingKey as _, NonHardenedChildIndex, TransparentKeyScope},
 };
 use zakura_pir_client::transparent::engine::http::{HttpOptions, HttpShardTransport};
-use zakura_pir_client::transparent::filter::{Recut, ScriptBytes, SealParameters, ShardMap};
+use zakura_pir_client::transparent::filter::{Recut, SealParameters, ShardMap};
 use zakura_pir_client::transparent::{
     ApplyAction, ApplyError, BatchState, Companion, CompanionDir, FailedEntries, ForgetError,
     HoldCause, Interrupted, Outcome, PassError, PassLimits, PassPlan, PassReport, Progress,
@@ -35,6 +35,7 @@ use zakura_pir_client::transparent::{
     WalletChain, WithdrawnCause, WriteGate, forget_private_recovery,
 };
 use zakura_pir_protocol::transparent::events::{ReceiveEvent, SpendEvent, TransparentEvent, Txid};
+use zakura_pir_protocol::transparent::filter::LookupKey;
 use zcash_client_backend::data_api::{
     Account as _, CoinbaseFilter, InputSource as _, WalletRead as _,
     chain::ChainState,
@@ -114,17 +115,17 @@ fn pubkey_hash(address: TransparentAddress) -> [u8; 20] {
     }
 }
 
-fn script(address: TransparentAddress) -> ScriptBytes {
-    ScriptBytes::new([&[0x76, 0xa9, 20][..], &pubkey_hash(address), &[0x88, 0xac]].concat())
+fn script(address: TransparentAddress) -> LookupKey {
+    LookupKey::legacy([&[0x76, 0xa9, 20][..], &pubkey_hash(address), &[0x88, 0xac]].concat())
 }
 
 /// A script no account derives.
-fn unrelated(tag: u32) -> ScriptBytes {
+fn unrelated(tag: u32) -> LookupKey {
     let mut bytes = vec![0x76, 0xa9, 20];
     bytes.extend_from_slice(&tag.to_le_bytes());
     bytes.extend_from_slice(&[0xee; 16]);
     bytes.extend_from_slice(&[0x88, 0xac]);
-    ScriptBytes::new(bytes)
+    LookupKey::legacy(bytes)
 }
 
 fn txid(tag: u64) -> Txid {
@@ -143,6 +144,7 @@ fn receive(height: u64, txid: Txid, output_index: u32, value: u64) -> Transparen
         output_index,
         value,
         coinbase: false,
+        pq: false,
     })
 }
 
@@ -155,6 +157,7 @@ fn spend(height: u64, spending: Txid, spent: (Txid, u32)) -> TransparentEvent {
         input_index: 0,
         spent_txid: spent.0,
         spent_output_index: spent.1,
+        pq: false,
     })
 }
 
@@ -165,7 +168,7 @@ fn outpoint(txid: Txid, index: u32) -> OutPoint {
 
 /// Receives to scripts no account derives, spread over `[start, end]`, so that
 /// the account's scripts are not alone in any shard.
-fn noise(start: u64, end: u64, salt: u32) -> Vec<(ScriptBytes, TransparentEvent)> {
+fn noise(start: u64, end: u64, salt: u32) -> Vec<(LookupKey, TransparentEvent)> {
     (0..40u32)
         .map(|n| {
             let tag = salt * 1_000 + n;
@@ -179,7 +182,7 @@ fn noise(start: u64, end: u64, salt: u32) -> Vec<(ScriptBytes, TransparentEvent)
 }
 
 /// A sealed shard, revision zero.
-fn sealed(start: u64, end: u64, events: Vec<(ScriptBytes, TransparentEvent)>) -> ShardSpec {
+fn sealed(start: u64, end: u64, events: Vec<(LookupKey, TransparentEvent)>) -> ShardSpec {
     ShardSpec {
         start,
         end,
@@ -194,7 +197,7 @@ fn sealed(start: u64, end: u64, events: Vec<(ScriptBytes, TransparentEvent)>) ->
 }
 
 /// The tail at `revision`, ending at `end`.
-fn tail(end: u64, revision: u32, events: Vec<(ScriptBytes, TransparentEvent)>) -> ShardSpec {
+fn tail(end: u64, revision: u32, events: Vec<(LookupKey, TransparentEvent)>) -> ShardSpec {
     ShardSpec {
         start: H0 + 600,
         end,
@@ -994,6 +997,96 @@ fn tail_revision(batch: &Seen) -> RecoveryRevision {
     let revision = unsealed.next().expect("a tail commit");
     assert!(unsealed.next().is_none());
     revision
+}
+
+#[test]
+fn mixed_v12_and_v13_maps_never_bind_the_companion() {
+    use zakura_pir_client::transparent::testing::service::publish_v12;
+    use zakura_pir_client::transparent::{HttpExchange, HttpFailure, HttpReply, HttpRequest};
+
+    struct Mixed {
+        maps: Loopback,
+        service: Loopback,
+    }
+    impl HttpExchange for Mixed {
+        fn send(&self, request: &HttpRequest) -> Result<HttpReply, HttpFailure> {
+            if request.path == "/transparent/v1/filters/shards" {
+                self.maps.send(request)
+            } else {
+                self.service.send(request)
+            }
+        }
+    }
+
+    let _heavy = HEAVY.lock().unwrap_or_else(PoisonError::into_inner);
+    for legacy_init in [true, false] {
+        let tip = H0 + 399;
+        let mut f = Fixture::new(H0 + 250, tip);
+        let shards = [sealed(H0, tip, noise(H0, tip, 0))];
+        let old = f.dir.path().join("v12");
+        let new = f.dir.path().join("v13");
+        publish_v12(&old, &shards, SEAL, |at| f.block(at));
+        fixture::publish(&new, &shards, SEAL, |at| f.block(at), vec![]);
+        let (maps, service) = if legacy_init {
+            (&new, &old)
+        } else {
+            (&old, &new)
+        };
+        let mut other = Server::start();
+        f.url = Some(f.server.serve(service));
+        let mixed = Mixed {
+            maps: Loopback::new(&other.serve(maps)),
+            service: f.exchange(),
+        };
+        let before = f.companion_dump();
+        let watch = f.watch();
+        let chain = WalletChain::new(f.st.wallet().db(), watch.target.unwrap());
+        let result =
+            f.companion
+                .as_mut()
+                .unwrap()
+                .pass(&watch, &chain, mixed, RESPONSE_LIMIT, &|| false);
+        assert!(matches!(result, Err(PassError::Failure(_))), "{result:?}");
+        assert_eq!(other.requests().len(), 2);
+        assert_eq!(f.companion_dump(), before);
+        f.open();
+        f.sync_until_complete(3);
+    }
+}
+
+#[test]
+fn v12_recovery_continues_on_v13_after_reopening_the_wallet_companion() {
+    use zakura_pir_client::transparent::testing::service::publish_v12;
+
+    let _heavy = HEAVY.lock().unwrap_or_else(PoisonError::into_inner);
+    let tip = H0 + 649;
+    let mut f = Fixture::new(H0 + 250, tip);
+    let owned = Owned {
+        a0: f.derived(TransparentKeyScope::EXTERNAL, 0),
+        a1: f.derived(TransparentKeyScope::EXTERNAL, 1),
+        last: f.last_external(),
+    };
+    let shards = lifecycle(&owned, tip, 0, false);
+    let dir = f.dir.path().join("v12");
+    publish_v12(&dir, &shards, SEAL, |at| f.block(at));
+    f.url = Some(f.server.serve(&dir));
+    f.sync_until_complete(3);
+    let expected = BTreeSet::from([txid(2).0, txid(3).0]);
+    assert_eq!(candidate_receives(&f), expected);
+    assert!(directory_queries(&f, 1, 0) > 0);
+    f.trust_service();
+    f.drive();
+    f.activate();
+    let unspent = vec![outpoint(txid(3), 1)];
+    assert_eq!(f.spendable().unwrap(), unspent);
+
+    f.open();
+    let before = f.server.requests().len();
+    f.publish(&shards, SEAL);
+    f.sync_until_complete(3);
+    assert!(directory_queries(&f, 1, before) > 0);
+    assert_eq!(f.authority(), TransparentAuthority::Private);
+    assert_eq!(f.spendable().unwrap(), unspent);
 }
 
 #[test]
@@ -2532,17 +2625,18 @@ fn private_details_end_to_end() {
     let sender = unrelated(999);
     let mut records = vec![
         DisplayFacts {
+            nsm_burn: 0,
             txid: r1,
             coinbase: false,
             fee: 1_000,
             has_shielded_components: false,
             spent: vec![DisplayOutput {
                 value: 21_000,
-                script: sender.as_slice().to_vec(),
+                script: sender.raw_bytes().to_vec(),
             }],
             outputs: vec![DisplayOutput {
                 value: 20_000,
-                script: script(a0).as_slice().to_vec(),
+                script: script(a0).raw_bytes().to_vec(),
             }],
         }
         .entry()
@@ -2550,17 +2644,18 @@ fn private_details_end_to_end() {
     ];
     records.extend((0..40u64).map(|n| {
         DisplayFacts {
+            nsm_burn: 0,
             txid: txid(500 + n),
             coinbase: false,
             fee: 1_000,
             has_shielded_components: n % 2 == 0,
             spent: vec![DisplayOutput {
                 value: n + 1_000,
-                script: unrelated(n as u32).as_slice().to_vec(),
+                script: unrelated(n as u32).raw_bytes().to_vec(),
             }],
             outputs: vec![DisplayOutput {
                 value: n,
-                script: unrelated(n as u32).as_slice().to_vec(),
+                script: unrelated(n as u32).raw_bytes().to_vec(),
             }],
         }
         .entry()
@@ -2682,7 +2777,7 @@ fn private_details_end_to_end() {
     assert_eq!(
         Some(address.address),
         zcash_client_backend::data_api::transparent_ledger::transparent_display_address(
-            sender.as_slice()
+            sender.raw_bytes()
         )
     );
     assert!(!owned);

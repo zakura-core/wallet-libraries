@@ -53,6 +53,7 @@ pub(in crate::wallet::pq_transparent) struct Index {
     /// The first height of each history read.
     history_starts: Vec<u64>,
     history_ends: Vec<BlockId>,
+    transactions: Vec<RawTransaction>,
 }
 
 #[derive(Clone)]
@@ -218,7 +219,9 @@ impl ServerStreamingService<TransparentAddressBlockFilter> for History {
         let stream = if index.history_ends.len() >= index.stall_from {
             Box::pin(tokio_stream::pending()) as Self::ResponseStream
         } else {
-            Box::pin(tokio_stream::empty())
+            Box::pin(tokio_stream::iter(
+                index.transactions.clone().into_iter().map(Ok),
+            ))
         };
         Box::pin(async { Ok(Response::new(stream)) })
     }
@@ -280,6 +283,7 @@ pub(in crate::wallet::pq_transparent) async fn start_index(
         range_starts: vec![],
         history_starts: vec![],
         history_ends: vec![],
+        transactions: vec![],
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -663,4 +667,152 @@ async fn discovery_reads_from_the_birthday_when_the_last_read_block_was_replaced
     assert_eq!(resumed, full);
     assert!(full.iter().all(|&start| start < u64::from(TIP)));
     assert_eq!(range_checks, 1);
+}
+
+#[tokio::test]
+async fn public_discovery_backfills_empty_raw_after_private_recovery_in_one_round() {
+    use crate::wallet::pq_transparent::{PqRecoveredReceive, PqTransparentWatchState};
+    use zcash_client_backend::data_api::transparent_ledger::{
+        TransparentLedgerMode::{PrivateRequired, Public},
+        TransparentLedgerWrite as _,
+    };
+
+    let (_file, mut db, account, _, index, mut client) = wallet_and_index(1, |_| None).await;
+    // Seed the scanned block hash at TIP so private recovery can anchor at TIP.
+    let tip_hash = block(TIP, 7).hash;
+    db.conn
+        .execute(
+            "INSERT OR REPLACE INTO blocks (height, hash, time, sapling_tree) VALUES (?1, ?2, ?3, X'')",
+            params![TIP, tip_hash.as_slice(), 1_700_000_000u32 + TIP],
+        )
+        .unwrap();
+
+    // Switch to PrivateRequired and apply a privately recovered receipt (`raw = X''`) at TIP.
+    db.apply_transparent_policy(PrivateRequired).unwrap();
+    db.set_transparent_ledger_mode(PrivateRequired);
+    let PqTransparentWatchState::Watch(watch_set) =
+        db.pq_transparent_private_watch_set(account).unwrap()
+    else {
+        panic!("expected provisioned watch set");
+    };
+    use transparent::{address::Script, bundle::OutPoint, pq::ParameterSet};
+    use zcash_primitives::transaction::{
+        Authorized, TransactionData,
+        v7::{PqParts, PqTxIn, PqTxOut, V7Fields},
+    };
+    use zcash_protocol::{consensus::BranchId, value::Zatoshis};
+    let transaction = |prevout, outputs| {
+        let tx = TransactionData::<Authorized>::from_parts_v7_with_pq(
+            BranchId::Nu8,
+            0,
+            TIP.into(),
+            None,
+            None,
+            None,
+            None,
+            V7Fields::default(),
+            Some(PqParts::from_parts(
+                vec![PqTxIn::from_parts(prevout, Script::default(), u32::MAX)],
+                outputs,
+            )),
+        )
+        .unwrap()
+        .freeze()
+        .unwrap();
+        let mut raw = Vec::new();
+        tx.write(&mut raw).unwrap();
+        (*tx.txid().as_ref(), raw)
+    };
+    let (funding, funding_raw) = transaction(
+        OutPoint::new([1; 32], 0),
+        vec![PqTxOut::new(
+            Zatoshis::const_from_u64(42_000),
+            ParameterSet::Bonsai,
+            watch_set.keys[0].commitment,
+        )],
+    );
+    let (spender, spend_raw) = transaction(OutPoint::new(funding, 0), vec![]);
+    index.lock().unwrap().transactions = vec![
+        RawTransaction {
+            data: funding_raw.clone(),
+            height: u64::from(TIP - 1),
+        },
+        RawTransaction {
+            data: spend_raw.clone(),
+            height: u64::from(TIP),
+        },
+    ];
+    let receive = PqRecoveredReceive {
+        key_index: 0,
+        txid: funding,
+        output_index: 0,
+        value_zat: 42_000,
+        mined_height: TIP - 1,
+        coinbase: false,
+    };
+    db.apply_pq_transparent_private_recovery(
+        &watch_set,
+        &[receive],
+        &[],
+        crate::wallet::pq_transparent::one_confirmation(),
+    )
+    .unwrap();
+
+    // Switch back to Public at the exact same TIP. Public discovery must run a single full
+    // (non-resumed) read for key 0, overwrite/reconcile without looping on the checkpoint
+    // guard, and return Complete.
+    db.apply_transparent_policy(Public).unwrap();
+    db.set_transparent_ledger_mode(Public);
+    index.lock().unwrap().history_starts.clear();
+
+    let synced_tip = complete(&mut db, &mut client, account).await;
+    assert_eq!(synced_tip, block(TIP, 7));
+
+    let starts = index.lock().unwrap().history_starts.clone();
+    assert_eq!(
+        starts.len(),
+        1,
+        "public backfill must finish in a single full read, not loop"
+    );
+    assert_eq!(starts[0], u64::from(u32::from(watch_set.scan_start)));
+    let matches: u32 = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM pq_transparent_receipts r
+         JOIN pq_transparent_transactions f ON f.txid=r.txid
+         JOIN pq_transparent_transactions s ON s.txid=r.spent_by
+         WHERE r.txid=?1 AND r.output_index=0 AND r.value_zat=42000
+           AND f.raw=?2 AND f.mined_height=?3 AND r.spent_by=?4 AND s.raw=?5 AND s.mined_height=?6",
+            params![funding, funding_raw, TIP - 1, spender, spend_raw, TIP],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(matches, 1);
+
+    // Public discovery must repeat the full read after a private scan with
+    // a retained raw receipt, and after a private scan with no receipts.
+    for receipts in [&[receive][..], &[]] {
+        db.apply_transparent_policy(PrivateRequired).unwrap();
+        db.set_transparent_ledger_mode(PrivateRequired);
+        let PqTransparentWatchState::Watch(current) =
+            db.pq_transparent_private_watch_set(account).unwrap()
+        else {
+            panic!("watch set")
+        };
+        db.apply_pq_transparent_private_recovery(
+            &current,
+            receipts,
+            &[],
+            crate::wallet::pq_transparent::one_confirmation(),
+        )
+        .unwrap();
+        db.apply_transparent_policy(Public).unwrap();
+        db.set_transparent_ledger_mode(Public);
+        index.lock().unwrap().history_starts.clear();
+        complete(&mut db, &mut client, account).await;
+        assert_eq!(
+            index.lock().unwrap().history_starts,
+            vec![u64::from(u32::from(current.scan_start))]
+        );
+    }
 }

@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.7] - 2026-12-16
+
+### Changed
+
+- Align with the wallet 0.2.0-rc.7 release.
+
+## [0.2.0-rc.6] - 2026-12-16
+
+### Changed
+
+- Use PIR protocol 0.2.0-rc.6.
+
+## [0.2.0-rc.5] - 2026-12-16
+
+### Changed
+
+- Align dependencies with the wallet 0.2.0-rc.5 release.
+
+## [0.2.0-rc.4] - 2026-12-15
+
+### Changed
+
+- Align dependencies with the wallet 0.2.0-rc.4 release on Common 7.0.1-rc.1.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed

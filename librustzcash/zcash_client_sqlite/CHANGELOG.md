@@ -7,6 +7,38 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.8] - 2026-12-16
+
+### Changed
+
+- Use the client backend and PCZT 0.2.0-rc.8. The database schema is unchanged.
+
+## [0.2.0-rc.7] - 2026-12-16
+
+### Changed
+
+- Align with the wallet 0.2.0-rc.7 release.
+
+## [0.2.0-rc.6] - 2026-12-16
+
+### Changed
+
+- Use the wallet backend that checks ZIP 48 policies against the wallet network.
+
+## [0.2.0-rc.5] - 2026-12-16
+
+### Changed
+
+- `WalletDb::propose_pq_transparent_spend` takes the backend's `Destination`, so callers that build `Destination::Ironwood` now pass its new `user_address` field. See the zakura-client-backend 0.2.0-rc.5 notes.
+
+## [0.2.0-rc.4] - 2026-12-15
+
+### Changed
+
+- Store coinbase status for PQ transparent transactions discovered from compact blocks. Opening an existing wallet applies a schema migration.
+
+- ZeWIF imports, pending transaction history and receipt attribution now recognize compatible branch IDs.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed

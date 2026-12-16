@@ -10,8 +10,8 @@ use alloc::{
 use serde::{Deserialize, Serialize};
 use transparent::pczt as legacy;
 use zcash_primitives::transaction::{
-    TxVersion, builder::PcztParts, components::orchard::bundle_version_for_branch,
-    pq::pczt as section,
+    TransactionBranch, TxVersion, builder::PcztParts,
+    components::orchard::bundle_version_for_branch, pq::pczt as section,
 };
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkConstants, NetworkType, NetworkUpgrade, Parameters},
@@ -122,6 +122,8 @@ impl Global {
 
     pub(crate) fn as_common(&self) -> CommonGlobal {
         CommonGlobal {
+            #[cfg(feature = "orchard")]
+            selected_branch: None,
             tx_version: self.tx_version,
             version_group_id: self.version_group_id,
             consensus_branch_id: self.consensus_branch_id,
@@ -282,6 +284,8 @@ fn checked_values(
 
 /// A ZIP 374 PCZT v3 for a v7 transaction.
 pub struct Pczt {
+    // Chosen locally, never obtained from the PCZT wire representation.
+    branch: TransactionBranch,
     /// Configured network type (in-memory only; ZIP 374 carries `Global.coin_type` on the wire).
     network: NetworkType,
     global: Global,
@@ -311,8 +315,30 @@ impl Pczt {
         target: BlockHeight,
         positions: impl IntoIterator<Item = (usize, u32)>,
     ) -> Result<Self, Error> {
+        let branch = parts.consensus_branch_id.into();
+        Self::from_parts_on_branch_with_positions(parts, target, branch, positions)
+    }
+
+    /// Set the wallet's selected ID before any signatures are produced.
+    pub fn from_parts_on_branch<P: Parameters>(
+        parts: PcztParts<P>,
+        target: BlockHeight,
+        branch: TransactionBranch,
+    ) -> Result<Self, Error> {
+        Self::from_parts_on_branch_with_positions(parts, target, branch, [])
+    }
+
+    fn from_parts_on_branch_with_positions<P: Parameters>(
+        parts: PcztParts<P>,
+        target: BlockHeight,
+        branch: TransactionBranch,
+        positions: impl IntoIterator<Item = (usize, u32)>,
+    ) -> Result<Self, Error> {
         check_activation(&parts.params, target)?;
-        if parts.version != TxVersion::V7 || parts.consensus_branch_id != BranchId::Nu8 {
+        if parts.version != TxVersion::V7
+            || parts.consensus_branch_id != branch.rules()
+            || parts.consensus_branch_id != BranchId::for_height(&parts.params, target)
+        {
             return Err(Error::InvalidVersion);
         }
         let mut sapling = parts.sapling.map(sapling_wire::Bundle::serialize_from);
@@ -350,7 +376,7 @@ impl Pczt {
         let global = Global {
             tx_version: V7_TX_VERSION,
             version_group_id: V7_VERSION_GROUP_ID,
-            consensus_branch_id: parts.consensus_branch_id.into(),
+            consensus_branch_id: branch.raw(),
             fallback_lock_time: Some(parts.lock_time),
             expiry_height: parts.expiry_height.into(),
             fee: parts.fee.into_u64(),
@@ -370,6 +396,7 @@ impl Pczt {
             None => section::Bundle::parse(Vec::new(), Vec::new()).map_err(Error::InvalidPq)?,
         };
         let proposal = Self {
+            branch,
             network: parts.params.network_type(),
             global,
             legacy,
@@ -388,10 +415,55 @@ impl Pczt {
         params: &P,
         target: BlockHeight,
     ) -> Result<Self, Error> {
+        Self::parse_on_branch(
+            bytes,
+            params,
+            target,
+            BranchId::for_height(params, target).into(),
+        )
+    }
+
+    /// Require the caller's branch to match the PCZT and the installed rules.
+    pub fn parse_on_branch<P: Parameters>(
+        bytes: &[u8],
+        params: &P,
+        target: BlockHeight,
+        branch: TransactionBranch,
+    ) -> Result<Self, Error> {
         check_activation(params, target)?;
-        let result = Self::decode(bytes, params.network_type())?;
+        if branch.rules() != BranchId::for_height(params, target) {
+            return Err(Error::InvalidVersion);
+        }
+        let mut result = Self::decode(bytes, params.network_type())?;
+        result.branch = branch;
         result.validate(Some(target))?;
         Ok(result)
+    }
+
+    /// The branch selected by the caller when creating or checking this payment.
+    pub fn transaction_branch(&self) -> TransactionBranch {
+        self.branch
+    }
+
+    /// Inspect saved outputs for key reservations across upgrades. The stored
+    /// ID cannot authorize signing, so this returns only the outputs.
+    pub fn reserved_pq_outputs<P: Parameters>(
+        bytes: &[u8],
+        params: &P,
+        target: BlockHeight,
+    ) -> Result<Vec<zcash_primitives::transaction::v7::PqTxOut>, Error> {
+        check_activation(params, target)?;
+        let mut saved = Self::decode(bytes, params.network_type())?;
+        if let Some(branch) = TransactionBranch::compatible_nu8(saved.global.consensus_branch_id) {
+            saved.branch = branch;
+        }
+        saved.validate(Some(target))?;
+        Ok(saved
+            .pq
+            .outputs()
+            .iter()
+            .map(|out| out.txout().clone())
+            .collect())
     }
 
     /// Decodes a ZIP 374 PCZT v3 on a signer that can't see the chain, such as a hardware
@@ -400,7 +472,26 @@ impl Pczt {
     /// a signer could only take from the wallet. Every signature commits to the NU8
     /// consensus branch ID, so it verifies only where NU8 is active.
     pub fn parse_on_device(bytes: &[u8], network: NetworkType) -> Result<Self, Error> {
-        let result = Self::decode(bytes, network)?;
+        Self::parse_on_device_with_branch(bytes, network, |_| Some(BranchId::Nu8.into()))
+    }
+
+    /// Decodes a v7 request using an offline signer's branch policy.
+    ///
+    /// The ID supplied to `select` comes from the untrusted request. Return
+    /// `None` to refuse it. The selected branch must support v7 and match the
+    /// exact ID in the request. Signatures commit to that ID even when the
+    /// signer explicitly allows an unfamiliar ID under installed rules.
+    ///
+    /// Like [`Self::parse_on_device`], this cannot check activation or expiry
+    /// against a chain tip. The online wallet must check both and confirm
+    /// the branch is current before broadcasting.
+    pub fn parse_on_device_with_branch(
+        bytes: &[u8],
+        network: NetworkType,
+        select: impl FnOnce(u32) -> Option<TransactionBranch>,
+    ) -> Result<Self, Error> {
+        let mut result = Self::decode(bytes, network)?;
+        result.branch = select(result.global.consensus_branch_id).ok_or(Error::InvalidVersion)?;
         result.validate(None)?;
         Ok(result)
     }
@@ -432,6 +523,7 @@ impl Pczt {
             .map_err(Error::InvalidPq)?;
 
         Ok(Self {
+            branch: BranchId::Nu8.into(),
             network,
             global: wire.global,
             legacy,
@@ -502,7 +594,8 @@ impl Pczt {
     fn validate(&self, target: Option<BlockHeight>) -> Result<(), Error> {
         if self.global.tx_version != V7_TX_VERSION
             || self.global.version_group_id != V7_VERSION_GROUP_ID
-            || self.global.consensus_branch_id != u32::from(BranchId::Nu8)
+            || self.global.consensus_branch_id != self.branch.raw()
+            || !TxVersion::V7.valid_in_branch(self.branch.rules())
             || (self.global.tx_modifiable & FORBIDDEN_MODIFIABLE_BITS) != 0
         {
             return Err(Error::InvalidVersion);
@@ -1142,6 +1235,7 @@ impl Pczt {
             .ok_or(Error::EffectsMismatch)?;
         let ironwood = (ironwood != orchard_wire::EMPTY_IRONWOOD).then_some(ironwood);
         let combined = Self {
+            branch: self.branch,
             network: self.network,
             global: merged_global,
             legacy,

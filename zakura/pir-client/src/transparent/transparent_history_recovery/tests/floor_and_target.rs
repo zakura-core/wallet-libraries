@@ -72,6 +72,7 @@ fn shards_ending_below_the_required_start_are_neither_exported_nor_cataloged() {
             output_index: 0,
             value: 100,
             coinbase: false,
+            pq: false,
         });
     for (entry, events) in [(low, vec![receive]), (high, vec![])] {
         let end = (entry.end_height, entry.terminal_block_hash.as_str());
@@ -397,7 +398,7 @@ fn a_map_for_another_network_or_genesis_is_refused_before_retrieval() {
             TransparentHistoryRecovery::open(dir.path().join("companion.sqlite"), config())
                 .unwrap();
         let mut filters = CountingFilters::serving(serde_json::to_vec(&served).unwrap());
-        let mut shards = CountingShards::serving(SCHEMA);
+        let mut shards = CountingShards::for_map(SCHEMA, &filters.map);
         assert!(matches!(
             adapter.recover(
                 &watch(),

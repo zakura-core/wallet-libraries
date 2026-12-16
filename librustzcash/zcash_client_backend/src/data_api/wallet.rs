@@ -70,7 +70,7 @@ use zcash_keys::{
     keys::{UnifiedFullViewingKey, UnifiedSpendingKey},
 };
 use zcash_primitives::transaction::{
-    Transaction, TxId, TxVersion,
+    Transaction, TransactionBranch, TxId, TxVersion,
     builder::{BuildConfig, BuildResult, Builder, BundlePadding},
     components::sapling::zip212_enforcement,
     fees::FeeRule,
@@ -830,6 +830,21 @@ where
     Ok(())
 }
 
+/// Return the branch limit only if it would shorten the shared ZIP 318 expiry.
+#[cfg(feature = "orchard")]
+fn crossing_expiry_conflict(
+    params: &impl consensus::Parameters,
+    target: TargetHeight,
+    payment: crate::proto::PaymentBranch,
+) -> Option<BlockHeight> {
+    let rolling = zcash_protocol::zip318::expiry_height(
+        &zcash_protocol::zip318::BlockSpacing::for_network(params),
+        target.into(),
+    );
+    let bounded = payment.cap_expiry(rolling);
+    (bounded != rolling).then_some(bounded)
+}
+
 /// Returns whether `step` must be built as a canonical ZIP 318 crossing: its Ironwood bundle was
 /// costed unpadded (see [`Step::is_built_as_canonical_crossing`]) and it pays the canonical fee
 /// at `target_height`.
@@ -1296,8 +1311,77 @@ where
     ParamsT: consensus::Parameters + Clone,
     FeeRuleT: FeeRule,
 {
-    // The transaction version is carried on the proposal, chosen when the proposal was
-    // constructed; `None` builds at the version implied by the target height.
+    let target = BlockHeight::from(proposal.min_target_height());
+    // This entry point takes an override for the whole proposal. Preserve its
+    // refusal to override the canonical expiry, even in a mixed proposal.
+    #[cfg(feature = "orchard")]
+    if let Some(requested) = expiry_height
+        && proposal
+            .steps()
+            .iter()
+            .any(|step| step_is_canonical_crossing(params, step, proposal.min_target_height()))
+    {
+        return Err(Error::ExpiryHeightConflictsWithCanonicalCrossing { requested });
+    }
+    create_proposed_transactions_on_branch::<DbT, ParamsT, InputsErrT, FeeRuleT, ChangeErrT, N>(
+        wallet_db,
+        params,
+        consensus::BranchId::for_height(params, target).into(),
+        spend_prover,
+        output_prover,
+        spending_keys,
+        ovk_policy,
+        proposal,
+        expiry_height,
+    )
+}
+
+/// Build and sign all steps on the reviewed branch under the installed target rules.
+/// `ordinary_expiry_height` applies only to ordinary steps. An announced branch
+/// end bounds default, explicit and zero expiry. Canonical ZIP 318 steps always
+/// use their shared expiry, or fail before signing if it crosses that boundary.
+///
+/// For ordinary payments, call [`crate::proto::PaymentBranch::checked_expiry`]
+/// with the fresh target height before signing to enforce the three-block relay
+/// window. Passing `None` here caps the default expiry without enforcing that window.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn create_proposed_transactions_on_branch<DbT, ParamsT, InputsErrT, FeeRuleT, ChangeErrT, N>(
+    wallet_db: &mut DbT,
+    params: &ParamsT,
+    payment: crate::proto::PaymentBranch,
+    spend_prover: &impl SpendProver,
+    output_prover: &impl OutputProver,
+    spending_keys: &SpendingKeys,
+    ovk_policy: OvkPolicy,
+    proposal: &Proposal<FeeRuleT, N>,
+    ordinary_expiry_height: Option<BlockHeight>,
+) -> Result<NonEmpty<TxId>, CreateErrT<DbT, InputsErrT, FeeRuleT, ChangeErrT, N>>
+where
+    DbT: WalletWrite + WalletCommitmentTrees,
+    ParamsT: consensus::Parameters + Clone,
+    FeeRuleT: FeeRule,
+{
+    let branch = payment.branch();
+    let target = proposal.min_target_height();
+    let ordinary_expiry = payment.expiry_override(params, target.into(), ordinary_expiry_height);
+    #[cfg(feature = "orchard")]
+    let ordinary_expiry = ordinary_expiry.filter(|_| {
+        proposal
+            .steps()
+            .iter()
+            .any(|step| !step_is_canonical_crossing(params, step, target))
+    });
+    // Check all crossings before signing even the first step. A branch end is
+    // a bound, never an instruction to change the shared ZIP 318 expiry.
+    #[cfg(feature = "orchard")]
+    if proposal
+        .steps()
+        .iter()
+        .any(|step| step_is_canonical_crossing(params, step, target))
+        && let Some(requested) = crossing_expiry_conflict(params, target, payment)
+    {
+        return Err(Error::ExpiryHeightConflictsWithCanonicalCrossing { requested });
+    }
     let current_target = wallet_db
         .chain_height()
         .map_err(Error::DataSource)?
@@ -1306,7 +1390,7 @@ where
     proposal.validate_for_current_target(params, current_target)?;
     let proposed_version = proposal.proposed_version();
 
-    if let Some(expiry_height) = expiry_height {
+    if let Some(expiry_height) = ordinary_expiry {
         let min_target_height = BlockHeight::from(proposal.min_target_height());
         if expiry_height != consensus::H0 && expiry_height < min_target_height {
             return Err(Error::ExpiryHeightBelowTargetHeight {
@@ -1315,7 +1399,7 @@ where
             });
         }
     }
-    check_proposal_expiry(params, proposal, expiry_height, current_target)?;
+    check_proposal_expiry(params, proposal, ordinary_expiry, current_target)?;
 
     // The set of transparent `StepOutput`s available and unused from prior steps.
     // When a transparent `StepOutput` is created, it is added to the map. When it
@@ -1331,9 +1415,14 @@ where
 
     let mut step_results = Vec::with_capacity(proposal.steps().len());
     for step in proposal.steps() {
+        let expiry_height = ordinary_expiry;
+        #[cfg(feature = "orchard")]
+        let expiry_height =
+            expiry_height.filter(|_| !step_is_canonical_crossing(params, step, target));
         let step_result: StepResult<_> = create_proposed_transaction(
             wallet_db,
             params,
+            branch,
             spend_prover,
             output_prover,
             spending_keys,
@@ -2456,6 +2545,7 @@ fn has_one_time_marker(
 fn create_proposed_transaction<DbT, ParamsT, InputsErrT, FeeRuleT, ChangeErrT, N>(
     wallet_db: &mut DbT,
     params: &ParamsT,
+    branch: TransactionBranch,
     spend_prover: &impl SpendProver,
     output_prover: &impl OutputProver,
     spending_keys: &SpendingKeys,
@@ -2538,7 +2628,8 @@ where
     let orchard_saks = &[spending_keys.usk.orchard().into()];
     #[cfg(not(feature = "orchard"))]
     let orchard_saks = &[];
-    let build_result = build_state.builder.build(
+    let build_result = build_state.builder.build_on_branch(
+        branch,
         &transparent_signing_set,
         sapling_extsks,
         orchard_saks,
@@ -2780,6 +2871,42 @@ where
     FeeRuleT: FeeRule,
     <DbT as WalletRead>::AccountId: serde::Serialize,
 {
+    let branch = consensus::BranchId::for_height(params, proposal.min_target_height().into());
+    create_pczt_from_proposal_on_branch::<_, _, InputsErrT, _, ChangeErrT, _>(
+        wallet_db,
+        params,
+        branch.into(),
+        account_id,
+        ovk_policy,
+        proposal,
+        expiry_height,
+        orchard_pool_padding,
+    )
+}
+
+/// Like [`create_pczt_from_proposal`], but commit to the selected payment branch
+/// before finalizing any signatures. The caller must recheck that branch on
+/// the submission connection and retain the original request for retries.
+/// A canonical ZIP 318 crossing requires `None` for the expiry and fails if
+/// the next upgrade would shorten its shared rolling expiry.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[cfg(feature = "pczt")]
+pub fn create_pczt_from_proposal_on_branch<DbT, ParamsT, InputsErrT, FeeRuleT, ChangeErrT, N>(
+    wallet_db: &mut DbT,
+    params: &ParamsT,
+    payment: crate::proto::PaymentBranch,
+    account_id: <DbT as WalletRead>::AccountId,
+    ovk_policy: OvkPolicy,
+    proposal: &Proposal<FeeRuleT, N>,
+    expiry_height: Option<BlockHeight>,
+    orchard_pool_padding: BundlePadding,
+) -> Result<pczt::Pczt, CreateErrT<DbT, InputsErrT, FeeRuleT, ChangeErrT, N>>
+where
+    DbT: WalletWrite + WalletCommitmentTrees,
+    ParamsT: consensus::Parameters + Clone,
+    FeeRuleT: FeeRule,
+    <DbT as WalletRead>::AccountId: serde::Serialize,
+{
     let account = wallet_db
         .get_account(account_id)
         .map_err(Error::DataSource)?
@@ -2793,6 +2920,18 @@ where
     }
     let fee_rule = proposal.fee_rule();
     let min_target_height = proposal.min_target_height();
+    let proposal_step = proposal.steps().first();
+    // A branch limit must never replace the shared ZIP 318 expiry with an ordinary one.
+    let expiry_height = if step_is_canonical_crossing(params, proposal_step, min_target_height) {
+        if let Some(requested) =
+            expiry_height.or_else(|| crossing_expiry_conflict(params, min_target_height, payment))
+        {
+            return Err(Error::ExpiryHeightConflictsWithCanonicalCrossing { requested });
+        }
+        None
+    } else {
+        payment.expiry_override(params, min_target_height.into(), expiry_height)
+    };
 
     if let Some(expiry_height) = expiry_height {
         let min_target_height = BlockHeight::from(min_target_height);
@@ -2805,8 +2944,6 @@ where
     }
 
     let prior_step_results = &[];
-    let proposal_step = proposal.steps().first();
-
     let unused_transparent_outputs = &mut HashMap::new();
     // Build at the version the proposal requested, falling back to the version the builder picks
     // for the target height: version 6 from NU6.3 onward, except that at NU8 a transaction with
@@ -2842,17 +2979,6 @@ where
         None,
     )?;
 
-    // This path applies its expiry AFTER the builder has run, so the refusal inside
-    // `build_proposed_transaction`, which saw `None` above, cannot see the caller's argument.
-    // Without this, an override would silently overwrite the ZIP 318 rolling expiry that
-    // `build_proposed_transaction` set.
-    #[cfg(feature = "orchard")]
-    if let Some(requested) = expiry_height
-        && step_is_canonical_crossing(params, proposal_step, min_target_height)
-    {
-        return Err(Error::ExpiryHeightConflictsWithCanonicalCrossing { requested });
-    }
-
     // Build the transaction with the specified fee rule
     let mut build_result = build_state
         .builder
@@ -2862,7 +2988,8 @@ where
         build_result.pczt_parts.expiry_height = expiry_height;
     }
 
-    let created = Creator::build_from_parts(build_result.pczt_parts).ok_or(PcztError::Build)?;
+    let created = Creator::build_from_parts_on_branch(build_result.pczt_parts, payment.branch())
+        .ok_or(PcztError::Build)?;
 
     let io_finalized = IoFinalizer::new(created).finalize_io()?;
 
@@ -3405,7 +3532,8 @@ pub fn redact_pczt_for_batch_signer(pczt: &pczt::Pczt) -> pczt::Pczt {
 /// Returns the transaction ID for the resulting transaction.
 ///
 /// `params` must identify this wallet's network. Synchronize the wallet's chain tip
-/// before calling: the PCZT is checked with [`validate_pczt_for_target`] at tip + 1 before
+/// before calling. For an unfamiliar branch use [`extract_and_store_transaction_from_pczt_on_branch`].
+/// This function checks the installed schedule with [`validate_pczt_for_target`] at tip + 1 before
 /// any cryptographic work, and a refusal is returned as [`Error::Acceptance`]. Rebuild and
 /// re-sign a refused transaction. On success the transaction is stored with
 /// [`WalletWrite::store_transactions_to_be_sent`], its inputs are marked spent, and their
@@ -3447,6 +3575,37 @@ where
         #[cfg(feature = "orchard")]
         orchard_vk,
     )
+}
+
+/// Like [`extract_and_store_transaction_from_pczt`], including its storage effects,
+/// but also supports a compatible branch selected by a trusted lightwallet server.
+///
+/// Fetch fresh `info` from the submission connection after syncing the wallet.
+/// A network or tip mismatch, an unresolved upgrade, or a different signing ID
+/// returns [`Error::Acceptance`] before finalization. Recheck the exact branch
+/// immediately before broadcast, since the chain may advance after storage.
+#[cfg(feature = "pczt")]
+pub fn extract_and_store_transaction_from_pczt_on_branch<DbT, N>(
+    wallet_db: &mut DbT,
+    params: &impl consensus::Parameters,
+    info: &crate::proto::service::LightdInfo,
+    pczt: pczt::Pczt,
+    sapling_vk: Option<(
+        &sapling::circuit::SpendVerifyingKey,
+        &sapling::circuit::OutputVerifyingKey,
+    )>,
+    #[cfg(feature = "orchard")] orchard_vk: Option<&orchard::circuit::VerifyingKey>,
+) -> Result<TxId, ExtractErrT<DbT, N>>
+where
+    DbT: WalletWrite + WalletCommitmentTrees,
+    <DbT as WalletRead>::AccountId: serde::de::DeserializeOwned,
+{
+    let tip = wallet_db
+        .chain_height()
+        .map_err(Error::DataSource)?
+        .ok_or(Error::ScanRequired)?;
+    let pczt = acceptance::accept_pczt_on_branch(params, tip, info, pczt)?;
+    finalize_and_store_outgoing_pczt(wallet_db, pczt, sapling_vk, orchard_vk)
 }
 
 /// Finalizes, extracts and stores a PCZT already accepted for sending; see

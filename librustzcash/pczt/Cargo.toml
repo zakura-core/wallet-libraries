@@ -1,6 +1,6 @@
 [package]
 name = "zakura-pczt"
-version = "0.2.0-rc.3"
+version = "0.2.0-rc.8"
 authors = ["Jack Grigg <jack@electriccoin.co>"]
 edition.workspace = true
 rust-version.workspace = true
@@ -44,7 +44,7 @@ sapling = { workspace = true, optional = true, features = ["wallet"] }
 # Not the workspace dependency, which selects the Halo2 backend: `v3` needs Orchard types
 # but leaves the backend to the application, like `zcash_primitives`. The `orchard`
 # feature still selects Halo2.
-orchard = { package = "zakura-orchard", version = "7.0.0", default-features = false, optional = true, features = ["wallet"] }
+orchard = { package = "zakura-orchard", version = "7.0.1-rc.3", default-features = false, optional = true, features = ["wallet"] }
 pasta_curves = { workspace = true, optional = true }
 
 # Dependencies used internally:
@@ -84,6 +84,7 @@ v3-signer = ["dep:transparent", "dep:zcash_script", "dep:orchard", "dep:sapling"
 std = []
 ## Enables functionality that requires Orchard protocol types.
 orchard = [
+    "dep:zcash_primitives",
     "dep:ff",
     "dep:orchard",
     "orchard/backend-halo2",

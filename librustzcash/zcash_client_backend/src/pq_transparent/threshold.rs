@@ -18,7 +18,8 @@
 //!    to spend its coins, builds the PCZT with [`propose`](super::payment::propose) and
 //!    [`SelectedCoin::PqThreshold`](super::payment::SelectedCoin::PqThreshold). Every input
 //!    carries the key origin of each cosigner's key, and change goes back to the spent
-//!    address with the lowest index: ZIP 48 has no change keys.
+//!    address with the lowest index. Confirm the agreed threshold, cosigner count
+//!    and backup coverage of the change index before using that address.
 //! 2. Each cosigner signs its own copy with [`sign_threshold_inputs`], from its seed and the
 //!    policy it accepted. It signs only keys whose origin names its seed, checks that its
 //!    seed gives that key at that origin, and checks that the input spends the policy's
@@ -27,9 +28,11 @@
 //! 4. Anyone runs [`finalize_and_extract`], which writes each input script from `k`
 //!    signatures that verify, and checks the transaction's spends as consensus does.
 //!
-//! Mainnet is refused while ZIP 48's context string is provisional.
+//! This backend currently supports external batches on Testnet and Regtest.
 
+mod policy;
 mod signing;
+pub use policy::{AcceptanceError, ValidatedThresholdPolicy};
 pub use signing::{
     PreparedThresholdSigning, ThresholdInputProgress, ThresholdSigningProgress,
     apply_threshold_signatures, prepare_threshold_signing, review_threshold_payment,
@@ -70,8 +73,10 @@ const _: () = assert!(
 /// An address of a threshold policy cannot be derived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThresholdError {
-    /// ZIP 48's context string is provisional, so no threshold address is used on Mainnet.
+    /// Mainnet threshold addresses are currently disabled.
     Mainnet,
+    /// The wallet and accepted policy belong to different networks.
+    WrongNetwork,
     /// The policy defines no address at this index: some cosigner's batch does not cover it.
     UndefinedIndex(u32),
     /// The keys do not form a threshold body.
@@ -82,6 +87,7 @@ impl core::fmt::Display for ThresholdError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Mainnet => f.write_str("ZIP 48 threshold addresses are not used on Mainnet"),
+            Self::WrongNetwork => f.write_str("threshold policy belongs to another network"),
             Self::UndefinedIndex(index) => {
                 write!(f, "the policy defines no address at index {index}")
             }
@@ -116,6 +122,9 @@ impl ThresholdAddress {
         if network == NetworkType::Main {
             return Err(ThresholdError::Mainnet);
         }
+        if keys.parameters().network() != network {
+            return Err(ThresholdError::WrongNetwork);
+        }
         let public_keys = keys
             .keys_at(index)
             .ok_or(ThresholdError::UndefinedIndex(index.index()))?;
@@ -140,7 +149,7 @@ impl ThresholdAddress {
                         0,
                         index.index(),
                     ],
-                    PqScheme::Bonsai.byte(),
+                    keys.parameters().scheme().code(),
                     batch.profile().code(),
                 );
                 (public_key, origin)
@@ -164,6 +173,9 @@ impl ThresholdAddress {
     ) -> Result<Vec<Self>, ThresholdError> {
         if network == NetworkType::Main {
             return Err(ThresholdError::Mainnet);
+        }
+        if keys.parameters().network() != network {
+            return Err(ThresholdError::WrongNetwork);
         }
         if indices.start > indices.end || indices.end > keys.defined_indices().end {
             return Err(ThresholdError::UndefinedIndex(
@@ -284,8 +296,8 @@ impl ThresholdSpendReview {
 
     /// For each of [`PaymentSummary::outputs`], in order, whether it is change: it pays an
     /// address of this cosigner's policy that an input spends under this cosigner's key
-    /// origin. ZIP 48 requires every other output to be shown as a payment, so if the host
-    /// left out those origins, change to the spent address is shown as a payment too.
+    /// origin. This wallet presents other outputs as payments. Check backup coverage
+    /// for the matching input address before approving change.
     pub fn change(&self) -> &[bool] {
         &self.change
     }
@@ -306,7 +318,8 @@ impl ThresholdSpendReview {
 pub enum ThresholdSignError<E = PqSignerError> {
     /// The supplied signer rejected a request.
     External(E),
-    /// Progress requires an unfinalized PCZT with visible threshold bodies.
+    /// Invalid threshold input, including a missing or incorrect own key origin
+    /// on a policy input, or a finalized or redacted input during progress checks.
     InvalidInput,
     /// Network or activation height does not support this signer.
     WrongNetwork,
@@ -336,7 +349,7 @@ impl<E: core::fmt::Debug> core::fmt::Display for ThresholdSignError<E> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::External(e) => write!(f, "threshold signer failed: {e:?}"),
-            Self::InvalidInput => f.write_str("expected unfinalized threshold inputs"),
+            Self::InvalidInput => f.write_str("invalid threshold input or key origin"),
             Self::WrongNetwork => f.write_str("unsupported signer network or activation height"),
             Self::Address(e) => write!(f, "{e}"),
             Self::BudgetUnavailable => f.write_str("signing budget unavailable"),
@@ -367,8 +380,10 @@ impl<E: core::fmt::Debug> std::error::Error for ThresholdSignError<E> {}
 /// - the input's body is `policy`'s threshold body at that index, which names the key;
 /// - the key that `seed` gives at that origin is the requested public key.
 ///
-/// It leaves every other key unsigned, and returns 0 without review when no input spends an
-/// address of `policy` under this seed's origins. A transaction with any shielded activity is refused
+/// If any input spends an address of `policy` but omits or misstates this cosigner's key
+/// origin, the entire PCZT is refused with [`ThresholdSignError::InvalidInput`] before
+/// approval or budget reservation. Inputs outside the policy remain unsigned. If no input
+/// needs a signature, this returns 0 without approval. Any shielded activity is refused
 /// with [`ThresholdSignError::ShieldedActivity`] before review. Before any key signs,
 /// `approve` sees the payment and
 /// which outputs are change to `policy`, and declines by returning `false`, which signs
@@ -433,6 +448,7 @@ pub fn finalize_and_extract(pczt: Pczt, funding: &[Transaction]) -> Result<Trans
 #[cfg(test)]
 mod tests {
     mod high_volume;
+    mod policy;
 
     use super::*;
     use crate::pq_transparent::payment::{
@@ -505,7 +521,7 @@ mod tests {
         Policy {
             seeds,
             accepted,
-            keys: PqThresholdKeys::new(threshold, batches).unwrap(),
+            keys: PqThresholdKeys::new(NetworkType::Test, threshold, batches).unwrap(),
         }
     }
 
@@ -1048,19 +1064,23 @@ mod tests {
         assert!(combine(second, [forged_second]).is_err());
     }
 
-    /// A host that names the cosigner's seed at the wrong index gets no signature from it:
-    /// the input's body is not the policy's address at that index.
     #[test]
-    fn a_wrong_origin_signs_nothing() {
-        check_skipped_origin(48, 1);
+    fn a_wrong_address_index_rejects_the_payment() {
+        check_incorrect_origin(48, 0, 1);
+    }
+
+    /// Common accepts either ZIP 48 branch. Our exported batches are external.
+    #[test]
+    fn an_internal_origin_cannot_sign_an_external_policy_input() {
+        check_incorrect_origin(48, 1, 0);
     }
 
     #[test]
-    fn an_unknown_tree_round_trips_without_being_signed() {
-        check_skipped_origin(999, 0);
+    fn an_unknown_tree_on_a_policy_input_rejects_the_payment() {
+        check_incorrect_origin(999, 0, 0);
     }
 
-    fn check_skipped_origin(zip_number: u32, index: u32) {
+    fn check_incorrect_origin(zip_number: u32, branch: u32, index: u32) {
         let policy = two_of_three();
         let address =
             ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
@@ -1080,7 +1100,7 @@ mod tests {
                 origin.path()[0],
                 origin.path()[1],
                 PQ_THRESHOLD_SCRIPT_TYPE,
-                0,
+                branch,
                 index,
             ],
             origin.scheme(),
@@ -1092,21 +1112,45 @@ mod tests {
             address: lying,
         })
         .unwrap();
-        let mut pczt = copy(&quote.pczt);
-        let added = sign_threshold_inputs(
-            &NETWORK,
-            target(),
-            &policy.seeds[0],
-            &policy.accepted[0],
-            &mut pczt,
-            &funding,
-            |_| true,
-            |_| true,
-        )
-        .unwrap();
-        assert_eq!(added, 0);
+        assert_origin_rejected(&policy, &quote.pczt, &funding);
         // The other cosigners' origins are right, so they still sign.
         sign(&policy, 1, &quote.pczt, &funding);
+    }
+
+    fn assert_origin_rejected(policy: &Policy, pczt: &Pczt, funding: &[Transaction]) {
+        let local = &policy.accepted[0];
+        let mut received = copy(pczt);
+        let before = received.serialize();
+        assert!(matches!(
+            review_threshold_payment(&NETWORK, target(), local, &received, funding),
+            Err(ThresholdSignError::InvalidInput)
+        ));
+        assert!(matches!(
+            prepare_threshold_signing(
+                &NETWORK,
+                target(),
+                local,
+                &received,
+                funding,
+                |_| panic!("invalid payment reached approval"),
+                |_| panic!("invalid payment reserved a signing budget"),
+            ),
+            Err(ThresholdSignError::InvalidInput)
+        ));
+        assert!(matches!(
+            sign_threshold_inputs(
+                &NETWORK,
+                target(),
+                &policy.seeds[0],
+                local,
+                &mut received,
+                funding,
+                |_| panic!("invalid payment reached approval"),
+                |_| panic!("invalid payment reserved a signing budget"),
+            ),
+            Err(ThresholdSignError::InvalidInput)
+        ));
+        assert_eq!(received.serialize(), before);
     }
 
     /// A host that puts a cosigner's true key, with its true origin, into a body that is
@@ -1119,6 +1163,7 @@ mod tests {
             ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
         let batches = policy.keys.batches();
         let foreign_keys = PqThresholdKeys::new(
+            NetworkType::Test,
             2,
             vec![batches[0].clone(), batches[1].clone(), batch(&seed(9))],
         )
@@ -1242,6 +1287,7 @@ mod tests {
                 network: NetworkType::Test,
                 address: fvk.address(Diversifier::from_bytes([0; 11]), Scope::External),
                 ovk: None,
+                user_address: None,
             },
             PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
             None,
@@ -1270,25 +1316,11 @@ mod tests {
         }
     }
 
-    /// In a spend of two inputs, the first spending the policy's address and the second a
-    /// foreign body that holds the cosigner's true key under its true origin, the cosigner
-    /// signs only the first. `propose` never mixes policies, so the host builds the PCZT
-    /// itself.
-    #[test]
-    fn a_foreign_input_beside_an_own_input_is_not_signed() {
+    /// Build the PCZT directly so the two inputs can have different origin maps or policies.
+    fn two_input_spend(addresses: [&ThresholdAddress; 2]) -> (Pczt, Vec<Transaction>) {
         use zcash_primitives::transaction::builder::{BuildConfig, Builder, BundlePadding};
 
-        let policy = two_of_three();
-        let own =
-            ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
-        // 1-of-2 over the first cosigner's index 0 key and an outsider's.
-        let foreign_keys =
-            PqThresholdKeys::new(1, vec![policy.keys.batches()[0].clone(), batch(&seed(9))])
-                .unwrap();
-        let foreign =
-            ThresholdAddress::derive(NetworkType::Test, &foreign_keys, PqKeyIndex::ZERO).unwrap();
-
-        let coins: Vec<_> = [&own, &foreign]
+        let coins: Vec<_> = addresses
             .into_iter()
             .map(|address| {
                 let (funded, outpoint) = fund(address, 2_000_000);
@@ -1337,6 +1369,35 @@ mod tests {
             }
         }
         let pczt = Pczt::from_parts(parts, target()).unwrap();
+        let funding = coins.into_iter().map(|(funded, ..)| funded).collect();
+        (pczt, funding)
+    }
+
+    #[test]
+    fn a_missing_origin_on_the_second_policy_input_rejects_the_entire_payment() {
+        let policy = two_of_three();
+        let mut addresses =
+            ThresholdAddress::derive_range(NetworkType::Test, &policy.keys, 0..2).unwrap();
+        addresses[1].key_origins.remove(0);
+        let (pczt, funding) = two_input_spend([&addresses[0], &addresses[1]]);
+        assert_origin_rejected(&policy, &pczt, &funding);
+    }
+
+    #[test]
+    fn a_foreign_input_beside_an_own_input_is_not_signed() {
+        let policy = two_of_three();
+        let own =
+            ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
+        // 1-of-2 over the first cosigner's index 0 key and an outsider's.
+        let foreign_keys = PqThresholdKeys::new(
+            NetworkType::Test,
+            1,
+            vec![policy.keys.batches()[0].clone(), batch(&seed(9))],
+        )
+        .unwrap();
+        let foreign =
+            ThresholdAddress::derive(NetworkType::Test, &foreign_keys, PqKeyIndex::ZERO).unwrap();
+        let (pczt, funding) = two_input_spend([&own, &foreign]);
         // The cosigner's index 0 origin is on both inputs.
         let mine = &own.key_origins()[..]
             .iter()
@@ -1349,7 +1410,6 @@ mod tests {
             assert!(input.key_origins().values().any(|origin| origin == mine));
         }
 
-        let funding: Vec<_> = coins.iter().map(|(funded, ..)| funded.clone()).collect();
         let mut signed = copy(&pczt);
         let added = sign_threshold_inputs(
             &NETWORK,
@@ -1422,14 +1482,16 @@ mod tests {
         assert_eq!(signed.keys().collect::<Vec<_>>(), [&own_key[..].to_vec()]);
     }
 
-    /// A review that declines the payment signs nothing.
+    /// Decline change to a watched address beyond the confirmed backup.
     #[test]
-    fn a_declined_review_signs_nothing() {
+    fn declining_change_beyond_the_backup_signs_nothing() {
         let policy = two_of_three();
         let address =
-            ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
+            ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::new(1).unwrap())
+                .unwrap();
         let Spend { funding, quote, .. } = spend(&address);
         let mut pczt = copy(&quote.pczt);
+        let backed_up = 0..1;
         assert!(matches!(
             sign_threshold_inputs(
                 &NETWORK,
@@ -1438,8 +1500,13 @@ mod tests {
                 &policy.accepted[0],
                 &mut pczt,
                 &funding,
-                |_| false,
-                |_| true
+                |review| {
+                    assert!(review.change().contains(&true));
+                    let change = review.inputs()[0].address.as_ref().unwrap();
+                    assert_eq!(change, &address);
+                    backed_up.contains(&change.index().index())
+                },
+                |_| panic!("declined change must not consume signing budget")
             ),
             Err(ThresholdSignError::Declined)
         ));
@@ -1450,8 +1517,16 @@ mod tests {
     /// change, and are not spent with other kinds of input. Addresses exist only at
     /// indices the policy defines, and never on Mainnet.
     #[test]
-    fn threshold_proposals_and_addresses_refuse_what_zip_48_does_not_allow() {
+    fn threshold_proposals_and_addresses_enforce_wallet_policy() {
         let policy = two_of_three();
+        assert_eq!(
+            ThresholdAddress::derive(NetworkType::Regtest, &policy.keys, PqKeyIndex::ZERO),
+            Err(ThresholdError::WrongNetwork)
+        );
+        assert_eq!(
+            ThresholdAddress::derive_range(NetworkType::Regtest, &policy.keys, 0..0),
+            Err(ThresholdError::WrongNetwork)
+        );
         let address =
             ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
         let coin = SelectedCoin::PqThreshold {

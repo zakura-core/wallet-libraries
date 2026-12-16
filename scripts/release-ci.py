@@ -10,7 +10,7 @@ import urllib.request
 
 
 REPOSITORY = "zakura-core/wallet-libraries"
-PUBLISHERS = {"p0mvn", "ebfull", "czarcas7ic", "ValarDragon"}
+PUBLISHERS = {"p0mvn", "ebfull", "czarcas7ic", "ValarDragon", "evan-forbes"}
 
 
 def github_pages(path):

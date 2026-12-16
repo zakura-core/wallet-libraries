@@ -9,7 +9,7 @@
 //! geometry, seal state, revision and page shards, and the re-cuts a map
 //! declares, as a publisher would over time.
 //!
-//! Schema v12 publishes each shard as a directory shard with its own page
+//! Schema v13 publishes each shard as a directory shard with its own page
 //! shards: consecutive block ranges inside it, each its own `pages-<j>` table.
 //! An address keeps its two newest events in the directory; each older one is
 //! pushed into whichever page shard is open when the event two places after it
@@ -20,7 +20,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use zakura_pir_protocol::transparent::events::TransparentEvent;
 use zakura_pir_protocol::transparent::filter::{
-    BlockHash, Recut, ScriptBytes, SealParameters, ShardMap, ShardMapEntry, SupersededShard,
+    BlockHash, LookupKey, Recut, SealParameters, ShardMap, ShardMapEntry, SupersededShard,
     filter_hash,
 };
 use zakura_pir_protocol::transparent::shard::layout::{
@@ -75,12 +75,12 @@ pub struct ShardSpec {
     /// whole range. A growing tail republished with the same span keeps its
     /// earlier page shards, sealed and byte for byte, as a publisher does.
     pub page_span: u64,
-    pub events: Vec<(ScriptBytes, TransparentEvent)>,
+    pub events: Vec<(LookupKey, TransparentEvent)>,
     /// Scripts whose directory entry is published malformed, as a service aiming
     /// bad content at chosen rows would: both rows the entry may occupy fail to
     /// decode, so a wallet's query for the script fails on content. Any other
     /// script sharing such a row fails with it. Empty for an honest shard.
-    pub malformed_entries: Vec<ScriptBytes>,
+    pub malformed_entries: Vec<LookupKey>,
 }
 
 impl ShardSpec {
@@ -90,7 +90,7 @@ impl ShardSpec {
         start: u64,
         end: u64,
         sealed: bool,
-        events: Vec<(ScriptBytes, TransparentEvent)>,
+        events: Vec<(LookupKey, TransparentEvent)>,
     ) -> Self {
         Self {
             start,
@@ -138,6 +138,65 @@ pub fn publish(
         zakura_pir_protocol::transparent::filter::MAINNET_GENESIS_DISPLAY,
     )
     .expect("mainnet's genesis hash");
+    publish_for_network(
+        dir,
+        shards,
+        seal,
+        hash,
+        recuts,
+        zakura_pir_protocol::transparent::filter::NETWORK,
+        genesis,
+    )
+}
+
+/// Publish a local fixture using the wallet's network and genesis block.
+pub fn publish_for_network(
+    dir: &Path,
+    shards: &[ShardSpec],
+    seal: SealParameters,
+    hash: impl Fn(u64) -> BlockHash,
+    recuts: Vec<Recut>,
+    network: &str,
+    genesis: BlockHash,
+) -> ShardMap {
+    publish_schema(dir, shards, seal, hash, recuts, (network, genesis), SCHEMA)
+}
+
+/// Reproduce a pre-NU8 mainnet service for client compatibility tests.
+pub fn publish_v12(
+    dir: &Path,
+    shards: &[ShardSpec],
+    seal: SealParameters,
+    hash: impl Fn(u64) -> BlockHash,
+) -> ShardMap {
+    use zakura_pir_protocol::transparent::filter::{MAINNET_GENESIS_DISPLAY, NETWORK};
+    assert!(
+        shards
+            .iter()
+            .flat_map(|s| &s.events)
+            .all(|(key, event)| !key.is_pq() && !event.is_pq())
+    );
+    let genesis = BlockHash::from_display_hex(MAINNET_GENESIS_DISPLAY).unwrap();
+    publish_schema(
+        dir,
+        shards,
+        seal,
+        hash,
+        vec![],
+        (NETWORK, genesis),
+        crate::transparent::engine::V12,
+    )
+}
+
+fn publish_schema(
+    dir: &Path,
+    shards: &[ShardSpec],
+    seal: SealParameters,
+    hash: impl Fn(u64) -> BlockHash,
+    recuts: Vec<Recut>,
+    (network, genesis): (&str, BlockHash),
+    schema: &str,
+) -> ShardMap {
     let mut entries = Vec::new();
     let mut parent_digest = String::new();
     for (shard_id, spec) in shards.iter().enumerate() {
@@ -149,6 +208,7 @@ pub fn publish(
                     .events
                     .iter()
                     .filter(|(_, event)| u64::from(event.height()) == height)
+                    .filter(|(key, _)| key.is_filter_element())
                     .cloned()
                     .collect();
                 (height, events)
@@ -177,16 +237,20 @@ pub fn publish(
             .collect();
         let directory_bytes = geometry.directory_bytes_per_segment();
         let manifest = ShardManifest {
-            schema: SCHEMA.to_string(),
+            schema: schema.to_string(),
             profile: PROFILE.to_string(),
             geometry: geometry.name.to_string(),
-            network: zakura_pir_protocol::transparent::filter::NETWORK.to_string(),
-            genesis_hash: zakura_pir_protocol::transparent::filter::MAINNET_GENESIS_DISPLAY
-                .to_string(),
+            network: network.to_string(),
+            genesis_hash: genesis.to_display_hex(),
             shard_id,
             start_height: spec.start,
             end_height: spec.end,
-            parent_block_hash: hash(spec.start - 1).to_display_hex(),
+            parent_block_hash: spec
+                .start
+                .checked_sub(1)
+                .map(&hash)
+                .unwrap_or_else(|| BlockHash::from_internal_bytes([0; 32]))
+                .to_display_hex(),
             terminal_block_hash: hash(spec.end).to_display_hex(),
             tag_salt_counter: built.tag_salt_counter,
             parent_manifest_digest: parent_digest.clone(),
@@ -265,7 +329,7 @@ pub fn publish(
             page_rows: manifest.occupancy.page_rows,
             txids: 0,
             directory_segments: built.directory_segments(),
-            // Counts page shards in schema v12.
+            // Counts page shards in schema v13.
             page_segments: manifest.page_children.len() as u32,
             manifest_digest: digest.clone(),
             revision: spec.revision,
@@ -274,8 +338,8 @@ pub fn publish(
         parent_digest = digest;
     }
     let map = ShardMap {
-        genesis_hash: zakura_pir_protocol::transparent::filter::MAINNET_GENESIS_DISPLAY.to_string(),
-        network: zakura_pir_protocol::transparent::filter::NETWORK.to_string(),
+        genesis_hash: genesis.to_display_hex(),
+        network: network.to_string(),
         profile: PROFILE.to_string(),
         range_envelope_version: zakura_pir_protocol::transparent::filter::RANGE_ENVELOPE_VERSION,
         start_height: shards[0].start,
@@ -305,11 +369,15 @@ pub fn publish(
 /// Makes both candidate rows of each of `scripts` in shard `shard_id`'s `directory`
 /// undecodable: a row's entry count is set past what a row holds. Done before the
 /// manifest commits to the segments, so the service serves the rows as published.
-fn malform(directory: &mut [Vec<u8>], shard_id: u64, geometry: &Geometry, scripts: &[ScriptBytes]) {
+fn malform(directory: &mut [Vec<u8>], shard_id: u64, geometry: &Geometry, scripts: &[LookupKey]) {
     let rows = geometry.directory_rows * directory.len() as u64;
     let row_bytes = geometry.directory_row_bytes;
     for script in scripts {
-        for row in candidate_rows(shard_id, script.as_slice(), rows) {
+        for row in candidate_rows(
+            shard_id,
+            &script.to_table_key().expect("indexable key"),
+            rows,
+        ) {
             let (segment, within) = split_row(row, geometry.directory_rows);
             let at = within as usize * row_bytes;
             let row = &mut directory[segment as usize][at..at + row_bytes];

@@ -65,7 +65,9 @@ fn chain() -> Vec<Block> {
         .map(|height| (height, Vec::new()))
         .collect();
     let mut push = |height: u64, script: ScriptBytes, event: TransparentEvent| {
-        blocks[(height - FIRST) as usize].1.push((script, event));
+        blocks[(height - FIRST) as usize]
+            .1
+            .push((script.into(), event));
     };
 
     // Wallet script 1: receives early, spent later. A zero balance with real
@@ -81,6 +83,7 @@ fn chain() -> Vec<Block> {
             output_index: 0,
             value: 50_000,
             coinbase: false,
+            pq: false,
         }),
     );
     push(
@@ -94,6 +97,7 @@ fn chain() -> Vec<Block> {
             input_index: 0,
             spent_txid: txid(100),
             spent_output_index: 0,
+            pq: false,
         }),
     );
 
@@ -110,6 +114,7 @@ fn chain() -> Vec<Block> {
                 output_index: 0,
                 value: 7_000 + n as u64,
                 coinbase: false,
+                pq: false,
             }),
         );
     }
@@ -132,6 +137,7 @@ fn chain() -> Vec<Block> {
                 output_index: 0,
                 value: 11,
                 coinbase: false,
+                pq: false,
             }),
         );
     }
@@ -154,6 +160,7 @@ fn chain() -> Vec<Block> {
                         output_index: 0,
                         value: 1,
                         coinbase: false,
+                        pq: false,
                     }),
                 );
             }
@@ -416,8 +423,8 @@ fn traverse(blocks: &[Block], wallet: &[ScriptBytes], from_height: u64) -> Ledge
             continue;
         }
         for (script, event) in block {
-            if wallet.iter().any(|s| s.as_slice() == script.as_slice()) {
-                events.push((script.as_slice().to_vec(), *event));
+            if !script.is_pq() && wallet.iter().any(|s| s.as_slice() == script.raw_bytes()) {
+                events.push((script.raw_bytes().to_vec(), *event));
             }
         }
     }

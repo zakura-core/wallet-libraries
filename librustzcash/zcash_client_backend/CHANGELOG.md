@@ -7,6 +7,71 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.8] - 2026-12-16
+
+### Changed
+
+- Use zakura-pczt 0.2.0-rc.8 for offline signing support.
+
+## [0.2.0-rc.7] - 2026-12-16
+
+### Added
+
+- `extract_and_store_transaction_from_pczt_on_branch` checks the exact signing ID
+  against fresh server information at the wallet tip before storing a compatible
+  payment. The existing validation and storage APIs require the installed ID.
+
+- `create_pczt_from_proposal_on_branch` applies the selected branch and expiry
+  before a hardware wallet request is finalized. Canonical ZIP 318 crossings
+  keep their shared expiry when it precedes the next network upgrade.
+
+### Changed
+
+- Use Common 7.0.1-rc.3 for transaction assembly.
+
+## [0.2.0-rc.6] - 2026-12-16
+
+### Added
+
+- `ValidatedThresholdPolicy` verifies a cosigner's contribution and computes all
+  newly defined commitments before returning an initial or updated policy.
+
+### Changed
+
+- Reject a threshold policy from another network during address derivation,
+  review and signing, including between Testnet and Regtest.
+
+## [0.2.0-rc.5] - 2026-12-16
+
+### Changed
+
+- `pq_transparent::payment::Destination::Ironwood` has a `user_address` field for
+  the address the user entered. `propose` puts it on the recipient's Ironwood action,
+  so a hardware signer shows that address instead of one encoded from the receiver
+  alone. It must hold the receiver on the payment's network and have no address
+  expiry. Internal outputs pass `None`.
+
+### Fixed
+
+- Before broadcast, reject malformed or unsupported transaction encodings and
+  compare the exact signed branch ID of every V5–V7 transaction with the server's
+  next-block selection, including known branches before NU8.
+
+- ZIP 48 review and signing now reject the entire PCZT if any input spends a
+  policy address but omits or misstates the reviewing cosigner's key origin.
+
+## [0.2.0-rc.4] - 2026-12-15
+
+### Changed
+
+- `CompactTxStreamerClient` can discover the next payment branch and check a signed transaction before broadcast on the wallet's chosen connection. See the [wallet integration guide](../../docs/payment-branch.md).
+
+- Branch selection and broadcast checks reject a later server activation when the wallet expects an upgrade in the next block.
+
+- PQ transparent quotes reject payments with fewer than three blocks left after the target height for relay.
+
+- Software payments selected from lightwallet metadata now expire before the next announced branch change, including requests that disable expiry.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed

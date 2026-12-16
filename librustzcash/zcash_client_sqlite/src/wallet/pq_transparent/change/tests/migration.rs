@@ -7,6 +7,7 @@ use crate::wallet::{
     pq_transparent::{SIGNED_SPEND_REWIND_DEPTH, tests::discovery_tip::start_index},
 };
 use zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode;
+use zcash_protocol::consensus::BranchId;
 
 const REQUEST: &[u8] = include_bytes!("../../tests/internal1.pczt");
 const SIGNED: &[u8] = include_bytes!("../../tests/internal1.tx");
@@ -81,7 +82,7 @@ async fn vizor_upgrade_retries_the_original_payment_and_preserves_change() {
         )
         .unwrap();
     assert!(matches!(
-        db.broadcast_candidate(id, &tip, false),
+        db.broadcast_candidate(id, BranchId::Nu8.into(), &tip, false),
         Err(SqliteClientError::PqTransparent(
             PqTransparentWalletError::InputUnavailable
         ))
@@ -141,7 +142,7 @@ fn vizor_upgrade_skips_unrelated_or_invalid_rows_and_converts_expired_payments()
         Err(pczt::v3::Error::Inactive)
     ));
     assert!(matches!(
-        db.broadcast_candidate(id, &tip, false),
+        db.broadcast_candidate(id, BranchId::Nu8.into(), &tip, false),
         Err(SqliteClientError::PqTransparent(
             PqTransparentWalletError::UnknownPayment
         ))
@@ -191,7 +192,10 @@ fn vizor_upgrade_keeps_change_reserved_when_the_request_is_damaged() {
         .unwrap();
     WalletMigrator::new().init_or_migrate(db).unwrap();
     assert_eq!(envelope(db, id), &REQUEST[..8]);
-    assert!(db.broadcast_candidate(id, &tip, false).is_err());
+    assert!(
+        db.broadcast_candidate(id, BranchId::Nu8.into(), &tip, false)
+            .is_err()
+    );
     assert_eq!(
         held_indices(&db.conn, &network(), account, 135.into()).unwrap(),
         BTreeSet::from([0])

@@ -162,3 +162,23 @@ fn writer_propagates_output_failure() {
     );
     assert!(write_compact_size(&mut output, 65536).is_err());
 }
+
+#[test]
+fn sorted_writer_checks_order_and_count_before_writing() {
+    let a = b"a".as_slice();
+    let b = b"b".as_slice();
+    for (count, elements) in [
+        (1, vec![b"".as_slice()]),
+        (2, vec![a, a]),
+        (2, vec![b, a]),
+        (2, vec![a]),
+        (1, vec![a, b]),
+        (usize::MAX, vec![]),
+    ] {
+        let mut output = vec![];
+        let error = GcsFilterWriter::write_sorted_unique(&mut output, 0, 1, 1, 0, count, elements)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(output.is_empty());
+    }
+}

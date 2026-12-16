@@ -58,7 +58,7 @@ pub enum DerivationError {
     Zip32(Zip32Error),
     /// Internal derivation is disabled under ZIP 333.
     InternalScope,
-    /// ZIP 48 Revision 1 forbids deriving a Mainnet threshold key while its context string is provisional.
+    /// Mainnet threshold derivation is currently disabled.
     ThresholdMainnet,
 }
 
@@ -67,9 +67,7 @@ impl core::fmt::Display for DerivationError {
         match self {
             Self::Zip32(e) => write!(f, "ZIP 32 registered derivation failed: {e}"),
             Self::InternalScope => f.write_str("ZIP 333 permits only external keys at launch"),
-            Self::ThresholdMainnet => {
-                f.write_str("ZIP 48 threshold keys are not derived on Mainnet while provisional")
-            }
+            Self::ThresholdMainnet => f.write_str("Mainnet threshold derivation is disabled"),
         }
     }
 }
@@ -148,7 +146,7 @@ pub fn derive_pq_key_material(
 /// The cryptovalue is split as in [`derive_pq_key_material`]: the first 60 bytes are
 /// `secret ‖ pk_seed`, and the last 4 are discarded.
 ///
-/// Mainnet origins fail with [`DerivationError::ThresholdMainnet`] while ZIP 48's context string is provisional.
+/// Mainnet origins currently fail with [`DerivationError::ThresholdMainnet`].
 pub fn derive_threshold_key_material(
     seed: &SecretVec<u8>,
     origin: &PqThresholdKeyOrigin,
@@ -173,7 +171,7 @@ pub(crate) fn path_tag(origin: &PqKeyOrigin) -> [u8; 2] {
 }
 
 /// The tag on a threshold key's index element: the Bonsai scheme number, then the mode
-/// number. ZIP 48 allows only scheme 1.
+/// number. This signer supports Bonsai threshold keys.
 pub(crate) fn threshold_path_tag(origin: &PqThresholdKeyOrigin) -> [u8; 2] {
     [PqScheme::Bonsai.code(), origin.profile.code()]
 }
@@ -552,7 +550,7 @@ pub(crate) mod tests {
         assert_eq!(threshold_path_tag(&threshold), path_tag(&single));
     }
 
-    /// ZIP 48 Revision 1 forbids Mainnet threshold keys while its context string is provisional.
+    /// Mainnet threshold derivation is currently disabled.
     #[test]
     fn threshold_derivation_refuses_mainnet() {
         assert_eq!(

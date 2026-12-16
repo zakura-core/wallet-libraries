@@ -8,6 +8,7 @@ use transparent::{
     bundle::{OutPoint, TxOut},
     pq::ParameterSet,
 };
+use zcash_address::ZcashAddress;
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317::FeeRule,
@@ -15,7 +16,7 @@ use zcash_primitives::transaction::{
     v7::PqTxOut,
 };
 use zcash_protocol::{
-    consensus::{BlockHeight, NetworkType, Parameters},
+    consensus::{BlockHeight, BranchId, NetworkType, Parameters},
     memo::MemoBytes,
     value::Zatoshis,
 };
@@ -103,17 +104,22 @@ pub enum Destination {
     PqTransparent(PqTransparentReceiver),
     /// An Orchard-protocol receiver paid into the Ironwood pool. `ovk` lets its holder
     /// recover the output later; the wallet's own internal outputs need none.
+    ///
+    /// `user_address` is the address the user entered, when there is one. It must be an
+    /// address of `network` that contains `address` and has no address expiry. The PCZT
+    /// carries it so a signer shows the user that address instead of one it encodes from
+    /// the receiver alone. The wallet's own internal outputs have none.
     Ironwood {
         network: NetworkType,
         address: orchard::Address,
         ovk: Option<orchard::keys::OutgoingViewingKey>,
+        user_address: Option<ZcashAddress>,
     },
 }
 
 /// Wallet-owned change that the caller chooses for a payment that spends no PQ transparent
 /// coin. A payment that spends one takes no caller change: [`propose`] pays it back to a key
-/// or threshold address the payment spends from. ZIP 333 and ZIP 48 allow change to a PQ
-/// transparent receiver only in that case, so no caller change is PQ transparent.
+/// or threshold address the payment spends from.
 pub enum Change {
     Legacy {
         network: NetworkType,
@@ -143,6 +149,7 @@ impl Change {
                 network: *network,
                 address: *address,
                 ovk: ovk.clone(),
+                user_address: None,
             },
         }
     }
@@ -165,6 +172,7 @@ pub struct QuotedPayment {
 
 #[derive(Debug)]
 pub enum PaymentError {
+    /// The payment rules are inactive or the selected branch expires too soon for relay.
     Inactive,
     DuplicateInput,
     /// The inputs combine Ironwood notes with transparent coins. A payment spends one kind
@@ -355,14 +363,39 @@ fn check_relay_size(
 /// spends Ironwood notes. When it spends a PQ transparent coin, change goes back to the
 /// receiver of the spent key with the lowest key index (see [`spent_key_change`]) and the
 /// caller passes no `change`. When it spends threshold coins, change goes back to the spent
-/// threshold address with the lowest index, and the caller passes no `change`: ZIP 48 has
-/// no change keys. A payment of legacy coins alone takes the caller's `change`.
+/// threshold address with the lowest index. The caller must confirm that the agreed
+/// policy is backed up through this index and pass no `change`.
+/// A payment of legacy coins alone takes the caller's `change`.
 /// A payment never spends notes and transparent coins together, and never spends threshold
 /// coins with any other kind of input or with coins of another policy.
 pub fn propose<P: Parameters + Clone>(
     params: &P,
+    target: BlockHeight,
+    inputs: &[SelectedCoin],
+    recipient: &Destination,
+    amount: PaymentAmount,
+    change: Option<&Change>,
+    rule: &FeeRule,
+) -> Result<QuotedPayment, PaymentError> {
+    propose_on_branch(
+        params,
+        target,
+        BranchId::for_height(params, target).into(),
+        inputs,
+        recipient,
+        amount,
+        change,
+        rule,
+    )
+}
+
+/// Quote a payment for the selected branch using the installed rules at the target height.
+#[allow(clippy::too_many_arguments)]
+pub fn propose_on_branch<P: Parameters + Clone>(
+    params: &P,
 
     target: BlockHeight,
+    payment: crate::proto::PaymentBranch,
     inputs: &[SelectedCoin],
     recipient: &Destination,
     amount: PaymentAmount,
@@ -374,6 +407,31 @@ pub fn propose<P: Parameters + Clone>(
         || change.is_some_and(|to| to.destination().network() != params.network_type())
     {
         return Err(PaymentError::InvalidOutput);
+    }
+    // Signers refuse a user address that does not hold the receiver, so refuse it at the quote.
+    // Address expiry is refused as for any other recipient (see `from_payment_address`).
+    if let Destination::Ironwood {
+        network,
+        address,
+        user_address: Some(user_address),
+        ..
+    } = recipient
+    {
+        let receiver = zcash_address::unified::Receiver::Orchard(address.to_raw_address_bytes());
+        let ua = match user_address
+            .clone()
+            .convert_if_network::<zcash_keys::address::Address>(*network)
+        {
+            Ok(zcash_keys::address::Address::Unified(ua))
+                if user_address.matches_receiver(&receiver) =>
+            {
+                ua
+            }
+            _ => return Err(PaymentError::InvalidOutput),
+        };
+        if ua.expiry_height().is_some() || ua.expiry_time().is_some() {
+            return Err(PaymentError::UnsupportedAddressExpiry);
+        }
     }
     let mut ids = BTreeSet::new();
     if inputs.iter().any(|c| !ids.insert(c.id())) {
@@ -421,6 +479,11 @@ pub fn propose<P: Parameters + Clone>(
         }
         (None, None, change) => change.map(Change::destination),
     };
+    let expiry = payment
+        .expiry_override(params, target, None)
+        .map(|expiry| payment.checked_expiry(target, expiry))
+        .transpose()
+        .map_err(|_| PaymentError::Inactive)?;
     let build = |value, remainder: Option<(&Destination, Zatoshis)>| {
         let mut b = Builder::new(
             params.clone(),
@@ -433,6 +496,9 @@ pub fn propose<P: Parameters + Clone>(
                 ironwood_padding: BundlePadding::DEFAULT,
             },
         );
+        if let Some(expiry) = expiry {
+            b = b.with_expiry_height(expiry);
+        }
         for input in inputs {
             match input {
                 SelectedCoin::Legacy {
@@ -525,10 +591,32 @@ pub fn propose<P: Parameters + Clone>(
         }
         (fee, Some((to, remainder)))
     };
-    let mut parts = build(value, remainder)?
+    let result = build(value, remainder)?
         .build_for_pczt(rand::rng(), rule)
-        .map_err(|_| PaymentError::Build)?
-        .pczt_parts;
+        .map_err(|_| PaymentError::Build)?;
+    let mut parts = result.pczt_parts;
+    if let Destination::Ironwood {
+        user_address: Some(user_address),
+        ..
+    } = recipient
+    {
+        // The recipient is the first Ironwood output added, before any change.
+        let index = result
+            .ironwood_meta
+            .output_action_index(0)
+            .ok_or(PaymentError::InvalidOutput)?;
+        parts
+            .ironwood
+            .as_mut()
+            .ok_or(PaymentError::InvalidOutput)?
+            .update_with(|mut bundle| {
+                bundle.update_action_with(index, |mut action| {
+                    action.set_output_user_address(user_address.encode());
+                    Ok(())
+                })
+            })
+            .map_err(|_| PaymentError::InvalidOutput)?;
+    }
     if let Some(section) = parts.pq_transparent.as_mut() {
         // Common retains the order of PQ inputs within the transparent bundle.
         let mut built = section.inputs_mut().iter_mut();
@@ -591,7 +679,8 @@ pub fn propose<P: Parameters + Clone>(
                 .map_err(|_| PaymentError::InvalidOutput)?;
         }
     }
-    let pczt = Pczt::from_parts(parts, target).map_err(PaymentError::Envelope)?;
+    let pczt = Pczt::from_parts_on_branch(parts, target, payment.branch())
+        .map_err(PaymentError::Envelope)?;
     if pczt.fee().map_err(PaymentError::Envelope)? != fee {
         return Err(PaymentError::InvalidAmount);
     }
@@ -605,7 +694,7 @@ pub fn propose<P: Parameters + Clone>(
 
 /// Where a payment that spends threshold coins pays its change: back to the spent threshold
 /// address with the lowest index, which every cosigner recognizes as change from its own
-/// policy (ZIP 48 Revision 1). `None` when the payment spends no threshold coin.
+/// policy. `None` when the payment spends no threshold coin.
 ///
 /// Fails with [`PaymentError::InvalidInput`] if the coins belong to more than one policy,
 /// or to an address of another network.
@@ -875,6 +964,42 @@ mod tests {
     }
 
     #[test]
+    fn payment_branch_caps_the_reserved_proposal_before_activation() {
+        let net = activated_network();
+        let recipient = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
+            net.network_type(),
+            PqScheme::Bonsai,
+            [9; 32],
+        ));
+        let quote = |upgrade_height| {
+            let info = crate::proto::service::LightdInfo {
+                chain_name: "regtest".into(),
+                consensus_branch_id: "01020304".into(),
+                block_height: 10,
+                upgrade_height,
+                ..Default::default()
+            };
+            let payment = info.payment_branch(&net, 10.into()).unwrap();
+            propose_on_branch(
+                &net,
+                11.into(),
+                payment,
+                &[pq_coin(3, 2_000_000)],
+                &recipient,
+                PaymentAmount::Max,
+                None,
+                &FeeRule::standard(),
+            )
+        };
+        // The final valid block must be at least three blocks after target 11.
+        assert!(matches!(quote(14), Err(PaymentError::Inactive)));
+        let at_limit = quote(15).unwrap();
+        assert_eq!(at_limit.pczt.expiry_height(), 14.into());
+        assert_eq!(at_limit.pczt.transaction_branch().raw(), 0x01020304);
+        assert_eq!(quote(20).unwrap().pczt.expiry_height(), 19.into());
+    }
+
+    #[test]
     fn change_requires_a_key_index() {
         let mut input = pq_coin(3, 2_000_000);
         let SelectedCoin::PqTransparent { origin, .. } = &mut input else {
@@ -960,6 +1085,92 @@ mod tests {
                 &FeeRule::standard(),
             ),
             Err(PaymentError::PqTransparentChangeRequired)
+        ));
+    }
+
+    /// A payment to an address the user entered carries it on the recipient's Ironwood
+    /// action, where a signer's review accepts it. An address that does not hold the
+    /// receiver, belongs to another network or has an expiry is refused at the quote.
+    #[test]
+    fn ironwood_recipient_carries_the_entered_address() {
+        use zcash_address::unified::{self, Encoding, MetadataItem, Receiver, Revision, Uitem};
+
+        let net = activated_network();
+        let mut receivers = zcash_address::test_vectors::UNIFIED
+            .iter()
+            .filter_map(|vector| Some((vector.sapling_raw_addr?, vector.orchard_raw_addr?)));
+        let (sapling, orchard) = receivers.next().unwrap();
+        let (_, other) = receivers.find(|(_, o)| *o != orchard).unwrap();
+        let encode = |network, revision, items| {
+            let ua = unified::Address::try_from_items(revision, items)
+                .unwrap()
+                .encode(&network);
+            ZcashAddress::try_from_encoded(&ua).unwrap()
+        };
+        let entered = |network, orchard| {
+            encode(
+                network,
+                Revision::R0,
+                vec![
+                    Uitem::Data(Receiver::Sapling(sapling)),
+                    Uitem::Data(Receiver::Orchard(orchard)),
+                ],
+            )
+        };
+        let to = |user_address| Destination::Ironwood {
+            network: net.network_type(),
+            address: orchard::Address::from_raw_address_bytes(&orchard).unwrap(),
+            ovk: None,
+            user_address: Some(user_address),
+        };
+        let quote = |recipient: &Destination| {
+            propose(
+                &net,
+                2.into(),
+                &[pq_coin(3, 2_000_000)],
+                recipient,
+                PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+                None,
+                &FeeRule::standard(),
+            )
+        };
+
+        let user_address = entered(net.network_type(), orchard);
+        let mut pczt = Pczt::parse(
+            &quote(&to(user_address.clone())).unwrap().pczt.serialize(),
+            &net,
+            2.into(),
+        )
+        .unwrap();
+        pczt.finalize_io().unwrap();
+        let review = pczt.review_shielded().unwrap();
+        let shown: Vec<_> = review
+            .ironwood
+            .iter()
+            .filter_map(|action| action.user_address.map(|a| (action.recipient, a)))
+            .collect();
+        assert_eq!(shown, [(orchard, user_address.encode().as_str())]);
+
+        for wrong in [
+            entered(net.network_type(), other),
+            entered(NetworkType::Main, orchard),
+        ] {
+            assert!(matches!(
+                quote(&to(wrong)),
+                Err(PaymentError::InvalidOutput)
+            ));
+        }
+        let expiring = encode(
+            net.network_type(),
+            Revision::R2,
+            vec![
+                Uitem::Data(Receiver::Orchard(orchard)),
+                Uitem::Metadata(MetadataItem::ExpiryHeight(100)),
+            ],
+        );
+        assert!(matches!(
+            quote(&to(expiring)),
+            Err(PaymentError::UnsupportedAddressExpiry)
         ));
     }
 

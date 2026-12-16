@@ -1,4 +1,6 @@
 //! Review, authorize, and apply replies against the same private PCZT snapshot.
+use std::collections::BTreeSet;
+
 use super::*;
 use zakura_pq_keys::PqSignature;
 
@@ -25,7 +27,8 @@ fn checked_copy<P: Parameters, E>(
 }
 
 /// Review an independent copy without a signer or a budget charge. The result
-/// describes this snapshot only. Signing always repeats the checks.
+/// describes this snapshot only. Signing always repeats the checks. Both refuse
+/// the entire PCZT if a policy input lacks this cosigner's exact key origin.
 pub fn review_threshold_payment<P: Parameters>(
     params: &P,
     target: BlockHeight,
@@ -58,12 +61,16 @@ fn inspect<P: Parameters, E>(
     pczt: &Pczt,
     funding: &[Transaction],
 ) -> Result<(PreparedThresholdSigning, ThresholdSpendReview), ThresholdSignError<E>> {
-    let mut staged = checked_copy(params, target, pczt, funding)?;
     let network = params.network_type();
+    if policy.keys().parameters().network() != network {
+        return Err(ThresholdSignError::WrongNetwork);
+    }
+    let mut staged = checked_copy(params, target, pczt, funding)?;
     let slot = policy.own_cosigner();
     let own = &policy.batches()[slot];
     let fingerprint = own.seed_fingerprint().to_bytes();
     let mut inputs = Vec::new();
+    let mut unmatched = BTreeSet::new();
     for input in staged.pq_transparent().inputs() {
         // An origin supplied by the host is only a hint. Match the exact key,
         // its full path, the revealed body, and the authenticated spent output.
@@ -93,6 +100,9 @@ fn inspect<P: Parameters, E>(
                 break;
             }
         }
+        if address.is_none() {
+            unmatched.insert(*input.coin().commitment());
+        }
         inputs.push(ThresholdInputReview {
             txid: *input.prevout_txid(),
             output_index: input.prevout_index(),
@@ -100,6 +110,19 @@ fn inspect<P: Parameters, E>(
             address,
             signing_key: None,
         });
+    }
+
+    // A missing or incorrect origin cannot establish that a coin is foreign.
+    // Check all unmatched commitments in one pass over the accepted policy.
+    if !unmatched.is_empty() {
+        for index in policy.defined_indices() {
+            let index = PqKeyIndex::new(index).ok_or(ThresholdSignError::InvalidInput)?;
+            let address = ThresholdAddress::derive(network, policy.keys(), index)
+                .map_err(ThresholdSignError::Address)?;
+            if unmatched.contains(&address.commitment()) {
+                return Err(ThresholdSignError::InvalidInput);
+            }
+        }
     }
 
     let mut payment = None;
