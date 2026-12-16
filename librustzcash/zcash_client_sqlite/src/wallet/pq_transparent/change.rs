@@ -537,6 +537,7 @@ mod tests {
             network: network().network_type(),
             address: fvk.address_at(0u32, orchard::keys::Scope::External),
             ovk: None,
+            user_address: None,
         };
         let legacy = Destination::Legacy {
             network: network().network_type(),
