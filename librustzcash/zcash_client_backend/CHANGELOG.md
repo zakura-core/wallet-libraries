@@ -7,6 +7,13 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+- `tor::Client::with_tls_config` sets the rustls `ClientConfig` its HTTPS
+  requests use over Tor, for example a hybrid-only TLS 1.3 config. The client
+  uses a copy that offers only `http/1.1` over ALPN, with session resumption
+  and early data off. Clients that don't supply one keep the existing default
+  config.
+
 ### Changed
 
 - Reject a threshold policy from another network during address derivation,
