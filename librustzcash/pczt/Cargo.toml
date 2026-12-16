@@ -84,6 +84,7 @@ v3-signer = ["dep:transparent", "dep:zcash_script", "dep:orchard", "dep:sapling"
 std = []
 ## Enables functionality that requires Orchard protocol types.
 orchard = [
+    "dep:zcash_primitives",
     "dep:ff",
     "dep:orchard",
     "orchard/backend-halo2",

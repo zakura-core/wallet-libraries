@@ -33,13 +33,15 @@ use alloc::vec::Vec;
 
 use getset::Getters;
 
+#[cfg(feature = "orchard")]
+use zcash_primitives::transaction::TransactionBranch;
 use zcash_protocol::PoolType;
 #[cfg(any(feature = "io-finalizer", feature = "signer", feature = "tx-extractor"))]
 use zcash_protocol::constants::{V6_TX_VERSION, V6_VERSION_GROUP_ID};
 #[cfg(any(feature = "io-finalizer", feature = "signer", feature = "tx-extractor"))]
 use {
     common::{Global, determine_lock_time},
-    zcash_primitives::transaction::{Authorization, TransactionBranch, TransactionData, TxVersion},
+    zcash_primitives::transaction::{Authorization, TransactionData, TxVersion},
     zcash_protocol::{
         consensus::OrchardProtocolRevision,
         constants::{V5_TX_VERSION, V5_VERSION_GROUP_ID},
@@ -459,7 +461,7 @@ impl Pczt {
     /// Restore a wallet-selected branch after decoding a request. The exact ID
     /// must already be present. This never rewrites a transaction or establishes
     /// that the branch is active.
-    #[cfg(any(feature = "io-finalizer", feature = "signer", feature = "tx-extractor"))]
+    #[cfg(feature = "orchard")]
     pub fn with_expected_branch(mut self, branch: TransactionBranch) -> Option<Self> {
         if self.global.consensus_branch_id != branch.raw() {
             return None;
