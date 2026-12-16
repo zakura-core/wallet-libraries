@@ -11,7 +11,7 @@ and this library adheres to Rust's notion of
 
 ### Changed
 
-- Align dependencies with the wallet 0.2.0-rc.5 release.
+- Keep the same PCZT wire format as 0.2.0-rc.4. This release aligns the version with the wallet crates.
 
 ## [0.2.0-rc.4] - 2026-12-15
 

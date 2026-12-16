@@ -6,7 +6,7 @@
 
 ### Changed
 
-- Align dependencies with the wallet 0.2.0-rc.5 release.
+- Align the version with the wallet release. The PIR protocol is unchanged.
 
 ## [0.2.0-rc.4] - 2026-12-15
 
