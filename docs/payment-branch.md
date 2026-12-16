@@ -52,8 +52,13 @@ own transport can validate a response using `LightdInfo::payment_branch`.
 ## Submit and retry
 
 Run `client.check_transaction_branch(network, &raw).await?` on the actual
-broadcast route with the original signed bytes before each submission. This
-only checks the branch header. Keep your transaction, expiry and input checks.
+broadcast route with the original signed bytes before each submission. The check
+decodes exactly one transaction, rejects unknown formats and version groups, and
+checks the version against the signed branch. Unfamiliar IDs use NU8 decoding
+rules. For V5–V7 the signed ID must match the payment branch freshly selected
+on that route. Earlier formats have no embedded ID. Keep your expiry, input,
+proof and signature checks. Decoding cannot establish that a future network
+still accepts these formats.
 
 `data_api::wallet::validate_transaction_for_target` compares the signed ID
 with the installed upgrade schedule. It returns `ObsoleteConsensusBranch`
