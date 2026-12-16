@@ -28,13 +28,21 @@ use crate::{
 /// The length of an encoded raw Ironwood address.
 const ADDRESS_LEN: usize = 43;
 
-/// The bytes are not an encoded [`HybridReceiver`] or [`Receiver`].
+/// The first byte of a [`LegacyReceiver`]'s encoding.
+pub const LEGACY_RECEIVER_KIND: u8 = 0x00;
+/// The first byte of a [`HybridReceiver`]'s encoding.
+pub const HYBRID_RECEIVER_KIND: u8 = 0x01;
+
+/// The bytes are not an encoded [`HybridReceiver`], [`LegacyReceiver`] or [`Receiver`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvalidReceiver {
-    /// The encoding is neither a 43-byte address nor [`HybridReceiver::ENCODED_LEN`]
-    /// bytes long.
+    /// The first byte is not a known kind ([`LEGACY_RECEIVER_KIND`] or
+    /// [`HYBRID_RECEIVER_KIND`]), or not the kind expected.
+    Kind,
+    /// The encoding is empty, or not the length its kind byte requires
+    /// ([`LegacyReceiver::ENCODED_LEN`] or [`HybridReceiver::ENCODED_LEN`]).
     Length,
-    /// The first 43 bytes are not a valid Ironwood address.
+    /// The 43 bytes after the kind byte are not a valid Ironwood address.
     Address,
     /// The last 1,184 bytes are not a valid ML-KEM-768 encapsulation key.
     EncapsulationKey,
@@ -43,8 +51,9 @@ pub enum InvalidReceiver {
 impl fmt::Display for InvalidReceiver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            InvalidReceiver::Kind => "the receiver's kind byte is unknown or unexpected",
             InvalidReceiver::Length => {
-                "a receiver is a 43-byte address or a 1,227-byte hybrid receiver"
+                "a legacy receiver is 44 bytes and a hybrid receiver 1,228 bytes, kind byte included"
             }
             InvalidReceiver::Address => "the receiver's address is not valid",
             InvalidReceiver::EncapsulationKey => {
@@ -56,14 +65,32 @@ impl fmt::Display for InvalidReceiver {
 
 impl std::error::Error for InvalidReceiver {}
 
+/// Checks the kind byte and the length of `bytes`, and parses the address after the kind
+/// byte. Returns the address and the rest.
+fn parse_address(bytes: &[u8], kind: u8, len: usize) -> Result<(Address, &[u8]), InvalidReceiver> {
+    let (&first, rest) = bytes.split_first().ok_or(InvalidReceiver::Length)?;
+    if first != kind {
+        return Err(InvalidReceiver::Kind);
+    }
+    if bytes.len() != len {
+        return Err(InvalidReceiver::Length);
+    }
+    let (address, rest) = rest.split_at(ADDRESS_LEN);
+    let address = Option::from(Address::from_raw_address_bytes(
+        address.try_into().expect("split at the address length"),
+    ))
+    .ok_or(InvalidReceiver::Address)?;
+    Ok((address, rest))
+}
+
 /// An Ironwood payment address together with an ML-KEM-768 encapsulation key.
 /// [`HybridDelivery`] always pays it with a hybrid note.
 ///
 /// It has no accessor for its address alone, a [`Receiver`] parsed from its encoding is
 /// hybrid or an error, never a legacy receiver, and it can be paid only through a
 /// [`HybridDelivery`] handle, which exists only once delivery is on; so this crate gives
-/// no way to pay it with an ECDH-only note by accident. That does not prevent one on purpose:
-/// [`Self::to_bytes`] starts with the raw address, which any transaction builder can
+/// no way to pay it with an ECDH-only note by accident. That does not prevent one on
+/// purpose: its encoding contains the raw address, which any transaction builder can
 /// pay directly. The recipient's scan refuses such a note ([`crate::Incoming::Refused`]).
 #[derive(Clone, PartialEq, Eq)]
 pub struct HybridReceiver {
@@ -80,24 +107,19 @@ impl fmt::Debug for HybridReceiver {
 }
 
 impl HybridReceiver {
-    /// The length of the prototype encoding: the 43-byte raw Ironwood address followed
-    /// by the 1,184-byte encapsulation key. This encoding is not a standard.
-    pub const ENCODED_LEN: usize = ADDRESS_LEN + ENCAPSULATION_KEY_LEN;
+    /// The length of the prototype encoding: [`HYBRID_RECEIVER_KIND`], the 43-byte raw
+    /// Ironwood address, then the 1,184-byte encapsulation key. This encoding is not a
+    /// standard.
+    pub const ENCODED_LEN: usize = 1 + ADDRESS_LEN + ENCAPSULATION_KEY_LEN;
 
     pub(crate) fn new(address: Address, key: EncapsulationKey) -> Self {
         Self { address, key }
     }
 
-    /// Parses the prototype encoding, validating both the address and the key.
+    /// Parses the prototype encoding, checking the kind byte and the length and
+    /// validating both the address and the key.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, InvalidReceiver> {
-        if bytes.len() != Self::ENCODED_LEN {
-            return Err(InvalidReceiver::Length);
-        }
-        let (address, key) = bytes.split_at(ADDRESS_LEN);
-        let address = Option::from(Address::from_raw_address_bytes(
-            address.try_into().expect("split at the address length"),
-        ))
-        .ok_or(InvalidReceiver::Address)?;
+        let (address, key) = parse_address(bytes, HYBRID_RECEIVER_KIND, Self::ENCODED_LEN)?;
         let key =
             EncapsulationKey::from_bytes(key).map_err(|_| InvalidReceiver::EncapsulationKey)?;
         Ok(Self { address, key })
@@ -105,7 +127,9 @@ impl HybridReceiver {
 
     /// The prototype encoding.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = self.address.to_raw_address_bytes().to_vec();
+        let mut bytes = Vec::with_capacity(Self::ENCODED_LEN);
+        bytes.push(HYBRID_RECEIVER_KIND);
+        bytes.extend_from_slice(&self.address.to_raw_address_bytes());
         bytes.extend_from_slice(self.key.as_bytes());
         bytes
     }
@@ -121,6 +145,10 @@ impl HybridReceiver {
 pub struct LegacyReceiver(Address);
 
 impl LegacyReceiver {
+    /// The length of this crate's encoding: [`LEGACY_RECEIVER_KIND`], then the 43-byte
+    /// raw Ironwood address.
+    pub const ENCODED_LEN: usize = 1 + ADDRESS_LEN;
+
     /// A legacy receiver at `address`.
     pub fn new(address: Address) -> Self {
         Self(address)
@@ -129,6 +157,19 @@ impl LegacyReceiver {
     /// The receiver's address.
     pub fn address(&self) -> Address {
         self.0
+    }
+
+    /// Parses this crate's encoding, checking the kind byte and the length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, InvalidReceiver> {
+        parse_address(bytes, LEGACY_RECEIVER_KIND, Self::ENCODED_LEN).map(|(a, _)| Self(a))
+    }
+
+    /// This crate's encoding.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(Self::ENCODED_LEN);
+        bytes.push(LEGACY_RECEIVER_KIND);
+        bytes.extend_from_slice(&self.0.to_raw_address_bytes());
+        bytes
     }
 }
 
@@ -142,18 +183,28 @@ pub enum Receiver {
 }
 
 impl Receiver {
-    /// Parses a receiver by its length: a 43-byte raw Ironwood address is legacy, and a
-    /// [`HybridReceiver::ENCODED_LEN`]-byte encoding is hybrid. A hybrid encoding whose
-    /// encapsulation key is invalid is an error, never a legacy receiver at its address.
+    /// Parses a receiver by its kind byte, then checks that the length is the one that
+    /// kind requires. A hybrid encoding cut short is an error, never a legacy receiver,
+    /// and so is a hybrid encoding whose encapsulation key is invalid.
+    ///
+    /// The encoding has no checksum: it is for this crate's own use. Any encoding shown
+    /// to or typed by people must add one (as the Bech32m encoding of unified addresses
+    /// does).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, InvalidReceiver> {
-        match bytes.len() {
-            ADDRESS_LEN => Option::from(Address::from_raw_address_bytes(
-                bytes.try_into().expect("checked the length"),
-            ))
-            .map(|address| Receiver::Legacy(LegacyReceiver(address)))
-            .ok_or(InvalidReceiver::Address),
-            HybridReceiver::ENCODED_LEN => HybridReceiver::from_bytes(bytes).map(Receiver::Hybrid),
-            _ => Err(InvalidReceiver::Length),
+        match bytes.first() {
+            None => Err(InvalidReceiver::Length),
+            Some(&LEGACY_RECEIVER_KIND) => LegacyReceiver::from_bytes(bytes).map(Receiver::Legacy),
+            Some(&HYBRID_RECEIVER_KIND) => HybridReceiver::from_bytes(bytes).map(Receiver::Hybrid),
+            Some(_) => Err(InvalidReceiver::Kind),
+        }
+    }
+
+    /// The encoding of the receiver: [`HybridReceiver::to_bytes`] or
+    /// [`LegacyReceiver::to_bytes`].
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Receiver::Hybrid(r) => r.to_bytes(),
+            Receiver::Legacy(r) => r.to_bytes(),
         }
     }
 

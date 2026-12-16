@@ -36,9 +36,21 @@
 //!
 //! # Receivers
 //!
-//! A [`HybridReceiver`] is encoded as the 43-byte raw Ironwood address followed by the
-//! 1,184-byte ML-KEM-768 encapsulation key ([`HybridReceiver::ENCODED_LEN`], 1,227
-//! bytes). The wallet gives payers external-scope receivers
+//! Receivers have a prototype raw encoding whose first byte names the kind:
+//!
+//! ```text
+//! legacy receiver = 0x00 ‖ address                  (44 bytes)
+//! hybrid receiver = 0x01 ‖ address ‖ ek             (1,228 bytes)
+//! ```
+//!
+//! where `address` is the 43-byte raw Ironwood address and `ek` the 1,184-byte
+//! ML-KEM-768 encapsulation key ([`LEGACY_RECEIVER_KIND`], [`HYBRID_RECEIVER_KIND`],
+//! [`HybridReceiver::ENCODED_LEN`]). Parsing reads the kind byte first and then requires
+//! that kind's exact length, so a hybrid encoding cut short is an error, never a legacy
+//! receiver. The raw encoding has no checksum; any encoding that people see, copy or
+//! type must add one (as the Bech32m encoding of unified addresses does).
+//!
+//! The wallet gives payers external-scope receivers
 //! ([`HybridFullViewingKey::receiver`]) and pays its own change to the internal-scope
 //! receiver at index 0 ([`HybridFullViewingKey::change_receiver`]).
 //!
@@ -205,7 +217,10 @@ pub use keys::{
     HYBRID_SPENDING_KEY_PERSONALIZATION, HybridFullViewingKey, HybridSpendingKey, KeyError,
 };
 pub use receive::{Incoming, Outgoing, ReceivedNote, SentNote, recover_bundle, recover_output};
-pub use send::{HybridDelivery, HybridReceiver, InvalidReceiver, LegacyReceiver, Receiver};
+pub use send::{
+    HYBRID_RECEIVER_KIND, HybridDelivery, HybridReceiver, InvalidReceiver, LEGACY_RECEIVER_KIND,
+    LegacyReceiver, Receiver,
+};
 
 /// The length of every delivery entry this scheme writes: one ML-KEM-768 ciphertext.
 pub const ENTRY_LEN: usize = CIPHERTEXT_LEN;

@@ -5,9 +5,9 @@
 
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use ironwood_hybrid_delivery::{
-    CIPHERTEXT_LEN, ENTRY_LEN, HybridDelivery, HybridFullViewingKey, HybridReceiver,
-    HybridSpendingKey, Incoming, InvalidReceiver, LegacyReceiver, Outgoing, Receiver,
-    recover_bundle, recover_output,
+    CIPHERTEXT_LEN, ENTRY_LEN, HYBRID_RECEIVER_KIND, HybridDelivery, HybridFullViewingKey,
+    HybridReceiver, HybridSpendingKey, Incoming, InvalidReceiver, LEGACY_RECEIVER_KIND,
+    LegacyReceiver, Outgoing, Receiver, recover_bundle, recover_output,
 };
 use orchard::{
     Action, Address, Anchor, Bundle, Note, Proof,
@@ -808,7 +808,7 @@ fn paying_a_hybrid_receiver_without_its_kem_key_is_an_error() {
 
     // A damaged key is an error, not a legacy receiver at the same address.
     let mut damaged = bytes.clone();
-    damaged[43..46].fill(0xff);
+    damaged[44..47].fill(0xff);
     assert_eq!(
         Receiver::from_bytes(&damaged),
         Err(InvalidReceiver::EncapsulationKey)
@@ -818,11 +818,12 @@ fn paying_a_hybrid_receiver_without_its_kem_key_is_an_error() {
         Receiver::from_bytes(&bytes[..bytes.len() - 1]),
         Err(InvalidReceiver::Length)
     );
-    // Only a bare 43-byte address is a legacy receiver.
-    assert!(matches!(
-        Receiver::from_bytes(&alice.legacy_address(0).to_raw_address_bytes()),
-        Ok(Receiver::Legacy(_))
-    ));
+    // Only an encoding with the legacy kind byte is a legacy receiver.
+    let legacy = LegacyReceiver::new(alice.legacy_address(0));
+    assert_eq!(
+        Receiver::from_bytes(&legacy.to_bytes()),
+        Ok(Receiver::Legacy(legacy))
+    );
 
     // The same address as hybrid and as legacy in one bundle.
     let mut builder = bundle_builder(None);
@@ -935,8 +936,9 @@ fn hybrid_receivers_share_the_account_key_and_round_trip() {
         assert_eq!(HybridReceiver::from_bytes(&bytes).unwrap(), receiver);
     }
     let change = alice.view().change_receiver().to_bytes();
+    assert_eq!(change[0], HYBRID_RECEIVER_KIND);
     assert_eq!(
-        change[..43],
+        change[1..44],
         alice
             .hybrid_address(0, Scope::Internal)
             .to_raw_address_bytes()
@@ -1132,4 +1134,64 @@ fn a_delivery_bundle_is_never_treated_as_a_coinbase() {
     let plain = ordinary(&[(address, 10)]);
     assert_eq!(kind(&plain, false), "refused");
     assert_eq!(kind(&plain, true), "coinbase");
+}
+
+/// The kind byte keeps the two receiver kinds apart: a hybrid encoding cut to any
+/// shorter length, the legacy length included, is an error and never a legacy receiver,
+/// and an encoding whose kind byte does not match its body, or is unknown, is refused.
+#[test]
+fn receiver_encodings_cannot_be_confused_by_truncation_or_kind() {
+    let alice = Wallet::from_seed(1);
+    let hybrid = alice.view().receiver(0u32).to_bytes();
+    let legacy = LegacyReceiver::new(alice.legacy_address(0)).to_bytes();
+    assert_eq!(hybrid.len(), HybridReceiver::ENCODED_LEN);
+    assert_eq!(legacy.len(), LegacyReceiver::ENCODED_LEN);
+    assert_eq!(hybrid[0], HYBRID_RECEIVER_KIND);
+    assert_eq!(legacy[0], LEGACY_RECEIVER_KIND);
+
+    for len in [
+        0,
+        1,
+        43,
+        LegacyReceiver::ENCODED_LEN,
+        45,
+        HybridReceiver::ENCODED_LEN - 1,
+    ] {
+        assert_eq!(
+            Receiver::from_bytes(&hybrid[..len]),
+            Err(InvalidReceiver::Length),
+            "{len} bytes"
+        );
+    }
+    // The hybrid receiver's address with the legacy kind byte, at the hybrid length.
+    let mut relabelled = hybrid.clone();
+    relabelled[0] = LEGACY_RECEIVER_KIND;
+    assert_eq!(
+        Receiver::from_bytes(&relabelled),
+        Err(InvalidReceiver::Length)
+    );
+    // A legacy encoding relabelled as hybrid.
+    let mut relabelled = legacy.clone();
+    relabelled[0] = HYBRID_RECEIVER_KIND;
+    assert_eq!(
+        Receiver::from_bytes(&relabelled),
+        Err(InvalidReceiver::Length)
+    );
+    // Each type's own parser refuses the other kind.
+    assert_eq!(
+        HybridReceiver::from_bytes(&legacy),
+        Err(InvalidReceiver::Kind)
+    );
+    assert_eq!(
+        LegacyReceiver::from_bytes(&hybrid),
+        Err(InvalidReceiver::Kind)
+    );
+    // An unknown kind, and the bare raw address of the old encoding.
+    for kind in [0x02, 0xff] {
+        let mut unknown = legacy.clone();
+        unknown[0] = kind;
+        assert_eq!(Receiver::from_bytes(&unknown), Err(InvalidReceiver::Kind));
+    }
+    let raw = alice.legacy_address(0).to_raw_address_bytes();
+    assert!(Receiver::from_bytes(&raw).is_err());
 }
