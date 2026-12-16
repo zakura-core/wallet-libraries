@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.5] - 2026-12-16
+
 ### Changed
 
 - `pq_transparent::payment::Destination::Ironwood` has a `user_address` field for
