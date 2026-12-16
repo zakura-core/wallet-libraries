@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.7] - 2026-12-16
+
+### Changed
+
+- Align with the wallet 0.2.0-rc.7 release.
+
 ## [0.2.0-rc.6] - 2026-12-16
 
 ### Changed

@@ -7,10 +7,17 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.7] - 2026-12-16
+
 ### Added
 
 - `create_pczt_from_proposal_on_branch` applies the selected branch and expiry
-  before a hardware wallet request is finalized.
+  before a hardware wallet request is finalized. Canonical ZIP 318 crossings
+  keep their shared expiry when it precedes the next network upgrade.
+
+### Changed
+
+- Use Common 7.0.1-rc.3 for transaction assembly.
 
 ## [0.2.0-rc.6] - 2026-12-16
 
