@@ -234,7 +234,7 @@ proceed even if those tests are pending, cancelled, or failed. The package dry
 run must pass for the selected commit before the workflow authenticates.
 
 Anyone with write access can run **verify** (the default). Only `p0mvn`,
-`ebfull`, `czarcas7ic` and `ValarDragon` can publish. Both the original
+`ebfull`, `czarcas7ic`, `ValarDragon` and `evan-forbes` can publish. Both the original
 dispatcher and the person starting a retry must be release maintainers,
 including when someone reruns just the upload job.
 
