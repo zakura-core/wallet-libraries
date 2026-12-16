@@ -115,6 +115,23 @@ mod tests {
     }
 
     #[test]
+    fn orchard_prover_requires_the_selected_branch_after_decoding() {
+        use zcash_primitives::transaction::TransactionBranch;
+
+        let branch = TransactionBranch::compatible_nu8(0x01020304).unwrap();
+        let mut request = Creator::new(BranchId::Nu8.into(), 100, 133, None, None)
+            .unwrap()
+            .build()
+            .unwrap();
+        request.global.consensus_branch_id = branch.raw();
+        let decoded = crate::Pczt::parse(&request.serialize().unwrap()).unwrap();
+        assert!(crate::orchard::orchard_bundle_version(&decoded.global).is_none());
+        let restored = decoded.with_expected_branch(branch).unwrap();
+        assert!(crate::orchard::orchard_bundle_version(&restored.global).is_some());
+        assert_eq!(*restored.global().consensus_branch_id(), branch.raw());
+    }
+
+    #[test]
     fn create_orchard_proof_fails_when_anchor_absent() {
         let mut pczt = Creator::new(BranchId::Nu6_3.into(), 100, 133, None, None)
             .unwrap()

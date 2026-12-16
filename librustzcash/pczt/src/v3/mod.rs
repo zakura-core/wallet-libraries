@@ -122,6 +122,8 @@ impl Global {
 
     pub(crate) fn as_common(&self) -> CommonGlobal {
         CommonGlobal {
+            #[cfg(feature = "orchard")]
+            selected_branch: None,
             tx_version: self.tx_version,
             version_group_id: self.version_group_id,
             consensus_branch_id: self.consensus_branch_id,

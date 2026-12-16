@@ -4569,7 +4569,10 @@ pub fn anchor_checkpoints_retained_across_deep_scan<
 /// grid only because the chain tip sits on a boundary, as for any wallet that proposes against the
 /// ordinary anchor; one block earlier the same payment is padded with an ordinary expiry.
 #[cfg(feature = "orchard")]
-pub fn ordinary_canonical_crossing_is_unpadded_with_rolling_expiry<Dsf: DataStoreFactory>(
+pub fn ordinary_canonical_crossing_is_unpadded_with_rolling_expiry<
+    #[cfg(feature = "pczt")] Dsf: DataStoreFactory<AccountId: serde::Serialize>,
+    #[cfg(not(feature = "pczt"))] Dsf: DataStoreFactory,
+>(
     ds_factory: Dsf,
     cache: impl TestCache,
     nu7_activation: Option<BlockHeight>,
@@ -4726,7 +4729,7 @@ pub fn ordinary_canonical_crossing_is_unpadded_with_rolling_expiry<Dsf: DataStor
     let target = BlockHeight::from(canonical.min_target_height());
     let rolling = zip318::expiry_height(&zip318::BlockSpacing::for_network(&network), target);
     let tip = target - 1;
-    let mut build = |upgrade_height: BlockHeight| {
+    let payment = |upgrade_height: BlockHeight| {
         let info = crate::proto::service::LightdInfo {
             chain_name: "regtest".into(),
             block_height: u32::from(tip).into(),
@@ -4737,6 +4740,42 @@ pub fn ordinary_canonical_crossing_is_unpadded_with_rolling_expiry<Dsf: DataStor
             upgrade_height: u32::from(upgrade_height).into(),
             ..Default::default()
         };
+        info.payment_branch(&network, tip).unwrap()
+    };
+    #[cfg(feature = "pczt")]
+    {
+        let mut request = |upgrade, expiry| {
+            crate::data_api::wallet::create_pczt_from_proposal_on_branch::<
+                _,
+                _,
+                Infallible,
+                _,
+                Infallible,
+                _,
+            >(
+                st.wallet_mut(),
+                &network,
+                payment(upgrade),
+                account.id(),
+                OvkPolicy::Sender,
+                &canonical,
+                expiry,
+                BundlePadding::DEFAULT,
+            )
+        };
+        // The last block before activation must still include the shared expiry.
+        assert_matches!(
+            request(rolling, None),
+            Err(Error::ExpiryHeightConflictsWithCanonicalCrossing { .. })
+        );
+        assert_matches!(
+            request(rolling + 1, Some(boundary + 40)),
+            Err(Error::ExpiryHeightConflictsWithCanonicalCrossing { .. })
+        );
+        let pczt = request(rolling + 1, None).unwrap();
+        assert_eq!(*pczt.global().expiry_height(), u32::from(rolling));
+    }
+    let mut build = |upgrade_height| {
         crate::data_api::wallet::create_proposed_transactions_on_branch::<
             _,
             _,
@@ -4747,7 +4786,7 @@ pub fn ordinary_canonical_crossing_is_unpadded_with_rolling_expiry<Dsf: DataStor
         >(
             st.wallet_mut(),
             &network,
-            info.payment_branch(&network, tip).unwrap(),
+            payment(upgrade_height),
             &MockSpendProver,
             &MockOutputProver,
             &SpendingKeys::from_unified_spending_key(account.usk().clone()),

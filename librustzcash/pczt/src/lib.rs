@@ -33,6 +33,8 @@ use alloc::vec::Vec;
 
 use getset::Getters;
 
+#[cfg(feature = "orchard")]
+use zcash_primitives::transaction::TransactionBranch;
 use zcash_protocol::PoolType;
 #[cfg(any(feature = "io-finalizer", feature = "signer", feature = "tx-extractor"))]
 use zcash_protocol::constants::{V6_TX_VERSION, V6_VERSION_GROUP_ID};
@@ -41,7 +43,7 @@ use {
     common::{Global, determine_lock_time},
     zcash_primitives::transaction::{Authorization, TransactionData, TxVersion},
     zcash_protocol::{
-        consensus::{BranchId, OrchardProtocolRevision},
+        consensus::OrchardProtocolRevision,
         constants::{V5_TX_VERSION, V5_VERSION_GROUP_ID},
     },
 };
@@ -456,6 +458,18 @@ impl Pczt {
         }
     }
 
+    /// Restore a wallet-selected branch after decoding a request. The exact ID
+    /// must already be present. This never rewrites a transaction or establishes
+    /// that the branch is active.
+    #[cfg(feature = "orchard")]
+    pub fn with_expected_branch(mut self, branch: TransactionBranch) -> Option<Self> {
+        if self.global.consensus_branch_id != branch.raw() {
+            return None;
+        }
+        self.global.selected_branch = Some(branch);
+        Some(self)
+    }
+
     /// Parses a PCZT from its encoding.
     pub fn parse(bytes: &[u8]) -> Result<Self, ParseError> {
         let (version, body) = parse_header(bytes, MAGIC_BYTES).map_err(|e| match e {
@@ -554,9 +568,11 @@ impl Pczt {
             ironwood,
         } = self;
 
-        let consensus_branch_id = BranchId::try_from(global.consensus_branch_id)
-            .map_err(|_| ExtractError::UnknownConsensusBranchId)?;
-        let orchard_protocol_revision = consensus_branch_id
+        let branch = global
+            .transaction_branch()
+            .ok_or(ExtractError::UnknownConsensusBranchId)?;
+        let orchard_protocol_revision = branch
+            .rules()
             .orchard_protocol_revision()
             // The v5 and v6 transaction formats do not exist prior to NU5, so no
             // transaction could be extracted under such a branch in any case.
@@ -615,27 +631,17 @@ impl Pczt {
         let orchard_bundle = extract_orchard(&orchard.bundle)?;
         let ironwood_bundle = extract_ironwood(&ironwood.bundle)?;
 
-        let tx_data = match version {
-            TxVersion::V6 => TransactionData::from_parts_v6(
-                consensus_branch_id,
-                lock_time,
-                global.expiry_height.into(),
-                transparent_bundle,
-                sapling_bundle,
-                orchard_bundle,
-                ironwood_bundle,
-            ),
-            _ => TransactionData::from_parts(
-                version,
-                consensus_branch_id,
-                lock_time,
-                global.expiry_height.into(),
-                transparent_bundle,
-                None,
-                sapling_bundle,
-                orchard_bundle,
-            ),
-        };
+        let tx_data = TransactionData::from_parts_on_branch(
+            version,
+            branch,
+            lock_time,
+            global.expiry_height.into(),
+            transparent_bundle,
+            sapling_bundle,
+            orchard_bundle,
+            ironwood_bundle,
+        )
+        .ok_or(ExtractError::UnsupportedConsensusBranchId)?;
 
         Ok(ParsedPczt {
             global,
@@ -810,6 +816,54 @@ mod extraction_tests {
     use zcash_protocol::consensus::BranchId;
 
     use crate::{ExtractError, roles::creator::Creator};
+
+    #[test]
+    fn selected_branch_is_exact_and_never_authorized_by_serialized_bytes() {
+        use zcash_primitives::transaction::TransactionBranch;
+        let selected = TransactionBranch::compatible_nu8(0x01020304).unwrap();
+        let other = TransactionBranch::compatible_nu8(0x01020305).unwrap();
+        for known in [BranchId::Nu5, BranchId::Nu8] {
+            let mut pczt =
+                Creator::new(known.into(), 10_000_000, 133, Some([0; 32]), Some([0; 32]))
+                    .unwrap()
+                    .build()
+                    .unwrap();
+            let known_copy = pczt.clone().with_expected_branch(known.into()).unwrap();
+            assert!(pczt.global.clone().merge(known_copy.global).is_some());
+            assert!(pczt.clone().with_expected_branch(selected).is_none());
+            pczt.global.consensus_branch_id = selected.raw();
+            let selected_pczt = pczt.with_expected_branch(selected).unwrap();
+            let bytes = selected_pczt.clone().serialize().unwrap();
+            let parsed = crate::Pczt::parse(&bytes).unwrap();
+            assert!(matches!(
+                parsed.clone().into_effects(),
+                Err(ExtractError::UnknownConsensusBranchId)
+            ));
+            assert!(parsed.global().transaction_branch().is_none());
+            assert!(
+                parsed
+                    .global
+                    .clone()
+                    .merge(selected_pczt.global.clone())
+                    .is_none()
+            );
+            assert!(parsed.clone().with_expected_branch(other).is_none());
+            let restored = parsed.with_expected_branch(selected).unwrap();
+            assert_eq!(restored.global().transaction_branch(), Some(selected));
+            assert!(
+                restored
+                    .global
+                    .clone()
+                    .merge(selected_pczt.global)
+                    .is_some()
+            );
+            assert_eq!(restored.clone().serialize().unwrap(), bytes);
+            assert_eq!(
+                restored.into_effects().unwrap().transaction_branch(),
+                selected
+            );
+        }
+    }
 
     #[test]
     fn v5_pczt_with_ironwood_data_does_not_extract() {

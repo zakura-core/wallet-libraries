@@ -1,6 +1,6 @@
 [package]
 name = "zakura-pczt"
-version = "0.2.0-rc.6"
+version = "0.2.0-rc.7"
 authors = ["Jack Grigg <jack@electriccoin.co>"]
 edition.workspace = true
 rust-version.workspace = true
@@ -84,6 +84,7 @@ v3-signer = ["dep:transparent", "dep:zcash_script", "dep:orchard", "dep:sapling"
 std = []
 ## Enables functionality that requires Orchard protocol types.
 orchard = [
+    "dep:zcash_primitives",
     "dep:ff",
     "dep:orchard",
     "orchard/backend-halo2",

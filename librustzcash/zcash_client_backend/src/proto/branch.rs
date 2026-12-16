@@ -95,7 +95,7 @@ impl PaymentBranch {
         Ok(expiry)
     }
 
-    /// Only installed branch IDs can be sent to a device for approval.
+    /// Require a known ID for devices that cannot sign a compatible future branch.
     pub fn require_device_support(self) -> Result<(), BranchError> {
         BranchId::try_from(self.branch.raw())
             .map(|_| ())

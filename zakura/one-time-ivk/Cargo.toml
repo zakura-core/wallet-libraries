@@ -1,6 +1,6 @@
 [package]
 name = "zakura-one-time-ivk"
-version = "0.2.0-rc.6"
+version = "0.2.0-rc.7"
 description = "Experimental one-time IVKs: derived Ironwood receiving keys and refund memos"
 edition.workspace = true
 rust-version.workspace = true

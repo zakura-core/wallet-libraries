@@ -1,7 +1,7 @@
 [package]
 name = "zakura-client-sqlite"
 description = "An SQLite-based Zcash light client"
-version = "0.2.0-rc.6"
+version = "0.2.0-rc.7"
 authors = [
     "Jack Grigg <jack@z.cash>",
     "Kris Nuttycombe <kris@electriccoin.co>"
@@ -30,7 +30,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 sha2.workspace = true
 tonic = { workspace = true, features = ["transport"] }
-zakura-pq-keys = { path = "../../zakura/pq-keys", version = "=0.2.0-rc.6" }
+zakura-pq-keys = { path = "../../zakura/pq-keys", version = "=0.2.0-rc.7" }
 zcash_address.workspace = true
 zcash_client_backend = { workspace = true, features = ["unstable-serialization", "unstable-spanning-tree", "lightwalletd-tonic-transport"] }
 zcash_keys = { workspace = true, features = ["sapling", "zip32-addresses"] }
@@ -70,7 +70,7 @@ subtle.workspace = true
 # - Shielded protocols
 orchard = { workspace = true, optional = true }
 sapling.workspace = true
-zakura-one-time-ivk = { version = "=0.2.0-rc.6", path = "../../zakura/one-time-ivk", optional = true }
+zakura-one-time-ivk = { version = "=0.2.0-rc.7", path = "../../zakura/one-time-ivk", optional = true }
 
 # - Transparent protocol
 secp256k1 = { workspace = true, optional = true }

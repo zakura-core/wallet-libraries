@@ -7,6 +7,19 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.7] - 2026-12-16
+
+### Added
+
+- Preserve a wallet-selected V5 or V6 branch ID through signing and extraction.
+  Serialized requests require explicit selection again after parsing.
+- Standalone Orchard provers can restore the selected branch without enabling
+  signing or transaction extraction.
+
+### Changed
+
+- Use Common 7.0.1-rc.3 for transaction assembly.
+
 ## [0.2.0-rc.6] - 2026-12-16
 
 ### Changed
