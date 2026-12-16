@@ -12,8 +12,8 @@ and this library adheres to Rust's notion of
 - `pq_transparent::payment::Destination::Ironwood` has a `user_address` field for
   the address the user entered. `propose` puts it on the recipient's Ironwood action,
   so a hardware signer shows that address instead of one encoded from the receiver
-  alone. It must hold the receiver on the payment's network. Internal outputs pass
-  `None`.
+  alone. It must hold the receiver on the payment's network and have no address
+  expiry. Internal outputs pass `None`.
 
 ### Fixed
 

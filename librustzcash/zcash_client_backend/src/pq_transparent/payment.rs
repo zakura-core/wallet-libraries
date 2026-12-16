@@ -106,9 +106,9 @@ pub enum Destination {
     /// recover the output later; the wallet's own internal outputs need none.
     ///
     /// `user_address` is the address the user entered, when there is one. It must be an
-    /// address of `network` that contains `address`. The PCZT carries it so a signer shows
-    /// the user that address instead of one it encodes from the receiver alone. The
-    /// wallet's own internal outputs have none.
+    /// address of `network` that contains `address` and has no address expiry. The PCZT
+    /// carries it so a signer shows the user that address instead of one it encodes from
+    /// the receiver alone. The wallet's own internal outputs have none.
     Ironwood {
         network: NetworkType,
         address: orchard::Address,
@@ -409,6 +409,7 @@ pub fn propose_on_branch<P: Parameters + Clone>(
         return Err(PaymentError::InvalidOutput);
     }
     // Signers refuse a user address that does not hold the receiver, so refuse it at the quote.
+    // Address expiry is refused as for any other recipient (see `from_payment_address`).
     if let Destination::Ironwood {
         network,
         address,
@@ -417,13 +418,19 @@ pub fn propose_on_branch<P: Parameters + Clone>(
     } = recipient
     {
         let receiver = zcash_address::unified::Receiver::Orchard(address.to_raw_address_bytes());
-        if !user_address.matches_receiver(&receiver)
-            || user_address
-                .clone()
-                .convert_if_network::<zcash_keys::address::Address>(*network)
-                .is_err()
+        let ua = match user_address
+            .clone()
+            .convert_if_network::<zcash_keys::address::Address>(*network)
         {
-            return Err(PaymentError::InvalidOutput);
+            Ok(zcash_keys::address::Address::Unified(ua))
+                if user_address.matches_receiver(&receiver) =>
+            {
+                ua
+            }
+            _ => return Err(PaymentError::InvalidOutput),
+        };
+        if ua.expiry_height().is_some() || ua.expiry_time().is_some() {
+            return Err(PaymentError::UnsupportedAddressExpiry);
         }
     }
     let mut ids = BTreeSet::new();
@@ -1082,10 +1089,10 @@ mod tests {
 
     /// A payment to an address the user entered carries it on the recipient's Ironwood
     /// action, where a signer's review accepts it. An address that does not hold the
-    /// receiver, or belongs to another network, is refused at the quote.
+    /// receiver, belongs to another network or has an expiry is refused at the quote.
     #[test]
     fn ironwood_recipient_carries_the_entered_address() {
-        use zcash_address::unified::{self, Encoding, Receiver, Revision, Uitem};
+        use zcash_address::unified::{self, Encoding, MetadataItem, Receiver, Revision, Uitem};
 
         let net = activated_network();
         let mut receivers = zcash_address::test_vectors::UNIFIED
@@ -1093,17 +1100,21 @@ mod tests {
             .filter_map(|vector| Some((vector.sapling_raw_addr?, vector.orchard_raw_addr?)));
         let (sapling, orchard) = receivers.next().unwrap();
         let (_, other) = receivers.find(|(_, o)| *o != orchard).unwrap();
+        let encode = |network, revision, items| {
+            let ua = unified::Address::try_from_items(revision, items)
+                .unwrap()
+                .encode(&network);
+            ZcashAddress::try_from_encoded(&ua).unwrap()
+        };
         let entered = |network, orchard| {
-            let ua = unified::Address::try_from_items(
+            encode(
+                network,
                 Revision::R0,
                 vec![
                     Uitem::Data(Receiver::Sapling(sapling)),
                     Uitem::Data(Receiver::Orchard(orchard)),
                 ],
             )
-            .unwrap()
-            .encode(&network);
-            ZcashAddress::try_from_encoded(&ua).unwrap()
         };
         let to = |user_address| Destination::Ironwood {
             network: net.network_type(),
@@ -1148,6 +1159,18 @@ mod tests {
                 Err(PaymentError::InvalidOutput)
             ));
         }
+        let expiring = encode(
+            net.network_type(),
+            Revision::R2,
+            vec![
+                Uitem::Data(Receiver::Orchard(orchard)),
+                Uitem::Metadata(MetadataItem::ExpiryHeight(100)),
+            ],
+        );
+        assert!(matches!(
+            quote(&to(expiring)),
+            Err(PaymentError::UnsupportedAddressExpiry)
+        ));
     }
 
     #[test]
