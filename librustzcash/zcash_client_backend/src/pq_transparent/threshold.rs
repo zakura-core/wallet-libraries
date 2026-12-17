@@ -28,7 +28,8 @@
 //! 4. Anyone runs [`finalize_and_extract`], which writes each input script from `k`
 //!    signatures that verify, and checks the transaction's spends as consensus does.
 //!
-//! This backend currently supports external batches on Testnet and Regtest.
+//! Use external batches for the policy's network. Check NU8 activation before issuing
+//! an address. Payment construction and signing check it at the target height.
 
 mod policy;
 mod signing;
@@ -73,7 +74,7 @@ const _: () = assert!(
 /// An address of a threshold policy cannot be derived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThresholdError {
-    /// Mainnet threshold addresses are currently disabled.
+    /// Retained for compatibility with earlier releases. No longer returned.
     Mainnet,
     /// The wallet and accepted policy belong to different networks.
     WrongNetwork,
@@ -86,7 +87,7 @@ pub enum ThresholdError {
 impl core::fmt::Display for ThresholdError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Mainnet => f.write_str("ZIP 48 threshold addresses are not used on Mainnet"),
+            Self::Mainnet => f.write_str("Mainnet threshold addresses unavailable"),
             Self::WrongNetwork => f.write_str("threshold policy belongs to another network"),
             Self::UndefinedIndex(index) => {
                 write!(f, "the policy defines no address at index {index}")
@@ -143,9 +144,6 @@ impl ThresholdAddress {
         keys: &PqThresholdKeys,
         index: PqKeyIndex,
     ) -> Result<Self, ThresholdError> {
-        if network == NetworkType::Main {
-            return Err(ThresholdError::Mainnet);
-        }
         if keys.parameters().network() != network {
             return Err(ThresholdError::WrongNetwork);
         }
@@ -195,9 +193,6 @@ impl ThresholdAddress {
         keys: &PqThresholdKeys,
         indices: core::ops::Range<u32>,
     ) -> Result<Vec<Self>, ThresholdError> {
-        if network == NetworkType::Main {
-            return Err(ThresholdError::Mainnet);
-        }
         if keys.parameters().network() != network {
             return Err(ThresholdError::WrongNetwork);
         }
@@ -344,7 +339,7 @@ pub enum ThresholdSignError<E = PqSignerError> {
     BudgetUnavailable,
     /// The signer returned the wrong number of signatures.
     InvalidReply,
-    /// The network is Mainnet, or an address of the policy cannot be derived.
+    /// An address of the policy cannot be derived.
     Address(ThresholdError),
     /// The seed has an invalid length for a ZIP 32 seed fingerprint.
     InvalidSeed,
@@ -420,10 +415,6 @@ pub fn sign_threshold_inputs<P: Parameters>(
     approve: impl FnOnce(&ThresholdSpendReview) -> bool,
     reserve: impl FnMut(&PqThresholdSignRequest) -> bool,
 ) -> Result<usize, ThresholdSignError> {
-    let network = params.network_type();
-    if network == NetworkType::Main {
-        return Err(ThresholdSignError::Address(ThresholdError::Mainnet));
-    }
     let fingerprint =
         SeedFingerprint::from_seed(seed.expose_secret()).ok_or(ThresholdSignError::InvalidSeed)?;
     let own = &policy.batches()[policy.own_cosigner()];
@@ -558,6 +549,15 @@ mod tests {
     }
 
     fn fund_receiver(receiver: PqTransparentReceiver, value: u64) -> (Transaction, OutPoint) {
+        fund_receiver_on(&NETWORK, target(), receiver, value)
+    }
+
+    fn fund_receiver_on(
+        network: &Network,
+        height: BlockHeight,
+        receiver: PqTransparentReceiver,
+        value: u64,
+    ) -> (Transaction, OutPoint) {
         let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
         let public_key = secp256k1::PublicKey::from_secret_key(&key);
         let coin = TxOut::new(
@@ -581,8 +581,8 @@ mod tests {
         .freeze()
         .unwrap();
         let quote = propose(
-            &NETWORK,
-            target(),
+            network,
+            height,
             &[SelectedCoin::Legacy {
                 outpoint: OutPoint::new(*seed_tx.txid().as_ref(), 0),
                 coin,
@@ -1532,7 +1532,7 @@ mod tests {
 
     /// Threshold coins pay their change back to their own address, never to a caller's
     /// change, and are not spent with other kinds of input. Addresses exist only at
-    /// indices the policy defines, and never on Mainnet.
+    /// indices the policy defines.
     #[test]
     fn threshold_proposals_and_addresses_enforce_wallet_policy() {
         let policy = two_of_three();
@@ -1619,7 +1619,7 @@ mod tests {
         );
         assert_eq!(
             ThresholdAddress::derive(NetworkType::Main, &policy.keys, PqKeyIndex::ZERO),
-            Err(ThresholdError::Mainnet)
+            Err(ThresholdError::WrongNetwork)
         );
     }
 }

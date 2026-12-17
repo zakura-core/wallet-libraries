@@ -1,7 +1,7 @@
 //! Seed-to-key-material derivation. See [`derive_pq_key_material`].
 
 use secrecy::{ExposeSecret, SecretVec};
-use zcash_protocol::consensus::{NetworkConstants, NetworkType};
+use zcash_protocol::consensus::NetworkConstants;
 use zeroize::{Zeroize, Zeroizing};
 use zip32::registered::DerivationError as Zip32Error;
 use zip32_kdf::{
@@ -58,7 +58,7 @@ pub enum DerivationError {
     Zip32(Zip32Error),
     /// Internal derivation is disabled under ZIP 333.
     InternalScope,
-    /// Mainnet threshold derivation is currently disabled.
+    /// Retained for compatibility with earlier releases. No longer returned.
     ThresholdMainnet,
 }
 
@@ -146,14 +146,11 @@ pub fn derive_pq_key_material(
 /// The cryptovalue is split as in [`derive_pq_key_material`]: the first 60 bytes are
 /// `secret ‖ pk_seed`, and the last 4 are discarded.
 ///
-/// Mainnet origins currently fail with [`DerivationError::ThresholdMainnet`].
+/// Mainnet uses coin type 133. Testnet and Regtest share coin type 1.
 pub fn derive_threshold_key_material(
     seed: &SecretVec<u8>,
     origin: &PqThresholdKeyOrigin,
 ) -> Result<PqKeyMaterial, DerivationError> {
-    if origin.network == NetworkType::Main {
-        return Err(DerivationError::ThresholdMainnet);
-    }
     derive_at(
         seed.expose_secret(),
         THRESHOLD_ZIP_NUMBER,
@@ -550,17 +547,28 @@ pub(crate) mod tests {
         assert_eq!(threshold_path_tag(&threshold), path_tag(&single));
     }
 
-    /// Mainnet threshold derivation is currently disabled.
+    /// Independent BLAKE2b-256 fingerprints for coin type 133, computed with
+    /// Python hashlib as in the Testnet vectors above, using the same test seed.
     #[test]
-    fn threshold_derivation_refuses_mainnet() {
-        assert_eq!(
-            derive_threshold_key_material(
-                &test_seed(7),
-                &threshold_origin(NetworkType::Main, 0, 0)
-            )
-            .map(|_| ()),
-            Err(DerivationError::ThresholdMainnet)
-        );
+    fn mainnet_threshold_derivation_vectors() {
+        let seed = test_seed(0);
+        for (profile, expected) in [
+            (
+                PqProfile::Regular,
+                "edcc46edfef7140f4bc08ca16e31a29ee208dac754077bf783262b4f9c749cbc",
+            ),
+            (
+                PqProfile::HighVolume,
+                "56ed788620d8523f01f83932c5dd8c4d0316a34d82abc66dc4d6b407612b8236",
+            ),
+        ] {
+            let origin = PqThresholdKeyOrigin {
+                profile,
+                ..threshold_origin(NetworkType::Main, 0, 0)
+            };
+            let material = derive_threshold_key_material(&seed, &origin).unwrap();
+            assert_eq!(fingerprint(&material), expected, "{origin:?}");
+        }
     }
 
     #[test]

@@ -7,6 +7,11 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- ZIP 48 wallets can derive Mainnet addresses and review and sign Mainnet
+  payments when NU8 is active at the target height.
+
 ### Fixed
 
 - PQ transparent multisig proposals reject conflicting public key lists even

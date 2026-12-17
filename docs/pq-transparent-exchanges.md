@@ -3,8 +3,8 @@
 This guide is for an exchange or custodian that wants to accept, hold and pay out
 post-quantum (PQ) transparent ZEC. It follows [the wallet architecture](pq-transparent-wallet.md),
 which covers a consumer wallet; here the keys live in a hardware security module (HSM) and
-the exchange runs its own deposit ledger. Everything below runs on Testnet and Regtest only:
-Mainnet waits for ZIP 333 to fix its key derivation context string (see the last section).
+the exchange runs its own deposit ledger. ZIP 48 multisig supports Mainnet once NU8 is
+active. The single-key bulk export described below is limited to Testnet and Regtest.
 
 ## What is different from ECDSA custody
 
@@ -30,7 +30,7 @@ over:
 | Fresh addresses | One HSM key setup per address | Every cosigner provides a fresh key for every address |
 | Change | Any address the exchange holds (this repository's builder uses a spent key's) | Back to an address the transaction spends from |
 | Spending path | Signing requests or a PQ PCZT | PCZT v3 copies, with local or external signing |
-| Status | Available on Testnet and Regtest | [ZIP 48 API on Testnet and Regtest](pq-transparent-multisig.md) |
+| Status | Bulk export on Testnet and Regtest | [ZIP 48 API on Mainnet, Testnet and Regtest](pq-transparent-multisig.md) |
 
 Use a single key in an HSM for deposit addresses and for the hot wallet: it keeps sweeps
 cheap, and the HSM's own quorum and approval policy plays the role MPC plays today. Use
@@ -113,7 +113,7 @@ Before issuing addresses from a new HSM or firmware, derive a known test seed th
 and compare the public keys, receivers and addresses with Common's PQ receiver vectors.
 Common has not published those vectors yet. Until it does, the backend's recovery vectors
 (`librustzcash/zcash_client_backend/src/pq_transparent/bonsai_recovery_vectors.txt`) cover
-regular keys under the current provisional derivation. Each receiver must equal
+regular keys under ZIP 333. Each receiver must equal
 `transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key)` from Common,
 and the export's tests check exactly that for both profiles.
 
@@ -172,7 +172,6 @@ question.
 
 ## Mainnet
 
-Key derivation follows ZIP 333 (zcash/zips#1521), whose path and context string are still
-provisional. Changing either changes every key and every address, so the software signer
-and the bulk export both refuse Mainnet. Build and test the integration on Testnet now, and
-regenerate every address once ZIP 333 fixes its final context string.
+For [ZIP 48 multisig](pq-transparent-multisig.md), have each cosigner export a fresh
+Mainnet batch using coin type 133. Verify the resulting policy and back it up before
+issuing an address. The single-key bulk export API still refuses Mainnet.

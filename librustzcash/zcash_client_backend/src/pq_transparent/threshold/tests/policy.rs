@@ -1,6 +1,107 @@
 use super::*;
 
 #[test]
+fn mainnet_threshold_spend_requires_nu8_and_uses_coin_type_133() {
+    let net = Network::MainNetwork;
+    let height = net.activation_height(NetworkUpgrade::Nu8).unwrap();
+    let seeds = [seed(1), seed(2)];
+    assert!(matches!(
+        SeedPqSigner::new(&seeds[0], &net, height - 1),
+        Err(PqSignerError::Nu8Inactive)
+    ));
+    let batches: Vec<_> = seeds
+        .iter()
+        .zip([PqProfile::Regular, PqProfile::HighVolume])
+        .map(|(seed, profile)| {
+            let mut signer = SeedPqSigner::new(seed, &net, height).unwrap();
+            let batch =
+                PqKeyBatch::export(&mut signer, AccountId::ZERO, profile, PqKeyIndex::ZERO, 1)
+                    .unwrap();
+            PqKeyBatch::decode(NetworkType::Main, &batch.encode()).unwrap()
+        })
+        .collect();
+    let keys = PqThresholdKeys::new(NetworkType::Main, 2, batches).unwrap();
+    let encoded = keys.encode();
+    let hash = keys.policy_hash();
+    assert!(PqThresholdKeys::decode(NetworkType::Test, &encoded).is_err());
+    let addresses =
+        ThresholdAddress::derive_range(NetworkType::Main, &keys, keys.defined_indices()).unwrap();
+    let address = &addresses[0];
+    assert_eq!(
+        zcash_address::unified::pq_lookup::parse(&address.address(), NetworkType::Main)
+            .unwrap()
+            .commitment(),
+        &address.commitment()
+    );
+    assert!(
+        zcash_address::unified::pq_lookup::parse(&address.address(), NetworkType::Test).is_err()
+    );
+    let (funded, outpoint) = fund_receiver_on(&net, height, address.receiver(), 2_000_000);
+    let value = funded.pq_parts().unwrap().outputs()[0].value();
+    let coin = SelectedCoin::PqThreshold {
+        outpoint,
+        value,
+        address: address.clone(),
+    };
+    let funding = [funded];
+    let payment = |target| {
+        propose(
+            &net,
+            target,
+            core::slice::from_ref(&coin),
+            &Destination::Legacy {
+                network: NetworkType::Main,
+                address: legacy_address(),
+            },
+            PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+            None,
+            &FeeRule::standard(),
+        )
+    };
+    assert!(matches!(payment(height - 1), Err(PaymentError::Inactive)));
+    let quote = payment(height + 1).unwrap();
+    let origins = quote.pczt.pq_transparent().inputs()[0].key_origins();
+    assert_eq!(origins.len(), 2);
+    for origin in origins.values() {
+        assert_eq!(origin.zip_number(), 48);
+        assert_eq!(origin.path(), &[133, 0, PQ_THRESHOLD_SCRIPT_TYPE, 0, 0]);
+    }
+    let sign_copy = |slot: usize| {
+        let mut signer = SeedPqSigner::new(&seeds[slot], &net, height).unwrap();
+        let accepted = ValidatedThresholdPolicy::accept_keys(
+            PqThresholdKeys::decode(NetworkType::Main, &encoded).unwrap(),
+            slot,
+            &mut signer,
+            Some(&hash),
+        )
+        .unwrap();
+        assert_eq!(accepted.commitments(), &[address.commitment()]);
+        let policy = accepted.policy();
+        let mut copy = Pczt::parse(&quote.pczt.serialize(), &net, height + 1).unwrap();
+        assert!(matches!(
+            review_threshold_payment(&net, height - 1, policy, &copy, &funding),
+            Err(ThresholdSignError::WrongNetwork)
+        ));
+        let added = sign_threshold_inputs(
+            &net,
+            height + 1,
+            &seeds[slot],
+            policy,
+            &mut copy,
+            &funding,
+            |review| review.change() == [false, true],
+            |request| request.origin.network == NetworkType::Main,
+        )
+        .unwrap();
+        assert_eq!(added, 1);
+        copy
+    };
+    let combined = combine(sign_copy(0), [sign_copy(1)]).unwrap();
+    let tx = finalize_and_extract(combined, &funding).unwrap();
+    checks_as_consensus_does(&tx, &address.coin(value));
+}
+
+#[test]
 fn policy_updates_check_pending_keys_and_publish_complete_commitments() {
     let alice = seed(1);
     let bob = seed(2);

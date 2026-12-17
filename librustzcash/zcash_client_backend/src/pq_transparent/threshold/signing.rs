@@ -10,9 +10,6 @@ fn checked_copy<P: Parameters, E>(
     pczt: &Pczt,
     funding: &[Transaction],
 ) -> Result<Pczt, ThresholdSignError<E>> {
-    if params.network_type() == NetworkType::Main {
-        return Err(ThresholdSignError::Address(ThresholdError::Mainnet));
-    }
     if super::super::check_activation(params, target).is_err() {
         return Err(ThresholdSignError::WrongNetwork);
     }

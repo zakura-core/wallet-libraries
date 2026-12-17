@@ -102,8 +102,7 @@ pub trait PqThresholdSigner: PqSigner {
     /// `start`, in index order, under `account` and `profile`.
     ///
     /// A `count` above [`PqSignerCapabilities::max_keygen_batch`](crate::PqSignerCapabilities)
-    /// fails, as does a range that reaches index 2^31, a profile the signer does not
-    /// support, and a Mainnet signer while Mainnet support is disabled.
+    /// fails, as does a range that reaches index 2^31 or an unsupported profile.
     fn provision_threshold_keys(
         &mut self,
         account: AccountId,
@@ -119,10 +118,9 @@ pub trait PqThresholdSigner: PqSigner {
     /// derives the key at each origin and fails the whole call with no signature if its
     /// public key is not the request's [`public_key`](PqThresholdSignRequest::public_key),
     /// with [`PqSignerError::KeyMismatch`](crate::PqSignerError::KeyMismatch) for the
-    /// software signer. It fails the same way as
-    /// [`provision_threshold_keys`](Self::provision_threshold_keys) for a network, profile
-    /// or Mainnet origin it does not serve, and as [`PqSigner::sign`] for a context longer
-    /// than 255 bytes or a batch above its limit.
+    /// software signer. It rejects requests for another network or an unsupported
+    /// profile, and fails as [`PqSigner::sign`] does for a context longer than 255
+    /// bytes or a batch above its limit.
     fn sign_threshold(
         &mut self,
         requests: &[PqThresholdSignRequest],
@@ -966,9 +964,7 @@ mod tests {
     use crate::derivation::tests::test_seed;
     use crate::signer::PqSignerError;
     use crate::testing::{FakePqSigner, PqThresholdKeygenCall};
-    use crate::{
-        DerivationError, PqKeyPolicy, PqSignerCapabilities, derive_threshold_key_material,
-    };
+    use crate::{PqKeyPolicy, PqSignerCapabilities, derive_threshold_key_material};
 
     const REGULAR: PqProfile = PqProfile::Regular;
 
@@ -1182,28 +1178,23 @@ mod tests {
         );
     }
 
-    /// Threshold exports are currently disabled on Mainnet.
     #[test]
-    fn export_refuses_mainnet() {
-        let mut signer = FakePqSigner::new(NetworkType::Main);
-        assert_eq!(
-            PqKeyBatch::export(&mut signer, AccountId::ZERO, REGULAR, index(0), 1),
-            Err(PqThresholdError::Signer(PqSignerError::Derivation(
-                DerivationError::ThresholdMainnet
-            )))
-        );
+    fn mainnet_and_testnet_export_different_keys_for_the_same_seed() {
         let seed = test_seed(1);
-        let mut real = SeedPqSigner::new(
-            &seed,
-            &crate::tests::Scheduled(NetworkType::Main),
-            10.into(),
-        )
-        .unwrap();
+        let batch = |network| {
+            let mut signer =
+                SeedPqSigner::new(&seed, &crate::tests::Scheduled(network), 10.into()).unwrap();
+            PqKeyBatch::export(&mut signer, AccountId::ZERO, REGULAR, index(0), 1).unwrap()
+        };
+        let main = batch(NetworkType::Main);
+        let test = batch(NetworkType::Test);
+        assert_eq!(main.seed_fingerprint(), test.seed_fingerprint());
+        assert_ne!(main.keys(), test.keys());
+        let bytes = main.encode();
+        assert_eq!(PqKeyBatch::decode(NetworkType::Main, &bytes).unwrap(), main);
         assert_eq!(
-            PqKeyBatch::export(&mut real, AccountId::ZERO, REGULAR, index(0), 1),
-            Err(PqThresholdError::Signer(PqSignerError::Derivation(
-                DerivationError::ThresholdMainnet
-            )))
+            PqKeyBatch::decode(NetworkType::Test, &bytes),
+            Err(PqEncodingError::WrongNetwork)
         );
     }
 
