@@ -185,6 +185,20 @@ pub(super) fn read<'a>(
             return Err(DecodeError::InvalidV7("trailing bytes in bundle"));
         }
     }
+    // ZIP 248: a coinbase transaction has no transparent inputs, legacy or PQ, no Sapling
+    // spends, and no Orchard or Ironwood bundle with spends enabled. Common's typed decoder
+    // checks this bundle-local rule as it builds the transaction.
+    if fields.coinbase_height.is_some()
+        && (!view.transparent_inputs.is_empty()
+            || !fields.pq_inputs.is_empty()
+            || view.sapling.as_ref().is_some_and(|b| !b.spends.is_empty())
+            || [&view.orchard, &view.ironwood]
+                .into_iter()
+                .flatten()
+                .any(|b| b.spends_enabled()))
+    {
+        return Err(DecodeError::InvalidV7("coinbase spends from a pool"));
+    }
     if fields.coinbase_height.is_none() && view.expiry_height.is_some_and(|h| h >= 500_000_000) {
         return Err(DecodeError::InvalidV7(
             "non-coinbase expiry height is out of range",
