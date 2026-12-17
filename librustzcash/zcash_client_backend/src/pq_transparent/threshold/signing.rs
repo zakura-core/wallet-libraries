@@ -312,7 +312,8 @@ pub fn sign_threshold_inputs_with<P: Parameters, S: PqThresholdSigner>(
 /// Verified partial signatures for one unfinalized PQ threshold input.
 #[derive(Debug)]
 pub struct ThresholdInputProgress {
-    /// Number of distinct signatures required.
+    /// Number of distinct signatures required. Zero for every input after the first
+    /// when the inputs share one authorization: the first input's signatures cover them.
     pub required: usize,
     /// Public keys with valid signatures, in script order.
     pub signed: Vec<PqPublicKey>,
@@ -330,7 +331,8 @@ impl ThresholdInputProgress {
 /// Progress in PQ input order. This does not imply that other pools are signed.
 #[derive(Debug)]
 pub struct ThresholdSigningProgress {
-    /// One entry per PQ input.
+    /// One entry per PQ input. When the inputs share one authorization, only the first
+    /// takes signatures.
     pub inputs: Vec<ThresholdInputProgress>,
 }
 
@@ -355,10 +357,27 @@ pub fn threshold_signing_progress<P: Parameters>(
     staged
         .sign_bonsai(|_| Ok(None))
         .map_err(ThresholdSignError::Pczt)?;
+    let shared = match staged
+        .pq_sighash_variant()
+        .map_err(|e| ThresholdSignError::Pczt(BonsaiSigningError::Proposal(e)))?
+    {
+        PqSighashVariant::Individual => false,
+        PqSighashVariant::Shared => true,
+        _ => return Err(ThresholdSignError::InvalidInput),
+    };
     let mut inputs = Vec::new();
-    for input in staged.pq_transparent().inputs() {
+    for (index, input) in staged.pq_transparent().inputs().iter().enumerate() {
         if input.input_script().is_some() {
             return Err(ThresholdSignError::InvalidInput);
+        }
+        if shared && index > 0 {
+            // Common refuses signatures on later inputs of a shared section.
+            inputs.push(ThresholdInputProgress {
+                required: 0,
+                signed: Vec::new(),
+                unsigned: Vec::new(),
+            });
+            continue;
         }
         let body = input.body().ok_or(ThresholdSignError::InvalidInput)?;
         let threshold = Threshold::from_body(input.coin().parameters(), body)

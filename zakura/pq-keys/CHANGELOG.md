@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Build against an unreleased Common git revision that adds the NU9 network
+  upgrade and shared authorization of PQ transparent inputs.
+
+### Fixed
+
+- The seed signer accepts a signing height from the first NU8-or-later
+  upgrade, so it works on a network that schedules NU9 without NU8.
+
 ## [0.2.0-rc.7] - 2026-12-16
 
 ### Changed

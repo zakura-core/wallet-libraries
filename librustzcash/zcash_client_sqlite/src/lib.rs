@@ -5995,6 +5995,7 @@ mod tests {
         let network = LocalNetwork {
             nu7: Some(activation - 1),
             nu8: Some(activation),
+            nu9: None,
             ..TestBuilder::<(), ()>::DEFAULT_NETWORK
         };
         let mut st = TestBuilder::new()
@@ -6043,6 +6044,7 @@ mod tests {
         let at_birth = TestBuilder::new()
             .with_network(LocalNetwork {
                 nu8: Some(activation - 1),
+                nu9: None,
                 ..network
             })
             .with_data_store_factory(TestDbFactory::default())

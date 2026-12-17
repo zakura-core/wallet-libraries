@@ -7,6 +7,36 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- v3 PCZTs carry shared authorization of PQ transparent inputs (the draft ZIP
+  "Shared Authorization for Post-Quantum Transparent Inputs"), which Common
+  marks on every input. `v3::Pczt::pq_sighash_variant` says how the PQ inputs
+  are authorized after checking every condition of sharing against the PCZT's
+  branch and legacy inputs. Creating, parsing, combining, updating, signing,
+  finalizing and extracting all refuse a section that breaks one, and an
+  offline parser without a branch that allows sharing refuses a shared PCZT.
+  Signers are asked for the first input only, and extraction verifies the
+  shared authorization with one script evaluation. `finalize`,
+  `finalize_pq_input_with_script` and `extract` return `Error::InvalidPq` for
+  a section that breaks a condition of sharing.
+
+### Changed
+
+- Build against an unreleased Common revision that adds the NU9 network upgrade
+  and shared authorization of PQ transparent inputs.
+  `Creator::new` gives NU9 the v6 format, as it does NU8, and the updater
+  accepts anchor updates for NU9 PCZTs.
+
+### Fixed
+
+- The v3 PCZT activation check follows the first NU8-or-later upgrade, so a
+  network that schedules NU9 without NU8 accepts PQ transparent PCZTs from NU9
+  activation.
+- `v3::Pczt::reserved_pq_outputs` reads a saved PCZT on a known branch, such as
+  NU9, under that branch's rules instead of NU8's, so a saved payment on NU9
+  still holds the keys of the account it pays.
+
 ## [0.2.0-rc.8] - 2026-12-16
 
 ### Added

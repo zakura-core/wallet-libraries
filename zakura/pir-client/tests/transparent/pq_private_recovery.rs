@@ -79,6 +79,7 @@ fn regtest_nu8() -> LocalNetwork {
         nu6_3: Some(1.into()),
         nu7: Some(1.into()),
         nu8: Some(NU8_HEIGHT.into()),
+        nu9: None,
     }
 }
 

@@ -201,6 +201,7 @@ mod tests {
             nu6_3: first,
             nu7: first,
             nu8: Some(12.into()),
+            nu9: None,
         }
     }
 

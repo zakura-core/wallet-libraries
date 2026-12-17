@@ -28,7 +28,7 @@ use std::collections::HashSet;
 use rusqlite::{Connection, OptionalExtension, named_params};
 use schemerz_rusqlite::RusqliteMigration;
 use uuid::Uuid;
-use zcash_protocol::consensus::{self, NetworkUpgrade};
+use zcash_protocol::consensus;
 
 use super::pq_transparent_payments;
 use crate::wallet::init::WalletMigrationError;
@@ -221,7 +221,7 @@ fn require_discovery<P: consensus::Parameters>(
     conn: &Connection,
     params: &P,
 ) -> rusqlite::Result<()> {
-    let Some(activation) = params.activation_height(NetworkUpgrade::Nu8) else {
+    let Some(activation) = zcash_protocol::consensus::nu8_activation_height(&params) else {
         // Without a scheduled upgrade, discovery cannot complete for any account.
         conn.execute(
             "UPDATE pq_transparent_key_pools SET initial_scan_required = 1
@@ -447,6 +447,7 @@ mod tests {
             nu6_3: first,
             nu7: first,
             nu8: Some(12.into()),
+            nu9: None,
         }
     }
 

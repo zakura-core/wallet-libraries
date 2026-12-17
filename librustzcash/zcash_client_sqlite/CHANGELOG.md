@@ -7,6 +7,27 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+
+- Storing or broadcasting a saved PQ transparent payment under a branch whose
+  rules are not the ones at the wallet's target height returns the new
+  `PqTransparentWalletError::BranchMismatch` instead of reporting the saved
+  payment as damaged. The entry points that assume NU8 do this on a chain at
+  NU9; on a chain at NU8 they behave as before.
+- Build against an unreleased Common git revision that adds the NU9 network
+  upgrade and shared authorization of PQ transparent inputs.
+
+### Fixed
+
+- On a network that schedules NU9 without NU8, rules that start at NU8 now
+  start at NU9 activation, as Common's do: activation checks use the first
+  NU8-or-later upgrade instead of NU8 alone. In this crate that covers where PQ
+  transparent discovery and private recovery start, the schema repair
+  migration, the one-time IVK refund window's block spacing, and leaving
+  Sapling out of the default unified address of a new account
+  (`add_account`) and of requested addresses (`get_next_available_address`)
+  when the account has an Orchard key.
+
 ## [0.2.0-rc.8] - 2026-12-16
 
 ### Changed

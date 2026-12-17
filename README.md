@@ -73,9 +73,11 @@ inherits its optional aliases from `[facade_common]`.
 
 While Common has unpublished changes, `[common_git]` supplies the same Git
 revision to both sets of Common dependencies. Cargo carries these declarations
-into path and Git consumers. Applications need no workspace patches. Before
-publishing wallet crates, remove `[common_git]`, update both sets of Common
-requirements to compatible published versions, and regenerate the workspace.
+into path and Git consumers. Applications need no workspace patches. PCZT's
+direct `orchard` declaration repeats the same revision by hand. Before
+publishing wallet crates, remove `[common_git]` and that revision, update both
+sets of Common requirements to compatible published versions, and regenerate the
+workspace.
 
 ## Wallet integration
 

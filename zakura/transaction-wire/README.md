@@ -74,7 +74,7 @@ Do not treat a parsed transaction as a valid one. A transaction taken from a
 node's block or mempool was validated by that node; one from anywhere else was
 not.
 
-Version 7 supports the registered NU8 bundle types at variant zero, including the ZIP 233 removal. It checks map ordering, the association of each authorization with its effecting payload, and the layout of each payload. Coinbase heights and deposits must be nonzero, lockbox IDs and miner signal codes must strictly increase, and miner data is limited to 94 bytes. Unknown types or variants return an explicit error. The reader cannot identify an opaque effect without an external digest. It does not validate the balance between bundles or the economic rules for coinbase transactions.
+Version 7 supports the registered NU8 bundle types at variant zero, including the ZIP 233 removal. It checks map ordering, the association of each authorization with its effecting payload, and the layout of each payload. Coinbase heights and deposits must be nonzero, lockbox IDs and miner signal codes must strictly increase, miner data is limited to 94 bytes, and a coinbase spends from no pool: it has no legacy or PQ transparent inputs, no Sapling spends and no Orchard or Ironwood bundle with spends enabled. Unknown types or variants return an explicit error. PQ transparent inputs may also use shared authorization (sighash variant 1, provisional byte `01`, from the draft ZIP "Shared Authorization for Post-Quantum Transparent Inputs"); `V7Fields::shared_pq_authorization()` reports it. The reader enforces the encoding and layout rules of shared authorization: every PQ input selects the same variant with no associated data, 2 to 512 PQ inputs, no legacy transparent inputs, one sequence number, a nonempty first script and an empty script on every later input, and no shared authorization under the NU8 branch ID. It is accepted under NU9 and under unknown future branch IDs. Because the variant byte `01` is itself provisional, `shared_pq_authorization()` is provisional under a branch ID this reader does not know: that upgrade may give `01` another meaning. Legacy inputs and shielded signatures accept only variant 0. Whether the spent coins share one commitment, and whether the first script satisfies it, need the spent coins and are left to full validators. Like Common's typed decoder, the reader does not check the other rules of a transaction, such as distinct outpoints or the presence of an output, for shared and individual spends alike; Common checks those in `check_v7_transaction_rules`. The reader cannot identify an opaque effect without an external digest. It does not validate the balance between bundles or the economic rules for coinbase transactions.
 
 ## Transaction IDs
 
@@ -103,6 +103,12 @@ and Ironwood anchors, and the proof length rule agree with ZIP 229.
   boundaries, non-canonical and oversized CompactSize, count bombs, version,
   group and branch combinations, amount ranges, flags, proof lengths, and the
   lack of cryptographic validation.
+- `tests/shared_authorization.rs`: shared authorization of PQ inputs, including
+  the draft ZIP's three-input example, the 2 and 512 input bounds and every
+  encoding rejection. Each case is compared with Common's typed decoder and its
+  v7 transaction rules, which give a node's verdict, and with Common's ZIP 248
+  envelope, which computes the transaction ID and shows that the authorizing
+  digest differs from the individually signed form.
 - `tests/dependencies.rs`: runs `cargo tree` and fails if a normal or build
   dependency is a shielded, proving, primitives, wallet or node crate.
 

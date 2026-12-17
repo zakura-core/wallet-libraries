@@ -181,10 +181,11 @@ mod tests {
             self.0
         }
         fn activation_height(&self, upgrade: NetworkUpgrade) -> Option<BlockHeight> {
-            if upgrade == NetworkUpgrade::Nu8 {
-                self.1
-            } else {
-                Some(1.into())
+            // NU8 is the newest upgrade these tests schedule; NU9 stays inactive.
+            match upgrade {
+                NetworkUpgrade::Nu8 => self.1,
+                NetworkUpgrade::Nu9 => None,
+                _ => Some(1.into()),
             }
         }
     }

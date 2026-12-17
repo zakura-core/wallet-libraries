@@ -161,7 +161,7 @@ impl Pczt {
                 None => None,
             },
             self.fields()?,
-            self.pq.extract_effects(),
+            self.pq.extract_effects().map_err(pq_extract_error)?,
         )
         .map_err(|_| Error::EffectsMismatch)
     }
@@ -182,6 +182,7 @@ impl Pczt {
             return Err(Error::Unfinalized);
         }
         self.check_value_balance()?;
+        self.pq_sighash_variant()?;
         for output in self.legacy.outputs() {
             if let Some(address) = output.user_address() {
                 let script = output.script_pubkey();
@@ -524,7 +525,10 @@ impl Pczt {
             return Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin));
         }
         let previous = core::mem::replace(&mut self.pq.inputs_mut()[index], candidate);
-        if let Err(err) = self.lock_time() {
+        if let Err(err) = self
+            .lock_time()
+            .and_then(|_| self.pq_sighash_variant().map(|_| ()))
+        {
             self.pq.inputs_mut()[index] = previous;
             return Err(err);
         }
@@ -984,7 +988,10 @@ impl Pczt {
     /// signer may leave inputs for another signer.
     ///
     /// Call [`Pczt::verify_spent_coins`] beforehand if your policy requires checking
-    /// claimed coins against full funding transactions.
+    /// claimed coins against full funding transactions. When the PQ inputs share one
+    /// authorization ([`Pczt::pq_sighash_variant`]), one signature spends up to 512 coins
+    /// whose values only their funding transactions prove: the caller must call
+    /// [`Pczt::verify_spent_coins`] first.
     pub fn sign_bonsai<E>(
         &mut self,
         sign: impl FnMut(&PqSigningRequest) -> Result<Option<Vec<u8>>, E>,
@@ -1030,6 +1037,8 @@ impl Pczt {
     /// Reviews the checked payment before signing by origin. Returns false if the
     /// reviewer declines, leaving the PCZT untouched and never calling the signer.
     /// Call [`Self::verify_spent_coins`] first to authenticate the claimed input values.
+    /// When the PQ inputs share one authorization ([`Self::pq_sighash_variant`]), one
+    /// signature spends up to 512 coins, so the caller must do this before signing.
     pub fn review_and_sign_bonsai_by_origin<E>(
         &mut self,
         seed_fingerprint: &[u8; 32],
@@ -1091,6 +1100,7 @@ impl Pczt {
     #[cfg(feature = "v3")]
     pub fn finalize(mut self) -> Result<Self, Error> {
         self.check_value_balance()?;
+        self.pq_sighash_variant()?;
         let effects = self.effects()?;
         let pq_coins: Vec<PqTxOut> = self.pq.coins();
         let hashes =
@@ -1106,6 +1116,7 @@ impl Pczt {
             | section::SpendFinalizerError::MissingSignature(_)
             | section::SpendFinalizerError::UnsupportedBody(_)
             | section::SpendFinalizerError::StandardBody(_) => Error::Unfinalized,
+            section::SpendFinalizerError::SharedSection(err) => Error::InvalidPq(err),
         })?;
         Ok(self)
     }
@@ -1119,6 +1130,7 @@ impl Pczt {
         input_script: Script,
     ) -> Result<(), Error> {
         self.check_value_balance()?;
+        self.pq_sighash_variant()?;
         let effects = self.effects()?;
         self.pq
             .finalize_input_with_script(&effects, index, input_script)
@@ -1132,6 +1144,7 @@ impl Pczt {
                 | section::SpendFinalizerError::MissingBody(_)
                 | section::SpendFinalizerError::MissingSignature(_)
                 | section::SpendFinalizerError::UnsupportedBody(_) => Error::Unfinalized,
+                section::SpendFinalizerError::SharedSection(err) => Error::InvalidPq(err),
             })
     }
 
@@ -1150,6 +1163,9 @@ impl Pczt {
     /// claimed coins against full funding transactions.
     #[cfg(feature = "v3")]
     pub fn extract(&self) -> Result<Transaction, Error> {
+        // Common's extractor checks only what the PQ section decides; the branch and the
+        // legacy inputs are checked here.
+        let variant = self.pq_sighash_variant()?;
         self.check_value_balance()?;
         let effects = self.effects()?;
         let pq_coins: Vec<PqTxOut> = self.pq.coins();
@@ -1247,7 +1263,7 @@ impl Pczt {
             orchard,
             ironwood,
             self.fields()?,
-            self.pq.extract().map_err(|_| Error::Unfinalized)?,
+            self.pq.extract().map_err(pq_extract_error)?,
         )
         .map_err(|_| Error::EffectsMismatch)?
         .freeze()
@@ -1260,14 +1276,14 @@ impl Pczt {
             .map(|i| TxOut::new(*i.value(), Script::from(i.script_pubkey())))
             .collect();
         if !pq_coins.is_empty() {
-            let prepared = tx
-                .prepare_pq_inputs(&legacy_coins, &pq_coins)
-                .map_err(|_| Error::InvalidSignature)?;
-            for index in 0..pq_coins.len() {
-                prepared
-                    .verify(index)
-                    .map_err(|_| Error::InvalidSignature)?;
+            // A shared spend evaluates its first input's script once, for every input.
+            if tx.pq_parts().map(|parts| parts.sighash_variant()) != Some(variant) {
+                return Err(Error::EffectsMismatch);
             }
+            tx.prepare_pq_inputs(&legacy_coins, &pq_coins)
+                .map_err(|_| Error::InvalidSignature)?
+                .verify_all()
+                .map_err(|_| Error::InvalidSignature)?;
         }
         if let Some(bundle) = tx.transparent_bundle() {
             for (index, input) in bundle.vin.iter().enumerate() {
@@ -1410,4 +1426,13 @@ fn ironwood_signature_digests(
     digests
         .into_orchard_digests(orchard::ValuePool::Ironwood)
         .map_err(|_| Error::EffectsMismatch)
+}
+
+/// A section whose inputs break a condition of shared authorization is an invalid PQ
+/// section; one with an input not yet finalized is unfinalized.
+fn pq_extract_error(err: section::TxExtractorError) -> Error {
+    match err {
+        section::TxExtractorError::SharedSection(err) => Error::InvalidPq(err),
+        section::TxExtractorError::MissingInputScript(_) => Error::Unfinalized,
+    }
 }

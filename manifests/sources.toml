@@ -97,6 +97,21 @@ sapling = { package = "zakura-sapling-crypto", version = "7.0.1-rc.3" }
 redjubjub = { package = "zakura-redjubjub", version = "7.0.1-rc.3" }
 pasta_curves = { package = "zakura-pasta-curves", version = "7.0.1-rc.3" }
 
+# Prototype only: build against an unreleased Common commit from
+# zakura-core/common#924, which sits on top of the Common 7.0.1-rc.3 release
+# commit. It adds the NU9 network upgrade and shared authorization of PQ
+# transparent inputs: decoding, signature hash and consensus rules, the builder,
+# fee and size helpers, and the PCZT marker checked by every role. The commit
+# is reachable only from Common's feature branch
+# `roman/mac/claude/shared-pq-authorization`, not from main or a release tag, so
+# rewriting that branch can make this pin unfetchable. Cargo ignores dependency
+# workspaces' patches, so the revision goes on the direct Common dependencies,
+# and path and Git consumers of these crates inherit it. PCZT's hand-written orchard dependency repeats it.
+# Remove this table and that revision once those APIs are published.
+[common_git]
+git = "https://github.com/zakura-core/common.git"
+rev = "0901e0cc0980564f33d291ffd58cc26658dbd35c"
+
 [rewire]
 shardtree = { package = "zcashlabs-shardtree", version = "0.7.2" }
 # Scan workers use sync and async channels, not Flume's selector.
