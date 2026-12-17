@@ -53,7 +53,7 @@ use zcash_address::unified::PqScheme;
 use zcash_primitives::transaction::{
     Transaction,
     pq::pczt::{KeyOrigin, PQ_THRESHOLD_SCRIPT_TYPE, PaymentOutputKind, PaymentSummary},
-    v7::PqTxOut,
+    v7::{PqSighashVariant, PqTxOut},
 };
 use zcash_protocol::{
     consensus::{BlockHeight, NetworkConstants, NetworkType, Parameters},
@@ -449,6 +449,7 @@ pub fn finalize_and_extract(pczt: Pczt, funding: &[Transaction]) -> Result<Trans
 mod tests {
     mod high_volume;
     mod policy;
+    mod shared;
 
     use super::*;
     use crate::pq_transparent::payment::{
