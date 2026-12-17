@@ -99,18 +99,18 @@ pasta_curves = { package = "zakura-pasta-curves", version = "7.0.1-rc.3" }
 
 # Prototype only: build against an unreleased Common commit from
 # zakura-core/common#924, which sits on top of the Common 7.0.1-rc.3 release
-# commit. It adds the NU9 network upgrade, and the decoding, signature hash and
-# consensus rules for shared authorization of PQ transparent inputs; it does not
-# yet have the builder, fee and size helpers or PCZT support for that form. The commit is reachable only from
-# Common's feature branch `roman/mac/claude/shared-pq-authorization`, not from
-# main or a release tag, so rewriting that branch can make this pin unfetchable.
-# Cargo ignores dependency workspaces' patches, so the
-# revision goes on the direct Common dependencies, and path and Git consumers of
-# these crates inherit it. PCZT's hand-written orchard dependency repeats it.
+# commit. It adds the NU9 network upgrade and shared authorization of PQ
+# transparent inputs: decoding, signature hash and consensus rules, the builder,
+# fee and size helpers, and the PCZT marker checked by every role. The commit
+# is reachable only from Common's feature branch
+# `roman/mac/claude/shared-pq-authorization`, not from main or a release tag, so
+# rewriting that branch can make this pin unfetchable. Cargo ignores dependency
+# workspaces' patches, so the revision goes on the direct Common dependencies,
+# and path and Git consumers of these crates inherit it. PCZT's hand-written orchard dependency repeats it.
 # Remove this table and that revision once those APIs are published.
 [common_git]
 git = "https://github.com/zakura-core/common.git"
-rev = "f9e5cb524699f046b2ef90ab9b4a23d24dc38466"
+rev = "32e9b4adcf5a6992be16d960137952f03d9c2e72"
 
 [rewire]
 shardtree = { package = "zcashlabs-shardtree", version = "0.7.2" }
