@@ -1188,6 +1188,11 @@ mod tests {
         }
     }
 
+    /// The entry points that assume NU8 refuse a payment on a chain at NU9 before reading
+    /// it, so a shared payment is never stored or broadcast under NU8's rules. This shows
+    /// the branch check, not the sharing rules: those entry points refuse an individual
+    /// payment on NU9 the same way, and the PCZT tests cover what refuses a shared PCZT
+    /// on a branch whose rules do not allow sharing.
     #[test]
     fn a_shared_payment_is_stored_and_broadcast_only_on_its_own_branch() {
         use zcash_client_backend::pq_transparent::payment::{PqAuthorization, SharingSupport};
@@ -1211,8 +1216,16 @@ mod tests {
             .unwrap();
         let signed = wallet.sign(&quote);
 
+        let branch_mismatch = |result: Result<_, SqliteClientError>| {
+            matches!(
+                result,
+                Err(SqliteClientError::PqTransparent(
+                    PqTransparentWalletError::BranchMismatch
+                ))
+            )
+        };
         // The entry point that assumes NU8 refuses the reply and stores nothing.
-        assert!(wallet.store(id, &signed).is_err());
+        assert!(branch_mismatch(wallet.store(id, &signed)));
         assert!(wallet.signed_tx(id).is_none());
 
         wallet
@@ -1233,12 +1246,12 @@ mod tests {
 
         // Broadcast checks the saved payment again on the branch it is given.
         let tip = wallet.tip();
-        assert!(
+        assert!(branch_mismatch(
             wallet
                 .db
                 .broadcast_candidate(id, BranchId::Nu8.into(), &tip, false)
-                .is_err()
-        );
+                .map(|_| ())
+        ));
         let (_, current) = wallet
             .db
             .broadcast_candidate(id, BranchId::Nu9.into(), &tip, false)

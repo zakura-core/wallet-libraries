@@ -74,6 +74,19 @@ impl<P: Parameters, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
     }
 }
 
+/// Refuses a branch whose rules are not the ones in force at `target`, before a saved
+/// payment is read under it.
+fn require_branch_at<P: Parameters>(
+    params: &P,
+    target: BlockHeight,
+    branch: TransactionBranch,
+) -> Result<(), SqliteClientError> {
+    if branch.rules() != BranchId::for_height(params, target) {
+        return Err(PqTransparentWalletError::BranchMismatch.into());
+    }
+    Ok(())
+}
+
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Records the reviewed payment and reserves all of its legacy and typed outpoints
     /// together. Conflicting requests roll back without reserving any inputs.
@@ -114,6 +127,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         self.transactionally(|db| {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
+            require_branch_at(db.params, target, branch)?;
             let (account, saved): (i64, Vec<u8>) = conn.query_row(
                 "SELECT account_id, envelope FROM pq_transparent_proposals WHERE id=?1 AND length(envelope)>0", [id],
                 |row| Ok((row.get(0)?, row.get(1)?))
@@ -248,6 +262,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         self.transactionally(|db| {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
+            require_branch_at(db.params, target, branch)?;
             let (account, encoded, raw): (i64, Vec<u8>, Vec<u8>) = conn
                 .query_row(
                     "SELECT account_id,envelope,signed_tx FROM pq_transparent_proposals
