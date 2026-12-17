@@ -7,9 +7,11 @@
 //! the final verdict a node reaches without the spent coins.
 mod common;
 
+use std::num::NonZeroI64;
+
 use zcash_primitives::transaction::{
     Transaction,
-    v7::{Envelope, MAX_SHARED_PQ_INPUTS},
+    v7::{BundleData, BundleId, BundleType, Envelope, MAX_SHARED_PQ_INPUTS},
 };
 use zcash_protocol::consensus::BranchId;
 use zcash_transaction_wire::{DecodeError, TransactionView};
@@ -50,6 +52,17 @@ fn record(sighash_info: &[u8], script: &[u8]) -> Vec<u8> {
 /// coin per entry of `sequences`, pays one PQ output, and is authorized by `records`
 /// (legacy inputs first).
 fn transaction(branch: u32, legacy: usize, sequences: &[u32], records: &[Vec<u8>]) -> Vec<u8> {
+    paying_legacy_outputs(branch, legacy, sequences, records, &[])
+}
+
+/// As [`transaction`], also paying one legacy output per `(value, script)` entry.
+fn paying_legacy_outputs(
+    branch: u32,
+    legacy: usize,
+    sequences: &[u32],
+    records: &[Vec<u8>],
+    legacy_outputs: &[(u64, &[u8])],
+) -> Vec<u8> {
     let mut effects = Vec::new();
     compact_size(&mut effects, legacy);
     for i in 0..legacy {
@@ -57,7 +70,11 @@ fn transaction(branch: u32, legacy: usize, sequences: &[u32], records: &[Vec<u8>
         effects.extend((i as u32).to_le_bytes());
         effects.extend(u32::MAX.to_le_bytes());
     }
-    effects.push(0); // legacy outputs
+    compact_size(&mut effects, legacy_outputs.len());
+    for (value, script) in legacy_outputs {
+        effects.extend(value.to_le_bytes());
+        var_bytes(&mut effects, script);
+    }
     compact_size(&mut effects, sequences.len());
     for (i, sequence) in sequences.iter().enumerate() {
         effects.extend([0x20; 32]);
@@ -129,15 +146,20 @@ fn three_single_key_inputs_match_the_zip_example() {
     assert_eq!(records[0][..5], [0x01, 0x01, 0xfd, 0xb2, 0x1e]);
     assert_eq!(records[1], [0x01, 0x01, 0x00]);
     assert_eq!(records[2], [0x01, 0x01, 0x00]);
-    // Each input's outpoint and sequence take 40 bytes of effecting data.
-    let encoded = |records: &[Vec<u8>]| 3 * 40 + records.concat().len();
-    assert_eq!(encoded(&records), 7_989);
-    let individual = [
-        record(INDIVIDUAL, &script),
-        record(INDIVIDUAL, &script),
-        record(INDIVIDUAL, &script),
-    ];
-    assert_eq!(encoded(&individual), 23_709);
+
+    // The bytes the PQ inputs add to the transparent bundle, as Common's envelope
+    // splits it: effecting data (outpoints and sequences) and authorizing data.
+    let transparent_bytes = |bytes: &[u8]| {
+        let envelope = Envelope::read(bytes).unwrap();
+        let len = |bundle: Option<&BundleData>| bundle.map_or(0, |b| b.data.len());
+        len(envelope.effect_bundle(BundleType::TRANSPARENT))
+            + len(envelope.auth_bundle(BundleType::TRANSPARENT))
+    };
+    let no_inputs = transparent_bytes(&transaction(FUTURE_BRANCH, 0, &[], &[]));
+    assert_eq!(transparent_bytes(&bytes) - no_inputs, 7_989);
+    let individual = pq_spend(FUTURE_BRANCH, 3, INDIVIDUAL, &script, &script);
+    assert_eq!(transparent_bytes(&individual) - no_inputs, 23_709);
+    assert_eq!(individual.len() - bytes.len(), 23_709 - 7_989);
 }
 
 #[test]
@@ -218,6 +240,16 @@ fn shared_authorization_rejects_legacy_inputs() {
     assert_eq!(
         rejection(&transaction(FUTURE_BRANCH, 1, &[0, 0], &records)),
         DecodeError::InvalidV7("shared PQ authorization with legacy transparent inputs")
+    );
+    // Variant 1 is for PQ inputs only, also when no PQ input is spent.
+    assert_eq!(
+        rejection(&transaction(
+            FUTURE_BRANCH,
+            1,
+            &[],
+            &[record(SHARED, &[0x51])]
+        )),
+        DecodeError::InvalidV7("expected sighash variant zero with no arguments")
     );
 }
 
@@ -382,6 +414,11 @@ fn rejected_shared_encodings_are_rejected_by_common_too() {
             rule("LegacyInputs"),
         ),
         (
+            "a legacy-only spend selecting variant 1",
+            transaction(nu9(), 1, &[], &[record(SHARED, &[0x51])]),
+            Common::RejectedAtDecode,
+        ),
+        (
             "a legacy input selecting variant 1",
             transaction(nu9(), 1, &[0, 0], &shared_records(&[&[0x51], &[0x51], &[]])),
             Common::RejectedAtDecode,
@@ -457,8 +494,6 @@ fn rejected_shared_encodings_are_rejected_by_common_too() {
 
 #[test]
 fn a_coinbase_with_shared_pq_inputs_is_rejected() {
-    use zcash_primitives::transaction::v7::BundleType;
-
     let spend = pq_spend(nu9(), 2, SHARED, &[0x51], &[]);
     assert!(TransactionView::parse_exact(&spend).is_ok());
     let bytes = common::with_coinbase(&spend, &[BundleType::TRANSPARENT]);
@@ -467,4 +502,110 @@ fn a_coinbase_with_shared_pq_inputs_is_rejected() {
         DecodeError::InvalidV7("coinbase spends from a pool")
     );
     assert_eq!(common_verdict(&bytes), Common::RejectedAtDecode);
+}
+
+fn shielded_fixture() -> Vec<u8> {
+    hex::decode(include_str!("fixtures/v7/shielded.hex").trim()).unwrap()
+}
+
+/// `bytes`, a v7 transaction, with the bundles of the `types` in `fixture` added: their
+/// effecting and authorizing data and their value pool deltas. The transparent delta
+/// changes to keep the deltas balanced, as if the spent coins held that value.
+fn with_bundles_from(bytes: &[u8], fixture: &[u8], types: &[BundleType]) -> Vec<u8> {
+    let (header, mut deltas, mut effects, mut auth) = Envelope::read(bytes).unwrap().into_parts();
+    let (_, more_deltas, more_effects, more_auth) = Envelope::read(fixture).unwrap().into_parts();
+    let wanted = |bundle_type: BundleType| types.contains(&bundle_type);
+    deltas.extend(
+        more_deltas
+            .into_iter()
+            .filter(|d| wanted(d.bundle.bundle_type)),
+    );
+    effects.extend(
+        more_effects
+            .into_iter()
+            .filter(|b| wanted(b.bundle.bundle_type)),
+    );
+    auth.extend(
+        more_auth
+            .into_iter()
+            .filter(|b| wanted(b.bundle.bundle_type)),
+    );
+    let others: i64 = deltas
+        .iter()
+        .filter(|d| d.bundle != BundleId::TRANSPARENT)
+        .map(|d| d.value.get())
+        .sum();
+    let transparent = deltas
+        .iter_mut()
+        .find(|d| d.bundle == BundleId::TRANSPARENT)
+        .unwrap();
+    transparent.value = NonZeroI64::new(-others).unwrap();
+    // Map keys increase.
+    deltas.sort_by_key(|d| d.bundle);
+    effects.sort_by_key(|b| b.bundle);
+    auth.sort_by_key(|b| b.bundle);
+    let mut wire = Vec::new();
+    Envelope::new(header, deltas, effects, auth)
+        .unwrap()
+        .write(&mut wire)
+        .unwrap();
+    wire
+}
+
+#[test]
+fn a_shared_spend_can_pay_legacy_outputs_beside_shielded_bundles() {
+    let records = [record(SHARED, &[0x51]), record(SHARED, &[])];
+    let spend = paying_legacy_outputs(nu9(), 0, &[u32::MAX; 2], &records, &[(500, &[0x76, 0xa9])]);
+    // The Sapling bundle of the fixture moves value into Sapling, which Common's rules
+    // refuse at NU9, so only the action bundles are added.
+    let bytes = with_bundles_from(
+        &spend,
+        &shielded_fixture(),
+        &[BundleType::ORCHARD, BundleType::IRONWOOD],
+    );
+    assert_eq!(common_verdict(&bytes), Common::Accepted);
+    let view = common::assert_matches_oracle(&bytes);
+    assert!(view.v7().unwrap().shared_pq_authorization());
+    assert_eq!(view.v7().unwrap().pq_inputs().len(), 2);
+    assert_eq!(view.transparent_outputs().len(), 1);
+    assert!(view.orchard().is_some() && view.ironwood().is_some());
+}
+
+#[test]
+fn shielded_signatures_accept_only_sighash_variant_zero() {
+    let fixture = shielded_fixture();
+    let view = TransactionView::parse_exact(&fixture).unwrap();
+    let sapling = view.sapling().unwrap();
+    let orchard = view.orchard().unwrap();
+    let ironwood = view.ironwood().unwrap();
+    let signatures = [
+        (
+            "a Sapling spend signature",
+            sapling.spends[0].spend_auth_sig,
+        ),
+        ("the Sapling binding signature", sapling.binding_sig),
+        (
+            "an Orchard spend signature",
+            orchard.actions[0].spend_auth_sig,
+        ),
+        ("the Orchard binding signature", orchard.binding_sig),
+        (
+            "an Ironwood spend signature",
+            ironwood.actions[0].spend_auth_sig,
+        ),
+        ("the Ironwood binding signature", ironwood.binding_sig),
+    ];
+    for (name, signature) in signatures {
+        // Each signature follows its one-byte sighash info, `01 00`.
+        let variant = common::offset_of(&fixture, signature) - 1;
+        assert_eq!(fixture[variant - 1..=variant], [1, 0], "{name}");
+        let mut bytes = fixture.clone();
+        bytes[variant] = 1;
+        assert_eq!(
+            rejection(&bytes),
+            DecodeError::InvalidV7("expected sighash variant zero with no arguments"),
+            "{name}"
+        );
+        assert_eq!(common_verdict(&bytes), Common::RejectedAtDecode, "{name}");
+    }
 }
