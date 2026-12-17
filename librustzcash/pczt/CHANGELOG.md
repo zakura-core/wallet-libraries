@@ -31,6 +31,9 @@ and this library adheres to Rust's notion of
 - The v3 PCZT activation check follows the first NU8-or-later upgrade, so a
   network that schedules NU9 without NU8 accepts PQ transparent PCZTs from NU9
   activation.
+- `v3::Pczt::reserved_pq_outputs` reads a saved PCZT on a known branch, such as
+  NU9, under that branch's rules instead of NU8's, so a saved payment on NU9
+  still holds the keys of the account it pays.
 
 ## [0.2.0-rc.8] - 2026-12-16
 

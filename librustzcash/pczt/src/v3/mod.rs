@@ -448,7 +448,8 @@ impl Pczt {
     }
 
     /// Inspect saved outputs for key reservations across upgrades. The stored
-    /// ID cannot authorize signing, so this returns only the outputs.
+    /// ID cannot authorize signing, so this returns only the outputs. A known
+    /// branch ID is read under its own rules, and an unknown one under NU8's.
     pub fn reserved_pq_outputs<P: Parameters>(
         bytes: &[u8],
         params: &P,
@@ -456,9 +457,11 @@ impl Pczt {
     ) -> Result<Vec<zcash_primitives::transaction::v7::PqTxOut>, Error> {
         check_activation(params, target)?;
         let mut saved = Self::decode(bytes, params.network_type())?;
-        if let Some(branch) = TransactionBranch::compatible_nu8(saved.global.consensus_branch_id) {
-            saved.branch = branch;
-        }
+        let raw = saved.global.consensus_branch_id;
+        saved.branch = match BranchId::try_from(raw) {
+            Ok(known) => known.into(),
+            Err(_) => TransactionBranch::compatible_nu8(raw).unwrap_or(saved.branch),
+        };
         saved.validate(Some(target))?;
         Ok(saved
             .pq

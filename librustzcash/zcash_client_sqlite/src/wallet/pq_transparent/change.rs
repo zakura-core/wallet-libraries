@@ -1054,16 +1054,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_shared_payment_is_stored_and_broadcast_only_on_its_own_branch() {
-        use zcash_client_backend::pq_transparent::payment::{
-            self, PqAuthorization, SelectedCoin, SharingSupport,
-        };
-        use zcash_primitives::transaction::{pq::pczt::KeyOrigin, v7::PqSighashVariant};
+    /// A wallet on [`nu9_network`] whose key 0 holds three coins.
+    fn nu9_wallet() -> Wallet {
+        Wallet::with_coins_on(
+            nu9_network(),
+            &[(0, 1_000_000), (0, 2_000_000), (0, 3_000_000)],
+        )
+    }
 
-        let net = nu9_network();
-        let mut wallet =
-            Wallet::with_coins_on(net, &[(0, 1_000_000), (0, 2_000_000), (0, 3_000_000)]);
+    /// Quotes a payment of every spendable coin of `wallet` on NU9, letting the coins
+    /// share one authorization when `support` allows it.
+    fn propose_on_nu9(
+        wallet: &Wallet,
+        recipient: &Destination,
+        amount: PaymentAmount,
+        support: zcash_client_backend::pq_transparent::payment::SharingSupport,
+    ) -> QuotedPayment {
+        use zcash_client_backend::pq_transparent::payment::{self, SelectedCoin};
+        use zcash_primitives::transaction::pq::pczt::KeyOrigin;
+
         let policy = PqKeyPolicy::first_slice();
         let inputs: Vec<_> = wallet
             .db
@@ -1081,29 +1090,67 @@ mod tests {
                 origin: KeyOrigin::new(
                     [1; 32],
                     333,
-                    vec![1, 0, 0, 0],
+                    vec![1, 0, 0, coin.key.origin.index.index()],
                     policy.scheme.code(),
                     policy.profile.code(),
                 ),
             })
             .collect();
         assert_eq!(inputs.len(), 3);
-        let recipient = Destination::Legacy {
-            network: net.network_type(),
-            address: transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
-        };
-        let quote = payment::propose_sharing_on_branch(
-            &net,
+        payment::propose_sharing_on_branch(
+            &nu9_network(),
             13.into(),
             BranchId::Nu9.into(),
             &inputs,
-            &recipient,
-            PaymentAmount::Max,
+            recipient,
+            amount,
             None,
             &FeeRule::standard(),
-            SharingSupport::SingleKey,
+            support,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn a_saved_payment_on_nu9_holds_the_keys_it_pays_in_either_form() {
+        use zcash_client_backend::pq_transparent::payment::{PqAuthorization, SharingSupport};
+
+        for (support, form) in [
+            (SharingSupport::SingleKey, PqAuthorization::Shared),
+            (SharingSupport::None, PqAuthorization::Individual),
+        ] {
+            let mut wallet = nu9_wallet();
+            // Key 9 was never issued. The payment also returns change to key 0.
+            let recipient = Destination::PqTransparent(wallet.receiver(9));
+            let amount = PaymentAmount::Exact(Zatoshis::const_from_u64(100_000));
+            let quote = propose_on_nu9(&wallet, &recipient, amount, support);
+            assert_eq!(quote.authorization, form);
+            wallet
+                .db
+                .reserve_pq_transparent_payment(wallet.account, &quote.pczt)
+                .unwrap();
+            let held =
+                held_indices(&wallet.db.conn, &wallet.db.params, wallet.id(), 13.into()).unwrap();
+            assert_eq!(held.into_iter().collect::<Vec<_>>(), [0, 9], "{form:?}");
+        }
+    }
+
+    #[test]
+    fn a_shared_payment_is_stored_and_broadcast_only_on_its_own_branch() {
+        use zcash_client_backend::pq_transparent::payment::{PqAuthorization, SharingSupport};
+        use zcash_primitives::transaction::v7::PqSighashVariant;
+
+        let mut wallet = nu9_wallet();
+        let recipient = Destination::Legacy {
+            network: wallet.db.params.network_type(),
+            address: transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
+        };
+        let quote = propose_on_nu9(
+            &wallet,
+            &recipient,
+            PaymentAmount::Max,
+            SharingSupport::SingleKey,
+        );
         assert_eq!(quote.authorization, PqAuthorization::Shared);
         let id = wallet
             .db
