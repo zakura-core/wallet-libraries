@@ -37,11 +37,12 @@ pub enum NotShared {
     SignerUnsupported,
     /// The payment's branch follows rules from before NU9, which reject sharing.
     BranchRules,
-    /// An input is not a single-key PQ transparent coin: a legacy coin, a threshold coin
-    /// or an Ironwood note.
+    /// An input is not a PQ transparent coin of format 0 and Bonsai: a legacy coin or an
+    /// Ironwood note.
     InputKind,
-    /// The coins are locked to more than one key.
-    DifferentKeys,
+    /// The coins carry more than one commitment: they were paid to more than one address,
+    /// single-key or threshold.
+    DifferentAddresses,
     /// The payment spends fewer than 2 or more than 512 coins.
     InputCount,
     /// Two inputs spend the same coin.
@@ -62,16 +63,19 @@ pub(crate) fn shared_authorization(
     if !sharing_rules(branch.rules()) {
         return Err(NotShared::BranchRules);
     }
+    // Coins of one single-key or threshold address share its commitment, so one script
+    // and one set of signatures can authorize all of them.
     let mut commitments = inputs.iter().map(|input| match input {
         SelectedCoin::PqTransparent { coin, .. } if coin.parameters() == ParameterSet::Bonsai => {
-            Ok(coin.commitment())
+            Ok(*coin.commitment())
         }
+        SelectedCoin::PqThreshold { address, .. } => Ok(address.commitment()),
         _ => Err(NotShared::InputKind),
     });
     if let Some(first) = commitments.next().transpose()? {
         for commitment in commitments {
             if commitment? != first {
-                return Err(NotShared::DifferentKeys);
+                return Err(NotShared::DifferentAddresses);
             }
         }
     }
@@ -80,7 +84,9 @@ pub(crate) fn shared_authorization(
     }
     let mut outpoints = BTreeSet::new();
     for input in inputs {
-        if let SelectedCoin::PqTransparent { outpoint, .. } = input {
+        if let SelectedCoin::PqTransparent { outpoint, .. }
+        | SelectedCoin::PqThreshold { outpoint, .. } = input
+        {
             if !outpoints.insert(outpoint) {
                 return Err(NotShared::RepeatedOutpoint);
             }
@@ -235,7 +241,7 @@ mod tests {
         inputs.push(pq_coin(8, 9));
         assert_eq!(
             shared_authorization(&inputs, nu9(), true),
-            Err(NotShared::DifferentKeys)
+            Err(NotShared::DifferentAddresses)
         );
     }
 
@@ -259,9 +265,10 @@ mod tests {
         );
     }
 
-    /// A coin of a 2-of-3 threshold address. Its keys are placeholder bytes, which the
-    /// eligibility check never reads.
-    fn threshold_coin() -> SelectedCoin {
+    /// A coin of the 2-of-3 threshold address at `address_index`; `index` makes its
+    /// outpoint distinct. Its keys are placeholder bytes, which the eligibility check never
+    /// reads.
+    fn threshold_coin(address_index: u32, index: u32) -> SelectedCoin {
         use zakura_pq_keys::{
             PQ_THRESHOLD_SCRIPT_TYPE, PqKeyBatch, PqKeyIndex, PqProfile, PqThresholdKeys,
             PqThresholdParameters,
@@ -278,19 +285,19 @@ mod tests {
                     PQ_THRESHOLD_SCRIPT_TYPE,
                     PqProfile::Regular,
                     PqKeyIndex::ZERO,
-                    vec![[cosigner; 40]],
+                    vec![[cosigner; 40], [cosigner + 10; 40]],
                 )
                 .unwrap()
             })
             .collect();
         let keys = PqThresholdKeys::new(NetworkType::Test, 2, batches).unwrap();
         SelectedCoin::PqThreshold {
-            outpoint: OutPoint::new([9; 32], 1),
+            outpoint: OutPoint::new([9; 32], index),
             value: Zatoshis::const_from_u64(1_000),
             address: crate::pq_transparent::threshold::ThresholdAddress::derive(
                 NetworkType::Test,
                 &keys,
-                PqKeyIndex::ZERO,
+                PqKeyIndex::new(address_index).unwrap(),
             )
             .unwrap(),
         }
@@ -326,19 +333,52 @@ mod tests {
     }
 
     #[test]
-    fn threshold_coins_and_ironwood_notes_are_signed_individually() {
-        for other in [threshold_coin(), ironwood_coin()] {
-            // Alone, in a pair, and beside coins of one single key, first or last.
-            let mut beside = coins(2);
-            beside.push(other.clone());
-            let mut first = vec![other.clone()];
-            first.extend(coins(2));
-            for inputs in [vec![other.clone(), other.clone()], beside, first] {
-                assert_eq!(
-                    shared_authorization(&inputs, nu9(), true),
-                    Err(NotShared::InputKind)
-                );
+    fn coins_of_one_threshold_address_share() {
+        let inputs: Vec<_> = (0..5).map(|index| threshold_coin(0, index)).collect();
+        assert_eq!(shared_authorization(&inputs, nu9(), true), Ok(()));
+        // Coins of two addresses of the same policy carry different commitments.
+        let mut inputs = inputs;
+        inputs.push(threshold_coin(1, 5));
+        assert_eq!(
+            shared_authorization(&inputs, nu9(), true),
+            Err(NotShared::DifferentAddresses)
+        );
+        let mut repeated = vec![threshold_coin(0, 0), threshold_coin(0, 1)];
+        repeated.push(threshold_coin(0, 0));
+        assert_eq!(
+            shared_authorization(&repeated, nu9(), true),
+            Err(NotShared::RepeatedOutpoint)
+        );
+    }
+
+    #[test]
+    fn single_key_and_threshold_coins_are_signed_individually() {
+        for first in [true, false] {
+            let mut inputs = coins(2);
+            if first {
+                inputs.insert(0, threshold_coin(0, 0));
+            } else {
+                inputs.push(threshold_coin(0, 0));
             }
+            assert_eq!(
+                shared_authorization(&inputs, nu9(), true),
+                Err(NotShared::DifferentAddresses)
+            );
+        }
+    }
+
+    #[test]
+    fn ironwood_notes_are_signed_individually() {
+        // Alone, in a pair, and beside coins of one single key, first or last.
+        let mut beside = coins(2);
+        beside.push(ironwood_coin());
+        let mut first = vec![ironwood_coin()];
+        first.extend(coins(2));
+        for inputs in [vec![ironwood_coin(), ironwood_coin()], beside, first] {
+            assert_eq!(
+                shared_authorization(&inputs, nu9(), true),
+                Err(NotShared::InputKind)
+            );
         }
     }
 
