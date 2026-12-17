@@ -88,7 +88,7 @@ fn shared(
     net: &LocalNetwork,
     inputs: &[SelectedCoin],
     amount: PaymentAmount,
-    signer_supports_sharing: bool,
+    support: SharingSupport,
 ) -> Result<QuotedPayment, PaymentError> {
     propose_sharing_on_branch(
         net,
@@ -99,7 +99,7 @@ fn shared(
         amount,
         None,
         &FeeRule::standard(),
-        signer_supports_sharing,
+        support,
     )
 }
 
@@ -132,7 +132,13 @@ fn coins_of_one_key_share_and_pay_the_zip_317_fee_of_the_shared_form() {
     for count in [3, 10] {
         let inputs = coins(&key, count);
         // Sending everything pays one legacy output.
-        let quote = shared(&net, &inputs, PaymentAmount::Max, true).unwrap();
+        let quote = shared(
+            &net,
+            &inputs,
+            PaymentAmount::Max,
+            SharingSupport::SingleKeyAndThreshold,
+        )
+        .unwrap();
         assert_eq!(quote.authorization, PqAuthorization::Shared);
         assert!(quote.not_shared.is_none());
         assert_eq!(
@@ -161,7 +167,13 @@ fn coins_of_one_key_share_and_pay_the_zip_317_fee_of_the_shared_form() {
 
         // An exact amount pays change back to the spent key, a PQ output.
         let amount = Zatoshis::const_from_u64(100_000);
-        let quote = shared(&net, &inputs, PaymentAmount::Exact(amount), true).unwrap();
+        let quote = shared(
+            &net,
+            &inputs,
+            PaymentAmount::Exact(amount),
+            SharingSupport::SingleKeyAndThreshold,
+        )
+        .unwrap();
         assert_eq!(quote.authorization, PqAuthorization::Shared);
         let fee =
             zip317_shared_pq_inputs_fee(&rule, count, script_len(&key), [LEGACY_OUTPUT_BYTES], 1)
@@ -184,14 +196,20 @@ fn up_to_512_coins_share_within_the_relay_budget() {
         individual(&net, &coins(&key, 41), PaymentAmount::Max),
         Err(PaymentError::TooLarge)
     ));
-    let quote = shared(&net, &coins(&key, 41), PaymentAmount::Max, true).unwrap();
+    let quote = shared(
+        &net,
+        &coins(&key, 41),
+        PaymentAmount::Max,
+        SharingSupport::SingleKeyAndThreshold,
+    )
+    .unwrap();
     assert_eq!(quote.authorization, PqAuthorization::Shared);
 
     let quote = shared(
         &net,
         &coins(&key, MAX_SHARED_PQ_INPUTS),
         PaymentAmount::Max,
-        true,
+        SharingSupport::SingleKeyAndThreshold,
     )
     .unwrap();
     assert_eq!(quote.authorization, PqAuthorization::Shared);
@@ -212,7 +230,7 @@ fn up_to_512_coins_share_within_the_relay_budget() {
             &net,
             &coins(&key, MAX_SHARED_PQ_INPUTS + 1),
             PaymentAmount::Max,
-            true
+            SharingSupport::SingleKeyAndThreshold
         ),
         Err(PaymentError::TooLarge)
     ));
@@ -243,21 +261,36 @@ fn a_payment_that_cannot_share_is_quoted_individually_with_the_reason() {
         (
             nu9.clone(),
             coins(&first, 3),
-            false,
+            SharingSupport::None,
             NotShared::SignerUnsupported,
         ),
         (
             network(false),
             coins(&first, 3),
-            true,
+            SharingSupport::SingleKeyAndThreshold,
             NotShared::BranchRules,
         ),
-        (nu9.clone(), with_legacy, true, NotShared::InputKind),
-        (nu9.clone(), two_keys, true, NotShared::DifferentAddresses),
-        (nu9.clone(), coins(&first, 1), true, NotShared::InputCount),
+        (
+            nu9.clone(),
+            with_legacy,
+            SharingSupport::SingleKeyAndThreshold,
+            NotShared::InputKind,
+        ),
+        (
+            nu9.clone(),
+            two_keys,
+            SharingSupport::SingleKeyAndThreshold,
+            NotShared::DifferentAddresses,
+        ),
+        (
+            nu9.clone(),
+            coins(&first, 1),
+            SharingSupport::SingleKeyAndThreshold,
+            NotShared::InputCount,
+        ),
     ];
-    for (net, inputs, signer_supports_sharing, reason) in cases {
-        let quote = shared(&net, &inputs, PaymentAmount::Max, signer_supports_sharing).unwrap();
+    for (net, inputs, support, reason) in cases {
+        let quote = shared(&net, &inputs, PaymentAmount::Max, support).unwrap();
         assert_eq!(
             quote.authorization,
             PqAuthorization::Individual,
@@ -299,7 +332,13 @@ fn a_shared_payment_is_signed_once_and_extracts_as_a_shared_transaction() {
     let net = network(true);
     let key = key(2);
     let inputs = coins(&key, 3);
-    let quote = shared(&net, &inputs, PaymentAmount::Max, true).unwrap();
+    let quote = shared(
+        &net,
+        &inputs,
+        PaymentAmount::Max,
+        SharingSupport::SingleKeyAndThreshold,
+    )
+    .unwrap();
     let mut signed = Pczt::parse(&quote.pczt.serialize(), &net, TARGET.into()).unwrap();
     let mut asked = Vec::new();
     signed
@@ -362,7 +401,13 @@ fn stripped(pczt: &Pczt) -> Vec<u8> {
 fn a_reply_stripped_of_the_marker_does_not_combine_with_the_kept_quote() {
     let net = network(true);
     let key = key(2);
-    let quote = shared(&net, &coins(&key, 3), PaymentAmount::Max, true).unwrap();
+    let quote = shared(
+        &net,
+        &coins(&key, 3),
+        PaymentAmount::Max,
+        SharingSupport::SingleKeyAndThreshold,
+    )
+    .unwrap();
     let parse = |bytes: &[u8]| Pczt::parse(bytes, &net, TARGET.into()).unwrap();
     let reply = parse(&stripped(&quote.pczt));
     // The stripped copy is a valid individual payment with the same effects and the
@@ -429,7 +474,13 @@ fn coins_of_one_threshold_address_share() {
             address: address.clone(),
         })
         .collect();
-    let quote = shared(&net, &inputs, PaymentAmount::Max, true).unwrap();
+    let quote = shared(
+        &net,
+        &inputs,
+        PaymentAmount::Max,
+        SharingSupport::SingleKeyAndThreshold,
+    )
+    .unwrap();
     assert_eq!(quote.authorization, PqAuthorization::Shared);
     assert_eq!(
         quote.pczt.pq_sighash_variant().unwrap(),

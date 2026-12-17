@@ -23,11 +23,30 @@ pub enum PqAuthorization {
     Shared,
 }
 
+/// Which payments the caller's signers can authorize with one shared signature. Every
+/// signer of the payment must support the form: each cosigner of a threshold address, or
+/// the one signer of a single-key address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharingSupport {
+    /// The signers sign each input individually only.
+    None,
+    /// The signers share an authorization over coins of one single-key address, but not
+    /// over coins of a threshold address. The ZIP lets signers support single-key spends
+    /// first.
+    SingleKey,
+    /// The signers share an authorization over coins of one single-key or threshold
+    /// address.
+    SingleKeyAndThreshold,
+}
+
 /// Why a payment's inputs are signed individually rather than sharing one authorization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotShared {
-    /// The caller's signer cannot produce a shared signature.
+    /// The caller's signers cannot produce a shared signature ([`SharingSupport::None`]).
     SignerUnsupported,
+    /// The coins belong to a threshold address, and the caller's signers share an
+    /// authorization only over single-key coins ([`SharingSupport::SingleKey`]).
+    ThresholdUnsupported,
     /// The payment's branch follows rules from before NU9, which reject sharing.
     BranchRules,
     /// An input is not a PQ transparent coin of format 0 and Bonsai: a legacy coin or an
@@ -42,15 +61,15 @@ pub enum NotShared {
     RepeatedOutpoint,
 }
 
-/// Decides whether `inputs` can share one authorization on `branch`, given whether the
-/// caller's signer supports it. `Err` names the first reason they cannot; the payment is
-/// then quoted with [`PqAuthorization::Individual`].
+/// Decides whether `inputs` can share one authorization on `branch`, given what the
+/// caller's signers support. `Err` names the first reason they cannot; the payment is then
+/// quoted with [`PqAuthorization::Individual`].
 pub(crate) fn shared_authorization(
     inputs: &[SelectedCoin],
     branch: TransactionBranch,
-    signer_supports_sharing: bool,
+    support: SharingSupport,
 ) -> Result<(), NotShared> {
-    if !signer_supports_sharing {
+    if support == SharingSupport::None {
         return Err(NotShared::SignerUnsupported);
     }
     if !sharing_rules(branch.rules()) {
@@ -71,6 +90,13 @@ pub(crate) fn shared_authorization(
                 return Err(NotShared::DifferentAddresses);
             }
         }
+    }
+    if support == SharingSupport::SingleKey
+        && inputs
+            .iter()
+            .any(|input| matches!(input, SelectedCoin::PqThreshold { .. }))
+    {
+        return Err(NotShared::ThresholdUnsupported);
     }
     if !(2..=MAX_SHARED_PQ_INPUTS).contains(&inputs.len()) {
         return Err(NotShared::InputCount);
@@ -142,11 +168,14 @@ mod tests {
     #[test]
     fn coins_of_one_key_share_from_two_to_five_hundred_twelve() {
         for count in [2, MAX_SHARED_PQ_INPUTS] {
-            assert_eq!(shared_authorization(&coins(count), nu9(), true), Ok(()));
+            assert_eq!(
+                shared_authorization(&coins(count), nu9(), SharingSupport::SingleKeyAndThreshold),
+                Ok(())
+            );
         }
         for count in [0, 1, MAX_SHARED_PQ_INPUTS + 1] {
             assert_eq!(
-                shared_authorization(&coins(count), nu9(), true),
+                shared_authorization(&coins(count), nu9(), SharingSupport::SingleKeyAndThreshold),
                 Err(NotShared::InputCount)
             );
         }
@@ -155,17 +184,21 @@ mod tests {
     #[test]
     fn sharing_needs_signer_support_and_nu9_rules() {
         assert_eq!(
-            shared_authorization(&coins(2), nu9(), false),
+            shared_authorization(&coins(2), nu9(), SharingSupport::None),
             Err(NotShared::SignerUnsupported)
         );
         assert_eq!(
-            shared_authorization(&coins(2), BranchId::Nu8.into(), true),
+            shared_authorization(
+                &coins(2),
+                BranchId::Nu8.into(),
+                SharingSupport::SingleKeyAndThreshold
+            ),
             Err(NotShared::BranchRules)
         );
         // An unfamiliar branch ID is signed with NU8 rules, which do not include sharing.
         let unfamiliar = TransactionBranch::compatible_nu8(0x0102_0304).unwrap();
         assert_eq!(
-            shared_authorization(&coins(2), unfamiliar, true),
+            shared_authorization(&coins(2), unfamiliar, SharingSupport::SingleKeyAndThreshold),
             Err(NotShared::BranchRules)
         );
     }
@@ -175,7 +208,7 @@ mod tests {
         let mut inputs = coins(3);
         inputs.push(pq_coin(8, 9));
         assert_eq!(
-            shared_authorization(&inputs, nu9(), true),
+            shared_authorization(&inputs, nu9(), SharingSupport::SingleKeyAndThreshold),
             Err(NotShared::DifferentAddresses)
         );
     }
@@ -195,7 +228,7 @@ mod tests {
             public_key: secp256k1::PublicKey::from_secret_key(&key),
         });
         assert_eq!(
-            shared_authorization(&inputs, nu9(), true),
+            shared_authorization(&inputs, nu9(), SharingSupport::SingleKeyAndThreshold),
             Err(NotShared::InputKind)
         );
     }
@@ -270,19 +303,35 @@ mod tests {
     #[test]
     fn coins_of_one_threshold_address_share() {
         let inputs: Vec<_> = (0..5).map(|index| threshold_coin(0, index)).collect();
-        assert_eq!(shared_authorization(&inputs, nu9(), true), Ok(()));
+        assert_eq!(
+            shared_authorization(&inputs, nu9(), SharingSupport::SingleKeyAndThreshold),
+            Ok(())
+        );
         // Coins of two addresses of the same policy carry different commitments.
         let mut inputs = inputs;
         inputs.push(threshold_coin(1, 5));
         assert_eq!(
-            shared_authorization(&inputs, nu9(), true),
+            shared_authorization(&inputs, nu9(), SharingSupport::SingleKeyAndThreshold),
             Err(NotShared::DifferentAddresses)
         );
         let mut repeated = vec![threshold_coin(0, 0), threshold_coin(0, 1)];
         repeated.push(threshold_coin(0, 0));
         assert_eq!(
-            shared_authorization(&repeated, nu9(), true),
+            shared_authorization(&repeated, nu9(), SharingSupport::SingleKeyAndThreshold),
             Err(NotShared::RepeatedOutpoint)
+        );
+    }
+
+    #[test]
+    fn a_signer_of_single_key_spends_only_signs_threshold_coins_individually() {
+        let threshold: Vec<_> = (0..3).map(|index| threshold_coin(0, index)).collect();
+        assert_eq!(
+            shared_authorization(&threshold, nu9(), SharingSupport::SingleKey),
+            Err(NotShared::ThresholdUnsupported)
+        );
+        assert_eq!(
+            shared_authorization(&coins(3), nu9(), SharingSupport::SingleKey),
+            Ok(())
         );
     }
 
@@ -296,7 +345,7 @@ mod tests {
                 inputs.push(threshold_coin(0, 0));
             }
             assert_eq!(
-                shared_authorization(&inputs, nu9(), true),
+                shared_authorization(&inputs, nu9(), SharingSupport::SingleKeyAndThreshold),
                 Err(NotShared::DifferentAddresses)
             );
         }
@@ -311,7 +360,7 @@ mod tests {
         first.extend(coins(2));
         for inputs in [vec![ironwood_coin(), ironwood_coin()], beside, first] {
             assert_eq!(
-                shared_authorization(&inputs, nu9(), true),
+                shared_authorization(&inputs, nu9(), SharingSupport::SingleKeyAndThreshold),
                 Err(NotShared::InputKind)
             );
         }
@@ -322,7 +371,7 @@ mod tests {
         let mut inputs = coins(3);
         inputs.push(pq_coin(7, 1));
         assert_eq!(
-            shared_authorization(&inputs, nu9(), true),
+            shared_authorization(&inputs, nu9(), SharingSupport::SingleKeyAndThreshold),
             Err(NotShared::RepeatedOutpoint)
         );
     }
