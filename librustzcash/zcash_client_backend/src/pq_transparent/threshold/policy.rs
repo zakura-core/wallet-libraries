@@ -1,7 +1,7 @@
 //! Check the cosigner's contribution and every newly defined address together.
 
 use super::{PqKeyIndex, PqThresholdPolicy, PqThresholdSigner, ThresholdAddress, ThresholdError};
-use zakura_pq_keys::{PqKeyBatch, PqThresholdError};
+use zakura_pq_keys::{PqKeyBatch, PqThresholdError, PqThresholdKeys};
 
 /// A failed batch check, signer operation or address derivation.
 #[derive(Debug)]
@@ -10,6 +10,8 @@ pub enum AcceptanceError<E> {
     Keys(PqThresholdError<E>),
     /// A threshold address could not be derived.
     Address(ThresholdError),
+    /// The local policy differs from the independently supplied hash.
+    PolicyHashMismatch,
 }
 
 impl<E: core::fmt::Display> core::fmt::Display for AcceptanceError<E> {
@@ -17,6 +19,7 @@ impl<E: core::fmt::Display> core::fmt::Display for AcceptanceError<E> {
         match self {
             Self::Keys(e) => e.fmt(f),
             Self::Address(e) => e.fmt(f),
+            Self::PolicyHashMismatch => f.write_str("ZIP 48 policy hash mismatch"),
         }
     }
 }
@@ -34,6 +37,39 @@ pub struct ValidatedThresholdPolicy {
 }
 
 impl ValidatedThresholdPolicy {
+    /// Check an initial or restored public policy with the local signer.
+    /// Verify the agreed threshold, ordered participants and their contributions
+    /// independently before calling. Supply the full hash when comparing policies.
+    /// Use [`Self::updated_keys`] if a policy is already held.
+    pub fn accept_keys<S: PqThresholdSigner>(
+        keys: PqThresholdKeys,
+        own: usize,
+        signer: &mut S,
+        expected_hash: Option<&[u8; 32]>,
+    ) -> Result<Self, AcceptanceError<S::Error>> {
+        Self::accept(keys.threshold(), keys.into_batches(), own, signer)?.check_hash(expected_hash)
+    }
+
+    /// Check a complete Z48P replacement or the result of
+    /// [`PqThresholdKeys::updated_with_batches`] against this policy.
+    /// On any failure, including a hash mismatch, keep the previous policy.
+    pub fn updated_keys<S: PqThresholdSigner>(
+        &self,
+        keys: PqThresholdKeys,
+        signer: &mut S,
+        expected_hash: Option<&[u8; 32]>,
+    ) -> Result<Self, AcceptanceError<S::Error>> {
+        self.updated(keys.threshold(), keys.into_batches(), signer)?
+            .check_hash(expected_hash)
+    }
+
+    fn check_hash<E>(self, expected: Option<&[u8; 32]>) -> Result<Self, AcceptanceError<E>> {
+        if expected.is_some_and(|hash| *hash != self.policy.keys().policy_hash()) {
+            return Err(AcceptanceError::PolicyHashMismatch);
+        }
+        Ok(self)
+    }
+
     /// Check an initial or restored policy with the local signer.
     pub fn accept<S: PqThresholdSigner>(
         threshold: u8,

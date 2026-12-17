@@ -35,3 +35,89 @@ fn policy_updates_check_pending_keys_and_publish_complete_commitments() {
     assert_eq!(pending.policy().batches()[0].count(), 2);
     assert_eq!(pending.policy().batches()[1].count(), 1);
 }
+
+#[test]
+fn authenticated_hash_covers_future_keys_and_cosigner_order() {
+    let alice = seed(1);
+    let bob = seed(2);
+    let mut signer = SeedPqSigner::new(&alice, &NETWORK, target()).unwrap();
+    let network = NetworkType::Test;
+    let initial = PqThresholdKeys::new(
+        network,
+        2,
+        vec![
+            export_batch(&alice, PqProfile::Regular, 1),
+            export_batch(&bob, PqProfile::Regular, 1),
+        ],
+    )
+    .unwrap();
+    let decode = |keys: &PqThresholdKeys| PqThresholdKeys::decode(network, &keys.encode()).unwrap();
+    let hash = initial.policy_hash();
+    let mut incorrect = hash;
+    incorrect[31] ^= 1;
+    assert!(matches!(
+        ValidatedThresholdPolicy::accept_keys(decode(&initial), 0, &mut signer, Some(&incorrect)),
+        Err(AcceptanceError::PolicyHashMismatch)
+    ));
+    assert!(matches!(
+        ValidatedThresholdPolicy::accept_keys(decode(&initial), 1, &mut signer, Some(&hash)),
+        Err(AcceptanceError::Keys(_))
+    ));
+    let held = ValidatedThresholdPolicy::accept_keys(decode(&initial), 0, &mut signer, Some(&hash))
+        .unwrap();
+
+    let mut reversed = initial.batches().to_vec();
+    reversed.reverse();
+    let reordered = PqThresholdKeys::new(network, 2, reversed).unwrap();
+    assert_ne!(reordered.policy_hash(), hash);
+    let same_address = ThresholdAddress::derive(network, &reordered, PqKeyIndex::ZERO).unwrap();
+    assert_eq!(held.commitments(), &[same_address.commitment()]);
+    assert!(matches!(
+        held.updated_keys(
+            decode(&reordered),
+            &mut signer,
+            Some(&reordered.policy_hash())
+        ),
+        Err(AcceptanceError::Keys(_))
+    ));
+
+    let proposal = initial.updated_with_batches(&[batch(&alice)]).unwrap();
+    let next_hash = proposal.policy_hash();
+    assert_ne!(next_hash, hash);
+    assert!(matches!(
+        held.updated_keys(decode(&proposal), &mut signer, Some(&hash)),
+        Err(AcceptanceError::PolicyHashMismatch)
+    ));
+    // A coordinator can compute a matching hash even for a substituted future key.
+    let mut altered = proposal.encode();
+    let first_batch_len = proposal.batches()[0].encode().len() - 8;
+    altered[10 + first_batch_len - 1] ^= 1;
+    let forged = PqThresholdKeys::decode(network, &altered).unwrap();
+    let forged_hash = forged.policy_hash();
+    assert!(matches!(
+        held.updated_keys(forged, &mut signer, Some(&forged_hash)),
+        Err(AcceptanceError::Keys(_))
+    ));
+    assert_eq!(held.policy().keys(), &initial);
+    let extended = held
+        .updated_keys(proposal, &mut signer, Some(&next_hash))
+        .unwrap();
+    assert_eq!(held.commitments(), extended.commitments());
+    assert_eq!(extended.policy().keys().policy_hash(), next_hash);
+}
+
+#[test]
+fn pczt_v3_inputs_carry_the_same_origin_bytes_as_zip48_batches() {
+    let policy = two_of_three();
+    let address =
+        ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
+    let wire = spend(&address).quote.pczt.serialize();
+    for batch in policy.keys.batches() {
+        let encoded = batch.encode();
+        // Skip Z48B, version, network and format. These short batches have
+        // a one-byte count followed by fixed-width keys.
+        let end = encoded.len() - 1 - batch.count() * zakura_pq_keys::PQ_PUBLIC_KEY_BYTES;
+        let origin = &encoded[10..end];
+        assert!(wire.windows(origin.len()).any(|window| window == origin));
+    }
+}

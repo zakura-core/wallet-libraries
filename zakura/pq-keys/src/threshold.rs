@@ -475,6 +475,11 @@ impl PqThresholdKeys {
         &self.batches
     }
 
+    /// Take the complete key lists in policy order, without copying their keys.
+    pub fn into_batches(self) -> Vec<PqKeyBatch> {
+        self.batches
+    }
+
     /// The indices the policy defines: those every batch covers. Since every batch starts at
     /// 0, this is 0 up to the shortest batch's count.
     pub fn defined_indices(&self) -> Range<u32> {
