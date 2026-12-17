@@ -14,7 +14,7 @@
 //!
 //! A spend takes four steps:
 //!
-//! 1. Anyone who holds the batches derives the address ([`ThresholdAddress::derive`]) and,
+//! 1. Anyone who holds complete authenticated batches derives the address ([`ThresholdAddress::derive`]) and,
 //!    to spend its coins, builds the PCZT with [`propose`](super::payment::propose) and
 //!    [`SelectedCoin::PqThreshold`](super::payment::SelectedCoin::PqThreshold). Every input
 //!    carries the key origin of each cosigner's key, and change goes back to the spent
@@ -48,7 +48,7 @@ use transparent::pq::{
 };
 use zakura_pq_keys::{
     PqKeyIndex, PqPublicKey, PqSignerError, PqThresholdKeyOrigin, PqThresholdKeys,
-    PqThresholdPolicy, PqThresholdSignRequest, PqThresholdSigner, SeedPqSigner,
+    PqThresholdPolicy, PqThresholdSignRequest, PqThresholdSigner, PqViewingPolicy, SeedPqSigner,
 };
 use zcash_address::unified::PqScheme;
 use zcash_primitives::transaction::{
@@ -99,13 +99,142 @@ impl core::fmt::Display for ThresholdError {
 
 impl std::error::Error for ThresholdError {}
 
+/// A receiver for monitoring only. Its presence does not prove that the
+/// cosigners approved issuance or backed up the corresponding keys.
+///
+/// ```compile_fail,E0308
+/// use zcash_client_backend::pq_transparent::{payment::SelectedCoin, threshold::ThresholdViewingAddress};
+/// fn propose_coin(address: ThresholdViewingAddress, input: SelectedCoin) {
+///     if let SelectedCoin::PqThreshold { outpoint, value, .. } = input {
+///         let _ = SelectedCoin::PqThreshold { outpoint, value, address };
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use zcash_client_backend::pq_transparent::threshold::sign_threshold_inputs;
+/// use zakura_pq_keys::PqViewingPolicy;
+/// use zcash_protocol::consensus::{Network, BlockHeight};
+/// use zcash_primitives::transaction::Transaction;
+/// use pczt::v3::Pczt;
+/// use secrecy::SecretVec;
+/// fn sign(view: &PqViewingPolicy, seed: &SecretVec<u8>, pczt: &mut Pczt, funding: &[Transaction]) {
+///     let _ = sign_threshold_inputs(&Network::TestNetwork, BlockHeight::from_u32(1),
+///         seed, view, pczt, funding, |_| true, |_| true);
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThresholdViewingAddress {
+    network: NetworkType,
+    index: PqKeyIndex,
+    threshold: Threshold,
+}
+
+impl ThresholdViewingAddress {
+    fn from_keys(
+        network: NetworkType,
+        index: PqKeyIndex,
+        required: u8,
+        public_keys: &[PqPublicKey],
+    ) -> Result<Self, ThresholdError> {
+        let threshold = Threshold::sorted(
+            ParameterSet::Bonsai,
+            usize::from(required),
+            public_keys.iter().map(|key| &key[..]),
+        )
+        .map_err(ThresholdError::Body)?;
+        Ok(Self {
+            network,
+            index,
+            threshold,
+        })
+    }
+
+    /// Reconstruct one receiver without any signing origins.
+    pub fn derive(
+        network: NetworkType,
+        policy: &PqViewingPolicy,
+        index: PqKeyIndex,
+    ) -> Result<Self, ThresholdError> {
+        if policy.parameters().network() != network {
+            return Err(ThresholdError::WrongNetwork);
+        }
+        let keys = policy
+            .keys_at(index)
+            .ok_or(ThresholdError::UndefinedIndex(index.index()))?;
+        Self::from_keys(network, index, policy.threshold(), &keys)
+    }
+
+    /// Derive a fully covered range for monitoring, or fail the entire request.
+    pub fn derive_range(
+        network: NetworkType,
+        policy: &PqViewingPolicy,
+        indices: core::ops::Range<u32>,
+    ) -> Result<Vec<Self>, ThresholdError> {
+        derive_range(
+            network,
+            policy.parameters().network(),
+            policy.defined_indices(),
+            indices,
+            |index| Self::derive(network, policy, index),
+        )
+    }
+
+    /// The operational network selected by the caller.
+    pub fn network(&self) -> NetworkType {
+        self.network
+    }
+
+    /// The external index covered by these keys.
+    pub fn index(&self) -> PqKeyIndex {
+        self.index
+    }
+
+    /// The sorted threshold script body.
+    pub fn body(&self) -> Vec<u8> {
+        self.threshold.body().0
+    }
+
+    /// The commitment carried by a matching coin.
+    pub fn commitment(&self) -> [u8; 32] {
+        self.threshold.commitment()
+    }
+
+    /// The receiver to monitor.
+    pub fn receiver(&self) -> PqTransparentReceiver {
+        PqTransparentReceiver::from_commitment(self.network, PqScheme::Bonsai, self.commitment())
+    }
+
+    /// Compare both the signature scheme and commitment.
+    pub fn matches_output(&self, coin: &PqTxOut) -> bool {
+        PqTxOut::new(coin.value(), ParameterSet::Bonsai, self.commitment()) == *coin
+    }
+}
+
+fn derive_range<T>(
+    network: NetworkType,
+    policy_network: NetworkType,
+    defined: core::ops::Range<u32>,
+    indices: core::ops::Range<u32>,
+    derive: impl Fn(PqKeyIndex) -> Result<T, ThresholdError>,
+) -> Result<Vec<T>, ThresholdError> {
+    if network != policy_network {
+        return Err(ThresholdError::WrongNetwork);
+    }
+    if indices.start > indices.end || indices.end > defined.end {
+        return Err(ThresholdError::UndefinedIndex(indices.end.min(defined.end)));
+    }
+    indices
+        .map(|i| derive(PqKeyIndex::new(i).ok_or(ThresholdError::UndefinedIndex(i))?))
+        .collect()
+}
+
 /// The address of a threshold policy at one index: the threshold body over every
 /// cosigner's key at that index, and where each key comes from.
 #[derive(Clone)]
 pub struct ThresholdAddress {
     policy: PqThresholdKeys,
-    index: PqKeyIndex,
-    threshold: Threshold,
+    monitor: ThresholdViewingAddress,
     /// Each cosigner's key and its ZIP 48 origin, in cosigner order.
     key_origins: Vec<(PqPublicKey, KeyOrigin)>,
 }
@@ -114,10 +243,7 @@ pub struct ThresholdAddress {
 // cosigners' future keys part of an address's debug output.
 impl PartialEq for ThresholdAddress {
     fn eq(&self, other: &Self) -> bool {
-        self.network() == other.network()
-            && self.index == other.index
-            && self.threshold == other.threshold
-            && self.key_origins == other.key_origins
+        self.monitor == other.monitor && self.key_origins == other.key_origins
     }
 }
 
@@ -127,8 +253,8 @@ impl core::fmt::Debug for ThresholdAddress {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ThresholdAddress")
             .field("network", &self.network())
-            .field("index", &self.index)
-            .field("threshold", &self.threshold)
+            .field("index", &self.index())
+            .field("threshold", self.threshold())
             .field("key_origins", &self.key_origins)
             .finish()
     }
@@ -150,12 +276,8 @@ impl ThresholdAddress {
         let public_keys = keys
             .keys_at(index)
             .ok_or(ThresholdError::UndefinedIndex(index.index()))?;
-        let threshold = Threshold::sorted(
-            ParameterSet::Bonsai,
-            usize::from(keys.threshold()),
-            public_keys.iter().map(|key| &key[..]),
-        )
-        .map_err(ThresholdError::Body)?;
+        let monitor =
+            ThresholdViewingAddress::from_keys(network, index, keys.threshold(), &public_keys)?;
         let key_origins = keys
             .batches()
             .iter()
@@ -179,8 +301,7 @@ impl ThresholdAddress {
             .collect();
         Ok(Self {
             policy: keys.clone(),
-            index,
-            threshold,
+            monitor,
             key_origins,
         })
     }
@@ -193,59 +314,49 @@ impl ThresholdAddress {
         keys: &PqThresholdKeys,
         indices: core::ops::Range<u32>,
     ) -> Result<Vec<Self>, ThresholdError> {
-        if keys.parameters().network() != network {
-            return Err(ThresholdError::WrongNetwork);
-        }
-        if indices.start > indices.end || indices.end > keys.defined_indices().end {
-            return Err(ThresholdError::UndefinedIndex(
-                indices.end.min(keys.defined_indices().end),
-            ));
-        }
-        indices
-            .map(|i| {
-                Self::derive(
-                    network,
-                    keys,
-                    PqKeyIndex::new(i).ok_or(ThresholdError::UndefinedIndex(i))?,
-                )
-            })
-            .collect()
+        derive_range(
+            network,
+            keys.parameters().network(),
+            keys.defined_indices(),
+            indices,
+            |index| Self::derive(network, keys, index),
+        )
     }
 
     /// Does this output pay the same scheme and commitment?
     pub fn matches_output(&self, coin: &PqTxOut) -> bool {
-        self.coin(coin.value()) == *coin
+        self.monitor.matches_output(coin)
     }
 
     /// The network the address is for.
     pub fn network(&self) -> NetworkType {
-        self.policy.parameters().network()
+        self.monitor.network()
     }
 
     /// The address index.
     pub fn index(&self) -> PqKeyIndex {
-        self.index
+        self.monitor.index()
     }
 
     /// The threshold body: `k` of the `n` keys must sign.
     pub fn threshold(&self) -> &Threshold {
-        &self.threshold
+        &self.monitor.threshold
     }
 
     /// The script a spend reveals.
     pub fn body(&self) -> Vec<u8> {
-        self.threshold.body().0
+        self.monitor.body()
     }
 
     /// The commitment a coin of this address carries.
     pub fn commitment(&self) -> [u8; 32] {
-        self.threshold.commitment()
+        self.monitor.commitment()
     }
 
     /// The receiver to pay. It is encoded like a single-key receiver: a payer cannot tell
     /// the two apart.
     pub fn receiver(&self) -> PqTransparentReceiver {
-        PqTransparentReceiver::from_commitment(self.network(), PqScheme::Bonsai, self.commitment())
+        self.monitor.receiver()
     }
 
     /// The single-receiver Revision 2 payment address.

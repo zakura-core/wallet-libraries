@@ -117,6 +117,20 @@ regular keys under ZIP 333. Each receiver must equal
 `transparent::pq::single_key::commitment(ParameterSet::Bonsai, &public_key)` from Common,
 and the export's tests check exactly that for both profiles.
 
+### Monitor multisig deposits
+
+Give a deposit service a [watch-only export](pq-transparent-multisig.md#watch-only-monitoring)
+with origins removed by default. Authenticate the source and each continuation's
+cosigner slot. Save the merged export securely alongside its chain and scan
+progress. Restore by decoding on that chain and rebuilding the monitored
+commitments. Testnet and Regtest share an exchange identifier.
+
+Match mined outputs by scheme and commitment. Reconcile matches with the
+exchange's issuance ledger before crediting deposits. Combining exports can
+reveal unissued indices and identifying metadata. Keep address allocation,
+change selection, backup confirmation and authorization with the independently
+verified signing wallet.
+
 ## Signing withdrawals and sweeps
 
 For multisig, follow the [cosigner review and signing flow](pq-transparent-multisig.md#3-review-the-payment-independently).

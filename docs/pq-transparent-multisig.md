@@ -104,10 +104,16 @@ A batch contains one public key per index. There is no extended public key
 from which the coordinator can derive more. Authenticate the batches before
 importing them, including retries. Agree on the exact network, threshold,
 cosigner count and ordered list of batches over a separate trusted channel.
-Testnet and Regtest share coin type 1, so retain the network in the backup.
-Use `Z48B` for one cosigner's batch and `Z48P` for a complete public policy.
-Both use the external ZIP 48 origin from PCZT v3. The decoder checks the exact
-network, format 0 and scheme 1 (Bonsai). Each cosigner can choose a different
+Mainnet uses ZIP 48 identifier 0 and coin type 133. Testnet and Regtest
+share identifier 1 and coin type 1. Record the actual chain separately for
+address formatting, activation checks, transaction construction and signing.
+Neither the bytes nor the hash distinguishes the two test networks.
+
+Use `Z48B` for a standalone batch and `Z48P` for ordered lists. The revised
+version 1 replaces the unpublished draft. Re-export old draft data and
+compare fresh hashes. Signing decoders require every external PCZT v3 origin
+and check the network identifier, format 0 and scheme 1 (Bonsai).
+Each cosigner can choose a different
 mode. Authenticate each contribution directly with its cosigner even if the
 coordinator relays a complete policy. Decoding checks the public structure
 only. Reject any discrepancy with the agreed participants or threshold.
@@ -209,6 +215,47 @@ fresh initial policy. Preserve every key, even beyond the shortest list.
 Adopt the candidate only after every check succeeds. Keep the previous
 policy on failure. Scan the newly defined commitments for earlier receipts
 and confirm the extended backup before issuing those indices.
+
+### Watch-only monitoring
+
+Export only the metadata a monitor needs. Even with no origins, public keys
+link the covered addresses. Protect both the export and its backups.
+
+```rust
+// Signing wallet
+let monitor_bytes = keys.redacted().encode();
+let selective_bytes = keys.for_viewing(&[0])?.encode(); // disclose only Alice
+
+// Monitor, after authenticating the source, policy and slot order
+use zakura_pq_keys::{PqViewingKeyBatch, PqViewingPolicy};
+use zcash_client_backend::pq_transparent::threshold::ThresholdViewingAddress;
+let view = PqViewingPolicy::decode(network, &monitor_bytes)?;
+let incoming = PqViewingPolicy::decode(network, &selective_bytes)?;
+let merged = view.merged(&incoming)?;
+let batch = PqViewingKeyBatch::decode(network, &authenticated_batch)?;
+let candidate = merged.updated_with_batches(&[(authenticated_slot, batch)])?;
+let receivers = ThresholdViewingAddress::derive_range(
+    network, &candidate, candidate.defined_indices(),
+)?;
+```
+
+For a continuation, the exporter can send `batch.for_viewing(false).encode()`.
+Authenticate each batch's policy and cosigner position independently of
+its start index. Reject a failed group as a whole. Check payments with
+`matches_output`. Save the resulting monitoring policy and the chain,
+authenticated slot mapping and scan progress together. On restore, verify
+that backup, decode it on the saved chain and derive the receivers again.
+Rescan relevant history for newly covered indices.
+
+Merging keeps the longest matching list per slot and every known origin.
+Re-encoding can disclose more than either source. A merge can also reveal
+receivers that neither source could monitor alone. Never infer issuance,
+change eligibility or backup confirmation from that coverage. Even with
+all origins, a viewing policy has no signing hash or signing authority.
+For signing, obtain the complete policy, authenticate each contribution,
+derive the local signer's keys (a fingerprint alone cannot identify a
+device), and verify commitments and the agreed hash as above. Preserve
+issuance records and signing budgets separately.
 
 ## 2. Select coins and propose a payment
 
