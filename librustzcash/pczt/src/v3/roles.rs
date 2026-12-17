@@ -1106,6 +1106,7 @@ impl Pczt {
             | section::SpendFinalizerError::MissingSignature(_)
             | section::SpendFinalizerError::UnsupportedBody(_)
             | section::SpendFinalizerError::StandardBody(_) => Error::Unfinalized,
+            section::SpendFinalizerError::SharedSection(err) => Error::InvalidPq(err),
         })?;
         Ok(self)
     }
@@ -1132,6 +1133,7 @@ impl Pczt {
                 | section::SpendFinalizerError::MissingBody(_)
                 | section::SpendFinalizerError::MissingSignature(_)
                 | section::SpendFinalizerError::UnsupportedBody(_) => Error::Unfinalized,
+                section::SpendFinalizerError::SharedSection(err) => Error::InvalidPq(err),
             })
     }
 
