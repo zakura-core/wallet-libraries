@@ -2,9 +2,9 @@
 use super::sighash;
 use crate::{
     ACTION_PROOF_BASE_SIZE, ACTION_PROOF_PER_ACTION_SIZE, ACTION_SIZE, Action, ActionBundle,
-    ActionPool, DecodeError, FLAG_CROSS_ADDRESS_ENABLED, FLAGS_ALWAYS_UNSET, Reader,
-    SAPLING_OUTPUT_V5_SIZE, SAPLING_SPEND_V5_SIZE, SaplingBundle, SaplingSpend, ZERO_32, ZERO_64,
-    ZERO_PROOF, read_output,
+    ActionPool, DecodeError, FLAG_CROSS_ADDRESS_ENABLED, FLAGS_ALWAYS_UNSET, MAX_DELIVERY_LEN,
+    MIN_DELIVERY_LEN, Reader, SAPLING_OUTPUT_V5_SIZE, SAPLING_SPEND_V5_SIZE, SaplingBundle,
+    SaplingSpend, ZERO_32, ZERO_64, ZERO_PROOF, read_output,
 };
 use zcash_protocol::value::ZatBalance;
 fn signature<'a>(r: &mut Reader<'a>) -> Result<&'a [u8; 64], DecodeError> {
@@ -58,6 +58,7 @@ pub(super) fn actions<'a>(
     a: &mut Reader<'a>,
     value_balance: ZatBalance,
     pool: ActionPool,
+    delivery: bool,
 ) -> Result<ActionBundle<'a>, DecodeError> {
     let n = e.count("actions", ACTION_SIZE)?;
     if n == 0 {
@@ -73,6 +74,7 @@ pub(super) fn actions<'a>(
             enc_ciphertext: r.array("note ciphertext")?,
             out_ciphertext: r.array("outgoing ciphertext")?,
             spend_auth_sig: &ZERO_64,
+            delivery: None,
         })
     })?;
     let flags = e.u8("flags")?;
@@ -84,6 +86,22 @@ pub(super) fn actions<'a>(
             flags,
         });
     }
+    let delivery_len = if delivery {
+        // The delivery variant appends one CompactSize `deliveryLen` for the whole
+        // bundle, then exactly one entry of that many bytes per action, with no
+        // prefix of its own. The length is checked before any entry is taken, and the
+        // entries are borrowed, never copied.
+        let len = e.compact_size("delivery length")?;
+        if !(MIN_DELIVERY_LEN..=MAX_DELIVERY_LEN).contains(&len) {
+            return Err(DecodeError::DeliveryLenOutOfRange { len });
+        }
+        for action in &mut actions {
+            action.delivery = Some(e.take(len, "delivery entry")?);
+        }
+        Some(len)
+    } else {
+        None
+    };
     let anchor = a.array("anchor")?;
     let proof = a.var_bytes("proof")?;
     let expected = n
@@ -107,5 +125,6 @@ pub(super) fn actions<'a>(
         anchor,
         proof,
         binding_sig: signature(a)?,
+        delivery_len,
     })
 }

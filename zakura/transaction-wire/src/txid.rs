@@ -28,6 +28,8 @@ const SAPLING_OUTPUTS: &[u8; 16] = b"ZTxIdSOutputHash";
 const SAPLING_OUTPUTS_COMPACT: &[u8; 16] = b"ZTxIdSOutC__Hash";
 const SAPLING_OUTPUTS_MEMOS: &[u8; 16] = b"ZTxIdSOutM__Hash";
 const SAPLING_OUTPUTS_NONCOMPACT: &[u8; 16] = b"ZTxIdSOutN__Hash";
+const IRONWOOD_DELIVERY: &[u8; 16] = b"ZTxIdIrnDlvrHash";
+const IRONWOOD_DELIVERY_ENTRY: &[u8; 16] = b"ZTxIdIrnDlvEHash";
 
 /// Personalizations of one Orchard-protocol bundle digest format.
 struct ActionDomain {
@@ -262,6 +264,15 @@ fn action_digest(bundle: Option<&ActionBundle<'_>>, domain: &ActionDomain, v7: b
     h.update(memos.finalize().as_bytes());
     h.update(noncompact.finalize().as_bytes());
     h.update(&[bundle.flags]);
+    if let Some(len) = bundle.delivery_len {
+        h.update(&ironwood_delivery_digest(
+            len,
+            bundle.actions.iter().map(|a| {
+                a.delivery
+                    .expect("every action of the variant has an entry")
+            }),
+        ));
+    }
     if !v7 {
         h.update(&i64::from(bundle.value_balance).to_le_bytes());
     }
@@ -269,6 +280,43 @@ fn action_digest(bundle: Option<&ActionBundle<'_>>, domain: &ActionDomain, v7: b
         h.update(bundle.anchor);
     }
     h.finalize()
+}
+
+/// `entry_hash`: BLAKE2b-256 personalized with `ZTxIdIrnDlvEHash` over one delivery
+/// entry's bytes.
+pub fn ironwood_delivery_entry_hash(entry: &[u8]) -> [u8; 32] {
+    hasher(IRONWOOD_DELIVERY_ENTRY)
+        .update(entry)
+        .finalize()
+        .as_bytes()
+        .try_into()
+        .expect("32-byte hash")
+}
+
+/// `ironwood_delivery_digest`: BLAKE2b-256 personalized with `ZTxIdIrnDlvrHash` over
+/// the CompactSize encoding of `deliveryLen` (`entry_len`), then the
+/// [`ironwood_delivery_entry_hash`] of each entry, in action order. The `(4, 2)`
+/// Ironwood effects digest appends it after the flags byte.
+///
+/// # Panics
+///
+/// If `entry_len` is outside [`crate::MIN_DELIVERY_LEN`]`..=`[`crate::MAX_DELIVERY_LEN`]
+/// or an entry is not `entry_len` bytes long, which no parsed transaction allows.
+pub fn ironwood_delivery_digest<'d>(
+    entry_len: usize,
+    entries: impl IntoIterator<Item = &'d [u8]>,
+) -> [u8; 32] {
+    assert!(
+        (crate::MIN_DELIVERY_LEN..=crate::MAX_DELIVERY_LEN).contains(&entry_len),
+        "delivery entry length out of range"
+    );
+    let mut h = hasher(IRONWOOD_DELIVERY);
+    write_compact_size(&mut h, entry_len);
+    for entry in entries {
+        assert_eq!(entry.len(), entry_len, "delivery entries differ in length");
+        h.update(&ironwood_delivery_entry_hash(entry));
+    }
+    h.finalize().as_bytes().try_into().expect("32-byte hash")
 }
 
 /// ZIP 248 commits to the map entries in wire order, excluding the map counts.
@@ -303,7 +351,15 @@ fn v7(tx: &TransactionView<'_>, fields: &crate::V7Fields<'_>) -> [u8; 32] {
             ),
             _ => unreachable!("registered effecting bundle"),
         };
-        effects.update(&[ty as u8, 0]).update(hash.as_bytes());
+        // Bundle types and the variants read here are below 253, so each CompactSize of
+        // the bundle identifier is a single byte.
+        let variant = match tx.ironwood() {
+            Some(bundle) if ty == 4 && bundle.has_delivery() => crate::v7::DELIVERY_VARIANT,
+            _ => 0,
+        };
+        effects
+            .update(&[ty as u8, variant as u8])
+            .update(hash.as_bytes());
     }
     let mut personal = *b"ZcashTxHash_0000";
     personal[12..].copy_from_slice(&tx.raw[8..12]);

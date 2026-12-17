@@ -19,7 +19,10 @@
 //! - proofs or signatures;
 //! - contextual consensus rules: whether the branch ID matches the block height,
 //!   whether value balances sum to a non-negative fee, coinbase rules, script
-//!   validity, expiry, or whether inputs exist.
+//!   validity, expiry, or whether inputs exist. Two exceptions concern the
+//!   prototype Ironwood delivery variant `(4, 2)`: it is rejected in a coinbase
+//!   transaction, and under a known consensus branch that predates NU9. Under an
+//!   unknown branch ID it is accepted.
 //!
 //! Callers must not treat a parsed transaction as a valid one. A transaction
 //! that reaches this reader from a node's block or mempool was already
@@ -53,6 +56,7 @@ pub use v7::{PqInput, PqOutput, V7Fields};
 
 pub use error::DecodeError;
 use reader::Reader;
+pub use txid::{ironwood_delivery_digest, ironwood_delivery_entry_hash};
 
 /// The size of a Groth16 proof (Sapling, and Sprout in v4 transactions).
 pub const GROTH_PROOF_SIZE: usize = 192;
@@ -347,7 +351,18 @@ pub struct Action<'a> {
     pub out_ciphertext: &'a [u8; OUT_CIPHERTEXT_SIZE],
     /// The spend authorization signature.
     pub spend_auth_sig: &'a [u8; 64],
+    /// The action's delivery entry when the bundle is the v7 Ironwood delivery
+    /// variant `(4, 2)`: exactly [`ActionBundle::delivery_len`] bytes, never empty;
+    /// `None` for every other bundle. Consensus bounds and commits to these bytes but
+    /// never interprets them.
+    pub delivery: Option<&'a [u8]>,
 }
+
+/// The shortest delivery entry the v7 Ironwood delivery variant `(4, 2)` allows.
+pub const MIN_DELIVERY_LEN: usize = 1;
+
+/// The longest delivery entry the v7 Ironwood delivery variant `(4, 2)` allows.
+pub const MAX_DELIVERY_LEN: usize = 2048;
 
 /// An Orchard or Ironwood bundle with at least one action.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -366,6 +381,10 @@ pub struct ActionBundle<'a> {
     pub proof: &'a [u8],
     /// The binding signature.
     pub binding_sig: &'a [u8; 64],
+    /// The length of every delivery entry, `deliveryLen`, when this is a v7 Ironwood
+    /// bundle of the delivery variant `(4, 2)`; `None` for every other bundle. It is
+    /// in `MIN_DELIVERY_LEN..=MAX_DELIVERY_LEN`.
+    pub delivery_len: Option<usize>,
 }
 
 impl ActionBundle<'_> {
@@ -377,6 +396,13 @@ impl ActionBundle<'_> {
     /// Whether the outputs-enabled flag is set.
     pub fn outputs_enabled(&self) -> bool {
         self.flags & FLAG_OUTPUTS_ENABLED != 0
+    }
+
+    /// Whether this is a v7 Ironwood bundle of the delivery variant `(4, 2)`, in
+    /// which case every action carries an [`Action::delivery`] entry of
+    /// [`Self::delivery_len`] bytes.
+    pub fn has_delivery(&self) -> bool {
+        self.delivery_len.is_some()
     }
 }
 
@@ -850,6 +876,7 @@ fn read_action_bundle<'a>(
             enc_ciphertext: r.array("action enc_ciphertext")?,
             out_ciphertext: r.array("action out_ciphertext")?,
             spend_auth_sig: &ZERO_64,
+            delivery: None,
         })
     })?;
 
@@ -908,5 +935,6 @@ fn read_action_bundle<'a>(
         anchor,
         proof,
         binding_sig: r.array("bindingSig")?,
+        delivery_len: None,
     }))
 }

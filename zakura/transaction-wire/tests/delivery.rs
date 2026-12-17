@@ -1,0 +1,687 @@
+//! The prototype Ironwood delivery bundle variant `(4, 2)`: frozen Common vectors,
+//! the delivery digest known answers, and malformed delivery encodings.
+//!
+//! The variant's effecting data is `nActions ‖ actions ‖ flags ‖ deliveryLen ‖
+//! delivery[nActions]`: one canonical CompactSize `deliveryLen` of 1 to 2048 for the
+//! whole bundle, then exactly one entry of that many bytes per action.
+mod common;
+
+use common::offset_of;
+use zcash_protocol::consensus::BranchId;
+use zcash_transaction_wire::{
+    DecodeError, MAX_DELIVERY_LEN, MIN_DELIVERY_LEN, TransactionView, ironwood_delivery_digest,
+    ironwood_delivery_entry_hash,
+};
+
+/// Every pool, with entries of the longest length.
+const LONGEST: &str = include_str!("fixtures/v7/delivery_longest.hex");
+/// Transparent inputs shielded to Ironwood, with one-byte entries.
+const SHORTEST: &str = include_str!("fixtures/v7/delivery_shortest.hex");
+/// Transparent inputs shielded to Ironwood, with entries of the shortest length whose
+/// CompactSize takes three bytes.
+const THREE_BYTE_LENGTH: &str = include_str!("fixtures/v7/delivery_three_byte_length.hex");
+/// Every pool, with entries of the length of an ML-KEM-768 ciphertext.
+const KEM_LENGTH: &str = include_str!("fixtures/v7/delivery_kem_length.hex");
+
+/// The length of an ML-KEM-768 ciphertext.
+const KEM_CIPHERTEXT_LEN: usize = 1088;
+/// The shortest length whose CompactSize takes three bytes.
+const FIRST_THREE_BYTE_LEN: usize = 253;
+/// The number of Ironwood actions in every frozen vector.
+const VECTOR_ACTIONS: usize = 2;
+/// The size of one encoded action in an effecting payload.
+const ACTION_SIZE: usize = 820;
+
+/// Each frozen vector, its transaction ID from Common's oracle-checked vectors
+/// (`delivery_vectors.rs` in `zcash_primitives`), and its delivery entry length.
+const VECTORS: &[(&str, &str, usize)] = &[
+    (
+        LONGEST,
+        "c4f39e8a1fb0926573f382e9e91641b2d678c4bf6c6298da64ae19efba987e36",
+        MAX_DELIVERY_LEN,
+    ),
+    (
+        SHORTEST,
+        "b6a1f0cc578b8615a43205527fa666f2eed111d856ea25e57e5c8536da07dd5b",
+        MIN_DELIVERY_LEN,
+    ),
+    (
+        THREE_BYTE_LENGTH,
+        "74288e8a3de876b52b96e6479083b7d542179ebc399f8f5f76f28311084d0f01",
+        FIRST_THREE_BYTE_LEN,
+    ),
+    (
+        KEM_LENGTH,
+        "13e431f3049f5a64071c9ad566c5c512ff3e512468637d8f2671ea0c3e9b5be0",
+        KEM_CIPHERTEXT_LEN,
+    ),
+];
+
+fn bytes(hex_str: &str) -> Vec<u8> {
+    hex::decode(hex_str.trim()).unwrap()
+}
+
+/// The delivery entry Common's vector generator puts in an action: `len` bytes that
+/// differ for each `seed` (1 for the first action, 2 for the second).
+fn expected_entry(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| i.to_le_bytes()[0].wrapping_mul(151).wrapping_add(seed))
+        .collect()
+}
+
+/// Known answers, each recomputed with Python's `hashlib.blake2b` from the definitions:
+/// `entry_hash = BLAKE2b-256("ZTxIdIrnDlvEHash", entry)` and the digest
+/// `BLAKE2b-256("ZTxIdIrnDlvrHash", CompactSize(deliveryLen) ‖ entry_hash...)`.
+#[test]
+fn delivery_digest_known_answers() {
+    assert_eq!(
+        hex::encode(ironwood_delivery_entry_hash(&[0xab])),
+        "b8d271ecacce6799b1253cee23fe8701771853a92df0c954bd0a9d028dac609e"
+    );
+    assert_eq!(
+        hex::encode(ironwood_delivery_digest(1, [&[0xab][..]])),
+        "3f34e9506914b36b396c41323e00c2517383266491ee12c0277a88c615e2416d"
+    );
+    assert_eq!(
+        hex::encode(ironwood_delivery_digest(
+            3,
+            [&[0x00, 0x01, 0x02][..], &[0x03, 0x04, 0x05][..]]
+        )),
+        "bf56ab306f1f3984a3668d490a7a6471d85b29d080f2bf7fd5049dbd58bbe1d6"
+    );
+    // A length whose CompactSize takes three bytes.
+    let (ones, twos) = ([0x01; KEM_CIPHERTEXT_LEN], [0x02; KEM_CIPHERTEXT_LEN]);
+    assert_eq!(
+        hex::encode(ironwood_delivery_digest(
+            KEM_CIPHERTEXT_LEN,
+            [&ones[..], &twos[..]]
+        )),
+        "5b7ce30209d3db918e8caa262edfcf80ead3c5bc5790017663f34d6aded9c9b1"
+    );
+}
+
+#[test]
+#[should_panic(expected = "delivery entries differ in length")]
+fn the_digest_refuses_entries_of_another_length() {
+    ironwood_delivery_digest(2, [&[0; 2][..], &[0; 3][..]]);
+}
+
+#[test]
+#[should_panic(expected = "delivery entry length out of range")]
+fn the_digest_refuses_a_zero_length() {
+    ironwood_delivery_digest(0, [&[][..]]);
+}
+
+#[test]
+fn frozen_vectors_parse_with_their_transaction_ids() {
+    for (wire, txid, _) in VECTORS {
+        let raw = bytes(wire);
+        let tx = TransactionView::parse_exact(&raw).unwrap();
+        assert_eq!(hex::encode(tx.txid()), *txid);
+        assert_eq!(tx.branch_id(), Some(0x3d9f_4c21));
+    }
+}
+
+#[test]
+fn frozen_vectors_match_the_typed_reader() {
+    for (wire, _, _) in VECTORS {
+        common::assert_matches_oracle(&bytes(wire));
+    }
+}
+
+#[test]
+fn entries_are_borrowed_per_action_in_order() {
+    for (wire, _, len) in VECTORS {
+        let raw = bytes(wire);
+        let tx = TransactionView::parse_exact(&raw).unwrap();
+        let ironwood = tx.ironwood().unwrap();
+        assert!(ironwood.has_delivery());
+        assert_eq!(ironwood.delivery_len, Some(*len));
+        assert_eq!(ironwood.actions.len(), VECTOR_ACTIONS);
+        let mut previous_end = 0;
+        for (action, seed) in ironwood.actions.iter().zip(1..) {
+            let entry = action.delivery.unwrap();
+            assert_eq!(entry, expected_entry(*len, seed));
+            // The entry is a slice of the input, right after the previous one.
+            let at = offset_of(&raw, entry);
+            if previous_end != 0 {
+                assert_eq!(at, previous_end);
+            }
+            previous_end = at + entry.len();
+        }
+        // Orchard actions never carry delivery data, even next to a (4, 2) bundle.
+        if let Some(orchard) = tx.orchard() {
+            assert!(!orchard.has_delivery());
+            assert_eq!(orchard.delivery_len, None);
+            assert!(orchard.actions.iter().all(|a| a.delivery.is_none()));
+        }
+    }
+}
+
+#[test]
+fn variant_zero_bundles_have_no_delivery_data() {
+    let raw = bytes(include_str!("fixtures/v7/shielded.hex"));
+    let tx = TransactionView::parse_exact(&raw).unwrap();
+    let ironwood = tx.ironwood().unwrap();
+    assert!(!ironwood.has_delivery());
+    assert_eq!(ironwood.delivery_len, None);
+    assert!(ironwood.actions.iter().all(|a| a.delivery.is_none()));
+}
+
+/// The three v7 maps of a transaction, split into entries that the malformed-input
+/// tests can edit and re-encode.
+struct Maps {
+    /// Version, version group, branch ID and expiry height.
+    header: Vec<u8>,
+    /// `(type, variant, 8-byte delta)`.
+    deltas: Vec<(u64, u64, Vec<u8>)>,
+    /// `(type, variant, payload)`.
+    effects: Vec<(u64, u64, Vec<u8>)>,
+    /// `(type, variant, payload)`.
+    auths: Vec<(u64, u64, Vec<u8>)>,
+}
+
+fn read_compact(r: &mut &[u8]) -> u64 {
+    let (value, used) = match r[0] {
+        n @ 0..=252 => (u64::from(n), 1),
+        253 => (u64::from(u16::from_le_bytes([r[1], r[2]])), 3),
+        254 => (
+            u64::from(u32::from_le_bytes(r[1..5].try_into().unwrap())),
+            5,
+        ),
+        255 => (u64::from_le_bytes(r[1..9].try_into().unwrap()), 9),
+    };
+    *r = &r[used..];
+    value
+}
+
+fn compact(n: u64) -> Vec<u8> {
+    match n {
+        0..=252 => vec![n as u8],
+        253..=0xffff => [&[253][..], &(n as u16).to_le_bytes()].concat(),
+        _ => [&[254][..], &(n as u32).to_le_bytes()].concat(),
+    }
+}
+
+impl Maps {
+    fn split(raw: &[u8]) -> Self {
+        let header = raw[..16].to_vec();
+        let mut r = &raw[16..];
+        let deltas = (0..read_compact(&mut r))
+            .map(|_| {
+                let ty = read_compact(&mut r);
+                let variant = read_compact(&mut r);
+                let delta = r[..8].to_vec();
+                r = &r[8..];
+                (ty, variant, delta)
+            })
+            .collect();
+        let payloads = |r: &mut &[u8]| -> Vec<(u64, u64, Vec<u8>)> {
+            (0..read_compact(r))
+                .map(|_| {
+                    let ty = read_compact(r);
+                    let variant = read_compact(r);
+                    let len = read_compact(r) as usize;
+                    let payload = r[..len].to_vec();
+                    *r = &r[len..];
+                    (ty, variant, payload)
+                })
+                .collect()
+        };
+        let effects = payloads(&mut r);
+        let auths = payloads(&mut r);
+        assert!(r.is_empty());
+        Maps {
+            header,
+            deltas,
+            effects,
+            auths,
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = self.header.clone();
+        out.extend(compact(self.deltas.len() as u64));
+        for (ty, variant, delta) in &self.deltas {
+            out.extend(compact(*ty));
+            out.extend(compact(*variant));
+            out.extend(delta);
+        }
+        for map in [&self.effects, &self.auths] {
+            out.extend(compact(map.len() as u64));
+            for (ty, variant, payload) in map {
+                out.extend(compact(*ty));
+                out.extend(compact(*variant));
+                out.extend(compact(payload.len() as u64));
+                out.extend(payload);
+            }
+        }
+        out
+    }
+
+    fn ironwood(map: &mut [(u64, u64, Vec<u8>)]) -> &mut (u64, u64, Vec<u8>) {
+        map.iter_mut().find(|(ty, _, _)| *ty == 4).unwrap()
+    }
+
+    /// Replaces everything after the Ironwood flags byte (`deliveryLen` and the
+    /// entries) with `tail`. Every frozen vector's effecting payload has a one-byte
+    /// action count, two actions and the flags byte before its delivery data.
+    fn with_delivery_tail(mut self, tail: &[u8]) -> Vec<u8> {
+        let payload = &mut Self::ironwood(&mut self.effects).2;
+        payload.truncate(1 + VECTOR_ACTIONS * ACTION_SIZE + 1);
+        payload.extend_from_slice(tail);
+        self.encode()
+    }
+
+    /// Replaces the whole Ironwood effecting payload with `payload`.
+    fn with_ironwood_effects(mut self, payload: Vec<u8>) -> Vec<u8> {
+        Self::ironwood(&mut self.effects).2 = payload;
+        self.encode()
+    }
+}
+
+/// The transparent and Ironwood vector with one-byte entries.
+fn shortest() -> Maps {
+    Maps::split(&bytes(SHORTEST))
+}
+
+/// The every-pool vector with ML-KEM-768-sized entries.
+fn kem() -> Maps {
+    Maps::split(&bytes(KEM_LENGTH))
+}
+
+/// `deliveryLen` followed by one entry of that length for each of `seeds`, as Common's
+/// generator makes them.
+fn tail(len: usize, seeds: &[u8]) -> Vec<u8> {
+    let mut tail = compact(len as u64);
+    for seed in seeds {
+        tail.extend(expected_entry(len, *seed));
+    }
+    tail
+}
+
+fn err(raw: &[u8]) -> DecodeError {
+    TransactionView::parse_exact(raw).expect_err("must be rejected")
+}
+
+#[test]
+fn the_split_maps_re_encode_exactly() {
+    for (wire, _, len) in VECTORS {
+        assert_eq!(Maps::split(&bytes(wire)).encode(), bytes(wire));
+        // And the delivery tail the tests rebuild is the vector's own.
+        assert_eq!(
+            Maps::split(&bytes(wire)).with_delivery_tail(&tail(*len, &[1, 2])),
+            bytes(wire)
+        );
+    }
+}
+
+#[test]
+fn every_length_from_1_to_2048_is_accepted() {
+    for len in [1, 2, 252, 253, 1088, 2047, 2048] {
+        let raw = kem().with_delivery_tail(&tail(len, &[1, 2]));
+        let tx = TransactionView::parse_exact(&raw).unwrap();
+        let ironwood = tx.ironwood().unwrap();
+        assert_eq!(ironwood.delivery_len, Some(len));
+        assert!(
+            ironwood
+                .actions
+                .iter()
+                .all(|a| a.delivery.unwrap().len() == len)
+        );
+    }
+}
+
+#[test]
+fn a_zero_length_is_rejected() {
+    assert_eq!(
+        err(&shortest().with_delivery_tail(&compact(0))),
+        DecodeError::DeliveryLenOutOfRange { len: 0 }
+    );
+    // Whatever follows it.
+    assert_eq!(
+        err(&shortest().with_delivery_tail(&[0, 1, 2])),
+        DecodeError::DeliveryLenOutOfRange { len: 0 }
+    );
+}
+
+#[test]
+fn a_length_over_2048_is_rejected_before_any_entry_is_read() {
+    // The entries are present and complete: the length is still refused.
+    assert_eq!(
+        err(&kem().with_delivery_tail(&tail(MAX_DELIVERY_LEN + 1, &[1, 2]))),
+        DecodeError::DeliveryLenOutOfRange {
+            len: MAX_DELIVERY_LEN + 1
+        }
+    );
+    // Only the length is present: the length is refused, not the truncation.
+    assert_eq!(
+        err(&kem().with_delivery_tail(&compact(MAX_DELIVERY_LEN as u64 + 1))),
+        DecodeError::DeliveryLenOutOfRange {
+            len: MAX_DELIVERY_LEN + 1
+        }
+    );
+    // The largest CompactSize the protocol allows, with nothing after it.
+    assert_eq!(
+        err(&kem().with_delivery_tail(&compact(0x0200_0000))),
+        DecodeError::DeliveryLenOutOfRange { len: 0x0200_0000 }
+    );
+    // A CompactSize above that is refused as one.
+    assert_eq!(
+        err(&kem().with_delivery_tail(&[0xfe, 0x01, 0x00, 0x00, 0x02])),
+        DecodeError::CompactSizeTooLarge {
+            field: "delivery length",
+            value: 0x0200_0001
+        }
+    );
+}
+
+#[test]
+fn non_canonical_lengths_are_rejected_in_every_width() {
+    // One-byte entries, and entries whose length takes three bytes, each written with a
+    // longer CompactSize than they need.
+    let one = [expected_entry(1, 1), expected_entry(1, 2)].concat();
+    for prefix in [
+        vec![0xfd, 1, 0],
+        vec![0xfe, 1, 0, 0, 0],
+        vec![0xff, 1, 0, 0, 0, 0, 0, 0, 0],
+    ] {
+        assert_eq!(
+            err(&shortest().with_delivery_tail(&[prefix, one.clone()].concat())),
+            DecodeError::NonCanonicalCompactSize {
+                field: "delivery length"
+            }
+        );
+    }
+    let kem_entries = tail(KEM_CIPHERTEXT_LEN, &[1, 2])[3..].to_vec();
+    for prefix in [
+        [&[0xfe][..], &(KEM_CIPHERTEXT_LEN as u32).to_le_bytes()].concat(),
+        [&[0xff][..], &(KEM_CIPHERTEXT_LEN as u64).to_le_bytes()].concat(),
+    ] {
+        assert_eq!(
+            err(&kem().with_delivery_tail(&[prefix, kem_entries.clone()].concat())),
+            DecodeError::NonCanonicalCompactSize {
+                field: "delivery length"
+            }
+        );
+    }
+}
+
+#[test]
+fn there_must_be_exactly_one_entry_per_action() {
+    let len = KEM_CIPHERTEXT_LEN;
+
+    // No delivery data at all: the length is missing.
+    assert_eq!(
+        err(&kem().with_delivery_tail(&[])),
+        DecodeError::Truncated {
+            field: "delivery length",
+            needed: 1
+        }
+    );
+
+    // A length and no entries.
+    assert_eq!(
+        err(&kem().with_delivery_tail(&compact(len as u64))),
+        DecodeError::Truncated {
+            field: "delivery entry",
+            needed: len
+        }
+    );
+
+    // One entry for two actions.
+    assert_eq!(
+        err(&kem().with_delivery_tail(&tail(len, &[1]))),
+        DecodeError::Truncated {
+            field: "delivery entry",
+            needed: len
+        }
+    );
+
+    // The last entry one byte short.
+    let mut short = tail(len, &[1, 2]);
+    short.pop();
+    assert_eq!(
+        err(&kem().with_delivery_tail(&short)),
+        DecodeError::Truncated {
+            field: "delivery entry",
+            needed: 1
+        }
+    );
+
+    // Three entries for two actions.
+    assert_eq!(
+        err(&kem().with_delivery_tail(&tail(len, &[1, 2, 3]))),
+        DecodeError::InvalidV7("trailing bytes in bundle")
+    );
+
+    // One byte after the last entry.
+    let mut long = tail(len, &[1, 2]);
+    long.push(0);
+    assert_eq!(
+        err(&kem().with_delivery_tail(&long)),
+        DecodeError::InvalidV7("trailing bytes in bundle")
+    );
+}
+
+#[test]
+fn the_earlier_per_entry_length_prefixes_are_rejected() {
+    // Each one-byte entry with its own length prefix, as the first prototype encoded
+    // them: read as one length and two entries, the second entry's own value is left
+    // over.
+    let old = [
+        &compact(1)[..],
+        &expected_entry(1, 1),
+        &compact(1),
+        &expected_entry(1, 2),
+    ]
+    .concat();
+    assert_eq!(
+        err(&shortest().with_delivery_tail(&old)),
+        DecodeError::InvalidV7("trailing bytes in bundle")
+    );
+
+    // Entries of different lengths cannot be written at all: with the first length as
+    // `deliveryLen`, the bytes after two entries of that length are left over.
+    let mixed = [
+        &compact(2)[..],
+        &expected_entry(2, 1),
+        &compact(3),
+        &expected_entry(3, 2),
+    ]
+    .concat();
+    assert_eq!(
+        err(&shortest().with_delivery_tail(&mixed)),
+        DecodeError::InvalidV7("trailing bytes in bundle")
+    );
+}
+
+#[test]
+fn a_delivery_bundle_with_no_actions_is_rejected_in_both_shapes() {
+    // The action count alone.
+    assert_eq!(
+        err(&kem().with_ironwood_effects(compact(0))),
+        DecodeError::InvalidV7("empty action bundle")
+    );
+    // The action count, the flags byte and a delivery length.
+    let flags = Maps::ironwood(&mut kem().effects).2[1 + VECTOR_ACTIONS * ACTION_SIZE];
+    assert_eq!(
+        err(&kem().with_ironwood_effects([compact(0), vec![flags], compact(1)].concat())),
+        DecodeError::InvalidV7("empty action bundle")
+    );
+}
+
+#[test]
+fn trailing_bytes_after_the_transaction_are_rejected() {
+    for (wire, _, _) in VECTORS {
+        let mut raw = bytes(wire);
+        raw.push(0);
+        assert_eq!(err(&raw), DecodeError::TrailingBytes { count: 1 });
+    }
+}
+
+#[test]
+fn every_map_must_name_the_same_ironwood_variant() {
+    let mut maps = shortest();
+    Maps::ironwood(&mut maps.deltas).1 = 0;
+    assert_eq!(
+        err(&maps.encode()),
+        DecodeError::MismatchedBundleVariant {
+            bundle_type: 4,
+            first: 0,
+            second: 2
+        }
+    );
+
+    let mut maps = shortest();
+    Maps::ironwood(&mut maps.effects).1 = 0;
+    assert_eq!(
+        err(&maps.encode()),
+        DecodeError::MismatchedBundleVariant {
+            bundle_type: 4,
+            first: 2,
+            second: 0
+        }
+    );
+
+    let mut maps = shortest();
+    Maps::ironwood(&mut maps.auths).1 = 0;
+    assert_eq!(
+        err(&maps.encode()),
+        DecodeError::MismatchedBundleVariant {
+            bundle_type: 4,
+            first: 2,
+            second: 0
+        }
+    );
+}
+
+#[test]
+fn unregistered_ironwood_variants_and_other_pools_at_variant_two_are_rejected() {
+    for variant in [1, 3] {
+        let mut maps = shortest();
+        Maps::ironwood(&mut maps.deltas).1 = variant;
+        Maps::ironwood(&mut maps.effects).1 = variant;
+        Maps::ironwood(&mut maps.auths).1 = variant;
+        assert_eq!(
+            err(&maps.encode()),
+            DecodeError::UnsupportedBundle {
+                bundle_type: 4,
+                variant: variant as usize
+            }
+        );
+    }
+
+    // Orchard has no delivery variant.
+    let mut maps = kem();
+    for map in [&mut maps.deltas, &mut maps.effects, &mut maps.auths] {
+        map.iter_mut().find(|(ty, _, _)| *ty == 3).unwrap().1 = 2;
+    }
+    assert_eq!(
+        err(&maps.encode()),
+        DecodeError::UnsupportedBundle {
+            bundle_type: 3,
+            variant: 2
+        }
+    );
+}
+
+#[test]
+fn the_variant_zero_encoding_of_a_delivery_bundle_is_rejected() {
+    // Dropping the variant number in all three maps leaves the delivery data as bytes
+    // after a variant-zero bundle.
+    let mut maps = kem();
+    for map in [&mut maps.deltas, &mut maps.effects, &mut maps.auths] {
+        Maps::ironwood(map).1 = 0;
+    }
+    assert_eq!(
+        err(&maps.encode()),
+        DecodeError::InvalidV7("trailing bytes in bundle")
+    );
+}
+
+fn txid(raw: &[u8]) -> [u8; 32] {
+    TransactionView::parse_exact(raw).unwrap().txid()
+}
+
+#[test]
+fn every_delivery_byte_and_the_length_are_committed_by_the_transaction_id() {
+    for (wire, _, len) in VECTORS {
+        let original = txid(&bytes(wire));
+        let maps = || Maps::split(&bytes(wire));
+
+        // One bit of either entry, at its first, middle and last byte.
+        for action in 0..VECTOR_ACTIONS {
+            for at in [0, len / 2, len - 1] {
+                let mut tail = tail(*len, &[1, 2]);
+                tail[compact(*len as u64).len() + action * len + at] ^= 1;
+                assert_ne!(txid(&maps().with_delivery_tail(&tail)), original);
+            }
+        }
+
+        // The two entries swapped.
+        assert_ne!(
+            txid(&maps().with_delivery_tail(&tail(*len, &[2, 1]))),
+            original
+        );
+
+        // Other entries of the same content but another length.
+        let other_len = if *len == MAX_DELIVERY_LEN {
+            len - 1
+        } else {
+            len + 1
+        };
+        assert_ne!(
+            txid(&maps().with_delivery_tail(&tail(other_len, &[1, 2]))),
+            original
+        );
+    }
+}
+
+/// A minimal v7 coinbase payload: a nonzero height, a zero amount, no lockbox
+/// deposits, no miner data and no miner signals.
+fn coinbase_payload() -> Vec<u8> {
+    let mut payload = 5u32.to_le_bytes().to_vec();
+    payload.extend([0; 8]);
+    payload.extend([0, 0, 0]);
+    payload
+}
+
+/// Consensus forbids the delivery variant in a coinbase transaction (Common's
+/// `BundleRuleError::CoinbaseBundleVariant`), and so does this reader.
+#[test]
+fn a_coinbase_transaction_with_delivery_data_is_rejected() {
+    for (wire, _, _) in VECTORS {
+        let mut maps = Maps::split(&bytes(wire));
+        assert!(maps.effects.iter().all(|(ty, _, _)| *ty != 1));
+        maps.effects.push((1, 0, coinbase_payload()));
+        maps.effects.sort_by_key(|(ty, _, _)| *ty);
+        assert_eq!(err(&maps.encode()), DecodeError::DeliveryInCoinbase);
+    }
+}
+
+/// Replaces the consensus branch ID in the header (bytes 8 to 12).
+fn with_branch(wire: &str, branch_id: u32) -> Vec<u8> {
+    let mut raw = bytes(wire);
+    raw[8..12].copy_from_slice(&branch_id.to_le_bytes());
+    raw
+}
+
+/// The variant is rejected under NU8, the one known branch that allows v7 but not
+/// the variant, accepted under NU9, and accepted under a branch ID this reader does
+/// not know, which may be a later upgrade.
+#[test]
+fn the_delivery_variant_is_rejected_before_nu9() {
+    let nu8 = u32::from(BranchId::Nu8);
+    let nu9 = u32::from(BranchId::Nu9);
+    for (wire, _, _) in VECTORS {
+        assert_eq!(bytes(wire)[8..12], nu9.to_le_bytes());
+        assert_eq!(
+            err(&with_branch(wire, nu8)),
+            DecodeError::DeliveryNotActiveInBranch { branch_id: nu8 }
+        );
+        let unknown = 0x7a6b_5c4d;
+        assert!(BranchId::try_from(unknown).is_err());
+        assert!(TransactionView::parse_exact(&with_branch(wire, unknown)).is_ok());
+    }
+}
