@@ -9,18 +9,14 @@
 // The proposal uses this once Common can build and sign shared spends.
 #![allow(dead_code)]
 
-use core::ops::RangeInclusive;
-
 use transparent::pq::ParameterSet;
 use zcash_primitives::transaction::{
     TransactionBranch, fees::zip317::PQ_INPUT_BYTES_PER_ACTION, pq::pq_input_size,
+    v7::MAX_SHARED_PQ_INPUTS,
 };
 use zcash_protocol::consensus::BranchId;
 
 use super::SelectedCoin;
-
-/// Shared authorization covers 2 to 512 PQ inputs inclusive.
-pub(crate) const SHARED_INPUTS: RangeInclusive<usize> = 2..=512;
 
 /// How the PQ transparent inputs of a quoted payment are authorized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +71,7 @@ pub(crate) fn shared_authorization(
             }
         }
     }
-    if !SHARED_INPUTS.contains(&inputs.len()) {
+    if !(2..=MAX_SHARED_PQ_INPUTS).contains(&inputs.len()) {
         return Err(NotShared::InputCount);
     }
     Ok(())
@@ -191,10 +187,10 @@ mod tests {
 
     #[test]
     fn coins_of_one_key_share_from_two_to_five_hundred_twelve() {
-        for count in [2, 512] {
+        for count in [2, MAX_SHARED_PQ_INPUTS] {
             assert_eq!(shared_authorization(&coins(count), nu9(), true), Ok(()));
         }
-        for count in [0, 1, 513] {
+        for count in [0, 1, MAX_SHARED_PQ_INPUTS + 1] {
             assert_eq!(
                 shared_authorization(&coins(count), nu9(), true),
                 Err(NotShared::InputCount)
