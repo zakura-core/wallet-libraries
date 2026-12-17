@@ -161,7 +161,7 @@ impl Pczt {
                 None => None,
             },
             self.fields()?,
-            self.pq.extract_effects(),
+            self.pq.extract_effects().map_err(pq_extract_error)?,
         )
         .map_err(|_| Error::EffectsMismatch)
     }
@@ -1256,10 +1256,7 @@ impl Pczt {
             orchard,
             ironwood,
             self.fields()?,
-            self.pq.extract().map_err(|err| match err {
-                section::TxExtractorError::SharedSection(err) => Error::InvalidPq(err),
-                section::TxExtractorError::MissingInputScript(_) => Error::Unfinalized,
-            })?,
+            self.pq.extract().map_err(pq_extract_error)?,
         )
         .map_err(|_| Error::EffectsMismatch)?
         .freeze()
@@ -1422,4 +1419,13 @@ fn ironwood_signature_digests(
     digests
         .into_orchard_digests(orchard::ValuePool::Ironwood)
         .map_err(|_| Error::EffectsMismatch)
+}
+
+/// A section whose inputs break a condition of shared authorization is an invalid PQ
+/// section; one with an input not yet finalized is unfinalized.
+fn pq_extract_error(err: section::TxExtractorError) -> Error {
+    match err {
+        section::TxExtractorError::SharedSection(err) => Error::InvalidPq(err),
+        section::TxExtractorError::MissingInputScript(_) => Error::Unfinalized,
+    }
 }
