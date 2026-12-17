@@ -500,10 +500,12 @@ fn the_memo_refund_window_spans_90_days_of_chain_time() {
         LocalNetwork {
             nu7: at(nu7),
             nu8: at(nu8),
+            nu9: None,
             ..base
         },
         LocalNetwork {
             nu8: at(nu7),
+            nu9: None,
             ..base
         },
     ];
