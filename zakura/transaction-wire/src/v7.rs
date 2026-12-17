@@ -59,6 +59,10 @@ impl<'a> V7Fields<'a> {
     /// Whether the PQ inputs use shared authorization (sighash variant 1): the first
     /// input's script authorizes every PQ input, and each later input's script is empty.
     /// `false` means each PQ input carries its own script (sighash variant 0).
+    ///
+    /// The variant byte `01` is provisional until the ZIP Editors assign one. Under NU9's
+    /// branch ID this follows NU9's rules. Under a branch ID this reader does not know, the
+    /// result is provisional: that upgrade may assign `01` to another variant.
     pub fn shared_pq_authorization(&self) -> bool {
         self.shared_pq_authorization
     }
