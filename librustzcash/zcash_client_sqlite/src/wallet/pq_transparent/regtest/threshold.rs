@@ -10,6 +10,7 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use tonic::transport::Channel;
 use transparent::{bundle::OutPoint, pq::ParameterSet};
+use zakura_pq_keys::PqProfile::{HighVolume, Regular};
 use zakura_pq_keys::{
     PqKeyBatch, PqKeyIndex, PqKeyPolicy, PqProfile, PqProvisioningSigner, PqPublicKey,
     PqSignRequest, PqSigner, PqSignerError, PqThresholdKeys, PqThresholdPolicy,
@@ -33,13 +34,25 @@ use zcash_protocol::{
     value::Zatoshis,
 };
 
+// The change spend uses the first k cosigners. Put a high-volume key
+// second in the mixed wallet so both modes sign that spend.
+const POLICIES: &[(u8, &[PqProfile])] = &[
+    (2, &[Regular; 3]),
+    (1, &[Regular; 2]),
+    (3, &[Regular; 3]),
+    (2, &[HighVolume; 3]),
+    (1, &[HighVolume; 2]),
+    (3, &[HighVolume; 3]),
+    (2, &[Regular, HighVolume, Regular]),
+];
+
 // Run the exchange and restore paths in ordinary CI even without a node.
 #[test]
 fn participants_agree_after_serialized_exchange_restore_and_extension() {
-    for (k, n) in [(2, 3), (1, 2), (3, 3)] {
-        let (addresses, cosigners) = exchange_keys(135, k, n);
+    for &(k, profiles) in POLICIES {
+        let (addresses, cosigners) = exchange_keys(135, k, profiles);
         assert_eq!(addresses.len(), 2);
-        assert_eq!(cosigners.len(), n);
+        assert_eq!(cosigners.len(), profiles.len());
         for (slot, cosigner) in cosigners.iter().enumerate() {
             assert_eq!(cosigner.policy.own_cosigner(), slot);
             assert_eq!(cosigner.policy.threshold(), k);
@@ -51,12 +64,19 @@ fn participants_agree_after_serialized_exchange_restore_and_extension() {
 #[ignore = "requires a disposable activated Zakura Regtest and its ztreamer"]
 async fn threshold_payment_from_key_exchange_to_spending_change() {
     let (node, mut client, _) = connect().await;
-    for (k, n) in [(2, 3), (1, 2), (3, 3)] {
-        exercise(&node, &mut client, k, n).await;
+    for &(k, profiles) in POLICIES {
+        exercise(&node, &mut client, k, profiles).await;
     }
 }
 
-async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k: u8, n: usize) {
+async fn exercise(
+    node: &Node,
+    client: &mut CompactTxStreamerClient<Channel>,
+    k: u8,
+    profiles: &[PqProfile],
+) {
+    let n = profiles.len();
+    eprintln!("Testing {k}-of-{n} {profiles:?}");
     // Regtest setup. Quote fees using the node's actual fee rule.
     let start = node.height();
     let marginal = node.rpc("getstandardfee", json!([]))["standard_fee"]
@@ -73,7 +93,7 @@ async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k:
     let net = network();
     // 1–2. The caller exchanges keys and verifies the extended policy.
     // The coordinator only uses the addresses and the cosigners' byte replies.
-    let (addresses, mut cosigners) = exchange_keys(start, k, n);
+    let (addresses, mut cosigners) = exchange_keys(start, k, profiles);
 
     // 3. Independent payer → two threshold addresses. A real application
     // backs up the policy and records issued indices before displaying them.
@@ -84,7 +104,7 @@ async fn exercise(node: &Node, client: &mut CompactTxStreamerClient<Channel>, k:
 
     // Pay a single-key receiver first. Then spend the change to an independent
     // threshold policy. The new block height gives it fresh fixture seeds.
-    let (other_policy, _) = exchange_keys(node.height(), k, n);
+    let (other_policy, _) = exchange_keys(node.height(), k, profiles);
     let recipients = [single_key, other_policy[0].receiver()];
     for (round, recipient) in recipients.into_iter().enumerate() {
         assert_ne!(recipient.commitment(), &change.commitment());
@@ -191,11 +211,15 @@ struct Cosigner {
     budget: HashMap<PqPublicKey, HashSet<Vec<u8>>>,
 }
 
-fn exchange_keys(start: u32, k: u8, n: usize) -> (Vec<ThresholdAddress>, Vec<Cosigner>) {
+fn exchange_keys(
+    start: u32,
+    k: u8,
+    profiles: &[PqProfile],
+) -> (Vec<ThresholdAddress>, Vec<Cosigner>) {
     let net = network();
     let chain = net.network_type();
     let target = BlockHeight::from_u32(start + 1);
-    let seeds: Vec<_> = (0..n)
+    let seeds: Vec<_> = (0..profiles.len())
         .map(|i| {
             let mut bytes = vec![i as u8; 32];
             bytes[..4].copy_from_slice(&start.to_le_bytes());
@@ -208,12 +232,13 @@ fn exchange_keys(start: u32, k: u8, n: usize) -> (Vec<ThresholdAddress>, Vec<Cos
     let export = |index| {
         seeds
             .iter()
-            .map(|seed| {
+            .zip(profiles)
+            .map(|(seed, &profile)| {
                 let mut signer = SeedPqSigner::new(seed, &net, target).unwrap();
                 PqKeyBatch::export(
                     &mut signer,
                     zip32::AccountId::ZERO,
-                    PqProfile::Regular,
+                    profile,
                     PqKeyIndex::new(index).unwrap(),
                     1,
                 )
@@ -273,6 +298,7 @@ fn exchange_keys(start: u32, k: u8, n: usize) -> (Vec<ThresholdAddress>, Vec<Cos
             )
             .unwrap();
             assert_eq!(restored, checked);
+            assert_eq!(restored.policy().batches()[slot].profile(), profiles[slot]);
 
             // Compare the two supported ways to receive the same update.
             let proposal = restored
@@ -292,6 +318,7 @@ fn exchange_keys(start: u32, k: u8, n: usize) -> (Vec<ThresholdAddress>, Vec<Cos
                     .unwrap()
             );
             assert_eq!(next.commitments(), commitments);
+            assert_eq!(next.policy().batches()[slot].profile(), profiles[slot]);
             Cosigner {
                 seed,
                 policy: next.policy().clone(),
@@ -517,6 +544,11 @@ impl Cosigner {
         let mut copy = Pczt::parse(unsigned, &net, target).unwrap();
 
         let preview = review_threshold_payment(&net, target, policy, &copy, funding).unwrap();
+        let profile = policy.batches()[policy.own_cosigner()].profile();
+        for (input, reviewed) in copy.pq_transparent().inputs().iter().zip(preview.inputs()) {
+            let key = reviewed.signing_key.unwrap();
+            assert_eq!(input.key_origins()[key.as_slice()].mode(), profile.code());
+        }
         let approve = |review: &ThresholdSpendReview| {
             let summary = review.summary();
             // Independently match the requested receiver and the policy
@@ -546,11 +578,20 @@ impl Cosigner {
         };
         assert!(approve(&preview));
         let reserve = |request: &PqThresholdSignRequest| {
+            assert_eq!(request.origin.profile, profile);
+            let limit = request.origin.profile.signing_budget();
+            assert_eq!(
+                limit,
+                match profile {
+                    Regular => 1 << 21,
+                    HighVolume => 1 << 28,
+                }
+            );
             let charged = budget.entry(request.public_key).or_default();
             if charged.contains(&request.message) {
                 return true;
             }
-            if charged.len() >= request.origin.profile.signing_budget() as usize {
+            if charged.len() >= limit as usize {
                 return false;
             }
             charged.insert(request.message.clone())
@@ -606,13 +647,13 @@ fn proposal_checks_pending_keys_across_policy_extensions() {
     let net = network();
     let chain = net.network_type();
     let target = BlockHeight::from_u32(136);
-    let (addresses, cosigners) = exchange_keys(135, 2, 3);
+    let (addresses, cosigners) = exchange_keys(135, 2, &[Regular; 3]);
     let keys = cosigners[0].policy.keys();
     let mut signer = SeedPqSigner::new(&cosigners[2].seed, &net, target).unwrap();
     let next = PqKeyBatch::export(
         &mut signer,
         zip32::AccountId::ZERO,
-        PqProfile::Regular,
+        Regular,
         PqKeyIndex::new(2).unwrap(),
         1,
     )
@@ -637,7 +678,7 @@ fn proposal_checks_pending_keys_across_policy_extensions() {
         value: Zatoshis::const_from_u64(2_000_000),
         address: at(policy, i),
     };
-    let (payees, _) = exchange_keys(136, 2, 3);
+    let (payees, _) = exchange_keys(136, 2, &[Regular; 3]);
     let recipient = Destination::PqTransparent(payees[0].receiver());
     let quote = |first, second| {
         payment::propose(

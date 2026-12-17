@@ -277,7 +277,7 @@ Compare the payment with instructions obtained independently of the PCZT.
 - Check the funding transactions against your chain view. Verifying the
   supplied transactions alone cannot establish confirmation or unspent status.
 
-The [example approval callback](../librustzcash/zcash_client_sqlite/src/wallet/pq_transparent/regtest/threshold.rs#L520-L547)
+The [example approval callback](../librustzcash/zcash_client_sqlite/src/wallet/pq_transparent/regtest/threshold.rs#L552-L579)
 checks both commitments without relying on output order. Reviewed threshold
 signing refuses shielded activity because the cosigner cannot inspect all
 recipients.
@@ -398,6 +398,9 @@ PQ_TRANSPARENT_REGTEST_RPC_PORT=49872 PQ_TRANSPARENT_REGTEST_GRPC_PORT=49874 \
 
 Only the setup helper spends a legacy miner reward. A PQ single-key payer
 funds two threshold addresses. The first spend pays a single-key receiver.
-The next spends change to an independent multisig policy. The test exercises
-2-of-3, 1-of-2 and 3-of-3, checks the mined transaction bytes and balances,
-and uses software signers in all three signing paths.
+The next spends change to an independent multisig policy. The test runs
+1-of-2, 2-of-3 and 3-of-3 wallets with regular keys and again with
+high-volume (custody) keys. In a mixed 2-of-3 wallet, one regular and one
+high-volume cosigner sign the change spend together. The test checks the
+mined transaction bytes and balances and uses software signers in all three
+signing paths.
