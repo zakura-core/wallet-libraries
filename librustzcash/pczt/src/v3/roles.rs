@@ -182,6 +182,7 @@ impl Pczt {
             return Err(Error::Unfinalized);
         }
         self.check_value_balance()?;
+        self.pq_sighash_variant()?;
         for output in self.legacy.outputs() {
             if let Some(address) = output.user_address() {
                 let script = output.script_pubkey();
@@ -524,7 +525,10 @@ impl Pczt {
             return Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin));
         }
         let previous = core::mem::replace(&mut self.pq.inputs_mut()[index], candidate);
-        if let Err(err) = self.lock_time() {
+        if let Err(err) = self
+            .lock_time()
+            .and_then(|_| self.pq_sighash_variant().map(|_| ()))
+        {
             self.pq.inputs_mut()[index] = previous;
             return Err(err);
         }
@@ -1091,6 +1095,7 @@ impl Pczt {
     #[cfg(feature = "v3")]
     pub fn finalize(mut self) -> Result<Self, Error> {
         self.check_value_balance()?;
+        self.pq_sighash_variant()?;
         let effects = self.effects()?;
         let pq_coins: Vec<PqTxOut> = self.pq.coins();
         let hashes =
@@ -1120,6 +1125,7 @@ impl Pczt {
         input_script: Script,
     ) -> Result<(), Error> {
         self.check_value_balance()?;
+        self.pq_sighash_variant()?;
         let effects = self.effects()?;
         self.pq
             .finalize_input_with_script(&effects, index, input_script)
@@ -1153,6 +1159,7 @@ impl Pczt {
     #[cfg(feature = "v3")]
     pub fn extract(&self) -> Result<Transaction, Error> {
         self.check_value_balance()?;
+        let variant = self.pq_sighash_variant()?;
         let effects = self.effects()?;
         let pq_coins: Vec<PqTxOut> = self.pq.coins();
         let hashes =
@@ -1249,7 +1256,10 @@ impl Pczt {
             orchard,
             ironwood,
             self.fields()?,
-            self.pq.extract().map_err(|_| Error::Unfinalized)?,
+            self.pq.extract().map_err(|err| match err {
+                section::TxExtractorError::SharedSection(err) => Error::InvalidPq(err),
+                section::TxExtractorError::MissingInputScript(_) => Error::Unfinalized,
+            })?,
         )
         .map_err(|_| Error::EffectsMismatch)?
         .freeze()
@@ -1262,14 +1272,14 @@ impl Pczt {
             .map(|i| TxOut::new(*i.value(), Script::from(i.script_pubkey())))
             .collect();
         if !pq_coins.is_empty() {
-            let prepared = tx
-                .prepare_pq_inputs(&legacy_coins, &pq_coins)
-                .map_err(|_| Error::InvalidSignature)?;
-            for index in 0..pq_coins.len() {
-                prepared
-                    .verify(index)
-                    .map_err(|_| Error::InvalidSignature)?;
+            // A shared spend evaluates its first input's script once, for every input.
+            if tx.pq_parts().map(|parts| parts.sighash_variant()) != Some(variant) {
+                return Err(Error::EffectsMismatch);
             }
+            tx.prepare_pq_inputs(&legacy_coins, &pq_coins)
+                .map_err(|_| Error::InvalidSignature)?
+                .verify_all()
+                .map_err(|_| Error::InvalidSignature)?;
         }
         if let Some(bundle) = tx.transparent_bundle() {
             for (index, input) in bundle.vin.iter().enumerate() {

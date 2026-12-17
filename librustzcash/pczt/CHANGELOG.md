@@ -7,9 +7,22 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- v3 PCZTs carry shared authorization of PQ transparent inputs (the draft ZIP
+  "Shared Authorization for Post-Quantum Transparent Inputs"), which Common
+  marks on every input. `v3::Pczt::pq_sighash_variant` says how the PQ inputs
+  are authorized after checking every condition of sharing against the PCZT's
+  branch and legacy inputs. Creating, parsing, combining, updating, signing,
+  finalizing and extracting all refuse a section that breaks one, and an
+  offline parser without a branch that allows sharing refuses a shared PCZT.
+  Signers are asked for the first input only, and extraction verifies the
+  shared authorization with one script evaluation.
+
 ### Changed
 
-- Build against an unreleased Common revision that adds the NU9 network upgrade.
+- Build against an unreleased Common revision that adds the NU9 network upgrade
+  and shared authorization of PQ transparent inputs.
   `Creator::new` gives NU9 the v6 format, as it does NU8, and the updater
   accepts anchor updates for NU9 PCZTs.
 
