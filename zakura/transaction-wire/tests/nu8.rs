@@ -325,3 +325,38 @@ fn a_coinbase_spends_from_no_pool() {
         );
     }
 }
+
+/// `bytes` with the spends-enabled flag of its `pool` action bundle cleared. The flags
+/// are the last byte of the bundle's effecting data.
+fn outputs_only(bytes: &[u8], pool: BundleType) -> Vec<u8> {
+    let (header, deltas, mut effects, auth) = Envelope::read(bytes).unwrap().into_parts();
+    let data = &mut effects
+        .iter_mut()
+        .find(|b| b.bundle.bundle_type == pool)
+        .unwrap()
+        .data;
+    *data.last_mut().unwrap() &= !1;
+    let mut wire = Vec::new();
+    Envelope::new(header, deltas, effects, auth)
+        .unwrap()
+        .write(&mut wire)
+        .unwrap();
+    wire
+}
+
+#[test]
+fn a_coinbase_may_carry_an_outputs_only_orchard_or_ironwood_bundle() {
+    let shielded = hex::decode(include_str!("fixtures/v7/shielded.hex").trim()).unwrap();
+    for pool in [BundleType::ORCHARD, BundleType::IRONWOOD] {
+        let coinbase = common::with_coinbase(&outputs_only(&shielded, pool), &[pool]);
+        let view = common::assert_matches_oracle(&coinbase);
+        assert!(view.is_coinbase());
+        let bundle = if pool == BundleType::ORCHARD {
+            view.orchard()
+        } else {
+            view.ironwood()
+        }
+        .unwrap();
+        assert!(!bundle.spends_enabled() && bundle.outputs_enabled());
+    }
+}
