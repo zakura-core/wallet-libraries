@@ -16,6 +16,8 @@ and this library adheres to Rust's notion of
   to one single-key or threshold address and nothing else. The choice is made
   before the first fee quote, so the fee, change and relay-size check follow
   it; otherwise the payment is quoted with each input signed individually.
+  The shared fee is Common's ZIP 317 fee, which counts each input after the
+  first at the legacy rate, as the draft ZIP says.
   `QuotedPayment::authorization` gives the form chosen and
   `QuotedPayment::not_shared` the reason (`NotShared`) when the caller asked
   and the inputs cannot share. `SharingSupport` says what the caller's

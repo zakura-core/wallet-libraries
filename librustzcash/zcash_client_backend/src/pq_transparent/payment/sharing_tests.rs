@@ -124,12 +124,33 @@ fn total(count: usize) -> Zatoshis {
     Zatoshis::from_u64(COIN_VALUE * count as u64).unwrap()
 }
 
+/// The fee of `actions` logical actions under the standard ZIP 317 rule.
+fn fee_of(actions: u64) -> Zatoshis {
+    Zatoshis::from_u64(5_000 * actions).unwrap()
+}
+
+/// The fee that the signed and extracted transaction of `quote` pays.
+fn signed_fee(
+    net: &LocalNetwork,
+    quote: &QuotedPayment,
+    key: &bonsai::SigningKey,
+    inputs: &[SelectedCoin],
+) -> Zatoshis {
+    let bytes = signed_bytes(net, quote, key, inputs);
+    let tx = Transaction::read(&bytes[..], BranchId::Nu9).unwrap();
+    let fee = -i64::from(tx.v7_fields().unwrap().value_deltas.fee);
+    Zatoshis::from_nonnegative_i64(fee).unwrap()
+}
+
 #[test]
 fn coins_of_one_key_share_and_pay_the_zip_317_fee_of_the_shared_form() {
     let net = network(true);
     let key = key(2);
     let rule = FeeRule::standard();
-    for count in [3, 10] {
+    // The draft ZIP's input actions for single-key inputs: (5 T + P + 5 S) / 800,
+    // rounded up, where shared inputs after the first count at the legacy rate. Sending
+    // everything pays one legacy output, which takes fewer actions.
+    for (count, shared_actions, individual_actions) in [(3, 11, 30), (10, 13, 99)] {
         let inputs = coins(&key, count);
         // Sending everything pays one legacy output.
         let quote = shared(
@@ -149,6 +170,8 @@ fn coins_of_one_key_share_and_pay_the_zip_317_fee_of_the_shared_form() {
             zip317_shared_pq_inputs_fee(&rule, count, script_len(&key), [LEGACY_OUTPUT_BYTES], 0)
                 .unwrap();
         assert_eq!(quote.fee, fee);
+        assert_eq!(quote.fee, fee_of(shared_actions));
+        assert_eq!(signed_fee(&net, &quote, &key, &inputs), quote.fee);
         assert_eq!(quote.recipient_value, (total(count) - fee).unwrap());
 
         // The entry points that do not ask keep signing each input alone.
@@ -163,6 +186,8 @@ fn coins_of_one_key_share_and_pay_the_zip_317_fee_of_the_shared_form() {
             alone.fee,
             zip317_pq_inputs_fee(&rule, count, script_len(&key), [LEGACY_OUTPUT_BYTES], 0).unwrap()
         );
+        assert_eq!(alone.fee, fee_of(individual_actions));
+        assert_eq!(signed_fee(&net, &alone, &key, &inputs), alone.fee);
         assert!(quote.fee < alone.fee);
 
         // An exact amount pays change back to the spent key, a PQ output.
@@ -179,6 +204,7 @@ fn coins_of_one_key_share_and_pay_the_zip_317_fee_of_the_shared_form() {
             zip317_shared_pq_inputs_fee(&rule, count, script_len(&key), [LEGACY_OUTPUT_BYTES], 1)
                 .unwrap();
         assert_eq!(quote.fee, fee);
+        assert_eq!(signed_fee(&net, &quote, &key, &inputs), quote.fee);
         assert_eq!(
             quote.change_value,
             ((total(count) - amount).unwrap() - fee).unwrap()
@@ -205,14 +231,18 @@ fn up_to_512_coins_share_within_the_relay_budget() {
     .unwrap();
     assert_eq!(quote.authorization, PqAuthorization::Shared);
 
+    let inputs = coins(&key, MAX_SHARED_PQ_INPUTS);
     let quote = shared(
         &net,
-        &coins(&key, MAX_SHARED_PQ_INPUTS),
+        &inputs,
         PaymentAmount::Max,
         SharingSupport::SingleKeyAndThreshold,
     )
     .unwrap();
     assert_eq!(quote.authorization, PqAuthorization::Shared);
+    // 148 input actions, the draft ZIP's figure for 512 single-key inputs.
+    assert_eq!(quote.fee, fee_of(148));
+    assert_eq!(signed_fee(&net, &quote, &key, &inputs), quote.fee);
     assert_eq!(
         quote.fee,
         zip317_shared_pq_inputs_fee(
