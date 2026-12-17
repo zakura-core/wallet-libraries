@@ -600,3 +600,63 @@ impl Cosigner {
         copy.serialize()
     }
 }
+
+#[test]
+fn proposal_checks_pending_keys_across_policy_extensions() {
+    let net = network();
+    let chain = net.network_type();
+    let target = BlockHeight::from_u32(136);
+    let (addresses, cosigners) = exchange_keys(135, 2, 3);
+    let keys = cosigners[0].policy.keys();
+    let mut signer = SeedPqSigner::new(&cosigners[2].seed, &net, target).unwrap();
+    let next = PqKeyBatch::export(
+        &mut signer,
+        zip32::AccountId::ZERO,
+        PqProfile::Regular,
+        PqKeyIndex::new(2).unwrap(),
+        1,
+    )
+    .unwrap();
+    let pending = keys.updated_with_batches(&[next]).unwrap();
+    assert_eq!(keys.defined_indices(), pending.defined_indices());
+
+    // Only the last cosigner has supplied a third key. Disagreeing about
+    // that key leaves both spendable addresses unchanged.
+    let mut bytes = pending.encode();
+    *bytes.last_mut().unwrap() ^= 1;
+    let conflict = PqThresholdKeys::decode(chain, &bytes).unwrap();
+    let at =
+        |policy, i| ThresholdAddress::derive(chain, policy, PqKeyIndex::new(i).unwrap()).unwrap();
+    for (i, address) in addresses.iter().enumerate() {
+        assert_eq!(&at(&pending, i as u32), address);
+        assert_eq!(&at(&conflict, i as u32), address);
+    }
+
+    let coin = |policy, i| SelectedCoin::PqThreshold {
+        outpoint: OutPoint::new([5; 32], i),
+        value: Zatoshis::const_from_u64(2_000_000),
+        address: at(policy, i),
+    };
+    let (payees, _) = exchange_keys(136, 2, 3);
+    let recipient = Destination::PqTransparent(payees[0].receiver());
+    let quote = |first, second| {
+        payment::propose(
+            &net,
+            target,
+            &[coin(first, 0), coin(second, 1)],
+            &recipient,
+            PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+            None,
+            &zip317::FeeRule::standard(),
+        )
+    };
+    for (first, second) in [(keys, &pending), (&pending, keys)] {
+        quote(first, second).unwrap();
+    }
+    for (first, second) in [(&pending, &conflict), (&conflict, &pending)] {
+        assert!(matches!(
+            quote(first, second),
+            Err(payment::PaymentError::InvalidInput)
+        ));
+    }
+}
