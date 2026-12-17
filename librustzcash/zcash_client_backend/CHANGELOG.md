@@ -33,6 +33,10 @@ and this library adheres to Rust's notion of
 - Build against an unreleased Common git revision that adds the NU9 network
   upgrade and shared authorization of PQ transparent inputs.
 - `QuotedPayment` has the new public fields `authorization` and `not_shared`.
+- `PaymentError` has the new variants `TooLargeIndividually`, for a payment
+  whose inputs cannot share and are too large signed individually, with the
+  reason they cannot share, and `SharedAuthorization`, with the reason Common's
+  builder refused to let them share.
 
 ### Fixed
 

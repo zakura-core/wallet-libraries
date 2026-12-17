@@ -232,7 +232,7 @@ fn up_to_512_coins_share_within_the_relay_budget() {
             PaymentAmount::Max,
             SharingSupport::SingleKeyAndThreshold
         ),
-        Err(PaymentError::TooLarge)
+        Err(PaymentError::TooLargeIndividually(NotShared::InputCount))
     ));
 }
 
@@ -558,4 +558,21 @@ fn coins_of_one_threshold_address_share() {
         )
         .unwrap()
     );
+}
+
+#[test]
+fn a_coin_spent_twice_is_refused_before_a_form_is_chosen() {
+    let net = network(true);
+    let key = key(2);
+    let mut inputs = coins(&key, 2);
+    inputs.push(coin_of(&key, 0, 0));
+    assert!(matches!(
+        shared(
+            &net,
+            &inputs,
+            PaymentAmount::Max,
+            SharingSupport::SingleKeyAndThreshold
+        ),
+        Err(PaymentError::DuplicateInput)
+    ));
 }

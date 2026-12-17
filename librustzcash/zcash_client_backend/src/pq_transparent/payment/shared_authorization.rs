@@ -5,8 +5,6 @@
 //! it pays a lower fee, and a quote must not promise a fee that the signer then cannot
 //! meet. When sharing is not possible the payment is priced and built with each input
 //! signed individually.
-use std::collections::BTreeSet;
-
 use transparent::pq::ParameterSet;
 use zcash_primitives::transaction::{TransactionBranch, v7::MAX_SHARED_PQ_INPUTS};
 use zcash_protocol::consensus::BranchId;
@@ -57,8 +55,6 @@ pub enum NotShared {
     DifferentAddresses,
     /// The payment spends fewer than 2 or more than 512 coins.
     InputCount,
-    /// Two inputs spend the same coin.
-    RepeatedOutpoint,
 }
 
 /// Decides whether `inputs` can share one authorization on `branch`, given what the
@@ -101,16 +97,7 @@ pub(crate) fn shared_authorization(
     if !(2..=MAX_SHARED_PQ_INPUTS).contains(&inputs.len()) {
         return Err(NotShared::InputCount);
     }
-    let mut outpoints = BTreeSet::new();
-    for input in inputs {
-        if let SelectedCoin::PqTransparent { outpoint, .. }
-        | SelectedCoin::PqThreshold { outpoint, .. } = input
-        {
-            if !outpoints.insert(outpoint) {
-                return Err(NotShared::RepeatedOutpoint);
-            }
-        }
-    }
+    // A coin spent twice is refused before this, as `PaymentError::DuplicateInput`.
     Ok(())
 }
 
@@ -314,12 +301,6 @@ mod tests {
             shared_authorization(&inputs, nu9(), SharingSupport::SingleKeyAndThreshold),
             Err(NotShared::DifferentAddresses)
         );
-        let mut repeated = vec![threshold_coin(0, 0), threshold_coin(0, 1)];
-        repeated.push(threshold_coin(0, 0));
-        assert_eq!(
-            shared_authorization(&repeated, nu9(), SharingSupport::SingleKeyAndThreshold),
-            Err(NotShared::RepeatedOutpoint)
-        );
     }
 
     #[test]
@@ -364,15 +345,5 @@ mod tests {
                 Err(NotShared::InputKind)
             );
         }
-    }
-
-    #[test]
-    fn a_coin_spent_twice_is_not_shared() {
-        let mut inputs = coins(3);
-        inputs.push(pq_coin(7, 1));
-        assert_eq!(
-            shared_authorization(&inputs, nu9(), SharingSupport::SingleKeyAndThreshold),
-            Err(NotShared::RepeatedOutpoint)
-        );
     }
 }
