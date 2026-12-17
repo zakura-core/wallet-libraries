@@ -105,9 +105,10 @@ and Ironwood anchors, and the proof length rule agree with ZIP 229.
   lack of cryptographic validation.
 - `tests/shared_authorization.rs`: shared authorization of PQ inputs, including
   the draft ZIP's three-input example, the 2 and 512 input bounds and every
-  encoding rejection. Common's typed decoder reads only variant 0, so these
-  compare the transaction ID with Common's ZIP 248 envelope, which also shows
-  that the authorizing digest differs from the individually signed form.
+  encoding rejection. Each case is compared with Common's typed decoder and its
+  v7 transaction rules, which give a node's verdict, and with Common's ZIP 248
+  envelope, which computes the transaction ID and shows that the authorizing
+  digest differs from the individually signed form.
 - `tests/dependencies.rs`: runs `cargo tree` and fails if a normal or build
   dependency is a shielded, proving, primitives, wallet or node crate.
 
