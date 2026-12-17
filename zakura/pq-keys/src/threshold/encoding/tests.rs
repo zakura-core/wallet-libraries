@@ -5,7 +5,8 @@ use NetworkType::{Main, Regtest, Test};
 // "Encoded wallet policy on Testnet". Keep independent of the encoder.
 const BATCH_HEX: &str = concat!(
     "5a34384201000000",
-    "0100",
+    "01000109",
+    "01",
     "0707070707070707070707070707070707070707070707070707070707070707",
     "3005010399910800090100",
     "02",
@@ -14,14 +15,14 @@ const BATCH_HEX: &str = concat!(
 );
 const POLICY_HEX: &str = concat!(
     "5a34385001000000",
-    "0102",
-    "0100",
+    "0100010102",
+    "01",
     "0707070707070707070707070707070707070707070707070707070707070707",
     "3005010399910800000100",
     "02",
     "03030303030303030303030303030303030303030303030303030303030303030303030303030303",
     "02020202020202020202020202020202020202020202020202020202020202020202020202020202",
-    "0100",
+    "01",
     "0606060606060606060606060606060606060606060606060606060606060606",
     "3005010399910800000101",
     "01",
@@ -38,7 +39,7 @@ fn bytes(hex: &str) -> Vec<u8> {
 #[test]
 fn testnet_examples() {
     let raw = bytes(BATCH_HEX);
-    assert_eq!(raw.len(), 134);
+    assert_eq!(raw.len(), 137);
     let batch = PqKeyBatch::decode(Test, &raw).unwrap();
     assert_eq!(batch.seed_fingerprint().to_bytes(), [7; 32]);
     assert_eq!(u32::from(batch.account()), 3);
@@ -47,7 +48,7 @@ fn testnet_examples() {
     assert_eq!(batch.encode(), raw);
 
     let raw = bytes(POLICY_HEX);
-    assert_eq!(raw.len(), 222);
+    assert_eq!(raw.len(), 223);
     let policy = PqThresholdKeys::decode(Test, &raw).unwrap();
     assert_eq!(policy.threshold(), 1);
     assert_eq!(policy.defined_indices(), 0..1);
@@ -61,7 +62,7 @@ fn testnet_examples() {
     assert_eq!(policy.encode(), raw);
     assert_eq!(
         policy.policy_hash().as_slice(),
-        bytes("c0a24786cb82fe3e42123949b162318722a4c113a1428f3beafc6210a849d908",)
+        bytes("74d66bbbe5e0b6be0f006ffe58de8d5316327a04edc90503e18bbc23d1a15cbb",)
     );
 }
 
@@ -88,35 +89,42 @@ fn exactly_one_message() {
 #[test]
 fn invalid_batch_fields_and_lengths() {
     let raw = bytes(BATCH_HEX);
-    assert!(PqKeyBatch::decode(Regtest, &raw).is_err());
-    // Network, format, ZIP, path length, coin, script, branch, scheme, mode, count.
+    assert!(PqKeyBatch::decode(Main, &raw).is_err());
+    assert_eq!(PqKeyBatch::decode(Regtest, &raw).unwrap().encode(), raw);
+    // Common parameters, explicit start, tag, PCZT origin and count.
     for (offset, value) in [
-        (8, 3),
+        (8, 2),
         (9, 1),
-        (42, 49),
-        (43, 4),
-        (44, 2),
-        (46, 0x98),
-        (49, 1),
-        (51, 2),
+        (10, 2),
+        (11, 8),
+        (12, 2),
+        (45, 49),
+        (46, 4),
+        (47, 2),
+        (49, 0x98),
+        (52, 1),
         (52, 2),
-        (53, 0),
+        (53, 8),
+        (54, 2),
+        (55, 2),
+        (56, 0),
     ] {
         let mut bad = raw.clone();
         bad[offset] = value;
         assert!(PqKeyBatch::decode(Test, &bad).is_err(), "offset {offset}");
     }
     for (offset, value) in [
-        (42, "b000"),
-        (43, "8500"),
-        (45, "8080808008"),
-        (50, "8080808008"),
-        (50, "ffffffff07"), // two keys cannot fit at the last index
-        (53, "8200"),
-        (53, "8080808001"),
-        (53, "ffffffff0f"),
-        (53, "8280808010"),
-        (53, "828080808000"),
+        (11, "8900"),
+        (11, "8080808008"),
+        (45, "b000"),
+        (46, "8500"),
+        (48, "8080808008"),
+        (53, "8080808008"),
+        (56, "8200"),
+        (56, "8080808001"),
+        (56, "ffffffff0f"),
+        (56, "8280808010"),
+        (56, "828080808000"),
     ] {
         let mut bad = raw.clone();
         bad.splice(offset..=offset, bytes(value));
@@ -130,16 +138,27 @@ fn invalid_batch_fields_and_lengths() {
 #[test]
 fn invalid_policy_shape() {
     let raw = bytes(POLICY_HEX);
-    assert!(PqThresholdKeys::decode(Regtest, &raw).is_err());
+    assert!(PqThresholdKeys::decode(Main, &raw).is_err());
+    let local = PqThresholdKeys::decode(Regtest, &raw).unwrap();
+    assert_eq!(local.parameters().network(), Regtest);
+    assert_eq!(local.encode(), raw);
+    assert_eq!(
+        local.policy_hash(),
+        PqThresholdKeys::decode(Test, &raw).unwrap().policy_hash()
+    );
     for (offset, value) in [
-        (8, "00"),
-        (8, "03"),
+        (8, "02"),
         (9, "01"),
-        (9, "15"),
-        (9, "8200"),
-        (9, "ffffffff0f"),
-        (52, "01"),
-        (136, "02"), // second batch network
+        (10, "02"),
+        (11, "00"),
+        (11, "03"),
+        (12, "01"),
+        (12, "15"),
+        (12, "8200"),
+        (12, "ffffffff0f"),
+        (13, "02"),
+        (54, "01"),
+        (138, "02"),
     ] {
         let mut bad = raw.clone();
         bad.splice(offset..=offset, bytes(value));
@@ -148,6 +167,29 @@ fn invalid_policy_shape() {
             "offset {offset}, {value}"
         );
     }
+}
+
+#[test]
+fn signing_decoders_require_every_origin() {
+    let mut batch = bytes(BATCH_HEX);
+    batch.splice(12..56, [0]);
+    assert_eq!(
+        PqKeyBatch::decode(Test, &batch),
+        Err(PqEncodingError::MissingOrigin)
+    );
+    let mut policy = bytes(POLICY_HEX);
+    policy.splice(138..182, [0]);
+    assert_eq!(
+        PqThresholdKeys::decode(Test, &policy),
+        Err(PqEncodingError::MissingOrigin)
+    );
+    batch.splice(11..12, bytes("ffffffff07"));
+    assert!(matches!(
+        PqKeyBatch::decode(Test, &batch),
+        Err(PqEncodingError::Batch(
+            PqKeyBatchError::IndexOverflow { .. }
+        ))
+    ));
 }
 
 #[test]
