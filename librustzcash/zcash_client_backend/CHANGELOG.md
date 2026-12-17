@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Fixed
+
+- PQ transparent multisig proposals reject conflicting public key lists even
+  when cosigner metadata matches. Addresses derived before and after an
+  append-only policy extension can still be spent together.
+
 ## [0.2.0-rc.8] - 2026-12-16
 
 ### Changed

@@ -159,7 +159,7 @@ impl PqThresholdKeys {
         write(POLICY);
         write(&[self.threshold]);
         write_integer(self.batches.len() as u32, &mut write);
-        for batch in &self.batches {
+        for batch in self.batches() {
             batch.write_body(&mut write);
         }
     }

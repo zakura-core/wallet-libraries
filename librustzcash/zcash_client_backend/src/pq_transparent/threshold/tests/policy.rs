@@ -121,3 +121,40 @@ fn pczt_v3_inputs_carry_the_same_origin_bytes_as_zip48_batches() {
         assert!(wire.windows(origin.len()).any(|window| window == origin));
     }
 }
+
+// A key list can disagree even when every ZIP 48 origin is identical.
+#[test]
+fn proposal_rejects_conflicting_keys_under_the_same_cosigner_metadata() {
+    let network = NetworkType::Test;
+    let keys = two_of_three().keys;
+    let mut bytes = keys.encode();
+    // The last byte belongs to the last cosigner's key at index one.
+    *bytes.last_mut().unwrap() ^= 1;
+    let conflicting = PqThresholdKeys::decode(network, &bytes).unwrap();
+    let coin = |policy, i| SelectedCoin::PqThreshold {
+        outpoint: OutPoint::new([5; 32], i),
+        value: Zatoshis::const_from_u64(2_000_000),
+        address: ThresholdAddress::derive(network, policy, PqKeyIndex::new(i).unwrap()).unwrap(),
+    };
+    let quote = |coins: &[SelectedCoin]| {
+        propose(
+            &NETWORK,
+            target(),
+            coins,
+            &Destination::Legacy {
+                network,
+                address: legacy_address(),
+            },
+            PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+            None,
+            &FeeRule::standard(),
+        )
+    };
+    assert!(quote(&[coin(&keys, 0), coin(&keys, 1)]).is_ok());
+    for coins in [
+        [coin(&keys, 0), coin(&conflicting, 1)],
+        [coin(&conflicting, 1), coin(&keys, 0)],
+    ] {
+        assert!(matches!(quote(&coins), Err(PaymentError::InvalidInput)));
+    }
+}

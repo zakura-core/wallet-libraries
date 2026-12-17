@@ -129,7 +129,7 @@ let commitments: Vec<_> = addresses.iter()
     .collect();
 
 // Alice, after independently authenticating each list and its position.
-// Obtain agreed_hash from the other participants over a trusted channel.
+// Compare with the other cosigners on a separate authenticated channel.
 let received = PqThresholdKeys::decode(net.network_type(), &policy_bytes)?;
 if received.threshold() != 2 || received.batches().len() != 3 {
     return Err("unexpected threshold or cosigner count".into());
@@ -141,9 +141,11 @@ let policy = checked.policy().clone();
 assert_eq!(checked.commitments(), commitments.as_slice());
 ```
 
-Each participant computes `keys.policy_hash()` locally. Compare all 32 bytes
-over an authenticated channel, including for updates. Display all 64 hex digits
-in digest order. Pass `None` only when no hash comparison is being made.
+At setup and on every update, each participant computes `keys.policy_hash()`
+locally. Compare all 32 bytes over an authenticated channel separate from the
+one that carried the batches. For example, exchange batches in a verified
+group chat and compare hashes in person. Display all 64 hex digits in digest
+order. Pass `None` only when no hash comparison is being made.
 Reject any mismatch. Matching hashes establish agreement on the public bytes
 but cannot establish who supplied the keys or whether anyone backed them up.
 
@@ -221,11 +223,16 @@ let quote = payment::propose(
 let unsigned = quote.pczt.serialize();
 ```
 
-Use coins from one threshold policy only. Pass `None` for change. The builder
-returns change to the spent policy address with the lowest index. Check
-backup coverage for that index even if your wallet never displayed it. Inspect
-`quote.recipient_value`, `quote.change_value` and `quote.fee` before sending
-the same unsigned bytes and funding transactions to each cosigner.
+Derive selected addresses from one accepted policy. You can spend an older
+address alongside one derived after a policy extension. The builder checks
+that one of the selected addresses comes from a policy that retains every
+cosigner and key from the others, including keys beyond the shortest list.
+
+Pass `None` for change. The builder returns change to the spent policy address
+with the lowest index. Check backup coverage for that index even if your wallet
+never displayed it. Inspect `quote.recipient_value`, `quote.change_value` and
+`quote.fee` before sending the same unsigned bytes and funding transactions to
+each cosigner.
 
 In the 2-of-3 Regtest example, two 10,000,000-zatoshi inputs pay 100,000
 zatoshis with a fee of 198,000, leaving 19,702,000 in change. Use the quote
