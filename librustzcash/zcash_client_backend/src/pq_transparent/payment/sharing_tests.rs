@@ -370,6 +370,67 @@ fn a_shared_payment_is_signed_once_and_extracts_as_a_shared_transaction() {
     assert_eq!(scripts, [script_len(&key), 0, 0]);
 }
 
+/// Signs `quote` with `key`, the key of every coin in `inputs`, and returns the encoded
+/// transaction after Common has read and verified it.
+fn signed_bytes(
+    net: &LocalNetwork,
+    quote: &QuotedPayment,
+    key: &bonsai::SigningKey,
+    inputs: &[SelectedCoin],
+) -> Vec<u8> {
+    let mut signed = Pczt::parse(&quote.pczt.serialize(), net, TARGET.into()).unwrap();
+    signed
+        .sign_bonsai(|request| {
+            Ok::<_, Infallible>(Some(
+                key.sign(request.digest(), request.signing_context())
+                    .unwrap(),
+            ))
+        })
+        .unwrap();
+    let tx = Pczt::parse(&quote.pczt.serialize(), net, TARGET.into())
+        .unwrap()
+        .combine(signed)
+        .unwrap()
+        .finalize()
+        .unwrap()
+        .extract()
+        .unwrap();
+    let mut bytes = Vec::new();
+    checked(&tx, inputs).write(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn signed_shared_transactions_have_the_zip_sizes() {
+    // The draft ZIP gives the size of the PQ inputs of single-key spends: 7,989 bytes
+    // for 3 shared inputs and 23,709 signed individually, 8,290 and 79,030 for 10, and
+    // 29,876 for 512 shared inputs. The transactions below differ only in their inputs,
+    // since sending everything pays one legacy output of the same size, so their
+    // encoded lengths differ by the same amounts, plus the growth of length prefixes
+    // the ZIP's figures leave out.
+    let net = network(true);
+    let key = key(2);
+    let encoded = |count: usize, support: SharingSupport| {
+        let inputs = coins(&key, count);
+        let quote = shared(&net, &inputs, PaymentAmount::Max, support).unwrap();
+        signed_bytes(&net, &quote, &key, &inputs).len()
+    };
+    let shared_3 = encoded(3, SharingSupport::SingleKey);
+    let shared_10 = encoded(10, SharingSupport::SingleKey);
+    let shared_512 = encoded(MAX_SHARED_PQ_INPUTS, SharingSupport::SingleKey);
+    let individual_3 = encoded(3, SharingSupport::None);
+    let individual_10 = encoded(10, SharingSupport::None);
+    assert_eq!(individual_3 - shared_3, 23_709 - 7_989);
+    // The authorizing data of 10 individual inputs is longer than 65,535 bytes, so its
+    // length prefix takes 5 bytes instead of 3.
+    assert_eq!(individual_10 - shared_10, 79_030 - 8_290 + 2);
+    // The effecting data of 10 inputs is longer than 252 bytes, so its length prefix
+    // takes 3 bytes instead of 1.
+    assert_eq!(shared_10 - shared_3, 8_290 - 7_989 + 2);
+    // So is that of 512 inputs, and the input count also takes 3 bytes instead of 1.
+    assert_eq!(shared_512 - shared_3, 29_876 - 7_989 + 4);
+}
+
 /// `pczt` serialized with the shared marker removed from every PQ input, as a party that
 /// drops unknown proprietary entries would return it.
 fn stripped(pczt: &Pczt) -> Vec<u8> {
