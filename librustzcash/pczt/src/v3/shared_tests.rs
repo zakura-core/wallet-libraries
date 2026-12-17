@@ -529,3 +529,35 @@ fn a_finalized_shared_pczt_combines_with_an_unfinalized_copy() {
         checked(&tx, &coins(&Lock::SingleKey, 3));
     }
 }
+
+#[test]
+fn parsing_refuses_a_shared_pczt_relabelled_to_nu8_or_given_a_legacy_input() {
+    let refused = |result: Result<Pczt, Error>| {
+        matches!(
+            result,
+            Err(Error::InvalidPq(section::ParseError::SharedAuthorization(
+                _
+            )))
+        )
+    };
+    let shared = proposal(&Lock::SingleKey, 3, true);
+
+    // The same PCZT labelled with NU8's branch ID passes every branch check, on a chain
+    // at NU8 and on a device that assumes NU8, and is refused only for sharing.
+    let mut relabelled = copy(&shared);
+    relabelled.global.consensus_branch_id = BranchId::Nu8.into();
+    let bytes = relabelled.serialize();
+    assert!(refused(Pczt::parse(&bytes, &network(), 12.into())));
+    assert!(refused(Pczt::parse_on_device(&bytes, NetworkType::Regtest)));
+
+    // A legacy input rules out sharing on NU9 too.
+    let mut with_legacy = copy(&shared);
+    with_legacy.legacy = legacy_spend().legacy;
+    let bytes = with_legacy.serialize();
+    assert!(refused(parse(&bytes)));
+    assert!(refused(Pczt::parse_on_device_with_branch(
+        &bytes,
+        NetworkType::Regtest,
+        |_| Some(BranchId::Nu9.into())
+    )));
+}
