@@ -12,7 +12,9 @@
 //! address from [`PqThresholdPolicy::keys_at`].
 
 mod encoding;
+mod viewing;
 pub use encoding::PqEncodingError;
+pub use viewing::{PqViewingError, PqViewingKeyBatch, PqViewingPolicy};
 
 use core::ops::Range;
 use std::{collections::HashSet, sync::Arc};
@@ -302,24 +304,32 @@ impl PqKeyBatch {
         if !self.same_cosigner(next) {
             return Err(PqKeyBatchError::NotAContinuation);
         }
-        let start = next.start.index();
-        let held = self.indices();
-        if start < held.start || start > held.end {
-            return Err(PqKeyBatchError::NotContiguous {
-                expected: held.end,
-                start,
-            });
-        }
-        let existing = &self.keys[(start - held.start) as usize..];
-        if let Some(offset) = existing.iter().zip(&next.keys).position(|(a, b)| a != b) {
-            return Err(PqKeyBatchError::ConflictingKey {
-                index: start + offset as u32,
-            });
-        }
-        let overlap = existing.len().min(next.keys.len());
-        self.keys.extend_from_slice(&next.keys[overlap..]);
-        Ok(())
+        append_keys(self.indices(), &mut self.keys, next.start, &next.keys)
     }
+}
+
+fn append_keys(
+    held: Range<u32>,
+    keys: &mut Vec<PqPublicKey>,
+    start: PqKeyIndex,
+    incoming: &[PqPublicKey],
+) -> Result<(), PqKeyBatchError> {
+    let start = start.index();
+    if start < held.start || start > held.end {
+        return Err(PqKeyBatchError::NotContiguous {
+            expected: held.end,
+            start,
+        });
+    }
+    let existing = &keys[(start - held.start) as usize..];
+    if let Some(offset) = existing.iter().zip(incoming).position(|(a, b)| a != b) {
+        return Err(PqKeyBatchError::ConflictingKey {
+            index: start + offset as u32,
+        });
+    }
+    let overlap = existing.len().min(incoming.len());
+    keys.extend_from_slice(&incoming[overlap..]);
+    Ok(())
 }
 
 /// Checks that `count` keys from `start` form a valid batch range: at least one key, and
@@ -705,20 +715,34 @@ fn check_policy(
     if network_byte(parameters.network) != network_byte(network) {
         return Err(PqPolicyError::WrongNetwork);
     }
-    let mut seen = HashSet::new();
-    for (cosigner, batch) in batches.iter().enumerate() {
-        if !batch.parameters.compatible(parameters) {
-            return Err(PqPolicyError::InconsistentParameters);
-        }
-        // Batch updates identify exactly one slot by metadata. Compare at
-        // most 20 slots without making a second representation of identity.
-        if batches[..cosigner]
+    if batches
+        .iter()
+        .any(|batch| !batch.parameters.compatible(parameters))
+    {
+        return Err(PqPolicyError::InconsistentParameters);
+    }
+    check_unique(
+        batches
             .iter()
-            .any(|prior| prior.same_cosigner(batch))
-        {
-            return Err(PqPolicyError::DuplicateCosigner { cosigner });
+            .map(|batch| (batch.start, encoding::KeyList::complete(batch))),
+    )
+}
+
+// The scheme, coin type and external script path are fixed within a policy.
+// Only disclosed identities can be compared. Pending keys count in every list.
+fn check_unique<'a>(
+    lists: impl Iterator<Item = (PqKeyIndex, encoding::KeyList<'a>)>,
+) -> Result<(), PqPolicyError> {
+    let mut seen = HashSet::new();
+    let mut origins = Vec::new();
+    for (cosigner, (start, list)) in lists.enumerate() {
+        if let Some(origin) = list.origin {
+            if origins.contains(&origin) {
+                return Err(PqPolicyError::DuplicateCosigner { cosigner });
+            }
+            origins.push(origin);
         }
-        for (index, key) in batch.indices().zip(&batch.keys) {
+        for (index, key) in (start.index()..).zip(list.keys) {
             if !seen.insert(key) {
                 return Err(PqPolicyError::DuplicateKey { cosigner, index });
             }
@@ -1009,6 +1033,8 @@ mod tests {
         let batches = signers.iter_mut().map(|s| export(s, 0, count)).collect();
         (signers, batches)
     }
+
+    mod viewing;
 
     #[test]
     fn metadata_must_identify_one_slot_even_with_distinct_keys() {
