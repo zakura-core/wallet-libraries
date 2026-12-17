@@ -1,6 +1,8 @@
 //! Coins of one threshold address whose inputs share one authorization.
 use super::*;
-use crate::pq_transparent::payment::{PqAuthorization, SharingSupport, propose_sharing_on_branch};
+use crate::pq_transparent::payment::{
+    PqAuthorization, SharingSupport, propose_sharing_on_branch, sharing_tests::stripped,
+};
 
 /// Testnet with NU9 active from [`target`], so payments there may share.
 #[derive(Clone, Copy)]
@@ -126,4 +128,37 @@ fn progress_of_an_individual_payment_counts_every_input() {
     assert!(!one.is_complete());
     let (second, _) = sign(&policy, 1, &quote.pczt, &funding);
     assert!(progress(&combine(first, [second]).unwrap(), &funding).is_complete());
+}
+
+#[test]
+fn replies_stripped_of_the_shared_marker_do_not_combine_with_the_kept_proposal() {
+    let policy = two_of_three();
+    let (quote, funding) = quote(&policy, SharingSupport::SingleKeyAndThreshold);
+    // A relay strips the marker from every input, so each cosigner signs five digests.
+    let relayed = parse(&stripped(&quote.pczt));
+    assert_eq!(relayed.fee().unwrap(), quote.fee);
+    let (reply_a, added) = sign(&policy, 0, &relayed, &funding);
+    assert_eq!(added, 5);
+    let (reply_b, _) = sign(&policy, 1, &relayed, &funding);
+
+    // Merged only with each other, the replies give an individually signed transaction
+    // at the shared form's fee.
+    let tx =
+        finalize_and_extract(combine(copy(&reply_a), [copy(&reply_b)]).unwrap(), &funding).unwrap();
+    assert_eq!(
+        tx.pq_parts().unwrap().sighash_variant(),
+        PqSighashVariant::Individual
+    );
+
+    // Merged into the kept proposal, they are refused.
+    assert!(combine_and_extract(copy(&quote.pczt), [reply_a, reply_b], &funding).is_err());
+
+    // Replies that kept the marker complete the shared payment.
+    let (reply_a, _) = sign(&policy, 0, &quote.pczt, &funding);
+    let (reply_b, _) = sign(&policy, 2, &quote.pczt, &funding);
+    let tx = combine_and_extract(copy(&quote.pczt), [reply_a, reply_b], &funding).unwrap();
+    assert_eq!(
+        tx.pq_parts().unwrap().sighash_variant(),
+        PqSighashVariant::Shared
+    );
 }

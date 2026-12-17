@@ -433,7 +433,7 @@ fn signed_shared_transactions_have_the_zip_sizes() {
 
 /// `pczt` serialized with the shared marker removed from every PQ input, as a party that
 /// drops unknown proprietary entries would return it.
-fn stripped(pczt: &Pczt) -> Vec<u8> {
+pub(in crate::pq_transparent) fn stripped(pczt: &Pczt) -> Vec<u8> {
     // Each input's proprietary map holds only the marker: one entry, the key and the
     // value `01`. Postcard writes it as the entry count, then each length-prefixed
     // string and byte string.

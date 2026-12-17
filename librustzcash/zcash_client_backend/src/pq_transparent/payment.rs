@@ -25,7 +25,7 @@ use super::{PqTransparentReceiver, check_activation, threshold::ThresholdAddress
 
 mod shared_authorization;
 #[cfg(test)]
-mod sharing_tests;
+pub(super) mod sharing_tests;
 
 use shared_authorization::shared_authorization;
 pub use shared_authorization::{NotShared, PqAuthorization, SharingSupport};
