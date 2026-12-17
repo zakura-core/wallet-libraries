@@ -22,6 +22,11 @@ and this library adheres to Rust's notion of
   signers support: nothing, single-key spends only (the ZIP lets signers add
   single-key support first), or single-key and threshold spends. Existing
   entry points sign each input individually.
+- `pq_transparent::threshold::combine_and_extract` merges the cosigners'
+  replies into the proposal as the caller built and kept it, then finalizes
+  and extracts. `combine` and `finalize_and_extract` now say to merge into that
+  kept copy: a reply whose shared marker a relay stripped is refused only
+  there.
 
 ### Changed
 
