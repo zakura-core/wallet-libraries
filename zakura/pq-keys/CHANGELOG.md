@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `PqThresholdKeys::preserves` checks whether a public policy retains the
+  threshold, ordered cosigners and every key of an earlier policy.
+
 ## [0.2.0-rc.7] - 2026-12-16
 
 ### Changed

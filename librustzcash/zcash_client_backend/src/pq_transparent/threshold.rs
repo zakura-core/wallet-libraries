@@ -100,13 +100,37 @@ impl std::error::Error for ThresholdError {}
 
 /// The address of a threshold policy at one index: the threshold body over every
 /// cosigner's key at that index, and where each key comes from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ThresholdAddress {
-    network: NetworkType,
+    policy: PqThresholdKeys,
     index: PqKeyIndex,
     threshold: Threshold,
     /// Each cosigner's key and its ZIP 48 origin, in cosigner order.
     key_origins: Vec<(PqPublicKey, KeyOrigin)>,
+}
+
+// A policy extension neither changes existing addresses nor makes unrelated
+// cosigners' future keys part of an address's debug output.
+impl PartialEq for ThresholdAddress {
+    fn eq(&self, other: &Self) -> bool {
+        self.network() == other.network()
+            && self.index == other.index
+            && self.threshold == other.threshold
+            && self.key_origins == other.key_origins
+    }
+}
+
+impl Eq for ThresholdAddress {}
+
+impl core::fmt::Debug for ThresholdAddress {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ThresholdAddress")
+            .field("network", &self.network())
+            .field("index", &self.index)
+            .field("threshold", &self.threshold)
+            .field("key_origins", &self.key_origins)
+            .finish()
+    }
 }
 
 impl ThresholdAddress {
@@ -156,7 +180,7 @@ impl ThresholdAddress {
             })
             .collect();
         Ok(Self {
-            network,
+            policy: keys.clone(),
             index,
             threshold,
             key_origins,
@@ -200,7 +224,7 @@ impl ThresholdAddress {
 
     /// The network the address is for.
     pub fn network(&self) -> NetworkType {
-        self.network
+        self.policy.parameters().network()
     }
 
     /// The address index.
@@ -226,7 +250,7 @@ impl ThresholdAddress {
     /// The receiver to pay. It is encoded like a single-key receiver: a payer cannot tell
     /// the two apart.
     pub fn receiver(&self) -> PqTransparentReceiver {
-        PqTransparentReceiver::from_commitment(self.network, PqScheme::Bonsai, self.commitment())
+        PqTransparentReceiver::from_commitment(self.network(), PqScheme::Bonsai, self.commitment())
     }
 
     /// The single-receiver Revision 2 payment address.
@@ -245,16 +269,9 @@ impl ThresholdAddress {
         PqTxOut::new(value, ParameterSet::Bonsai, self.commitment())
     }
 
-    /// What identifies the policy: `k`, and each cosigner's seed fingerprint, account and
-    /// profile in cosigner order. Two addresses with the same value belong to one policy.
-    pub(super) fn policy_id(&self) -> (usize, Vec<([u8; 32], u32, u8)>) {
-        (
-            self.threshold.required(),
-            self.key_origins
-                .iter()
-                .map(|(_, origin)| (*origin.seed_fingerprint(), origin.path()[1], origin.mode()))
-                .collect(),
-        )
+    /// The public lists used to derive this address, shared across indices.
+    pub(super) fn policy(&self) -> &PqThresholdKeys {
+        &self.policy
     }
 }
 

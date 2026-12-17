@@ -92,6 +92,7 @@ the seed and secret keys with the signer. For a software cosigner, create
 let batch = PqKeyBatch::export(
     &mut signer, account, PqProfile::Regular, PqKeyIndex::ZERO, 2,
 )?;
+let batch_bytes = batch.encode(); // Z48B version 1
 ```
 
 A batch contains one public key per index. There is no extended public key
@@ -99,11 +100,12 @@ from which the coordinator can derive more. Authenticate the batches before
 importing them, including retries. Agree on the exact network, threshold,
 cosigner count and ordered list of batches over a separate trusted channel.
 Testnet and Regtest share coin type 1, so retain the network in the backup.
-On import, validate the received network, format and scheme with
-`PqThresholdParameters::new` and pass the result to `PqKeyBatch::new`.
-All batches must use format 0 and scheme 1 (Bonsai). Each cosigner can
-choose a different mode. The draft leaves the batch and policy byte
-encodings open, so applications need an agreed format for this exchange.
+Use `Z48B` for one cosigner's batch and `Z48P` for a complete public policy.
+Both use the external ZIP 48 origin from PCZT v3. The decoder checks the exact
+network, format 0 and scheme 1 (Bonsai). Each cosigner can choose a different
+mode. Authenticate each contribution directly with its cosigner even if the
+coordinator relays a complete policy. Decoding checks the public structure
+only. Reject any discrepancy with the agreed participants or threshold.
 
 **Coordinator** and **cosigners** use the same ordered list. The coordinator
 checks the public policy. Each cosigner checks every key in its own batch with
@@ -112,8 +114,12 @@ is 0, Bob's is 1 and Charlie's is 2.
 
 ```rust
 // Coordinator
-let batches = vec![alice_batch, bob_batch, charlie_batch];
-let keys = PqThresholdKeys::new(net.network_type(), 2, batches.clone())?;
+let network = net.network_type();
+let batches = [alice_bytes, bob_bytes, charlie_bytes].iter()
+    .map(|wire| PqKeyBatch::decode(network, wire))
+    .collect::<Result<Vec<_>, _>>()?;
+let keys = PqThresholdKeys::new(network, 2, batches)?;
+let policy_bytes = keys.encode(); // Z48P version 1
 let addresses = ThresholdAddress::derive_range(
     net.network_type(), &keys, keys.defined_indices(),
 )?;
@@ -122,11 +128,26 @@ let commitments: Vec<_> = addresses.iter()
     .map(ThresholdAddress::commitment)
     .collect();
 
-// Alice, after receiving and authenticating the same batches
-let checked = ValidatedThresholdPolicy::accept(2, batches.clone(), 0, &mut signer)?;
+// Alice, after independently authenticating each list and its position.
+// Compare with the other cosigners on a separate authenticated channel.
+let received = PqThresholdKeys::decode(net.network_type(), &policy_bytes)?;
+if received.threshold() != 2 || received.batches().len() != 3 {
+    return Err("unexpected threshold or cosigner count".into());
+}
+let checked = ValidatedThresholdPolicy::accept_keys(
+    received, 0, &mut signer, Some(&agreed_hash),
+)?;
 let policy = checked.policy().clone();
 assert_eq!(checked.commitments(), commitments.as_slice());
 ```
+
+At setup and on every update, each participant computes `keys.policy_hash()`
+locally. Compare all 32 bytes over an authenticated channel separate from the
+one that carried the batches. For example, exchange batches in a verified
+group chat and compare hashes in person. Display all 64 hex digits in digest
+order. Pass `None` only when no hash comparison is being made.
+Reject any mismatch. Matching hashes establish agreement on the public bytes
+but cannot establish who supplied the keys or whether anyone backed them up.
 
 At index 0 the script requires two signatures from Alice's, Bob's and
 Charlie's first keys. The library sorts the script keys. Keep the original
@@ -140,36 +161,45 @@ Back up the complete public policy alongside the information needed to
 restore each local signer. A seed alone cannot recover the other public keys.
 Before displaying an address or using it for change, verify the agreed
 threshold and cosigner count and obtain confirmation that the backup includes
-every cosigner's key at that index. Persist each issued index **before**
-displaying its address. On restore, check the saved batches against the
-wallet's network again. Protect the backup because it reveals every address.
+every cosigner's key at that index.
+
+Persist each index as issued **before** displaying its address. When the
+wallet observes a payment to a policy address, mark its index as issued
+even if the wallet never displayed that address. These records must survive
+a restart.
+
+On restore, check the saved batches against the wallet's network again.
+Protect the backup because it reveals every address.
+Keep the local slot, issued indices and signing history separately. Restoring
+`Z48P` alone cannot recover issuance or the signing budget. Never reset that
+budget on import.
 
 ### Extend without replacing existing keys
 
-Merge each authenticated batch with `PqKeyBatch::extend`. A retry of indices
-5–14 when 0–9 are stored must match 5–9 and appends only 10–14. A complete
-replay changes nothing. A gap, conflicting key or metadata mismatch rejects
-the batch without changing the held keys. Supply the complete resulting
-lists, including unchanged batches, in the original order.
+Agree on which authenticated batches form an update and their order. Any
+subset of cosigners can supply keys. A retry of indices 5–14 against 0–9 must
+match 5–9 and appends only 10–14. A complete replay changes nothing. A gap,
+conflict, unknown cosigner or repeated key rejects the whole group.
 
 ```rust
-// Coordinator, with one authenticated continuation per participant
-let mut extended_batches = batches.clone();
-if continuations.len() != extended_batches.len() {
-    return Err("expected one continuation per cosigner".into());
-}
-for (batch, next) in extended_batches.iter_mut().zip(&continuations) {
-    batch.extend(next)?;
-}
-let candidate = keys.validate_update(2, extended_batches.clone())?;
+// Coordinator or cosigner, starting with the accepted public keys
+let updates = continuation_bytes.iter()
+    .map(|wire| PqKeyBatch::decode(network, wire))
+    .collect::<Result<Vec<_>, _>>()?;
+let candidate = keys.updated_with_batches(&updates)?;
 let new_indices = keys.defined_indices().end..candidate.defined_indices().end;
-let new_addresses = ThresholdAddress::derive_range(
-    net.network_type(), &candidate, new_indices,
-)?;
+let new_addresses = ThresholdAddress::derive_range(network, &candidate, new_indices)?;
+let next_hash = candidate.policy_hash();
 
-// Each cosigner also checks its own new keys on a candidate copy.
-let next = checked.updated(2, extended_batches, &mut signer)?;
+// Each cosigner, after independent agreement on the proposed hash
+let next = checked.updated_keys(candidate, &mut signer, Some(&agreed_next_hash))?;
 ```
+
+For a complete replacement, decode the received `Z48P` and pass it directly
+to `checked.updated_keys`. A coordinator without a signer checks it with
+`keys.validate_update(received.threshold(), received.into_batches())` before
+deriving new commitments and comparing hashes. Never treat an update as a
+fresh initial policy. Preserve every key, even beyond the shortest list.
 
 Adopt the candidate only after every check succeeds. Keep the previous
 policy on failure. Scan the newly defined commitments for earlier receipts
@@ -199,11 +229,16 @@ let quote = payment::propose(
 let unsigned = quote.pczt.serialize();
 ```
 
-Use coins from one threshold policy only. Pass `None` for change. The builder
-returns change to the spent policy address with the lowest index. Check
-backup coverage for that index even if your wallet never displayed it. Inspect
-`quote.recipient_value`, `quote.change_value` and `quote.fee` before sending
-the same unsigned bytes and funding transactions to each cosigner.
+Derive selected addresses from one accepted policy. You can spend an older
+address alongside one derived after a policy extension. The builder checks
+that one of the selected addresses comes from a policy that retains every
+cosigner and key from the others, including keys beyond the shortest list.
+
+Pass `None` for change. The builder returns change to the spent policy address
+with the lowest index. Check backup coverage for that index even if your wallet
+never displayed it. Inspect `quote.recipient_value`, `quote.change_value` and
+`quote.fee` before sending the same unsigned bytes and funding transactions to
+each cosigner.
 
 In the 2-of-3 Regtest example, two 10,000,000-zatoshi inputs pay 100,000
 zatoshis with a fee of 198,000, leaving 19,702,000 in change. Use the quote

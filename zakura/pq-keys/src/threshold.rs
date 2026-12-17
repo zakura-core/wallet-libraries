@@ -15,7 +15,7 @@ mod encoding;
 pub use encoding::PqEncodingError;
 
 use core::ops::Range;
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use zcash_protocol::consensus::NetworkType;
 use zip32::{AccountId, fingerprint::SeedFingerprint};
@@ -371,7 +371,9 @@ fn provision_range<S: PqThresholdSigner>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqThresholdKeys {
     threshold: u8,
-    batches: Vec<PqKeyBatch>,
+    // Addresses retain the public policy they came from. Share its lists so
+    // deriving a range does not copy the whole policy for every index.
+    batches: Arc<Vec<PqKeyBatch>>,
 }
 
 impl PqThresholdKeys {
@@ -401,7 +403,10 @@ impl PqThresholdKeys {
                 start: batch.start.index(),
             });
         }
-        Ok(Self { threshold, batches })
+        Ok(Self {
+            threshold,
+            batches: Arc::new(batches),
+        })
     }
 
     /// Apply one ordered group of authenticated ZIP 48 batches to a copy.
@@ -414,7 +419,7 @@ impl PqThresholdKeys {
         if batches.is_empty() {
             return Err(PqPolicyError::EmptyUpdate);
         }
-        let mut proposed = self.batches.clone();
+        let mut proposed = self.batches().to_vec();
         for (batch, next) in batches.iter().enumerate() {
             let held = proposed
                 .iter_mut()
@@ -435,13 +440,35 @@ impl PqThresholdKeys {
         threshold: u8,
         batches: Vec<PqKeyBatch>,
     ) -> Result<Self, PqPolicyError> {
+        self.check_preservation(threshold, &batches)?;
+        Self::new(self.parameters().network, threshold, batches)
+    }
+
+    /// Whether this policy keeps the threshold, ordered cosigner metadata and
+    /// every key of `earlier`, including keys beyond its last defined address.
+    /// Use this to check coins derived before and after an append-only update.
+    pub fn preserves(&self, earlier: &Self) -> bool {
+        earlier
+            .check_preservation(self.threshold, self.batches())
+            .is_ok()
+    }
+
+    fn check_preservation(
+        &self,
+        threshold: u8,
+        batches: &[PqKeyBatch],
+    ) -> Result<(), PqPolicyError> {
         if threshold != self.threshold {
             return Err(PqPolicyError::ChangedThreshold);
+        }
+        // Most selected addresses share the same immutable key lists.
+        if core::ptr::eq(self.batches(), batches) {
+            return Ok(());
         }
         if batches.len() != self.batches.len() {
             return Err(PqPolicyError::ChangedCosigners);
         }
-        for (cosigner, (held, new)) in self.batches.iter().zip(&batches).enumerate() {
+        for (cosigner, (held, new)) in self.batches.iter().zip(batches).enumerate() {
             if !held.same_cosigner(new) || held.start != new.start {
                 return Err(PqPolicyError::ChangedCosigner { cosigner });
             }
@@ -452,7 +479,7 @@ impl PqThresholdKeys {
                 return Err(PqPolicyError::ChangedKey { cosigner, index });
             }
         }
-        Self::new(self.parameters().network, threshold, batches)
+        Ok(())
     }
 
     /// The network, format and scheme checked across every batch at acceptance.
@@ -473,6 +500,11 @@ impl PqThresholdKeys {
     /// The cosigners' key batches, in cosigner order.
     pub fn batches(&self) -> &[PqKeyBatch] {
         &self.batches
+    }
+
+    /// Take the complete lists in policy order, copying only if still shared.
+    pub fn into_batches(self) -> Vec<PqKeyBatch> {
+        Arc::unwrap_or_clone(self.batches)
     }
 
     /// The indices the policy defines: those every batch covers. Since every batch starts at
