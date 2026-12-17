@@ -4,9 +4,14 @@ Use this guide to build a **2-of-3** payment flow. Alice, Bob and Charlie each
 hold a separate key. Any two can authorize a spend. A coordinator with no seed
 can generate addresses, propose payments, collect signatures and broadcast.
 
-Use an NU8-enabled Testnet or Regtest network. This implementation of
-[ZIP 48 Revision 1](https://github.com/zcash/zips/pull/1542) exports external
-batches only. Mainnet derivation and issuance remain disabled.
+[ZIP 48 Revision 1](https://github.com/zcash/zips/pull/1542) supports Mainnet,
+Testnet and Regtest with external batches only. For Mainnet, have each
+cosigner export a fresh batch using coin type 133. Changing the network
+label on a Testnet policy cannot produce the Mainnet keys.
+
+Address derivation takes no block height. Before issuing an address, check
+that NU8 is active on the policy's network. Payment construction and signing
+check activation at the target height.
 
 ## What crosses each boundary
 

@@ -4,6 +4,9 @@
 
 ### Added
 
+- ZIP 48 cosigners can derive Mainnet keys using coin type 133, export key
+  batches and sign with either Bonsai profile.
+
 - `PqThresholdKeys::preserves` checks whether a public policy retains the
   threshold, ordered cosigners and every key of an earlier policy.
 
