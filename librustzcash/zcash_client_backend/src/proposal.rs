@@ -466,10 +466,9 @@ impl<FeeRuleT, NoteRef> Proposal<FeeRuleT, NoteRef> {
         &self,
         params: &impl zcash_protocol::consensus::Parameters,
     ) -> Result<(), ProposalError> {
-        if params.is_nu_active(
-            zcash_protocol::consensus::NetworkUpgrade::Nu8,
-            self.min_target_height.into(),
-        ) {
+        if zcash_protocol::consensus::nu8_activation_height(&params)
+            .is_some_and(|nu8| nu8 <= self.min_target_height.into())
+        {
             for step in &self.steps {
                 // A Sapling spend with no requested output still creates padded outputs.
                 // The builder currently supports only transparent inputs from earlier steps.

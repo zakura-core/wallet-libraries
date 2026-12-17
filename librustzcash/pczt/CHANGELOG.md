@@ -13,6 +13,12 @@ and this library adheres to Rust's notion of
   `Creator::new` gives NU9 the v6 format, as it does NU8, and the updater
   accepts anchor updates for NU9 PCZTs.
 
+### Fixed
+
+- The v3 PCZT activation check follows the first NU8-or-later upgrade, so a
+  network that schedules NU9 without NU8 accepts PQ transparent PCZTs from NU9
+  activation.
+
 ## [0.2.0-rc.8] - 2026-12-16
 
 ### Added

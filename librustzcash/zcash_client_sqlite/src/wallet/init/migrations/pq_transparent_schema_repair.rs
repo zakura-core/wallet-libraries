@@ -221,7 +221,7 @@ fn require_discovery<P: consensus::Parameters>(
     conn: &Connection,
     params: &P,
 ) -> rusqlite::Result<()> {
-    let Some(activation) = params.activation_height(NetworkUpgrade::Nu8) else {
+    let Some(activation) = zcash_protocol::consensus::nu8_activation_height(&params) else {
         // Without a scheduled upgrade, discovery cannot complete for any account.
         conn.execute(
             "UPDATE pq_transparent_key_pools SET initial_scan_required = 1

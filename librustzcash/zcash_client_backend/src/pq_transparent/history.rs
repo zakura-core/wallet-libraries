@@ -146,8 +146,7 @@ pub async fn receiver_history_at<P: Parameters>(
     tip: BlockId,
     check_dispatch: impl FnOnce() -> Result<(), Status>,
 ) -> Result<IndexedHistory, Status> {
-    let activation = params
-        .activation_height(NetworkUpgrade::Nu8)
+    let activation = zcash_protocol::consensus::nu8_activation_height(&params)
         .ok_or_else(|| Status::failed_precondition("NU8 has no activation height"))?;
     if receiver.network != params.network_type() {
         return Err(Status::invalid_argument(

@@ -56,8 +56,7 @@ pub(super) fn scan_start<P: Parameters>(
         [id],
         |r| r.get(0),
     )?;
-    let activation = params
-        .activation_height(NetworkUpgrade::Nu8)
+    let activation = zcash_protocol::consensus::nu8_activation_height(&params)
         .ok_or(PqTransparentWalletError::Inactive)?;
     Ok(BlockHeight::from(birthday).max(activation))
 }

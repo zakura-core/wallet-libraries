@@ -222,10 +222,10 @@ async fn connect() -> (Node, CompactTxStreamerClient<Channel>, u32) {
         "the disposable indexer must support PQ addresses in its transparent address RPCs"
     );
     let start = node.height();
-    assert!(network().is_nu_active(
-        zcash_protocol::consensus::NetworkUpgrade::Nu8,
-        (start + 1).into(),
-    ));
+    assert!(
+        zcash_protocol::consensus::nu8_activation_height(&network())
+            .is_some_and(|nu8| nu8 <= (start + 1).into())
+    );
     (node, client, start)
 }
 

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The seed signer accepts a signing height from the first NU8-or-later
+  upgrade, so it works on a network that schedules NU9 without NU8.
+
 ## [0.2.0-rc.11] - 2026-12-19
 
 ### Changed
