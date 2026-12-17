@@ -1,10 +1,16 @@
 //! Shared authorization of PQ transparent inputs (sighash variant 1, provisional byte
 //! `01`): the first PQ input carries the script and every later one an empty script.
 //!
-//! Common's typed decoder only reads sighash variant 0, so these transactions are
-//! compared with Common's ZIP 248 envelope, which reads any `sighashInfo` and computes
-//! both the transaction ID and the authorizing digest from the exact bytes.
-use zcash_primitives::transaction::v7::Envelope;
+//! Each case is compared with Common in two ways: its ZIP 248 envelope, which reads any
+//! `sighashInfo` and computes the transaction ID and the authorizing digest from the
+//! exact bytes, and its typed decoder followed by its v7 transaction rules, which give
+//! the final verdict a node reaches without the spent coins.
+mod common;
+
+use zcash_primitives::transaction::{
+    Transaction,
+    v7::{Envelope, MAX_SHARED_PQ_INPUTS},
+};
 use zcash_protocol::consensus::BranchId;
 use zcash_transaction_wire::{DecodeError, TransactionView};
 
@@ -41,8 +47,8 @@ fn record(sighash_info: &[u8], script: &[u8]) -> Vec<u8> {
 }
 
 /// A v7 transaction whose transparent bundle spends `legacy` legacy coins and one PQ
-/// coin per entry of `sequences`, with no outputs, authorized by `records` (legacy
-/// inputs first).
+/// coin per entry of `sequences`, pays one PQ output, and is authorized by `records`
+/// (legacy inputs first).
 fn transaction(branch: u32, legacy: usize, sequences: &[u32], records: &[Vec<u8>]) -> Vec<u8> {
     let mut effects = Vec::new();
     compact_size(&mut effects, legacy);
@@ -58,7 +64,10 @@ fn transaction(branch: u32, legacy: usize, sequences: &[u32], records: &[Vec<u8>
         effects.extend((i as u32).to_le_bytes());
         effects.extend(sequence.to_le_bytes());
     }
-    effects.push(0); // PQ outputs
+    effects.push(1); // PQ outputs
+    effects.extend(900u64.to_le_bytes());
+    effects.extend([0, 1]); // format 0, Bonsai
+    effects.extend([0x11; 32]);
     effects.extend(0u32.to_le_bytes()); // lock time
 
     let mut tx = Vec::new();
@@ -68,9 +77,9 @@ fn transaction(branch: u32, legacy: usize, sequences: &[u32], records: &[Vec<u8>
     tx.extend(100u32.to_le_bytes()); // expiry height
     tx.push(2); // value pool deltas: transparent in, fee out
     tx.extend([0, 0]);
-    tx.extend(1_000i64.to_le_bytes());
+    tx.extend(100i64.to_le_bytes());
     tx.extend([5, 0]);
-    tx.extend((-1_000i64).to_le_bytes());
+    tx.extend((-100i64).to_le_bytes());
     tx.extend([1, 0, 0]);
     var_bytes(&mut tx, &effects);
     tx.extend([1, 0, 0]);
@@ -270,4 +279,178 @@ fn shared_authorization_is_valid_under_nu9_but_not_nu8() {
         rejection(&bytes),
         DecodeError::InvalidV7("shared PQ authorization is not valid under the NU8 branch")
     );
+}
+
+/// Where Common's typed reader stops a transaction that needs no spent coins to judge.
+#[derive(Debug, PartialEq, Eq)]
+enum Common {
+    /// Decoded, and passed the v7 transaction rules.
+    Accepted,
+    /// Did not decode.
+    RejectedAtDecode,
+    /// Decoded, then failed the v7 transaction rules with this shared authorization
+    /// error, written as Common debug-formats it.
+    RejectedByRules(String),
+}
+
+fn rule(error: &str) -> Common {
+    Common::RejectedByRules(format!("SharedPqAuthorization({error})"))
+}
+
+fn common_verdict(bytes: &[u8]) -> Common {
+    let raw = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let branch = BranchId::try_from(raw).expect("Common reads only known branch IDs");
+    match Transaction::read(bytes, branch) {
+        Err(_) => Common::RejectedAtDecode,
+        Ok(tx) => match tx.check_v7_transaction_rules() {
+            Ok(()) => Common::Accepted,
+            Err(error) => Common::RejectedByRules(format!("{error:?}")),
+        },
+    }
+}
+
+fn nu9() -> u32 {
+    u32::from(BranchId::Nu9)
+}
+
+#[test]
+fn accepted_shared_spends_match_common_field_for_field() {
+    let single_key = vec![0xab; 7_858];
+    let mut cases = vec![pq_spend(nu9(), 3, SHARED, &single_key, &[])];
+    // 252 and 253 inputs straddle the one- and three-byte input count encodings.
+    // Common's cap is the reader's, so the two cannot drift apart.
+    cases.extend(
+        [2, 252, 253, MAX_SHARED_PQ_INPUTS]
+            .map(|count| pq_spend(nu9(), count, SHARED, &[0x51], &[])),
+    );
+    for bytes in &cases {
+        assert_eq!(common_verdict(bytes), Common::Accepted);
+        let view = common::assert_matches_oracle(bytes);
+        assert!(view.v7().unwrap().shared_pq_authorization());
+        // Common's typed and envelope paths agree on the authorizing digest.
+        let tx = Transaction::read(&bytes[..], BranchId::Nu9).unwrap();
+        assert_eq!(
+            tx.auth_commitment(),
+            Envelope::read(&bytes[..])
+                .unwrap()
+                .auth_digest(|_| None)
+                .unwrap()
+        );
+    }
+
+    // The individual form of the same effects has the same ID and another digest.
+    let individual = pq_spend(nu9(), 3, INDIVIDUAL, &single_key, &single_key);
+    assert_eq!(common_verdict(&individual), Common::Accepted);
+    let shared = Transaction::read(&cases[0][..], BranchId::Nu9).unwrap();
+    let individual = Transaction::read(&individual[..], BranchId::Nu9).unwrap();
+    assert_eq!(shared.txid(), individual.txid());
+    assert_ne!(shared.auth_commitment(), individual.auth_commitment());
+}
+
+#[test]
+fn rejected_shared_encodings_are_rejected_by_common_too() {
+    let shared_records = |scripts: &[&[u8]]| -> Vec<Vec<u8>> {
+        scripts
+            .iter()
+            .map(|script| record(SHARED, script))
+            .collect()
+    };
+    let cases: Vec<(&str, Vec<u8>, Common)> = vec![
+        // Common counts the inputs and checks the layout in its transaction rules.
+        (
+            "one input",
+            pq_spend(nu9(), 1, SHARED, &[0x51], &[]),
+            rule("InputCount(1)"),
+        ),
+        (
+            "one input over the cap",
+            pq_spend(nu9(), MAX_SHARED_PQ_INPUTS + 1, SHARED, &[0x51], &[]),
+            rule("InputCount(513)"),
+        ),
+        (
+            "a legacy input beside shared PQ inputs",
+            transaction(
+                nu9(),
+                1,
+                &[0, 0],
+                &[
+                    record(INDIVIDUAL, &[0x51]),
+                    record(SHARED, &[0x51]),
+                    record(SHARED, &[]),
+                ],
+            ),
+            rule("LegacyInputs"),
+        ),
+        (
+            "a legacy input selecting variant 1",
+            transaction(nu9(), 1, &[0, 0], &shared_records(&[&[0x51], &[0x51], &[]])),
+            Common::RejectedAtDecode,
+        ),
+        (
+            "shared then individual",
+            transaction(
+                nu9(),
+                0,
+                &[0, 0],
+                &[record(SHARED, &[0x51]), record(INDIVIDUAL, &[])],
+            ),
+            Common::RejectedAtDecode,
+        ),
+        (
+            "individual then shared",
+            transaction(
+                nu9(),
+                0,
+                &[0, 0],
+                &[record(INDIVIDUAL, &[0x51]), record(SHARED, &[])],
+            ),
+            Common::RejectedAtDecode,
+        ),
+        (
+            "different sequence numbers",
+            transaction(nu9(), 0, &[0, 1], &shared_records(&[&[0x51], &[]])),
+            rule("SequenceMismatch(1)"),
+        ),
+        (
+            "an empty first script",
+            pq_spend(nu9(), 2, SHARED, &[], &[]),
+            rule("EmptyFirstScript"),
+        ),
+        (
+            "a later script holding OP_0",
+            pq_spend(nu9(), 3, SHARED, &[0x51], &[0x00]),
+            rule("LaterScriptNotEmpty(1)"),
+        ),
+        (
+            "a later nonempty script",
+            pq_spend(nu9(), 3, SHARED, &[0x51], &[0x51]),
+            rule("LaterScriptNotEmpty(1)"),
+        ),
+        (
+            "the NU8 branch",
+            pq_spend(u32::from(BranchId::Nu8), 2, SHARED, &[0x51], &[]),
+            rule("InactiveBranch(Nu8)"),
+        ),
+    ]
+    .into_iter()
+    .chain([&[][..], &[2], &[1, 0], &[0, 0]].map(|info| {
+        (
+            "sighash info other than one variant byte 0 or 1",
+            transaction(
+                nu9(),
+                0,
+                &[0, 0],
+                &[record(info, &[0x51]), record(info, &[])],
+            ),
+            Common::RejectedAtDecode,
+        )
+    }))
+    .collect();
+    for (case, bytes, expected) in cases {
+        assert!(
+            TransactionView::parse_exact(&bytes).is_err(),
+            "the wire reader accepted {case}"
+        );
+        assert_eq!(common_verdict(&bytes), expected, "{case}");
+    }
 }
