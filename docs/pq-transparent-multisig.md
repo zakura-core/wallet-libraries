@@ -161,9 +161,15 @@ Back up the complete public policy alongside the information needed to
 restore each local signer. A seed alone cannot recover the other public keys.
 Before displaying an address or using it for change, verify the agreed
 threshold and cosigner count and obtain confirmation that the backup includes
-every cosigner's key at that index. Persist each issued index **before**
-displaying its address. On restore, check the saved batches against the
-wallet's network again. Protect the backup because it reveals every address.
+every cosigner's key at that index.
+
+Persist each index as issued **before** displaying its address. When the
+wallet observes a payment to a policy address, mark its index as issued
+even if the wallet never displayed that address. These records must survive
+a restart.
+
+On restore, check the saved batches against the wallet's network again.
+Protect the backup because it reveals every address.
 Keep the local slot, issued indices and signing history separately. Restoring
 `Z48P` alone cannot recover issuance or the signing budget. Never reset that
 budget on import.
