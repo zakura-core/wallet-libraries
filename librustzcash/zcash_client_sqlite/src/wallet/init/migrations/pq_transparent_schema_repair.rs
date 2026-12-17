@@ -28,7 +28,7 @@ use std::collections::HashSet;
 use rusqlite::{Connection, OptionalExtension, named_params};
 use schemerz_rusqlite::RusqliteMigration;
 use uuid::Uuid;
-use zcash_protocol::consensus::{self, NetworkUpgrade};
+use zcash_protocol::consensus;
 
 use super::pq_transparent_payments;
 use crate::wallet::init::WalletMigrationError;

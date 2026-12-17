@@ -20,7 +20,7 @@ use transparent::pq::{ParameterSet, single_key};
 use zakura_pq_keys::PqPublicKeyRecord;
 use zcash_address::unified::PqScheme;
 use zcash_keys::address::UnifiedAddress;
-use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parameters};
+use zcash_protocol::consensus::{BlockHeight, NetworkType, Parameters};
 
 /// An address issued from a public key provisioned by the account's signer.
 #[derive(Clone, Copy, Debug)]
@@ -128,7 +128,7 @@ mod tests {
     use zakura_pq_keys::{PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqKeyScope, PqProfile};
     use zcash_address::unified::pq_lookup;
     use zcash_primitives::transaction::v7::PqTxOut;
-    use zcash_protocol::value::Zatoshis;
+    use zcash_protocol::{consensus::NetworkUpgrade, value::Zatoshis};
     use zip32::AccountId;
 
     #[derive(Clone, Copy)]

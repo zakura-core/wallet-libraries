@@ -15,7 +15,7 @@ use zcash_primitives::transaction::{
 };
 use zcash_protocol::{
     TxId,
-    consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade, Parameters},
+    consensus::{BlockHeight, BranchId, NetworkType, Parameters},
 };
 
 use super::PqTransparentReceiver;

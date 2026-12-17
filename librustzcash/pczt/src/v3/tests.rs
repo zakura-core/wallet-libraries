@@ -13,7 +13,10 @@ use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317,
 };
-use zcash_protocol::{consensus::Network, local_consensus::LocalNetwork};
+use zcash_protocol::{
+    consensus::{Network, NetworkUpgrade},
+    local_consensus::LocalNetwork,
+};
 
 use super::*;
 

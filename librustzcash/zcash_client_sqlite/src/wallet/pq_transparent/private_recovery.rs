@@ -11,7 +11,7 @@ use zcash_client_backend::{
     data_api::{transparent_ledger::TransparentLedgerMode, wallet::ConfirmationsPolicy},
     proto::service::BlockId,
 };
-use zcash_protocol::{consensus::NetworkUpgrade, value::Zatoshis};
+use zcash_protocol::value::Zatoshis;
 
 /// One provisioned external PQ transparent key to watch privately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
