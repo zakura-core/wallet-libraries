@@ -379,6 +379,7 @@ impl PqThresholdKeys {
     ///
     /// - there are 2 to [`PQ_MAX_COSIGNERS`] batches and `1 <= threshold <= n`;
     /// - all batches agree on the output parameters and match the wallet's network;
+    /// - each cosigner has distinct metadata;
     /// - no public key occurs twice, in one batch or in two;
     /// - every batch starts at index 0.
     ///
@@ -401,6 +402,28 @@ impl PqThresholdKeys {
             });
         }
         Ok(Self { threshold, batches })
+    }
+
+    /// Apply one ordered group of authenticated ZIP 48 batches to a copy.
+    /// The participants agree on grouping and order outside the encoding.
+    /// Any error discards the entire proposal, including earlier extensions.
+    ///
+    /// Before adoption, verify local keys and all newly defined addresses
+    /// just as for a complete [replacement](Self::validate_update).
+    pub fn updated_with_batches(&self, batches: &[PqKeyBatch]) -> Result<Self, PqPolicyError> {
+        if batches.is_empty() {
+            return Err(PqPolicyError::EmptyUpdate);
+        }
+        let mut proposed = self.batches.clone();
+        for (batch, next) in batches.iter().enumerate() {
+            let held = proposed
+                .iter_mut()
+                .find(|held| held.same_cosigner(next))
+                .ok_or(PqPolicyError::UnknownCosigner { batch })?;
+            held.extend(next)
+                .map_err(|error| PqPolicyError::InvalidContinuation { batch, error })?;
+        }
+        self.validate_update(self.threshold, proposed)
     }
 
     /// Validate the complete replacement lists without a seed. Every held key,
@@ -639,6 +662,14 @@ fn check_policy(
         if batch.parameters != parameters {
             return Err(PqPolicyError::InconsistentParameters);
         }
+        // Batch updates identify exactly one slot by metadata. Compare at
+        // most 20 slots without making a second representation of identity.
+        if batches[..cosigner]
+            .iter()
+            .any(|prior| prior.same_cosigner(batch))
+        {
+            return Err(PqPolicyError::DuplicateCosigner { cosigner });
+        }
         for (index, key) in batch.indices().zip(&batch.keys) {
             if !seen.insert(key) {
                 return Err(PqPolicyError::DuplicateKey { cosigner, index });
@@ -742,6 +773,25 @@ pub enum PqPolicyError {
         /// The batch's first index.
         start: u32,
     },
+    /// A second slot claims the same cosigner metadata.
+    DuplicateCosigner {
+        /// The position of the repeated cosigner.
+        cosigner: usize,
+    },
+    /// A standalone update must contain at least one batch.
+    EmptyUpdate,
+    /// The supplied metadata matches no existing cosigner.
+    UnknownCosigner {
+        /// Position in the ordered update.
+        batch: usize,
+    },
+    /// A batch cannot extend the matched key list.
+    InvalidContinuation {
+        /// Position in the ordered update.
+        batch: usize,
+        /// Reason the extension failed.
+        error: PqKeyBatchError,
+    },
     /// A public key occurs more than once in the policy.
     DuplicateKey {
         /// The position of the cosigner whose batch repeats the key.
@@ -804,6 +854,15 @@ impl core::fmt::Display for PqPolicyError {
                 f,
                 "initial batch of cosigner {cosigner} starts at index {start}, not 0"
             ),
+            Self::DuplicateCosigner { cosigner } => write!(
+                f,
+                "cosigner {cosigner} repeats an earlier cosigner's metadata"
+            ),
+            Self::EmptyUpdate => f.write_str("policy update contains no batches"),
+            Self::UnknownCosigner { batch } => write!(f, "batch {batch} has no matching cosigner"),
+            Self::InvalidContinuation { batch, error } => {
+                write!(f, "batch {batch} cannot extend the policy: {error}")
+            }
             Self::DuplicateKey { cosigner, index } => write!(
                 f,
                 "key of cosigner {cosigner} at index {index} occurs earlier in the policy"
@@ -903,6 +962,84 @@ mod tests {
         let mut signers: Vec<_> = (1..=3).map(cosigner).collect();
         let batches = signers.iter_mut().map(|s| export(s, 0, count)).collect();
         (signers, batches)
+    }
+
+    #[test]
+    fn metadata_must_identify_one_slot_even_with_distinct_keys() {
+        let (_, mut batches) = cosigners(1);
+        batches[1].seed_fingerprint = batches[0].seed_fingerprint;
+        let new = |lists| PqThresholdKeys::new(NetworkType::Test, 2, lists);
+        assert_eq!(
+            new(batches.clone()),
+            Err(PqPolicyError::DuplicateCosigner { cosigner: 1 })
+        );
+        batches[1].account = AccountId::try_from(1).unwrap();
+        new(batches.clone()).unwrap();
+        batches[1].account = AccountId::ZERO;
+        batches[1].profile = PqProfile::HighVolume;
+        new(batches).unwrap();
+    }
+
+    #[test]
+    fn overlapping_exports_and_retries_converge_on_one_policy() {
+        let (mut signers, batches) = cosigners(1);
+        let held = PqThresholdKeys::new(NetworkType::Test, 2, batches).unwrap();
+        let first = export(&mut signers[2], 1, 2);
+        let overlap = export(&mut signers[2], 2, 2);
+        let updates = [first.clone(), export(&mut signers[0], 1, 1), overlap, first];
+        let updated = held.updated_with_batches(&updates).unwrap();
+        assert_eq!(updated.defined_indices(), held.defined_indices());
+        assert_ne!(held.policy_hash(), updated.policy_hash());
+        let mut full = held.batches().to_vec();
+        full[0] = export(&mut signers[0], 0, 2);
+        full[2] = export(&mut signers[2], 0, 4);
+        let expected = held.validate_update(2, full).unwrap();
+        assert_eq!(updated.encode(), expected.encode());
+        assert_eq!(updated.policy_hash(), expected.policy_hash());
+        assert_eq!(updated.updated_with_batches(&updates).unwrap(), updated);
+    }
+
+    #[test]
+    fn failed_batch_group_preserves_every_held_key() {
+        let (mut signers, batches) = cosigners(1);
+        let held = PqThresholdKeys::new(NetworkType::Test, 2, batches).unwrap();
+        let original = held.encode();
+        let first = export(&mut signers[1], 1, 1);
+        let after = export(&mut signers[1], 2, 1);
+        assert_eq!(
+            held.updated_with_batches(&[]),
+            Err(PqPolicyError::EmptyUpdate)
+        );
+        assert!(matches!(
+            held.updated_with_batches(&[after.clone(), first.clone()]),
+            Err(PqPolicyError::InvalidContinuation {
+                batch: 0,
+                error: PqKeyBatchError::NotContiguous { .. }
+            })
+        ));
+        assert_eq!(
+            held.updated_with_batches(&[first.clone(), export(&mut cosigner(9), 1, 1)]),
+            Err(PqPolicyError::UnknownCosigner { batch: 1 })
+        );
+        let mut conflict = first.clone();
+        conflict.keys[0][0] ^= 1;
+        assert!(matches!(
+            held.updated_with_batches(&[first.clone(), conflict]),
+            Err(PqPolicyError::InvalidContinuation {
+                batch: 1,
+                error: PqKeyBatchError::ConflictingKey { index: 1 }
+            })
+        ));
+        let mut copied = after;
+        copied.keys[0] = held.batches()[0].keys()[0];
+        assert_eq!(
+            held.updated_with_batches(&[first, copied]),
+            Err(PqPolicyError::DuplicateKey {
+                cosigner: 1,
+                index: 2
+            })
+        );
+        assert_eq!(held.encode(), original);
     }
 
     fn policy_error(e: PqThresholdError<PqSignerError>) -> PqPolicyError {
