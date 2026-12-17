@@ -8,7 +8,7 @@ use zcash_primitives::transaction::v7::Envelope;
 use zcash_protocol::consensus::BranchId;
 use zcash_transaction_wire::{DecodeError, TransactionView};
 
-/// NU9's branch ID is not assigned yet; an unknown future branch ID stands in for it.
+/// A branch ID this reader does not know, standing in for upgrades after NU9.
 const FUTURE_BRANCH: u32 = 0x9999_0001;
 const INDIVIDUAL: &[u8] = &[0];
 const SHARED: &[u8] = &[1];
@@ -259,7 +259,12 @@ fn pq_sighash_info_is_one_known_variant_byte_without_associated_data() {
 }
 
 #[test]
-fn shared_authorization_is_not_valid_under_the_nu8_branch() {
+fn shared_authorization_is_valid_under_nu9_but_not_nu8() {
+    let bytes = pq_spend(u32::from(BranchId::Nu9), 2, SHARED, &[0x51], &[]);
+    let tx = TransactionView::parse_exact(&bytes).unwrap();
+    assert_eq!(tx.branch_id(), Some(u32::from(BranchId::Nu9)));
+    assert!(tx.v7().unwrap().shared_pq_authorization());
+
     let bytes = pq_spend(u32::from(BranchId::Nu8), 2, SHARED, &[0x51], &[]);
     assert_eq!(
         rejection(&bytes),
