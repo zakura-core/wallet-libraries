@@ -8,9 +8,11 @@
 //! a [`PqKeyBatch`], and the policy uses every cosigner's key at the same index for one
 //! address.
 //!
-//! This module defines no byte encoding of a batch or a policy, since ZIP 48 does not yet
-//! specify one, and computes no threshold body or address: Common does that from
-//! [`PqThresholdPolicy::keys_at`].
+//! ZIP 48 defines the public exchange formats. Common computes the threshold body and
+//! address from [`PqThresholdPolicy::keys_at`].
+
+mod encoding;
+pub use encoding::PqEncodingError;
 
 use core::ops::Range;
 use std::collections::HashSet;
@@ -609,14 +611,7 @@ impl PqThresholdPolicy {
     }
 }
 
-/// The rules every policy meets, initial or updated: the cosigner count, the threshold, and
-/// no repeated key.
-fn check_policy(
-    network: NetworkType,
-    threshold: u8,
-    batches: &[PqKeyBatch],
-) -> Result<(), PqPolicyError> {
-    let cosigners = batches.len();
+fn check_threshold(threshold: u8, cosigners: usize) -> Result<(), PqPolicyError> {
     if !(2..=PQ_MAX_COSIGNERS).contains(&cosigners) {
         return Err(PqPolicyError::CosignerCount(cosigners));
     }
@@ -626,6 +621,15 @@ fn check_policy(
             cosigners,
         });
     }
+    Ok(())
+}
+
+fn check_policy(
+    network: NetworkType,
+    threshold: u8,
+    batches: &[PqKeyBatch],
+) -> Result<(), PqPolicyError> {
+    check_threshold(threshold, batches.len())?;
     let parameters = batches[0].parameters;
     if parameters.network != network {
         return Err(PqPolicyError::WrongNetwork);
