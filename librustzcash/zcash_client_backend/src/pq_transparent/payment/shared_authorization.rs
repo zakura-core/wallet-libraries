@@ -9,6 +9,8 @@
 // The proposal uses this once Common can build and sign shared spends.
 #![allow(dead_code)]
 
+use std::collections::BTreeSet;
+
 use transparent::pq::ParameterSet;
 use zcash_primitives::transaction::{
     TransactionBranch, fees::zip317::PQ_INPUT_BYTES_PER_ACTION, pq::pq_input_size,
@@ -42,6 +44,8 @@ pub enum NotShared {
     DifferentKeys,
     /// The payment spends fewer than 2 or more than 512 coins.
     InputCount,
+    /// Two inputs spend the same coin.
+    RepeatedOutpoint,
 }
 
 /// Decides whether `inputs` can share one authorization on `branch`, given whether the
@@ -73,6 +77,14 @@ pub(crate) fn shared_authorization(
     }
     if !(2..=MAX_SHARED_PQ_INPUTS).contains(&inputs.len()) {
         return Err(NotShared::InputCount);
+    }
+    let mut outpoints = BTreeSet::new();
+    for input in inputs {
+        if let SelectedCoin::PqTransparent { outpoint, .. } = input {
+            if !outpoints.insert(outpoint) {
+                return Err(NotShared::RepeatedOutpoint);
+            }
+        }
     }
     Ok(())
 }
@@ -138,10 +150,11 @@ mod tests {
         single_key_script_sig_len(ParameterSet::Bonsai, 42)
     }
 
-    fn pq_coin(key: u8, index: u8) -> SelectedCoin {
+    /// A coin of the test key `key`; `index` makes its outpoint distinct.
+    fn pq_coin(key: u8, index: u32) -> SelectedCoin {
         let public_key = [key; 40];
         SelectedCoin::PqTransparent {
-            outpoint: OutPoint::new([index; 32], 0),
+            outpoint: OutPoint::new([key; 32], index),
             coin: PqTxOut::new(
                 Zatoshis::const_from_u64(1_000),
                 ParameterSet::Bonsai,
@@ -153,7 +166,7 @@ mod tests {
     }
 
     fn coins(count: usize) -> Vec<SelectedCoin> {
-        (0..count).map(|i| pq_coin(7, i as u8)).collect()
+        (0..count as u32).map(|i| pq_coin(7, i)).collect()
     }
 
     fn nu9() -> TransactionBranch {
@@ -243,6 +256,16 @@ mod tests {
         assert_eq!(
             shared_authorization(&inputs, nu9(), true),
             Err(NotShared::InputKind)
+        );
+    }
+
+    #[test]
+    fn a_coin_spent_twice_is_not_shared() {
+        let mut inputs = coins(3);
+        inputs.push(pq_coin(7, 1));
+        assert_eq!(
+            shared_authorization(&inputs, nu9(), true),
+            Err(NotShared::RepeatedOutpoint)
         );
     }
 }
