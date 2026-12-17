@@ -110,7 +110,7 @@ pasta_curves = { package = "zakura-pasta-curves", version = "7.0.1-rc.3" }
 # Remove this table and that revision once those APIs are published.
 [common_git]
 git = "https://github.com/zakura-core/common.git"
-rev = "e9d77c20e226f61ed1dbcec8e5a99cc0603b6a9a"
+rev = "bf680253af34ec3e9d902a6882b7323e42fabe08"
 
 [rewire]
 shardtree = { package = "zcashlabs-shardtree", version = "0.7.2" }
