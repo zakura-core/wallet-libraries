@@ -1,21 +1,14 @@
 //! Whether a payment's PQ transparent inputs can share one authorization (the draft ZIP
-//! "Shared Authorization for Post-Quantum Transparent Inputs"), and what its inputs cost
-//! either way.
+//! "Shared Authorization for Post-Quantum Transparent Inputs").
 //!
 //! The wallet decides this before the first fee quote: a shared spend is much smaller, so
 //! it pays a lower fee, and a quote must not promise a fee that the signer then cannot
 //! meet. When sharing is not possible the payment is priced and built with each input
 //! signed individually.
-// The proposal uses this once Common can build and sign shared spends.
-#![allow(dead_code)]
-
 use std::collections::BTreeSet;
 
 use transparent::pq::ParameterSet;
-use zcash_primitives::transaction::{
-    TransactionBranch, fees::zip317::PQ_INPUT_BYTES_PER_ACTION, pq::pq_input_size,
-    v7::MAX_SHARED_PQ_INPUTS,
-};
+use zcash_primitives::transaction::{TransactionBranch, v7::MAX_SHARED_PQ_INPUTS};
 use zcash_protocol::consensus::BranchId;
 
 use super::SelectedCoin;
@@ -116,45 +109,12 @@ fn sharing_rules(branch: BranchId) -> bool {
     }
 }
 
-/// The encoded size of `count` PQ inputs that each spend with a `script_sig_len`-byte
-/// script: every input carries the script when signed individually, while under shared
-/// authorization only the first does and each later input takes 43 bytes (its outpoint,
-/// sequence number, `01 01` and an empty script).
-pub(crate) fn pq_inputs_size(
-    authorization: PqAuthorization,
-    count: usize,
-    script_sig_len: usize,
-) -> usize {
-    match (authorization, count) {
-        (_, 0) => 0,
-        (PqAuthorization::Individual, _) => count * pq_input_size(script_sig_len),
-        (PqAuthorization::Shared, _) => {
-            // The variant byte differs, not the length of the sighash information.
-            pq_input_size(script_sig_len) + (count - 1) * pq_input_size(0)
-        }
-    }
-}
-
-/// ZIP 317 input actions for PQ inputs of `bytes` encoded bytes: rounded up once per
-/// transaction at 800 bytes per action.
-pub(crate) fn pq_input_actions(bytes: usize) -> usize {
-    bytes.div_ceil(PQ_INPUT_BYTES_PER_ACTION)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use transparent::bundle::OutPoint;
-    use zcash_primitives::transaction::{
-        pq::{pczt::KeyOrigin, single_key_script_sig_len},
-        v7::PqTxOut,
-    };
+    use zcash_primitives::transaction::{pq::pczt::KeyOrigin, v7::PqTxOut};
     use zcash_protocol::value::Zatoshis;
-
-    /// The 7,858-byte script of a Bonsai single-key spend.
-    fn single_key() -> usize {
-        single_key_script_sig_len(ParameterSet::Bonsai, 42)
-    }
 
     /// A coin of the test key `key`; `index` makes its outpoint distinct.
     fn pq_coin(key: u8, index: u32) -> SelectedCoin {
@@ -177,31 +137,6 @@ mod tests {
 
     fn nu9() -> TransactionBranch {
         BranchId::Nu9.into()
-    }
-
-    #[test]
-    fn later_shared_inputs_take_forty_three_bytes() {
-        assert_eq!(pq_input_size(0), 43);
-        assert_eq!(single_key(), 7_858);
-        let size = |authorization, count| pq_inputs_size(authorization, count, single_key());
-        assert_eq!(size(PqAuthorization::Individual, 1), 7_903);
-        assert_eq!(size(PqAuthorization::Shared, 3), 7_989);
-        assert_eq!(size(PqAuthorization::Individual, 3), 23_709);
-        assert_eq!(size(PqAuthorization::Shared, 10), 8_290);
-        assert_eq!(size(PqAuthorization::Individual, 10), 79_030);
-        assert_eq!(size(PqAuthorization::Shared, 512), 29_876);
-    }
-
-    #[test]
-    fn input_actions_match_the_zip() {
-        let actions = |authorization, count| {
-            pq_input_actions(pq_inputs_size(authorization, count, single_key()))
-        };
-        assert_eq!(actions(PqAuthorization::Shared, 2), 10);
-        assert_eq!(actions(PqAuthorization::Individual, 2), 20);
-        assert_eq!(actions(PqAuthorization::Shared, 10), 11);
-        assert_eq!(actions(PqAuthorization::Individual, 10), 99);
-        assert_eq!(actions(PqAuthorization::Shared, 512), 38);
     }
 
     #[test]

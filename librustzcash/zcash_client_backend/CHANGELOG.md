@@ -7,6 +7,24 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- `pq_transparent::payment::propose_sharing_on_branch` quotes a payment whose
+  PQ transparent inputs share one authorization when they can (the draft ZIP
+  "Shared Authorization for Post-Quantum Transparent Inputs"): every signer
+  supports it, the branch is NU9, and the payment spends 2 to 512 coins paid
+  to one single-key or threshold address and nothing else. The choice is made
+  before the first fee quote, so the fee, change and relay-size check follow
+  it; otherwise the payment is quoted with each input signed individually.
+  `QuotedPayment::authorization` gives the form chosen and
+  `QuotedPayment::not_shared` the reason (`NotShared`) when the caller asked
+  and the inputs cannot share. Existing entry points sign each input
+  individually.
+
+### Changed
+
+- `QuotedPayment` has the new public fields `authorization` and `not_shared`.
+
 ### Fixed
 
 - On a network that schedules NU9 without NU8, PQ transparent rules now start
