@@ -23,6 +23,8 @@ use zcash_protocol::{
 
 use super::{PqTransparentReceiver, check_activation, threshold::ThresholdAddress};
 
+mod shared_authorization;
+
 /// A wallet-selected input: a transparent coin with its expected signing key, or an
 /// Ironwood note with its path to the anchor and the viewing key that spends it.
 // An Ironwood note carries its Merkle path. A payment selects a few coins, so their size
