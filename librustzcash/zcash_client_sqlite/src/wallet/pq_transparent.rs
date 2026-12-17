@@ -863,6 +863,20 @@ mod tests {
         mined: BlockHeight,
         coinbase: bool,
     ) -> zcash_protocol::TxId {
+        index_payment_from(conn, account, key_index, key_index, value, mined, coinbase)
+    }
+
+    /// Like [`index_payment`], with a funding transaction that spends output
+    /// `funding_index` of a placeholder transaction, so several coins can pay one key.
+    pub(super) fn index_payment_from(
+        conn: &Connection,
+        account: i64,
+        key_index: u32,
+        funding_index: u32,
+        value: u64,
+        mined: BlockHeight,
+        coinbase: bool,
+    ) -> zcash_protocol::TxId {
         use transparent::{
             address::Script,
             bundle::{Authorized, Bundle, OutPoint, TxIn},
@@ -895,7 +909,7 @@ mod tests {
         } else {
             Some(Bundle {
                 vin: vec![TxIn::from_parts(
-                    OutPoint::new([1; 32], key_index),
+                    OutPoint::new([1; 32], funding_index),
                     Script::default(),
                     u32::MAX,
                 )],
