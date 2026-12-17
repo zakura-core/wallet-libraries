@@ -47,7 +47,7 @@ pub fn check_activation<P: Parameters>(
     params: &P,
     target: BlockHeight,
 ) -> Result<(), PqTransparentError> {
-    if params.is_nu_active(NetworkUpgrade::Nu8, target) {
+    if zcash_protocol::consensus::nu8_activation_height(&params).is_some_and(|nu8| nu8 <= target) {
         Ok(())
     } else {
         Err(PqTransparentError::Inactive)
@@ -139,12 +139,42 @@ mod tests {
             self.0
         }
         fn activation_height(&self, upgrade: NetworkUpgrade) -> Option<BlockHeight> {
-            if upgrade == NetworkUpgrade::Nu8 {
-                self.1
-            } else {
-                Some(1.into())
+            // NU8 is the newest upgrade these tests schedule; NU9 stays inactive.
+            match upgrade {
+                NetworkUpgrade::Nu8 => self.1,
+                NetworkUpgrade::Nu9 => None,
+                _ => Some(1.into()),
             }
         }
+    }
+
+    #[test]
+    fn pq_rules_start_at_nu9_on_a_network_that_skips_nu8() {
+        use zcash_protocol::local_consensus::LocalNetwork;
+
+        let first = Some(1.into());
+        let nu9_only = LocalNetwork {
+            overwinter: first,
+            sapling: first,
+            blossom: first,
+            heartwood: first,
+            canopy: first,
+            nu5: first,
+            nu6: first,
+            nu6_1: first,
+            nu6_2: first,
+            nu6_3: first,
+            nu7: first,
+            nu8: None,
+            nu9: Some(20.into()),
+        };
+        assert!(matches!(
+            check_activation(&nu9_only, 19.into()),
+            Err(PqTransparentError::Inactive)
+        ));
+        assert!(check_activation(&nu9_only, 20.into()).is_ok());
+        let seed = secrecy::SecretVec::new((0..32).collect());
+        assert!(zakura_pq_keys::SeedPqSigner::new(&seed, &nu9_only, 20.into()).is_ok());
     }
 
     #[test]

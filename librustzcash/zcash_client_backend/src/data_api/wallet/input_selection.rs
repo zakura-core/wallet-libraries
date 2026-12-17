@@ -1036,7 +1036,8 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                         continue;
                     }
 
-                    if params.is_nu_active(consensus::NetworkUpgrade::Nu8, target_height.into())
+                    if zcash_protocol::consensus::nu8_activation_height(&params)
+                        .is_some_and(|nu8| nu8 <= target_height.into())
                         && addr.has_pq_transparent()
                     {
                         return Err(GreedyInputSelectorError::PqTransparentPaymentRequired.into());
@@ -1057,7 +1058,8 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
         // Every spend from Sapling creates padded Sapling outputs. From NU8,
         // try funding from Sapling alone or without Sapling, while preserving
         // the caller's lock, consolidation and transparent address policies.
-        let nu8 = params.is_nu_active(consensus::NetworkUpgrade::Nu8, target_height.into());
+        let nu8 = zcash_protocol::consensus::nu8_activation_height(&params)
+            .is_some_and(|nu8| nu8 <= target_height.into());
         let mut other_sources;
         let mut sapling_only;
         let mut spend_policy = spend_policy;
@@ -2079,7 +2081,8 @@ where
     };
     #[cfg(feature = "orchard")]
     if matches!(mode, MaxSpendMode::MaxSpendable)
-        && params.is_nu_active(consensus::NetworkUpgrade::Nu8, target_height.into())
+        && zcash_protocol::consensus::nu8_activation_height(&params)
+            .is_some_and(|nu8| nu8 <= target_height.into())
         && !spendable_notes.sapling.is_empty()
         && !(spendable_notes.orchard.is_empty() && spendable_notes.ironwood.is_empty())
     {
@@ -2235,7 +2238,8 @@ fn send_max_from_notes<
     let pays_transparent_directly = match &recipient_address {
         Address::Transparent(_) => true,
         Address::Unified(addr) => {
-            if params.is_nu_active(consensus::NetworkUpgrade::Nu8, target_height.into())
+            if zcash_protocol::consensus::nu8_activation_height(&params)
+                .is_some_and(|nu8| nu8 <= target_height.into())
                 && addr.has_pq_transparent()
                 && !crate::pq_transparent::has_payable_shielded_receiver(addr)
             {

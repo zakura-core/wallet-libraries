@@ -484,9 +484,7 @@ where
             // The first PQ output cannot predate NU8. Only later birthdays
             // can legitimately omit the funding receipt.
             ensure_valid(
-                wallet
-                    .params()
-                    .activation_height(consensus::NetworkUpgrade::Nu8)
+                zcash_protocol::consensus::nu8_activation_height(&wallet.params())
                     .is_some_and(|activation| watch_set.scan_start > activation),
                 "unexplained PQ spend with full activation coverage",
             )?;

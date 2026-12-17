@@ -773,8 +773,7 @@ pub(in crate::wallet::one_time_ivk) fn watch_end_sql<P: Parameters>(params: &P) 
     };
     // An era that never starts begins one past the last height, as in `BlockSpacing`.
     let nu7 = u64::from(u32::from(nu7));
-    let nu8 = params
-        .activation_height(NetworkUpgrade::Nu8)
+    let nu8 = zcash_protocol::consensus::nu8_activation_height(&params)
         .map_or(u64::from(u32::MAX) + 1, |h| u64::from(u32::from(h)))
         .max(nu7);
     let s0 = u64::from(SECONDS_PER_BLOCK);

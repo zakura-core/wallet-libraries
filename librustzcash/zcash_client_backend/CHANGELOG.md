@@ -7,6 +7,14 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Fixed
+
+- On a network that schedules NU9 without NU8, PQ transparent rules now start
+  at NU9 activation, as Common's do: activation checks use the first NU8-or-later
+  upgrade instead of NU8 alone.
+  This covers proposals, input selection, acceptance checks, history and
+  receiver derivation.
+
 ## [0.2.0-rc.8] - 2026-12-16
 
 ### Changed

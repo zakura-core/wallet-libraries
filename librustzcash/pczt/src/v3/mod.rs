@@ -1252,7 +1252,7 @@ impl Pczt {
 }
 
 fn check_activation<P: Parameters>(params: &P, target: BlockHeight) -> Result<(), Error> {
-    if params.is_nu_active(NetworkUpgrade::Nu8, target) {
+    if zcash_protocol::consensus::nu8_activation_height(&params).is_some_and(|nu8| nu8 <= target) {
         Ok(())
     } else {
         Err(Error::Inactive)

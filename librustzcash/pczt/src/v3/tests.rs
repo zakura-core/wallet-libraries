@@ -1288,3 +1288,17 @@ fn offline_branch_selection_still_requires_a_supported_v7_header() {
     request.global.tx_version += 1;
     assert!(matches!(parse(&request), Err(Error::InvalidVersion)));
 }
+
+#[test]
+fn pq_rules_start_at_nu9_on_a_network_that_skips_nu8() {
+    let nu9_only = LocalNetwork {
+        nu8: None,
+        nu9: Some(12.into()),
+        ..network()
+    };
+    assert!(matches!(
+        super::check_activation(&nu9_only, 11.into()),
+        Err(Error::Inactive)
+    ));
+    assert!(super::check_activation(&nu9_only, 12.into()).is_ok());
+}

@@ -314,7 +314,9 @@ impl<'a> SeedPqSigner<'a> {
         params: &P,
         target: BlockHeight,
     ) -> Result<Self, PqSignerError> {
-        if !params.is_nu_active(NetworkUpgrade::Nu8, target) {
+        if !zcash_protocol::consensus::nu8_activation_height(&params)
+            .is_some_and(|nu8| nu8 <= target)
+        {
             return Err(PqSignerError::Nu8Inactive);
         }
         let fingerprint = zip32::fingerprint::SeedFingerprint::from_seed(seed.expose_secret())
