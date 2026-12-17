@@ -7,12 +7,21 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+
+- Build against an unreleased Common git revision that adds the NU9 network
+  upgrade and shared authorization of PQ transparent inputs.
+
 ### Fixed
 
-- On a network that schedules NU9 without NU8, PQ transparent rules now start
-  at NU9 activation, as Common's do: activation checks use the first NU8-or-later
-  upgrade instead of NU8 alone.
-  This covers scanning, recovery, coverage and the schema repair migration.
+- On a network that schedules NU9 without NU8, rules that start at NU8 now
+  start at NU9 activation, as Common's do: activation checks use the first
+  NU8-or-later upgrade instead of NU8 alone. In this crate that covers where PQ
+  transparent discovery and private recovery start, the schema repair
+  migration, the one-time IVK refund window's block spacing, and leaving
+  Sapling out of the default unified address of a new account
+  (`add_account`) and of requested addresses (`get_next_available_address`)
+  when the account has an Orchard key.
 
 ## [0.2.0-rc.11] - 2026-12-19
 

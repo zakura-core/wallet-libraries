@@ -25,15 +25,21 @@ and this library adheres to Rust's notion of
 
 ### Changed
 
+- Build against an unreleased Common git revision that adds the NU9 network
+  upgrade and shared authorization of PQ transparent inputs.
 - `QuotedPayment` has the new public fields `authorization` and `not_shared`.
 
 ### Fixed
 
-- On a network that schedules NU9 without NU8, PQ transparent rules now start
-  at NU9 activation, as Common's do: activation checks use the first NU8-or-later
-  upgrade instead of NU8 alone.
-  This covers proposals, input selection, acceptance checks, history and
-  receiver derivation.
+- On a network that schedules NU9 without NU8, rules that start at NU8 now
+  start at NU9 activation, as Common's do: activation checks use the first
+  NU8-or-later upgrade instead of NU8 alone. In this crate that covers the PQ
+  transparent activation check that payment proposals use, the start of PQ
+  transparent receiver history, the acceptance check that refuses transactions
+  funding Sapling outputs from outside the wallet, and the NU8 choices of input
+  selection and proposal checks: refusing to pay a PQ transparent address as a
+  legacy one, keeping Sapling spends apart from other funding, and choosing a
+  pool when sending the maximum.
 
 ## [0.2.0-rc.11] - 2026-12-19
 
