@@ -4,7 +4,7 @@ use core::num::NonZeroUsize;
 use core::ops::Range;
 
 use secrecy::{ExposeSecret, SecretVec};
-use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parameters};
+use zcash_protocol::consensus::{BlockHeight, NetworkType, Parameters};
 use zip32::AccountId;
 
 use crate::bonsai;

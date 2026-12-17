@@ -1,7 +1,6 @@
 //! The account-level contract shared by history writers and consumers.
 use super::*;
 use zcash_client_backend::proto::service::BlockId;
-use zcash_protocol::consensus::NetworkUpgrade;
 
 /// Discard indexed history coverage above the last block retained by a rewind.
 pub(in crate::wallet) fn invalidate_above(

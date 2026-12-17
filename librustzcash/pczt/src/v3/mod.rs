@@ -14,7 +14,7 @@ use zcash_primitives::transaction::{
     components::orchard::bundle_version_for_branch, pq::pczt as section,
 };
 use zcash_protocol::{
-    consensus::{BlockHeight, BranchId, NetworkConstants, NetworkType, NetworkUpgrade, Parameters},
+    consensus::{BlockHeight, BranchId, NetworkConstants, NetworkType, Parameters},
     constants::{V7_TX_VERSION, V7_VERSION_GROUP_ID},
     value::{ZatBalance, Zatoshis},
 };
