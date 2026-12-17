@@ -7,8 +7,8 @@ use core::convert::Infallible;
 
 use rand_chacha_10::{ChaCha20Rng, rand_core::SeedableRng};
 use transparent::{
-    address::Script,
-    bundle::OutPoint,
+    address::{Script, TransparentAddress},
+    bundle::{OutPoint, TxOut},
     pq::{ParameterSet, bonsai, single_key, threshold::Threshold},
 };
 use zcash_primitives::transaction::{
@@ -451,4 +451,81 @@ fn individual_and_shared_copies_of_one_payment_do_not_combine() {
         marked,
         Err(Error::InvalidPq(section::ParseError::SharedMarker))
     ));
+}
+
+/// A proposal on the NU9 network that spends one legacy coin and pays it, less the fee,
+/// to a PQ output.
+fn legacy_spend() -> Pczt {
+    let rule = zip317::FeeRule::standard();
+    let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+    let public_key = secp256k1::PublicKey::from_secret_key(&key);
+    let address = TransparentAddress::from_pubkey(&public_key);
+    let value = Zatoshis::const_from_u64(1_000_000);
+    let mut b = Builder::new(
+        nu9(),
+        12.into(),
+        BuildConfig::Standard {
+            sapling_anchor: None,
+            orchard_anchor: None,
+            ironwood_anchor: None,
+            orchard_padding: BundlePadding::DEFAULT,
+            ironwood_padding: BundlePadding::DEFAULT,
+        },
+    );
+    b.add_transparent_p2pkh_input(
+        public_key,
+        OutPoint::new([8; 32], 0),
+        TxOut::new(value, address.script().into()),
+    )
+    .unwrap();
+    let fee = b.get_fee(&rule).unwrap();
+    b.add_transparent_pq_output::<Infallible>(
+        ParameterSet::Bonsai,
+        &[3; 32],
+        (value - fee).unwrap(),
+    )
+    .unwrap();
+    let parts = b
+        .build_for_pczt(ChaCha20Rng::seed_from_u64(3), &rule)
+        .unwrap()
+        .pczt_parts;
+    Pczt::from_parts(parts, 12.into()).unwrap()
+}
+
+#[test]
+fn the_extractor_checks_sharing_against_the_branch_and_the_legacy_inputs() {
+    let mut signed = copy(&proposal(&Lock::SingleKey, 3, true));
+    sign_with(&mut signed, &single_key());
+    let finalized = signed.finalize().unwrap();
+    assert!(finalized.extract().is_ok());
+    let refused = |pczt: &Pczt| {
+        matches!(
+            pczt.extract(),
+            Err(Error::InvalidPq(section::ParseError::SharedAuthorization(
+                _
+            )))
+        )
+    };
+    // Every way to obtain a PCZT checks this too, so set the state directly.
+    let mut under_nu8 = copy(&finalized);
+    under_nu8.branch = BranchId::Nu8.into();
+    assert!(refused(&under_nu8));
+    let mut with_legacy = copy(&finalized);
+    with_legacy.legacy = legacy_spend().legacy;
+    assert!(refused(&with_legacy));
+}
+
+#[test]
+fn a_finalized_shared_pczt_combines_with_an_unfinalized_copy() {
+    let original = proposal(&Lock::SingleKey, 3, true);
+    let mut signed = copy(&original);
+    sign_with(&mut signed, &single_key());
+    let finalized = copy(&signed).finalize().unwrap();
+    for combined in [
+        copy(&finalized).combine(copy(&original)).unwrap(),
+        copy(&original).combine(copy(&finalized)).unwrap(),
+    ] {
+        let tx = combined.extract().unwrap();
+        checked(&tx, &coins(&Lock::SingleKey, 3));
+    }
 }

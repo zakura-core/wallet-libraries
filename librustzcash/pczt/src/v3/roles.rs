@@ -1158,8 +1158,10 @@ impl Pczt {
     /// claimed coins against full funding transactions.
     #[cfg(feature = "v3")]
     pub fn extract(&self) -> Result<Transaction, Error> {
-        self.check_value_balance()?;
+        // Common's extractor checks only what the PQ section decides; the branch and the
+        // legacy inputs are checked here.
         let variant = self.pq_sighash_variant()?;
+        self.check_value_balance()?;
         let effects = self.effects()?;
         let pq_coins: Vec<PqTxOut> = self.pq.coins();
         let hashes =
