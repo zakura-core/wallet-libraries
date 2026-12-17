@@ -31,6 +31,9 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- `pq_transparent::threshold_signing_progress` reports a payment whose inputs
+  share one authorization as complete once its first input has enough
+  signatures: later inputs require none.
 - On a network that schedules NU9 without NU8, rules that start at NU8 now
   start at NU9 activation, as Common's do: activation checks use the first
   NU8-or-later upgrade instead of NU8 alone. In this crate that covers the PQ
