@@ -23,13 +23,13 @@ pub(super) struct Input {
         serialize_with = "crate::serde_arrays::serialize_boxed_array_map",
         deserialize_with = "crate::serde_arrays::deserialize_boxed_array_map"
     )]
-    partial_signatures: BTreeMap<[u8; PUBLIC_KEY_BYTES], Box<[u8; SIGNATURE_BYTES]>>,
+    pub(super) partial_signatures: BTreeMap<[u8; PUBLIC_KEY_BYTES], Box<[u8; SIGNATURE_BYTES]>>,
     #[serde(
         serialize_with = "crate::serde_arrays::serialize_map",
         deserialize_with = "crate::serde_arrays::deserialize_pq_origins"
     )]
     key_origins: BTreeMap<[u8; PUBLIC_KEY_BYTES], PqKeyOrigin>,
-    proprietary: BTreeMap<String, Vec<u8>>,
+    pub(super) proprietary: BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

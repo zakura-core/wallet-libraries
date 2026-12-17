@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use transparent::pczt as legacy;
 use zcash_primitives::transaction::{
     TransactionBranch, TxVersion, builder::PcztParts,
-    components::orchard::bundle_version_for_branch, pq::pczt as section,
+    components::orchard::bundle_version_for_branch, pq::pczt as section, v7::PqSighashVariant,
 };
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkConstants, NetworkType, Parameters},
@@ -26,6 +26,8 @@ mod migration;
 mod pq;
 mod roles;
 mod sapling_spends;
+#[cfg(all(test, feature = "v3"))]
+mod shared_tests;
 #[cfg(all(test, feature = "v3"))]
 mod tests;
 #[cfg(test)]
@@ -654,6 +656,7 @@ impl Pczt {
                 return Err(Error::DuplicateInput);
             }
         }
+        self.pq_sighash_variant()?;
         for output in self.pq.outputs() {
             // ZIP 374: every PQ key origin must match `Global.coin_type`.
             if output
@@ -749,6 +752,27 @@ impl Pczt {
     /// The PQ transparent inputs and outputs, in transaction order.
     pub fn pq_transparent(&self) -> &section::Bundle {
         &self.pq
+    }
+
+    /// How the PQ inputs are authorized: each with its own signature
+    /// ([`PqSighashVariant::Individual`]), or all with one signature over a digest that
+    /// commits to every input ([`PqSighashVariant::Shared`]), as the marker on the inputs
+    /// says.
+    ///
+    /// A shared section is checked against every condition of shared authorization: the
+    /// marker on every input, 2 to 512 inputs, one sequence number, coins locked alike,
+    /// nothing that authorizes a later input, a branch whose rules allow sharing (this
+    /// PCZT's [`Self::transaction_branch`]) and no legacy transparent input. Every role
+    /// checks this before it acts.
+    ///
+    /// The marker is a proprietary entry. A party that strips unknown entries from every
+    /// input turns a shared section into an individual one with the same effects and the
+    /// lower fee of the shared form. Compare the result with the form the wallet proposed:
+    /// [`Self::combine`] refuses to merge copies whose markers differ.
+    pub fn pq_sighash_variant(&self) -> Result<PqSighashVariant, Error> {
+        self.pq
+            .check_shared_authorization(self.branch.rules(), self.legacy.inputs().len())
+            .map_err(Error::InvalidPq)
     }
 
     // Keep construction metadata on the wire, but only actual spends and outputs
