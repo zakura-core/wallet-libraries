@@ -240,9 +240,10 @@ never displayed it. Inspect `quote.recipient_value`, `quote.change_value` and
 `quote.fee` before sending the same unsigned bytes and funding transactions to
 each cosigner.
 
-In the 2-of-3 Regtest example, two 10,000,000-zatoshi inputs pay 100,000
-zatoshis with a fee of 198,000, leaving 19,702,000 in change. Use the quote
-for your transaction. Fees depend on the inputs, threshold and fee rule.
+For example, if the node's fee rule quotes 40,000 zatoshis for the first
+2-of-3 Regtest payment, two 10,000,000-zatoshi inputs paying 100,000 zatoshis
+leave 19,860,000 zatoshis in change. Use `quote.fee` for your transaction.
+Fees depend on the inputs, threshold and fee rule.
 
 ## 3. Review the payment independently
 
@@ -276,7 +277,7 @@ Compare the payment with instructions obtained independently of the PCZT.
 - Check the funding transactions against your chain view. Verifying the
   supplied transactions alone cannot establish confirmation or unspent status.
 
-The [example approval callback](../librustzcash/zcash_client_sqlite/src/wallet/pq_transparent/regtest/threshold.rs#L477-L505)
+The [example approval callback](../librustzcash/zcash_client_sqlite/src/wallet/pq_transparent/regtest/threshold.rs#L520-L547)
 checks both commitments without relying on output order. Reviewed threshold
 signing refuses shielded activity because the cosigner cannot inspect all
 recipients.
