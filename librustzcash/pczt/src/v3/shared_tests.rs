@@ -211,7 +211,8 @@ fn a_shared_single_key_spend_asks_for_one_signature_and_extracts_as_shared() {
         );
     }
     // The fee is the ZIP 317 fee of the shared form: 3 single-key inputs take 7,989
-    // bytes, 10 input actions, where they take 23,709 bytes and 30 actions alone.
+    // bytes, 11 input actions with the later inputs at the legacy rate, where they take
+    // 23,709 bytes and 30 actions alone.
     let rule = zip317::FeeRule::standard();
     let script = single_key_script_sig_len(ParameterSet::Bonsai, single_key_body_len());
     assert_eq!(
