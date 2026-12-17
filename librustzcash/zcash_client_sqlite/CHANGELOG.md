@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.9] - 2026-12-17
+
+### Changed
+
+- Use the client backend and PQ keys 0.2.0-rc.9. The database schema is unchanged.
+
 ## [0.2.0-rc.8] - 2026-12-16
 
 ### Changed

@@ -2,13 +2,31 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.9] - 2026-12-17
+
 ### Added
 
+- Encode and decode ZIP 48 key batches (`Z48B`) and wallet policies (`Z48P`).
+  Cosigners can compare the full policy hash and apply a group of batch
+  updates atomically.
+- Export a monitoring policy with no origins or disclose selected cosigners.
+  `PqViewingPolicy` and `PqViewingKeyBatch` can retain known origins and
+  pending keys across authenticated updates without granting signing authority.
 - ZIP 48 cosigners can derive Mainnet keys using coin type 133, export key
   batches and sign with either Bonsai profile.
-
 - `PqThresholdKeys::preserves` checks whether a public policy retains the
   threshold, ordered cosigners and every key of an earlier policy.
+
+### Changed
+
+- The revised version 1 encoding replaces the unpublished draft. Re-export
+  policies and compare the new hashes. Testnet and Regtest share identifier 1.
+  Keep the operational network separately. Signing imports require every origin.
+- `PqEncodingError` distinguishes missing origins from invalid option tags.
+  `PqViewingError` is non-exhaustive.
+- Policies reject duplicate cosigner identities even when their keys differ.
+  Exhaustive matches on `PqPolicyError` must handle `DuplicateCosigner`,
+  `EmptyUpdate`, `UnknownCosigner` and `InvalidContinuation`.
 
 ## [0.2.0-rc.7] - 2026-12-16
 
