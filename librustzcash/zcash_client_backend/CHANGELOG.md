@@ -18,8 +18,10 @@ and this library adheres to Rust's notion of
   it; otherwise the payment is quoted with each input signed individually.
   `QuotedPayment::authorization` gives the form chosen and
   `QuotedPayment::not_shared` the reason (`NotShared`) when the caller asked
-  and the inputs cannot share. Existing entry points sign each input
-  individually.
+  and the inputs cannot share. `SharingSupport` says what the caller's
+  signers support: nothing, single-key spends only (the ZIP lets signers add
+  single-key support first), or single-key and threshold spends. Existing
+  entry points sign each input individually.
 
 ### Changed
 

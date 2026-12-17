@@ -28,7 +28,7 @@ mod shared_authorization;
 mod sharing_tests;
 
 use shared_authorization::shared_authorization;
-pub use shared_authorization::{NotShared, PqAuthorization};
+pub use shared_authorization::{NotShared, PqAuthorization, SharingSupport};
 
 /// A wallet-selected input: a transparent coin with its expected signing key, or an
 /// Ironwood note with its path to the anchor and the viewing key that spends it.
@@ -453,8 +453,8 @@ pub fn propose_on_branch<P: Parameters + Clone>(
 /// Post-Quantum Transparent Inputs"): the first input then carries the only script, and
 /// one signature from each required key authorizes every input.
 ///
-/// Inputs can share when `signer_supports_sharing` (every signer of the payment can sign
-/// the shared digest), the branch's rules allow it (NU9), and the payment spends 2 to 512
+/// Inputs can share when every signer of the payment can sign the shared digest for coins
+/// of this kind (`support`), the branch's rules allow it (NU9), and the payment spends 2 to 512
 /// PQ transparent coins with one commitment, all paid to one single-key or threshold
 /// address, and nothing else. The choice is made before the first fee quote, so the
 /// fee, the change and the relay-size check all follow it. When the inputs cannot share,
@@ -476,7 +476,7 @@ pub fn propose_sharing_on_branch<P: Parameters + Clone>(
     amount: PaymentAmount,
     change: Option<&Change>,
     rule: &FeeRule,
-    signer_supports_sharing: bool,
+    support: SharingSupport,
 ) -> Result<QuotedPayment, PaymentError> {
     quote(
         params,
@@ -487,12 +487,12 @@ pub fn propose_sharing_on_branch<P: Parameters + Clone>(
         amount,
         change,
         rule,
-        Some(signer_supports_sharing),
+        Some(support),
     )
 }
 
 /// Quotes a payment. `sharing` is `None` when the caller did not ask the inputs to share
-/// one authorization, and otherwise whether its signer supports sharing.
+/// one authorization, and otherwise what its signers support.
 #[allow(clippy::too_many_arguments)]
 fn quote<P: Parameters + Clone>(
     params: &P,
@@ -503,7 +503,7 @@ fn quote<P: Parameters + Clone>(
     amount: PaymentAmount,
     change: Option<&Change>,
     rule: &FeeRule,
-    sharing: Option<bool>,
+    sharing: Option<SharingSupport>,
 ) -> Result<QuotedPayment, PaymentError> {
     check_activation(params, target).map_err(|_| PaymentError::Inactive)?;
     if recipient.network() != params.network_type()
@@ -560,12 +560,10 @@ fn quote<P: Parameters + Clone>(
     // Decide the form before the first fee quote, since the fee depends on it.
     let (authorization, not_shared) = match sharing {
         None => (PqAuthorization::Individual, None),
-        Some(signer_supports_sharing) => {
-            match shared_authorization(inputs, payment.branch(), signer_supports_sharing) {
-                Ok(()) => (PqAuthorization::Shared, None),
-                Err(reason) => (PqAuthorization::Individual, Some(reason)),
-            }
-        }
+        Some(support) => match shared_authorization(inputs, payment.branch(), support) {
+            Ok(()) => (PqAuthorization::Shared, None),
+            Err(reason) => (PqAuthorization::Individual, Some(reason)),
+        },
     };
     check_relay_size(
         inputs,
