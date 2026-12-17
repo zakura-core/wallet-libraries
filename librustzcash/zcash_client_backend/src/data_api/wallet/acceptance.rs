@@ -328,6 +328,7 @@ mod tests {
         let network = LocalNetwork {
             nu7: Some(activation - 1),
             nu8: Some(activation),
+            nu9: None,
             ..TestBuilder::<(), ()>::DEFAULT_NETWORK
         };
         let payment = |branch, has_external_funding, sapling_outputs| Candidate {

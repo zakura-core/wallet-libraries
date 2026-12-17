@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+
+- Build against an unreleased Common revision that adds the NU9 network upgrade.
+  `Creator::new` gives NU9 the v6 format, as it does NU8, and the updater
+  accepts anchor updates for NU9 PCZTs.
+
 ## [0.2.0-rc.8] - 2026-12-16
 
 ### Added

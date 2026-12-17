@@ -97,6 +97,16 @@ sapling = { package = "zakura-sapling-crypto", version = "7.0.1-rc.3" }
 redjubjub = { package = "zakura-redjubjub", version = "7.0.1-rc.3" }
 pasta_curves = { package = "zakura-pasta-curves", version = "7.0.1-rc.3" }
 
+# Prototype only: build against the unreleased Common commit that adds NU9 and
+# shared authorization of PQ transparent inputs (zakura-core/common#924, based on
+# Common 7.0.1-rc.3). Cargo ignores dependency workspaces' patches, so the
+# revision goes on the direct Common dependencies, and path and Git consumers of
+# these crates inherit it. PCZT's hand-written orchard dependency repeats it.
+# Remove this table and that revision once those APIs are published.
+[common_git]
+git = "https://github.com/zakura-core/common.git"
+rev = "075038c6e9719533f30af0f092dec708b6434c45"
+
 [rewire]
 shardtree = { package = "zcashlabs-shardtree", version = "0.7.2" }
 # Scan workers use sync and async channels, not Flume's selector.
