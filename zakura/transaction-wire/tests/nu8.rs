@@ -1,5 +1,6 @@
 //! Frozen Common v7 encodings and independently computed transaction IDs.
 mod common;
+use zcash_protocol::consensus::BranchId;
 use zcash_transaction_wire::{DecodeError, TransactionView, TxVersion};
 
 const VECTORS: &[(&str, &str)] = &[
@@ -282,6 +283,45 @@ fn v7_coinbase_uses_its_own_bundle_instead_of_null_inputs() {
         assert_eq!(
             TransactionView::parse_exact(&changed).unwrap_err(),
             DecodeError::InvalidV7(error)
+        );
+    }
+}
+
+#[test]
+fn a_coinbase_spends_from_no_pool() {
+    // Each case keeps one spending bundle. Without the coinbase bundle the transaction is
+    // accepted and spends from that pool; with it, both readers reject it at decode.
+    let mixed = hex::decode(include_str!("fixtures/v7/mixed.hex").trim()).unwrap();
+    let pq_only = hex::decode(include_str!("fixtures/v7/pq_only.hex").trim()).unwrap();
+    let shielded = hex::decode(include_str!("fixtures/v7/shielded.hex").trim()).unwrap();
+    let cases = [
+        ("legacy and PQ inputs", &mixed, BundleType::TRANSPARENT),
+        ("PQ inputs", &pq_only, BundleType::TRANSPARENT),
+        ("Sapling spends", &shielded, BundleType::SAPLING),
+        ("Orchard spends", &shielded, BundleType::ORCHARD),
+        ("Ironwood spends", &shielded, BundleType::IRONWOOD),
+    ];
+    for (case, bytes, pool) in cases {
+        let alone = TransactionView::parse_exact(bytes).unwrap();
+        let spends = match pool {
+            BundleType::TRANSPARENT => {
+                !alone.transparent_inputs().is_empty()
+                    || !alone.v7().unwrap().pq_inputs().is_empty()
+            }
+            BundleType::SAPLING => !alone.sapling().unwrap().spends.is_empty(),
+            BundleType::ORCHARD => alone.orchard().unwrap().spends_enabled(),
+            _ => alone.ironwood().unwrap().spends_enabled(),
+        };
+        assert!(spends, "the fixture has {case}");
+        let coinbase = common::with_coinbase(bytes, &[pool]);
+        assert_eq!(
+            TransactionView::parse_exact(&coinbase).unwrap_err(),
+            DecodeError::InvalidV7("coinbase spends from a pool"),
+            "{case}"
+        );
+        assert!(
+            zcash_primitives::transaction::Transaction::read(&coinbase[..], BranchId::Nu8).is_err(),
+            "Common decodes a coinbase with {case}"
         );
     }
 }

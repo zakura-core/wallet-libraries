@@ -454,3 +454,17 @@ fn rejected_shared_encodings_are_rejected_by_common_too() {
         assert_eq!(common_verdict(&bytes), expected, "{case}");
     }
 }
+
+#[test]
+fn a_coinbase_with_shared_pq_inputs_is_rejected() {
+    use zcash_primitives::transaction::v7::BundleType;
+
+    let spend = pq_spend(nu9(), 2, SHARED, &[0x51], &[]);
+    assert!(TransactionView::parse_exact(&spend).is_ok());
+    let bytes = common::with_coinbase(&spend, &[BundleType::TRANSPARENT]);
+    assert_eq!(
+        rejection(&bytes),
+        DecodeError::InvalidV7("coinbase spends from a pool")
+    );
+    assert_eq!(common_verdict(&bytes), Common::RejectedAtDecode);
+}
