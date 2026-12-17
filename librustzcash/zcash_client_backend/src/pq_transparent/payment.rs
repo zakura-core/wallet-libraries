@@ -196,6 +196,9 @@ pub enum PaymentError {
     Dust,
     /// The signed payment would exceed the ZIP 273 default relay budget.
     TooLarge,
+    /// The caller asked the inputs to share one authorization, they cannot for the reason
+    /// given, and signed individually the payment would exceed the relay budget.
+    TooLargeIndividually(NotShared),
     InvalidInput,
     InvalidOutput,
     ChangeUnavailable,
@@ -206,6 +209,8 @@ pub enum PaymentError {
     PqTransparentChangeRequired,
     IronwoodChangeRequired,
     Build,
+    /// Common's builder refused to let the inputs share one authorization.
+    SharedAuthorization(zcash_primitives::transaction::v7::SharedPqError),
     Envelope(pczt::v3::Error),
 }
 
@@ -567,7 +572,11 @@ fn quote<P: Parameters + Clone>(
         inputs,
         matches!(recipient, Destination::Ironwood { .. }),
         authorization,
-    )?;
+    )
+    .map_err(|error| match (error, not_shared) {
+        (PaymentError::TooLarge, Some(reason)) => PaymentError::TooLargeIndividually(reason),
+        (error, _) => error,
+    })?;
     let threshold_change = spent_threshold_change(params.network_type(), inputs)?;
     let available = inputs
         .iter()
@@ -652,7 +661,7 @@ fn quote<P: Parameters + Clone>(
         if authorization == PqAuthorization::Shared {
             // The eligibility check above already applied Common's conditions.
             b.share_pq_authorization()
-                .map_err(|_| PaymentError::Build)?;
+                .map_err(PaymentError::SharedAuthorization)?;
         }
         recipient.add(&mut b, value)?;
         if let Some((to, amt)) = remainder {
