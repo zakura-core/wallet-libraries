@@ -47,28 +47,43 @@ fn spends_ironwood_notes(proposal: &Pczt) -> Result<bool, SqliteClientError> {
     Ok(spends)
 }
 
+impl<P: Parameters, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
+    /// Reserves a reviewed payment in the caller's wallet transaction.
+    ///
+    /// For a legacy-funded payment with change, reserve an internal address, build the
+    /// payment with that address and call this method inside one [`WalletDb::transactionally`]
+    /// closure. Propagate errors from the closure so the address and input locks roll back
+    /// together. Only expose the signing request once the transaction commits.
+    pub fn reserve_pq_transparent_payment_in_transaction(
+        &mut self,
+        account: AccountUuid,
+        proposal: &Pczt,
+    ) -> Result<Uuid, SqliteClientError> {
+        let encoded = proposal.serialize();
+        let conn = self.conn.0;
+        let target = active_target(conn, self.params)?;
+        let checked =
+            Pczt::parse_on_branch(&encoded, self.params, target, proposal.transaction_branch())
+                .map_err(|_| PqTransparentWalletError::InvalidSigningRequest)?;
+        check_reservation_expiry(self.params, target, checked.expiry_height())?;
+        let account = wallet::get_account_ref(conn, account)?.0;
+        if super::coverage::complete_tip(conn, self.params, account)?.is_none() {
+            return Err(PqTransparentWalletError::DiscoveryIncomplete.into());
+        }
+        reserve(conn, self.params, account, target, &checked, &encoded, &[])
+    }
+}
+
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Records the reviewed payment and reserves all of its legacy and typed outpoints
     /// together. Conflicting requests roll back without reserving any inputs.
     pub fn reserve_pq_transparent_payment(
         &mut self,
         account: AccountUuid,
-
         proposal: &Pczt,
     ) -> Result<Uuid, SqliteClientError> {
-        let encoded = proposal.serialize();
         self.transactionally(|db| {
-            let conn = db.conn.0;
-            let target = active_target(conn, db.params)?;
-            let checked =
-                Pczt::parse_on_branch(&encoded, db.params, target, proposal.transaction_branch())
-                    .map_err(|_| PqTransparentWalletError::InvalidSigningRequest)?;
-            check_reservation_expiry(db.params, target, checked.expiry_height())?;
-            let account = wallet::get_account_ref(conn, account)?.0;
-            if super::coverage::complete_tip(conn, db.params, account)?.is_none() {
-                return Err(PqTransparentWalletError::DiscoveryIncomplete.into());
-            }
-            reserve(conn, db.params, account, target, &checked, &encoded, &[])
+            db.reserve_pq_transparent_payment_in_transaction(account, proposal)
         })
     }
 

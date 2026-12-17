@@ -172,7 +172,7 @@ mod tests {
     use zakura_pq_keys::{PqPublicKeyRecord, PqSignRequest, PqSigner, SeedPqSigner};
     use zcash_client_backend::{
         data_api::{AccountBirthday, WalletWrite as _, chain::ChainState, testing::TestRng},
-        pq_transparent::payment::{Destination, PaymentAmount, QuotedPayment},
+        pq_transparent::payment::{Destination, PaymentAmount, QuotedPayment, SelectedCoin},
         proto::service::BlockId,
     };
     use zcash_primitives::{
@@ -354,9 +354,22 @@ mod tests {
             amount: PaymentAmount,
         ) -> Result<(Uuid, QuotedPayment), SqliteClientError> {
             let tip = self.tip();
+            let (legacy, recipient) = Self::legacy_transfer(output_index, value);
+            self.db.propose_pq_transparent_spend(
+                self.account,
+                &tip,
+                vec![legacy],
+                &recipient,
+                amount,
+                crate::wallet::pq_transparent::one_confirmation(),
+                &FeeRule::standard(),
+            )
+        }
+
+        fn legacy_transfer(output_index: u32, value: u64) -> (SelectedCoin, Destination) {
             let key = secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap();
             let public_key = secp256k1::PublicKey::from_secret_key(&key);
-            let legacy = zcash_client_backend::pq_transparent::payment::SelectedCoin::Legacy {
+            let legacy = SelectedCoin::Legacy {
                 public_key,
                 outpoint: transparent::bundle::OutPoint::new([9; 32], output_index),
                 coin: transparent::bundle::TxOut::new(
@@ -371,15 +384,7 @@ mod tests {
                 zcash_address::unified::PqScheme::Bonsai,
                 [5; 32],
             ));
-            self.db.propose_pq_transparent_spend(
-                self.account,
-                &tip,
-                vec![legacy],
-                &recipient,
-                amount,
-                crate::wallet::pq_transparent::one_confirmation(),
-                &FeeRule::standard(),
-            )
+            (legacy, recipient)
         }
 
         /// The key indices of the coins a payment spends.
@@ -509,6 +514,54 @@ mod tests {
                 })
                 .unwrap()
         }
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    #[test]
+    fn legacy_change_and_payment_reservations_commit_and_roll_back_together() {
+        use zcash_client_backend::pq_transparent::payment::{self, Change};
+        let mut wallet = Wallet::with_coins(&[]);
+        let account = wallet.account;
+        let (coin, recipient) = Wallet::legacy_transfer(0, 1_000_000);
+        let mut attempted = Vec::new();
+        let reserve = |db: &mut Db, attempted: &mut Vec<_>, abort: bool| {
+            db.transactionally(|tx| {
+                let (address, _) = tx.reserve_next_n_internal_addresses(account, 1)?.remove(0);
+                attempted.push(address);
+                let quote = payment::propose(
+                    &network(),
+                    13.into(),
+                    std::slice::from_ref(&coin),
+                    &recipient,
+                    PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+                    Some(&Change::Legacy {
+                        network: network().network_type(),
+                        address,
+                    }),
+                    &FeeRule::standard(),
+                )
+                .unwrap();
+                let id = tx.reserve_pq_transparent_payment_in_transaction(account, &quote.pczt)?;
+                if abort {
+                    return Err(SqliteClientError::from(rusqlite::Error::InvalidQuery));
+                }
+                Ok(id)
+            })
+        };
+        // A failure after locking the input must allow retrying the same coin and address.
+        assert!(reserve(&mut wallet.db, &mut attempted, true).is_err());
+        assert_eq!(wallet.saved_payments(), 0);
+        let id = reserve(&mut wallet.db, &mut attempted, false).unwrap();
+        assert_eq!(attempted[0], attempted[1]);
+
+        // A competing proposal cannot consume the next address. Cancelling the original
+        // releases the input, but its already exposed address must stay used.
+        assert!(reserve(&mut wallet.db, &mut attempted, false).is_err());
+        assert_eq!(wallet.saved_payments(), 1);
+        assert!(wallet.db.cancel_pq_transparent_payment(id).unwrap());
+        reserve(&mut wallet.db, &mut attempted, false).unwrap();
+        assert_ne!(attempted[1], attempted[2]);
+        assert_eq!(attempted[2], attempted[3]);
     }
 
     #[cfg(feature = "orchard")]
