@@ -2,13 +2,23 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.9] - 2026-12-17
+
 ### Added
 
+- Encode and decode ZIP 48 key batches (`Z48B`) and wallet policies (`Z48P`).
+  Cosigners can compare the full policy hash and apply a group of batch
+  updates atomically.
 - ZIP 48 cosigners can derive Mainnet keys using coin type 133, export key
   batches and sign with either Bonsai profile.
-
 - `PqThresholdKeys::preserves` checks whether a public policy retains the
   threshold, ordered cosigners and every key of an earlier policy.
+
+### Changed
+
+- Policies reject duplicate cosigner identities even when their keys differ.
+  Exhaustive matches on `PqPolicyError` must handle `DuplicateCosigner`,
+  `EmptyUpdate`, `UnknownCosigner` and `InvalidContinuation`.
 
 ## [0.2.0-rc.7] - 2026-12-16
 
