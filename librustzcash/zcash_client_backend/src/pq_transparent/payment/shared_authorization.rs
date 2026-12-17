@@ -259,6 +259,89 @@ mod tests {
         );
     }
 
+    /// A coin of a 2-of-3 threshold address. Its keys are placeholder bytes, which the
+    /// eligibility check never reads.
+    fn threshold_coin() -> SelectedCoin {
+        use zakura_pq_keys::{
+            PQ_THRESHOLD_SCRIPT_TYPE, PqKeyBatch, PqKeyIndex, PqProfile, PqThresholdKeys,
+            PqThresholdParameters,
+        };
+        use zcash_protocol::consensus::NetworkType;
+        use zip32::{AccountId, fingerprint::SeedFingerprint};
+
+        let batches = (1u8..=3)
+            .map(|cosigner| {
+                PqKeyBatch::new(
+                    SeedFingerprint::from_bytes([cosigner; 32]),
+                    PqThresholdParameters::bonsai(NetworkType::Test),
+                    AccountId::ZERO,
+                    PQ_THRESHOLD_SCRIPT_TYPE,
+                    PqProfile::Regular,
+                    PqKeyIndex::ZERO,
+                    vec![[cosigner; 40]],
+                )
+                .unwrap()
+            })
+            .collect();
+        let keys = PqThresholdKeys::new(NetworkType::Test, 2, batches).unwrap();
+        SelectedCoin::PqThreshold {
+            outpoint: OutPoint::new([9; 32], 1),
+            value: Zatoshis::const_from_u64(1_000),
+            address: crate::pq_transparent::threshold::ThresholdAddress::derive(
+                NetworkType::Test,
+                &keys,
+                PqKeyIndex::ZERO,
+            )
+            .unwrap(),
+        }
+    }
+
+    /// An Ironwood note of a fixed test key, with a placeholder path.
+    fn ironwood_coin() -> SelectedCoin {
+        use orchard::{
+            keys::{Diversifier, FullViewingKey, Scope, SpendingKey},
+            note::{NoteVersion, RandomSeed, Rho},
+            tree::{MerkleHashOrchard, MerklePath},
+            value::NoteValue,
+        };
+        let fvk = FullViewingKey::from(&SpendingKey::from_bytes([7; 32]).unwrap());
+        let rho = Rho::from_bytes(&[0; 32]).unwrap();
+        let rseed = (0u8..)
+            .find_map(|n| Option::from(RandomSeed::from_bytes([n; 32], &rho)))
+            .unwrap();
+        let note = orchard::Note::from_parts(
+            fvk.address(Diversifier::from_bytes([0; 11]), Scope::External),
+            NoteValue::from_raw(1_000),
+            rho,
+            rseed,
+            NoteVersion::V3,
+        )
+        .unwrap();
+        let leaf = MerkleHashOrchard::from_bytes(&[0; 32]).unwrap();
+        SelectedCoin::Ironwood {
+            note,
+            path: MerklePath::from_parts(0, [leaf; 32]),
+            fvk,
+        }
+    }
+
+    #[test]
+    fn threshold_coins_and_ironwood_notes_are_signed_individually() {
+        for other in [threshold_coin(), ironwood_coin()] {
+            // Alone, in a pair, and beside coins of one single key, first or last.
+            let mut beside = coins(2);
+            beside.push(other.clone());
+            let mut first = vec![other.clone()];
+            first.extend(coins(2));
+            for inputs in [vec![other.clone(), other.clone()], beside, first] {
+                assert_eq!(
+                    shared_authorization(&inputs, nu9(), true),
+                    Err(NotShared::InputKind)
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_coin_spent_twice_is_not_shared() {
         let mut inputs = coins(3);
