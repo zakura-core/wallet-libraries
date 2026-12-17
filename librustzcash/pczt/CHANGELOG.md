@@ -17,7 +17,9 @@ and this library adheres to Rust's notion of
   finalizing and extracting all refuse a section that breaks one, and an
   offline parser without a branch that allows sharing refuses a shared PCZT.
   Signers are asked for the first input only, and extraction verifies the
-  shared authorization with one script evaluation.
+  shared authorization with one script evaluation. `finalize`,
+  `finalize_pq_input_with_script` and `extract` return `Error::InvalidPq` for
+  a section that breaks a condition of sharing.
 
 ### Changed
 
