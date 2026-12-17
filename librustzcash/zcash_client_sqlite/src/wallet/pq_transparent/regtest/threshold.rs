@@ -14,13 +14,13 @@ use zakura_pq_keys::PqProfile::{HighVolume, Regular};
 use zakura_pq_keys::{
     PqKeyBatch, PqKeyIndex, PqKeyPolicy, PqProfile, PqProvisioningSigner, PqPublicKey,
     PqSignRequest, PqSigner, PqSignerError, PqThresholdKeys, PqThresholdPolicy,
-    PqThresholdSignRequest, PqThresholdSigner, SeedPqSigner,
+    PqThresholdSignRequest, PqThresholdSigner, PqViewingKeyBatch, PqViewingPolicy, SeedPqSigner,
 };
 use zcash_client_backend::pq_transparent::{
     PqTransparentReceiver,
     payment::{self, Destination, PaymentAmount, SelectedCoin},
     threshold::{
-        ThresholdAddress, ThresholdSpendReview, ValidatedThresholdPolicy,
+        ThresholdAddress, ThresholdSpendReview, ThresholdViewingAddress, ValidatedThresholdPolicy,
         apply_threshold_signatures, combine, finalize_and_extract, prepare_threshold_signing,
         review_threshold_payment, sign_threshold_inputs, sign_threshold_inputs_with,
         threshold_signing_progress,
@@ -50,7 +50,7 @@ const POLICIES: &[(u8, &[PqProfile])] = &[
 #[test]
 fn participants_agree_after_serialized_exchange_restore_and_extension() {
     for &(k, profiles) in POLICIES {
-        let (addresses, cosigners) = exchange_keys(135, k, profiles);
+        let (addresses, cosigners, _) = exchange_keys(135, k, profiles);
         assert_eq!(addresses.len(), 2);
         assert_eq!(cosigners.len(), profiles.len());
         for (slot, cosigner) in cosigners.iter().enumerate() {
@@ -93,18 +93,18 @@ async fn exercise(
     let net = network();
     // 1–2. The caller exchanges keys and verifies the extended policy.
     // The coordinator only uses the addresses and the cosigners' byte replies.
-    let (addresses, mut cosigners) = exchange_keys(start, k, profiles);
+    let (addresses, mut cosigners, monitor) = exchange_keys(start, k, profiles);
 
     // 3. Independent payer → two threshold addresses. A real application
     // backs up the policy and records issued indices before displaying them.
     // A single-key PQ payer spends its own change to fund the second address.
     let change = addresses[0].clone();
     let (single_key, mut funding, mut coins, mut total) =
-        fund_addresses(node, client, addresses, &rule).await;
+        fund_addresses(node, client, addresses, &monitor, &rule).await;
 
     // Pay a single-key receiver first. Then spend the change to an independent
     // threshold policy. The new block height gives it fresh fixture seeds.
-    let (other_policy, _) = exchange_keys(node.height(), k, profiles);
+    let (other_policy, _, _) = exchange_keys(node.height(), k, profiles);
     let recipients = [single_key, other_policy[0].receiver()];
     for (round, recipient) in recipients.into_iter().enumerate() {
         assert_ne!(recipient.commitment(), &change.commitment());
@@ -197,6 +197,16 @@ async fn exercise(
         let mut expected = vec![];
         tx.write(&mut expected).unwrap();
         assert_eq!(raw, expected);
+        // The monitor sees the mined transaction, with no proposal or signing data.
+        let outputs = mined.pq_parts().unwrap();
+        let matches: Vec<_> = outputs
+            .outputs()
+            .iter()
+            .filter(|output| monitor.iter().any(|m| m.matches_output(output)))
+            .collect();
+        assert_eq!(matches.len(), 1);
+        assert!(monitor[0].matches_output(matches[0]));
+        assert_eq!(matches[0].value(), total);
         eprintln!("{k}-of-{n} fee {:?}, balance {total:?}", quote.fee);
         coins = vec![owned(mined, change.clone())];
         funding = vec![tx];
@@ -215,7 +225,11 @@ fn exchange_keys(
     start: u32,
     k: u8,
     profiles: &[PqProfile],
-) -> (Vec<ThresholdAddress>, Vec<Cosigner>) {
+) -> (
+    Vec<ThresholdAddress>,
+    Vec<Cosigner>,
+    Vec<ThresholdViewingAddress>,
+) {
     let net = network();
     let chain = net.network_type();
     let target = BlockHeight::from_u32(start + 1);
@@ -270,6 +284,53 @@ fn exchange_keys(
     let initial_hash = initial.policy_hash();
     let next_hash = extended.policy_hash();
     assert_ne!(initial_hash, next_hash);
+
+    // Deliver the same keys to an independent monitor. The authenticated
+    // slot comes from the sender, never from the batch start or fingerprint.
+    let public = initial.redacted().encode();
+    let view = PqViewingPolicy::decode(chain, &public).unwrap();
+    assert!(
+        view.batches()
+            .iter()
+            .all(|b| b.seed_fingerprint().is_none())
+    );
+    assert_eq!(
+        ThresholdViewingAddress::derive(chain, &view, PqKeyIndex::ZERO)
+            .unwrap()
+            .commitment(),
+        commitments[0]
+    );
+    let additions: Vec<_> = updates
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(slot, bytes)| {
+            let wire = PqKeyBatch::decode(chain, bytes)
+                .unwrap()
+                .for_viewing(false)
+                .encode();
+            (slot, PqViewingKeyBatch::decode(chain, &wire).unwrap())
+        })
+        .collect();
+    let expanded = view.updated_with_batches(&additions).unwrap();
+    assert_eq!(expanded.encode(), extended.redacted().encode());
+    let selective = initial.for_viewing(&[0]).unwrap().encode();
+    let merged = expanded
+        .merged(&PqViewingPolicy::decode(chain, &selective).unwrap())
+        .unwrap();
+    assert_eq!(
+        merged.encode(),
+        extended.for_viewing(&[0]).unwrap().encode()
+    );
+    let monitor =
+        ThresholdViewingAddress::derive_range(chain, &merged, merged.defined_indices()).unwrap();
+    assert_eq!(
+        monitor
+            .iter()
+            .map(ThresholdViewingAddress::commitment)
+            .collect::<Vec<_>>(),
+        commitments
+    );
 
     let cosigners = seeds
         .into_iter()
@@ -326,7 +387,7 @@ fn exchange_keys(
             }
         })
         .collect();
-    (addresses, cosigners)
+    (addresses, cosigners, monitor)
 }
 
 // Regtest setup only. The harness mines to a legacy address. Sweep one
@@ -392,6 +453,7 @@ async fn fund_addresses(
     node: &Node,
     client: &mut CompactTxStreamerClient<Channel>,
     addresses: Vec<ThresholdAddress>,
+    monitor: &[ThresholdViewingAddress],
     rule: &zip317::FeeRule,
 ) -> (
     PqTransparentReceiver,
@@ -469,6 +531,17 @@ async fn fund_addresses(
         tx.write(&mut data).unwrap();
         node.mine(client, &tx, data, target).await;
         assert!(tx.transparent_bundle().is_none());
+        let block = node.block(target.into());
+        let mined = block.vtx().iter().find(|t| t.txid() == tx.txid()).unwrap();
+        let watched = &monitor[address.index().index() as usize];
+        let outputs = mined.pq_parts().unwrap();
+        let receipts: Vec<_> = outputs
+            .outputs()
+            .iter()
+            .filter(|output| watched.matches_output(output))
+            .collect();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].value(), value);
         coins.push(owned(&tx, address));
         total = (total + value).unwrap();
         funding.push(tx);
@@ -647,7 +720,7 @@ fn proposal_checks_pending_keys_across_policy_extensions() {
     let net = network();
     let chain = net.network_type();
     let target = BlockHeight::from_u32(136);
-    let (addresses, cosigners) = exchange_keys(135, 2, &[Regular; 3]);
+    let (addresses, cosigners, _) = exchange_keys(135, 2, &[Regular; 3]);
     let keys = cosigners[0].policy.keys();
     let mut signer = SeedPqSigner::new(&cosigners[2].seed, &net, target).unwrap();
     let next = PqKeyBatch::export(
@@ -678,7 +751,7 @@ fn proposal_checks_pending_keys_across_policy_extensions() {
         value: Zatoshis::const_from_u64(2_000_000),
         address: at(policy, i),
     };
-    let (payees, _) = exchange_keys(136, 2, &[Regular; 3]);
+    let (payees, _, _) = exchange_keys(136, 2, &[Regular; 3]);
     let recipient = Destination::PqTransparent(payees[0].receiver());
     let quote = |first, second| {
         payment::propose(
