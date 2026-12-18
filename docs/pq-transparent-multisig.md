@@ -109,14 +109,21 @@ share identifier 1 and coin type 1. Record the actual chain separately for
 address formatting, activation checks, transaction construction and signing.
 Neither the bytes nor the hash distinguishes the two test networks.
 
-Use `Z48B` for a standalone batch and `Z48P` for ordered lists. The revised
-version 1 replaces the unpublished draft. Re-export old draft data and
-compare fresh hashes. Signing decoders require every external PCZT v3 origin
-and check the network identifier, format 0 and scheme 1 (Bonsai).
-Each cosigner can choose a different
-mode. Authenticate each contribution directly with its cosigner even if the
-coordinator relays a complete policy. Decoding checks the public structure
-only. Reject any discrepancy with the agreed participants or threshold.
+Use `Z48B` for a standalone batch and `Z48P` for ordered lists.
+
+**Upgrading from the unpublished draft.** The old and revised encodings
+share the same `Z48B` version 1 header. A monitoring wallet can decode an
+old batch without errors and assign keys to the wrong indices. If a batch
+uses the old format or you cannot confirm which format was used, ask the
+cosigner for a fresh export. Re-export old policies in the revised format
+and compare fresh policy hashes.
+
+Signing decoders require every external PCZT v3 origin and check the
+network identifier, format 0 and scheme 1 (Bonsai). Each cosigner can
+choose a different mode. Authenticate each contribution directly with its
+cosigner even if the coordinator relays a complete policy. Decoding checks
+only the public structure. Reject any discrepancy with the agreed
+participants or threshold.
 
 **Coordinator** and **cosigners** use the same ordered list. The coordinator
 checks the public policy. Each cosigner checks every key in its own batch with
