@@ -67,6 +67,88 @@ fn testnet_examples() {
 }
 
 #[test]
+fn monitoring_examples_preserve_exactly_the_disclosed_origins() {
+    use crate::{PqViewingKeyBatch, PqViewingPolicy};
+    // ZIP 48 Testnet examples, with origins withheld.
+    const REDACTED_BATCH: &str = concat!(
+        "5a34384201000000",
+        "01000109",
+        "00",
+        "02",
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101",
+        "02020202020202020202020202020202020202020202020202020202020202020202020202020202",
+    );
+    const SELECTIVE_POLICY: &str = concat!(
+        "5a34385001000000",
+        "0100010102",
+        "01",
+        "0707070707070707070707070707070707070707070707070707070707070707",
+        "3005010399910800000100",
+        "02",
+        "03030303030303030303030303030303030303030303030303030303030303030303030303030303",
+        "02020202020202020202020202020202020202020202020202020202020202020202020202020202",
+        "00",
+        "01",
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    );
+    const REDACTED_POLICY: &str = concat!(
+        "5a34385001000000",
+        "0100010102",
+        "00",
+        "02",
+        "03030303030303030303030303030303030303030303030303030303030303030303030303030303",
+        "02020202020202020202020202020202020202020202020202020202020202020202020202020202",
+        "00",
+        "01",
+        "01010101010101010101010101010101010101010101010101010101010101010101010101010101",
+    );
+    let batch = PqKeyBatch::decode(Test, &bytes(BATCH_HEX)).unwrap();
+    let raw = bytes(REDACTED_BATCH);
+    assert_eq!(raw.len(), 94);
+    assert_eq!(batch.for_viewing(false).encode(), raw);
+    let view = PqViewingKeyBatch::decode(Regtest, &raw).unwrap();
+    assert_eq!(view.encode(), raw);
+    assert_eq!(view.start(), batch.start());
+    assert_eq!(view.keys(), batch.keys());
+    assert_eq!(view.seed_fingerprint(), None);
+    for end in 0..raw.len() {
+        assert!(PqViewingKeyBatch::decode(Test, &raw[..end]).is_err());
+    }
+    let complete = PqThresholdKeys::decode(Test, &bytes(POLICY_HEX)).unwrap();
+    for (slots, hex, size) in [
+        (&[0][..], SELECTIVE_POLICY, 180),
+        (&[][..], REDACTED_POLICY, 137),
+    ] {
+        let raw = bytes(hex);
+        assert_eq!(raw.len(), size);
+        assert_eq!(complete.for_viewing(slots).unwrap().encode(), raw);
+        assert_eq!(
+            PqThresholdKeys::decode(Test, &raw),
+            Err(PqEncodingError::MissingOrigin)
+        );
+        let view = PqViewingPolicy::decode(Regtest, &raw).unwrap();
+        assert_eq!(view.encode(), raw);
+        assert_eq!(
+            view.keys_at(PqKeyIndex::ZERO),
+            complete.keys_at(PqKeyIndex::ZERO)
+        );
+        assert_eq!(view.batches()[0].keys().len(), 2);
+        assert_eq!(view.batches()[1].keys().len(), 1);
+        for end in 0..raw.len() {
+            assert!(PqViewingPolicy::decode(Test, &raw[..end]).is_err());
+        }
+        let mut duplicate = raw.clone();
+        // First list's pending key precedes the second list's tag and count.
+        let end = duplicate.len();
+        duplicate.copy_within(end - 40..end, end - 82);
+        assert!(matches!(
+            PqViewingPolicy::decode(Test, &duplicate),
+            Err(PqEncodingError::Policy(_))
+        ));
+    }
+}
+
+#[test]
 fn exactly_one_message() {
     for hex in [BATCH_HEX, POLICY_HEX] {
         let mut raw = bytes(hex);
