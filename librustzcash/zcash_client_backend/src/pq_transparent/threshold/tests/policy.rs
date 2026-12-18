@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn watch_only_receivers_match_every_disclosure_subset_and_newly_shared_indices() {
+    let net = NetworkType::Test;
+    let policy = policy_of(1, &[1, 2]);
+    let addresses = ThresholdAddress::derive_range(net, &policy.keys, 0..2).unwrap();
+    for slots in [&[][..], &[0], &[1], &[0, 1]] {
+        let bytes = policy.keys.for_viewing(slots).unwrap().encode();
+        let view = PqViewingPolicy::decode(net, &bytes).unwrap();
+        let watched = ThresholdViewingAddress::derive_range(net, &view, 0..2).unwrap();
+        for (address, monitor) in addresses.iter().zip(&watched) {
+            assert_eq!(monitor.index(), address.index());
+            assert_eq!(monitor.network(), net);
+            assert_eq!(monitor.receiver().address(), address.address());
+            assert_eq!(monitor.body(), address.body());
+            assert_eq!(monitor.commitment(), address.commitment());
+            assert!(monitor.matches_output(&address.coin(Zatoshis::from_u64(123).unwrap())));
+        }
+        assert!(!watched[0].matches_output(&addresses[1].coin(Zatoshis::from_u64(123).unwrap())));
+        assert_eq!(
+            ThresholdViewingAddress::derive_range(NetworkType::Regtest, &view, 0..0),
+            Err(ThresholdError::WrongNetwork)
+        );
+        assert_eq!(
+            ThresholdViewingAddress::derive_range(net, &view, 0..3),
+            Err(ThresholdError::UndefinedIndex(2))
+        );
+    }
+
+    let shorten = |i: usize| {
+        let mut batches = policy.keys.batches().to_vec();
+        batches[i] = export_batch(&policy.seeds[i], PqProfile::Regular, 1);
+        PqThresholdKeys::new(net, 1, batches).unwrap().redacted()
+    };
+    let left = shorten(0);
+    let right = shorten(1);
+    let second = PqKeyIndex::new(1).unwrap();
+    for view in [&left, &right] {
+        assert_eq!(
+            ThresholdViewingAddress::derive(net, view, second),
+            Err(ThresholdError::UndefinedIndex(1))
+        );
+    }
+    let combined = left.merged(&right).unwrap();
+    let extra = ThresholdViewingAddress::derive(net, &combined, second).unwrap();
+    assert_eq!(extra.receiver().address(), addresses[1].address());
+}
+
+#[test]
 fn mainnet_threshold_spend_requires_nu8_and_uses_coin_type_133() {
     let net = Network::MainNetwork;
     let height = net.activation_height(NetworkUpgrade::Nu8).unwrap();
