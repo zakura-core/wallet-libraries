@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.10] - 2026-12-18
+
+### Added
+
+- `WalletDb::reserve_pq_transparent_payment_in_transaction` lets wallets reserve a fresh internal transparent address and lock the inputs for a legacy-funded PQ transparent payment in one database transaction. If the transaction fails, both reservations roll back. The database schema is unchanged.
+
 ## [0.2.0-rc.9] - 2026-12-17
 
 ### Changed
