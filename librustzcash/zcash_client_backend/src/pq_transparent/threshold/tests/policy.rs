@@ -191,8 +191,12 @@ fn authenticated_hash_covers_future_keys_and_cosigner_order() {
     ));
     // A coordinator can compute a matching hash even for a substituted future key.
     let mut altered = proposal.encode();
-    let first_batch_len = proposal.batches()[0].encode().len() - 8;
-    altered[10 + first_batch_len - 1] ^= 1;
+    let pending_key = proposal.batches()[0].keys().last().unwrap();
+    let offset = altered
+        .windows(pending_key.len())
+        .position(|w| w == pending_key)
+        .unwrap();
+    altered[offset] ^= 1;
     let forged = PqThresholdKeys::decode(network, &altered).unwrap();
     let forged_hash = forged.policy_hash();
     assert!(matches!(
@@ -215,10 +219,10 @@ fn pczt_v3_inputs_carry_the_same_origin_bytes_as_zip48_batches() {
     let wire = spend(&address).quote.pczt.serialize();
     for batch in policy.keys.batches() {
         let encoded = batch.encode();
-        // Skip Z48B, version, network and format. These short batches have
-        // a one-byte count followed by fixed-width keys.
+        // Header, network, format, scheme, one-byte start and origin tag.
+        assert_eq!(&encoded[8..13], &[1, 0, 1, 0, 1]);
         let end = encoded.len() - 1 - batch.count() * zakura_pq_keys::PQ_PUBLIC_KEY_BYTES;
-        let origin = &encoded[10..end];
+        let origin = &encoded[13..end];
         assert!(wire.windows(origin.len()).any(|window| window == origin));
     }
 }
