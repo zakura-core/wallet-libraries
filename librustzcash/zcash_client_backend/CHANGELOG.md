@@ -7,6 +7,14 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- `ConsolidationOptions` (`proactive_default()`, `shape_neutral()`,
+  `shape_neutral_with_max_actions()`, `new()`, `try_new()`) and
+  `NoteSelection::ProactiveConsolidation(ConsolidationOptions)` (note: `NoteSelection`
+  is an exhaustive enum, so downstream `match` expressions must handle the new variant).
+- `ChangeStrategy::compute_balance_single_change` with a default implementation.
+
 ## [0.2.0-rc.12] - 2026-12-19
 
 ### Added

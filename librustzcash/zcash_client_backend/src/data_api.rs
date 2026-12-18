@@ -1085,8 +1085,9 @@ pub struct ReceivedNotes<NoteRef> {
 /// The necessary and optional notes returned for consolidation-aware input selection.
 ///
 /// `funding` contains the notes selected to fund the requested value. `additional` contains
-/// disjoint, ordinarily spendable notes that the input selector may add when doing so does not
-/// change the transaction's fee or observable shape.
+/// disjoint, ordinarily spendable notes that the input selector may add opportunistically
+/// (either without changing fee or observable shape under [`NoteSelection::PreferConsolidation`],
+/// or proactively under [`NoteSelection::ProactiveConsolidation`]).
 #[derive(Debug)]
 pub struct ConsolidationNotes<NoteRef> {
     funding: ReceivedNotes<NoteRef>,
@@ -1824,8 +1825,8 @@ pub trait InputSource {
     /// The `funding` part of the result contains notes selected toward `value`. The `additional`
     /// part contains at most `max_additional_notes` disjoint notes that may be added
     /// opportunistically. The input selector validates that the funding covers the target and
-    /// that adding any optional notes stays within its bounded consolidation envelope while
-    /// preserving the transaction's fee and observable shape.
+    /// that adding any optional notes stays within the configured consolidation options
+    /// (shape-neutral or proactive) and any active [`crate::proposal::TxLimits`].
     ///
     /// Implementations backed by a queryable store should minimize the funding-note count within
     /// lock-tier preference, and return the smallest eligible notes from the funding tier as

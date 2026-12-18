@@ -748,6 +748,49 @@ pub trait ChangeStrategy {
         ephemeral_balance: Option<EphemeralBalance>,
         wallet_meta: &Self::AccountMetaT,
     ) -> Result<TransactionBalance, ChangeError<Self::Error, NoteRefT>>;
+
+    /// Computes the transaction balance without splitting shielded change into multiple outputs.
+    ///
+    /// Proactive note consolidation uses this so that combining many small notes emits a single
+    /// consolidated change note instead of splitting change back into multiple notes (which
+    /// would defeat consolidation when existing notes fall below a multi-output split policy's
+    /// minimum note value).
+    ///
+    /// The default implementation delegates to [`Self::compute_balance`]; strategies that split
+    /// change override this to apply [`SplitPolicy::single_output`] while keeping all other
+    /// parameters (fee rule, dust policy, fallback change pool, transparent change policy, and
+    /// change memo) intact.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_balance_single_change<P: consensus::Parameters, NoteRefT: Clone>(
+        &self,
+        params: &P,
+        target_height: TargetHeight,
+        anchor_height: BlockHeight,
+        zip318: &PoolMigrationParams,
+        transparent_inputs: &[impl transparent::InputView],
+        transparent_outputs: &[impl transparent::OutputView],
+        sapling: &impl sapling::BundleView<NoteRefT>,
+        #[cfg(feature = "orchard")] orchard: &impl orchard::BundleView<NoteRefT>,
+        #[cfg(feature = "orchard")] ironwood: &impl orchard::BundleView<NoteRefT>,
+        ephemeral_balance: Option<EphemeralBalance>,
+        wallet_meta: &Self::AccountMetaT,
+    ) -> Result<TransactionBalance, ChangeError<Self::Error, NoteRefT>> {
+        self.compute_balance(
+            params,
+            target_height,
+            anchor_height,
+            zip318,
+            transparent_inputs,
+            transparent_outputs,
+            sapling,
+            #[cfg(feature = "orchard")]
+            orchard,
+            #[cfg(feature = "orchard")]
+            ironwood,
+            ephemeral_balance,
+            wallet_meta,
+        )
+    }
 }
 
 #[cfg(test)]
