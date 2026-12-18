@@ -840,6 +840,26 @@ fn fresh_public_inputs_wait_for_observation_through_the_block_before_the_target(
 }
 
 #[test]
+fn a_stored_retry_is_not_held_for_fresh_public_observation() {
+    use zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode;
+    let (mut st, _, outpoint) = funded_wallet();
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_public_input_freshness(true);
+    let tx = transaction(vec![outpoint], 0);
+    let network = *st.network();
+    decrypt_and_store_transaction(&network, st.wallet_mut(), &tx, None).unwrap();
+    // A block lands after the first dispatch. The wallet's own spend stops the spend search, so
+    // the input's observation can no longer reach the new tip.
+    let height = st.wallet().chain_height().unwrap().unwrap();
+    st.wallet_mut().update_chain_tip(height + 1).unwrap();
+    st.wallet()
+        .db()
+        .check_transparent_transaction_inputs(&tx, &[], target(&st))
+        .unwrap();
+}
+
+#[test]
 fn a_rewind_that_unmines_a_spend_resumes_the_spend_search() {
     let (mut st, _, outpoint) = funded_wallet();
     let height = st.wallet().chain_height().unwrap().unwrap();

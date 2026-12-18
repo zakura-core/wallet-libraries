@@ -643,7 +643,8 @@ impl<C, P, CL, R> WalletDb<C, P, CL, R> {
     /// are exempt. An output lagging only in observation is refused with
     /// [`AuthorityRefusal::Pending`] by
     /// [`check_transparent_transaction_inputs`](Self::check_transparent_transaction_inputs),
-    /// and selection leaves it out. Enable this only when the application keeps observations
+    /// and selection leaves it out. An exact-byte retry of a stored transaction is exempt, since
+    /// freshness gated its first dispatch. Enable this only when the application keeps observations
     /// current, or transparent inputs stop being spendable. Off by default and not persisted.
     ///
     /// [`AuthorityRefusal::Pending`]: error::AuthorityRefusal::Pending
@@ -2209,7 +2210,10 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
                 fresh,
             } if authority.admits_output(account_ref, placed) => {
                 // Waiting for observation to catch up either admits the output or finds its spend.
+                // Freshness gates a transaction's first dispatch: a stored exact-byte retry went
+                // out once already, and its own spend stops the search that would refresh it.
                 if !fresh
+                    && retry_txid.is_none()
                     && *authority == wallet::transparent_ledger::InputAuthority::FreshPublic
                     && !pending.contains(&account)
                 {
@@ -2260,7 +2264,10 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
         let target = sent_tx.target_height();
         let authority = self.input_authority(conn, target)?;
         // Freshness is checked at selection and dispatch, against the target in force then.
-        if !matches!(authority, wallet::transparent_ledger::InputAuthority::Private(_)) {
+        if !matches!(
+            authority,
+            wallet::transparent_ledger::InputAuthority::Private(_)
+        ) {
             return Ok(());
         }
         let chained: HashSet<TxId> = earlier.iter().map(|t| t.tx().txid()).collect();
@@ -5023,7 +5030,6 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
     /// output as observed unspent through the wallet's chain tip, this records it only through
     /// `checked_at` (capped at the chain tip), so a chain tip that advanced after the query does
     /// not vouch for blocks the query never saw.
-    #[cfg(feature = "transparent-inputs")]
     pub fn put_received_transparent_utxo_checked_at(
         &mut self,
         output: &WalletTransparentOutput<AccountUuid>,
@@ -5034,7 +5040,6 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
 
     /// Stores a received UTXO observed unspent as of `checked_at`, or as of the chain tip when
     /// `None`, then attributes its unattributed spenders and extends the gap addresses.
-    #[cfg(feature = "transparent-inputs")]
     fn put_received_utxo(
         &mut self,
         output: &WalletTransparentOutput<AccountUuid>,
