@@ -144,7 +144,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL: Clock, R: Rng> WalletDb<C, P, 
     /// admitted. The next round reads each watched address again from its history start, and
     /// open receive reservations are held until then. Call it after switching to another
     /// receiver service, since the old one's answers, such as a payment it left out, need
-    /// not hold for the new one.
+    /// not hold for the new one. Lookups its failures held or backed off are due again.
     pub fn reset_one_time_history(
         &mut self,
         account: AccountUuid,
@@ -153,9 +153,10 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL: Clock, R: Rng> WalletDb<C, P, 
     }
 
     /// Backs off a lookup whose answer failed, from a minute doubling up to twelve hours,
-    /// without recording an empty result. A transport failure needs no deferral, since the
-    /// lookup stays due, and [`Self::check_one_time_history`] makes backed-off lookups due
-    /// again.
+    /// without recording an empty result. Requeue a transport failure instead with
+    /// [`Self::requeue_one_time_lookup`]. The third content failure, counting payments
+    /// admission refuses, holds the lookup until [`Self::check_one_time_history`] re-arms it,
+    /// as it also makes backed-off lookups due again.
     pub fn defer_one_time_lookup(
         &mut self,
         account: AccountUuid,
@@ -163,6 +164,19 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL: Clock, R: Rng> WalletDb<C, P, 
         now: i64,
     ) -> Result<(), SqliteClientError> {
         self.transactionally(|db| queue::defer(db.conn.0, db.params, account, work, now))
+    }
+
+    /// Puts a lookup whose request failed in transit, such as a timeout or an HTTP 408, 429
+    /// or 5xx, behind every other lookup of the account due at `now`, without backing it off,
+    /// so lookups that keep failing don't hide the others from [`Self::one_time_recovery`].
+    /// It waits until the next second when one of them is due at `now` itself.
+    pub fn requeue_one_time_lookup(
+        &mut self,
+        account: AccountUuid,
+        work: &LookupWork,
+        now: i64,
+    ) -> Result<(), SqliteClientError> {
+        self.transactionally(|db| queue::requeue(db.conn.0, db.params, account, work, now))
     }
 
     /// Starts or resumes explicit older-address recovery through a captured publication.

@@ -339,7 +339,11 @@ pub(in crate::wallet::one_time_ivk) fn assert_no_stall(db: &Db, account: Account
             "a reserved receiver is held with no work to release it"
         );
     }
-    if !state.enabled || state.upgrade_required || !state.lookups.is_empty() {
+    if !state.enabled
+        || state.upgrade_required
+        || state.waits_for_history_check
+        || !state.lookups.is_empty()
+    {
         return;
     }
     // Restore before any publication, or a proven payment waiting for ordinary sync.
@@ -792,6 +796,42 @@ fn a_new_filter_target_survives_a_held_older_complete_answer() {
         work.iter()
             .any(|w| w.work.key == held.work.key && w.through == block.height)
     );
+}
+
+/// A failed answer to work captured before its target was raised counts against the
+/// lookup, as that work's answer would still be recorded.
+#[test]
+fn a_failed_answer_to_work_from_before_a_new_target_counts() {
+    let mut st = scanned_wallet();
+    let account = st.test_account().unwrap().id();
+    let publication = publication_at(&st, tip(&st).height);
+    assert!(
+        st.wallet_mut()
+            .db_mut()
+            .begin_one_time_recovery(account, publication, true)
+            .unwrap()
+    );
+    let captured = status(st.wallet().db(), account).lookups[0].clone();
+    st.generate_and_scan_empty_blocks(1);
+    let block = tip(&st);
+    assert!(record_span(
+        st.wallet_mut().db_mut(),
+        account,
+        captured.token,
+        &[block],
+        &[captured.work.key]
+    ));
+    st.wallet_mut()
+        .db_mut()
+        .defer_one_time_lookup(account, &captured, clock_now())
+        .unwrap();
+    let id = key_ref(&st.wallet().db().conn, account, captured.work.key).unwrap();
+    let failures: u32 = value(
+        st.wallet().conn(),
+        "SELECT content_failures FROM ironwood_one_time_lookups WHERE one_time_key_id = ?1",
+        [id],
+    );
+    assert_eq!(failures, 1);
 }
 
 /// Lowering the birthday retains explicit recheck intent across a restart.
@@ -1876,6 +1916,96 @@ fn a_rejection_after_the_final_segment_rereads_the_payment() {
     );
     drain(&mut st, account, publication);
     assert_eq!(one_time_notes(&st), [(100_000, false)]);
+}
+
+/// A claim admission rejects is a content failure: after the third, the key's lookup is held
+/// until a history check re-arms it, and the honest answer then admits the payment.
+#[test]
+fn three_rejected_claims_hold_the_lookup_until_a_history_check() {
+    let mut st = scanned_wallet();
+    let account = st.test_account().unwrap().id();
+    let candidate = pay_candidate(&mut st, key8());
+    foreign_blocks(&mut st, 2);
+    recover(st.wallet_mut().db_mut(), account, key8(), candidate.height);
+    let publication = publication_at(&st, tip(&st).height);
+    assert!(
+        st.wallet_mut()
+            .db_mut()
+            .begin_one_time_recovery(account, publication, false)
+            .unwrap()
+    );
+    for _ in 0..3 {
+        retry_now(&st);
+        let work = work_of(&st, key8());
+        let mut misplaced = directory_answer(&candidate);
+        misplaced.position += 1;
+        let mut records = history(work.work.receiver, &[&candidate]);
+        records[0].payment = misplaced;
+        let page = whole_at(&st, publication, records, publication.end);
+        assert!(
+            st.wallet_mut()
+                .db_mut()
+                .record_one_time_lookup(account, &work, &page, clock_now())
+                .unwrap()
+        );
+    }
+    retry_now(&st);
+    let held = status(st.wallet().db(), account);
+    assert!(held.lookups.iter().all(|w| w.work.key != key8()));
+    assert!(held.waits_for_history_check);
+    assert!(
+        st.wallet_mut()
+            .db_mut()
+            .check_one_time_history(account, publication, None)
+            .unwrap()
+    );
+    drain(&mut st, account, publication);
+    assert_eq!(one_time_notes(&st), [(100_000, false)]);
+}
+
+/// An answer is one content failure however many of the key's payments admission refuses,
+/// so three rejected claims in one answer don't hold the lookup.
+#[test]
+fn an_answer_with_three_rejected_claims_counts_once() {
+    let mut st = scanned_wallet();
+    let account = st.test_account().unwrap().id();
+    let candidates: Vec<_> = (0..3).map(|_| pay_candidate(&mut st, key8())).collect();
+    foreign_blocks(&mut st, 2);
+    recover(
+        st.wallet_mut().db_mut(),
+        account,
+        key8(),
+        candidates[0].height,
+    );
+    let publication = publication_at(&st, tip(&st).height);
+    assert!(
+        st.wallet_mut()
+            .db_mut()
+            .begin_one_time_recovery(account, publication, false)
+            .unwrap()
+    );
+    let work = work_of(&st, key8());
+    let mut records = history(work.work.receiver, &candidates.iter().collect::<Vec<_>>());
+    for record in &mut records {
+        record.payment.position += 1;
+    }
+    let page = whole_at(&st, publication, records, publication.end);
+    assert!(
+        st.wallet_mut()
+            .db_mut()
+            .record_one_time_lookup(account, &work, &page, clock_now())
+            .unwrap()
+    );
+    let id = key_ref(&st.wallet().db().conn, account, key8()).unwrap();
+    let failures: u32 = value(
+        st.wallet().conn(),
+        "SELECT content_failures FROM ironwood_one_time_lookups WHERE one_time_key_id = ?1",
+        [id],
+    );
+    assert_eq!(failures, 1);
+    retry_now(&st);
+    drain(&mut st, account, publication);
+    assert_eq!(one_time_notes(&st), [(100_000, false); 3]);
 }
 
 /// After a finished seed walk completed I0 empty, a live hit queues I0 only from the next

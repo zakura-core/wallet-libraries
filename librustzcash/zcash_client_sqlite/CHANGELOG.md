@@ -51,6 +51,26 @@ and this library adheres to Rust's notion of
 
 - ZeWIF imports, pending transaction history and receipt attribution now recognize compatible branch IDs.
 
+### Added
+
+- `WalletDb::requeue_one_time_lookup` keeps a lookup whose request failed in
+  transit due behind the others, without a backoff, so four lookups that keep
+  failing no longer hide a fifth from `one_time_recovery`.
+
+### Changed
+
+- A one-time Receiver lookup is held after its third content failure: a failed
+  answer passed to `defer_one_time_lookup`, or an answer whose payments admission
+  refuses for an unusable witness or a rejected claim, counted once however many it
+  refuses. A held lookup isn't due, and
+  `RecoveryStatus::waits_for_history_check` reports it, until
+  `check_one_time_history` or `reset_one_time_history` re-arms it. A refused
+  payment's retry backs off like a failed answer instead of waiting a flat minute.
+  A migration adds `ironwood_one_time_lookups.content_failures`.
+- `defer_one_time_lookup` and `requeue_one_time_lookup` act on work captured before
+  its lookup's target was raised, whose answer `record_one_time_lookup` accepts,
+  instead of dropping its failure.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed

@@ -655,6 +655,124 @@ fn a_backoff_plus_waiting_lookups_reports_a_backoff() {
     assert!(state.waits_for_retry && state.waits_for_publication);
 }
 
+/// Requeuing the four listed lookups after transport failures lists the fifth they hid,
+/// and they stay due without a backoff.
+#[test]
+fn requeued_transport_failures_do_not_hide_a_fifth_lookup() {
+    let (mut st, account, _) = four_waiting_and_a_fifth();
+    let state = requeue_listed(&mut st, account, clock_now());
+    let keys: Vec<_> = state.lookups.iter().map(|w| w.work.key).collect();
+    assert_eq!(keys, [key8(), receive(0), receive(1), receive(2)]);
+    assert!(!state.waits_for_retry);
+}
+
+/// Requeuing the four listed lookups at the time they and the fifth are all due lists the
+/// fifth ahead of them, though key order put them first.
+#[test]
+fn requeued_lookups_tied_with_a_fifth_go_behind_it() {
+    let (mut st, account, _) = four_waiting_and_a_fifth();
+    let now = clock_now();
+    exec(
+        st.wallet().conn(),
+        "UPDATE ironwood_one_time_lookups SET next_attempt_at = ?1",
+        [now],
+    );
+    let state = requeue_listed(&mut st, account, now);
+    let keys: Vec<_> = state.lookups.iter().map(|w| w.work.key).collect();
+    assert_eq!(keys, [key8(), receive(0), receive(1), receive(2)]);
+}
+
+/// Requeues each lookup listed at `now` as failed in transit, then reads the account's work
+/// a second later.
+fn requeue_listed(st: &mut State, account: AccountUuid, now: i64) -> RecoveryStatus {
+    let listed = st
+        .wallet()
+        .db()
+        .one_time_recovery(account, now, None)
+        .unwrap()
+        .lookups;
+    for work in listed {
+        st.wallet_mut()
+            .db_mut()
+            .requeue_one_time_lookup(account, &work, now)
+            .unwrap();
+    }
+    st.wallet()
+        .db()
+        .one_time_recovery(account, now + 1, None)
+        .unwrap()
+}
+
+/// Requeuing a backed-off lookup keeps its backoff.
+#[test]
+fn requeuing_a_backed_off_lookup_keeps_its_backoff() {
+    let (mut st, account, end) = four_waiting_and_a_fifth();
+    let work = status_at(&st, account, end).lookups[0].clone();
+    let db = st.wallet_mut().db_mut();
+    db.defer_one_time_lookup(account, &work, clock_now())
+        .unwrap();
+    db.requeue_one_time_lookup(account, &work, clock_now())
+        .unwrap();
+    let state = status_at(&st, account, end);
+    assert!(state.lookups.is_empty() && state.waits_for_retry);
+}
+
+/// The third failed answer holds a lookup, however long the wallet waits, until a history
+/// check re-arms it.
+#[test]
+fn three_failed_answers_hold_a_lookup_until_a_history_check() {
+    let (mut st, account, end) = four_waiting_and_a_fifth();
+    let work = status_at(&st, account, end).lookups[0].clone();
+    for _ in 0..3 {
+        st.wallet_mut()
+            .db_mut()
+            .defer_one_time_lookup(account, &work, clock_now())
+            .unwrap();
+    }
+    let held = st
+        .wallet()
+        .db()
+        .one_time_recovery(account, i64::MAX, Some(end))
+        .unwrap();
+    assert!(held.lookups.is_empty());
+    assert!(held.waits_for_history_check && !held.waits_for_retry);
+    let publication = publication_at(&st, end);
+    assert!(
+        st.wallet_mut()
+            .db_mut()
+            .check_one_time_history(account, publication, None)
+            .unwrap()
+    );
+    let failures: u32 = value(
+        st.wallet().conn(),
+        "SELECT MAX(content_failures) FROM ironwood_one_time_lookups",
+        [],
+    );
+    assert_eq!(failures, 0);
+    assert!(!status_at(&st, account, end).waits_for_history_check);
+}
+
+/// Resetting the history, as after switching receiver services, re-arms a lookup the old
+/// service's answers held.
+#[test]
+fn a_history_reset_re_arms_a_held_lookup() {
+    let (mut st, account, end) = four_waiting_and_a_fifth();
+    let work = status_at(&st, account, end).lookups[0].clone();
+    for _ in 0..3 {
+        st.wallet_mut()
+            .db_mut()
+            .defer_one_time_lookup(account, &work, clock_now())
+            .unwrap();
+    }
+    st.wallet_mut()
+        .db_mut()
+        .reset_one_time_history(account)
+        .unwrap();
+    let state = status_at(&st, account, end);
+    assert!(!state.waits_for_history_check);
+    assert!(state.lookups.iter().any(|w| w.work.key == work.work.key));
+}
+
 /// Starting a history check makes a backed-off lookup due again, so a check the user runs
 /// after an outage doesn't wait out the outage's backoff.
 #[test]

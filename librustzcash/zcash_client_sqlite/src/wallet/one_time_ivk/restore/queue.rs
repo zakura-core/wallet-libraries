@@ -1,6 +1,7 @@
 //! One durable queue for seed restore, live hints, catch-up and explicit history checks.
 use crate::wallet::scanning::priority_code;
 use rusqlite::{Connection, OptionalExtension, named_params, params};
+use std::collections::BTreeMap;
 use zcash_client_backend::data_api::scanning::ScanPriority;
 use zcash_client_backend::data_api::{
     one_time_ivk::restore::{
@@ -54,6 +55,9 @@ const MANUAL: u8 = 2;
 /// Local cursor entries one progress step may advance, keeping each transaction short. A
 /// step that runs out with work left hands it to the worker (see [`hand_off`]).
 const STEP_BUDGET: usize = 64;
+/// Content failures after which a lookup is held: failed answers and payments admission
+/// refuses. A held lookup isn't due until a history check re-arms it.
+const CONTENT_FAILURE_LIMIT: u32 = 3;
 
 use crate::wallet::one_time_rewind::{CURSOR_RESET, MANUAL_UNFINISHED};
 
@@ -1175,10 +1179,10 @@ pub(crate) fn manual<P: Parameters>(
             }
         ],
     )?;
-    // A check the user starts retries backed-off lookups now rather than after an outage's
-    // backoff, which can reach twelve hours.
+    // A check the user starts retries backed-off and held lookups now rather than after an
+    // outage's backoff, which can reach twelve hours.
     conn.execute(
-        "UPDATE ironwood_one_time_lookups SET attempts = 0, next_attempt_at = 0
+        "UPDATE ironwood_one_time_lookups SET attempts = 0, content_failures = 0, next_attempt_at = 0
         WHERE one_time_key_id IN (SELECT id FROM ironwood_one_time_keys WHERE account_id = ?1)",
         [owner.0],
     )?;
@@ -1394,6 +1398,7 @@ fn disabled() -> RecoveryStatus {
         lookups: vec![],
         waits_for_retry: false,
         waits_for_publication: false,
+        waits_for_history_check: false,
         round_due: false,
     }
 }
@@ -1433,6 +1438,7 @@ pub(crate) fn status<P: Parameters>(
                 refunds_done: r.get::<_, u8>(6)? == 1, next: u64::from_be_bytes(manual_next),
                 receive_end: u64::from_be_bytes(end) })).transpose()?, awaiting_admission: r.get(10)?,
             lookups: vec![], waits_for_retry: false, waits_for_publication: false,
+            waits_for_history_check: false,
             round_due: r.get(12)? })
     }).optional()? else {
         return Ok(disabled());
@@ -1446,11 +1452,14 @@ pub(crate) fn status<P: Parameters>(
     let scanned = wallet::fully_scanned_height(conn)?.map(u32::from);
     let marker = status.filter_frontier.map(|f| u32::from(f.height));
     status.round_due |= scanned.is_some_and(|s| marker.is_none_or(|m| s.saturating_sub(m) > 10));
-    // Pending lookups the account may run, over parameters ?1 to ?3.
-    let pending = "FROM ironwood_one_time_lookups l
+    // Pending lookups the account may run, over parameters ?1 to ?3. Held ones wait for a
+    // history check instead.
+    let pending = format!(
+        "FROM ironwood_one_time_lookups l
         JOIN ironwood_one_time_keys k ON k.id = l.one_time_key_id
         WHERE k.account_id = ?1 AND l.target_height IS NOT NULL AND l.reasons & 3 != 0
-            AND l.read_complete = 0";
+            AND l.read_complete = 0 AND l.content_failures < {CONTENT_FAILURE_LIMIT}"
+    );
     let end = inventory_end.map_or(u32::MAX, u32::from);
     let birthday = BlockHeight::from(birthday(conn, owner.0)?);
     status.lookups = conn
@@ -1490,6 +1499,14 @@ pub(crate) fn status<P: Parameters>(
         ),
         params![owner.0, now, end],
         |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    status.waits_for_history_check = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ironwood_one_time_lookups l
+            JOIN ironwood_one_time_keys k ON k.id = l.one_time_key_id
+            WHERE k.account_id = ?1 AND l.target_height IS NOT NULL AND l.reasons & 3 != 0
+                AND l.read_complete = 0 AND l.content_failures >= ?2)",
+        params![owner.0, CONTENT_FAILURE_LIMIT],
+        |r| r.get(0),
     )?;
     status.round_due |= !status.lookups.is_empty();
     Ok(status)
@@ -1731,7 +1748,8 @@ pub(crate) fn require_upgrade<P: Parameters>(
 }
 
 /// Voids `account`'s history results as a correction does (see [`correct`]), keeping its
-/// history revision, through the wallet's highest block.
+/// history revision, through the wallet's highest block. Failures under the old service
+/// don't carry over, so held and backed-off lookups are re-armed as a history check does.
 pub(crate) fn reset<P: Parameters>(
     conn: &rusqlite::Transaction<'_>,
     params: &P,
@@ -1744,7 +1762,13 @@ pub(crate) fn reset<P: Parameters>(
     let height: u32 = conn.query_row("SELECT COALESCE(MAX(height), 0) FROM blocks", [], |r| {
         r.get(0)
     })?;
-    correct(conn, params, owner.0, current.history_revision, height)
+    correct(conn, params, owner.0, current.history_revision, height)?;
+    conn.execute(
+        "UPDATE ironwood_one_time_lookups SET attempts = 0, content_failures = 0, next_attempt_at = 0
+        WHERE one_time_key_id IN (SELECT id FROM ironwood_one_time_keys WHERE account_id = ?1)",
+        [owner.0],
+    )?;
+    Ok(())
 }
 
 /// Starts a history check of `account` that reads every watched address again from its
@@ -1776,7 +1800,8 @@ pub(crate) fn recheck<P: Parameters>(
     manual(conn, params, account, publication, None)
 }
 
-/// Backs off a failed request without counting it as an empty or completed history.
+/// Backs off a failed answer and counts it as a content failure, never as an empty or
+/// completed history.
 pub(crate) fn defer<P: Parameters>(
     conn: &Connection,
     params: &P,
@@ -1784,10 +1809,93 @@ pub(crate) fn defer<P: Parameters>(
     work: &LookupWork,
     now: i64,
 ) -> Result<(), SqliteClientError> {
+    let Some((id, attempts)) = current_lookup(conn, params, account, work)? else {
+        return Ok(());
+    };
+    conn.execute(
+        "UPDATE ironwood_one_time_lookups SET attempts = MIN(attempts + 1, 30),
+         content_failures = content_failures + 1, next_attempt_at = ?2 WHERE one_time_key_id = ?1",
+        params![id, now.saturating_add(retry_delay(attempts))],
+    )?;
+    Ok(())
+}
+
+/// The wait after `failures` failed answers: a minute, doubling up to twelve hours.
+fn retry_delay(failures: u32) -> i64 {
+    (60i64 << failures.min(10)).min(43_200)
+}
+
+/// Counts a content failure against `key`'s lookup and returns when to retry it, backing off
+/// from the failures counted before it. `counted` holds the keys this admission pass already
+/// counted, with their retry times: one answer is one failure, however many payments it has.
+fn count_content_failure(
+    conn: &Connection,
+    counted: &mut BTreeMap<i64, i64>,
+    key: i64,
+    now: i64,
+) -> Result<i64, SqliteClientError> {
+    if let Some(retry_at) = counted.get(&key) {
+        return Ok(*retry_at);
+    }
+    let failures: u32 = conn
+        .query_row(
+            "UPDATE ironwood_one_time_lookups SET content_failures = content_failures + 1
+             WHERE one_time_key_id = ?1 RETURNING content_failures - 1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let retry_at = now.saturating_add(retry_delay(failures));
+    counted.insert(key, retry_at);
+    Ok(retry_at)
+}
+
+/// Puts a lookup whose request failed in transit behind every other lookup of the account
+/// due at `now`, keeping its attempts and any later retry time.
+pub(crate) fn requeue<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    account: AccountUuid,
+    work: &LookupWork,
+    now: i64,
+) -> Result<(), SqliteClientError> {
+    let Some((id, _)) = current_lookup(conn, params, account, work)? else {
+        return Ok(());
+    };
+    // Lookups due at the same time are listed in key order, so it waits a second past any
+    // other lookup due at `now` itself.
+    let latest_due: Option<i64> = conn.query_row(
+        "SELECT MAX(l.next_attempt_at) FROM ironwood_one_time_lookups l
+         JOIN ironwood_one_time_keys k ON k.id = l.one_time_key_id
+         WHERE k.account_id = (SELECT account_id FROM ironwood_one_time_keys WHERE id = ?1)
+           AND l.one_time_key_id != ?1 AND l.target_height IS NOT NULL
+           AND l.reasons & 3 != 0 AND l.read_complete = 0 AND l.next_attempt_at <= ?2",
+        params![id, now],
+        |r| r.get(0),
+    )?;
+    let behind = latest_due.map_or(now, |due| now.max(due.saturating_add(1)));
+    conn.execute(
+        "UPDATE ironwood_one_time_lookups SET next_attempt_at = MAX(next_attempt_at, ?2)
+         WHERE one_time_key_id = ?1",
+        params![id, behind],
+    )?;
+    Ok(())
+}
+
+/// The key row and attempts of the lookup `work` names, if `work` is still its current step
+/// under the account's current token. A target raised since then keeps it current, as it
+/// does for [`record_lookup`].
+fn current_lookup<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    account: AccountUuid,
+    work: &LookupWork,
+) -> Result<Option<(i64, u32)>, SqliteClientError> {
     let (owner, _) = account_key(conn, params, account)?;
     let id = key_ref(conn, account, work.work.key)?;
     if token(conn, owner.0)? != (true, work.token) {
-        return Ok(());
+        return Ok(None);
     }
     #[allow(clippy::type_complexity)]
     let current: Option<(
@@ -1797,7 +1905,7 @@ pub(crate) fn defer<P: Parameters>(
         .query_row(
             &format!(
                 "SELECT l.attempts, {PROGRESS} FROM ironwood_one_time_lookups l
-                 WHERE l.one_time_key_id = ?1 AND l.target_height = ?2 AND l.reasons & 3 != 0
+                 WHERE l.one_time_key_id = ?1 AND l.target_height >= ?2 AND l.reasons & 3 != 0
                    AND l.read_complete = 0"
             ),
             params![id, u32::from(work.through)],
@@ -1805,15 +1913,9 @@ pub(crate) fn defer<P: Parameters>(
         )
         .optional()?;
     let Some((attempts, progress)) = current else {
-        return Ok(());
+        return Ok(None);
     };
-    if progress? != (work.from, work.cursor.clone()) {
-        return Ok(());
-    }
-    let delay = (60i64 << attempts.min(10)).min(43_200);
-    conn.execute("UPDATE ironwood_one_time_lookups SET attempts = MIN(attempts + 1, 30), next_attempt_at = ?2 WHERE one_time_key_id = ?1",
-        params![id, now.saturating_add(delay)])?;
-    Ok(())
+    Ok((progress? == (work.from, work.cursor.clone())).then_some((id, attempts)))
 }
 
 /// Admits and settles each enabled account's work after ordinary sync stored blocks. A
@@ -2049,6 +2151,7 @@ fn admit_waiting<P: Parameters>(
     waiting: Vec<Waiting>,
     now: i64,
 ) -> Result<(), SqliteClientError> {
+    let mut counted = BTreeMap::new();
     for (id, key, txid, action, witness, height, hash, tree_size) in waiting {
         let Some(candidate) = pending_payment(conn, txid, action)? else {
             continue;
@@ -2073,14 +2176,10 @@ fn admit_waiting<P: Parameters>(
         match admission {
             Admission::Admitted | Admission::Waiting => {}
             Admission::Uncovered => rescan_uncovered(conn, owner, candidate.height, through)?,
-            Admission::StaleWitness => refresh_witness(
-                conn,
-                id,
-                txid,
-                action,
-                candidate.height,
-                now.saturating_add(60),
-            )?,
+            Admission::StaleWitness => {
+                let retry_at = count_content_failure(conn, &mut counted, id, now)?;
+                refresh_witness(conn, id, txid, action, candidate.height, retry_at)?;
+            }
             Admission::Rejected => {
                 conn.execute(
                     "DELETE FROM ironwood_one_time_payment_recovery
@@ -2090,7 +2189,8 @@ fn admit_waiting<P: Parameters>(
                 // Its pages were already read past it, so the coverage that read claimed
                 // must be undone before the key can complete. The refused claim's height is
                 // unauthenticated, so the key's history is read again from activation.
-                rewind_lookup(conn, id, activation(params), now.saturating_add(60))?;
+                let retry_at = count_content_failure(conn, &mut counted, id, now)?;
+                rewind_lookup(conn, id, activation(params), retry_at)?;
                 invalidate(conn, id)?;
                 crate::wallet::one_time_rewind::queue_invalidated(conn, None)?;
             }

@@ -2087,6 +2087,7 @@ pub(super) const TABLE_IRONWOOD_ONE_TIME_LOOKUPS: &str = "CREATE TABLE ironwood_
                 read_complete INTEGER NOT NULL DEFAULT 0 CHECK (read_complete IN (0, 1)),
                 attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
                 next_attempt_at INTEGER NOT NULL DEFAULT 0,
+                content_failures INTEGER NOT NULL DEFAULT 0 CHECK (content_failures >= 0),
                 CHECK ((inventory IS NULL) = (shard IS NULL)
                     AND (inventory IS NULL) = (segment IS NULL)),
                 CHECK (inventory IS NOT NULL OR last_record IS NULL)
