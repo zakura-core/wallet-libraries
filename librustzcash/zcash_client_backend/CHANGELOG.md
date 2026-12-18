@@ -12,7 +12,7 @@ and this library adheres to Rust's notion of
 - `pq_transparent::payment::propose_sharing_on_branch` quotes a payment whose
   PQ transparent inputs share one authorization when they can (the draft ZIP
   "Shared Authorization for Post-Quantum Transparent Inputs"): every signer
-  supports it, the branch is NU9, and the payment spends 2 to 512 coins paid
+  supports it, the branch is NU9, and the payment spends at least two coins paid
   to one single-key or threshold address and nothing else. The choice is made
   before the first fee quote, so the fee, change and relay-size check follow
   it; otherwise the payment is quoted with each input signed individually.

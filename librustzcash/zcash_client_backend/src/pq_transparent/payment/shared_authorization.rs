@@ -6,7 +6,7 @@
 //! meet. When sharing is not possible the payment is priced and built with each input
 //! signed individually.
 use transparent::pq::ParameterSet;
-use zcash_primitives::transaction::{TransactionBranch, v7::MAX_SHARED_PQ_INPUTS};
+use zcash_primitives::transaction::TransactionBranch;
 use zcash_protocol::consensus::BranchId;
 
 use super::SelectedCoin;
@@ -53,7 +53,7 @@ pub enum NotShared {
     /// The coins carry more than one commitment: they were paid to more than one address,
     /// single-key or threshold.
     DifferentAddresses,
-    /// The payment spends fewer than 2 or more than 512 coins.
+    /// The payment spends fewer than two coins.
     InputCount,
 }
 
@@ -94,7 +94,7 @@ pub(crate) fn shared_authorization(
     {
         return Err(NotShared::ThresholdUnsupported);
     }
-    if !(2..=MAX_SHARED_PQ_INPUTS).contains(&inputs.len()) {
+    if inputs.len() < 2 {
         return Err(NotShared::InputCount);
     }
     // A coin spent twice is refused before this, as `PaymentError::DuplicateInput`.
@@ -153,14 +153,14 @@ mod tests {
     }
 
     #[test]
-    fn coins_of_one_key_share_from_two_to_five_hundred_twelve() {
-        for count in [2, MAX_SHARED_PQ_INPUTS] {
+    fn coins_of_one_key_share_from_two_inputs_onward() {
+        for count in [2, 512, 513] {
             assert_eq!(
                 shared_authorization(&coins(count), nu9(), SharingSupport::SingleKeyAndThreshold),
                 Ok(())
             );
         }
-        for count in [0, 1, MAX_SHARED_PQ_INPUTS + 1] {
+        for count in [0, 1] {
             assert_eq!(
                 shared_authorization(&coins(count), nu9(), SharingSupport::SingleKeyAndThreshold),
                 Err(NotShared::InputCount)

@@ -7,7 +7,6 @@ use zcash_primitives::transaction::{
         pczt::SHARED_AUTHORIZATION_KEY, single_key_script_sig_len, zip317_pq_inputs_fee,
         zip317_shared_pq_inputs_fee,
     },
-    v7::MAX_SHARED_PQ_INPUTS,
 };
 use zcash_protocol::local_consensus::LocalNetwork;
 
@@ -213,7 +212,7 @@ fn coins_of_one_key_share_and_pay_the_zip_317_fee_of_the_shared_form() {
 }
 
 #[test]
-fn up_to_512_coins_share_within_the_relay_budget() {
+fn shared_sweeps_are_limited_by_the_relay_byte_budget() {
     let net = network(true);
     let key = key(2);
     // Alone, each single-key input takes 7,903 bytes, so 41 exceed the relay budget;
@@ -231,7 +230,7 @@ fn up_to_512_coins_share_within_the_relay_budget() {
     .unwrap();
     assert_eq!(quote.authorization, PqAuthorization::Shared);
 
-    let inputs = coins(&key, MAX_SHARED_PQ_INPUTS);
+    let inputs = coins(&key, 7_250);
     let quote = shared(
         &net,
         &inputs,
@@ -240,29 +239,32 @@ fn up_to_512_coins_share_within_the_relay_budget() {
     )
     .unwrap();
     assert_eq!(quote.authorization, PqAuthorization::Shared);
-    // 148 input actions, the draft ZIP's figure for 512 single-key inputs.
-    assert_eq!(quote.fee, fee_of(148));
+    // The draft ZIP's relay example uses 319,610 input bytes.
+    assert_eq!(quote.fee, fee_of(1_959));
     assert_eq!(signed_fee(&net, &quote, &key, &inputs), quote.fee);
     assert_eq!(
         quote.fee,
         zip317_shared_pq_inputs_fee(
             &FeeRule::standard(),
-            MAX_SHARED_PQ_INPUTS,
+            inputs.len(),
             script_len(&key),
             [LEGACY_OUTPUT_BYTES],
             0,
         )
         .unwrap()
     );
-    // One coin more cannot share, and 513 inputs signed alone exceed the relay budget.
+    // The first input uses 7,903 bytes and every additional input uses 43.
+    let capacity = 1 + (MAX_RELAY_BYTES - PAYMENT_OVERHEAD - 7_903) / 43;
+    let oversized = coins(&key, capacity + 1);
+    assert!(check_relay_size(&oversized[..capacity], false, PqAuthorization::Shared).is_ok());
     assert!(matches!(
         shared(
             &net,
-            &coins(&key, MAX_SHARED_PQ_INPUTS + 1),
+            &oversized,
             PaymentAmount::Max,
             SharingSupport::SingleKeyAndThreshold
         ),
-        Err(PaymentError::TooLargeIndividually(NotShared::InputCount))
+        Err(PaymentError::TooLarge)
     ));
 }
 
@@ -432,9 +434,9 @@ fn signed_bytes(
 
 #[test]
 fn signed_shared_transactions_have_the_zip_sizes() {
-    // The draft ZIP gives the size of the PQ inputs of single-key spends: 7,989 bytes
+    // The PQ inputs of single-key spends take 7,989 bytes
     // for 3 shared inputs and 23,709 signed individually, 8,290 and 79,030 for 10, and
-    // 29,876 for 512 shared inputs. The transactions below differ only in their inputs,
+    // 29,919 for 513 shared inputs. The transactions below differ only in their inputs,
     // since sending everything pays one legacy output of the same size, so their
     // encoded lengths differ by the same amounts, plus the growth of length prefixes
     // the ZIP's figures leave out.
@@ -447,7 +449,7 @@ fn signed_shared_transactions_have_the_zip_sizes() {
     };
     let shared_3 = encoded(3, SharingSupport::SingleKey);
     let shared_10 = encoded(10, SharingSupport::SingleKey);
-    let shared_512 = encoded(MAX_SHARED_PQ_INPUTS, SharingSupport::SingleKey);
+    let shared_513 = encoded(513, SharingSupport::SingleKey);
     let individual_3 = encoded(3, SharingSupport::None);
     let individual_10 = encoded(10, SharingSupport::None);
     assert_eq!(individual_3 - shared_3, 23_709 - 7_989);
@@ -457,8 +459,8 @@ fn signed_shared_transactions_have_the_zip_sizes() {
     // The effecting data of 10 inputs is longer than 252 bytes, so its length prefix
     // takes 3 bytes instead of 1.
     assert_eq!(shared_10 - shared_3, 8_290 - 7_989 + 2);
-    // So is that of 512 inputs, and the input count also takes 3 bytes instead of 1.
-    assert_eq!(shared_512 - shared_3, 29_876 - 7_989 + 4);
+    // So is that of 513 inputs, and the input count also takes 3 bytes instead of 1.
+    assert_eq!(shared_513 - shared_3, 29_919 - 7_989 + 4);
 }
 
 /// `pczt` serialized with the shared marker removed from every PQ input, as a party that

@@ -11,7 +11,7 @@ use std::num::NonZeroI64;
 
 use zcash_primitives::transaction::{
     Transaction,
-    v7::{BundleData, BundleId, BundleType, Envelope, MAX_SHARED_PQ_INPUTS},
+    v7::{BundleData, BundleId, BundleType, Envelope},
 };
 use zcash_protocol::consensus::BranchId;
 use zcash_transaction_wire::{DecodeError, TransactionView};
@@ -187,25 +187,23 @@ fn shared_and_individual_forms_have_one_id_and_different_authorizing_digests() {
 }
 
 #[test]
-fn shared_authorization_covers_two_to_five_hundred_twelve_inputs() {
+fn shared_authorization_requires_at_least_two_inputs() {
     // 252 and 253 inputs straddle the one- and three-byte input count encodings.
-    for count in [2, 252, 253, 512] {
+    for count in [2, 252, 253, 512, 513, 7_250] {
         let bytes = shared(count);
         let tx = TransactionView::parse_exact(&bytes).unwrap();
         assert!(tx.v7().unwrap().shared_pq_authorization());
         assert_eq!(tx.v7().unwrap().pq_inputs().len(), count);
     }
-    for count in [1, 513] {
-        assert_eq!(
-            rejection(&shared(count)),
-            DecodeError::InvalidV7("shared PQ authorization needs 2 to 512 PQ inputs")
-        );
-    }
+    assert_eq!(
+        rejection(&shared(1)),
+        DecodeError::InvalidV7("shared PQ authorization needs at least two PQ inputs")
+    );
 }
 
 #[test]
 fn individual_authorization_keeps_its_existing_forms() {
-    // Above the shared cap, with empty scripts, and mixed with legacy inputs.
+    // Large lists, empty scripts and transactions mixed with legacy inputs.
     let bytes = pq_spend(FUTURE_BRANCH, 513, INDIVIDUAL, &[0x51], &[]);
     assert!(
         !TransactionView::parse_exact(&bytes)
@@ -350,10 +348,8 @@ fn accepted_shared_spends_match_common_field_for_field() {
     let single_key = vec![0xab; 7_858];
     let mut cases = vec![pq_spend(nu9(), 3, SHARED, &single_key, &[])];
     // 252 and 253 inputs straddle the one- and three-byte input count encodings.
-    // Common's cap is the reader's, so the two cannot drift apart.
     cases.extend(
-        [2, 252, 253, MAX_SHARED_PQ_INPUTS]
-            .map(|count| pq_spend(nu9(), count, SHARED, &[0x51], &[])),
+        [2, 252, 253, 513, 7_250].map(|count| pq_spend(nu9(), count, SHARED, &[0x51], &[])),
     );
     for bytes in &cases {
         assert_eq!(common_verdict(bytes), Common::Accepted);
@@ -393,11 +389,6 @@ fn rejected_shared_encodings_are_rejected_by_common_too() {
             "one input",
             pq_spend(nu9(), 1, SHARED, &[0x51], &[]),
             rule("InputCount(1)"),
-        ),
-        (
-            "one input over the cap",
-            pq_spend(nu9(), MAX_SHARED_PQ_INPUTS + 1, SHARED, &[0x51], &[]),
-            rule("InputCount(513)"),
         ),
         (
             "a legacy input beside shared PQ inputs",
