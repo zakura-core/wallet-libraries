@@ -819,7 +819,21 @@ fn fresh_public_inputs_wait_for_observation_through_the_block_before_the_target(
     assert_eq!(spendable(&st), 0);
     assert!(pending(&st));
 
+    let watched = |st: &State| {
+        conn(st)
+            .query_row(
+                "SELECT COUNT(*) FROM transparent_spend_search_queue q
+                 JOIN transactions t ON t.id_tx = q.transaction_id
+                 WHERE t.txid = ?1 AND q.output_index = ?2",
+                rusqlite::params![outpoint.txid().as_ref(), outpoint.n()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(watched(&st), 0);
+
     // A UTXO query answered before the new block does not vouch for it; one answered at it does.
+    // Either way the output is now watched for a spend, so the search can advance it.
     let utxo = WalletTransparentOutput::from_parts(
         outpoint.clone(),
         TxOut::new(Zatoshis::const_from_u64(100_000), address.script().into()),
@@ -836,6 +850,7 @@ fn fresh_public_inputs_wait_for_observation_through_the_block_before_the_target(
             .unwrap();
         assert_eq!(spendable(&st), usize::from(fresh));
         assert_eq!(pending(&st), !fresh);
+        assert_eq!(watched(&st), 1);
     }
 }
 

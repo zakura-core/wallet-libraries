@@ -644,7 +644,8 @@ impl<C, P, CL, R> WalletDb<C, P, CL, R> {
     /// [`AuthorityRefusal::Pending`] by
     /// [`check_transparent_transaction_inputs`](Self::check_transparent_transaction_inputs),
     /// and selection leaves it out. An exact-byte retry of a stored transaction is exempt, since
-    /// freshness gated its first dispatch. Enable this only when the application keeps observations
+    /// freshness gated its first dispatch. Each output recorded from a UTXO query is queued for
+    /// the spend search, so it can be observed again. Enable this only when the application keeps observations
     /// current, or transparent inputs stop being spendable. Off by default and not persisted.
     ///
     /// [`AuthorityRefusal::Pending`]: error::AuthorityRefusal::Pending
@@ -5058,6 +5059,24 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
                 checked_at,
             )?;
         self.attribute_unattributed_spenders(output.outpoint())?;
+
+        // Under freshness the output stays spendable only while the spend search keeps
+        // observing it. Its transaction may already be stored from before this account knew
+        // the address, so nothing else would watch it.
+        if self.public_input_freshness {
+            let tx_ref = self.conn.borrow().query_row(
+                "SELECT transaction_id FROM transparent_received_outputs WHERE id = ?1",
+                [utxo_id.0],
+                |row| row.get(0).map(TxRef),
+            )?;
+            wallet::transparent::queue_transparent_spend_detection(
+                self.conn.borrow(),
+                &self.params,
+                *output.recipient_address(),
+                tx_ref,
+                output.outpoint().n(),
+            )?;
+        }
 
         if let Some(t_key_scope) = <Option<TransparentKeyScope>>::from(key_scope) {
             wallet::transparent::generate_gap_addresses(
