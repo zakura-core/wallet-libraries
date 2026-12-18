@@ -367,6 +367,10 @@ mod tests {
             ]
         );
         use crate::wallet::transparent_reservations::release_expired;
+        // The fixture stops at the key reset. Today's expiry cleanup also
+        // releases change holds, which did not exist at that migration.
+        conn.execute_batch(crate::wallet::db::TABLE_PQ_TRANSPARENT_CHANGE_HOLDS)
+            .unwrap();
         release_expired(&conn, 1040.into()).unwrap();
         assert_eq!(count(&conn, "transparent_outpoint_reservations"), 1);
         assert_eq!(count(&conn, "pq_transparent_proposals"), 2);
