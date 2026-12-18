@@ -258,6 +258,61 @@ impl<R, I> MultiOutputChangeStrategy<R, I> {
         self.transparent_change_policy = transparent_change_policy;
         self
     }
+    #[allow(clippy::too_many_arguments)]
+    fn compute_balance_with_split<P: consensus::Parameters, NoteRefT: Clone>(
+        &self,
+        params: &P,
+        target_height: TargetHeight,
+        anchor_height: BlockHeight,
+        zip318: &PoolMigrationParams,
+        transparent_inputs: &[impl transparent::InputView],
+        transparent_outputs: &[impl transparent::OutputView],
+        sapling: &impl sapling_fees::BundleView<NoteRefT>,
+        #[cfg(feature = "orchard")] orchard: &impl orchard_fees::BundleView<NoteRefT>,
+        #[cfg(feature = "orchard")] ironwood: &impl orchard_fees::BundleView<NoteRefT>,
+        ephemeral_balance: Option<EphemeralBalance>,
+        split_policy: &SplitPolicy,
+        wallet_meta: Option<&AccountMeta>,
+    ) -> Result<TransactionBalance, ChangeError<<R as FeeRule>::Error, NoteRefT>>
+    where
+        R: Zip317FeeRule + Clone,
+        <R as FeeRule>::Error: From<BalanceError>,
+    {
+        let cfg = SinglePoolBalanceConfig::new(
+            params,
+            &self.fee_rule,
+            &self.dust_output_policy,
+            self.fee_rule.marginal_fee(),
+            split_policy,
+            self.fallback_change_pool,
+            #[cfg(feature = "transparent-inputs")]
+            self.transparent_change_policy,
+            self.fee_rule.marginal_fee(),
+            self.fee_rule.grace_actions(),
+        );
+
+        single_pool_output_balance(
+            cfg,
+            wallet_meta,
+            target_height,
+            transparent_inputs,
+            transparent_outputs,
+            sapling,
+            #[cfg(feature = "orchard")]
+            orchard,
+            #[cfg(feature = "orchard")]
+            ironwood,
+            // The Orchard bundle is always padded to the default floor. Only the Ironwood
+            // bundle's padding varies, and it is derived from the transaction's shape rather
+            // than chosen here.
+            #[cfg(feature = "orchard")]
+            BundlePadding::DEFAULT,
+            anchor_height,
+            zip318,
+            self.change_memo.as_ref(),
+            ephemeral_balance,
+        )
+    }
 }
 
 impl<R, I> ChangeStrategy for MultiOutputChangeStrategy<R, I>
@@ -314,23 +369,11 @@ where
         ephemeral_balance: Option<EphemeralBalance>,
         wallet_meta: &Self::AccountMetaT,
     ) -> Result<TransactionBalance, ChangeError<Self::Error, NoteRefT>> {
-        let cfg = SinglePoolBalanceConfig::new(
+        self.compute_balance_with_split(
             params,
-            &self.fee_rule,
-            &self.dust_output_policy,
-            self.fee_rule.marginal_fee(),
-            &self.split_policy,
-            self.fallback_change_pool,
-            #[cfg(feature = "transparent-inputs")]
-            self.transparent_change_policy,
-            self.fee_rule.marginal_fee(),
-            self.fee_rule.grace_actions(),
-        );
-
-        single_pool_output_balance(
-            cfg,
-            Some(wallet_meta),
             target_height,
+            anchor_height,
+            zip318,
             transparent_inputs,
             transparent_outputs,
             sapling,
@@ -338,15 +381,42 @@ where
             orchard,
             #[cfg(feature = "orchard")]
             ironwood,
-            // The Orchard bundle is always padded to the default floor. Only the Ironwood
-            // bundle's padding varies, and it is derived from the transaction's shape rather
-            // than chosen here.
-            #[cfg(feature = "orchard")]
-            BundlePadding::DEFAULT,
+            ephemeral_balance,
+            &self.split_policy,
+            Some(wallet_meta),
+        )
+    }
+
+    fn compute_balance_single_change<P: consensus::Parameters, NoteRefT: Clone>(
+        &self,
+        params: &P,
+        target_height: TargetHeight,
+        anchor_height: BlockHeight,
+        zip318: &PoolMigrationParams,
+        transparent_inputs: &[impl transparent::InputView],
+        transparent_outputs: &[impl transparent::OutputView],
+        sapling: &impl sapling_fees::BundleView<NoteRefT>,
+        #[cfg(feature = "orchard")] orchard: &impl orchard_fees::BundleView<NoteRefT>,
+        #[cfg(feature = "orchard")] ironwood: &impl orchard_fees::BundleView<NoteRefT>,
+        ephemeral_balance: Option<EphemeralBalance>,
+        _wallet_meta: &Self::AccountMetaT,
+    ) -> Result<TransactionBalance, ChangeError<Self::Error, NoteRefT>> {
+        let single_output = SplitPolicy::single_output();
+        self.compute_balance_with_split(
+            params,
+            target_height,
             anchor_height,
             zip318,
-            self.change_memo.as_ref(),
+            transparent_inputs,
+            transparent_outputs,
+            sapling,
+            #[cfg(feature = "orchard")]
+            orchard,
+            #[cfg(feature = "orchard")]
+            ironwood,
             ephemeral_balance,
+            &single_output,
+            None,
         )
     }
 }

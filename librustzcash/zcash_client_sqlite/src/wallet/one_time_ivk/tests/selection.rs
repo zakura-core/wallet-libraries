@@ -575,3 +575,112 @@ fn additional_candidates_rebuild_only_the_one_time_key_notes_they_take() {
     assert_eq!(additional, [11_000, 12_000, 20_000, 30_000]);
     assert_eq!(rebuilt - funding, 2);
 }
+
+/// Proactive consolidation retires one-time-key notes ahead of ordinary notes, preserves the
+/// Ironwood internal change marker, and builds a tx within the serialized byte upper bound.
+#[test]
+fn proactive_consolidation_retires_one_time_keys_first_with_marker_and_size_bound() {
+    use zcash_client_backend::{
+        data_api::wallet::{
+            input_selection::ConsolidationOptions, validate_extracted_transaction_limits,
+        },
+        proposal::TxLimits,
+    };
+
+    let mut st = ironwood_wallet();
+    let account = st.test_account().cloned().unwrap();
+    let refund = reserve_key(
+        st.wallet_mut().db_mut(),
+        account.id(),
+        Purpose::Refund,
+        start(),
+    );
+    let (first, _) = st.generate_empty_block();
+    // 1 large + 9 small ordinary notes + 2 one-time-key notes (12 total).
+    let paid: Vec<_> = [50_000u64, 60_000]
+        .into_iter()
+        .map(|v| (refund.full_viewing_key().clone(), v))
+        .chain(
+            [
+                2_000_000, 10_000, 11_000, 12_000, 13_000, 14_000, 15_000, 16_000, 17_000, 18_000,
+            ]
+            .into_iter()
+            .map(|v| (parent(&st), v)),
+        )
+        .collect();
+    for (fvk, value) in &paid {
+        st.generate_next_block(
+            &IronwoodFvk(fvk.clone()),
+            AddressType::DefaultExternal,
+            Zatoshis::const_from_u64(*value),
+        );
+    }
+    scan_and_recover(&mut st, first, paid.len() + 1);
+    st.generate_and_scan_empty_blocks(5);
+
+    let request =
+        zip321::TransactionRequest::new(vec![payment(&unified(foreign_receiver()), 100_000, None)])
+            .unwrap();
+    let change_strategy = MultiOutputChangeStrategy::<_, TestDb>::new(
+        zcash_primitives::transaction::fees::zip317::FeeRule::standard(),
+        None,
+        ShieldedPool::Ironwood,
+        DustOutputPolicy::default(),
+        SplitPolicy::with_min_output_value(
+            NonZeroUsize::new(4).unwrap(),
+            Zatoshis::const_from_u64(100_000),
+        ),
+    );
+    let policy = SpendPolicy::shielded_pools([ShieldedPool::Ironwood])
+        .with_note_selection(NoteSelection::ProactiveConsolidation(
+            ConsolidationOptions::proactive_default(),
+        ))
+        .with_tx_limits(TxLimits::mobile());
+    let proposal = st
+        .propose_transfer_with_policy(
+            account.id(),
+            &GreedyInputSelector::new(),
+            &change_strategy,
+            request,
+            ConfirmationsPolicy::MIN,
+            &policy,
+        )
+        .unwrap();
+
+    // 12 notes, target = 4, 1 change -> 9 inputs; both one-time-key notes selected first.
+    let step = proposal.steps().first();
+    let selected: Vec<u64> = step
+        .shielded_inputs()
+        .unwrap()
+        .notes()
+        .iter()
+        .map(|n| u64::from(n.note().value()))
+        .collect();
+    assert_eq!(selected.len(), 9);
+    assert!(selected.contains(&50_000) && selected.contains(&60_000));
+    assert_eq!(step.balance().proposed_change().len(), 1);
+    assert_eq!(
+        step.balance().proposed_change()[0].output_pool(),
+        PoolType::IRONWOOD
+    );
+
+    let created = st
+        .create_proposed_transactions::<Infallible, _, Infallible, _>(
+            account.usk(),
+            OvkPolicy::Sender,
+            &proposal,
+        )
+        .unwrap();
+    let tx = st.wallet().get_transaction(created[0]).unwrap().unwrap();
+    let raw_len = validate_extracted_transaction_limits(&tx, &TxLimits::mobile()).unwrap();
+    let est = step
+        .estimate_tx_size_bytes_upper_bound(st.network(), proposal.min_target_height())
+        .unwrap();
+    assert!(raw_len <= est);
+
+    let (height, _) = st.generate_next_block_including(created[0]);
+    scan_and_recover(&mut st, height, 1);
+    let remaining_keys = unspent_keys(&st, height);
+    assert_eq!(remaining_keys.len(), 4);
+    assert!(remaining_keys.iter().all(Option::is_none));
+}

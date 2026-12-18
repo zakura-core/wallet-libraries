@@ -15,6 +15,11 @@ and this library adheres to Rust's notion of
   `Step::estimate_tx_size_bytes_upper_bound`, `SpendPolicy::with_tx_limits`,
   `propose_send_max_transfer_with_limits`, `propose_shielding_with_limits`, and
   `validate_extracted_transaction_limits`).
+- `ConsolidationOptions` (`proactive_default()`, `shape_neutral()`,
+  `shape_neutral_with_max_actions()`, `new()`, `try_new()`) and
+  `NoteSelection::ProactiveConsolidation(ConsolidationOptions)` (note: `NoteSelection`
+  is an exhaustive enum, so downstream `match` expressions must handle the new variant).
+- `ChangeStrategy::compute_balance_single_change` with a default implementation.
 
 ### Fixed
 
