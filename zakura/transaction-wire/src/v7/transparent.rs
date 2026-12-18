@@ -12,8 +12,6 @@ const INDIVIDUAL: [u8; 1] = [0];
 /// The `TransparentSighashInfo` of every PQ input under shared authorization: one
 /// variant byte (provisionally 1, pending assignment) and no associated data.
 const SHARED: [u8; 1] = [1];
-/// Shared authorization covers 2 to 512 PQ inputs inclusive.
-const SHARED_INPUTS: core::ops::RangeInclusive<usize> = 2..=512;
 
 fn input_count(reader: &mut Reader<'_>, field: &'static str) -> Result<usize, DecodeError> {
     let count = reader.compact_size(field)?;
@@ -150,9 +148,9 @@ fn check_shared(
             "shared PQ authorization with legacy transparent inputs",
         ));
     }
-    if !SHARED_INPUTS.contains(&inputs.len()) {
+    if inputs.len() < 2 {
         return Err(DecodeError::InvalidV7(
-            "shared PQ authorization needs 2 to 512 PQ inputs",
+            "shared PQ authorization needs at least two PQ inputs",
         ));
     }
     let (first, later) = inputs.split_first().expect("at least two inputs");

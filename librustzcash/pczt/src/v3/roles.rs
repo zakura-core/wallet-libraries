@@ -989,8 +989,8 @@ impl Pczt {
     ///
     /// Call [`Pczt::verify_spent_coins`] beforehand if your policy requires checking
     /// claimed coins against full funding transactions. When the PQ inputs share one
-    /// authorization ([`Pczt::pq_sighash_variant`]), one signature spends up to 512 coins
-    /// whose values only their funding transactions prove: the caller must call
+    /// authorization ([`Pczt::pq_sighash_variant`]), one signature covers every input
+    /// in the transaction. To authenticate the values, the caller must call
     /// [`Pczt::verify_spent_coins`] first.
     pub fn sign_bonsai<E>(
         &mut self,
@@ -1038,7 +1038,7 @@ impl Pczt {
     /// reviewer declines, leaving the PCZT untouched and never calling the signer.
     /// Call [`Self::verify_spent_coins`] first to authenticate the claimed input values.
     /// When the PQ inputs share one authorization ([`Self::pq_sighash_variant`]), one
-    /// signature spends up to 512 coins, so the caller must do this before signing.
+    /// signature covers every input, so the caller must do this before signing.
     pub fn review_and_sign_bonsai_by_origin<E>(
         &mut self,
         seed_fingerprint: &[u8; 32],

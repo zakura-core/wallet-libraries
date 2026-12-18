@@ -457,7 +457,7 @@ pub fn propose_on_branch<P: Parameters + Clone>(
 /// one signature from each required key authorizes every input.
 ///
 /// Inputs can share when every signer of the payment can sign the shared digest for coins
-/// of this kind (`support`), the branch's rules allow it (NU9), and the payment spends 2 to 512
+/// of this kind (`support`), the branch's rules allow it (NU9), and the payment spends at least two
 /// PQ transparent coins with one commitment, all paid to one single-key or threshold
 /// address, and nothing else. The choice is made before the first fee quote, so the
 /// fee, the change and the relay-size check all follow it. When the inputs cannot share,

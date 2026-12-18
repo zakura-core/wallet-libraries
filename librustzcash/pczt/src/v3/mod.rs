@@ -763,7 +763,7 @@ impl Pczt {
     /// says.
     ///
     /// A shared section is checked against every condition of shared authorization: the
-    /// marker on every input, 2 to 512 inputs, one sequence number, coins locked alike,
+    /// marker on every input, at least two inputs, one sequence number, coins locked alike,
     /// nothing that authorizes a later input, a branch whose rules allow sharing (this
     /// PCZT's [`Self::transaction_branch`]) and no legacy transparent input. Every role
     /// checks this before it acts.
