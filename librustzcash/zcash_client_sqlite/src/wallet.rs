@@ -4541,6 +4541,19 @@ pub(crate) fn truncate_to_height_internal<P: consensus::Parameters>(
     queue_status_for_unobservable_transactions(conn, Some(truncation_height))?;
     transaction_reconfirmation::capture_before_rewind(conn, truncation_height, rescan_floor)?;
 
+    // A mined spend ended the search for an output's spend. The spender is about to be un-mined
+    // and may never be mined again, so search again until a spend is mined.
+    conn.execute(
+        "INSERT INTO transparent_spend_search_queue (address, transaction_id, output_index)
+         SELECT tro.address, tro.transaction_id, tro.output_index
+         FROM transparent_received_outputs tro
+         JOIN transparent_received_output_spends s ON s.transparent_received_output_id = tro.id
+         JOIN transactions stx ON stx.id_tx = s.transaction_id
+         WHERE stx.mined_height > :height
+         ON CONFLICT (transaction_id, output_index) DO NOTHING",
+        named_params![":height": u32::from(truncation_height)],
+    )?;
+
     // Un-mine transactions. This must be done outside of the last_scanned_height check because
     // transaction entries may be created as a consequence of receiving transparent TXOs.
     conn.execute(
@@ -4576,6 +4589,8 @@ pub(crate) fn truncate_to_height_internal<P: consensus::Parameters>(
             enhancement_mode: None,
             #[cfg(feature = "transparent-inputs")]
             gap_limits: *gap_limits,
+            #[cfg(feature = "transparent-inputs")]
+            public_input_freshness: false,
             defer_bulk_nullifier_prune: false,
         };
         match plan_tree_truncation(

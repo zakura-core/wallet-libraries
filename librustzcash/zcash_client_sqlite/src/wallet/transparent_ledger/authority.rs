@@ -75,17 +75,24 @@ pub(crate) fn check_transparent_authority(
 pub(crate) enum InputAuthority {
     /// Public authority admits every output.
     Public,
+    /// Public authority that admits only outputs observed unspent through the block before the
+    /// target. An ephemeral (TEX) output is exempt, since no UTXO refresh or spend search observes
+    /// it. A handle opts in with [`WalletDb::set_public_input_freshness`].
+    ///
+    /// [`WalletDb::set_public_input_freshness`]: crate::WalletDb::set_public_input_freshness
+    FreshPublic,
     /// Private authority admits only ledger-projected outputs of these accounts.
     Private(Vec<AccountRef>),
 }
 
 #[cfg(feature = "transparent-inputs")]
 impl InputAuthority {
-    /// The `:private_authority` and `:eligible_accounts` parameters of the input-authority SQL
-    /// condition.
-    pub(crate) fn sql_params(&self) -> (bool, std::rc::Rc<Vec<rusqlite::types::Value>>) {
+    /// The `:private_authority`, `:eligible_accounts` and `:fresh_public` parameters of the
+    /// input-authority SQL condition.
+    pub(crate) fn sql_params(&self) -> (bool, std::rc::Rc<Vec<rusqlite::types::Value>>, bool) {
         match self {
-            Self::Public => (false, std::rc::Rc::new(vec![])),
+            Self::Public => (false, std::rc::Rc::new(vec![]), false),
+            Self::FreshPublic => (false, std::rc::Rc::new(vec![]), true),
             Self::Private(accounts) => (
                 true,
                 std::rc::Rc::new(
@@ -94,6 +101,7 @@ impl InputAuthority {
                         .map(|a| rusqlite::types::Value::Integer(a.0))
                         .collect(),
                 ),
+                false,
             ),
         }
     }
@@ -101,16 +109,17 @@ impl InputAuthority {
     /// Whether private authority admits `account`'s outputs; public authority admits all.
     pub(crate) fn admits(&self, account: AccountRef) -> bool {
         match self {
-            Self::Public => true,
+            Self::Public | Self::FreshPublic => true,
             Self::Private(accounts) => accounts.contains(&account),
         }
     }
 
     /// Whether the authority admits an output of `account`, `placed` when the private ledger
     /// places the receive it is projected from. Private authority admits only placed outputs.
+    /// Fresh public authority's observation rule is checked separately.
     pub(crate) fn admits_output(&self, account: AccountRef, placed: bool) -> bool {
         match self {
-            Self::Public => true,
+            Self::Public | Self::FreshPublic => true,
             Self::Private(accounts) => placed && accounts.contains(&account),
         }
     }
@@ -118,7 +127,8 @@ impl InputAuthority {
 
 /// Resolves which outputs may fund a transaction targeting `target`.
 ///
-/// Public authority follows [`check_transparent_authority`]. Under `PrivateRequired`, an
+/// Public authority follows [`check_transparent_authority`], and is
+/// [`InputAuthority::FreshPublic`] when `fresh_public` is set. Under `PrivateRequired`, an
 /// account is eligible when it is active and not suspended, its ledger has no blockers, and
 /// both its covered local target and the chain tip are `target - 1`: coverage through `H`
 /// supports a transaction targeting `H + 1`, with no freshness tolerance. The caller provides
@@ -129,11 +139,16 @@ pub(crate) fn input_authority<P: consensus::Parameters>(
     params: &P,
     gap_limits: &GapLimits,
     configured: Option<TransparentLedgerMode>,
+    fresh_public: bool,
     target: TargetHeight,
 ) -> Result<InputAuthority, SqliteClientError> {
     if resolve_mode(conn, configured)?.retains_public_authority() {
         check_transparent_authority(conn, configured)?;
-        return Ok(InputAuthority::Public);
+        return Ok(if fresh_public {
+            InputAuthority::FreshPublic
+        } else {
+            InputAuthority::Public
+        });
     }
     let Some(tip) = chain_tip_height(conn)? else {
         return Err(refused(RefusalReason::ChainUnknown));
