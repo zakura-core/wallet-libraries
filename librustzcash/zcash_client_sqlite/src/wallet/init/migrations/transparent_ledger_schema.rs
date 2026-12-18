@@ -251,6 +251,7 @@ mod tests {
             "pq_transparent_accounts",
             "pq_transparent_keys",
             "pq_transparent_proposals",
+            "pq_transparent_change_holds",
             "transparent_outpoint_reservations",
             "pq_transparent_receipts",
             "pq_transparent_transactions",

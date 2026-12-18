@@ -653,6 +653,9 @@ pub(crate) fn select_addrs_to_reserve<P: consensus::Parameters>(
          AND transparent_child_index >= :gap_start
          AND transparent_child_index < :gap_end
          AND exposed_at_height IS NULL
+         AND NOT EXISTS (
+             SELECT 1 FROM pq_transparent_change_holds h WHERE h.address_id = addresses.id
+         )
          ORDER BY transparent_child_index
          LIMIT :n",
     )?;

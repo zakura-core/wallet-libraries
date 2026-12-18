@@ -2316,6 +2316,12 @@ pub(super) const TABLE_PQ_TRANSPARENT_TRANSACTIONS: &str = r#"CREATE TABLE "pq_t
     is_coinbase INTEGER NOT NULL DEFAULT 0 CHECK(is_coinbase IN (0, 1))
 )"#;
 
+pub(super) const TABLE_PQ_TRANSPARENT_CHANGE_HOLDS: &str =
+    "CREATE TABLE pq_transparent_change_holds (
+    proposal_id BLOB PRIMARY KEY NOT NULL REFERENCES pq_transparent_proposals(id) ON DELETE CASCADE,
+    address_id INTEGER NOT NULL UNIQUE REFERENCES addresses(id) ON DELETE CASCADE
+)";
+
 pub(super) const TABLE_PQ_TRANSPARENT_PROPOSALS: &str = "CREATE TABLE pq_transparent_proposals (
     id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
     account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,

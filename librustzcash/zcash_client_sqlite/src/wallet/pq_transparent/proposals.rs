@@ -75,6 +75,93 @@ impl<P: Parameters, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
 }
 
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// Reserves a legacy-funded PQ transparent payment for local review. The
+    /// internal change address is unavailable to other proposals, but cancelling
+    /// this draft or letting it expire returns the address to the available pool.
+    ///
+    /// Keep the request local until [`Self::expose_pq_transparent_change`] succeeds.
+    /// Call that method before handing the request to an external signer or exporting it.
+    /// If signing locally, storing the signed payment marks the address exposed.
+    /// The builder must not expose the supplied address or the unsigned payment.
+    #[cfg(feature = "transparent-inputs")]
+    pub fn reserve_legacy_change_for_review(
+        &mut self,
+        account: AccountUuid,
+        build: impl FnOnce(
+            TransparentAddress,
+        ) -> Result<
+            zcash_client_backend::pq_transparent::payment::QuotedPayment,
+            SqliteClientError,
+        >,
+    ) -> Result<
+        (
+            Uuid,
+            zcash_client_backend::pq_transparent::payment::QuotedPayment,
+            transparent::keys::NonHardenedChildIndex,
+        ),
+        SqliteClientError,
+    > {
+        use transparent::keys::TransparentKeyScope;
+        self.transactionally(|db| {
+            let conn = db.conn.0;
+            let target = active_target(conn, db.params)?;
+            // Free expired drafts before selecting, even if all slots are held.
+            wallet::transparent_reservations::release_expired(conn, target)?;
+            let scope = TransparentKeyScope::INTERNAL;
+            let limit = db.gap_limits.internal();
+            let (start, mut choices) = wallet::transparent::select_addrs_to_reserve(
+                conn,
+                db.params,
+                wallet::get_account_ref(conn, account)?,
+                scope,
+                limit,
+                1,
+            )?;
+            let (address_id, address, metadata) = choices
+                .pop()
+                .ok_or_else(|| SqliteClientError::ReachedGapLimit(scope, start.index() + limit))?;
+            let index = metadata
+                .address_index()
+                .ok_or(PqTransparentWalletError::InvalidSigningRequest)?;
+            let payment = build(address)?;
+            let legacy = payment.pczt.transparent();
+            let pq = payment.pczt.pq_transparent();
+            let [output] = legacy.outputs().as_slice() else {
+                return Err(PqTransparentWalletError::InvalidSigningRequest.into());
+            };
+            if legacy.inputs().is_empty()
+                || !pq.inputs().is_empty()
+                || pq.outputs().is_empty()
+                || !payment.change_value.is_positive()
+                || output.value().into_u64() != payment.change_value.into_u64()
+                || TransparentAddress::from_script_pubkey(output.script_pubkey()) != Some(address)
+            {
+                return Err(PqTransparentWalletError::InvalidSigningRequest.into());
+            }
+            let id = db.reserve_pq_transparent_payment_in_transaction(account, &payment.pczt)?;
+            conn.execute(
+                "INSERT INTO pq_transparent_change_holds (proposal_id, address_id) VALUES (?1, ?2)",
+                params![id, address_id.0],
+            )?;
+            Ok((id, payment, index))
+        })
+    }
+
+    /// Permanently mark a held internal address exposed before signing or export.
+    /// A repeated handoff of the same live payment is safe. If cancellation or
+    /// expiry won the race, fail without exposing a replacement draft's address.
+    #[cfg(feature = "transparent-inputs")]
+    pub fn expose_pq_transparent_change(&mut self, id: Uuid) -> Result<(), SqliteClientError> {
+        self.transactionally(|db| {
+            let conn = db.conn.0;
+            let target = active_target(conn, db.params)?;
+            if !expose_change(conn, id, target)? {
+                return Err(PqTransparentWalletError::UnknownPayment.into());
+            }
+            Ok(())
+        })
+    }
+
     /// Records the reviewed payment and reserves all of its legacy and typed outpoints
     /// together. Conflicting requests roll back without reserving any inputs.
     pub fn reserve_pq_transparent_payment(
@@ -179,6 +266,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             )? != 1 {
                 return Err(PqTransparentWalletError::AlreadySigned.into());
             }
+            // Also cover callers signing entirely inside the wallet.
+            expose_change(conn, id, target)?;
             super::change::record_signed(conn, db.params.network_type(), account, &saved_request(&saved)?)
         })
     }
@@ -303,6 +392,18 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             Ok(cancelled)
         })
     }
+}
+
+fn expose_change(conn: &Connection, id: Uuid, target: BlockHeight) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "UPDATE addresses SET exposed_at_height = COALESCE(exposed_at_height, ?2 - 1)
+         WHERE (id, account_id) = (
+            SELECT h.address_id, p.account_id FROM pq_transparent_change_holds h
+            JOIN pq_transparent_proposals p ON p.id = h.proposal_id
+            WHERE p.id = ?1 AND p.expiry_height >= ?2
+         )",
+        params![id, u32::from(target)],
+    )? == 1)
 }
 
 fn index(status: Status) -> SqliteClientError {
