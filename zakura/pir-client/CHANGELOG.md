@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.10] - 2026-12-18
+
+### Changed
+
+- Use SQLite 0.2.0-rc.10 for wallet integration.
+
 ## [0.2.0-rc.9] - 2026-12-17
 
 ### Changed
