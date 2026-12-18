@@ -1437,6 +1437,16 @@ pub(crate) fn excluding_immature_coinbase_outputs(tx: &str) -> String {
     )
 }
 
+/// A SQL condition that `u`, created by mined transaction `t` and received at `addresses`, was
+/// observed unspent through the block before `:target_height`, or is an ephemeral (TEX) output,
+/// which no UTXO refresh or spend search observes. `2` encodes [`KeyScope::Ephemeral`].
+macro_rules! observed_before_target {
+    () => {
+        "addresses.key_scope = 2 OR (t.mined_height IS NOT NULL
+             AND u.max_observed_unspent_height >= :target_height - 1)"
+    };
+}
+
 /// A SQL condition that `u`, created by transaction `t`, is projected from a receive the private
 /// ledger currently places. A rewind clears the placement of the receives above the retained
 /// block but leaves their projection; until a later commit places the receive again, the
@@ -1585,7 +1595,7 @@ pub(crate) fn get_wallet_transparent_output(
     let output_index = outpoint.n();
     let target_height_arg = target_height.map(u32::from);
     let allow_unspendable = target_height.is_none();
-    let (private_authority, eligible_accounts) = authority.sql_params();
+    let (private_authority, eligible_accounts, fresh_public) = authority.sql_params();
     let sql_params: Vec<(&str, &dyn ToSql)> = vec![
         (":txid", &txid_bytes),
         (":retry_txid", &retry_txid_bytes),
@@ -1594,6 +1604,7 @@ pub(crate) fn get_wallet_transparent_output(
         (":allow_unspendable", &allow_unspendable),
         (":private_authority", &private_authority),
         (":eligible_accounts", &eligible_accounts),
+        (":fresh_public", &fresh_public),
     ];
 
     let result: Result<Option<WalletTransparentOutput<_>>, SqliteClientError> = stmt_select_utxo
@@ -1632,6 +1643,9 @@ pub(crate) enum InputStanding {
         /// Whether the output is projected from a receive the private ledger places, which
         /// private authority requires.
         placed: bool,
+        /// Whether the output was observed unspent through the block before the target, which
+        /// fresh public authority requires.
+        fresh: bool,
     },
 }
 
@@ -1656,6 +1670,7 @@ pub(crate) fn transparent_input_standing(
         "SELECT accounts.uuid, u.account_id,
                 ({}) AS placed,
                 ({}) AS unplaced,
+                ({}) AS fresh,
                 {columns}
          FROM transparent_received_outputs u
          JOIN transactions t ON t.id_tx = u.transaction_id
@@ -1664,7 +1679,8 @@ pub(crate) fn transparent_input_standing(
          WHERE t.txid = :txid
          AND u.output_index = :output_index",
         placed_ledger_receive!(),
-        unplaced_ledger_receive!()
+        unplaced_ledger_receive!(),
+        observed_before_target!()
     ))?;
     let retry_txid_bytes = retry_txid.map(|id| *id.as_ref());
     let standing = stmt
@@ -1679,7 +1695,7 @@ pub(crate) fn transparent_input_standing(
                 for (i, (reason, _)) in conditions.iter().enumerate() {
                     // A condition can be NULL, as the expiry of an unmined transaction with
                     // unknown expiry is; as in a WHERE clause, only true admits the output.
-                    if row.get::<_, Option<bool>>(4 + i)? != Some(true) {
+                    if row.get::<_, Option<bool>>(5 + i)? != Some(true) {
                         // The observation condition fails for a ledger-only output with no
                         // placed receive; one whose receive survives unplaced is not withdrawn.
                         if *reason == RefusalReason::Withdrawn && row.get(3)? {
@@ -1695,6 +1711,8 @@ pub(crate) fn transparent_input_standing(
                     account: AccountUuid(row.get(0)?),
                     account_ref: AccountRef(row.get(1)?),
                     placed: row.get(2)?,
+                    // Unobserved, the condition is NULL.
+                    fresh: row.get::<_, Option<bool>>(4)? == Some(true),
                 })
             },
         )
@@ -1868,7 +1886,7 @@ pub(crate) fn get_spendable_transparent_outputs_for_addresses<P: consensus::Para
     let target_height_arg = u32::from(target_height);
     let min_value = u64::from(zip317::MARGINAL_FEE);
     let overridable_owners = overridable_owners_rarray(lock_filter);
-    let (private_authority, eligible_accounts) = authority.sql_params();
+    let (private_authority, eligible_accounts, fresh_public) = authority.sql_params();
     let mut sql_params: Vec<(&str, &dyn ToSql)> = vec![
         (":addresses", &addresses_ptr),
         (":target_height", &target_height_arg),
@@ -1877,6 +1895,7 @@ pub(crate) fn get_spendable_transparent_outputs_for_addresses<P: consensus::Para
         (":coinbase_filter", &coinbase_filter),
         (":private_authority", &private_authority),
         (":eligible_accounts", &eligible_accounts),
+        (":fresh_public", &fresh_public),
     ];
     push_lock_params(&mut sql_params, lock_filter, &overridable_owners);
 
@@ -2000,7 +2019,7 @@ pub(crate) fn select_spendable_transparent_outputs<P: consensus::Parameters>(
     let min_value = u64::from(zip317::MARGINAL_FEE);
     let has_address_allow_list = address_allow_list.is_some();
     let overridable_owners = overridable_owners_rarray(lock_filter);
-    let (private_authority, eligible_accounts) = authority.sql_params();
+    let (private_authority, eligible_accounts, fresh_public) = authority.sql_params();
     let mut sql_params: Vec<(&str, &dyn ToSql)> = vec![
         (":account_uuid", &account_uuid),
         (":target_height", &target_height_arg),
@@ -2011,6 +2030,7 @@ pub(crate) fn select_spendable_transparent_outputs<P: consensus::Parameters>(
         (":addresses", &addresses_ptr),
         (":private_authority", &private_authority),
         (":eligible_accounts", &eligible_accounts),
+        (":fresh_public", &fresh_public),
     ];
     push_lock_params(&mut sql_params, lock_filter, &overridable_owners);
 
@@ -2253,10 +2273,13 @@ pub(crate) enum BalanceProvenance {
 /// A SQL condition admitting `u` as an input under the handle's transparent authority: every
 /// output under public authority, and under private authority only the placed ledger outputs of
 /// the `:eligible_accounts`. Legacy public and local-only outputs never authorize a private
-/// spend.
+/// spend. Under fresh public authority the output must also be observed unspent through the
+/// block before `:target_height` (see [`observed_before_target!`]).
 const INPUT_AUTHORITY_CONDITION: &str = concat!(
-    "NOT :private_authority OR (u.account_id IN rarray(:eligible_accounts) AND ",
+    "(NOT :private_authority OR (u.account_id IN rarray(:eligible_accounts) AND ",
     placed_ledger_receive!(),
+    ")) AND (NOT :fresh_public OR ",
+    observed_before_target!(),
     ")"
 );
 
@@ -2654,14 +2677,17 @@ pub(crate) fn update_observed_unspent_height_for_outpoint(
     Ok(())
 }
 
-/// Adds the given received UTXO to the datastore.
+/// Adds the given received UTXO to the datastore, observed unspent as of `checked_at` (capped at
+/// the chain tip), or as of the chain tip when `None`.
 pub(crate) fn put_received_transparent_utxo<P: consensus::Parameters>(
     conn: &rusqlite::Transaction,
     params: &P,
     gap_limits: &GapLimits,
     output: &WalletTransparentOutput<AccountUuid>,
+    checked_at: Option<BlockHeight>,
 ) -> Result<(AccountRef, AccountUuid, KeyScope, UtxoId), SqliteClientError> {
-    let observed_height = chain_tip_height(conn)?.ok_or(SqliteClientError::ChainHeightUnknown)?;
+    let tip = chain_tip_height(conn)?.ok_or(SqliteClientError::ChainHeightUnknown)?;
+    let observed_height = checked_at.map_or(tip, |h| std::cmp::min(h, tip));
     put_transparent_output(
         conn,
         params,
@@ -3385,13 +3411,13 @@ pub(crate) fn put_transparent_output<P: consensus::Parameters>(
         .flatten();
 
     // The max observed unspent height is either the spending transaction's mined height - 1, or
-    // the current chain tip height if the UTXO was received via a path that confirmed that it was
-    // unspent, such as by querying the UTXO set of the network.
+    // the observation height (capped at the chain tip) if the UTXO was received via a path that
+    // confirmed that it was unspent, such as by querying the UTXO set of the network.
     let max_observed_unspent = match spent_height {
         Some(h) => Some(h - 1),
         None => {
             if known_unspent {
-                chain_tip_height(conn)?
+                chain_tip_height(conn)?.map(|tip| std::cmp::min(tip, observation_height))
             } else {
                 None
             }
