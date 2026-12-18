@@ -7,10 +7,21 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.9] - 2026-12-17
+
 ### Added
 
+- Wallets can accept, restore and extend decoded ZIP 48 policies, check the
+  local cosigner's keys and compare the full policy hash before acceptance.
+- `ThresholdViewingAddress` recognizes deposits and change from redacted
+  ZIP 48 exports. Monitoring coverage does not authorize issuance, proposal
+  construction or signing.
 - ZIP 48 wallets can derive Mainnet addresses and review and sign Mainnet
   payments when NU8 is active at the target height.
+
+### Changed
+
+- Exhaustive matches on `AcceptanceError` must handle `PolicyHashMismatch`.
 
 ### Fixed
 
