@@ -72,6 +72,22 @@
       ]
     },
     {
+      "name": "wallet-acceptance",
+      "paths": [
+        "librustzcash/zcash_client_backend/src/data_api/wallet/acceptance.rs"
+      ],
+      "argv": [
+        "python3",
+        "scripts/dev.py",
+        "test",
+        "--config",
+        "transparent",
+        "-p",
+        "zakura-client-backend",
+        "wallet::acceptance::tests"
+      ]
+    },
+    {
       "name": "payment-branch",
       "paths": [
         "librustzcash/zcash_client_backend/src/proto/branch.rs",
