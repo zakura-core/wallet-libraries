@@ -2876,14 +2876,15 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
         let any_spendable =
             anchor_height.map_or(Ok(false), |h| is_any_spendable(tx, h, table_prefix))?;
 
+        let shielding_input_cols =
+            common::shielding_input_height_and_trust_sql("tt", "accounts.id", "t");
         let mut stmt_select_notes = tx.prepare_cached(&format!(
             "SELECT accounts.uuid, rn.id, rn.value, rn.is_change, rn.recipient_key_scope,
                     scan_state.max_priority,
                     rn.witness_stabilized,
                     t.mined_height,
                     IFNULL(t.trust_status, 0) AS trust_status,
-                    MAX(tt.mined_height) AS max_shielding_input_height,
-                    MIN(IFNULL(tt.trust_status, 0)) AS min_shielding_input_trust,
+                    {shielding_input_cols},
                     rn.lock_expiry_height
              FROM {table_prefix}_received_notes rn
              INNER JOIN accounts ON accounts.id = rn.account_id
@@ -6668,26 +6669,55 @@ pub(crate) fn get_received_outputs(
     target_height: TargetHeight,
     confirmations_policy: ConfirmationsPolicy,
 ) -> Result<Vec<ReceivedTransactionOutput>, SqliteClientError> {
-    let mut stmt_received_outputs = conn.prepare_cached(
+    let shielding_input_cols =
+        common::shielding_input_height_and_trust_sql("tt", "to_acct.id", "vto");
+    let sapling_pool = pool_code(PoolType::SAPLING);
+    let orchard_pool = pool_code(PoolType::ORCHARD);
+    let ironwood_pool = pool_code(PoolType::IRONWOOD);
+    let mut stmt_received_outputs = conn.prepare_cached(&format!(
         "SELECT
              vto.output_pool,
              vto.output_index,
-             vto.recipient_key_scope,
+             COALESCE(
+                 vto.recipient_key_scope,
+                 CASE vto.output_pool
+                     WHEN {sapling_pool} THEN (
+                         SELECT rn.recipient_key_scope
+                         FROM sapling_received_notes rn
+                         WHERE rn.transaction_id = vto.transaction_id
+                           AND rn.output_index = vto.output_index
+                     )
+                     WHEN {orchard_pool} THEN (
+                         SELECT rn.recipient_key_scope
+                         FROM orchard_received_notes rn
+                         WHERE rn.transaction_id = vto.transaction_id
+                           AND rn.action_index = vto.output_index
+                     )
+                     WHEN {ironwood_pool} THEN (
+                         SELECT rn.recipient_key_scope
+                         FROM ironwood_received_notes rn
+                         WHERE rn.transaction_id = vto.transaction_id
+                           AND rn.action_index = vto.output_index
+                     )
+                 END
+             ) AS recipient_key_scope,
              vto.value,
              vto.tx_mined_height,
              IFNULL(vto.tx_trust_status, 0) AS tx_trust_status,
-             MAX(tt.mined_height) AS max_shielding_input_height,
-             MIN(IFNULL(tt.trust_status, 0)) AS min_shielding_input_trust
+             {shielding_input_cols}
          FROM v_tx_outputs vto
+         LEFT OUTER JOIN accounts to_acct
+            ON to_acct.uuid = vto.to_account_uuid
          LEFT OUTER JOIN transparent_received_output_spends ros
             ON ros.transaction_id = vto.transaction_id
          LEFT OUTER JOIN transparent_received_outputs tro
             ON tro.id = ros.transparent_received_output_id
+            AND tro.account_id = to_acct.id
          LEFT OUTER JOIN transactions tt
             ON tt.id_tx = tro.transaction_id
          WHERE vto.txid = :txid
-         GROUP BY vto.output_pool, vto.output_index",
-    )?;
+         GROUP BY vto.output_pool, vto.output_index"
+    ))?;
 
     let results = stmt_received_outputs
         .query_and_then::<_, SqliteClientError, _, _>(

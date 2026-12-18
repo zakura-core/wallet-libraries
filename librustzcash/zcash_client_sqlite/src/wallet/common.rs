@@ -127,6 +127,83 @@ pub(crate) fn tx_unexpired_condition(tx: &str) -> String {
     tx_unexpired_condition_at(None, tx)
 }
 
+/// Subquery yielding the maximum mined height of any PQ transparent coin belonging to
+/// `account_id_expr` spent by `{spending_tx}.txid`, or `NULL` if none were spent.
+///
+/// The explicit `pqr.spent_by IS NOT NULL` predicate matches the partial index
+/// `idx_pq_transparent_receipts_spender`, and the unary `+` on `+pqr.account_id` disqualifies
+/// `idx_pq_transparent_receipts_account_key` so SQLite probes the spender index instead of
+/// scanning every PQ transparent receipt for the account.
+fn pq_shielding_input_max_height_sql(account_id_expr: &str, spending_tx: &str) -> String {
+    format!(
+        "(SELECT MAX(pt.mined_height)
+          FROM pq_transparent_receipts pqr
+          INNER JOIN pq_transparent_transactions pt ON pt.txid = pqr.txid
+          WHERE pqr.spent_by IS NOT NULL
+            AND pqr.spent_by = {spending_tx}.txid
+            AND +pqr.account_id = {account_id_expr})"
+    )
+}
+
+/// Predicate that evaluates to true when `{spending_tx}.txid` spent at least one PQ transparent
+/// coin belonging to `account_id_expr`, using `idx_pq_transparent_receipts_spender` directly.
+fn pq_shielding_input_exists_sql(account_id_expr: &str, spending_tx: &str) -> String {
+    format!(
+        "EXISTS(
+            SELECT 1
+            FROM pq_transparent_receipts pqr
+            WHERE pqr.spent_by IS NOT NULL
+              AND pqr.spent_by = {spending_tx}.txid
+              AND +pqr.account_id = {account_id_expr}
+         )"
+    )
+}
+
+/// SQL column expression for `max_shielding_input_height`, combining legacy transparent inputs
+/// joined as `{legacy_tx}` with PQ transparent inputs spent by `{spending_tx}.txid`.
+///
+/// Uses a `-1` sentinel with `IFNULL`/`NULLIF` so the correlated PQ subquery appears once while
+/// avoiding SQLite's `NULL`-propagating two-argument `MAX(a, b)` (all mined heights are `>= 0`).
+fn max_shielding_input_height_sql(
+    legacy_tx: &str,
+    account_id_expr: &str,
+    spending_tx: &str,
+) -> String {
+    let pq_max = pq_shielding_input_max_height_sql(account_id_expr, spending_tx);
+    format!(
+        "NULLIF(
+            MAX(
+                IFNULL(MAX({legacy_tx}.mined_height), -1),
+                IFNULL({pq_max}, -1)
+            ),
+            -1
+         ) AS max_shielding_input_height"
+    )
+}
+
+/// SQL column expressions for `max_shielding_input_height` and `min_shielding_input_trust`,
+/// combining legacy transparent inputs joined as `{legacy_tx}` with PQ transparent inputs spent
+/// by `{spending_tx}.txid`.
+///
+/// Every PQ transparent coin counts as untrusted, so any PQ transparent shielding input forces
+/// `min_shielding_input_trust` to `0` even when legacy transparent inputs in the same transaction
+/// are trusted.
+pub(crate) fn shielding_input_height_and_trust_sql(
+    legacy_tx: &str,
+    account_id_expr: &str,
+    spending_tx: &str,
+) -> String {
+    let max_height = max_shielding_input_height_sql(legacy_tx, account_id_expr, spending_tx);
+    let pq_exists = pq_shielding_input_exists_sql(account_id_expr, spending_tx);
+    format!(
+        "{max_height},
+         CASE
+            WHEN {pq_exists} THEN 0
+            ELSE MIN(IFNULL({legacy_tx}.trust_status, 0))
+         END AS min_shielding_input_trust"
+    )
+}
+
 /// Generates an unexpired predicate. The caller must bind `:target_height`.
 /// When expiry is unknown, use the default at the original construction target
 /// or earliest observation. Enhancement may later replace this heuristic with
@@ -317,12 +394,13 @@ where
     ];
     push_lock_params(&mut sql_params, lock_filter, &overridable_owners);
 
+    let max_shielding_input_height = max_shielding_input_height_sql("tt", "accounts.id", "t");
     let result = conn.query_row_and_then(
         &format!(
             "SELECT rn.id, t.txid, rn.{output_index_col},
                 rn.diversifier, rn.value, {note_reconstruction_cols}, rn.commitment_tree_position,
                 accounts.ufvk, rn.recipient_key_scope, t.mined_height,
-                MAX(tt.mined_height) AS max_shielding_input_height
+                {max_shielding_input_height}
              FROM {table_prefix}_received_notes rn
              INNER JOIN accounts ON accounts.id = rn.account_id
              INNER JOIN transactions t ON t.id_tx = rn.transaction_id
@@ -590,6 +668,7 @@ where
         ..
     } = table_constants::<SqliteClientError>(protocol)?;
 
+    let shielding_input_cols = shielding_input_height_and_trust_sql("tt", "accounts.id", "t");
     // Select all unspent notes belonging to the given account, ignoring dust notes.
     let mut stmt_select_notes = conn.prepare_cached(&format!(
         "SELECT
@@ -600,8 +679,7 @@ where
              scan_state.max_priority,
              rn.witness_stabilized,
              IFNULL(t.trust_status, 0) AS trust_status,
-             MAX(tt.mined_height) AS max_shielding_input_height,
-             MIN(IFNULL(tt.trust_status, 0)) AS min_shielding_input_trust
+             {shielding_input_cols}
          FROM {table_prefix}_received_notes rn
          INNER JOIN accounts ON accounts.id = rn.account_id
          INNER JOIN transactions t ON t.id_tx = rn.transaction_id
@@ -887,6 +965,7 @@ where
         ),
     };
     let eligible_condition = output_eligible_condition(lock_filter, "rn");
+    let shielding_input_cols = shielding_input_height_and_trust_sql("tt", "accounts.id", "t");
     let mut stmt_select_notes = conn.prepare_cached(&format!(
         "WITH eligible AS (
              SELECT
@@ -899,8 +978,7 @@ where
                  t.block AS mined_height,
                  rn.witness_stabilized,
                  IFNULL(t.trust_status, 0) AS trust_status,
-                 MAX(tt.mined_height) AS max_shielding_input_height,
-                 MIN(IFNULL(tt.trust_status, 0)) AS min_shielding_input_trust
+                 {shielding_input_cols}
              FROM {table_prefix}_received_notes rn
              INNER JOIN accounts ON accounts.id = rn.account_id
              INNER JOIN transactions t ON t.id_tx = rn.transaction_id
@@ -1949,5 +2027,397 @@ mod nu7_expiry_tests {
             );
         }
         assert_eq!(expiry_delta_sql(None, "9999999"), "40");
+    }
+}
+
+#[cfg(test)]
+mod pq_shielding_confirmations {
+    use std::num::NonZeroU32;
+
+    use rusqlite::params;
+    use secrecy::SecretVec;
+    use zcash_client_backend::data_api::{
+        Account as _, InputSource as _, MaxSpendMode, TargetValue, WalletRead as _,
+        WalletWrite as _,
+        testing::{
+            AddressType, TestBuilder, TestState, pool::ShieldedPoolTester,
+            sapling::SaplingPoolTester,
+        },
+        wallet::{ConfirmationsPolicy, TargetHeight, input_selection::LockFilter},
+    };
+    use zcash_primitives::{block::BlockHash, transaction::TxId};
+    use zcash_protocol::{
+        ShieldedPool, consensus::BlockHeight, local_consensus::LocalNetwork, value::Zatoshis,
+    };
+
+    use crate::{
+        AccountUuid,
+        testing::{BlockCache, db::TestDbFactory},
+    };
+
+    type SqliteTestState = TestState<BlockCache, crate::testing::db::TestDb, LocalNetwork>;
+
+    const NOTE_VALUE: u64 = 100_000;
+    const TRUSTED: u32 = 2;
+    const UNTRUSTED: u32 = 6;
+
+    fn policy() -> ConfirmationsPolicy {
+        let t = NonZeroU32::new(TRUSTED).unwrap();
+        let u = NonZeroU32::new(UNTRUSTED).unwrap();
+        #[cfg(feature = "transparent-inputs")]
+        return ConfirmationsPolicy::new(t, u, true).unwrap();
+        #[cfg(not(feature = "transparent-inputs"))]
+        ConfirmationsPolicy::new(t, u).unwrap()
+    }
+
+    fn wallet_with_note(
+        pool: ShieldedPool,
+        address_type: AddressType,
+        add_other_account: bool,
+    ) -> (
+        SqliteTestState,
+        AccountUuid,
+        Option<AccountUuid>,
+        TxId,
+        BlockHeight,
+    ) {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let other = add_other_account.then(|| {
+            let bday = st.test_account().unwrap().birthday().clone();
+            st.wallet_mut()
+                .create_account("other", &SecretVec::new(vec![0xBB; 32]), &bday, None)
+                .unwrap()
+                .0
+        });
+        for _ in 0..5 {
+            let (h, _) = st.generate_empty_block();
+            st.scan_cached_blocks(h, 1);
+        }
+        let val = Zatoshis::const_from_u64(NOTE_VALUE);
+        let h_shield = match pool {
+            ShieldedPool::Sapling => {
+                let fvk = SaplingPoolTester::test_account_fvk(&st);
+                st.generate_next_block(&fvk, address_type, val).0
+            }
+            #[cfg(feature = "orchard")]
+            ShieldedPool::Ironwood => {
+                use zcash_client_backend::data_api::testing::{
+                    IronwoodFvk, orchard::OrchardPoolTester,
+                };
+                let fvk = IronwoodFvk(OrchardPoolTester::test_account_fvk(&st));
+                st.generate_next_block(&fvk, address_type, val).0
+            }
+            _ => unreachable!(),
+        };
+        st.scan_cached_blocks(h_shield, 1);
+        let txid = st
+            .wallet()
+            .conn()
+            .query_row("SELECT txid FROM transactions", [], |r| {
+                Ok(TxId::from_bytes(
+                    r.get::<_, Vec<u8>>(0)?.try_into().unwrap(),
+                ))
+            })
+            .unwrap();
+        let account = st.test_account().unwrap().id();
+        (st, account, other, txid, h_shield)
+    }
+
+    fn record_pq_input(
+        conn: &rusqlite::Connection,
+        account: AccountUuid,
+        funding_txid: [u8; 32],
+        height: BlockHeight,
+        spending_txid: TxId,
+        key_index: u32,
+    ) {
+        let aid: i64 = conn
+            .query_row(
+                "SELECT id FROM accounts WHERE uuid = ?1",
+                [account.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (mut pk, mut comm) = ([0u8; 40], [0u8; 32]);
+        pk[0..8].copy_from_slice(&aid.to_le_bytes());
+        pk[8..12].copy_from_slice(&key_index.to_le_bytes());
+        comm[0..12].copy_from_slice(&pk[0..12]);
+        conn.execute(
+            "INSERT OR IGNORE INTO pq_transparent_accounts (account_id, network, scheme, profile, derivation_version) VALUES (?1, 0, 1, 0, 1)",
+            [aid],
+        ).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO pq_transparent_keys (account_id, scope, key_index, public_key, commitment, issued, settled) VALUES (?1, 0, ?2, ?3, ?4, 1, 1)",
+            params![aid, key_index, &pk[..], &comm[..]],
+        ).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO pq_transparent_transactions (txid, mined_height, raw) VALUES (?1, ?2, X'')",
+            params![&funding_txid[..], u32::from(height)],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO pq_transparent_receipts (txid, output_index, account_id, scope, key_index, value_zat, spent_by) VALUES (?1, 0, ?2, 0, ?3, ?4, ?5)",
+            params![&funding_txid[..], aid, key_index, NOTE_VALUE, spending_txid.as_ref()],
+        ).unwrap();
+    }
+
+    fn record_legacy_input(
+        conn: &rusqlite::Connection,
+        account: AccountUuid,
+        funding_txid: [u8; 32],
+        height: BlockHeight,
+        trusted: bool,
+        spending_txid: TxId,
+    ) {
+        let (aid, addr_id): (i64, i64) = conn
+            .query_row(
+                "SELECT a.id, addr.id FROM accounts a JOIN addresses addr ON addr.account_id = a.id WHERE a.uuid = ?1 LIMIT 1",
+                [account.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO transactions (txid, block, mined_height, min_observed_height, trust_status) VALUES (?1, ?2, ?2, ?2, ?3)",
+            params![&funding_txid[..], u32::from(height), i64::from(trusted)],
+        ).unwrap();
+        let funding_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO transparent_received_outputs (transaction_id, output_index, account_id, address, script, value_zat, address_id) VALUES (?1, 0, ?2, 't1test', X'00', ?3, ?4)",
+            params![funding_id, aid, NOTE_VALUE, addr_id],
+        ).unwrap();
+        let out_id = conn.last_insert_rowid();
+        let spend_id: i64 = conn
+            .query_row(
+                "SELECT id_tx FROM transactions WHERE txid = ?1",
+                [spending_txid.as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO transparent_received_output_spends (transparent_received_output_id, transaction_id) VALUES (?1, ?2)",
+            params![out_id, spend_id],
+        ).unwrap();
+    }
+
+    fn assert_confirmation_walk(
+        st: &mut SqliteTestState,
+        pool: ShieldedPool,
+        txid: TxId,
+        h_shield: BlockHeight,
+        expected_input_h: Option<BlockHeight>,
+        spendable_tip: BlockHeight,
+    ) {
+        let account = st.test_account().unwrap().id();
+        let pol = policy();
+        let mut tip = h_shield;
+        while tip <= spendable_tip {
+            let target = TargetHeight::from(tip + 1);
+            let spendable = tip >= spendable_tip;
+
+            let note = st
+                .wallet()
+                .get_spendable_note(&txid, pool, 0, target, LockFilter::Unfiltered)
+                .unwrap()
+                .unwrap();
+            assert_eq!(note.max_shielding_input_height(), expected_input_h);
+
+            let summary = st.wallet().get_wallet_summary(pol).unwrap().unwrap();
+            let b = &summary.account_balances()[&account];
+            let pb = match pool {
+                ShieldedPool::Sapling => b.sapling_balance(),
+                #[cfg(feature = "orchard")]
+                ShieldedPool::Ironwood => b.ironwood_balance(),
+                _ => unreachable!(),
+            };
+            let pending = u64::from(pb.change_pending_confirmation())
+                + u64::from(pb.value_pending_spendability());
+            assert_eq!(
+                u64::from(pb.spendable_value()),
+                if spendable { NOTE_VALUE } else { 0 },
+                "tip {tip}"
+            );
+            assert_eq!(pending, if spendable { 0 } else { NOTE_VALUE }, "tip {tip}");
+
+            for tv in [
+                TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
+                TargetValue::AtLeast(Zatoshis::const_from_u64(NOTE_VALUE / 2)),
+            ] {
+                let sel = st
+                    .wallet()
+                    .select_spendable_notes(
+                        account,
+                        tv,
+                        &[pool],
+                        target,
+                        pol,
+                        &[],
+                        LockFilter::Unfiltered,
+                    )
+                    .unwrap();
+                let count = match pool {
+                    ShieldedPool::Sapling => sel.sapling().len(),
+                    #[cfg(feature = "orchard")]
+                    ShieldedPool::Ironwood => sel.ironwood().len(),
+                    _ => unreachable!(),
+                };
+                assert_eq!(count, usize::from(spendable), "{tv:?} at tip {tip}");
+            }
+
+            let outputs = st.wallet().get_received_outputs(txid, target, pol).unwrap();
+            let expected_rem = expected_input_h
+                .map_or(u32::from(h_shield) + TRUSTED, |h| u32::from(h) + UNTRUSTED)
+                .saturating_sub(u32::from(target));
+            assert_eq!(
+                outputs[0].confirmations_until_spendable(),
+                expected_rem,
+                "tip {tip}"
+            );
+
+            if tip < spendable_tip {
+                let (next_h, _) = st.generate_empty_block();
+                st.scan_cached_blocks(next_h, 1);
+            }
+            tip = tip + 1;
+        }
+    }
+
+    #[test]
+    fn pq_shielding_queries_use_spender_index() {
+        let (st, ..) = wallet_with_note(ShieldedPool::Sapling, AddressType::Internal, false);
+        let cols = super::shielding_input_height_and_trust_sql("tt", "accounts.id", "t");
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT rn.id, {cols}
+             FROM sapling_received_notes rn
+             INNER JOIN accounts ON accounts.id = rn.account_id
+             INNER JOIN transactions t ON t.id_tx = rn.transaction_id
+             LEFT OUTER JOIN transparent_received_output_spends ros ON ros.transaction_id = t.id_tx
+             LEFT OUTER JOIN transparent_received_outputs tro ON tro.id = ros.transparent_received_output_id AND tro.account_id = accounts.id
+             LEFT OUTER JOIN transactions tt ON tt.id_tx = tro.transaction_id
+             GROUP BY rn.id"
+        );
+        let plan: String = st
+            .wallet()
+            .conn()
+            .prepare(&sql)
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("idx_pq_transparent_receipts_spender"),
+            "{plan}"
+        );
+        assert!(
+            !plan.contains("idx_pq_transparent_receipts_account_key"),
+            "{plan}"
+        );
+    }
+
+    #[test]
+    fn pq_shielding_input_inherits_untrusted_confirmations() {
+        let pools = [
+            ShieldedPool::Sapling,
+            #[cfg(feature = "orchard")]
+            ShieldedPool::Ironwood,
+        ];
+        for pool in pools {
+            let (mut st, acct, _, txid, h_shield) =
+                wallet_with_note(pool, AddressType::Internal, false);
+            let h_pq = h_shield - 1;
+            record_pq_input(st.wallet().conn(), acct, [0x11; 32], h_pq, txid, 0);
+            assert_confirmation_walk(
+                &mut st,
+                pool,
+                txid,
+                h_shield,
+                Some(h_pq),
+                h_pq + UNTRUSTED - 1,
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_pq_and_mixed_legacy_inputs_use_max_height_and_untrusted() {
+        // Two PQ inputs -> newer height wins.
+        let (mut st, acct, _, txid, h_shield) =
+            wallet_with_note(ShieldedPool::Sapling, AddressType::Internal, false);
+        record_pq_input(st.wallet().conn(), acct, [0x51; 32], h_shield - 3, txid, 0);
+        record_pq_input(st.wallet().conn(), acct, [0x52; 32], h_shield - 1, txid, 1);
+        assert_confirmation_walk(
+            &mut st,
+            ShieldedPool::Sapling,
+            txid,
+            h_shield,
+            Some(h_shield - 1),
+            h_shield - 1 + UNTRUSTED - 1,
+        );
+
+        // Trusted legacy + PQ input in both height orderings -> max height, untrusted depth.
+        for (leg_off, pq_off) in [(1u32, 3u32), (3u32, 1u32)] {
+            let (mut st, acct, _, txid, h_shield) =
+                wallet_with_note(ShieldedPool::Sapling, AddressType::Internal, false);
+            let (h_leg, h_pq) = (h_shield - leg_off, h_shield - pq_off);
+            record_legacy_input(st.wallet().conn(), acct, [0x33; 32], h_leg, true, txid);
+            record_pq_input(st.wallet().conn(), acct, [0x44; 32], h_pq, txid, 0);
+            let max_h = h_leg.max(h_pq);
+            assert_confirmation_walk(
+                &mut st,
+                ShieldedPool::Sapling,
+                txid,
+                h_shield,
+                Some(max_h),
+                max_h + UNTRUSTED - 1,
+            );
+        }
+    }
+
+    #[test]
+    fn non_shielding_other_account_and_external_scope_cases_stay_isolated() {
+        // Ordinary internal note with no shielding inputs stays trusted (held 1 extra block by anchor).
+        let (mut st, _, _, txid, h_shield) =
+            wallet_with_note(ShieldedPool::Sapling, AddressType::Internal, false);
+        assert_confirmation_walk(
+            &mut st,
+            ShieldedPool::Sapling,
+            txid,
+            h_shield,
+            None,
+            h_shield + TRUSTED,
+        );
+
+        // PQ spend owned by a different account does not affect the primary account's note.
+        let (mut st, _, other, txid, h_shield) =
+            wallet_with_note(ShieldedPool::Sapling, AddressType::Internal, true);
+        record_pq_input(
+            st.wallet().conn(),
+            other.unwrap(),
+            [0x77; 32],
+            h_shield - 1,
+            txid,
+            0,
+        );
+        assert_confirmation_walk(
+            &mut st,
+            ShieldedPool::Sapling,
+            txid,
+            h_shield,
+            None,
+            h_shield + TRUSTED,
+        );
+
+        // External-scope note keeps untrusted depth from its own mined height, not an older PQ input.
+        let (st, acct, _, txid, h_shield) =
+            wallet_with_note(ShieldedPool::Sapling, AddressType::DefaultExternal, false);
+        record_pq_input(st.wallet().conn(), acct, [0x88; 32], h_shield - 3, txid, 0);
+        let outputs = st
+            .wallet()
+            .get_received_outputs(txid, TargetHeight::from(h_shield + 1), policy())
+            .unwrap();
+        assert_eq!(outputs[0].confirmations_until_spendable(), UNTRUSTED - 1);
     }
 }
