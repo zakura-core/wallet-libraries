@@ -51,6 +51,14 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
             let id = wallet::get_account_ref(conn, account)?.0;
+            let min_confs = coins::min_confirmations_for_account(
+                conn,
+                db.params,
+                id,
+                target,
+                confirmations,
+                false,
+            )?;
             select_and_reserve(
                 conn,
                 db.params,
@@ -60,7 +68,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 &mut legacy_inputs,
                 recipient,
                 amount,
-                coins::min_confirmations(confirmations, false),
+                min_confs,
                 rule,
             )
         })
@@ -93,16 +101,18 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 user_address: None,
             };
             checked_discovery(conn, id, db.params, target, indexed_tip)?;
-            let mut coins: Vec<_> = spendable_coins(
+            let min_confs = coins::min_confirmations_for_account(
                 conn,
                 db.params,
                 id,
                 target,
-                coins::min_confirmations(confirmations, true),
-            )?
-            .into_iter()
-            .map(|candidate| candidate.coin)
-            .collect();
+                confirmations,
+                true,
+            )?;
+            let mut coins: Vec<_> = spendable_coins(conn, db.params, id, target, min_confs)?
+                .into_iter()
+                .map(|candidate| candidate.coin)
+                .collect();
             if coins.is_empty() {
                 return Err(PqTransparentWalletError::NothingToShield.into());
             }

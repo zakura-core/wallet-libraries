@@ -172,7 +172,7 @@ fn invalid(message: impl ToString) -> SqliteClientError {
     SqliteClientError::CorruptedData(message.to_string())
 }
 
-fn network_id(network: NetworkType) -> u8 {
+pub(crate) fn network_id(network: NetworkType) -> u8 {
     match network {
         NetworkType::Main => 0,
         NetworkType::Test => 1,
@@ -351,12 +351,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         self.transactionally(|db| {
             let conn = db.conn.0;
             let id = wallet::get_account_ref(conn, account)?.0;
-            discovery::balance(
-                conn,
-                db.params,
-                id,
-                coins::min_confirmations(confirmations, false),
-            )
+            discovery::balance(conn, db.params, id, confirmations)
         })
     }
 
@@ -1412,7 +1407,15 @@ mod tests {
         coverage::Scan::begin(&db.conn, &network, id, &tip).unwrap();
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
             WHERE account_id=?2 AND key_index<9", params![tip.hash, id]).unwrap();
-        assert!(discovery::finish_discovery(&db.conn, &network, id, 1).is_err());
+        assert!(
+            discovery::finish_discovery(
+                &db.conn,
+                &network,
+                id,
+                zcash_client_backend::data_api::wallet::ConfirmationsPolicy::MIN
+            )
+            .is_err()
+        );
         drop(db);
         let mut db = open();
         assert_eq!(
@@ -1422,10 +1425,15 @@ mod tests {
         index_payment(&db.conn, id, 0, 75, 12.into(), false);
         db.conn.execute("UPDATE pq_transparent_keys SET scanned_start=12, scanned_height=12, scanned_hash=?1
             WHERE account_id=?2 AND key_index=9", params![tip.hash, id]).unwrap();
-        assert!(
-            matches!(discovery::finish_discovery(&db.conn, &network, id, 1).unwrap(),
-            PqTransparentSync::Complete(balance) if balance.total().into_u64() == 75)
-        );
+        assert!(matches!(
+                discovery::finish_discovery(
+                    &db.conn,
+                    &network,
+                    id,
+                    zcash_client_backend::data_api::wallet::ConfirmationsPolicy::MIN
+                )
+                .unwrap(),
+            PqTransparentSync::Complete(balance) if balance.total().into_u64() == 75));
         drop(db);
 
         // The saved recovery result permits showing the account's receiver again offline.

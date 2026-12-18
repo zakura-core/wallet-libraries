@@ -27,20 +27,29 @@ use {
 /// `ledger_only`. Without transparent support this build cannot read transparent state that
 /// another build may have written, so it reports none rather than a zero balance.
 #[cfg(feature = "transparent-inputs")]
-fn transparent_balance(
-    nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,
+fn transparent_balance<P: consensus::Parameters>(
+    params: &P,
     conn: &rusqlite::Connection,
     account: AccountUuid,
     target_height: TargetHeight,
     confirmations_policy: ConfirmationsPolicy,
     ledger_only: bool,
 ) -> Result<Option<TransparentLedgerBalance>, SqliteClientError> {
+    let pending_exposures =
+        crate::wallet::confirmations::AccountPendingUntrustedExposures::load_optional_account(
+            conn,
+            params,
+            Some(account),
+            target_height,
+            confirmations_policy,
+        )?;
     let mut balances = std::collections::HashMap::<AccountUuid, AccountBalance>::new();
     crate::wallet::transparent::add_transparent_account_balances(
-        nu7_activation_height,
+        params,
         conn,
         target_height,
         confirmations_policy,
+        &pending_exposures,
         ledger_only,
         Some(account),
         &mut balances,
@@ -53,8 +62,8 @@ fn transparent_balance(
 }
 
 #[cfg(not(feature = "transparent-inputs"))]
-fn transparent_balance(
-    _nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,
+fn transparent_balance<P: consensus::Parameters>(
+    _params: &P,
     _: &rusqlite::Connection,
     _: AccountUuid,
     _: TargetHeight,
@@ -77,7 +86,6 @@ struct PrivateLedgerView {
 /// `tip`.
 #[cfg(feature = "transparent-inputs")]
 fn private_ledger_view<P: consensus::Parameters>(
-    _nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,
     conn: &rusqlite::Connection,
     params: &P,
     gap_limits: &GapLimits,
@@ -95,17 +103,7 @@ fn private_ledger_view<P: consensus::Parameters>(
     };
     let (authority, last_known, blockers) = if ledger.authorizes_after(tip) {
         (
-            transparent_balance(
-                zcash_protocol::consensus::Parameters::activation_height(
-                    params,
-                    zcash_protocol::consensus::NetworkUpgrade::Nu7,
-                ),
-                conn,
-                account,
-                target,
-                confirmations_policy,
-                true,
-            )?,
+            transparent_balance(params, conn, account, target, confirmations_policy, true)?,
             None,
             vec![],
         )
@@ -116,33 +114,17 @@ fn private_ledger_view<P: consensus::Parameters>(
             // tip; while coverage lags, placed events above it may already count.
             AccountLifecycle::Active => {
                 let at = covered_through.filter(|point| point.height == tip);
-                transparent_balance(
-                    zcash_protocol::consensus::Parameters::activation_height(
-                        params,
-                        zcash_protocol::consensus::NetworkUpgrade::Nu7,
-                    ),
-                    conn,
-                    account,
-                    target,
-                    confirmations_policy,
-                    true,
-                )?
-                .map(|balance| LastKnownBalance {
-                    balance,
-                    source: LastKnownSource::PrivateLedger,
-                    at,
-                })
+                transparent_balance(params, conn, account, target, confirmations_policy, true)?.map(
+                    |balance| LastKnownBalance {
+                        balance,
+                        source: LastKnownSource::PrivateLedger,
+                        at,
+                    },
+                )
             }
-            AccountLifecycle::Candidate => legacy_last_known(
-                zcash_protocol::consensus::Parameters::activation_height(
-                    params,
-                    zcash_protocol::consensus::NetworkUpgrade::Nu7,
-                ),
-                conn,
-                account,
-                target,
-                confirmations_policy,
-            )?,
+            AccountLifecycle::Candidate => {
+                legacy_last_known(params, conn, account, target, confirmations_policy)?
+            }
         };
         (
             None,
@@ -161,8 +143,8 @@ fn private_ledger_view<P: consensus::Parameters>(
 
 /// Without transparent support there is no private ledger to read.
 #[cfg(not(feature = "transparent-inputs"))]
-fn private_ledger_view(
-    nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,
+fn private_ledger_view<P: consensus::Parameters>(
+    params: &P,
     conn: &rusqlite::Connection,
     account: AccountUuid,
     tip: BlockHeight,
@@ -171,7 +153,7 @@ fn private_ledger_view(
     Ok(PrivateLedgerView {
         authority: None,
         last_known: legacy_last_known(
-            nu7_activation_height,
+            params,
             conn,
             account,
             TargetHeight::from(tip + 1),
@@ -187,35 +169,22 @@ fn private_ledger_view(
 }
 
 /// The account's whole transparent balance as last-known evidence, classified by provenance.
-fn legacy_last_known(
-    nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,
+fn legacy_last_known<P: consensus::Parameters>(
+    params: &P,
     conn: &rusqlite::Connection,
     account: AccountUuid,
     target: TargetHeight,
     confirmations_policy: ConfirmationsPolicy,
 ) -> Result<Option<LastKnownBalance>, SqliteClientError> {
-    transparent_balance(
-        nu7_activation_height,
-        conn,
-        account,
-        target,
-        confirmations_policy,
-        false,
-    )?
-    .map(|balance| {
-        Ok(LastKnownBalance {
-            balance,
-            source: last_known_source(
-                nu7_activation_height,
-                conn,
-                account,
-                target,
-                confirmations_policy,
-            )?,
-            at: None,
+    transparent_balance(params, conn, account, target, confirmations_policy, false)?
+        .map(|balance| {
+            Ok(LastKnownBalance {
+                balance,
+                source: last_known_source(params, conn, account, target, confirmations_policy)?,
+                at: None,
+            })
         })
-    })
-    .transpose()
+        .transpose()
 }
 
 /// Builds the snapshot for `account` from the connection's current state. The caller provides
@@ -256,17 +225,8 @@ pub(crate) fn ledger_snapshot<P: consensus::Parameters>(
 
     if mode.retains_public_authority() {
         // A build that cannot read transparent state never reports public authority.
-        let Some(balance) = transparent_balance(
-            zcash_protocol::consensus::Parameters::activation_height(
-                params,
-                zcash_protocol::consensus::NetworkUpgrade::Nu7,
-            ),
-            conn,
-            account,
-            target,
-            confirmations_policy,
-            false,
-        )?
+        let Some(balance) =
+            transparent_balance(params, conn, account, target, confirmations_policy, false)?
         else {
             return Ok(blocked_snapshot(vec![
                 RecoveryBlocker::TransparentSupportUnavailable,
@@ -286,29 +246,10 @@ pub(crate) fn ledger_snapshot<P: consensus::Parameters>(
     }
 
     #[cfg(feature = "transparent-inputs")]
-    let private_ledger = private_ledger_view(
-        zcash_protocol::consensus::Parameters::activation_height(
-            params,
-            zcash_protocol::consensus::NetworkUpgrade::Nu7,
-        ),
-        conn,
-        params,
-        gap_limits,
-        account,
-        tip,
-        confirmations_policy,
-    )?;
+    let private_ledger =
+        private_ledger_view(conn, params, gap_limits, account, tip, confirmations_policy)?;
     #[cfg(not(feature = "transparent-inputs"))]
-    let private_ledger = private_ledger_view(
-        zcash_protocol::consensus::Parameters::activation_height(
-            params,
-            zcash_protocol::consensus::NetworkUpgrade::Nu7,
-        ),
-        conn,
-        account,
-        tip,
-        confirmations_policy,
-    )?;
+    let private_ledger = private_ledger_view(params, conn, account, tip, confirmations_policy)?;
     let (covered_through, recovered_unverified) = (
         private_ledger.covered_through,
         private_ledger.recovered_unverified,
@@ -341,8 +282,8 @@ pub(crate) fn ledger_snapshot<P: consensus::Parameters>(
 
 /// Classifies the provenance of the outputs counted in the account's transparent balance.
 #[cfg(feature = "transparent-inputs")]
-fn last_known_source(
-    nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,
+fn last_known_source<P: consensus::Parameters>(
+    params: &P,
     conn: &rusqlite::Connection,
     account: AccountUuid,
     target_height: TargetHeight,
@@ -351,7 +292,7 @@ fn last_known_source(
     use crate::wallet::transparent::{BalanceProvenance, transparent_balance_provenance};
     Ok(
         match transparent_balance_provenance(
-            nu7_activation_height,
+            params,
             conn,
             account,
             target_height,
@@ -365,8 +306,8 @@ fn last_known_source(
 
 /// Without transparent support no balance is read, so no last-known amount is classified.
 #[cfg(not(feature = "transparent-inputs"))]
-fn last_known_source(
-    _nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,
+fn last_known_source<P: consensus::Parameters>(
+    _params: &P,
     _: &rusqlite::Connection,
     _: AccountUuid,
     _: TargetHeight,
