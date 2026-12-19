@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.12] - 2026-12-19
+
 ### Added
 
 - `proposal::TxLimits` (`desktop()`, `mobile()`, `new()`, `try_new()`) and paired

@@ -17,6 +17,17 @@ and this library adheres to Rust's notion of
 - A transparent output stored as known unspent is recorded as observed through its observation height, not through a later chain tip.
 - A rewind that un-mines the spend of a wallet transparent output queues the search for that output's spend again.
 
+## [0.2.0-rc.12] - 2026-12-19
+
+### Added
+
+- Use `WalletDb::reserve_legacy_change_for_review` to hold change while reviewing a legacy transparent payment to a PQ transparent recipient. Cancelling or letting a local draft expire frees the address. Call `WalletDb::expose_pq_transparent_change` before exporting a signing request. For local signing, saving the signed payment marks the address exposed.
+- A new table stores change holds across restarts. Previously exposed addresses stay unavailable.
+
+### Fixed
+
+- Shielded notes funded by PQ transparent inputs now inherit their confirmation requirements.
+
 ## [0.2.0-rc.11] - 2026-12-19
 
 ### Added

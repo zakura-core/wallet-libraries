@@ -517,6 +517,121 @@ mod tests {
     }
 
     #[cfg(feature = "transparent-inputs")]
+    fn review_legacy(
+        wallet: &mut Wallet,
+        coin_index: u32,
+    ) -> Result<(Uuid, u32), SqliteClientError> {
+        use zcash_client_backend::pq_transparent::payment::{self, Change};
+        let (coin, recipient) = Wallet::legacy_transfer(coin_index, 1_000_000);
+        let height = wallet.tip().height + 1;
+        let (id, _, index) =
+            wallet
+                .db
+                .reserve_legacy_change_for_review(wallet.account, |address| {
+                    Ok(payment::propose(
+                        &network(),
+                        (height as u32).into(),
+                        &[coin],
+                        &recipient,
+                        PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
+                        Some(&Change::Legacy {
+                            network: network().network_type(),
+                            address,
+                        }),
+                        &FeeRule::standard(),
+                    )
+                    .unwrap())
+                })?;
+        Ok((id, index.index()))
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    #[test]
+    fn cancelled_legacy_reviews_return_only_unexported_change() {
+        let mut wallet = Wallet::with_coins(&[]);
+        for _ in 0..25 {
+            let (id, index) = review_legacy(&mut wallet, 0).unwrap();
+            assert_eq!(index, 0);
+            assert!(wallet.db.cancel_pq_transparent_payment(id).unwrap());
+        }
+        let (first, index) = review_legacy(&mut wallet, 0).unwrap();
+        assert_eq!(index, 0);
+        assert!(review_legacy(&mut wallet, 0).is_err());
+        let (second, other) = review_legacy(&mut wallet, 1).unwrap();
+        assert_eq!(other, 1);
+        assert!(wallet.db.cancel_pq_transparent_payment(first).unwrap());
+        let (replacement, reused) = review_legacy(&mut wallet, 0).unwrap();
+        assert_eq!(reused, index);
+        assert!(wallet.db.expose_pq_transparent_change(first).is_err());
+        wallet.db.expose_pq_transparent_change(second).unwrap();
+        wallet.db.expose_pq_transparent_change(second).unwrap();
+        assert!(wallet.db.cancel_pq_transparent_payment(second).unwrap());
+        let (_, metadata) = wallet
+            .db
+            .reserve_next_n_internal_addresses(wallet.account, 1)
+            .unwrap()
+            .remove(0);
+        assert_eq!(metadata.address_index().unwrap().index(), 2);
+        assert!(
+            wallet
+                .db
+                .cancel_pq_transparent_payment(replacement)
+                .unwrap()
+        );
+        assert_eq!(review_legacy(&mut wallet, 0).unwrap().1, 0);
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    #[test]
+    fn legacy_review_holds_survive_reopen_and_expire_without_recycling_exported_change() {
+        let mut wallet = Wallet::with_coins(&[]);
+        let (exported, _) = review_legacy(&mut wallet, 0).unwrap();
+        wallet.db.expose_pq_transparent_change(exported).unwrap();
+        let (abandoned, _) = review_legacy(&mut wallet, 1).unwrap();
+        wallet.db =
+            WalletDb::for_path(wallet._file.path(), network(), test_clock(), test_rng()).unwrap();
+        assert_eq!(review_legacy(&mut wallet, 2).unwrap().1, 2);
+        assert!(wallet.db.cancel_pq_transparent_payment(abandoned).unwrap());
+        assert!(wallet.db.cancel_pq_transparent_payment(exported).unwrap());
+        for (coin, index) in [(1, 1), (3, 3), (4, 4)] {
+            assert_eq!(review_legacy(&mut wallet, coin).unwrap().1, index);
+        }
+        assert!(matches!(
+            review_legacy(&mut wallet, 5),
+            Err(SqliteClientError::ReachedGapLimit(_, 5))
+        ));
+        wallet.db.update_chain_tip(1000.into()).unwrap();
+        wallet.discovered_at(1000);
+        assert_eq!(review_legacy(&mut wallet, 1).unwrap().1, 1);
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    #[test]
+    fn ordinary_change_reclaims_expired_reviews_without_reusing_exported_addresses() {
+        let mut wallet = Wallet::with_coins(&[]);
+        let (exported, _) = review_legacy(&mut wallet, 0).unwrap();
+        wallet.db.expose_pq_transparent_change(exported).unwrap();
+        for coin in 1..5 {
+            review_legacy(&mut wallet, coin).unwrap();
+        }
+        assert!(matches!(
+            wallet
+                .db
+                .reserve_next_n_internal_addresses(wallet.account, 1),
+            Err(SqliteClientError::ReachedGapLimit(_, 5))
+        ));
+
+        // The next send may use ordinary change before another PQ payment is proposed.
+        wallet.db.update_chain_tip(1000.into()).unwrap();
+        let (_, metadata) = wallet
+            .db
+            .reserve_next_n_internal_addresses(wallet.account, 1)
+            .unwrap()
+            .remove(0);
+        assert_eq!(metadata.address_index().unwrap().index(), 1);
+    }
+
+    #[cfg(feature = "transparent-inputs")]
     #[test]
     fn legacy_change_and_payment_reservations_commit_and_roll_back_together() {
         use zcash_client_backend::pq_transparent::payment::{self, Change};

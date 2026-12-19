@@ -653,6 +653,9 @@ pub(crate) fn select_addrs_to_reserve<P: consensus::Parameters>(
          AND transparent_child_index >= :gap_start
          AND transparent_child_index < :gap_end
          AND exposed_at_height IS NULL
+         AND NOT EXISTS (
+             SELECT 1 FROM pq_transparent_change_holds h WHERE h.address_id = addresses.id
+         )
          ORDER BY transparent_child_index
          LIMIT :n",
     )?;
@@ -729,6 +732,13 @@ pub(crate) fn reserve_next_n_addresses<P: consensus::Parameters>(
         return Ok(vec![]);
     }
 
+    let current_chain_tip = chain_tip_height(conn)?.ok_or(SqliteClientError::ChainHeightUnknown)?;
+    if key_scope == TransparentKeyScope::INTERNAL {
+        // An ordinary send may be the first payment after a PQ review expires.
+        let target = u32::from(current_chain_tip).saturating_add(1);
+        super::transparent_reservations::release_expired(conn, target.into())?;
+    }
+
     let (gap_start, addresses_to_reserve) =
         select_addrs_to_reserve(conn, params, account_id, key_scope, gap_limit, n)?;
 
@@ -740,8 +750,6 @@ pub(crate) fn reserve_next_n_addresses<P: consensus::Parameters>(
             gap_end,
         ));
     }
-
-    let current_chain_tip = chain_tip_height(conn)?.ok_or(SqliteClientError::ChainHeightUnknown)?;
 
     let reserve_id_values: Vec<Value> = addresses_to_reserve
         .iter()
