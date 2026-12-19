@@ -7,6 +7,20 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- `proposal::TxLimits` (`desktop()`, `mobile()`, `new()`, `try_new()`) and paired
+  pre-proving / pre-storage resource enforcement (`Proposal::with_tx_limits`,
+  `Proposal::validate_tx_limits`, `Step::total_shielded_actions`,
+  `Step::estimate_tx_size_bytes_upper_bound`, `SpendPolicy::with_tx_limits`,
+  `propose_send_max_transfer_with_limits`, `propose_shielding_with_limits`, and
+  `validate_extracted_transaction_limits`).
+
+### Fixed
+
+- Explicit `TxVersion::V5` proposals reject Ironwood inputs and outputs before
+  locking wallet inputs.
+
 ## [0.2.0-rc.9] - 2026-12-17
 
 ### Added

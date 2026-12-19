@@ -56,7 +56,9 @@ use crate::{
     fees::{
         ChangeStrategy, DustOutputPolicy, StandardFeeRule, standard::SingleOutputChangeStrategy,
     },
-    proposal::{Proposal, ProposalError, Step, StepOutputIndex, validate_payment_recipient},
+    proposal::{
+        Proposal, ProposalError, Step, StepOutputIndex, TxLimits, validate_payment_recipient,
+    },
     wallet::{Note, OvkPolicy, Recipient},
 };
 use sapling::{
@@ -126,6 +128,8 @@ mod acceptance;
 #[cfg(feature = "pczt")]
 pub use acceptance::validate_pczt_for_target;
 pub use acceptance::validate_transaction_for_target;
+mod tx_limits;
+pub use tx_limits::validate_extracted_transaction_limits;
 pub mod input_selection;
 use input_selection::{
     GreedyInputSelector, GreedyInputSelectorError, InputSelector, InputSelectorError,
@@ -718,6 +722,10 @@ impl ConfirmationsPolicy {
 /// proposal may select and spend the same inputs. Choose the window conservatively with respect
 /// to the worst-case time between proposal creation and transaction storage.
 ///
+/// If `spend_policy.tx_limits()` is `Some(limits)`, the limits are attached to the returned
+/// [`Proposal`] and validated via [`Proposal::validate_for_proposed_target`] before any inputs
+/// are locked, returning [`ProposalError::TxLimitExceeded`] if any step exceeds those bounds.
+///
 /// [`LockOwner`]: crate::wallet::LockOwner
 /// [`OutputLockStore::lock_outputs`]: crate::data_api::OutputLockStore::lock_outputs
 /// [`WalletWrite::store_transactions_to_be_sent`]: crate::data_api::WalletWrite::store_transactions_to_be_sent
@@ -757,7 +765,7 @@ where
     let (target_height, anchor_height) =
         maybe_intial_heights.ok_or_else(|| InputSelectorError::SyncRequired)?;
 
-    let proposal = input_selector.propose_transaction(
+    let mut proposal = input_selector.propose_transaction(
         params,
         wallet_db,
         target_height,
@@ -769,15 +777,22 @@ where
         spend_policy,
         proposed_version,
     )?;
+    // Record the requested version on the proposal before validation and input locking so
+    // version/pool compatibility is enforced before any inputs are locked; when `None`, building
+    // falls back to the version implied by the target height.
+    proposal = proposal.with_proposed_version(proposed_version);
+    // Re-attach configured `TxLimits` unconditionally so custom `InputSelector` implementations
+    // cannot bypass `spend_policy.tx_limits()` enforcement before inputs are locked.
+    if let Some(limits) = spend_policy.tx_limits() {
+        proposal = proposal.with_tx_limits(Some(limits));
+    }
     proposal.validate_for_proposed_target(params)?;
     if let Some(request) = lock_inputs {
         let lock_expiry_height = target_height + request.for_blocks();
         lock_proposal_inputs(wallet_db, &proposal, request.owner(), lock_expiry_height)?;
     }
 
-    // Record the requested version on the proposal so that it is carried through to transaction
-    // building; when `None`, building falls back to the version implied by the target height.
-    Ok(proposal.with_proposed_version(proposed_version))
+    Ok(proposal)
 }
 
 /// Rejects a saved proposal whose transactions would already be expired at
@@ -1035,6 +1050,50 @@ where
     ParamsT: consensus::Parameters + Clone,
     FeeRuleT: FeeRule + Clone,
 {
+    propose_send_max_transfer_with_limits(
+        wallet_db,
+        params,
+        spend_from_account,
+        spend_pools,
+        fee_rule,
+        recipient,
+        memo,
+        mode,
+        confirmations_policy,
+        locked_input_policy,
+        lock_inputs,
+        None,
+    )
+}
+
+/// Like [`propose_send_max_transfer`], additionally enforcing optional [`TxLimits`] on the
+/// resulting proposal before locking inputs and carrying those limits onto the returned
+/// [`Proposal`] for pre-proving and pre-commit verification.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
+pub fn propose_send_max_transfer_with_limits<DbT, ParamsT, FeeRuleT, CommitmentTreeErrT>(
+    wallet_db: &mut DbT,
+    params: &ParamsT,
+    spend_from_account: <DbT as InputSource>::AccountId,
+    spend_pools: &[ShieldedPool],
+    fee_rule: &FeeRuleT,
+    recipient: ZcashAddress,
+    memo: Option<MemoBytes>,
+    mode: MaxSpendMode,
+    confirmations_policy: ConfirmationsPolicy,
+    locked_input_policy: &input_selection::LockedInputPolicy,
+    lock_inputs: Option<LockRequest>,
+    tx_limits: Option<TxLimits>,
+) -> Result<
+    Proposal<FeeRuleT, <DbT as InputSource>::NoteRef>,
+    ProposeSendMaxErrT<DbT, CommitmentTreeErrT, FeeRuleT>,
+>
+where
+    DbT: WalletWrite + InputSource<Error = <DbT as WalletRead>::Error>,
+    <DbT as InputSource>::NoteRef: Copy + Eq + Ord,
+    ParamsT: consensus::Parameters + Clone,
+    FeeRuleT: FeeRule + Clone,
+{
     let (target_height, anchor_height) = wallet_db
         .get_target_and_anchor_heights(confirmations_policy.trusted())
         .map_err(|e| Error::from(InputSelectorError::DataSource(e)))?
@@ -1057,6 +1116,7 @@ where
         recipient,
         memo,
         locked_input_policy,
+        tx_limits,
     )?;
 
     proposal.validate_for_proposed_target(params)?;
@@ -1102,12 +1162,55 @@ where
     InputsT: ShieldingSelector<InputSource = DbT>,
     ChangeT: ChangeStrategy<MetaSource = DbT>,
 {
+    propose_shielding_with_limits(
+        wallet_db,
+        params,
+        input_selector,
+        change_strategy,
+        shielding_threshold,
+        from_addrs,
+        to_account,
+        confirmations_policy,
+        output_filter,
+        lock_inputs,
+        None,
+    )
+}
+
+/// Like [`propose_shielding`], additionally enforcing optional [`TxLimits`] on the resulting
+/// proposal before locking inputs and carrying those limits onto the returned [`Proposal`] for
+/// pre-proving and pre-commit verification.
+#[cfg(feature = "transparent-inputs")]
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
+pub fn propose_shielding_with_limits<DbT, ParamsT, InputsT, ChangeT, CommitmentTreeErrT>(
+    wallet_db: &mut DbT,
+    params: &ParamsT,
+    input_selector: &InputsT,
+    change_strategy: &ChangeT,
+    shielding_threshold: Zatoshis,
+    from_addrs: &[TransparentAddress],
+    to_account: <DbT as InputSource>::AccountId,
+    confirmations_policy: ConfirmationsPolicy,
+    output_filter: CoinbaseFilter,
+    lock_inputs: Option<LockRequest>,
+    tx_limits: Option<TxLimits>,
+) -> Result<
+    Proposal<ChangeT::FeeRule, Infallible>,
+    ProposeShieldingErrT<DbT, CommitmentTreeErrT, InputsT, ChangeT>,
+>
+where
+    ParamsT: consensus::Parameters,
+    DbT: WalletWrite + InputSource<Error = <DbT as WalletRead>::Error>,
+    InputsT: ShieldingSelector<InputSource = DbT>,
+    ChangeT: ChangeStrategy<MetaSource = DbT>,
+{
     let (target_height, anchor_height) = wallet_db
         .get_target_and_anchor_heights(confirmations_policy.trusted)
         .map_err(|e| Error::from(InputSelectorError::DataSource(e)))?
         .ok_or_else(|| Error::from(InputSelectorError::SyncRequired))?;
 
-    let proposal = input_selector
+    let mut proposal = input_selector
         .propose_shielding(
             params,
             wallet_db,
@@ -1121,6 +1224,9 @@ where
             output_filter,
         )
         .map_err(Error::from)?;
+    if let Some(limits) = tx_limits {
+        proposal = proposal.with_tx_limits(Some(limits));
+    }
 
     proposal.validate_for_proposed_target(params)?;
     if let Some(request) = lock_inputs {
@@ -1454,6 +1560,15 @@ where
 
     // TODO: This should be provided by a `Clock`
     let created = time::OffsetDateTime::now_utc();
+
+    // Paired pre-commit check: validate every built transaction's actual shielded action counts
+    // and exact serialized byte length against configured `TxLimits` BEFORE persisting anything
+    // to the wallet database.
+    if let Some(limits) = proposal.tx_limits() {
+        for (_, step_result) in step_results.iter() {
+            validate_extracted_transaction_limits(step_result.build_result.transaction(), &limits)?;
+        }
+    }
 
     // Store the transactions only after creating all of them. This avoids undesired
     // retransmissions in case a transaction is stored and the creation of a subsequent
@@ -2956,7 +3071,12 @@ where
         .map_err(Error::DataSource)?
         .ok_or(Error::ScanRequired)?
         + 1;
-    proposal.validate_for_current_target(params, current_target)?;
+    proposal.validate_for_current_target_with_orchard_padding(
+        params,
+        current_target,
+        #[cfg(feature = "orchard")]
+        orchard_pool_padding,
+    )?;
     check_proposal_expiry(params, proposal, expiry_height, current_target)?;
     let proposed_version = proposal.proposed_version();
 
@@ -3605,7 +3725,13 @@ where
         .map_err(Error::DataSource)?
         .ok_or(Error::ScanRequired)?;
     let pczt = acceptance::accept_pczt_on_branch(params, tip, info, pczt)?;
-    finalize_and_store_outgoing_pczt(wallet_db, pczt, sapling_vk, orchard_vk)
+    finalize_and_store_outgoing_pczt(
+        wallet_db,
+        pczt,
+        sapling_vk,
+        #[cfg(feature = "orchard")]
+        orchard_vk,
+    )
 }
 
 /// Finalizes, extracts and stores a PCZT already accepted for sending; see
