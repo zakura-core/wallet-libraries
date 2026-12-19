@@ -15,7 +15,7 @@ const BATCH_HEX: &str = concat!(
 );
 const POLICY_HEX: &str = concat!(
     "5a34385001000000",
-    "0100010102",
+    "010001010002",
     "01",
     "0707070707070707070707070707070707070707070707070707070707070707",
     "3005010399910800000100",
@@ -48,7 +48,7 @@ fn testnet_examples() {
     assert_eq!(batch.encode(), raw);
 
     let raw = bytes(POLICY_HEX);
-    assert_eq!(raw.len(), 223);
+    assert_eq!(raw.len(), 224);
     let policy = PqThresholdKeys::decode(Test, &raw).unwrap();
     assert_eq!(policy.threshold(), 1);
     assert_eq!(policy.defined_indices(), 0..1);
@@ -62,7 +62,7 @@ fn testnet_examples() {
     assert_eq!(policy.encode(), raw);
     assert_eq!(
         policy.policy_hash().as_slice(),
-        bytes("74d66bbbe5e0b6be0f006ffe58de8d5316327a04edc90503e18bbc23d1a15cbb",)
+        bytes("7ce6fa5db1c6b54ef9df056002ffdd33cc351947905100da1e05af74e7dbec38",)
     );
 }
 
@@ -80,7 +80,7 @@ fn monitoring_examples_preserve_exactly_the_disclosed_origins() {
     );
     const SELECTIVE_POLICY: &str = concat!(
         "5a34385001000000",
-        "0100010102",
+        "010001010002",
         "01",
         "0707070707070707070707070707070707070707070707070707070707070707",
         "3005010399910800000100",
@@ -93,7 +93,7 @@ fn monitoring_examples_preserve_exactly_the_disclosed_origins() {
     );
     const REDACTED_POLICY: &str = concat!(
         "5a34385001000000",
-        "0100010102",
+        "010001010002",
         "00",
         "02",
         "03030303030303030303030303030303030303030303030303030303030303030303030303030303",
@@ -116,8 +116,8 @@ fn monitoring_examples_preserve_exactly_the_disclosed_origins() {
     }
     let complete = PqThresholdKeys::decode(Test, &bytes(POLICY_HEX)).unwrap();
     for (slots, hex, size) in [
-        (&[0][..], SELECTIVE_POLICY, 180),
-        (&[][..], REDACTED_POLICY, 137),
+        (&[0][..], SELECTIVE_POLICY, 181),
+        (&[][..], REDACTED_POLICY, 138),
     ] {
         let raw = bytes(hex);
         assert_eq!(raw.len(), size);
@@ -143,7 +143,7 @@ fn monitoring_examples_preserve_exactly_the_disclosed_origins() {
         duplicate.copy_within(end - 40..end, end - 82);
         assert!(matches!(
             PqViewingPolicy::decode(Test, &duplicate),
-            Err(PqEncodingError::Policy(_))
+            Err(PqEncodingError::Wire(wire::Error::DuplicateKey))
         ));
     }
 }
@@ -235,12 +235,12 @@ fn invalid_policy_shape() {
         (11, "00"),
         (11, "03"),
         (12, "01"),
-        (12, "15"),
-        (12, "8200"),
+        (13, "15"),
+        (13, "8200"),
         (12, "ffffffff0f"),
-        (13, "02"),
-        (54, "01"),
-        (138, "02"),
+        (14, "02"),
+        (55, "01"),
+        (139, "02"),
     ] {
         let mut bad = raw.clone();
         bad.splice(offset..=offset, bytes(value));
@@ -260,7 +260,7 @@ fn signing_decoders_require_every_origin() {
         Err(PqEncodingError::MissingOrigin)
     );
     let mut policy = bytes(POLICY_HEX);
-    policy.splice(138..182, [0]);
+    policy.splice(139..183, [0]);
     assert_eq!(
         PqThresholdKeys::decode(Test, &policy),
         Err(PqEncodingError::MissingOrigin)
@@ -268,9 +268,7 @@ fn signing_decoders_require_every_origin() {
     batch.splice(11..12, bytes("ffffffff07"));
     assert!(matches!(
         PqKeyBatch::decode(Test, &batch),
-        Err(PqEncodingError::Batch(
-            PqKeyBatchError::IndexOverflow { .. }
-        ))
+        Err(PqEncodingError::Wire(wire::Error::InvalidRange))
     ));
 }
 
