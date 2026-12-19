@@ -916,6 +916,7 @@ mod tests {
                     &NETWORK,
                     target(),
                     known.then(|| ovk.clone()),
+                    None,
                     std::slice::from_ref(input),
                     &dest,
                     PaymentAmount::Max,

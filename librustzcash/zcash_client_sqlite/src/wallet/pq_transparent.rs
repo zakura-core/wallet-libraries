@@ -1214,7 +1214,7 @@ mod tests {
         assert_eq!(balance.tip, replacement);
         assert_eq!(balance.spendable_value.into_u64(), 75);
         // Every key of the window has been issued, so no fresh key is left. A payment that
-        // needs change still goes through: its change goes back to the key it spends from.
+        // needs change still goes through: its change goes to issued child zero.
         use zcash_client_backend::pq_transparent::payment::{Destination, PaymentAmount};
         use zcash_primitives::transaction::fees::zip317::FeeRule;
         use zcash_protocol::value::Zatoshis;
@@ -1269,17 +1269,17 @@ mod tests {
                 .values()
                 .next()
                 .and_then(|o| o.path().last().copied()),
-            Some(1)
+            Some(0)
         );
-        let key_1: [u8; 32] = db
+        let key_0: [u8; 32] = db
             .conn
             .query_row(
-                "SELECT commitment FROM pq_transparent_keys WHERE account_id=?1 AND key_index=1",
+                "SELECT commitment FROM pq_transparent_keys WHERE account_id=?1 AND key_index=0",
                 [account_id],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(change.txout().commitment(), &key_1);
+        assert_eq!(change.txout().commitment(), &key_0);
         assert_eq!(
             watched_keys(&db.conn, account_id, network.network_type()).unwrap(),
             watched_before

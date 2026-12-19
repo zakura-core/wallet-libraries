@@ -1,8 +1,8 @@
 //! Keys of the account that saved payments pay: held while a payment is unsigned, issued
 //! once it is signed.
 //!
-//! Change from PQ transparent coins never takes such a key: it goes back to a key the payment
-//! spends from, which is already paid, and a payment of legacy coins alone pays no PQ
+//! Change from PQ transparent coins never takes such a key: it uses the account's
+//! issued child zero, and a payment of legacy coins alone pays no PQ
 //! transparent change (ZIP 333). A caller's own request can still pay another receiver of
 //! the account, including one the wallet has not issued. While the payment is saved
 //! unsigned, that key is read from the saved signing request; once the payment is signed,
@@ -838,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn change_goes_back_to_the_spent_key_with_the_lowest_index() {
+    fn change_uses_issued_child_zero() {
         let mut wallet = Wallet::with_coins(&[4_000_000]);
         let (_, draft) = wallet.draft();
         assert_eq!(wallet.spent_indices(&draft), [0]);

@@ -394,7 +394,6 @@ pub fn propose<P: Parameters + Clone>(
 #[allow(clippy::too_many_arguments)]
 pub fn propose_on_branch<P: Parameters + Clone>(
     params: &P,
-
     target: BlockHeight,
     payment: crate::proto::PaymentBranch,
     inputs: &[SelectedCoin],
@@ -404,19 +403,21 @@ pub fn propose_on_branch<P: Parameters + Clone>(
     rule: &FeeRule,
 ) -> Result<QuotedPayment, PaymentError> {
     propose_with_recovery(
-        params, target, payment, inputs, recipient, amount, change, rule, None,
+        params, target, payment, inputs, recipient, amount, change, rule, None, None,
     )
 }
 
 /// Supply the sending account's Orchard outgoing viewing key only after
 /// authenticating every single-key PQ coin as belonging to that account.
 /// Use the internal key for shielding and the external key for payments.
+/// Supply the account's verified, already issued external child zero when
+/// change can be returned there even without spending a coin at that child.
 #[allow(clippy::too_many_arguments)]
 pub fn propose_for_account<P: Parameters + Clone>(
     params: &P,
-
     target: BlockHeight,
     sending_key: Option<orchard::keys::OutgoingViewingKey>,
+    issued_zero: Option<([u8; 40], KeyOrigin)>,
     inputs: &[SelectedCoin],
     recipient: &Destination,
     amount: PaymentAmount,
@@ -433,6 +434,7 @@ pub fn propose_for_account<P: Parameters + Clone>(
         change,
         rule,
         sending_key,
+        issued_zero,
     )
 }
 
@@ -455,7 +457,6 @@ fn recovery_key(
 #[allow(clippy::too_many_arguments)]
 fn propose_with_recovery<P: Parameters + Clone>(
     params: &P,
-
     target: BlockHeight,
     payment: crate::proto::PaymentBranch,
     inputs: &[SelectedCoin],
@@ -464,6 +465,7 @@ fn propose_with_recovery<P: Parameters + Clone>(
     change: Option<&Change>,
     rule: &FeeRule,
     sending_key: Option<orchard::keys::OutgoingViewingKey>,
+    issued_zero: Option<([u8; 40], KeyOrigin)>,
 ) -> Result<QuotedPayment, PaymentError> {
     check_activation(params, target).map_err(|_| PaymentError::Inactive)?;
     if recipient.network() != params.network_type()
@@ -536,7 +538,7 @@ fn propose_with_recovery<P: Parameters + Clone>(
             || matches!(change, Some(Change::Ironwood { .. })))
         .then(orchard::Anchor::empty_tree),
     };
-    let spent_key = spent_key_change_with_key(params.network_type(), inputs)?;
+    let spent_key = spent_key_change_with_key(params.network_type(), inputs, issued_zero)?;
     let change_to = match (&spent_key, &threshold_change, change) {
         (Some((receiver, _, _)), _, _) | (None, Some(receiver), _) => {
             Some(Destination::PqTransparent(*receiver))
@@ -756,9 +758,8 @@ fn propose_with_recovery<P: Parameters + Clone>(
         }
         if let (Some((receiver, public_key, origin)), Some(_)) = (&spent_key, remainder) {
             // Change is added after the recipient, including when both are PQ transparent
-            // outputs. It carries the origin of the spent key it pays. That origin has scope 0,
-            // so under ZIP 333 a signer still shows the output to its user as an ordinary
-            // output: only a scope 1 origin lets a signer present an output as change.
+            // outputs. The external origin alone does not establish change.
+            // The signer also needs a matching, verified input under ZIP 333.
             let output = section
                 .outputs_mut()
                 .last_mut()
@@ -829,12 +830,14 @@ pub fn spent_key_change(
     network: NetworkType,
     inputs: &[SelectedCoin],
 ) -> Result<Option<(PqTransparentReceiver, KeyOrigin)>, PaymentError> {
-    Ok(spent_key_change_with_key(network, inputs)?.map(|(receiver, _, origin)| (receiver, origin)))
+    Ok(spent_key_change_with_key(network, inputs, None)?
+        .map(|(receiver, _, origin)| (receiver, origin)))
 }
 
 fn spent_key_change_with_key(
     network: NetworkType,
     inputs: &[SelectedCoin],
+    issued_zero: Option<([u8; 40], KeyOrigin)>,
 ) -> Result<Option<(PqTransparentReceiver, [u8; 40], KeyOrigin)>, PaymentError> {
     let Some((coin, public_key, origin)) = inputs
         .iter()
@@ -860,18 +863,16 @@ fn spent_key_change_with_key(
     {
         return Err(PaymentError::InvalidInput);
     }
-    if *child != 0
-        || inputs.iter().any(|c| match c {
-            SelectedCoin::PqTransparent { origin: other, .. } => {
-                other.seed_fingerprint() != origin.seed_fingerprint()
-                    || other.mode() != origin.mode()
-                    || other.scheme() != origin.scheme()
-                    || other.zip_number() != 333
-                    || !matches!(other.path(),[c,a,0,_] if c==coin_type && a==account)
-            }
-            _ => false,
-        })
-    {
+    if inputs.iter().any(|c| match c {
+        SelectedCoin::PqTransparent { origin: other, .. } => {
+            other.seed_fingerprint() != origin.seed_fingerprint()
+                || other.mode() != origin.mode()
+                || other.scheme() != origin.scheme()
+                || other.zip_number() != 333
+                || !matches!(other.path(),[c,a,0,_] if c==coin_type && a==account)
+        }
+        _ => false,
+    }) {
         return Ok(None);
     }
     let scheme = if coin.parameters() == ParameterSet::Bonsai {
@@ -879,6 +880,29 @@ fn spent_key_change_with_key(
     } else {
         return Err(PaymentError::InvalidInput);
     };
+    if let Some((key, zero)) = issued_zero {
+        if zero.seed_fingerprint() != origin.seed_fingerprint()
+            || zero.mode() != origin.mode()
+            || zero.scheme() != origin.scheme()
+            || zero.zip_number() != 333
+            || zero.path() != [*coin_type, *account, 0, 0]
+        {
+            return Err(PaymentError::InvalidInput);
+        }
+        let commitment = transparent::pq::single_key::commitment(ParameterSet::Bonsai, &key)
+            .map_err(|_| PaymentError::InvalidInput)?;
+        if *child == 0 && (key != public_key || &commitment != coin.commitment()) {
+            return Err(PaymentError::InvalidInput);
+        }
+        return Ok(Some((
+            PqTransparentReceiver::from_commitment(network, scheme, commitment),
+            key,
+            zero,
+        )));
+    }
+    if *child != 0 {
+        return Ok(None);
+    }
     Ok(Some((
         PqTransparentReceiver::from_commitment(network, scheme, *coin.commitment()),
         public_key,
@@ -1145,6 +1169,23 @@ pub(super) mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn issued_change_must_belong_to_the_spending_account() {
+        let inputs = [pq_coin(9, 2_000_000)];
+        for (fingerprint, path) in [
+            ([2; 32], vec![1, 2, 0, 0]),
+            ([1; 32], vec![1, 3, 0, 0]),
+            ([1; 32], vec![1, 2, 1, 0]),
+            ([1; 32], vec![1, 2, 0, 9]),
+        ] {
+            let key = ([7; 40], KeyOrigin::new(fingerprint, 333, path, 1, 0));
+            assert!(matches!(
+                spent_key_change_with_key(NetworkType::Test, &inputs, Some(key)),
+                Err(PaymentError::InvalidInput)
+            ));
+        }
     }
 
     #[test]

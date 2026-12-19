@@ -655,23 +655,26 @@ mod tests {
             panic!()
         };
         assert_eq!(address, pq_only_address(&network, w.keys[0].commitment));
-        db.apply_transparent_policy(Public).unwrap();
-        db.set_transparent_ledger_mode(Public);
-        assert!(!db.forget_transparent_ledger().unwrap().removed_nothing());
-        assert!(db.forget_transparent_ledger().unwrap().removed_nothing());
-        assert!(matches!(
-            db.issue_imported_pq_receiver(id, Reuse::Refuse).unwrap(),
-            IssuedReceiver::SyncRequired
-        ));
-        assert!(
-            db.conn
-                .query_row(
-                    "SELECT issued AND consent AND authorized FROM pq_watch",
-                    [],
-                    |r| r.get::<_, bool>(0)
-                )
-                .unwrap()
-        );
+        #[cfg(feature = "transparent-inputs")]
+        {
+            db.apply_transparent_policy(Public).unwrap();
+            db.set_transparent_ledger_mode(Public);
+            assert!(!db.forget_transparent_ledger().unwrap().removed_nothing());
+            assert!(db.forget_transparent_ledger().unwrap().removed_nothing());
+            assert!(matches!(
+                db.issue_imported_pq_receiver(id, Reuse::Refuse).unwrap(),
+                IssuedReceiver::SyncRequired
+            ));
+            assert!(
+                db.conn
+                    .query_row(
+                        "SELECT issued AND consent AND authorized FROM pq_watch",
+                        [],
+                        |r| r.get::<_, bool>(0)
+                    )
+                    .unwrap()
+            );
+        }
     }
 
     #[test]
