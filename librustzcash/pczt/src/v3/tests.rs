@@ -13,7 +13,10 @@ use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317,
 };
-use zcash_protocol::{consensus::Network, local_consensus::LocalNetwork};
+use zcash_protocol::{
+    consensus::{Network, NetworkUpgrade},
+    local_consensus::LocalNetwork,
+};
 
 use super::*;
 
@@ -32,6 +35,7 @@ pub(super) fn network() -> LocalNetwork {
         nu6_3: first,
         nu7: first,
         nu8: Some(12.into()),
+        nu9: None,
     }
 }
 
@@ -1286,4 +1290,18 @@ fn offline_branch_selection_still_requires_a_supported_v7_header() {
     request.global.version_group_id ^= 1;
     request.global.tx_version += 1;
     assert!(matches!(parse(&request), Err(Error::InvalidVersion)));
+}
+
+#[test]
+fn pq_rules_start_at_nu9_on_a_network_that_skips_nu8() {
+    let nu9_only = LocalNetwork {
+        nu8: None,
+        nu9: Some(12.into()),
+        ..network()
+    };
+    assert!(matches!(
+        super::check_activation(&nu9_only, 11.into()),
+        Err(Error::Inactive)
+    ));
+    assert!(super::check_activation(&nu9_only, 12.into()).is_ok());
 }

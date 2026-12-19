@@ -7,6 +7,54 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- `pq_transparent::payment::propose_sharing_on_branch` quotes a payment whose
+  PQ transparent inputs share one authorization when they can (the draft ZIP
+  "Shared Authorization for Post-Quantum Transparent Inputs"): every signer
+  supports it, the branch is NU9, and the payment spends at least two coins paid
+  to one single-key or threshold address and nothing else. The choice is made
+  before the first fee quote, so the fee, change and relay-size check follow
+  it; otherwise the payment is quoted with each input signed individually.
+  The shared fee is Common's ZIP 317 fee, which counts each input after the
+  first at the legacy rate, as the draft ZIP says.
+  `QuotedPayment::authorization` gives the form chosen and
+  `QuotedPayment::not_shared` the reason (`NotShared`) when the caller asked
+  and the inputs cannot share. `SharingSupport` says what the caller's
+  signers support: nothing, single-key spends only (the ZIP lets signers add
+  single-key support first), or single-key and threshold spends. Existing
+  entry points sign each input individually.
+- `pq_transparent::threshold::combine_and_extract` merges the cosigners'
+  replies into the proposal as the caller built and kept it, then finalizes
+  and extracts. `combine` and `finalize_and_extract` now say to merge into that
+  kept copy: a reply whose shared marker a relay stripped is refused only
+  there.
+
+### Changed
+
+- Build against an unreleased Common git revision that adds the NU9 network
+  upgrade and shared authorization of PQ transparent inputs.
+- `QuotedPayment` has the new public fields `authorization` and `not_shared`.
+- `PaymentError` has the new variants `TooLargeIndividually`, for a payment
+  whose inputs cannot share and are too large signed individually, with the
+  reason they cannot share, and `SharedAuthorization`, with the reason Common's
+  builder refused to let them share.
+
+### Fixed
+
+- `pq_transparent::threshold_signing_progress` reports a payment whose inputs
+  share one authorization as complete once its first input has enough
+  signatures: later inputs require none.
+- On a network that schedules NU9 without NU8, rules that start at NU8 now
+  start at NU9 activation, as Common's do: activation checks use the first
+  NU8-or-later upgrade instead of NU8 alone. In this crate that covers the PQ
+  transparent activation check that payment proposals use, the start of PQ
+  transparent receiver history, the acceptance check that refuses transactions
+  funding Sapling outputs from outside the wallet, and the NU8 choices of input
+  selection and proposal checks: refusing to pay a PQ transparent address as a
+  legacy one, keeping Sapling spends apart from other funding, and choosing a
+  pool when sending the maximum.
+
 ## [0.2.0-rc.11] - 2026-12-19
 
 ### Added

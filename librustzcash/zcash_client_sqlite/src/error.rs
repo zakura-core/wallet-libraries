@@ -349,6 +349,9 @@ pub enum PqTransparentWalletError {
     /// The signing request or signer reply cannot be read for this wallet's network and
     /// target height.
     InvalidSigningRequest,
+    /// The selected branch conflicts with the target height or the saved payment.
+    /// Recheck the branch and review a new payment if the upgrade changed.
+    BranchMismatch,
     /// A saved payment must expire, no later than `latest`, so the coins it holds are
     /// released if it is never mined.
     ExpiryOutOfRange {
@@ -433,6 +436,10 @@ impl fmt::Display for PqTransparentWalletError {
             Self::InvalidSigningRequest => {
                 write!(f, "inactive or invalid PQ transparent signing request")
             }
+            Self::BranchMismatch => write!(
+                f,
+                "the selected branch does not match the saved payment or the wallet's target height"
+            ),
             Self::ExpiryOutOfRange { latest } => write!(
                 f,
                 "a PQ transparent payment must expire by height {latest}, so its coins cannot stay reserved indefinitely"

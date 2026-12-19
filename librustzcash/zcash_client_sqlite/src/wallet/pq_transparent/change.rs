@@ -160,7 +160,7 @@ pub(super) fn record_signed(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{index_payment, network};
+    use super::super::tests::{index_payment, index_payment_from, network};
     use super::*;
     use crate::{
         testing::db::{test_clock, test_rng},
@@ -195,7 +195,13 @@ mod tests {
     impl Wallet {
         /// A new account whose first keys hold one coin each, discovered at block 12.
         fn with_coins(values: &[u64]) -> Self {
-            let network = network();
+            let coins: Vec<_> = (0..).zip(values.iter().copied()).collect();
+            Self::with_coins_on(network(), &coins)
+        }
+
+        /// A new account on `network` holding a coin for each key index and value,
+        /// discovered at block 12.
+        fn with_coins_on(network: LocalNetwork, coins: &[(u32, u64)]) -> Self {
             let file = tempfile::NamedTempFile::new().unwrap();
             let mut db =
                 WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();
@@ -219,11 +225,18 @@ mod tests {
                 )
                 .unwrap();
             super::super::tests::provision_through(&mut db, account, &mut signer, 10);
-            let funding = values
-                .iter()
-                .enumerate()
-                .map(|(key, &value)| {
-                    let txid = index_payment(&db.conn, id, key as u32, value, 12.into(), false);
+            let funding = (0..)
+                .zip(coins)
+                .map(|(funding_index, &(key, value))| {
+                    let txid = index_payment_from(
+                        &db.conn,
+                        id,
+                        key,
+                        funding_index,
+                        value,
+                        12.into(),
+                        false,
+                    );
                     let raw: Vec<u8> = db
                         .conn
                         .query_row(
@@ -256,7 +269,7 @@ mod tests {
             let id = wallet::get_account_ref(&self.db.conn, self.account)
                 .unwrap()
                 .0;
-            let scan = coverage::Scan::begin(&self.db.conn, &network(), id, &tip).unwrap();
+            let scan = coverage::Scan::begin(&self.db.conn, &self.db.params, id, &tip).unwrap();
             self.db
                 .conn
                 .execute(
@@ -448,9 +461,10 @@ mod tests {
 
         /// The signer's reply to a saved payment, signed with the account's keys.
         fn sign(&self, payment: &QuotedPayment) -> Vec<u8> {
-            let mut signed = Pczt::parse(&payment.pczt.serialize(), &network(), 13.into()).unwrap();
+            let mut signed =
+                Pczt::parse(&payment.pczt.serialize(), &self.db.params, 13.into()).unwrap();
             let keys = &self.keys;
-            let mut signer = SeedPqSigner::new(&self.seed, &network(), 12.into()).unwrap();
+            let mut signer = SeedPqSigner::new(&self.seed, &self.db.params, 12.into()).unwrap();
             signed.verify_spent_coins(&self.funding).unwrap();
             signed
                 .sign_bonsai(|request| {
@@ -504,6 +518,18 @@ mod tests {
             wallet::get_account_ref(&self.db.conn, self.account)
                 .unwrap()
                 .0
+        }
+
+        /// The signed transaction stored for a saved payment, if any.
+        fn signed_tx(&self, id: Uuid) -> Option<Vec<u8>> {
+            self.db
+                .conn
+                .query_row(
+                    "SELECT signed_tx FROM pq_transparent_proposals WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
         }
 
         fn saved_payments(&self) -> u32 {
@@ -1071,5 +1097,211 @@ mod tests {
             wallet.store(id, &signed),
             Err(SqliteClientError::CorruptedData(_))
         ));
+    }
+
+    #[test]
+    fn a_saved_payment_crossing_activation_requires_a_new_review() {
+        for stored in [false, true] {
+            let mut wallet = Wallet::with_coins_on(
+                LocalNetwork {
+                    nu9: Some(14.into()),
+                    ..network()
+                },
+                &[(0, 4_000_000)],
+            );
+            let (id, draft) = wallet.draft();
+            assert!(draft.pczt.expiry_height() > 14.into());
+            let signed = wallet.sign(&draft);
+            if stored {
+                wallet.store(id, &signed).unwrap();
+            }
+            let before = wallet.signed_tx(id);
+            wallet.db.update_chain_tip(13.into()).unwrap();
+            let tip = wallet.discovered_at(13);
+            let branch = BranchId::Nu9.into();
+            let result = if stored {
+                wallet
+                    .db
+                    .broadcast_candidate(id, branch, &tip, true)
+                    .map(|_| ())
+            } else {
+                wallet.db.store_signed_pq_transparent_payment_on_branch(
+                    id,
+                    branch,
+                    &signed,
+                    &wallet.funding,
+                )
+            };
+            assert!(
+                matches!(
+                    result,
+                    Err(SqliteClientError::PqTransparent(
+                        PqTransparentWalletError::BranchMismatch
+                    ))
+                ),
+                "unexpected result after activation: {result:?}"
+            );
+            assert_eq!(wallet.signed_tx(id), before);
+        }
+    }
+
+    /// A network where NU8 and NU9 both activate at block 12, so payments target NU9.
+    fn nu9_network() -> LocalNetwork {
+        LocalNetwork {
+            nu9: Some(12.into()),
+            ..network()
+        }
+    }
+
+    /// A wallet on [`nu9_network`] whose key 0 holds three coins.
+    fn nu9_wallet() -> Wallet {
+        Wallet::with_coins_on(
+            nu9_network(),
+            &[(0, 1_000_000), (0, 2_000_000), (0, 3_000_000)],
+        )
+    }
+
+    /// Quotes a payment of every spendable coin of `wallet` on NU9, letting the coins
+    /// share one authorization when `support` allows it.
+    fn propose_on_nu9(
+        wallet: &Wallet,
+        recipient: &Destination,
+        amount: PaymentAmount,
+        support: zcash_client_backend::pq_transparent::payment::SharingSupport,
+    ) -> QuotedPayment {
+        use zcash_client_backend::pq_transparent::payment::{self, SelectedCoin};
+        use zcash_primitives::transaction::pq::pczt::KeyOrigin;
+
+        let policy = PqKeyPolicy::first_slice();
+        let inputs: Vec<_> = wallet
+            .db
+            .spendable_pq_transparent_coins(
+                wallet.account,
+                13.into(),
+                crate::wallet::pq_transparent::one_confirmation(),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|coin| SelectedCoin::PqTransparent {
+                outpoint: coin.outpoint,
+                coin: coin.output,
+                public_key: coin.key.public_key,
+                origin: KeyOrigin::new(
+                    [1; 32],
+                    333,
+                    vec![1, 0, 0, coin.key.origin.index.index()],
+                    policy.scheme.code(),
+                    policy.profile.code(),
+                ),
+            })
+            .collect();
+        assert_eq!(inputs.len(), 3);
+        payment::propose_sharing_on_branch(
+            &nu9_network(),
+            13.into(),
+            BranchId::Nu9.into(),
+            &inputs,
+            recipient,
+            amount,
+            None,
+            &FeeRule::standard(),
+            support,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_saved_payment_on_nu9_holds_the_keys_it_pays_in_either_form() {
+        use zcash_client_backend::pq_transparent::payment::{PqAuthorization, SharingSupport};
+
+        for (support, form) in [
+            (SharingSupport::SingleKey, PqAuthorization::Shared),
+            (SharingSupport::None, PqAuthorization::Individual),
+        ] {
+            let mut wallet = nu9_wallet();
+            // Key 9 was never issued. The payment also returns change to key 0.
+            let recipient = Destination::PqTransparent(wallet.receiver(9));
+            let amount = PaymentAmount::Exact(Zatoshis::const_from_u64(100_000));
+            let quote = propose_on_nu9(&wallet, &recipient, amount, support);
+            assert_eq!(quote.authorization, form);
+            wallet
+                .db
+                .reserve_pq_transparent_payment(wallet.account, &quote.pczt)
+                .unwrap();
+            let held =
+                held_indices(&wallet.db.conn, &wallet.db.params, wallet.id(), 13.into()).unwrap();
+            assert_eq!(held.into_iter().collect::<Vec<_>>(), [0, 9], "{form:?}");
+        }
+    }
+
+    /// The entry points that assume NU8 refuse a payment on a chain at NU9 before reading
+    /// it, so a shared payment is never stored or broadcast under NU8's rules. This shows
+    /// the branch check, not the sharing rules: those entry points refuse an individual
+    /// payment on NU9 the same way, and the PCZT tests cover what refuses a shared PCZT
+    /// on a branch whose rules do not allow sharing.
+    #[test]
+    fn a_shared_payment_is_stored_and_broadcast_only_on_its_own_branch() {
+        use zcash_client_backend::pq_transparent::payment::{PqAuthorization, SharingSupport};
+        use zcash_primitives::transaction::v7::PqSighashVariant;
+
+        let mut wallet = nu9_wallet();
+        let recipient = Destination::Legacy {
+            network: wallet.db.params.network_type(),
+            address: transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
+        };
+        let quote = propose_on_nu9(
+            &wallet,
+            &recipient,
+            PaymentAmount::Max,
+            SharingSupport::SingleKey,
+        );
+        assert_eq!(quote.authorization, PqAuthorization::Shared);
+        let id = wallet
+            .db
+            .reserve_pq_transparent_payment(wallet.account, &quote.pczt)
+            .unwrap();
+        let signed = wallet.sign(&quote);
+
+        let branch_mismatch = |result: Result<_, SqliteClientError>| {
+            matches!(
+                result,
+                Err(SqliteClientError::PqTransparent(
+                    PqTransparentWalletError::BranchMismatch
+                ))
+            )
+        };
+        // The entry point that assumes NU8 refuses the reply and stores nothing.
+        assert!(branch_mismatch(wallet.store(id, &signed)));
+        assert!(wallet.signed_tx(id).is_none());
+
+        wallet
+            .db
+            .store_signed_pq_transparent_payment_on_branch(
+                id,
+                BranchId::Nu9.into(),
+                &signed,
+                &wallet.funding,
+            )
+            .unwrap();
+        let raw = wallet.signed_tx(id).unwrap();
+        let tx = Transaction::read(&raw[..], BranchId::Nu9).unwrap();
+        assert_eq!(
+            tx.pq_parts().unwrap().sighash_variant(),
+            PqSighashVariant::Shared
+        );
+
+        // Broadcast checks the saved payment again on the branch it is given.
+        let tip = wallet.tip();
+        assert!(branch_mismatch(
+            wallet
+                .db
+                .broadcast_candidate(id, BranchId::Nu8.into(), &tip, false)
+                .map(|_| ())
+        ));
+        let (_, current) = wallet
+            .db
+            .broadcast_candidate(id, BranchId::Nu9.into(), &tip, false)
+            .unwrap();
+        assert_eq!(current, raw);
     }
 }

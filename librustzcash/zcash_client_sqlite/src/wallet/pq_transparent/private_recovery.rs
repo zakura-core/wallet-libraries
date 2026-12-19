@@ -11,7 +11,7 @@ use zcash_client_backend::{
     data_api::{transparent_ledger::TransparentLedgerMode, wallet::ConfirmationsPolicy},
     proto::service::BlockId,
 };
-use zcash_protocol::{consensus::NetworkUpgrade, value::Zatoshis};
+use zcash_protocol::value::Zatoshis;
 
 /// One provisioned external PQ transparent key to watch privately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,7 +309,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     || outpoints.get(&outpoint).is_some_and(|receive|
                         receive.key_index != spend.key_index || receive.mined_height > spend.mined_height)
                     || (!outpoints.contains_key(&outpoint)
-                        && db.params.activation_height(NetworkUpgrade::Nu8) == Some(scan.start))
+                        && zcash_protocol::consensus::nu8_activation_height(&db.params) == Some(scan.start))
                     || spend.mined_height < start_u32
                     || spend.mined_height > tip_u32
                 {
@@ -501,6 +501,7 @@ mod tests {
             nu6_3: Some(1.into()),
             nu7: Some(1.into()),
             nu8: Some(NU8.into()),
+            nu9: None,
         }
     }
 

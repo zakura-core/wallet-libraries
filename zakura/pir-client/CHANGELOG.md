@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Build against an unreleased Common git revision that adds the NU9 network
+  upgrade and shared authorization of PQ transparent inputs.
+
+### Fixed
+
+- On a network that schedules NU9 without NU8, PQ transparent discovery now
+  starts at NU9 activation, as Common's rules do: it uses the first
+  NU8-or-later upgrade instead of NU8 alone.
+
 ## [0.2.0-rc.11] - 2026-12-19
 
 ### Changed

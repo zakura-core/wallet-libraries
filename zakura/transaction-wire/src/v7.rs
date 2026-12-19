@@ -20,7 +20,8 @@ pub struct PqInput<'a> {
     pub prevout_index: u32,
     /// Sequence number.
     pub sequence: u32,
-    /// Borrowed authorization script.
+    /// Borrowed authorization script. Under shared authorization every input after the
+    /// first has an empty script and is authorized by the first input's script.
     pub script_sig: &'a [u8],
 }
 /// A PQ transparent output. Its commitment is separate from legacy locking scripts.
@@ -48,11 +49,22 @@ pub struct V7Fields<'a> {
     coinbase_height: Option<u32>,
     pq_inputs: Vec<PqInput<'a>>,
     pq_outputs: Vec<PqOutput<'a>>,
+    shared_pq_authorization: bool,
 }
 impl<'a> V7Fields<'a> {
     /// PQ inputs, in wire order, independent of legacy input indices.
     pub fn pq_inputs(&self) -> &[PqInput<'a>] {
         &self.pq_inputs
+    }
+    /// Whether the PQ inputs use shared authorization (sighash variant 1): the first
+    /// input's script authorizes every PQ input, and each later input's script is empty.
+    /// `false` means each PQ input carries its own script (sighash variant 0).
+    ///
+    /// The variant byte `01` is provisional until the ZIP Editors assign one. Under NU9's
+    /// branch ID this follows NU9's rules. Under a branch ID this reader does not know, the
+    /// result is provisional: that upgrade may assign `01` to another variant.
+    pub fn shared_pq_authorization(&self) -> bool {
+        self.shared_pq_authorization
     }
     /// PQ outputs, in wire order, with their indices in the shared outpoint space.
     pub fn pq_outputs(&self) -> &[PqOutput<'a>] {
@@ -114,7 +126,7 @@ pub(super) fn read<'a>(
     view: &mut TransactionView<'a>,
     r: &mut Reader<'a>,
 ) -> Result<(), DecodeError> {
-    view.read_branch_id(r)?;
+    let branch = view.read_branch_id(r)?;
     view.expiry_height = Some(r.u32_le("expiry height")?);
     let mut deltas = [ZatBalance::zero(); 7];
     let mut previous = None;
@@ -139,6 +151,7 @@ pub(super) fn read<'a>(
         deltas,
         pq_inputs: Vec::new(),
         pq_outputs: Vec::new(),
+        shared_pq_authorization: false,
     };
     for (ty, (effect, auth)) in effects.into_iter().zip(auths).enumerate() {
         let Some(payload) = effect else {
@@ -150,7 +163,7 @@ pub(super) fn read<'a>(
         let mut e = Reader::new(payload);
         let mut a = auth.map(Reader::new);
         match ty {
-            0 => transparent::read(view, &mut fields, &mut e, &mut a)?,
+            0 => transparent::read(view, &mut fields, &mut e, &mut a, branch)?,
             1 => {
                 if a.is_some() {
                     return Err(DecodeError::InvalidV7("coinbase has authorizing data"));
@@ -176,6 +189,20 @@ pub(super) fn read<'a>(
             return Err(DecodeError::InvalidV7("trailing bytes in bundle"));
         }
     }
+    // ZIP 248: a coinbase transaction has no transparent inputs, legacy or PQ, no Sapling
+    // spends, and no Orchard or Ironwood bundle with spends enabled. Common's typed decoder
+    // checks this bundle-local rule as it builds the transaction.
+    if fields.coinbase_height.is_some()
+        && (!view.transparent_inputs.is_empty()
+            || !fields.pq_inputs.is_empty()
+            || view.sapling.as_ref().is_some_and(|b| !b.spends.is_empty())
+            || [&view.orchard, &view.ironwood]
+                .into_iter()
+                .flatten()
+                .any(|b| b.spends_enabled()))
+    {
+        return Err(DecodeError::InvalidV7("coinbase spends from a pool"));
+    }
     if fields.coinbase_height.is_none() && view.expiry_height.is_some_and(|h| h >= 500_000_000) {
         return Err(DecodeError::InvalidV7(
             "non-coinbase expiry height is out of range",
@@ -188,6 +215,7 @@ fn required<'r, 'a>(a: &'r mut Option<Reader<'a>>) -> Result<&'r mut Reader<'a>,
     a.as_mut()
         .ok_or(DecodeError::InvalidV7("missing authorizing bundle"))
 }
+/// Reads a `TransparentSighashInfo` that must select variant 0 with no associated data.
 fn sighash(r: &mut Reader<'_>) -> Result<(), DecodeError> {
     if r.var_bytes("sighash info")? != [0] {
         return Err(DecodeError::InvalidV7(

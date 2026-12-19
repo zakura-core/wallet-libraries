@@ -13,7 +13,7 @@ use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317::FeeRule,
     pq::pczt::KeyOrigin,
-    v7::PqTxOut,
+    v7::{PqSighashVariant, PqTxOut},
 };
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkType, Parameters},
@@ -22,6 +22,13 @@ use zcash_protocol::{
 };
 
 use super::{PqTransparentReceiver, check_activation, threshold::ThresholdAddress};
+
+mod shared_authorization;
+#[cfg(test)]
+pub(super) mod sharing_tests;
+
+use shared_authorization::shared_authorization;
+pub use shared_authorization::{NotShared, PqAuthorization, SharingSupport};
 
 /// A wallet-selected input: a transparent coin with its expected signing key, or an
 /// Ironwood note with its path to the anchor and the viewing key that spends it.
@@ -168,6 +175,12 @@ pub struct QuotedPayment {
     pub change_value: Zatoshis,
     pub fee: Zatoshis,
     pub pczt: Pczt,
+    /// How the PQ transparent inputs are authorized, which the fee and the PCZT follow.
+    pub authorization: PqAuthorization,
+    /// Why the inputs are signed individually when the caller asked them to share one
+    /// authorization ([`propose_sharing_on_branch`]). `None` when they share, or when
+    /// the caller did not ask.
+    pub not_shared: Option<NotShared>,
 }
 
 #[derive(Debug)]
@@ -183,6 +196,9 @@ pub enum PaymentError {
     Dust,
     /// The signed payment would exceed the ZIP 273 default relay budget.
     TooLarge,
+    /// The caller asked the inputs to share one authorization, they cannot for the reason
+    /// given, and signed individually the payment would exceed the relay budget.
+    TooLargeIndividually(NotShared),
     InvalidInput,
     InvalidOutput,
     ChangeUnavailable,
@@ -193,6 +209,8 @@ pub enum PaymentError {
     PqTransparentChangeRequired,
     IronwoodChangeRequired,
     Build,
+    /// Common's builder refused to let the inputs share one authorization.
+    SharedAuthorization(zcash_primitives::transaction::v7::SharedPqError),
     Envelope(pczt::v3::Error),
 }
 
@@ -314,13 +332,35 @@ pub const MAX_IRONWOOD_PAYMENT_NOTES: usize = {
     count
 };
 
+/// The length of the script that spends `input`, a PQ transparent or threshold coin.
+fn pq_script_sig_len(input: &SelectedCoin) -> Result<usize, PaymentError> {
+    use zcash_primitives::transaction::pq::single_key_script_sig_len;
+
+    match input {
+        SelectedCoin::PqTransparent {
+            coin, public_key, ..
+        } => {
+            let body = transparent::pq::single_key::body(coin.parameters(), public_key)
+                .map_err(|_| PaymentError::InvalidInput)?;
+            Ok(single_key_script_sig_len(coin.parameters(), body.0.len()))
+        }
+        SelectedCoin::PqThreshold { address, .. } => Ok(address.threshold().script_sig_len()),
+        SelectedCoin::Legacy { .. } | SelectedCoin::Ironwood { .. } => {
+            Err(PaymentError::InvalidInput)
+        }
+    }
+}
+
 /// Bound the signed size before asking for any signatures. The PCZT itself
 /// has different framing and does not yet contain the authorization scripts.
+/// Inputs that share one authorization count the first input at its full size and each
+/// later one at 43 bytes.
 fn check_relay_size(
     inputs: &[SelectedCoin],
     has_ironwood_output: bool,
+    authorization: PqAuthorization,
 ) -> Result<(), PaymentError> {
-    use zcash_primitives::transaction::pq::{pq_input_size, single_key_script_sig_len};
+    use zcash_primitives::transaction::pq::{pq_input_size, shared_pq_inputs_size};
 
     // Mixed funding has already been ruled out. At most two outputs share
     // the spend actions, with padding to a minimum of two actions.
@@ -335,17 +375,21 @@ fn check_relay_size(
     if has_ironwood_output {
         bytes += ironwood_bytes(2);
     }
+    if authorization == PqAuthorization::Shared {
+        let first = inputs.first().ok_or(PaymentError::InvalidInput)?;
+        bytes = shared_pq_inputs_size(inputs.len(), pq_script_sig_len(first)?)
+            .and_then(|size| bytes.checked_add(size))
+            .ok_or(PaymentError::TooLarge)?;
+        return if bytes > MAX_RELAY_BYTES {
+            Err(PaymentError::TooLarge)
+        } else {
+            Ok(())
+        };
+    }
     for input in inputs {
         bytes += match input {
-            SelectedCoin::PqTransparent {
-                coin, public_key, ..
-            } => {
-                let body = transparent::pq::single_key::body(coin.parameters(), public_key)
-                    .map_err(|_| PaymentError::InvalidInput)?;
-                pq_input_size(single_key_script_sig_len(coin.parameters(), body.0.len()))
-            }
-            SelectedCoin::PqThreshold { address, .. } => {
-                pq_input_size(address.threshold().script_sig_len())
+            SelectedCoin::PqTransparent { .. } | SelectedCoin::PqThreshold { .. } => {
+                pq_input_size(pq_script_sig_len(input)?)
             }
             // A compressed P2PKH input with a maximum-length DER signature.
             SelectedCoin::Legacy { .. } => 150,
@@ -392,6 +436,8 @@ pub fn propose<P: Parameters + Clone>(
 }
 
 /// Quote a payment for the selected branch using the installed rules at the target height.
+/// Each PQ transparent input is signed individually; see [`propose_sharing_on_branch`]
+/// to let them share one authorization.
 #[allow(clippy::too_many_arguments)]
 pub fn propose_on_branch<P: Parameters + Clone>(
     params: &P,
@@ -403,6 +449,68 @@ pub fn propose_on_branch<P: Parameters + Clone>(
     amount: PaymentAmount,
     change: Option<&Change>,
     rule: &FeeRule,
+) -> Result<QuotedPayment, PaymentError> {
+    quote(
+        params, target, payment, inputs, recipient, amount, change, rule, None,
+    )
+}
+
+/// Quote a payment as [`propose_on_branch`] does, letting its PQ transparent inputs share
+/// one authorization when they can (the draft ZIP "Shared Authorization for
+/// Post-Quantum Transparent Inputs"): the first input then carries the only script, and
+/// one signature from each required key authorizes every input.
+///
+/// Inputs can share when every signer of the payment can sign the shared digest for coins
+/// of this kind (`support`), the branch's rules allow it (NU9), and the payment spends at least two
+/// PQ transparent coins with one commitment, all paid to one single-key or threshold
+/// address, and nothing else. The choice is made before the first fee quote, so the
+/// fee, the change and the relay-size check all follow it. When the inputs cannot share,
+/// the payment is quoted with each input signed individually, and
+/// [`QuotedPayment::not_shared`] says why. Coin selection is the caller's: this never
+/// adds, drops or splits inputs to make them share.
+///
+/// Before signing, the wallet keeps the returned PCZT and combines each signer's reply
+/// with it ([`Pczt::combine`]): a reply whose inputs lost the shared marker does not
+/// combine, so a party that strips it cannot turn the payment into an individually
+/// signed one that pays the shared form's lower fee.
+#[allow(clippy::too_many_arguments)]
+pub fn propose_sharing_on_branch<P: Parameters + Clone>(
+    params: &P,
+    target: BlockHeight,
+    payment: crate::proto::PaymentBranch,
+    inputs: &[SelectedCoin],
+    recipient: &Destination,
+    amount: PaymentAmount,
+    change: Option<&Change>,
+    rule: &FeeRule,
+    support: SharingSupport,
+) -> Result<QuotedPayment, PaymentError> {
+    quote(
+        params,
+        target,
+        payment,
+        inputs,
+        recipient,
+        amount,
+        change,
+        rule,
+        Some(support),
+    )
+}
+
+/// Quotes a payment. `sharing` is `None` when the caller did not ask the inputs to share
+/// one authorization, and otherwise what its signers support.
+#[allow(clippy::too_many_arguments)]
+fn quote<P: Parameters + Clone>(
+    params: &P,
+    target: BlockHeight,
+    payment: crate::proto::PaymentBranch,
+    inputs: &[SelectedCoin],
+    recipient: &Destination,
+    amount: PaymentAmount,
+    change: Option<&Change>,
+    rule: &FeeRule,
+    sharing: Option<SharingSupport>,
 ) -> Result<QuotedPayment, PaymentError> {
     check_activation(params, target).map_err(|_| PaymentError::Inactive)?;
     if recipient.network() != params.network_type()
@@ -456,7 +564,23 @@ pub fn propose_on_branch<P: Parameters + Clone>(
     if let PaymentAmount::Exact(value) = amount {
         recipient.check_dust(value)?;
     }
-    check_relay_size(inputs, matches!(recipient, Destination::Ironwood { .. }))?;
+    // Decide the form before the first fee quote, since the fee depends on it.
+    let (authorization, not_shared) = match sharing {
+        None => (PqAuthorization::Individual, None),
+        Some(support) => match shared_authorization(inputs, payment.branch(), support) {
+            Ok(()) => (PqAuthorization::Shared, None),
+            Err(reason) => (PqAuthorization::Individual, Some(reason)),
+        },
+    };
+    check_relay_size(
+        inputs,
+        matches!(recipient, Destination::Ironwood { .. }),
+        authorization,
+    )
+    .map_err(|error| match (error, not_shared) {
+        (PaymentError::TooLarge, Some(reason)) => PaymentError::TooLargeIndividually(reason),
+        (error, _) => error,
+    })?;
     let threshold_change = spent_threshold_change(params.network_type(), inputs)?;
     let available = inputs
         .iter()
@@ -538,6 +662,11 @@ pub fn propose_on_branch<P: Parameters + Clone>(
                     .map_err(|_| PaymentError::InvalidInput)?,
             }
         }
+        if authorization == PqAuthorization::Shared {
+            // The eligibility check above already applied Common's conditions.
+            b.share_pq_authorization()
+                .map_err(PaymentError::SharedAuthorization)?;
+        }
         recipient.add(&mut b, value)?;
         if let Some((to, amt)) = remainder {
             to.add(&mut b, amt)?;
@@ -589,7 +718,7 @@ pub fn propose_on_branch<P: Parameters + Clone>(
             && matches!(to, Destination::Ironwood { .. })
             && !matches!(recipient, Destination::Ironwood { .. })
         {
-            check_relay_size(inputs, true)?;
+            check_relay_size(inputs, true, authorization)?;
         }
         (fee, Some((to, remainder)))
     };
@@ -597,6 +726,19 @@ pub fn propose_on_branch<P: Parameters + Clone>(
         .build_for_pczt(rand::rng(), rule)
         .map_err(|_| PaymentError::Build)?;
     let mut parts = result.pczt_parts;
+    let built = parts
+        .pq_transparent
+        .as_ref()
+        .map(|section| section.sighash_variant())
+        .transpose()
+        .map_err(|_| PaymentError::Build)?;
+    let expected = match authorization {
+        PqAuthorization::Shared => Some(PqSighashVariant::Shared),
+        PqAuthorization::Individual => built.map(|_| PqSighashVariant::Individual),
+    };
+    if built != expected {
+        return Err(PaymentError::Build);
+    }
     if let Destination::Ironwood {
         user_address: Some(user_address),
         ..
@@ -691,6 +833,8 @@ pub fn propose_on_branch<P: Parameters + Clone>(
         change_value: remainder.map_or(Zatoshis::ZERO, |(_, value)| value),
         fee,
         pczt,
+        authorization,
+        not_shared,
     })
 }
 
@@ -809,6 +953,7 @@ mod tests {
             nu6_3: first,
             nu7: first,
             nu8: first,
+            nu9: None,
         }
     }
 
@@ -1313,6 +1458,7 @@ mod tests {
             nu6_3: first,
             nu7: first,
             nu8: first,
+            nu9: None,
         };
         let value = Zatoshis::const_from_u64(4_000_000);
         let public_key = [7; 40];

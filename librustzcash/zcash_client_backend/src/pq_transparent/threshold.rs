@@ -24,9 +24,10 @@
 //!    policy it accepted. It signs only keys whose origin names its seed, checks that its
 //!    seed gives that key at that origin, and checks that the input spends the policy's
 //!    address at that index.
-//! 3. Anyone [`combine`]s `k` signed copies.
-//! 4. Anyone runs [`finalize_and_extract`], which writes each input script from `k`
+//! 3. Whoever built the PCZT [`combine`]s `k` signed copies into its own kept copy.
+//! 4. It runs [`finalize_and_extract`], which writes each input script from `k`
 //!    signatures that verify, and checks the transaction's spends as consensus does.
+//!    [`combine_and_extract`] does steps 3 and 4 together.
 //!
 //! Use external batches for the policy's network. Check NU8 activation before issuing
 //! an address. Payment construction and signing check it at the target height.
@@ -54,7 +55,7 @@ use zcash_address::unified::PqScheme;
 use zcash_primitives::transaction::{
     Transaction,
     pq::pczt::{KeyOrigin, PQ_THRESHOLD_SCRIPT_TYPE, PaymentOutputKind, PaymentSummary},
-    v7::PqTxOut,
+    v7::{PqSighashVariant, PqTxOut},
 };
 use zcash_protocol::{
     consensus::{BlockHeight, NetworkConstants, NetworkType, Parameters},
@@ -548,6 +549,12 @@ pub fn sign_threshold_inputs<P: Parameters>(
 
 /// Merges the cosigners' signed copies of one PCZT: the Combiner. Fails if the copies
 /// differ in anything but their signatures, or hold different signatures for one key.
+///
+/// Pass the PCZT as you built it and kept it as `first`, or use [`combine_and_extract`].
+/// Copies merge only if they agree on whether the inputs share one authorization, so a
+/// reply from which a relay stripped the shared marker is refused only when it meets
+/// your kept copy. Replies merged only with each other can give an individually signed
+/// transaction that pays the shared form's lower fee, which relays reject.
 pub fn combine(first: Pczt, others: impl IntoIterator<Item = Pczt>) -> Result<Pczt, PcztError> {
     others.into_iter().try_fold(first, Pczt::combine)
 }
@@ -559,15 +566,30 @@ pub fn combine(first: Pczt, others: impl IntoIterator<Item = Pczt>) -> Result<Pc
 ///
 /// Fails with [`PcztError::Unfinalized`] if an input has fewer valid signatures than it
 /// requires.
+///
+/// Pass a PCZT that [`combine`] merged into the copy you built and kept; see its
+/// documentation. [`combine_and_extract`] does both.
 pub fn finalize_and_extract(pczt: Pczt, funding: &[Transaction]) -> Result<Transaction, PcztError> {
     pczt.verify_spent_coins(funding)?;
     pczt.finalize()?.extract()
+}
+
+/// Merges the cosigners' `replies` into `proposal`, the PCZT as you built and kept it,
+/// then runs [`finalize_and_extract`]. Fails if a reply differs from the proposal in
+/// anything but its signatures, including whether the inputs share one authorization.
+pub fn combine_and_extract(
+    proposal: Pczt,
+    replies: impl IntoIterator<Item = Pczt>,
+    funding: &[Transaction],
+) -> Result<Transaction, PcztError> {
+    finalize_and_extract(combine(proposal, replies)?, funding)
 }
 
 #[cfg(test)]
 mod tests {
     mod high_volume;
     mod policy;
+    mod shared;
 
     use super::*;
     use crate::pq_transparent::payment::{

@@ -74,6 +74,39 @@ impl<P: Parameters, CL, R> WalletDb<crate::SqlTransaction<'_>, &P, CL, R> {
     }
 }
 
+/// Refuses a branch whose rules are not the ones in force at `target`, before a saved
+/// payment is read under it.
+fn require_branch_at<P: Parameters>(
+    params: &P,
+    target: BlockHeight,
+    branch: TransactionBranch,
+) -> Result<(), SqliteClientError> {
+    if branch.rules() != BranchId::for_height(params, target) {
+        return Err(PqTransparentWalletError::BranchMismatch.into());
+    }
+    Ok(())
+}
+
+/// Read a saved payment only on the selected branch. If the branch has changed,
+/// validate the original envelope for diagnosis only. Never sign or broadcast it
+/// using an upgrade selected by the stored bytes.
+fn saved_payment<P: Parameters>(
+    encoded: &[u8],
+    params: &P,
+    target: BlockHeight,
+    branch: TransactionBranch,
+) -> Result<Pczt, SqliteClientError> {
+    Pczt::parse_on_branch(encoded, params, target, branch).map_err(|error| match error {
+        pczt::v3::Error::InvalidVersion
+            if Pczt::reserved_pq_outputs(encoded, params, target).is_ok() =>
+        {
+            PqTransparentWalletError::BranchMismatch.into()
+        }
+        pczt::v3::Error::Inactive => PqTransparentWalletError::InvalidSigningRequest.into(),
+        _ => invalid("invalid saved PQ transparent signing request"),
+    })
+}
+
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Records the reviewed payment and reserves all of its legacy and typed outpoints
     /// together. Conflicting requests roll back without reserving any inputs.
@@ -114,22 +147,15 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         self.transactionally(|db| {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
+            require_branch_at(db.params, target, branch)?;
             let (account, saved): (i64, Vec<u8>) = conn.query_row(
                 "SELECT account_id, envelope FROM pq_transparent_proposals WHERE id=?1 AND length(envelope)>0", [id],
                 |row| Ok((row.get(0)?, row.get(1)?))
             ).optional()?.ok_or(PqTransparentWalletError::UnknownPayment)?;
             let decode = |bytes: &[u8]| Pczt::parse_on_branch(bytes, db.params, target, branch)
                 .map_err(|_| SqliteClientError::from(PqTransparentWalletError::InvalidSigningRequest));
-            // The saved request was checked when it was reserved, so a failure to read it
-            // again is damage, except that it may have expired since.
-            let saved_request = |bytes: &[u8]| Pczt::parse_on_branch(bytes, db.params, target, branch)
-                .map_err(|error| match error {
-                    pczt::v3::Error::Inactive => {
-                        SqliteClientError::from(PqTransparentWalletError::InvalidSigningRequest)
-                    }
-                    _ => invalid("invalid saved PQ transparent signing request"),
-                });
-            let proposal = saved_request(&saved)?;
+            let saved_request = || saved_payment(&saved, db.params, target, branch);
+            let proposal = saved_request()?;
             let spends_notes = spends_ironwood_notes(&proposal)?;
             #[cfg(feature = "orchard")]
             let note_count = if spends_notes { proposal.ironwood_spend_nullifiers().map_err(|_| invalid("invalid Ironwood spends"))?.len() } else { 0 };
@@ -179,7 +205,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             )? != 1 {
                 return Err(PqTransparentWalletError::AlreadySigned.into());
             }
-            super::change::record_signed(conn, db.params.network_type(), account, &saved_request(&saved)?)
+            super::change::record_signed(conn, db.params.network_type(), account, &saved_request()?)
         })
     }
 
@@ -248,6 +274,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         self.transactionally(|db| {
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
+            require_branch_at(db.params, target, branch)?;
             let (account, encoded, raw): (i64, Vec<u8>, Vec<u8>) = conn
                 .query_row(
                     "SELECT account_id,envelope,signed_tx FROM pq_transparent_proposals
@@ -258,8 +285,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 .optional()?
                 .ok_or(PqTransparentWalletError::UnknownPayment)?;
             checked_discovery(conn, account, db.params, target, tip)?;
-            let proposal = Pczt::parse_on_branch(&encoded, db.params, target, branch)
-                .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
+            let proposal = saved_payment(&encoded, db.params, target, branch)?;
             let tx = Transaction::read_for_branch(raw.as_slice(), branch)?;
             let txid = tx.txid();
             check_funding(conn, db.params, account, target, &proposal, Some(txid))?;

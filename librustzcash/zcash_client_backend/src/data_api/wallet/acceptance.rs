@@ -51,7 +51,8 @@ fn check(
     }
     if candidate.sapling_outputs != 0
         && candidate.has_external_funding
-        && params.is_nu_active(consensus::NetworkUpgrade::Nu8, target_height)
+        && zcash_protocol::consensus::nu8_activation_height(&params)
+            .is_some_and(|nu8| nu8 <= target_height)
     {
         return Err(AcceptanceError::SaplingFunding);
     }
@@ -205,7 +206,8 @@ fn check_pczt(
         },
     )?;
     if !pczt.sapling().outputs().is_empty()
-        && params.is_nu_active(consensus::NetworkUpgrade::Nu8, target_height)
+        && zcash_protocol::consensus::nu8_activation_height(&params)
+            .is_some_and(|nu8| nu8 <= target_height)
         && !(pczt.orchard().actions().is_empty() && pczt.ironwood().actions().is_empty())
     {
         use pczt::roles::verifier::{OrchardError, Verifier};
@@ -328,6 +330,7 @@ mod tests {
         let network = LocalNetwork {
             nu7: Some(activation - 1),
             nu8: Some(activation),
+            nu9: None,
             ..TestBuilder::<(), ()>::DEFAULT_NETWORK
         };
         let payment = |branch, has_external_funding, sapling_outputs| Candidate {

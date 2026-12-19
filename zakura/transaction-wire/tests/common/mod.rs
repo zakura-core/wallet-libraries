@@ -188,3 +188,46 @@ pub fn offset_of(raw: &[u8], field: &[u8]) -> usize {
     assert!(at >= start && at + field.len() <= start + raw.len());
     at - start
 }
+
+/// `bytes`, a v7 transaction, with the fixture coinbase bundle added and only the
+/// bundles of the types in `keep` retained (with their deltas, plus the fee delta).
+pub fn with_coinbase(
+    bytes: &[u8],
+    keep: &[zcash_primitives::transaction::v7::BundleType],
+) -> Vec<u8> {
+    use zcash_primitives::transaction::v7::{BundleData, BundleId, BundleType, Envelope};
+
+    let fixture = hex::decode(include_str!("../fixtures/v7/coinbase.hex").trim()).unwrap();
+    let coinbase = Envelope::read(&fixture[..])
+        .unwrap()
+        .effect_bundle(BundleType::COINBASE)
+        .unwrap()
+        .data
+        .clone();
+    let (header, deltas, effects, auth) = Envelope::read(bytes).unwrap().into_parts();
+    let kept = |ty: BundleType| keep.contains(&ty);
+    let deltas = deltas
+        .into_iter()
+        .filter(|d| kept(d.bundle.bundle_type) || d.bundle.bundle_type == BundleType::FEE)
+        .collect();
+    let auth = auth
+        .into_iter()
+        .filter(|b| kept(b.bundle.bundle_type))
+        .collect();
+    let coinbase = BundleData {
+        bundle: BundleId::COINBASE,
+        data: coinbase,
+    };
+    // Map keys increase: transparent (0) precedes the coinbase bundle (1).
+    let (before, after): (Vec<_>, Vec<_>) = effects
+        .into_iter()
+        .filter(|b| kept(b.bundle.bundle_type))
+        .partition(|b| b.bundle.bundle_type == BundleType::TRANSPARENT);
+    let effects = before.into_iter().chain([coinbase]).chain(after).collect();
+    let mut wire = Vec::new();
+    Envelope::new(header, deltas, effects, auth)
+        .unwrap()
+        .write(&mut wire)
+        .unwrap();
+    wire
+}
