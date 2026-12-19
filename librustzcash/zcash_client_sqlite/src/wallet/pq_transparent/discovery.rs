@@ -76,7 +76,7 @@ pub(super) fn balance<P: Parameters>(
     conn: &Connection,
     params: &P,
     id: i64,
-    min_confirmations: u32,
+    confirmations: zcash_client_backend::data_api::wallet::ConfirmationsPolicy,
 ) -> Result<PqTransparentBalanceStatus, SqliteClientError> {
     let Some(tip) = coverage::complete_tip(conn, params, id)? else {
         return Ok(PqTransparentBalanceStatus::SyncRequired);
@@ -86,6 +86,14 @@ pub(super) fn balance<P: Parameters>(
         .and_then(|height| height.checked_add(1))
         .map(BlockHeight::from_u32)
         .ok_or_else(|| invalid("invalid PQ transparent coverage height"))?;
+    let min_confirmations = super::coins::min_confirmations_for_account(
+        conn,
+        params,
+        id,
+        target,
+        confirmations,
+        false,
+    )?;
     let add = |sum: Zatoshis, value: u64| {
         Zatoshis::from_u64(value)
             .ok()
@@ -127,12 +135,12 @@ pub(super) fn finish_discovery<P: Parameters>(
     conn: &Connection,
     params: &P,
     id: i64,
-    min_confirmations: u32,
+    confirmations: zcash_client_backend::data_api::wallet::ConfirmationsPolicy,
 ) -> Result<PqTransparentSync, SqliteClientError> {
     if let Some(range) = watched_keys(conn, id, params.network_type())?.refill() {
         return Ok(PqTransparentSync::Provision(range));
     }
-    match balance(conn, params, id, min_confirmations)? {
+    match balance(conn, params, id, confirmations)? {
         PqTransparentBalanceStatus::Complete(balance) => {
             conn.execute(
                 "UPDATE pq_transparent_accounts SET initial_scan_required=0
@@ -328,7 +336,6 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 PqKeyIndex::ZERO..external_discovery_end([]),
             ));
         };
-        let min_confirmations = super::coins::min_confirmations(confirmations, false);
         // Keys last read at the same block share one check that `tip` descends from it.
         let mut on_chain = HashMap::<(u64, Vec<u8>), bool>::new();
         // An index whose block stands for the tip was checked before the scan began.
@@ -389,7 +396,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     .transactionally(|db| {
                         let conn = db.conn.0;
                         scan.verify(conn, db.params, id, &tip)?;
-                        finish_discovery(conn, db.params, id, min_confirmations)
+                        finish_discovery(conn, db.params, id, confirmations)
                     })
                     .map_err(wallet_error);
             }
@@ -524,7 +531,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 if failure.is_some() || unread {
                     Ok(None)
                 } else {
-                    finish_discovery(conn, db.params, id, min_confirmations).map(Some)
+                    finish_discovery(conn, db.params, id, confirmations).map(Some)
                 }
             });
             if let Some(e) = failure {

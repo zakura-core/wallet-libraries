@@ -1336,16 +1336,18 @@ pub(crate) fn spent_utxos_clause(
 ///
 /// # Usage requirements
 /// - `tx` must be set to the SQL variable name for the transaction in the parent.
+/// - `min_confirmations_expr` must evaluate to the minimum confirmations required for the output.
 /// - The parent must provide `:target_height` as a named argument.
-/// - The parent must provide `:min_confirmations` as a named argument.
+/// - The parent must provide `:min_confirmations` as a named argument (zero iff zero-conf
+///   shielding is enabled).
 /// - The parent is responsible for enclosing this condition in parentheses as appropriate.
-pub(crate) fn tx_unexpired_condition_minconf_0(tx: &str) -> String {
+pub(crate) fn tx_unexpired_condition_minconf_0(tx: &str, min_confirmations_expr: &str) -> String {
     format!(
         r#"
         -- tx is mined and has at least min_confirmations
         (
             {tx}.mined_height < :target_height -- tx is mined
-            AND :target_height - {tx}.mined_height >= :min_confirmations
+            AND :target_height - {tx}.mined_height >= {min_confirmations_expr}
         )
         -- or outputs may be spent with zero confirmations and the transaction is unexpired
         OR (
@@ -1710,6 +1712,7 @@ pub(crate) fn transparent_input_standing(
 /// with a lock-tier preference key.
 fn spendable_transparent_outputs_query(
     nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,
+    min_confirmations_expr: &str,
     address_predicate_sql: &str,
     lock_eligible_sql: &str,
     order_by_sql: &str,
@@ -1744,7 +1747,7 @@ fn spendable_transparent_outputs_query(
          AND ({}) -- exclude withdrawn ledger-only receives
          AND ({INPUT_AUTHORITY_CONDITION}) -- the transparent authority admits the output
          ORDER BY {order_by_sql}",
-        tx_unexpired_condition_minconf_0("t"),
+        tx_unexpired_condition_minconf_0("t", min_confirmations_expr),
         spent_utxos_clause(nu7_activation_height,),
         excluding_wallet_internal_ephemeral_outputs("u", "addresses", "t", "accounts"),
         excluding_immature_coinbase_outputs("t"),
@@ -1835,6 +1838,18 @@ pub(crate) fn get_spendable_transparent_outputs_for_addresses<P: consensus::Para
 
     let coinbase_filter = coinbase_filter_encoding(output_filter);
 
+    // We treat all transparent UTXOs as untrusted; however, if zero-conf shielding
+    // is enabled, we set the minimum number of confirmations to zero.
+    let pending_exposures = super::confirmations::AccountPendingUntrustedExposures::load_all(
+        conn,
+        params,
+        target_height,
+        confirmations_policy,
+    )?;
+    let min_confirmations = pending_exposures.transparent_default_min_confirmations();
+    let min_confirmations_expr =
+        pending_exposures.transparent_min_confirmations_sql("accounts.uuid");
+
     // This returns all matching outputs (no value target), so only the eligibility filter
     // (Part A) applies; no lock-tier ordering is imposed.
     let mut stmt_utxos = conn.prepare_cached(&spendable_transparent_outputs_query(
@@ -1842,19 +1857,12 @@ pub(crate) fn get_spendable_transparent_outputs_for_addresses<P: consensus::Para
             params,
             zcash_protocol::consensus::NetworkUpgrade::Nu7,
         ),
+        &min_confirmations_expr,
         "addresses.cached_transparent_receiver_address IN rarray(:addresses)",
         &output_eligible_condition(lock_filter, "u"),
         "addresses.cached_transparent_receiver_address, u.output_index",
         &super::transparent_reservations::legacy_unreserved_output(conn)?,
     ))?;
-
-    // We treat all transparent UTXOs as untrusted; however, if zero-conf shielding
-    // is enabled, we set the minimum number of confirmations to zero.
-    let min_confirmations = if confirmations_policy.allow_zero_conf_shielding() {
-        0u32
-    } else {
-        u32::from(confirmations_policy.untrusted())
-    };
 
     let address_values: Vec<Value> = addresses
         .iter()
@@ -1967,6 +1975,7 @@ pub(crate) fn select_spendable_transparent_outputs<P: consensus::Parameters>(
             params,
             zcash_protocol::consensus::NetworkUpgrade::Nu7,
         ),
+        ":min_confirmations",
         "accounts.uuid = :account_uuid
          AND (
              :has_address_allow_list = 0
@@ -1982,7 +1991,14 @@ pub(crate) fn select_spendable_transparent_outputs<P: consensus::Parameters>(
     let min_confirmations = if confirmations_policy.allow_zero_conf_shielding() {
         0u32
     } else {
-        u32::from(confirmations_policy.untrusted())
+        super::confirmations::load_for_account(
+            conn,
+            params,
+            account,
+            target_height,
+            confirmations_policy,
+        )?
+        .effective_untrusted_min_confirmations(confirmations_policy)
     };
 
     let address_values: Vec<Value> = address_allow_list
@@ -2087,7 +2103,14 @@ pub(crate) fn get_transparent_balances<P: consensus::Parameters>(
     let min_confirmations = if confirmations_policy.allow_zero_conf_shielding() {
         0u32
     } else {
-        u32::from(confirmations_policy.untrusted())
+        super::confirmations::load_for_account(
+            conn,
+            params,
+            account_uuid,
+            target_height,
+            confirmations_policy,
+        )?
+        .effective_untrusted_min_confirmations(confirmations_policy)
     };
 
     let mut result = HashMap::new();
@@ -2105,7 +2128,7 @@ pub(crate) fn get_transparent_balances<P: consensus::Parameters>(
          AND u.id NOT IN ({}) -- and the output is unspent
          AND ({}) -- exclude likely-spent wallet-internal ephemeral outputs
          AND ({}) -- exclude withdrawn ledger-only receives",
-        tx_unexpired_condition_minconf_0("t"),
+        tx_unexpired_condition_minconf_0("t", ":min_confirmations"),
         spent_utxos_clause(zcash_protocol::consensus::Parameters::activation_height(params, zcash_protocol::consensus::NetworkUpgrade::Nu7), ),
         excluding_wallet_internal_ephemeral_outputs("u", "addresses", "t", "accounts"),
         super::transparent_ledger::output_observation_condition("u"),
@@ -2203,31 +2226,20 @@ pub(crate) fn get_transparent_balances<P: consensus::Parameters>(
     Ok(result)
 }
 
-/// The confirmations required of transparent outputs counted in account balances.
-///
-/// We treat all transparent UTXOs as untrusted; however, if zero-conf shielding is enabled, the
-/// minimum number of confirmations is zero.
-fn balance_min_confirmations(confirmations_policy: ConfirmationsPolicy) -> u32 {
-    if confirmations_policy.allow_zero_conf_shielding() {
-        0u32
-    } else {
-        u32::from(confirmations_policy.untrusted())
-    }
-}
-
 /// Generates a SQL condition that the transaction creating an output is mined with fewer than
 /// the required confirmations, or is unmined and definitely unexpired.
 ///
 /// # Usage requirements
 /// - `tx` must be set to the SQL variable name for the transaction in the parent.
-/// - The parent must provide `:target_height` and `:min_confirmations` as named arguments.
-fn tx_unconfirmed_condition(tx: &str) -> String {
+/// - `min_confirmations_expr` must evaluate to the minimum confirmations required for the output.
+/// - The parent must provide `:target_height` as a named argument.
+fn tx_unconfirmed_condition(tx: &str, min_confirmations_expr: &str) -> String {
     format!(
         r#"
         -- the transaction that created the output is mined with not enough confirmations
         (
             {tx}.mined_height < :target_height
-            AND :target_height - {tx}.mined_height < :min_confirmations
+            AND :target_height - {tx}.mined_height < {min_confirmations_expr}
         )
         -- or the tx is unmined but definitely not expired
         OR (
@@ -2263,13 +2275,27 @@ const LEDGER_ORIGIN_CONDITION: &str = concat!("NOT :ledger_only OR ", placed_led
 /// Classifies the provenance of exactly the outputs that [`add_transparent_account_balances`]
 /// counts for `account`. An output with no recorded origin is reported as corrupted data rather
 /// than guessed.
-pub(crate) fn transparent_balance_provenance(
-    nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,
+pub(crate) fn transparent_balance_provenance<P: consensus::Parameters>(
+    params: &P,
     conn: &rusqlite::Connection,
     account: AccountUuid,
     target_height: TargetHeight,
     confirmations_policy: ConfirmationsPolicy,
 ) -> Result<BalanceProvenance, SqliteClientError> {
+    let nu7_activation_height =
+        params.activation_height(zcash_protocol::consensus::NetworkUpgrade::Nu7);
+    let min_confirmations = if confirmations_policy.allow_zero_conf_shielding() {
+        0u32
+    } else {
+        super::confirmations::load_for_account(
+            conn,
+            params,
+            account,
+            target_height,
+            confirmations_policy,
+        )?
+        .effective_untrusted_min_confirmations(confirmations_policy)
+    };
     let (missing, local_only): (bool, bool) = conn.query_row(
         &format!(
             "WITH counted AS (
@@ -2300,8 +2326,8 @@ pub(crate) fn transparent_balance_provenance(
                          WHERE oo.output_id = c.id AND oo.origin = 0
                      )
                  )",
-            tx_unexpired_condition_minconf_0("t"),
-            tx_unconfirmed_condition("t"),
+            tx_unexpired_condition_minconf_0("t", ":min_confirmations"),
+            tx_unconfirmed_condition("t", ":min_confirmations"),
             spent_utxos_clause(nu7_activation_height, ),
             excluding_wallet_internal_ephemeral_outputs("u", "addresses", "t", "accounts"),
             super::transparent_ledger::output_observation_condition("u"),
@@ -2309,7 +2335,7 @@ pub(crate) fn transparent_balance_provenance(
         named_params![
             ":account_uuid": account.0,
             ":target_height": u32::from(target_height),
-            ":min_confirmations": balance_min_confirmations(confirmations_policy),
+            ":min_confirmations": min_confirmations,
         ],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -2330,17 +2356,30 @@ pub(crate) fn transparent_balance_provenance(
 /// With `ledger_only`, only outputs projected from a receive the private ledger currently places
 /// count: legacy public, local-only, and rewound outputs are excluded, as they are from private
 /// input selection.
-#[tracing::instrument(skip(conn, account_balances))]
-pub(crate) fn add_transparent_account_balances(
-    nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,
+#[tracing::instrument(skip(params, conn, pending_exposures, account_balances))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_transparent_account_balances<P: consensus::Parameters>(
+    params: &P,
     conn: &rusqlite::Connection,
     target_height: TargetHeight,
     confirmations_policy: ConfirmationsPolicy,
+    pending_exposures: &super::confirmations::AccountPendingUntrustedExposures,
     ledger_only: bool,
     account: Option<AccountUuid>,
     account_balances: &mut HashMap<AccountUuid, AccountBalance>,
 ) -> Result<(), SqliteClientError> {
-    let min_confirmations = balance_min_confirmations(confirmations_policy);
+    let nu7_activation_height =
+        params.activation_height(zcash_protocol::consensus::NetworkUpgrade::Nu7);
+    let (min_confirmations, min_confirmations_expr) = match account {
+        Some(account_uuid) => (
+            pending_exposures.transparent_min_confirmations_for_account(account_uuid),
+            ":min_confirmations".to_string(),
+        ),
+        None => (
+            pending_exposures.transparent_default_min_confirmations(),
+            pending_exposures.transparent_min_confirmations_sql("accounts.uuid"),
+        ),
+    };
 
     let available = super::transparent_reservations::legacy_unreserved_output(conn)?;
     let mut stmt_account_spendable_balances = conn.prepare(&format!(
@@ -2359,7 +2398,7 @@ pub(crate) fn add_transparent_account_balances(
          AND ({}) -- exclude withdrawn ledger-only receives
          AND (:account IS NULL OR accounts.uuid = :account)
          GROUP BY accounts.uuid, lock_expiry_height, reserved, is_coinbase, is_mature",
-        tx_unexpired_condition_minconf_0("t"),
+        tx_unexpired_condition_minconf_0("t", &min_confirmations_expr),
         spent_utxos_clause(nu7_activation_height,),
         excluding_wallet_internal_ephemeral_outputs("u", "addresses", "t", "accounts"),
         LEDGER_ORIGIN_CONDITION,
@@ -2422,7 +2461,7 @@ pub(crate) fn add_transparent_account_balances(
     // with min_confirmations == 0, zero-conf spends are allowed and therefore the value will
     // appear in the spendable balance and we don't want to double-count it.
     // TODO (#1592): Ability to distinguish between Transparent pending change and pending non-change
-    if min_confirmations > 0 {
+    if !confirmations_policy.allow_zero_conf_shielding() {
         let mut stmt_account_unconfirmed_balances = conn.prepare(&format!(
             "SELECT accounts.uuid, u.lock_expiry_height, SUM(u.value_zat), NOT ({available}) AS reserved,
                 (IFNULL(t.tx_index, 1) == 0) AS is_coinbase
@@ -2437,7 +2476,7 @@ pub(crate) fn add_transparent_account_balances(
              AND ({}) -- exclude withdrawn ledger-only receives
              AND (:account IS NULL OR accounts.uuid = :account)
          GROUP BY accounts.uuid, lock_expiry_height, reserved, is_coinbase",
-            tx_unconfirmed_condition("t"),
+            tx_unconfirmed_condition("t", &min_confirmations_expr),
             spent_utxos_clause(nu7_activation_height,),
             excluding_wallet_internal_ephemeral_outputs("u", "addresses", "t", "accounts"),
             LEDGER_ORIGIN_CONDITION,

@@ -517,6 +517,31 @@ impl<'conn> ExtensionTransaction<'conn> {
     }
 }
 
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// Returns an account's cumulative pending untrusted exposure at `target_height` under
+    /// `confirmations_policy`.
+    ///
+    /// Downstream callers (such as pending-spendable UI views) can pass the returned
+    /// [`zcash_client_backend::data_api::wallet::PendingUntrustedExposure`] to
+    /// [`ConfirmationsPolicy::confirmations_until_spendable_with_exposure`] so they evaluate the
+    /// same cumulative tier boundaries as wallet balance and input selection.
+    pub fn pending_untrusted_exposure(
+        &self,
+        account: AccountUuid,
+        target_height: TargetHeight,
+        confirmations_policy: ConfirmationsPolicy,
+    ) -> Result<zcash_client_backend::data_api::wallet::PendingUntrustedExposure, SqliteClientError>
+    {
+        wallet::confirmations::load_for_account(
+            self.conn.borrow(),
+            &self.params,
+            account,
+            target_height,
+            confirmations_policy,
+        )
+    }
+}
+
 impl<C, P, CL, R> WalletDb<C, P, CL, R> {
     /// Returns the network parameters that this walletdb instance is bound to.
     pub fn params(&self) -> &P {
@@ -1927,6 +1952,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
     ) -> Result<Vec<ReceivedTransactionOutput>, Self::Error> {
         let outputs = wallet::get_received_outputs(
             self.conn.borrow(),
+            &self.params,
             txid,
             target_height,
             confirmations_policy,

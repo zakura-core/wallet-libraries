@@ -63,13 +63,9 @@ impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             return Err(PqTransparentWalletError::DiscoveryIncomplete.into());
         }
         check_activation(&self.params, height).map_err(|_| PqTransparentWalletError::Inactive)?;
-        load_spendable_coins(
-            &conn,
-            &self.params,
-            id,
-            height,
-            min_confirmations(confirmations, false),
-        )
+        let min_confs =
+            min_confirmations_for_account(&conn, &self.params, id, height, confirmations, false)?;
+        load_spendable_coins(&conn, &self.params, id, height, min_confs)
     }
 
     /// Returns mature, unreserved PQ transparent receipts with the confirmations
@@ -89,13 +85,9 @@ impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             return Err(PqTransparentWalletError::DiscoveryIncomplete.into());
         }
         check_activation(&self.params, height).map_err(|_| PqTransparentWalletError::Inactive)?;
-        load_spendable_receipts(
-            &conn,
-            &self.params,
-            id,
-            height,
-            min_confirmations(confirmations, false),
-        )
+        let min_confs =
+            min_confirmations_for_account(&conn, &self.params, id, height, confirmations, false)?;
+        load_spendable_receipts(&conn, &self.params, id, height, min_confs)
     }
 }
 
@@ -104,14 +96,34 @@ impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 /// The policy's zero-confirmation exception applies to `shielding` only: legacy coins are
 /// only ever shielded, but a PQ coin can also pay a recipient, and a payment keeps the
 /// untrusted depth.
-pub(super) fn min_confirmations(confirmations: ConfirmationsPolicy, shielding: bool) -> u32 {
+///
+/// When `confirmations` defines untrusted amount tiers and zero-conf shielding does not apply,
+/// this resolves the account's cumulative pending untrusted exposure at `target`.
+pub(super) fn min_confirmations_for_account<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    account_id: i64,
+    target: BlockHeight,
+    confirmations: ConfirmationsPolicy,
+    shielding: bool,
+) -> Result<u32, SqliteClientError> {
     if shielding {
         #[cfg(feature = "transparent-inputs")]
         if confirmations.allow_zero_conf_shielding() {
-            return 0;
+            return Ok(0);
         }
     }
-    u32::from(confirmations.untrusted())
+    if !confirmations.has_untrusted_tiers() {
+        return Ok(u32::from(confirmations.untrusted()));
+    }
+    let exposure = wallet::confirmations::load_for_account_id(
+        conn,
+        params,
+        account_id,
+        zcash_client_backend::data_api::wallet::TargetHeight::from(target),
+        confirmations,
+    )?;
+    Ok(exposure.effective_untrusted_min_confirmations(confirmations))
 }
 
 /// Reads and validates the funding of every candidate in the caller's wallet snapshot,

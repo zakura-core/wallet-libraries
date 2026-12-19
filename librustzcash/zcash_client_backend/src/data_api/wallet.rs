@@ -36,10 +36,7 @@ to a wallet-internal shielded address, as described in [ZIP 316](https://zips.z.
 
 use nonempty::NonEmpty;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
-use std::{
-    num::NonZeroU32,
-    ops::{Add, Sub},
-};
+use std::ops::{Add, Sub};
 
 use shardtree::error::{QueryError, ShardTreeError};
 
@@ -126,6 +123,10 @@ mod acceptance;
 #[cfg(feature = "pczt")]
 pub use acceptance::validate_pczt_for_target;
 pub use acceptance::validate_transaction_for_target;
+mod confirmations;
+pub use confirmations::{
+    ConfirmationTier, ConfirmationsPolicy, ConfirmationsPolicyError, PendingUntrustedExposure,
+};
 pub mod input_selection;
 use input_selection::{
     GreedyInputSelector, GreedyInputSelectorError, InputSelector, InputSelectorError,
@@ -415,277 +416,6 @@ where
     }
 }
 
-/// A description of the policy that is used to determine what notes are available for spending,
-/// based upon the number of confirmations (the number of blocks in the chain since and including
-/// the block in which a note was produced.)
-///
-/// See [`ZIP 315`] for details including the definitions of "trusted" and "untrusted" notes.
-///
-/// An error indicating that a [`ConfirmationsPolicy`] could not be constructed because the
-/// trusted confirmation count exceeds the untrusted confirmation count.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConfirmationsPolicyError;
-
-impl core::fmt::Display for ConfirmationsPolicyError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "Trusted confirmations must not exceed untrusted confirmations"
-        )
-    }
-}
-
-/// [`ZIP 315`]: https://zips.z.cash/zip-0315
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConfirmationsPolicy {
-    trusted: NonZeroU32,
-    untrusted: NonZeroU32,
-    #[cfg(feature = "transparent-inputs")]
-    allow_zero_conf_shielding: bool,
-}
-
-/// The default confirmations policy according to [`ZIP 315`].
-///
-/// * Require 3 confirmations for "trusted" transaction outputs (outputs produced by the wallet)
-/// * Require 10 confirmations for "untrusted" outputs (those sent to the wallet by external/third
-///   parties)
-/// * Allow zero-conf shielding of transparent UTXOs irrespective of their origin, but treat the
-///   resulting shielding transaction's outputs as though the original transparent UTXOs had
-///   instead been received as untrusted shielded outputs.
-///
-/// [`ZIP 315`]: https://zips.z.cash/zip-0315
-impl Default for ConfirmationsPolicy {
-    fn default() -> Self {
-        ConfirmationsPolicy {
-            // 3
-            trusted: NonZeroU32::MIN.saturating_add(2),
-            // 10
-            untrusted: NonZeroU32::MIN.saturating_add(9),
-            #[cfg(feature = "transparent-inputs")]
-            allow_zero_conf_shielding: true,
-        }
-    }
-}
-
-impl ConfirmationsPolicy {
-    /// A policy to use the minimum number of confirmations possible: 1 confirmation for shielded
-    /// notes irrespective of origin, and 0 confirmations for spends of transparent UTXOs in
-    /// wallet-internal shielding transactions.
-    pub const MIN: Self = ConfirmationsPolicy {
-        trusted: NonZeroU32::MIN,
-        untrusted: NonZeroU32::MIN,
-        #[cfg(feature = "transparent-inputs")]
-        allow_zero_conf_shielding: true,
-    };
-
-    /// Constructs a new `ConfirmationsPolicy` with `trusted` and `untrusted` fields set to the
-    /// provided values.
-    ///
-    /// The number of confirmations required for trusted notes must be less than or equal to the
-    /// number of confirmations required for untrusted notes; this returns an error if this
-    /// invariant is violated.
-    ///
-    /// WARNING: This should only be used with great care to avoid problems of transaction
-    /// distinguishability; prefer [`ConfirmationsPolicy::default()`] instead.
-    pub fn new(
-        trusted: NonZeroU32,
-        untrusted: NonZeroU32,
-        #[cfg(feature = "transparent-inputs")] allow_zero_conf_shielding: bool,
-    ) -> Result<Self, ConfirmationsPolicyError> {
-        if trusted > untrusted {
-            Err(ConfirmationsPolicyError)
-        } else {
-            Ok(Self {
-                trusted,
-                untrusted,
-                #[cfg(feature = "transparent-inputs")]
-                allow_zero_conf_shielding,
-            })
-        }
-    }
-
-    /// Constructs a new `ConfirmationsPolicy` with `trusted` and `untrusted` fields both
-    /// set to `min_confirmations`.
-    ///
-    /// WARNING: This should only be used with great care to avoid problems of transaction
-    /// distinguishability; prefer [`ConfirmationsPolicy::default()`] instead.
-    pub fn new_symmetrical(
-        min_confirmations: NonZeroU32,
-        #[cfg(feature = "transparent-inputs")] allow_zero_conf_shielding: bool,
-    ) -> Self {
-        Self {
-            trusted: min_confirmations,
-            untrusted: min_confirmations,
-            #[cfg(feature = "transparent-inputs")]
-            allow_zero_conf_shielding,
-        }
-    }
-
-    /// Constructs a new `ConfirmationsPolicy` with `trusted` and `untrusted` fields set to the
-    /// provided values, which must both be nonzero. The number of trusted confirmations required
-    /// must be less than or equal to the number of untrusted confirmations required.
-    ///
-    /// # Panics
-    /// Panics if `trusted > untrusted` or either argument value is zero.
-    #[cfg(any(test, feature = "test-dependencies"))]
-    pub fn new_unchecked(
-        trusted: u32,
-        untrusted: u32,
-        #[cfg(feature = "transparent-inputs")] allow_zero_conf_shielding: bool,
-    ) -> Self {
-        Self::new(
-            NonZeroU32::new(trusted).expect("trusted must be nonzero"),
-            NonZeroU32::new(untrusted).expect("untrusted must be nonzero"),
-            #[cfg(feature = "transparent-inputs")]
-            allow_zero_conf_shielding,
-        )
-        .expect("trusted must be <= untrusted")
-    }
-
-    /// Constructs a new `ConfirmationsPolicy` with `trusted` and `untrusted` fields both
-    /// set to `min_confirmations`.
-    ///
-    /// # Panics
-    /// Panics if `min_confirmations == 0`
-    #[cfg(any(test, feature = "test-dependencies"))]
-    pub fn new_symmetrical_unchecked(
-        min_confirmations: u32,
-        #[cfg(feature = "transparent-inputs")] allow_zero_conf_shielding: bool,
-    ) -> Self {
-        Self::new_symmetrical(
-            NonZeroU32::new(min_confirmations).expect("min_confirmations must be nonzero"),
-            #[cfg(feature = "transparent-inputs")]
-            allow_zero_conf_shielding,
-        )
-    }
-
-    /// Returns the number of confirmations required before trusted notes may be spent.
-    ///
-    /// See [`ZIP 315`] for details.
-    ///
-    /// [`ZIP 315`]: https://zips.z.cash/zip-0315#trusted-and-untrusted-txos
-    pub fn trusted(&self) -> NonZeroU32 {
-        self.trusted
-    }
-
-    /// Returns the number of confirmations required before untrusted notes may be spent.
-    ///
-    /// See [`ZIP 315`] for details.
-    ///
-    /// [`ZIP 315`]: https://zips.z.cash/zip-0315#trusted-and-untrusted-txos
-    pub fn untrusted(&self) -> NonZeroU32 {
-        self.untrusted
-    }
-
-    /// Returns the shielded anchor height to use for a transaction targeting `target_height` under
-    /// this policy: chain tip (`target_height - 1`) less the trusted anchor depth.
-    /// Spend confirmation thresholds still count from the target height independently.
-    ///
-    /// This is the anchor used to interpret a proposal step that carries no explicit anchor height —
-    /// a purely transparent step, whose anchor is unused (see
-    /// [`crate::proposal::Step::anchor_height`]).
-    pub fn anchor_height(&self, target_height: TargetHeight) -> BlockHeight {
-        target_height
-            .saturating_sub(1)
-            .saturating_sub(u32::from(self.trusted()))
-    }
-
-    /// Returns whether or not transparent inputs may be spent with zero confirmations in shielding
-    /// transactions.
-    #[cfg(feature = "transparent-inputs")]
-    pub fn allow_zero_conf_shielding(&self) -> bool {
-        self.allow_zero_conf_shielding
-    }
-
-    /// Returns the number of confirmations until a transaction output is considered spendable,
-    /// given information about the output and the inputs to the transaction that produced it.
-    ///
-    /// A result of zero only satisfies the confirmation policy. Shielded outputs must also be
-    /// included in the selected anchor and have a usable witness, and locked outputs remain
-    /// unavailable for selection.
-    ///
-    /// # Parameters
-    /// - `target_height`: The minimum height at which the output will be potentially spent.
-    /// - `pool_type`: The Zcash pool that the output was received into.
-    /// - `receiving_key_scope`: The ZIP 32 [`Scope`] of the key that received the output,
-    ///   or `None` if the scope is unknown or corresponds to the ephemeral transparent
-    ///   key scope.
-    /// - `mined_height`: The block height at which the transaction that produced the output was
-    ///   mined, if any.
-    /// - `tx_trusted`: A boolean flag indicating whether the received transaction has been
-    ///   explicitly marked as trusted by the user.
-    /// - `max_shielding_input_height`: For outputs that are the result of wallet-internal
-    ///   shielding transactions, the maximum height at which any transparent input to that
-    ///   transaction was received.
-    /// - `tx_shielding_inputs_trusted`: For outputs that are the result of wallet-internal
-    ///   shielding transactions, a flag indicating whether all transparent inputs to that
-    ///   transaction have been explicitly marked as trusted by the user.
-    #[allow(clippy::too_many_arguments)]
-    pub fn confirmations_until_spendable(
-        &self,
-        target_height: TargetHeight,
-        pool_type: PoolType,
-        receiving_key_scope: Option<Scope>,
-        mined_height: Option<BlockHeight>,
-        tx_trusted: bool,
-        max_shielding_input_height: Option<BlockHeight>,
-        tx_shielding_inputs_trusted: bool,
-    ) -> u32 {
-        // Trusted outputs of transactions mined at heights greater than `trusted_height` will not
-        // be treated as spendable.
-        let trusted_height = target_height.saturating_sub(u32::from(self.trusted));
-        // Untrusted outputs of transactions mined at heights greater than `untrusted_height` will
-        // not be treated as spendable.
-        let untrusted_height = target_height.saturating_sub(u32::from(self.untrusted));
-
-        // Calculate the possible options for confirmations.
-        // - If the output's tx is unmined, we are constantly waiting for the maximum number of
-        //   confirmations.
-        // - If the output's tx is mined, the required number of confirmations decreases to a floor
-        //   of zero.
-        let confs_for_trusted =
-            mined_height.map_or(u32::from(self.trusted), |h| h - trusted_height);
-        let confs_for_untrusted =
-            mined_height.map_or(u32::from(self.untrusted), |h| h - untrusted_height);
-        match pool_type {
-            PoolType::Transparent => {
-                #[cfg(feature = "transparent-inputs")]
-                let zc_shielding = self.allow_zero_conf_shielding;
-                #[cfg(not(feature = "transparent-inputs"))]
-                let zc_shielding = false;
-
-                if zc_shielding {
-                    0
-                } else if tx_trusted || receiving_key_scope == Some(Scope::Internal) {
-                    confs_for_trusted
-                } else {
-                    confs_for_untrusted
-                }
-            }
-            PoolType::Shielded(_) => {
-                if tx_trusted {
-                    confs_for_trusted
-                } else if receiving_key_scope == Some(Scope::Internal) {
-                    // If the note was the output of a shielding transaction, we use the mined
-                    // height of the transparent source funds & their trust status instead of the
-                    // height at which the shielding transaction was mined.
-                    if let Some(h) = max_shielding_input_height {
-                        if tx_shielding_inputs_trusted {
-                            h - trusted_height
-                        } else {
-                            h - untrusted_height
-                        }
-                    } else {
-                        confs_for_trusted
-                    }
-                } else {
-                    confs_for_untrusted
-                }
-            }
-        }
-    }
-}
-
 /// Select transaction inputs, compute fees, and construct a proposal for a transaction or series
 /// of transactions that can then be authorized and made ready for submission to the network with
 /// [`create_proposed_transactions`].
@@ -752,7 +482,7 @@ where
     // later based on the input source (whether it's trusted or not) and the
     // number of confirmations
     let maybe_intial_heights = wallet_db
-        .get_target_and_anchor_heights(confirmations_policy.trusted)
+        .get_target_and_anchor_heights(confirmations_policy.trusted())
         .map_err(InputSelectorError::DataSource)?;
     let (target_height, anchor_height) =
         maybe_intial_heights.ok_or_else(|| InputSelectorError::SyncRequired)?;
@@ -1103,7 +833,7 @@ where
     ChangeT: ChangeStrategy<MetaSource = DbT>,
 {
     let (target_height, anchor_height) = wallet_db
-        .get_target_and_anchor_heights(confirmations_policy.trusted)
+        .get_target_and_anchor_heights(confirmations_policy.trusted())
         .map_err(|e| Error::from(InputSelectorError::DataSource(e)))?
         .ok_or_else(|| Error::from(InputSelectorError::SyncRequired))?;
 
@@ -1201,7 +931,7 @@ where
     FeeRuleT: FeeRule + Clone,
 {
     let (target_height, anchor_height) = wallet_db
-        .get_target_and_anchor_heights(ConfirmationsPolicy::default().trusted)
+        .get_target_and_anchor_heights(ConfirmationsPolicy::default().trusted())
         .map_err(|e| Error::from(InputSelectorError::DataSource(e)))?
         .ok_or_else(|| Error::from(InputSelectorError::SyncRequired))?;
 
