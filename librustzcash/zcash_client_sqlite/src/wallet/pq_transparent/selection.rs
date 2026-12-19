@@ -1,5 +1,4 @@
-//! Select indexed wallet coins and reserve them for a payment. Change goes back to the receiver
-//! of a key the payment spends from, so selection never issues a key.
+//! Reserve indexed wallet coins. PQ change reuses issued external child zero.
 //! Shielding moves every spendable PQ transparent coin into the account's Ironwood pool.
 use super::{active_target, checked_discovery, coins, proposals};
 use crate::{
@@ -7,7 +6,7 @@ use crate::{
     error::{PqTransparentWalletError, SqliteClientError},
     wallet,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::borrow::BorrowMut;
 use uuid::Uuid;
 use zakura_pq_keys::{PqKeyPolicy, PqKeyScope};
@@ -24,8 +23,8 @@ use zcash_protocol::consensus::{BlockHeight, NetworkConstants, Parameters};
 impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, R> {
     /// Selects PQ transparent receipts with the confirmations `confirmations` requires of
     /// transparent coins, at the supplied indexed tip. Legacy coins chosen by the wallet's
-    /// transparent selector may also contribute. Any change goes back to the receiver of the
-    /// spent PQ transparent key with the lowest key index. A payment of legacy coins alone
+    /// transparent selector may also contribute. PQ transparent change requires an issued
+    /// external child zero of that account. A payment of legacy coins alone
     /// pays no change, as ZIP 333 requires. For an exact payment to a PQ transparent
     /// recipient, the wallet also tries adding a PQ transparent coin if legacy funds fall
     /// short or need change. The wallet selects mature PQ transparent coinbase coins only
@@ -33,7 +32,6 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
     pub fn propose_pq_transparent_spend(
         &mut self,
         account: AccountUuid,
-
         indexed_tip: &BlockId,
         mut legacy_inputs: Vec<SelectedCoin>,
         recipient: &Destination,
@@ -112,6 +110,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                     db.params,
                     target,
                     Some(fvk.to_ovk(orchard::keys::Scope::Internal)),
+                    None,
                     coins,
                     &recipient,
                     PaymentAmount::Max,
@@ -257,11 +256,31 @@ fn select_and_reserve<P: Parameters + Clone>(
     };
     #[cfg(not(feature = "orchard"))]
     let sending_key = None;
+    // checked_discovery verified coverage at this tip. Do not issue a key
+    // during selection, even if the account already has a key in storage.
+    let issued_zero = conn
+        .query_row(
+            "SELECT public_key, commitment FROM pq_transparent_keys
+         WHERE account_id=?1 AND scope=0 AND key_index=0 AND issued=1",
+            [id],
+            |r| Ok((r.get::<_, [u8; 40]>(0)?, r.get::<_, [u8; 32]>(1)?)),
+        )
+        .optional()?;
+    let issued_zero = if let Some((key, commitment)) = issued_zero {
+        use transparent::pq::{ParameterSet, single_key};
+        if single_key::commitment(ParameterSet::Bonsai, &key).ok() != Some(commitment) {
+            return Err(PqTransparentWalletError::InvalidIndexData.into());
+        }
+        Some((key, key_origin(conn, params, id)?(0)))
+    } else {
+        None
+    };
     let quote = |inputs: &[SelectedCoin]| {
         payment::propose_for_account(
             params,
             target,
             sending_key.clone(),
+            issued_zero.clone(),
             inputs,
             recipient,
             amount,
@@ -292,7 +311,7 @@ fn select_and_reserve<P: Parameters + Clone>(
     } else {
         None
     };
-    // Legacy coins that need change can still add a PQ coin, whose key then takes it.
+    // Legacy coins that need change can still add a PQ coin, allowing change to child zero.
     // A spendable coin may cost more in fees than it contributes. Keep the legacy
     // quote error if no mixed payment succeeds.
     let legacy_count = inputs.len();

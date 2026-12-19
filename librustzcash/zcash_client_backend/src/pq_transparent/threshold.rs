@@ -879,6 +879,72 @@ mod tests {
         let combined = combine(a, [b]).unwrap();
         finalize_and_extract(combined, &funding).unwrap();
     }
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn ironwood_recovery_respects_verified_ownership_and_threshold_inputs() {
+        use crate::pq_transparent::payment::propose_for_account;
+        use orchard::{keys::Scope, note_encryption::IronwoodDomain};
+        use zcash_keys::keys::UnifiedSpendingKey;
+        use zcash_note_encryption::{try_note_decryption, try_output_recovery_with_ovk};
+        let policy = two_of_three();
+        let address =
+            ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
+        let Spend { coin, .. } = spend(&address);
+        let single = crate::pq_transparent::payment::tests::pq_coin(0, 2_000_000);
+        let fvk = UnifiedSpendingKey::from_seed(&NETWORK, &[44; 32], AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key()
+            .orchard()
+            .unwrap()
+            .clone();
+        for scope in [Scope::Internal, Scope::External] {
+            let to = fvk.address_at(1u32, scope);
+            let ivk = fvk.to_ivk(scope).prepare();
+            let ovk = fvk.to_ovk(scope);
+            for (input, known, expected) in [
+                (&coin, true, false),
+                (&single, false, false),
+                (&single, true, true),
+            ] {
+                let dest = Destination::Ironwood {
+                    network: NetworkType::Test,
+                    address: to,
+                    ovk: Some(ovk.clone()),
+                    user_address: None,
+                };
+                let quote = propose_for_account(
+                    &NETWORK,
+                    target(),
+                    known.then(|| ovk.clone()),
+                    None,
+                    std::slice::from_ref(input),
+                    &dest,
+                    PaymentAmount::Max,
+                    None,
+                    &FeeRule::standard(),
+                )
+                .unwrap();
+                assert!(!quote.pczt.spends_ironwood_notes().unwrap());
+                let bundle = quote.pczt.ironwood_bundle().unwrap().unwrap();
+                let action = bundle
+                    .actions()
+                    .iter()
+                    .find(|a| a.output().recipient().as_ref() == Some(&to))
+                    .unwrap();
+                let domain = IronwoodDomain::for_pczt_action(action);
+                assert!(try_note_decryption(&domain, &ivk, action).is_some());
+                let recovered = try_output_recovery_with_ovk(
+                    &domain,
+                    &ovk,
+                    action,
+                    action.cv_net(),
+                    &action.output().encrypted_note().out_ciphertext,
+                );
+                assert_eq!(recovered.is_some(), expected);
+            }
+        }
+    }
+
     fn signature_count(pczt: &Pczt) -> usize {
         pczt.pq_transparent()
             .inputs()

@@ -280,7 +280,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             require_scanned_tip_hash(conn, &watch_set.target)?;
             if watch_scan::snapshot(conn,db.params,id)?.is_some(){
                 watch_scan::verify(conn,db.params,id,watch_set)?;
-                return watch_scan::replace(conn,id,watch_set,receives,spends)
+                return watch_scan::replace(conn,id,watch_set,receives,spends,true)
             }
             let scan = coverage::Scan::begin(conn, db.params, id, &watch_set.target)?;
             if scan.start != watch_set.scan_start {
@@ -578,6 +578,102 @@ mod tests {
                     params![h, hash.as_slice(), 1_700_000_000u32 + h],
                 )
                 .unwrap();
+        }
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn signer_sync_can_add_issuance_after_observing_a_payment() {
+        use viewing::{Reuse, Source};
+        use zcash_address::unified::{Container, Encoding, Fvk, Revision, Ufvk, Uitem, Uivk};
+        use zcash_client_backend::data_api::{Account as _, WalletRead as _};
+        use zcash_client_backend::pq_transparent::{
+            ExportIntent, export_pq_transparent_ufvk, export_pq_transparent_uivk,
+        };
+        let (mut db, local, mut signer, network) = setup_private_wallet_at(NU8);
+        let account = db.get_account(local).unwrap().unwrap();
+        let (_, _, raw) = Ufvk::decode(&account.ufvk().unwrap().encode(&network).unwrap()).unwrap();
+        let orchard = raw
+            .items_as_parsed()
+            .iter()
+            .find(|i| matches!(i, Uitem::Data(Fvk::Orchard(_))))
+            .unwrap()
+            .clone();
+        let base = Ufvk::try_from_items(Revision::R2, vec![orchard]).unwrap();
+        let encoded = export_pq_transparent_ufvk(
+            &mut signer,
+            zip32::AccountId::ZERO,
+            Some(&base),
+            ExportIntent::Monitor,
+        )
+        .unwrap();
+        db.delete_account(local).unwrap();
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty((NU8 - 1).into(), BlockHash([0x99; 32])),
+            None,
+        );
+        let source = Source([3; 32]);
+        let id = db
+            .pair_pq_viewing_key("Paired", &birthday, &encoded, |_, _| Some(source))
+            .unwrap();
+        seed_blocks(&mut db, NU8, 120);
+        assert!(matches!(
+            db.issue_imported_pq_receiver(id, Reuse::Refuse).unwrap(),
+            IssuedReceiver::SyncRequired
+        ));
+        let PqTransparentWatchState::Watch(w) = db.pq_transparent_private_watch_set(id).unwrap()
+        else {
+            panic!()
+        };
+        let coin = PqRecoveredReceive {
+            key_index: 0,
+            txid: [3; 32],
+            output_index: 0,
+            value_zat: 17,
+            mined_height: NU8,
+            coinbase: false,
+        };
+        db.apply_pq_transparent_private_recovery(&w, &[coin], &[], super::one_confirmation())
+            .unwrap();
+        assert!(db.issue_imported_pq_receiver(id, Reuse::Refuse).is_err());
+        let grant = export_pq_transparent_uivk(
+            &mut signer,
+            zip32::AccountId::ZERO,
+            1,
+            ExportIntent::DelegateZero(&mut |_| true),
+        )
+        .unwrap();
+        let receiver = Uivk::decode(&grant).unwrap().2.pq_incoming().unwrap().0[0];
+        assert_eq!(receiver, watch_scan::receiver(&w.keys[0]));
+        db.import_pq_viewing_update(id, NU8, &grant, |_, _, _| Some(source))
+            .unwrap();
+        assert!(db.issue_imported_pq_receiver(id, Reuse::Refuse).is_err());
+        let IssuedReceiver::Reused(address) = db
+            .issue_imported_pq_receiver(id, Reuse::Allow(receiver))
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(address, pq_only_address(&network, w.keys[0].commitment));
+        #[cfg(feature = "transparent-inputs")]
+        {
+            db.apply_transparent_policy(Public).unwrap();
+            db.set_transparent_ledger_mode(Public);
+            assert!(!db.forget_transparent_ledger().unwrap().removed_nothing());
+            assert!(db.forget_transparent_ledger().unwrap().removed_nothing());
+            assert!(matches!(
+                db.issue_imported_pq_receiver(id, Reuse::Refuse).unwrap(),
+                IssuedReceiver::SyncRequired
+            ));
+            assert!(
+                db.conn
+                    .query_row(
+                        "SELECT issued AND consent AND authorized FROM pq_watch",
+                        [],
+                        |r| r.get::<_, bool>(0)
+                    )
+                    .unwrap()
+            );
         }
     }
 

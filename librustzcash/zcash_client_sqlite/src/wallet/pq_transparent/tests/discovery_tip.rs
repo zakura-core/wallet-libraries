@@ -695,35 +695,10 @@ async fn public_discovery_backfills_empty_raw_after_private_recovery_in_one_roun
     else {
         panic!("expected provisioned watch set");
     };
-    use transparent::{address::Script, bundle::OutPoint, pq::ParameterSet};
-    use zcash_primitives::transaction::{
-        Authorized, TransactionData,
-        v7::{PqParts, PqTxIn, PqTxOut, V7Fields},
-    };
-    use zcash_protocol::{consensus::BranchId, value::Zatoshis};
-    let transaction = |prevout, outputs| {
-        let tx = TransactionData::<Authorized>::from_parts_v7_with_pq(
-            BranchId::Nu8,
-            0,
-            TIP.into(),
-            None,
-            None,
-            None,
-            None,
-            V7Fields::default(),
-            Some(PqParts::from_parts(
-                vec![PqTxIn::from_parts(prevout, Script::default(), u32::MAX)],
-                outputs,
-            )),
-        )
-        .unwrap()
-        .freeze()
-        .unwrap();
-        let mut raw = Vec::new();
-        tx.write(&mut raw).unwrap();
-        (*tx.txid().as_ref(), raw)
-    };
-    let (funding, funding_raw) = transaction(
+    use transparent::{bundle::OutPoint, pq::ParameterSet};
+    use zcash_primitives::transaction::v7::PqTxOut;
+    use zcash_protocol::value::Zatoshis;
+    let (funding, funding_raw) = index_tx(
         OutPoint::new([1; 32], 0),
         vec![PqTxOut::new(
             Zatoshis::const_from_u64(42_000),
@@ -731,7 +706,7 @@ async fn public_discovery_backfills_empty_raw_after_private_recovery_in_one_roun
             watch_set.keys[0].commitment,
         )],
     );
-    let (spender, spend_raw) = transaction(OutPoint::new(funding, 0), vec![]);
+    let (spender, spend_raw) = index_tx(OutPoint::new(funding, 0), vec![]);
     index.lock().unwrap().transactions = vec![
         RawTransaction {
             data: funding_raw.clone(),
@@ -814,5 +789,98 @@ async fn public_discovery_backfills_empty_raw_after_private_recovery_in_one_roun
             index.lock().unwrap().history_starts,
             vec![u64::from(u32::from(current.scan_start))]
         );
+    }
+}
+
+fn index_tx(
+    prevout: transparent::bundle::OutPoint,
+    outputs: Vec<zcash_primitives::transaction::v7::PqTxOut>,
+) -> ([u8; 32], Vec<u8>) {
+    use transparent::address::Script;
+    use zcash_primitives::transaction::{
+        Authorized, TransactionData,
+        v7::{PqParts, PqTxIn, V7Fields},
+    };
+    use zcash_protocol::consensus::BranchId;
+
+    let tx = TransactionData::<Authorized>::from_parts_v7_with_pq(
+        BranchId::Nu8,
+        0,
+        TIP.into(),
+        None,
+        None,
+        None,
+        None,
+        V7Fields::default(),
+        Some(PqParts::from_parts(
+            vec![PqTxIn::from_parts(prevout, Script::default(), u32::MAX)],
+            outputs,
+        )),
+    )
+    .unwrap()
+    .freeze()
+    .unwrap();
+    let mut raw = Vec::new();
+    tx.write(&mut raw).unwrap();
+    (*tx.txid().as_ref(), raw)
+}
+
+#[tokio::test]
+async fn public_watch_only_receipts_survive_reopening_without_double_credit() {
+    use crate::wallet::pq_transparent::{one_confirmation, viewing::Source};
+    use transparent::{bundle::OutPoint, pq::ParameterSet};
+    use zcash_address::unified::{Encoding, Ivk, Revision, Uitem, Uivk, pq_viewing::Mapping};
+    use zcash_primitives::transaction::v7::PqTxOut;
+    use zcash_protocol::{consensus::Parameters as _, value::Zatoshis};
+    let (file, mut db, _, _, index, mut client) = wallet_and_index(1, |_| None).await;
+    let birthday =
+        AccountBirthday::from_parts(ChainState::empty(1u32.into(), BlockHash([0; 32])), None);
+    let key = Uivk::try_from_items(
+        Revision::R2,
+        vec![
+            Uitem::Data(Ivk::Unknown {
+                typecode: 4,
+                data: vec![1; 33],
+            }),
+            Uitem::Metadata(Mapping::explicit([])),
+        ],
+    )
+    .unwrap()
+    .encode(&network().network_type());
+    let account = db
+        .pair_pq_viewing_key("Watch", &birthday, &key, |_, _| Some(Source([4; 32])))
+        .unwrap();
+    db.conn.execute("INSERT OR REPLACE INTO blocks (height, hash, time, sapling_tree) VALUES (?1, ?2, ?3, X'')",
+        params![TIP,block(TIP,7).hash,1_700_000_000u32 + TIP]).unwrap();
+    let received = |h: u32| RawTransaction {
+        height: h.into(),
+        data: index_tx(
+            OutPoint::new([h as u8; 32], 0),
+            vec![PqTxOut::new(
+                Zatoshis::const_from_u64(42_000),
+                ParameterSet::Bonsai,
+                [1; 32],
+            )],
+        )
+        .1,
+    };
+    index.lock().unwrap().transactions.push(received(TIP - 1));
+    for expected in [42000, 84000, 84000] {
+        let PqTransparentSync::Complete(balance) = db
+            .sync_pq_transparent_account(&mut client, account, one_confirmation())
+            .await
+            .unwrap()
+        else {
+            panic!("monitor requested a signer")
+        };
+        assert_eq!(balance.monitored_value.into_u64(), expected);
+        assert_eq!(balance.spendable_value, Zatoshis::ZERO);
+        drop(db);
+        if expected == 42000 {
+            index.lock().unwrap().transactions.push(received(TIP));
+        }
+        db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng())
+            .unwrap()
+            .with_transparent_ledger_mode(TransparentLedgerMode::Public);
     }
 }

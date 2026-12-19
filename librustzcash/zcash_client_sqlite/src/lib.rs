@@ -3412,6 +3412,11 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
         exposed_at: BlockHeight,
     ) -> Result<Option<UnifiedAddress>, SqliteClientError> {
         match uivk.address(diversifier_index, request) {
+            Ok(address) if address.has_pq_transparent() => {
+                return Err(SqliteClientError::BadAccountData(
+                    "use explicit PQ issuance to check discovery and consent".into(),
+                ));
+            }
             Ok(address) => {
                 upsert_address(
                     self.conn.borrow(),

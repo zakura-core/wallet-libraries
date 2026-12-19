@@ -11,6 +11,13 @@ pub(in crate::wallet) fn invalidate_above(
     if !wallet::init::migrations::has_pq_transparent_keys_schema(conn)? {
         return Ok(());
     }
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pq_watch')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        conn.execute("UPDATE pq_watch SET scanned_start=NULL,scanned_height=NULL,scanned_hash=NULL WHERE scanned_height>?1",[u32::from(rescan_floor)])?;
+    }
     conn.execute(
         "UPDATE pq_transparent_accounts SET scan_generation=scan_generation+1, initial_scan_required=1,
         target_height=NULL,target_hash=NULL WHERE target_height>?1",

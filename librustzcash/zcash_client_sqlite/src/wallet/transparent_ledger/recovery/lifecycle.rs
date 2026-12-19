@@ -172,6 +172,7 @@ pub(crate) fn forget_ledger(
         Ok(conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM tpir_receive_events)
                  OR EXISTS (SELECT 1 FROM pq_transparent_keys WHERE scanned_privately = 1)
+                 OR EXISTS (SELECT 1 FROM pq_watch WHERE scanned_privately=1)
                  OR EXISTS (SELECT 1 FROM tpir_spend_events)
                  OR EXISTS (SELECT 1 FROM tpir_coverage)
                  OR EXISTS (SELECT 1 FROM tpir_pending_pages)
@@ -199,6 +200,8 @@ pub(crate) fn forget_ledger(
              UPDATE pq_transparent_keys SET scanned_start=NULL, scanned_height=NULL,
                  scanned_hash=NULL, scanned_privately=0 WHERE scanned_privately=1;",
         )?;
+        let watch_outputs=conn.execute("DELETE FROM pq_watch_receipts WHERE account_id IN (SELECT account_id FROM pq_watch WHERE scanned_privately=1)",[])?;
+        conn.execute("UPDATE pq_watch SET scanned_start=NULL,scanned_height=NULL,scanned_hash=NULL,scanned_privately=0 WHERE scanned_privately=1",[])?;
         let pq_spends = conn.execute(
             "UPDATE pq_transparent_receipts SET spent_by=NULL WHERE spent_by IN (
                  SELECT txid FROM pq_transparent_transactions WHERE length(raw)=0
@@ -411,7 +414,7 @@ pub(crate) fn forget_ledger(
 
         Ok(ForgottenTransparentLedger {
             spends: spends + pq_spends,
-            outputs: outputs + pq_outputs,
+            outputs: outputs + pq_outputs + watch_outputs,
             retained_outputs,
             transactions: transactions + pq_transactions,
             events,

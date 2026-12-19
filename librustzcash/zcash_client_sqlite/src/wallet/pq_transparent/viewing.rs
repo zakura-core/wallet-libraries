@@ -327,4 +327,62 @@ mod tests {
         let tx = db.transaction().unwrap();
         assert!(issue_granted(&tx, 1, Reuse::Refuse).is_err());
     }
+    #[test]
+    fn overlapping_threshold_lists_retain_keys_and_never_infer_a_grant() {
+        use zcash_address::unified::Fvk;
+        use zcash_protocol::zip48::{KeyList, Origin, Policy};
+        let network = NetworkType::Test;
+        let export = |start: u32, conflict: bool| {
+            let lists: Vec<_> = (0..3u8)
+                .map(|slot| {
+                    [
+                        [start as u8 + slot * 20; 40],
+                        [start as u8 + slot * 20 + 1; 40],
+                    ]
+                })
+                .collect();
+            let policy = Policy {
+                network,
+                threshold: 2,
+                start,
+                lists: lists
+                    .iter()
+                    .enumerate()
+                    .map(|(i, keys)| KeyList {
+                        origin: Some(Origin {
+                            fingerprint: [i as u8; 32],
+                            account: u32::from(conflict),
+                            mode: 0,
+                        }),
+                        keys,
+                    })
+                    .collect(),
+            };
+            let data = Full::Threshold(policy).encode().unwrap();
+            Ufvk::try_from_items(
+                Revision::R2,
+                vec![
+                    Uitem::Data(Fvk::Unknown { typecode: 4, data }),
+                    Uitem::Metadata(Mapping::explicit([])),
+                ],
+            )
+            .unwrap()
+            .encode(&network)
+        };
+        for order in [[9, 10], [10, 9]] {
+            let mut db = db();
+            let mut apply = |s: &str| -> Result<()> {
+                let tx = db.transaction()?;
+                merge(&tx, 1, network, Source([2; 32]), 7, s)?;
+                tx.commit()?;
+                Ok(())
+            };
+            for start in order {
+                apply(&export(start, false)).unwrap()
+            }
+            assert!(apply(&export(11, true)).is_err());
+            let counts:(u32,u32,u32)=db.query_row("SELECT count(*),sum(authorized),(SELECT count(*) FROM pq_watch_keys) FROM pq_watch",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(counts, (3, 0, 9));
+        }
+    }
 }

@@ -388,7 +388,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     let conn = db.conn.0;
                     check_public_dispatch(conn, generation)?;
                     watch_scan::verify(conn, db.params, id, &watch)?;
-                    watch_scan::replace(conn, id, &watch, &received, &spent)
+                    watch_scan::replace(conn, id, &watch, &received, &spent, false)
                 })
                 .map_err(wallet_error);
         }
@@ -851,6 +851,18 @@ pub(in crate::wallet) fn delete_account_rows(
     account_uuid: &[u8],
 ) -> rusqlite::Result<()> {
     let account = "(SELECT id FROM accounts WHERE uuid = ?1)";
+    for table in [
+        "pq_watch_receipts",
+        "pq_watch_keys",
+        "pq_watch_origins",
+        "pq_watch",
+        "pq_watch_accounts",
+    ] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE account_id IN {account}"),
+            [account_uuid],
+        )?;
+    }
     conn.execute(
         &format!("DELETE FROM pq_transparent_receipts WHERE account_id IN {account}"),
         [account_uuid],
