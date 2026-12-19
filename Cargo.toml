@@ -88,7 +88,7 @@ redjubjub = { version = "8.0.0-alpha.1", default-features = false, package = "za
 sapling = { package = "zakura-sapling-crypto", version = "8.0.0-alpha.1", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "c5dc3ac480a1e002658a9c34cb2cab879881e635" }
 
 # - Orchard
-orchard = { version = "8.0.0-alpha.1", default-features = false, package = "zakura-orchard", git = "https://github.com/zakura-core/common.git", rev = "c5dc3ac480a1e002658a9c34cb2cab879881e635", features = ["backend-halo2"] }
+orchard = { version = "8.0.0-alpha.1", default-features = false, package = "zakura-orchard", git = "https://github.com/zakura-core/common.git", rev = "c5dc3ac480a1e002658a9c34cb2cab879881e635" }
 pasta_curves = { version = "8.0.0-alpha.1", package = "zakura-pasta-curves", git = "https://github.com/zakura-core/common.git", rev = "c5dc3ac480a1e002658a9c34cb2cab879881e635" }
 
 # - Transparent

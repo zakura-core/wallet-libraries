@@ -96,7 +96,7 @@ zcash_note_encryption = { package = "zakura-note-encryption", version = "8.0.0-a
 zcash_primitives = { package = "zakura-primitives", version = "8.0.0-alpha.1" }
 zcash_keys = { package = "zakura-keys", version = "8.0.0-alpha.1" }
 zcash_proofs = { package = "zakura-proofs", version = "8.0.0-alpha.1" }
-orchard = { features = ["backend-halo2"], package = "zakura-orchard", version = "8.0.0-alpha.1" }
+orchard = { package = "zakura-orchard", version = "8.0.0-alpha.1" }
 sapling = { package = "zakura-sapling-crypto", version = "8.0.0-alpha.1" }
 redjubjub = { package = "zakura-redjubjub", version = "8.0.0-alpha.1" }
 pasta_curves = { package = "zakura-pasta-curves", version = "8.0.0-alpha.1" }
