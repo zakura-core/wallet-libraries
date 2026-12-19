@@ -185,7 +185,7 @@ fn policy_updates_check_pending_keys_and_publish_complete_commitments() {
 }
 
 #[test]
-fn authenticated_hash_covers_future_keys_and_cosigner_order() {
+fn policy_id_commits_to_order_and_survives_key_extension() {
     let alice = seed(1);
     let bob = seed(2);
     let mut signer = SeedPqSigner::new(&alice, &NETWORK, target()).unwrap();
@@ -309,4 +309,56 @@ fn proposal_rejects_conflicting_keys_under_the_same_cosigner_metadata() {
     ] {
         assert!(matches!(quote(&coins), Err(PaymentError::InvalidInput)));
     }
+}
+
+#[test]
+fn backup_needs_every_contribution_even_when_two_can_sign() {
+    use super::super::{ContributionError, Contributions};
+    use crate::pq_transparent::ExportIntent;
+    let policy = two_of_three();
+    let zero = PqKeyIndex::ZERO;
+    let mut rows = Contributions::new(policy.accepted[0].clone(), |_, _, _, _| true).unwrap();
+    let mut own = SeedPqSigner::new(&policy.seeds[0], &NETWORK, target()).unwrap();
+    let child = PqKeyIndex::new(9).unwrap();
+    for (slot, seed) in policy.seeds.iter().enumerate() {
+        let mut signer = SeedPqSigner::new(seed, &NETWORK, target()).unwrap();
+        let batch =
+            PqKeyBatch::export(&mut signer, AccountId::ZERO, PqProfile::Regular, child, 1).unwrap();
+        assert_eq!(
+            rows.add(slot, &batch, &mut own, |_, _, _, _| false),
+            Err(ContributionError::Unauthenticated)
+        );
+        rows.add(slot, &batch, &mut own, |net, id, s, b| {
+            net == NetworkType::Test && id == policy.keys.policy_hash() && slot == s && b == &batch
+        })
+        .unwrap();
+        if slot < 2 {
+            assert!(matches!(
+                rows.monitor(child),
+                Err(ContributionError::MissingKeys)
+            ))
+        }
+    }
+    let nine = rows.monitor(child).unwrap();
+    assert!(rows.monitor(PqKeyIndex::new(8).unwrap()).is_err());
+    assert!(rows.viewing_key(child, ExportIntent::Monitor).is_ok());
+    assert!(
+        rows.viewing_key(child, ExportIntent::DelegateZero(&mut |_| true))
+            .is_err()
+    );
+    assert!(
+        rows.release(zero, (2, 3), |_, keys, _| keys.len() == 2)
+            .is_err()
+    );
+    assert!(
+        rows.release(zero, (2, 3), |_, keys, _| keys.len() == 3)
+            .is_ok()
+    );
+    rows.dispute(zero);
+    assert!(
+        rows.viewing_key(zero, ExportIntent::DelegateZero(&mut |_| true))
+            .is_err()
+    );
+    rows.retire();
+    assert_eq!(rows.monitor(child).unwrap().commitment(), nine.commitment());
 }

@@ -31,6 +31,8 @@
 //! Use external batches for the policy's network. Check NU8 activation before issuing
 //! an address. Payment construction and signing check it at the target height.
 
+mod contributions;
+pub use contributions::{ContributionError, Contributions};
 mod policy;
 mod signing;
 pub use policy::{AcceptanceError, ValidatedThresholdPolicy};
