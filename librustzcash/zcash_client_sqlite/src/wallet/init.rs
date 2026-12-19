@@ -1046,6 +1046,11 @@ mod tests {
             db::TABLE_PQ_TRANSPARENT_PROPOSALS,
             db::TABLE_PQ_TRANSPARENT_RECEIPTS,
             db::TABLE_PQ_TRANSPARENT_TRANSACTIONS,
+            db::TABLE_PQ_WATCH,
+            db::TABLE_PQ_WATCH_ACCOUNTS,
+            db::TABLE_PQ_WATCH_KEYS,
+            db::TABLE_PQ_WATCH_ORIGINS,
+            db::TABLE_PQ_WATCH_RECEIPTS,
             #[cfg(feature = "recovery-trees")]
             db::TABLE_RECOVERY_HEADS,
             #[cfg(feature = "recovery-trees")]
