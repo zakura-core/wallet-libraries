@@ -607,6 +607,32 @@ mod tests {
 
     #[cfg(feature = "transparent-inputs")]
     #[test]
+    fn ordinary_change_reclaims_expired_reviews_without_reusing_exported_addresses() {
+        let mut wallet = Wallet::with_coins(&[]);
+        let (exported, _) = review_legacy(&mut wallet, 0).unwrap();
+        wallet.db.expose_pq_transparent_change(exported).unwrap();
+        for coin in 1..5 {
+            review_legacy(&mut wallet, coin).unwrap();
+        }
+        assert!(matches!(
+            wallet
+                .db
+                .reserve_next_n_internal_addresses(wallet.account, 1),
+            Err(SqliteClientError::ReachedGapLimit(_, 5))
+        ));
+
+        // The next send may use ordinary change before another PQ payment is proposed.
+        wallet.db.update_chain_tip(1000.into()).unwrap();
+        let (_, metadata) = wallet
+            .db
+            .reserve_next_n_internal_addresses(wallet.account, 1)
+            .unwrap()
+            .remove(0);
+        assert_eq!(metadata.address_index().unwrap().index(), 1);
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    #[test]
     fn legacy_change_and_payment_reservations_commit_and_roll_back_together() {
         use zcash_client_backend::pq_transparent::payment::{self, Change};
         let mut wallet = Wallet::with_coins(&[]);
