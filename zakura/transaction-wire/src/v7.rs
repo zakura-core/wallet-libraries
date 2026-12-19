@@ -235,11 +235,6 @@ pub(super) fn read<'a>(
             return Err(DecodeError::InvalidV7("trailing bytes in bundle"));
         }
     }
-    // The coinbase payload sorts before the Ironwood one, so both are known by now.
-    if fields.coinbase_height.is_some() && view.ironwood.as_ref().is_some_and(|b| b.has_delivery())
-    {
-        return Err(DecodeError::DeliveryInCoinbase);
-    }
     if fields.coinbase_height.is_none() && view.expiry_height.is_some_and(|h| h >= 500_000_000) {
         return Err(DecodeError::InvalidV7(
             "non-coinbase expiry height is out of range",

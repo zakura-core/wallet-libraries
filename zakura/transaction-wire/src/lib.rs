@@ -19,10 +19,8 @@
 //! - proofs or signatures;
 //! - contextual consensus rules: whether the branch ID matches the block height,
 //!   whether value balances sum to a non-negative fee, coinbase rules, script
-//!   validity, expiry, or whether inputs exist. Two exceptions concern the
-//!   prototype Ironwood delivery variant `(4, 2)`: it is rejected in a coinbase
-//!   transaction, and under a known consensus branch that predates NU9. Under an
-//!   unknown branch ID it is accepted.
+//!   validity, expiry, or whether inputs exist. The reader rejects Ironwood variant 2 on known
+//!   branches before NU9. An unknown branch ID leaves activation to the caller.
 //!
 //! Callers must not treat a parsed transaction as a valid one. A transaction
 //! that reaches this reader from a node's block or mempool was already
@@ -352,14 +350,14 @@ pub struct Action<'a> {
     /// The spend authorization signature.
     pub spend_auth_sig: &'a [u8; 64],
     /// The action's delivery entry when the bundle is the v7 Ironwood delivery
-    /// variant `(4, 2)`: exactly [`ActionBundle::delivery_len`] bytes, never empty;
+    /// variant `(4, 2)`: exactly [`ActionBundle::delivery_len`] bytes, possibly empty;
     /// `None` for every other bundle. Consensus bounds and commits to these bytes but
     /// never interprets them.
     pub delivery: Option<&'a [u8]>,
 }
 
 /// The shortest delivery entry the v7 Ironwood delivery variant `(4, 2)` allows.
-pub const MIN_DELIVERY_LEN: usize = 1;
+pub const MIN_DELIVERY_LEN: usize = 0;
 
 /// The longest delivery entry the v7 Ironwood delivery variant `(4, 2)` allows.
 pub const MAX_DELIVERY_LEN: usize = 2048;
@@ -381,7 +379,7 @@ pub struct ActionBundle<'a> {
     pub proof: &'a [u8],
     /// The binding signature.
     pub binding_sig: &'a [u8; 64],
-    /// The length of every delivery entry, `deliveryLen`, when this is a v7 Ironwood
+    /// The length of every delivery entry, `opaquePayloadLen`, when this is a v7 Ironwood
     /// bundle of the delivery variant `(4, 2)`; `None` for every other bundle. It is
     /// in `MIN_DELIVERY_LEN..=MAX_DELIVERY_LEN`.
     pub delivery_len: Option<usize>,

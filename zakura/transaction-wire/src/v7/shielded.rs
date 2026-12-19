@@ -87,7 +87,7 @@ pub(super) fn actions<'a>(
         });
     }
     let delivery_len = if delivery {
-        // The delivery variant appends one CompactSize `deliveryLen` for the whole
+        // The delivery variant appends one CompactSize `opaquePayloadLen` for the whole
         // bundle, then exactly one entry of that many bytes per action, with no
         // prefix of its own. The length is checked before any entry is taken, and the
         // entries are borrowed, never copied.

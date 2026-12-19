@@ -28,8 +28,8 @@ const SAPLING_OUTPUTS: &[u8; 16] = b"ZTxIdSOutputHash";
 const SAPLING_OUTPUTS_COMPACT: &[u8; 16] = b"ZTxIdSOutC__Hash";
 const SAPLING_OUTPUTS_MEMOS: &[u8; 16] = b"ZTxIdSOutM__Hash";
 const SAPLING_OUTPUTS_NONCOMPACT: &[u8; 16] = b"ZTxIdSOutN__Hash";
-const IRONWOOD_DELIVERY: &[u8; 16] = b"ZTxIdIrnDlvrHash";
-const IRONWOOD_DELIVERY_ENTRY: &[u8; 16] = b"ZTxIdIrnDlvEHash";
+const IRONWOOD_DELIVERY: &[u8; 16] = b"ZTxIdIrnPaylList";
+const IRONWOOD_DELIVERY_ENTRY: &[u8; 16] = b"ZTxIdIrnPaylLeaf";
 
 /// Personalizations of one Orchard-protocol bundle digest format.
 struct ActionDomain {
@@ -282,7 +282,7 @@ fn action_digest(bundle: Option<&ActionBundle<'_>>, domain: &ActionDomain, v7: b
     h.finalize()
 }
 
-/// `entry_hash`: BLAKE2b-256 personalized with `ZTxIdIrnDlvEHash` over one delivery
+/// `entry_hash`: BLAKE2b-256 personalized with `ZTxIdIrnPaylLeaf` over one delivery
 /// entry's bytes.
 pub fn ironwood_delivery_entry_hash(entry: &[u8]) -> [u8; 32] {
     hasher(IRONWOOD_DELIVERY_ENTRY)
@@ -293,8 +293,8 @@ pub fn ironwood_delivery_entry_hash(entry: &[u8]) -> [u8; 32] {
         .expect("32-byte hash")
 }
 
-/// `ironwood_delivery_digest`: BLAKE2b-256 personalized with `ZTxIdIrnDlvrHash` over
-/// the CompactSize encoding of `deliveryLen` (`entry_len`), then the
+/// `ironwood_opaque_payloads_digest`: BLAKE2b-256 personalized with `ZTxIdIrnPaylList` over
+/// the CompactSize encoding of `opaquePayloadLen` (`entry_len`), then the
 /// [`ironwood_delivery_entry_hash`] of each entry, in action order. The `(4, 2)`
 /// Ironwood effects digest appends it after the flags byte.
 ///
@@ -344,7 +344,11 @@ fn v7(tx: &TransactionView<'_>, fields: &crate::V7Fields<'_>) -> [u8; 32] {
             4 => action_digest(
                 tx.ironwood(),
                 &ActionDomain {
-                    bundle: b"ZTxIdIronwd_Hash",
+                    bundle: if tx.ironwood().is_some_and(ActionBundle::has_delivery) {
+                        b"ZTxIdIrnV2Effect"
+                    } else {
+                        b"ZTxIdIronwd_Hash"
+                    },
                     ..IRONWOOD_V6
                 },
                 true,

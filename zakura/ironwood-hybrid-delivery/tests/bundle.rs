@@ -52,9 +52,9 @@ use zip32::AccountId;
 
 /// Regtest coin type.
 const COIN_TYPE: u32 = 1;
-/// The number of logical actions a 1,088-byte delivery entry adds to its action: one
-/// for each started 272 bytes.
-const KEM_ENTRY_CHUNKS: usize = 4;
+/// The number of logical actions a 1,120-byte delivery entry adds to its action: one
+/// for each started 500 bytes.
+const KEM_ENTRY_CHUNKS: usize = 3;
 
 /// A wallet account: its ordinary ZIP 32 Ironwood key and its hybrid key, both from one
 /// seed.
@@ -262,7 +262,7 @@ fn scenario() -> Scenario {
 }
 
 #[test]
-fn every_action_carries_a_distinct_1088_byte_entry() {
+fn every_action_carries_a_distinct_1120_byte_entry() {
     let s = scenario();
     assert_eq!(s.bundle.actions().len(), 5);
     assert_eq!(s.bundle.delivery().unwrap().entry_len(), kem_len());
@@ -401,14 +401,16 @@ fn assert_nothing<T>(alice: &Wallet, action: &Action<T>, entry: &[u8]) {
 
 #[test]
 fn a_changed_delivery_entry_hides_the_note_from_recipient_and_sender() {
-    // The entry is the KEM ciphertext, which the recipient's shared secret and both
-    // derived keys depend on.
+    // Both parties bind the complete payload, including the padding.
     let s = scenario();
     let entries = entries(&s.bundle);
     let action = &s.bundle.actions()[s.actions[0]];
     let mut flipped = entries[s.actions[0]].clone();
-    flipped[CIPHERTEXT_LEN / 2] ^= 1;
-    assert_nothing(&s.alice, action, &flipped);
+    for index in [CIPHERTEXT_LEN / 2, CIPHERTEXT_LEN, ENTRY_LEN - 1] {
+        flipped[index] ^= 1;
+        assert_nothing(&s.alice, action, &flipped);
+        flipped[index] ^= 1;
+    }
 }
 
 #[test]
@@ -459,9 +461,7 @@ fn a_changed_ephemeral_key_commitment_or_ciphertext_hides_the_note() {
 }
 
 /// An ECDH-only note to a hybrid address of either scope is refused in an ordinary
-/// transaction and credited in a coinbase transaction (whose bundle has no delivery
-/// data), and no list of issued receivers is needed to tell: index 7 was never handed
-/// out.
+/// transaction and credited in a coinbase transaction. Index 7 was never issued.
 #[test]
 fn an_ecdh_only_note_to_a_hybrid_address_is_refused_unless_coinbase() {
     let alice = Wallet::from_seed(1);
@@ -991,7 +991,7 @@ fn paying_a_hybrid_receiver_without_its_kem_key_is_an_error() {
 
 /// Delivery is on before any output can be added: the handle that adds outputs exists
 /// only once the scheme is installed (the transaction builder's case is in
-/// `the_transaction_fee_counts_five_logical_actions_per_action`), and a builder that
+/// `the_transaction_fee_counts_four_logical_actions_per_action`), and a builder that
 /// cannot build the delivery variant gives no handle.
 #[test]
 fn delivery_is_on_before_any_output_is_added() {
@@ -1115,10 +1115,10 @@ fn network() -> LocalNetwork {
     }
 }
 
-/// The transaction builder charges each action of a hybrid bundle as five logical
-/// actions: the action and four 272-byte chunks of its 1,088-byte entry.
+/// The transaction builder charges each action of a hybrid bundle as four logical
+/// actions: the action and three 500-byte chunks of its 1,120-byte entry.
 #[test]
-fn the_transaction_fee_counts_five_logical_actions_per_action() {
+fn the_transaction_fee_counts_four_logical_actions_per_action() {
     assert_eq!(
         zip317::ironwood_logical_actions(3, Some(kem_len())),
         3 * (1 + KEM_ENTRY_CHUNKS)
@@ -1193,18 +1193,18 @@ fn a_fixed_randomness_payment_has_known_bytes_and_decrypts() {
     assert_eq!(entries(&bundle), entries(&deterministic_bundle(&receiver)));
     let action = &bundle.actions()[0];
     let entry = &entries(&bundle)[0];
+    assert_eq!(entry.len(), 1120);
     assert_eq!(
-        hash_hex(entry),
-        "db98cb958ba5db1eb593fedd0db228a498d2dd3fcc19263656f3c6ccbc5177aa"
-    );
-    assert_eq!(
-        hash_hex(&action.encrypted_note().enc_ciphertext),
-        "ba7b03331209bfcbf00848c90e23d235352492e1a35009519ecfd5947962604c"
-    );
-    // The outgoing ciphertext also depends on the sender's hybrid outgoing viewing key.
-    assert_eq!(
-        hash_hex(&action.encrypted_note().out_ciphertext),
-        "aa95e6bfb7d3634b6642efb8c7fb8daac4ecde8f908612a39e04ad8bd172f261"
+        [
+            hash_hex(entry),
+            hash_hex(&action.encrypted_note().enc_ciphertext),
+            hash_hex(&action.encrypted_note().out_ciphertext),
+        ],
+        [
+            "090ccd10e0e18f37ff1280261fcd8c40ca13b960c6af5a684f167b18b8bf7481",
+            "596decf37ce63b4435434455e93d2dbd16b9c7bca5075b387eaaad6be364f19c",
+            "174f27aea1b217962e893c8c4e5f0f54a91c0ed6d81edcb4d5393d6128e1f3bd",
+        ]
     );
     assert!(matches!(
         alice.view().scan_action(action, Some(entry), false),
@@ -1216,12 +1216,9 @@ fn a_fixed_randomness_payment_has_known_bytes_and_decrypts() {
     ));
 }
 
-/// The coinbase exemption needs both the caller's word and a bundle without delivery
-/// data. Consensus forbids the delivery variant in a coinbase transaction, so an
-/// ECDH-only note in a delivery bundle is refused even if the caller says the
-/// transaction is a coinbase.
+/// The validated transaction determines coinbase status for either variant.
 #[test]
-fn a_delivery_bundle_is_never_treated_as_a_coinbase() {
+fn coinbase_status_is_independent_of_opaque_payloads() {
     let alice = Wallet::from_seed(1);
     let address = alice.hybrid_address(0, Scope::External);
     let kind = |bundle: &UnauthorizedBundle<ZatBalance>, is_coinbase| {
@@ -1236,7 +1233,7 @@ fn a_delivery_bundle_is_never_treated_as_a_coinbase() {
     };
     let (delivery, _) = ecdh_only(&[(address, 10)]);
     assert_eq!(kind(&delivery, false), "refused");
-    assert_eq!(kind(&delivery, true), "refused");
+    assert_eq!(kind(&delivery, true), "coinbase");
     let plain = ordinary(&[(address, 10)]);
     assert_eq!(kind(&plain, false), "refused");
     assert_eq!(kind(&plain, true), "coinbase");
@@ -1302,8 +1299,8 @@ fn receiver_encodings_cannot_be_confused_by_truncation_or_kind() {
     assert!(Receiver::from_bytes(&raw).is_err());
 }
 
-/// A sender's own scheme whose entries are one byte longer than an ML-KEM-768
-/// ciphertext: a genuine encapsulation to the receiver's key followed by a zero byte,
+/// A sender's own scheme whose entries are one byte longer than the padded payload,
+/// with a genuine encapsulation followed by zero bytes,
 /// with the shared secret as the hybrid contribution.
 #[derive(Debug)]
 struct LongerEntries {
@@ -1325,7 +1322,7 @@ impl DeliveryScheme for LongerEntries {
         let (ct, ss) =
             mlkem768::encapsulate(&mlkem768::MlKem768PublicKey::from(&self.key), randomness);
         let mut entry = ct.as_slice().to_vec();
-        entry.push(0);
+        entry.resize(ENTRY_LEN + 1, 0);
         let entry = DeliveryEntry::from_bytes(entry)?;
         Ok(match ctx.role {
             OutputRole::Requested { .. } => DeliveryOutput::hybrid(
@@ -1338,7 +1335,7 @@ impl DeliveryScheme for LongerEntries {
     }
 }
 
-/// Entries of another length than 1,088 bytes are not this scheme's: the scanner does
+/// Entries of another length than 1,120 bytes are not this scheme's: the scanner does
 /// not decapsulate them and tries only ordinary trial decryption. So an ECDH-only note
 /// to a hybrid address in such a bundle is refused, as in any other bundle, and a hybrid
 /// note made by another scheme (here, a genuine encapsulation to the receiver's key with

@@ -1,8 +1,8 @@
 //! The prototype Ironwood delivery bundle variant `(4, 2)`: frozen Common vectors,
 //! the delivery digest known answers, and malformed delivery encodings.
 //!
-//! The variant's effecting data is `nActions ‖ actions ‖ flags ‖ deliveryLen ‖
-//! delivery[nActions]`: one canonical CompactSize `deliveryLen` of 1 to 2048 for the
+//! The variant's effecting data is `nActions ‖ actions ‖ flags ‖ opaquePayloadLen ‖
+//! delivery[nActions]`: one canonical CompactSize `opaquePayloadLen` of 0 to 2048 for the
 //! whole bundle, then exactly one entry of that many bytes per action.
 mod common;
 
@@ -37,22 +37,22 @@ const ACTION_SIZE: usize = 820;
 const VECTORS: &[(&str, &str, usize)] = &[
     (
         LONGEST,
-        "c4f39e8a1fb0926573f382e9e91641b2d678c4bf6c6298da64ae19efba987e36",
+        "fa44178272798650e45c9b077c53c2431ae4593747d1f8a3d73a7323e6444dea",
         MAX_DELIVERY_LEN,
     ),
     (
         SHORTEST,
-        "b6a1f0cc578b8615a43205527fa666f2eed111d856ea25e57e5c8536da07dd5b",
-        MIN_DELIVERY_LEN,
+        "ef228c63bfdf9d0736734d773a551ad1bef33a87e2e31045c28ae0ce61610a85",
+        1,
     ),
     (
         THREE_BYTE_LENGTH,
-        "74288e8a3de876b52b96e6479083b7d542179ebc399f8f5f76f28311084d0f01",
+        "c1c063c1b133220351371e495775229d9b2bb149b4012f1ac4cd06c8266e25ed",
         FIRST_THREE_BYTE_LEN,
     ),
     (
         KEM_LENGTH,
-        "13e431f3049f5a64071c9ad566c5c512ff3e512468637d8f2671ea0c3e9b5be0",
+        "81c42637163b2d6089c4bdce1ae9ea8364635cb0cff53a98d724fae003ba8b1b",
         KEM_CIPHERTEXT_LEN,
     ),
 ];
@@ -70,24 +70,24 @@ fn expected_entry(len: usize, seed: u8) -> Vec<u8> {
 }
 
 /// Known answers, each recomputed with Python's `hashlib.blake2b` from the definitions:
-/// `entry_hash = BLAKE2b-256("ZTxIdIrnDlvEHash", entry)` and the digest
-/// `BLAKE2b-256("ZTxIdIrnDlvrHash", CompactSize(deliveryLen) ‖ entry_hash...)`.
+/// `entry_hash = BLAKE2b-256("ZTxIdIrnPaylLeaf", entry)` and the digest
+/// `BLAKE2b-256("ZTxIdIrnPaylList", CompactSize(opaquePayloadLen) ‖ entry_hash...)`.
 #[test]
 fn delivery_digest_known_answers() {
     assert_eq!(
         hex::encode(ironwood_delivery_entry_hash(&[0xab])),
-        "b8d271ecacce6799b1253cee23fe8701771853a92df0c954bd0a9d028dac609e"
+        "3e3aeb819e5e96c1140f1490d52aa82e04bb388ec2158af3dfe540d8c5de944e"
     );
     assert_eq!(
         hex::encode(ironwood_delivery_digest(1, [&[0xab][..]])),
-        "3f34e9506914b36b396c41323e00c2517383266491ee12c0277a88c615e2416d"
+        "6e62d9b371e04dc4a195df6ada5712ed3264459e39dea9b0522f6b1fd57bd9ae"
     );
     assert_eq!(
         hex::encode(ironwood_delivery_digest(
             3,
             [&[0x00, 0x01, 0x02][..], &[0x03, 0x04, 0x05][..]]
         )),
-        "bf56ab306f1f3984a3668d490a7a6471d85b29d080f2bf7fd5049dbd58bbe1d6"
+        "ef007728c251d63cf3e1592afaecf6f652879d9cec4df154a06c208fbd1cb90c"
     );
     // A length whose CompactSize takes three bytes.
     let (ones, twos) = ([0x01; KEM_CIPHERTEXT_LEN], [0x02; KEM_CIPHERTEXT_LEN]);
@@ -96,7 +96,7 @@ fn delivery_digest_known_answers() {
             KEM_CIPHERTEXT_LEN,
             [&ones[..], &twos[..]]
         )),
-        "5b7ce30209d3db918e8caa262edfcf80ead3c5bc5790017663f34d6aded9c9b1"
+        "452a7c7621d1e8e19a164875e51b07cd5105b9d586dd402e8b4e785884a22bb5"
     );
 }
 
@@ -107,9 +107,32 @@ fn the_digest_refuses_entries_of_another_length() {
 }
 
 #[test]
-#[should_panic(expected = "delivery entry length out of range")]
-fn the_digest_refuses_a_zero_length() {
-    ironwood_delivery_digest(0, [&[][..]]);
+fn empty_payloads_still_contribute_one_leaf_per_action() {
+    for (count, wire, expected) in [
+        (
+            1,
+            include_str!("fixtures/v7/delivery_empty_1.hex"),
+            "fb097438fb1a8ea354723863510b85bf47c8f22228f45ce262b835cae77c1e9d",
+        ),
+        (
+            2,
+            include_str!("fixtures/v7/delivery_empty_2.hex"),
+            "ff0d57be9d6071f1372b6d2faeedbc6b87836231ec5a20420a9d5cf58a83969d",
+        ),
+    ] {
+        let raw = bytes(wire);
+        common::assert_matches_oracle(&raw);
+        let tx = TransactionView::parse_exact(&raw).unwrap();
+        let bundle = tx.ironwood().unwrap();
+        assert_eq!(bundle.delivery_len, Some(0));
+        assert_eq!(bundle.actions.len(), count);
+        assert!(bundle.actions.iter().all(|a| a.delivery == Some(&[][..])));
+        assert_eq!(hex::encode(tx.txid()), expected);
+    }
+    assert_ne!(
+        ironwood_delivery_digest(0, [&[][..]]),
+        ironwood_delivery_digest(0, [&[][..], &[][..]])
+    );
 }
 
 #[test]
@@ -263,7 +286,7 @@ impl Maps {
         map.iter_mut().find(|(ty, _, _)| *ty == 4).unwrap()
     }
 
-    /// Replaces everything after the Ironwood flags byte (`deliveryLen` and the
+    /// Replaces everything after the Ironwood flags byte (`opaquePayloadLen` and the
     /// entries) with `tail`. Every frozen vector's effecting payload has a one-byte
     /// action count, two actions and the flags byte before its delivery data.
     fn with_delivery_tail(mut self, tail: &[u8]) -> Vec<u8> {
@@ -290,7 +313,7 @@ fn kem() -> Maps {
     Maps::split(&bytes(KEM_LENGTH))
 }
 
-/// `deliveryLen` followed by one entry of that length for each of `seeds`, as Common's
+/// `opaquePayloadLen` followed by one entry of that length for each of `seeds`, as Common's
 /// generator makes them.
 fn tail(len: usize, seeds: &[u8]) -> Vec<u8> {
     let mut tail = compact(len as u64);
@@ -317,8 +340,18 @@ fn the_split_maps_re_encode_exactly() {
 }
 
 #[test]
-fn every_length_from_1_to_2048_is_accepted() {
-    for len in [1, 2, 252, 253, 1088, 2047, 2048] {
+fn payload_lengths_include_both_bounds() {
+    for len in [
+        MIN_DELIVERY_LEN,
+        1,
+        2,
+        252,
+        253,
+        1088,
+        1120,
+        2047,
+        MAX_DELIVERY_LEN,
+    ] {
         let raw = kem().with_delivery_tail(&tail(len, &[1, 2]));
         let tx = TransactionView::parse_exact(&raw).unwrap();
         let ironwood = tx.ironwood().unwrap();
@@ -333,16 +366,11 @@ fn every_length_from_1_to_2048_is_accepted() {
 }
 
 #[test]
-fn a_zero_length_is_rejected() {
-    assert_eq!(
-        err(&shortest().with_delivery_tail(&compact(0))),
-        DecodeError::DeliveryLenOutOfRange { len: 0 }
-    );
-    // Whatever follows it.
-    assert_eq!(
-        err(&shortest().with_delivery_tail(&[0, 1, 2])),
-        DecodeError::DeliveryLenOutOfRange { len: 0 }
-    );
+fn empty_payloads_require_one_canonical_zero_and_no_trailing_data() {
+    for tail in [&[][..], &[0xfd, 0, 0], &[0, 1, 2]] {
+        let raw = shortest().with_delivery_tail(tail);
+        assert!(TransactionView::parse_exact(&raw).is_err());
+    }
 }
 
 #[test]
@@ -482,7 +510,7 @@ fn the_earlier_per_entry_length_prefixes_are_rejected() {
     );
 
     // Entries of different lengths cannot be written at all: with the first length as
-    // `deliveryLen`, the bytes after two entries of that length are left over.
+    // `opaquePayloadLen`, the bytes after two entries of that length are left over.
     let mixed = [
         &compact(2)[..],
         &expected_entry(2, 1),
@@ -647,16 +675,18 @@ fn coinbase_payload() -> Vec<u8> {
     payload
 }
 
-/// Consensus forbids the delivery variant in a coinbase transaction (Common's
-/// `BundleRuleError::CoinbaseBundleVariant`), and so does this reader.
 #[test]
-fn a_coinbase_transaction_with_delivery_data_is_rejected() {
+fn coinbase_accepts_opaque_payloads_with_spends_disabled() {
     for (wire, _, _) in VECTORS {
         let mut maps = Maps::split(&bytes(wire));
-        assert!(maps.effects.iter().all(|(ty, _, _)| *ty != 1));
-        maps.effects.push((1, 0, coinbase_payload()));
-        maps.effects.sort_by_key(|(ty, _, _)| *ty);
-        assert_eq!(err(&maps.encode()), DecodeError::DeliveryInCoinbase);
+        maps.deltas.retain(|(ty, _, _)| *ty == 4);
+        maps.effects.retain(|(ty, _, _)| *ty == 4);
+        maps.auths.retain(|(ty, _, _)| *ty == 4);
+        Maps::ironwood(&mut maps.effects).2[1 + VECTOR_ACTIONS * ACTION_SIZE] &= !1;
+        maps.effects.insert(0, (1, 0, coinbase_payload()));
+        let raw = maps.encode();
+        assert!(TransactionView::parse_exact(&raw).unwrap().is_coinbase());
+        common::assert_matches_oracle(&raw);
     }
 }
 

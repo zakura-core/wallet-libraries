@@ -25,13 +25,12 @@ The v7 encodings come from the ZIP 248 transaction vectors and PQ transparent ve
 [Common](https://github.com/zakura-core/common/tree/eb96225c88a9bb1d4315c07f97baa9277d0aeca9/crates/zcash_primitives/src/transaction/v7/tests).
 Their expected transaction IDs were checked with Common's independent Python oracle.
 
-`v7/delivery_*.hex` are the four prototype Ironwood delivery `(4, 2)` vectors
-(NU9 placeholder branch `0x3d9f4c21`) from Common's
-`crates/zcash_primitives/src/transaction/v7/tests/delivery_vectors.rs` at commit
-`c61e8979` (unchanged at `069be93d`), also checked there against the Python
-oracle. Each has two Ironwood actions, and every entry in a bundle has the same
-length, as the variant requires (zero-length entries are not allowed):
+The six `v7/delivery_*.hex` fixtures come from Common's oracle-checked
+`crates/zcash_primitives/src/transaction/v7/tests/delivery_vectors.rs` at
+`e937d750` (provisional NU9 branch `0x3d9f4c21`). Each has two Ironwood
+Actions unless otherwise indicated.
 
+- `delivery_empty_1` and `delivery_empty_2`: one and two Actions with empty payloads.
 - `delivery_shortest`: 1-byte entries; transparent inputs shielded to Ironwood.
 - `delivery_three_byte_length`: 253-byte entries, the shortest length whose
   CompactSize takes three bytes; transparent inputs shielded to Ironwood.

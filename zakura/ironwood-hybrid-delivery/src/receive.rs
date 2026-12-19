@@ -12,7 +12,7 @@ use orchard::{
 use zcash_note_encryption::{try_note_decryption, try_output_recovery_with_ovk};
 
 use crate::{
-    ENTRY_LEN, hybrid_context,
+    CIPHERTEXT_LEN, ENTRY_LEN, hybrid_context,
     keys::{HybridOutgoingViewingKey, HybridViewingKey},
 };
 
@@ -47,9 +47,7 @@ pub enum Incoming {
     /// A hybrid note to one of the hybrid key's addresses, of either scope. Credited to
     /// the spendable balance.
     Hybrid(ReceivedNote),
-    /// An ECDH-only note from a coinbase transaction, in a bundle without delivery data,
-    /// to one of the hybrid key's addresses. Credited: a coinbase transaction cannot
-    /// carry the delivery variant, so it cannot pay a hybrid note.
+    /// A recoverable ECDH-only coinbase reward, with or without opaque payloads.
     CoinbaseEcdhOnly(ReceivedNote),
     /// An ECDH-only note from any other transaction to one of the hybrid key's
     /// addresses. Refused: it lacks the post-quantum protection the receiver asked for,
@@ -123,27 +121,21 @@ impl HybridViewingKey {
     /// delivery variant), from a transaction that is a coinbase if `is_coinbase`.
     ///
     /// For each scope, external then internal, both the hybrid decryption and ordinary
-    /// trial decryption are attempted. Decapsulation always runs on a 1,088-byte entry
-    /// and yields a secret whether or not the entry was made for this key (ML-KEM uses
-    /// implicit rejection); an entry of another length is not this scheme's, and only
-    /// ordinary decryption can succeed for it.
+    /// trial decryption are attempted. Only a 1,120-byte payload selects this
+    /// scheme. Decapsulate its ciphertext prefix and bind the complete payload.
     ///
-    /// Every address of the hybrid key is a hybrid receiver, so a note that only
-    /// ordinary decryption opens is an ECDH-only payment to a hybrid receiver: it is
-    /// [`Incoming::Refused`], unless `is_coinbase` and the action has no delivery entry,
-    /// when it is [`Incoming::CoinbaseEcdhOnly`]. No list of issued receivers is needed.
-    ///
-    /// The coinbase exemption is not taken on the caller's word alone: consensus
-    /// forbids the delivery variant in a coinbase transaction, so an action with a
-    /// delivery entry is never treated as a coinbase output, whatever `is_coinbase`
-    /// says.
+    /// A native payment to a hybrid receiver is refused except for a coinbase
+    /// reward. Derive `is_coinbase` from the validated transaction, never from
+    /// the presence or contents of the payload.
     pub fn scan_action<T>(
         &self,
         action: &Action<T>,
         entry: Option<&[u8]>,
         is_coinbase: bool,
     ) -> Incoming {
-        let ciphertext = entry.and_then(|e| <&[u8; ENTRY_LEN]>::try_from(e).ok());
+        let ciphertext = entry
+            .filter(|e| e.len() == ENTRY_LEN)
+            .and_then(|e| e.first_chunk::<CIPHERTEXT_LEN>());
         let shared_secret = ciphertext.map(|ct| self.kem().decapsulate(ct));
         let context = hybrid_context();
         let mut ecdh_only = None;
@@ -163,7 +155,7 @@ impl HybridViewingKey {
             }
         }
         match ecdh_only {
-            Some(note) if is_coinbase && entry.is_none() => Incoming::CoinbaseEcdhOnly(note),
+            Some(note) if is_coinbase => Incoming::CoinbaseEcdhOnly(note),
             Some(note) => Incoming::Refused(note),
             None => Incoming::Nothing,
         }
@@ -364,7 +356,7 @@ mod tests {
         let ivk =
             PreparedIncomingViewingKey::new(&recipient.viewing_key().fvk().to_ivk(Scope::External));
 
-        let entry_hash = blake2b(b"ZTxIdIrnDlvEHash", &[entry]);
+        let entry_hash = blake2b(b"ZTxIdIrnPaylLeaf", &[entry]);
         let context_hash = blake2b(b"ZcashIwDlvHybCtx", &[HYBRID_CONTEXT]);
         let epk = EphemeralKeyBytes(action.encrypted_note().epk_bytes);
         let prepared_epk = IronwoodDomain::prepare_epk(IronwoodDomain::epk(&epk).unwrap());
@@ -373,7 +365,7 @@ mod tests {
         let ss = recipient
             .viewing_key()
             .kem()
-            .decapsulate(entry.try_into().unwrap());
+            .decapsulate(entry.first_chunk().unwrap());
         let key = blake2b(
             b"ZcashIwDlvHybKDF",
             &[
@@ -448,7 +440,7 @@ mod tests {
         let ss = recipient
             .viewing_key()
             .kem()
-            .decapsulate(entry.try_into().unwrap());
+            .decapsulate(entry.first_chunk().unwrap());
         let opens = |context: &[u8]| {
             try_hybrid_note_decryption(
                 &ivk,

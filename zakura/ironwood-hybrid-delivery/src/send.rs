@@ -21,7 +21,7 @@ use zcash_primitives::transaction::builder::{Builder, Error as BuilderError};
 use zcash_protocol::{consensus::Parameters, memo::MemoBytes, value::Zatoshis};
 
 use crate::{
-    ENTRY_LEN, HybridOutgoingViewingKey, hybrid_context,
+    CIPHERTEXT_LEN, ENTRY_LEN, HybridOutgoingViewingKey, hybrid_context,
     kem::{ENCAPSULATION_KEY_LEN, EncapsulationKey, throwaway_ciphertext},
 };
 
@@ -363,8 +363,7 @@ impl<'a, P: Parameters, U> HybridDelivery<'a, Builder<P, U>> {
     /// with the hybrid scheme, and returns the handle through which its Ironwood outputs
     /// are added.
     ///
-    /// Fails as [`Builder::enable_ironwood_delivery`] does: for a coinbase transaction,
-    /// a consensus branch that does not activate the variant, or a transaction that can
+    /// Fails as [`Builder::enable_ironwood_delivery`] does: for a consensus branch that does not activate the variant, or a transaction that can
     /// have no Ironwood bundle.
     pub fn enable<FE>(builder: &'a mut Builder<P, U>) -> Result<Self, BuilderError<FE>> {
         let recorded = Shared::default();
@@ -455,13 +454,19 @@ fn native(ovk: Option<&HybridOutgoingViewingKey>) -> Option<OutgoingViewingKey> 
     ovk.map(|ovk| ovk.as_ovk().clone())
 }
 
-fn entry(ciphertext: [u8; ENTRY_LEN]) -> Result<DeliveryEntry, DeliverySchemeError> {
-    Ok(DeliveryEntry::from_bytes(ciphertext.to_vec())?)
+fn entry(
+    ciphertext: [u8; CIPHERTEXT_LEN],
+    rng: &mut dyn Rng,
+) -> Result<DeliveryEntry, DeliverySchemeError> {
+    let mut payload = vec![0; ENTRY_LEN];
+    payload[..CIPHERTEXT_LEN].copy_from_slice(&ciphertext);
+    rng.fill_bytes(&mut payload[CIPHERTEXT_LEN..]);
+    Ok(DeliveryEntry::from_bytes(payload)?)
 }
 
 impl DeliveryScheme for Scheme {
     fn entry_len(&self) -> DeliveryLen {
-        DeliveryLen::new(ENTRY_LEN).expect("1,088 bytes is a valid delivery entry length")
+        DeliveryLen::new(ENTRY_LEN).expect("1,120 bytes is a valid delivery entry length")
     }
 
     fn deliver(
@@ -473,9 +478,10 @@ impl DeliveryScheme for Scheme {
             // Padding, and the zero-valued outputs the builder pairs with spends: a
             // genuine ciphertext to a throwaway key, and an ordinary note.
             OutputRole::NonPayment => {
-                return Ok(DeliveryOutput::entry_only(entry(throwaway_ciphertext(
+                return Ok(DeliveryOutput::entry_only(entry(
+                    throwaway_ciphertext(rng),
                     rng,
-                ))?));
+                )?));
             }
             OutputRole::Requested { index } => index,
         };
@@ -497,9 +503,10 @@ impl DeliveryScheme for Scheme {
                         "an address is paid both as a hybrid and as a legacy receiver",
                     ));
                 }
-                return Ok(DeliveryOutput::entry_only(entry(throwaway_ciphertext(
+                return Ok(DeliveryOutput::entry_only(entry(
+                    throwaway_ciphertext(rng),
                     rng,
-                ))?));
+                )?));
             }
             Receiver::Hybrid(receiver) => receiver,
         };
@@ -514,7 +521,7 @@ impl DeliveryScheme for Scheme {
 
         let (ciphertext, shared_secret) = receiver.key.encapsulate(rng);
         Ok(DeliveryOutput::hybrid(
-            entry(ciphertext)?,
+            entry(ciphertext, rng)?,
             HybridContribution::from_bytes(*shared_secret),
             hybrid_context(),
         ))

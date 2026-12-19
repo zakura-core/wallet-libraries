@@ -17,8 +17,8 @@
 //! The scenario: fund a hybrid Ironwood wallet's internal (change) receiver from a
 //! matured coinbase coin; in one transaction with delivery data, pay two hybrid
 //! receivers, one legacy receiver and an ECDH-only note to a hybrid address, with hybrid
-//! change; check that every transaction pays five logical actions per action for its
-//! 1,088-byte entries; mine it and read it back byte for byte; scan every wallet from
+//! change; check that every transaction pays four logical actions per action for its
+//! 1,120-byte entries; mine it and read it back byte for byte; scan every wallet from
 //! chain data (hybrid notes and change found, the ECDH-only note refused) and recover
 //! the sent notes with the hybrid outgoing viewing key; restore every wallet from its seed
 //! alone and check it finds the same; spend the restored hybrid note to the legacy
@@ -76,9 +76,9 @@ const COIN_TYPE: u32 = 1;
 const NU9_HEIGHT: u32 = 5;
 /// Blocks a coinbase output must wait before it can be spent.
 const COINBASE_MATURITY: u32 = 100;
-/// The logical actions the fee counts for each action with a 1,088-byte entry: the
-/// action and four 272-byte chunks of its entry.
-const LOGICAL_ACTIONS_PER_KEM_ACTION: usize = 5;
+/// The logical actions the fee counts for each action with a 1,120-byte entry: the
+/// action and three 500-byte chunks of its entry.
+const LOGICAL_ACTIONS_PER_KEM_ACTION: usize = 4;
 
 fn nu9_height() -> u32 {
     let height = std::env::var("IRONWOOD_HYBRID_REGTEST_NU9_HEIGHT")
@@ -545,7 +545,7 @@ enum Input<'a> {
 /// change, and the fee it pays.
 ///
 /// The fee is the transaction builder's, which counts each action of the delivery bundle
-/// as one logical action plus one per started 272 bytes of its entry; the function
+/// as one logical action plus one per started 500 bytes of its entry; the function
 /// checks it against [`zip317::ironwood_logical_actions`] and the node's marginal fee.
 fn build(
     node: &Node,
@@ -646,8 +646,8 @@ fn build(
         .unwrap();
     let tx = result.transaction().clone();
 
-    // The fee pays for every action as five logical actions (the action and four
-    // 272-byte chunks of its 1,088-byte entry), plus one for a transparent input.
+    // The fee pays for every action as four logical actions (the action and three
+    // 500-byte chunks of its 1,120-byte entry), plus one for a transparent input.
     let bundle = tx.ironwood_bundle().unwrap();
     let entry_len = bundle.delivery().expect("the delivery variant").entry_len();
     assert_eq!(entry_len.get(), ENTRY_LEN);
@@ -764,7 +764,7 @@ fn hybrid_delivery_on_a_live_regtest_node() {
     );
     let paid_at = node.mine_transaction(&payment);
 
-    // The mined bytes carry exactly the entries that were sent, one 1,088-byte entry per
+    // The mined bytes carry exactly the entries that were sent, one 1,120-byte entry per
     // action, at the right actions.
     let raw = node.raw_transaction(&payment);
     assert_eq!(raw, bytes(&payment));

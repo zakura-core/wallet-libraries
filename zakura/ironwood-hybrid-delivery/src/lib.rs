@@ -97,12 +97,13 @@
 //! # Sending
 //!
 //! Every action of a bundle built with [`HybridDelivery`] carries one [`ENTRY_LEN`]
-//! (1,088) byte delivery entry: an ML-KEM-768 ciphertext, with no type code or other
-//! cleartext marker.
+//! (1,120) byte payload. The first 1,088 bytes hold the ML-KEM-768 ciphertext.
+//! The last 32 bytes are random padding to meet the initial relay policy.
+//! The whole payload is authenticated, including the padding.
 //!
 //! - Paying a hybrid receiver encapsulates to its key, giving a ciphertext `ct` and a
-//!   32-byte shared secret `ss`. The entry is `ct`; the builder encrypts the note under
-//!   keys that bind `ss`, `ct` and the fixed context [`HYBRID_CONTEXT`] (see
+//!   32-byte shared secret `ss`. The builder encrypts the note under
+//!   keys that bind `ss`, the padded payload and the fixed context [`HYBRID_CONTEXT`] (see
 //!   [Note encryption](#note-encryption)).
 //! - Paying a legacy (ECDH-only) receiver, and every action that is not a payment
 //!   (padding, and the zero-valued outputs the builder pairs with spends, including
@@ -140,16 +141,14 @@
 //!
 //! # Receiving
 //!
-//! [`HybridViewingKey::scan_action`] decapsulates the action's entry once and, for
+//! [`HybridViewingKey::scan_action`] decapsulates the ciphertext prefix once and, for
 //! the external then the internal scope, tries hybrid decryption and ordinary trial
 //! decryption. It reports a hybrid note ([`Incoming::Hybrid`], credited), an ECDH-only
 //! note ([`Incoming::Refused`], not credited, with the note so that a wallet can show it
-//! and later sweep it with the hybrid spending key), or nothing. A coinbase transaction
-//! cannot carry the delivery variant, so an ECDH-only note from a coinbase transaction
-//! is exempt and credited ([`Incoming::CoinbaseEcdhOnly`]). The caller says whether the
-//! transaction is a coinbase, and the exemption also requires that the action have no
-//! delivery entry: a bundle with delivery data cannot be a coinbase bundle, so its
-//! ECDH-only notes are refused even if the caller says otherwise.
+//! and later sweep it with the hybrid spending key), or nothing. Coinbase rewards must use
+//! ordinary recoverable note encryption in both variants. Only mark a transaction
+//! as coinbase from its validated transaction context. Payload presence says
+//! nothing about whether a payment is a reward.
 //!
 //! The hybrid viewing key is enough to scan, so a viewing-only wallet holding it finds
 //! and reads hybrid notes; the full viewing key alone finds only ECDH-only notes. A
@@ -161,13 +160,13 @@
 //!
 //! Common's builder derives the keys itself from what the scheme contributes
 //! (`orchard::note_encryption`, "Hybrid encryption"). With the shared secret `ss` as the
-//! contribution, `ct` as the entry, [`HYBRID_CONTEXT`] as the context, the native note
+//! contribution, `payload = ct ‖ padding` as the entry, [`HYBRID_CONTEXT`] as the context, the native note
 //! key `native_key = KDF(KA.Agree(esk, pk_d), epk)` and the native outgoing cipher key
 //! `ock`, derived as usual from the sender's outgoing viewing key, which for this crate
 //! is `ovk_hybrid`:
 //!
 //! ```text
-//! entry_hash   = BLAKE2b-256("ZTxIdIrnDlvEHash", ct)
+//! entry_hash   = BLAKE2b-256("ZTxIdIrnPaylLeaf", payload)
 //! context_hash = BLAKE2b-256("ZcashIwDlvHybCtx", "ironwood-hybrid-mlkem768-v1")
 //! K    = BLAKE2b-256("ZcashIwDlvHybKDF", native_key ‖ ephemeralKey ‖ ss ‖ cmx
 //!                                        ‖ entry_hash ‖ context_hash)
@@ -219,7 +218,7 @@
 //!
 //! **What each party can do.**
 //!
-//! - *An observer of the chain today* sees one 1,088-byte ML-KEM ciphertext per action,
+//! - *An observer of the chain today* sees one padded ML-KEM ciphertext per action,
 //!   whatever the action is, and so cannot tell hybrid payments from legacy payments or
 //!   padding by their entries, nor link an entry to the recipient's encapsulation key.
 //!   That rests on ML-KEM-768 ciphertexts not revealing which key they were made for
@@ -309,8 +308,8 @@ pub use send::{
     LegacyReceiver, Receiver,
 };
 
-/// The length of every delivery entry this scheme writes: one ML-KEM-768 ciphertext.
-pub const ENTRY_LEN: usize = CIPHERTEXT_LEN;
+/// The length of every delivery entry this scheme writes: one ciphertext and 32 padding bytes.
+pub const ENTRY_LEN: usize = CIPHERTEXT_LEN + 32;
 
 /// The public context bound into every hybrid output's keys: the scheme's name and
 /// version, the same for every output and every recipient.
