@@ -49,7 +49,7 @@ fn store_receiver(
  params![account,receiver.as_slice(),child,grant])?)
 }
 
-pub(super) fn merge(
+pub(in crate::wallet) fn merge(
     tx: &Transaction<'_>,
     account: i64,
     network: NetworkType,
@@ -137,6 +137,43 @@ pub(super) fn merge(
 }
 
 impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// Pair a new view-only account without deriving or showing any address.
+    pub fn pair_pq_viewing_key(
+        &mut self,
+        name: &str,
+        birthday: &zcash_client_backend::data_api::AccountBirthday,
+        encoded: &str,
+        authenticate: impl FnOnce(NetworkType, &str) -> Option<Source>,
+    ) -> Result<AccountUuid> {
+        use zcash_client_backend::data_api::{Account as _, AccountPurpose, AccountSource};
+        use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedIncomingViewingKey};
+        let source = authenticate(self.params.network_type(), encoded)
+            .ok_or_else(|| invalid("unauthenticated pairing"))?;
+        let key = match UnifiedFullViewingKey::decode(&self.params, encoded) {
+            Ok(full) => wallet::ViewingKey::Full(Box::new(full)),
+            Err(_) => wallet::ViewingKey::Incoming(Box::new(
+                UnifiedIncomingViewingKey::decode(&self.params, encoded).map_err(invalid)?,
+            )),
+        };
+        self.transactionally(|db| {
+            wallet::add_account_inner(
+                db.conn.0,
+                db.params,
+                name,
+                &AccountSource::Imported {
+                    purpose: AccountPurpose::ViewOnly,
+                    key_source: None,
+                },
+                key,
+                birthday,
+                #[cfg(feature = "transparent-inputs")]
+                &db.gap_limits,
+                Some((source, encoded)),
+            )
+            .map(|a| a.id())
+        })
+    }
+
     /// Authenticate the exact export against trusted pairing state for this
     /// network and account. Return None from the verifier on any uncertainty.
     pub fn import_pq_viewing_update(
