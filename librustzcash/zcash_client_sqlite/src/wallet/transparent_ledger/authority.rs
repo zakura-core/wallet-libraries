@@ -75,11 +75,7 @@ pub(crate) fn check_transparent_authority(
 pub(crate) enum InputAuthority {
     /// Public authority admits every output.
     Public,
-    /// Public authority that admits only outputs observed unspent through the block before the
-    /// target. An ephemeral (TEX) output is exempt, since no UTXO refresh or spend search observes
-    /// it. A handle opts in with [`WalletDb::set_public_input_freshness`].
-    ///
-    /// [`WalletDb::set_public_input_freshness`]: crate::WalletDb::set_public_input_freshness
+    /// Public authority under [`crate::WalletDb::set_public_input_freshness`].
     FreshPublic,
     /// Private authority admits only ledger-projected outputs of these accounts.
     Private(Vec<AccountRef>),

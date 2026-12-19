@@ -645,8 +645,9 @@ impl<C, P, CL, R> WalletDb<C, P, CL, R> {
     /// [`check_transparent_transaction_inputs`](Self::check_transparent_transaction_inputs),
     /// and selection leaves it out. An exact-byte retry of a stored transaction is exempt, since
     /// freshness gated its first dispatch. Each output recorded from a UTXO query is queued for
-    /// the spend search, so it can be observed again. Enable this only when the application keeps observations
-    /// current, or transparent inputs stop being spendable. Off by default and not persisted.
+    /// the spend search, so it can be observed again. Enable this only when the application keeps
+    /// observations current, or transparent inputs stop being spendable. Off by default and not
+    /// persisted.
     ///
     /// [`AuthorityRefusal::Pending`]: error::AuthorityRefusal::Pending
     #[cfg(feature = "transparent-inputs")]
@@ -2210,7 +2211,6 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
                 placed,
                 fresh,
             } if authority.admits_output(account_ref, placed) => {
-                // Waiting for observation to catch up either admits the output or finds its spend.
                 // Freshness gates a transaction's first dispatch: a stored exact-byte retry went
                 // out once already, and its own spend stops the search that would refresh it.
                 if !fresh
@@ -2265,12 +2265,9 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
         let target = sent_tx.target_height();
         let authority = self.input_authority(conn, target)?;
         // Freshness is checked at selection and dispatch, against the target in force then.
-        if !matches!(
-            authority,
-            wallet::transparent_ledger::InputAuthority::Private(_)
-        ) {
+        let wallet::transparent_ledger::InputAuthority::Private(_) = authority else {
             return Ok(());
-        }
+        };
         let chained: HashSet<TxId> = earlier.iter().map(|t| t.tx().txid()).collect();
         let mut pending = vec![];
         for txin in sent_tx
