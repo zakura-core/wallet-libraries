@@ -1743,6 +1743,7 @@ mod tests {
             nu6_3: one,
             nu7: one,
             nu8: None,
+            nu9: None,
         }
     }
 

@@ -91,7 +91,7 @@ fn conflicting_exports_and_bad_final_batches_are_atomic() {
     let main = PqViewingPolicy::decode(Main, &main).unwrap();
     assert_eq!(view.merged(&main), Err(PqViewingError::IncompatiblePolicy));
     let mut conflict = held.clone();
-    conflict[14] ^= 1;
+    conflict[15] ^= 1;
     let conflict = PqViewingPolicy::decode(Test, &conflict).unwrap();
     assert_eq!(
         view.merged(&conflict),

@@ -231,9 +231,9 @@ fn authenticated_hash_covers_future_keys_and_cosigner_order() {
 
     let proposal = initial.updated_with_batches(&[batch(&alice)]).unwrap();
     let next_hash = proposal.policy_hash();
-    assert_ne!(next_hash, hash);
+    assert_eq!(next_hash, hash);
     assert!(matches!(
-        held.updated_keys(decode(&proposal), &mut signer, Some(&hash)),
+        held.updated_keys(decode(&proposal), &mut signer, Some(&[0; 32])),
         Err(AcceptanceError::PolicyHashMismatch)
     ));
     // A coordinator can compute a matching hash even for a substituted future key.

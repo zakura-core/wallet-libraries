@@ -1969,6 +1969,7 @@ impl TestBuilder<(), ()> {
         nu6_3: Some(BlockHeight::from_u32(100_000)),
         nu7: None,
         nu8: None,
+        nu9: None,
     };
 
     /// Constructs a new test environment builder.
