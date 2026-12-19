@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.12] - 2026-12-19
+
+### Changed
+
+- Use the Zakura wallet backend and SQLite 0.2.0-rc.12 for transaction limits, confirmation handling and temporary change reservations.
+
 ## [0.2.0-rc.11] - 2026-12-19
 
 ### Changed
