@@ -3462,7 +3462,15 @@ pub(crate) fn put_transparent_output<P: consensus::Parameters>(
             address = :address,
             script = :script,
             value_zat = :value_zat,
-            max_observed_unspent_height = IFNULL(:max_observed_unspent_height, max_observed_unspent_height)
+            -- A mined spend sets the height; an older unspent observation can't lower a newer one.
+            max_observed_unspent_height = CASE
+                WHEN :observed_spent THEN :max_observed_unspent_height
+                ELSE COALESCE(
+                    MAX(:max_observed_unspent_height, max_observed_unspent_height),
+                    :max_observed_unspent_height,
+                    max_observed_unspent_height
+                )
+            END
         RETURNING id",
     )?;
 
@@ -3476,6 +3484,7 @@ pub(crate) fn put_transparent_output<P: consensus::Parameters>(
         ":script": &output.txout().script_pubkey().0.0,
         ":value_zat": &i64::from(ZatBalance::from(output.txout().value())),
         ":max_observed_unspent_height": max_observed_unspent.map(u32::from),
+        ":observed_spent": spent_height.is_some(),
     ];
 
     let utxo_id = stmt_upsert_transparent_output

@@ -832,8 +832,9 @@ fn fresh_public_inputs_wait_for_observation_through_the_block_before_the_target(
     };
     assert_eq!(watched(&st), 0);
 
-    // A UTXO query answered before the new block does not vouch for it; one answered at it does.
-    // Either way the output is now watched for a spend, so the search can advance it.
+    // A UTXO query answered before the new block does not vouch for it; one answered at it does,
+    // and an older answer recorded after it doesn't undo that. Either way the output is now
+    // watched for a spend, so the search can advance it.
     let utxo = WalletTransparentOutput::from_parts(
         outpoint.clone(),
         TxOut::new(Zatoshis::const_from_u64(100_000), address.script().into()),
@@ -843,7 +844,7 @@ fn fresh_public_inputs_wait_for_observation_through_the_block_before_the_target(
         None,
     )
     .unwrap();
-    for (checked_at, fresh) in [(height, false), (height + 1, true)] {
+    for (checked_at, fresh) in [(height, false), (height + 1, true), (height, true)] {
         st.wallet_mut()
             .db_mut()
             .transactionally(|db| db.put_received_transparent_utxo_checked_at(&utxo, checked_at))
