@@ -20,7 +20,7 @@ pub const MIGRATION_ID: Uuid = Uuid::from_u128(0x1f5420e3_f8a0_4afd_a9e5_e20fc6f
 // Depends on `orchard_shardtree` (the Ironwood tree tables mirror the Orchard ones) and on
 // `wallet_summaries` (which adds the `blocks` output/action-count columns), so the Ironwood
 // block-metadata columns append after all existing `blocks` columns.
-const DEPENDENCIES: &[Uuid] = &[
+pub(super) const DEPENDENCIES: &[Uuid] = &[
     orchard_shardtree::MIGRATION_ID,
     wallet_summaries::MIGRATION_ID,
 ];
@@ -257,7 +257,10 @@ mod tests {
     use rusqlite::Connection;
     use schemerz_rusqlite::RusqliteMigration;
     use zcash_client_backend::data_api::scanning::ScanPriority;
-    use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork};
+    use zcash_protocol::{
+        consensus::{BlockHeight, NetworkUpgrade},
+        local_consensus::LocalNetwork,
+    };
 
     use crate::wallet::init::migrations::tests::test_migrate;
     use crate::wallet::scanning::priority_code;
@@ -309,6 +312,7 @@ mod tests {
 
         let tx = conn.transaction().unwrap();
         super::Migration {
+<<<<<<< HEAD
             params: LocalNetwork {
                 overwinter: Some(BlockHeight::from_u32(1)),
                 sapling: Some(activation),
@@ -323,6 +327,13 @@ mod tests {
                 nu7: None,
                 nu8: None,
             },
+=======
+            params: LocalNetwork::new(&[
+                (NetworkUpgrade::Overwinter, BlockHeight::from_u32(1)),
+                (NetworkUpgrade::Nu6_3, activation),
+            ])
+            .expect("the activation heights are in activation order"),
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
         }
         .up(&tx)
         .unwrap();

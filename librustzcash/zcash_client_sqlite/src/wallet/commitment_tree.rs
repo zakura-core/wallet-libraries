@@ -6,7 +6,6 @@ use std::{
     error, fmt,
     io::{self, Cursor},
     marker::PhantomData,
-    num::NonZeroU32,
     ops::Range,
     sync::Arc,
 };
@@ -19,11 +18,14 @@ use shardtree::{
 };
 
 use zcash_client_backend::{
-    data_api::{chain::CommitmentTreeRoot, wallet::TargetHeight},
+    data_api::chain::CommitmentTreeRoot,
     serialization::shardtree::{read_shard, write_shard},
 };
 use zcash_primitives::merkle_tree::HashSer;
-use zcash_protocol::{ShieldedPool, consensus::BlockHeight};
+use zcash_protocol::{
+    ShieldedPool,
+    consensus::{self, BlockHeight},
+};
 
 use crate::{error::SqliteClientError, sapling_tree};
 
@@ -34,8 +36,6 @@ use {
     shardtree::{ShardTree, store::memory::MemoryShardStore},
     zcash_client_backend::data_api::ORCHARD_SHARD_HEIGHT,
 };
-
-use super::common::{TableConstants, table_constants};
 
 /// Errors that can appear in SQLite-back [`ShardStore`] implementation operations.
 #[derive(Debug)]
@@ -805,10 +805,9 @@ pub(crate) fn add_checkpoint(
             named_params![":checkpoint_id": u32::from(checkpoint_id),],
             |row| {
                 row.get::<_, Option<u64>>(0).map(|opt| {
-                    opt.map_or_else(
-                        || TreeState::Empty,
-                        |pos| TreeState::AtPosition(Position::from(pos)),
-                    )
+                    opt.map_or(TreeState::Empty, |pos| {
+                        TreeState::AtPosition(Position::from(pos))
+                    })
                 })
             },
         )
@@ -942,8 +941,11 @@ pub(crate) fn get_checkpoint(
         .transpose()
 }
 
-pub(crate) fn get_max_checkpointed_height(
+/// Returns the height of the highest checkpoint at or below `max_height` in the tree with the
+/// given table prefix, if any.
+pub(crate) fn max_checkpoint_at_or_below(
     conn: &rusqlite::Connection,
+<<<<<<< HEAD
     protocol: ShieldedPool,
     target_height: TargetHeight,
     min_confirmations: NonZeroU32,
@@ -966,10 +968,23 @@ pub(crate) fn get_max_checkpointed_height(
     ))?
     .query_row(
         named_params![":max_checkpoint_height": u32::from(max_checkpoint_height)],
+=======
+    table_prefix: &'static str,
+    max_height: BlockHeight,
+) -> Result<Option<BlockHeight>, rusqlite::Error> {
+    conn.query_row(
+        &format!(
+            "SELECT checkpoint_id
+             FROM {table_prefix}_tree_checkpoints
+             WHERE checkpoint_id <= :max_height
+             ORDER BY checkpoint_id DESC
+             LIMIT 1",
+        ),
+        named_params![":max_height": u32::from(max_height)],
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
         |row| row.get::<_, u32>(0).map(BlockHeight::from),
     )
     .optional()
-    .map_err(SqliteClientError::from)
 }
 
 pub(crate) fn get_checkpoint_at_depth(
@@ -1053,7 +1068,7 @@ where
         let checkpoint_id = row.get::<_, u32>(0).map_err(Error::Query)?;
         let tree_state = row
             .get::<_, Option<u64>>(1)
-            .map(|opt| opt.map_or_else(|| TreeState::Empty, |p| TreeState::AtPosition(p.into())))
+            .map(|opt| opt.map_or(TreeState::Empty, |p| TreeState::AtPosition(p.into())))
             .map_err(Error::Query)?;
 
         let mark_removed_rows = stmt_get_checkpoint_marks_removed
@@ -1323,6 +1338,7 @@ pub(crate) fn put_shard_roots<
     Ok(())
 }
 
+<<<<<<< HEAD
 // Repair only needs to know which sibling nodes are missing. Shardtree's
 // witness traversal uses positions, retention flags and node presence for
 // that decision. It never compares the resulting path with a root. Decode
@@ -1379,16 +1395,25 @@ fn witness_available<'a, H: HashSer + Hashable + Clone + PartialEq, const D: u8,
 
 pub(crate) fn check_witnesses(
     nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,
+=======
+pub(crate) fn check_witnesses<P: consensus::Parameters>(
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
     conn: &rusqlite::Transaction<'_>,
+    params: &P,
     anchor_height: BlockHeight,
 ) -> Result<Vec<Range<BlockHeight>>, SqliteClientError> {
     let wallet_birthday = super::wallet_birthday(conn)?.ok_or(SqliteClientError::AccountUnknown)?;
+<<<<<<< HEAD
     let unspent_sapling_note_meta = super::sapling::select_unspent_note_meta(
         nu7_activation_height,
         conn,
         wallet_birthday,
         anchor_height,
     )?;
+=======
+    let unspent_sapling_note_meta =
+        super::sapling::select_unspent_note_meta(conn, params, wallet_birthday, anchor_height)?;
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
 
     let mut scan_ranges = vec![];
     let mut sapling_incomplete = vec![];
@@ -1412,12 +1437,17 @@ pub(crate) fn check_witnesses(
 
     #[cfg(feature = "orchard")]
     {
+<<<<<<< HEAD
         let unspent_orchard_note_meta = super::orchard::select_unspent_note_meta(
             nu7_activation_height,
             conn,
             wallet_birthday,
             anchor_height,
         )?;
+=======
+        let unspent_orchard_note_meta =
+            super::orchard::select_unspent_note_meta(conn, params, wallet_birthday, anchor_height)?;
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
         let mut orchard_incomplete = vec![];
         let orchard_tree = orchard_tree(conn)?;
         for m in unspent_orchard_note_meta.iter() {
@@ -1440,6 +1470,7 @@ pub(crate) fn check_witnesses(
         let unspent_ironwood_note_meta = super::common::select_unspent_note_meta(
             nu7_activation_height,
             conn,
+            params,
             ShieldedPool::Ironwood,
             wallet_birthday,
             anchor_height,

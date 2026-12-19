@@ -6,12 +6,20 @@
 
 use std::collections::HashSet;
 
+use rusqlite::named_params;
 use schemerz_rusqlite::RusqliteMigration;
 use uuid::Uuid;
-use zcash_protocol::{ShieldedPool, consensus};
+use zcash_client_backend::data_api::SAPLING_SHARD_HEIGHT;
+use zcash_protocol::consensus;
+
+#[cfg(feature = "orchard")]
+use zcash_client_backend::data_api::ORCHARD_SHARD_HEIGHT;
 
 use super::{account_delete_cascade, ironwood_shardtree};
-use crate::wallet::{init::WalletMigrationError, scanning::mark_stabilized_notes};
+use crate::{
+    PRUNING_DEPTH,
+    wallet::{block_max_scanned, init::WalletMigrationError},
+};
 
 /// Adds a `witness_stabilized` flag to received-note tables, indicating that the note's containing
 /// shard's block extent has been fully scanned and that the shard's end height has received at
@@ -22,7 +30,7 @@ pub const MIGRATION_ID: Uuid = Uuid::from_u128(0x64925567_65ae_495e_b6cf_d5f56e9
 // column of the `blocks` table; that column is added by `ironwood_shardtree`, so this migration
 // must run after it. (The analogous Orchard column is covered because `orchard_shardtree` is
 // already a transitive dependency.)
-const DEPENDENCIES: &[Uuid] = &[
+pub(super) const DEPENDENCIES: &[Uuid] = &[
     account_delete_cascade::MIGRATION_ID,
     ironwood_shardtree::MIGRATION_ID,
 ];
@@ -65,17 +73,47 @@ impl<P: consensus::Parameters> RusqliteMigration for Migration<P> {
 
         // Backfill: Identify any notes which have stable witness data, and mark them as such.
         // Only the Sapling and Orchard received-note tables exist at this point in the migration
-        // DAG; the Ironwood table is introduced by a later migration (already stabilization-aware),
-        // so it is intentionally excluded from this backfill.
-        mark_stabilized_notes(
-            transaction,
-            &self.params,
-            &[
-                ShieldedPool::Sapling,
+        // DAG; the Ironwood table is introduced by a later migration, so it is intentionally
+        // excluded from this backfill. The SQL is inlined here so this migration remains stable
+        // even if `crate::wallet::scanning::mark_stabilized_notes` later evolves to write a
+        // different column.
+        if let Some(max_scanned_height) =
+            block_max_scanned(transaction, &self.params)?.map(|m| m.block_height())
+        {
+            let pruning_floor: u32 =
+                u32::from(max_scanned_height).saturating_sub(PRUNING_DEPTH - 1);
+            // With the `orchard` feature off the array holds one pool.
+            #[allow(clippy::single_element_loop)]
+            for (pool, shard_height) in [
+                ("sapling", SAPLING_SHARD_HEIGHT),
                 #[cfg(feature = "orchard")]
-                ShieldedPool::Orchard,
-            ],
-        )?;
+                ("orchard", ORCHARD_SHARD_HEIGHT),
+            ] {
+                let sql = format!(
+                    "UPDATE {pool}_received_notes
+                     SET witness_stabilized = 1
+                     WHERE witness_stabilized = 0
+                       AND commitment_tree_position IS NOT NULL
+                       AND EXISTS (
+                           SELECT 1 FROM {pool}_tree_shards shard
+                           WHERE shard.subtree_end_height IS NOT NULL
+                             AND shard.subtree_end_height <= :pruning_floor
+                             AND (commitment_tree_position >> :shard_height)
+                                 = shard.shard_index
+                             AND shard.shard_index NOT IN (
+                                 SELECT shard_index FROM v_{pool}_shard_unscanned_ranges
+                             )
+                       )"
+                );
+                transaction.execute(
+                    &sql,
+                    named_params![
+                        ":pruning_floor": pruning_floor,
+                        ":shard_height": shard_height,
+                    ],
+                )?;
+            }
+        }
 
         Ok(())
     }
@@ -90,17 +128,14 @@ mod tests {
     use rusqlite::named_params;
     use secrecy::Secret;
     use tempfile::NamedTempFile;
-    use zcash_client_backend::data_api::{SAPLING_SHARD_HEIGHT, scanning::ScanPriority};
+    use zcash_client_backend::data_api::SAPLING_SHARD_HEIGHT;
     use zcash_keys::keys::UnifiedSpendingKey;
-    use zcash_protocol::{ShieldedPool, consensus::Network};
+    use zcash_protocol::consensus::Network;
 
     use crate::{
         PRUNING_DEPTH, WalletDb,
         testing::db::{test_clock, test_rng},
-        wallet::{
-            init::{WalletMigrator, migrations::tests::test_migrate},
-            scanning::{mark_stabilized_notes, priority_code},
-        },
+        wallet::init::{WalletMigrator, migrations::tests::test_migrate},
     };
 
     use super::{DEPENDENCIES, MIGRATION_ID};
@@ -152,6 +187,7 @@ mod tests {
         let usk =
             UnifiedSpendingKey::from_seed(&network, &seed_bytes, zip32::AccountId::ZERO).unwrap();
         let ufvk = usk.to_unified_full_viewing_key();
+<<<<<<< HEAD
         let ufvk_str = ufvk
             .encode_revision(&network, zcash_address::unified::Revision::R0)
             .unwrap();
@@ -159,6 +195,10 @@ mod tests {
             .to_unified_incoming_viewing_key()
             .encode_revision(&network, zcash_address::unified::Revision::R0)
             .unwrap();
+=======
+        let ufvk_str = ufvk.encode(&network).unwrap();
+        let uivk_str = ufvk.to_unified_incoming_viewing_key().encode(&network).unwrap();
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
         db_data
             .conn
             .execute(
@@ -370,6 +410,7 @@ mod tests {
         let usk =
             UnifiedSpendingKey::from_seed(&network, &seed_bytes, zip32::AccountId::ZERO).unwrap();
         let ufvk = usk.to_unified_full_viewing_key();
+<<<<<<< HEAD
         let ufvk_str = ufvk
             .encode_revision(&network, zcash_address::unified::Revision::R0)
             .unwrap();
@@ -377,6 +418,10 @@ mod tests {
             .to_unified_incoming_viewing_key()
             .encode_revision(&network, zcash_address::unified::Revision::R0)
             .unwrap();
+=======
+        let ufvk_str = ufvk.encode(&network).unwrap();
+        let uivk_str = ufvk.to_unified_incoming_viewing_key().encode(&network).unwrap();
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
         db_data
             .conn
             .execute(
@@ -436,6 +481,7 @@ mod tests {
             "absent scan state must cause the backfill to be a no-op",
         );
     }
+<<<<<<< HEAD
 
     /// Regression test: a note whose containing shard's `subtree_end_height` is known
     /// (e.g. populated by `put_shard_roots`) and lies at or below the pruning floor must
@@ -699,4 +745,6 @@ mod tests {
             "orchard note must be stabilized once the gap is filled",
         );
     }
+=======
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
 }

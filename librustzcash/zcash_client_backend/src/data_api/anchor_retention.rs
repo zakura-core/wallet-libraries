@@ -145,6 +145,45 @@ impl AnchorRetention {
     }
 }
 
+/// The [ZIP 318] pool-migration parameters in force for a particular wallet: the specified values,
+/// with the anchor bucket grid taken from the grid that wallet actually retains, on the block
+/// spacing of the wallet's network.
+///
+/// The wallet is the authority on the grid, because it is the side that keeps the checkpoints
+/// alive. A crossing anchored to a boundary the wallet did not retain cannot be proved, so every
+/// decision that depends on the grid — whether to bucket an anchor, and whether the resulting
+/// transaction is a canonical crossing — must consult the same source. Reading the grid from the
+/// network defaults instead would agree with the wallet only by coincidence, and silently disagree
+/// for any wallet configured with a different interval.
+///
+/// Obtained from [`WalletRead::pool_migration_params`].
+///
+/// [ZIP 318]: https://zips.z.cash/zip-0318
+/// [`WalletRead::pool_migration_params`]: super::WalletRead::pool_migration_params
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolMigrationParams {
+    spacing: BlockSpacing,
+    interval: AnchorRetentionInterval,
+}
+
+impl PoolMigrationParams {
+    /// Constructs the parameters for a wallet on a chain with the given `spacing` that retains
+    /// anchors on `interval`. Every other ZIP 318 value takes its specified default.
+    pub fn new(spacing: BlockSpacing, interval: AnchorRetentionInterval) -> Self {
+        Self { spacing, interval }
+    }
+}
+
+impl zcash_protocol::zip318::PoolMigrationConstants for PoolMigrationParams {
+    fn anchor_bucket_interval(&self) -> AnchorRetentionInterval {
+        self.interval
+    }
+
+    fn block_spacing(&self) -> BlockSpacing {
+        self.spacing
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,6 +374,7 @@ mod tests {
             }
         }
     }
+<<<<<<< HEAD
 
     proptest! {
         /// From NU7 activation, retention keeps only the boundaries of the scaled grid, and the
@@ -398,6 +438,36 @@ impl PoolMigrationParams {
 impl zcash_protocol::zip318::PoolMigrationConstants for PoolMigrationParams {
     fn anchor_bucket_interval(&self) -> AnchorRetentionInterval {
         self.interval
+=======
+
+    proptest! {
+        /// From NU7 activation, retention keeps only the boundaries of the scaled grid, and the
+        /// enumeration form agrees with the predicate across activation.
+        #[test]
+        fn retention_follows_the_scaled_grid_from_nu7(
+            activation in 0u32..2_000,
+            blocks in 1u32..50,
+            start in 0u32..3_000,
+            len in 0u32..1_000,
+        ) {
+            let spacing = BlockSpacing::with_nu7_activation(BlockHeight::from_u32(activation));
+            let policy = AnchorRetention::new(BlockHeight::from_u32(0), spacing, interval(blocks));
+            let range = BlockHeight::from_u32(start)..=BlockHeight::from_u32(start + len);
+            let expected: BTreeSet<BlockHeight> = (start..=start + len)
+                .map(BlockHeight::from_u32)
+                .filter(|h| policy.retains(*h))
+                .collect();
+            prop_assert_eq!(policy.retained_in_range(range), expected);
+            for h in start..=start + len {
+                if h >= activation && policy.retains(BlockHeight::from_u32(h)) {
+                    prop_assert_eq!(
+                        h % (zcash_protocol::consensus::NU7_POW_TARGET_SPACING_RATIO * blocks),
+                        0
+                    );
+                }
+            }
+        }
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
     }
 
     fn block_spacing(&self) -> BlockSpacing {

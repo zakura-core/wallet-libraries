@@ -17,7 +17,7 @@ use crate::wallet::init::WalletMigrationError;
 /// Migration that adds transaction summary views & add fee information to transactions.
 pub const MIGRATION_ID: Uuid = Uuid::from_u128(0x282fad2e_8372_4ca0_8bed_71821320909f);
 
-const DEPENDENCIES: &[Uuid] = &[
+pub(super) const DEPENDENCIES: &[Uuid] = &[
     add_utxo_account::MIGRATION_ID,
     sent_notes_to_internal::MIGRATION_ID,
 ];
@@ -270,7 +270,7 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use zcash_keys::keys::UnifiedSpendingKey;
-    use zcash_protocol::consensus::Network;
+    use zcash_protocol::{consensus::Network};
     use zip32::AccountId;
 
     use crate::{
@@ -287,11 +287,16 @@ mod tests {
         },
         ::transparent::{
             address::Script,
-            bundle::{self as transparent, Authorized, OutPoint, TxIn, TxOut},
-            keys::{IncomingViewingKey, NonHardenedChildIndex},
+            bundle::{Authorized, OutPoint, TxIn, TxOut},
         },
         zcash_client_backend::keys::UnifiedAddressRequest,
-        zcash_keys::{encoding::AddressCodec, keys::ReceiverRequirement::*},
+        zcash_keys::{
+            encoding::AddressCodec,
+            keys::{
+                ReceiverRequirement::*,
+                transparent::{IncomingViewingKey, NonHardenedChildIndex},
+            },
+        },
         zcash_primitives::transaction::{TransactionData, TxVersion},
         zcash_protocol::{
             consensus::{BlockHeight, BranchId},
@@ -316,10 +321,14 @@ mod tests {
             .conn
             .execute(
                 "INSERT INTO accounts (account, ufvk) VALUES (0, ?)",
+<<<<<<< HEAD
                 params![
                     ufvk.encode_revision(&network, zcash_address::unified::Revision::R0)
                         .unwrap()
                 ],
+=======
+                params![ufvk.encode(&network).unwrap()],
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
             )
             .unwrap();
 
@@ -420,18 +429,25 @@ mod tests {
             BranchId::Canopy,
             0,
             BlockHeight::from(3),
+<<<<<<< HEAD
             Some(transparent::Bundle {
                 vin: vec![TxIn::from_parts(OutPoint::fake(), Script::default(), 0)],
                 vout: vec![TxOut::new(
+=======
+            Some(transparent::bundle::Bundle::from_legacy_parts(
+                vec![TxIn::from_parts(OutPoint::fake(), Script::default(), 0)],
+                vec![TxOut::new(
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
                     Zatoshis::const_from_u64(1100000000),
                     Script::default(),
                 )],
-                authorization: Authorized,
-            }),
+                Authorized,
+            )),
             None,
             None,
             None,
         )
+        .unwrap()
         .freeze()
         .unwrap();
 
@@ -458,7 +474,15 @@ mod tests {
 
         db_data.conn.execute(
             "INSERT INTO accounts (account, ufvk, address, transparent_address) VALUES (0, ?, ?, ?)",
+<<<<<<< HEAD
             params![ufvk.encode_revision(&network, zcash_address::unified::Revision::R0).unwrap(), ua.encode(&network), &taddr]
+=======
+            params![
+                ufvk.encode(&network).unwrap(),
+                ua.encode(&network),
+                &taddr
+            ]
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
         ).unwrap();
         db_data
             .conn

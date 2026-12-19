@@ -9,7 +9,11 @@
 //! [`WalletRead`]: super::WalletRead
 //! [`WalletWrite`]: super::WalletWrite
 
+<<<<<<< HEAD
 use zcash_address::unified::{self, Encoding, Revision, Uitem};
+=======
+use ::transparent::address::TransparentAddress;
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
 use zcash_keys::address::{Address, UnifiedAddress};
 use zcash_protocol::consensus;
 
@@ -29,6 +33,8 @@ pub fn address_receiver_matches_ua<P: consensus::Parameters>(
 }
 
 /// Reference implementation of [`WalletRead::find_account_for_address`].
+///
+/// A TEX address is looked up as the P2PKH address that has the same public key hash.
 ///
 /// Any address whose shielded component can be represented as a [`UnifiedAddress`] — either
 /// directly, or by synthesizing a single-receiver UA around a bare Sapling address — is
@@ -58,6 +64,17 @@ pub fn find_account_for_address<W: WalletRead, P: consensus::Parameters>(
     params: &P,
     address: &Address,
 ) -> Result<Option<W::AccountId>, FindAccountForAddressError<W::Error>> {
+    // A TEX address holds the public key hash of a P2PKH address. Wallets track the P2PKH
+    // address, so that is the address to look up.
+    let p2pkh_address;
+    let address = match address {
+        Address::Tex(pubkey_hash) => {
+            p2pkh_address = Address::Transparent(TransparentAddress::PublicKeyHash(*pubkey_hash));
+            &p2pkh_address
+        }
+        _ => address,
+    };
+
     // Promote bare shielded addresses to a synthesized single-receiver UA so that every
     // address with a shielded component is resolved through the same UIVK algebra. The
     // synthesized UA is owned by this local binding; `shielded_ua` borrows from either the
@@ -66,10 +83,21 @@ pub fn find_account_for_address<W: WalletRead, P: consensus::Parameters>(
     let shielded_ua: Option<&UnifiedAddress> = match address {
         Address::Unified(ua) => Some(ua),
         Address::Sapling(pa) => {
+<<<<<<< HEAD
             let receiver = Uitem::Data(unified::Receiver::Sapling(pa.to_bytes()));
             synthesized_ua = unified::Address::try_from_items(Revision::R0, vec![receiver])
                 .ok()
                 .and_then(|ua| UnifiedAddress::try_from(ua).ok());
+=======
+            synthesized_ua = UnifiedAddress::from_receivers(
+                #[cfg(feature = "orchard")]
+                None,
+                Some(**pa),
+                None,
+                None,
+                None,
+            );
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
             synthesized_ua.as_ref()
         }
         Address::Transparent(_) | Address::Tex(_) => None,

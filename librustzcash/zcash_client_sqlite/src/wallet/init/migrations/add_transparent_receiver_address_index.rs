@@ -30,10 +30,12 @@ use super::standalone_p2sh;
 use crate::wallet::{encoding::KeyScope, init::WalletMigrationError};
 #[cfg(feature = "transparent-inputs")]
 use {
-    transparent::keys::{IncomingViewingKey as _, NonHardenedChildIndex},
     zcash_keys::{
         encoding::AddressCodec as _,
-        keys::{UnifiedFullViewingKey, UnifiedIncomingViewingKey},
+        keys::{
+            UnifiedFullViewingKey, UnifiedIncomingViewingKey,
+            transparent::{IncomingViewingKey as _, NonHardenedChildIndex},
+        },
     },
 };
 
@@ -44,7 +46,7 @@ pub const MIGRATION_ID: Uuid = Uuid::from_u128(0x3d4f12d6_3da9_4ace_ac65_a0dd0a7
 // depending on it is sufficient to ensure the table is in its final form (including the
 // `cached_transparent_receiver_address` column) before this index is created. No later migration
 // modifies the `addresses` table, so the index will not be dropped by a subsequent table rebuild.
-const DEPENDENCIES: &[Uuid] = &[standalone_p2sh::MIGRATION_ID];
+pub(super) const DEPENDENCIES: &[Uuid] = &[standalone_p2sh::MIGRATION_ID];
 
 pub(super) struct Migration<P> {
     pub(super) params: P,
@@ -111,7 +113,10 @@ fn record_derives_receiver<P: consensus::Parameters>(
                     .ok()
                     .and_then(|k| {
                         k.p2pkh()
+<<<<<<< HEAD
                             .as_ref()
+=======
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
                             .and_then(|ivk| ivk.derive_address(idx).ok())
                     })
             }),
@@ -130,8 +135,8 @@ fn record_derives_receiver<P: consensus::Parameters>(
             .and_then(|apk| apk.derive_ephemeral_ivk().ok())
             .and_then(|ivk| ivk.derive_ephemeral_address(idx).ok()),
         // A `Foreign` record has no derivation relationship to its account, so it cannot be
-        // verified.
-        KeyScope::Foreign => None,
+        // verified. No `PqExternal` record exists when this migration runs.
+        KeyScope::Foreign | KeyScope::PqExternal => None,
     };
 
     derived.is_some_and(|d| d.encode(params) == addr)
@@ -324,7 +329,7 @@ mod tests {
     use secrecy::Secret;
     use tempfile::NamedTempFile;
     use zcash_keys::keys::UnifiedSpendingKey;
-    use zcash_protocol::consensus::Network;
+    use zcash_protocol::{consensus::Network};
 
     use crate::{
         WalletDb,
@@ -334,9 +339,9 @@ mod tests {
 
     use super::{DEPENDENCIES, MIGRATION_ID};
     #[cfg(feature = "transparent-inputs")]
-    use {
-        transparent::keys::{IncomingViewingKey as _, NonHardenedChildIndex},
-        zcash_keys::encoding::AddressCodec as _,
+    use zcash_keys::{
+        encoding::AddressCodec as _,
+        keys::transparent::{IncomingViewingKey as _, NonHardenedChildIndex},
     };
 
     #[test]
@@ -356,6 +361,7 @@ mod tests {
         )
         .unwrap();
         let ufvk = usk.to_unified_full_viewing_key();
+<<<<<<< HEAD
         let ufvk_str = ufvk
             .encode_revision(&network, zcash_address::unified::Revision::R0)
             .unwrap();
@@ -363,6 +369,10 @@ mod tests {
             .to_unified_incoming_viewing_key()
             .encode_revision(&network, zcash_address::unified::Revision::R0)
             .unwrap();
+=======
+        let ufvk_str = ufvk.encode(&network).unwrap();
+        let uivk_str = ufvk.to_unified_incoming_viewing_key().encode(&network).unwrap();
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
 
         conn.execute(
             "INSERT INTO accounts (uuid, account_kind, hd_seed_fingerprint,
