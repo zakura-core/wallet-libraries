@@ -108,9 +108,10 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
             }
             coins.truncate(MAX_SHIELDED_COINS);
             let quote = |coins: &[SelectedCoin]| {
-                payment::propose(
+                payment::propose_for_account(
                     db.params,
                     target,
+                    Some(fvk.to_ovk(orchard::keys::Scope::Internal)),
                     coins,
                     &recipient,
                     PaymentAmount::Max,
@@ -240,10 +241,33 @@ fn select_and_reserve<P: Parameters + Clone>(
             .map_err(PqTransparentWalletError::Payment)?;
     }
     let coins = spendable_coins(conn, params, id, target, min_confirmations)?;
-    // Change goes back to a key the selected PQ transparent coins spend from, chosen by
-    // `payment::propose`: issuance never blocks change.
+    // Only spendable_coins supplies PQ inputs, all checked against this account.
+    #[cfg(feature = "orchard")]
+    let sending_key = {
+        use zcash_client_backend::data_api::Account as _;
+        let uuid = conn.query_row("SELECT uuid FROM accounts WHERE id=?1", [id], |r| {
+            r.get::<_, uuid::Uuid>(0)
+        })?;
+        wallet::get_account(conn, params, AccountUuid::from_uuid(uuid))?.and_then(|a| {
+            a.ufvk().and_then(|f| {
+                f.orchard()
+                    .map(|k| k.to_ovk(orchard::keys::Scope::External))
+            })
+        })
+    };
+    #[cfg(not(feature = "orchard"))]
+    let sending_key = None;
     let quote = |inputs: &[SelectedCoin]| {
-        payment::propose(params, target, inputs, recipient, amount, None, rule)
+        payment::propose_for_account(
+            params,
+            target,
+            sending_key.clone(),
+            inputs,
+            recipient,
+            amount,
+            None,
+            rule,
+        )
     };
     // Quote the caller's legacy inputs first. A legacy-only payment to a legacy
     // recipient belongs to the ordinary selector unless a PQ transparent output is created.

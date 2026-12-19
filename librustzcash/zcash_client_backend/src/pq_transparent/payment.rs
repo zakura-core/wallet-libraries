@@ -403,6 +403,68 @@ pub fn propose_on_branch<P: Parameters + Clone>(
     change: Option<&Change>,
     rule: &FeeRule,
 ) -> Result<QuotedPayment, PaymentError> {
+    propose_with_recovery(
+        params, target, payment, inputs, recipient, amount, change, rule, None,
+    )
+}
+
+/// Supply the sending account's Orchard outgoing viewing key only after
+/// authenticating every single-key PQ coin as belonging to that account.
+/// Use the internal key for shielding and the external key for payments.
+#[allow(clippy::too_many_arguments)]
+pub fn propose_for_account<P: Parameters + Clone>(
+    params: &P,
+
+    target: BlockHeight,
+    sending_key: Option<orchard::keys::OutgoingViewingKey>,
+    inputs: &[SelectedCoin],
+    recipient: &Destination,
+    amount: PaymentAmount,
+    change: Option<&Change>,
+    rule: &FeeRule,
+) -> Result<QuotedPayment, PaymentError> {
+    propose_with_recovery(
+        params,
+        target,
+        BranchId::for_height(params, target).into(),
+        inputs,
+        recipient,
+        amount,
+        change,
+        rule,
+        sending_key,
+    )
+}
+
+fn recovery_key(
+    threshold: bool,
+    single: bool,
+    notes: bool,
+    sending: Option<orchard::keys::OutgoingViewingKey>,
+    requested: Option<orchard::keys::OutgoingViewingKey>,
+) -> Option<orchard::keys::OutgoingViewingKey> {
+    if threshold {
+        None
+    } else if single && !notes {
+        sending
+    } else {
+        requested
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn propose_with_recovery<P: Parameters + Clone>(
+    params: &P,
+
+    target: BlockHeight,
+    payment: crate::proto::PaymentBranch,
+    inputs: &[SelectedCoin],
+    recipient: &Destination,
+    amount: PaymentAmount,
+    change: Option<&Change>,
+    rule: &FeeRule,
+    sending_key: Option<orchard::keys::OutgoingViewingKey>,
+) -> Result<QuotedPayment, PaymentError> {
     check_activation(params, target).map_err(|_| PaymentError::Inactive)?;
     if recipient.network() != params.network_type()
         || change.is_some_and(|to| to.destination().network() != params.network_type())
@@ -486,6 +548,22 @@ pub fn propose_on_branch<P: Parameters + Clone>(
         .map(|expiry| payment.checked_expiry(target, expiry))
         .transpose()
         .map_err(|_| PaymentError::Inactive)?;
+    // Decide before the builder adds padding or encrypts any note.
+    let add = |b: &mut Builder<P, ()>, to: &Destination, value| {
+        let mut to = to.clone();
+        if let Destination::Ironwood { ovk, .. } = &mut to {
+            *ovk = recovery_key(
+                inputs.iter().any(is_threshold),
+                inputs
+                    .iter()
+                    .any(|i| matches!(i, SelectedCoin::PqTransparent { .. })),
+                spends_notes,
+                sending_key.clone(),
+                ovk.take(),
+            );
+        }
+        to.add(b, value)
+    };
     let build = |value, remainder: Option<(&Destination, Zatoshis)>| {
         let mut b = Builder::new(
             params.clone(),
@@ -538,9 +616,9 @@ pub fn propose_on_branch<P: Parameters + Clone>(
                     .map_err(|_| PaymentError::InvalidInput)?,
             }
         }
-        recipient.add(&mut b, value)?;
+        add(&mut b, recipient, value)?;
         if let Some((to, amt)) = remainder {
-            to.add(&mut b, amt)?;
+            add(&mut b, to, amt)?;
         }
         Ok::<_, PaymentError>(b)
     };
@@ -794,6 +872,33 @@ mod tests {
     use zcash_address::unified::PqScheme;
     use zcash_protocol::local_consensus::LocalNetwork;
 
+    #[test]
+    fn threshold_inputs_disable_recovery_even_with_notes_or_an_override() {
+        use orchard::keys::OutgoingViewingKey;
+        let account = || OutgoingViewingKey::from([2; 32]);
+        let custom = || OutgoingViewingKey::from([3; 32]);
+        for real_notes in [false, true] {
+            assert!(
+                recovery_key(true, false, real_notes, Some(account()), Some(custom())).is_none()
+            );
+            assert!(
+                recovery_key(true, true, real_notes, Some(account()), Some(custom())).is_none()
+            );
+        }
+        assert!(recovery_key(false, true, false, None, Some(custom())).is_none());
+        assert_eq!(
+            recovery_key(false, true, false, Some(account()), Some(custom()))
+                .unwrap()
+                .as_ref(),
+            account().as_ref()
+        );
+        assert_eq!(
+            recovery_key(false, true, true, Some(account()), Some(custom()))
+                .unwrap()
+                .as_ref(),
+            custom().as_ref()
+        );
+    }
     fn activated_network() -> LocalNetwork {
         let first = Some(1.into());
         LocalNetwork {
