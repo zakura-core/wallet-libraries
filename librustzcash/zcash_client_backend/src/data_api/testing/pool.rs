@@ -788,12 +788,7 @@ pub fn zip_315_confirmations_test_steps<T: ShieldedPoolTester>(
         assert_eq!(outputs.len(), 1);
         assert_eq!(
             outputs[0].confirmations_until_spendable(),
-            u32::from(if trusted {
-                confirmations_policy.trusted()
-            } else {
-                confirmations_policy.untrusted()
-            })
-            .saturating_sub(i + 1)
+            min_confirmations.saturating_sub(i + 1)
         );
         ConfirmationStep {
             i,
