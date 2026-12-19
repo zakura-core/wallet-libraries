@@ -280,7 +280,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             require_scanned_tip_hash(conn, &watch_set.target)?;
             if watch_scan::snapshot(conn,db.params,id)?.is_some(){
                 watch_scan::verify(conn,db.params,id,watch_set)?;
-                return watch_scan::replace(conn,id,watch_set,receives,spends)
+                return watch_scan::replace(conn,id,watch_set,receives,spends,true)
             }
             let scan = coverage::Scan::begin(conn, db.params, id, &watch_set.target)?;
             if scan.start != watch_set.scan_start {
@@ -655,6 +655,23 @@ mod tests {
             panic!()
         };
         assert_eq!(address, pq_only_address(&network, w.keys[0].commitment));
+        db.apply_transparent_policy(Public).unwrap();
+        db.set_transparent_ledger_mode(Public);
+        assert!(!db.forget_transparent_ledger().unwrap().removed_nothing());
+        assert!(db.forget_transparent_ledger().unwrap().removed_nothing());
+        assert!(matches!(
+            db.issue_imported_pq_receiver(id, Reuse::Refuse).unwrap(),
+            IssuedReceiver::SyncRequired
+        ));
+        assert!(
+            db.conn
+                .query_row(
+                    "SELECT issued AND consent AND authorized FROM pq_watch",
+                    [],
+                    |r| r.get::<_, bool>(0)
+                )
+                .unwrap()
+        );
     }
 
     #[test]

@@ -388,7 +388,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                     let conn = db.conn.0;
                     check_public_dispatch(conn, generation)?;
                     watch_scan::verify(conn, db.params, id, &watch)?;
-                    watch_scan::replace(conn, id, &watch, &received, &spent)
+                    watch_scan::replace(conn, id, &watch, &received, &spent, false)
                 })
                 .map_err(wallet_error);
         }

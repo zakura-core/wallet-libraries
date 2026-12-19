@@ -639,6 +639,43 @@ mod tests {
     }
 
     #[test]
+    fn viewing_upgrade_keeps_compact_payments_and_reservations() {
+        use crate::wallet::init::migrations::{pq_transparent_compact_storage, pq_viewing};
+        let file = NamedTempFile::new().unwrap();
+        let (mut db, accounts) =
+            wallet_at(&file, &[pq_transparent_compact_storage::MIGRATION_ID], &[1]);
+        let id = accounts[0];
+        db.conn.execute("INSERT INTO pq_transparent_accounts(account_id,network,scheme,profile,derivation_version,initial_scan_required,target_height,target_hash) VALUES(?1,2,1,0,1,0,120,zeroblob(32))",[id]).unwrap();
+        db.conn.execute("INSERT INTO pq_transparent_keys(account_id,scope,key_index,public_key,commitment,issued,settled,scanned_start,scanned_height,scanned_hash,scanned_privately) VALUES(?1,0,0,zeroblob(40),zeroblob(32),1,1,12,120,zeroblob(32),1)",[id]).unwrap();
+        db.conn.execute_batch("INSERT INTO pq_transparent_transactions(txid,mined_height,raw,is_coinbase) VALUES(zeroblob(32),20,X'',0);").unwrap();
+        db.conn.execute("INSERT INTO pq_transparent_receipts(txid,output_index,account_id,scope,key_index,value_zat) VALUES(zeroblob(32),0,?1,0,0,5000)",[id]).unwrap();
+        db.conn.execute("INSERT INTO pq_transparent_proposals(id,account_id,expiry_height,envelope) VALUES(zeroblob(16),?1,140,X'01')",[id]).unwrap();
+        db.conn.execute_batch("INSERT INTO transparent_outpoint_reservations VALUES(zeroblob(32),0,zeroblob(16));").unwrap();
+        let snapshot = |db: &Db| {
+            [
+                "pq_transparent_accounts",
+                "pq_transparent_keys",
+                "pq_transparent_transactions",
+                "pq_transparent_receipts",
+                "pq_transparent_proposals",
+                "transparent_outpoint_reservations",
+            ]
+            .map(|t| rows(&db.conn, t))
+        };
+        let before = snapshot(&db);
+        WalletMigrator::new()
+            .init_or_migrate_to(&mut db, &[pq_viewing::MIGRATION_ID])
+            .unwrap();
+        assert_eq!(before, snapshot(&db));
+        assert_eq!(
+            db.conn
+                .query_row("SELECT count(*) FROM pq_watch", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
     fn wallet_from_the_published_release_keeps_every_row() {
         let file = NamedTempFile::new().unwrap();
         let (mut db, accounts) = wallet_at(&file, &[pq_transparent_payments::MIGRATION_ID], &[1]);

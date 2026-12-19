@@ -14,6 +14,7 @@ CREATE TABLE pq_watch (
     issued INTEGER NOT NULL DEFAULT 0 CHECK(issued IN (0,1)),
     consent INTEGER NOT NULL DEFAULT 0 CHECK(consent IN (0,1)),
     scanned_start INTEGER, scanned_height INTEGER, scanned_hash BLOB,
+    scanned_privately INTEGER NOT NULL DEFAULT 0 CHECK(scanned_privately IN (0,1)),
     CHECK(authorized=0 OR child IS NOT NULL),
     PRIMARY KEY(account_id,receiver),
     UNIQUE(account_id,child)

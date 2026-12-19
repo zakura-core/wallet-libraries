@@ -11,7 +11,7 @@ pub(super) fn snapshot<P: Parameters>(
 ) -> Result<Option<(BlockHeight, Vec<PqTransparentWatchedKey>)>, SqliteClientError> {
     let Some((network, birthday)) = conn
         .query_row(
-            "SELECT network,birthday FROM pq_watch_accounts WHERE account_id=?1",
+            "SELECT network,min(birthday,birthday_height) FROM pq_watch_accounts JOIN accounts ON accounts.id=account_id WHERE account_id=?1",
             [id],
             |r| Ok((r.get::<_, u8>(0)?, r.get::<_, u32>(1)?)),
         )
@@ -70,6 +70,7 @@ pub(super) fn replace(
     watch: &PqTransparentWatchSet,
     received: &[PqRecoveredReceive],
     spent: &[PqRecoveredSpend],
+    private: bool,
 ) -> Result<PqTransparentSync, SqliteClientError> {
     let tip = &watch.target;
     let start = u32::from(watch.scan_start);
@@ -101,7 +102,7 @@ pub(super) fn replace(
         let changed=conn.execute("UPDATE pq_watch_receipts SET spent_by=?5 WHERE account_id=?1 AND receiver=?2 AND txid=?3 AND output_index=?4 AND spent_by IS NULL AND mined_height<=?6",params![id,r.as_slice(),spend.spent_txid,spend.spent_output_index,spend.spending_txid,spend.mined_height])?;
         if changed==0 && conn.query_row("SELECT EXISTS(SELECT 1 FROM pq_watch_receipts WHERE account_id=?1 AND txid=?2 AND output_index=?3)",params![id,spend.spent_txid,spend.spent_output_index],|r|r.get::<_,bool>(0))?{return Err(bad())}
     }
-    conn.execute("UPDATE pq_watch SET scanned_start=?2,scanned_height=?3,scanned_hash=?4 WHERE account_id=?1",params![id,start,tip.height,&tip.hash])?;
+    conn.execute("UPDATE pq_watch SET scanned_start=?2,scanned_height=?3,scanned_hash=?4,scanned_privately=?5 WHERE account_id=?1",params![id,start,tip.height,&tip.hash,private])?;
     Ok(PqTransparentSync::Complete(balance(conn, id, tip.clone())?))
 }
 
@@ -181,7 +182,7 @@ mod tests {
             ..coin
         };
         for coins in [&[coin, second][..], &[coin, second], &[coin], &[]] {
-            let PqTransparentSync::Complete(b) = replace(&db, 1, &watch, coins, &[]).unwrap()
+            let PqTransparentSync::Complete(b) = replace(&db, 1, &watch, coins, &[], true).unwrap()
             else {
                 panic!()
             };
