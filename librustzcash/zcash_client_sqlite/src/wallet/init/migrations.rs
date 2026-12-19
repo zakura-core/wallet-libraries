@@ -54,6 +54,7 @@ mod pq_transparent_key_path_reset;
 mod pq_transparent_keys;
 mod pq_transparent_payments;
 mod pq_transparent_pczt_v3;
+mod pq_viewing;
 #[cfg(test)]
 pub(crate) use pq_transparent_pczt_v3::MIGRATION_ID as PQ_TRANSPARENT_PCZT_V3;
 mod pq_transparent_schema_repair;
@@ -199,6 +200,7 @@ pub mod ids {
         pq_transparent_payments::MIGRATION_ID as PQ_TRANSPARENT_PAYMENTS,
         pq_transparent_pczt_v3::MIGRATION_ID as PQ_TRANSPARENT_PCZT_V3,
         pq_transparent_schema_repair::MIGRATION_ID as PQ_TRANSPARENT_SCHEMA_REPAIR,
+        pq_viewing::MIGRATION_ID as PQ_VIEWING,
         received_notes_nullable_nf::MIGRATION_ID as RECEIVED_NOTES_NULLABLE_NF,
         receiving_key_scopes::MIGRATION_ID as RECEIVING_KEY_SCOPES,
         sapling_memo_consistency::MIGRATION_ID as SAPLING_MEMO_CONSISTENCY,
@@ -472,6 +474,7 @@ pub(super) fn all_migrations<
         Box::new(recovery_trees::Migration),
         #[cfg(feature = "recovery-trees")]
         Box::new(recovery_heads::Migration),
+        Box::new(pq_viewing::Migration),
         Box::new(orchard_ironwood_migration_tables::Migration),
         Box::new(tree_retained_checkpoints::Migration),
         Box::new(note_locking::Migration),
@@ -787,12 +790,16 @@ pub(crate) fn forget_txid_enhancement(conn: &rusqlite::Connection) {
 
 /// Leaf migrations as of the current repository state.
 #[cfg(not(feature = "recovery-trees"))]
-pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[switched_ironwood_keys::MIGRATION_ID];
+pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[
+    pq_viewing::MIGRATION_ID,
+    switched_ironwood_keys::MIGRATION_ID,
+];
 
 /// Leaf migrations as of the current repository state.
 #[cfg(feature = "recovery-trees")]
 pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[
     recovery_heads::MIGRATION_ID,
+    pq_viewing::MIGRATION_ID,
     switched_ironwood_keys::MIGRATION_ID,
 ];
 
@@ -916,6 +923,7 @@ pub(crate) mod tests {
             ids::RECOVERY_HEADS,
             #[cfg(feature = "recovery-trees")]
             ids::RECOVERY_TREES,
+            ids::PQ_VIEWING,
             ids::DROP_ZIP318_POOL_MIGRATION,
             ids::ENSURE_DEFAULT_TRANSPARENT_ADDRESS,
             ids::ENSURE_ORCHARD_UA_RECEIVER,
