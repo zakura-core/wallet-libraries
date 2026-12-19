@@ -1,7 +1,7 @@
 [package]
 name = "zakura-client-sqlite"
 description = "An SQLite-based Zcash light client"
-version = "0.2.0-rc.10"
+version = "0.2.0-rc.11"
 authors = [
     "Jack Grigg <jack@z.cash>",
     "Kris Nuttycombe <kris@electriccoin.co>"
@@ -30,7 +30,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 sha2.workspace = true
 tonic = { workspace = true, features = ["transport"] }
-zakura-pq-keys = { path = "../../zakura/pq-keys", version = "=0.2.0-rc.9" }
+zakura-pq-keys = { path = "../../zakura/pq-keys", version = "=0.2.0-rc.11" }
 zcash_address.workspace = true
 zcash_client_backend = { workspace = true, features = ["unstable-serialization", "unstable-spanning-tree", "lightwalletd-tonic-transport"] }
 zcash_keys = { workspace = true, features = ["sapling", "zip32-addresses"] }
