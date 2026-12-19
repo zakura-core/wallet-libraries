@@ -362,9 +362,8 @@ fn check_relay_size(
 /// final outputs. Change goes to the wallet's internal Ironwood address when the payment
 /// spends Ironwood notes. When it spends a PQ transparent coin, change goes back to the
 /// receiver of the spent key with the lowest key index (see [`spent_key_change`]) and the
-/// caller passes no `change`. When it spends threshold coins, change goes back to the spent
-/// threshold address with the lowest index. The caller must confirm that the agreed
-/// policy is backed up through this index and pass no `change`.
+/// caller passes no `change`. With threshold inputs the caller must first
+/// confirm the policy and the saved backup for external child zero.
 /// A payment of legacy coins alone takes the caller's `change`.
 /// A payment never spends notes and transparent coins together, and never spends threshold
 /// coins with any other kind of input or with coins of another policy.
@@ -457,7 +456,8 @@ pub fn propose_on_branch<P: Parameters + Clone>(
         recipient.check_dust(value)?;
     }
     check_relay_size(inputs, matches!(recipient, Destination::Ironwood { .. }))?;
-    let threshold_change = spent_threshold_change(params.network_type(), inputs)?;
+    let child_zero = spent_threshold_change(params.network_type(), inputs)?;
+    let threshold_change = child_zero.as_ref().map(ThresholdAddress::receiver);
     let available = inputs
         .iter()
         .map(SelectedCoin::value)
@@ -653,15 +653,21 @@ pub fn propose_on_branch<P: Parameters + Clone>(
                     .map_err(|_| PaymentError::InvalidInput)?;
             }
         }
-        if let (Some(receiver), Some(_)) = (&threshold_change, remainder) {
-            // Change to a threshold address carries no key origin: an output's origin is a
-            // single ZIP 333 key. Each cosigner recognizes it from its own policy instead.
+        if let (Some(address), Some(_)) = (&child_zero, remainder) {
             let output = section
-                .outputs()
-                .last()
+                .outputs_mut()
+                .last_mut()
                 .ok_or(PaymentError::InvalidOutput)?;
-            if output.txout().commitment() != receiver.commitment() {
+            if !address.matches_output(output.txout()) {
                 return Err(PaymentError::InvalidOutput);
+            }
+            output
+                .set_body(address.body())
+                .map_err(|_| PaymentError::InvalidOutput)?;
+            for (key, origin) in address.key_origins() {
+                output
+                    .set_key_origin(key, origin.clone())
+                    .map_err(|_| PaymentError::InvalidOutput)?;
             }
         }
         if let (Some((receiver, public_key, origin)), Some(_)) = (&spent_key, remainder) {
@@ -694,16 +700,11 @@ pub fn propose_on_branch<P: Parameters + Clone>(
     })
 }
 
-/// Where a payment that spends threshold coins pays its change: back to the spent threshold
-/// address with the lowest index, which every cosigner recognizes as change from its own
-/// policy. `None` when the payment spends no threshold coin.
-///
-/// Fails with [`PaymentError::InvalidInput`] if the coins belong to more than one policy,
-/// or to an address of another network.
+/// Derive the initial address only after checking all the input policies.
 fn spent_threshold_change(
     network: NetworkType,
     inputs: &[SelectedCoin],
-) -> Result<Option<PqTransparentReceiver>, PaymentError> {
+) -> Result<Option<ThresholdAddress>, PaymentError> {
     let addresses: Vec<&ThresholdAddress> = inputs
         .iter()
         .filter_map(|input| match input {
@@ -732,10 +733,9 @@ fn spent_threshold_change(
     {
         return Err(PaymentError::InvalidInput);
     }
-    Ok(addresses
-        .iter()
-        .min_by_key(|address| address.index())
-        .map(|address| address.receiver()))
+    ThresholdAddress::derive(network, policy, zakura_pq_keys::PqKeyIndex::ZERO)
+        .map(Some)
+        .map_err(|_| PaymentError::InvalidInput)
 }
 
 /// Where a payment that spends PQ transparent coins pays its change: back to the receiver of
