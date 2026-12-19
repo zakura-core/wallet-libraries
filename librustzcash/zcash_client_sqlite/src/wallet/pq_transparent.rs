@@ -41,6 +41,7 @@ mod coverage;
 mod discovery;
 mod private_recovery;
 pub mod viewing;
+mod watch_scan;
 pub(super) use coverage::{invalidate_above, invalidate_birthday};
 pub(super) use discovery::delete_account_rows;
 pub use discovery::{PqTransparentBalance, PqTransparentBalanceStatus, PqTransparentSync};
@@ -329,12 +330,12 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL: crate::util::Clock, R: rand_co
 }
 
 impl<C: std::borrow::Borrow<Connection>, P, CL, R> WalletDb<C, P, CL, R> {
-    /// Whether this account has provisioned public keys to discover.
+    /// Whether this account has provisioned keys or imported receivers to discover.
     pub fn has_pq_transparent_keys(&self, account: AccountUuid) -> Result<bool, SqliteClientError> {
         let conn = self.conn.borrow();
         let id = wallet::get_account_ref(conn, account)?.0;
         Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pq_transparent_keys WHERE account_id=?1 AND scope=0)",
+            "SELECT EXISTS(SELECT 1 FROM pq_transparent_keys WHERE account_id=?1 AND scope=0 UNION ALL SELECT 1 FROM pq_watch WHERE account_id=?1)",
             [id],
             |row| row.get(0),
         )?)
@@ -370,6 +371,13 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         let conn = self.conn.borrow();
         active_target(conn, &self.params)?;
         let id = wallet::get_account_ref(conn, account)?.0;
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pq_watch_accounts WHERE account_id=?1)",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(None);
+        }
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pq_transparent_accounts WHERE account_id = ?1)",
             [id],

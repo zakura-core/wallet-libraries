@@ -52,12 +52,14 @@ pub struct PqTransparentBalance {
     pub locked_value: Zatoshis,
     /// The value of coins that need more confirmations, or are coinbase and not yet mature.
     pub value_pending_spendability: Zatoshis,
-    /// The sum of the three values, checked when the balance was read.
-    total: Zatoshis,
+    /// Funds visible through viewing keys only. Never included in selectable inputs.
+    pub monitored_value: Zatoshis,
+    /// The sum of the four values, checked when the balance was read.
+    pub(super) total: Zatoshis,
 }
 
 impl PqTransparentBalance {
-    /// The value of every unspent coin: spendable, locked and pending.
+    /// The value of every unspent coin: spendable, locked, pending and monitored.
     pub fn total(&self) -> Zatoshis {
         self.total
     }
@@ -78,6 +80,24 @@ pub(super) fn balance<P: Parameters>(
     id: i64,
     min_confirmations: u32,
 ) -> Result<PqTransparentBalanceStatus, SqliteClientError> {
+    if let Some((start, _)) = watch_scan::snapshot(conn, params, id)? {
+        let Some(height) = wallet::chain_tip_height(conn)? else {
+            return Ok(PqTransparentBalanceStatus::SyncRequired);
+        };
+        let Some(hash) = wallet::get_block_hash(conn, height)? else {
+            return Ok(PqTransparentBalanceStatus::SyncRequired);
+        };
+        let tip = BlockId {
+            height: u32::from(height).into(),
+            hash: hash.0.to_vec(),
+        };
+        if !watch_scan::complete(conn, id, start, &tip)? {
+            return Ok(PqTransparentBalanceStatus::SyncRequired);
+        }
+        return Ok(PqTransparentBalanceStatus::Complete(watch_scan::balance(
+            conn, id, tip,
+        )?));
+    }
     let Some(tip) = coverage::complete_tip(conn, params, id)? else {
         return Ok(PqTransparentBalanceStatus::SyncRequired);
     };
@@ -118,6 +138,7 @@ pub(super) fn balance<P: Parameters>(
         spendable_value,
         locked_value,
         value_pending_spendability,
+        monitored_value: Zatoshis::ZERO,
         total,
     }))
 }
@@ -263,15 +284,6 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         let id = wallet::get_account_ref(conn, account)
             .map_err(wallet_error)?
             .0;
-        let hd: u32 = conn
-            .query_row(
-                "SELECT hd_account_index FROM accounts WHERE id=?1",
-                [id],
-                |r| r.get(0),
-            )
-            .map_err(db_error)?;
-        let hd = zip32::AccountId::try_from(hd)
-            .map_err(|_| Status::data_loss("invalid account derivation index"))?;
         // Every key is read at the wallet's tip. Before the wallet has scanned that block, the
         // index's block at its height stands for it, as `Scan::begin` allows.
         let height = BlockHeight::from_u32(u32::from(target) - 1);
@@ -306,6 +318,89 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 }
             }
         };
+        if let Some((start, keys)) =
+            watch_scan::snapshot(conn, &self.params, id).map_err(wallet_error)?
+        {
+            if scanned.is_none() {
+                return Err(different_tips());
+            }
+            check_index(client, self.params.network_type()).await?;
+            if !indexed_block_matches(client, &tip)
+                .await
+                .map_err(tip_status)?
+            {
+                return Err(different_tips());
+            }
+            let mut received = Vec::new();
+            let mut spent = Vec::new();
+            for key in &keys {
+                let receiver = PqTransparentReceiver::from_commitment(
+                    self.params.network_type(),
+                    zcash_address::unified::PqScheme::from_byte(key.scheme),
+                    key.commitment,
+                );
+                let history = receiver_history_at(
+                    &self.params,
+                    client,
+                    &receiver,
+                    start,
+                    tip.clone(),
+                    || check_public_dispatch(conn, generation).map_err(dispatch_status),
+                )
+                .await?;
+                for (point, coin) in &history.received {
+                    let (h, _) = history
+                        .transactions
+                        .get(&point.txid())
+                        .ok_or_else(different_tips)?;
+                    received.push(PqRecoveredReceive {
+                        key_index: key.key_index,
+                        txid: *point.hash(),
+                        output_index: point.n(),
+                        value_zat: coin.value().into_u64(),
+                        mined_height: u32::from(*h),
+                        coinbase: false,
+                    });
+                    if let Some(spender) = history.spent.get(point) {
+                        let (height, _) = history
+                            .transactions
+                            .get(spender)
+                            .ok_or_else(different_tips)?;
+                        spent.push(PqRecoveredSpend {
+                            key_index: key.key_index,
+                            spending_txid: *spender.as_ref(),
+                            spent_txid: *point.hash(),
+                            spent_output_index: point.n(),
+                            mined_height: u32::from(*height),
+                        });
+                    }
+                }
+            }
+            let watch = PqTransparentWatchSet {
+                account,
+                policy_generation: generation,
+                scan_start: start,
+                target: tip,
+                keys,
+            };
+            return self
+                .transactionally(|db| {
+                    let conn = db.conn.0;
+                    check_public_dispatch(conn, generation)?;
+                    watch_scan::verify(conn, db.params, id, &watch)?;
+                    watch_scan::replace(conn, id, &watch, &received, &spent)
+                })
+                .map_err(wallet_error);
+        }
+        let hd: u32 = conn
+            .query_row(
+                "SELECT hd_account_index FROM accounts WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        let hd = zip32::AccountId::try_from(hd)
+            .map_err(|_| Status::data_loss("invalid account derivation index"))?;
         let policy = PqKeyPolicy::first_slice();
         let scan = self
             .transactionally(|db| -> Result<_, SqliteClientError> {
