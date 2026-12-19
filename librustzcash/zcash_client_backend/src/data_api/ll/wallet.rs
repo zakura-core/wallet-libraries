@@ -390,6 +390,11 @@ where
     let mut orchard_commitments = vec![];
     #[cfg(feature = "orchard")]
     let mut ironwood_commitments = vec![];
+    let mut batch_sapling_nfs = vec![];
+    #[cfg(feature = "orchard")]
+    let mut batch_orchard_nfs = vec![];
+    #[cfg(feature = "orchard")]
+    let mut batch_ironwood_nfs = vec![];
     let mut last_scanned_height = None;
     let mut note_positions = vec![];
 
@@ -542,22 +547,26 @@ where
                 .map_err(PutBlocksError::Storage)?;
         }
 
-        // Insert the new nullifiers from this block into the nullifier map, unless the caller
-        // has excluded this height from nullifier tracking.
+        // Collect nullifiers from this block to batch-insert sorted by `(spend_pool, nf)`
+        // after the block loop, unless the caller has excluded this height from tracking.
         if should_track_nullifiers(nullifier_tracking_floor, block.height()) {
-            wallet_db
-                .track_block_sapling_nullifiers(block.height(), block.sapling().nullifier_map())
-                .map_err(PutBlocksError::Storage)?;
+            let sapling_nfs = block.sapling().nullifier_map();
+            if !sapling_nfs.is_empty() {
+                batch_sapling_nfs.push((block.height(), sapling_nfs.to_vec()));
+            }
 
             #[cfg(feature = "orchard")]
-            wallet_db
-                .track_block_orchard_nullifiers(block.height(), block.orchard().nullifier_map())
-                .map_err(PutBlocksError::Storage)?;
+            {
+                let orchard_nfs = block.orchard().nullifier_map();
+                if !orchard_nfs.is_empty() {
+                    batch_orchard_nfs.push((block.height(), orchard_nfs.to_vec()));
+                }
 
-            #[cfg(feature = "orchard")]
-            wallet_db
-                .track_block_ironwood_nullifiers(block.height(), block.ironwood().nullifier_map())
-                .map_err(PutBlocksError::Storage)?;
+                let ironwood_nfs = block.ironwood().nullifier_map();
+                if !ironwood_nfs.is_empty() {
+                    batch_ironwood_nfs.push((block.height(), ironwood_nfs.to_vec()));
+                }
+            }
         }
 
         note_positions.extend(block.transactions().iter().flat_map(|wtx| {
@@ -609,6 +618,16 @@ where
         #[cfg(feature = "orchard")]
         ironwood_commitments.extend(block_commitments.ironwood.into_iter().map(Some));
     }
+
+    wallet_db
+        .track_batch_nullifiers(
+            &batch_sapling_nfs,
+            #[cfg(feature = "orchard")]
+            &batch_orchard_nfs,
+            #[cfg(feature = "orchard")]
+            &batch_ironwood_nfs,
+        )
+        .map_err(PutBlocksError::Storage)?;
 
     #[cfg(feature = "transparent-inputs")]
     for (account_id, key_scope) in wallet_db
