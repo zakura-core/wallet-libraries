@@ -46,16 +46,24 @@ use crate::{
     fees::{
         ChangeError, ChangeStrategy, ChangeValue, EphemeralBalance, TransactionBalance, sapling,
     },
-    proposal::{Proposal, ProposalError, ShieldedInputs},
+    proposal::{Proposal, ProposalError, ShieldedInputs, TxLimits},
     wallet::WalletTransparentOutput,
 };
+
+mod consolidation;
+use consolidation::ConsolidationContext;
+pub use consolidation::ConsolidationOptions;
 
 pub use crate::data_api::locking::{LockFilter, LockedInputPolicy};
 
 use super::ConfirmationsPolicy;
 
 #[cfg(feature = "orchard")]
-use crate::{data_api::wallet::ironwood_active_at, fees::orchard as orchard_fees};
+use crate::{
+    data_api::wallet::ironwood_active_at,
+    fees::orchard as orchard_fees,
+    proposal::{ironwood_bundle_version_for_height, orchard_bundle_version_for_height},
+};
 
 /// The type of errors that may be produced in input selection.
 #[derive(Debug)]
@@ -91,6 +99,7 @@ impl<DE, SE, CE, N> InputSelectorError<DE, SE, CE, N> {
                 | Self::Proposal(
                     ProposalError::ShieldedBudget(_)
                         | ProposalError::SaplingOutputWithExternalInput
+                        | ProposalError::TxLimitExceeded { .. }
                 )
         )
     }
@@ -455,11 +464,6 @@ impl orchard_fees::OutputView for OrchardPayment {
 #[cfg(feature = "transparent-inputs")]
 const DEFAULT_SHIELDING_BLOCK_SPACE_PERCENT: u32 = 10;
 
-/// The largest existing action envelope and input set used for optional consolidation.
-///
-/// Necessary funding inputs are not subject to this limit.
-const CONSOLIDATION_LIMIT: usize = 5;
-
 /// A `BTreeSet` that is guaranteed to contain at least one element.
 ///
 /// Non-emptiness is maintained by construction: every constructor requires at least one
@@ -518,6 +522,7 @@ pub struct SpendPolicy {
     transparent: Option<TransparentSpendPolicy>,
     locked_input_policy: LockedInputPolicy,
     note_selection: NoteSelection,
+    tx_limits: Option<TxLimits>,
 }
 
 /// How an [`InputSelector`] chooses among eligible notes when funding a payment.
@@ -529,14 +534,41 @@ pub enum NoteSelection {
     /// Prefer a small funding set while opportunistically consolidating additional notes without
     /// changing the transaction's fee or observable shape.
     ///
-    /// Necessary funding is not capped. When the selected pool's existing transaction shape has
-    /// no more than five actions, the selector may add the data source's additional candidates
+    /// Equivalent to [`ConsolidationOptions::shape_neutral()`]: necessary funding is not capped;
+    /// when the selected pool's existing transaction shape has no more than five actions, the
+    /// selector may add the data source's additional candidates
     /// (see [`InputSource::select_spendable_notes_for_consolidation`]) while keeping the total
     /// selected from that pool at no more than five and preserving the existing shape.
     /// Pool and locked-input preferences still take precedence; if no single permitted pool can
     /// fund the payment, selection falls back to ordinary multi-pool funding. If consolidation is
     /// not possible, the funding-only proposal is returned.
     PreferConsolidation,
+    /// Prefer a small funding set with explicit [`ConsolidationOptions`], enabling proactive
+    /// fee-paying consolidation when the funding pool's spendable note count in the funding lock
+    /// tier exceeds [`ConsolidationOptions::note_count_consolidate_min`] (falling back to free
+    /// shape-neutral consolidation within the deadband).
+    ///
+    /// Proactive consolidation applies only to Orchard and Ironwood pools, uses a single
+    /// consolidated change output (suppressing `SplitPolicy` splitting during the sweep), never
+    /// overshoots below [`ConsolidationOptions::note_count_split_target`] (counting spendable
+    /// pending change above `MARGINAL_FEE`), caps cross-address-disabled pools like Orchard V3 at
+    /// `proactive_inputs_count_max - 1` inputs so the bundle stays within the action cap, never
+    /// modifies canonical ZIP 318 crossings or ZIP 320 TEX pairs, and respects configured
+    /// [`TxLimits`] (falling back to funding-only if consolidation cannot satisfy them). Proactive
+    /// sweeps produce larger shielded bundles (up to `proactive_inputs_count_max` actions) that
+    /// are publicly visible on-chain.
+    ProactiveConsolidation(ConsolidationOptions),
+}
+
+impl NoteSelection {
+    /// Returns the active [`ConsolidationOptions`] when consolidation-aware selection is enabled.
+    pub const fn consolidation_options(self) -> Option<ConsolidationOptions> {
+        match self {
+            NoteSelection::Accumulate => None,
+            NoteSelection::PreferConsolidation => Some(ConsolidationOptions::shape_neutral()),
+            NoteSelection::ProactiveConsolidation(options) => Some(options),
+        }
+    }
 }
 
 impl Default for SpendPolicy {
@@ -561,6 +593,7 @@ impl SpendPolicy {
             transparent: None,
             locked_input_policy: LockedInputPolicy::Exclude,
             note_selection: NoteSelection::Accumulate,
+            tx_limits: None,
         }
     }
 
@@ -608,6 +641,23 @@ impl SpendPolicy {
     /// Returns how the selector chooses among eligible notes.
     pub fn note_selection(&self) -> NoteSelection {
         self.note_selection
+    }
+
+    /// Sets explicit transaction size and shielded action limits enforced on proposed
+    /// transactions.
+    ///
+    /// Limits bound the inputs selected by the configured [`NoteSelection`] strategy without
+    /// overriding its ordering: callers enforcing tight limits should pair this with
+    /// [`NoteSelection::PreferConsolidation`] for minimum-cardinality funding rather than
+    /// oldest-first [`NoteSelection::Accumulate`].
+    pub fn with_tx_limits(mut self, tx_limits: TxLimits) -> Self {
+        self.tx_limits = Some(tx_limits);
+        self
+    }
+
+    /// Returns the transaction limits enforced by this policy, if any.
+    pub fn tx_limits(&self) -> Option<TxLimits> {
+        self.tx_limits
     }
 }
 
@@ -917,23 +967,25 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
             wallet_db.anchor_retention_interval(),
         );
         let zip318 = &zip318;
-        let (sapling_supported, orchard_supported) =
-            proposed_version.map_or(Ok((true, true)), |v| {
+        let (sapling_supported, orchard_supported, ironwood_supported) =
+            proposed_version.map_or(Ok((true, true, cfg!(feature = "orchard"))), |v| {
                 let branch_id =
                     consensus::BranchId::for_height(params, BlockHeight::from(target_height));
                 if v.valid_in_branch(branch_id) {
                     Ok((
                         v.has_sapling(),
                         cfg!(feature = "orchard") && v.has_orchard(),
+                        cfg!(feature = "orchard") && v.has_ironwood(),
                     ))
                 } else {
                     Err(ProposalError::IncompatibleTxVersion(branch_id))
                 }
             })?;
         // Without the `orchard` feature there are no Orchard-family pools to select from, so
-        // `orchard_supported` (always false) is only referenced by Orchard-gated code.
+        // `orchard_supported` and `ironwood_supported` (always false) are only referenced by
+        // Orchard-gated code.
         #[cfg(not(feature = "orchard"))]
-        let _ = orchard_supported;
+        let _ = (orchard_supported, ironwood_supported);
 
         let mut transparent_outputs = vec![];
         let mut sapling_outputs = vec![];
@@ -1099,7 +1151,33 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                         proposed_version,
                     ) {
                         Err(error) if error.permits_alternate_funding() => {
-                            spend_policy = second;
+                            let first_tx_limit_error = matches!(
+                                error,
+                                InputSelectorError::Proposal(ProposalError::TxLimitExceeded { .. })
+                            )
+                            .then_some(error);
+                            let second_result = self.propose_transaction(
+                                params,
+                                wallet_db,
+                                target_height,
+                                anchor_height,
+                                confirmations_policy,
+                                account,
+                                transaction_request,
+                                change_strategy,
+                                second,
+                                proposed_version,
+                            );
+                            return match (second_result, first_tx_limit_error) {
+                                // Preserve an actionable `TxLimitExceeded` from the primary pool
+                                // rather than masking it behind an empty fallback pool's
+                                // `InsufficientFunds`.
+                                (
+                                    Err(InputSelectorError::InsufficientFunds { .. }),
+                                    Some(limit_err),
+                                ) => Err(limit_err),
+                                (res, _) => res,
+                            };
                         }
                         result => return result,
                     }
@@ -1166,6 +1244,7 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
             target_height,
             sapling_supported,
             orchard_supported,
+            ironwood_supported,
             !orchard_outputs.is_empty(),
         );
         #[cfg(not(feature = "orchard"))]
@@ -1208,12 +1287,15 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                         .expect("all shielded pools are present in pool_values")
                 };
 
-                let shielded_amount_required =
-                    if spend_policy.note_selection() == NoteSelection::PreferConsolidation {
-                        consolidation_target
-                    } else {
-                        amount_required
-                    };
+                let shielded_amount_required = if spend_policy
+                    .note_selection()
+                    .consolidation_options()
+                    .is_some()
+                {
+                    consolidation_target
+                } else {
+                    amount_required
+                };
                 let use_pools: Vec<ShieldedPool> = if let Some(single) = pool_preference
                     .iter()
                     .find(|p| value_of(**p) >= shielded_amount_required)
@@ -1433,231 +1515,135 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
             );
 
             match tr0_balance {
-                Ok(mut tr0_balance) => {
+                Ok(tr0_balance) => {
                     #[cfg(not(feature = "transparent-inputs"))]
                     let consolidation_supported = true;
                     #[cfg(feature = "transparent-inputs")]
                     let consolidation_supported = tr1_balance_opt.is_none();
 
-                    if spend_policy.note_selection() == NoteSelection::PreferConsolidation
+                    let consolidated_candidate = if let Some(options) =
+                        spend_policy.note_selection().consolidation_options()
                         && consolidation_supported
                         && let Some(source) = consolidation_source
-                        // A Sapling spend is separately visible even when ZIP 317's grace actions
-                        // keep the fee unchanged. Orchard-family spends may instead replace dummy
-                        // spend sides in an already-visible action.
-                        && source != ShieldedPool::Sapling
                     {
-                        let funding_count = note_count_for_pool(&shielded_inputs, source);
-                        let payment_output_count = match source {
-                            ShieldedPool::Sapling => sapling_outputs.len(),
+                        let context = ConsolidationContext {
+                            params,
+                            wallet_db,
+                            account,
+                            target_height,
+                            anchor_height,
+                            zip318,
+                            change_strategy,
+                            spend_policy,
+                            transparent_inputs: &transparent_inputs,
+                            transparent_outputs: &transparent_outputs,
+                            sapling_inputs: &sapling_inputs,
+                            sapling_outputs: &sapling_outputs,
                             #[cfg(feature = "orchard")]
-                            ShieldedPool::Orchard => {
-                                if ironwood_active_at(params, target_height) {
-                                    0
-                                } else {
-                                    orchard_outputs.len()
-                                }
-                            }
+                            orchard_inputs: &orchard_inputs,
                             #[cfg(feature = "orchard")]
-                            ShieldedPool::Ironwood => {
-                                if ironwood_active_at(params, target_height) {
-                                    orchard_outputs.len()
-                                } else {
-                                    0
-                                }
-                            }
-                            #[cfg(not(feature = "orchard"))]
-                            ShieldedPool::Orchard | ShieldedPool::Ironwood => 0,
+                            ironwood_inputs: &ironwood_inputs,
+                            #[cfg(feature = "orchard")]
+                            orchard_outputs: &orchard_outputs,
+                            ephemeral_output_value,
+                        };
+                        context
+                            .apply_if_eligible(
+                                options,
+                                source,
+                                &shielded_inputs,
+                                &tr0_balance,
+                                &mut consolidation_additional,
+                            )
+                            .map_err(InputSelectorError::DataSource)?
+                    } else {
+                        None
+                    };
+
+                    let retention = SimpleNoteRetention {
+                        sapling: sapling_bundle_required,
+                        #[cfg(feature = "orchard")]
+                        orchard: orchard_bundle_required,
+                        #[cfg(feature = "orchard")]
+                        ironwood: ironwood_bundle_required,
+                    };
+                    #[cfg(feature = "transparent-inputs")]
+                    let ephemeral_config = ephemeral_output_value.zip(tr1_balance_opt).map(
+                        |(ephemeral_output_value, tr1_balance)| EphemeralStepConfig {
+                            ephemeral_output_value,
+                            tr1_balance,
+                            tr1_payments,
+                            tr1_payment_pools,
+                        },
+                    );
+
+                    // At this point, we have enough input value to pay for everything, so we
+                    // build and validate the proposal. If optional consolidation fails final
+                    // proposal validation, fall back to the funding-only baseline.
+                    let build_and_validate =
+                        |notes: ReceivedNotes<DbT::NoteRef>,
+                         balance: TransactionBalance,
+                         transparent_inputs: Vec<WalletTransparentOutput<()>>,
+                         transaction_request: TransactionRequest,
+                         payment_pools: BTreeMap<usize, PoolType>,
+                         #[cfg(feature = "transparent-inputs")] ephemeral_config: Option<
+                            EphemeralStepConfig,
+                        >| {
+                            let shielded_inputs = NonEmpty::from_vec(notes.into_vec(&retention))
+                                .map(ShieldedInputs::from_parts);
+                            build_proposal(
+                                change_strategy.fee_rule(),
+                                balance,
+                                target_height,
+                                anchor_height,
+                                confirmations_policy,
+                                shielded_inputs,
+                                transparent_inputs,
+                                transaction_request,
+                                payment_pools,
+                                #[cfg(feature = "orchard")]
+                                ironwood_active_at(params, target_height),
+                                #[cfg(feature = "transparent-inputs")]
+                                ephemeral_config,
+                            )
+                            .map(|proposal| proposal.with_tx_limits(spend_policy.tx_limits()))
+                            .and_then(|proposal| {
+                                proposal.validate_for_proposed_target(params)?;
+                                Ok(proposal)
+                            })
                         };
 
-                        if let Some(baseline_action_count) =
-                            consolidation_action_count(&tr0_balance, source, payment_output_count)
-                            && baseline_action_count <= CONSOLIDATION_LIMIT
-                            && funding_count < baseline_action_count
-                            && funding_count < CONSOLIDATION_LIMIT
-                        {
-                            let spare = (CONSOLIDATION_LIMIT - funding_count)
-                                .min(baseline_action_count - funding_count);
-
-                            // The balance with `optional` notes added, if it keeps the fee, change
-                            // shape and action count.
-                            let with_optional =
-                                |optional: &ReceivedNotes<DbT::NoteRef>| -> Result<
-                                    Option<TransactionBalance>,
-                                    <DbT as InputSource>::Error,
-                                > {
-                                    let mut candidate_sapling_inputs = sapling_inputs.clone();
-                                    candidate_sapling_inputs.extend(optional.sapling().iter().map(
-                                        |note| (*note.internal_note_id(), note.note().value()),
-                                    ));
-                                    #[cfg(feature = "orchard")]
-                                    let mut candidate_orchard_inputs = orchard_inputs.clone();
-                                    #[cfg(feature = "orchard")]
-                                    candidate_orchard_inputs.extend(optional.orchard().iter().map(
-                                        |note| (*note.internal_note_id(), note.note().value()),
-                                    ));
-                                    #[cfg(feature = "orchard")]
-                                    let mut candidate_ironwood_inputs = ironwood_inputs.clone();
-                                    #[cfg(feature = "orchard")]
-                                    candidate_ironwood_inputs
-                                        .extend(optional.ironwood().iter().map(ironwood_input));
-
-                                    let candidate_input_ids =
-                                        candidate_sapling_inputs.iter().map(|(id, _)| id);
-                                    #[cfg(feature = "orchard")]
-                                    let candidate_input_ids = candidate_input_ids
-                                        .chain(candidate_orchard_inputs.iter().map(|(id, _)| id));
-                                    #[cfg(feature = "orchard")]
-                                    let candidate_input_ids = candidate_input_ids
-                                        .chain(candidate_ironwood_inputs.iter().map(|(id, ..)| id));
-                                    let candidate_input_ids =
-                                        candidate_input_ids.cloned().collect::<Vec<_>>();
-
-                                    let candidate_wallet_meta = change_strategy.fetch_wallet_meta(
-                                        wallet_db,
-                                        account,
-                                        target_height,
-                                        &candidate_input_ids,
-                                    )?;
-
-                                    #[cfg(feature = "orchard")]
-                                    let candidate_orchard_view = (
-                                        orchard_bundle_version_for_height(params, target_height),
-                                        &candidate_orchard_inputs[..],
-                                        if ironwood_active_at(params, target_height) {
-                                            &[]
-                                        } else {
-                                            &orchard_outputs[..]
-                                        },
-                                    );
-                                    #[cfg(feature = "orchard")]
-                                    let candidate_ironwood_view = (
-                                        ironwood_bundle_version_for_height(params, target_height),
-                                        &candidate_ironwood_inputs[..],
-                                        if ironwood_active_at(params, target_height) {
-                                            &orchard_outputs[..]
-                                        } else {
-                                            &[]
-                                        },
-                                    );
-
-                                    let candidate_balance = change_strategy.compute_balance(
-                                        params,
-                                        target_height,
-                                        anchor_height,
-                                        zip318,
-                                        &transparent_inputs,
-                                        &transparent_outputs,
-                                        &(
-                                            ::sapling::builder::BundleType::DEFAULT,
-                                            &candidate_sapling_inputs[..],
-                                            &sapling_outputs[..],
-                                        ),
-                                        #[cfg(feature = "orchard")]
-                                        &candidate_orchard_view,
-                                        #[cfg(feature = "orchard")]
-                                        &candidate_ironwood_view,
-                                        ephemeral_output_value.map(EphemeralBalance::Output),
-                                        &candidate_wallet_meta,
-                                    );
-
-                                    Ok(candidate_balance.ok().filter(|candidate_balance| {
-                                        same_change_shape(&tr0_balance, candidate_balance)
-                                            && consolidation_action_count(
-                                                candidate_balance,
-                                                source,
-                                                payment_output_count,
-                                            ) == Some(baseline_action_count)
-                                    }))
-                                };
-
-                            // One-time-key candidates go first. Skip each that would change the
-                            // shape with those kept before it, so later candidates can still take
-                            // the spare slots.
+                    if let Some(accepted) = consolidated_candidate {
+                        let mut combined_notes = ReceivedNotes::new(
+                            shielded_inputs.sapling().to_vec(),
                             #[cfg(feature = "orchard")]
-                            if source == ShieldedPool::Ironwood {
-                                let (one_time, ordinary): (Vec<_>, Vec<_>) =
-                                    consolidation_additional
-                                        .ironwood()
-                                        .iter()
-                                        .cloned()
-                                        .partition(|note| note.one_time_key_id().is_some());
-                                let mut kept = vec![];
-                                for note in one_time {
-                                    if kept.len() == spare {
-                                        break;
-                                    }
-                                    kept.push(note);
-                                    let trial = ReceivedNotes::new(vec![], vec![], kept.clone());
-                                    if with_optional(&trial)
-                                        .map_err(InputSelectorError::DataSource)?
-                                        .is_none()
-                                    {
-                                        kept.pop();
-                                    }
-                                }
-                                kept.extend(ordinary);
-                                consolidation_additional = ReceivedNotes::new(vec![], vec![], kept);
-                            }
-
-                            let optional_count =
-                                note_count_for_pool(&consolidation_additional, source).min(spare);
-
-                            // Try the largest shape-neutral cleanup first, then smaller prefixes.
-                            // This matters when excluding all candidates changes the split-change
-                            // decision but excluding a smaller prefix does not.
-                            for count in (1..=optional_count).rev() {
-                                let candidate_notes =
-                                    note_prefix_for_pool(&consolidation_additional, source, count);
-                                if let Some(candidate_balance) = with_optional(&candidate_notes)
-                                    .map_err(InputSelectorError::DataSource)?
-                                {
-                                    shielded_inputs.append(candidate_notes);
-                                    tr0_balance = candidate_balance;
-                                    break;
-                                }
-                            }
+                            shielded_inputs.orchard().to_vec(),
+                            #[cfg(feature = "orchard")]
+                            shielded_inputs.ironwood().to_vec(),
+                        );
+                        combined_notes.append(accepted.notes);
+                        if let Ok(proposal) = build_and_validate(
+                            combined_notes,
+                            accepted.balance,
+                            transparent_inputs.clone(),
+                            transaction_request.clone(),
+                            payment_pools.clone(),
+                            #[cfg(feature = "transparent-inputs")]
+                            None,
+                        ) {
+                            return Ok(proposal);
                         }
                     }
 
-                    // At this point, we have enough input value to pay for everything, so we
-                    // return here.
-                    let shielded_inputs =
-                        NonEmpty::from_vec(shielded_inputs.into_vec(&SimpleNoteRetention {
-                            sapling: sapling_bundle_required,
-                            #[cfg(feature = "orchard")]
-                            orchard: orchard_bundle_required,
-                            #[cfg(feature = "orchard")]
-                            ironwood: ironwood_bundle_required,
-                        }))
-                        .map(ShieldedInputs::from_parts);
-
-                    return build_proposal(
-                        change_strategy.fee_rule(),
-                        tr0_balance,
-                        target_height,
-                        anchor_height,
-                        confirmations_policy,
+                    return build_and_validate(
                         shielded_inputs,
+                        tr0_balance,
                         transparent_inputs,
                         transaction_request,
                         payment_pools,
-                        #[cfg(feature = "orchard")]
-                        ironwood_active_at(params, target_height),
                         #[cfg(feature = "transparent-inputs")]
-                        ephemeral_output_value.zip(tr1_balance_opt).map(
-                            |(ephemeral_output_value, tr1_balance)| EphemeralStepConfig {
-                                ephemeral_output_value,
-                                tr1_balance,
-                                tr1_payments,
-                                tr1_payment_pools,
-                            },
-                        ),
+                        ephemeral_config,
                     )
-                    .and_then(|proposal| {
-                        proposal.validate_for_proposed_target(params)?;
-                        Ok(proposal)
-                    })
                     .map_err(InputSelectorError::Proposal);
                 }
                 Err(ChangeError::DustInputs {
@@ -1727,7 +1713,11 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                         transparent_inputs_changed = true;
                     }
 
-                    if spend_policy.note_selection() == NoteSelection::PreferConsolidation {
+                    if spend_policy
+                        .note_selection()
+                        .consolidation_options()
+                        .is_some()
+                    {
                         #[cfg(feature = "transparent-inputs")]
                         {
                             let transparent_value = transparent_inputs
@@ -1765,8 +1755,8 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
             // order. If no single pool can cover the target, every partial result is discarded and
             // the ordinary multi-pool path is used so the preference never breaks payment liveness
             // or changes pool-affinity fallback.
-            let preferred_notes = match spend_policy.note_selection() {
-                NoteSelection::PreferConsolidation => {
+            let preferred_notes = match spend_policy.note_selection().consolidation_options() {
+                Some(options) => {
                     consolidation_source = None;
                     consolidation_additional = ReceivedNotes::empty();
 
@@ -1774,14 +1764,17 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                         Some(ReceivedNotes::empty())
                     } else {
                         let mut covering = None;
+                        let max_slots = options.max_additional_notes();
                         for source in pool_preference.iter().copied() {
                             // A store may lead Ironwood candidates with one-time-key notes,
                             // which the shape check can skip, so ask for room for as many other
                             // candidates as well.
                             let max_additional = if source == ShieldedPool::Ironwood {
-                                2 * (CONSOLIDATION_LIMIT - 1)
+                                max_slots.checked_mul(2).ok_or(
+                                    GreedyInputSelectorError::Balance(BalanceError::Overflow),
+                                )?
                             } else {
-                                CONSOLIDATION_LIMIT - 1
+                                max_slots
                             };
                             let (funding, additional) = wallet_db
                                 .select_spendable_notes_for_consolidation(
@@ -1810,14 +1803,17 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                         })
                     }
                 }
-                NoteSelection::Accumulate => None,
+                None => None,
             };
-            let selection_target =
-                if spend_policy.note_selection() == NoteSelection::PreferConsolidation {
-                    consolidation_target
-                } else {
-                    amount_required
-                };
+            let selection_target = if spend_policy
+                .note_selection()
+                .consolidation_options()
+                .is_some()
+            {
+                consolidation_target
+            } else {
+                amount_required
+            };
             shielded_inputs = match preferred_notes {
                 Some(notes) => notes,
                 None => wallet_db
@@ -1849,100 +1845,6 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
     }
 }
 
-/// Returns the number of notes in `pool` without exposing pool-specific vectors to the selector.
-fn note_count_for_pool<NoteRef>(notes: &ReceivedNotes<NoteRef>, pool: ShieldedPool) -> usize {
-    match pool {
-        ShieldedPool::Sapling => notes.sapling().len(),
-        #[cfg(feature = "orchard")]
-        ShieldedPool::Orchard => notes.orchard().len(),
-        #[cfg(feature = "orchard")]
-        ShieldedPool::Ironwood => notes.ironwood().len(),
-        #[cfg(not(feature = "orchard"))]
-        ShieldedPool::Orchard | ShieldedPool::Ironwood => 0,
-    }
-}
-
-/// Copies the first `count` notes from one pool into an otherwise-empty collection.
-fn note_prefix_for_pool<NoteRef: Clone>(
-    notes: &ReceivedNotes<NoteRef>,
-    pool: ShieldedPool,
-    count: usize,
-) -> ReceivedNotes<NoteRef> {
-    match pool {
-        ShieldedPool::Sapling => ReceivedNotes::new(
-            notes.sapling().iter().take(count).cloned().collect(),
-            #[cfg(feature = "orchard")]
-            vec![],
-            #[cfg(feature = "orchard")]
-            vec![],
-        ),
-        #[cfg(feature = "orchard")]
-        ShieldedPool::Orchard => ReceivedNotes::new(
-            vec![],
-            notes.orchard().iter().take(count).cloned().collect(),
-            vec![],
-        ),
-        #[cfg(feature = "orchard")]
-        ShieldedPool::Ironwood => ReceivedNotes::new(
-            vec![],
-            vec![],
-            notes.ironwood().iter().take(count).cloned().collect(),
-        ),
-        #[cfg(not(feature = "orchard"))]
-        ShieldedPool::Orchard | ShieldedPool::Ironwood => ReceivedNotes::empty(),
-    }
-}
-
-/// Returns the shielded action count recorded by a balance for `pool`.
-///
-/// Real outputs and recorded dummy outputs jointly occupy every output side of an Orchard-family
-/// action, so their sum is the exact action count the balance was costed for.
-fn consolidation_action_count(
-    balance: &TransactionBalance,
-    pool: ShieldedPool,
-    payment_output_count: usize,
-) -> Option<usize> {
-    let dummy_outputs = balance.dummy_outputs()?;
-    let change_output_count = balance
-        .proposed_change()
-        .iter()
-        .filter(|change| change.output_pool() == PoolType::Shielded(pool))
-        .count();
-    let dummy_output_count = match pool {
-        ShieldedPool::Sapling => dummy_outputs.sapling(),
-        #[cfg(feature = "orchard")]
-        ShieldedPool::Orchard => dummy_outputs.orchard(),
-        #[cfg(feature = "orchard")]
-        ShieldedPool::Ironwood => dummy_outputs.ironwood(),
-        #[cfg(not(feature = "orchard"))]
-        ShieldedPool::Orchard | ShieldedPool::Ironwood => return None,
-    };
-
-    payment_output_count
-        .checked_add(change_output_count)?
-        .checked_add(dummy_output_count)
-}
-
-/// Returns whether optional inputs preserved the balance's observable and fee-relevant shape.
-///
-/// Change values may increase by the value of the optional inputs, but the destination pools,
-/// memos, output roles, dummy-output counts, and fee must remain identical.
-fn same_change_shape(baseline: &TransactionBalance, candidate: &TransactionBalance) -> bool {
-    baseline.fee_required() == candidate.fee_required()
-        && baseline.dummy_outputs().is_some()
-        && baseline.dummy_outputs() == candidate.dummy_outputs()
-        && baseline.proposed_change().len() == candidate.proposed_change().len()
-        && baseline
-            .proposed_change()
-            .iter()
-            .zip(candidate.proposed_change())
-            .all(|(baseline, candidate)| {
-                baseline.output_pool() == candidate.output_pool()
-                    && baseline.memo() == candidate.memo()
-                    && baseline.is_ephemeral() == candidate.is_ephemeral()
-            })
-}
-
 /// Returns the shielded pools from which the greedy input selector may spend at the
 /// given target height, in preference order.
 ///
@@ -1958,9 +1860,11 @@ fn selectable_pool_preference<ParamsT: consensus::Parameters>(
     target_height: TargetHeight,
     sapling_supported: bool,
     orchard_supported: bool,
+    ironwood_supported: bool,
     prefer_orchard_family: bool,
 ) -> Vec<ShieldedPool> {
-    let ironwood_selectable = orchard_supported && ironwood_active_at(params, target_height);
+    let ironwood_selectable =
+        orchard_supported && ironwood_supported && ironwood_active_at(params, target_height);
     let mut preference = Vec::with_capacity(3);
     if prefer_orchard_family {
         if ironwood_selectable {
@@ -1986,40 +1890,6 @@ fn selectable_pool_preference<ParamsT: consensus::Parameters>(
     preference
 }
 
-/// Returns the Orchard bundle version whose action-count policy applies to
-/// transactions constructed for the given target height.
-#[cfg(feature = "orchard")]
-fn orchard_bundle_version_for_height<ParamsT: consensus::Parameters, H: Into<BlockHeight>>(
-    params: &ParamsT,
-    target_height: H,
-) -> ::orchard::bundle::BundleVersion {
-    zcash_primitives::transaction::components::orchard::bundle_version_for_branch(
-        consensus::BranchId::for_height(params, target_height.into()),
-        ::orchard::ValuePool::Orchard,
-    )
-    // Orchard did not exist prior to NU5, so no Orchard bundle (and no Orchard
-    // action) can be produced for a pre-NU5 target height; every bundle version
-    // yields the correct action count (zero) for an empty bundle.
-    .unwrap_or(::orchard::bundle::BundleVersion::orchard_insecure_v1())
-}
-
-/// Returns the Ironwood bundle version whose action-count policy applies to
-/// transactions constructed for the given target height.
-#[cfg(feature = "orchard")]
-fn ironwood_bundle_version_for_height<ParamsT: consensus::Parameters, H: Into<BlockHeight>>(
-    params: &ParamsT,
-    target_height: H,
-) -> ::orchard::bundle::BundleVersion {
-    zcash_primitives::transaction::components::orchard::bundle_version_for_branch(
-        consensus::BranchId::for_height(params, target_height.into()),
-        ::orchard::ValuePool::Ironwood,
-    )
-    // The Ironwood pool did not exist prior to NU6.3, so no Ironwood bundle (and
-    // no Ironwood action) can be produced for an earlier target height; every
-    // bundle version yields the correct action count (zero) for an empty bundle.
-    .unwrap_or(::orchard::bundle::BundleVersion::ironwood_v3())
-}
-
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn propose_send_max<ParamsT, InputSourceT, FeeRuleT>(
     params: &ParamsT,
@@ -2034,6 +1904,7 @@ pub(crate) fn propose_send_max<ParamsT, InputSourceT, FeeRuleT>(
     recipient: ZcashAddress,
     memo: Option<MemoBytes>,
     locked_input_policy: &LockedInputPolicy,
+    tx_limits: Option<TxLimits>,
 ) -> Result<
     Proposal<FeeRuleT, InputSourceT::NoteRef>,
     InputSelectorError<
@@ -2065,7 +1936,7 @@ where
         )
         .map_err(InputSelectorError::DataSource)?;
 
-    let build = |notes| {
+    let build_unvalidated = |notes| {
         send_max_from_notes::<_, InputSourceT, _>(
             params,
             fee_rule,
@@ -2075,7 +1946,16 @@ where
             recipient.clone(),
             memo.clone(),
             notes,
+            tx_limits,
         )
+    };
+    let validate_candidate = |notes| {
+        let proposal = build_unvalidated(notes).map_err(|err| (None, err))?;
+        let delivered = proposal.steps().last().transaction_request().payments()[&0].amount();
+        match proposal.validate_for_proposed_target(params) {
+            Ok(()) => Ok(proposal),
+            Err(err) => Err((delivered, InputSelectorError::Proposal(err))),
+        }
     };
     #[cfg(feature = "orchard")]
     if matches!(mode, MaxSpendMode::MaxSpendable)
@@ -2085,30 +1965,60 @@ where
     {
         // Compare what each legal payment actually delivers after its fees. Query
         // the wallet once so both alternatives use the same spendable notes.
-        let sapling = build(ReceivedNotes::new(spendable_notes.sapling, vec![], vec![]));
+        let sapling_notes = ReceivedNotes::new(spendable_notes.sapling, vec![], vec![]);
+        let sapling = validate_candidate(sapling_notes);
         if recipient.can_receive_as(PoolType::SAPLING)
             && !recipient.can_receive_as(PoolType::ORCHARD)
         {
-            return sapling;
+            return sapling.map_err(|(_, err)| err);
         }
-        let other = build(ReceivedNotes::new(
-            vec![],
-            spendable_notes.orchard,
-            spendable_notes.ironwood,
-        ));
+        let other_notes =
+            ReceivedNotes::new(vec![], spendable_notes.orchard, spendable_notes.ironwood);
+        let other = validate_candidate(other_notes);
+        let delivered = |p: &Proposal<FeeRuleT, InputSourceT::NoteRef>| {
+            p.steps().last().transaction_request().payments()[&0].amount()
+        };
+        let is_tx_limit_error = |err: &InputSelectorError<_, _, _, _>| {
+            matches!(
+                err,
+                InputSelectorError::Proposal(ProposalError::TxLimitExceeded { .. })
+            )
+        };
         return match (sapling, other) {
-            (Ok(a), Ok(b)) => {
-                // The last step delivers the sole payment, including for a two-step TEX transfer.
-                let delivered = |p: &Proposal<FeeRuleT, InputSourceT::NoteRef>| {
-                    p.steps().last().transaction_request().payments()[&0].amount()
-                };
-                Ok(if delivered(&a) > delivered(&b) { a } else { b })
+            (Ok(a), Ok(b)) => Ok(if delivered(&a) > delivered(&b) { a } else { b }),
+            // If one pool hits `TxLimitExceeded`, compare net delivered amounts after fees:
+            // return the legal pool when it delivers at least as much as the over-limit pool
+            // would have delivered; otherwise surface `TxLimitExceeded` instead of silently
+            // returning a smaller payment.
+            (Ok(p), Err((over_delivered, error))) | (Err((over_delivered, error)), Ok(p))
+                if is_tx_limit_error(&error) =>
+            {
+                if over_delivered.is_some_and(|over| delivered(&p) >= Some(over)) {
+                    Ok(p)
+                } else {
+                    Err(error)
+                }
             }
-            (Ok(p), Err(error)) | (Err(error), Ok(p)) if error.permits_alternate_funding() => Ok(p),
-            (Err(e), _) | (_, Err(e)) => Err(e),
+            (Ok(p), Err((_, error))) | (Err((_, error)), Ok(p))
+                if error.permits_alternate_funding() =>
+            {
+                Ok(p)
+            }
+            // When both pools fail, prefer an actionable `TxLimitExceeded` over `InsufficientFunds`
+            // regardless of which pool encountered it.
+            (Err((_, a)), Err((_, b))) => {
+                if is_tx_limit_error(&a) {
+                    Err(a)
+                } else if is_tx_limit_error(&b) {
+                    Err(b)
+                } else {
+                    Err(a)
+                }
+            }
+            (Ok(_), Err((_, e))) | (Err((_, e)), Ok(_)) => Err(e),
         };
     }
-    build(spendable_notes)
+    validate_candidate(spendable_notes).map_err(|(_, err)| err)
 }
 
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -2125,6 +2035,7 @@ fn send_max_from_notes<
     recipient: ZcashAddress,
     memo: Option<MemoBytes>,
     spendable_notes: ReceivedNotes<InputSourceT::NoteRef>,
+    tx_limits: Option<TxLimits>,
 ) -> Result<
     Proposal<FeeRuleT, InputSourceT::NoteRef>,
     InputSelectorError<
@@ -2435,10 +2346,7 @@ fn send_max_from_notes<
                 tr1_payment_pools: BTreeMap::from_iter([(0, PoolType::Transparent)]),
             }),
     )
-    .and_then(|proposal| {
-        proposal.validate_for_proposed_target(params)?;
-        Ok(proposal)
-    })
+    .map(|proposal| proposal.with_tx_limits(tx_limits))
     .map_err(InputSelectorError::Proposal)
 }
 
@@ -3123,6 +3031,15 @@ mod spend_policy_tests {
         assert!(
             Error::Proposal(ProposalError::SaplingOutputWithExternalInput)
                 .permits_alternate_funding()
+        );
+        assert!(
+            Error::Proposal(ProposalError::TxLimitExceeded {
+                actions_required: 33,
+                actions_max: 32,
+                bytes_estimated: 105_000,
+                bytes_max: 240_000,
+            })
+            .permits_alternate_funding()
         );
         assert!(!Error::DataSource(()).permits_alternate_funding());
         assert!(!Error::SyncRequired.permits_alternate_funding());

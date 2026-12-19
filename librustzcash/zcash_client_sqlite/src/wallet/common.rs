@@ -1951,3 +1951,295 @@ mod nu7_expiry_tests {
         assert_eq!(expiry_delta_sql(None, "9999999"), "40");
     }
 }
+
+#[cfg(test)]
+mod tx_limits_tests {
+    #[cfg(all(feature = "pczt-tests", feature = "orchard"))]
+    use zcash_protocol::ShieldedPool;
+    use zcash_protocol::{consensus::BlockHeight, value::Zatoshis};
+
+    #[cfg(all(feature = "pczt-tests", feature = "orchard"))]
+    use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
+
+    type SaplingTestDsl = zcash_client_backend::data_api::testing::pool::dsl::TestDsl<
+        zcash_client_backend::data_api::testing::pool::dsl::TestScenario<
+            zcash_client_backend::data_api::testing::sapling::SaplingPoolTester,
+            crate::testing::BlockCache,
+            crate::testing::db::TestDbFactory,
+        >,
+    >;
+    type StandardProposal = zcash_client_backend::proposal::Proposal<
+        zcash_client_backend::fees::StandardFeeRule,
+        crate::ReceivedNoteId,
+    >;
+
+    fn sapling_test_proposal() -> (SaplingTestDsl, StandardProposal) {
+        use crate::testing::{BlockCache, db::TestDbFactory};
+        use zcash_client_backend::data_api::testing::{
+            TestBuilder,
+            pool::{ShieldedPoolTester, dsl::TestDsl},
+            sapling::SaplingPoolTester,
+        };
+        let builder: TestDsl<TestBuilder<_, _>> = TestBuilder::new()
+            .with_network(zcash_protocol::local_consensus::LocalNetwork {
+                canopy: Some(BlockHeight::from_u32(1)),
+                ..TestBuilder::DEFAULT_NETWORK
+            })
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(zcash_primitives::block::BlockHash([0; 32]))
+            .into();
+        let mut st = builder.build::<SaplingPoolTester>();
+        st.add_a_single_note_checking_balance(Zatoshis::const_from_u64(60_000));
+        st.add_empty_blocks(1);
+        let to = SaplingPoolTester::sk_default_address(&SaplingPoolTester::sk(&[7; 32]));
+        let proposal = st.propose_transfer_to(&to, Zatoshis::const_from_u64(10_000));
+        (st, proposal)
+    }
+
+    fn sent_note_count(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM sent_notes", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn built_tx_size_within_upper_bound_and_pre_commit_rejects_oversized_before_sqlite_write() {
+        use std::convert::Infallible;
+        use zcash_client_backend::{
+            data_api::{
+                WalletRead,
+                error::Error,
+                wallet::{
+                    SpendingKeys, create_proposed_transactions,
+                    validate_extracted_transaction_limits,
+                },
+            },
+            proposal::{ProposalError, TxLimits},
+            wallet::OvkPolicy,
+        };
+
+        let (mut st, proposal) = sapling_test_proposal();
+        let params = *st.network();
+        let keys = SpendingKeys::from_unified_spending_key(st.get_account().usk().clone());
+
+        // 1. Oversized proposal fails before writing any rows to SQLite.
+        let rejected = create_proposed_transactions::<_, _, Infallible, _, Infallible, _>(
+            st.wallet_mut(),
+            &params,
+            &::sapling::prover::mock::MockSpendProver,
+            &::sapling::prover::mock::MockOutputProver,
+            &keys,
+            OvkPolicy::Sender,
+            &proposal
+                .clone()
+                .with_tx_limits(Some(TxLimits::new(500, 32))),
+            None,
+        );
+        assert!(matches!(
+            rejected,
+            Err(Error::Proposal(ProposalError::TxLimitExceeded {
+                bytes_max: 500,
+                ..
+            }))
+        ));
+        assert_eq!(sent_note_count(st.wallet().conn()), 0);
+
+        // 2. Valid mobile limits succeed and serialized size <= upper bound estimate.
+        let ok_proposal = proposal.with_tx_limits(Some(TxLimits::mobile()));
+        let txid = *create_proposed_transactions::<_, _, Infallible, _, Infallible, _>(
+            st.wallet_mut(),
+            &params,
+            &::sapling::prover::mock::MockSpendProver,
+            &::sapling::prover::mock::MockOutputProver,
+            &keys,
+            OvkPolicy::Sender,
+            &ok_proposal,
+            None,
+        )
+        .unwrap()
+        .first();
+        let tx = st.wallet().get_transaction(txid).unwrap().unwrap();
+        let step = ok_proposal.steps().first();
+        let est = step
+            .estimate_tx_size_bytes_upper_bound(&params, ok_proposal.min_target_height())
+            .unwrap();
+        let raw_len = validate_extracted_transaction_limits(&tx, &TxLimits::mobile()).unwrap();
+        assert!(raw_len <= est);
+
+        // 3. Built byte cap and action count (1 Sapling spend + 2 outputs = 3) are enforced.
+        assert!(matches!(
+            validate_extracted_transaction_limits(&tx, &TxLimits::new(raw_len - 1, 32)),
+            Err(ProposalError::TxLimitExceeded {
+                bytes_estimated,
+                bytes_max,
+                ..
+            }) if bytes_estimated == raw_len && bytes_max == raw_len - 1
+        ));
+        assert!(matches!(
+            validate_extracted_transaction_limits(&tx, &TxLimits::new(240_000, 2)),
+            Err(ProposalError::TxLimitExceeded {
+                actions_required: 3,
+                actions_max: 2,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    #[cfg(all(feature = "pczt-tests", feature = "orchard"))]
+    fn pczt_creation_enforces_effective_orchard_padding_and_extracted_tx_checks_limits() {
+        use crate::testing::{BlockCache, db::TestDbFactory};
+        use std::convert::Infallible;
+        use zcash_client_backend::{
+            data_api::{
+                Account, WalletRead,
+                error::Error,
+                testing::{
+                    AddressType, TestBuilder, orchard::OrchardPoolTester, pool::ShieldedPoolTester,
+                },
+                wallet::{
+                    create_pczt_from_proposal, extract_and_store_transaction_from_pczt_on_branch,
+                    validate_extracted_transaction_limits,
+                },
+            },
+            proposal::{ProposalError, TxLimits},
+            proto::service::LightdInfo,
+            wallet::OvkPolicy,
+        };
+        use zcash_primitives::transaction::{
+            builder::{BundlePadding, cached_orchard_proving_key},
+            components::orchard::bundle_version_for_branch,
+        };
+        use zcash_protocol::consensus::BranchId;
+
+        let mut st = TestBuilder::new()
+            .with_network(TestBuilder::DEFAULT_NETWORK)
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(zcash_primitives::block::BlockHash([0; 32]))
+            .build();
+        let account = st.test_account().cloned().unwrap();
+        let orchard_fvk = OrchardPoolTester::test_account_fvk(&st);
+        let (h, _, _) = st.generate_next_block(
+            &orchard_fvk,
+            AddressType::DefaultExternal,
+            Zatoshis::const_from_u64(100_000),
+        );
+        st.scan_cached_blocks(h, 1);
+        for _ in 0..5 {
+            let (h, _) = st.generate_empty_block();
+            st.scan_cached_blocks(h, 1);
+        }
+
+        let to = OrchardPoolTester::sk_default_address(&OrchardPoolTester::sk(&[9; 32]));
+        let base_proposal = st
+            .propose_standard_transfer::<Infallible>(
+                account.id(),
+                zcash_client_backend::fees::StandardFeeRule::Zip317,
+                ConfirmationsPolicy::MIN,
+                &to,
+                Zatoshis::const_from_u64(20_000),
+                None,
+                None,
+                ShieldedPool::Orchard,
+            )
+            .unwrap()
+            .with_tx_limits(Some(TxLimits::mobile()));
+        let params = *st.network();
+
+        // 1. Custom Orchard padding (31 Orchard + 2 Ironwood = 33 > 32) rejected at PCZT creation.
+        let pczt_err = create_pczt_from_proposal::<_, _, Infallible, _, Infallible, _>(
+            st.wallet_mut(),
+            &params,
+            account.id(),
+            OvkPolicy::Sender,
+            &base_proposal,
+            None,
+            BundlePadding {
+                bundle_required: true,
+                pad_to_minimum: Some(31),
+            },
+        );
+        assert!(matches!(
+            pczt_err,
+            Err(Error::Proposal(ProposalError::TxLimitExceeded {
+                actions_required: 33,
+                actions_max: 32,
+                ..
+            }))
+        ));
+
+        // 2. Build, sign, prove, and extract valid PCZT (2 Orchard + 2 Ironwood = 4 actions).
+        let pczt = create_pczt_from_proposal::<_, _, Infallible, _, Infallible, _>(
+            st.wallet_mut(),
+            &params,
+            account.id(),
+            OvkPolicy::Sender,
+            &base_proposal,
+            None,
+            BundlePadding::DEFAULT,
+        )
+        .unwrap();
+        let ask = orchard::keys::SpendAuthorizingKey::from(account.usk().orchard());
+        let mut signer = pczt::roles::signer::Signer::new(pczt).unwrap();
+        for index in 0.. {
+            match signer.sign_orchard(index, &ask) {
+                Ok(())
+                | Err(pczt::roles::signer::Error::OrchardSign(
+                    orchard::pczt::SignerError::WrongSpendAuthorizingKey,
+                )) => {}
+                Err(pczt::roles::signer::Error::InvalidIndex) => break,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        let signed = signer.finish();
+        let branch = BranchId::try_from(*signed.global().consensus_branch_id()).unwrap();
+        let pk_for = |pool| {
+            cached_orchard_proving_key(
+                bundle_version_for_branch(branch, pool)
+                    .unwrap()
+                    .circuit_version(),
+            )
+            .unwrap()
+        };
+        let proven = pczt::roles::prover::Prover::new(signed)
+            .create_orchard_proof(pk_for(orchard::ValuePool::Orchard))
+            .unwrap()
+            .create_ironwood_proof(pk_for(orchard::ValuePool::Ironwood))
+            .unwrap()
+            .finish();
+
+        let tip = st.wallet().chain_height().unwrap().unwrap();
+        let lightd_info = LightdInfo {
+            chain_name: "regtest".into(),
+            block_height: u64::from(u32::from(tip)),
+            consensus_branch_id: format!("{:08x}", u32::from(branch)),
+            ..Default::default()
+        };
+        let txid = extract_and_store_transaction_from_pczt_on_branch::<_, crate::ReceivedNoteId>(
+            st.wallet_mut(),
+            &params,
+            &lightd_info,
+            proven,
+            None,
+            None,
+        )
+        .unwrap();
+        let tx = st.wallet().get_transaction(txid).unwrap().unwrap();
+        let step = base_proposal.steps().first();
+        let est = step
+            .estimate_tx_size_bytes_upper_bound(&params, base_proposal.min_target_height())
+            .unwrap();
+
+        // 3. `validate_extracted_transaction_limits` enforces byte & combined action caps on the
+        //    real Orchard + Ironwood tx, and serialized bytes stay within the upper-bound estimate.
+        for limits in [TxLimits::new(500, 32), TxLimits::new(240_000, 3)] {
+            assert!(matches!(
+                validate_extracted_transaction_limits(&tx, &limits),
+                Err(ProposalError::TxLimitExceeded { .. })
+            ));
+        }
+        let raw_len = validate_extracted_transaction_limits(&tx, &TxLimits::mobile()).unwrap();
+        assert!(raw_len <= est);
+    }
+}
