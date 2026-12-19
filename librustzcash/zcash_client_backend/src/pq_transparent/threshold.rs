@@ -17,8 +17,8 @@
 //! 1. Anyone who holds complete authenticated batches derives the address ([`ThresholdAddress::derive`]) and,
 //!    to spend its coins, builds the PCZT with [`propose`](super::payment::propose) and
 //!    [`SelectedCoin::PqThreshold`](super::payment::SelectedCoin::PqThreshold). Every input
-//!    carries the key origin of each cosigner's key, and change goes back to the spent
-//!    address with the lowest index. Confirm the agreed threshold, cosigner count
+//!    carries the key origin of each cosigner's key, and change goes to external
+//!    child zero. Confirm the agreed threshold, cosigner count
 //!    and backup coverage of the change index before using that address.
 //! 2. Each cosigner signs its own copy with [`sign_threshold_inputs`], from its seed and the
 //!    policy it accepted. It signs only keys whose origin names its seed, checks that its
@@ -37,9 +37,9 @@ mod policy;
 mod signing;
 pub use policy::{AcceptanceError, ValidatedThresholdPolicy};
 pub use signing::{
-    PreparedThresholdSigning, ThresholdInputProgress, ThresholdSigningProgress,
-    apply_threshold_signatures, prepare_threshold_signing, review_threshold_payment,
-    sign_threshold_inputs_with, threshold_signing_progress,
+    AddressEvidence, PreparedThresholdSigning, ThresholdInputProgress, ThresholdSigningProgress,
+    apply_threshold_signatures, prepare_stateless_signing, prepare_threshold_signing,
+    review_threshold_payment, sign_threshold_inputs_with, threshold_signing_progress,
 };
 
 use pczt::v3::{BonsaiSigningError, Error as PcztError, Pczt};
@@ -806,6 +806,79 @@ mod tests {
         Pczt::parse(&bytes, &NETWORK, target()).unwrap()
     }
 
+    #[test]
+    fn stateless_cosigners_authenticate_change_and_finalize_redacted_copies() {
+        let seeds = vec![seed(1), seed(2), seed(3)];
+        let batches = seeds
+            .iter()
+            .map(|s| export_batch(s, PqProfile::Regular, 10))
+            .collect();
+        let policy = accept_batches(2, seeds, batches);
+        let child = PqKeyIndex::new(9).unwrap();
+        let spent = ThresholdAddress::derive(NetworkType::Test, &policy.keys, child).unwrap();
+        let zero =
+            ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::ZERO).unwrap();
+        let Spend { funding, quote, .. } = spend(&spent);
+        assert_eq!(
+            quote.pczt.pq_transparent().outputs()[0]
+                .txout()
+                .commitment(),
+            &zero.commitment()
+        );
+        let signed = |slot: usize, trusted: bool| {
+            let mut pczt = copy(&quote.pczt);
+            let fp = policy.keys.batches()[slot].seed_fingerprint().to_bytes();
+            let mut signer = SeedPqSigner::new(&policy.seeds[slot], &NETWORK, target()).unwrap();
+            pczt.update_pq_input(0, |input| {
+                for (i, (key, _)) in spent.key_origins().iter().enumerate() {
+                    if i != slot {
+                        input.remove_key_origin(key)
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            pczt.update_pq_output(0, |output| {
+                for (i, (key, _)) in zero.key_origins().iter().enumerate() {
+                    if i != slot {
+                        output.remove_key_origin(key)
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            let prepared = prepare_stateless_signing(
+                &NETWORK,
+                target(),
+                &mut signer,
+                fp,
+                &pczt,
+                &funding,
+                |e| {
+                    let expected = if e.child == child { &spent } else { &zero };
+                    (trusted
+                        && e.commitment == expected.commitment()
+                        && e.network == NetworkType::Test
+                        && e.required == 2
+                        && e.participants == 3)
+                        .then(|| policy.keys.policy_hash())
+                },
+                |_, change| {
+                    assert_eq!(change, &[false, trusted]);
+                    true
+                },
+                |_| true,
+            )
+            .unwrap();
+            assert_eq!(prepared.requests().len(), 1);
+            let replies = signer.sign_threshold(prepared.requests()).unwrap();
+            apply_threshold_signatures(prepared, replies).unwrap()
+        };
+        let a = signed(0, true);
+        let b = signed(2, false);
+        let combined = combine(a, [b]).unwrap();
+        finalize_and_extract(combined, &funding).unwrap();
+    }
     fn signature_count(pczt: &Pczt) -> usize {
         pczt.pq_transparent()
             .inputs()
@@ -895,7 +968,8 @@ mod tests {
             section.outputs()[0].txout().commitment(),
             &address.commitment()
         );
-        assert!(section.outputs()[0].key_origins().is_empty());
+        assert_eq!(section.outputs()[0].key_origins().len(), 3);
+        assert_eq!(section.outputs()[0].body(), Some(address.body().as_slice()));
 
         let first = sign(&policy, 0, &quote.pczt, &funding);
         let third = sign(&policy, 2, &quote.pczt, &funding);
@@ -1614,14 +1688,14 @@ mod tests {
 
     /// Decline change to a watched address beyond the confirmed backup.
     #[test]
-    fn declining_change_beyond_the_backup_signs_nothing() {
+    fn declining_child_zero_without_backup_signs_nothing() {
         let policy = two_of_three();
         let address =
             ThresholdAddress::derive(NetworkType::Test, &policy.keys, PqKeyIndex::new(1).unwrap())
                 .unwrap();
         let Spend { funding, quote, .. } = spend(&address);
         let mut pczt = copy(&quote.pczt);
-        let backed_up = 0..1;
+        let backed_up = 1..2;
         assert!(matches!(
             sign_threshold_inputs(
                 &NETWORK,
@@ -1634,7 +1708,7 @@ mod tests {
                     assert!(review.change().contains(&true));
                     let change = review.inputs()[0].address.as_ref().unwrap();
                     assert_eq!(change, &address);
-                    backed_up.contains(&change.index().index())
+                    backed_up.contains(&PqKeyIndex::ZERO.index())
                 },
                 |_| panic!("declined change must not consume signing budget")
             ),
