@@ -9,6 +9,7 @@ mod common;
 
 use std::num::NonZeroI64;
 
+use transparent::pq::{ParameterSet, bonsai, single_key};
 use zcash_primitives::transaction::{
     Transaction,
     v7::{BundleData, BundleId, BundleType, Envelope},
@@ -127,10 +128,26 @@ fn rejection(bytes: &[u8]) -> DecodeError {
     TransactionView::parse_exact(bytes).unwrap_err()
 }
 
+/// Common scans the pushes before looking up coins. A placeholder signature
+/// suffices here because this comparison stops before script execution.
+fn single_key_script() -> Vec<u8> {
+    let body = single_key::body(ParameterSet::Bonsai, &[7; bonsai::PUBLIC_KEY_BYTES]).unwrap();
+    let mut script = vec![0x4d]; // OP_PUSHDATA2
+    script.extend(
+        u16::try_from(bonsai::SIGNATURE_BYTES)
+            .unwrap()
+            .to_le_bytes(),
+    );
+    script.resize(script.len() + bonsai::SIGNATURE_BYTES, 0xab);
+    script.push(u8::try_from(body.0.len()).unwrap());
+    script.extend(body.0);
+    assert_eq!(script.len(), 7_858);
+    script
+}
+
 #[test]
 fn three_single_key_inputs_match_the_zip_example() {
-    // A stands for the 7,858-byte single-key script; its contents are not checked here.
-    let script = vec![0xab; 7_858];
+    let script = single_key_script();
     let bytes = pq_spend(FUTURE_BRANCH, 3, SHARED, &script, &[]);
     let tx = TransactionView::parse_exact(&bytes).unwrap();
     let fields = tx.v7().unwrap();
@@ -345,7 +362,7 @@ fn nu9() -> u32 {
 
 #[test]
 fn accepted_shared_spends_match_common_field_for_field() {
-    let single_key = vec![0xab; 7_858];
+    let single_key = single_key_script();
     let mut cases = vec![pq_spend(nu9(), 3, SHARED, &single_key, &[])];
     // 252 and 253 inputs straddle the one- and three-byte input count encodings.
     cases.extend(
@@ -373,6 +390,19 @@ fn accepted_shared_spends_match_common_field_for_field() {
     let individual = Transaction::read(&individual[..], BranchId::Nu9).unwrap();
     assert_eq!(shared.txid(), individual.txid());
     assert_ne!(shared.auth_commitment(), individual.auth_commitment());
+}
+
+#[test]
+fn the_wire_reader_leaves_script_push_validation_to_common() {
+    let bytes = pq_spend(nu9(), 3, SHARED, &[0xab; 7_858], &[]);
+    assert!(
+        TransactionView::parse_exact(&bytes)
+            .unwrap()
+            .v7()
+            .unwrap()
+            .shared_pq_authorization()
+    );
+    assert_eq!(common_verdict(&bytes), rule("MalformedFirstScript"));
 }
 
 #[test]
