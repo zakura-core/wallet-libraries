@@ -40,6 +40,7 @@ mod change;
 mod coverage;
 mod discovery;
 mod private_recovery;
+pub mod viewing;
 pub(super) use coverage::{invalidate_above, invalidate_birthday};
 pub(super) use discovery::delete_account_rows;
 pub use discovery::{PqTransparentBalance, PqTransparentBalanceStatus, PqTransparentSync};
