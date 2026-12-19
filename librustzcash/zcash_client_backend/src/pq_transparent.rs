@@ -12,7 +12,9 @@ pub mod threshold;
 mod receivers;
 mod uivk;
 pub use receivers::{PqExportedReceiver, PqReceiverExportError, export_pq_receivers};
-pub use uivk::{PqUivkExportError, export_pq_transparent_uivk};
+pub use uivk::{
+    PqUivkExportError, export_pq_transparent_uivk, export_pq_transparent_uivk_with_policy,
+};
 
 use transparent::pq::{ParameterSet, single_key};
 use zakura_pq_keys::PqPublicKeyRecord;
@@ -351,6 +353,26 @@ mod tests {
         assert_ne!(high_volume_key.public_key, regular_key.public_key);
         assert_ne!(high_volume.commitment(), regular.commitment());
         assert_ne!(high_volume.address(), regular.address());
+
+        // A watch-only restore must find the very same receiver the wallet issued.
+        use zcash_address::unified::{
+            Container, Encoding, Ivk, PQ_FORMAT_0_TYPECODE, Revision, Uitem, Uivk,
+        };
+        let exported = export_pq_transparent_uivk_with_policy(
+            &mut signer,
+            AccountId::ZERO,
+            high_volume_policy,
+        )
+        .unwrap();
+        let (network, revision, view) = Uivk::decode(&exported).unwrap();
+        assert_eq!((network, revision), (NetworkType::Regtest, Revision::R2));
+        assert_eq!(
+            view.items_as_parsed(),
+            &[Uitem::Data(Ivk::Unknown {
+                typecode: PQ_FORMAT_0_TYPECODE,
+                data: [b"\x01".as_slice(), high_volume.commitment()].concat(),
+            })]
+        );
 
         let ctx = transparent::pq::output::SIGNING_CONTEXT;
         let message = [7u8; 32];

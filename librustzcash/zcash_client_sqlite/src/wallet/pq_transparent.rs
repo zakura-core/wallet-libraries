@@ -468,6 +468,8 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
     /// Pins `policy` for `account` before its first PQ transparent key is provisioned, with
     /// initial discovery required before offline issuance.
     ///
+    /// On recovery, use regular mode unless the user identifies this account as
+    /// high-volume. The seed alone cannot distinguish the two receiver sets.
     /// Call this right after account creation or import so that every later call to
     /// [`Self::provision_pq_transparent_keys`] uses `policy` automatically. Succeeds without
     /// changes if `account` already uses `policy`, and fails with
