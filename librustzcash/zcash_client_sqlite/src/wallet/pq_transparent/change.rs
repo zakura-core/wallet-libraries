@@ -1099,6 +1099,52 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_saved_payment_crossing_activation_requires_a_new_review() {
+        for stored in [false, true] {
+            let mut wallet = Wallet::with_coins_on(
+                LocalNetwork {
+                    nu9: Some(14.into()),
+                    ..network()
+                },
+                &[(0, 4_000_000)],
+            );
+            let (id, draft) = wallet.draft();
+            assert!(draft.pczt.expiry_height() > 14.into());
+            let signed = wallet.sign(&draft);
+            if stored {
+                wallet.store(id, &signed).unwrap();
+            }
+            let before = wallet.signed_tx(id);
+            wallet.db.update_chain_tip(13.into()).unwrap();
+            let tip = wallet.discovered_at(13);
+            let branch = BranchId::Nu9.into();
+            let result = if stored {
+                wallet
+                    .db
+                    .broadcast_candidate(id, branch, &tip, true)
+                    .map(|_| ())
+            } else {
+                wallet.db.store_signed_pq_transparent_payment_on_branch(
+                    id,
+                    branch,
+                    &signed,
+                    &wallet.funding,
+                )
+            };
+            assert!(
+                matches!(
+                    result,
+                    Err(SqliteClientError::PqTransparent(
+                        PqTransparentWalletError::BranchMismatch
+                    ))
+                ),
+                "unexpected result after activation: {result:?}"
+            );
+            assert_eq!(wallet.signed_tx(id), before);
+        }
+    }
+
     /// A network where NU8 and NU9 both activate at block 12, so payments target NU9.
     fn nu9_network() -> LocalNetwork {
         LocalNetwork {

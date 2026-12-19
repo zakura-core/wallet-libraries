@@ -13,7 +13,8 @@ and this library adheres to Rust's notion of
   rules are not the ones at the wallet's target height returns the new
   `PqTransparentWalletError::BranchMismatch` instead of reporting the saved
   payment as damaged. The entry points that assume NU8 do this on a chain at
-  NU9; on a chain at NU8 they behave as before.
+  NU9. A valid payment saved before an upgrade also returns this error when
+  the wallet tries to store or broadcast it under the new branch.
 - Build against an unreleased Common git revision that adds the NU9 network
   upgrade and shared authorization of PQ transparent inputs.
 

@@ -377,7 +377,9 @@ fn check_relay_size(
     }
     if authorization == PqAuthorization::Shared {
         let first = inputs.first().ok_or(PaymentError::InvalidInput)?;
-        bytes += shared_pq_inputs_size(inputs.len(), pq_script_sig_len(first)?);
+        bytes = shared_pq_inputs_size(inputs.len(), pq_script_sig_len(first)?)
+            .and_then(|size| bytes.checked_add(size))
+            .ok_or(PaymentError::TooLarge)?;
         return if bytes > MAX_RELAY_BYTES {
             Err(PaymentError::TooLarge)
         } else {
