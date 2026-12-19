@@ -15,7 +15,7 @@ pub use receivers::{PqExportedReceiver, PqReceiverExportError, export_pq_receive
 pub use uivk::{PqUivkExportError, export_pq_transparent_uivk};
 
 use transparent::pq::{ParameterSet, single_key};
-use zakura_pq_keys::{PqKeyPolicy, PqPublicKeyRecord};
+use zakura_pq_keys::PqPublicKeyRecord;
 use zcash_address::unified::PqScheme;
 use zcash_keys::address::UnifiedAddress;
 use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parameters};
@@ -33,7 +33,7 @@ pub struct PqTransparentReceiver {
 pub enum PqTransparentError {
     /// The network or target height has no active PQ transparent output rules.
     Inactive,
-    /// The provisioned key belongs to a different network, scheme or profile.
+    /// The provisioned key belongs to a different network, scheme or scope.
     KeyPolicy,
 }
 
@@ -65,16 +65,13 @@ impl PqTransparentReceiver {
     }
 
     /// Computes the receiver from the standard body of the signer's public key, for a key
-    /// under the wallet's account policy, [`PqKeyPolicy::first_slice`].
+    /// in either supported profile. The wallet checks the account policy before provisioning.
     pub fn from_provisioned_key<P: Parameters>(
         params: &P,
         key: &PqPublicKeyRecord,
         target: BlockHeight,
     ) -> Result<Self, PqTransparentError> {
         check_activation(params, target)?;
-        if key.origin.policy != PqKeyPolicy::first_slice() {
-            return Err(PqTransparentError::KeyPolicy);
-        }
         Self::from_external_key(params.network_type(), key)
     }
 
@@ -126,7 +123,7 @@ impl PqTransparentReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zakura_pq_keys::{PqKeyIndex, PqKeyOrigin, PqKeyScope};
+    use zakura_pq_keys::{PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqKeyScope, PqProfile};
     use zcash_address::unified::pq_lookup;
     use zcash_primitives::transaction::v7::PqTxOut;
     use zcash_protocol::value::Zatoshis;
@@ -248,19 +245,17 @@ mod tests {
         };
         let mut internal = key;
         internal.origin.scope = PqKeyScope::Internal;
-        // The wallet's own accounts stay on the regular profile; bulk export accepts both.
+        // Both the wallet and bulk export accept high-volume keys.
         let mut high_volume = key;
         high_volume.origin.policy.profile = zakura_pq_keys::PqProfile::HighVolume;
-        for refused in [internal, high_volume] {
-            assert!(matches!(
-                PqTransparentReceiver::from_provisioned_key(
-                    &Chain(NetworkType::Regtest, Some(height)),
-                    &refused,
-                    height
-                ),
-                Err(PqTransparentError::KeyPolicy)
-            ));
-        }
+        assert!(matches!(
+            PqTransparentReceiver::from_provisioned_key(
+                &Chain(NetworkType::Regtest, Some(height)),
+                &internal,
+                height
+            ),
+            Err(PqTransparentError::KeyPolicy)
+        ));
         assert_eq!(
             PqTransparentReceiver::from_external_key(NetworkType::Regtest, &high_volume)
                 .unwrap()
@@ -318,5 +313,60 @@ mod tests {
                 receiver.commitment()
             );
         }
+    }
+
+    #[test]
+    fn high_volume_key_derives_distinct_receiver_and_verifies_with_common() {
+        use zakura_pq_keys::{PqSignRequest, PqSigner, SeedPqSigner};
+
+        let height = BlockHeight::from_u32(104);
+        let params = Chain(NetworkType::Regtest, Some(height));
+        let seed = secrecy::SecretVec::new((0..32).collect());
+        let mut signer = SeedPqSigner::new(&seed, &params, height).unwrap();
+        let regular_key = signer
+            .keygen_public(
+                AccountId::ZERO,
+                PqKeyPolicy::first_slice(),
+                PqKeyIndex::ZERO..PqKeyIndex::new(1).unwrap(),
+            )
+            .unwrap()
+            .remove(0);
+        let high_volume_policy = PqKeyPolicy {
+            profile: PqProfile::HighVolume,
+            ..PqKeyPolicy::first_slice()
+        };
+        let high_volume_key = signer
+            .keygen_public(
+                AccountId::ZERO,
+                high_volume_policy,
+                PqKeyIndex::ZERO..PqKeyIndex::new(1).unwrap(),
+            )
+            .unwrap()
+            .remove(0);
+
+        let regular =
+            PqTransparentReceiver::from_provisioned_key(&params, &regular_key, height).unwrap();
+        let high_volume =
+            PqTransparentReceiver::from_provisioned_key(&params, &high_volume_key, height).unwrap();
+        assert_ne!(high_volume_key.public_key, regular_key.public_key);
+        assert_ne!(high_volume.commitment(), regular.commitment());
+        assert_ne!(high_volume.address(), regular.address());
+
+        let ctx = transparent::pq::output::SIGNING_CONTEXT;
+        let message = [7u8; 32];
+        let signatures = signer
+            .sign(&[PqSignRequest {
+                origin: high_volume_key.origin,
+                message: message.to_vec(),
+                ctx: ctx.to_vec(),
+            }])
+            .unwrap();
+        transparent::pq::bonsai::verify(
+            &high_volume_key.public_key,
+            &message,
+            ctx,
+            &signatures[0].0,
+        )
+        .unwrap();
     }
 }
