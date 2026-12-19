@@ -7,6 +7,13 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.11] - 2026-12-19
+
+### Added
+
+- Choose high-volume Bonsai keys when setting up a PQ transparent account. The wallet records the mode for discovery and spending and rejects attempts to change it. Restore with the same mode to recover the same receiver.
+- Apply optional amount-based confirmation tiers across wallet pools. Existing policies keep their previous behavior.
+
 ## [0.2.0-rc.10] - 2026-12-18
 
 ### Added

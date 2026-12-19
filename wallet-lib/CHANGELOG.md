@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.11] - 2026-12-19
+
+### Changed
+
+- Use the wallet backend and SQLite 0.2.0-rc.11 with opt-in high-volume PQ transparent keys and amount-based confirmation tiers.
+
 ## [0.2.0-rc.10] - 2026-12-18
 
 ### Changed

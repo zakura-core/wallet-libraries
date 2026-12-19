@@ -7,6 +7,13 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.11] - 2026-12-19
+
+### Added
+
+- Export a PQ transparent incoming viewing key using the account's chosen Bonsai mode.
+- Set optional confirmation tiers based on the cumulative value of pending untrusted receipts in an account.
+
 ## [0.2.0-rc.9] - 2026-12-17
 
 ### Added
