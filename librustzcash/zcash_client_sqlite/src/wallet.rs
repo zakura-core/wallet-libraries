@@ -1306,6 +1306,11 @@ pub(crate) fn get_next_available_address<P: consensus::Parameters, C: Clock>(
         }
     };
 
+    if addr.has_pq_transparent() {
+        return Err(SqliteClientError::BadAccountData(
+            "use explicit PQ issuance to check discovery and consent".into(),
+        ));
+    }
     upsert_address(
         conn,
         params,

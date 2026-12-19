@@ -4,7 +4,7 @@ Use this guide to build a **2-of-3** payment flow. Alice, Bob and Charlie each
 hold a separate key. Any two can authorize a spend. A coordinator with no seed
 can generate addresses, propose payments, collect signatures and broadcast.
 
-[ZIP 48 Revision 1](https://github.com/zcash/zips/pull/1542) supports Mainnet,
+[ZIP 48 Revision 1](https://github.com/zcash/zips/pull/1590) supports Mainnet,
 Testnet and Regtest with external batches only. For Mainnet, have each
 cosigner export a fresh batch using coin type 133. Changing the network
 label on a Testnet policy cannot produce the Mainnet keys.
@@ -159,13 +159,13 @@ let policy = checked.policy().clone();
 assert_eq!(checked.commitments(), commitments.as_slice());
 ```
 
-At setup and on every update, each participant computes `keys.policy_hash()`
-locally. Compare all 32 bytes over an authenticated channel separate from the
-one that carried the batches. For example, exchange batches in a verified
-group chat and compare hashes in person. Display all 64 hex digits in digest
-order. Pass `None` only when no hash comparison is being made.
-Reject any mismatch. Matching hashes establish agreement on the public bytes
-but cannot establish who supplied the keys or whether anyone backed them up.
+Compare all 32 bytes of `keys.policy_hash()` on an independent authenticated
+channel. This identifier binds the network class, threshold and ordered
+origins. It stays the same when a cosigner adds keys. Authenticate each
+batch separately, including the policy identifier, slot, starting child
+and exact key bytes. Compare the receiver commitments independently before
+using addresses. A matching policy identifier alone cannot establish that
+participants derived the same address.
 
 At index 0 the script requires two signatures from Alice's, Bob's and
 Charlie's first keys. The library sorts the script keys. Keep the original
@@ -194,7 +194,14 @@ budget on import.
 
 ### Extend without replacing existing keys
 
-Agree on which authenticated batches form an update and their order. Any
+Use `Contributions::new` and `add` for disjoint batches. Persist each accepted
+batch and the restrictions returned by `restrictions`. On restore, recheck
+the contributions and call `restore_restrictions` before releasing addresses.
+A gap prevents monitoring only the incomplete children. Use `dispute` to
+suspend a child and `retire` after confirmed equivocation. Keep the old
+keys to watch and spend existing funds.
+
+For contiguous lists, agree on which authenticated batches form an update and their order. Any
 subset of cosigners can supply keys. A retry of indices 5–14 against 0–9 must
 match 5–9 and appends only 10–14. A complete replay changes nothing. A gap,
 conflict, unknown cosigner or repeated key rejects the whole group.
@@ -293,9 +300,11 @@ address alongside one derived after a policy extension. The builder checks
 that one of the selected addresses comes from a policy that retains every
 cosigner and key from the others, including keys beyond the shortest list.
 
-Pass `None` for change. The builder returns change to the spent policy address
-with the lowest index. Check backup coverage for that index even if your wallet
-never displayed it. Inspect `quote.recipient_value`, `quote.change_value` and
+Pass `None` for change. Before building a payment with change, use
+`Contributions::release` to verify that the policy is active, all keys
+for external child zero are backed up and its use has been recorded.
+The builder returns change to that child, including when spending a
+higher child. Inspect `quote.recipient_value`, `quote.change_value` and
 `quote.fee` before sending the same unsigned bytes and funding transactions to
 each cosigner.
 
@@ -329,10 +338,9 @@ Compare the payment with instructions obtained independently of the PCZT.
 - Match each payment's scheme, commitment and value against the intended
   recipient. Check the fee and all other value movements.
 - Inspect the change flag beside each output. Both outputs can be PQ
-  transparent. This wallet recognizes only a verified spent address as
-  change. Match each flagged output to the address in `preview.inputs()`
-  and decline if the backup does not cover its index. Treat other addresses
-  of the same policy as payments.
+  transparent. Verify the output against child zero of the same policy
+  as a verified input. Decline if the backup does not cover child zero.
+  Treat other addresses of the same policy as payments.
 - Check the funding transactions against your chain view. Verifying the
   supplied transactions alone cannot establish confirmation or unspent status.
 
@@ -436,9 +444,40 @@ finalizing. Extra valid replies are allowed. Finalization selects exactly two
 signatures per input in this example.
 
 Submit the serialized transaction through your node or indexer. Track
-confirmation separately. Locate change by matching the spent address against
+confirmation separately. Locate change by matching the child-zero receiver against
 the mined outputs, then use the
 actual outpoint and value when proposing the next spend.
+
+## Pairing and watch-only use
+
+For a single-key account, call `export_pq_transparent_ufvk` with a compatible
+account key and `ExportIntent::Monitor` during pairing. The signer supplies
+one external ZIP 333 key. For threshold monitoring, a coordinator can call
+`Contributions::viewing_key` to omit the origins. An incoming viewing key
+can carry just the receiver commitments. A monitoring export contains an
+empty mapping. Its holder can see payments and cannot issue those addresses
+through the wallet.
+
+Authenticate the network, source and exact export before accepting it with
+`pair_pq_viewing_key` or `import_pq_viewing_update`. Use the same local
+source identifier for every authenticated update to one account. Scan from
+the account birthday. A grant for child zero uses `DelegateZero` and a
+callback that checks eligibility, consent and durable issuance before the
+export leaves the signer. The recipient checks its own scan and reuse state
+with `issue_imported_pq_receiver`. Narrowing a later export cannot revoke
+an earlier grant. A seed alone cannot reconstruct other cosigners' lists,
+delegations, prior use or consent.
+
+For a signer without a stored policy, keep its own origins and the threshold
+bodies in its PCZT copy. `prepare_stateless_signing` checks local derivation
+and asks an independent verifier to identify the policy for each address.
+Compare the network, format, scheme, child, commitment, threshold and count.
+An unverified output is a payment. Review the whole summary before authorizing
+the eligible signatures.
+
+A threshold input disables outgoing recovery for all shielded outputs.
+Keep the payment record separately. The wallet avoids combining threshold
+and shielded spends.
 
 ## Run the example
 

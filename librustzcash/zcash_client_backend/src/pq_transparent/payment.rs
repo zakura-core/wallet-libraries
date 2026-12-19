@@ -361,7 +361,7 @@ fn check_relay_size(
 /// Uses the configured marginal fee, the selected spent coins, and the encoded sizes of the
 /// final outputs. Change goes to the wallet's internal Ironwood address when the payment
 /// spends Ironwood notes. When it spends a PQ transparent coin, change goes back to the
-/// receiver of the spent key with the lowest key index (see [`spent_key_change`]) and the
+/// spent account's eligible external child zero (see [`spent_key_change`]) and the
 /// caller passes no `change`. With threshold inputs the caller must first
 /// confirm the policy and the saved backup for external child zero.
 /// A payment of legacy coins alone takes the caller's `change`.
@@ -638,8 +638,14 @@ fn propose_with_recovery<P: Parameters + Clone>(
     let (fee, remainder) = if value == max {
         (base_fee, None)
     } else {
-        if (spent_key.is_some() || threshold_change.is_some()) && change.is_some() {
+        let spends_single = inputs
+            .iter()
+            .any(|i| matches!(i, SelectedCoin::PqTransparent { .. }));
+        if (spends_single || threshold_change.is_some()) && change.is_some() {
             return Err(PaymentError::PqTransparentChangeRequired);
+        }
+        if spends_single && spent_key.is_none() {
+            return Err(PaymentError::ChangeUnavailable);
         }
         // A legacy payment to a PQ transparent receiver may have no available change
         // address. Price a second output of the same size before reporting that a new
@@ -816,14 +822,9 @@ fn spent_threshold_change(
         .map_err(|_| PaymentError::InvalidInput)
 }
 
-/// Where a payment that spends PQ transparent coins pays its change: back to the receiver of
-/// the spent key with the lowest key index, with that key's origin. `None` when the payment
-/// spends no PQ transparent coin.
-///
-/// The change needs no new key: nothing is issued, no slot of the account's key window is
-/// used, and a restored or watch-only wallet finds it at a receiver it already watches.
-/// The lowest index makes the choice depend only on the inputs. The cost is privacy: the
-/// change output is visibly the sender's, since it pays a receiver the payment spends from.
+/// Return an eligible ZIP 333 change destination. A spent child zero is
+/// already publicly used. Without it, callers may still spend the full
+/// amount but this detached builder cannot establish a change destination.
 pub fn spent_key_change(
     network: NetworkType,
     inputs: &[SelectedCoin],
@@ -850,8 +851,28 @@ fn spent_key_change_with_key(
     else {
         return Ok(None);
     };
-    if origin.path().is_empty() {
+    let [coin_type, account, 0, child] = origin.path() else {
         return Err(PaymentError::InvalidInput);
+    };
+    if origin.zip_number() != 333
+        || origin.scheme() != 1
+        || *coin_type != zcash_protocol::consensus::NetworkConstants::coin_type(&network)
+    {
+        return Err(PaymentError::InvalidInput);
+    }
+    if *child != 0
+        || inputs.iter().any(|c| match c {
+            SelectedCoin::PqTransparent { origin: other, .. } => {
+                other.seed_fingerprint() != origin.seed_fingerprint()
+                    || other.mode() != origin.mode()
+                    || other.scheme() != origin.scheme()
+                    || other.zip_number() != 333
+                    || !matches!(other.path(),[c,a,0,_] if c==coin_type && a==account)
+            }
+            _ => false,
+        })
+    {
+        return Ok(None);
     }
     let scheme = if coin.parameters() == ParameterSet::Bonsai {
         zcash_address::unified::PqScheme::Bonsai
@@ -866,7 +887,7 @@ fn spent_key_change_with_key(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use transparent::pq::ParameterSet;
     use zcash_address::unified::PqScheme;
@@ -1020,7 +1041,7 @@ mod tests {
     }
 
     /// A PQ transparent coin of a fixed test key at `index`, worth `value`.
-    fn pq_coin(index: u32, value: u64) -> SelectedCoin {
+    pub(crate) fn pq_coin(index: u32, value: u64) -> SelectedCoin {
         let public_key = [index as u8 + 7; 40];
         SelectedCoin::PqTransparent {
             outpoint: OutPoint::new([index as u8 + 1; 32], 0),
@@ -1118,6 +1139,15 @@ mod tests {
     }
 
     #[test]
+    fn higher_children_cannot_receive_change() {
+        assert!(
+            spent_key_change(NetworkType::Test, &[pq_coin(9, 2_000_000)])
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn change_requires_a_key_index() {
         let mut input = pq_coin(3, 2_000_000);
         let SelectedCoin::PqTransparent { origin, .. } = &mut input else {
@@ -1130,12 +1160,12 @@ mod tests {
         ));
     }
 
-    /// Change goes back to the receiver of the spent key with the lowest index, whatever the
+    /// Change goes back to external child zero of the sending account, whatever the
     /// input order, and only the change output carries a key origin: the one of that key.
     #[test]
-    fn change_returns_to_the_lowest_spent_key_with_its_origin() {
+    fn change_returns_to_spent_child_zero_with_its_origin() {
         let net = activated_network();
-        let low = pq_coin(3, 2_000_000);
+        let low = pq_coin(0, 2_000_000);
         let high = pq_coin(5, 2_000_000);
         let recipient = Destination::PqTransparent(PqTransparentReceiver::from_commitment(
             net.network_type(),
@@ -1165,12 +1195,12 @@ mod tests {
                 .iter()
                 .map(|input| input.key_origins().values().next().cloned())
                 .collect();
-            assert!(input_origins.contains(&Some(origin(3))));
+            assert!(input_origins.contains(&Some(origin(0))));
             assert!(input_origins.contains(&Some(origin(5))));
             assert!(section.outputs()[0].key_origins().is_empty());
             assert_eq!(
                 section.outputs()[1].key_origins().values().next(),
-                Some(&origin(3))
+                Some(&origin(0))
             );
             assert_eq!(
                 section.outputs()[1].txout().commitment(),
@@ -1196,7 +1226,7 @@ mod tests {
             propose(
                 &net,
                 2.into(),
-                &[pq_coin(3, 4_000_000)],
+                &[pq_coin(0, 4_000_000)],
                 &recipient,
                 PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
                 Some(&change),
@@ -1245,7 +1275,7 @@ mod tests {
             propose(
                 &net,
                 2.into(),
-                &[pq_coin(3, 2_000_000)],
+                &[pq_coin(0, 2_000_000)],
                 recipient,
                 PaymentAmount::Exact(Zatoshis::const_from_u64(100_000)),
                 None,

@@ -581,6 +581,82 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn signer_sync_can_add_issuance_after_observing_a_payment() {
+        use viewing::{Reuse, Source};
+        use zcash_address::unified::{Container, Encoding, Fvk, Revision, Ufvk, Uitem, Uivk};
+        use zcash_client_backend::data_api::{Account as _, WalletRead as _};
+        use zcash_client_backend::pq_transparent::{
+            ExportIntent, export_pq_transparent_ufvk, export_pq_transparent_uivk,
+        };
+        let (mut db, local, mut signer, network) = setup_private_wallet_at(NU8);
+        let account = db.get_account(local).unwrap().unwrap();
+        let (_, _, raw) = Ufvk::decode(&account.ufvk().unwrap().encode(&network).unwrap()).unwrap();
+        let orchard = raw
+            .items_as_parsed()
+            .iter()
+            .find(|i| matches!(i, Uitem::Data(Fvk::Orchard(_))))
+            .unwrap()
+            .clone();
+        let base = Ufvk::try_from_items(Revision::R2, vec![orchard]).unwrap();
+        let encoded = export_pq_transparent_ufvk(
+            &mut signer,
+            zip32::AccountId::ZERO,
+            Some(&base),
+            ExportIntent::Monitor,
+        )
+        .unwrap();
+        db.delete_account(local).unwrap();
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty((NU8 - 1).into(), BlockHash([0x99; 32])),
+            None,
+        );
+        let source = Source([3; 32]);
+        let id = db
+            .pair_pq_viewing_key("Paired", &birthday, &encoded, |_, _| Some(source))
+            .unwrap();
+        seed_blocks(&mut db, NU8, 120);
+        assert!(matches!(
+            db.issue_imported_pq_receiver(id, Reuse::Refuse).unwrap(),
+            IssuedReceiver::SyncRequired
+        ));
+        let PqTransparentWatchState::Watch(w) = db.pq_transparent_private_watch_set(id).unwrap()
+        else {
+            panic!()
+        };
+        let coin = PqRecoveredReceive {
+            key_index: 0,
+            txid: [3; 32],
+            output_index: 0,
+            value_zat: 17,
+            mined_height: NU8,
+            coinbase: false,
+        };
+        db.apply_pq_transparent_private_recovery(&w, &[coin], &[], super::one_confirmation())
+            .unwrap();
+        assert!(db.issue_imported_pq_receiver(id, Reuse::Refuse).is_err());
+        let grant = export_pq_transparent_uivk(
+            &mut signer,
+            zip32::AccountId::ZERO,
+            1,
+            ExportIntent::DelegateZero(&mut |_| true),
+        )
+        .unwrap();
+        let receiver = Uivk::decode(&grant).unwrap().2.pq_incoming().unwrap().0[0];
+        assert_eq!(receiver, watch_scan::receiver(&w.keys[0]));
+        db.import_pq_viewing_update(id, NU8, &grant, |_, _, _| Some(source))
+            .unwrap();
+        assert!(db.issue_imported_pq_receiver(id, Reuse::Refuse).is_err());
+        let IssuedReceiver::Reused(address) = db
+            .issue_imported_pq_receiver(id, Reuse::Allow(receiver))
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(address, pq_only_address(&network, w.keys[0].commitment));
+    }
+
     #[test]
     fn watch_only_pairing_scans_without_provisioning() {
         use zcash_address::unified::{Encoding, Ivk, Revision, Uitem, Uivk, pq_viewing::Mapping};
