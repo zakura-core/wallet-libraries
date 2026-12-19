@@ -10,7 +10,7 @@ use crate::{
 use rusqlite::Connection;
 use std::borrow::BorrowMut;
 use uuid::Uuid;
-use zakura_pq_keys::{PqKeyPolicy, PqKeyScope};
+use zakura_pq_keys::PqKeyScope;
 use zcash_client_backend::{
     data_api::wallet::ConfirmationsPolicy,
     pq_transparent::payment::{
@@ -51,6 +51,14 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
             let conn = db.conn.0;
             let target = active_target(conn, db.params)?;
             let id = wallet::get_account_ref(conn, account)?.0;
+            let min_confs = coins::min_confirmations_for_account(
+                conn,
+                db.params,
+                id,
+                target,
+                confirmations,
+                false,
+            )?;
             select_and_reserve(
                 conn,
                 db.params,
@@ -60,7 +68,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 &mut legacy_inputs,
                 recipient,
                 amount,
-                coins::min_confirmations(confirmations, false),
+                min_confs,
                 rule,
             )
         })
@@ -93,16 +101,18 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                 user_address: None,
             };
             checked_discovery(conn, id, db.params, target, indexed_tip)?;
-            let mut coins: Vec<_> = spendable_coins(
+            let min_confs = coins::min_confirmations_for_account(
                 conn,
                 db.params,
                 id,
                 target,
-                coins::min_confirmations(confirmations, true),
-            )?
-            .into_iter()
-            .map(|candidate| candidate.coin)
-            .collect();
+                confirmations,
+                true,
+            )?;
+            let mut coins: Vec<_> = spendable_coins(conn, db.params, id, target, min_confs)?
+                .into_iter()
+                .map(|candidate| candidate.coin)
+                .collect();
             if coins.is_empty() {
                 return Err(PqTransparentWalletError::NothingToShield.into());
             }
@@ -171,7 +181,7 @@ fn key_origin<P: Parameters>(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let coin_type = params.coin_type();
-    let policy = PqKeyPolicy::first_slice();
+    let policy = super::account_policy(conn, id, params.network_type())?;
     Ok(move |index| {
         KeyOrigin::new(
             fingerprint,

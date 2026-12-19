@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.11] - 2026-12-19
+
+### Changed
+
+- Clarify that the ZIP 274 signing limit applies across all copies of a key, including restored wallets.
+
 ## [0.2.0-rc.9] - 2026-12-17
 
 ### Added

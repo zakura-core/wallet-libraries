@@ -2226,6 +2226,278 @@ pub(crate) mod tests {
             assert_eq!(step.balance().proposed_change().len(), 1);
         }
 
+        mod tx_limits_tests {
+            use std::convert::Infallible;
+            use zcash_client_backend::{
+                data_api::{
+                    MaxSpendMode,
+                    error::Error,
+                    wallet::{
+                        input_selection::LockedInputPolicy, propose_send_max_transfer_with_limits,
+                    },
+                },
+                proposal::{Proposal, ProposalError, TxLimits},
+            };
+
+            use super::*;
+
+            pub(super) type TestWallet = zcash_client_backend::data_api::testing::TestState<
+                BlockCache,
+                TestDb,
+                LocalNetwork,
+            >;
+
+            pub(super) type TestProposalError = Error<
+                crate::error::SqliteClientError,
+                Infallible,
+                zcash_client_backend::data_api::wallet::input_selection::GreedyInputSelectorError,
+                zip317::FeeError,
+                zip317::FeeError,
+                crate::ReceivedNoteId,
+            >;
+
+            pub(super) fn mine_pool_notes(
+                st: &mut TestWallet,
+                pool: ShieldedPool,
+                values: &[u64],
+                extra_empty: usize,
+            ) {
+                let mut first = None;
+                for &v in values {
+                    let z = Zatoshis::const_from_u64(v);
+                    let h = match pool {
+                        ShieldedPool::Ironwood => {
+                            let fvk = IronwoodFvk(OrchardPoolTester::test_account_fvk(st));
+                            st.generate_next_block(&fvk, AddressType::DefaultExternal, z)
+                                .0
+                        }
+                        ShieldedPool::Orchard => {
+                            let fvk = OrchardPoolTester::test_account_fvk(st);
+                            st.generate_next_block(&fvk, AddressType::DefaultExternal, z)
+                                .0
+                        }
+                        ShieldedPool::Sapling => {
+                            let fvk = SaplingPoolTester::test_account_fvk(st);
+                            st.generate_next_block(&fvk, AddressType::DefaultExternal, z)
+                                .0
+                        }
+                    };
+                    first.get_or_insert(h);
+                }
+                if let Some(h) = first {
+                    st.scan_cached_blocks(h, values.len());
+                }
+                for _ in 0..extra_empty {
+                    let (h, _) = st.generate_empty_block();
+                    st.scan_cached_blocks(h, 1);
+                }
+            }
+
+            pub(super) fn wallet_with_notes(
+                network: LocalNetwork,
+                pool: ShieldedPool,
+                values: &[u64],
+                extra_empty: usize,
+            ) -> TestWallet {
+                let mut st = TestBuilder::new()
+                    .with_network(network)
+                    .with_data_store_factory(TestDbFactory::default())
+                    .with_block_cache(BlockCache::new())
+                    .with_account_from_sapling_activation(BlockHash([0; 32]))
+                    .build();
+                mine_pool_notes(&mut st, pool, values, extra_empty);
+                st
+            }
+
+            fn send_max_with_limits(
+                st: &mut TestWallet,
+                pools: &[ShieldedPool],
+                seed_byte: u8,
+                limits: Option<TxLimits>,
+            ) -> Result<Proposal<StandardFeeRule, crate::ReceivedNoteId>, TestProposalError>
+            {
+                let id = st.test_account().unwrap().id();
+                let to = OrchardPoolTester::sk_default_address(&OrchardPoolTester::sk(
+                    [seed_byte; 32].as_ref(),
+                ))
+                .to_zcash_address(st.network());
+                let network = *st.network();
+                propose_send_max_transfer_with_limits::<_, _, _, Infallible>(
+                    st.wallet_mut(),
+                    &network,
+                    id,
+                    pools,
+                    &StandardFeeRule::Zip317,
+                    to,
+                    None,
+                    MaxSpendMode::MaxSpendable,
+                    ConfirmationsPolicy::MIN,
+                    &LockedInputPolicy::Exclude,
+                    None,
+                    limits,
+                )
+            }
+
+            #[test]
+            fn ordinary_transfer_and_send_max_enforce_tx_limits_including_nu8_multi_pool() {
+                let mut vals = vec![2_000_000u64];
+                vals.extend([50_000; 33]);
+                let mut st =
+                    wallet_with_notes(ironwood_active_network(), ShieldedPool::Ironwood, &vals, 5);
+                let id = st.test_account().unwrap().id();
+                let req = orchard_payment_request(st.network(), 3_400_000);
+                let over_limit = st.propose_transfer_with_policy(
+                    id,
+                    &GreedyInputSelector::new(),
+                    &orchard_change_strategy(),
+                    req,
+                    ConfirmationsPolicy::MIN,
+                    &SpendPolicy::shielded_pools([ShieldedPool::Ironwood])
+                        .with_note_selection(NoteSelection::PreferConsolidation)
+                        .with_tx_limits(TxLimits::mobile()),
+                );
+                assert!(matches!(
+                    over_limit,
+                    Err(Error::Proposal(ProposalError::TxLimitExceeded {
+                        actions_required: 33,
+                        actions_max: 32,
+                        ..
+                    }))
+                ));
+
+                assert!(matches!(
+                    send_max_with_limits(
+                        &mut st,
+                        &[ShieldedPool::Ironwood],
+                        0xf5,
+                        Some(TxLimits::mobile()),
+                    ),
+                    Err(Error::Proposal(ProposalError::TxLimitExceeded {
+                        actions_required: 34,
+                        actions_max: 32,
+                        ..
+                    }))
+                ));
+                let ok = send_max_with_limits(
+                    &mut st,
+                    &[ShieldedPool::Ironwood],
+                    0xf5,
+                    Some(TxLimits::desktop()),
+                )
+                .unwrap();
+                assert_eq!(ok.input_count_in_pool(PoolType::IRONWOOD), 34);
+                assert_eq!(ok.tx_limits(), Some(TxLimits::desktop()));
+
+                let nu8_net = LocalNetwork {
+                    nu7: Some(BlockHeight::from_u32(100_000)),
+                    nu8: Some(BlockHeight::from_u32(100_000)),
+                    ..TestBuilder::DEFAULT_NETWORK
+                };
+                // Over-limit Ironwood holds more than Sapling -> surface TxLimitExceeded.
+                let mut smaller_sapling =
+                    wallet_with_notes(nu8_net, ShieldedPool::Sapling, &[30_000], 0);
+                mine_pool_notes(
+                    &mut smaller_sapling,
+                    ShieldedPool::Ironwood,
+                    &[50_000; 34],
+                    5,
+                );
+                assert!(matches!(
+                    send_max_with_limits(
+                        &mut smaller_sapling,
+                        &[ShieldedPool::Sapling, ShieldedPool::Ironwood],
+                        0xf6,
+                        Some(TxLimits::mobile()),
+                    ),
+                    Err(Error::Proposal(ProposalError::TxLimitExceeded {
+                        actions_required: 34,
+                        actions_max: 32,
+                        ..
+                    }))
+                ));
+
+                // Legal Sapling delivers more net after fees (1,650,000 - 20,000 = 1,630,000)
+                // than over-limit Ironwood (34 * 50,000 - 170,000 = 1,530,000) despite having a
+                // smaller gross balance -> select Sapling cleanly.
+                let mut net_larger_sapling =
+                    wallet_with_notes(nu8_net, ShieldedPool::Sapling, &[1_650_000], 0);
+                mine_pool_notes(
+                    &mut net_larger_sapling,
+                    ShieldedPool::Ironwood,
+                    &[50_000; 34],
+                    5,
+                );
+                let selected = send_max_with_limits(
+                    &mut net_larger_sapling,
+                    &[ShieldedPool::Sapling, ShieldedPool::Ironwood],
+                    0xf7,
+                    Some(TxLimits::mobile()),
+                )
+                .unwrap();
+                assert_eq!(selected.input_count_in_pool(PoolType::SAPLING), 1);
+                assert_eq!(selected.input_count_in_pool(PoolType::IRONWOOD), 0);
+
+                // Sapling dust fails with InsufficientFunds while Ironwood hits TxLimitExceeded ->
+                // surface TxLimitExceeded rather than masking it behind Sapling's error.
+                let mut dual_failure =
+                    wallet_with_notes(nu8_net, ShieldedPool::Sapling, &[1_000], 0);
+                mine_pool_notes(&mut dual_failure, ShieldedPool::Ironwood, &[50_000; 34], 5);
+                assert!(matches!(
+                    send_max_with_limits(
+                        &mut dual_failure,
+                        &[ShieldedPool::Sapling, ShieldedPool::Ironwood],
+                        0xf8,
+                        Some(TxLimits::mobile()),
+                    ),
+                    Err(Error::Proposal(ProposalError::TxLimitExceeded {
+                        actions_required: 34,
+                        actions_max: 32,
+                        ..
+                    }))
+                ));
+
+                // Explicit TxVersion::V5 cannot carry Ironwood inputs even for transparent outputs.
+                let mut ironwood_only = wallet_with_notes(
+                    ironwood_active_network(),
+                    ShieldedPool::Ironwood,
+                    &[100_000],
+                    0,
+                );
+                let account_id = ironwood_only.test_account().unwrap().id();
+                let network = *ironwood_only.network();
+                let transparent_to = zcash_keys::address::Address::from(
+                    transparent::address::TransparentAddress::PublicKeyHash([0xf9; 20]),
+                )
+                .to_zcash_address(&network);
+                let v5_req = zip321::TransactionRequest::new(vec![zip321::Payment::without_memo(
+                    transparent_to,
+                    Zatoshis::const_from_u64(40_000),
+                )])
+                .unwrap();
+                let v5_selector = GreedyInputSelector::new();
+                let v5_change = orchard_change_strategy();
+                let v5_res = zcash_client_backend::data_api::wallet::propose_transfer::<
+                    _,
+                    _,
+                    _,
+                    _,
+                    Infallible,
+                >(
+                    ironwood_only.wallet_mut(),
+                    &network,
+                    account_id,
+                    &v5_selector,
+                    &v5_change,
+                    v5_req,
+                    ConfirmationsPolicy::MIN,
+                    &SpendPolicy::shielded_pools([ShieldedPool::Ironwood]),
+                    None,
+                    Some(zcash_primitives::transaction::TxVersion::V5),
+                );
+                assert!(matches!(v5_res, Err(Error::InsufficientFunds { .. })));
+            }
+        }
+
         /// When the caller restricts the spend policy to the Orchard pool, input selection may
         /// not cross into another pool to cover a shortfall: if the wallet's Orchard notes cannot
         /// fund the payment on their own, the proposal fails with `InsufficientFunds` even though

@@ -46,7 +46,7 @@ use crate::{
     fees::{
         ChangeError, ChangeStrategy, ChangeValue, EphemeralBalance, TransactionBalance, sapling,
     },
-    proposal::{Proposal, ProposalError, ShieldedInputs},
+    proposal::{Proposal, ProposalError, ShieldedInputs, TxLimits},
     wallet::WalletTransparentOutput,
 };
 
@@ -55,7 +55,11 @@ pub use crate::data_api::locking::{LockFilter, LockedInputPolicy};
 use super::ConfirmationsPolicy;
 
 #[cfg(feature = "orchard")]
-use crate::{data_api::wallet::ironwood_active_at, fees::orchard as orchard_fees};
+use crate::{
+    data_api::wallet::ironwood_active_at,
+    fees::orchard as orchard_fees,
+    proposal::{ironwood_bundle_version_for_height, orchard_bundle_version_for_height},
+};
 
 /// The type of errors that may be produced in input selection.
 #[derive(Debug)]
@@ -91,6 +95,7 @@ impl<DE, SE, CE, N> InputSelectorError<DE, SE, CE, N> {
                 | Self::Proposal(
                     ProposalError::ShieldedBudget(_)
                         | ProposalError::SaplingOutputWithExternalInput
+                        | ProposalError::TxLimitExceeded { .. }
                 )
         )
     }
@@ -518,6 +523,7 @@ pub struct SpendPolicy {
     transparent: Option<TransparentSpendPolicy>,
     locked_input_policy: LockedInputPolicy,
     note_selection: NoteSelection,
+    tx_limits: Option<TxLimits>,
 }
 
 /// How an [`InputSelector`] chooses among eligible notes when funding a payment.
@@ -561,6 +567,7 @@ impl SpendPolicy {
             transparent: None,
             locked_input_policy: LockedInputPolicy::Exclude,
             note_selection: NoteSelection::Accumulate,
+            tx_limits: None,
         }
     }
 
@@ -608,6 +615,23 @@ impl SpendPolicy {
     /// Returns how the selector chooses among eligible notes.
     pub fn note_selection(&self) -> NoteSelection {
         self.note_selection
+    }
+
+    /// Sets explicit transaction size and shielded action limits enforced on proposed
+    /// transactions.
+    ///
+    /// Limits bound the inputs selected by the configured [`NoteSelection`] strategy without
+    /// overriding its ordering: callers enforcing tight limits should pair this with
+    /// [`NoteSelection::PreferConsolidation`] for minimum-cardinality funding rather than
+    /// oldest-first [`NoteSelection::Accumulate`].
+    pub fn with_tx_limits(mut self, tx_limits: TxLimits) -> Self {
+        self.tx_limits = Some(tx_limits);
+        self
+    }
+
+    /// Returns the transaction limits enforced by this policy, if any.
+    pub fn tx_limits(&self) -> Option<TxLimits> {
+        self.tx_limits
     }
 }
 
@@ -917,23 +941,25 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
             wallet_db.anchor_retention_interval(),
         );
         let zip318 = &zip318;
-        let (sapling_supported, orchard_supported) =
-            proposed_version.map_or(Ok((true, true)), |v| {
+        let (sapling_supported, orchard_supported, ironwood_supported) =
+            proposed_version.map_or(Ok((true, true, cfg!(feature = "orchard"))), |v| {
                 let branch_id =
                     consensus::BranchId::for_height(params, BlockHeight::from(target_height));
                 if v.valid_in_branch(branch_id) {
                     Ok((
                         v.has_sapling(),
                         cfg!(feature = "orchard") && v.has_orchard(),
+                        cfg!(feature = "orchard") && v.has_ironwood(),
                     ))
                 } else {
                     Err(ProposalError::IncompatibleTxVersion(branch_id))
                 }
             })?;
         // Without the `orchard` feature there are no Orchard-family pools to select from, so
-        // `orchard_supported` (always false) is only referenced by Orchard-gated code.
+        // `orchard_supported` and `ironwood_supported` (always false) are only referenced by
+        // Orchard-gated code.
         #[cfg(not(feature = "orchard"))]
-        let _ = orchard_supported;
+        let _ = (orchard_supported, ironwood_supported);
 
         let mut transparent_outputs = vec![];
         let mut sapling_outputs = vec![];
@@ -1099,7 +1125,33 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                         proposed_version,
                     ) {
                         Err(error) if error.permits_alternate_funding() => {
-                            spend_policy = second;
+                            let first_tx_limit_error = matches!(
+                                error,
+                                InputSelectorError::Proposal(ProposalError::TxLimitExceeded { .. })
+                            )
+                            .then_some(error);
+                            let second_result = self.propose_transaction(
+                                params,
+                                wallet_db,
+                                target_height,
+                                anchor_height,
+                                confirmations_policy,
+                                account,
+                                transaction_request,
+                                change_strategy,
+                                second,
+                                proposed_version,
+                            );
+                            return match (second_result, first_tx_limit_error) {
+                                // Preserve an actionable `TxLimitExceeded` from the primary pool
+                                // rather than masking it behind an empty fallback pool's
+                                // `InsufficientFunds`.
+                                (
+                                    Err(InputSelectorError::InsufficientFunds { .. }),
+                                    Some(limit_err),
+                                ) => Err(limit_err),
+                                (res, _) => res,
+                            };
                         }
                         result => return result,
                     }
@@ -1166,6 +1218,7 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
             target_height,
             sapling_supported,
             orchard_supported,
+            ironwood_supported,
             !orchard_outputs.is_empty(),
         );
         #[cfg(not(feature = "orchard"))]
@@ -1654,6 +1707,7 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                             },
                         ),
                     )
+                    .map(|proposal| proposal.with_tx_limits(spend_policy.tx_limits()))
                     .and_then(|proposal| {
                         proposal.validate_for_proposed_target(params)?;
                         Ok(proposal)
@@ -1958,9 +2012,11 @@ fn selectable_pool_preference<ParamsT: consensus::Parameters>(
     target_height: TargetHeight,
     sapling_supported: bool,
     orchard_supported: bool,
+    ironwood_supported: bool,
     prefer_orchard_family: bool,
 ) -> Vec<ShieldedPool> {
-    let ironwood_selectable = orchard_supported && ironwood_active_at(params, target_height);
+    let ironwood_selectable =
+        orchard_supported && ironwood_supported && ironwood_active_at(params, target_height);
     let mut preference = Vec::with_capacity(3);
     if prefer_orchard_family {
         if ironwood_selectable {
@@ -1986,40 +2042,6 @@ fn selectable_pool_preference<ParamsT: consensus::Parameters>(
     preference
 }
 
-/// Returns the Orchard bundle version whose action-count policy applies to
-/// transactions constructed for the given target height.
-#[cfg(feature = "orchard")]
-fn orchard_bundle_version_for_height<ParamsT: consensus::Parameters, H: Into<BlockHeight>>(
-    params: &ParamsT,
-    target_height: H,
-) -> ::orchard::bundle::BundleVersion {
-    zcash_primitives::transaction::components::orchard::bundle_version_for_branch(
-        consensus::BranchId::for_height(params, target_height.into()),
-        ::orchard::ValuePool::Orchard,
-    )
-    // Orchard did not exist prior to NU5, so no Orchard bundle (and no Orchard
-    // action) can be produced for a pre-NU5 target height; every bundle version
-    // yields the correct action count (zero) for an empty bundle.
-    .unwrap_or(::orchard::bundle::BundleVersion::orchard_insecure_v1())
-}
-
-/// Returns the Ironwood bundle version whose action-count policy applies to
-/// transactions constructed for the given target height.
-#[cfg(feature = "orchard")]
-fn ironwood_bundle_version_for_height<ParamsT: consensus::Parameters, H: Into<BlockHeight>>(
-    params: &ParamsT,
-    target_height: H,
-) -> ::orchard::bundle::BundleVersion {
-    zcash_primitives::transaction::components::orchard::bundle_version_for_branch(
-        consensus::BranchId::for_height(params, target_height.into()),
-        ::orchard::ValuePool::Ironwood,
-    )
-    // The Ironwood pool did not exist prior to NU6.3, so no Ironwood bundle (and
-    // no Ironwood action) can be produced for an earlier target height; every
-    // bundle version yields the correct action count (zero) for an empty bundle.
-    .unwrap_or(::orchard::bundle::BundleVersion::ironwood_v3())
-}
-
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn propose_send_max<ParamsT, InputSourceT, FeeRuleT>(
     params: &ParamsT,
@@ -2034,6 +2056,7 @@ pub(crate) fn propose_send_max<ParamsT, InputSourceT, FeeRuleT>(
     recipient: ZcashAddress,
     memo: Option<MemoBytes>,
     locked_input_policy: &LockedInputPolicy,
+    tx_limits: Option<TxLimits>,
 ) -> Result<
     Proposal<FeeRuleT, InputSourceT::NoteRef>,
     InputSelectorError<
@@ -2065,7 +2088,7 @@ where
         )
         .map_err(InputSelectorError::DataSource)?;
 
-    let build = |notes| {
+    let build_unvalidated = |notes| {
         send_max_from_notes::<_, InputSourceT, _>(
             params,
             fee_rule,
@@ -2075,7 +2098,16 @@ where
             recipient.clone(),
             memo.clone(),
             notes,
+            tx_limits,
         )
+    };
+    let validate_candidate = |notes| {
+        let proposal = build_unvalidated(notes).map_err(|err| (None, err))?;
+        let delivered = proposal.steps().last().transaction_request().payments()[&0].amount();
+        match proposal.validate_for_proposed_target(params) {
+            Ok(()) => Ok(proposal),
+            Err(err) => Err((delivered, InputSelectorError::Proposal(err))),
+        }
     };
     #[cfg(feature = "orchard")]
     if matches!(mode, MaxSpendMode::MaxSpendable)
@@ -2085,30 +2117,60 @@ where
     {
         // Compare what each legal payment actually delivers after its fees. Query
         // the wallet once so both alternatives use the same spendable notes.
-        let sapling = build(ReceivedNotes::new(spendable_notes.sapling, vec![], vec![]));
+        let sapling_notes = ReceivedNotes::new(spendable_notes.sapling, vec![], vec![]);
+        let sapling = validate_candidate(sapling_notes);
         if recipient.can_receive_as(PoolType::SAPLING)
             && !recipient.can_receive_as(PoolType::ORCHARD)
         {
-            return sapling;
+            return sapling.map_err(|(_, err)| err);
         }
-        let other = build(ReceivedNotes::new(
-            vec![],
-            spendable_notes.orchard,
-            spendable_notes.ironwood,
-        ));
+        let other_notes =
+            ReceivedNotes::new(vec![], spendable_notes.orchard, spendable_notes.ironwood);
+        let other = validate_candidate(other_notes);
+        let delivered = |p: &Proposal<FeeRuleT, InputSourceT::NoteRef>| {
+            p.steps().last().transaction_request().payments()[&0].amount()
+        };
+        let is_tx_limit_error = |err: &InputSelectorError<_, _, _, _>| {
+            matches!(
+                err,
+                InputSelectorError::Proposal(ProposalError::TxLimitExceeded { .. })
+            )
+        };
         return match (sapling, other) {
-            (Ok(a), Ok(b)) => {
-                // The last step delivers the sole payment, including for a two-step TEX transfer.
-                let delivered = |p: &Proposal<FeeRuleT, InputSourceT::NoteRef>| {
-                    p.steps().last().transaction_request().payments()[&0].amount()
-                };
-                Ok(if delivered(&a) > delivered(&b) { a } else { b })
+            (Ok(a), Ok(b)) => Ok(if delivered(&a) > delivered(&b) { a } else { b }),
+            // If one pool hits `TxLimitExceeded`, compare net delivered amounts after fees:
+            // return the legal pool when it delivers at least as much as the over-limit pool
+            // would have delivered; otherwise surface `TxLimitExceeded` instead of silently
+            // returning a smaller payment.
+            (Ok(p), Err((over_delivered, error))) | (Err((over_delivered, error)), Ok(p))
+                if is_tx_limit_error(&error) =>
+            {
+                if over_delivered.is_some_and(|over| delivered(&p) >= Some(over)) {
+                    Ok(p)
+                } else {
+                    Err(error)
+                }
             }
-            (Ok(p), Err(error)) | (Err(error), Ok(p)) if error.permits_alternate_funding() => Ok(p),
-            (Err(e), _) | (_, Err(e)) => Err(e),
+            (Ok(p), Err((_, error))) | (Err((_, error)), Ok(p))
+                if error.permits_alternate_funding() =>
+            {
+                Ok(p)
+            }
+            // When both pools fail, prefer an actionable `TxLimitExceeded` over `InsufficientFunds`
+            // regardless of which pool encountered it.
+            (Err((_, a)), Err((_, b))) => {
+                if is_tx_limit_error(&a) {
+                    Err(a)
+                } else if is_tx_limit_error(&b) {
+                    Err(b)
+                } else {
+                    Err(a)
+                }
+            }
+            (Ok(_), Err((_, e))) | (Err((_, e)), Ok(_)) => Err(e),
         };
     }
-    build(spendable_notes)
+    validate_candidate(spendable_notes).map_err(|(_, err)| err)
 }
 
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -2125,6 +2187,7 @@ fn send_max_from_notes<
     recipient: ZcashAddress,
     memo: Option<MemoBytes>,
     spendable_notes: ReceivedNotes<InputSourceT::NoteRef>,
+    tx_limits: Option<TxLimits>,
 ) -> Result<
     Proposal<FeeRuleT, InputSourceT::NoteRef>,
     InputSelectorError<
@@ -2435,10 +2498,7 @@ fn send_max_from_notes<
                 tr1_payment_pools: BTreeMap::from_iter([(0, PoolType::Transparent)]),
             }),
     )
-    .and_then(|proposal| {
-        proposal.validate_for_proposed_target(params)?;
-        Ok(proposal)
-    })
+    .map(|proposal| proposal.with_tx_limits(tx_limits))
     .map_err(InputSelectorError::Proposal)
 }
 
@@ -3123,6 +3183,15 @@ mod spend_policy_tests {
         assert!(
             Error::Proposal(ProposalError::SaplingOutputWithExternalInput)
                 .permits_alternate_funding()
+        );
+        assert!(
+            Error::Proposal(ProposalError::TxLimitExceeded {
+                actions_required: 33,
+                actions_max: 32,
+                bytes_estimated: 105_000,
+                bytes_max: 240_000,
+            })
+            .permits_alternate_funding()
         );
         assert!(!Error::DataSource(()).permits_alternate_funding());
         assert!(!Error::SyncRequired.permits_alternate_funding());

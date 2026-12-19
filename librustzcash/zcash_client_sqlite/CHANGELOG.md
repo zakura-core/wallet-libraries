@@ -17,6 +17,13 @@ and this library adheres to Rust's notion of
 - A transparent output stored as known unspent is recorded as observed through its observation height, not through a later chain tip.
 - A rewind that un-mines the spend of a wallet transparent output queues the search for that output's spend again.
 
+## [0.2.0-rc.11] - 2026-12-19
+
+### Added
+
+- Choose high-volume Bonsai keys when setting up a PQ transparent account. The wallet records the mode for discovery and spending and rejects attempts to change it. Restore with the same mode to recover the same receiver.
+- Apply optional amount-based confirmation tiers across wallet pools. Existing policies keep their previous behavior.
+
 ## [0.2.0-rc.10] - 2026-12-18
 
 ### Added

@@ -52,7 +52,8 @@ impl<E: std::error::Error + 'static> std::error::Error for PqUivkExportError<E> 
 /// Exports a Revision 2 unified incoming viewing key containing the first `receiver_count`
 /// external, single-key PQ transparent receivers for `account`, in index order.
 ///
-/// Uses the signer's network, the wallet's regular Bonsai policy and the signer's batch
+/// For a wallet with a saved policy, use [`export_pq_transparent_uivk_with_policy`].
+/// This regular-mode encoder uses the signer's network and the signer's batch
 /// limit. A hardware signer must stay paired to the same authenticated seed across all
 /// batches of an export. If the pairing changes or the signer can no longer verify the
 /// seed identity, it must return an error from [`PqSigner::keygen_public`]. For a longer
@@ -70,11 +71,33 @@ pub fn export_pq_transparent_uivk<S: PqSigner + ?Sized>(
     account: AccountId,
     receiver_count: u32,
 ) -> Result<String, PqUivkExportError<S::Error>> {
+    encode_receivers(signer, account, PqKeyPolicy::first_slice(), receiver_count)
+}
+
+/// Encodes the account's external receiver at index zero, the entire ZIP 333
+/// window under the initial restrictions. Pass the account's saved policy.
+/// Using a different mode would watch a different address for the same seed.
+///
+/// Before sharing this viewing key, record issuance of the receiver and obtain
+/// consent for reuse as for an address. The signer must be paired to the account's seed.
+pub fn export_pq_transparent_uivk_with_policy<S: PqSigner + ?Sized>(
+    signer: &mut S,
+    account: AccountId,
+    policy: PqKeyPolicy,
+) -> Result<String, PqUivkExportError<S::Error>> {
+    encode_receivers(signer, account, policy, 1)
+}
+
+fn encode_receivers<S: PqSigner + ?Sized>(
+    signer: &mut S,
+    account: AccountId,
+    policy: PqKeyPolicy,
+    receiver_count: u32,
+) -> Result<String, PqUivkExportError<S::Error>> {
     if receiver_count == 0 || u64::from(receiver_count) > MAX_RECEIVERS as u64 {
         return Err(PqUivkExportError::InvalidReceiverCount);
     }
     let capabilities = signer.capabilities();
-    let policy = PqKeyPolicy::first_slice();
     let count = receiver_count as usize;
     let batch_size = capabilities
         .max_keygen_batch

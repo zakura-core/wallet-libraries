@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.11] - 2026-12-19
+
+### Changed
+
+- Use the wallet and PQ key crates from 0.2.0-rc.11 for wallet integration.
+
 ## [0.2.0-rc.10] - 2026-12-18
 
 ### Changed
