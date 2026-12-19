@@ -481,6 +481,29 @@ pub(crate) fn add_account<P: consensus::Parameters>(
     birthday: &AccountBirthday,
     #[cfg(feature = "transparent-inputs")] gap_limits: &GapLimits,
 ) -> Result<Account, SqliteClientError> {
+    add_account_inner(
+        conn,
+        params,
+        account_name,
+        kind,
+        viewing_key,
+        birthday,
+        #[cfg(feature = "transparent-inputs")]
+        gap_limits,
+        None,
+    )
+}
+
+pub(crate) fn add_account_inner<P: consensus::Parameters>(
+    conn: &rusqlite::Transaction,
+    params: &P,
+    account_name: &str,
+    kind: &AccountSource,
+    viewing_key: ViewingKey,
+    birthday: &AccountBirthday,
+    #[cfg(feature = "transparent-inputs")] gap_limits: &GapLimits,
+    import: Option<(pq_transparent::viewing::Source, &str)>,
+) -> Result<Account, SqliteClientError> {
     // Check whether any IVK component collides with an existing account.
     let uivk = viewing_key.uivk();
     use zcash_address::unified::{Encoding as _, Uivk};
@@ -489,12 +512,15 @@ pub(crate) fn add_account<P: consensus::Parameters>(
         .map_err(|e| SqliteClientError::BadAccountData(e.to_string()))?;
     let (_, _, incoming) =
         Uivk::decode(&encoded).map_err(|e| SqliteClientError::BadAccountData(e.to_string()))?;
-    if incoming.pq_incoming().is_some() {
+    if incoming.pq_incoming().is_some() != import.is_some() {
         return Err(SqliteClientError::BadAccountData(
             "PQ viewing keys require authenticated receiver import".into(),
         ));
     }
     if let Some(existing_account) = get_account_for_uivk(conn, params, &uivk)? {
+        if import.is_some() {
+            return Err(SqliteClientError::AccountCollision(existing_account.id()));
+        }
         match (&viewing_key, existing_account.ufvk()) {
             (ViewingKey::Full(new_ufvk), _) => {
                 // FVK import over an existing account. The upgrade function
@@ -693,6 +719,17 @@ pub(crate) fn add_account<P: consensus::Parameters>(
         )?;
     };
 
+    if let Some((source, encoded)) = import {
+        pq_transparent::viewing::merge(
+            conn,
+            account_id.0,
+            params.network_type(),
+            source,
+            birthday.height().into(),
+            encoded,
+        )?;
+        return Ok(account);
+    }
     // Always derive the default Unified Address for the account. If the account's viewing
     // key has fewer components than the wallet supports (most likely due to this being an
     // imported viewing key), derive an address containing the common subset of receivers.

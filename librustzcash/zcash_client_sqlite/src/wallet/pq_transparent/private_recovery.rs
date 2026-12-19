@@ -16,7 +16,7 @@ use zcash_protocol::{consensus::NetworkUpgrade, value::Zatoshis};
 /// One provisioned external PQ transparent key to watch privately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PqTransparentWatchedKey {
-    /// External ZIP 333 key index (`scope = 0`).
+    /// ZIP 333 child for provisioned keys, or snapshot position for imported receivers.
     pub key_index: u32,
     /// Lookup key format byte (`0x00` for ZIP 273 / Bonsai).
     pub format: u8,
@@ -58,7 +58,7 @@ pub enum PqTransparentWatchState {
 /// One PQ transparent output discovered through private retrieval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PqRecoveredReceive {
-    /// External ZIP 333 key index (`scope = 0`) that controls this output.
+    /// ZIP 333 child for provisioned keys, or snapshot position for imported receivers that controls this output.
     pub key_index: u32,
     /// Creating transaction id in internal byte order.
     pub txid: [u8; 32],
@@ -75,7 +75,7 @@ pub struct PqRecoveredReceive {
 /// One PQ transparent spend discovered through private retrieval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PqRecoveredSpend {
-    /// External ZIP 333 key index (`scope = 0`) that controlled the consumed output.
+    /// ZIP 333 child for provisioned keys, or snapshot position for imported receivers that controlled the consumed output.
     pub key_index: u32,
     /// Spending transaction id in internal byte order.
     pub spending_txid: [u8; 32],
@@ -203,6 +203,21 @@ impl<C: Borrow<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         let target_next = active_target(conn, &self.params)?;
         let tip_height = BlockHeight::from_u32(u32::from(target_next) - 1);
         let id = wallet::get_account_ref(conn, account)?.0;
+        if let Some((scan_start, keys)) = watch_scan::snapshot(conn, &self.params, id)? {
+            let Some(hash) = wallet::get_block_hash(conn, tip_height)? else {
+                return Ok(PqTransparentWatchState::TipBlockUnknown(tip_height));
+            };
+            return Ok(PqTransparentWatchState::Watch(PqTransparentWatchSet {
+                account,
+                policy_generation: generation,
+                scan_start,
+                target: BlockId {
+                    height: u32::from(tip_height).into(),
+                    hash: hash.0.to_vec(),
+                },
+                keys,
+            }));
+        }
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pq_transparent_accounts WHERE account_id=?1)",
             [id],
@@ -263,6 +278,10 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             }
             let id = wallet::get_account_ref(conn, watch_set.account)?.0;
             require_scanned_tip_hash(conn, &watch_set.target)?;
+            if watch_scan::snapshot(conn,db.params,id)?.is_some(){
+                watch_scan::verify(conn,db.params,id,watch_set)?;
+                return watch_scan::replace(conn,id,watch_set,receives,spends)
+            }
             let scan = coverage::Scan::begin(conn, db.params, id, &watch_set.target)?;
             if scan.start != watch_set.scan_start {
                 return Err(PqTransparentWalletError::ChainChanged.into());
@@ -562,6 +581,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn watch_only_pairing_scans_without_provisioning() {
+        use zcash_address::unified::{Encoding, Ivk, Revision, Uitem, Uivk, pq_viewing::Mapping};
+        let (mut db, _, _, net) = setup_private_wallet_at(NU8);
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty((NU8 - 1).into(), BlockHash([0x99; 32])),
+            None,
+        );
+        let source = viewing::Source([77; 32]);
+        let encoded = Uivk::try_from_items(
+            Revision::R2,
+            vec![
+                Uitem::Data(Ivk::Unknown {
+                    typecode: 4,
+                    data: vec![1; 33],
+                }),
+                Uitem::Metadata(Mapping::explicit([])),
+            ],
+        )
+        .unwrap()
+        .encode(&net.network_type());
+        assert!(
+            db.pair_pq_viewing_key("Monitor", &birthday, &encoded, |_, _| None)
+                .is_err()
+        );
+        let id = db
+            .pair_pq_viewing_key("Monitor", &birthday, &encoded, |_, _| Some(source))
+            .unwrap();
+        seed_blocks(&mut db, NU8, 120);
+        assert!(db.has_pq_transparent_keys(id).unwrap());
+        assert!(db.pq_transparent_refill_range(id).unwrap().is_none());
+        let PqTransparentWatchState::Watch(w) = db.pq_transparent_private_watch_set(id).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(w.keys.len(), 1);
+        assert_eq!(w.keys[0].commitment, [1; 32]);
+        let coin = PqRecoveredReceive {
+            key_index: 0,
+            txid: [3; 32],
+            output_index: 0,
+            value_zat: 17,
+            mined_height: NU8,
+            coinbase: false,
+        };
+        let PqTransparentSync::Complete(balance) = db
+            .apply_pq_transparent_private_recovery(&w, &[coin], &[], super::one_confirmation())
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(balance.monitored_value.into_u64(), 17);
+        assert_eq!(balance.spendable_value, Zatoshis::ZERO);
+    }
     #[test]
     fn private_recovery_handles_tip_unknown_reorg_unmatched_spend_stale_policy_and_spending() {
         let (mut db, account, mut signer, _network) = setup_private_wallet_at(NU8);
