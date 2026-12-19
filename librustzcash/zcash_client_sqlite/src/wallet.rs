@@ -483,6 +483,17 @@ pub(crate) fn add_account<P: consensus::Parameters>(
 ) -> Result<Account, SqliteClientError> {
     // Check whether any IVK component collides with an existing account.
     let uivk = viewing_key.uivk();
+    use zcash_address::unified::{Encoding as _, Uivk};
+    let encoded = uivk
+        .encode(params)
+        .map_err(|e| SqliteClientError::BadAccountData(e.to_string()))?;
+    let (_, _, incoming) =
+        Uivk::decode(&encoded).map_err(|e| SqliteClientError::BadAccountData(e.to_string()))?;
+    if incoming.pq_incoming().is_some() {
+        return Err(SqliteClientError::BadAccountData(
+            "PQ viewing keys require authenticated receiver import".into(),
+        ));
+    }
     if let Some(existing_account) = get_account_for_uivk(conn, params, &uivk)? {
         match (&viewing_key, existing_account.ufvk()) {
             (ViewingKey::Full(new_ufvk), _) => {

@@ -809,6 +809,7 @@ mod tests {
             nu6_3: first,
             nu7: first,
             nu8: first,
+            nu9: None,
         }
     }
 
@@ -1313,6 +1314,7 @@ mod tests {
             nu6_3: first,
             nu7: first,
             nu8: first,
+            nu9: None,
         };
         let value = Zatoshis::const_from_u64(4_000_000);
         let public_key = [7; 40];

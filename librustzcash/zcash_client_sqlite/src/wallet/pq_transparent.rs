@@ -565,6 +565,7 @@ mod tests {
                 nu6_3: Some(1.into()),
                 nu7: Some(1.into()),
                 nu8: Some(12.into()),
+                nu9: None,
             },
             test_clock(),
             test_rng(),
@@ -606,6 +607,7 @@ mod tests {
             nu6_3: first,
             nu7: first,
             nu8: Some(12.into()),
+            nu9: None,
         };
         let target = BlockHeight::from_u32(20);
         let latest = target + default_tx_expiry_delta(&network, target);
@@ -803,6 +805,7 @@ mod tests {
             nu6_3: first,
             nu7: first,
             nu8: Some(12.into()),
+            nu9: None,
         }
     }
 

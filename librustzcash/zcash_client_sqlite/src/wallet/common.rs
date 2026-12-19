@@ -1617,6 +1617,7 @@ mod nu7_expiry_tests {
             .with_network(zcash_protocol::local_consensus::LocalNetwork {
                 nu7: Some(tip - 10),
                 nu8: Some(tip),
+                nu9: None,
                 ..TestBuilder::DEFAULT_NETWORK
             })
             .with_data_store_factory(TestDbFactory::default())
@@ -1713,6 +1714,7 @@ mod nu7_expiry_tests {
             .with_network(zcash_protocol::local_consensus::LocalNetwork {
                 nu7: Some(BlockHeight::from_u32(100_010)),
                 nu8: None,
+                nu9: None,
                 ..TestBuilder::DEFAULT_NETWORK
             })
             .with_data_store_factory(TestDbFactory::default())

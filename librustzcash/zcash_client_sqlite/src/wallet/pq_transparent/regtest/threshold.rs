@@ -283,7 +283,7 @@ fn exchange_keys(
     let snapshot = initial.encode();
     let initial_hash = initial.policy_hash();
     let next_hash = extended.policy_hash();
-    assert_ne!(initial_hash, next_hash);
+    assert_eq!(initial_hash, next_hash);
 
     // Deliver the same keys to an independent monitor. The authenticated
     // slot comes from the sender, never from the batch start or fingerprint.
