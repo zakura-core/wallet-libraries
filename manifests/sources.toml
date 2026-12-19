@@ -116,7 +116,7 @@ tor-rtcompat = { package = "zakura-tor-rtcompat", version = "=0.47.0-zakura.1" }
 # APIs are published.
 [common_git]
 git = "https://github.com/zakura-core/common.git"
-rev = "e937d750fc191a94c3ce69b13040bda0919cbb66"
+rev = "87e732296e4b29b420c545d79f3f73d35cad5917"
 
 # Non-renamed ecosystem crates selected independently of upstream. The generated
 # workspace keeps upstream's other dependency metadata while replacing these
