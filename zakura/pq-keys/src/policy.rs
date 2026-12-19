@@ -80,8 +80,9 @@ pub enum PqProfile {
 }
 
 impl PqProfile {
-    /// Maximum number of distinct digests one key may sign under ZIP 274.
-    /// The caller or signer maintains the durable record across all sessions.
+    /// Maximum number of signatures across all copies of one key under ZIP 274.
+    /// A signer that could exhaust the high-volume budget must share a durable
+    /// counter across copies and restores and stop or rotate at the limit.
     pub const fn signing_budget(self) -> u32 {
         match self {
             Self::Regular => 1 << 21,
@@ -121,7 +122,7 @@ impl PqProfile {
 pub struct PqKeyPolicy {
     /// The signature scheme. Bonsai only.
     pub scheme: PqScheme,
-    /// The key profile. The first slice uses [`PqProfile::Regular`] only.
+    /// The key profile. Default wallet provisioning uses [`PqProfile::Regular`].
     pub profile: PqProfile,
 }
 

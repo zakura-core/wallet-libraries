@@ -89,8 +89,8 @@ impl<E: std::error::Error + 'static> std::error::Error for PqReceiverExportError
 /// long sequence in several ranges. A hardware signer must stay paired to the same seed
 /// across all batches of an export and fail [`PqSigner::keygen_public`] otherwise.
 ///
-/// The wallet's own accounts use only [`PqKeyPolicy::first_slice`]: keys under another
-/// policy are not discovered or spent by this wallet.
+/// Use the account's saved policy. Under ZIP 333's initial restrictions a wallet
+/// may issue only external index zero, even after a payment settles.
 ///
 /// Refuses Mainnet, since the key derivation's path and context string are provisional,
 /// and refuses a target height where NU8 is not active. A failed export returns no keys.
