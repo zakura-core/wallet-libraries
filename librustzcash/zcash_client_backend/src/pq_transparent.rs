@@ -11,10 +11,12 @@ pub mod threshold;
 
 mod receivers;
 mod uivk;
+mod viewing_export;
 pub use receivers::{PqExportedReceiver, PqReceiverExportError, export_pq_receivers};
 pub use uivk::{
     PqUivkExportError, export_pq_transparent_uivk, export_pq_transparent_uivk_with_policy,
 };
+pub use viewing_export::{ExportIntent, export_pq_transparent_ufvk, reexport_pq_incoming};
 
 use transparent::pq::{ParameterSet, single_key};
 use zakura_pq_keys::PqPublicKeyRecord;
@@ -172,7 +174,9 @@ mod tests {
         let seed = secrecy::SecretVec::new((0..32).collect());
         let params = Chain(NetworkType::Regtest, Some(104.into()));
         let mut signer = SeedPqSigner::new(&seed, &params, 104.into()).unwrap();
-        let encoded = export_pq_transparent_uivk(&mut signer, AccountId::ZERO, 1).unwrap();
+        let encoded =
+            export_pq_transparent_uivk(&mut signer, AccountId::ZERO, 1, ExportIntent::Monitor)
+                .unwrap();
         let (network, revision, key) = Uivk::decode(&encoded).unwrap();
         assert_eq!((network, revision), (NetworkType::Regtest, Revision::R2));
         let row = include_str!("pq_transparent/bonsai_recovery_vectors.txt")
@@ -183,10 +187,13 @@ mod tests {
         let expected = hex::decode(format!("01{commitment}")).unwrap();
         assert_eq!(
             key.items_as_parsed(),
-            &[Uitem::Data(Ivk::Unknown {
-                typecode: PQ_FORMAT_0_TYPECODE,
-                data: expected,
-            })]
+            &[
+                Uitem::Data(Ivk::Unknown {
+                    typecode: PQ_FORMAT_0_TYPECODE,
+                    data: expected,
+                }),
+                Uitem::Metadata(zcash_address::unified::pq_viewing::Mapping::explicit([]))
+            ]
         );
     }
 
@@ -378,16 +385,20 @@ mod tests {
             &mut signer,
             AccountId::ZERO,
             high_volume_policy,
+            ExportIntent::Monitor,
         )
         .unwrap();
         let (network, revision, view) = Uivk::decode(&exported).unwrap();
         assert_eq!((network, revision), (NetworkType::Regtest, Revision::R2));
         assert_eq!(
             view.items_as_parsed(),
-            &[Uitem::Data(Ivk::Unknown {
-                typecode: PQ_FORMAT_0_TYPECODE,
-                data: [b"\x01".as_slice(), high_volume.commitment()].concat(),
-            })]
+            &[
+                Uitem::Data(Ivk::Unknown {
+                    typecode: PQ_FORMAT_0_TYPECODE,
+                    data: [b"\x01".as_slice(), high_volume.commitment()].concat(),
+                }),
+                Uitem::Metadata(zcash_address::unified::pq_viewing::Mapping::explicit([]))
+            ]
         );
 
         let ctx = transparent::pq::output::SIGNING_CONTEXT;
