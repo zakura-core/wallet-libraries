@@ -188,6 +188,7 @@ use {
 
 pub mod commitment_tree;
 pub(crate) mod common;
+pub(crate) mod confirmations;
 mod db;
 pub(crate) mod encoding;
 #[cfg(feature = "orchard")]
@@ -2824,12 +2825,21 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
         })
         .collect::<Result<HashMap<AccountUuid, AccountBalance>, _>>()?;
 
+    let pending_exposures = confirmations::AccountPendingUntrustedExposures::load_all(
+        tx,
+        params,
+        target_height,
+        confirmations_policy,
+    )?;
+
+    #[allow(clippy::too_many_arguments)]
     fn with_pool_balances<F>(
         nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,
         tx: &rusqlite::Connection,
         target_height: TargetHeight,
         anchor_height: Option<BlockHeight>,
         confirmations_policy: ConfirmationsPolicy,
+        pending_exposures: &confirmations::AccountPendingUntrustedExposures,
         account_balances: &mut HashMap<AccountUuid, AccountBalance>,
         protocol: ShieldedPool,
         with_pool_balance: F,
@@ -2876,14 +2886,15 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
         let any_spendable =
             anchor_height.map_or(Ok(false), |h| is_any_spendable(tx, h, table_prefix))?;
 
+        let shielding_input_cols =
+            common::shielding_input_height_and_trust_sql("tt", "accounts.id", "t");
         let mut stmt_select_notes = tx.prepare_cached(&format!(
             "SELECT accounts.uuid, rn.id, rn.value, rn.is_change, rn.recipient_key_scope,
                     scan_state.max_priority,
                     rn.witness_stabilized,
                     t.mined_height,
                     IFNULL(t.trust_status, 0) AS trust_status,
-                    MAX(tt.mined_height) AS max_shielding_input_height,
-                    MIN(IFNULL(tt.trust_status, 0)) AS min_shielding_input_trust,
+                    {shielding_input_cols},
                     rn.lock_expiry_height
              FROM {table_prefix}_received_notes rn
              INNER JOIN accounts ON accounts.id = rn.account_id
@@ -2973,7 +2984,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
                         .zip(anchor_height)
                         .is_some_and(|(received, anchor)| received <= anchor)
                     && max_priority <= ScanPriority::Scanned
-                    && confirmations_policy.confirmations_until_spendable(
+                    && confirmations_policy.confirmations_until_spendable_with_exposure(
                         target_height,
                         PoolType::Shielded(protocol),
                         recipient_key_scope.and_then(|k| zip32::Scope::try_from(k).ok()),
@@ -2981,6 +2992,8 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
                         tx_trusted,
                         max_shielding_input_height,
                         tx_shielding_inputs_trusted,
+                        pending_exposures.for_account(account),
+                        value,
                     ) == 0);
 
             let is_pending_change =
@@ -3037,6 +3050,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
             target_height,
             anchor_height,
             confirmations_policy,
+            &pending_exposures,
             &mut account_balances,
             ShieldedPool::Orchard,
             |balances,
@@ -3070,6 +3084,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
             target_height,
             anchor_height,
             confirmations_policy,
+            &pending_exposures,
             &mut account_balances,
             ShieldedPool::Ironwood,
             |balances,
@@ -3101,6 +3116,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
         target_height,
         anchor_height,
         confirmations_policy,
+        &pending_exposures,
         &mut account_balances,
         ShieldedPool::Sapling,
         |balances,
@@ -3124,13 +3140,11 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
     #[cfg(feature = "transparent-inputs")]
     if include_transparent {
         transparent::add_transparent_account_balances(
-            zcash_protocol::consensus::Parameters::activation_height(
-                params,
-                zcash_protocol::consensus::NetworkUpgrade::Nu7,
-            ),
+            params,
             tx,
             target_height,
             confirmations_policy,
+            &pending_exposures,
             false,
             None,
             &mut account_balances,
@@ -6662,32 +6676,69 @@ pub(crate) fn get_block_range(
     .map_err(SqliteClientError::from)
 }
 
-pub(crate) fn get_received_outputs(
+pub(crate) fn get_received_outputs<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
+    params: &P,
     txid: TxId,
     target_height: TargetHeight,
     confirmations_policy: ConfirmationsPolicy,
 ) -> Result<Vec<ReceivedTransactionOutput>, SqliteClientError> {
-    let mut stmt_received_outputs = conn.prepare_cached(
+    let pending_exposures = confirmations::AccountPendingUntrustedExposures::load_all(
+        conn,
+        params,
+        target_height,
+        confirmations_policy,
+    )?;
+    let shielding_input_cols =
+        common::shielding_input_height_and_trust_sql("tt", "to_acct.id", "vto");
+    let sapling_pool = pool_code(PoolType::SAPLING);
+    let orchard_pool = pool_code(PoolType::ORCHARD);
+    let ironwood_pool = pool_code(PoolType::IRONWOOD);
+    let mut stmt_received_outputs = conn.prepare_cached(&format!(
         "SELECT
              vto.output_pool,
              vto.output_index,
-             vto.recipient_key_scope,
+             vto.to_account_uuid,
+             COALESCE(
+                 vto.recipient_key_scope,
+                 CASE vto.output_pool
+                     WHEN {sapling_pool} THEN (
+                         SELECT rn.recipient_key_scope
+                         FROM sapling_received_notes rn
+                         WHERE rn.transaction_id = vto.transaction_id
+                           AND rn.output_index = vto.output_index
+                     )
+                     WHEN {orchard_pool} THEN (
+                         SELECT rn.recipient_key_scope
+                         FROM orchard_received_notes rn
+                         WHERE rn.transaction_id = vto.transaction_id
+                           AND rn.action_index = vto.output_index
+                     )
+                     WHEN {ironwood_pool} THEN (
+                         SELECT rn.recipient_key_scope
+                         FROM ironwood_received_notes rn
+                         WHERE rn.transaction_id = vto.transaction_id
+                           AND rn.action_index = vto.output_index
+                     )
+                 END
+             ) AS recipient_key_scope,
              vto.value,
              vto.tx_mined_height,
              IFNULL(vto.tx_trust_status, 0) AS tx_trust_status,
-             MAX(tt.mined_height) AS max_shielding_input_height,
-             MIN(IFNULL(tt.trust_status, 0)) AS min_shielding_input_trust
+             {shielding_input_cols}
          FROM v_tx_outputs vto
+         LEFT OUTER JOIN accounts to_acct
+            ON to_acct.uuid = vto.to_account_uuid
          LEFT OUTER JOIN transparent_received_output_spends ros
             ON ros.transaction_id = vto.transaction_id
          LEFT OUTER JOIN transparent_received_outputs tro
             ON tro.id = ros.transparent_received_output_id
+            AND tro.account_id = to_acct.id
          LEFT OUTER JOIN transactions tt
             ON tt.id_tx = tro.transaction_id
          WHERE vto.txid = :txid
-         GROUP BY vto.output_pool, vto.output_index",
-    )?;
+         GROUP BY vto.output_pool, vto.output_index"
+    ))?;
 
     let results = stmt_received_outputs
         .query_and_then::<_, SqliteClientError, _, _>(
@@ -6695,6 +6746,9 @@ pub(crate) fn get_received_outputs(
             |row| {
                 let pool_type = parse_pool_code(row.get("output_pool")?)?;
                 let output_index = row.get("output_index")?;
+                let receiving_account = row
+                    .get::<_, Option<Uuid>>("to_account_uuid")?
+                    .map(AccountUuid);
                 let value = Zatoshis::from_nonnegative_i64(row.get("value")?)?;
                 let mined_height = row
                     .get::<_, Option<u32>>("tx_mined_height")?
@@ -6709,9 +6763,12 @@ pub(crate) fn get_received_outputs(
                     .map(KeyScope::decode)
                     .transpose()?;
                 let tx_trusted = row.get::<_, bool>("tx_trust_status")?;
+                let exposure = receiving_account
+                    .map(|account| pending_exposures.for_account(account))
+                    .unwrap_or_else(|| pending_exposures.empty());
 
                 let confirmations_until_spendable = confirmations_policy
-                    .confirmations_until_spendable(
+                    .confirmations_until_spendable_with_exposure(
                         target_height,
                         pool_type,
                         key_scope.and_then(|s| zip32::Scope::try_from(s).ok()),
@@ -6719,6 +6776,8 @@ pub(crate) fn get_received_outputs(
                         tx_trusted,
                         max_shielding_input_height,
                         tx_shielding_inputs_trusted,
+                        exposure,
+                        value,
                     );
 
                 Ok(ReceivedTransactionOutput::from_parts(

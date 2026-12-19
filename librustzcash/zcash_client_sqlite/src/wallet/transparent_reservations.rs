@@ -74,6 +74,13 @@ fn delete_payments(
     condition: &str,
     bindings: impl rusqlite::Params + Copy,
 ) -> rusqlite::Result<(usize, usize)> {
+    // Release only the temporary hold. An exported address retains its exposure
+    // height. Do this explicitly for connections with foreign keys disabled.
+    conn.prepare_cached(&format!(
+        "DELETE FROM pq_transparent_change_holds WHERE proposal_id IN
+         (SELECT p.id FROM pq_transparent_proposals AS p WHERE {condition})"
+    ))?
+    .execute(bindings)?;
     let released = conn
         .prepare_cached(&format!(
             "DELETE FROM transparent_outpoint_reservations WHERE proposal_id IN

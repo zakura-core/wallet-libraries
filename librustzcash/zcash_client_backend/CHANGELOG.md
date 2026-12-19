@@ -7,6 +7,51 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.12] - 2026-12-19
+
+### Added
+
+- `proposal::TxLimits` (`desktop()`, `mobile()`, `new()`, `try_new()`) and paired
+  pre-proving / pre-storage resource enforcement (`Proposal::with_tx_limits`,
+  `Proposal::validate_tx_limits`, `Step::total_shielded_actions`,
+  `Step::estimate_tx_size_bytes_upper_bound`, `SpendPolicy::with_tx_limits`,
+  `propose_send_max_transfer_with_limits`, `propose_shielding_with_limits`, and
+  `validate_extracted_transaction_limits`).
+
+### Fixed
+
+- Explicit `TxVersion::V5` proposals reject Ironwood inputs and outputs before
+  locking wallet inputs.
+
+## [0.2.0-rc.11] - 2026-12-19
+
+### Added
+
+- Export a PQ transparent incoming viewing key using the account's chosen Bonsai mode.
+- Set optional confirmation tiers based on the cumulative value of pending untrusted receipts in an account.
+
+## [0.2.0-rc.9] - 2026-12-17
+
+### Added
+
+- Wallets can accept, restore and extend decoded ZIP 48 policies, check the
+  local cosigner's keys and compare the full policy hash before acceptance.
+- `ThresholdViewingAddress` recognizes deposits and change from redacted
+  ZIP 48 exports. Monitoring coverage does not authorize issuance, proposal
+  construction or signing.
+- ZIP 48 wallets can derive Mainnet addresses and review and sign Mainnet
+  payments when NU8 is active at the target height.
+
+### Changed
+
+- Exhaustive matches on `AcceptanceError` must handle `PolicyHashMismatch`.
+
+### Fixed
+
+- PQ transparent multisig proposals reject conflicting public key lists even
+  when cosigner metadata matches. Addresses derived before and after an
+  append-only policy extension can still be spent together.
+
 ## [0.2.0-rc.8] - 2026-12-16
 
 ### Changed

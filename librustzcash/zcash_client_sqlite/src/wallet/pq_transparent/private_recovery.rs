@@ -251,7 +251,6 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         confirmations: ConfirmationsPolicy,
     ) -> Result<PqTransparentSync, SqliteClientError> {
         let configured = self.transparent_ledger_mode;
-        let min_confirmations = coins::min_confirmations(confirmations, false);
         self.transactionally(|db| {
             let conn = db.conn.0;
             let generation = require_private_recovery(conn, configured)?;
@@ -464,7 +463,7 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             discovery::delete_unlinked_transactions(conn)?;
             scan.verify(conn, db.params, id, &watch_set.target)?;
             require_scanned_tip_hash(conn, &watch_set.target)?;
-            discovery::finish_discovery(conn, db.params, id, min_confirmations)
+            discovery::finish_discovery(conn, db.params, id, confirmations)
         })
     }
 }

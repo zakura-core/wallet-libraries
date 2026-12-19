@@ -42,9 +42,10 @@ pub use signer::{
     PqSignerError, SeedPqSigner,
 };
 pub use threshold::{
-    PQ_MAX_COSIGNERS, PQ_THRESHOLD_SCRIPT_TYPE, PqKeyBatch, PqKeyBatchError, PqPolicyError,
-    PqPublicKey, PqThresholdError, PqThresholdKeyOrigin, PqThresholdKeys, PqThresholdParameters,
-    PqThresholdPolicy, PqThresholdSignRequest, PqThresholdSigner,
+    PQ_MAX_COSIGNERS, PQ_THRESHOLD_SCRIPT_TYPE, PqEncodingError, PqKeyBatch, PqKeyBatchError,
+    PqPolicyError, PqPublicKey, PqThresholdError, PqThresholdKeyOrigin, PqThresholdKeys,
+    PqThresholdParameters, PqThresholdPolicy, PqThresholdSignRequest, PqThresholdSigner,
+    PqViewingError, PqViewingKeyBatch, PqViewingPolicy,
 };
 
 /// Returns whether `sig` is a valid Bonsai signature of `message` under `ctx` and `pk`,

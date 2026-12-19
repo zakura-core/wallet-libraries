@@ -368,6 +368,8 @@ fn check_relay_size(
 /// A payment of legacy coins alone takes the caller's `change`.
 /// A payment never spends notes and transparent coins together, and never spends threshold
 /// coins with any other kind of input or with coins of another policy.
+/// One selected address's policy must preserve all the others' key lists.
+/// Derive inputs from the current accepted policy when in doubt.
 pub fn propose<P: Parameters + Clone>(
     params: &P,
     target: BlockHeight,
@@ -709,13 +711,24 @@ fn spent_threshold_change(
             _ => None,
         })
         .collect();
-    let Some(first) = addresses.first() else {
+    // An extension can add keys to just one cosigner, so the number of
+    // defined addresses alone cannot identify the most complete policy.
+    // If one snapshot covers all the others it has the most keys in total.
+    let Some(policy) = addresses
+        .iter()
+        .map(|address| address.policy())
+        .max_by_key(|keys| {
+            keys.batches()
+                .iter()
+                .map(|batch| batch.count() as u64)
+                .sum::<u64>()
+        })
+    else {
         return Ok(None);
     };
-    let policy = first.policy_id();
     if addresses
         .iter()
-        .any(|address| address.network() != network || address.policy_id() != policy)
+        .any(|address| address.network() != network || !policy.preserves(address.policy()))
     {
         return Err(PaymentError::InvalidInput);
     }

@@ -7,6 +7,36 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.12] - 2026-12-19
+
+### Added
+
+- Use `WalletDb::reserve_legacy_change_for_review` to hold change while reviewing a legacy transparent payment to a PQ transparent recipient. Cancelling or letting a local draft expire frees the address. Call `WalletDb::expose_pq_transparent_change` before exporting a signing request. For local signing, saving the signed payment marks the address exposed.
+- A new table stores change holds across restarts. Previously exposed addresses stay unavailable.
+
+### Fixed
+
+- Shielded notes funded by PQ transparent inputs now inherit their confirmation requirements.
+
+## [0.2.0-rc.11] - 2026-12-19
+
+### Added
+
+- Choose high-volume Bonsai keys when setting up a PQ transparent account. The wallet records the mode for discovery and spending and rejects attempts to change it. Restore with the same mode to recover the same receiver.
+- Apply optional amount-based confirmation tiers across wallet pools. Existing policies keep their previous behavior.
+
+## [0.2.0-rc.10] - 2026-12-18
+
+### Added
+
+- `WalletDb::reserve_pq_transparent_payment_in_transaction` lets wallets reserve a fresh internal transparent address and lock the inputs for a legacy-funded PQ transparent payment in one database transaction. If the transaction fails, both reservations roll back. The database schema is unchanged.
+
+## [0.2.0-rc.9] - 2026-12-17
+
+### Changed
+
+- Use the client backend and PQ keys 0.2.0-rc.9. The database schema is unchanged.
+
 ## [0.2.0-rc.8] - 2026-12-16
 
 ### Changed

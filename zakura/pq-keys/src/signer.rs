@@ -198,9 +198,6 @@ pub(crate) fn threshold_keygen_origins(
     if !capabilities.supports(&policy) {
         return Err(PqSignerError::UnsupportedPolicy(policy));
     }
-    if capabilities.network == NetworkType::Main {
-        return Err(PqSignerError::Derivation(DerivationError::ThresholdMainnet));
-    }
     if capabilities
         .max_keygen_batch
         .is_some_and(|max| count > max.get())
@@ -270,9 +267,6 @@ pub(crate) fn check_threshold_sign_requests(
                 signer: capabilities.network,
                 request: origin.network,
             });
-        }
-        if origin.network == NetworkType::Main {
-            return Err(PqSignerError::Derivation(DerivationError::ThresholdMainnet));
         }
         let policy = PqKeyPolicy {
             scheme: PqScheme::Bonsai,
@@ -782,7 +776,7 @@ mod tests {
             .map(|mut m| {
                 bonsai::keygen_internal(origin.profile, m.expose_secret_mut()).public_key()
             })
-            .unwrap_or([0; PQ_PUBLIC_KEY_BYTES]);
+            .unwrap();
         PqThresholdSignRequest {
             origin,
             public_key,
@@ -895,15 +889,27 @@ mod tests {
         );
     }
 
-    /// Threshold keys are refused on Mainnet and on another network than the signer's.
     #[test]
-    fn threshold_sign_refuses_mainnet_and_other_networks() {
+    fn threshold_sign_requires_the_signers_network() {
         let seed = test_seed(5);
         let main = crate::tests::Scheduled(NetworkType::Main);
         let mut signer = SeedPqSigner::new(&seed, &main, 10.into()).unwrap();
+        let request = threshold_request(&seed, NetworkType::Main, 0);
+        let signatures = signer
+            .sign_threshold(core::slice::from_ref(&request))
+            .unwrap();
+        assert!(bonsai::verify(
+            &request.public_key,
+            &request.message,
+            &signatures[0].0,
+            &request.ctx
+        ));
         assert_eq!(
-            signer.sign_threshold(&[threshold_request(&seed, NetworkType::Main, 0)]),
-            Err(PqSignerError::Derivation(DerivationError::ThresholdMainnet))
+            signer.sign_threshold(&[threshold_request(&seed, NetworkType::Test, 0)]),
+            Err(PqSignerError::NetworkMismatch {
+                signer: NetworkType::Main,
+                request: NetworkType::Test,
+            })
         );
         let test = crate::tests::Scheduled(NetworkType::Test);
         let mut signer = SeedPqSigner::new(&seed, &test, 10.into()).unwrap();

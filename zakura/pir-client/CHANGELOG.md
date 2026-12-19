@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [0.2.0-rc.12] - 2026-12-19
+
+### Changed
+
+- Use the wallet backend and SQLite 0.2.0-rc.12 for wallet integration.
+
+## [0.2.0-rc.11] - 2026-12-19
+
+### Changed
+
+- Use the wallet and PQ key crates from 0.2.0-rc.11 for wallet integration.
+
+## [0.2.0-rc.10] - 2026-12-18
+
+### Changed
+
+- Use SQLite 0.2.0-rc.10 for wallet integration.
+
+## [0.2.0-rc.9] - 2026-12-17
+
+### Changed
+
+- Use the client backend and SQLite 0.2.0-rc.9 for wallet integration.
+
 ## [0.2.0-rc.8] - 2026-12-16
 
 ### Changed
