@@ -877,20 +877,8 @@ where
     // not be reliably constructable. The selection query will use this to filter out such notes.
     let tip_unscanned = unscanned_tip_exists(conn, anchor_height, table_prefix)?;
 
-    // The goal of this SQL statement is to select the oldest notes until the required
+    // The goal of this SQL statement is to select eligible notes in order until the required
     // value has been reached.
-    // 1) Use a window function to create a view of all notes, ordered from oldest to
-    //    newest, with an additional column containing a running sum:
-    //    - Unspent notes accumulate the values of all unspent notes in that note's
-    //      account, up to itself.
-    //    - Spent notes accumulate the values of all notes in the transaction they were
-    //      spent in, up to itself.
-    //
-    // 2) Select all unspent notes in the desired account, along with their running sum.
-    //
-    // 3) Select all notes for which the running sum was less than the required value, as
-    //    well as a single note for which the sum was greater than or equal to the
-    //    required value, bringing the sum of all selected notes across the threshold.
     //
     // AGE is the note's commitment tree position: positions are assigned in strict chain
     // order, so ordering by position is ordering by the age of the note on chain. The row
@@ -899,33 +887,15 @@ where
     // newest notes carry its lowest ids.
     //
     // A `LockFilter::Policy` that prefers one lock tier (`PreferUnlocked`/`PreferLocked`)
-    // accumulates the running sum in tier order (via the leading window `ORDER BY` key) so
-    // that the preferred tier is drawn upon first; age order is retained as the secondary
-    // key so that within each tier the oldest notes are still selected first. Because the
-    // window order need not match the CTE's physical output order, the threshold-crossing
-    // note is chosen as the note with the smallest running sum at or above the target
-    // (`ORDER BY so_far`).
+    // orders by lock tier first and age second so the preferred tier is drawn upon first.
+    // Target truncation happens in Rust after per-note confirmation filtering so notes that
+    // pass the anchor check but still await untrusted confirmations (including PQ transparent
+    // shielding outputs) never crowd out newer notes that are already spendable.
     let tier = locked_tier_expr(lock_filter, "rn");
-    let window_frame = match &tier {
-        Some((expr, direction)) => format!(
-            "ORDER BY {expr} {direction}, rn.commitment_tree_position, rn.id ROWS UNBOUNDED PRECEDING"
-        ),
-        None => "ORDER BY rn.commitment_tree_position, rn.id ROWS UNBOUNDED PRECEDING".to_string(),
-    };
-    let so_far = match selection {
-        ValueSelection::Accumulate => format!("SUM(value) OVER ({window_frame})"),
-        ValueSelection::LargestFirst | ValueSelection::SmallestFirst { .. } => "0".to_string(),
-    };
-    // The single-covering tail selects FROM the CTE, where `rn` is out of scope, so the tier
-    // expression is materialized as a CTE column with the direction applied at the ordering
-    // site; a constant stands in when the lock filter admits only one tier and no preference
-    // applies.
     let (tier_column, tier_direction) = tier
         .as_ref()
         .map(|(expr, direction)| (expr.as_str(), *direction))
         .unwrap_or(("0", "ASC"));
-    let crossing_note_subquery =
-        "SELECT * from eligible WHERE so_far >= :target_value ORDER BY so_far LIMIT 1";
     let one_time_first = if protocol == ShieldedPool::Ironwood {
         "one_time_key_id IS NOT NULL DESC, "
     } else {
@@ -938,20 +908,11 @@ where
                 lock_tier, mined_height, witness_stabilized, trust_status,
                 max_shielding_input_height, min_shielding_input_trust"
     );
-    // The `eligible` CTE is shared; only the selection over it differs by shape. Accumulation
-    // takes every note below the running-sum threshold plus the threshold-crossing note;
-    // single-covering takes the individually sufficient notes ordered by lock tier first and
-    // age second — the same key order the accumulation window uses, so a `PreferUnlocked` or
-    // `PreferLocked` caller draws its preferred tier before an older note of the other tier —
-    // and relies on the caller to take the head (the Rust-side confirmations filter below may
-    // drop leading rows, so the limit cannot be applied in SQL).
     let selection_tail = match selection {
         ValueSelection::Accumulate => format!(
             "SELECT {result_columns}
-         FROM eligible WHERE so_far < :target_value
-         UNION
-         SELECT {result_columns}
-         FROM ({crossing_note_subquery})"
+         FROM eligible
+         ORDER BY lock_tier {tier_direction}, commitment_tree_position, id"
         ),
         ValueSelection::LargestFirst => format!(
             "SELECT {result_columns}
@@ -973,7 +934,6 @@ where
                  rn.diversifier, rn.value,
                  {note_reconstruction_cols}, rn.commitment_tree_position,
                  {tier_column} AS lock_tier,
-                 {so_far} AS so_far,
                  accounts.ufvk as ufvk, rn.recipient_key_scope,
                  t.block AS mined_height,
                  rn.witness_stabilized,
@@ -1033,7 +993,6 @@ where
     let account_uuid = account.0;
     let anchor_height_arg = u32::from(anchor_height);
     let target_height_arg = u32::from(target_height);
-    let target_value_arg = u64::from(target_value);
     let scanned_priority = priority_code(&ScanPriority::Scanned);
     let tip_unscanned_arg = i64::from(tip_unscanned);
     let min_value = u64::from(zip317::MARGINAL_FEE);
@@ -1047,9 +1006,6 @@ where
         (":tip_unscanned", &tip_unscanned_arg),
         (":min_value", &min_value),
     ];
-    if selection == ValueSelection::Accumulate {
-        sql_params.push((":target_value", &target_value_arg));
-    }
     let selected_lock_tier = match selection {
         ValueSelection::SmallestFirst { lock_tier, .. } => Some(lock_tier),
         _ => None,
@@ -1184,6 +1140,12 @@ where
                 lock_tier,
             });
             match selection {
+                ValueSelection::Accumulate => {
+                    selected_value = (selected_value + value).ok_or(BalanceError::Overflow)?;
+                    if selected_value >= target_value {
+                        break;
+                    }
+                }
                 ValueSelection::LargestFirst => {
                     selected_value = (selected_value + value).ok_or(BalanceError::Overflow)?;
                     if selected_value >= target_value {
@@ -2419,5 +2381,47 @@ mod pq_shielding_confirmations {
             .get_received_outputs(txid, TargetHeight::from(h_shield + 1), policy())
             .unwrap();
         assert_eq!(outputs[0].confirmations_until_spendable(), UNTRUSTED - 1);
+    }
+
+    #[test]
+    fn at_least_selection_skips_older_pending_pq_shielding_note() {
+        let (mut st, acct, _, pq_txid, h_first) =
+            wallet_with_note(ShieldedPool::Sapling, AddressType::Internal, false);
+        record_pq_input(
+            st.wallet().conn(),
+            acct,
+            [0x99; 32],
+            h_first - 1,
+            pq_txid,
+            0,
+        );
+
+        let fvk = SaplingPoolTester::test_account_fvk(&st);
+        let (h_second, _, _) = st.generate_next_block(
+            &fvk,
+            AddressType::Internal,
+            Zatoshis::const_from_u64(NOTE_VALUE),
+        );
+        st.scan_cached_blocks(h_second, 1);
+        for _ in 0..TRUSTED {
+            let (h, _) = st.generate_empty_block();
+            st.scan_cached_blocks(h, 1);
+        }
+
+        let tip = h_second + TRUSTED;
+        let selected = st
+            .wallet()
+            .select_spendable_notes(
+                acct,
+                TargetValue::AtLeast(Zatoshis::const_from_u64(NOTE_VALUE / 2)),
+                &[ShieldedPool::Sapling],
+                TargetHeight::from(tip + 1),
+                policy(),
+                &[],
+                LockFilter::Unfiltered,
+            )
+            .unwrap();
+        assert_eq!(selected.sapling().len(), 1);
+        assert_ne!(*selected.sapling()[0].txid(), pq_txid);
     }
 }
