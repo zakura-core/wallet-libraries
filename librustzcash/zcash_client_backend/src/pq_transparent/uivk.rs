@@ -7,15 +7,17 @@ use zcash_address::unified::{
 };
 use zip32::AccountId;
 
-use super::PqTransparentReceiver;
+use super::{ExportIntent, PqTransparentReceiver};
 
 // ZIP 316's maximum padded F4Jumble input, less the 16-byte padding, the one-byte
-// typecode and the five-byte CompactSize length of the largest possible item.
-const MAX_RECEIVERS: usize = (4_194_368 - 16 - 1 - 5) / PQ_RECEIVER_BYTES;
+// typecode and the five-byte CompactSize length of the largest possible item, and space for the mapping.
+const MAX_RECEIVERS: usize = (4_194_368 - 16 - 1 - 5 - 12) / PQ_RECEIVER_BYTES;
 
 /// Failure to export a PQ transparent unified incoming viewing key.
 #[derive(Debug)]
 pub enum PqUivkExportError<E> {
+    /// The wallet refused or failed to record delegation.
+    IssuanceDenied,
     /// The count is zero or the receivers would exceed the unified encoding's size limit.
     InvalidReceiverCount,
     /// The signer failed while deriving a batch.
@@ -29,6 +31,7 @@ pub enum PqUivkExportError<E> {
 impl<E: fmt::Display> fmt::Display for PqUivkExportError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::IssuanceDenied => f.write_str("PQ issuance was not authorized"),
             Self::InvalidReceiverCount => {
                 write!(f, "receiver count must be in 1..={MAX_RECEIVERS}")
             }
@@ -58,10 +61,8 @@ impl<E: std::error::Error + 'static> std::error::Error for PqUivkExportError<E> 
 /// seed identity, it must return an error from [`PqSigner::keygen_public`]. For a longer
 /// re-export, use the original seed and account so earlier indices keep their receivers.
 ///
-/// This function only builds the encoding. Sharing it gives the recipient a payable
-/// receiver at every included index. Before sharing, the wallet must ensure all indices
-/// are below its external discovery window end and durably record their issuance.
-/// With a one-key window, a fresh account can share only index zero (`receiver_count = 1`).
+/// Monitoring exports always have an empty mapping. Delegation covers child zero
+/// only and requires a durable issuance callback before returning the encoded key.
 ///
 /// Returns an error for an empty or oversized list, a signer failure, an inconsistent
 /// batch, or an encoding failure. A failed export returns no partial viewing key.
@@ -69,6 +70,7 @@ pub fn export_pq_transparent_uivk<S: PqSigner + ?Sized>(
     signer: &mut S,
     account: AccountId,
     receiver_count: u32,
+    intent: ExportIntent<'_>,
 ) -> Result<String, PqUivkExportError<S::Error>> {
     if receiver_count == 0 || u64::from(receiver_count) > MAX_RECEIVERS as u64 {
         return Err(PqUivkExportError::InvalidReceiverCount);
@@ -104,13 +106,18 @@ pub fn export_pq_transparent_uivk<S: PqSigner + ?Sized>(
             );
         }
     }
+    let first = data
+        .first_chunk::<33>()
+        .copied()
+        .ok_or(PqUivkExportError::InvalidReceiverCount)?;
     let item = Uitem::Data(Ivk::Unknown {
         typecode: PQ_FORMAT_0_TYPECODE,
         data,
     });
-    Uivk::try_from_items(Revision::R2, vec![item])
+    let encoded = Uivk::try_from_items(Revision::R2, vec![item, Uitem::Metadata(intent.mapping())])
         .map(|key| key.encode(&capabilities.network))
-        .map_err(PqUivkExportError::Encoding)
+        .map_err(PqUivkExportError::Encoding)?;
+    intent.release(first, encoded)
 }
 
 #[cfg(test)]
@@ -180,7 +187,8 @@ mod tests {
     fn exports_indexed_receivers_across_batches() {
         let mut signer = Signer::default();
         let account = AccountId::try_from(3).unwrap();
-        let exported = export_pq_transparent_uivk(&mut signer, account, 20).unwrap();
+        let exported =
+            export_pq_transparent_uivk(&mut signer, account, 20, ExportIntent::Monitor).unwrap();
         let (network, revision, key) = Uivk::decode(&exported).unwrap();
         assert_eq!((network, revision), (NetworkType::Regtest, Revision::R2));
         let [
@@ -188,6 +196,7 @@ mod tests {
                 typecode: PQ_FORMAT_0_TYPECODE,
                 data,
             }),
+            Uitem::Metadata(_),
         ] = key.items_as_parsed()
         else {
             panic!("expected one PQ item");
@@ -216,7 +225,12 @@ mod tests {
         let mut signer = Signer::default();
         for count in [0, MAX_RECEIVERS as u32 + 1, u32::MAX] {
             assert!(matches!(
-                export_pq_transparent_uivk(&mut signer, AccountId::ZERO, count),
+                export_pq_transparent_uivk(
+                    &mut signer,
+                    AccountId::ZERO,
+                    count,
+                    ExportIntent::Monitor
+                ),
                 Err(PqUivkExportError::InvalidReceiverCount)
             ));
         }
@@ -240,7 +254,7 @@ mod tests {
                 ..Default::default()
             };
             assert!(matches!(
-                export_pq_transparent_uivk(&mut signer, AccountId::ZERO, 2),
+                export_pq_transparent_uivk(&mut signer, AccountId::ZERO, 2, ExportIntent::Monitor),
                 Err(PqUivkExportError::InvalidSignerResponse)
             ));
         }
@@ -253,9 +267,59 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            export_pq_transparent_uivk(&mut signer, AccountId::ZERO, 20),
+            export_pq_transparent_uivk(&mut signer, AccountId::ZERO, 20, ExportIntent::Monitor),
             Err(PqUivkExportError::Signer("device disconnected"))
         ));
         assert_eq!(signer.calls.len(), 2);
+    }
+    #[test]
+    fn pairing_requires_release_and_keeps_the_exact_receiver() {
+        use super::super::{export_pq_transparent_ufvk, reexport_pq_incoming};
+        use zcash_address::unified::Ufvk;
+        let mut signer = Signer::default();
+        let a = AccountId::ZERO;
+        assert!(matches!(
+            export_pq_transparent_ufvk(
+                &mut signer,
+                a,
+                None,
+                ExportIntent::DelegateZero(&mut |_| false)
+            ),
+            Err(PqUivkExportError::IssuanceDenied)
+        ));
+        let full = export_pq_transparent_ufvk(&mut signer, a, None, ExportIntent::Monitor).unwrap();
+        let (_, _, key) = Ufvk::decode(&full).unwrap();
+        let (f, m) = key.pq_full(NetworkType::Regtest).unwrap().unwrap();
+        assert!(m.entries().next().is_none());
+        let raw = export_pq_transparent_uivk(
+            &mut signer,
+            a,
+            2,
+            ExportIntent::DelegateZero(&mut |_| true),
+        )
+        .unwrap();
+        let (net, _, k) = Uivk::decode(&raw).unwrap();
+        let (rows, _) = k.pq_incoming().unwrap();
+        assert_eq!(zcash_keys::pq_viewing::receivers(&f).unwrap()[0], rows[0]);
+        let r = reexport_pq_incoming(
+            net,
+            &k,
+            &[1, 0],
+            ExportIntent::DelegateZero(&mut |r| r == rows[0]),
+        )
+        .unwrap();
+        assert_eq!(
+            Uivk::decode(&r)
+                .unwrap()
+                .2
+                .pq_incoming()
+                .unwrap()
+                .1
+                .position(0),
+            Some(1)
+        );
+        assert!(
+            reexport_pq_incoming(net, &k, &[1], ExportIntent::DelegateZero(&mut |_| true)).is_err()
+        );
     }
 }

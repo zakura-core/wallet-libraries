@@ -198,6 +198,58 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         })
     }
 }
+
+/// A recipient may issue only an authenticated grant for child zero.
+/// Showing a previously used address requires explicit consent to public linkage.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reuse {
+    /// Decline address reuse.
+    Refuse,
+    /// The user agreed to link subsequent payments to this receiver.
+    Allow([u8; 33]),
+}
+
+fn issue_granted(tx: &Transaction<'_>, id: i64, consent: Reuse) -> Result<([u8; 33], bool)> {
+    use rusqlite::OptionalExtension;
+    let (receiver,issued,accepted):([u8;33],bool,bool)=tx.query_row("SELECT receiver,issued,consent FROM pq_watch WHERE account_id=?1 AND child=0 AND authorized=1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or_else(||invalid("no permission to issue PQ child zero"))?;
+    if receiver[0] != 1 {
+        return Err(invalid("unsupported PQ scheme"));
+    }
+    if issued && !accepted && consent != Reuse::Allow(receiver) {
+        return Err(invalid("PQ receiver reuse requires consent"));
+    }
+    agree(tx.execute("UPDATE pq_watch SET issued=1,consent=max(consent,issued) WHERE account_id=?1 AND receiver=?2",params![id,receiver.as_slice()])?)?;
+    Ok((receiver, issued))
+}
+impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// Commit issuance before returning the address. Keep imported receipts out of
+    /// input selection and never pair them with a previously displayed Orchard address.
+    pub fn issue_imported_pq_receiver(
+        &mut self,
+        account: AccountUuid,
+        consent: Reuse,
+    ) -> Result<super::IssuedReceiver> {
+        use super::{IssuedReceiver, PqTransparentBalanceStatus};
+        self.transactionally(|db| {
+            let tx = db.conn.0;
+            let id = wallet::get_account_ref(tx, account)?.0;
+            super::active_target(tx, db.params)?;
+            if !matches!(
+                super::discovery::balance(tx, db.params, id, 1)?,
+                PqTransparentBalanceStatus::Complete(_)
+            ) {
+                return Ok(IssuedReceiver::SyncRequired);
+            }
+            let (r, reused) = issue_granted(tx, id, consent)?;
+            let address = super::pq_only_address(db.params, r[1..].try_into().map_err(invalid)?);
+            Ok(if reused {
+                IssuedReceiver::Reused(address)
+            } else {
+                IssuedReceiver::Fresh(address)
+            })
+        })
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +307,24 @@ mod tests {
                 .unwrap();
             assert_eq!(summary, (2, 1, 1));
         }
+    }
+    #[test]
+    fn monitoring_can_gain_a_grant_without_resetting_receiver_use() {
+        let mut db = db();
+        let tx = db.transaction().unwrap();
+        let r = [1; 33];
+        let network = NetworkType::Test;
+        merge(&tx, 1, network, Source([3; 32]), 1, &key(&[r], &[])).unwrap();
+        assert!(issue_granted(&tx, 1, Reuse::Allow(r)).is_err());
+        merge(&tx, 1, network, Source([3; 32]), 1, &key(&[r], &[(0, 0)])).unwrap();
+        assert_eq!(issue_granted(&tx, 1, Reuse::Refuse).unwrap(), (r, false));
+        tx.commit().unwrap();
+        let tx = db.transaction().unwrap();
+        assert!(issue_granted(&tx, 1, Reuse::Refuse).is_err());
+        assert!(issue_granted(&tx, 1, Reuse::Allow([5; 33])).is_err());
+        assert_eq!(issue_granted(&tx, 1, Reuse::Allow(r)).unwrap(), (r, true));
+        tx.rollback().unwrap();
+        let tx = db.transaction().unwrap();
+        assert!(issue_granted(&tx, 1, Reuse::Refuse).is_err());
     }
 }
