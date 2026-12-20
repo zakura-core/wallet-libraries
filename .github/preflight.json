@@ -87,16 +87,16 @@
       ]
     },
     {
-      "name": "ironwood-hybrid-delivery",
+      "name": "ironwood-hybrid-encryption",
       "paths": [
-        "zakura/ironwood-hybrid-delivery/**"
+        "zakura/ironwood-hybrid-encryption/**"
       ],
       "argv": [
         "python3",
         "scripts/dev.py",
         "test",
         "--config",
-        "ironwood-hybrid-delivery"
+        "ironwood-hybrid-encryption"
       ]
     },
     {

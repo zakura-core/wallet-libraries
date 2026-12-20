@@ -53,7 +53,7 @@ python3 scripts/dev.py verify
 | `service-config` | Transport-free static/dynamic service config resolution: hash pins, mirrors and pluggable attestation |
 | `pir-config` | Wallet PIR config profile (schema, normalized server identity, explicit server selection) and its `wallet-pir-config` CLI |
 | `pq-keys` | Post-quantum transparent keys: ZIP 333 seed derivation, signer interface with a fake signer, and the key pool |
-| `ironwood-hybrid-delivery` | Unpublished prototype: hybrid ML-KEM-768 and ECDH Ironwood notes carried in NU9 `(4, 2)` delivery data, tested on unproven bundles |
+| `ironwood-hybrid-encryption` | Unpublished prototype: hybrid ML-KEM-768 and ECDH Ironwood notes carried in NU9 `(4, 2)` opaque payloads, tested on unproven bundles |
 | `pq-transparent-regtest` | NU8-gated single-key PQ transparent payments in ordinary builds: the ZIP 374 version 3 PCZT format, backend receivers and payments, and SQLite storage. The funded test requires a disposable node and indexer. |
 | `one-time-ivk-scenarios` | PIR-only wallet scenarios with an independent chain oracle (see its README). CI runs it nightly, not on PRs |
 

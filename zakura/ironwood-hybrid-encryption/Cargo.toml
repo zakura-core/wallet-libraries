@@ -1,6 +1,6 @@
 [package]
-name = "zakura-ironwood-hybrid-delivery"
-description = "Prototype hybrid ML-KEM-768 and ECDH note encryption carried in Ironwood delivery data (regtest only, unpublished)"
+name = "zakura-ironwood-hybrid-encryption"
+description = "Prototype hybrid ML-KEM-768 and ECDH note encryption carried in Ironwood opaque payloads (regtest only, unpublished)"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ repository.workspace = true
 publish = false
 
 [lib]
-name = "ironwood_hybrid_delivery"
+name = "ironwood_hybrid_encryption"
 
 [dependencies]
 blake2b_simd.workspace = true

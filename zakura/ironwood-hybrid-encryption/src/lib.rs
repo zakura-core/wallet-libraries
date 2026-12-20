@@ -1,9 +1,9 @@
 //! **Prototype.** Hybrid ML-KEM-768 and ECDH note encryption for Ironwood, carried in
-//! the delivery entries of the v7 Ironwood delivery bundle `(4, 2)`.
+//! the opaque action payloads of v7 Ironwood variant 2 `(4, 2)`.
 //!
 //! This crate is a regtest-only proof of concept for the prototype NU9 network upgrade.
 //! Its conventions are a wallet-level agreement, not a protocol standard, and may change
-//! without notice. Consensus treats every delivery entry as opaque bytes; nothing here
+//! without notice. Consensus treats every opaque payload as opaque bytes; nothing here
 //! is checked by a node.
 //!
 //! # Keys
@@ -32,7 +32,7 @@
 //!   used for both the external and the internal scope.
 //! - **Hybrid outgoing viewing key** ([`HybridOutgoingViewingKey`]):
 //!   `ovk_hybrid = BLAKE2b-256("ZakuraIwHybOvk__", sk_hybrid)`, 32 bytes. One key for
-//!   the account, used for every output it sends with hybrid delivery (payments and
+//!   the account, used for every output it sends with hybrid note encryption (payments and
 //!   change, to hybrid and legacy receivers alike) in place of the full viewing key's
 //!   two outgoing viewing keys, which this crate never uses.
 //! - **Hybrid viewing key** ([`HybridViewingKey`]): the hybrid full viewing key, the KEM
@@ -96,7 +96,7 @@
 //!
 //! # Sending
 //!
-//! Every action of a bundle built with [`HybridDelivery`] carries one [`ENTRY_LEN`]
+//! Every action of a bundle built with [`HybridNoteSender`] carries one [`PAYLOAD_LEN`]
 //! (1,120) byte payload. The first 1,088 bytes hold the ML-KEM-768 ciphertext.
 //! The last 32 bytes are random padding to meet the initial relay policy.
 //! The whole payload is authenticated, including the padding.
@@ -109,21 +109,22 @@
 //!   (padding, and the zero-valued outputs the builder pairs with spends, including
 //!   those whose note ciphertext it randomizes), uses a genuine ML-KEM-768 ciphertext
 //!   encapsulated to a freshly generated throwaway key whose secrets are discarded. The
-//!   note is an ordinary Ironwood note. Random filler is never used, because random
-//!   bytes can be told apart from a real ciphertext: each of its 768 ten-bit
+//!   note is an ordinary Ironwood note. Only the final 32 bytes are random padding.
+//!   Random bytes in the first 1,088 bytes would be distinguishable from a real
+//!   ciphertext: each of its 768 ten-bit
 //!   coefficients compresses a value modulo q = 3329 = 3 · 1024 + 257, so 257 of the
 //!   1,024 ten-bit values have four preimages and the other 767 three, making those 257
-//!   a third more likely than in random bytes, a bias that a single entry usually
+//!   a third more likely than in random bytes, a bias that a single payload usually
 //!   reveals.
 //!
 //! The sending API takes a [`Receiver`], hybrid or legacy, and pays it only through a
-//! [`HybridDelivery`] handle. [`HybridDelivery::enable`] (transaction builder) and
-//! [`HybridDelivery::enable_on_bundle`] (bare bundle builder) install the hybrid scheme
-//! in the builder first, so that the bundle will be of the delivery variant, and only
+//! [`HybridNoteSender`] handle. [`HybridNoteSender::enable`] (transaction builder) and
+//! [`HybridNoteSender::enable_on_bundle`] (bare bundle builder) install the hybrid scheme
+//! in the builder first, so that the bundle will be of the opaque payload variant, and only
 //! then return the handle; there is no other way to add an output that pays a
 //! [`Receiver`]. What this enforces:
 //!
-//! - A hybrid receiver's output cannot be added to a builder without delivery turned
+//! - A hybrid receiver's output cannot be added to a builder without opaque payloads turned
 //!   on, so forgetting a step cannot produce an ECDH-only note to a hybrid receiver.
 //! - The build fails if an Ironwood output was added to the builder directly instead
 //!   of through the handle, if an output's address differs from the receiver recorded
@@ -152,7 +153,7 @@
 //!
 //! The hybrid viewing key is enough to scan, so a viewing-only wallet holding it finds
 //! and reads hybrid notes; the full viewing key alone finds only ECDH-only notes. A
-//! sender recovers what it sent with only its hybrid outgoing viewing key, the entry and
+//! sender recovers what it sent with only its hybrid outgoing viewing key, the payload and
 //! the fixed context ([`recover_output`]); no KEM secret and nothing about the
 //! recipient is needed. The full viewing key alone recovers none of it.
 //!
@@ -160,17 +161,17 @@
 //!
 //! Common's builder derives the keys itself from what the scheme contributes
 //! (`orchard::note_encryption`, "Hybrid encryption"). With the shared secret `ss` as the
-//! contribution, `payload = ct ‖ padding` as the entry, [`HYBRID_CONTEXT`] as the context, the native note
+//! contribution, `payload = ct ‖ padding` as the payload, [`HYBRID_CONTEXT`] as the context, the native note
 //! key `native_key = KDF(KA.Agree(esk, pk_d), epk)` and the native outgoing cipher key
 //! `ock`, derived as usual from the sender's outgoing viewing key, which for this crate
 //! is `ovk_hybrid`:
 //!
 //! ```text
-//! entry_hash   = BLAKE2b-256("ZTxIdIrnPaylLeaf", payload)
+//! payload_hash   = BLAKE2b-256("ZTxIdIrnPaylLeaf", payload)
 //! context_hash = BLAKE2b-256("ZcashIwDlvHybCtx", "ironwood-hybrid-mlkem768-v1")
 //! K    = BLAKE2b-256("ZcashIwDlvHybKDF", native_key ‖ ephemeralKey ‖ ss ‖ cmx
-//!                                        ‖ entry_hash ‖ context_hash)
-//! ock' = BLAKE2b-256("ZcashIwDlvHybOck", ock ‖ entry_hash ‖ context_hash)
+//!                                        ‖ payload_hash ‖ context_hash)
+//! ock' = BLAKE2b-256("ZcashIwDlvHybOck", ock ‖ payload_hash ‖ context_hash)
 //! ```
 //!
 //! `encCiphertext` is the note plaintext under `K`, and `outCiphertext` is `pk_d ‖ K`
@@ -182,18 +183,17 @@
 //! sender recovering its own outputs with only its outgoing viewing key must supply it
 //! before it knows anything about the recipient.
 //!
-//! `ock'` does not depend on `ss`, for the same reason. So the same note, entry and
+//! `ock'` does not depend on `ss`, for the same reason. So the same note, payload and
 //! context must never be encrypted twice with different contributions: `ock'` would then
 //! seal two different plaintexts under its fixed nonce. This crate never re-encrypts a
-//! note. Every output gets a fresh encapsulation, so `ss` is tied to its own entry, and
+//! note. Every output gets a fresh encapsulation, so `ss` is tied to its own payload, and
 //! Common's builder draws a fresh note for every build. Any later path that re-encrypts a
 //! note deterministically must keep this property.
 //!
 //! Recovering a hybrid note with the outgoing viewing key reads `K` from
 //! `outCiphertext`, and nothing checks that the recipient can derive the same `K`. So a
 //! successful [`recover_output`] does not prove that the recipient can open the note
-//! (ordinary recovery does prove that, through `esk`). Do not treat it as proof of
-//! delivery.
+//! (ordinary recovery does prove that, through `esk`). It does not confirm receipt.
 //!
 //! # Threat model and limits
 //!
@@ -220,7 +220,7 @@
 //!
 //! - *An observer of the chain today* sees one padded ML-KEM ciphertext per action,
 //!   whatever the action is, and so cannot tell hybrid payments from legacy payments or
-//!   padding by their entries, nor link an entry to the recipient's encapsulation key.
+//!   padding by their payloads, nor link a payload to the recipient's encapsulation key.
 //!   That rests on ML-KEM-768 ciphertexts not revealing which key they were made for
 //!   (anonymity, also called key privacy). Anonymity results exist for Kyber, the
 //!   scheme ML-KEM came from; that they carry over to ML-KEM exactly as standardized in
@@ -231,7 +231,7 @@
 //!   and the standard fields of every action, stay exposed to such an attacker.
 //! - *The holder of the hybrid outgoing viewing key* (the seed, the hybrid spending key
 //!   or the hybrid viewing key) decrypts every note the account sent with hybrid
-//!   delivery. That path does not rest on the KEM: it rests on `ovk_hybrid` staying
+//!   note encryption. That path does not rest on the KEM: it rests on `ovk_hybrid` staying
 //!   secret, and on BLAKE2b and ChaCha20-Poly1305, which keep `outCiphertext` closed
 //!   without it. `ovk_hybrid` is a hash of the hybrid spending key, which never enters an
 //!   Ironwood spend proof (but see the Recovery Protocol limit under [Keys](#keys)), so
@@ -270,10 +270,10 @@
 //!   KEM secret; recovering it would need a scanner that combines the ordinary incoming
 //!   viewing key with the account's KEM key, which nothing here provides.
 //! - Compact (light-client) scanning: compact trial decryption uses the native note key
-//!   and compact blocks carry no delivery data, so hybrid notes are found only from full
+//!   and compact blocks carry no opaque payloads, so hybrid notes are found only from full
 //!   transactions.
 //! - Partially created transactions (PCZTs), and so hardware wallets, cannot carry
-//!   delivery data; unified-address typecodes for hybrid receivers; wallet database
+//!   opaque payloads; unified-address typecodes for hybrid receivers; wallet database
 //!   integration; timing uniformity (no constant-time analysis was done).
 //!
 //! **Clearing secrets from memory.** Best effort, where the types allow it. Cleared:
@@ -304,12 +304,12 @@ pub use keys::{
 };
 pub use receive::{Incoming, Outgoing, ReceivedNote, SentNote, recover_bundle, recover_output};
 pub use send::{
-    HYBRID_RECEIVER_KIND, HybridDelivery, HybridReceiver, InvalidReceiver, LEGACY_RECEIVER_KIND,
+    HYBRID_RECEIVER_KIND, HybridNoteSender, HybridReceiver, InvalidReceiver, LEGACY_RECEIVER_KIND,
     LegacyReceiver, Receiver,
 };
 
-/// The length of every delivery entry this scheme writes: one ciphertext and 32 padding bytes.
-pub const ENTRY_LEN: usize = CIPHERTEXT_LEN + 32;
+/// The length of every opaque payload this scheme writes: one ciphertext and 32 padding bytes.
+pub const PAYLOAD_LEN: usize = CIPHERTEXT_LEN + 32;
 
 /// The public context bound into every hybrid output's keys: the scheme's name and
 /// version, the same for every output and every recipient.

@@ -48,7 +48,7 @@ pub(crate) fn kem_seed(sk_hybrid: &[u8; SPENDING_KEY_LEN]) -> Zeroizing<[u8; KEM
 
 /// `ovk_hybrid = BLAKE2b-256("ZakuraIwHybOvk__", sk_hybrid)`: the one outgoing viewing key
 /// of the account whose 32-byte hybrid spending key is `sk_hybrid`, used for every output
-/// the account sends with hybrid delivery. Like the KEM seed, it comes from the spending
+/// the account sends with hybrid note encryption. Like the KEM seed, it comes from the spending
 /// key, not from the full viewing key (see the crate documentation, "Keys").
 pub(crate) fn hybrid_outgoing_key(
     sk_hybrid: &[u8; SPENDING_KEY_LEN],
@@ -169,7 +169,7 @@ impl KemKeyPair {
 }
 
 /// A genuine ML-KEM-768 ciphertext to a freshly generated key whose secret and shared
-/// secret are discarded at once. Non-hybrid actions carry it so that every entry looks
+/// secret are discarded at once. Non-hybrid actions carry it so that every payload looks
 /// like a payment to a hybrid receiver.
 pub(crate) fn throwaway_ciphertext(rng: &mut dyn Rng) -> [u8; CIPHERTEXT_LEN] {
     let mut randomness = Zeroizing::new([0; KEY_GENERATION_SEED_SIZE]);

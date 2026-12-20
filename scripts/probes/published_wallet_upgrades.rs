@@ -89,8 +89,8 @@ fn main() {
                 parsed.orchard_bundle().cloned(),
                 parsed.ironwood_bundle().cloned(),
             );
-            // The current tree's constructor is fallible (it refuses delivery data before
-            // v7); the published writers' constructors are not.
+            // The current constructor rejects Ironwood opaque payloads before v7.
+            // Published writers use an infallible constructor.
             #[cfg(feature = "current")]
             let tx = tx.unwrap();
             let tx = tx.freeze().unwrap();

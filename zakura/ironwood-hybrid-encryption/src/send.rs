@@ -1,4 +1,4 @@
-//! Receivers, and the delivery scheme that encrypts each output for its receiver type.
+//! Receivers, and the payload scheme that encrypts each output for its receiver type.
 
 use core::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -7,11 +7,11 @@ use orchard::{
     Address,
     builder::{
         BuildError, OutputError,
-        delivery::{
-            DeliveryContext, DeliveryOutput, DeliveryScheme, DeliverySchemeError, OutputRole,
+        opaque_payloads::{
+            OutputRole, PayloadContext, PayloadOutput, PayloadScheme, PayloadSchemeError,
         },
     },
-    bundle::delivery::{DeliveryEntry, DeliveryLen},
+    bundle::opaque_payloads::{OpaquePayload, OpaquePayloadLen},
     keys::{FullViewingKey, OutgoingViewingKey},
     note_encryption::HybridContribution,
     value::NoteValue,
@@ -21,7 +21,7 @@ use zcash_primitives::transaction::builder::{Builder, Error as BuilderError};
 use zcash_protocol::{consensus::Parameters, memo::MemoBytes, value::Zatoshis};
 
 use crate::{
-    CIPHERTEXT_LEN, ENTRY_LEN, HybridOutgoingViewingKey, hybrid_context,
+    CIPHERTEXT_LEN, HybridOutgoingViewingKey, PAYLOAD_LEN, hybrid_context,
     kem::{ENCAPSULATION_KEY_LEN, EncapsulationKey, throwaway_ciphertext},
 };
 
@@ -84,11 +84,11 @@ fn parse_address(bytes: &[u8], kind: u8, len: usize) -> Result<(Address, &[u8]),
 }
 
 /// An Ironwood payment address together with an ML-KEM-768 encapsulation key.
-/// [`HybridDelivery`] always pays it with a hybrid note.
+/// [`HybridNoteSender`] always pays it with a hybrid note.
 ///
 /// It has no accessor for its address alone, a [`Receiver`] parsed from its encoding is
 /// hybrid or an error, never a legacy receiver, and it can be paid only through a
-/// [`HybridDelivery`] handle, which exists only once delivery is on; so this crate gives
+/// [`HybridNoteSender`] handle, which exists only once opaque payloads are enabled; so this crate gives
 /// no way to pay it with an ECDH-only note by accident. That does not prevent one on
 /// purpose: its encoding contains the raw address, which any transaction builder can
 /// pay directly. The recipient's scan refuses such a note ([`crate::Incoming::Refused`]).
@@ -216,7 +216,7 @@ impl Receiver {
     }
 }
 
-/// Who each output added through a [`HybridDelivery`] pays, shared between the handle
+/// Who each output added through a [`HybridNoteSender`] pays, shared between the handle
 /// and the scheme installed in the builder.
 #[derive(Debug, Default)]
 struct Recorded {
@@ -253,44 +253,44 @@ fn lock(recorded: &Shared) -> MutexGuard<'_, Recorded> {
     recorded.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The delivery scheme installed in the builder. It is private: the only way to install
-/// it is [`HybridDelivery::enable`] or [`HybridDelivery::enable_on_bundle`], which also
+/// The payload scheme installed in the builder. It is private: the only way to install
+/// it is [`HybridNoteSender::enable`] or [`HybridNoteSender::enable_on_bundle`], which also
 /// hand out the only way to add outputs that it encrypts for their receivers.
 #[derive(Debug)]
 pub(crate) struct Scheme {
     recorded: Shared,
 }
 
-/// Hybrid delivery turned on for one builder, and the only way to add an output that
+/// A sender bound to one builder. It is the only way to add an output that
 /// pays a [`Receiver`].
 ///
 /// [`Self::enable`] (for a transaction builder) and [`Self::enable_on_bundle`] (for a
-/// bare Ironwood bundle builder) first install the hybrid delivery scheme in the
-/// builder, so the bundle will be of the delivery variant, and only then return this
+/// bare Ironwood bundle builder) first install the hybrid note encryption scheme in the
+/// builder, so the bundle will be of the opaque payload variant, and only then return this
 /// handle. Every Ironwood output, change included, is added through the handle, which
 /// records who it pays; the scheme reads that record when the builder builds. So a
 /// caller cannot add a hybrid receiver's output to a builder that does not have
-/// delivery turned on: there is no handle without it.
+/// opaque payloads turned on: there is no handle without it.
 ///
 /// The handle borrows the builder; [`Self::builder`] reaches it for everything else
-/// (spends, transparent parts). Building fails, with a delivery scheme error, if an
+/// (spends, transparent parts). Building fails, with a payload scheme error, if an
 /// Ironwood output was added to the builder directly rather than through the handle,
 /// if an output's address differs from the receiver recorded for it, or if one address
-/// is paid both as a hybrid and as a legacy receiver. Replacing the builder's delivery
+/// is paid both as a hybrid and as a legacy receiver. Replacing the builder's opaque payload
 /// scheme afterwards, through [`Self::builder`], is deliberate misuse this crate cannot
 /// stop.
 ///
 /// The scheme is `Send + Sync` and keeps no random number generator: it uses the one the
 /// builder passes in.
 ///
-/// Turning delivery on gives the handle, through which outputs are added, each
+/// Turning opaque payloads on gives the handle, through which outputs are added, each
 /// recoverable with the account's hybrid outgoing viewing key:
 ///
 /// ```
-/// # use ironwood_hybrid_delivery::{HybridDelivery, HybridViewingKey, Receiver};
+/// # use ironwood_hybrid_encryption::{HybridNoteSender, HybridViewingKey, Receiver};
 /// # fn pay(builder: &mut orchard::builder::Builder, view: &HybridViewingKey, receiver: Receiver) {
-/// let mut delivery = HybridDelivery::enable_on_bundle(builder).unwrap();
-/// delivery
+/// let mut note_sender = HybridNoteSender::enable_on_bundle(builder).unwrap();
+/// note_sender
 ///     .add_output(Some(&view.ovk()), receiver, orchard::value::NoteValue::from_raw(1), [0; 512])
 ///     .unwrap();
 /// # }
@@ -299,19 +299,19 @@ pub(crate) struct Scheme {
 /// Each example below has its generic parameters written out, so that it fails for the
 /// one reason given and not because a type could not be inferred.
 ///
-/// There is no way to get a handle without turning delivery on (no such function):
+/// There is no way to get a handle without turning opaque payloads on (no such function):
 ///
 /// ```compile_fail,E0599
-/// # use ironwood_hybrid_delivery::HybridDelivery;
-/// let delivery = HybridDelivery::<'_, orchard::builder::Builder>::default();
+/// # use ironwood_hybrid_encryption::HybridNoteSender;
+/// let note_sender = HybridNoteSender::<'_, orchard::builder::Builder>::default();
 /// ```
 ///
 /// An output is added through the handle, not the builder (mismatched types):
 ///
 /// ```compile_fail,E0308
-/// # use ironwood_hybrid_delivery::{HybridDelivery, Receiver};
+/// # use ironwood_hybrid_encryption::{HybridNoteSender, Receiver};
 /// # fn pay(builder: &mut orchard::builder::Builder, receiver: Receiver) {
-/// HybridDelivery::<'_, orchard::builder::Builder>::add_output(
+/// HybridNoteSender::<'_, orchard::builder::Builder>::add_output(
 ///     builder,
 ///     None,
 ///     receiver,
@@ -325,32 +325,32 @@ pub(crate) struct Scheme {
 /// key's (mismatched types):
 ///
 /// ```compile_fail,E0308
-/// # use ironwood_hybrid_delivery::{HybridDelivery, HybridViewingKey, Receiver};
+/// # use ironwood_hybrid_encryption::{HybridNoteSender, HybridViewingKey, Receiver};
 /// # use orchard::keys::{OutgoingViewingKey, Scope};
 /// # fn pay(
-/// #     delivery: &mut HybridDelivery<'_, orchard::builder::Builder>,
+/// #     note_sender: &mut HybridNoteSender<'_, orchard::builder::Builder>,
 /// #     view: &HybridViewingKey,
 /// #     receiver: Receiver,
 /// # ) {
 /// let ovk: OutgoingViewingKey = view.fvk().to_ovk(Scope::External);
-/// delivery.add_output(Some(&ovk), receiver, orchard::value::NoteValue::from_raw(1), [0; 512]);
+/// note_sender.add_output(Some(&ovk), receiver, orchard::value::NoteValue::from_raw(1), [0; 512]);
 /// # }
 /// ```
 #[must_use = "outputs are added through the handle"]
-pub struct HybridDelivery<'a, B> {
+pub struct HybridNoteSender<'a, B> {
     builder: &'a mut B,
     recorded: Shared,
 }
 
-impl<B> fmt::Debug for HybridDelivery<'_, B> {
+impl<B> fmt::Debug for HybridNoteSender<'_, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HybridDelivery")
+        f.debug_struct("HybridNoteSender")
             .field("recorded", &*lock(&self.recorded))
             .finish_non_exhaustive()
     }
 }
 
-impl<B> HybridDelivery<'_, B> {
+impl<B> HybridNoteSender<'_, B> {
     /// The builder, for everything but Ironwood outputs: spends, and transparent and
     /// other pools' parts.
     pub fn builder(&mut self) -> &mut B {
@@ -358,16 +358,16 @@ impl<B> HybridDelivery<'_, B> {
     }
 }
 
-impl<'a, P: Parameters, U> HybridDelivery<'a, Builder<P, U>> {
-    /// Makes the transaction builder build its Ironwood bundle as the delivery variant
+impl<'a, P: Parameters, U> HybridNoteSender<'a, Builder<P, U>> {
+    /// Makes the transaction builder build its Ironwood bundle as the opaque payload variant
     /// with the hybrid scheme, and returns the handle through which its Ironwood outputs
     /// are added.
     ///
-    /// Fails as [`Builder::enable_ironwood_delivery`] does: for a consensus branch that does not activate the variant, or a transaction that can
+    /// Fails as [`Builder::enable_ironwood_opaque_payloads`] does: for a consensus branch that does not activate the variant, or a transaction that can
     /// have no Ironwood bundle.
     pub fn enable<FE>(builder: &'a mut Builder<P, U>) -> Result<Self, BuilderError<FE>> {
         let recorded = Shared::default();
-        builder.enable_ironwood_delivery(Box::new(Scheme {
+        builder.enable_ironwood_opaque_payloads(Box::new(Scheme {
             recorded: Arc::clone(&recorded),
         }))?;
         Ok(Self { builder, recorded })
@@ -389,10 +389,10 @@ impl<'a, P: Parameters, U> HybridDelivery<'a, Builder<P, U>> {
     }
 }
 
-impl<'a> HybridDelivery<'a, orchard::builder::Builder> {
-    /// Makes a bare Ironwood bundle builder build the delivery variant with the hybrid
+impl<'a> HybridNoteSender<'a, orchard::builder::Builder> {
+    /// Makes a bare Ironwood bundle builder build the opaque payload variant with the hybrid
     /// scheme, and returns the handle through which its outputs are added. Fails with
-    /// [`BuildError::DeliveryNotSupported`] if the builder does not build an Ironwood
+    /// [`BuildError::OpaquePayloadsNotSupported`] if the builder does not build an Ironwood
     /// bundle.
     pub fn enable_on_bundle(
         builder: &'a mut orchard::builder::Builder,
@@ -404,10 +404,10 @@ impl<'a> HybridDelivery<'a, orchard::builder::Builder> {
     /// the crate's own tests wrap the scheme, to watch what it returns.
     pub(crate) fn enable_on_bundle_with(
         builder: &'a mut orchard::builder::Builder,
-        install: impl FnOnce(Scheme) -> Box<dyn DeliveryScheme>,
+        install: impl FnOnce(Scheme) -> Box<dyn PayloadScheme>,
     ) -> Result<Self, BuildError> {
         let recorded = Shared::default();
-        builder.enable_delivery(install(Scheme {
+        builder.enable_opaque_payloads(install(Scheme {
             recorded: Arc::clone(&recorded),
         }))?;
         Ok(Self { builder, recorded })
@@ -454,31 +454,31 @@ fn native(ovk: Option<&HybridOutgoingViewingKey>) -> Option<OutgoingViewingKey> 
     ovk.map(|ovk| ovk.as_ovk().clone())
 }
 
-fn entry(
+fn payload(
     ciphertext: [u8; CIPHERTEXT_LEN],
     rng: &mut dyn Rng,
-) -> Result<DeliveryEntry, DeliverySchemeError> {
-    let mut payload = vec![0; ENTRY_LEN];
+) -> Result<OpaquePayload, PayloadSchemeError> {
+    let mut payload = vec![0; PAYLOAD_LEN];
     payload[..CIPHERTEXT_LEN].copy_from_slice(&ciphertext);
     rng.fill_bytes(&mut payload[CIPHERTEXT_LEN..]);
-    Ok(DeliveryEntry::from_bytes(payload)?)
+    Ok(OpaquePayload::from_bytes(payload)?)
 }
 
-impl DeliveryScheme for Scheme {
-    fn entry_len(&self) -> DeliveryLen {
-        DeliveryLen::new(ENTRY_LEN).expect("1,120 bytes is a valid delivery entry length")
+impl PayloadScheme for Scheme {
+    fn payload_len(&self) -> OpaquePayloadLen {
+        OpaquePayloadLen::new(PAYLOAD_LEN).expect("1,120 bytes is a valid opaque payload length")
     }
 
-    fn deliver(
+    fn make_payload(
         &mut self,
-        ctx: &DeliveryContext<'_>,
+        ctx: &PayloadContext<'_>,
         rng: &mut dyn Rng,
-    ) -> Result<DeliveryOutput, DeliverySchemeError> {
+    ) -> Result<PayloadOutput, PayloadSchemeError> {
         let index = match ctx.role {
             // Padding, and the zero-valued outputs the builder pairs with spends: a
             // genuine ciphertext to a throwaway key, and an ordinary note.
             OutputRole::NonPayment => {
-                return Ok(DeliveryOutput::entry_only(entry(
+                return Ok(PayloadOutput::payload_only(payload(
                     throwaway_ciphertext(rng),
                     rng,
                 )?));
@@ -487,23 +487,23 @@ impl DeliveryScheme for Scheme {
         };
         let recorded = lock(&self.recorded);
         let receiver = recorded.receiver(index).ok_or_else(|| {
-            DeliverySchemeError::new(format!(
-                "output {index} was not added through HybridDelivery"
+            PayloadSchemeError::new(format!(
+                "output {index} was not added through HybridNoteSender"
             ))
         })?;
         if receiver.address() != *ctx.recipient {
-            return Err(DeliverySchemeError::new(
+            return Err(PayloadSchemeError::new(
                 "an output's address differs from the receiver recorded for it",
             ));
         }
         let receiver = match receiver {
             Receiver::Legacy(legacy) => {
                 if recorded.pays_hybrid(&legacy.0) {
-                    return Err(DeliverySchemeError::new(
+                    return Err(PayloadSchemeError::new(
                         "an address is paid both as a hybrid and as a legacy receiver",
                     ));
                 }
-                return Ok(DeliveryOutput::entry_only(entry(
+                return Ok(PayloadOutput::payload_only(payload(
                     throwaway_ciphertext(rng),
                     rng,
                 )?));
@@ -514,14 +514,14 @@ impl DeliveryScheme for Scheme {
         // zero-valued output paired with a spend, which is never a requested output; a
         // hybrid payment must not silently lose its note.
         if ctx.ciphertext_randomized {
-            return Err(DeliverySchemeError::new(
+            return Err(PayloadSchemeError::new(
                 "a hybrid output cannot have a randomized note ciphertext",
             ));
         }
 
         let (ciphertext, shared_secret) = receiver.key.encapsulate(rng);
-        Ok(DeliveryOutput::hybrid(
-            entry(ciphertext, rng)?,
+        Ok(PayloadOutput::hybrid(
+            payload(ciphertext, rng)?,
             HybridContribution::from_bytes(*shared_secret),
             hybrid_context(),
         ))
@@ -537,11 +537,11 @@ mod tests {
         Anchor,
         builder::{
             Builder, BundleType, UnauthorizedBundle,
-            delivery::{
-                DeliveryContext, DeliveryOutput, DeliveryScheme, DeliverySchemeError, OutputRole,
+            opaque_payloads::{
+                OutputRole, PayloadContext, PayloadOutput, PayloadScheme, PayloadSchemeError,
             },
         },
-        bundle::{BundleVersion, Flags, delivery::DeliveryLen},
+        bundle::{BundleVersion, Flags, opaque_payloads::OpaquePayloadLen},
         keys::{FullViewingKey, Scope, SpendingKey},
         tree::{MerkleHashOrchard, MerklePath},
         value::NoteValue,
@@ -550,8 +550,8 @@ mod tests {
     use zcash_protocol::value::ZatBalance;
     use zip32::AccountId;
 
-    use super::{HybridDelivery, LegacyReceiver, Receiver, Scheme};
-    use crate::{ENTRY_LEN, HYBRID_CONTEXT, HybridSpendingKey, Incoming};
+    use super::{HybridNoteSender, LegacyReceiver, Receiver, Scheme};
+    use crate::{HYBRID_CONTEXT, HybridSpendingKey, Incoming, PAYLOAD_LEN};
 
     /// What [`Recording`] saw for one action.
     #[derive(Debug)]
@@ -560,7 +560,7 @@ mod tests {
         randomized: bool,
         /// The context the output gave with its contribution, if it contributed one.
         context: Option<Vec<u8>>,
-        entry: Vec<u8>,
+        payload: Vec<u8>,
     }
 
     /// The crate's scheme, watched: it records what the scheme sees and returns.
@@ -570,22 +570,22 @@ mod tests {
         seen: Arc<Mutex<Vec<Delivered>>>,
     }
 
-    impl DeliveryScheme for Recording {
-        fn entry_len(&self) -> DeliveryLen {
-            self.inner.entry_len()
+    impl PayloadScheme for Recording {
+        fn payload_len(&self) -> OpaquePayloadLen {
+            self.inner.payload_len()
         }
 
-        fn deliver(
+        fn make_payload(
             &mut self,
-            ctx: &DeliveryContext<'_>,
+            ctx: &PayloadContext<'_>,
             rng: &mut dyn Rng,
-        ) -> Result<DeliveryOutput, DeliverySchemeError> {
-            let output = self.inner.deliver(ctx, rng)?;
+        ) -> Result<PayloadOutput, PayloadSchemeError> {
+            let output = self.inner.make_payload(ctx, rng)?;
             self.seen.lock().unwrap().push(Delivered {
                 requested: matches!(ctx.role, OutputRole::Requested { .. }),
                 randomized: ctx.ciphertext_randomized,
                 context: output.contribution().map(|(_, c)| c.as_bytes().to_vec()),
-                entry: output.entry().as_bytes().to_vec(),
+                payload: output.payload().as_bytes().to_vec(),
             });
             Ok(output)
         }
@@ -613,24 +613,26 @@ mod tests {
         .unwrap()
     }
 
-    fn watched(builder: &mut Builder) -> (HybridDelivery<'_, Builder>, Arc<Mutex<Vec<Delivered>>>) {
+    fn watched(
+        builder: &mut Builder,
+    ) -> (HybridNoteSender<'_, Builder>, Arc<Mutex<Vec<Delivered>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let watching = seen.clone();
-        let delivery = HybridDelivery::enable_on_bundle_with(builder, move |inner| {
+        let note_sender = HybridNoteSender::enable_on_bundle_with(builder, move |inner| {
             Box::new(Recording {
                 inner,
                 seen: watching,
             })
         })
         .unwrap();
-        (delivery, seen)
+        (note_sender, seen)
     }
 
-    fn entries(bundle: &UnauthorizedBundle<ZatBalance>) -> Vec<Vec<u8>> {
+    fn payloads(bundle: &UnauthorizedBundle<ZatBalance>) -> Vec<Vec<u8>> {
         bundle
-            .delivery()
+            .opaque_payloads()
             .unwrap()
-            .entries()
+            .payloads()
             .map(<[u8]>::to_vec)
             .collect()
     }
@@ -640,7 +642,7 @@ mod tests {
         let alice = hybrid_key(1);
         let carol = FullViewingKey::from(&SpendingKey::from_bytes([3; 32]).unwrap());
         let mut builder = bundle_builder(Some(4), None, Anchor::empty_tree());
-        let (mut delivery, seen) = watched(&mut builder);
+        let (mut note_sender, seen) = watched(&mut builder);
         for (receiver, value) in [
             (Receiver::Hybrid(alice.viewing_key().receiver(0u32)), 10u64),
             (Receiver::Hybrid(alice.viewing_key().receiver(0u32)), 20),
@@ -649,7 +651,7 @@ mod tests {
                 30,
             ),
         ] {
-            delivery
+            note_sender
                 .add_output(
                     Some(&sender_ovk()),
                     receiver,
@@ -662,20 +664,20 @@ mod tests {
 
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 4);
-        for (index, delivered) in seen.iter().enumerate() {
-            assert_eq!(delivered.entry, entries(&bundle)[index]);
+        for (index, payload_output) in seen.iter().enumerate() {
+            assert_eq!(payload_output.payload, payloads(&bundle)[index]);
             let hybrid = [0, 1]
                 .map(|n| meta.output_action_index(n).unwrap())
                 .contains(&index);
             assert_eq!(
-                delivered.context.as_deref(),
+                payload_output.context.as_deref(),
                 hybrid.then_some(HYBRID_CONTEXT),
                 "action {index}"
             );
         }
         assert_eq!(seen.iter().filter(|d| d.requested).count(), 3);
 
-        // The two payments to the same receiver have different entries, and both arrive.
+        // The two payments to the same receiver have different payloads, and both arrive.
         let mut values: Vec<_> = alice
             .viewing_key()
             .scan_bundle(&bundle, false)
@@ -709,14 +711,14 @@ mod tests {
     }
 
     #[test]
-    fn a_spend_without_an_output_gets_a_throwaway_entry_for_its_randomized_output() {
+    fn a_spend_without_an_output_gets_a_throwaway_payload_for_its_randomized_output() {
         // With cross-address actions disabled, the builder pairs each external-scope
         // spend with a zero-valued output whose note ciphertext is random bytes. It is
-        // not a payment the caller asked for, so it gets a throwaway entry like padding.
+        // not a payment the caller asked for, so it gets a throwaway payload like padding.
         let alice = hybrid_key(1);
         let mut builder = bundle_builder(None, None, Anchor::empty_tree());
-        let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
-        delivery
+        let mut note_sender = HybridNoteSender::enable_on_bundle(&mut builder).unwrap();
+        note_sender
             .add_output(
                 Some(&sender_ovk()),
                 Receiver::Hybrid(alice.viewing_key().receiver(0u32)),
@@ -728,7 +730,7 @@ mod tests {
         let position = meta.output_action_index(0).unwrap();
         let Incoming::Hybrid(found) = alice.viewing_key().scan_action(
             &funding.actions()[position],
-            Some(&entries(&funding)[position]),
+            Some(&payloads(&funding)[position]),
             false,
         ) else {
             panic!("Alice's note")
@@ -739,11 +741,11 @@ mod tests {
         builder
             .add_spend(alice.viewing_key().fvk().clone(), found.note, path)
             .unwrap();
-        let (delivery, seen) = watched(&mut builder);
-        drop(delivery);
+        let (note_sender, seen) = watched(&mut builder);
+        drop(note_sender);
         let (bundle, _) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
 
-        assert!(entries(&bundle).iter().all(|e| e.len() == ENTRY_LEN));
+        assert!(payloads(&bundle).iter().all(|e| e.len() == PAYLOAD_LEN));
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), bundle.actions().len());
         let randomized: Vec<_> = seen.iter().filter(|d| d.randomized).collect();

@@ -1,13 +1,13 @@
-//! Live acceptance check of hybrid delivery against a disposable, loopback-only Zakura
+//! Live acceptance check of hybrid note encryption against a disposable, loopback-only Zakura
 //! Regtest node that this test starts and stops itself.
 //!
 //! It is ignored by default. To run it, build `zakurad` from a checkout that activates
-//! NU9 and the Ironwood delivery variant, then:
+//! NU9 and the Ironwood opaque payload variant, then:
 //!
 //! ```sh
 //! IRONWOOD_HYBRID_REGTEST_ZAKURAD=/path/to/zakurad \
-//!   python3 scripts/dev.py test --config ironwood-hybrid-delivery --ignored \
-//!   hybrid_delivery_on_a_live_regtest_node
+//!   python3 scripts/dev.py test --config ironwood-hybrid-encryption --ignored \
+//!   hybrid_encryption_on_a_live_regtest_node
 //! ```
 //!
 //! `IRONWOOD_HYBRID_REGTEST_NU9_HEIGHT` moves NU9 activation (default 5; every earlier
@@ -15,10 +15,10 @@
 //! matures, at height 101 or at NU9 activation, whichever is later.
 //!
 //! The scenario: fund a hybrid Ironwood wallet's internal (change) receiver from a
-//! matured coinbase coin; in one transaction with delivery data, pay two hybrid
+//! matured coinbase coin; in one transaction with opaque payloads, pay two hybrid
 //! receivers, one legacy receiver and an ECDH-only note to a hybrid address, with hybrid
 //! change; check that every transaction pays four logical actions per action for its
-//! 1,120-byte entries; mine it and read it back byte for byte; scan every wallet from
+//! 1,120-byte payloads; mine it and read it back byte for byte; scan every wallet from
 //! chain data (hybrid notes and change found, the ECDH-only note refused) and recover
 //! the sent notes with the hybrid outgoing viewing key; restore every wallet from its seed
 //! alone and check it finds the same; spend the restored hybrid note to the legacy
@@ -35,9 +35,9 @@ use std::{
 };
 
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
-use ironwood_hybrid_delivery::{
-    ENTRY_LEN, HybridDelivery, HybridOutgoingViewingKey, HybridSpendingKey, HybridViewingKey,
-    Incoming, LegacyReceiver, Outgoing, ReceivedNote, Receiver, recover_output,
+use ironwood_hybrid_encryption::{
+    HybridNoteSender, HybridOutgoingViewingKey, HybridSpendingKey, HybridViewingKey, Incoming,
+    LegacyReceiver, Outgoing, PAYLOAD_LEN, ReceivedNote, Receiver, recover_output,
 };
 use orchard::{
     Address, Anchor, Note,
@@ -76,8 +76,8 @@ const COIN_TYPE: u32 = 1;
 const NU9_HEIGHT: u32 = 5;
 /// Blocks a coinbase output must wait before it can be spent.
 const COINBASE_MATURITY: u32 = 100;
-/// The logical actions the fee counts for each action with a 1,120-byte entry: the
-/// action and three 500-byte chunks of its entry.
+/// The logical actions the fee counts for each action with a 1,120-byte payload: the
+/// action and three 500-byte chunks of its payload.
 const LOGICAL_ACTIONS_PER_KEM_ACTION: usize = 4;
 
 fn nu9_height() -> u32 {
@@ -540,12 +540,12 @@ enum Input<'a> {
 
 /// Builds a v7 transaction spending `input` and paying each receiver, with the rest
 /// less the fee going to `change` (if any), every Ironwood output encrypted by
-/// [`HybridDelivery`] and recoverable with the sender's hybrid outgoing viewing key
+/// [`HybridNoteSender`] and recoverable with the sender's hybrid outgoing viewing key
 /// `ovk`. Returns it with the action index of each payment, in order, then of the
 /// change, and the fee it pays.
 ///
-/// The fee is the transaction builder's, which counts each action of the delivery bundle
-/// as one logical action plus one per started 500 bytes of its entry; the function
+/// The fee is the transaction builder's, which counts each action of the opaque payload bundle
+/// as one logical action plus one per started 500 bytes of its payload; the function
 /// checks it against [`zip317::ironwood_logical_actions`] and the node's marginal fee.
 fn build(
     node: &Node,
@@ -600,14 +600,14 @@ fn build(
                 )
                 .unwrap(),
         }
-        let mut delivery = HybridDelivery::enable::<zip317::FeeError>(&mut builder).unwrap();
+        let mut note_sender = HybridNoteSender::enable::<zip317::FeeError>(&mut builder).unwrap();
         let outputs = payments
             .iter()
             .map(|(receiver, value)| (receiver.clone(), *value))
             .chain(change.clone().map(|receiver| (receiver, change_value)));
         for (n, (receiver, value)) in outputs.enumerate() {
             let memo = MemoBytes::from_bytes(format!("regtest output {n}").as_bytes()).unwrap();
-            delivery
+            note_sender
                 .add_output::<zip317::FeeError>(
                     Some(ovk),
                     receiver,
@@ -647,12 +647,15 @@ fn build(
     let tx = result.transaction().clone();
 
     // The fee pays for every action as four logical actions (the action and three
-    // 500-byte chunks of its 1,120-byte entry), plus one for a transparent input.
+    // 500-byte chunks of its 1,120-byte payload), plus one for a transparent input.
     let bundle = tx.ironwood_bundle().unwrap();
-    let entry_len = bundle.delivery().expect("the delivery variant").entry_len();
-    assert_eq!(entry_len.get(), ENTRY_LEN);
+    let payload_len = bundle
+        .opaque_payloads()
+        .expect("the opaque payload variant")
+        .payload_len();
+    assert_eq!(payload_len.get(), PAYLOAD_LEN);
     let actions = bundle.actions().len();
-    let ironwood_logical = zip317::ironwood_logical_actions(actions, Some(entry_len));
+    let ironwood_logical = zip317::ironwood_logical_actions(actions, Some(payload_len));
     assert_eq!(ironwood_logical, actions * LOGICAL_ACTIONS_PER_KEM_ACTION);
     let transparent_logical = usize::from(matches!(input, Input::Coinbase(..)));
     let logical = (ironwood_logical + transparent_logical).max(zip317::GRACE_ACTIONS);
@@ -669,13 +672,13 @@ fn build(
     (tx, positions, fee)
 }
 
-/// The delivery entries of a transaction's Ironwood bundle.
-fn entries(tx: &Transaction) -> Vec<Vec<u8>> {
+/// The opaque payloads of a transaction's Ironwood bundle.
+fn payloads(tx: &Transaction) -> Vec<Vec<u8>> {
     tx.ironwood_bundle()
         .unwrap()
-        .delivery()
-        .expect("the delivery variant")
-        .entries()
+        .opaque_payloads()
+        .expect("the opaque payload variant")
+        .payloads()
         .map(<[u8]>::to_vec)
         .collect()
 }
@@ -686,7 +689,7 @@ fn value(found: &Found) -> u64 {
 
 #[test]
 #[ignore = "requires a zakurad binary that activates NU9; see the module docs"]
-fn hybrid_delivery_on_a_live_regtest_node() {
+fn hybrid_encryption_on_a_live_regtest_node() {
     let binary = PathBuf::from(
         std::env::var_os("IRONWOOD_HYBRID_REGTEST_ZAKURAD")
             .expect("set IRONWOOD_HYBRID_REGTEST_ZAKURAD to the zakurad binary"),
@@ -764,31 +767,33 @@ fn hybrid_delivery_on_a_live_regtest_node() {
     );
     let paid_at = node.mine_transaction(&payment);
 
-    // The mined bytes carry exactly the entries that were sent, one 1,120-byte entry per
+    // The mined bytes carry exactly the payloads that were sent, one 1,120-byte payload per
     // action, at the right actions.
     let raw = node.raw_transaction(&payment);
     assert_eq!(raw, bytes(&payment));
     let view = TransactionView::parse_exact(&raw).unwrap();
     assert_eq!(view.txid(), *payment.txid().as_ref());
     let ironwood = view.ironwood().unwrap();
-    assert_eq!(ironwood.delivery_len, Some(ENTRY_LEN));
-    let sent = entries(&payment);
+    assert_eq!(ironwood.opaque_payload_len, Some(PAYLOAD_LEN));
+    let sent = payloads(&payment);
     assert_eq!(ironwood.actions.len(), sent.len());
-    for (action, entry) in ironwood.actions.iter().zip(&sent) {
-        assert_eq!(entry.len(), ENTRY_LEN);
-        assert_eq!(action.delivery, Some(&entry[..]));
+    for (action, payload) in ironwood.actions.iter().zip(&sent) {
+        assert_eq!(payload.len(), PAYLOAD_LEN);
+        assert_eq!(action.opaque_payload, Some(&payload[..]));
     }
-    // The node's decoded form shows the same entries.
+    // The node's decoded form shows the same payloads.
     let decoded = node.rpc("getrawtransaction", json!([payment.txid().to_string(), 1]));
-    let decoded_entries: Vec<Vec<u8>> = decoded["ironwood"]["actions"]
+    let decoded_payloads: Vec<Vec<u8>> = decoded["ironwood"]["actions"]
         .as_array()
         .expect("decoded Ironwood actions")
         .iter()
-        .map(|action| hex::decode(action["delivery"].as_str().expect("a delivery field")).unwrap())
+        .map(|action| {
+            hex::decode(action["opaquePayload"].as_str().expect("an opaque payload")).unwrap()
+        })
         .collect();
-    assert_eq!(decoded_entries, sent);
+    assert_eq!(decoded_payloads, sent);
     eprintln!(
-        "payment {} mined at {paid_at}: {} actions, entry lengths {:?}, payments at actions {actions:?}",
+        "payment {} mined at {paid_at}: {} actions, payload lengths {:?}, payments at actions {actions:?}",
         payment.txid(),
         sent.len(),
         sent.iter().map(Vec::len).collect::<Vec<_>>(),
@@ -854,7 +859,7 @@ fn hybrid_delivery_on_a_live_regtest_node() {
     assert!(
         matches!(sent_to(4), Outgoing::Hybrid(n) if n.note.value().inner() == value(&funder_found[1]))
     );
-    // With only the hybrid outgoing viewing key, the entry and the fixed context, the
+    // With only the hybrid outgoing viewing key, the payload and the fixed context, the
     // payment to Alice is recovered.
     let alice_action = &payment.ironwood_bundle().unwrap().actions()[actions[0]];
     assert!(matches!(

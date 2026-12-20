@@ -54,7 +54,7 @@ pub use v7::{PqInput, PqOutput, V7Fields};
 
 pub use error::DecodeError;
 use reader::Reader;
-pub use txid::{ironwood_delivery_digest, ironwood_delivery_entry_hash};
+pub use txid::{ironwood_opaque_payload_hash, ironwood_opaque_payloads_digest};
 
 /// The size of a Groth16 proof (Sapling, and Sprout in v4 transactions).
 pub const GROTH_PROOF_SIZE: usize = 192;
@@ -349,18 +349,18 @@ pub struct Action<'a> {
     pub out_ciphertext: &'a [u8; OUT_CIPHERTEXT_SIZE],
     /// The spend authorization signature.
     pub spend_auth_sig: &'a [u8; 64],
-    /// The action's delivery entry when the bundle is the v7 Ironwood delivery
-    /// variant `(4, 2)`: exactly [`ActionBundle::delivery_len`] bytes, possibly empty;
+    /// The action's opaque payload when the bundle is the v7 Ironwood opaque payload
+    /// variant `(4, 2)`: exactly [`ActionBundle::opaque_payload_len`] bytes, possibly empty;
     /// `None` for every other bundle. Consensus bounds and commits to these bytes but
     /// never interprets them.
-    pub delivery: Option<&'a [u8]>,
+    pub opaque_payload: Option<&'a [u8]>,
 }
 
-/// The shortest delivery entry the v7 Ironwood delivery variant `(4, 2)` allows.
-pub const MIN_DELIVERY_LEN: usize = 0;
+/// The shortest opaque payload the v7 Ironwood opaque payload variant `(4, 2)` allows.
+pub const MIN_OPAQUE_PAYLOAD_LEN: usize = 0;
 
-/// The longest delivery entry the v7 Ironwood delivery variant `(4, 2)` allows.
-pub const MAX_DELIVERY_LEN: usize = 2048;
+/// The longest opaque payload the v7 Ironwood opaque payload variant `(4, 2)` allows.
+pub const MAX_OPAQUE_PAYLOAD_LEN: usize = 2048;
 
 /// An Orchard or Ironwood bundle with at least one action.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -379,10 +379,10 @@ pub struct ActionBundle<'a> {
     pub proof: &'a [u8],
     /// The binding signature.
     pub binding_sig: &'a [u8; 64],
-    /// The length of every delivery entry, `opaquePayloadLen`, when this is a v7 Ironwood
-    /// bundle of the delivery variant `(4, 2)`; `None` for every other bundle. It is
-    /// in `MIN_DELIVERY_LEN..=MAX_DELIVERY_LEN`.
-    pub delivery_len: Option<usize>,
+    /// The length of every opaque payload, `opaquePayloadLen`, when this is a v7 Ironwood
+    /// bundle of the opaque payload variant `(4, 2)`; `None` for every other bundle. It is
+    /// in `MIN_OPAQUE_PAYLOAD_LEN..=MAX_OPAQUE_PAYLOAD_LEN`.
+    pub opaque_payload_len: Option<usize>,
 }
 
 impl ActionBundle<'_> {
@@ -396,11 +396,10 @@ impl ActionBundle<'_> {
         self.flags & FLAG_OUTPUTS_ENABLED != 0
     }
 
-    /// Whether this is a v7 Ironwood bundle of the delivery variant `(4, 2)`, in
-    /// which case every action carries an [`Action::delivery`] entry of
-    /// [`Self::delivery_len`] bytes.
-    pub fn has_delivery(&self) -> bool {
-        self.delivery_len.is_some()
+    /// Whether this is Ironwood variant `(4, 2)`. Each [`Action::opaque_payload`] then
+    /// contains exactly [`Self::opaque_payload_len`] bytes, even when the length is zero.
+    pub fn has_opaque_payloads(&self) -> bool {
+        self.opaque_payload_len.is_some()
     }
 }
 
@@ -874,7 +873,7 @@ fn read_action_bundle<'a>(
             enc_ciphertext: r.array("action enc_ciphertext")?,
             out_ciphertext: r.array("action out_ciphertext")?,
             spend_auth_sig: &ZERO_64,
-            delivery: None,
+            opaque_payload: None,
         })
     })?;
 
@@ -933,6 +932,6 @@ fn read_action_bundle<'a>(
         anchor,
         proof,
         binding_sig: r.array("bindingSig")?,
-        delivery_len: None,
+        opaque_payload_len: None,
     }))
 }

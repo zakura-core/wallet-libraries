@@ -54,12 +54,12 @@ pub enum DecodeError {
         first: usize,
         second: usize,
     },
-    /// The Ironwood delivery variant declares an `opaquePayloadLen` of `len` bytes, outside
-    /// [`crate::MIN_DELIVERY_LEN`]`..=`[`crate::MAX_DELIVERY_LEN`].
-    DeliveryLenOutOfRange { len: usize },
-    /// The Ironwood delivery variant appears under a known consensus branch that does
+    /// The Ironwood opaque payload variant declares an `opaquePayloadLen` of `len` bytes, outside
+    /// [`crate::MIN_OPAQUE_PAYLOAD_LEN`]`..=`[`crate::MAX_OPAQUE_PAYLOAD_LEN`].
+    OpaquePayloadLenOutOfRange { len: usize },
+    /// The Ironwood opaque payload variant appears under a known consensus branch that does
     /// not activate it (any branch before NU9).
-    DeliveryNotActiveInBranch { branch_id: u32 },
+    OpaquePayloadsNotActiveInBranch { branch_id: u32 },
 }
 
 impl fmt::Display for DecodeError {
@@ -123,15 +123,15 @@ impl fmt::Display for DecodeError {
                 f,
                 "v7 bundle type {bundle_type} appears as variant {first} and variant {second}"
             ),
-            DecodeError::DeliveryLenOutOfRange { len } => write!(
+            DecodeError::OpaquePayloadLenOutOfRange { len } => write!(
                 f,
-                "delivery entries of {len} bytes; {} to {} are allowed",
-                crate::MIN_DELIVERY_LEN,
-                crate::MAX_DELIVERY_LEN
+                "opaque payloads of {len} bytes; {} to {} are allowed",
+                crate::MIN_OPAQUE_PAYLOAD_LEN,
+                crate::MAX_OPAQUE_PAYLOAD_LEN
             ),
-            DecodeError::DeliveryNotActiveInBranch { branch_id } => write!(
+            DecodeError::OpaquePayloadsNotActiveInBranch { branch_id } => write!(
                 f,
-                "the Ironwood delivery variant is not active in consensus branch {branch_id:#010x}"
+                "the Ironwood opaque payload variant is not active in consensus branch {branch_id:#010x}"
             ),
         }
     }

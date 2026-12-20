@@ -85,13 +85,13 @@ impl<'a> V7Fields<'a> {
     }
 }
 
-/// The Ironwood bundle type, whose variant 2 adds per-action delivery data.
+/// The Ironwood bundle type, whose variant 2 adds per-action opaque payloads.
 const IRONWOOD: usize = 4;
-/// The prototype variant number of the Ironwood delivery bundle `(4, 2)`.
-pub(super) const DELIVERY_VARIANT: usize = 2;
+/// The prototype variant number of the Ironwood opaque payload bundle `(4, 2)`.
+pub(super) const OPAQUE_PAYLOADS_VARIANT: usize = 2;
 
 /// Reads a bundle identifier, returning its type and variant. Every registered type
-/// is supported at variant 0, and Ironwood also at the delivery variant.
+/// is supported at variant 0, and Ironwood also at the opaque payload variant.
 fn id(r: &mut Reader<'_>, previous: &mut Option<usize>) -> Result<(usize, usize), DecodeError> {
     let ty = r.compact_size("bundle type")?;
     let variant = r.compact_size("bundle variant")?;
@@ -99,7 +99,7 @@ fn id(r: &mut Reader<'_>, previous: &mut Option<usize>) -> Result<(usize, usize)
         return Err(DecodeError::InvalidV7("map keys must increase"));
     }
     *previous = Some(ty);
-    let supported = variant == 0 || (ty == IRONWOOD && variant == DELIVERY_VARIANT);
+    let supported = variant == 0 || (ty == IRONWOOD && variant == OPAQUE_PAYLOADS_VARIANT);
     if ty > 6 || !supported {
         return Err(DecodeError::UnsupportedBundle {
             bundle_type: ty,
@@ -216,14 +216,21 @@ pub(super) fn read<'a>(
                 } else {
                     ActionPool::Ironwood
                 };
-                let delivery = variant == DELIVERY_VARIANT;
-                if delivery && let Some(branch) = branch.filter(|b| !delivery_active(*b)) {
-                    return Err(DecodeError::DeliveryNotActiveInBranch {
+                let has_opaque_payloads = variant == OPAQUE_PAYLOADS_VARIANT;
+                if has_opaque_payloads
+                    && let Some(branch) = branch.filter(|b| !opaque_payloads_active(*b))
+                {
+                    return Err(DecodeError::OpaquePayloadsNotActiveInBranch {
                         branch_id: u32::from(branch),
                     });
                 }
-                let bundle =
-                    shielded::actions(&mut e, required(&mut a)?, deltas[ty], pool, delivery)?;
+                let bundle = shielded::actions(
+                    &mut e,
+                    required(&mut a)?,
+                    deltas[ty],
+                    pool,
+                    has_opaque_payloads,
+                )?;
                 match pool {
                     ActionPool::Orchard => view.orchard = Some(bundle),
                     ActionPool::Ironwood => view.ironwood = Some(bundle),
@@ -243,11 +250,11 @@ pub(super) fn read<'a>(
     view.v7 = Some(fields);
     Ok(())
 }
-/// Whether a known consensus branch activates the Ironwood delivery variant, as
+/// Whether a known consensus branch activates the Ironwood opaque payload variant, as
 /// Common's bundle registry decides it. Unknown branch IDs are accepted as future
 /// upgrades, as for transaction versions; a caller that needs activation checked
 /// against the block height must check the branch ID itself.
-fn delivery_active(branch: BranchId) -> bool {
+fn opaque_payloads_active(branch: BranchId) -> bool {
     use BranchId::*;
     !matches!(
         branch,

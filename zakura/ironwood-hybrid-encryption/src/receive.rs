@@ -12,7 +12,7 @@ use orchard::{
 use zcash_note_encryption::{try_note_decryption, try_output_recovery_with_ovk};
 
 use crate::{
-    CIPHERTEXT_LEN, ENTRY_LEN, hybrid_context,
+    CIPHERTEXT_LEN, PAYLOAD_LEN, hybrid_context,
     keys::{HybridOutgoingViewingKey, HybridViewingKey},
 };
 
@@ -117,8 +117,8 @@ impl HybridViewingKey {
         }
     }
 
-    /// Trial-decrypts one action, whose delivery entry is `entry` (`None` outside the
-    /// delivery variant), from a transaction that is a coinbase if `is_coinbase`.
+    /// Trial-decrypts one action, whose opaque payload is `payload` (`None` outside the
+    /// opaque payload variant), from a transaction that is a coinbase if `is_coinbase`.
     ///
     /// For each scope, external then internal, both the hybrid decryption and ordinary
     /// trial decryption are attempted. Only a 1,120-byte payload selects this
@@ -130,21 +130,21 @@ impl HybridViewingKey {
     pub fn scan_action<T>(
         &self,
         action: &Action<T>,
-        entry: Option<&[u8]>,
+        payload: Option<&[u8]>,
         is_coinbase: bool,
     ) -> Incoming {
-        let ciphertext = entry
-            .filter(|e| e.len() == ENTRY_LEN)
+        let ciphertext = payload
+            .filter(|e| e.len() == PAYLOAD_LEN)
             .and_then(|e| e.first_chunk::<CIPHERTEXT_LEN>());
         let shared_secret = ciphertext.map(|ct| self.kem().decapsulate(ct));
         let context = hybrid_context();
         let mut ecdh_only = None;
         for scope in SCOPES {
             let ivk = self.prepared(scope);
-            if let (Some(entry), Some(secret)) = (entry, &shared_secret) {
+            if let (Some(payload), Some(secret)) = (payload, &shared_secret) {
                 let contribution = HybridContribution::from_bytes(**secret);
                 if let Some(found) =
-                    try_hybrid_note_decryption(ivk, action, entry, &contribution, &context)
+                    try_hybrid_note_decryption(ivk, action, payload, &contribution, &context)
                 {
                     return Incoming::Hybrid(ReceivedNote::new(found, scope));
                 }
@@ -173,15 +173,15 @@ impl HybridViewingKey {
             .actions()
             .iter()
             .enumerate()
-            .map(|(i, action)| (i, self.scan_action(action, entry(bundle, i), is_coinbase)))
+            .map(|(i, action)| (i, self.scan_action(action, payload(bundle, i), is_coinbase)))
             .filter(|(_, found)| !matches!(found, Incoming::Nothing))
             .collect()
     }
 
     /// Recovers an output this key sent, with its hybrid outgoing viewing key
     /// ([`recover_output`]).
-    pub fn recover_output<T>(&self, action: &Action<T>, entry: Option<&[u8]>) -> Outgoing {
-        recover_output(&self.ovk(), action, entry)
+    pub fn recover_output<T>(&self, action: &Action<T>, payload: Option<&[u8]>) -> Outgoing {
+        recover_output(&self.ovk(), action, payload)
     }
 
     /// Recovers every output of `bundle` this key sent, with its action index.
@@ -193,18 +193,20 @@ impl HybridViewingKey {
             .actions()
             .iter()
             .enumerate()
-            .map(|(i, action)| (i, self.recover_output(action, entry(bundle, i))))
+            .map(|(i, action)| (i, self.recover_output(action, payload(bundle, i))))
             .filter(|(_, found)| !matches!(found, Outgoing::Nothing))
             .collect()
     }
 }
 
-fn entry<T: Authorization, V>(bundle: &Bundle<T, V>, index: usize) -> Option<&[u8]> {
-    bundle.delivery().and_then(|entries| entries.entry(index))
+fn payload<T: Authorization, V>(bundle: &Bundle<T, V>, index: usize) -> Option<&[u8]> {
+    bundle
+        .opaque_payloads()
+        .and_then(|payloads| payloads.payload(index))
 }
 
 /// Recovers an output with the sender's hybrid outgoing viewing key `ovk`, the action's
-/// delivery `entry` and the scheme's fixed context ([`crate::HYBRID_CONTEXT`]): a hybrid
+/// opaque payload `payload` and the scheme's fixed context ([`crate::HYBRID_CONTEXT`]): a hybrid
 /// output through the note key carried in its outgoing ciphertext, or an ECDH-only
 /// output as usual. No KEM secret, and nothing about the recipient, is needed.
 ///
@@ -215,11 +217,11 @@ fn entry<T: Authorization, V>(bundle: &Bundle<T, V>, index: usize) -> Option<&[u
 pub fn recover_output<T>(
     ovk: &HybridOutgoingViewingKey,
     action: &Action<T>,
-    entry: Option<&[u8]>,
+    payload: Option<&[u8]>,
 ) -> Outgoing {
     let ovk = ovk.as_ovk();
-    if let Some(entry) = entry
-        && let Some(found) = try_hybrid_output_recovery(ovk, action, entry, &hybrid_context())
+    if let Some(payload) = payload
+        && let Some(found) = try_hybrid_output_recovery(ovk, action, payload, &hybrid_context())
     {
         return Outgoing::Hybrid(found.into());
     }
@@ -244,7 +246,7 @@ pub fn recover_bundle<T: Authorization, V>(
         .actions()
         .iter()
         .enumerate()
-        .map(|(i, action)| (i, recover_output(ovk, action, entry(bundle, i))))
+        .map(|(i, action)| (i, recover_output(ovk, action, payload(bundle, i))))
         .filter(|(_, found)| !matches!(found, Outgoing::Nothing))
         .collect()
 }
@@ -271,7 +273,7 @@ mod tests {
     use zip32::AccountId;
 
     use crate::{
-        ENTRY_LEN, HYBRID_CONTEXT, HybridDelivery, HybridOutgoingViewingKey, HybridSpendingKey,
+        HYBRID_CONTEXT, HybridNoteSender, HybridOutgoingViewingKey, HybridSpendingKey, PAYLOAD_LEN,
         Receiver,
     };
 
@@ -319,8 +321,8 @@ mod tests {
             Anchor::empty_tree(),
         )
         .unwrap();
-        let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
-        delivery
+        let mut note_sender = HybridNoteSender::enable_on_bundle(&mut builder).unwrap();
+        note_sender
             .add_output(
                 Some(sender_ovk),
                 Receiver::Hybrid(recipient.viewing_key().receiver(0u32)),
@@ -352,11 +354,11 @@ mod tests {
         );
         let ovk = orchard::keys::OutgoingViewingKey::from(ovk);
         let action = &bundle.actions()[index];
-        let entry = bundle.delivery().unwrap().entry(index).unwrap();
+        let payload = bundle.opaque_payloads().unwrap().payload(index).unwrap();
         let ivk =
             PreparedIncomingViewingKey::new(&recipient.viewing_key().fvk().to_ivk(Scope::External));
 
-        let entry_hash = blake2b(b"ZTxIdIrnPaylLeaf", &[entry]);
+        let payload_hash = blake2b(b"ZTxIdIrnPaylLeaf", &[payload]);
         let context_hash = blake2b(b"ZcashIwDlvHybCtx", &[HYBRID_CONTEXT]);
         let epk = EphemeralKeyBytes(action.encrypted_note().epk_bytes);
         let prepared_epk = IronwoodDomain::prepare_epk(IronwoodDomain::epk(&epk).unwrap());
@@ -365,7 +367,7 @@ mod tests {
         let ss = recipient
             .viewing_key()
             .kem()
-            .decapsulate(entry.first_chunk().unwrap());
+            .decapsulate(payload.first_chunk().unwrap());
         let key = blake2b(
             b"ZcashIwDlvHybKDF",
             &[
@@ -373,7 +375,7 @@ mod tests {
                 &epk.0,
                 &ss[..],
                 &action.cmx().to_bytes(),
-                &entry_hash,
+                &payload_hash,
                 &context_hash,
             ],
         );
@@ -403,7 +405,7 @@ mod tests {
             IronwoodDomain::derive_ock(&ovk, action.cv_net(), &action.cmx().to_bytes(), &epk);
         let ock = blake2b(
             b"ZcashIwDlvHybOck",
-            &[native_ock.as_ref(), &entry_hash, &context_hash],
+            &[native_ock.as_ref(), &payload_hash, &context_hash],
         );
         let out = &action.encrypted_note().out_ciphertext;
         assert!(open::<OUT_PLAINTEXT_SIZE>(&native_ock.0, out).is_none());
@@ -415,7 +417,7 @@ mod tests {
             address.to_raw_address_bytes()[DIVERSIFIER_LEN..]
         );
         assert_eq!(plaintext[PK_D_LEN..], key);
-        assert_eq!(entry.len(), ENTRY_LEN);
+        assert_eq!(payload.len(), PAYLOAD_LEN);
     }
 
     /// The context is the fixed label: the note opens with it and with no other, not
@@ -434,18 +436,18 @@ mod tests {
         let sender = HybridSpendingKey::from_seed(&[9; 32], 1, AccountId::ZERO).unwrap();
         let (bundle, index) = pay(&recipient, &sender.viewing_key().ovk());
         let action = &bundle.actions()[index];
-        let entry = bundle.delivery().unwrap().entry(index).unwrap();
+        let payload = bundle.opaque_payloads().unwrap().payload(index).unwrap();
         let ivk =
             PreparedIncomingViewingKey::new(&recipient.viewing_key().fvk().to_ivk(Scope::External));
         let ss = recipient
             .viewing_key()
             .kem()
-            .decapsulate(entry.first_chunk().unwrap());
+            .decapsulate(payload.first_chunk().unwrap());
         let opens = |context: &[u8]| {
             try_hybrid_note_decryption(
                 &ivk,
                 action,
-                entry,
+                payload,
                 &HybridContribution::from_bytes(*ss),
                 &HybridContext::new(context.to_vec()).unwrap(),
             )

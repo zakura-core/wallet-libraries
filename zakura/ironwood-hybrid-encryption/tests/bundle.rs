@@ -1,28 +1,28 @@
-//! Hybrid delivery end to end on unproven Ironwood bundles: building, finding notes under
+//! Hybrid opaque payloads end to end on unproven Ironwood bundles: building, finding notes under
 //! the hybrid viewing key, refusing ECDH-only notes, recovering sent notes, viewing-only
-//! scanning, restoring from a seed, tampering, and reading the entries back from
+//! scanning, restoring from a seed, tampering, and reading the payloads back from
 //! transaction bytes. No proofs are created.
 
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
-use ironwood_hybrid_delivery::{
-    CIPHERTEXT_LEN, ENCAPSULATION_KEY_LEN, ENTRY_LEN, HYBRID_CONTEXT, HYBRID_RECEIVER_KIND,
-    HybridDelivery, HybridOutgoingViewingKey, HybridReceiver, HybridSpendingKey, HybridViewingKey,
-    Incoming, InvalidReceiver, KEM_SEED_LEN, LEGACY_RECEIVER_KIND, LegacyReceiver,
-    OUTGOING_KEY_LEN, Outgoing, Receiver, recover_bundle, recover_output,
+use ironwood_hybrid_encryption::{
+    CIPHERTEXT_LEN, ENCAPSULATION_KEY_LEN, HYBRID_CONTEXT, HYBRID_RECEIVER_KIND, HybridNoteSender,
+    HybridOutgoingViewingKey, HybridReceiver, HybridSpendingKey, HybridViewingKey, Incoming,
+    InvalidReceiver, KEM_SEED_LEN, LEGACY_RECEIVER_KIND, LegacyReceiver, OUTGOING_KEY_LEN,
+    Outgoing, PAYLOAD_LEN, Receiver, recover_bundle, recover_output,
 };
 use libcrux_ml_kem::mlkem768;
 use orchard::{
     Action, Address, Anchor, Bundle, Note, Proof,
     builder::{
         BuildError, Builder, BundleMetadata, BundleType, UnauthorizedBundle,
-        delivery::{
-            DeliveryContext, DeliveryOutput, DeliveryScheme, DeliverySchemeError, FixedEntries,
-            NonPaymentEntry, OutputRole,
+        opaque_payloads::{
+            FixedPayloads, NonPaymentPayload, OutputRole, PayloadContext, PayloadOutput,
+            PayloadScheme, PayloadSchemeError,
         },
     },
     bundle::{
         Authorization, Authorized, BundleVersion,
-        delivery::{DeliveryEntry, DeliveryLen},
+        opaque_payloads::{OpaquePayload, OpaquePayloadLen},
     },
     keys::{FullViewingKey, OutgoingViewingKey, PreparedIncomingViewingKey, Scope, SpendingKey},
     note::{ExtractedNoteCommitment, TransmittedNoteCiphertext},
@@ -52,9 +52,9 @@ use zip32::AccountId;
 
 /// Regtest coin type.
 const COIN_TYPE: u32 = 1;
-/// The number of logical actions a 1,120-byte delivery entry adds to its action: one
+/// The number of logical actions a 1,120-byte opaque payload adds to its action: one
 /// for each started 500 bytes.
-const KEM_ENTRY_CHUNKS: usize = 3;
+const KEM_PAYLOAD_CHUNKS: usize = 3;
 
 /// A wallet account: its ordinary ZIP 32 Ironwood key and its hybrid key, both from one
 /// seed.
@@ -143,7 +143,7 @@ fn memo(tag: u8) -> [u8; 512] {
 }
 
 /// Builds a bundle paying each receiver its value with `ovk`, through
-/// [`HybridDelivery`], with the change receivers last, padded to `pad_to_minimum`
+/// [`HybridNoteSender`], with the change receivers last, padded to `pad_to_minimum`
 /// actions.
 fn build_from(
     ovk: HybridOutgoingViewingKey,
@@ -152,9 +152,9 @@ fn build_from(
     rng: impl Rng,
 ) -> (UnauthorizedBundle<ZatBalance>, BundleMetadata) {
     let mut builder = bundle_builder(pad_to_minimum);
-    let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
+    let mut note_sender = HybridNoteSender::enable_on_bundle(&mut builder).unwrap();
     for (n, (receiver, value)) in payments.into_iter().enumerate() {
-        delivery
+        note_sender
             .add_output(
                 Some(&ovk),
                 receiver,
@@ -175,8 +175,8 @@ fn build(
     build_from(sender().ovk(), payments, pad_to_minimum, rng)
 }
 
-/// Builds a delivery bundle that pays each address an ordinary ECDH-only note, as a
-/// sender who ignores the hybrid receiver's key would, with random filler entries.
+/// Builds an opaque payload bundle that pays each address an ordinary ECDH-only note, as a
+/// sender who ignores the hybrid receiver's key would, with random filler payloads.
 fn ecdh_only(payments: &[(Address, u64)]) -> (UnauthorizedBundle<ZatBalance>, BundleMetadata) {
     let mut builder = bundle_builder(None);
     let mut requested = Vec::new();
@@ -184,17 +184,17 @@ fn ecdh_only(payments: &[(Address, u64)]) -> (UnauthorizedBundle<ZatBalance>, Bu
         builder
             .add_output(None, *address, NoteValue::from_raw(*value), memo(n as u8))
             .unwrap();
-        requested.push(DeliveryEntry::from_bytes(vec![0x42; ENTRY_LEN]).unwrap());
+        requested.push(OpaquePayload::from_bytes(vec![0x42; PAYLOAD_LEN]).unwrap());
     }
     builder
-        .enable_delivery(Box::new(
-            FixedEntries::new(kem_len(), requested, NonPaymentEntry::Random).unwrap(),
+        .enable_opaque_payloads(Box::new(
+            FixedPayloads::new(kem_len(), requested, NonPaymentPayload::Random).unwrap(),
         ))
         .unwrap();
     builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap()
 }
 
-/// Builds an ordinary Ironwood bundle, with no delivery data, that pays each address an
+/// Builds an ordinary Ironwood bundle, with no opaque payloads, that pays each address an
 /// ECDH-only note: what a coinbase transaction carries.
 fn ordinary(payments: &[(Address, u64)]) -> UnauthorizedBundle<ZatBalance> {
     let mut builder = bundle_builder(None);
@@ -204,19 +204,19 @@ fn ordinary(payments: &[(Address, u64)]) -> UnauthorizedBundle<ZatBalance> {
             .unwrap();
     }
     let (bundle, _) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
-    assert!(bundle.delivery().is_none());
+    assert!(bundle.opaque_payloads().is_none());
     bundle
 }
 
-fn kem_len() -> DeliveryLen {
-    DeliveryLen::new(ENTRY_LEN).unwrap()
+fn kem_len() -> OpaquePayloadLen {
+    OpaquePayloadLen::new(PAYLOAD_LEN).unwrap()
 }
 
-fn entries<T: Authorization>(bundle: &Bundle<T, ZatBalance>) -> Vec<Vec<u8>> {
+fn payloads<T: Authorization>(bundle: &Bundle<T, ZatBalance>) -> Vec<Vec<u8>> {
     bundle
-        .delivery()
+        .opaque_payloads()
         .unwrap()
-        .entries()
+        .payloads()
         .map(<[u8]>::to_vec)
         .collect()
 }
@@ -262,17 +262,17 @@ fn scenario() -> Scenario {
 }
 
 #[test]
-fn every_action_carries_a_distinct_1120_byte_entry() {
+fn every_action_carries_a_distinct_1120_byte_payload() {
     let s = scenario();
     assert_eq!(s.bundle.actions().len(), 5);
-    assert_eq!(s.bundle.delivery().unwrap().entry_len(), kem_len());
-    let mut entries = entries(&s.bundle);
-    assert!(entries.iter().all(|e| e.len() == ENTRY_LEN));
-    // Hybrid payments, the legacy payment and padding alike: no two entries repeat, as
+    assert_eq!(s.bundle.opaque_payloads().unwrap().payload_len(), kem_len());
+    let mut payloads = payloads(&s.bundle);
+    assert!(payloads.iter().all(|e| e.len() == PAYLOAD_LEN));
+    // Hybrid payments, the legacy payment and padding alike: no two payloads repeat, as
     // fresh ML-KEM ciphertexts never do.
-    entries.sort();
-    entries.dedup();
-    assert_eq!(entries.len(), 5);
+    payloads.sort();
+    payloads.dedup();
+    assert_eq!(payloads.len(), 5);
 }
 
 #[test]
@@ -315,7 +315,7 @@ fn hybrid_and_legacy_receivers_each_find_exactly_their_note() {
 }
 
 #[test]
-fn hybrid_notes_are_invisible_without_the_delivery_entry() {
+fn hybrid_notes_are_invisible_without_the_opaque_payload() {
     // Ordinary trial decryption, as compact (light-client) scanning does it, uses only
     // the native key and finds nothing.
     let s = scenario();
@@ -329,7 +329,7 @@ fn hybrid_notes_are_invisible_without_the_delivery_entry() {
 }
 
 /// The sender recovers what it sent with only its hybrid outgoing viewing key, each action's
-/// entry and the fixed context: no KEM secret and nothing about the recipient.
+/// payload and the fixed context: no KEM secret and nothing about the recipient.
 #[test]
 fn the_sender_recovers_its_notes_with_only_its_outgoing_viewing_key() {
     let s = scenario();
@@ -352,13 +352,13 @@ fn the_sender_recovers_its_notes_with_only_its_outgoing_viewing_key() {
     assert!(matches!(find(s.actions[2]), Outgoing::Legacy(n)
         if n.address == s.carol.legacy_address(0) && n.note.value().inner() == 3_000));
 
-    // One action at a time, from the outgoing viewing key, the action and its entry.
-    let entry = &entries(&s.bundle)[s.actions[0]];
+    // One action at a time, from the outgoing viewing key, the action and its payload.
+    let payload = &payloads(&s.bundle)[s.actions[0]];
     assert!(matches!(
-        recover_output(&ovk, &s.bundle.actions()[s.actions[0]], Some(entry)),
+        recover_output(&ovk, &s.bundle.actions()[s.actions[0]], Some(payload)),
         Outgoing::Hybrid(_)
     ));
-    // Without the entry the hybrid output cannot be recovered.
+    // Without the payload the hybrid output cannot be recovered.
     assert!(matches!(
         recover_output(&ovk, &s.bundle.actions()[s.actions[0]], None),
         Outgoing::Nothing
@@ -388,25 +388,25 @@ fn altered<T: Clone>(
 }
 
 /// Asserts that neither Alice's scan nor the sender's recovery finds anything.
-fn assert_nothing<T>(alice: &Wallet, action: &Action<T>, entry: &[u8]) {
+fn assert_nothing<T>(alice: &Wallet, action: &Action<T>, payload: &[u8]) {
     assert!(matches!(
-        alice.view().scan_action(action, Some(entry), false),
+        alice.view().scan_action(action, Some(payload), false),
         Incoming::Nothing
     ));
     assert!(matches!(
-        recover_output(&sender().ovk(), action, Some(entry)),
+        recover_output(&sender().ovk(), action, Some(payload)),
         Outgoing::Nothing
     ));
 }
 
 #[test]
-fn a_changed_delivery_entry_hides_the_note_from_recipient_and_sender() {
+fn a_changed_opaque_payload_hides_the_note_from_recipient_and_sender() {
     // Both parties bind the complete payload, including the padding.
     let s = scenario();
-    let entries = entries(&s.bundle);
+    let payloads = payloads(&s.bundle);
     let action = &s.bundle.actions()[s.actions[0]];
-    let mut flipped = entries[s.actions[0]].clone();
-    for index in [CIPHERTEXT_LEN / 2, CIPHERTEXT_LEN, ENTRY_LEN - 1] {
+    let mut flipped = payloads[s.actions[0]].clone();
+    for index in [CIPHERTEXT_LEN / 2, CIPHERTEXT_LEN, PAYLOAD_LEN - 1] {
         flipped[index] ^= 1;
         assert_nothing(&s.alice, action, &flipped);
         flipped[index] ^= 1;
@@ -414,20 +414,21 @@ fn a_changed_delivery_entry_hides_the_note_from_recipient_and_sender() {
 }
 
 #[test]
-fn swapped_entries_hide_both_notes() {
+fn swapped_payloads_hide_both_notes() {
     let s = scenario();
-    let entries = entries(&s.bundle);
-    let (alice_action, alice_entry) = (&s.bundle.actions()[s.actions[0]], &entries[s.actions[0]]);
-    let (bob_action, bob_entry) = (&s.bundle.actions()[s.actions[1]], &entries[s.actions[1]]);
-    assert_nothing(&s.alice, alice_action, bob_entry);
+    let payloads = payloads(&s.bundle);
+    let (alice_action, alice_payload) =
+        (&s.bundle.actions()[s.actions[0]], &payloads[s.actions[0]]);
+    let (bob_action, bob_payload) = (&s.bundle.actions()[s.actions[1]], &payloads[s.actions[1]]);
+    assert_nothing(&s.alice, alice_action, bob_payload);
     assert!(matches!(
         s.bob
             .view()
-            .scan_action(bob_action, Some(alice_entry), false),
+            .scan_action(bob_action, Some(alice_payload), false),
         Incoming::Nothing
     ));
     assert!(matches!(
-        recover_output(&sender().ovk(), bob_action, Some(alice_entry)),
+        recover_output(&sender().ovk(), bob_action, Some(alice_payload)),
         Outgoing::Nothing
     ));
 }
@@ -435,12 +436,12 @@ fn swapped_entries_hide_both_notes() {
 #[test]
 fn a_changed_ephemeral_key_commitment_or_ciphertext_hides_the_note() {
     let s = scenario();
-    let entries = entries(&s.bundle);
+    let payloads = payloads(&s.bundle);
     let action = &s.bundle.actions()[s.actions[0]];
-    let entry = &entries[s.actions[0]];
+    let payload = &payloads[s.actions[0]];
     let bob_action = &s.bundle.actions()[s.actions[1]];
     assert!(matches!(
-        s.alice.view().scan_action(action, Some(entry), false),
+        s.alice.view().scan_action(action, Some(payload), false),
         Incoming::Hybrid(_)
     ));
 
@@ -450,13 +451,17 @@ fn a_changed_ephemeral_key_commitment_or_ciphertext_hides_the_note() {
     assert_nothing(
         &s.alice,
         &altered(action, |_, note| note.epk_bytes = other_epk),
-        entry,
+        payload,
     );
-    assert_nothing(&s.alice, &altered(action, |cmx, _| *cmx = other_cmx), entry);
+    assert_nothing(
+        &s.alice,
+        &altered(action, |cmx, _| *cmx = other_cmx),
+        payload,
+    );
     assert_nothing(
         &s.alice,
         &altered(action, |_, note| note.enc_ciphertext[100] ^= 1),
-        entry,
+        payload,
     );
 }
 
@@ -499,8 +504,8 @@ fn an_ecdh_only_note_to_a_hybrid_address_is_refused_unless_coinbase() {
 }
 
 #[test]
-fn an_ecdh_only_note_to_a_hybrid_address_is_refused_without_delivery_data() {
-    // An ordinary (4, 0) bundle, with no delivery data at all.
+fn an_ecdh_only_note_to_a_hybrid_address_is_refused_without_opaque_payloads() {
+    // An ordinary (4, 0) bundle, with no opaque payloads at all.
     let alice = Wallet::from_seed(1);
     let mut builder = bundle_builder(None);
     let address = alice.hybrid_address(0, Scope::External);
@@ -508,7 +513,7 @@ fn an_ecdh_only_note_to_a_hybrid_address_is_refused_without_delivery_data() {
         .add_output(None, address, NoteValue::from_raw(500), memo(0))
         .unwrap();
     let (bundle, meta) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
-    assert!(bundle.delivery().is_none());
+    assert!(bundle.opaque_payloads().is_none());
 
     let found = alice.view().scan_bundle(&bundle, false);
     assert_eq!(found.len(), 1);
@@ -552,7 +557,7 @@ fn a_refused_note_can_be_swept_into_a_hybrid_note() {
     let position = meta.output_action_index(0).unwrap();
     let Incoming::Refused(refused) = alice.view().scan_action(
         &funding.actions()[position],
-        Some(&entries(&funding)[position]),
+        Some(&payloads(&funding)[position]),
         false,
     ) else {
         panic!("the ECDH-only note is refused")
@@ -570,8 +575,8 @@ fn a_refused_note_can_be_swept_into_a_hybrid_note() {
     builder
         .add_spend(alice.view().fvk().clone(), refused.note, path)
         .unwrap();
-    let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
-    delivery
+    let mut note_sender = HybridNoteSender::enable_on_bundle(&mut builder).unwrap();
+    note_sender
         .add_output(
             Some(&alice.ovk()),
             Receiver::Hybrid(alice.view().change_receiver()),
@@ -595,8 +600,8 @@ fn hybrid_change_is_found_under_the_internal_scope() {
     let payer = sender();
     let alice = Wallet::from_seed(1);
     let mut builder = bundle_builder(None);
-    let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
-    delivery
+    let mut note_sender = HybridNoteSender::enable_on_bundle(&mut builder).unwrap();
+    note_sender
         .add_output(
             Some(&payer.ovk()),
             alice.hybrid(0),
@@ -604,7 +609,7 @@ fn hybrid_change_is_found_under_the_internal_scope() {
             memo(0),
         )
         .unwrap();
-    delivery
+    note_sender
         .add_change_output(
             payer.view().fvk().clone(),
             Some(&payer.ovk()),
@@ -732,8 +737,8 @@ fn a_viewing_only_wallet_finds_hybrid_payments_and_change() {
     for scope in [Scope::External, Scope::Internal] {
         let ovk = fvk.to_ovk(scope);
         assert_ne!(ovk.as_ref(), wallet.raw_ovk().as_ref());
-        for (action, entry) in change.actions().iter().zip(entries(&change)) {
-            assert!(try_hybrid_output_recovery(&ovk, action, &entry[..], &context).is_none());
+        for (action, payload) in change.actions().iter().zip(payloads(&change)) {
+            assert!(try_hybrid_output_recovery(&ovk, action, &payload[..], &context).is_none());
             assert!(
                 try_output_recovery_with_ovk(
                     &IronwoodDomain::for_action(action),
@@ -884,8 +889,8 @@ fn a_wallet_restored_from_its_seed_reaches_the_same_result() {
 fn a_hybrid_output_without_an_outgoing_viewing_key_reaches_only_the_recipient() {
     let alice = Wallet::from_seed(1);
     let mut builder = bundle_builder(None);
-    let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
-    delivery
+    let mut note_sender = HybridNoteSender::enable_on_bundle(&mut builder).unwrap();
+    note_sender
         .add_output(None, alice.hybrid(0), NoteValue::from_raw(70), memo(0))
         .unwrap();
     let (bundle, meta) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
@@ -932,27 +937,27 @@ fn paying_a_hybrid_receiver_without_its_kem_key_is_an_error() {
 
     // The same address as hybrid and as legacy in one bundle.
     let mut builder = bundle_builder(None);
-    let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
+    let mut note_sender = HybridNoteSender::enable_on_bundle(&mut builder).unwrap();
     for receiver in [
         Receiver::Hybrid(receiver.clone()),
         Receiver::Legacy(LegacyReceiver::new(
             alice.hybrid_address(0, Scope::External),
         )),
     ] {
-        delivery
+        note_sender
             .add_output(None, receiver, NoteValue::from_raw(1), memo(0))
             .unwrap();
     }
     assert!(matches!(
         builder.build::<ZatBalance>(rand::rng()),
-        Err(BuildError::DeliveryScheme(_))
+        Err(BuildError::PayloadScheme(_))
     ));
 
     // An output added to the builder directly, around the handle, after a hybrid
     // payment added through it, and alone.
     let mut builder = bundle_builder(None);
-    let mut delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
-    delivery
+    let mut note_sender = HybridNoteSender::enable_on_bundle(&mut builder).unwrap();
+    note_sender
         .add_output(
             None,
             Receiver::Hybrid(receiver),
@@ -960,7 +965,7 @@ fn paying_a_hybrid_receiver_without_its_kem_key_is_an_error() {
             memo(0),
         )
         .unwrap();
-    delivery
+    note_sender
         .builder()
         .add_output(
             None,
@@ -971,10 +976,10 @@ fn paying_a_hybrid_receiver_without_its_kem_key_is_an_error() {
         .unwrap();
     assert!(matches!(
         builder.build::<ZatBalance>(rand::rng()),
-        Err(BuildError::DeliveryScheme(_))
+        Err(BuildError::PayloadScheme(_))
     ));
     let mut builder = bundle_builder(None);
-    drop(HybridDelivery::enable_on_bundle(&mut builder).unwrap());
+    drop(HybridNoteSender::enable_on_bundle(&mut builder).unwrap());
     builder
         .add_output(
             None,
@@ -985,23 +990,23 @@ fn paying_a_hybrid_receiver_without_its_kem_key_is_an_error() {
         .unwrap();
     assert!(matches!(
         builder.build::<ZatBalance>(rand::rng()),
-        Err(BuildError::DeliveryScheme(_))
+        Err(BuildError::PayloadScheme(_))
     ));
 }
 
-/// Delivery is on before any output can be added: the handle that adds outputs exists
+/// OpaquePayloads is on before any output can be added: the handle that adds outputs exists
 /// only once the scheme is installed (the transaction builder's case is in
 /// `the_transaction_fee_counts_four_logical_actions_per_action`), and a builder that
-/// cannot build the delivery variant gives no handle.
+/// cannot build the opaque payload variant gives no handle.
 #[test]
-fn delivery_is_on_before_any_output_is_added() {
+fn opaque_payloads_are_on_before_any_output_is_added() {
     let mut builder = bundle_builder(None);
-    assert_eq!(builder.delivery_entry_len(), None);
-    let delivery = HybridDelivery::enable_on_bundle(&mut builder).unwrap();
-    drop(delivery);
-    assert_eq!(builder.delivery_entry_len(), Some(kem_len()));
+    assert_eq!(builder.opaque_payload_len(), None);
+    let note_sender = HybridNoteSender::enable_on_bundle(&mut builder).unwrap();
+    drop(note_sender);
+    assert_eq!(builder.opaque_payload_len(), Some(kem_len()));
 
-    // An Orchard-pool bundle cannot carry delivery data, so it gives no handle, and no
+    // An Orchard-pool bundle cannot carry opaque payloads, so it gives no handle, and no
     // hybrid receiver can be paid in it through this crate.
     let version = BundleVersion::orchard_v3();
     let mut orchard = Builder::new(
@@ -1012,8 +1017,8 @@ fn delivery_is_on_before_any_output_is_added() {
     )
     .unwrap();
     assert!(matches!(
-        HybridDelivery::enable_on_bundle(&mut orchard),
-        Err(BuildError::DeliveryNotSupported)
+        HybridNoteSender::enable_on_bundle(&mut orchard),
+        Err(BuildError::OpaquePayloadsNotSupported)
     ));
 }
 
@@ -1064,11 +1069,11 @@ fn fake_authorized(bundle: UnauthorizedBundle<ZatBalance>) -> Bundle<Authorized,
 }
 
 #[test]
-fn transaction_wire_exposes_the_sent_entries_at_their_actions() {
+fn transaction_wire_exposes_the_sent_payloads_at_their_actions() {
     let s = scenario();
-    let sent = entries(&s.bundle);
+    let sent = payloads(&s.bundle);
     let bundle = fake_authorized(s.bundle);
-    assert_eq!(entries(&bundle), sent, "authorization keeps the entries");
+    assert_eq!(payloads(&bundle), sent, "authorization keeps the payloads");
     let tx = TransactionData::from_parts_v7(
         BranchId::Nu9,
         0,
@@ -1088,10 +1093,10 @@ fn transaction_wire_exposes_the_sent_entries_at_their_actions() {
     let view = TransactionView::parse_exact(&raw).unwrap();
     assert_eq!(view.txid(), *tx.txid().as_ref());
     let ironwood = view.ironwood().unwrap();
-    assert_eq!(ironwood.delivery_len, Some(ENTRY_LEN));
+    assert_eq!(ironwood.opaque_payload_len, Some(PAYLOAD_LEN));
     assert_eq!(ironwood.actions.len(), sent.len());
-    for (action, entry) in ironwood.actions.iter().zip(&sent) {
-        assert_eq!(action.delivery, Some(&entry[..]));
+    for (action, payload) in ironwood.actions.iter().zip(&sent) {
+        assert_eq!(action.opaque_payload, Some(&payload[..]));
     }
 }
 
@@ -1116,12 +1121,12 @@ fn network() -> LocalNetwork {
 }
 
 /// The transaction builder charges each action of a hybrid bundle as four logical
-/// actions: the action and three 500-byte chunks of its 1,120-byte entry.
+/// actions: the action and three 500-byte chunks of its 1,120-byte payload.
 #[test]
 fn the_transaction_fee_counts_four_logical_actions_per_action() {
     assert_eq!(
         zip317::ironwood_logical_actions(3, Some(kem_len())),
-        3 * (1 + KEM_ENTRY_CHUNKS)
+        3 * (1 + KEM_PAYLOAD_CHUNKS)
     );
     let alice = Wallet::from_seed(1);
     let payer = sender();
@@ -1136,12 +1141,12 @@ fn the_transaction_fee_counts_four_logical_actions_per_action() {
             ironwood_padding: BundlePadding::DEFAULT,
         },
     );
-    let mut delivery = HybridDelivery::enable::<zip317::FeeError>(&mut builder).unwrap();
+    let mut note_sender = HybridNoteSender::enable::<zip317::FeeError>(&mut builder).unwrap();
     for (receiver, value) in [
         (alice.hybrid(0), 1_000),
         (Receiver::Hybrid(payer.view().change_receiver()), 2_000),
     ] {
-        delivery
+        note_sender
             .add_output::<zip317::FeeError>(
                 Some(&payer.ovk()),
                 receiver,
@@ -1153,7 +1158,7 @@ fn the_transaction_fee_counts_four_logical_actions_per_action() {
     // Two outputs make a two-action bundle.
     let actions = 2;
     let logical = zip317::ironwood_logical_actions(actions, Some(kem_len()));
-    assert_eq!(logical, actions * (1 + KEM_ENTRY_CHUNKS));
+    assert_eq!(logical, actions * (1 + KEM_PAYLOAD_CHUNKS));
     let rule = zip317::FeeRule::standard();
     assert_eq!(
         builder.get_fee(&rule).unwrap(),
@@ -1180,7 +1185,7 @@ fn hash_hex(bytes: &[u8]) -> String {
     )
 }
 
-/// A regression snapshot of this crate's own output: the frozen hashes of the entry and
+/// A regression snapshot of this crate's own output: the frozen hashes of the payload and
 /// the two note ciphertexts were taken from a first run with a fixed random number
 /// generator, not computed independently. They catch a change in how a payment is built
 /// (including in the upstream builder's use of randomness) but do not prove it correct.
@@ -1190,13 +1195,16 @@ fn a_fixed_randomness_payment_has_known_bytes_and_decrypts() {
     let receiver = alice.view().receiver(0u32);
     let bundle = deterministic_bundle(&receiver);
     // The build is reproducible from its random number generator.
-    assert_eq!(entries(&bundle), entries(&deterministic_bundle(&receiver)));
+    assert_eq!(
+        payloads(&bundle),
+        payloads(&deterministic_bundle(&receiver))
+    );
     let action = &bundle.actions()[0];
-    let entry = &entries(&bundle)[0];
-    assert_eq!(entry.len(), 1120);
+    let payload = &payloads(&bundle)[0];
+    assert_eq!(payload.len(), 1120);
     assert_eq!(
         [
-            hash_hex(entry),
+            hash_hex(payload),
             hash_hex(&action.encrypted_note().enc_ciphertext),
             hash_hex(&action.encrypted_note().out_ciphertext),
         ],
@@ -1207,11 +1215,11 @@ fn a_fixed_randomness_payment_has_known_bytes_and_decrypts() {
         ]
     );
     assert!(matches!(
-        alice.view().scan_action(action, Some(entry), false),
+        alice.view().scan_action(action, Some(payload), false),
         Incoming::Hybrid(n) if n.note.value().inner() == 12_345
     ));
     assert!(matches!(
-        recover_output(&sender().ovk(), action, Some(entry)),
+        recover_output(&sender().ovk(), action, Some(payload)),
         Outgoing::Hybrid(_)
     ));
 }
@@ -1231,9 +1239,9 @@ fn coinbase_status_is_independent_of_opaque_payloads() {
             Incoming::Nothing => "nothing",
         }
     };
-    let (delivery, _) = ecdh_only(&[(address, 10)]);
-    assert_eq!(kind(&delivery, false), "refused");
-    assert_eq!(kind(&delivery, true), "coinbase");
+    let (with_payloads, _) = ecdh_only(&[(address, 10)]);
+    assert_eq!(kind(&with_payloads, false), "refused");
+    assert_eq!(kind(&with_payloads, true), "coinbase");
     let plain = ordinary(&[(address, 10)]);
     assert_eq!(kind(&plain, false), "refused");
     assert_eq!(kind(&plain, true), "coinbase");
@@ -1299,49 +1307,49 @@ fn receiver_encodings_cannot_be_confused_by_truncation_or_kind() {
     assert!(Receiver::from_bytes(&raw).is_err());
 }
 
-/// A sender's own scheme whose entries are one byte longer than the padded payload,
+/// A sender's own scheme whose payloads are one byte longer than the padded payload,
 /// with a genuine encapsulation followed by zero bytes,
 /// with the shared secret as the hybrid contribution.
 #[derive(Debug)]
-struct LongerEntries {
+struct LongerPayloads {
     key: [u8; ENCAPSULATION_KEY_LEN],
 }
 
-impl DeliveryScheme for LongerEntries {
-    fn entry_len(&self) -> DeliveryLen {
-        DeliveryLen::new(ENTRY_LEN + 1).unwrap()
+impl PayloadScheme for LongerPayloads {
+    fn payload_len(&self) -> OpaquePayloadLen {
+        OpaquePayloadLen::new(PAYLOAD_LEN + 1).unwrap()
     }
 
-    fn deliver(
+    fn make_payload(
         &mut self,
-        ctx: &DeliveryContext<'_>,
+        ctx: &PayloadContext<'_>,
         rng: &mut dyn Rng,
-    ) -> Result<DeliveryOutput, DeliverySchemeError> {
+    ) -> Result<PayloadOutput, PayloadSchemeError> {
         let mut randomness = [0; 32];
         rng.fill_bytes(&mut randomness);
         let (ct, ss) =
             mlkem768::encapsulate(&mlkem768::MlKem768PublicKey::from(&self.key), randomness);
-        let mut entry = ct.as_slice().to_vec();
-        entry.resize(ENTRY_LEN + 1, 0);
-        let entry = DeliveryEntry::from_bytes(entry)?;
+        let mut payload = ct.as_slice().to_vec();
+        payload.resize(PAYLOAD_LEN + 1, 0);
+        let payload = OpaquePayload::from_bytes(payload)?;
         Ok(match ctx.role {
-            OutputRole::Requested { .. } => DeliveryOutput::hybrid(
-                entry,
+            OutputRole::Requested { .. } => PayloadOutput::hybrid(
+                payload,
                 HybridContribution::from_bytes(ss),
                 HybridContext::new(HYBRID_CONTEXT.to_vec()).unwrap(),
             ),
-            OutputRole::NonPayment => DeliveryOutput::entry_only(entry),
+            OutputRole::NonPayment => PayloadOutput::payload_only(payload),
         })
     }
 }
 
-/// Entries of another length than 1,120 bytes are not this scheme's: the scanner does
+/// Payloads of another length than 1,120 bytes are not this scheme's: the scanner does
 /// not decapsulate them and tries only ordinary trial decryption. So an ECDH-only note
 /// to a hybrid address in such a bundle is refused, as in any other bundle, and a hybrid
 /// note made by another scheme (here, a genuine encapsulation to the receiver's key with
 /// one byte appended) is not found at all.
 #[test]
-fn entries_of_another_length_are_not_decapsulated() {
+fn payloads_of_another_length_are_not_decapsulated() {
     let alice = Wallet::from_seed(1);
     let address = alice.hybrid_address(0, Scope::External);
 
@@ -1350,17 +1358,17 @@ fn entries_of_another_length_are_not_decapsulated() {
         .add_output(None, address, NoteValue::from_raw(10), memo(0))
         .unwrap();
     builder
-        .enable_delivery(Box::new(
-            FixedEntries::new(
-                DeliveryLen::new(32).unwrap(),
-                vec![DeliveryEntry::from_bytes(vec![0x42; 32]).unwrap()],
-                NonPaymentEntry::Random,
+        .enable_opaque_payloads(Box::new(
+            FixedPayloads::new(
+                OpaquePayloadLen::new(32).unwrap(),
+                vec![OpaquePayload::from_bytes(vec![0x42; 32]).unwrap()],
+                NonPaymentPayload::Random,
             )
             .unwrap(),
         ))
         .unwrap();
     let (short, _) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
-    assert_eq!(short.delivery().unwrap().entry_len().get(), 32);
+    assert_eq!(short.opaque_payloads().unwrap().payload_len().get(), 32);
     assert!(matches!(
         alice.view().scan_bundle(&short, false)[..],
         [(_, Incoming::Refused(ref n))] if n.note.value().inner() == 10
@@ -1376,17 +1384,20 @@ fn entries_of_another_length_are_not_decapsulated() {
         )
         .unwrap();
     builder
-        .enable_delivery(Box::new(LongerEntries {
+        .enable_opaque_payloads(Box::new(LongerPayloads {
             key: *alice.view().encapsulation_key().as_bytes(),
         }))
         .unwrap();
     let (long, meta) = builder.build::<ZatBalance>(rand::rng()).unwrap().unwrap();
-    assert_eq!(long.delivery().unwrap().entry_len().get(), ENTRY_LEN + 1);
+    assert_eq!(
+        long.opaque_payloads().unwrap().payload_len().get(),
+        PAYLOAD_LEN + 1
+    );
     assert!(alice.view().scan_bundle(&long, false).is_empty());
     // The note is a real hybrid note: its sender recovers it.
     let index = meta.output_action_index(0).unwrap();
     assert!(matches!(
-        recover_output(&sender().ovk(), &long.actions()[index], Some(&entries(&long)[index])),
+        recover_output(&sender().ovk(), &long.actions()[index], Some(&payloads(&long)[index])),
         Outgoing::Hybrid(ref n) if n.note.value().inner() == 20
     ));
 }
@@ -1408,15 +1419,15 @@ fn sender_recovery_succeeds_where_a_substituted_key_hides_the_note_from_the_reci
     let (bundle, meta) = build(vec![(Receiver::Hybrid(substituted), 30)], None, rand::rng());
     let index = meta.output_action_index(0).unwrap();
     let action = &bundle.actions()[index];
-    let entry = &entries(&bundle)[index];
+    let payload = &payloads(&bundle)[index];
     assert!(matches!(
-        recover_output(&sender().ovk(), action, Some(entry)),
+        recover_output(&sender().ovk(), action, Some(payload)),
         Outgoing::Hybrid(ref n)
             if n.address == alice.hybrid_address(0, Scope::External)
                 && n.note.value().inner() == 30
     ));
     assert!(matches!(
-        alice.view().scan_action(action, Some(entry), false),
+        alice.view().scan_action(action, Some(payload), false),
         Incoming::Nothing
     ));
     assert!(mallory.view().scan_bundle(&bundle, false).is_empty());

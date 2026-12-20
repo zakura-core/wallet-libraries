@@ -25,6 +25,8 @@ use crate::{
 pub const FULL_VIEWING_KEY_LEN: usize = 96;
 
 /// The ZIP 32 registered key derivation context string of hybrid spending keys.
+/// The original context bytes are part of key derivation. Changing the label would
+/// derive different keys for the same seed.
 pub const HYBRID_KEY_CONTEXT: &[u8] = b"Zakura Ironwood hybrid ML-KEM-768 note delivery";
 
 /// The ZIP number under which hybrid spending keys are derived with ZIP 32 registered
@@ -154,11 +156,11 @@ impl HybridSpendingKey {
 
 /// The account's hybrid outgoing viewing key, `ovk_hybrid`: the one key with which the
 /// account encrypts what it needs to recover its own outputs, for every output it sends
-/// with hybrid delivery (payments and change, hybrid and legacy receivers alike).
+/// with hybrid note encryption (payments and change, hybrid and legacy receivers alike).
 ///
 /// It is derived from the hybrid spending key, not from the full viewing key, and the
 /// only way to get one is [`HybridViewingKey::ovk`]; so an output added through
-/// [`crate::HybridDelivery`] can never be recoverable with an outgoing viewing key of the
+/// [`crate::HybridNoteSender`] can never be recoverable with an outgoing viewing key of the
 /// full viewing key (see the [crate documentation](crate#keys)).
 ///
 /// The one key covers both payments and change, so whoever holds it recovers the
@@ -275,7 +277,7 @@ impl HybridViewingKey {
     }
 
     /// The hybrid outgoing viewing key, for every output the account sends with hybrid
-    /// delivery, payments and change alike. It is not an outgoing viewing key of the full
+    /// opaque payloads, payments and change alike. It is not an outgoing viewing key of the full
     /// viewing key, of either scope.
     pub fn ovk(&self) -> HybridOutgoingViewingKey {
         HybridOutgoingViewingKey::new(&self.ovk)
