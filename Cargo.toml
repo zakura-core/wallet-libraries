@@ -49,7 +49,7 @@ categories = ["cryptography::cryptocurrencies"]
 [workspace.dependencies]
 # Intra-workspace dependencies
 equihash = { version = "0.3", default-features = false }
-zcash_address = { version = "8.0.0-alpha.2", default-features = false, package = "zakura-address", git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
+zcash_address = { version = "8.0.0-alpha.2", default-features = false, package = "zakura-address", git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
 zcash_client_backend = { version = "0.2.0-rc.12", path = "librustzcash/zcash_client_backend", package = "zakura-client-backend" }
 # zcash_encoding 0.5.0 is a breaking release (MSRV bump + `CompactSize::write` now
 # rejects values above `MAX_COMPACT_SIZE`). To avoid forcing every dependent to
@@ -58,19 +58,19 @@ zcash_client_backend = { version = "0.2.0-rc.12", path = "librustzcash/zcash_cli
 # explicit path dependency on the local 0.5. Migrate the remaining crates one at a
 # time, then flip this back to `path = "components/zcash_encoding"` at "0.5".
 zcash_encoding = { version = "0.5", default-features = false }
-zcash_keys = { version = "8.0.0-alpha.2", default-features = false, package = "zakura-keys", git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
+zcash_keys = { version = "8.0.0-alpha.2", default-features = false, package = "zakura-keys", git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
 zcash_pool_migration = { version = "0.1.0-rc.6" }
-zcash_protocol = { version = "8.0.0-alpha.2", default-features = false, package = "zakura-protocol", git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zip321 = { version = "8.0.0-alpha.2", package = "zakura-zip321", git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
+zcash_protocol = { version = "8.0.0-alpha.2", default-features = false, package = "zakura-protocol", git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zip321 = { version = "8.0.0-alpha.2", package = "zakura-zip321", git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
 
-zcash_note_encryption = { version = "8.0.0-alpha.2", package = "zakura-note-encryption", git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zcash_primitives = { version = "8.0.0-alpha.2", default-features = false, package = "zakura-primitives", git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zcash_proofs = { version = "8.0.0-alpha.2", default-features = false, package = "zakura-proofs", git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
+zcash_note_encryption = { version = "8.0.0-alpha.2", package = "zakura-note-encryption", git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zcash_primitives = { version = "8.0.0-alpha.2", default-features = false, package = "zakura-primitives", git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zcash_proofs = { version = "8.0.0-alpha.2", default-features = false, package = "zakura-proofs", git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
 
 pczt = { version = "0.2.0-rc.8", path = "librustzcash/pczt", package = "zakura-pczt" }
 
 # Shielded protocols
-bellman = { version = "8.0.0-alpha.2", default-features = false, features = ["groth16"], package = "zakura-bellman", git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
+bellman = { version = "8.0.0-alpha.2", default-features = false, features = ["groth16"], package = "zakura-bellman", git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
 ff = { version = "0.14", default-features = false }
 group = { version = "0.14" }
 incrementalmerkletree = { version = "0.8.2", default-features = false }
@@ -82,14 +82,14 @@ zcash_spec = "0.2"
 # - Sapling
 bitvec = { version = "1", default-features = false, features = ["alloc"] }
 blake2s_simd = { version = "1", default-features = false }
-bls12_381 = { version = "8.0.0-alpha.2", package = "zakura-bls12-381", git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-jubjub = { version = "8.0.0-alpha.2", package = "zakura-jubjub", git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-redjubjub = { version = "8.0.0-alpha.2", default-features = false, package = "zakura-redjubjub", git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-sapling = { package = "zakura-sapling-crypto", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
+bls12_381 = { version = "8.0.0-alpha.2", package = "zakura-bls12-381", git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+jubjub = { version = "8.0.0-alpha.2", package = "zakura-jubjub", git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+redjubjub = { version = "8.0.0-alpha.2", default-features = false, package = "zakura-redjubjub", git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+sapling = { package = "zakura-sapling-crypto", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
 
 # - Orchard
-orchard = { version = "8.0.0-alpha.2", default-features = false, package = "zakura-orchard", git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba", features = ["backend-halo2"] }
-pasta_curves = { version = "8.0.0-alpha.2", package = "zakura-pasta-curves", git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
+orchard = { version = "8.0.0-alpha.2", default-features = false, package = "zakura-orchard", git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5", features = ["backend-halo2"] }
+pasta_curves = { version = "8.0.0-alpha.2", package = "zakura-pasta-curves", git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
 
 # - Transparent
 bip32 = { version = "0.6", default-features = false, features = ["alloc"] }
@@ -97,8 +97,8 @@ block-buffer = { version = "=0.11.0-rc.3" } # later RCs require edition2024
 crypto-common = { version = "=0.2.0-rc.1" } # later RCs require edition2024
 ripemd = { version = "0.1", default-features = false }
 secp256k1 = { version = "0.33", default-features = false, features = ["alloc"] }
-transparent = { package = "zakura-transparent", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zcash_script = { version = "0.0.4", default-features = false, package = "zakura-zcash-script", git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
+transparent = { package = "zakura-transparent", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zcash_script = { version = "0.0.4", default-features = false, package = "zakura-zcash-script", git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
 zeroize = { version = "1.7", default-features = false }
 
 # Boilerplate & missing stdlib
@@ -208,28 +208,28 @@ zip32 = { version = "0.2", default-features = false }
 # ZeWIF wallet interchange
 zewif = "1.0.0-rc.3"
 
-zcash-keys = { package = "zakura-keys", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zcash-primitives = { package = "zakura-primitives", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-bellman-pin = { package = "zakura-bellman", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-bls12-381-pin = { package = "zakura-bls12-381", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-halo2-gadgets-pin = { package = "zakura-halo2-gadgets", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-halo2-poseidon-pin = { package = "zakura-halo2-poseidon", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-halo2-proofs-pin = { package = "zakura-halo2-proofs", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-jubjub-pin = { package = "zakura-jubjub", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-note-encryption-pin = { package = "zakura-note-encryption", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-orchard-legacy-pin = { package = "zakura-orchard-legacy", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-pairing-pin = { package = "zakura-pairing", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-pasta-curves-pin = { package = "zakura-pasta-curves", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-reddsa-pin = { package = "zakura-reddsa", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-redjubjub-pin = { package = "zakura-redjubjub", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-sapling-crypto-pin = { package = "zakura-sapling-crypto", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-sinsemilla-pin = { package = "zakura-sinsemilla", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-address-pin = { package = "zakura-address", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-protocol-pin = { package = "zakura-protocol", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-transparent-pin = { package = "zakura-transparent", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-equihash-pin = { package = "zakura-equihash", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-zip321-pin = { package = "zakura-zip321", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
-zakura-proofs-pin = { package = "zakura-proofs", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba" }
+zcash-keys = { package = "zakura-keys", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zcash-primitives = { package = "zakura-primitives", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-bellman-pin = { package = "zakura-bellman", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-bls12-381-pin = { package = "zakura-bls12-381", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-halo2-gadgets-pin = { package = "zakura-halo2-gadgets", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-halo2-poseidon-pin = { package = "zakura-halo2-poseidon", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-halo2-proofs-pin = { package = "zakura-halo2-proofs", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-jubjub-pin = { package = "zakura-jubjub", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-note-encryption-pin = { package = "zakura-note-encryption", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-orchard-legacy-pin = { package = "zakura-orchard-legacy", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-pairing-pin = { package = "zakura-pairing", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-pasta-curves-pin = { package = "zakura-pasta-curves", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-reddsa-pin = { package = "zakura-reddsa", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-redjubjub-pin = { package = "zakura-redjubjub", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-sapling-crypto-pin = { package = "zakura-sapling-crypto", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-sinsemilla-pin = { package = "zakura-sinsemilla", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-address-pin = { package = "zakura-address", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-protocol-pin = { package = "zakura-protocol", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-transparent-pin = { package = "zakura-transparent", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-equihash-pin = { package = "zakura-equihash", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-zip321-pin = { package = "zakura-zip321", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
+zakura-proofs-pin = { package = "zakura-proofs", version = "8.0.0-alpha.2", default-features = false, git = "https://github.com/zakura-core/common.git", rev = "6c5f42803a9c2806d5c587220c20a295edcb3bf5" }
 
 [workspace.metadata.release]
 consolidate-commits = false

@@ -315,6 +315,65 @@ impl Display for ProposalError {
 
 impl std::error::Error for ProposalError {}
 
+/// Structural shape predicate shared by [`Step::is_canonical_crossing`],
+/// [`Step::is_built_as_canonical_crossing`], and opportunistic consolidation skipping.
+///
+/// A canonical [ZIP 318] crossing spends exactly one Orchard note, zero Ironwood notes, emits at
+/// most one Orchard change output (because from NU6.3 an Orchard spend and output cannot share an
+/// action, so a second change output would yield three Orchard actions), emits no change in any
+/// other pool (which would add a bundle no migration transfer carries), and pays the exact
+/// `canonical_fee` (a non-standard fee would partition the anonymity set).
+///
+/// [ZIP 318]: https://zips.z.cash/zip-0318
+#[cfg(feature = "orchard")]
+fn has_canonical_crossing_shape(
+    orchard_inputs: usize,
+    ironwood_inputs: usize,
+    proposed_change: &[crate::fees::ChangeValue],
+    fee_required: Zatoshis,
+    canonical_fee: Zatoshis,
+) -> bool {
+    let mut orchard_change_count = 0usize;
+    for change in proposed_change {
+        if change.output_pool() == PoolType::ORCHARD {
+            orchard_change_count += 1;
+        } else {
+            return false;
+        }
+    }
+
+    orchard_inputs == 1
+        && ironwood_inputs == 0
+        && orchard_change_count <= 1
+        && fee_required == canonical_fee
+}
+
+/// Returns whether the given pre-step components satisfy the full [ZIP 318] canonical crossing
+/// predicate (matching [`Step::is_canonical_crossing`]).
+///
+/// [ZIP 318]: https://zips.z.cash/zip-0318
+#[cfg(feature = "orchard")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_canonical_crossing_from_parts<P: PoolMigrationConstants>(
+    orchard_inputs: usize,
+    ironwood_inputs: usize,
+    proposed_change: &[crate::fees::ChangeValue],
+    sole_ironwood_payment_value: Option<Zatoshis>,
+    anchor_height: Option<BlockHeight>,
+    fee_required: Zatoshis,
+    params: &P,
+    canonical_fee: Zatoshis,
+) -> bool {
+    has_canonical_crossing_shape(
+        orchard_inputs,
+        ironwood_inputs,
+        proposed_change,
+        fee_required,
+        canonical_fee,
+    ) && sole_ironwood_payment_value.is_some_and(|value| params.is_canonical_denomination(value))
+        && anchor_height.is_some_and(|anchor| params.anchor_grid().is_boundary(anchor))
+}
+
 /// The Sapling inputs to a proposed transaction.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ShieldedInputs<NoteRef> {
@@ -1248,33 +1307,16 @@ impl<NoteRef> Step<NoteRef> {
         params: &P,
         canonical_fee: Zatoshis,
     ) -> bool {
-        self.input_count_in_pool(PoolType::ORCHARD) == 1
-            && self.input_count_in_pool(PoolType::IRONWOOD) == 0
-            && self.change_count_in_pool(PoolType::IRONWOOD) == 0
-            // At most ONE Orchard change output. The Orchard bundle must be exactly two actions,
-            // and from NU6.3 a spend and an output no longer share one, so its count is
-            // `spends + outputs`: a second change output makes three. A multi-output change
-            // strategy produces exactly that from a single large note.
-            && self.change_count_in_pool(PoolType::ORCHARD) <= 1
-            // Change anywhere else adds a bundle no migration transfer carries.
-            && self.change_count_in_pool(PoolType::SAPLING) == 0
-            && self.change_count_in_pool(PoolType::TRANSPARENT) == 0
-            && self
-                .sole_ironwood_payment_value()
-                .is_some_and(|value| params.is_canonical_denomination(value))
-            && self
-                .anchor_height()
-                .is_some_and(|anchor| params.anchor_grid().is_boundary(anchor))
-            // ZIP 318 forbids a non-standard fee, which would partition the anonymity set as
-            // surely as a non-standard shape. A `ChangeStrategy` may be built on any fee rule,
-            // including a fixed non-standard one, so a structurally perfect crossing can still
-            // carry a distinguishing fee.
-            //
-            // This condition is deliberately absent from `ironwood_bundle_padding`: the fee model
-            // decides that padding WHILE computing the fee, so it cannot test the result against a
-            // target. Keeping the fee here makes this predicate a gate on whether to keep a
-            // proposal at all, rather than an input the builder must reproduce.
-            && self.balance().fee_required() == canonical_fee
+        is_canonical_crossing_from_parts(
+            self.input_count_in_pool(PoolType::ORCHARD),
+            self.input_count_in_pool(PoolType::IRONWOOD),
+            self.balance().proposed_change(),
+            self.sole_ironwood_payment_value(),
+            self.anchor_height(),
+            self.balance().fee_required(),
+            params,
+            canonical_fee,
+        )
     }
 
     /// Returns whether the builder must give this step the ZIP 318 rolling expiry: the fee model
@@ -1294,19 +1336,18 @@ impl<NoteRef> Step<NoteRef> {
     /// [`InputSource`]: crate::data_api::InputSource
     #[cfg(feature = "orchard")]
     pub(crate) fn is_built_as_canonical_crossing(&self, canonical_fee: Zatoshis) -> bool {
-        self.input_count_in_pool(PoolType::ORCHARD) == 1
-            && self.input_count_in_pool(PoolType::IRONWOOD) == 0
-            && self.change_count_in_pool(PoolType::IRONWOOD) == 0
-            && self.change_count_in_pool(PoolType::ORCHARD) <= 1
-            && self.change_count_in_pool(PoolType::SAPLING) == 0
-            && self.change_count_in_pool(PoolType::TRANSPARENT) == 0
-            && self.sole_ironwood_payment_value().is_some()
+        has_canonical_crossing_shape(
+            self.input_count_in_pool(PoolType::ORCHARD),
+            self.input_count_in_pool(PoolType::IRONWOOD),
+            self.balance().proposed_change(),
+            self.balance().fee_required(),
+            canonical_fee,
+        ) && self.sole_ironwood_payment_value().is_some()
             // The single Ironwood output was costed without a padding dummy.
             && self
                 .balance()
                 .dummy_outputs()
                 .is_some_and(|dummies| dummies.ironwood() == 0)
-            && self.balance().fee_required() == canonical_fee
     }
 
     /// The transactional bundle padding the transaction builder must use for this step's Ironwood
