@@ -556,6 +556,21 @@ impl Pczt {
         Ok(out)
     }
 
+    /// Updates a legacy transparent output (ZIP 374 Updater), such as to add the BIP 32
+    /// derivation of the wallet's key that it pays, so a signer can show it as the user's.
+    pub fn update_legacy_output(
+        &mut self,
+        index: usize,
+        f: impl FnOnce(legacy::OutputUpdater<'_>) -> Result<(), legacy::UpdaterError>,
+    ) -> Result<(), Error> {
+        self.legacy
+            .update_with(|mut updater| updater.update_output_with(index, f))
+            .map_err(|e| match e {
+                legacy::UpdaterError::InvalidIndex => Error::InvalidIndex,
+                _ => Error::InvalidLegacy,
+            })
+    }
+
     // -------------------------------------------------------------------------
     // IO Finalizer
     // -------------------------------------------------------------------------
