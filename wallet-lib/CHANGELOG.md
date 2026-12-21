@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.13] - 2026-12-21
+
+### Changed
+
+- Use the Zakura wallet backend and SQLite 0.2.0-rc.13 with opt-in shielded note consolidation.
+
 ## [0.2.0-rc.12] - 2026-12-19
 
 ### Changed
