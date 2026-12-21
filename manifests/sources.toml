@@ -108,12 +108,12 @@ arti-client = { package = "zakura-arti-client", version = "=0.47.0-zakura.1", re
 fs-mistrust = { package = "zakura-fs-mistrust", version = "=0.16.0-zakura.1" }
 tor-rtcompat = { package = "zakura-tor-rtcompat", version = "=0.47.0-zakura.1" }
 
-# Pin the Ironwood opaque payload APIs from zakura-core/common#949 until
+# Pin the Ironwood opaque payload APIs from zakura-core/common#948 until
 # they are published. Cargo ignores dependency workspaces' patches, so direct
 # dependencies carry the same revision for path and Git consumers.
 [common_git]
 git = "https://github.com/zakura-core/common.git"
-rev = "43e6ba61f9efc2604374fbd2ed638ebd1abf48ab"
+rev = "c20ea37a438c326c21579f408e15981e8cb55579"
 
 # Non-renamed ecosystem crates selected independently of upstream. The generated
 # workspace keeps upstream's other dependency metadata while replacing these
