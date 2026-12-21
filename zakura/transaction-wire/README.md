@@ -78,7 +78,7 @@ Version 7 supports the registered NU8 bundle types at variant zero, including th
 
 Each `Action::opaque_payload` borrows bytes from the input. An empty slice means the payload is present with length zero. An absent payload means the bundle uses a different variant. The transaction ID commits to the shared length and the ordered payload hashes through `ironwood_opaque_payloads_digest`. A bundle must have at least one action, and all three maps must name the same Ironwood variant.
 
-The reader applies the ordinary coinbase rules and rejects variant 2 under known branches before NU9. It accepts unknown branch IDs for forward compatibility. To check activation at a block height, callers must also compare the transaction's branch ID with the branch active at that height.
+Variant 2 uses the same coinbase wire layout as variant 0. The reader rejects variant 2 under known branches before NU9. It accepts unknown branch IDs for forward compatibility. To check activation at a block height, callers must also compare the transaction's branch ID with the branch active at that height.
 
 The reader checks map ordering, the association of each authorization with its effecting payload, and the layout of each payload. Coinbase heights and deposits must be nonzero, lockbox IDs and miner signal codes must strictly increase, and miner data is limited to 94 bytes. Unknown types or variants return an explicit error. The reader cannot identify an opaque effect without an external digest. It does not validate the balance between bundles or the economic rules for coinbase transactions.
 

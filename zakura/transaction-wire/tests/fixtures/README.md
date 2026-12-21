@@ -34,8 +34,7 @@ Actions unless otherwise indicated.
 - `opaque_payload_shortest`: 1-byte payloads; transparent inputs shielded to Ironwood.
 - `opaque_payload_three_byte_length`: 253-byte payloads, the shortest length whose
   CompactSize takes three bytes; transparent inputs shielded to Ironwood.
-- `opaque_payload_kem_length`: 1,088-byte payloads, the length of an ML-KEM-768
-  ciphertext; transparent, Sapling, Orchard and Ironwood bundles.
+- `opaque_payload_1088`: 1,088-byte payloads with transparent, Sapling, Orchard and Ironwood bundles.
 - `opaque_payload_longest`: 2,048-byte payloads, the longest allowed; transparent,
   Sapling, Orchard and Ironwood bundles.
 

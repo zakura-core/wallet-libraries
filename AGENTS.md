@@ -26,10 +26,6 @@ Use ‘PQ transparent’ for outputs, receivers, coins, payments, balances, and 
   post-quantum transparent keys (ZIP 333 key derivation, `PqSigner`, key
   pool). Keep it free of Common crates other than
   `zakura-protocol`.
-- `zakura/ironwood-hybrid-encryption`: package `zakura-ironwood-hybrid-encryption`,
-  an unpublished prototype of hybrid ML-KEM-768 Ironwood notes in NU9 opaque
-  payloads (regtest only). It builds against the unreleased Common commit pinned
-  in `manifests/sources.toml` `[common_git]`.
 - Node chain readers live in wallet-pir; never add node or wallet-pir packages
   to this repository's dependency graph.
 - `wallet-lib/`: package `zakura-wallet-lib`; its `zakura` and `lrz` backends
