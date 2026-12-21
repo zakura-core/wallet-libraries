@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.13] - 2026-12-21
+
+### Changed
+
+- Use the 0.2.0-rc.13 backend for opt-in shielded note consolidation during payments.
+
 ## [0.2.0-rc.12] - 2026-12-19
 
 ### Added
