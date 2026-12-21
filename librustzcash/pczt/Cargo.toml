@@ -45,7 +45,7 @@ sapling = { workspace = true, optional = true, features = ["wallet"] }
 # but leaves the backend to the application, like `zcash_primitives`. The `orchard`
 # feature still selects Halo2. While manifests/sources.toml has a `[common_git]`
 # table, this declaration must carry the same Git revision as the generated ones.
-orchard = { package = "zakura-orchard", version = "8.0.0-alpha.2", git = "https://github.com/zakura-core/common.git", rev = "c20ea37a438c326c21579f408e15981e8cb55579", default-features = false, optional = true, features = ["wallet"] }
+orchard = { package = "zakura-orchard", version = "8.0.0-alpha.2", git = "https://github.com/zakura-core/common.git", rev = "97e0e1341d2a38e267fa7d252a269582202b76ba", default-features = false, optional = true, features = ["wallet"] }
 pasta_curves = { workspace = true, optional = true }
 
 # Dependencies used internally:

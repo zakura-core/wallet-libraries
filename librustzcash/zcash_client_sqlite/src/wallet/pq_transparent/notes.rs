@@ -24,7 +24,7 @@ use zcash_client_backend::{
 };
 use zcash_primitives::transaction::{
     Transaction,
-    fees::{FeeRule as _, zip317::FeeRule},
+    fees::{FeeRule as _, IronwoodFeeInputs, zip317::FeeRule},
     v7::PqTxOut,
 };
 use zcash_protocol::{
@@ -168,7 +168,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                                     0,
                                     0,
                                     0,
-                                    count,
+                                    IronwoodFeeInputs::without_payloads(count),
                                 )
                                 .map_err(|_| {
                                     PqTransparentWalletError::Payment(PaymentError::Build)
