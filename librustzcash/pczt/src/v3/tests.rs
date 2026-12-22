@@ -362,6 +362,71 @@ fn a_coinbase_coin_funds_a_transparent_output_only_on_regtest() {
     }
 }
 
+/// A wallet records its key's derivation on a legacy output it pays, and the record crosses
+/// the wire for a signer to check. An index past the outputs is refused.
+#[test]
+fn legacy_output_derivation_crosses_the_wire() {
+    let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+    let pk = secp256k1::PublicKey::from_secret_key(&key);
+    let own = TransparentAddress::from_pubkey(&pk);
+    let funding = seed_coin(&own, &[100_000]);
+    let rule = zip317::FeeRule::standard();
+    // The PQ output makes it a v7 payment.
+    let payment = |value| {
+        let mut builder = builder_for(network());
+        builder
+            .add_transparent_p2pkh_input(
+                pk,
+                OutPoint::new(*funding.txid().as_ref(), 0),
+                funding.transparent_bundle().unwrap().vout[0].clone(),
+            )
+            .unwrap();
+        builder
+            .add_transparent_output(&own, Zatoshis::const_from_u64(50_000))
+            .unwrap();
+        builder
+            .add_transparent_pq_output::<Infallible>(ParameterSet::Bonsai, &[3; 32], value)
+            .unwrap();
+        builder
+    };
+    let fee = payment(Zatoshis::const_from_u64(1)).get_fee(&rule).unwrap();
+    let mut request = proposal(
+        payment((Zatoshis::const_from_u64(50_000) - fee).unwrap()),
+        &rule,
+    );
+    let hardened = |i: u32| i | 0x8000_0000;
+    let derivation = || {
+        legacy::Bip32Derivation::parse(
+            [7; 32],
+            vec![
+                hardened(44),
+                hardened(network().coin_type()),
+                hardened(0),
+                1,
+                4,
+            ],
+        )
+        .unwrap()
+    };
+    request
+        .update_legacy_output(0, |mut output| {
+            output.set_bip32_derivation(pk.serialize(), derivation());
+            Ok(())
+        })
+        .unwrap();
+    let parsed = Pczt::parse(&request.serialize(), &network(), 12.into()).unwrap();
+    assert_eq!(
+        parsed.transparent().outputs()[0]
+            .bip32_derivation()
+            .get(&pk.serialize()),
+        Some(&derivation())
+    );
+    assert!(matches!(
+        request.update_legacy_output(1, |_| Ok(())),
+        Err(Error::InvalidIndex)
+    ));
+}
+
 /// ZIP 374 allows `PqKeyOrigin.path[2]` in `{0, 1}` for ZIP 333 on the wire, while ZIP 333's initial
 /// restriction causes a signer to refuse deriving a scope-1 key.
 #[test]
