@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.14] - 2026-12-22
+
+### Changed
+
+- Use the 0.2.0-rc.9 PCZT crate.
+
 ## [0.2.0-rc.13] - 2026-12-21
 
 ### Added

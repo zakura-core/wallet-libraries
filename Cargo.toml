@@ -50,7 +50,7 @@ categories = ["cryptography::cryptocurrencies"]
 # Intra-workspace dependencies
 equihash = { version = "0.3", default-features = false }
 zcash_address = { version = "7.0.1-rc.3", default-features = false, package = "zakura-address" }
-zcash_client_backend = { version = "0.2.0-rc.13", path = "librustzcash/zcash_client_backend", package = "zakura-client-backend" }
+zcash_client_backend = { version = "0.2.0-rc.14", path = "librustzcash/zcash_client_backend", package = "zakura-client-backend" }
 # zcash_encoding 0.5.0 is a breaking release (MSRV bump + `CompactSize::write` now
 # rejects values above `MAX_COMPACT_SIZE`). To avoid forcing every dependent to
 # migrate at once, the workspace default stays pinned to the published 0.4; only
@@ -67,7 +67,7 @@ zcash_note_encryption = { version = "7.0.1-rc.3", package = "zakura-note-encrypt
 zcash_primitives = { version = "7.0.1-rc.3", default-features = false, package = "zakura-primitives" }
 zcash_proofs = { version = "7.0.1-rc.3", default-features = false, package = "zakura-proofs" }
 
-pczt = { version = "0.2.0-rc.8", path = "librustzcash/pczt", package = "zakura-pczt" }
+pczt = { version = "0.2.0-rc.9", path = "librustzcash/pczt", package = "zakura-pczt" }
 
 # Shielded protocols
 bellman = { version = "7.0.1-rc.3", default-features = false, features = ["groth16"], package = "zakura-bellman" }
