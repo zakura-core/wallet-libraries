@@ -87,6 +87,12 @@ and this library adheres to Rust's notion of
 
 - ZeWIF imports, pending transaction history and receipt attribution now recognize compatible branch IDs.
 
+### Added
+
+- `WalletDb::requeue_one_time_lookup` keeps a lookup whose request failed in
+  transit due behind the others, without a backoff, so four lookups that keep
+  failing no longer hide a fifth from `one_time_recovery`.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed
