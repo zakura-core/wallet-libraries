@@ -452,7 +452,9 @@ impl Pczt {
     /// any existing Sapling spend proofs are cleared because spend proofs commit to the
     /// anchor (output proofs do not).
     pub fn set_sapling_anchor(&mut self, anchor: [u8; 32]) -> Result<(), Error> {
-        if Option::<sapling::Anchor>::from(sapling::Anchor::from_bytes(anchor)).is_none() {
+        if anchor == crate::common::ZERO_ANCHOR
+            || Option::<sapling::Anchor>::from(sapling::Anchor::from_bytes(anchor)).is_none()
+        {
             return Err(Error::InvalidSapling);
         }
         if let Some(bundle) =
@@ -475,7 +477,9 @@ impl Pczt {
     /// Validates the anchor encoding before mutating the bundle. If the anchor changes,
     /// any existing Orchard proof is cleared.
     pub fn set_orchard_anchor(&mut self, anchor: [u8; 32]) -> Result<(), Error> {
-        if Option::<orchard::Anchor>::from(orchard::Anchor::from_bytes(anchor)).is_none() {
+        if anchor == crate::common::ZERO_ANCHOR
+            || Option::<orchard::Anchor>::from(orchard::Anchor::from_bytes(anchor)).is_none()
+        {
             return Err(Error::InvalidOrchard);
         }
         let bundle = self.orchard.as_mut().ok_or(Error::InvalidOrchard)?;
@@ -491,7 +495,9 @@ impl Pczt {
     /// Validates the anchor encoding before mutating the bundle. If the anchor changes,
     /// any existing Ironwood proof is cleared.
     pub fn set_ironwood_anchor(&mut self, anchor: [u8; 32]) -> Result<(), Error> {
-        if Option::<orchard::Anchor>::from(orchard::Anchor::from_bytes(anchor)).is_none() {
+        if anchor == crate::common::ZERO_ANCHOR
+            || Option::<orchard::Anchor>::from(orchard::Anchor::from_bytes(anchor)).is_none()
+        {
             return Err(Error::InvalidIronwood);
         }
         let bundle = self.ironwood.as_mut().ok_or(Error::InvalidIronwood)?;
@@ -636,9 +642,9 @@ impl Pczt {
     }
 
     /// Proves the Sapling bundle with the supplied spend and output provers.
-    /// Does nothing without a Sapling bundle. Fails with [`Error::MissingAnchor`] if the
-    /// Sapling anchor has not been set yet. Rejects inconsistent witnesses
-    /// before calling the prover, even if the path and anchor arrived separately.
+    /// Returns [`Error::MissingAnchor`] for spends without an anchor. Outputs
+    /// alone need no anchor. Rejects inconsistent witnesses before calling the
+    /// prover, even if the path and anchor arrived separately.
     #[cfg(all(feature = "v3", feature = "prover"))]
     pub fn prove_sapling<SP, OP>(
         &mut self,
@@ -1142,8 +1148,8 @@ impl Pczt {
     /// Extracts the authorized v7 transaction and verifies its legacy P2PKH scripts, PQ
     /// input scripts, and shielded binding signatures (ZIP 374 Transaction Extractor).
     ///
-    /// Every non-empty shielded bundle must have its anchor and `bsk` set; returns
-    /// [`Error::MissingAnchor`] if an anchor is absent. Shielded zk-proof verification is
+    /// Every non-empty shielded bundle must have its `bsk` set. Sapling spends and
+    /// Orchard-protocol actions also require an anchor. Shielded zk-proof verification is
     /// left to the caller's verifier.
     ///
     /// Call [`Pczt::verify_spent_coins`] beforehand if your policy requires checking

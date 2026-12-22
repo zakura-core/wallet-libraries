@@ -64,14 +64,11 @@ mod tests {
     use super::SaplingError;
     use crate::{roles::creator::Creator, roles::prover::Prover, sapling::Spend};
 
-    #[test]
-    fn create_sapling_proofs_fails_when_anchor_absent() {
-        let mut pczt = Creator::new(BranchId::Nu6_3.into(), 100, 133, None, None)
+    fn request_with_spend(branch: BranchId) -> crate::Pczt {
+        let mut pczt = Creator::new(branch.into(), 100, 133, None, None)
             .unwrap()
             .build()
             .unwrap();
-        // A non-empty bundle whose anchor is absent MUST be rejected with a typed
-        // error before proving is attempted, rather than panicking.
         pczt.sapling.spends.push(Spend {
             cv: [1; 32],
             nullifier: [2; 32],
@@ -91,7 +88,27 @@ mod tests {
             dummy_ask: None,
             proprietary: BTreeMap::new(),
         });
+        pczt
+    }
 
+    #[test]
+    fn v1_rejects_zero_anchor_for_sapling_spends() {
+        let mut pczt = request_with_spend(BranchId::Nu6);
+        assert!(matches!(
+            crate::v1::Pczt::try_from(pczt.clone()),
+            Err(crate::EncodingError::RequiresV2)
+        ));
+        pczt.sapling.anchor = Some([42; 32]);
+        let mut bytes = crate::v1::Pczt::try_from(pczt).unwrap().serialize();
+        assert!(crate::parse(&bytes).is_ok());
+        let offset = bytes.windows(32).position(|w| w == [42; 32]).unwrap();
+        bytes[offset..offset + 32].fill(0);
+        assert!(crate::parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn create_sapling_proofs_fails_when_anchor_absent() {
+        let pczt = request_with_spend(BranchId::Nu6_3);
         let prover = LocalTxProver::bundled();
         assert!(matches!(
             Prover::new(pczt).create_sapling_proofs(&prover, &prover),

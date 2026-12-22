@@ -58,10 +58,6 @@ impl<P> Bundle<P> {
     };
 }
 
-/// The default anchor used as a parse-time placeholder for redacted empty
-/// Sapling bundles.
-pub(crate) const DEFAULT_ANCHOR: [u8; 32] = [0; 32];
-
 /// Information about a Sapling spend within a transaction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Getters)]
 pub struct Spend<P = ()> {
@@ -502,13 +498,19 @@ pub(crate) mod v1 {
         bsk: Option<[u8; 32]>,
     }
 
+    impl Bundle {
+        pub(crate) fn missing_anchor(&self) -> bool {
+            !self.spends.is_empty() && self.anchor == crate::common::ZERO_ANCHOR
+        }
+    }
+
     impl TryFrom<super::Bundle> for Bundle {
         type Error = crate::EncodingError;
 
         fn try_from(bundle: super::Bundle) -> Result<Self, Self::Error> {
-            let anchor = match bundle.anchor {
+            let anchor = match bundle.anchor.and_then(crate::common::decode_anchor) {
                 Some(anchor) => anchor,
-                None if bundle.spends.is_empty() => super::DEFAULT_ANCHOR,
+                None if bundle.spends.is_empty() => crate::common::ZERO_ANCHOR,
                 None => return Err(crate::EncodingError::RequiresV2),
             };
 
@@ -528,7 +530,7 @@ pub(crate) mod v1 {
                 spends: bundle.spends,
                 outputs: bundle.outputs,
                 value_sum: bundle.value_sum,
-                anchor: Some(bundle.anchor),
+                anchor: crate::common::decode_anchor(bundle.anchor),
                 bsk: bundle.bsk,
             }
         }
@@ -558,8 +560,9 @@ pub(crate) mod v2 {
     /// Encodes a logical Sapling bundle for the v2 PCZT format, owning the
     /// decision of whether the bundle can be omitted. A bundle that is exactly
     /// equal to [`super::EMPTY_BUNDLE`] serializes to `None` and is dropped from
-    /// the encoding. An explicit anchor, even all zeroes, is present in v2.
-    pub(crate) fn encode(bundle: super::Bundle) -> Option<super::Bundle> {
+    /// the encoding. Normalize legacy zeros before checking for omission.
+    pub(crate) fn encode(mut bundle: super::Bundle) -> Option<super::Bundle> {
+        bundle.anchor = bundle.anchor.and_then(crate::common::decode_anchor);
         (bundle != super::EMPTY_BUNDLE).then_some(bundle)
     }
 }
@@ -570,8 +573,7 @@ impl<P: Default> Bundle<P> {
     ///
     /// If the bundle's `anchor` is absent and `anchor_requirement` is
     /// [`AnchorRequirement::Required`], returns [`ParseError::MissingAnchor`] unless the
-    /// bundle has no spends or outputs (in which case there is nothing to prove or
-    /// extract).
+    /// bundle has no spends.
     ///
     /// [`AnchorRequirement::Required`]: crate::common::AnchorRequirement::Required
     pub(crate) fn into_parsed(
@@ -580,10 +582,7 @@ impl<P: Default> Bundle<P> {
     ) -> Result<Parsed, ParseError> {
         let wire_anchor = self.anchor;
         let anchor = anchor_requirement
-            .resolve(
-                wire_anchor,
-                self.spends.is_empty() && self.outputs.is_empty(),
-            )
+            .resolve(wire_anchor, !self.spends.is_empty())
             .ok_or(ParseError::MissingAnchor)?;
 
         let spends = self
@@ -855,7 +854,7 @@ impl Parsed {
 mod tests {
     use rand_chacha_10::{ChaCha20Rng, rand_core::SeedableRng};
 
-    use super::{Bundle, ParseError};
+    use super::Bundle;
     use crate::common::AnchorRequirement;
 
     fn output_only_bundle() -> Bundle {
@@ -885,24 +884,13 @@ mod tests {
     }
 
     #[test]
-    fn output_only_bundle_requires_anchor_when_required() {
-        assert!(matches!(
-            output_only_bundle().into_parsed(AnchorRequirement::Required),
-            Err(ParseError::MissingAnchor)
-        ));
-    }
-
-    #[test]
-    fn output_only_bundle_preserves_absent_anchor_when_not_required() {
+    fn output_only_bundle_preserves_absent_anchor() {
         let bundle = output_only_bundle();
-        let output_count = bundle.outputs.len();
-
-        let parsed = bundle.into_parsed(AnchorRequirement::NotRequired).unwrap();
-        assert!(parsed.bundle.spends().is_empty());
-        assert_eq!(parsed.bundle.outputs().len(), output_count);
-
-        let reserialized = parsed.reserialize();
-        assert!(reserialized.anchor.is_none());
-        assert_eq!(reserialized.outputs.len(), output_count);
+        assert!(!bundle.outputs.is_empty());
+        for requirement in [AnchorRequirement::Required, AnchorRequirement::NotRequired] {
+            let parsed = bundle.clone().into_parsed(requirement).unwrap();
+            assert!(parsed.bundle.spends().is_empty());
+            assert_eq!(parsed.reserialize(), bundle);
+        }
     }
 }

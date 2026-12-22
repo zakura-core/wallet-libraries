@@ -49,16 +49,10 @@ mod tests {
     #[cfg(feature = "tx-extractor")]
     #[test]
     fn extract_fails_on_empty() {
-        let pczt = Creator::new(
-            BranchId::Nu6.into(),
-            10_000_000,
-            133,
-            Some([0; 32]),
-            Some([0; 32]),
-        )
-        .unwrap()
-        .build()
-        .unwrap();
+        let pczt = Creator::new(BranchId::Nu6.into(), 10_000_000, 133, None, None)
+            .unwrap()
+            .build()
+            .unwrap();
 
         // Extraction fails because we haven't run the IO Finalizer.
         // Extraction fails in Sapling because we happen to extract it before Orchard.
@@ -73,16 +67,10 @@ mod tests {
     #[cfg(feature = "io-finalizer")]
     #[test]
     fn io_finalizer_fails_on_empty() {
-        let pczt = Creator::new(
-            BranchId::Nu6.into(),
-            10_000_000,
-            133,
-            Some([0; 32]),
-            Some([0; 32]),
-        )
-        .unwrap()
-        .build()
-        .unwrap();
+        let pczt = Creator::new(BranchId::Nu6.into(), 10_000_000, 133, None, None)
+            .unwrap()
+            .build()
+            .unwrap();
 
         // IO finalization fails on spends because we happen to check them first.
         assert!(matches!(

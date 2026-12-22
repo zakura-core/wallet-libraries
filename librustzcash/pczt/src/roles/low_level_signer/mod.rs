@@ -305,7 +305,7 @@ mod tests {
                 .collect(),
             flags: 0,
             value_sum: (0, false),
-            anchor: Some([0; 32]),
+            anchor: Some([1; 32]),
             note_version: NoteVersion::V2,
             zkproof: None,
             bsk: None,

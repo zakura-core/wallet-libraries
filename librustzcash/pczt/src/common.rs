@@ -14,20 +14,17 @@ pub(crate) const FLAG_TRANSPARENT_OUTPUTS_MODIFIABLE: u8 = 0b0000_0010;
 pub(crate) const FLAG_HAS_SIGHASH_SINGLE: u8 = 0b0000_0100;
 pub(crate) const FLAG_SHIELDED_MODIFIABLE: u8 = 0b1000_0000;
 
-/// A placeholder anchor used internally when parsing a shielded bundle for an
-/// operation that does not read the anchor's value. Zero is always a valid anchor
-/// encoding for the Sapling, Orchard, and Ironwood note commitment trees.
-#[cfg(any(
-    feature = "io-finalizer",
-    feature = "orchard",
-    feature = "v3-signer",
-    feature = "sapling",
-    feature = "signer",
-    feature = "tx-extractor"
-))]
-pub(crate) const PLACEHOLDER_ANCHOR: [u8; 32] = [0; 32];
+/// ZIP 374 reserves zero for an absent v1 anchor. The protocol crates also
+/// require a concrete field element for operations that ignore the anchor.
+/// Parsed bundles keep the wire option separately so this value stays local.
+pub(crate) const ZERO_ANCHOR: [u8; 32] = [0; 32];
 
-/// Governs whether a non-empty shielded bundle's `anchor` must be set in order to parse
+/// Decode a v1 field or the payload of a legacy v2 anchor.
+pub(crate) fn decode_anchor(bytes: [u8; 32]) -> Option<[u8; 32]> {
+    (bytes != ZERO_ANCHOR).then_some(bytes)
+}
+
+/// Governs whether a shielded bundle's `anchor` must be set in order to parse
 /// it into the form used by the payment protocol crates.
 ///
 /// [ZIP 374](https://zips.z.cash/zip-0374) makes the anchor of a v6 transaction's
@@ -51,7 +48,7 @@ pub(crate) enum AnchorRequirement {
     /// are the only operations lenient enough to use it.
     NotRequired,
     /// The operation requires the anchor's real value; parsing fails if it is absent
-    /// from a non-empty bundle.
+    /// from a bundle with Sapling spends or Orchard-protocol actions.
     Required,
 }
 
@@ -82,23 +79,17 @@ impl AnchorRequirement {
         }
     }
 
-    /// Resolves a shielded bundle's wire `anchor` to the anchor that should be used
-    /// when parsing it, given whether the bundle has no transaction items (no Sapling
-    /// spends or outputs, or no Orchard-protocol actions).
-    ///
-    /// Returns `None` to mean "the anchor is absent and required"; callers should map
-    /// that case to their own missing-anchor error. An absent anchor on an empty bundle
-    /// resolves to [`PLACEHOLDER_ANCHOR`], since there is nothing to prove or extract.
+    /// A Sapling spend or an Orchard-protocol action uses the anchor.
+    /// An output-only Sapling bundle never does, even during extraction.
     pub(crate) fn resolve(
         self,
         anchor: Option<[u8; 32]>,
-        bundle_is_empty: bool,
+        depends_on_anchor: bool,
     ) -> Option<[u8; 32]> {
         match (self, anchor) {
             (_, Some(anchor)) => Some(anchor),
-            (AnchorRequirement::NotRequired, None) => Some(PLACEHOLDER_ANCHOR),
-            (AnchorRequirement::Required, None) if bundle_is_empty => Some(PLACEHOLDER_ANCHOR),
-            (AnchorRequirement::Required, None) => None,
+            (AnchorRequirement::Required, None) if depends_on_anchor => None,
+            (_, None) => Some(ZERO_ANCHOR),
         }
     }
 }
