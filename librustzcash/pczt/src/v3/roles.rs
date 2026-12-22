@@ -558,6 +558,7 @@ impl Pczt {
 
     /// Updates a legacy transparent output (ZIP 374 Updater), such as to add the BIP 32
     /// derivation of the wallet's key that it pays, so a signer can show it as the user's.
+    #[cfg(feature = "v3")]
     pub fn update_legacy_output(
         &mut self,
         index: usize,
