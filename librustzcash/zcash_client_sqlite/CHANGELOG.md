@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.14] - 2026-12-22
+
 ### Added
 
 - `WalletDb::set_public_input_freshness` (and `with_public_input_freshness`) lets a wallet in public transparent mode spend a transparent output only once it has been observed unspent through the block before the target. Selection leaves out an output that lags, and `check_transparent_transaction_inputs` refuses it as `AuthorityRefusal::Pending`. Off by default.
