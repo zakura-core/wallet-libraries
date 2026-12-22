@@ -1212,7 +1212,7 @@ fn ironwood_bundle_survives_the_wire() {
     // Removing Ironwood actions removes their contribution to the balance.
     let mut wire: Wire = postcard::from_bytes(&bytes[crate::VERSIONED_HEADER_LEN..]).unwrap();
     let mut empty = orchard_wire::EMPTY_IRONWOOD;
-    empty.anchor = Some([0; 32]);
+    empty.anchor = Some([1; 32]);
     wire.ironwood = Some(orchard_wire::v3::Bundle::try_from(empty).unwrap());
     let emptied = postcard::to_extend(&wire, serialize_header(MAGIC_BYTES, VERSION)).unwrap();
     assert!(matches!(

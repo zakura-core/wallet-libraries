@@ -24,30 +24,33 @@ const EXPLICIT_ZERO: &str = concat!(
 );
 
 #[test]
-fn v2_compat_round_trips_released_and_explicit_zero_bytes() {
-    for fixture in [OMITTED, PRESENT, EXPLICIT_ZERO] {
+fn v2_compat_normalizes_legacy_zero_anchors_once() {
+    for (fixture, canonical) in [
+        (OMITTED, OMITTED),
+        (PRESENT, PRESENT),
+        (EXPLICIT_ZERO, OMITTED),
+    ] {
         let bytes = hex::decode(fixture).unwrap();
+        let expected = hex::decode(canonical).unwrap();
         let decoded = Pczt::parse(&bytes).unwrap();
-        assert_eq!(v2::Pczt::try_from(decoded).unwrap().serialize(), bytes);
+        assert_eq!(v2::Pczt::try_from(decoded).unwrap().serialize(), expected);
+        let wire: v2::Pczt = postcard::from_bytes(&bytes[8..]).unwrap();
+        assert_eq!(wire.serialize(), expected);
     }
 }
 
 #[test]
 fn v2_compat_writes_anchors_in_the_released_layout() {
-    for (anchor, expected) in [(42, PRESENT), (0, EXPLICIT_ZERO)] {
-        let request = Creator::new(
-            BranchId::Nu6_3.into(),
-            10_000_000,
-            133,
-            Some([anchor; 32]),
-            Some([anchor; 32]),
-        )
-        .unwrap()
-        .with_ironwood_anchor([anchor; 32])
-        .unwrap()
-        .build()
-        .unwrap();
-        let bytes = v2::Pczt::try_from(request).unwrap().serialize();
+    for (anchor, expected) in [(Some([42; 32]), PRESENT), (None, OMITTED)] {
+        let creator =
+            Creator::new(BranchId::Nu6_3.into(), 10_000_000, 133, anchor, anchor).unwrap();
+        let creator = match anchor {
+            Some(value) => creator.with_ironwood_anchor(value).unwrap(),
+            None => creator,
+        };
+        let bytes = v2::Pczt::try_from(creator.build().unwrap())
+            .unwrap()
+            .serialize();
         assert_eq!(hex::encode(bytes), expected);
     }
 }

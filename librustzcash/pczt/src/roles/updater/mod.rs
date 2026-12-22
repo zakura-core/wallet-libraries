@@ -71,8 +71,8 @@ impl Updater {
     /// Sapling spend proofs depend on the anchor, so this must be called before
     /// proof creation for Sapling spends.
     ///
-    /// Returns an error if the PCZT's transaction format does not support this
-    /// update, if any Sapling spend proof is already present, or if the PCZT
+    /// Returns an error for an all-zero anchor, if the transaction format does
+    /// not support this update, if any Sapling spend proof is already present, or if the PCZT
     /// already contains a different Sapling anchor.
     #[cfg(feature = "sapling")]
     pub fn set_sapling_anchor(
@@ -92,8 +92,8 @@ impl Updater {
     /// Orchard proofs depend on the anchor, so this must be called before proof
     /// creation.
     ///
-    /// Returns an error if the PCZT's transaction format does not support this
-    /// update, if an Orchard proof is already present, or if the PCZT already
+    /// Returns an error for an all-zero anchor, if the transaction format does
+    /// not support this update, if an Orchard proof is already present, or if the PCZT already
     /// contains a different Orchard anchor.
     #[cfg(feature = "orchard")]
     pub fn set_orchard_anchor(
@@ -113,8 +113,8 @@ impl Updater {
     /// Ironwood proofs depend on the anchor, so this must be called before proof
     /// creation.
     ///
-    /// Returns an error if the PCZT's transaction format does not support this
-    /// update, if an Ironwood proof is already present, or if the PCZT already
+    /// Returns an error for an all-zero anchor, if the transaction format does
+    /// not support this update, if an Ironwood proof is already present, or if the PCZT already
     /// contains a different Ironwood anchor.
     #[cfg(feature = "orchard")]
     pub fn set_ironwood_anchor(
@@ -259,6 +259,9 @@ fn ensure_anchor_update_supported(global: &Global) -> Result<(), AnchorUpdateErr
 
 #[cfg(any(feature = "sapling", feature = "orchard"))]
 fn set_anchor(slot: &mut Option<[u8; 32]>, anchor: [u8; 32]) -> Result<(), AnchorUpdateError> {
+    if anchor == crate::common::ZERO_ANCHOR {
+        return Err(AnchorUpdateError::ReservedAnchor);
+    }
     match slot {
         Some(existing) if *existing != anchor => Err(AnchorUpdateError::ConflictingAnchor),
         _ => {
@@ -325,6 +328,8 @@ impl GlobalUpdater<'_> {
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AnchorUpdateError {
+    /// ZIP 374 reserves the all-zero anchor for absence.
+    ReservedAnchor,
     /// The PCZT transaction format does not support this update.
     UnsupportedTransactionFormat,
     /// The PCZT's consensus branch ID is unrecognized.
@@ -341,6 +346,7 @@ pub enum AnchorUpdateError {
 impl core::fmt::Display for AnchorUpdateError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            AnchorUpdateError::ReservedAnchor => write!(f, "the all-zero anchor is reserved"),
             AnchorUpdateError::UnsupportedTransactionFormat => {
                 write!(
                     f,

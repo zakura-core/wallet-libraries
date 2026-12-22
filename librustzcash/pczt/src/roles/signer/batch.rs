@@ -346,16 +346,10 @@ mod tests {
     }
 
     fn v5_pczt(expiry_height: u32) -> Pczt {
-        Creator::new(
-            BranchId::Nu6.into(),
-            expiry_height,
-            133,
-            Some([0; 32]),
-            Some([0; 32]),
-        )
-        .unwrap()
-        .build()
-        .unwrap()
+        Creator::new(BranchId::Nu6.into(), expiry_height, 133, None, None)
+            .unwrap()
+            .build()
+            .unwrap()
     }
 
     #[test]
@@ -409,6 +403,19 @@ mod tests {
                 .serialize(),
             expected
         );
+    }
+
+    #[test]
+    fn request_parse_rejects_non_v5_transactions_in_v1() {
+        let wire = v1::BatchSignRequest {
+            pczts: vec![crate::v1::Pczt::try_from(v5_pczt(10_000_000)).unwrap()],
+        };
+        let mut encoded = serialize_request(crate::PCZT_VERSION_1, &wire);
+        // Batch header, PCZT version, one-byte count, then the transaction version.
+        let version = crate::VERSIONED_HEADER_LEN + 4 + 1;
+        assert_eq!(encoded[version], 5);
+        encoded[version] = 6;
+        assert!(BatchSignRequest::parse(&encoded).is_err());
     }
 
     #[test]

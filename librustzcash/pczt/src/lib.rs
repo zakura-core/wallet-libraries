@@ -147,11 +147,31 @@ pub mod v1 {
 
     /// The in-memory type used for derived serialization of the v1 Pczt encoding.
     #[derive(Clone, Debug, Serialize, Deserialize)]
-    pub struct Pczt {
+    #[serde(try_from = "Wire")]
+    pub struct Pczt(Wire);
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct Wire {
         global: common::Global,
         transparent: transparent::Bundle,
         sapling: sapling::v1::Bundle,
         orchard: orchard::v1::Bundle,
+    }
+
+    // Validate here so direct Serde and batched signing use the same rules
+    // as the standalone parser. The conversion to a logical PCZT stays infallible.
+    impl TryFrom<Wire> for Pczt {
+        type Error = &'static str;
+
+        fn try_from(wire: Wire) -> Result<Self, Self::Error> {
+            if wire.global.tx_version != zcash_protocol::constants::V5_TX_VERSION {
+                return Err("PCZT v1 requires transaction version 5");
+            }
+            if wire.sapling.missing_anchor() || wire.orchard.missing_anchor() {
+                return Err("PCZT v1 requires an anchor for Sapling spends and Orchard actions");
+            }
+            Ok(Self(wire))
+        }
     }
 
     impl Pczt {
@@ -166,9 +186,7 @@ pub mod v1 {
         type Error = super::EncodingError;
 
         fn try_from(pczt: super::Pczt) -> Result<Self, Self::Error> {
-            // The v1 format predates the v6 transaction format; a parser of the v1
-            // encoding could parse a v6 PCZT but never extract a transaction from it.
-            if pczt.global.tx_version == zcash_protocol::constants::V6_TX_VERSION {
+            if pczt.global.tx_version != zcash_protocol::constants::V5_TX_VERSION {
                 return Err(super::EncodingError::UnsupportedTxVersion);
             }
 
@@ -179,17 +197,17 @@ pub mod v1 {
                 return Err(super::EncodingError::UnsupportedTxVersion);
             }
 
-            Ok(Self {
+            Ok(Self(Wire {
                 global: pczt.global,
                 transparent: pczt.transparent,
                 sapling: sapling::v1::Bundle::try_from(pczt.sapling)?,
                 orchard: orchard::v1::Bundle::try_from(pczt.orchard)?,
-            })
+            }))
         }
     }
 
     impl From<Pczt> for super::Pczt {
-        fn from(pczt: Pczt) -> Self {
+        fn from(Pczt(pczt): Pczt) -> Self {
             Self {
                 global: pczt.global,
                 transparent: pczt.transparent,
@@ -207,19 +225,35 @@ pub mod v1 {
         use crate::roles::creator::Creator;
 
         #[test]
+        fn v1_requires_v5_on_read_and_write() {
+            let pczt = Creator::new(BranchId::Nu6.into(), 100, 133, None, None)
+                .unwrap()
+                .build()
+                .unwrap();
+            let mut wire = super::Pczt::try_from(pczt.clone()).unwrap();
+            let decoded = crate::parse(&wire.serialize()).unwrap();
+            assert!(decoded.sapling.anchor.is_none());
+            assert!(decoded.orchard.anchor.is_none());
+            for version in [4, 6, 7] {
+                wire.0.global.tx_version = version;
+                assert!(crate::parse(&wire.serialize()).is_err());
+                let mut logical = pczt.clone();
+                logical.global.tx_version = version;
+                assert!(matches!(
+                    super::Pczt::try_from(logical),
+                    Err(crate::EncodingError::UnsupportedTxVersion)
+                ));
+            }
+        }
+
+        #[test]
         fn v1_refuses_v6_pczts_and_non_canonical_ironwood_bundles() {
             // A v6 tx cannot be encoded as a v1 PCZT, even when its Ironwood bundle is
             // canonically empty.
-            let pczt = Creator::new(
-                BranchId::Nu6_3.into(),
-                10_000_000,
-                133,
-                Some([0; 32]),
-                Some([0; 32]),
-            )
-            .unwrap()
-            .build()
-            .unwrap();
+            let pczt = Creator::new(BranchId::Nu6_3.into(), 10_000_000, 133, None, None)
+                .unwrap()
+                .build()
+                .unwrap();
             assert!(matches!(
                 super::Pczt::try_from(pczt),
                 Err(crate::EncodingError::UnsupportedTxVersion)
@@ -227,16 +261,10 @@ pub mod v1 {
 
             // A v5 tx carrying non-canonical Ironwood bundle data cannot be encoded
             // as a v1 PCZT, because the data would be dropped.
-            let mut pczt = Creator::new(
-                BranchId::Nu6.into(),
-                10_000_000,
-                133,
-                Some([0; 32]),
-                Some([0; 32]),
-            )
-            .unwrap()
-            .build()
-            .unwrap();
+            let mut pczt = Creator::new(BranchId::Nu6.into(), 10_000_000, 133, None, None)
+                .unwrap()
+                .build()
+                .unwrap();
             pczt.ironwood.bsk = Some([1; 32]);
             assert!(matches!(
                 super::Pczt::try_from(pczt),
@@ -260,15 +288,31 @@ pub mod v2 {
         // This value is set to `None` if the transparent bundle is empty,
         // meaning inputs and outputs are empty.
         transparent: Option<transparent::Bundle>,
-        // This value is set to `None` if the Sapling bundle is empty,
-        // meaning every field has its empty/default value.
+        #[serde(deserialize_with = "decode_sapling")]
         sapling: Option<sapling::Bundle>,
-        // This value is set to `None` if the Orchard bundle is empty,
-        // meaning actions, value sum, anchor, zkproof, and bsk are all
-        // empty. Flags and note version are not checked, as values can be
-        // defaulted there.
+        #[serde(deserialize_with = "decode_orchard")]
         orchard: Option<orchard::v2::Bundle>,
+        #[serde(deserialize_with = "decode_ironwood")]
         ironwood: Option<orchard::v2::Bundle>,
+    }
+
+    // Normalize on input, including when callers re-serialize the wire type directly.
+    fn decode_sapling<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<sapling::Bundle>, D::Error> {
+        Ok(Option::deserialize(d)?.and_then(sapling::v2::encode))
+    }
+
+    fn decode_orchard<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<orchard::v2::Bundle>, D::Error> {
+        orchard::v2::decode(d, &orchard::EMPTY_ORCHARD)
+    }
+
+    fn decode_ironwood<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<orchard::v2::Bundle>, D::Error> {
+        orchard::v2::decode(d, &orchard::EMPTY_IRONWOOD)
     }
 
     impl Pczt {
@@ -382,35 +426,11 @@ pub mod v2 {
         }
 
         #[test]
-        fn explicit_zero_anchors_are_distinct_from_absent_anchors() {
-            let mut logical = Creator::new(BranchId::Nu6_3.into(), 10_000_000, 133, None, None)
+        fn non_canonical_orchard_flags_and_note_version_prevent_omission() {
+            let mut pczt = Creator::new(BranchId::Nu6.into(), 10_000_000, 133, None, None)
                 .unwrap()
                 .build()
                 .unwrap();
-            logical.sapling.anchor = Some([0; 32]);
-            logical.orchard.anchor = Some([0; 32]);
-            logical.ironwood.anchor = Some([0; 32]);
-
-            let encoded = Pczt::try_from(logical).unwrap().serialize();
-            let decoded = crate::parse(&encoded).unwrap();
-            assert_eq!(decoded.sapling.anchor, Some([0; 32]));
-            assert_eq!(decoded.orchard.anchor, Some([0; 32]));
-            assert_eq!(decoded.ironwood.anchor, Some([0; 32]));
-            assert_eq!(Pczt::try_from(decoded).unwrap().serialize(), encoded);
-        }
-
-        #[test]
-        fn non_canonical_orchard_flags_and_note_version_prevent_omission() {
-            let mut pczt = Creator::new(
-                BranchId::Nu6.into(),
-                10_000_000,
-                133,
-                Some([0; 32]),
-                Some([0; 32]),
-            )
-            .unwrap()
-            .build()
-            .unwrap();
             pczt.orchard.flags = 0;
             pczt.orchard.note_version = NoteVersion::V3;
 
@@ -419,7 +439,7 @@ pub mod v2 {
             let encoded = Pczt::try_from(pczt.clone()).unwrap();
             assert!(encoded.orchard.is_some());
 
-            let decoded = encoded.into_logical().unwrap();
+            let decoded = crate::parse(&encoded.serialize()).unwrap();
             assert_eq!(decoded.orchard, pczt.orchard);
             assert_eq!(decoded.orchard.flags, 0);
             assert_eq!(decoded.orchard.note_version, NoteVersion::V3);
@@ -497,7 +517,7 @@ impl Pczt {
     pub fn serialize(self) -> Result<Vec<u8>, EncodingError> {
         // Fast pre-checks for the conditions that most commonly rule out the
         // v1 encoding, avoiding the speculative clone below.
-        if self.global.tx_version != zcash_protocol::constants::V6_TX_VERSION
+        if self.global.tx_version == zcash_protocol::constants::V5_TX_VERSION
             && self.ironwood == orchard::EMPTY_IRONWOOD
         {
             // The full v1-representability conditions live in the bundle
@@ -823,11 +843,10 @@ mod extraction_tests {
         let selected = TransactionBranch::compatible_nu8(0x01020304).unwrap();
         let other = TransactionBranch::compatible_nu8(0x01020305).unwrap();
         for known in [BranchId::Nu5, BranchId::Nu8] {
-            let mut pczt =
-                Creator::new(known.into(), 10_000_000, 133, Some([0; 32]), Some([0; 32]))
-                    .unwrap()
-                    .build()
-                    .unwrap();
+            let mut pczt = Creator::new(known.into(), 10_000_000, 133, None, None)
+                .unwrap()
+                .build()
+                .unwrap();
             let known_copy = pczt.clone().with_expected_branch(known.into()).unwrap();
             assert!(pczt.global.clone().merge(known_copy.global).is_some());
             assert!(pczt.clone().with_expected_branch(selected).is_none());
@@ -867,16 +886,10 @@ mod extraction_tests {
 
     #[test]
     fn v5_pczt_with_ironwood_data_does_not_extract() {
-        let mut pczt = Creator::new(
-            BranchId::Nu6.into(),
-            10_000_000,
-            133,
-            Some([0; 32]),
-            Some([0; 32]),
-        )
-        .unwrap()
-        .build()
-        .unwrap();
+        let mut pczt = Creator::new(BranchId::Nu6.into(), 10_000_000, 133, None, None)
+            .unwrap()
+            .build()
+            .unwrap();
         pczt.ironwood.bsk = Some([1; 32]);
         assert!(matches!(
             pczt.into_effects(),
@@ -886,16 +899,10 @@ mod extraction_tests {
 
     #[test]
     fn v6_pczt_with_pre_nu6_3_branch_does_not_extract() {
-        let mut pczt = Creator::new(
-            BranchId::Nu6_3.into(),
-            10_000_000,
-            133,
-            Some([0; 32]),
-            Some([0; 32]),
-        )
-        .unwrap()
-        .build()
-        .unwrap();
+        let mut pczt = Creator::new(BranchId::Nu6_3.into(), 10_000_000, 133, None, None)
+            .unwrap()
+            .build()
+            .unwrap();
         pczt.global.consensus_branch_id = BranchId::Nu6_2.into();
         assert!(matches!(
             pczt.into_effects(),
@@ -918,16 +925,10 @@ mod serialize_tests {
     #[test]
     fn serialize_emits_minimal_encoding() {
         // A v1-representable (v5, canonical-empty Ironwood) PCZT serializes as v1.
-        let pczt = Creator::new(
-            BranchId::Nu6.into(),
-            10_000_000,
-            133,
-            Some([0; 32]),
-            Some([0; 32]),
-        )
-        .unwrap()
-        .build()
-        .unwrap();
+        let pczt = Creator::new(BranchId::Nu6.into(), 10_000_000, 133, None, None)
+            .unwrap()
+            .build()
+            .unwrap();
         let bytes = pczt.clone().serialize().unwrap();
         assert_eq!(encoding_version(&bytes), crate::PCZT_VERSION_1);
         // The minimal encoding still round-trips through the ordinary parser.
@@ -951,16 +952,10 @@ mod serialize_tests {
         );
 
         // A v6 transaction forces the v2 encoding.
-        let v6 = Creator::new(
-            BranchId::Nu6_3.into(),
-            10_000_000,
-            133,
-            Some([0; 32]),
-            Some([0; 32]),
-        )
-        .unwrap()
-        .build()
-        .unwrap();
+        let v6 = Creator::new(BranchId::Nu6_3.into(), 10_000_000, 133, None, None)
+            .unwrap()
+            .build()
+            .unwrap();
         assert_eq!(
             encoding_version(&v6.serialize().unwrap()),
             crate::PCZT_VERSION_2,

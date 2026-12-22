@@ -7,6 +7,13 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+
+- Follow the proposed ZIP 374 anchor rules. Sapling outputs alone need no anchor.
+  V1 requires a v5 transaction and a nonzero anchor for Sapling spends and
+  Orchard actions. V2 reads legacy zero anchors as absent. V3 rejects them.
+  Creators and updaters reject explicit zero anchors with `ReservedAnchor`.
+
 ## [0.2.0-rc.8] - 2026-12-16
 
 ### Added

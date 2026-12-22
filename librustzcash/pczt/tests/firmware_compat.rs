@@ -42,6 +42,17 @@ fn parses_firmware_v1_vector() {
     pczt::Pczt::parse(&bytes).expect("PR must parse the firmware v1 vector");
 }
 
+#[test]
+fn v1_rejects_zero_anchor_for_orchard_actions() {
+    let mut bytes = hex::decode(FIRMWARE_V1_VECTOR).unwrap();
+    let request = pczt::Pczt::parse(&bytes).unwrap();
+    assert!(!request.orchard().actions().is_empty());
+    let anchor = request.orchard().anchor().unwrap();
+    let offset = bytes.windows(32).position(|w| w == anchor).unwrap();
+    bytes[offset..offset + 32].fill(0);
+    assert!(pczt::Pczt::parse(&bytes).is_err());
+}
+
 /// The core claim of PR #2769: the DEFAULT `serialize()` (the path a wallet SDK
 /// calls) emits minimal-encoding v1 that is byte-identical to the firmware
 /// vector. Pre-fix this default emitted v2 and diverged, breaking deployed

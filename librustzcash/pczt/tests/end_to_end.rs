@@ -146,6 +146,87 @@ fn assert_external_orchard_signature_round_trip(
 }
 
 #[test]
+fn v1_output_only_sapling_payment_needs_no_anchor() {
+    let params = pre_nu6_3_test_network();
+    let account = AccountPrivKey::from_seed(&params, &[1; 32], zip32::AccountId::ZERO).unwrap();
+    let (addr, index) = account
+        .to_account_pubkey()
+        .derive_external_ivk()
+        .unwrap()
+        .default_address();
+    let sk = account.derive_external_secret_key(index).unwrap();
+    let coin = transparent::TxOut::new(Zatoshis::const_from_u64(1_000_000), addr.script().into());
+    let recipient = sapling::zip32::ExtendedSpendingKey::master(&[1; 32])
+        .to_diversifiable_full_viewing_key()
+        .default_address()
+        .1;
+    let mut builder = Builder::new(
+        params,
+        10_000_000.into(),
+        BuildConfig::Standard {
+            sapling_anchor: Some(sapling::Anchor::empty_tree()),
+            orchard_anchor: None,
+            ironwood_anchor: None,
+            orchard_padding: BundlePadding::DEFAULT,
+            ironwood_padding: BundlePadding::DEFAULT,
+        },
+    );
+    builder
+        .add_transparent_p2pkh_input(sk.public_key(), transparent::OutPoint::fake(), coin)
+        .unwrap();
+    for value in [100_000, 885_000] {
+        builder
+            .add_sapling_output::<zip317::FeeRule>(
+                None,
+                recipient,
+                Zatoshis::const_from_u64(value),
+                MemoBytes::empty(),
+            )
+            .unwrap();
+    }
+    let parts = builder
+        .build_for_pczt(OsRng, &zip317::FeeRule::standard())
+        .unwrap()
+        .pczt_parts;
+    let pczt = Creator::build_from_parts(parts).unwrap();
+
+    // A legacy v2 explicit zero must preserve the outputs while clearing only the anchor.
+    let mut legacy = v2::Pczt::try_from(pczt.clone()).unwrap().serialize();
+    let anchor = pczt.sapling().anchor().unwrap();
+    let offset = legacy.windows(32).position(|w| w == anchor).unwrap();
+    legacy[offset..offset + 32].fill(0);
+    let normalized = Pczt::parse(&legacy).unwrap();
+    let pczt = Redactor::new(pczt)
+        .redact_sapling_with(|mut s| s.clear_anchor())
+        .finish();
+    assert_eq!(normalized.sapling(), pczt.sapling());
+
+    let pczt = IoFinalizer::new(pczt).finalize_io().unwrap();
+    let bytes = v1::Pczt::try_from(pczt).unwrap().serialize();
+    let pczt = Pczt::parse(&bytes).unwrap();
+    assert!(pczt.sapling().anchor().is_none());
+    let prover = LocalTxProver::bundled();
+    let pczt = Prover::new(pczt)
+        .create_sapling_proofs(&prover, &prover)
+        .unwrap()
+        .finish();
+    let mut signer = Signer::new(pczt).unwrap();
+    signer.sign_transparent(0, &sk).unwrap();
+    let pczt = SpendFinalizer::new(signer.finish())
+        .finalize_spends()
+        .unwrap();
+    assert!(pczt.sapling().anchor().is_none());
+    let (spend_vk, output_vk) = prover.verifying_keys();
+    let tx = TransactionExtractor::new(pczt)
+        .with_sapling(&spend_vk, &output_vk)
+        .extract()
+        .unwrap();
+    let bundle = tx.sapling_bundle().unwrap();
+    assert!(bundle.shielded_spends().is_empty());
+    assert_eq!(bundle.shielded_outputs().len(), 2);
+}
+
+#[test]
 fn transparent_to_ironwood() {
     let params = nu6_3_test_network();
     let rng = OsRng;
@@ -1086,7 +1167,7 @@ fn pczt_with_anchor(pool: ShieldedPool) -> Pczt {
             10_000_000,
             133,
             Some([9; 32]),
-            Some([0; 32]),
+            None,
         )
         .unwrap()
         .build()
@@ -1098,7 +1179,7 @@ fn pczt_with_anchor(pool: ShieldedPool) -> Pczt {
             zcash_protocol::consensus::BranchId::Nu6_3.into(),
             10_000_000,
             133,
-            Some([0; 32]),
+            None,
             Some([9; 32]),
         )
         .unwrap()
@@ -2000,6 +2081,35 @@ fn wallet_can_set_ironwood_witness_after_signing() {
 }
 
 #[test]
+fn anchor_setters_reject_explicit_zero() {
+    use pczt::roles::updater::AnchorUpdateError;
+    let pczt = Creator::new(
+        zcash_protocol::consensus::BranchId::Nu6_3.into(),
+        100,
+        133,
+        None,
+        None,
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let sapling = sapling::Anchor::from_bytes([0; 32]).unwrap();
+    let orchard = orchard::Anchor::from_bytes([0; 32]).unwrap();
+    assert!(matches!(
+        Updater::new(pczt.clone()).set_sapling_anchor(sapling),
+        Err(AnchorUpdateError::ReservedAnchor)
+    ));
+    assert!(matches!(
+        Updater::new(pczt.clone()).set_orchard_anchor(orchard),
+        Err(AnchorUpdateError::ReservedAnchor)
+    ));
+    assert!(matches!(
+        Updater::new(pczt).set_ironwood_anchor(orchard),
+        Err(AnchorUpdateError::ReservedAnchor)
+    ));
+}
+
+#[test]
 fn anchor_setters_reject_unsupported_transaction_formats() {
     let sapling_anchor = sapling::Anchor::empty_tree();
     let orchard_anchor = orchard::Anchor::empty_tree();
@@ -2331,7 +2441,7 @@ fn redacted_anchor_is_not_resolved() {
         zcash_protocol::consensus::BranchId::Nu6.into(),
         10_000_000,
         133,
-        Some([0; 32]),
+        None,
         Some([9; 32]),
     )
     .unwrap()

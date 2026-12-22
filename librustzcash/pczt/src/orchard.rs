@@ -137,8 +137,6 @@ pub(crate) const IRONWOOD_SPENDS_OUTPUTS_AND_CROSS_ADDRESS_ENABLED: u8 = 0b0000_
 /// The size in bytes of the memo portion of an Orchard note plaintext.
 pub(crate) const MEMO_SIZE: usize = 512;
 
-pub(crate) const DEFAULT_ANCHOR: [u8; 32] = [0; 32];
-
 /// The canonical empty Orchard-pool bundle: the form the Orchard slot of a PCZT takes
 /// when it carries no Orchard-protocol data. The Creator, the v1 decoder, and the v2
 /// decoder all produce exactly this value for an absent bundle, so that copies of a
@@ -797,6 +795,12 @@ pub mod v1 {
         proprietary: BTreeMap<String, Vec<u8>>,
     }
 
+    impl Bundle {
+        pub(crate) fn missing_anchor(&self) -> bool {
+            !self.actions.is_empty() && self.anchor == crate::common::ZERO_ANCHOR
+        }
+    }
+
     impl TryFrom<super::Bundle> for Bundle {
         type Error = crate::EncodingError;
 
@@ -805,9 +809,9 @@ pub mod v1 {
                 return Err(crate::EncodingError::UnsupportedOrchardNoteVersion);
             }
 
-            let anchor = match bundle.anchor {
+            let anchor = match bundle.anchor.and_then(crate::common::decode_anchor) {
                 Some(anchor) => anchor,
-                None if bundle.actions.is_empty() => super::DEFAULT_ANCHOR,
+                None if bundle.actions.is_empty() => crate::common::ZERO_ANCHOR,
                 None => return Err(crate::EncodingError::RequiresV2),
             };
 
@@ -828,16 +832,7 @@ pub mod v1 {
 
     impl From<Bundle> for super::Bundle {
         fn from(bundle: Bundle) -> Self {
-            // The v1 encoding has no placeholder for a missing anchor, so an empty
-            // bundle's anchor is substituted with `DEFAULT_ANCHOR` on encode (see
-            // `TryFrom<super::Bundle> for Bundle` above). Undo that substitution here
-            // so that decoding an empty bundle reproduces `super::EMPTY_ORCHARD`
-            // exactly. Only v1 needs this substitution.
-            let anchor = if bundle.actions.is_empty() && bundle.anchor == super::DEFAULT_ANCHOR {
-                None
-            } else {
-                Some(bundle.anchor)
-            };
+            let anchor = crate::common::decode_anchor(bundle.anchor);
 
             Self {
                 actions: bundle
@@ -1227,18 +1222,33 @@ pub(crate) mod v2 {
         }
     }
 
-    /// Encodes a logical Orchard-protocol bundle for the v2 PCZT format, owning the
-    /// decision of whether the bundle can be omitted. A bundle that is exactly equal
-    /// to `empty` (the canonical empty bundle for its slot, [`super::EMPTY_ORCHARD`]
-    /// or [`super::EMPTY_IRONWOOD`]) serializes to `None` and is dropped from the
-    /// encoding. An explicit anchor, even all zeroes, is present in v2.
+    /// Legacy v2 producers could write the v1 placeholder as a present anchor.
+    /// Preserve non-default flags and note versions even if there are no actions.
+    pub(crate) fn decode<'de, D: serde::Deserializer<'de>>(
+        d: D,
+        empty: &super::Bundle,
+    ) -> Result<Option<Bundle>, D::Error> {
+        Ok(Option::<Bundle>::deserialize(d)?.and_then(|bundle| canonicalize(bundle, empty)))
+    }
+
     pub(crate) fn encode(
         bundle: super::Bundle,
         empty: &super::Bundle,
     ) -> Result<Option<Bundle>, crate::EncodingError> {
-        (&bundle != empty)
-            .then(|| Bundle::try_from(bundle))
-            .transpose()
+        Ok(canonicalize(Bundle::try_from(bundle)?, empty))
+    }
+
+    // Apply the same omission rule on both paths, after normalizing the anchor.
+    fn canonicalize(mut bundle: Bundle, empty: &super::Bundle) -> Option<Bundle> {
+        bundle.anchor = bundle.anchor.and_then(crate::common::decode_anchor);
+        let is_empty = bundle.actions.is_empty()
+            && bundle.flags == empty.flags
+            && bundle.value_sum == empty.value_sum
+            && bundle.anchor.is_none()
+            && NoteVersion::from(bundle.note_version) == empty.note_version
+            && bundle.zkproof.is_none()
+            && bundle.bsk.is_none();
+        (!is_empty).then_some(bundle)
     }
 
     #[cfg(test)]
@@ -1450,16 +1460,10 @@ pub(crate) mod v2 {
             let mut memo = [0; MEMO_SIZE];
             memo[..5].copy_from_slice(b"hello");
 
-            let mut pczt = Creator::new(
-                BranchId::Nu6.into(),
-                10_000_000,
-                133,
-                Some([0; 32]),
-                Some([0; 32]),
-            )
-            .unwrap()
-            .build()
-            .unwrap();
+            let mut pczt = Creator::new(BranchId::Nu6.into(), 10_000_000, 133, None, Some([1; 32]))
+                .unwrap()
+                .build()
+                .unwrap();
             pczt.orchard
                 .actions
                 .push(decryptable_action_with_memo(memo));
@@ -1641,7 +1645,7 @@ pub(crate) mod v2 {
         #[test]
         fn v1_empty_bundle_anchor_falls_back_to_default() {
             // An empty bundle has no anchor to commit to, so the v1 encoding (whose
-            // anchor field is mandatory) falls back to `DEFAULT_ANCHOR`.
+            // anchor field is mandatory) falls back to `ZERO_ANCHOR`.
             let bundle = LogicalBundle {
                 actions: Vec::new(),
                 flags: ORCHARD_SPENDS_AND_OUTPUTS_ENABLED,
@@ -1653,7 +1657,7 @@ pub(crate) mod v2 {
             };
 
             let encoded = crate::orchard::v1::Bundle::try_from(bundle)
-                .expect("an empty bundle's anchor falls back to DEFAULT_ANCHOR");
+                .expect("an empty bundle's anchor falls back to ZERO_ANCHOR");
 
             // Decoding must undo the fallback substitution, reproducing the logical
             // empty bundle exactly rather than materializing the placeholder anchor.
@@ -2166,7 +2170,7 @@ impl Bundle {
         self.resolve_fields()?;
         let wire_anchor = self.anchor;
         let anchor = anchor_requirement
-            .resolve(wire_anchor, self.actions.is_empty())
+            .resolve(wire_anchor, !self.actions.is_empty())
             .ok_or(ParseError::MissingAnchor)?;
 
         /// Parses one action without reserving its return slot in the caller's loop.

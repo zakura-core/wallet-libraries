@@ -36,9 +36,9 @@ const INITIAL_TX_MODIFIABLE: u8 = FLAG_TRANSPARENT_INPUTS_MODIFIABLE
 /// Errors that can occur when creating a PCZT.
 #[derive(Debug)]
 pub enum Error {
-    /// A v5 transaction's shielded bundle anchors must be set by the Creator,
-    /// because they are transaction effecting data and cannot subsequently
-    /// change.
+    /// ZIP 374 reserves the all-zero anchor for absence.
+    ReservedAnchor,
+    /// V5 requires an anchor for Sapling spends and Orchard actions.
     AnchorRequiredForV5,
     /// The transaction version implied by the consensus branch ID does not carry an
     /// Ironwood bundle.
@@ -87,9 +87,9 @@ impl Creator {
     ///
     /// The transaction version is implied by the consensus branch ID: the v6
     /// transaction format from NU6.3 onward, and the v5 format for earlier upgrades.
-    /// For v5 transactions, `sapling_anchor` and `orchard_anchor` must both be
-    /// [`Option::Some`]. For v6 transactions, either anchor may be
-    /// [`Option::None`] and restored later.
+    /// For v5, supply a Sapling anchor if adding spends and an Orchard anchor
+    /// if adding actions. For v6, both can be supplied later by an Updater.
+    /// Use `None` for absence. An explicit zero returns [`Error::ReservedAnchor`].
     ///
     /// # Errors
     ///
@@ -104,6 +104,10 @@ impl Creator {
         orchard_anchor: Option<[u8; 32]>,
     ) -> Result<Self, Error> {
         let branch_id = consensus_branch_id_for_pczt(consensus_branch_id)?;
+
+        if [sapling_anchor, orchard_anchor].contains(&Some(crate::common::ZERO_ANCHOR)) {
+            return Err(Error::ReservedAnchor);
+        }
 
         let (tx_version, version_group_id) = match branch_id {
             // Pre-NU5 branches are rejected by `consensus_branch_id_for_pczt`; NU5
@@ -185,10 +189,13 @@ impl Creator {
     ///
     /// Returns [`Error::IronwoodNotSupported`] if the transaction version implied by
     /// the consensus branch ID passed to [`Creator::new`] does not carry an Ironwood
-    /// bundle.
+    /// bundle, or [`Error::ReservedAnchor`] for the all-zero value.
     pub fn with_ironwood_anchor(mut self, ironwood_anchor: [u8; 32]) -> Result<Self, Error> {
         if self.tx_version != V6_TX_VERSION {
             return Err(Error::IronwoodNotSupported);
+        }
+        if ironwood_anchor == crate::common::ZERO_ANCHOR {
+            return Err(Error::ReservedAnchor);
         }
         self.ironwood_anchor = Some(ironwood_anchor);
         Ok(self)
@@ -284,7 +291,7 @@ impl Creator {
 
     /// Builds a PCZT from the output of a [`Builder`].
     ///
-    /// Returns `None` if the transaction version is incompatible or a Sapling
+    /// Returns `None` if a set anchor is zero, the transaction version is incompatible, or a Sapling
     /// spend lacks the witness required to carry its position in v1 and v2.
     ///
     /// [`Builder`]: zcash_primitives::transaction::builder::Builder
@@ -322,7 +329,7 @@ impl Creator {
             tx_modifiable |= FLAG_HAS_SIGHASH_SINGLE;
         }
 
-        Some(Pczt {
+        let pczt = Pczt {
             global: crate::common::Global {
                 tx_version,
                 version_group_id: parts.version.version_group_id(),
@@ -351,7 +358,18 @@ impl Creator {
                 .ironwood
                 .map(OrchardBundle::serialize_from)
                 .unwrap_or(crate::orchard::EMPTY_IRONWOOD),
-        })
+        };
+
+        if [
+            pczt.sapling.anchor,
+            pczt.orchard.anchor,
+            pczt.ironwood.anchor,
+        ]
+        .contains(&Some(crate::common::ZERO_ANCHOR))
+        {
+            return None;
+        }
+        Some(pczt)
     }
 
     /// Select the exact payment branch before IO finalization signs any dummy
@@ -387,8 +405,8 @@ mod tests {
             BranchId::Nu6_2.into(),
             10_000_000,
             133,
-            Some([0; 32]),
-            Some([0; 32]),
+            Some([1; 32]),
+            Some([1; 32]),
         )
         .unwrap()
         .build()
@@ -400,8 +418,8 @@ mod tests {
             BranchId::Nu6_3.into(),
             10_000_000,
             133,
-            Some([0; 32]),
-            Some([0; 32]),
+            Some([1; 32]),
+            Some([1; 32]),
         )
         .unwrap()
         .build()
@@ -411,19 +429,36 @@ mod tests {
     }
 
     #[test]
+    fn creator_rejects_explicit_zero_anchors() {
+        let branch = BranchId::Nu6_3.into();
+        for (sapling, orchard) in [(Some([0; 32]), None), (None, Some([0; 32]))] {
+            assert!(matches!(
+                Creator::new(branch, 100, 133, sapling, orchard),
+                Err(Error::ReservedAnchor)
+            ));
+        }
+        assert!(matches!(
+            Creator::new(branch, 100, 133, None, None)
+                .unwrap()
+                .with_ironwood_anchor([0; 32]),
+            Err(Error::ReservedAnchor)
+        ));
+    }
+
+    #[test]
     fn optional_anchors_are_supported_for_empty_bundles() {
-        let pczt = Creator::new(BranchId::Nu6_2.into(), 10_000_000, 133, None, Some([0; 32]))
+        let pczt = Creator::new(BranchId::Nu6_2.into(), 10_000_000, 133, None, Some([1; 32]))
             .unwrap()
             .build()
             .unwrap();
         assert!(pczt.sapling.anchor.is_none());
-        assert_eq!(pczt.orchard.anchor, Some([0; 32]));
+        assert_eq!(pczt.orchard.anchor, Some([1; 32]));
 
-        let pczt = Creator::new(BranchId::Nu6_2.into(), 10_000_000, 133, Some([0; 32]), None)
+        let pczt = Creator::new(BranchId::Nu6_2.into(), 10_000_000, 133, Some([1; 32]), None)
             .unwrap()
             .build()
             .unwrap();
-        assert_eq!(pczt.sapling.anchor, Some([0; 32]));
+        assert_eq!(pczt.sapling.anchor, Some([1; 32]));
         assert!(pczt.orchard.anchor.is_none());
 
         let pczt = Creator::new(BranchId::Nu6_3.into(), 10_000_000, 133, None, None)
@@ -442,8 +477,8 @@ mod tests {
                 BranchId::Nu6_2.into(),
                 10_000_000,
                 133,
-                Some([0; 32]),
-                Some([0; 32])
+                Some([1; 32]),
+                Some([1; 32])
             )
             .unwrap()
             .with_ironwood_anchor([1; 32]),
@@ -454,8 +489,8 @@ mod tests {
             BranchId::Nu6_3.into(),
             10_000_000,
             133,
-            Some([0; 32]),
-            Some([0; 32]),
+            Some([1; 32]),
+            Some([1; 32]),
         )
         .unwrap()
         .with_ironwood_anchor([1; 32])

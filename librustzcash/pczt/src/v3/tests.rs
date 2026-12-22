@@ -1105,6 +1105,43 @@ fn pq_key_origin_requires_the_pczt_coin_type() {
 }
 
 #[test]
+fn rejects_explicit_zero_anchors_even_on_empty_bundles() {
+    let (parts, _, _) = two_input_payment();
+    let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
+    request.sapling = Some(sapling_wire::EMPTY_BUNDLE);
+    request.orchard = Some(orchard_wire::EMPTY_ORCHARD);
+    request.ironwood = Some(orchard_wire::EMPTY_IRONWOOD);
+    let original = request.serialize();
+    assert!(matches!(
+        request.set_sapling_anchor([0; 32]),
+        Err(Error::InvalidSapling)
+    ));
+    assert!(matches!(
+        request.set_orchard_anchor([0; 32]),
+        Err(Error::InvalidOrchard)
+    ));
+    assert!(matches!(
+        request.set_ironwood_anchor([0; 32]),
+        Err(Error::InvalidIronwood)
+    ));
+    assert_eq!(request.serialize(), original);
+
+    let reject = |pczt: &Pczt| {
+        let bytes = pczt.serialize();
+        assert!(Pczt::parse(&bytes, &network(), 12.into()).is_err());
+        assert!(Pczt::parse_on_device(&bytes, NetworkType::Regtest).is_err());
+    };
+    request.sapling.as_mut().unwrap().anchor = Some([0; 32]);
+    reject(&request);
+    request.sapling = None;
+    request.orchard.as_mut().unwrap().anchor = Some([0; 32]);
+    reject(&request);
+    request.orchard = None;
+    request.ironwood.as_mut().unwrap().anchor = Some([0; 32]);
+    reject(&request);
+}
+
+#[test]
 fn empty_bundles_preserve_explicit_anchors_without_creating_effects() {
     let (parts, _, _) = two_input_payment();
     let mut request = Pczt::from_parts(parts, 12.into()).unwrap();
@@ -1114,7 +1151,7 @@ fn empty_bundles_preserve_explicit_anchors_without_creating_effects() {
     request.ironwood = Some(orchard_wire::EMPTY_IRONWOOD);
     assert_eq!(request.serialize(), original);
     let omitted = || Pczt::parse(&original, &network(), 12.into()).unwrap();
-    for anchor in [None, Some([0; 32])] {
+    for anchor in [None, Some([1; 32])] {
         let present = || {
             let mut copy = omitted();
             copy.sapling = Some(sapling_wire::Bundle {
@@ -1135,14 +1172,14 @@ fn empty_bundles_preserve_explicit_anchors_without_creating_effects() {
         assert_eq!(present().combine(omitted()).unwrap().serialize(), expected);
         assert_eq!(omitted().combine(present()).unwrap().serialize(), expected);
     }
-    request.sapling.as_mut().unwrap().anchor = Some([0; 32]);
-    request.orchard.as_mut().unwrap().anchor = Some([0; 32]);
-    request.ironwood.as_mut().unwrap().anchor = Some([0; 32]);
+    request.sapling.as_mut().unwrap().anchor = Some([1; 32]);
+    request.orchard.as_mut().unwrap().anchor = Some([1; 32]);
+    request.ironwood.as_mut().unwrap().anchor = Some([1; 32]);
     let bytes = request.serialize();
     let mut parsed = Pczt::parse(&bytes, &network(), 12.into()).unwrap();
-    assert_eq!(parsed.sapling.as_ref().unwrap().anchor, Some([0; 32]));
-    assert_eq!(parsed.orchard.as_ref().unwrap().anchor, Some([0; 32]));
-    assert_eq!(parsed.ironwood.as_ref().unwrap().anchor, Some([0; 32]));
+    assert_eq!(parsed.sapling.as_ref().unwrap().anchor, Some([1; 32]));
+    assert_eq!(parsed.orchard.as_ref().unwrap().anchor, Some([1; 32]));
+    assert_eq!(parsed.ironwood.as_ref().unwrap().anchor, Some([1; 32]));
     assert!(!parsed.has_shielded_activity());
     parsed.finalize_io().unwrap();
     assert_eq!(parsed.serialize(), bytes);

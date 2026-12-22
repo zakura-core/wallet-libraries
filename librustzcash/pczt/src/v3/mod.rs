@@ -183,7 +183,7 @@ pub enum Error {
     InvalidIronwood,
     /// An output's `user_address` could not be matched to its receiver on this network.
     InvalidUserAddress,
-    /// A non-empty shielded bundle is missing its anchor when proving or extracting.
+    /// A Sapling spend or Orchard-protocol action needs an anchor to prove or extract.
     MissingAnchor,
     DuplicateInput,
     InvalidAmounts,
@@ -614,6 +614,17 @@ impl Pczt {
         }
         // Ensure lock-time constraints across legacy and PQ inputs are compatible.
         self.lock_time()?;
+
+        // V3 represents absence only with None, even for unused bundles.
+        if self.sapling.as_ref().and_then(|b| b.anchor) == Some(crate::common::ZERO_ANCHOR) {
+            return Err(Error::InvalidSapling);
+        }
+        if self.orchard.as_ref().and_then(|b| b.anchor) == Some(crate::common::ZERO_ANCHOR) {
+            return Err(Error::InvalidOrchard);
+        }
+        if self.ironwood.as_ref().and_then(|b| b.anchor) == Some(crate::common::ZERO_ANCHOR) {
+            return Err(Error::InvalidIronwood);
+        }
 
         // Validate shielded bundles (anchors may be absent until proving / extraction).
         let req = AnchorRequirement::for_pre_authorization(V7_TX_VERSION);
