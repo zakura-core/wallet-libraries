@@ -334,6 +334,8 @@ pub struct WalletDb<C, P, CL, R> {
     transparent_ledger_mode: Option<TransparentLedgerMode>,
     #[cfg(feature = "transparent-inputs")]
     gap_limits: GapLimits,
+    #[cfg(feature = "transparent-inputs")]
+    public_input_freshness: bool,
     defer_bulk_nullifier_prune: bool,
 }
 
@@ -596,6 +598,8 @@ impl<P, CL, R> WalletDb<rusqlite::Connection, P, CL, R> {
                 enhancement_mode: None,
                 #[cfg(feature = "transparent-inputs")]
                 gap_limits: GapLimits::default(),
+                #[cfg(feature = "transparent-inputs")]
+                public_input_freshness: false,
                 defer_bulk_nullifier_prune: false,
             })
         })
@@ -655,6 +659,31 @@ impl<C, P, CL, R> WalletDb<C, P, CL, R> {
     /// Configures the transparent ledger mode; see [`Self::set_transparent_ledger_mode`].
     pub fn with_transparent_ledger_mode(mut self, mode: TransparentLedgerMode) -> Self {
         self.set_transparent_ledger_mode(mode);
+        self
+    }
+
+    /// Selects whether public transparent authority requires fresh inputs: an output funds a
+    /// transaction targeting `T` only once it was observed unspent through `T - 1`, by a UTXO
+    /// query or a completed spend search, and its transaction is mined. Ephemeral (TEX) outputs
+    /// are exempt. An output lagging only in observation is refused with
+    /// [`AuthorityRefusal::Pending`] by
+    /// [`check_transparent_transaction_inputs`](Self::check_transparent_transaction_inputs),
+    /// and selection leaves it out. An exact-byte retry of a stored transaction is exempt, since
+    /// freshness gated its first dispatch. Each output recorded from a UTXO query is queued for
+    /// the spend search, so it can be observed again. Enable this only when the application keeps
+    /// observations current, or transparent inputs stop being spendable. Off by default and not
+    /// persisted.
+    ///
+    /// [`AuthorityRefusal::Pending`]: error::AuthorityRefusal::Pending
+    #[cfg(feature = "transparent-inputs")]
+    pub fn set_public_input_freshness(&mut self, required: bool) {
+        self.public_input_freshness = required;
+    }
+
+    /// Configures public input freshness; see [`Self::set_public_input_freshness`].
+    #[cfg(feature = "transparent-inputs")]
+    pub fn with_public_input_freshness(mut self, required: bool) -> Self {
+        self.set_public_input_freshness(required);
         self
     }
 
@@ -818,6 +847,8 @@ impl<C: Borrow<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             enhancement_mode: None,
             #[cfg(feature = "transparent-inputs")]
             gap_limits: GapLimits::default(),
+            #[cfg(feature = "transparent-inputs")]
+            public_input_freshness: false,
             defer_bulk_nullifier_prune: false,
         }
     }
@@ -877,6 +908,8 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
                 enhancement_mode: self.enhancement_mode,
                 #[cfg(feature = "transparent-inputs")]
                 gap_limits: self.gap_limits,
+                #[cfg(feature = "transparent-inputs")]
+                public_input_freshness: self.public_input_freshness,
                 defer_bulk_nullifier_prune: false,
             };
             f(&wdb)
@@ -923,6 +956,8 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             enhancement_mode: self.enhancement_mode,
             #[cfg(feature = "transparent-inputs")]
             gap_limits: self.gap_limits,
+            #[cfg(feature = "transparent-inputs")]
+            public_input_freshness: self.public_input_freshness,
             defer_bulk_nullifier_prune: false,
         };
         let result = f(&mut wdb)?;
@@ -995,6 +1030,8 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             enhancement_mode: self.enhancement_mode,
             #[cfg(feature = "transparent-inputs")]
             gap_limits: self.gap_limits,
+            #[cfg(feature = "transparent-inputs")]
+            public_input_freshness: self.public_input_freshness,
             defer_bulk_nullifier_prune: false,
         };
         // Both handles hold shared references to the same transaction, so aliasing is fine.
@@ -2071,6 +2108,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
             &self.params,
             &self.gap_limits,
             self.transparent_ledger_mode,
+            self.public_input_freshness,
             target,
         )
     }
@@ -2090,7 +2128,10 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
     /// Unavailable authority is [`SqliteClientError::TransparentAuthorityUnavailable`],
     /// classified within the same read: [`AuthorityRefusal::Pending`] when every refused
     /// input is a sound wallet output kept out only because private recovery has not caught
-    /// up with the chain tip for its account, and otherwise [`AuthorityRefusal::Refused`] with
+    /// up with the chain tip for its account, or, under
+    /// [public input freshness](Self::set_public_input_freshness), only because it was not
+    /// yet observed unspent through the block before `target`, and otherwise
+    /// [`AuthorityRefusal::Refused`] with
     /// the first refused input's reason, which no waiting changes.
     ///
     /// [`AuthorityRefusal::Pending`]: error::AuthorityRefusal::Pending
@@ -2191,10 +2232,22 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
             )),
             InputStanding::Excluded(reason) => Err(wallet::transparent_ledger::refused(reason)),
             InputStanding::Eligible {
+                account,
                 account_ref,
                 placed,
-                ..
-            } if authority.admits_output(account_ref, placed) => Ok(()),
+                fresh,
+            } if authority.admits_output(account_ref, placed) => {
+                // Freshness gates a transaction's first dispatch: a stored exact-byte retry went
+                // out once already, and its own spend stops the search that would refresh it.
+                if !fresh
+                    && retry_txid.is_none()
+                    && *authority == wallet::transparent_ledger::InputAuthority::FreshPublic
+                    && !pending.contains(&account)
+                {
+                    pending.push(account);
+                }
+                Ok(())
+            }
             InputStanding::Eligible {
                 account,
                 account_ref,
@@ -2237,9 +2290,10 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
         let conn = self.conn.borrow();
         let target = sent_tx.target_height();
         let authority = self.input_authority(conn, target)?;
-        if authority == wallet::transparent_ledger::InputAuthority::Public {
+        // Freshness is checked at selection and dispatch, against the target in force then.
+        let wallet::transparent_ledger::InputAuthority::Private(_) = authority else {
             return Ok(());
-        }
+        };
         let chained: HashSet<TxId> = earlier.iter().map(|t| t.tx().txid()).collect();
         let mut pending = vec![];
         for txin in sent_tx
@@ -2282,6 +2336,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
                 account,
                 account_ref,
                 placed,
+                ..
             } if !authority.admits_output(account_ref, placed) => {
                 wallet::transparent_ledger::refuse_unadmitted_input(
                     conn,
@@ -3784,34 +3839,7 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         _output: &WalletTransparentOutput<<Self as WalletRead>::AccountId>,
     ) -> Result<Self::UtxoRef, <Self as WalletRead>::Error> {
         #[cfg(feature = "transparent-inputs")]
-        return {
-            wallet::transparent_ledger::check_public_discovery(
-                self.conn.0,
-                self.transparent_ledger_mode,
-            )?;
-            let (account_id, _, key_scope, utxo_id) =
-                wallet::transparent::put_received_transparent_utxo(
-                    self.conn.0,
-                    &self.params,
-                    &self.gap_limits,
-                    _output,
-                )?;
-            self.attribute_unattributed_spenders(_output.outpoint())?;
-
-            if let Some(t_key_scope) = <Option<TransparentKeyScope>>::from(key_scope) {
-                wallet::transparent::generate_gap_addresses(
-                    self.conn.0,
-                    &self.params,
-                    &self.gap_limits,
-                    account_id,
-                    t_key_scope,
-                    UnifiedAddressRequest::unsafe_custom(Allow, Allow, Require),
-                    true,
-                )?;
-            }
-
-            Ok(utxo_id)
-        };
+        return self.put_received_utxo(_output, None);
 
         #[cfg(not(feature = "transparent-inputs"))]
         panic!(
@@ -5021,6 +5049,73 @@ impl<P: consensus::Parameters, CL, R> WalletCommitmentTrees
 impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clock, R: Rng>
     WalletDb<C, P, CL, R>
 {
+    /// Adds a transparent UTXO that a UTXO query reported as of `checked_at`, the chain height the
+    /// query answered at. Unlike [`WalletWrite::put_received_transparent_utxo`], which records the
+    /// output as observed unspent through the wallet's chain tip, this records it only through
+    /// `checked_at` (capped at the chain tip), so a chain tip that advanced after the query does
+    /// not vouch for blocks the query never saw.
+    pub fn put_received_transparent_utxo_checked_at(
+        &mut self,
+        output: &WalletTransparentOutput<AccountUuid>,
+        checked_at: BlockHeight,
+    ) -> Result<UtxoId, SqliteClientError> {
+        self.put_received_utxo(output, Some(checked_at))
+    }
+
+    /// Stores a received UTXO observed unspent as of `checked_at`, or as of the chain tip when
+    /// `None`, then attributes its unattributed spenders and extends the gap addresses.
+    fn put_received_utxo(
+        &mut self,
+        output: &WalletTransparentOutput<AccountUuid>,
+        checked_at: Option<BlockHeight>,
+    ) -> Result<UtxoId, SqliteClientError> {
+        wallet::transparent_ledger::check_public_discovery(
+            self.conn.borrow(),
+            self.transparent_ledger_mode,
+        )?;
+        let (account_id, _, key_scope, utxo_id) =
+            wallet::transparent::put_received_transparent_utxo(
+                self.conn.borrow(),
+                &self.params,
+                &self.gap_limits,
+                output,
+                checked_at,
+            )?;
+        self.attribute_unattributed_spenders(output.outpoint())?;
+
+        // Under freshness the output stays spendable only while the spend search keeps
+        // observing it. Its transaction may already be stored from before this account knew
+        // the address, so nothing else would watch it.
+        if self.public_input_freshness {
+            let tx_ref = self.conn.borrow().query_row(
+                "SELECT transaction_id FROM transparent_received_outputs WHERE id = ?1",
+                [utxo_id.0],
+                |row| row.get(0).map(TxRef),
+            )?;
+            wallet::transparent::queue_transparent_spend_detection(
+                self.conn.borrow(),
+                &self.params,
+                *output.recipient_address(),
+                tx_ref,
+                output.outpoint().n(),
+            )?;
+        }
+
+        if let Some(t_key_scope) = <Option<TransparentKeyScope>>::from(key_scope) {
+            wallet::transparent::generate_gap_addresses(
+                self.conn.borrow(),
+                &self.params,
+                &self.gap_limits,
+                account_id,
+                t_key_scope,
+                UnifiedAddressRequest::unsafe_custom(Allow, Allow, Require),
+                true,
+            )?;
+        }
+
+        Ok(utxo_id)
+    }
+
     /// Attributes the sent outputs of each stored transaction spending the wallet output at
     /// `outpoint` that was stored before the output was recorded, and so records no sent output.
     ///

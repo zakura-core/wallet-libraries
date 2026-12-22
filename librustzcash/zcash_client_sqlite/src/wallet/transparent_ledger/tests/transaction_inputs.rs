@@ -771,3 +771,114 @@ fn a_wallet_internal_ephemeral_output_of_unknown_expiry_is_excluded() {
         ))
     ));
 }
+
+#[test]
+fn fresh_public_inputs_wait_for_observation_through_the_block_before_the_target() {
+    use zcash_client_backend::data_api::{CoinbaseFilter, locking::LockFilter};
+    let (mut st, address, outpoint) = funded_wallet();
+    let account = st.test_account().unwrap().id();
+    st.wallet_mut().db_mut().set_public_input_freshness(true);
+    let tx = transaction(vec![outpoint.clone()], 0);
+    // The coin was observed unspent through the chain tip, the block before the target.
+    assert!(
+        st.wallet()
+            .db()
+            .check_transparent_transaction_inputs(&tx, &[], target(&st))
+            .is_ok()
+    );
+
+    // A new block leaves that observation one block short.
+    let height = st.wallet().chain_height().unwrap().unwrap();
+    st.wallet_mut().update_chain_tip(height + 1).unwrap();
+    let later = target(&st);
+    let spendable = |st: &State| {
+        st.wallet()
+            .db()
+            .get_spendable_transparent_outputs(
+                &address,
+                later,
+                ConfirmationsPolicy::MIN,
+                CoinbaseFilter::AllTransparentOutputs,
+                LockFilter::Unfiltered,
+            )
+            .unwrap()
+            .len()
+    };
+    let pending = |st: &State| {
+        matches!(
+            st.wallet().db().check_transparent_transaction_inputs(&tx, &[], later),
+            Err(SqliteClientError::TransparentAuthorityUnavailable(
+                AuthorityRefusal::Pending { accounts }
+            )) if accounts == vec![account]
+        )
+    };
+    assert_eq!(spendable(&st), 0);
+    assert!(pending(&st));
+
+    assert_eq!(spend_search_queued(&st, &outpoint), 0);
+
+    // A UTXO query answered before the new block does not vouch for it; one answered at it does,
+    // and an older answer recorded after it doesn't undo that. Either way the output is now
+    // watched for a spend, so the search can advance it.
+    let utxo = WalletTransparentOutput::from_parts(
+        outpoint.clone(),
+        TxOut::new(Zatoshis::const_from_u64(100_000), address.script().into()),
+        Some(height),
+        Some(account),
+        Some(TransparentKeyScope::EXTERNAL),
+        None,
+    )
+    .unwrap();
+    for (checked_at, fresh) in [(height, false), (height + 1, true), (height, true)] {
+        st.wallet_mut()
+            .db_mut()
+            .transactionally(|db| db.put_received_transparent_utxo_checked_at(&utxo, checked_at))
+            .unwrap();
+        assert_eq!(spendable(&st), usize::from(fresh));
+        assert_eq!(pending(&st), !fresh);
+        assert_eq!(spend_search_queued(&st, &outpoint), 1);
+    }
+}
+
+#[test]
+fn a_stored_retry_is_not_held_for_fresh_public_observation() {
+    let (mut st, _, outpoint) = funded_wallet();
+    st.wallet_mut().db_mut().set_public_input_freshness(true);
+    let tx = transaction(vec![outpoint], 0);
+    let network = *st.network();
+    decrypt_and_store_transaction(&network, st.wallet_mut(), &tx, None).unwrap();
+    // A block lands after the first dispatch. The wallet's own spend stops the spend search, so
+    // the input's observation can no longer reach the new tip.
+    let height = st.wallet().chain_height().unwrap().unwrap();
+    st.wallet_mut().update_chain_tip(height + 1).unwrap();
+    st.wallet()
+        .db()
+        .check_transparent_transaction_inputs(&tx, &[], target(&st))
+        .unwrap();
+}
+
+#[test]
+fn a_rewind_that_unmines_a_spend_resumes_the_spend_search() {
+    let (mut st, _, outpoint) = funded_wallet();
+    let height = st.wallet().chain_height().unwrap().unwrap();
+    st.wallet_mut().update_chain_tip(height + 1).unwrap();
+    let network = *st.network();
+    let spend = transaction(vec![outpoint.clone()], 0);
+    decrypt_and_store_transaction(&network, st.wallet_mut(), &spend, Some(height + 1)).unwrap();
+    assert_eq!(spend_search_queued(&st, &outpoint), 0);
+    st.wallet_mut().truncate_to_height(height).unwrap();
+    assert_eq!(spend_search_queued(&st, &outpoint), 1);
+}
+
+/// How many spend-search queue entries the wallet holds for `outpoint`.
+fn spend_search_queued(st: &State, outpoint: &OutPoint) -> i64 {
+    conn(st)
+        .query_row(
+            "SELECT COUNT(*) FROM transparent_spend_search_queue q
+             JOIN transactions t ON t.id_tx = q.transaction_id
+             WHERE t.txid = ?1 AND q.output_index = ?2",
+            rusqlite::params![outpoint.txid().as_ref(), outpoint.n()],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+}
