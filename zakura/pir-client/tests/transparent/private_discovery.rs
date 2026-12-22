@@ -414,11 +414,12 @@ fn discovery_reports_exactly_the_candidates_with_history_from_the_floor() {
     assert_eq!(requests[0].path, "/transparent/v1/filters/shards");
 
     // Floor inside the publication, but min_tip above it: behind, with only
-    // the map fetched and no init, filter, or private query.
+    // the map fetched, covered_through == 0 (nothing scanned), and no init,
+    // filter, or private query.
     let discovery = publication.discover_through(&tags, H0, END + 1).unwrap();
     assert_eq!(discovery.active, Vec::<usize>::new());
     assert_eq!(discovery.progress.outcome, Outcome::Behind);
-    assert_eq!(discovery.progress.covered_through, END);
+    assert_eq!(discovery.progress.covered_through, 0);
     assert_eq!(discovery.anchor, expected_anchor);
     let requests = publication.take_requests(&mut seen);
     assert_eq!(requests.len(), 1);
@@ -576,4 +577,90 @@ fn v12_discovery_matches_the_rc3_publication() {
     assert_eq!(discovery.active, vec![0, 1, 3, 4]);
     assert_eq!(discovery.progress.outcome, Outcome::Complete);
     assert_eq!(discovery.progress.covered_through, END);
+}
+
+#[test]
+fn stale_revision_mid_pass_stops_behind_without_refreshing_the_map() {
+    use zakura_pir_client::transparent::{BoxError, ShardTransport, StaleRevision, Table};
+
+    struct StaleOnTail {
+        inner: HttpShardTransport,
+        tail_shard_id: u64,
+    }
+
+    impl ShardTransport for StaleOnTail {
+        fn init(&mut self) -> Result<(Vec<u8>, u64), BoxError> {
+            self.inner.init()
+        }
+        fn manifest(&mut self, shard_id: u64, revision: &str) -> Result<(Vec<u8>, u64), BoxError> {
+            if shard_id == self.tail_shard_id {
+                return Err(Box::new(StaleRevision {
+                    shard_id,
+                    revision: revision.to_owned(),
+                    map_sha256: None,
+                }));
+            }
+            self.inner.manifest(shard_id, revision)
+        }
+        fn setup(
+            &mut self,
+            shard_id: u64,
+            revision: &str,
+            table: Table,
+            segment: u32,
+        ) -> Result<(Vec<u8>, u64), BoxError> {
+            self.inner.setup(shard_id, revision, table, segment)
+        }
+        fn query(
+            &mut self,
+            shard_id: u64,
+            revision: &str,
+            table: Table,
+            body: &[u8],
+        ) -> Result<Vec<u8>, BoxError> {
+            self.inner.query(shard_id, revision, table, body)
+        }
+    }
+
+    let _heavy = HEAVY.lock().unwrap_or_else(PoisonError::into_inner);
+    let publication = Publication::start();
+    let tail = publication.map.shards.last().unwrap();
+    let expected_anchor = Anchor {
+        height: tail.end_height,
+        hash: tail.terminal_block_hash.clone(),
+    };
+    let options = HttpOptions {
+        timeout: Duration::from_secs(60),
+        ..HttpOptions::default()
+    };
+    let mut filters = HttpFilterSource::new(&publication.url, &options).unwrap();
+    let mut transport = StaleOnTail {
+        inner: HttpShardTransport::new(&publication.url, &options).unwrap(),
+        tail_shard_id: tail.shard_id,
+    };
+    let mut seen = 0;
+
+    let discovery = discover_active_addresses(
+        &[candidate(PAID_TAIL)],
+        H0 + 600,
+        END,
+        &LIMITS,
+        &mut filters,
+        &mut transport,
+    )
+    .unwrap();
+
+    assert_eq!(discovery.active, Vec::<usize>::new());
+    assert_eq!(discovery.progress.outcome, Outcome::Behind);
+    assert_eq!(discovery.progress.covered_through, 0);
+    assert_eq!(discovery.anchor, expected_anchor);
+    let requests = publication.take_requests(&mut seen);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path == "/transparent/v1/filters/shards")
+            .count(),
+        1,
+        "stale revision must not trigger a mid-pass map refresh"
+    );
 }

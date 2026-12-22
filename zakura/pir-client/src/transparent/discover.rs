@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::transparent::engine::transport::{FilterSource, ShardTransport};
+use crate::transparent::engine::transport::{BoxError, FilterSource, ShardTransport};
 use crate::transparent::engine::{
     Acceptance, Anchor, ChainView, Completion, IncompleteReason, MemoryStore, ScriptEntry,
     ScriptOrigin, StaticChain, StaticScripts, SyncError, WalletStore, WorkLimits,
@@ -73,7 +73,12 @@ pub struct Discovery {
 /// A failed check returns [`RecoveryError::Invalid`]
 /// without further requests. A publication ending below `floor.max(min_tip)`
 /// returns [`Outcome::Behind`] with nothing found and the publication's
-/// terminal [`Anchor`], after only the map was fetched.
+/// terminal [`Anchor`], after only the map was fetched (with
+/// `covered_through` set to `last.end_height` when `floor > last.end_height`,
+/// or `0` when `floor <= last.end_height < min_tip` because no shard was
+/// scanned). A stale-revision refusal during the pass also returns
+/// [`Outcome::Behind`] without refreshing the map, so every read stays bound
+/// to [`Discovery::anchor`].
 ///
 /// A pass the private budget stops after confirming a candidate is followed
 /// by one over the candidates not yet confirmed, from the same map and with the
@@ -151,7 +156,11 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
         return Ok(Discovery {
             active: Vec::new(),
             progress: Progress {
-                covered_through: last.end_height,
+                covered_through: if floor > last.end_height {
+                    last.end_height
+                } else {
+                    0
+                },
                 outcome: Outcome::Behind,
             },
             anchor: target,
@@ -189,6 +198,10 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
                 })
                 .collect(),
         );
+        let mut pinned = FixedMapFilters {
+            inner: filters,
+            refresh_attempted: false,
+        };
         let report = match crate::transparent::engine::sync::sync_into_tracking(
             &mut store,
             &map,
@@ -196,7 +209,7 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
             &geometry,
             &chain,
             &mut candidates,
-            filters,
+            &mut pinned,
             transport,
             &work,
             &target,
@@ -204,6 +217,18 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
             &mut None,
         ) {
             Ok(report) => report,
+            // Never adopt a refreshed tail mid-pass: its blocks would not be
+            // bound to `target`, which is the anchor returned to the caller.
+            Err(_) if pinned.refresh_attempted => {
+                return Ok(Discovery {
+                    active: found.into_iter().collect(),
+                    progress: Progress {
+                        covered_through: 0,
+                        outcome: Outcome::Behind,
+                    },
+                    anchor: target,
+                });
+            }
             // A map refreshed mid-pass that does not continue the first: a later
             // discovery starts from the publication it then finds.
             Err(SyncError::MapDiverged(_)) => {
@@ -271,6 +296,28 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
                 });
             }
         }
+    }
+}
+
+/// Refuses any mid-pass shard-map refresh so every filter and shard read stays
+/// bound to the initial map whose terminal `Anchor` is returned.
+struct FixedMapFilters<'a, F> {
+    inner: &'a mut F,
+    refresh_attempted: bool,
+}
+
+impl<F: FilterSource> FilterSource for FixedMapFilters<'_, F> {
+    fn uses_parents(&self) -> bool {
+        self.inner.uses_parents()
+    }
+
+    fn shard_map(&mut self) -> Result<(Vec<u8>, u64), BoxError> {
+        self.refresh_attempted = true;
+        Err("discovery requires a fresh pass after a stale revision".into())
+    }
+
+    fn filter(&mut self, shard_id: u64) -> Result<(Vec<u8>, u64), BoxError> {
+        self.inner.filter(shard_id)
     }
 }
 
@@ -500,7 +547,7 @@ mod tests {
             Discovery {
                 active: vec![],
                 progress: Progress {
-                    covered_through: end,
+                    covered_through: 0,
                     outcome: Outcome::Behind,
                 },
                 anchor: expected_anchor,
