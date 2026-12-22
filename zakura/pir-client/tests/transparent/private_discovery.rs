@@ -25,7 +25,7 @@ use zakura_pir_client::transparent::filter::{
     validate_range_filter,
 };
 use zakura_pir_client::transparent::{
-    Discovery, DiscoveryLimits, Outcome, discover_active_addresses,
+    Anchor, Discovery, DiscoveryLimits, Outcome, discover_active_addresses,
 };
 use zakura_pir_protocol::transparent::events::{ReceiveEvent, SpendEvent, TransparentEvent, Txid};
 
@@ -219,8 +219,17 @@ impl Publication {
         tags: &[u8],
         floor: u64,
     ) -> Result<Discovery, zakura_pir_client::transparent::RecoveryError> {
+        self.discover_through(tags, floor, floor)
+    }
+
+    fn discover_through(
+        &self,
+        tags: &[u8],
+        floor: u64,
+        min_tip: u64,
+    ) -> Result<Discovery, zakura_pir_client::transparent::RecoveryError> {
         let candidates: Vec<_> = tags.iter().copied().map(candidate).collect();
-        self.discover_addresses(&candidates, floor)
+        self.discover_within(&candidates, floor, min_tip, &LIMITS)
     }
 
     fn discover_addresses(
@@ -228,13 +237,14 @@ impl Publication {
         candidates: &[TransparentAddress],
         floor: u64,
     ) -> Result<Discovery, zakura_pir_client::transparent::RecoveryError> {
-        self.discover_within(candidates, floor, &LIMITS)
+        self.discover_within(candidates, floor, floor, &LIMITS)
     }
 
     fn discover_within(
         &self,
         candidates: &[TransparentAddress],
         floor: u64,
+        min_tip: u64,
         limits: &DiscoveryLimits,
     ) -> Result<Discovery, zakura_pir_client::transparent::RecoveryError> {
         let options = HttpOptions {
@@ -243,7 +253,14 @@ impl Publication {
         };
         let mut filters = HttpFilterSource::new(&self.url, &options).unwrap();
         let mut transport = HttpShardTransport::new(&self.url, &options).unwrap();
-        discover_active_addresses(candidates, floor, limits, &mut filters, &mut transport)
+        discover_active_addresses(
+            candidates,
+            floor,
+            min_tip,
+            limits,
+            &mut filters,
+            &mut transport,
+        )
     }
 
     /// The requests the service received since the last call.
@@ -332,12 +349,21 @@ fn discovery_reports_exactly_the_candidates_with_history_from_the_floor() {
     let tags = [PAID_SEALED, PAID_TAIL, IDLE, PAID_EARLY, SPENT_LATE];
     let candidates: Vec<_> = tags.iter().copied().map(candidate).collect();
 
+    let expected_anchor = {
+        let last = publication.map.shards.last().unwrap();
+        Anchor {
+            height: last.end_height,
+            hash: last.terminal_block_hash.clone(),
+        }
+    };
+
     // From the publication's start: every candidate with history, sealed or in
     // the tail, and none without.
-    let discovery = publication.discover(&tags, H0).unwrap();
+    let discovery = publication.discover_through(&tags, H0, END).unwrap();
     assert_eq!(discovery.active, vec![0, 1, 3, 4]);
     assert_eq!(discovery.progress.outcome, Outcome::Complete);
     assert_eq!(discovery.progress.covered_through, END);
+    assert_eq!(discovery.anchor, expected_anchor);
     let requests = publication.take_requests(&mut seen);
     assert!(
         requests
@@ -382,6 +408,18 @@ fn discovery_reports_exactly_the_candidates_with_history_from_the_floor() {
     let discovery = publication.discover(&tags, END + 1).unwrap();
     assert_eq!(discovery.active, Vec::<usize>::new());
     assert_eq!(discovery.progress.outcome, Outcome::Behind);
+    assert_eq!(discovery.anchor, expected_anchor);
+    let requests = publication.take_requests(&mut seen);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/transparent/v1/filters/shards");
+
+    // Floor inside the publication, but min_tip above it: behind, with only
+    // the map fetched and no init, filter, or private query.
+    let discovery = publication.discover_through(&tags, H0, END + 1).unwrap();
+    assert_eq!(discovery.active, Vec::<usize>::new());
+    assert_eq!(discovery.progress.outcome, Outcome::Behind);
+    assert_eq!(discovery.progress.covered_through, END);
+    assert_eq!(discovery.anchor, expected_anchor);
     let requests = publication.take_requests(&mut seen);
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].path, "/transparent/v1/filters/shards");
@@ -466,7 +504,7 @@ fn a_pass_stopped_by_its_budget_continues_over_the_rest_with_the_filters_it_has(
     let mut seen = 0;
 
     let discovery = publication
-        .discover_within(&candidates, H0, &one_query)
+        .discover_within(&candidates, H0, H0, &one_query)
         .unwrap();
 
     // The next pass asks only about the tail's candidate, and finds it.
@@ -510,7 +548,7 @@ fn a_pass_stopped_by_its_budget_with_nothing_confirmed_is_incomplete() {
     };
 
     let discovery = publication
-        .discover_within(&candidates, H0 + 300, &one_query)
+        .discover_within(&candidates, H0 + 300, H0 + 300, &one_query)
         .unwrap();
 
     assert_eq!(discovery.progress.outcome, Outcome::More);
