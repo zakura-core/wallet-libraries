@@ -17,6 +17,12 @@ and this library adheres to Rust's notion of
 - A transparent output stored as known unspent is recorded as observed through its observation height, not through a later chain tip.
 - A rewind that un-mines the spend of a wallet transparent output queues the search for that output's spend again.
 
+## [0.2.0-rc.13] - 2026-12-21
+
+### Changed
+
+- Use the 0.2.0-rc.13 backend for opt-in shielded note consolidation during payments.
+
 ## [0.2.0-rc.12] - 2026-12-19
 
 ### Added
