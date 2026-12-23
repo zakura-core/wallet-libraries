@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Accelerate Receiver `Database::multiply` with a 32-bit shifted-query fast path, coarse Rayon column banding, and AVX-512 VNNI tile interleaving.
+
 ## [0.2.0-rc.7] - 2026-12-16
 
 ### Changed
