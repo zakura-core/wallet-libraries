@@ -350,17 +350,14 @@ pub struct Action<'a> {
     /// The spend authorization signature.
     pub spend_auth_sig: &'a [u8; 64],
     /// The action's opaque payload when the bundle is the v7 Ironwood opaque payload
-    /// variant `(4, 2)`: exactly [`ActionBundle::opaque_payload_len`] bytes, possibly empty;
+    /// variant `(4, 2)`: exactly [`OPAQUE_PAYLOAD_LEN`] bytes;
     /// `None` for every other bundle. Consensus bounds and commits to these bytes but
     /// never interprets them.
     pub opaque_payload: Option<&'a [u8]>,
 }
 
-/// The shortest opaque payload the v7 Ironwood opaque payload variant `(4, 2)` allows.
-pub const MIN_OPAQUE_PAYLOAD_LEN: usize = 0;
-
-/// The longest opaque payload the v7 Ironwood opaque payload variant `(4, 2)` allows.
-pub const MAX_OPAQUE_PAYLOAD_LEN: usize = 2048;
+/// Width of an Ironwood variant 2 payload in bytes.
+pub const OPAQUE_PAYLOAD_LEN: usize = 1600;
 
 /// An Orchard or Ironwood bundle with at least one action.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -379,10 +376,6 @@ pub struct ActionBundle<'a> {
     pub proof: &'a [u8],
     /// The binding signature.
     pub binding_sig: &'a [u8; 64],
-    /// The length of every opaque payload, `opaquePayloadLen`, when this is a v7 Ironwood
-    /// bundle of the opaque payload variant `(4, 2)`; `None` for every other bundle. It is
-    /// in `MIN_OPAQUE_PAYLOAD_LEN..=MAX_OPAQUE_PAYLOAD_LEN`.
-    pub opaque_payload_len: Option<usize>,
 }
 
 impl ActionBundle<'_> {
@@ -397,9 +390,11 @@ impl ActionBundle<'_> {
     }
 
     /// Whether this is Ironwood variant `(4, 2)`. Each [`Action::opaque_payload`] then
-    /// contains exactly [`Self::opaque_payload_len`] bytes, even when the length is zero.
+    /// contains exactly [`OPAQUE_PAYLOAD_LEN`] bytes.
     pub fn has_opaque_payloads(&self) -> bool {
-        self.opaque_payload_len.is_some()
+        self.actions
+            .first()
+            .is_some_and(|a| a.opaque_payload.is_some())
     }
 }
 
@@ -932,6 +927,5 @@ fn read_action_bundle<'a>(
         anchor,
         proof,
         binding_sig: r.array("bindingSig")?,
-        opaque_payload_len: None,
     }))
 }

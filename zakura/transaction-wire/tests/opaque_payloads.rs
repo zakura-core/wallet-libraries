@@ -1,62 +1,32 @@
 //! The prototype Ironwood opaque payload variant `(4, 2)`: frozen Common vectors,
 //! the opaque payloads digest known answers, and malformed opaque payloads encodings.
 //!
-//! The variant's effecting data is `nActions ‖ actions ‖ flags ‖ opaquePayloadLen ‖
-//! opaque payloads[nActions]`: one canonical CompactSize `opaquePayloadLen` of 0 to 2048 for the
-//! whole bundle, then exactly one payload of that many bytes per action.
+//! After the flags, every Action has exactly 1,600 bytes.
 mod common;
 
 use common::offset_of;
 use zcash_protocol::consensus::BranchId;
 use zcash_transaction_wire::{
-    DecodeError, MAX_OPAQUE_PAYLOAD_LEN, MIN_OPAQUE_PAYLOAD_LEN, TransactionView,
-    ironwood_opaque_payload_hash, ironwood_opaque_payloads_digest,
+    DecodeError, OPAQUE_PAYLOAD_LEN, TransactionView, ironwood_opaque_payload_hash,
+    ironwood_opaque_payloads_digest,
 };
 
-/// Every pool, with payloads of the longest length.
-const LONGEST: &str = include_str!("fixtures/v7/opaque_payload_longest.hex");
-/// Transparent inputs shielded to Ironwood, with one-byte payloads.
-const SHORTEST: &str = include_str!("fixtures/v7/opaque_payload_shortest.hex");
-/// Transparent inputs shielded to Ironwood, with payloads of the shortest length whose
-/// CompactSize takes three bytes.
-const THREE_BYTE_LENGTH: &str = include_str!("fixtures/v7/opaque_payload_three_byte_length.hex");
-/// Every pool, with 1,088-byte payloads.
-const PAYLOAD_1088: &str = include_str!("fixtures/v7/opaque_payload_1088.hex");
-
-/// The payload length in the 1,088-byte test vector.
-const LONG_PAYLOAD_LEN: usize = 1088;
-/// The shortest length whose CompactSize takes three bytes.
-const FIRST_THREE_BYTE_LEN: usize = 253;
-/// The number of Ironwood actions in every frozen vector.
+const MIXED: &str = include_str!("fixtures/v7/opaque_payload_mixed.hex");
+const SHIELDING: &str = include_str!("fixtures/v7/opaque_payload_shielding.hex");
 const VECTOR_ACTIONS: usize = 2;
-/// The size of one encoded action in an effecting payload.
 const ACTION_SIZE: usize = 820;
-
-/// Each frozen vector, its transaction ID from Common's oracle-checked vectors
-/// (`opaque_payload_vectors.rs` in `zcash_primitives`), and its opaque payload length.
 const VECTORS: &[(&str, &str, usize)] = &[
     (
-        LONGEST,
-        "fa44178272798650e45c9b077c53c2431ae4593747d1f8a3d73a7323e6444dea",
-        MAX_OPAQUE_PAYLOAD_LEN,
+        MIXED,
+        "b930e2d45e2bbb63cf4dd4508261c3828ebabb25023b10b73495b7c28421cbd5",
+        OPAQUE_PAYLOAD_LEN,
     ),
     (
-        SHORTEST,
-        "ef228c63bfdf9d0736734d773a551ad1bef33a87e2e31045c28ae0ce61610a85",
-        1,
-    ),
-    (
-        THREE_BYTE_LENGTH,
-        "c1c063c1b133220351371e495775229d9b2bb149b4012f1ac4cd06c8266e25ed",
-        FIRST_THREE_BYTE_LEN,
-    ),
-    (
-        PAYLOAD_1088,
-        "81c42637163b2d6089c4bdce1ae9ea8364635cb0cff53a98d724fae003ba8b1b",
-        LONG_PAYLOAD_LEN,
+        SHIELDING,
+        "0555ec8d8358037af0947cb61c87a87c1f41c9d6c7ada054d6336c7339034cd6",
+        OPAQUE_PAYLOAD_LEN,
     ),
 ];
-
 fn bytes(hex_str: &str) -> Vec<u8> {
     hex::decode(hex_str.trim()).unwrap()
 }
@@ -69,77 +39,30 @@ fn expected_payload(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
-/// Known answers, each recomputed with Python's `hashlib.blake2b` from the definitions:
-/// `payload_hash = BLAKE2b-256("ZTxIdIrnPaylLeaf", payload)` and the digest
-/// `BLAKE2b-256("ZTxIdIrnPaylList", CompactSize(opaquePayloadLen) ‖ payload_hash...)`.
 #[test]
-fn opaque_payloads_digest_known_answers() {
+fn independent_digest_vectors() {
+    let entry = [1; 1600];
     assert_eq!(
-        hex::encode(ironwood_opaque_payload_hash(&[0xab])),
-        "3e3aeb819e5e96c1140f1490d52aa82e04bb388ec2158af3dfe540d8c5de944e"
+        hex::encode(ironwood_opaque_payload_hash(&entry)),
+        "f38d4b4dec7be47ca3c504c2649c1bf8332e1231f0437f073b6233959501773e"
     );
     assert_eq!(
-        hex::encode(ironwood_opaque_payloads_digest(1, [&[0xab][..]])),
-        "6e62d9b371e04dc4a195df6ada5712ed3264459e39dea9b0522f6b1fd57bd9ae"
-    );
-    assert_eq!(
-        hex::encode(ironwood_opaque_payloads_digest(
-            3,
-            [&[0x00, 0x01, 0x02][..], &[0x03, 0x04, 0x05][..]]
-        )),
-        "ef007728c251d63cf3e1592afaecf6f652879d9cec4df154a06c208fbd1cb90c"
-    );
-    // A length whose CompactSize takes three bytes.
-    let (ones, twos) = ([0x01; LONG_PAYLOAD_LEN], [0x02; LONG_PAYLOAD_LEN]);
-    assert_eq!(
-        hex::encode(ironwood_opaque_payloads_digest(
-            LONG_PAYLOAD_LEN,
-            [&ones[..], &twos[..]]
-        )),
-        "452a7c7621d1e8e19a164875e51b07cd5105b9d586dd402e8b4e785884a22bb5"
+        hex::encode(ironwood_opaque_payloads_digest([
+            entry.as_slice(),
+            &[2; 1600]
+        ])),
+        "315b47e076c7f79998371cb16593d7c575182162bcf12f62756b80a4d586e677"
     );
 }
-
 #[test]
-#[should_panic(expected = "opaque payloads differ in length")]
-fn the_digest_refuses_payloads_of_another_length() {
-    ironwood_opaque_payloads_digest(2, [&[0; 2][..], &[0; 3][..]]);
-}
-
-#[test]
-fn empty_payloads_still_contribute_one_leaf_per_action() {
-    for (count, wire, expected) in [
-        (
-            1,
-            include_str!("fixtures/v7/opaque_payload_empty_1.hex"),
-            "fb097438fb1a8ea354723863510b85bf47c8f22228f45ce262b835cae77c1e9d",
-        ),
-        (
-            2,
-            include_str!("fixtures/v7/opaque_payload_empty_2.hex"),
-            "ff0d57be9d6071f1372b6d2faeedbc6b87836231ec5a20420a9d5cf58a83969d",
-        ),
-    ] {
-        let raw = bytes(wire);
-        common::assert_matches_oracle(&raw);
-        let tx = TransactionView::parse_exact(&raw).unwrap();
-        let bundle = tx.ironwood().unwrap();
-        assert_eq!(bundle.opaque_payload_len, Some(0));
-        assert_eq!(bundle.actions.len(), count);
-        assert!(
-            bundle
-                .actions
-                .iter()
-                .all(|a| a.opaque_payload == Some(&[][..]))
-        );
-        assert_eq!(hex::encode(tx.txid()), expected);
-    }
-    assert_ne!(
-        ironwood_opaque_payloads_digest(0, [&[][..]]),
-        ironwood_opaque_payloads_digest(0, [&[][..], &[][..]])
+fn single_action() {
+    let raw = bytes(include_str!("fixtures/v7/opaque_payload_single.hex"));
+    common::assert_matches_oracle(&raw);
+    assert_eq!(
+        hex::encode(txid(&raw)),
+        "efac254953a8e54d858339d52eb515aa4ed93bfb0ed3d1b6e974b33e5cdbf9be"
     );
 }
-
 #[test]
 fn frozen_vectors_parse_with_their_transaction_ids() {
     for (wire, txid, _) in VECTORS {
@@ -164,7 +87,6 @@ fn payloads_are_borrowed_per_action_in_order() {
         let tx = TransactionView::parse_exact(&raw).unwrap();
         let ironwood = tx.ironwood().unwrap();
         assert!(ironwood.has_opaque_payloads());
-        assert_eq!(ironwood.opaque_payload_len, Some(*len));
         assert_eq!(ironwood.actions.len(), VECTOR_ACTIONS);
         let mut previous_end = 0;
         for (action, seed) in ironwood.actions.iter().zip(1..) {
@@ -180,7 +102,6 @@ fn payloads_are_borrowed_per_action_in_order() {
         // Orchard actions never carry opaque payloads, even next to a (4, 2) bundle.
         if let Some(orchard) = tx.orchard() {
             assert!(!orchard.has_opaque_payloads());
-            assert_eq!(orchard.opaque_payload_len, None);
             assert!(orchard.actions.iter().all(|a| a.opaque_payload.is_none()));
         }
     }
@@ -192,7 +113,6 @@ fn variant_zero_bundles_have_no_opaque_payloads() {
     let tx = TransactionView::parse_exact(&raw).unwrap();
     let ironwood = tx.ironwood().unwrap();
     assert!(!ironwood.has_opaque_payloads());
-    assert_eq!(ironwood.opaque_payload_len, None);
     assert!(ironwood.actions.iter().all(|a| a.opaque_payload.is_none()));
 }
 
@@ -291,9 +211,7 @@ impl Maps {
         map.iter_mut().find(|(ty, _, _)| *ty == 4).unwrap()
     }
 
-    /// Replaces everything after the Ironwood flags byte (`opaquePayloadLen` and the
-    /// entries) with `tail`. Every frozen vector's effecting payload has a one-byte
-    /// action count, two actions and the flags byte before its opaque payloads.
+    /// Replace the two payloads after the flags.
     fn with_opaque_payload_tail(mut self, tail: &[u8]) -> Vec<u8> {
         let payload = &mut Self::ironwood(&mut self.effects).2;
         payload.truncate(1 + VECTOR_ACTIONS * ACTION_SIZE + 1);
@@ -308,20 +226,14 @@ impl Maps {
     }
 }
 
-/// The transparent and Ironwood vector with one-byte entries.
-fn shortest() -> Maps {
-    Maps::split(&bytes(SHORTEST))
+fn shielding() -> Maps {
+    Maps::split(&bytes(SHIELDING))
 }
-
-/// The every-pool vector with 1,088-byte payloads.
-fn long_payloads() -> Maps {
-    Maps::split(&bytes(PAYLOAD_1088))
+fn mixed() -> Maps {
+    Maps::split(&bytes(MIXED))
 }
-
-/// `opaquePayloadLen` followed by one entry of that length for each of `seeds`, as Common's
-/// generator makes them.
 fn tail(len: usize, seeds: &[u8]) -> Vec<u8> {
-    let mut tail = compact(len as u64);
+    let mut tail = Vec::new();
     for seed in seeds {
         tail.extend(expected_payload(len, *seed));
     }
@@ -345,201 +257,30 @@ fn the_split_maps_re_encode_exactly() {
 }
 
 #[test]
-fn payload_lengths_include_both_bounds() {
-    for len in [
-        MIN_OPAQUE_PAYLOAD_LEN,
-        1,
-        2,
-        252,
-        253,
-        1088,
-        1120,
-        2047,
-        MAX_OPAQUE_PAYLOAD_LEN,
-    ] {
-        let raw = long_payloads().with_opaque_payload_tail(&tail(len, &[1, 2]));
-        let tx = TransactionView::parse_exact(&raw).unwrap();
-        let ironwood = tx.ironwood().unwrap();
-        assert_eq!(ironwood.opaque_payload_len, Some(len));
-        assert!(
-            ironwood
-                .actions
-                .iter()
-                .all(|a| a.opaque_payload.unwrap().len() == len)
-        );
-    }
-}
-
-#[test]
-fn empty_payloads_require_one_canonical_zero_and_no_trailing_data() {
-    for tail in [&[][..], &[0xfd, 0, 0], &[0, 1, 2]] {
-        let raw = shortest().with_opaque_payload_tail(tail);
+fn payloads_have_exact_width() {
+    let body = tail(1600, &[1, 2]);
+    for size in [0, 1, 1600, 3199, 3201, 4800] {
+        let raw = shielding().with_opaque_payload_tail(&vec![0; size]);
         assert!(TransactionView::parse_exact(&raw).is_err());
     }
-}
-
-#[test]
-fn a_length_over_2048_is_rejected_before_any_entry_is_read() {
-    // The entries are present and complete: the length is still refused.
-    assert_eq!(
-        err(&long_payloads().with_opaque_payload_tail(&tail(MAX_OPAQUE_PAYLOAD_LEN + 1, &[1, 2]))),
-        DecodeError::OpaquePayloadLenOutOfRange {
-            len: MAX_OPAQUE_PAYLOAD_LEN + 1
-        }
-    );
-    // Only the length is present: the length is refused, not the truncation.
-    assert_eq!(
-        err(&long_payloads().with_opaque_payload_tail(&compact(MAX_OPAQUE_PAYLOAD_LEN as u64 + 1))),
-        DecodeError::OpaquePayloadLenOutOfRange {
-            len: MAX_OPAQUE_PAYLOAD_LEN + 1
-        }
-    );
-    // The largest CompactSize the protocol allows, with nothing after it.
-    assert_eq!(
-        err(&long_payloads().with_opaque_payload_tail(&compact(0x0200_0000))),
-        DecodeError::OpaquePayloadLenOutOfRange { len: 0x0200_0000 }
-    );
-    // A CompactSize above that is refused as one.
-    assert_eq!(
-        err(&long_payloads().with_opaque_payload_tail(&[0xfe, 0x01, 0x00, 0x00, 0x02])),
-        DecodeError::CompactSizeTooLarge {
-            field: "opaque payload length",
-            value: 0x0200_0001
-        }
-    );
-}
-
-#[test]
-fn non_canonical_lengths_are_rejected_in_every_width() {
-    // One-byte entries, and entries whose length takes three bytes, each written with a
-    // longer CompactSize than they need.
-    let one = [expected_payload(1, 1), expected_payload(1, 2)].concat();
-    for prefix in [
-        vec![0xfd, 1, 0],
-        vec![0xfe, 1, 0, 0, 0],
-        vec![0xff, 1, 0, 0, 0, 0, 0, 0, 0],
-    ] {
-        assert_eq!(
-            err(&shortest().with_opaque_payload_tail(&[prefix, one.clone()].concat())),
-            DecodeError::NonCanonicalCompactSize {
-                field: "opaque payload length"
-            }
-        );
-    }
-    let long_entries = tail(LONG_PAYLOAD_LEN, &[1, 2])[3..].to_vec();
-    for prefix in [
-        [&[0xfe][..], &(LONG_PAYLOAD_LEN as u32).to_le_bytes()].concat(),
-        [&[0xff][..], &(LONG_PAYLOAD_LEN as u64).to_le_bytes()].concat(),
-    ] {
-        assert_eq!(
-            err(&long_payloads().with_opaque_payload_tail(&[prefix, long_entries.clone()].concat())),
-            DecodeError::NonCanonicalCompactSize {
-                field: "opaque payload length"
-            }
+    for mut prefix in [compact(1600), compact(0)] {
+        prefix.extend_from_slice(&body);
+        assert!(
+            TransactionView::parse_exact(&shielding().with_opaque_payload_tail(&prefix)).is_err()
         );
     }
 }
-
-#[test]
-fn there_must_be_exactly_one_payload_per_action() {
-    let len = LONG_PAYLOAD_LEN;
-
-    // No opaque payloads at all: the length is missing.
-    assert_eq!(
-        err(&long_payloads().with_opaque_payload_tail(&[])),
-        DecodeError::Truncated {
-            field: "opaque payload length",
-            needed: 1
-        }
-    );
-
-    // A length and no payloads.
-    assert_eq!(
-        err(&long_payloads().with_opaque_payload_tail(&compact(len as u64))),
-        DecodeError::Truncated {
-            field: "opaque payload",
-            needed: len
-        }
-    );
-
-    // One payload for two actions.
-    assert_eq!(
-        err(&long_payloads().with_opaque_payload_tail(&tail(len, &[1]))),
-        DecodeError::Truncated {
-            field: "opaque payload",
-            needed: len
-        }
-    );
-
-    // The last payload one byte short.
-    let mut short = tail(len, &[1, 2]);
-    short.pop();
-    assert_eq!(
-        err(&long_payloads().with_opaque_payload_tail(&short)),
-        DecodeError::Truncated {
-            field: "opaque payload",
-            needed: 1
-        }
-    );
-
-    // Three payloads for two actions.
-    assert_eq!(
-        err(&long_payloads().with_opaque_payload_tail(&tail(len, &[1, 2, 3]))),
-        DecodeError::InvalidV7("trailing bytes in bundle")
-    );
-
-    // One byte after the last payload.
-    let mut long = tail(len, &[1, 2]);
-    long.push(0);
-    assert_eq!(
-        err(&long_payloads().with_opaque_payload_tail(&long)),
-        DecodeError::InvalidV7("trailing bytes in bundle")
-    );
-}
-
-#[test]
-fn the_earlier_per_payload_length_prefixes_are_rejected() {
-    // Each one-byte payload with its own length prefix, as the first prototype encoded
-    // them: read as one length and two payloads, the second payload's own value is left
-    // over.
-    let old = [
-        &compact(1)[..],
-        &expected_payload(1, 1),
-        &compact(1),
-        &expected_payload(1, 2),
-    ]
-    .concat();
-    assert_eq!(
-        err(&shortest().with_opaque_payload_tail(&old)),
-        DecodeError::InvalidV7("trailing bytes in bundle")
-    );
-
-    // Payloads of different lengths cannot be written at all: with the first length as
-    // `opaquePayloadLen`, the bytes after two payloads of that length are left over.
-    let mixed = [
-        &compact(2)[..],
-        &expected_payload(2, 1),
-        &compact(3),
-        &expected_payload(3, 2),
-    ]
-    .concat();
-    assert_eq!(
-        err(&shortest().with_opaque_payload_tail(&mixed)),
-        DecodeError::InvalidV7("trailing bytes in bundle")
-    );
-}
-
 #[test]
 fn an_opaque_payload_bundle_with_no_actions_is_rejected_in_both_shapes() {
     // The action count alone.
     assert_eq!(
-        err(&long_payloads().with_ironwood_effects(compact(0))),
+        err(&mixed().with_ironwood_effects(compact(0))),
         DecodeError::InvalidV7("empty action bundle")
     );
     // The action count, the flags byte and an opaque payload length.
-    let flags = Maps::ironwood(&mut long_payloads().effects).2[1 + VECTOR_ACTIONS * ACTION_SIZE];
+    let flags = Maps::ironwood(&mut mixed().effects).2[1 + VECTOR_ACTIONS * ACTION_SIZE];
     assert_eq!(
-        err(&long_payloads().with_ironwood_effects([compact(0), vec![flags], compact(1)].concat())),
+        err(&mixed().with_ironwood_effects([compact(0), vec![flags], compact(1)].concat())),
         DecodeError::InvalidV7("empty action bundle")
     );
 }
@@ -555,7 +296,7 @@ fn trailing_bytes_after_the_transaction_are_rejected() {
 
 #[test]
 fn every_map_must_name_the_same_ironwood_variant() {
-    let mut maps = shortest();
+    let mut maps = shielding();
     Maps::ironwood(&mut maps.deltas).1 = 0;
     assert_eq!(
         err(&maps.encode()),
@@ -566,7 +307,7 @@ fn every_map_must_name_the_same_ironwood_variant() {
         }
     );
 
-    let mut maps = shortest();
+    let mut maps = shielding();
     Maps::ironwood(&mut maps.effects).1 = 0;
     assert_eq!(
         err(&maps.encode()),
@@ -577,7 +318,7 @@ fn every_map_must_name_the_same_ironwood_variant() {
         }
     );
 
-    let mut maps = shortest();
+    let mut maps = shielding();
     Maps::ironwood(&mut maps.auths).1 = 0;
     assert_eq!(
         err(&maps.encode()),
@@ -592,7 +333,7 @@ fn every_map_must_name_the_same_ironwood_variant() {
 #[test]
 fn unregistered_ironwood_variants_and_other_pools_at_variant_two_are_rejected() {
     for variant in [1, 3] {
-        let mut maps = shortest();
+        let mut maps = shielding();
         Maps::ironwood(&mut maps.deltas).1 = variant;
         Maps::ironwood(&mut maps.effects).1 = variant;
         Maps::ironwood(&mut maps.auths).1 = variant;
@@ -606,7 +347,7 @@ fn unregistered_ironwood_variants_and_other_pools_at_variant_two_are_rejected() 
     }
 
     // Orchard has no opaque payload variant.
-    let mut maps = long_payloads();
+    let mut maps = mixed();
     for map in [&mut maps.deltas, &mut maps.effects, &mut maps.auths] {
         map.iter_mut().find(|(ty, _, _)| *ty == 3).unwrap().1 = 2;
     }
@@ -623,7 +364,7 @@ fn unregistered_ironwood_variants_and_other_pools_at_variant_two_are_rejected() 
 fn the_variant_zero_encoding_of_an_opaque_payload_bundle_is_rejected() {
     // Dropping the variant number in all three maps leaves the opaque payloads as bytes
     // after a variant-zero bundle.
-    let mut maps = long_payloads();
+    let mut maps = mixed();
     for map in [&mut maps.deltas, &mut maps.effects, &mut maps.auths] {
         Maps::ironwood(map).1 = 0;
     }
@@ -638,7 +379,7 @@ fn txid(raw: &[u8]) -> [u8; 32] {
 }
 
 #[test]
-fn every_opaque_payload_byte_and_the_length_are_committed_by_the_transaction_id() {
+fn opaque_payloads_are_committed_by_the_transaction_id() {
     for (wire, _, len) in VECTORS {
         let original = txid(&bytes(wire));
         let maps = || Maps::split(&bytes(wire));
@@ -647,7 +388,7 @@ fn every_opaque_payload_byte_and_the_length_are_committed_by_the_transaction_id(
         for action in 0..VECTOR_ACTIONS {
             for at in [0, len / 2, len - 1] {
                 let mut tail = tail(*len, &[1, 2]);
-                tail[compact(*len as u64).len() + action * len + at] ^= 1;
+                tail[action * len + at] ^= 1;
                 assert_ne!(txid(&maps().with_opaque_payload_tail(&tail)), original);
             }
         }
@@ -655,17 +396,6 @@ fn every_opaque_payload_byte_and_the_length_are_committed_by_the_transaction_id(
         // The two payloads swapped.
         assert_ne!(
             txid(&maps().with_opaque_payload_tail(&tail(*len, &[2, 1]))),
-            original
-        );
-
-        // Other payloads of the same content but another length.
-        let other_len = if *len == MAX_OPAQUE_PAYLOAD_LEN {
-            len - 1
-        } else {
-            len + 1
-        };
-        assert_ne!(
-            txid(&maps().with_opaque_payload_tail(&tail(other_len, &[1, 2]))),
             original
         );
     }
@@ -719,4 +449,14 @@ fn the_opaque_payload_variant_is_rejected_before_nu9() {
         assert!(BranchId::try_from(unknown).is_err());
         assert!(TransactionView::parse_exact(&with_branch(wire, unknown)).is_ok());
     }
+}
+
+#[test]
+fn signed_ironwood_payment_matches_common_and_zakura() {
+    let raw = bytes(include_str!("fixtures/v7/signed_ironwood.hex"));
+    let view = common::assert_matches_oracle(&raw);
+    assert_eq!(
+        hex::encode(view.txid()),
+        "9864a0ceb58578ebea7bfb5d8134146df3c32fb7b2b1b7a8c25dc55a5500eb73"
+    );
 }

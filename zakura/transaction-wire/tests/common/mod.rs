@@ -168,11 +168,6 @@ fn assert_actions_match(
         t.opaque_payloads().is_some(),
         "opaque payload variant"
     );
-    assert_eq!(
-        w.opaque_payload_len,
-        t.opaque_payloads().map(|d| d.payload_len().get()),
-        "opaque payload length"
-    );
     for (i, (wa, ta)) in w.actions.iter().zip(t.actions().iter()).enumerate() {
         assert_eq!(
             wa.opaque_payload,
