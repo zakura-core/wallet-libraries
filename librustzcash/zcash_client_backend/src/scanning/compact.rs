@@ -105,6 +105,11 @@ pub(crate) struct BatchRunners<
     TO: OrchardTasks<IvkTag>,
     TI: IronwoodTasks<IvkTag>,
 > {
+    #[cfg(feature = "regtest-mlkem")]
+    pub(crate) hybrid: std::collections::HashMap<
+        zcash_primitives::transaction::TxId,
+        std::collections::HashMap<usize, crate::scan::DecryptedOutput<IvkTag, IronwoodDomain, ()>>,
+    >,
     sapling: TaggedSaplingBatchRunner<IvkTag, TS>,
     #[cfg(feature = "orchard")]
     orchard: TaggedOrchardBatchRunner<IvkTag, TO>,
@@ -126,6 +131,8 @@ where
         scanning_keys: &ScanningKeys<AccountId, IvkTag>,
     ) -> Self {
         BatchRunners {
+            #[cfg(feature = "regtest-mlkem")]
+            hybrid: Default::default(),
             sapling: BatchRunner::new(
                 batch_size_threshold,
                 scanning_keys
@@ -505,9 +512,20 @@ where
                     Ok((IronwoodDomain::for_compact_action(&action), action))
                 })
                 .collect::<Result<Vec<_>, _>>()?,
-            batch_runners
-                .as_mut()
-                .map(|runners| |txid| runners.ironwood.collect_results(cur_hash, txid)),
+            batch_runners.as_mut().map(|runners| {
+                |txid| {
+                    let results = runners.ironwood.collect_results(cur_hash, txid);
+                    #[cfg(feature = "regtest-mlkem")]
+                    let results = {
+                        let mut all = results;
+                        if let Some(extra) = runners.hybrid.remove(&txid) {
+                            all.extend(extra);
+                        }
+                        all
+                    };
+                    results
+                }
+            }),
             |ivks, outputs| {
                 batch::try_compact_note_decryption(ivks, outputs)
                     .into_iter()
