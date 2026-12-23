@@ -170,7 +170,7 @@ name = "diversify-address"
 test = true
 
 [features]
-regtest-mlkem = ["orchard", "zcash_keys/unstable-frost", "zcash_primitives/regtest-mlkem", "dep:base64", "dep:blake2b_simd"]
+regtest-mlkem = ["dep:jubjub", "incrementalmerkletree/legacy-api", "zcash_protocol/local-consensus", "orchard", "zcash_keys/unstable-frost", "zcash_primitives/regtest-mlkem", "dep:base64", "dep:blake2b_simd"]
 default = ["time/default"]
 
 ## Enables the `tonic` gRPC client bindings for connecting to a `lightwalletd` server.
