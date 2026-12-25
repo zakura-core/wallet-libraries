@@ -86,9 +86,9 @@ pub enum SectionListError {
         /// The number of sections listed.
         found: u64,
     },
-    /// A section ends before the one in front of it, or before a block after which it was still
+    /// A section ends before the one in front of it, or not after a block at which it was still
     /// partly filled.
-    #[error("section {0} ends below the last end height before it")]
+    #[error("the end height of section {0} is too low to follow the last known one")]
     EndHeightsDecrease(u32),
     /// The section added is not the one after the last full section.
     #[error("expected section {expected} to be added next, found {found}")]
@@ -190,10 +190,15 @@ impl SectionRoots {
         if notes > self.pool.capacity() {
             return Err(SectionListError::TooManyNotes(notes));
         }
-        if let Some(last) = self.sections.last()
-            && filled.end_height < last.end_height
-        {
-            return Err(SectionListError::EndHeightsDecrease(expected));
+        if let Some(last) = self.sections.last() {
+            // One block can fill two sections, but a section that was partly filled after the
+            // last known block can only be filled by a later one.
+            let last_is_partial = self.sections.len() > expected as usize;
+            if filled.end_height < last.end_height
+                || (last_is_partial && filled.end_height == last.end_height)
+            {
+                return Err(SectionListError::EndHeightsDecrease(expected));
+            }
         }
         self.sections.truncate(expected as usize);
         self.sections.push(SectionRoot {

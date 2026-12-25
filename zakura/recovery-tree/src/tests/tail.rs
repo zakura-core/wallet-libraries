@@ -303,10 +303,12 @@ fn only_the_next_filled_section_can_be_added() {
         );
     }
     // The section was not full yet at height 101.
-    assert_eq!(
-        sections.add_filled_section(filled(1, 100)),
-        Err(SectionListError::EndHeightsDecrease(1))
-    );
+    for end_height in [100, 101] {
+        assert_eq!(
+            sections.add_filled_section(filled(1, end_height)),
+            Err(SectionListError::EndHeightsDecrease(1))
+        );
+    }
     assert_eq!(sections, before);
 
     sections.add_filled_section(filled(1, 102)).unwrap();
@@ -320,6 +322,9 @@ fn only_the_next_filled_section_can_be_added() {
             end_height: 102
         }
     );
+    // One block can fill two sections.
+    sections.add_filled_section(filled(2, 102)).unwrap();
+    assert_eq!(sections.full_sections(), 3);
 }
 
 #[test]
