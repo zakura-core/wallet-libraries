@@ -20,7 +20,8 @@
 //!
 //! ```
 //! use zakura_recovery_tree::{
-//!     AnchorTree, Leaf, MerklePath, SectionRootsFile, SectionLevel, Pool, Tail, TreeState,
+//!     AnchorTree, Leaf, MerklePath, NodeHash, Pool, SectionLevel, SectionRootsFile, Tail,
+//!     TreeState,
 //! };
 //!
 //! /// The notes one downloaded block adds to the pool.
@@ -32,7 +33,8 @@
 //! }
 //!
 //! /// The path of an old note. `section_blocks` cover the note's section, and `tail_blocks`
-//! /// start with the block in which the last full section ended.
+//! /// start with the block in which the last full section ended. `trusted_root` is the root of
+//! /// the tree after the block at `anchor_height`.
 //! fn path_of_old_note(
 //!     file: &[u8],
 //!     trusted: &TreeState,
@@ -40,6 +42,7 @@
 //!     tail_blocks: &[Block],
 //!     position: u32,
 //!     anchor_height: u32,
+//!     trusted_root: NodeHash,
 //! ) -> Result<(MerklePath, Leaf), Box<dyn std::error::Error>> {
 //!     let (pool, level) = (Pool::Ironwood, SectionLevel::PRODUCTION);
 //!     let sections = SectionRootsFile::parse(file, "Mainnet", level)?.check(pool, trusted)?;
@@ -55,18 +58,29 @@
 //!         tail.append_block(block.height, block.hash, block.first_position, &block.leaves)?;
 //!     }
 //!     let tree = AnchorTree::as_of(&sections, &tail, anchor_height)?;
+//!     if tree.root() != Some(trusted_root) {
+//!         return Err("a block in the tail is wrong".into());
+//!     }
 //!     Ok((tree.path(position, Some(&stored))?, *stored.leaf()))
 //! }
 //! ```
 //!
 //! # What is checked
 //!
-//! Section roots and rebuilt sections are tied to the trusted root. Two things are not:
+//! Section roots that [`SectionRootsFile::check`] returned are tied to the trusted root, and so
+//! is a section rebuilt from them. Three things are not:
 //!
-//! - The end heights in the file. A wrong one makes a wallet download the wrong blocks, and the
-//!   rebuild then fails.
-//! - The blocks given to a [`Tail`]. Compare [`AnchorTree::root`] with a root from a trusted
-//!   source, or take the blocks from one.
+//! - **The end heights in the file.** A wrong one makes a wallet download the wrong blocks, and
+//!   the rebuild then fails. One that is too low can also keep a section that a rollback removed.
+//! - **The blocks given to a [`Tail`].** [`AnchorTree::as_of`] compares them only with the
+//!   section roots it is given, so later blocks are not checked at all. Compare
+//!   [`AnchorTree::root`] with a root from a trusted source, or take the blocks from one.
+//! - **Whatever is made from those blocks.** The root of a [`FilledSection`] and the paths from
+//!   [`AnchorTree::section_path`] are only as good as the blocks. Before storing them, adding the
+//!   section to the [`SectionRoots`] or calling [`Tail::forget_sections`], compare
+//!   [`AnchorTree::root`] with a trusted root, for an anchor at or after the section's end.
+//!   Without this, one wrong block makes every later root and path wrong, and the blocks that
+//!   would show the mistake are gone.
 //!
 //! # Positions and counts
 //!

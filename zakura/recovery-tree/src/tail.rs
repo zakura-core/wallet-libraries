@@ -31,6 +31,12 @@ impl TailBlock {
 }
 
 /// A section that a block completed.
+///
+/// The root is computed from the blocks the [`Tail`] was given, which are not checked. Before
+/// storing it with
+/// [`SectionRoots::add_filled_section`](crate::SectionRoots::add_filled_section), compare
+/// [`AnchorTree::root`](crate::AnchorTree::root) with a trusted root, for an anchor at or after
+/// `end_height`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FilledSection {
     /// The number of the section, counted from 0.
@@ -176,7 +182,11 @@ impl Tail {
 
     /// Drops the leaf hashes of the leading sections that ended at or below `height`.
     ///
-    /// Do this only for sections whose root and [`SectionPath`](crate::SectionPath)s are stored.
+    /// Do this only for sections whose root and [`SectionPath`](crate::SectionPath)s are stored,
+    /// and only after comparing [`AnchorTree::root`](crate::AnchorTree::root) with a trusted
+    /// root, for an anchor at or after the end of the last section to forget. The leaf hashes
+    /// are what a wrong block could still be found with.
+    ///
     /// Afterwards the tail has no anchor below its new first block, and storage can drop the
     /// blocks below it.
     pub fn forget_sections(&mut self, height: u32) {

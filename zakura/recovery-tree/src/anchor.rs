@@ -209,7 +209,8 @@ impl AnchorTree {
     }
 
     /// The path of a note inside a section that is full and that the tail still holds, for the
-    /// caller to store before the tail forgets the section.
+    /// caller to store before the tail forgets the section. Like the section's root, it is only
+    /// as good as the blocks the tail was given.
     pub fn section_path(&self, position: u32, leaf: &Leaf) -> Result<SectionPath, PathError> {
         PoolMismatch::check(self.pool, leaf.pool())?;
         if u64::from(position) >= self.notes {

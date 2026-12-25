@@ -5,6 +5,7 @@ use thiserror::Error;
 use crate::{
     hash::{NodeHash, Pool, Rows},
     rebuild::{RebuildError, SectionRebuild},
+    tail::FilledSection,
 };
 
 /// The size of a section: a section at level `L` holds 2^`L` notes.
@@ -85,9 +86,18 @@ pub enum SectionListError {
         /// The number of sections listed.
         found: u64,
     },
-    /// A section ends before the one in front of it.
-    #[error("section {0} ends before the section in front of it")]
+    /// A section ends before the one in front of it, or before a block after which it was still
+    /// partly filled.
+    #[error("section {0} ends below the last end height before it")]
     EndHeightsDecrease(u32),
+    /// The section added is not the one after the last full section.
+    #[error("expected section {expected} to be added next, found {found}")]
+    NotNextSection {
+        /// The number of full sections so far, which is the section to add next.
+        expected: u32,
+        /// The section given.
+        found: u32,
+    },
 }
 
 /// The number of sections that `notes` notes fill, with a partly filled one counted.
@@ -102,12 +112,18 @@ pub(crate) fn section_count(
     Ok(notes.div_ceil(level.notes()))
 }
 
-/// The section roots of one pool, as [checked against a trusted root][check] or as stored by the
-/// caller after such a check.
+/// The section roots of one pool.
 ///
 /// They describe a tree of [`notes`](Self::notes) notes. Its last section can be partly filled.
 ///
-/// [check]: crate::SectionRootsFile::check
+/// Roots from [`SectionRootsFile::check`] belong to a tree the caller trusts. Roots that
+/// [`from_stored`](Self::from_stored) or [`add_filled_section`](Self::add_filled_section) put
+/// here are taken as they are, and later rebuilds and paths are checked only against them. The
+/// root of a section that a [`Tail`] filled is only as good as the blocks the tail was given:
+/// see the [crate documentation](crate#what-is-checked) for what to compare first.
+///
+/// [`SectionRootsFile::check`]: crate::SectionRootsFile::check
+/// [`Tail`]: crate::Tail
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SectionRoots {
     pool: Pool,
@@ -119,10 +135,15 @@ pub struct SectionRoots {
 impl SectionRoots {
     /// Restores section roots from the caller's own storage.
     ///
-    /// This does not check the roots themselves. Pass only roots that came from
-    /// [`SectionRootsFile::check`](crate::SectionRootsFile::check), or that a
-    /// [`Tail`](crate::Tail) reported as full. `notes` is the number of notes in all the
-    /// listed sections, which is 0 for a pool without sections.
+    /// This does not check the roots themselves. Pass only what [`notes`](Self::notes) and
+    /// [`sections`](Self::sections) returned for section roots that were trusted when they were
+    /// stored.
+    ///
+    /// `notes` is the number of notes in all the listed sections, which is 0 for a pool without
+    /// sections. It has to be stored with them, because it alone tells whether the last section
+    /// is partly filled. If the root of a partly filled section is passed with the note count of
+    /// a full one, this cannot notice it, and every later tree has a wrong root. To replace such
+    /// a root once the section is full, use [`add_filled_section`](Self::add_filled_section).
     pub fn from_stored(
         pool: Pool,
         level: SectionLevel,
@@ -146,6 +167,41 @@ impl SectionRoots {
             notes,
             sections,
         })
+    }
+
+    /// Adds the next section that a [`Tail`](crate::Tail) filled. If the last section here is
+    /// that section, partly filled, its root is replaced. The number of notes follows.
+    ///
+    /// `filled` has to come from a tail with the same pool and section size. Its root is not
+    /// checked, and it replaces a root that may have been: first compare
+    /// [`AnchorTree::root`](crate::AnchorTree::root) with a trusted root, for an anchor at or
+    /// after the section's end height.
+    ///
+    /// Nothing changes if this returns an error.
+    pub fn add_filled_section(&mut self, filled: FilledSection) -> Result<(), SectionListError> {
+        let expected = self.full_sections();
+        if filled.section != expected {
+            return Err(SectionListError::NotNextSection {
+                expected,
+                found: filled.section,
+            });
+        }
+        let notes = self.level.start(expected) + self.level.notes();
+        if notes > self.pool.capacity() {
+            return Err(SectionListError::TooManyNotes(notes));
+        }
+        if let Some(last) = self.sections.last()
+            && filled.end_height < last.end_height
+        {
+            return Err(SectionListError::EndHeightsDecrease(expected));
+        }
+        self.sections.truncate(expected as usize);
+        self.sections.push(SectionRoot {
+            root: filled.root,
+            end_height: filled.end_height,
+        });
+        self.notes = notes;
+        Ok(())
     }
 
     /// The pool the sections belong to.

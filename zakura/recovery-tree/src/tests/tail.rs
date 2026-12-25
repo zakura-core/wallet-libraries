@@ -1,7 +1,7 @@
-use super::{Chain, FIRST_HEIGHT, NaiveTree, POOLS, block_hash, leaves, no_sections, small};
+use super::{Chain, FIRST_HEIGHT, NaiveTree, POOLS, block_hash, leaf, leaves, no_sections, small};
 use crate::{
-    AnchorTree, FilledSection, NodeHash, Pool, PoolMismatch, SectionRoot, SectionRoots, Tail,
-    TailBlock, TailError,
+    AnchorTree, FilledSection, Leaf, Pool, PoolMismatch, SectionListError, SectionRoot,
+    SectionRoots, Tail, TailBlock, TailError,
 };
 
 /// Blocks that end inside sections, exactly at their ends, hold nothing, or span several.
@@ -219,44 +219,114 @@ fn forgetting_sections_keeps_every_later_anchor() {
     }
 }
 
+/// Appends the blocks and adds each section that fills to the roots.
+fn extend(sections: &mut SectionRoots, tail: &mut Tail, blocks: &[(u32, u64, Vec<Leaf>)]) {
+    for (height, first_position, leaves) in blocks {
+        let filled = tail
+            .append_block(*height, block_hash(*height), *first_position, leaves)
+            .unwrap();
+        for section in filled {
+            sections.add_filled_section(section).unwrap();
+        }
+    }
+}
+
 #[test]
-fn a_filled_section_can_be_stored_with_the_roots_before_it() {
+fn filled_sections_are_added_to_the_known_roots() {
     let pool = Pool::Orchard;
     let chain = Chain::new(pool, &SIZES);
-    let entries: Vec<_> = chain
-        .tail(small(), 0)
-        .blocks()
-        .iter()
-        .scan(Tail::new(pool, small(), 0).unwrap(), |tail, block| {
-            let first = u32::try_from(block.first_position).unwrap();
-            let count = u32::try_from(block.leaf_hashes.len()).unwrap();
-            let leaves = leaves(pool, first..first + count);
-            tail.append_block(
-                block.height,
-                block.block_hash,
-                block.first_position,
-                &leaves,
-            )
-            .ok()
-        })
-        .flatten()
-        .map(|filled| (filled.root, filled.end_height))
-        .collect();
-    let expected: Vec<(NodeHash, u32)> = chain.section_roots(small()).sections[..entries.len()]
-        .iter()
-        .map(|section| (section.root, section.end_height))
-        .collect();
-    assert_eq!(entries, expected);
+    let expected = chain.checked_sections(small());
+    let full = expected.full_sections() as usize;
+    // The known roots end before the first section, inside a section, or at the end of one.
+    for known_blocks in 0..=SIZES.len() {
+        let known = Chain::new(pool, &SIZES[..known_blocks]);
+        let mut sections = if known_blocks == 0 {
+            no_sections(pool, small())
+        } else {
+            known.checked_sections(small())
+        };
+        let first_section = sections.full_sections();
+        let from = match first_section.checked_sub(1) {
+            Some(last) => sections.sections()[last as usize].end_height,
+            None => FIRST_HEIGHT,
+        };
+        let mut tail = Tail::new(pool, small(), first_section).unwrap();
+        let blocks = chain.blocks();
+        extend(
+            &mut sections,
+            &mut tail,
+            &blocks[(from - FIRST_HEIGHT) as usize..],
+        );
+        assert_eq!(sections.full_sections() as usize, full);
+        assert_eq!(
+            sections.sections()[..full],
+            expected.sections()[..full],
+            "known up to block {known_blocks}"
+        );
 
-    let stored = entries
-        .into_iter()
-        .map(|(root, end_height)| SectionRoot { root, end_height })
-        .collect();
-    let sections = SectionRoots::from_stored(pool, small(), 24, stored).unwrap();
-    let tail = chain.tail(small(), sections.full_sections());
-    let tip = chain.last_height();
+        // The stored roots go with a tail that starts after them.
+        tail.forget_sections(chain.last_height());
+        assert_eq!(tail.first_section() as usize, full);
+        let tree = AnchorTree::as_of(&sections, &tail, chain.last_height()).unwrap();
+        assert_eq!(
+            tree.root(),
+            NaiveTree::new(pool, chain.notes_at(chain.last_height())).root()
+        );
+    }
+}
+
+#[test]
+fn only_the_next_filled_section_can_be_added() {
+    let pool = Pool::Sapling;
+    // One full section and a partly filled one.
+    let mut sections = Chain::new(pool, &[4, 2]).checked_sections(small());
+    let filled = |section, end_height| FilledSection {
+        section,
+        root: [1; 32],
+        end_height,
+    };
+    let before = sections.clone();
+    for found in [0, 2] {
+        assert_eq!(
+            sections.add_filled_section(filled(found, 200)),
+            Err(SectionListError::NotNextSection { expected: 1, found })
+        );
+    }
+    // The section was not full yet at height 101.
     assert_eq!(
-        AnchorTree::as_of(&sections, &tail, tip).unwrap().root(),
-        NaiveTree::new(pool, chain.notes_at(tip)).root()
+        sections.add_filled_section(filled(1, 100)),
+        Err(SectionListError::EndHeightsDecrease(1))
     );
+    assert_eq!(sections, before);
+
+    sections.add_filled_section(filled(1, 102)).unwrap();
+    assert_eq!(sections.notes(), 8);
+    assert_eq!(sections.full_sections(), 2);
+    assert_eq!(sections.sections()[0], before.sections()[0]);
+    assert_eq!(
+        sections.sections()[1],
+        SectionRoot {
+            root: [1; 32],
+            end_height: 102
+        }
+    );
+}
+
+#[test]
+fn a_wrong_block_shows_in_the_root_at_the_end_of_its_section() {
+    let pool = Pool::Ironwood;
+    let trusted = NaiveTree::new(pool, 4).root();
+    let mut tail = Tail::new(pool, small(), 0).unwrap();
+    let mut wrong = leaves(pool, 0..4);
+    wrong[2] = leaf(pool, 9);
+    let filled = tail.append_block(1, block_hash(1), 0, &wrong).unwrap();
+    let mut sections = no_sections(pool, small());
+    let tree = AnchorTree::as_of(&sections, &tail, 1).unwrap();
+    assert_ne!(tree.root(), trusted);
+
+    // Once the section is stored and forgotten, nothing here can tell that it is wrong.
+    sections.add_filled_section(filled[0]).unwrap();
+    tail.forget_sections(1);
+    let tree = AnchorTree::as_of(&sections, &tail, 1).unwrap();
+    assert_ne!(tree.root(), trusted);
 }
