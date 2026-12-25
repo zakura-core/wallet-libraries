@@ -2516,7 +2516,11 @@ fn a_head_is_stored_only_for_a_block_in_the_wallets_chain() {
     let tip = test.tip();
     let (head, _, siblings) = head_of_full_group(&test, tip);
     let (earlier_head, _, _) = head_of_full_group(&test, START);
-    let siblings = [(1, siblings)];
+    let siblings = [(
+        1,
+        test.db().recovery_head_notes().unwrap()[0].leaf,
+        siblings,
+    )];
 
     test.roll_back(START);
     let db = test.st.wallet_mut().db_mut();
@@ -2545,7 +2549,8 @@ fn stored_siblings_are_checked_and_go_with_their_note() {
     let mut test = Test::new(&[(Pool::Ironwood, &[NOT, OWN])]);
     let (head, trusted, siblings) = head_of_full_group(&test, START);
     let db = test.st.wallet_mut().db_mut();
-    db.put_recovery_head(&head, &[(1, siblings)]).unwrap();
+    let leaf = db.recovery_head_notes().unwrap()[0].leaf;
+    db.put_recovery_head(&head, &[(1, leaf, siblings)]).unwrap();
     let path = db.get_recovery_path_at_head(1, &trusted).unwrap().unwrap();
     assert_eq!(*path.root(), trusted.root);
     // Even valid stored siblings cannot authorize a path for another tree state.
@@ -2573,7 +2578,7 @@ fn stored_siblings_are_checked_and_go_with_their_note() {
     assert_eq!(db.get_recovery_path_at_head(0, &trusted).unwrap(), None);
 
     db.conn
-        .execute_batch("UPDATE recovery_lower_siblings SET siblings = zeroblob(256)")
+        .execute_batch("UPDATE recovery_note_paths SET siblings = zeroblob(256)")
         .unwrap();
     assert_eq!(db.get_recovery_path_at_head(1, &trusted).unwrap(), None);
     db.conn
@@ -2589,7 +2594,7 @@ fn stored_siblings_are_checked_and_go_with_their_note() {
     db.delete_account(account).unwrap();
     let stored = db
         .conn
-        .query_row("SELECT COUNT(*) FROM recovery_lower_siblings", [], |row| {
+        .query_row("SELECT COUNT(*) FROM recovery_note_paths", [], |row| {
             row.get::<_, u32>(0)
         })
         .unwrap();
@@ -2649,4 +2654,75 @@ fn a_note_is_left_out_after_a_rollback_until_its_new_block_is_scanned() {
     let db = test.st.wallet_mut().db_mut();
     db.set_transaction_status(txid, mined).unwrap();
     assert_eq!(head_notes(&test), new);
+}
+
+#[test]
+fn a_private_query_cannot_restore_a_deleted_accounts_note() {
+    let mut test = Test::new(&[(Pool::Ironwood, &[NOT, OWN])]);
+    let (head, _, siblings) = head_of_full_group(&test, START);
+    let leaf = test.db().recovery_head_notes().unwrap()[0].leaf;
+    let account = test.st.test_account().unwrap().id();
+    test.second_wallet().delete_account(account).unwrap();
+    let db = test.st.wallet_mut().db_mut();
+    assert!(matches!(
+        db.put_recovery_head(&head, &[(1, leaf, siblings)]),
+        Err(SqliteClientError::RecoveryTreesChanged)
+    ));
+    assert_eq!(db.recovery_head().unwrap(), None);
+    let rows: u32 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM recovery_note_paths", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn compact_tail_and_private_group_share_one_note_in_either_order() {
+    for compact_first in [true, false] {
+        let mut test = Test::with_level(SectionLevel::PRODUCTION, &[(Pool::Ironwood, &[NOT, OWN])]);
+        let (head, trusted, siblings) = head_of_full_group(&test, START);
+        let compact = test.trusted(Pool::Ironwood, START);
+        let roots = [RecoveryRoots::stored(
+            Pool::Ironwood,
+            SectionLevel::PRODUCTION,
+        )];
+        if compact_first {
+            test.update(&roots).unwrap();
+        }
+        let leaf = test.db().recovery_head_notes().unwrap()[0].leaf;
+        test.st
+            .wallet_mut()
+            .db_mut()
+            .put_recovery_head(&head, &[(1, leaf, siblings)])
+            .unwrap();
+        if !compact_first {
+            let note = test.db().recovery_notes(Pool::Ironwood).unwrap().remove(0);
+            assert!(note.leaf.is_none() && note.section_path.is_none());
+            test.update(&roots).unwrap();
+        }
+        assert_eq!(
+            *test.path(Pool::Ironwood, 1, START).unwrap().root(),
+            compact.root
+        );
+        assert_eq!(
+            *test
+                .db()
+                .get_recovery_path_at_head(1, &trusted)
+                .unwrap()
+                .unwrap()
+                .root(),
+            trusted.root
+        );
+        let rows: u32 = test
+            .db()
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM recovery_note_paths WHERE leaf IS NOT NULL
+             AND section IS NULL AND length(siblings) = 256",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
 }

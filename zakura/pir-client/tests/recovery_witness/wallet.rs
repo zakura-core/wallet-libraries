@@ -558,3 +558,61 @@ async fn an_empty_pool_and_notes_newer_than_the_head_are_no_error() {
     assert!(!test.has_path(0, &trusted));
     assert_eq!(test.update_and_check().await, HEAD_ONLY);
 }
+
+#[tokio::test]
+async fn compact_and_private_updates_reuse_the_same_completed_section_path() {
+    use zcash_client_backend::recovery::{
+        RecoveryTreeRead as _, RecoveryTreeWrite as _,
+        zakura_recovery_tree::{SectionPath, SectionRoot, TailBlock},
+    };
+    for compact_first in [true, false] {
+        let mut test = Test::new();
+        test.receive_at(3);
+        test.grow_to(SECTION);
+        let trusted = test.trusted();
+        let tip = test.tip();
+        let tree = NaiveTree::new(&test.leaves);
+        let section = SectionRoot {
+            root: tree.0[16][0],
+            end_height: tip.0,
+        };
+        let tail = TailBlock {
+            height: tip.0,
+            block_hash: tip.1,
+            first_position: SECTION as u64,
+            leaf_hashes: vec![test.leaves[SECTION].hash(SECTION as u32)],
+        };
+        let pool = Pool::Ironwood;
+        let level = LAYOUT.section_level();
+        if compact_first {
+            let path =
+                SectionPath::from_stored(level, 3, test.leaves[3], tree.siblings(3)[..16].to_vec())
+                    .unwrap();
+
+            // Seed the same storage calls as a compact download. PIR needs only the public head.
+            let db = test.st.wallet_mut().db_mut();
+            db.replace_recovery_sections(pool, tip, std::slice::from_ref(&section))
+                .unwrap();
+            db.put_recovery_paths(pool, 0, &section.root, &[path])
+                .unwrap();
+            assert_eq!(
+                test.update_from(&test.service_with_table(&[])).await,
+                HEAD_ONLY
+            );
+        } else {
+            assert_eq!(test.update_and_check().await, ONE_PLAN);
+        }
+        let db = test.st.wallet_mut().db_mut();
+        db.replace_recovery_sections(pool, tip, &[section]).unwrap();
+        db.put_recovery_tail_blocks(pool, tip, 1, None, &[tail], &[])
+            .unwrap();
+        let compact = db
+            .get_recovery_path(level, pool, 3, &trusted)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            compact,
+            db.get_recovery_path_at_head(3, &trusted).unwrap().unwrap()
+        );
+    }
+}

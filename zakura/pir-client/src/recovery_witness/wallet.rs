@@ -95,7 +95,7 @@ pub async fn update_recovery_witnesses<T: Transport, DbT: RecoveryHeadWrite>(
         for (group, note) in &wanted {
             let row = rows.get(group).ok_or(Error::NotCovered(*group))?;
             let checked = head.check_row(note.position, &note.leaf, row)?;
-            siblings.push((note.position, checked));
+            siblings.push((note.position, note.leaf, checked));
         }
     }
     db.put_recovery_head(&head, &siblings)

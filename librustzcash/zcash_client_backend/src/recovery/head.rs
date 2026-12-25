@@ -2,8 +2,8 @@
 //!
 //! This is the second way to a path, beside the section roots and downloaded blocks of the
 //! [parent module](super). A wallet keeps the last head it accepted and, for each of its notes in
-//! a full group, the note's [`LowerSiblings`]. The leaf is not stored: it is computed from the
-//! wallet's own note, so no block is downloaded.
+//! a full group, the note's [`LowerSiblings`]. PIR derives the leaf from the wallet's
+//! own note and supplies it with the siblings so a completed section path works for both methods.
 //!
 //! Only Ironwood notes are covered. The `recovery-witness-wallet` feature of `zakura-pir-client` has the
 //! update that fetches a head and the missing siblings with private queries.
@@ -57,8 +57,8 @@ pub trait RecoveryHeadRead: WalletRead {
 
 /// Stores a head and siblings.
 pub trait RecoveryHeadWrite: RecoveryHeadRead {
-    /// Replaces the stored head, and stores the siblings of the notes at the given positions, in
-    /// one transaction.
+    /// Replaces the stored head and saves each position, leaf and checked siblings in one
+    /// transaction. Reject the write if the wallet no longer owns a supplied position.
     ///
     /// The head is one of the Ironwood tree, since everything in [`RecoveryHeadRead`] reads only
     /// that one. The caller has compared it with a tree it trusts, and has checked the siblings
@@ -67,6 +67,6 @@ pub trait RecoveryHeadWrite: RecoveryHeadRead {
     fn put_recovery_head(
         &mut self,
         head: &Head,
-        siblings: &[(u32, LowerSiblings)],
+        siblings: &[(u32, Leaf, LowerSiblings)],
     ) -> Result<(), Self::Error>;
 }

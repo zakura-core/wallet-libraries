@@ -14,7 +14,8 @@ and this library adheres to Rust's notion of
   removes what a rollback replaces. With `orchard`, it also stores the last
   accepted public head of the Ironwood tree and the lower siblings of the
   wallet's notes (`RecoveryHeadRead` and `RecoveryHeadWrite`). A path read checks
-  the stored head against the caller’s trusted tree state. The feature adds
+  the stored head against the caller’s trusted tree state. Compact and private
+  updates share one row per note and recheck ownership before saving. The feature adds
   two migrations, so a build without it refuses a database that was opened with it.
   With the feature, `wallet::init::migrations::CURRENT_LEAF_MIGRATIONS` is
   `[recovery_heads]`.

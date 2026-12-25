@@ -2,7 +2,7 @@
 //!
 //! - `recovery_heads` holds the last head the caller accepted. A rollback below its block removes
 //!   it.
-//! - `recovery_lower_siblings` holds the lowest siblings of the wallet's notes in full groups. They
+//! - `recovery_note_paths` holds the lowest siblings of the wallet's notes in full groups. They
 //!   can be from before a rollback, so nothing uses them without checking them against a head.
 
 use std::borrow::{Borrow, BorrowMut};
@@ -19,7 +19,7 @@ use zcash_client_backend::recovery::{
 };
 use zcash_protocol::{ShieldedPool, consensus};
 
-use super::{code, corrupted, in_one_read, node_hashes};
+use super::{check_owned_positions, code, corrupted, in_one_read, node_hashes};
 use crate::{
     WalletDb,
     error::SqliteClientError,
@@ -59,7 +59,7 @@ impl<C: BorrowMut<Connection>, P: consensus::Parameters, CL: Clock, R: Rng> Reco
     fn put_recovery_head(
         &mut self,
         head: &Head,
-        siblings: &[(u32, LowerSiblings)],
+        siblings: &[(u32, Leaf, LowerSiblings)],
     ) -> Result<(), Self::Error> {
         self.transactionally(|wdb| put_head(wdb.conn.0, head, siblings))
     }
@@ -103,7 +103,7 @@ fn notes<P: consensus::Parameters>(
          FROM ironwood_received_notes rn
          JOIN accounts ON accounts.id = rn.account_id
          JOIN transactions tx ON tx.id_tx = rn.transaction_id
-         LEFT JOIN recovery_lower_siblings lower
+         LEFT JOIN recovery_note_paths lower
             ON lower.pool = :pool AND lower.position = rn.commitment_tree_position
          WHERE rn.commitment_tree_position IS NOT NULL
          AND (:position IS NULL OR rn.commitment_tree_position = :position)
@@ -179,7 +179,7 @@ fn path<P: consensus::Parameters>(
 fn put_head(
     conn: &rusqlite::Transaction,
     head: &Head,
-    siblings: &[(u32, LowerSiblings)],
+    siblings: &[(u32, Leaf, LowerSiblings)],
 ) -> Result<(), SqliteClientError> {
     let block = head.block();
     // The wallet may have rolled back while the head and the rows were on their way.
@@ -193,6 +193,14 @@ fn put_head(
     if scanned != Some(block.block_hash) {
         return Err(SqliteClientError::RecoveryTreesChanged);
     }
+    if head.pool() != Pool::Ironwood {
+        return Err(SqliteClientError::RecoveryTreesChanged);
+    }
+    check_owned_positions(
+        conn,
+        head.pool(),
+        siblings.iter().map(|(position, _, _)| *position),
+    )?;
     let pool = code(head.pool());
     conn.execute(
         "INSERT OR REPLACE INTO recovery_heads (pool, height, head) VALUES (?, ?, ?)",
@@ -202,11 +210,25 @@ fn put_head(
             head.encode(STORED_NETWORK).map_err(corrupted)?
         ],
     )?;
-    for (position, siblings) in siblings {
+    let level = GroupLayout::PRODUCTION.section_level();
+    for (position, leaf, siblings) in siblings {
+        // A full path can also serve compact recovery. For a group alone, preserve any
+        // leaf already downloaded with the tail without treating it as a section path.
+        let section = (siblings.siblings().len() == usize::from(level.get()))
+            .then(|| level.section_of(*position));
         conn.execute(
-            "INSERT OR REPLACE INTO recovery_lower_siblings (pool, position, siblings)
-             VALUES (?, ?, ?)",
-            params![pool, position, siblings.siblings().concat()],
+            "INSERT INTO recovery_note_paths (pool, position, leaf, section, siblings)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (pool, position) DO UPDATE SET
+                leaf = COALESCE(excluded.leaf, recovery_note_paths.leaf),
+                section = excluded.section, siblings = excluded.siblings",
+            params![
+                pool,
+                position,
+                section.map(|_| leaf.as_bytes()),
+                section,
+                siblings.siblings().concat()
+            ],
         )?;
     }
     Ok(())

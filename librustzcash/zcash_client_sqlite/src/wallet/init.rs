@@ -1049,8 +1049,6 @@ mod tests {
             #[cfg(feature = "recovery-trees")]
             db::TABLE_RECOVERY_HEADS,
             #[cfg(feature = "recovery-trees")]
-            db::TABLE_RECOVERY_LOWER_SIBLINGS,
-            #[cfg(feature = "recovery-trees")]
             db::TABLE_RECOVERY_NOTE_PATHS,
             #[cfg(feature = "recovery-trees")]
             db::TABLE_RECOVERY_SECTIONS,

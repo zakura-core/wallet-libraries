@@ -4,8 +4,8 @@
 //! - `recovery_sections` holds the roots of full sections that the caller vouched for, without gaps
 //!   from section 0. A partly filled section is never stored, so the number of rows also gives
 //!   the number of notes.
-//! - `recovery_note_paths` holds the leaves of the wallet's notes. The path inside the section is
-//!   added once the section's root is stored.
+//! - `recovery_note_paths` shares one row per note. A section number marks a complete
+//!   section path. Without it, siblings cover only a PIR group and the leaf is optional.
 //! - `recovery_tail_blocks` holds the leaf hashes of the blocks after those sections, and of
 //!   sections that a rollback can still reach.
 //!
@@ -226,7 +226,8 @@ pub(crate) fn tail_matches_scan(conn: &Connection, pool: Pool) -> Result<bool, S
 pub(crate) fn notes(conn: &Connection, pool: Pool) -> Result<Vec<RecoveryNote>, SqliteClientError> {
     let prefix = table_prefix(pool);
     conn.prepare_cached(&format!(
-        "SELECT DISTINCT rn.commitment_tree_position, path.leaf, path.siblings
+        "SELECT DISTINCT rn.commitment_tree_position, path.leaf,
+            CASE WHEN path.section IS NOT NULL THEN path.siblings END
          FROM {prefix}_received_notes rn
          JOIN transactions tx ON tx.id_tx = rn.transaction_id
          LEFT JOIN recovery_note_paths path
@@ -344,7 +345,8 @@ fn path(
 ) -> Result<Option<RecoveryPath>, SqliteClientError> {
     let Some((leaf, siblings)) = conn
         .prepare_cached(
-            "SELECT leaf, siblings FROM recovery_note_paths WHERE pool = ? AND position = ?",
+            "SELECT leaf, CASE WHEN section IS NOT NULL THEN siblings END
+             FROM recovery_note_paths WHERE pool = ? AND position = ? AND leaf IS NOT NULL",
         )?
         .query_row(params![code(pool), position], |row| {
             Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
@@ -378,6 +380,8 @@ fn remove_dependents(conn: &Connection) -> Result<(), SqliteClientError> {
     conn.execute_batch(
         "UPDATE recovery_note_paths SET section = NULL, siblings = NULL
          WHERE section IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM recovery_heads h WHERE h.pool = recovery_note_paths.pool
+         ) AND NOT EXISTS (
             SELECT 1 FROM recovery_sections s
             WHERE s.pool = recovery_note_paths.pool AND s.section = recovery_note_paths.section
          );
@@ -417,7 +421,7 @@ pub(crate) fn truncate_to_height(
         "DELETE FROM recovery_sections WHERE end_height > ?",
         [height],
     )?;
-    // The lower siblings stay, because every head checks them again.
+    // A later head must recheck any siblings that survive this rollback.
     conn.execute("DELETE FROM recovery_heads WHERE height > ?", [height])?;
     remove_dependents(conn)
 }
@@ -500,18 +504,16 @@ pub(crate) fn restart_tail(
 /// Removes the leaves and siblings of notes that no account has any more.
 pub(crate) fn remove_unowned_notes(conn: &rusqlite::Transaction) -> Result<(), SqliteClientError> {
     for pool in [Pool::Sapling, Pool::Orchard, Pool::Ironwood] {
-        for table in ["recovery_note_paths", "recovery_lower_siblings"] {
-            conn.execute(
-                &format!(
-                    "DELETE FROM {table} WHERE pool = ? AND position NOT IN (
-                        SELECT commitment_tree_position FROM {}_received_notes
-                        WHERE commitment_tree_position IS NOT NULL
-                    )",
-                    table_prefix(pool)
-                ),
-                [code(pool)],
-            )?;
-        }
+        conn.execute(
+            &format!(
+                "DELETE FROM recovery_note_paths WHERE pool = ? AND position NOT IN (
+                    SELECT commitment_tree_position FROM {}_received_notes
+                    WHERE commitment_tree_position IS NOT NULL
+                )",
+                table_prefix(pool)
+            ),
+            [code(pool)],
+        )?;
     }
     Ok(())
 }
@@ -604,7 +606,10 @@ pub(crate) fn put_tail_blocks(
         conn.execute(
             "INSERT INTO recovery_note_paths (pool, position, leaf) VALUES (?, ?, ?)
              ON CONFLICT (pool, position) DO UPDATE SET leaf = excluded.leaf
-             WHERE siblings IS NULL",
+             WHERE section IS NULL OR NOT EXISTS (
+                SELECT 1 FROM recovery_sections s
+                WHERE s.pool = recovery_note_paths.pool AND s.section = recovery_note_paths.section
+             )",
             params![code(pool), position, leaf.as_bytes()],
         )?;
     }

@@ -101,13 +101,20 @@ never downloads the notes another way; the caller may start again with a new hea
 update keeps nothing when it fails, so a wallet with notes in thousands of groups may need
 longer than the time an old table stays available.
 
-The SQLite wallet, with its `recovery-trees` and `orchard` features, keeps one head (`recovery_heads`) and,
-for each note in a full group, 8 or 16 siblings (`recovery_lower_siblings`). The leaf is
-computed from the wallet's own note, so no block is downloaded. `get_recovery_path_at_head`
-takes the trusted tree state for the same block and rechecks the stored head before using
-any siblings. It gives no path if the head differs from the trusted state or
-if the siblings do not fit, which means that a new update is needed. A rollback below the head's block
-removes the head. The siblings stay, since every head checks them.
+The SQLite wallet keeps the accepted public head in `recovery_heads`. Both recovery methods
+share one row per pool and note position in `recovery_note_paths`. While a section is open,
+PIR stores eight siblings for each completed group. Compact recovery ignores those siblings
+and can add a leaf from a downloaded block. When the section fills, either method can store
+the full 16 siblings and the leaf in the same row. A later private update can then skip
+the row request, and a compact update can skip downloading that section. The methods do
+not switch automatically.
+
+PIR derives the leaf from the wallet's own note. Both methods check ownership again in
+the write transaction, so a pending download cannot put a deleted account's notes back.
+A rollback below the head's block removes the head. Cached siblings can survive, but
+`get_recovery_path_at_head` checks them against a head verified with the caller's trusted
+tree state before returning a path. Compact reads independently check the same trusted
+state against the tree built from section roots and recent blocks.
 
 ## What the server sees
 

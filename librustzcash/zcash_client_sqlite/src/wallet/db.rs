@@ -2340,25 +2340,18 @@ pub(super) const TABLE_RECOVERY_HEADS: &str = "CREATE TABLE recovery_heads (
     head BLOB NOT NULL
 )";
 
-/// The lowest siblings of the wallet's notes, which a head completes to a path.
-#[cfg(all(test, feature = "recovery-trees"))]
-pub(super) const TABLE_RECOVERY_LOWER_SIBLINGS: &str = "CREATE TABLE recovery_lower_siblings (
-    pool INTEGER NOT NULL,
-    position INTEGER NOT NULL,
-    siblings BLOB NOT NULL CHECK(length(siblings) IN (256, 512)),
-    PRIMARY KEY(pool, position)
-)";
-
-/// Leaves of the wallet's notes, with their siblings inside a section whose root is stored.
+/// One row per note, shared by recovery from compact blocks and private queries.
 #[cfg(all(test, feature = "recovery-trees"))]
 pub(super) const TABLE_RECOVERY_NOTE_PATHS: &str = "CREATE TABLE recovery_note_paths (
     pool INTEGER NOT NULL,
     position INTEGER NOT NULL,
-    leaf BLOB NOT NULL CHECK(length(leaf) IN (64, 116, 148)),
+    leaf BLOB CHECK(length(leaf) IN (64, 116, 148)),
     section INTEGER,
     siblings BLOB CHECK(length(siblings) % 32 = 0),
     PRIMARY KEY(pool, position),
-    CHECK((section IS NULL) = (siblings IS NULL))
+    CHECK(leaf IS NOT NULL OR siblings IS NOT NULL),
+    CHECK((section IS NULL AND (siblings IS NULL OR length(siblings) = 256))
+       OR (section IS NOT NULL AND leaf IS NOT NULL AND siblings IS NOT NULL))
 )";
 
 /// Leaf hashes of the blocks after the stored sections.
