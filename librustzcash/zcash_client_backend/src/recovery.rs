@@ -31,6 +31,12 @@
 //! So after a rollback, or after adding an account with an older birthday, only sections with unspent
 //! notes are downloaded.
 //!
+//! In the second case the tail can keep a section, and all later ones, for good: the file states a
+//! wrong end height, or the server moved a note between two blocks that the wallet did not scan.
+//! Newer paths stay right, but the tail grows. The way out is a trusted tree at a height from
+//! [`unconfirmed_section_ends`]. If the blocks are right, it confirms the section. If not, the tail
+//! is downloaded again.
+//!
 //! # What a dishonest server can do
 //!
 //! Compact blocks come from a server the wallet does not trust, and do not contain the roots of
@@ -117,6 +123,10 @@ pub struct RecoveryRoots {
 
 impl RecoveryRoots {
     /// The section roots of a pool, if they hash to a tree the caller trusts.
+    ///
+    /// The tree has to be from the wallet's chain. The wallet can check this only if it scanned the
+    /// block of the tree, so otherwise use a tree that is too old for a reorganization, at least
+    /// [`ROLLBACK_DEPTH`] blocks.
     pub fn check(
         file: &SectionRootsFile,
         pool: Pool,
@@ -394,7 +404,9 @@ pub enum BlockProblem {
     /// The wallet found another number of notes up to this block when it scanned it, or it found
     /// fewer up to its last scanned block.
     WrongTreeSize,
-    /// The block is not the one of the trusted tree at this height.
+    /// The block is not the one of the trusted tree at this height. If the block is right, the
+    /// tree is from another chain, and so may be sections that came with it: call [`start_over`]
+    /// with new section roots.
     NotInTrustedChain,
 }
 
@@ -417,7 +429,8 @@ impl fmt::Display for BlockProblem {
 ///
 /// The messages do not name the sections or positions of the wallet's notes. The fields of
 /// [`Section`](Self::Section) and [`Path`](Self::Path) and the [`Debug`] output can, so keep those
-/// out of logs. The height in a message about a block can lie in a section with a note.
+/// out of logs. The height in a message about a block can lie in a section with a note. The message
+/// of [`Server`](Self::Server) contains whatever text the server sent.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum UpdateError<DbErr> {
@@ -433,7 +446,8 @@ pub enum UpdateError<DbErr> {
         /// The height of the trusted tree.
         trusted: u32,
     },
-    /// The server refused a request or failed.
+    /// The server refused a request, failed or stopped answering. The text is the server's own, so
+    /// it can say anything, for example repeat the heights of the request.
     Server(tonic::Status),
     /// The server sent an unusable block.
     Block {
@@ -630,7 +644,13 @@ fn scanned_tip<DbT: WalletRead>(
 /// that the wallet finds later in an old section gets its path in the next update.
 ///
 /// A server that stops answering ends the update with [`UpdateError::Server`]. This needs a Tokio
-/// runtime with time enabled.
+/// runtime with time enabled. There is no limit for the whole update, so a server that sends its
+/// blocks slowly can hold it for very long. Set a limit of your own, or let the user cancel: it is
+/// safe to drop the future at any time, because everything is stored in complete steps between two
+/// waits for the server.
+///
+/// The pools are updated in the given order, and an error in one also stops those after it. To
+/// update them independently, call this once for each pool.
 ///
 /// Every pool is treated alike, including one that takes no new notes any more.
 ///
@@ -645,7 +665,8 @@ fn scanned_tip<DbT: WalletRead>(
 ///   and in which pool.
 /// - **From the start of the request for the newest blocks**, what the wallet has stored. The first
 ///   such request starts at the end of the file's last full section, which is the same for every
-///   wallet with that file. A later one starts after the last block of the update before.
+///   wallet with that file. A later one starts after the last block of the update before, or
+///   earlier again as described below.
 /// - **From its end**, the last block the wallet scanned.
 ///
 /// A rollback cuts the stored blocks, and adding an account with an older birthday is a rollback to
@@ -653,6 +674,11 @@ fn scanned_tip<DbT: WalletRead>(
 /// height, so the server can learn the birthday. If it has one, the request starts at the end of
 /// the file's last full section again. Without a file it can also start at the end of the last
 /// section before the birthday.
+///
+/// The request for the newest blocks also starts at the end of the last stored section again if the
+/// wallet gained an unspent note in blocks that it already downloaded: it found the note only
+/// later, or a reorganization removed the note's spend. So the server can learn that the wallet has
+/// such a note in these blocks. Blocks that do not fit have the same effect.
 pub async fn update_recovery_trees<P, ChT, DbT>(
     client: &mut CompactTxStreamerClient<ChT>,
     params: &P,
