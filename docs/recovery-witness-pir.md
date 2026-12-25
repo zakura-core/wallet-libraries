@@ -15,7 +15,7 @@ with its `recovery-witness` feature.
 | Shared formats | `zakura-pir-protocol`, `recovery-witness` | `Manifest`, `Table`, `Session`, `SessionFile`, `encode_row`, `decode_row`, `expected_table`, sizes and limits, and `native::profile` with the `native` feature |
 | Publication builder | `zakura-pir-publisher`, `recovery-witness` | `NoteTree`, `TableRows`, `BuiltTable` |
 | Query server | `zakura-pir-query-server`, `recovery-witness` | `server::Server` |
-| Wallet client | `zakura-pir-client`, `recovery-witness` | `Client`, `Plan`, `Batch`, `transport` |
+| Wallet client | `zakura-pir-client`, `recovery-witness` | `Client`, `Batch`, `CheckedGroup`, `transport` |
 | Wallet step | `zakura-pir-client`, `recovery-witness-wallet` | `update_recovery_witnesses` |
 
 The formats without `native` need only the path library and SHA-256. The wallet client
@@ -29,6 +29,13 @@ is the group's 8,448-byte row followed by 1,792 zero bytes: five P8 packing bloc
 groups of the largest tree a head describes; rows past the covered groups are zero.
 `Table::validate` checks all of this, and that a row has the siblings above its group
 exactly when its section is full.
+
+Version 1 supports **16,777,216 notes per pool** (65,536 groups of 256).
+Before processing a block, compare its added note count with `NoteTree::remaining_capacity()`.
+An append crossing the limit rejects the whole block. Stop publishing new heads for that
+pool at the last accepted block. A wallet must still match the exact block and root it trusts.
+It cannot use the old head for a later block. A larger pool needs a new table format.
+A client reading a head beyond this limit reports `Error::Unsupported`.
 
 The manifest names the network, the pool, the group and section sizes, the covered groups,
 the allocated rows and the SHA-256 of all rows. It names no block. A table depends only on
@@ -64,10 +71,13 @@ derives the same ID and public setup. Its `respond` answers one query.
 3. Open a `Client` from the table's session file (`/recovery-witness/v1/public/{table}`, the ID
    in lowercase hex). The file must be for the wallet's network and the head's pool, cover
    exactly the head's full groups and derive the ID the head carries.
-4. Make one `Plan` for all groups that need a row, send every query of it to
-   `/recovery-witness/v1/query`, and give all responses to `Batch::finish`.
-5. Check each returned row with `CheckedHead::check_row` for the wallet's note, store the siblings
-   it returns, and make the path with `CheckedHead::path`.
+4. Call `Client::prepare` once for all wanted groups, send every query in the batch to
+   `/recovery-witness/v1/query`, and give all responses to `Batch::finish`. It decrypts and parses
+   each answer and checks its group against the head, including cover groups. Any failure
+   rejects the entire batch before the caller receives any rows.
+5. For each wallet note call `CheckedGroup::siblings` with its position and leaf. This
+   reuses the verified group tree across notes. Save the siblings and build the path with
+   `CheckedHead::path`. Discard the group when its notes have been processed.
 
 `transport::{head, open, fetch}` do steps 1 (without the comparison), 3 and 4 over a
 caller-supplied `Transport`, which enforces the response limits it is given. A table
@@ -91,8 +101,9 @@ The update then works as follows.
 2. It compares the head with the trusted tree.
 3. It looks for notes whose stored siblings are missing or do not fit the head. A note newer
    than the head is left out.
-4. If there are any, it opens the table, sends one plan for their groups and checks each row
-   for the wallet's own note.
+4. If rows are needed, it sends one batch and verifies each answer against the head.
+   Notes in the same group reuse a single verified tree. The wallet checks each leaf and
+   position separately before saving its siblings.
 5. It stores the head and the new siblings in one database transaction, after checking once
    more that the head's block is in the wallet's chain.
 
@@ -136,10 +147,10 @@ that just filled. Even an honest server learns this if it keeps logs. An applica
 update when it needs a path, rather than at every block.
 
 This privacy assumes an honest server, as Receiver's assumes an honest publisher. A
-dishonest server can answer some queries with wrong rows and learn from whether the wallet
-asks again that the row it wanted was among them. It can also give each wallet a head with
+bad answer causes the same failure whether it was wanted or cover. Retries are still
+visible. A dishonest server can also give each wallet a head with
 its own table ID, since a wallet cannot check the digest of rows it never downloads, and so
-tell wallets apart. None of this gets a wrong row accepted: `CheckedHead::check_row` ties every row
+tell wallets apart. None of this gets a wrong row accepted: `CheckedHead::check_group` ties every row
 to the root the wallet trusts. The wallet step follows no schedule to hide any of this: it asks
 when it is called and a row is needed, and reports an error if the lookup fails.
 
@@ -160,8 +171,9 @@ update that needs a row downloads it again (56 KB).
 
 `examples/recovery_witness/measure.rs` in `zakura-pir-client` prepares a table of every allocated
 row with generated hashes and times one plan. Measured on a laptop-class machine with an
-optimized test build, while other builds kept it busy (load average above 40), so times are
-upper bounds:
+optimized test build, while other builds kept it busy (load average above 40).
+These historical measurements predate verification of every cover and the shared
+server scan optimizations. The current example times decoding and checking a whole batch.
 
 | Allocated rows | 8,192 | 65,536 |
 | --- | --- | --- |
@@ -192,7 +204,7 @@ This is a measurement of those tables, not a proof for every table. The simple w
 bound, which replaces the weights with the largest values the parameters allow, gives
 nothing. Rerun the checker if the row format, the table sizes or the P8 parameters change.
 A wrong decryption is refused, since its row does not hash to the head's root
-(`CheckedHead::check_row`), and the lookup can be repeated.
+(`CheckedHead::check_group`), and the lookup can be repeated.
 
 ## Not built here
 

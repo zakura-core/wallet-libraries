@@ -4,7 +4,7 @@
 //! tree, `/public/{table}` the [`SessionFile`] of the table with that ID in lowercase hex, and
 //! `/query` answers one encrypted query. No route names a group or a note.
 use super::{
-    CheckedHead, Client, Error, GroupRow, Head, LAYOUT, MAX_HEAD_BYTES, Plan, Pool, RESPONSE_BYTES,
+    CheckedGroup, CheckedHead, Client, Error, Head, LAYOUT, MAX_HEAD_BYTES, Pool, RESPONSE_BYTES,
     SessionFile, expected_table,
 };
 use std::collections::BTreeMap;
@@ -52,12 +52,12 @@ pub async fn head<T: Transport>(
 }
 
 /// Opens a session for the table a checked `head` names, or `None` if it names none.
-pub async fn open<T: Transport>(
+pub async fn open<'a, T: Transport>(
     origin: &str,
     http: &T,
-    head: &CheckedHead<'_>,
+    head: &CheckedHead<'a>,
     network: &str,
-) -> Result<Option<Client>, Error> {
+) -> Result<Option<Client<'a>>, Error> {
     let Some(id) = expected_table(head)? else {
         return Ok(None);
     };
@@ -68,18 +68,19 @@ pub async fn open<T: Transport>(
     Client::open(head, network, &file).map(Some)
 }
 
-/// Fetches the rows of the `wanted` groups through one [`Plan`].
+/// Fetches the rows of the `wanted` groups through one batch.
 ///
 /// Every query of the plan is sent, one after another, whatever happens to the others; only
 /// then is any answer read. If any request failed, the first failure is returned and no row
-/// is. The rows are untrusted: check each with [`CheckedHead::check_row`].
+/// is. Every row is checked against the head. Use [`CheckedGroup::siblings`] to bind
+/// a returned row to the wallet's own leaf and obtain its siblings.
 pub async fn fetch<T: Transport>(
     origin: &str,
     http: &T,
-    client: &Client,
+    client: &Client<'_>,
     wanted: impl IntoIterator<Item = u32>,
-) -> Result<BTreeMap<u32, GroupRow>, Error> {
-    let batch = Plan::new(client, wanted)?.prepare(client)?;
+) -> Result<BTreeMap<u32, CheckedGroup>, Error> {
+    let batch = client.prepare(wanted)?;
     let route = url(origin, "/query")?;
     let mut responses = Vec::with_capacity(batch.bodies().len());
     for body in batch.bodies() {

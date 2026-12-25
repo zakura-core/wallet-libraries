@@ -4,6 +4,7 @@
 
 ### Added
 
+- Publishers can check remaining single-table capacity before accepting a block.
 - `recovery_witness`, behind the `recovery-witness` feature: `NoteTree` follows a pool's note tree, and
   builds the table of its full group rows and heads that name exactly that table.
 

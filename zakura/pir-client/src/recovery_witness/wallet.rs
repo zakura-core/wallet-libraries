@@ -11,8 +11,8 @@ use zcash_primitives::block::BlockHash;
 
 /// Why an update stopped. It stored nothing, and the caller can start again with a new head.
 ///
-/// [`HeadPathError::WrongLeaf`] does not go away by repeating, unless the service sent a wrong row:
-/// the wallet has a wrong note or position.
+/// [`HeadPathError::WrongLeaf`] means the wallet's note or position disagrees with the
+/// checked group. A malformed group fails earlier as a PIR error.
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError<DbErr> {
     /// The wallet has not scanned the block of the trusted tree, or scanned another block at its
@@ -44,8 +44,8 @@ pub enum UpdateError<DbErr> {
 /// 4. and calls this.
 ///
 /// This compares `head` with `trusted`. If stored siblings are missing or do not fit the head, it
-/// then fetches the rows of those notes' groups with one [`Plan`](super::Plan) and checks each row
-/// for the wallet's own notes. The head and the new siblings are stored in one transaction at the
+/// fetches the missing groups in one batch and reuses each checked group across its notes.
+/// The head and the new siblings are stored in one transaction at the
 /// end, so an update that fails stores nothing. Nothing is retried, and nothing is downloaded from
 /// elsewhere.
 ///
@@ -91,11 +91,11 @@ pub async fn update_recovery_witnesses<T: Transport, DbT: RecoveryHeadWrite>(
             .await?
             .ok_or(Error::NoTable)?;
         let groups = wanted.iter().map(|(group, _)| *group);
-        let rows = transport::fetch(origin, http, &client, groups).await?;
-        for (group, note) in &wanted {
-            let row = rows.get(group).ok_or(Error::NotCovered(*group))?;
-            let checked = head.check_row(note.position, &note.leaf, row)?;
-            siblings.push((note.position, note.leaf, checked));
+        let checked = transport::fetch(origin, http, &client, groups).await?;
+        for (group, note) in wanted {
+            let group = checked.get(&group).ok_or(Error::NotCovered(group))?;
+            let lower = group.siblings(note.position, &note.leaf)?;
+            siblings.push((note.position, note.leaf, lower));
         }
     }
     db.put_recovery_head(&head, &siblings)

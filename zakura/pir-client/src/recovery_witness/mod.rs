@@ -7,9 +7,9 @@
 //!
 //! Notes in the unfinished last group get their path from the head alone. For a note in a full
 //! group whose stored siblings no longer fit the head, the wallet needs the group's row: it
-//! opens a [`Client`] for the table the head names, makes a [`Plan`] for all such groups at
+//! opens a [`Client`] for the table the head names, calls [`Client::prepare`] for all such groups at
 //! once, sends every query of the plan, and checks each returned row with
-//! [`CheckedHead::check_row`] before storing what it returns.
+//! [`CheckedGroup::siblings`] before storing what it returns.
 //!
 //! # What the server sees
 //!
@@ -21,10 +21,9 @@
 //! visible too. The plan's size reveals roughly how many groups a wallet needs, to within a
 //! factor of two.
 //!
-//! This assumes an honest server. A dishonest one can serve wrong rows and see whether the
-//! wallet asks again, or give each wallet a head with its own table ID, which a wallet cannot
-//! check without the rows. It cannot get a wrong row accepted: [`CheckedHead::check_row`] ties every
-//! row to the root the wallet trusts.
+//! Every answer, including a cover, must reach the checked head's group or section root.
+//! A bad answer fails the entire batch. The server still sees retries and can give each
+//! wallet a distinct table ID, which the wallet cannot independently derive without all rows.
 //!
 //! Every query of a plan is sent and answered before any answer is read: [`Batch::finish`]
 //! takes all responses at once. A wallet must not stop or resend part of a plan because of
@@ -37,6 +36,6 @@ pub mod transport;
 mod wallet;
 
 pub use client::Client;
-pub use plan::{Batch, MIN_QUERIES, Plan};
+pub use plan::{Batch, MIN_QUERIES};
 #[cfg(feature = "recovery-witness-wallet")]
 pub use wallet::{UpdateError, update_recovery_witnesses};

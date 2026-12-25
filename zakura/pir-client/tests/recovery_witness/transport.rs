@@ -1,8 +1,8 @@
 //! Recovery witness lookups over an in-memory transport, through the three public routes.
 use std::sync::Mutex;
 use zakura_pir_client::recovery_witness::{
-    Error, GroupRow, Head, Leaf, MAX_HEAD_BYTES, MIN_QUERIES, Pool, RESPONSE_BYTES, SessionFile,
-    TreeState,
+    CheckedGroup, Error, Head, Leaf, MAX_HEAD_BYTES, MIN_QUERIES, Pool, RESPONSE_BYTES,
+    SessionFile, TreeState,
     transport::{self, Transport},
 };
 use zakura_pir_publisher::recovery_witness::NoteTree;
@@ -103,9 +103,12 @@ async fn a_lookup_reads_the_head_the_setup_and_sends_the_whole_plan() {
         .unwrap()
         .unwrap();
     let rows = transport::fetch(ORIGIN, &http, &client, [1]).await.unwrap();
-    let row: &GroupRow = &rows[&1];
-    assert_eq!(row, &tree.tree().row(1).unwrap());
-    head.check_row(300, &leaf(300), row).unwrap();
+    let row: &CheckedGroup = &rows[&1];
+    assert_eq!(
+        row,
+        &head.check_group(1, tree.tree().row(1).unwrap()).unwrap()
+    );
+    row.siblings(300, &leaf(300)).unwrap();
 
     let requests = http.requests.lock().unwrap();
     let limits: Vec<_> = requests.iter().map(|(_, limit)| *limit).collect();

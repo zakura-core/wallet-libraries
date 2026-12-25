@@ -271,9 +271,20 @@ pub(crate) fn fold_siblings(
     leaf_hash: NodeHash,
     siblings: &[Option<NodeHash>],
 ) -> Option<NodeHash> {
-    (0u8..)
+    fold_from_level(pool, position, 0, leaf_hash, siblings.iter().copied())
+}
+
+/// Continue a path from a subtree whose internal nodes have already been hashed.
+pub(crate) fn fold_from_level(
+    pool: Pool,
+    position: u32,
+    level: u8,
+    root: NodeHash,
+    siblings: impl IntoIterator<Item = Option<NodeHash>>,
+) -> Option<NodeHash> {
+    (level..)
         .zip(siblings)
-        .try_fold(leaf_hash, |node, (level, sibling)| {
+        .try_fold(root, |node, (level, sibling)| {
             if (position >> level) & 1 == 1 {
                 let left = sibling.as_ref()?;
                 Some(parent_hash(pool, level, position, left, Some(&node)))

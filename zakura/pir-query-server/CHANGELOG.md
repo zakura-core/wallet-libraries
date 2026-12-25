@@ -7,6 +7,10 @@
 - `recovery_witness::server::Server`, behind the `recovery-witness` feature: prepares one table of note
   group rows and answers encrypted queries for it.
 
+### Changed
+
+- Accelerate Receiver `Database::multiply` with a 32-bit shifted-query fast path, coarse Rayon column banding, and AVX-512 VNNI tile interleaving.
+
 ## [0.2.0-rc.7] - 2026-12-16
 
 ### Changed

@@ -19,8 +19,7 @@ use zcash_client_backend::{
         testing::{AddressType, FakeCompactOutput, IronwoodFvk, TestBuilder, TestState},
     },
     recovery::{
-        RecoveryHeadRead as _, RecoveryHeadWrite as _,
-        zakura_recovery_tree::{HeadCheckError, HeadPathError},
+        RecoveryHeadRead as _, RecoveryHeadWrite as _, zakura_recovery_tree::HeadCheckError,
     },
 };
 use zcash_client_sqlite::{
@@ -362,6 +361,20 @@ async fn notes_in_every_part_of_the_tree_get_paths() {
 }
 
 #[tokio::test]
+async fn five_notes_in_one_group_share_one_padded_lookup() {
+    let mut test = Test::new();
+    for pos in [0, 3, 51, 127, GROUP - 1] {
+        test.receive_at(pos);
+    }
+    // Five distinct groups would need eight requests. Here four suffice, and
+    // update_from compares every note's path with the full reference tree.
+    let service = test.service();
+    assert_eq!(test.update_from(&service).await, ONE_PLAN);
+    assert_eq!(test.stored().1, [8; 5]);
+    assert_eq!(test.update_from(&service).await, HEAD_ONLY);
+}
+
+#[tokio::test]
 async fn a_note_needs_a_row_when_its_group_fills_and_when_its_section_fills() {
     let mut test = Test::new();
     test.receive_at(3);
@@ -455,7 +468,7 @@ async fn wrong_rows_and_tables_are_refused() {
     let service = test.service_with_table(&leaves);
     let result = test.update(&service, &trusted).await;
     assert!(
-        matches!(result, Err(UpdateError::Note(HeadPathError::WrongRow(1)))),
+        matches!(result, Err(UpdateError::Pir(Error::Malformed))),
         "{result:?}"
     );
     assert_eq!(service.requests(), ONE_PLAN);

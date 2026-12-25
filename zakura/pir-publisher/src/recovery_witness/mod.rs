@@ -12,9 +12,9 @@
 pub use zakura_pir_protocol::recovery_witness::*;
 pub use zakura_recovery_tree::{BlockHash, GroupTree, GroupTreeError, HeadBlock, NodeHash};
 
-use crate::native::{P8, ProfilePublicationExt as _, byte_columns, hint, preprocess};
+use crate::native::{byte_columns, prepare_byte_table};
 use std::sync::atomic::{AtomicU64, Ordering};
-use zakura_pir_protocol::recovery_witness::native::{COLS, profile};
+use zakura_pir_protocol::recovery_witness::native::profile;
 
 #[cfg(test)]
 mod tests;
@@ -93,7 +93,19 @@ impl NoteTree {
         &self.network
     }
 
-    /// Adds the leaf hashes of the notes from `first_position` on; see [`GroupTree::append`].
+    /// How many additional notes this pool's single table can accommodate.
+    ///
+    /// A publisher can compare this with the next block's note count before fetching leaves.
+    /// Version 1 covers at most 16,777,216 notes per pool, including the unfinished group.
+    pub fn remaining_capacity(&self) -> u64 {
+        LAYOUT.max_notes() - self.tree.notes()
+    }
+
+    /// Adds a block's leaf hashes starting at `first_position`.
+    ///
+    /// A block exceeding [`Self::remaining_capacity`] is rejected in full with
+    /// [`GroupTreeError::TooManyNotes`]. Stop publishing for that pool at the last
+    /// accepted block. Never label the old tree with the rejected block's height or hash.
     pub fn append(
         &mut self,
         first_position: u64,
@@ -206,7 +218,11 @@ impl TableRows {
     pub fn build(self) -> Result<BuiltTable, Error> {
         let table = self.table;
         table.validate()?;
-        let public = public_setup(&table)?;
+        let profile = profile(table.manifest.rows)?;
+        let columns = byte_columns(profile.rows, &table.data).map_err(|_| Error::Pir)?;
+        let (public, _) =
+            prepare_byte_table(profile.rows, &columns, &profile.masks, &profile.setup)
+                .map_err(|_| Error::Pir)?;
         let session = Session {
             manifest: table.manifest.clone(),
             public_digest: sha256(&public),
@@ -218,19 +234,6 @@ impl TableRows {
             stamp: self.stamp,
         })
     }
-}
-
-/// The public setup of a validated table, as the query server derives it.
-fn public_setup(table: &Table) -> Result<Vec<u8>, Error> {
-    let profile = profile(table.manifest.rows)?;
-    let rows = profile.rows;
-    let columns = byte_columns(rows, &table.data).map_err(|_| Error::Pir)?;
-    let hint = hint(&profile.masks, rows, COLS, |col| {
-        &columns[col * rows..(col + 1) * rows]
-    })
-    .map_err(|_| Error::Pir)?;
-    let blocks = preprocess(&profile.setup, &hint).map_err(|_| Error::Pir)?;
-    P8.publish(&blocks).map_err(|_| Error::Pir)
 }
 
 /// A table with its public setup and ID, ready to be served.
