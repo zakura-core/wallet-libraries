@@ -3,7 +3,7 @@
 use thiserror::Error;
 
 use crate::{
-    hash::{NodeHash, Pool, Rows},
+    hash::{NodeHash, Pool, PoolMismatch, Rows},
     rebuild::{RebuildError, SectionRebuild},
     tail::FilledSection,
 };
@@ -75,6 +75,17 @@ pub struct SectionRoot {
 /// A list of sections that does not describe a tree of the stated size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum SectionListError {
+    /// The section added belongs to another pool.
+    #[error(transparent)]
+    WrongPool(#[from] PoolMismatch),
+    /// The section added has another size.
+    #[error("expected section level {expected}, found {found}")]
+    WrongSectionLevel {
+        /// The level of the sections in the list.
+        expected: u8,
+        /// The level of the section given.
+        found: u8,
+    },
     /// The pool's tree cannot hold this many notes.
     #[error("{0} notes do not fit in the tree")]
     TooManyNotes(u64),
@@ -172,13 +183,20 @@ impl SectionRoots {
     /// Adds the next section that a [`Tail`](crate::Tail) filled. If the last section here is
     /// that section, partly filled, its root is replaced. The number of notes follows.
     ///
-    /// `filled` has to come from a tail with the same pool and section size. Its root is not
-    /// checked, and it replaces a root that may have been: first compare
+    /// A section of another pool or size is refused. Its root is not checked, and it replaces a
+    /// root that may have been: first compare
     /// [`AnchorTree::root`](crate::AnchorTree::root) with a trusted root, for an anchor at or
     /// after the section's end height.
     ///
     /// Nothing changes if this returns an error.
     pub fn add_filled_section(&mut self, filled: FilledSection) -> Result<(), SectionListError> {
+        PoolMismatch::check(self.pool, filled.pool)?;
+        if filled.level != self.level {
+            return Err(SectionListError::WrongSectionLevel {
+                expected: self.level.get(),
+                found: filled.level.get(),
+            });
+        }
         let expected = self.full_sections();
         if filled.section != expected {
             return Err(SectionListError::NotNextSection {

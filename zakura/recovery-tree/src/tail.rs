@@ -39,6 +39,8 @@ impl TailBlock {
 /// `end_height`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FilledSection {
+    pub(crate) pool: Pool,
+    pub(crate) level: SectionLevel,
     /// The number of the section, counted from 0.
     pub section: u32,
     /// The root of the section.
@@ -165,6 +167,8 @@ impl Tail {
                 let root =
                     Rows::build(self.pool, leaf_hashes, start, 0, self.level.get()).root()?;
                 Some(FilledSection {
+                    pool: self.pool,
+                    level: self.level,
                     section,
                     root,
                     end_height: height,

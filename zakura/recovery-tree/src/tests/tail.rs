@@ -1,7 +1,7 @@
 use super::{Chain, FIRST_HEIGHT, NaiveTree, POOLS, block_hash, leaf, leaves, no_sections, small};
 use crate::{
-    AnchorTree, FilledSection, Leaf, PathError, Pool, PoolMismatch, SectionListError, SectionRoot,
-    SectionRoots, Tail, TailBlock, TailError,
+    AnchorTree, FilledSection, Leaf, PathError, Pool, PoolMismatch, SectionLevel, SectionListError,
+    SectionRoot, SectionRoots, Tail, TailBlock, TailError,
 };
 
 /// Blocks that end inside sections, exactly at their ends, hold nothing, or span several.
@@ -39,6 +39,8 @@ fn every_anchor_matches_a_naive_tree_while_the_tail_grows_and_is_cut_back() {
             .take(chain.notes_at(chain.last_height()) as usize / 4)
             .map(
                 |(section, SectionRoot { root, end_height })| FilledSection {
+                    pool,
+                    level: small(),
                     section,
                     root,
                     end_height,
@@ -291,6 +293,8 @@ fn only_the_next_filled_section_can_be_added() {
     // One full section and a partly filled one.
     let mut sections = Chain::new(pool, &[4, 2]).checked_sections(small());
     let filled = |section, end_height| FilledSection {
+        pool,
+        level: small(),
         section,
         root: [1; 32],
         end_height,
@@ -325,6 +329,32 @@ fn only_the_next_filled_section_can_be_added() {
     // One block can fill two sections.
     sections.add_filled_section(filled(2, 102)).unwrap();
     assert_eq!(sections.full_sections(), 3);
+}
+
+#[test]
+fn a_filled_section_of_another_pool_or_size_is_refused() {
+    let fill = |pool, level| {
+        let mut tail = Tail::new(pool, level, 0).unwrap();
+        tail.append_block(1, block_hash(1), 0, &leaves(pool, 0..8))
+            .unwrap()[0]
+    };
+    let mut sections = no_sections(Pool::Sapling, small());
+    assert_eq!(
+        sections.add_filled_section(fill(Pool::Orchard, small())),
+        Err(SectionListError::WrongPool(PoolMismatch {
+            expected: Pool::Sapling,
+            found: Pool::Orchard
+        }))
+    );
+    let level = SectionLevel::new(3).unwrap();
+    assert_eq!(
+        sections.add_filled_section(fill(Pool::Sapling, level)),
+        Err(SectionListError::WrongSectionLevel {
+            expected: 2,
+            found: 3
+        })
+    );
+    assert_eq!(sections, no_sections(Pool::Sapling, small()));
 }
 
 #[test]
