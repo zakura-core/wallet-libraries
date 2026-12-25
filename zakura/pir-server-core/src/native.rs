@@ -133,3 +133,23 @@ impl Entry for u16 {
 impl Entry for u8 {
     const MAX: u64 = u8::MAX as u64;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::byte_columns;
+
+    #[test]
+    fn byte_columns_transposes_a_partial_last_tile_and_refuses_partial_rows() {
+        // 70 rows of 3 bytes: two whole 32-row tiles and a last tile of 6 rows.
+        let (rows, cols) = (70, 3);
+        let data: Vec<u8> = (0..=u8::MAX).cycle().take(rows * cols).collect();
+        let columns = byte_columns(rows, &data).unwrap();
+        for row in 0..rows {
+            for col in 0..cols {
+                assert_eq!(columns[col * rows + row], data[row * cols + col]);
+            }
+        }
+        assert!(byte_columns(rows, &data[1..]).is_err());
+        assert!(byte_columns(0, &data).is_err());
+    }
+}
