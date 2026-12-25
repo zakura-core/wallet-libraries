@@ -21,8 +21,8 @@ receiver-crypto = [
 ]
 status = ["zakura-pir-protocol/status"]
 # The table of full note group rows and the head that names it.
-note-paths = [
-    "zakura-pir-protocol/note-paths",
+recovery-witness = [
+    "zakura-pir-protocol/recovery-witness",
     "dep:sha2",
     "dep:thiserror",
     "dep:zakura-recovery-tree",

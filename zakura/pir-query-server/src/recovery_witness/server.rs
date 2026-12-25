@@ -1,10 +1,10 @@
-//! The note paths evaluator: one table of full group rows, prepared on its own. HTTP
+//! The recovery witness evaluator: one table of full group rows, prepared on its own. HTTP
 //! admission, concurrency limits and how long old tables stay are the service's.
 use super::{Error, Session, SessionFile, Table, native::profile};
 use crate::p8::{Database, Prepared, Refusal, Selection, Shape};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use zakura_pir_protocol::note_paths::{HEADER_BYTES, MAGIC};
+use zakura_pir_protocol::recovery_witness::{HEADER_BYTES, MAGIC};
 
 impl From<Refusal> for Error {
     fn from(refusal: Refusal) -> Self {
@@ -69,7 +69,7 @@ impl Server {
         self.prepared.public()
     }
 
-    /// What `/note-paths/v1/public/{table}` serves.
+    /// What `/recovery-witness/v1/public/{table}` serves.
     pub fn session_file(&self) -> Vec<u8> {
         SessionFile::encode(&self.session.manifest, self.public())
             .expect("a prepared table has a valid manifest and a public setup of the exact length")

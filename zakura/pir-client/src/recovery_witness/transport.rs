@@ -1,6 +1,6 @@
-//! Note path lookups over a caller-supplied, bounded transport.
+//! Recovery witness lookups over a caller-supplied, bounded transport.
 //!
-//! Three routes below `{origin}/note-paths/v1`: `/head` serves the public head of the pool's
+//! Three routes below `{origin}/recovery-witness/v1`: `/head` serves the public head of the pool's
 //! tree, `/public/{table}` the [`SessionFile`] of the table with that ID in lowercase hex, and
 //! `/query` answers one encrypted query. No route names a group or a note.
 use super::{
@@ -10,10 +10,10 @@ use super::{
 use std::collections::BTreeMap;
 use zakura_pir_protocol::endpoint::{Endpoint, PirProduct};
 
-/// The URL of one note paths operation below the configured server base `origin`, keeping
-/// any base path. This is the only place note paths routes are composed.
+/// The URL of one recovery witness operation below the configured server base `origin`, keeping
+/// any base path. This is the only place recovery witness routes are composed.
 fn url(origin: &str, operation: &str) -> Result<String, Error> {
-    Ok(Endpoint::parse(origin)?.product_url(PirProduct::NotePaths, operation)?)
+    Ok(Endpoint::parse(origin)?.product_url(PirProduct::RecoveryWitness, operation)?)
 }
 
 /// Hosts supply their route policy, cancellation, and timeout for every request.

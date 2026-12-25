@@ -64,7 +64,7 @@ See the [wallet integration guide](transparent-pir-wallet-integration.md) and
 application boundary and traffic-reaction limitations. These packages do not
 hide whether or when a client contacts a service.
 
-## Note paths
+## Recovery witness
 
 A head and the rows of its table are server assertions until the wallet checks them. The
 wallet compares the head's height, block hash, note count and root with its own chain
@@ -75,8 +75,8 @@ Queries hide which group a wallet asks for among cover rows of the same table. T
 still sees how many queries a lookup sends, when, from where and for which table. This
 assumes an honest server: a dishonest one can serve wrong rows and see whether the wallet
 asks again, or give each wallet a head with its own table ID. It cannot get a wrong row
-accepted. Note path tables are not certified one by one; their chance of a wrong
-decryption was measured instead. See [Note paths PIR](note-paths-pir.md).
+accepted. Recovery witness tables are not certified one by one; their chance of a wrong
+decryption was measured instead. See [Recovery witness PIR](recovery-witness-pir.md).
 
 ## Application transports
 

@@ -2,7 +2,7 @@
 use super::{Error, Manifest, PUBLIC_BYTES, sha256};
 use sha2::{Digest, Sha256};
 
-const ID_DOMAIN: &[u8] = b"zakura-note-paths-pir/v1/table\0";
+const ID_DOMAIN: &[u8] = b"zakura-recovery-witness-pir/v1/table\0";
 
 /// A table's PIR session: its manifest and the digest of its public setup.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,7 +24,7 @@ impl Session {
     }
 }
 
-/// What `/note-paths/v1/public/{table}` serves: the encoded manifest, then exactly
+/// What `/recovery-witness/v1/public/{table}` serves: the encoded manifest, then exactly
 /// [`PUBLIC_BYTES`] of public setup.
 pub struct SessionFile {
     pub session: Session,

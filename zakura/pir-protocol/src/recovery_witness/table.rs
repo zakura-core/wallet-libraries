@@ -4,7 +4,7 @@ use super::{
 };
 use zakura_recovery_tree::GroupRow;
 
-const MAGIC: [u8; 4] = *b"ZNPT";
+const MAGIC: [u8; 4] = *b"ZRWT";
 const VERSION: u8 = 1;
 const MAX_NETWORK_BYTES: usize = 64;
 
@@ -14,7 +14,7 @@ const MAX_NETWORK_BYTES: usize = 64;
 ///
 /// | Field | Bytes |
 /// | --- | --- |
-/// | magic `ZNPT` | 4 |
+/// | magic `ZRWT` | 4 |
 /// | version, 1 | 1 |
 /// | length of the schema name, then the name | 1 + its length |
 /// | length of the network name, 1 to 64, then the name | 1 + its length |
