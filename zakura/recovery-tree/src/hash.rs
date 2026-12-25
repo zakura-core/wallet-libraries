@@ -175,8 +175,7 @@ fn node_hash(pool: Pool, layer: u8, position: u32, message: &[&[u8]]) -> NodeHas
     *state.finalize().as_array()
 }
 
-/// The hash of the node one above `level`, where leaves and the parents of leaves are both
-/// called level 0 by the hash rules.
+/// The hash of a parent at level `level`, where 0 means the parents of leaves.
 ///
 /// `position` is the position of any leaf below the node. A node without a right child hashes
 /// its left child alone.

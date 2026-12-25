@@ -48,7 +48,7 @@ pub struct TreeState {
     pub root: NodeHash,
 }
 
-/// The section roots of one pool, to be written to a file.
+/// The section roots of one pool, to be written to a file by [`encode_section_roots`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoolSectionRoots {
     /// The pool.
@@ -240,8 +240,10 @@ impl SectionRootsFile {
     }
 }
 
-/// Encodes a section roots file. The pools must be in the order Sapling, Orchard, Ironwood,
-/// without pools that have no notes.
+/// Encodes a section roots file, for tests of code that reads one. Wallets only read these
+/// files, and a node writes them with its own code.
+///
+/// The pools must be in the order Sapling, Orchard, Ironwood, without pools that have no notes.
 ///
 /// Refuses anything [`SectionRootsFile::parse`] would refuse. It does not check that the
 /// sections hash to the stated tree root.

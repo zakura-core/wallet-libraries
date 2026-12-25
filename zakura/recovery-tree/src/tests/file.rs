@@ -195,6 +195,18 @@ fn wrong_pools_and_sections_are_refused_by_reader_and_writer() {
             }
         );
     }
+    // A full last section can end before the last block, but not after it.
+    for (found, accepted) in [(101, true), (103, true), (104, false)] {
+        let mut pool = orchard.clone();
+        pool.sections[1].end_height = found;
+        let refused = FileError::WrongLastEndHeight {
+            pool: Pool::Orchard,
+            last_block: 103,
+            found,
+        };
+        let expected = if accepted { Ok(()) } else { Err(refused) };
+        assert_eq!(encode(&[pool]).map(|_| ()), expected);
+    }
     for name in ["", &"n".repeat(65), &"n".repeat(300)] {
         assert_eq!(
             encode_section_roots(name, small(), &pools).unwrap_err(),

@@ -191,7 +191,7 @@ pub struct SectionPath {
 impl SectionPath {
     /// Restores a path from the caller's own storage.
     ///
-    /// The hashes are checked when the path is used, by [`AnchorTree::path`].
+    /// The hashes are checked when they are used, by [`AnchorTree::path`].
     ///
     /// [`AnchorTree::path`]: crate::AnchorTree::path
     pub fn from_stored(

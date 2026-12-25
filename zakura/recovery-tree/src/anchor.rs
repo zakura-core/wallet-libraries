@@ -175,7 +175,9 @@ impl AnchorTree {
     /// The complete path of the note at `position`.
     ///
     /// `section_path` is the note's stored path, if there is one. It is required for a note in a
-    /// section before the tail, and is always checked against this tree.
+    /// section before the tail, and has to lead to that section's root. For a section the tail
+    /// holds, the siblings come from the tail. Only the leaf of the stored path is then checked:
+    /// its siblings are not used, and can differ if the section was not full at both times.
     pub fn path(
         &self,
         position: u32,
