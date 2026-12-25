@@ -211,7 +211,7 @@ pub(crate) fn parent_hash(
 }
 
 /// A subtree, or the top of a tree, with every node kept.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Rows {
     /// The nodes of each level, from the lowest to the single node at the top. Every row is
     /// empty if the lowest one is.
