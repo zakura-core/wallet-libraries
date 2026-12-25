@@ -1,6 +1,8 @@
 //! Real encrypted queries against a query server, from publisher trees to checked paths.
 use super::*;
-use crate::recovery_witness::{GroupRow, NO_TABLE_ID, Plan, Pool, ROW_BYTES, decode_row};
+use crate::recovery_witness::{
+    GroupRow, Head, NO_TABLE_ID, Plan, Pool, ROW_BYTES, TreeState, decode_row,
+};
 use std::collections::BTreeMap;
 use zakura_pir_publisher::recovery_witness::{BuiltTable, NoteTree};
 use zakura_pir_query_server::recovery_witness::server::Server;
@@ -33,6 +35,7 @@ fn append(tree: &mut NoteTree, notes: u32) {
 struct Published {
     built: BuiltTable,
     head: Head,
+    trusted: TreeState,
     server: Server,
 }
 
@@ -40,7 +43,14 @@ fn publish(tree: &NoteTree, height: u32) -> Published {
     let built = tree.rows().unwrap().build().unwrap();
     let head = tree.head(Some(&built), height, [height as u8; 32]).unwrap();
     let server = Server::new(built.table().clone()).unwrap();
+    let trusted = TreeState {
+        height,
+        block_hash: [height as u8; 32],
+        notes: tree.tree().notes(),
+        root: head.root().unwrap(),
+    };
     Published {
+        trusted,
         built,
         head,
         server,
@@ -48,8 +58,12 @@ fn publish(tree: &NoteTree, height: u32) -> Published {
 }
 
 impl Published {
+    fn checked(&self) -> CheckedHead<'_> {
+        self.head.check(&self.trusted).unwrap()
+    }
+
     fn client(&self) -> Client {
-        Client::open(&self.head, NETWORK, &self.server.session_file()).unwrap()
+        Client::open(&self.checked(), NETWORK, &self.server.session_file()).unwrap()
     }
 
     /// Fetches `wanted` through a full plan, answering every query.
@@ -70,9 +84,12 @@ impl Published {
     fn check(&self, tree: &NoteTree, group: u32, row: &GroupRow) {
         assert_eq!(row, &tree.tree().row(group).unwrap(), "group {group}");
         for position in [group * 256, group * 256 + 255] {
-            let siblings = self.head.check_row(position, &leaf(position), row).unwrap();
+            let siblings = self
+                .checked()
+                .check_row(position, &leaf(position), row)
+                .unwrap();
             let path = self
-                .head
+                .checked()
                 .path(position, &leaf(position), Some(&siblings))
                 .unwrap();
             assert_eq!(Some(path.root(&leaf(position)).unwrap()), self.head.root());
@@ -209,25 +226,25 @@ fn sessions_open_only_for_the_table_the_head_names() {
     let tree = tree(3 * 256 + 5);
     let published = publish(&tree, 7);
     let file = published.server.session_file();
-    Client::open(&published.head, NETWORK, &file).unwrap();
+    Client::open(&published.checked(), NETWORK, &file).unwrap();
 
     // Another network, or a changed public setup.
     assert!(matches!(
-        Client::open(&published.head, "Mainnet", &file),
+        Client::open(&published.checked(), "Mainnet", &file),
         Err(Error::Revision)
     ));
     let mut setup = file.clone();
     *setup.last_mut().unwrap() ^= 1;
     assert!(matches!(
-        Client::open(&published.head, NETWORK, &setup),
+        Client::open(&published.checked(), NETWORK, &setup),
         Err(Error::Revision)
     ));
-    assert!(Client::open(&published.head, NETWORK, &file[..file.len() - 1]).is_err());
+    assert!(Client::open(&published.checked(), NETWORK, &file[..file.len() - 1]).is_err());
 
     // The file of a table covering other groups, for a head that names this table.
     let other = publish(&self::tree(4 * 256), 8);
     assert!(matches!(
-        Client::open(&published.head, NETWORK, &other.server.session_file()),
+        Client::open(&published.checked(), NETWORK, &other.server.session_file()),
         Err(Error::Revision)
     ));
     // Another pool's file.
@@ -236,7 +253,7 @@ fn sessions_open_only_for_the_table_the_head_names() {
     orchard.append(0, &hashes).unwrap();
     let orchard = orchard.rows().unwrap().build().unwrap();
     assert!(matches!(
-        Client::open(&published.head, NETWORK, &orchard.session_file()),
+        Client::open(&published.checked(), NETWORK, &orchard.session_file()),
         Err(Error::Revision)
     ));
 
@@ -248,11 +265,13 @@ fn sessions_open_only_for_the_table_the_head_names() {
         table_id,
     };
     let head = tree.tree().head(block(other.built.id()));
+    let head = head.check(&published.trusted).unwrap();
     assert!(matches!(
         Client::open(&head, NETWORK, &other.server.session_file()),
         Err(Error::Revision)
     ));
     let head = tree.tree().head(block(orchard.id()));
+    let head = head.check(&published.trusted).unwrap();
     assert!(matches!(
         Client::open(&head, NETWORK, &orchard.session_file()),
         Err(Error::Revision)
@@ -261,6 +280,14 @@ fn sessions_open_only_for_the_table_the_head_names() {
     // A tree without a full group names no table.
     let empty = self::tree(200);
     let head = empty.head(None, 3, [3; 32]).unwrap();
+    let head = head
+        .check(&TreeState {
+            height: 3,
+            block_hash: [3; 32],
+            notes: 200,
+            root: head.root().unwrap(),
+        })
+        .unwrap();
     assert_eq!(head.block().table_id, NO_TABLE_ID);
     assert!(matches!(
         Client::open(&head, NETWORK, &file),
@@ -283,6 +310,14 @@ fn a_filling_section_changes_the_table_and_every_row() {
     // Blocks inside the unfinished group keep the table.
     append(&mut tree, 65_536 - 10);
     let head = tree.head(Some(&before.built), 8, [8; 32]).unwrap();
+    let head = head
+        .check(&TreeState {
+            height: 8,
+            block_hash: [8; 32],
+            notes: tree.tree().notes(),
+            root: head.root().unwrap(),
+        })
+        .unwrap();
     assert_eq!(head.block().table_id, before.built.id());
     Client::open(&head, NETWORK, &before.server.session_file()).unwrap();
 
@@ -290,7 +325,7 @@ fn a_filling_section_changes_the_table_and_every_row() {
     append(&mut tree, 65_536 + 1);
     let after = publish(&tree, 9);
     assert_ne!(after.built.id(), before.built.id());
-    assert!(Client::open(&after.head, NETWORK, &before.server.session_file()).is_err());
+    assert!(Client::open(&after.checked(), NETWORK, &before.server.session_file()).is_err());
     let query = old.query(0).unwrap();
     assert!(matches!(
         after.server.respond(&query.body),
@@ -304,5 +339,5 @@ fn a_filling_section_changes_the_table_and_every_row() {
     }
     // A row of the old table no longer fits the new head.
     let stale = decode_row(&before.built.table().data[..ROW_BYTES]).unwrap();
-    assert!(after.head.check_row(0, &leaf(0), &stale).is_err());
+    assert!(after.checked().check_row(0, &leaf(0), &stale).is_err());
 }

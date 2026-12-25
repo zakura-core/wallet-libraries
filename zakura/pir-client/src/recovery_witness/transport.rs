@@ -4,8 +4,8 @@
 //! tree, `/public/{table}` the [`SessionFile`] of the table with that ID in lowercase hex, and
 //! `/query` answers one encrypted query. No route names a group or a note.
 use super::{
-    Client, Error, GroupRow, Head, LAYOUT, MAX_HEAD_BYTES, Plan, Pool, RESPONSE_BYTES, SessionFile,
-    expected_table,
+    CheckedHead, Client, Error, GroupRow, Head, LAYOUT, MAX_HEAD_BYTES, Plan, Pool, RESPONSE_BYTES,
+    SessionFile, expected_table,
 };
 use std::collections::BTreeMap;
 use zakura_pir_protocol::endpoint::{Endpoint, PirProduct};
@@ -55,7 +55,7 @@ pub async fn head<T: Transport>(
 pub async fn open<T: Transport>(
     origin: &str,
     http: &T,
-    head: &Head,
+    head: &CheckedHead<'_>,
     network: &str,
 ) -> Result<Option<Client>, Error> {
     let Some(id) = expected_table(head)? else {
@@ -72,7 +72,7 @@ pub async fn open<T: Transport>(
 ///
 /// Every query of the plan is sent, one after another, whatever happens to the others; only
 /// then is any answer read. If any request failed, the first failure is returned and no row
-/// is. The rows are untrusted: check each with [`Head::check_row`].
+/// is. The rows are untrusted: check each with [`CheckedHead::check_row`].
 pub async fn fetch<T: Transport>(
     origin: &str,
     http: &T,

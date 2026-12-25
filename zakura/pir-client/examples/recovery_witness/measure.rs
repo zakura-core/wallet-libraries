@@ -12,7 +12,7 @@ use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use std::time::Instant;
 use zakura_pir_client::recovery_witness::{
-    Client, Manifest, Plan, Pool, ROW_BYTES, Table, USED_BYTES, allocated_rows,
+    Client, Manifest, Plan, Pool, ROW_BYTES, Table, TreeState, USED_BYTES, allocated_rows,
 };
 use zakura_pir_publisher::recovery_witness::NoteTree;
 use zakura_pir_query_server::recovery_witness::server::Server;
@@ -98,6 +98,14 @@ fn main() {
             block_hash: [1; 32],
             table_id: server.id(),
         });
+    let head = head
+        .check(&TreeState {
+            height: 1,
+            block_hash: [1; 32],
+            notes: tree.tree().notes(),
+            root: head.root().unwrap(),
+        })
+        .unwrap();
     let client = Client::open(&head, "Testnet", &file).unwrap();
     drop(tree);
 

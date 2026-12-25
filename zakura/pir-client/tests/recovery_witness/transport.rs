@@ -2,6 +2,7 @@
 use std::sync::Mutex;
 use zakura_pir_client::recovery_witness::{
     Error, GroupRow, Head, Leaf, MAX_HEAD_BYTES, MIN_QUERIES, Pool, RESPONSE_BYTES, SessionFile,
+    TreeState,
     transport::{self, Transport},
 };
 use zakura_pir_publisher::recovery_witness::NoteTree;
@@ -13,6 +14,7 @@ const ORIGIN: &str = "https://pir.example/base";
 /// A server answering from one head and one table, recording each request.
 struct Fixture {
     head: Vec<u8>,
+    trusted: TreeState,
     server: Option<Server>,
     requests: Mutex<Vec<(String, usize)>>,
 }
@@ -76,6 +78,12 @@ fn fixture(notes: u32) -> (Fixture, NoteTree) {
     let head = tree.head(built.as_ref(), 5, [5; 32]).unwrap();
     let server = built.map(|built| Server::new(built.into_table()).unwrap());
     let fixture = Fixture {
+        trusted: TreeState {
+            height: 5,
+            block_hash: [5; 32],
+            notes: notes.into(),
+            root: head.root().unwrap(),
+        },
         head: head.encode(NETWORK).unwrap(),
         server,
         requests: Mutex::default(),
@@ -89,6 +97,7 @@ async fn a_lookup_reads_the_head_the_setup_and_sends_the_whole_plan() {
     let head: Head = transport::head(ORIGIN, &http, NETWORK, Pool::Ironwood)
         .await
         .unwrap();
+    let head = head.check(&http.trusted).unwrap();
     let client = transport::open(ORIGIN, &http, &head, NETWORK)
         .await
         .unwrap()
@@ -119,6 +128,7 @@ async fn a_head_without_a_full_group_opens_no_session() {
     let head = transport::head(ORIGIN, &http, NETWORK, Pool::Ironwood)
         .await
         .unwrap();
+    let head = head.check(&http.trusted).unwrap();
     assert!(
         transport::open(ORIGIN, &http, &head, NETWORK)
             .await
@@ -143,6 +153,7 @@ async fn a_failed_query_still_sends_the_rest_of_the_plan() {
     let head = transport::head(ORIGIN, &http, NETWORK, Pool::Ironwood)
         .await
         .unwrap();
+    let head = head.check(&fixture.trusted).unwrap();
     let client = transport::open(ORIGIN, &http, &head, NETWORK)
         .await
         .unwrap()
