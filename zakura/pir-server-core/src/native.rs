@@ -84,7 +84,7 @@ pub fn hint<'a, T: Entry + 'a>(
 /// Refuses no rows, or bytes that are not whole rows. Allocation failure is an error rather
 /// than an abort, since a table can be large.
 pub fn byte_columns(rows: usize, data: &[u8]) -> Result<Vec<u8>, String> {
-    if rows == 0 || !data.len().is_multiple_of(rows) {
+    if rows == 0 || data.is_empty() || !data.len().is_multiple_of(rows) {
         return Err("byte table shape".into());
     }
     let cols = data.len() / rows;
@@ -107,6 +107,26 @@ pub fn byte_columns(rows: usize, data: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     Ok(values)
+}
+
+/// Derives the public setup and query blocks for a P8 table in [`byte_columns`]
+/// order. Callers can drop the original rows before allocating the hint.
+/// The publisher keeps the public bytes and the evaluator needs both outputs.
+pub fn prepare_byte_table(
+    rows: usize,
+    columns: &[u8],
+    masks: &[Vec<u64>],
+    setup: &NativeSetup,
+) -> Result<(Vec<u8>, Vec<NativePreprocessed>), String> {
+    if rows == 0 || columns.is_empty() || !columns.len().is_multiple_of(rows) {
+        return Err("byte table shape".into());
+    }
+    let hint = hint(masks, rows, columns.len() / rows, |col| {
+        &columns[col * rows..(col + 1) * rows]
+    })?;
+    let blocks = preprocess(setup, &hint)?;
+    drop(hint);
+    Ok((P8.publish(&blocks)?, blocks))
 }
 
 /// Two-mask preprocessing for every block of a hint.
@@ -151,5 +171,6 @@ mod tests {
         }
         assert!(byte_columns(rows, &data[1..]).is_err());
         assert!(byte_columns(0, &data).is_err());
+        assert!(byte_columns(rows, &[]).is_err());
     }
 }

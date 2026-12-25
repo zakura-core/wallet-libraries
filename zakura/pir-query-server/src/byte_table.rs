@@ -6,7 +6,7 @@
 use crate::native::{NativePreprocessed, NativeSetup, P8, ProfileQueryExt as _, Q};
 use rayon::prelude::*;
 use reinspiring::native_kernel::PreparedU16Query;
-use zakura_pir_server_core::native::{ProfilePublicationExt as _, byte_columns, hint, preprocess};
+use zakura_pir_server_core::native::{byte_columns, prepare_byte_table};
 
 /// Which uploads a table answers.
 #[derive(Clone, Copy, Debug)]
@@ -58,17 +58,12 @@ impl Prepared {
     /// Prepares the rows of a validated table: the public hint is the query masks times the
     /// rows, and each packing block's two-mask preprocessing comes from it.
     pub(crate) fn new(shape: Shape, mut database: Database) -> Result<Self, Refusal> {
-        let (rows, cols) = (shape.rows, database.cols());
-        if database.rows != rows {
+        if database.rows != shape.rows {
             return Err(Refusal::Pir);
         }
-        let hint = hint(shape.masks, rows, cols, |col| {
-            &database.values[col * rows..(col + 1) * rows]
-        })
-        .map_err(|_| Refusal::Pir)?;
-        let preprocessed = preprocess(shape.setup, &hint).map_err(|_| Refusal::Pir)?;
-        drop(hint);
-        let public = P8.publish(&preprocessed).map_err(|_| Refusal::Pir)?;
+        let (public, preprocessed) =
+            prepare_byte_table(shape.rows, &database.values, shape.masks, shape.setup)
+                .map_err(|_| Refusal::Pir)?;
         database.interleave_if_supported();
         Ok(Self {
             shape,

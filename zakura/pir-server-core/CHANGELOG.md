@@ -4,6 +4,7 @@
 
 ### Added
 
+- `native::prepare_byte_table` derives the same public setup for publication and query evaluation.
 - `native::byte_columns`, the column-major layout of a table of byte rows, shared by
   publishers and query servers.
 
