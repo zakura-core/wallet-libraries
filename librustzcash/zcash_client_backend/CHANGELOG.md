@@ -14,8 +14,10 @@ and this library adheres to Rust's notion of
   up to date. It adds `update_recovery_trees`, `start_over`,
   `unconfirmed_section_ends`, `restore_tail`, the storage traits
   `RecoveryTreeRead` and `RecoveryTreeWrite`, and the types they use:
-  `RecoveryRoots`, `RecoveryPath`, `RecoveryNote`, `UpdateError`, `BlockProblem`
-  and `ROLLBACK_DEPTH`. It re-exports `zakura_recovery_tree`.
+  `RecoveryRoots`, `RecoveryPath`, `RecoveryNote`, `BlockRef`, `UpdateError`,
+  `BlockProblem` and `ROLLBACK_DEPTH`. It re-exports `zakura_recovery_tree`. An
+  update never removes section roots that the caller vouched for: blocks that do
+  not fit to them end it with `UpdateError::BlocksDoNotFit`.
 
 ## [0.2.0-rc.14] - 2026-12-22
 

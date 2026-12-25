@@ -15,7 +15,7 @@ use rand::Rng;
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 
 use zcash_client_backend::recovery::{
-    RecoveryNote, RecoveryPath, RecoveryTreeRead, RecoveryTreeWrite, restore_tail,
+    BlockRef, RecoveryNote, RecoveryPath, RecoveryTreeRead, RecoveryTreeWrite, restore_tail,
     zakura_recovery_tree::{
         AnchorTree, Leaf, NodeHash, PathError, Pool, SectionLevel, SectionPath, SectionRoot,
         SectionRoots, TailBlock,
@@ -72,11 +72,20 @@ impl<C: BorrowMut<Connection>, P: consensus::Parameters, CL: Clock, R: Rng> Reco
     fn replace_recovery_sections(
         &mut self,
         pool: Pool,
-        keep: u32,
+        tip: BlockRef,
         sections: &[SectionRoot],
-        paths: &[SectionPath],
     ) -> Result<(), Self::Error> {
-        self.transactionally(|wdb| replace_sections(wdb.conn.0, pool, keep, sections, paths))
+        self.transactionally(|wdb| replace_sections(wdb.conn.0, pool, tip, sections))
+    }
+
+    fn restart_recovery_tail(
+        &mut self,
+        pool: Pool,
+        tip: BlockRef,
+        sections: u32,
+        more: &[SectionRoot],
+    ) -> Result<(), Self::Error> {
+        self.transactionally(|wdb| restart_tail(wdb.conn.0, pool, tip, sections, more))
     }
 
     fn put_recovery_paths(
@@ -92,26 +101,27 @@ impl<C: BorrowMut<Connection>, P: consensus::Parameters, CL: Clock, R: Rng> Reco
     fn put_recovery_tail_blocks(
         &mut self,
         pool: Pool,
+        tip: BlockRef,
         sections: u32,
-        previous: Option<(u32, [u8; 32])>,
+        previous: Option<BlockRef>,
         blocks: &[TailBlock],
         notes: &[(u32, Leaf)],
     ) -> Result<(), Self::Error> {
         self.transactionally(|wdb| {
-            put_tail_blocks(wdb.conn.0, pool, sections, previous, blocks, notes)
+            put_tail_blocks(wdb.conn.0, pool, tip, sections, previous, blocks, notes)
         })
     }
 
     fn put_confirmed_recovery_sections(
         &mut self,
         pool: Pool,
-        last_block: (u32, [u8; 32]),
+        tip: BlockRef,
         first_section: u32,
         sections: &[SectionRoot],
         paths: &[SectionPath],
     ) -> Result<(), Self::Error> {
         self.transactionally(|wdb| {
-            put_confirmed_sections(wdb.conn.0, pool, last_block, first_section, sections, paths)
+            put_confirmed_sections(wdb.conn.0, pool, tip, first_section, sections, paths)
         })
     }
 
@@ -376,15 +386,36 @@ pub(crate) fn truncate_to_height(
     remove_dependents(conn)
 }
 
+/// Fails if the wallet no longer has the last block it had scanned when an update started, or if
+/// one of the heights that the update is about to store is above that block.
+fn check_tip(
+    conn: &Connection,
+    tip: BlockRef,
+    mut new_heights: impl Iterator<Item = u32>,
+) -> Result<(), SqliteClientError> {
+    let (height, hash) = tip;
+    let has_tip = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM blocks WHERE height = ? AND hash = ?)",
+        params![height, hash],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_tip || new_heights.any(|new| new > height) {
+        return Err(SqliteClientError::RecoveryTreesChanged);
+    }
+    Ok(())
+}
+
 /// Stores sections from number `first` on, unless another update stored them already, and those of
 /// the given paths that lie in them.
 fn put_sections(
     conn: &rusqlite::Transaction,
     pool: Pool,
+    tip: BlockRef,
     first: u32,
     sections: &[SectionRoot],
     paths: &[SectionPath],
 ) -> Result<(), SqliteClientError> {
+    check_tip(conn, tip, sections.iter().map(|section| section.end_height))?;
     for (section, root) in (first..).zip(sections) {
         conn.prepare_cached(
             "INSERT INTO recovery_sections (pool, section, root, end_height) VALUES (?, ?, ?, ?)
@@ -404,24 +435,30 @@ fn put_sections(
 pub(crate) fn replace_sections(
     conn: &rusqlite::Transaction,
     pool: Pool,
-    keep: u32,
-    new_sections: &[SectionRoot],
-    paths: &[SectionPath],
+    tip: BlockRef,
+    sections: &[SectionRoot],
 ) -> Result<(), SqliteClientError> {
+    conn.execute("DELETE FROM recovery_sections WHERE pool = ?", [code(pool)])?;
+    restart_tail(conn, pool, tip, 0, sections)
+}
+
+pub(crate) fn restart_tail(
+    conn: &rusqlite::Transaction,
+    pool: Pool,
+    tip: BlockRef,
+    sections_before: u32,
+    more: &[SectionRoot],
+) -> Result<(), SqliteClientError> {
+    // Writing first makes this wait for another connection's transaction before it reads.
     conn.execute(
         "DELETE FROM recovery_tail_blocks WHERE pool = ?",
         [code(pool)],
     )?;
-    conn.execute(
-        "DELETE FROM recovery_sections WHERE pool = ? AND section >= ?",
-        params![code(pool), keep],
-    )?;
     remove_dependents(conn)?;
-    // A rollback may have removed sections that the new ones have to follow.
-    if !new_sections.is_empty() && section_count(conn, pool)? != keep {
+    if section_count(conn, pool)? != sections_before {
         return Err(SqliteClientError::RecoveryTreesChanged);
     }
-    put_sections(conn, pool, keep, new_sections, paths)
+    put_sections(conn, pool, tip, sections_before, more, &[])
 }
 
 /// Removes the leaves of notes that no account has any more.
@@ -487,11 +524,13 @@ pub(crate) fn put_paths(
 pub(crate) fn put_tail_blocks(
     conn: &rusqlite::Transaction,
     pool: Pool,
+    tip: BlockRef,
     sections_before: u32,
-    mut previous: Option<(u32, [u8; 32])>,
+    mut previous: Option<BlockRef>,
     blocks: &[TailBlock],
     notes: &[(u32, Leaf)],
 ) -> Result<(), SqliteClientError> {
+    check_tip(conn, tip, blocks.iter().map(|block| block.height))?;
     for block in blocks {
         put_tail_block(conn, pool, sections_before, previous, block)?;
         previous = Some((block.height, block.block_hash));
@@ -511,23 +550,15 @@ fn put_tail_block(
     conn: &Connection,
     pool: Pool,
     sections_before: u32,
-    previous: Option<(u32, [u8; 32])>,
+    previous: Option<BlockRef>,
     block: &TailBlock,
 ) -> Result<(), SqliteClientError> {
-    // The wallet may have rolled back while the block was on its way.
-    let (scanned, hash) = conn
-        .prepare_cached(
-            "SELECT (SELECT MAX(height) FROM blocks), (SELECT hash FROM blocks WHERE height = ?)",
-        )?
-        .query_row([block.height], |row| {
-            Ok((
-                row.get::<_, Option<u32>>(0)?,
-                row.get::<_, Option<[u8; 32]>>(1)?,
-            ))
-        })?;
-    if scanned.is_none_or(|scanned| scanned < block.height)
-        || hash.is_some_and(|hash| hash != block.block_hash)
-    {
+    // The wallet may have scanned the block while it was on its way.
+    let scanned = conn
+        .prepare_cached("SELECT hash FROM blocks WHERE height = ?")?
+        .query_row([block.height], |row| row.get::<_, [u8; 32]>(0))
+        .optional()?;
+    if scanned.is_some_and(|hash| hash != block.block_hash) {
         return Err(SqliteClientError::RecoveryTreesChanged);
     }
 
@@ -581,27 +612,19 @@ fn section_count(conn: &Connection, pool: Pool) -> Result<u32, SqliteClientError
 pub(crate) fn put_confirmed_sections(
     conn: &rusqlite::Transaction,
     pool: Pool,
-    last_block: (u32, [u8; 32]),
+    tip: BlockRef,
     first_section: u32,
     new_sections: &[SectionRoot],
     paths: &[SectionPath],
 ) -> Result<(), SqliteClientError> {
-    let (height, block_hash) = last_block;
-    let has_block = conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM recovery_tail_blocks WHERE pool = ? AND height = ? AND block_hash = ?
-         )",
-        params![code(pool), height, block_hash],
-        |row| row.get::<_, bool>(0),
-    )?;
     // Another update may have stored the same sections already.
     let continues = sections(conn, pool)?
         .get(first_section as usize..)
         .is_some_and(|stored| stored.iter().zip(new_sections).all(|(a, b)| a == b));
-    if !has_block || !continues {
+    if !continues {
         return Err(SqliteClientError::RecoveryTreesChanged);
     }
-    put_sections(conn, pool, first_section, new_sections, paths)
+    put_sections(conn, pool, tip, first_section, new_sections, paths)
 }
 
 pub(crate) fn forget_tail(
