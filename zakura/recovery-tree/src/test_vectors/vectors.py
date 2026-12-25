@@ -1,8 +1,8 @@
 """Independent vectors: hashlib only, a naive tree."""
 import hashlib, json, struct
-POOLS = {"sapling": (b"STS", 27, 116), "orchard": (b"STO", 27, 148), "ironwood": (b"IRW", 32, 64)}
+POOLS = {"sapling": (b"ZcashSAP", 27, 116), "orchard": (b"ZcashORC", 27, 148), "ironwood": (b"ZcashIRW", 32, 64)}
 def h(tag, layer, pos, msg):
-    return hashlib.blake2s(msg, digest_size=32, person=tag + bytes([layer]) + struct.pack("<I", pos)).digest()
+    return hashlib.blake2s(msg, digest_size=32, person=tag, salt=struct.pack("<II", layer, pos)).digest()
 def leaf(i, n):  # leaf contents: the position as 4 little-endian bytes, repeated
     return (struct.pack("<I", i) * 64)[:n]
 def levels(tag, depth, leaves):
@@ -30,18 +30,21 @@ def head_and_rows():
     return {"notes": notes, "height": 1234567, "block_hash": block_hash.hex(), "table_id": table_id.hex(),
             "root": lv[depth][0].hex(), "encoded": head.hex(), "rows": rows}
 def main():
-    # The three frozen vectors of common#1024.
-    l = bytes(range(64)); d = h(b"IRW", 0xFF, 0x81234567, l)
-    assert list(d[:4]) == [141, 13, 73, 121]
-    assert list(h(b"IRW", 0, 0x81234566, d + bytes(32))[:4]) == [250, 34, 253, 125]
-    r = h(b"IRW", 0xFF, 0, l)
-    for lv in range(32): r = h(b"IRW", lv, 0, r)
-    assert list(r[:4]) == [245, 128, 22, 216]
-    # common#1008 personalizes the Orchard leaf at position 4 with b"STO\xff\x04\0\0\0".
-    assert b"STO" + bytes([0xFF]) + struct.pack("<I", 4) == b"STO\xff\x04\0\0\0"
-    # The frozen root of common#1043: five Orchard leaves, each filled with its number from one.
-    assert levels(b"STO", 27, [bytes([i]) * 148 for i in range(1, 6)])[27][0].hex() == (
-        "926108b892d76e16af4a275b9f88b619b5f2e4353ff0810395f6c537aea7ef06")
+    # The frozen Ironwood vectors of common#1047. The leaf has an odd position, so it is a right child.
+    l = bytes(range(64)); d = h(b"ZcashIRW", 0xFF, 0x81234567, l)
+    assert d.hex() == "d6ec819be28e172447557fa3650dec9da22857147fe6bc8ec8134d65b10d2c2d"
+    assert h(b"ZcashIRW", 0, 0x81234566, bytes(32) + d).hex() == (
+        "95711ad8159565d79663a5ad75aca7478a5a3ff43199e6fd23eb5168a041d7ec")
+    r = h(b"ZcashIRW", 0xFF, 0, l)
+    for lv in range(32): r = h(b"ZcashIRW", lv, 0, r)
+    assert r.hex() == "74e1cbf6dcdb41fae8043b29f7e0a32a6fb4901bfe114e2ce8cce810bb749d32"
+    # The frozen roots of common#1047 for five leaves. Each field repeats one byte.
+    def five(*fields):  # pairs of a field's length and what it adds to the leaf's number
+        return [b"".join(bytes([i + add]) * n for n, add in fields) for i in range(1, 6)]
+    assert levels(b"ZcashORC", 27, five((32, 0), (32, 1), (32, 2), (52, 3)))[27][0].hex() == (
+        "c5ad5947fcf94b4968fbf3d31b98be3e770653696ef99dbeb00789dda7b4058d")
+    assert levels(b"ZcashSAP", 27, five((32, 0), (32, 2), (52, 3)))[27][0].hex() == (
+        "506fad05f10acbec9e45d43bf286d7f7c6cbaba4a63f4ebe3bbd85651c9d3961")
     out = {}
     # The fields of these leaves differ, so a wrong order of fields changes the hash.
     out["leaf_hashes"] = {name: {"position": 5, "contents": bytes(range(n)).hex(),

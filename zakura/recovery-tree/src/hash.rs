@@ -49,11 +49,12 @@ impl Pool {
         1 << self.depth()
     }
 
-    const fn tag(self) -> [u8; 3] {
+    /// The BLAKE2s personalization of every hash in the pool's tree.
+    const fn personalization(self) -> [u8; 8] {
         match self {
-            Pool::Sapling => *b"STS",
-            Pool::Orchard => *b"STO",
-            Pool::Ironwood => *b"IRW",
+            Pool::Sapling => *b"ZcashSAP",
+            Pool::Orchard => *b"ZcashORC",
+            Pool::Ironwood => *b"ZcashIRW",
         }
     }
 }
@@ -171,12 +172,17 @@ impl std::fmt::Debug for Leaf {
     }
 }
 
+/// Hashes a message with the node's place in the tree as the salt: its layer, then the position of
+/// the leftmost leaf below it.
 fn node_hash(pool: Pool, layer: u8, position: u32, message: &[&[u8]]) -> NodeHash {
-    let mut personal = [0; 8];
-    personal[..3].copy_from_slice(&pool.tag());
-    personal[3] = layer;
-    personal[4..].copy_from_slice(&position.to_le_bytes());
-    let mut state = Params::new().hash_length(32).personal(&personal).to_state();
+    let mut salt = [0; 8];
+    salt[..4].copy_from_slice(&u32::from(layer).to_le_bytes());
+    salt[4..].copy_from_slice(&position.to_le_bytes());
+    let mut state = Params::new()
+        .hash_length(32)
+        .personal(&pool.personalization())
+        .salt(&salt)
+        .to_state();
     for part in message {
         state.update(part);
     }
