@@ -402,6 +402,33 @@ fn a_wrong_header_is_refused_with_its_reason() {
 }
 
 #[test]
+fn the_largest_head_has_the_longest_network_name_and_the_documented_size() {
+    let layout = GroupLayout::PRODUCTION;
+    // One note less than a table can cover leaves 255 hashes in each of the three lists.
+    let mut bytes = b"ZRNH\x01\x40".to_vec();
+    let name = "n".repeat(64);
+    bytes.extend(name.as_bytes());
+    bytes.extend(b"I\x08\x10");
+    bytes.extend([0; 4 + 32]);
+    bytes.extend((layout.max_notes() - 1).to_le_bytes());
+    bytes.extend([0; 32]);
+    bytes.extend([1; 3 * 255 * 32]);
+    assert_eq!(bytes.len(), 24_629);
+    let head = Head::parse(&bytes, &name, POOL, layout).unwrap();
+    assert_eq!(head.encode(&name), Ok(bytes.clone()));
+
+    // One more byte in the name is refused, although its length byte is right.
+    let longer = "n".repeat(65);
+    bytes[5] = 65;
+    bytes.insert(6, b'n');
+    assert_eq!(
+        Head::parse(&bytes, &longer, POOL, layout),
+        Err(EncodingError::InvalidNetworkName.into())
+    );
+    assert_eq!(head.encode(&longer), Err(EncodingError::InvalidNetworkName));
+}
+
+#[test]
 fn cut_and_extended_heads_and_rows_are_refused() {
     let tree = small_tree(13);
     let mut head = encode(&tree);
