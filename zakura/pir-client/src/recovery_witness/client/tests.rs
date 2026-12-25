@@ -1,7 +1,7 @@
 //! Real encrypted queries against a query server, from publisher trees to checked paths.
 use super::*;
 use crate::recovery_witness::{
-    GroupRow, Head, NO_TABLE_ID, Plan, Pool, ROW_BYTES, TreeState, decode_row,
+    CheckedGroup, Head, NO_TABLE_ID, Pool, ROW_BYTES, TreeState, decode_row,
 };
 use std::collections::BTreeMap;
 use zakura_pir_publisher::recovery_witness::{BuiltTable, NoteTree};
@@ -67,11 +67,8 @@ impl Published {
     }
 
     /// Fetches `wanted` through a full plan, answering every query.
-    fn fetch(&self, client: &Client, wanted: &[u32]) -> BTreeMap<u32, GroupRow> {
-        let batch = Plan::new(client, wanted.iter().copied())
-            .unwrap()
-            .prepare(client)
-            .unwrap();
+    fn fetch(&self, client: &Client, wanted: &[u32]) -> BTreeMap<u32, CheckedGroup> {
+        let batch = client.prepare(wanted.iter().copied()).unwrap();
         let responses: Vec<_> = batch
             .bodies()
             .map(|body| self.server.respond(body).unwrap())
@@ -81,13 +78,11 @@ impl Published {
 
     /// Checks that `row` is the row of `group`, fits the head for its first and last notes,
     /// and gives them paths to the head's root.
-    fn check(&self, tree: &NoteTree, group: u32, row: &GroupRow) {
-        assert_eq!(row, &tree.tree().row(group).unwrap(), "group {group}");
+    fn check(&self, tree: &NoteTree, group: u32, row: &CheckedGroup) {
+        let expected = tree.tree().row(group).unwrap();
+        assert_eq!(row, &self.checked().check_group(group, expected).unwrap());
         for position in [group * 256, group * 256 + 255] {
-            let siblings = self
-                .checked()
-                .check_row(position, &leaf(position), row)
-                .unwrap();
+            let siblings = row.siblings(position, &leaf(position)).unwrap();
             let path = self
                 .checked()
                 .path(position, &leaf(position), Some(&siblings))
@@ -193,14 +188,14 @@ fn responses_for_other_queries_and_tables_are_refused() {
 
     // A plan refuses an answer whose header is not its own query's, cover rows included. A
     // plan without wanted groups is all covers, so this swaps two of them.
-    let batch = Plan::new(&client, []).unwrap().prepare(&client).unwrap();
+    let batch = client.prepare([]).unwrap();
     let mut responses: Vec<_> = batch
         .bodies()
         .map(|body| published.server.respond(body).unwrap())
         .collect();
     responses.swap(0, 1);
     assert!(matches!(batch.finish(&responses), Err(Error::Malformed)));
-    let batch = Plan::new(&client, [2]).unwrap().prepare(&client).unwrap();
+    let batch = client.prepare([2]).unwrap();
     let responses: Vec<_> = batch
         .bodies()
         .skip(1)
@@ -228,20 +223,14 @@ fn cover_and_wanted_answers_must_both_match_the_checked_tree() {
     let mismatched = Client::open(&checked, NETWORK, &published.server.session_file()).unwrap();
     // All covers, then all wanted. Neither case depends on the shuffle.
     for wanted in [vec![], vec![0, 1, 2, 3]] {
-        let batch = Plan::new(&mismatched, wanted.clone())
-            .unwrap()
-            .prepare(&mismatched)
-            .unwrap();
+        let batch = mismatched.prepare(wanted.clone()).unwrap();
         let answers: Vec<_> = batch
             .bodies()
             .map(|body| published.server.respond(body).unwrap())
             .collect();
         assert!(matches!(batch.finish(&answers), Err(Error::Malformed)));
 
-        let batch = Plan::new(&client, wanted)
-            .unwrap()
-            .prepare(&client)
-            .unwrap();
+        let batch = client.prepare(wanted).unwrap();
         let mut answers: Vec<_> = batch
             .bodies()
             .map(|body| published.server.respond(body).unwrap())
@@ -252,14 +241,18 @@ fn cover_and_wanted_answers_must_both_match_the_checked_tree() {
 }
 
 #[test]
-fn a_plan_is_prepared_only_for_the_table_it_was_made_for() {
+fn preparation_is_bound_to_the_clients_table() {
     let published = publish(&tree(5 * 256), 7);
     let smaller = publish(&tree(2 * 256), 8);
-    let plan = Plan::new(&published.client(), [4]).unwrap();
+    let client = published.client();
+    let batch = client.prepare([4]).unwrap();
     assert!(matches!(
-        plan.prepare(&smaller.client()),
-        Err(Error::Revision)
+        smaller.client().prepare([4]),
+        Err(Error::NotCovered(4))
     ));
+    for body in batch.bodies() {
+        assert!(matches!(smaller.server.respond(body), Err(Error::Revision)));
+    }
 }
 
 #[test]
@@ -343,7 +336,7 @@ fn a_filling_section_changes_the_table_and_every_row() {
     let before = publish(&tree, 7);
     let old = before.client();
     let rows = before.fetch(&old, &[0, 254]);
-    assert!(rows.values().all(|row| row.upper_siblings().is_none()));
+    assert_eq!(rows[&0].siblings(0, &leaf(0)).unwrap().siblings().len(), 8);
     for (group, row) in &rows {
         before.check(&tree, *group, row);
     }
@@ -375,7 +368,13 @@ fn a_filling_section_changes_the_table_and_every_row() {
     let new = after.client();
     let rows = after.fetch(&new, &[0, 255]);
     for (group, row) in &rows {
-        assert!(row.upper_siblings().is_some());
+        assert_eq!(
+            row.siblings(*group * 256, &leaf(*group * 256))
+                .unwrap()
+                .siblings()
+                .len(),
+            16
+        );
         after.check(&tree, *group, row);
     }
     // A row of the old table no longer fits the new head.

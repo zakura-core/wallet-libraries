@@ -15,7 +15,7 @@ with its `recovery-witness` feature.
 | Shared formats | `zakura-pir-protocol`, `recovery-witness` | `Manifest`, `Table`, `Session`, `SessionFile`, `encode_row`, `decode_row`, `expected_table`, sizes and limits, and `native::profile` with the `native` feature |
 | Publication builder | `zakura-pir-publisher`, `recovery-witness` | `NoteTree`, `TableRows`, `BuiltTable` |
 | Query server | `zakura-pir-query-server`, `recovery-witness` | `server::Server` |
-| Wallet client | `zakura-pir-client`, `recovery-witness` | `Client`, `Plan`, `Batch`, `transport` |
+| Wallet client | `zakura-pir-client`, `recovery-witness` | `Client`, `Batch`, `CheckedGroup`, `transport` |
 
 The formats without `native` need only the path library and SHA-256. The wallet client
 compiles neither server role.
@@ -70,12 +70,13 @@ derives the same ID and public setup. Its `respond` answers one query.
 3. Open a `Client` from the table's session file (`/recovery-witness/v1/public/{table}`, the ID
    in lowercase hex). The file must be for the wallet's network and the head's pool, cover
    exactly the head's full groups and derive the ID the head carries.
-4. Make one `Plan` for all groups that need a row, send every query of it to
+4. Call `Client::prepare` once for all wanted groups, send every query in the batch to
    `/recovery-witness/v1/query`, and give all responses to `Batch::finish`. It decrypts and parses
    each answer and checks its group against the head, including cover groups. Any failure
    rejects the entire batch before the caller receives any rows.
-5. Check each returned row with `CheckedHead::check_row` for the wallet's note, store the siblings
-   it returns, and make the path with `CheckedHead::path`.
+5. For each wallet note call `CheckedGroup::siblings` with its position and leaf. This
+   reuses the verified group tree across notes. Save the siblings and build the path with
+   `CheckedHead::path`. Discard the group when its notes have been processed.
 
 `transport::{head, open, fetch}` do steps 1 (without the comparison), 3 and 4 over a
 caller-supplied `Transport`, which enforces the response limits it is given. A table
@@ -101,7 +102,7 @@ bad answer causes the same failure whether it was wanted or cover. Retries are s
 visible. A dishonest server can also give each wallet a head with
 its own table ID, since a wallet cannot check the digest of rows it never downloads, and so
 tell wallets apart. A wallet that asks right after a table change hints that its note is in
-the group that just filled. None of this gets a wrong row accepted: `CheckedHead::check_row` ties
+the group that just filled. None of this gets a wrong row accepted: `CheckedHead::check_group` ties
 every row to the root the wallet trusts. The wallet follows no schedule to hide these: it
 asks when it needs a row and reports an error if the lookup fails.
 
@@ -154,7 +155,7 @@ This is a measurement of those tables, not a proof for every table. The simple w
 bound, which replaces the weights with the largest values the parameters allow, gives
 nothing. Rerun the checker if the row format, the table sizes or the P8 parameters change.
 A wrong decryption is refused, since its row does not hash to the head's root
-(`CheckedHead::check_group_row`), and the lookup can be repeated.
+(`CheckedHead::check_group`), and the lookup can be repeated.
 
 ## Not built here
 

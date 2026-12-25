@@ -11,7 +11,7 @@
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use std::time::Instant;
-use zakura_pir_client::recovery_witness::{Client, Plan, Pool, TreeState};
+use zakura_pir_client::recovery_witness::{Client, Pool, TreeState};
 use zakura_pir_publisher::recovery_witness::NoteTree;
 use zakura_pir_query_server::recovery_witness::server::Server;
 
@@ -81,10 +81,7 @@ fn main() {
     let client = Client::open(&head, "Testnet", &file).unwrap();
 
     let started = Instant::now();
-    let batch = Plan::new(&client, [groups - 1])
-        .unwrap()
-        .prepare(&client)
-        .unwrap();
+    let batch = client.prepare([groups - 1]).unwrap();
     let prepare_query = started.elapsed() / batch.bodies().len() as u32;
     let upload = batch.bodies().next().unwrap().len();
     let started = Instant::now();
@@ -97,6 +94,9 @@ fn main() {
     let rows = batch.finish(&responses).unwrap();
     let decode = started.elapsed();
     assert_eq!(rows.len(), 1);
+    let (with_groups, _) = memory();
+    drop(rows);
+    let (without_groups, _) = memory();
 
     println!(
         "{}",
@@ -109,6 +109,7 @@ fn main() {
             "download_bytes": responses[0].len(),
             "prepare_s": prepare.as_secs_f64(),
             "client_query_ms": prepare_query.as_secs_f64() * 1e3,
+            "retained_group_map_bytes": with_groups - without_groups,
             "client_batch_decode_and_check_ms": decode.as_secs_f64() * 1e3,
             "server_answer_ms": answer.as_secs_f64() * 1e3,
             "table_mb": input as f64 / MB,

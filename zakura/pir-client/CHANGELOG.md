@@ -4,6 +4,7 @@
 
 ### Added
 
+- Prepare an encrypted batch with `Client::prepare` and reuse each verified group across notes.
 - Each batch verifies every row against the checked head, including covers.
 - `recovery_witness`, behind the `recovery-witness` feature: a client for the table of note group rows
   a head names, a query plan that hides the wanted groups among random cover rows, and

@@ -513,7 +513,7 @@ fn a_wrong_row_leaf_or_position_is_refused() {
     let head = tree.head(block());
     let head = head.check(&trusted(13)).unwrap();
     assert_eq!(
-        head.check_group_row(u32::MAX, &tree.row(0).unwrap()),
+        head.check_group(u32::MAX, tree.row(0).unwrap()),
         Err(HeadPathError::GroupNotFull(u32::MAX))
     );
     let check = |position, leaf: &Leaf, row: &GroupRow| head.check_row(position, leaf, row);
@@ -524,8 +524,22 @@ fn a_wrong_row_leaf_or_position_is_refused() {
         let own = leaf(POOL, position);
         let row = tree.row(group).unwrap();
         assert!(check(position, &own, &row).is_ok());
-        assert_eq!(head.check_group_row(group, &row), Ok(()));
-        assert!(head.check_group_row(group ^ 1, &row).is_err());
+        let checked = head.check_group(group, row.clone()).unwrap();
+        assert!(head.check_group(group ^ 1, row.clone()).is_err());
+        for pos in [position, position ^ 1] {
+            let note = leaf(POOL, pos);
+            assert_eq!(checked.siblings(pos, &note), check(pos, &note, &row));
+        }
+        assert!(matches!(
+            checked.siblings(position, &leaf(Pool::Orchard, position)),
+            Err(HeadPathError::WrongPool(_))
+        ));
+        for pos in [position ^ 1, position ^ 2] {
+            assert_eq!(
+                checked.siblings(pos, &own),
+                Err(HeadPathError::WrongLeaf(pos))
+            );
+        }
 
         assert_eq!(
             check(position, &leaf(POOL, 99), &row),
@@ -548,7 +562,7 @@ fn a_wrong_row_leaf_or_position_is_refused() {
             bytes[index * 32] ^= 1;
             let changed = GroupRow::parse(&bytes, small_groups()).unwrap();
             assert_eq!(
-                head.check_group_row(group, &changed),
+                head.check_group(group, changed.clone()),
                 Err(HeadPathError::WrongRow(group))
             );
             let expected = if index == own_index {

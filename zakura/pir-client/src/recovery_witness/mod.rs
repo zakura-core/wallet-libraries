@@ -7,9 +7,9 @@
 //!
 //! Notes in the unfinished last group get their path from the head alone. For a note in a full
 //! group whose stored siblings no longer fit the head, the wallet needs the group's row: it
-//! opens a [`Client`] for the table the head names, makes a [`Plan`] for all such groups at
+//! opens a [`Client`] for the table the head names, calls [`Client::prepare`] for all such groups at
 //! once, sends every query of the plan, and checks each returned row with
-//! [`CheckedHead::check_row`] before storing what it returns.
+//! [`CheckedGroup::siblings`] before storing what it returns.
 //!
 //! # What the server sees
 //!
@@ -34,4 +34,4 @@ mod plan;
 pub mod transport;
 
 pub use client::Client;
-pub use plan::{Batch, MIN_QUERIES, Plan};
+pub use plan::{Batch, MIN_QUERIES};
