@@ -26,13 +26,13 @@
 use thiserror::Error;
 
 use crate::{
+    encoding::{self, EncodingError, Reader, pool_byte},
     hash::{BlockHash, NodeHash, Pool},
     sections::{SectionLevel, SectionListError, SectionRoot, SectionRoots, section_count},
 };
 
 const MAGIC: [u8; 4] = *b"ZRSR";
 const VERSION: u8 = 1;
-const MAX_NETWORK_BYTES: usize = 64;
 const SECTION_BYTES: usize = 36;
 
 /// A pool's note tree after one block.
@@ -117,6 +117,20 @@ pub enum FileError {
     },
 }
 
+impl From<EncodingError> for FileError {
+    fn from(error: EncodingError) -> Self {
+        match error {
+            EncodingError::Truncated => Self::Truncated,
+            EncodingError::TrailingBytes(count) => Self::TrailingBytes(count),
+            EncodingError::WrongMagic => Self::WrongMagic,
+            EncodingError::UnsupportedVersion(version) => Self::UnsupportedVersion(version),
+            EncodingError::InvalidNetworkName => Self::InvalidNetworkName,
+            EncodingError::WrongNetwork => Self::WrongNetwork,
+            EncodingError::UnknownPool(byte) => Self::UnknownPool(byte),
+        }
+    }
+}
+
 /// Section roots that do not belong to the tree the caller trusts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum CheckError {
@@ -163,22 +177,7 @@ impl SectionRootsFile {
     /// Parses a file from an untrusted source, for the given network and section size.
     pub fn parse(bytes: &[u8], network: &str, level: SectionLevel) -> Result<Self, FileError> {
         let mut reader = Reader(bytes);
-        if reader.array()? != MAGIC {
-            return Err(FileError::WrongMagic);
-        }
-        let version = reader.u8()?;
-        if version != VERSION {
-            return Err(FileError::UnsupportedVersion(version));
-        }
-        let name_len = usize::from(reader.u8()?);
-        if !(1..=MAX_NETWORK_BYTES).contains(&name_len) {
-            return Err(FileError::InvalidNetworkName);
-        }
-        let name = std::str::from_utf8(reader.take(name_len)?)
-            .map_err(|_| FileError::InvalidNetworkName)?;
-        if name != network {
-            return Err(FileError::WrongNetwork);
-        }
+        reader.expect_start(MAGIC, VERSION, network)?;
         let found = reader.u8()?;
         if found != level.get() {
             return Err(FileError::WrongSectionLevel {
@@ -189,16 +188,14 @@ impl SectionRootsFile {
 
         let mut pools: Vec<(TreeState, SectionRoots)> = Vec::new();
         for _ in 0..reader.u8()? {
-            let pool = pool_from_byte(reader.u8()?)?;
+            let pool = reader.pool()?;
             // The order also limits the file to one entry for each pool.
             if pools.last().is_some_and(|(_, last)| last.pool() >= pool) {
                 return Err(FileError::PoolOutOfOrder(pool));
             }
             pools.push(parse_pool(&mut reader, pool, level)?);
         }
-        if !reader.0.is_empty() {
-            return Err(FileError::TrailingBytes(reader.0.len()));
-        }
+        reader.expect_end()?;
         Ok(Self { pools })
     }
 
@@ -252,10 +249,7 @@ pub fn encode_section_roots(
     level: SectionLevel,
     pools: &[PoolSectionRoots],
 ) -> Result<Vec<u8>, FileError> {
-    let mut bytes = MAGIC.to_vec();
-    bytes.push(VERSION);
-    bytes.push(u8::try_from(network.len()).map_err(|_| FileError::InvalidNetworkName)?);
-    bytes.extend(network.as_bytes());
+    let mut bytes = encoding::start(MAGIC, VERSION, network)?;
     bytes.push(level.get());
     // A count above 255 means that a pool is repeated, which parsing refuses.
     bytes.push(u8::try_from(pools.len()).unwrap_or(u8::MAX));
@@ -282,21 +276,6 @@ pub fn encode_section_roots(
     Ok(bytes)
 }
 
-fn pool_byte(pool: Pool) -> u8 {
-    match pool {
-        Pool::Sapling => b'S',
-        Pool::Orchard => b'O',
-        Pool::Ironwood => b'I',
-    }
-}
-
-fn pool_from_byte(byte: u8) -> Result<Pool, FileError> {
-    [Pool::Sapling, Pool::Orchard, Pool::Ironwood]
-        .into_iter()
-        .find(|pool| pool_byte(*pool) == byte)
-        .ok_or(FileError::UnknownPool(byte))
-}
-
 /// Reads one pool, after its pool byte.
 fn parse_pool(
     reader: &mut Reader<'_>,
@@ -306,7 +285,7 @@ fn parse_pool(
     let tree = TreeState {
         height: reader.u32()?,
         block_hash: reader.array()?,
-        notes: u64::from_le_bytes(reader.array()?),
+        notes: reader.u64()?,
         root: reader.array()?,
     };
     if tree.notes == 0 {
@@ -347,29 +326,4 @@ fn parse_pool(
         });
     }
     Ok((tree, sections))
-}
-
-/// The bytes that are still to be read.
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, len: usize) -> Result<&'a [u8], FileError> {
-        let (taken, rest) = self.0.split_at_checked(len).ok_or(FileError::Truncated)?;
-        self.0 = rest;
-        Ok(taken)
-    }
-
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], FileError> {
-        let (taken, rest) = self.0.split_first_chunk().ok_or(FileError::Truncated)?;
-        self.0 = rest;
-        Ok(*taken)
-    }
-
-    fn u8(&mut self) -> Result<u8, FileError> {
-        self.array().map(|[byte]| byte)
-    }
-
-    fn u32(&mut self) -> Result<u32, FileError> {
-        self.array().map(u32::from_le_bytes)
-    }
 }

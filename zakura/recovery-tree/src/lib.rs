@@ -115,6 +115,7 @@
 #![deny(missing_docs)]
 
 mod anchor;
+mod encoding;
 mod file;
 mod hash;
 mod rebuild;
