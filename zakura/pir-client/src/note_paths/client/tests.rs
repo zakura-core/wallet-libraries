@@ -192,6 +192,17 @@ fn responses_for_other_queries_and_tables_are_refused() {
 }
 
 #[test]
+fn a_plan_is_prepared_only_for_the_table_it_was_made_for() {
+    let published = publish(&tree(5 * 256), 7);
+    let smaller = publish(&tree(2 * 256), 8);
+    let plan = Plan::new(&published.client(), [4]).unwrap();
+    assert!(matches!(
+        plan.prepare(&smaller.client()),
+        Err(Error::Revision)
+    ));
+}
+
+#[test]
 fn sessions_open_only_for_the_table_the_head_names() {
     let tree = tree(3 * 256 + 5);
     let published = publish(&tree, 7);

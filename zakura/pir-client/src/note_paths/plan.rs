@@ -15,6 +15,8 @@ pub const MIN_QUERIES: usize = 4;
 /// wanted set gives 4 covers.
 #[derive(Clone, Debug)]
 pub struct Plan {
+    /// The ID of the table the plan was made for, the only one it can be prepared for.
+    table: [u8; 32],
     /// The group each query selects, in sending order.
     rows: Vec<u32>,
     /// Which of them carry a wanted group, each wanted group exactly once.
@@ -25,10 +27,11 @@ impl Plan {
     /// Plans the queries for `wanted` in the table of `client`, refusing a group it does not
     /// cover ([`Error::NotCovered`]).
     pub fn new(client: &Client, wanted: impl IntoIterator<Item = u32>) -> Result<Self, Error> {
-        Self::with_rng(client.groups(), wanted, &mut OsRng)
+        Self::with_rng(client.id(), client.groups(), wanted, &mut OsRng)
     }
 
     fn with_rng(
+        table: [u8; 32],
         groups: u32,
         wanted: impl IntoIterator<Item = u32>,
         rng: &mut impl Rng,
@@ -44,7 +47,11 @@ impl Plan {
         }
         entries.shuffle(rng);
         let (rows, wanted) = entries.into_iter().unzip();
-        Ok(Self { rows, wanted })
+        Ok(Self {
+            table,
+            rows,
+            wanted,
+        })
     }
 
     /// The group each query selects, in sending order. Wanted and cover rows look the same.
@@ -62,8 +69,12 @@ impl Plan {
         self.rows.is_empty()
     }
 
-    /// Encrypts every query of the plan for `client`'s table.
+    /// Encrypts every query of the plan for `client`'s table, refusing the client of any
+    /// other table than the plan was made for ([`Error::Revision`]).
     pub fn prepare(self, client: &Client) -> Result<Batch, Error> {
+        if client.id() != self.table {
+            return Err(Error::Revision);
+        }
         let queries = self
             .rows
             .iter()
@@ -128,6 +139,7 @@ mod tests {
 
     fn plan(groups: u32, wanted: &[u32], seed: u64) -> Plan {
         Plan::with_rng(
+            [7; 32],
             groups,
             wanted.iter().copied(),
             &mut ChaCha20Rng::seed_from_u64(seed),
@@ -180,7 +192,7 @@ mod tests {
 
     #[test]
     fn groups_past_the_table_are_refused() {
-        let error = Plan::with_rng(10, [3, 10], &mut ChaCha20Rng::seed_from_u64(4));
+        let error = Plan::with_rng([7; 32], 10, [3, 10], &mut ChaCha20Rng::seed_from_u64(4));
         assert!(matches!(error, Err(Error::NotCovered(10))));
     }
 
