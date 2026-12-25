@@ -1,12 +1,11 @@
 //! Note path lookups over an in-memory transport, through the three public routes.
 use std::sync::Mutex;
 use zakura_pir_client::note_paths::{
-    Error, GroupRow, Head, MAX_HEAD_BYTES, Pool, RESPONSE_BYTES, SessionFile,
+    Error, GroupRow, Head, Leaf, MAX_HEAD_BYTES, Pool, RESPONSE_BYTES, SessionFile,
     transport::{self, Transport},
 };
 use zakura_pir_publisher::note_paths::NoteTree;
 use zakura_pir_query_server::note_paths::server::Server;
-use zakura_recovery_tree::Leaf;
 
 const NETWORK: &str = "Testnet";
 const ORIGIN: &str = "https://pir.example/base";

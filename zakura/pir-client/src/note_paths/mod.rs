@@ -30,4 +30,4 @@ mod plan;
 pub mod transport;
 
 pub use client::Client;
-pub use plan::{Batch, Plan};
+pub use plan::{Batch, MIN_QUERIES, Plan};
