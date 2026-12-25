@@ -101,6 +101,8 @@ fn a_rebuild_with_a_wrong_end_height_succeeds_with_other_blocks() {
         Err(RebuildError::Incomplete { missing: 1 })
     );
     assert!(rebuild(&too_low, 0, 100..=101).is_ok());
+    // Blocks after the section are checked for gaps, but their notes are skipped.
+    assert!(rebuild(&too_low, 0, 100..=104).is_ok());
     // The next section has to start from a later block.
     assert_eq!(rebuild(&too_low, 1, 100..=103), gap(2, 0));
     assert!(rebuild(&too_low, 1, 101..=103).is_ok());

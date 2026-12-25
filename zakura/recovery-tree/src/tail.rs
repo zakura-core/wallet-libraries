@@ -59,8 +59,9 @@ pub enum TailError {
         /// The height of the block given.
         found: u32,
     },
-    /// The block does not start where the one before it ended.
-    #[error("expected the block to start at position {expected}, found {found}")]
+    /// The block does not start where the one before it ended, or the first block does not cover
+    /// the start of the tail.
+    #[error("the block at position {found} does not continue from position {expected}")]
     PositionGap {
         /// The number of notes in the tree so far.
         expected: u64,
@@ -178,7 +179,7 @@ impl Tail {
     ///         }
     ///         let tree = AnchorTree::as_of(sections, tail, filled.end_height)?;
     ///         if tree.root() != Some(trusted_root(filled.end_height)) {
-    ///             return Err("a block in the tail is wrong".into());
+    ///             return Err("the tree does not have the trusted root".into());
     ///         }
     ///         sections.add_filled_section(filled)?;
     ///     }

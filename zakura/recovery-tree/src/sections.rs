@@ -229,8 +229,8 @@ impl SectionRoots {
     /// [`Tail::truncate_to_height`](crate::Tail::truncate_to_height). Stored
     /// [`SectionPath`](crate::SectionPath)s of the removed sections are no longer valid.
     ///
-    /// This relies on the end heights. If one is [too low](crate#end-heights), a section that is
-    /// no longer full stays.
+    /// This relies on the end heights, which are [not proven](crate#what-is-checked). If one is
+    /// too low, a section that is no longer full stays.
     pub fn truncate_to_height(&mut self, height: u32) {
         let kept = self
             .sections

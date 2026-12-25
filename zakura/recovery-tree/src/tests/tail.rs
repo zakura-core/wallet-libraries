@@ -1,9 +1,9 @@
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use super::{Chain, FIRST_HEIGHT, NaiveTree, POOLS, block_hash, leaf, leaves, no_sections, small};
 use crate::{
-    AnchorTree, FilledSection, Leaf, PathError, Pool, PoolMismatch, SectionLevel, SectionListError,
-    SectionRoot, SectionRoots, Tail, TailBlock, TailError,
+    AnchorTree, FilledSection, Leaf, PathError, Pool, PoolMismatch, RebuildError, SectionLevel,
+    SectionListError, SectionRoot, SectionRoots, Tail, TailBlock, TailError,
 };
 
 /// Blocks that end inside sections, exactly at their ends, hold nothing, or span several.
@@ -641,6 +641,80 @@ fn a_tail_after_a_too_high_end_height_in_the_file() {
         root_at(&sections, &tail, 101),
         Ok(NaiveTree::new(pool, 5).root())
     );
+}
+
+#[test]
+fn a_section_that_is_no_longer_full_is_replaced_after_cutting_lower() {
+    let pool = Pool::Ironwood;
+    let level = SectionLevel::new(1).unwrap();
+    // One note in each block. The second section ends at height 103, not 102.
+    let chain = Chain::new(pool, &[1; 4]);
+    let mut sections = chain.checked_sections_with_ends(level, &[101, 102]);
+    let mut tail = chain.tail(level, 1);
+    let old_path = AnchorTree::as_of(&sections, &tail, 103)
+        .unwrap()
+        .section_path(2, &leaf(pool, 2))
+        .unwrap();
+
+    // The last block is replaced, but the second section stays.
+    let mut new_leaves = leaves(pool, 0..4);
+    new_leaves[3] = leaf(pool, 99);
+    let trusted = NaiveTree::of(pool, &new_leaves).root();
+    let add = |tail: &mut Tail, height: u32| {
+        let position = (height - FIRST_HEIGHT) as usize;
+        let leaves = &new_leaves[position..=position];
+        tail.append_block(height, block_hash(height), position as u64, leaves)
+            .unwrap()
+    };
+    let rebuild = |sections: &SectionRoots, heights: RangeInclusive<u32>| {
+        let mut rebuild = sections.rebuild(1, [2]).unwrap();
+        for height in heights {
+            let position = (height - FIRST_HEIGHT) as usize;
+            rebuild
+                .append_block(position as u64, &new_leaves[position..=position])
+                .unwrap();
+        }
+        rebuild.finish()
+    };
+    sections.truncate_to_height(102);
+    tail = tail.truncate_to_height(102).unwrap();
+    assert_eq!(sections.full_sections(), 2);
+
+    // The right blocks do not fit the old root, neither in a rebuild nor in the tail.
+    assert_eq!(
+        rebuild(&sections, 101..=102),
+        Err(RebuildError::Incomplete { missing: 1 })
+    );
+    assert_eq!(rebuild(&sections, 101..=103), Err(RebuildError::WrongRoot));
+    add(&mut tail, 103);
+    assert_eq!(
+        AnchorTree::as_of(&sections, &tail, 103).map(|_| ()),
+        Err(PathError::SectionConflict(1))
+    );
+
+    // Cutting to before the stated end removes the section, for the old tail and for a new one.
+    sections.truncate_to_height(101);
+    let mut new_tail = Tail::new(pool, level, sections.full_sections()).unwrap();
+    add(&mut new_tail, 101);
+    for mut tail in [tail.truncate_to_height(101).unwrap(), new_tail] {
+        let mut sections = sections.clone();
+        add(&mut tail, 102);
+        let filled = add(&mut tail, 103)[0];
+        let tree = AnchorTree::as_of(&sections, &tail, 103).unwrap();
+        assert_eq!(tree.root(), trusted);
+        sections.add_filled_section(filled).unwrap();
+        tail.forget_sections(103);
+
+        let new_path = rebuild(&sections, 101..=103).unwrap().remove(0);
+        let tree = AnchorTree::as_of(&sections, &tail, 103).unwrap();
+        let path = tree.path(2, Some(&new_path)).unwrap();
+        assert_eq!(path.root(&new_leaves[2]).ok(), trusted);
+        // A path stored for the old section is of no use any more.
+        assert_eq!(
+            tree.path(2, Some(&old_path)),
+            Err(PathError::PathMismatch(2))
+        );
+    }
 }
 
 #[test]

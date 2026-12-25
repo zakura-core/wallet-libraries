@@ -59,7 +59,7 @@
 //!     }
 //!     let tree = AnchorTree::as_of(&sections, &tail, anchor_height)?;
 //!     if tree.root() != Some(trusted_root) {
-//!         return Err("a block in the tail is wrong".into());
+//!         return Err("the tree does not have the trusted root".into());
 //!     }
 //!     Ok((tree.path(position, Some(&stored))?, *stored.leaf()))
 //! }
@@ -68,45 +68,37 @@
 //! # What is checked
 //!
 //! Section roots that [`SectionRootsFile::check`] returned are tied to the trusted root, and so
-//! is a section rebuilt from them. The blocks given to a [`Tail`] are not: [`AnchorTree::as_of`]
-//! compares them only with the section roots it is given. Before using what comes from them,
-//! compare [`AnchorTree::root`] with a trusted root:
+//! is a section rebuilt from them. Two things are not:
 //!
-//! - for a [`MerklePath`], at its anchor;
-//! - for a section the tail filled, at exactly the section's end height. Do this before storing
-//!   its root or a [`SectionPath`] in it, and before the tail forgets it, because its blocks are
-//!   gone then. [`Tail::filled_sections`] has an example.
+//! - **End heights.** A root depends on the notes, not on the blocks that added them.
+//! - **The blocks given to a [`Tail`].** [`AnchorTree::as_of`] compares them only with the
+//!   section roots it is given. Before using a [`MerklePath`], compare [`AnchorTree::root`] with
+//!   a trusted root for the same block. For a section that the tail filled, do this at exactly
+//!   its end height, because a later root does not prove that the section was full there. Do it
+//!   before storing the section's root or paths, and before the tail forgets the section.
+//!   [`Tail::filled_sections`] has an example.
 //!
-//! # End heights
+//! # If something does not match
 //!
-//! A tree root depends on the notes, not on the blocks that added them. So a matching root at a
-//! later block does not prove where a section ended, neither in the file nor in a
-//! [`FilledSection`]. Reading the file refuses only end heights that decrease or do not fit its
-//! last block.
+//! A block or section can be refused, a rebuild can fail, the parts can fail to fit together
+//! (such as [`PathError::MissingSections`] or [`PathError::SectionConflict`]), or a root can
+//! differ from the trusted one. The error does not tell what is wrong: a block from the server,
+//! an end height in the file, or a section root kept from before a rollback.
 //!
-//! - **Too low:** a rollback can leave a section that is no longer full. The comparison above
-//!   rules this out for a [`FilledSection`]. In the file, it shows when that section is rebuilt,
-//!   or when the rebuild of the next section or a new tail starts with that block.
-//! - **Too high:** a rollback can remove a section that is still full. In the file, this can go
-//!   unnoticed: a rebuild of the next section or a new tail that starts with that block is
-//!   refused only if it misses notes.
+//! In every case, cut the [`SectionRoots`] and the [`Tail`] to a lower height, for example to
+//! just below the end height of the last section, and delete the stored [`SectionPath`]s of the
+//! removed sections. Then download the blocks again, if possible from another source. If this
+//! fails too, or would remove many sections, start over with a new section roots file. That is
+//! always safe, because nothing old is kept.
 //!
-//! If the file's end height is wrong, other blocks help. After [`RebuildError::Incomplete`],
-//! rebuild the section again with more blocks at the end. If the first block is refused with a
-//! `PositionGap`, start with a later block if `found` is below `expected`, and with an earlier
-//! one if it is above.
+//! Never skip a refused block and continue with a later one. A new [`Tail`] can accept it after a
+//! section that is no longer full, and then only the root of the tree shows the mistake.
 //!
 //! # Rollbacks
 //!
-//! After a rollback, cut both the [`SectionRoots`] and the [`Tail`] to the new height, as shown
-//! at [`Tail::truncate_to_height`]. If the section roots are not cut, a root of the old chain can
-//! be joined with blocks of the new one.
-//!
-//! With a wrong end height, this is not enough. If a block is refused, a tree gives
-//! [`PathError::MissingSections`], or its root differs from the trusted one, cut both lower, for
-//! example to just below the end height of the last section, and add the blocks from there again.
-//! Repeat this until it works. Do not just start with a later block: it can be accepted after a
-//! section that is no longer full.
+//! After a rollback, cut to the new height in the same way, as shown at
+//! [`Tail::truncate_to_height`]. Otherwise a section root of the old chain can be joined with
+//! blocks of the new one.
 //!
 //! # Positions and counts
 //!

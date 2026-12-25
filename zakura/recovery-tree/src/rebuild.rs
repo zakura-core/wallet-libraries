@@ -12,8 +12,8 @@ use crate::{
 /// A section that could not be rebuilt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum RebuildError {
-    /// The tree has no such section.
-    #[error("the tree has no section {0}")]
+    /// The section roots do not include this section.
+    #[error("there is no root for section {0}")]
     UnknownSection(u32),
     /// A wanted position is not in the section.
     #[error("position {0} is not in the section")]
@@ -21,8 +21,9 @@ pub enum RebuildError {
     /// A leaf belongs to another pool.
     #[error(transparent)]
     WrongPool(#[from] PoolMismatch),
-    /// A block does not start where the one before it ended.
-    #[error("expected the block to start at position {expected}, found {found}")]
+    /// A block does not start where the one before it ended, or the first block does not cover
+    /// the start of the section.
+    #[error("the block at position {found} does not continue from position {expected}")]
     PositionGap {
         /// The position after the last one received, or the start of the section.
         expected: u64,
@@ -35,7 +36,8 @@ pub enum RebuildError {
         /// The number of notes still to come.
         missing: u64,
     },
-    /// The notes do not hash to the section's root, so at least one of them is wrong.
+    /// The notes do not hash to the section's root. Either can be
+    /// [wrong](crate#if-something-does-not-match).
     #[error("the notes do not hash to the section's root")]
     WrongRoot,
 }

@@ -205,7 +205,7 @@ impl SectionRootsFile {
     /// Returns a pool's section roots if they hash to a tree the caller trusts.
     ///
     /// `trusted` must be the pool's tree after the block at which the file ends. The root does not
-    /// cover the [end heights](crate#end-heights) of the sections.
+    /// cover the end heights of the sections.
     pub fn check(&self, pool: Pool, trusted: &TreeState) -> Result<SectionRoots, CheckError> {
         let (tree, sections) = self
             .pools
