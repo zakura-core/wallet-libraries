@@ -14,11 +14,11 @@ def levels(tag, depth, leaves):
 def head_and_rows():
     """The head and two rows of an Ironwood tree with one full section, two full groups and three notes."""
     tag, depth, n = POOLS["ironwood"]
-    group, section, notes, full_groups = 8, 16, 65536 + 2 * 256 + 3, 256 + 2
+    group, section, notes = 8, 16, 65536 + 2 * 256 + 3
     lv = levels(tag, depth, [leaf(i, n) for i in range(notes)])
     network, block_hash, table_id = b"Regtest", bytes(range(32)), bytes(range(32, 64))
     head = b"ZRNH" + bytes([1, len(network)]) + network + b"I" + bytes([group, section])
-    head += struct.pack("<I", 1234567) + block_hash + struct.pack("<Q", notes) + table_id + struct.pack("<I", full_groups)
+    head += struct.pack("<I", 1234567) + block_hash + struct.pack("<Q", notes) + table_id
     head += lv[section][0] + lv[group][256] + lv[group][257] + b"".join(lv[0][notes - 3:])
     rows = []
     for g in (3, 257):

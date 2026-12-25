@@ -256,8 +256,7 @@ const POOL_BYTE: usize = 4 + 1 + 1 + NETWORK.len();
 const HEIGHT: usize = POOL_BYTE + 3;
 const NOTES: usize = HEIGHT + 4 + 32;
 const TABLE_ID: usize = NOTES + 8;
-const TABLE_GROUPS: usize = TABLE_ID + 32;
-const HASHES: usize = TABLE_GROUPS + 4;
+const HASHES: usize = TABLE_ID + 32;
 
 #[test]
 fn a_head_has_the_specified_bytes() {
@@ -268,7 +267,6 @@ fn a_head_has_the_specified_bytes() {
     expected.extend(block_hash(7));
     expected.extend(13u64.to_le_bytes());
     expected.extend([0x1d; 32]);
-    expected.extend(6u32.to_le_bytes());
     assert_eq!(expected.len(), HASHES);
     expected.extend(naive.rows[3][0]);
     expected.extend(naive.rows[1][4]);
@@ -290,7 +288,7 @@ fn a_changed_byte_of_a_head_is_refused_or_changes_what_the_wallet_compares() {
                 assert_ne!(parsed.unwrap().root(), head.root());
             } else if (HEIGHT..NOTES).contains(&offset) {
                 assert_ne!(parsed.unwrap().block(), head.block());
-            } else if (TABLE_ID..TABLE_GROUPS).contains(&offset) {
+            } else if (TABLE_ID..HASHES).contains(&offset) {
                 assert_ne!(parsed.unwrap().block().table_id, head.block().table_id);
             } else {
                 assert!(parsed.is_err(), "offset {offset}, bit {bit}");
@@ -351,7 +349,6 @@ fn a_note_count_rounded_up_to_a_full_group_or_section_is_refused_although_the_ro
         let mut bytes = encode(&small_tree(13));
         bytes.truncate(HASHES);
         bytes[NOTES..NOTES + 8].copy_from_slice(&u64::to_le_bytes(notes));
-        bytes[TABLE_GROUPS] = u8::try_from(notes / 2).unwrap();
         bytes.extend(hashes.as_flattened());
         let head = parse(&bytes).unwrap();
         assert_eq!(head.block(), &block());
@@ -394,22 +391,9 @@ fn a_wrong_header_is_refused_with_its_reason() {
     assert!(matches!(with(POOL_BYTE, b'S'), HeadError::WrongPool(_)));
     assert_eq!(with(POOL_BYTE + 1, 8), layout(8, 3));
     assert_eq!(with(POOL_BYTE + 2, 16), layout(1, 16));
-    // Fewer rows than full groups, and the rows of a later table.
-    for found in [5, 7] {
-        assert_eq!(
-            with(TABLE_GROUPS, found),
-            HeadError::WrongTableGroups {
-                expected: 6,
-                found: found.into()
-            }
-        );
-    }
-    // One note more fills a group, and one note less removes a leaf hash.
-    assert!(matches!(
-        with(NOTES, 14),
-        HeadError::WrongTableGroups { .. }
-    ));
+    // One note less removes a leaf hash, and two more add one.
     assert_eq!(with(NOTES, 12), EncodingError::TrailingBytes(32).into());
+    assert_eq!(with(NOTES, 15), EncodingError::Truncated.into());
 
     let head = parse(&good).unwrap();
     for name in ["", &"n".repeat(65), &"n".repeat(300)] {
@@ -429,7 +413,6 @@ fn cut_and_extended_heads_and_rows_are_refused() {
     // A large note count has to be backed by bytes.
     let notes = small_groups().max_notes();
     head[NOTES..NOTES + 8].copy_from_slice(&notes.to_le_bytes());
-    head[TABLE_GROUPS..HASHES].copy_from_slice(&65_536u32.to_le_bytes());
     assert_eq!(parse(&head), Err(EncodingError::Truncated.into()));
 
     let mut row = tree.row(0).unwrap().encode();

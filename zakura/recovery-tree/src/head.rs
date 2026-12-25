@@ -16,7 +16,6 @@
 //! | hash of that block, internal byte order | 32 |
 //! | notes in the tree | 8 |
 //! | ID of the matching table | 32 |
-//! | number of full groups the table covers | 4 |
 //! | root of every full section | 32 each |
 //! | root of every full group after them | 32 each |
 //! | hash of every leaf after those | 32 each |
@@ -59,14 +58,6 @@ pub enum HeadError {
     /// One table cannot cover this many notes.
     #[error("{0} notes are more than one table can cover")]
     TooManyNotes(u64),
-    /// The table does not cover exactly the full groups of the tree.
-    #[error("the tree has {expected} full groups, the table covers {found}")]
-    WrongTableGroups {
-        /// The number of full groups in the tree.
-        expected: u32,
-        /// The number of groups the table covers.
-        found: u32,
-    },
 }
 
 /// A head that does not describe the tree the caller trusts.
@@ -229,14 +220,7 @@ impl Head {
         if notes > layout.max_notes() {
             return Err(HeadError::TooManyNotes(notes));
         }
-        let (table_id, found) = (reader.array()?, reader.u32()?);
-        let expected = full_groups(layout, notes);
-        // With fewer groups, some note would be neither in the table nor in the head. With more,
-        // the table is for a later block, and can have the siblings of sections that are not
-        // full here.
-        if found != expected {
-            return Err(HeadError::WrongTableGroups { expected, found });
-        }
+        let table_id = reader.array()?;
         let counts = layout.divide(notes);
         let section_roots = reader.hashes(counts.sections)?;
         let group_roots = reader.hashes(counts.groups)?;
@@ -258,7 +242,7 @@ impl Head {
         ))
     }
 
-    /// The bytes [`parse`](Self::parse) reads: at most 24,633 with the production sizes.
+    /// The bytes [`parse`](Self::parse) reads: at most 24,629 with the production sizes.
     ///
     /// Refuses a network name that is not 1 to 64 bytes long.
     pub fn encode(&self, network: &str) -> Result<Vec<u8>, EncodingError> {
@@ -273,7 +257,6 @@ impl Head {
         bytes.extend(self.block.block_hash);
         bytes.extend(self.notes.to_le_bytes());
         bytes.extend(self.block.table_id);
-        bytes.extend(self.table_groups().to_le_bytes());
         let counts = self.layout.divide(self.notes);
         // The roots of the open section and of the unfinished group follow from the other
         // hashes, so they are left out.
@@ -336,7 +319,14 @@ impl Head {
         self.notes
     }
 
-    /// The number of groups the matching table covers, which are all full groups of the tree.
+    /// The number of groups the matching table has to cover, which are all full groups of the
+    /// tree.
+    ///
+    /// This follows from the number of notes, so it proves nothing about the table that the ID
+    /// names. The table's own manifest has to state the same number, and the private query client
+    /// has to check that. With fewer groups, some note would be neither in the table nor in the
+    /// head. With more, the table is for a later block, and can have the siblings of sections
+    /// that are not full here.
     pub fn table_groups(&self) -> u32 {
         full_groups(self.layout, self.notes)
     }
