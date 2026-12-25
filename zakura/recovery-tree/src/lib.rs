@@ -85,16 +85,17 @@
 //! differ from the trusted one. The error does not tell what is wrong: a block from the server,
 //! an end height in the file, or a section root kept from before a rollback.
 //!
-//! If only the rebuild of an old section fails, nothing has been stored yet, so there is nothing
-//! to cut. Download the section again, if possible from another source. If this fails too, start
+//! If only the rebuild of an old section fails, it gives no paths, so there is nothing new to
+//! remove. Download the section again, if possible from another source. If this fails too, start
 //! over with a new section roots file.
 //!
 //! In every other case, cut the [`SectionRoots`] and the [`Tail`] to a lower height, and delete
 //! the stored [`SectionPath`]s of the removed sections. A good height is just below the end
-//! height of the last section, or below the first block of the tail if there is no section. Then
-//! download the blocks again, if possible from another source. If this fails too, or would remove
-//! many sections, start over with a new section roots file. That is always safe, because nothing
-//! old is kept.
+//! height of the last full section, or below the first block of the tail if there is no full
+//! section. This also removes a partly filled section and the whole tail, so that a wrong block
+//! or end height there cannot stay. Then download the blocks again, if possible from another
+//! source. If this fails too, or would remove many sections, start over with a new section roots
+//! file. That is always safe, because nothing old is kept.
 //!
 //! Never skip a refused block and continue with a later one. A new [`Tail`] can accept it after a
 //! section that is no longer full, and then only the root of the tree shows the mistake.
