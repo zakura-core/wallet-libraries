@@ -549,15 +549,16 @@ struct NaiveTree {
 impl NaiveTree {
     fn new(pool: Pool, leaves: &[Vec<u8>]) -> Self {
         let hash = |layer: u8, position: u32, message: &[u8]| -> NodeHash {
-            let mut personal = match pool {
-                Pool::Sapling => b"STS".to_vec(),
-                Pool::Orchard => b"STO".to_vec(),
-                Pool::Ironwood => b"IRW".to_vec(),
+            let personal = match pool {
+                Pool::Sapling => b"ZcashSAP",
+                Pool::Orchard => b"ZcashORC",
+                Pool::Ironwood => b"ZcashIRW",
             };
-            personal.push(layer);
-            personal.extend(position.to_le_bytes());
+            let mut salt = vec![layer, 0, 0, 0];
+            salt.extend(position.to_le_bytes());
             *blake2s_simd::Params::new()
-                .personal(&personal)
+                .personal(personal)
+                .salt(&salt)
                 .hash(message)
                 .as_array()
         };
