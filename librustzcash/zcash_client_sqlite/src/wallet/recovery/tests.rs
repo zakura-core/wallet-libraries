@@ -18,7 +18,7 @@ use tonic::{
 
 use zcash_client_backend::{
     data_api::{
-        Account, WalletWrite,
+        Account, TransactionStatus, WalletWrite,
         testing::{
             AddressType, FakeCompactOutput, IronwoodFvk, TestBuilder, TestRng, TestState,
             orchard::OrchardPoolTester, pool::ShieldedPoolTester, sapling::SaplingPoolTester,
@@ -1494,4 +1494,59 @@ fn stored_siblings_are_checked_and_go_with_their_note() {
         })
         .unwrap();
     assert_eq!(stored, 0);
+}
+
+/// The positions and leaves of the notes that a head has to give a path for.
+fn head_notes(test: &Test) -> Vec<(u32, Vec<u8>)> {
+    let notes = test.db().recovery_head_notes().unwrap();
+    notes
+        .iter()
+        .map(|note| (note.position, note.leaf.as_bytes().to_vec()))
+        .collect()
+}
+
+#[test]
+fn a_spent_note_is_left_out_until_its_spend_is_rolled_back() {
+    let mut test = Test::new(&[(Pool::Ironwood, &[NOT])]);
+    let key = IronwoodFvk(OrchardPoolTester::test_account_fvk(&test.st));
+    let value = Zatoshis::const_from_u64(50_000);
+    let (received, _, nullifier) =
+        test.st
+            .generate_next_block(&key, AddressType::DefaultExternal, value);
+    test.st.scan_cached_blocks(received, 1);
+    let positions = |test: &Test| {
+        let notes = head_notes(test);
+        notes.iter().map(|note| note.0).collect::<Vec<_>>()
+    };
+    assert_eq!(positions(&test), [1]);
+
+    let stranger = OrchardPoolTester::sk_default_address(&OrchardPoolTester::sk(&[7; 32]));
+    let payment = Zatoshis::const_from_u64(10_000);
+    let (spent, _) =
+        test.st
+            .generate_next_block_spending(&key, (nullifier, value), stranger, payment);
+    test.st.scan_cached_blocks(spent, 1);
+    assert_eq!(positions(&test), [2], "only the change is unspent");
+
+    test.roll_back(received.into());
+    assert_eq!(positions(&test), [1]);
+}
+
+#[test]
+fn a_note_is_left_out_after_a_rollback_until_its_new_block_is_scanned() {
+    let mut test = Test::new(&[(Pool::Ironwood, &[NOT]), (Pool::Ironwood, &[OWN])]);
+    let txid = test.chain().blocks[1].vtx[0].txid();
+    test.roll_back(START);
+    assert_eq!(head_notes(&test), []);
+
+    // Another note of the wallet takes its place.
+    test.extend(&[(Pool::Ironwood, &[OWN])]);
+    let new = [(1, test.leaves(Pool::Ironwood, START + 1).remove(1))];
+    assert_eq!(head_notes(&test), new);
+
+    // The old transaction is mined again, in a block the wallet has not scanned.
+    let mined = TransactionStatus::Mined((START + 2).into());
+    let db = test.st.wallet_mut().db_mut();
+    db.set_transaction_status(txid, mined).unwrap();
+    assert_eq!(head_notes(&test), new);
 }

@@ -83,6 +83,11 @@ fn head(conn: &Connection) -> Result<Option<Head>, SqliteClientError> {
 
 /// The unspent notes, or only the one at `position`. Notes whose keys the wallet does not know are
 /// left out, as it cannot spend them.
+///
+/// After a rollback, a note can be marked as mined again before its new block is scanned. It then
+/// still has its position from the old chain, so notes without a scanned block are left out. A note
+/// received with a one-time key can be in a block the wallet does not scan, and a rollback clears
+/// its position.
 fn notes<P: consensus::Parameters>(
     conn: &Connection,
     params: &P,
@@ -102,6 +107,7 @@ fn notes<P: consensus::Parameters>(
          WHERE rn.commitment_tree_position IS NOT NULL
          AND (:position IS NULL OR rn.commitment_tree_position = :position)
          AND tx.mined_height IS NOT NULL
+         AND (tx.block IS NOT NULL OR rn.one_time_key_id IS NOT NULL)
          AND accounts.ufvk IS NOT NULL
          AND rn.recipient_key_scope IN ({external}, {internal})
          AND rn.id NOT IN (
