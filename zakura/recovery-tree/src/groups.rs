@@ -145,7 +145,7 @@ pub enum RowError {
 /// What a wallet needs to know about one full group: the hash of each of its leaves and, once
 /// the section is full, the siblings from the group's root up to the root of its section.
 ///
-/// A row is not checked until [`Head::check_row`](crate::Head::check_row) compares it with a
+/// A row is not checked until [`CheckedHead::check_row`](crate::CheckedHead::check_row) compares it with a
 /// head. It does not say which group it belongs to, but its hashes depend on the positions of
 /// the notes, so the row of another group is refused there.
 ///
