@@ -1,7 +1,7 @@
 //! The receiver evaluator: P8 directory and companion tables, each prepared on its
 //! own. HTTP admission and concurrency limits belong to the service.
 use super::*;
-use crate::p8::{Database, Prepared, Refusal, Selection, Shape};
+use crate::byte_table::{Database, Prepared, Refusal, Selection, Shape};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use zakura_pir_protocol::receiver::{
