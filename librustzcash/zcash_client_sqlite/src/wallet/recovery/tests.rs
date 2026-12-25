@@ -816,6 +816,13 @@ fn a_lie_in_a_known_section_is_refused() {
     test.fault(Fault::None);
     test.update(&roots).unwrap();
     test.check_paths(Pool::Sapling, START + 4);
+
+    // The tail does not matter for an old section, so it stays.
+    test.sql("DELETE FROM recovery_note_paths WHERE position = 1");
+    let tail = test.db().recovery_tail(Pool::Sapling).unwrap();
+    test.fault(Fault::Changes(START, change_note));
+    cause(test.update(&roots));
+    assert_eq!(test.db().recovery_tail(Pool::Sapling).unwrap(), tail);
 }
 
 /// Gives the nullifiers of the first two Orchard actions to each other's notes.
@@ -1331,10 +1338,12 @@ fn a_wrong_first_tail_block_is_downloaded_again() {
 #[test]
 fn starting_over_replaces_everything_stored_for_the_pool_only() {
     let mut test = Test::new(SAPLING);
-    test.extend(&[(Pool::Orchard, &[OWN, NOT])]);
-    let stored = [Pool::Sapling, Pool::Orchard].map(|pool| RecoveryRoots::stored(pool, LEVEL));
-    test.update(&stored).unwrap();
+    test.extend(&[(Pool::Orchard, &[OWN, NOT, NOT, NOT])]);
+    let sapling = RecoveryRoots::stored(Pool::Sapling, LEVEL);
+    let orchard = test.roots(Pool::Orchard, test.tip());
+    test.update(&[sapling, orchard]).unwrap();
     let before = test.stored();
+    assert_eq!(before[1].0.len(), 1);
     let roots = test.roots(Pool::Sapling, START + 4);
     test.start_over(&roots).unwrap();
     let after = test.stored();
