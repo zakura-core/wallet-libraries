@@ -1,7 +1,7 @@
 //! The recovery witness evaluator: one table of full group rows, prepared on its own. HTTP
 //! admission, concurrency limits and how long old tables stay are the service's.
 use super::{Error, Session, SessionFile, Table, native::profile};
-use crate::p8::{Database, Prepared, Refusal, Selection, Shape};
+use crate::byte_table::{Database, Prepared, Refusal, Selection, Shape};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use zakura_pir_protocol::recovery_witness::{HEADER_BYTES, MAGIC};
