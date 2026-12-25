@@ -1,6 +1,6 @@
 [package]
 name = "zakura-pczt"
-version = "0.2.0-rc.8"
+version = "0.2.0-rc.9"
 authors = ["Jack Grigg <jack@electriccoin.co>"]
 edition.workspace = true
 rust-version.workspace = true
@@ -43,9 +43,8 @@ sapling = { workspace = true, optional = true, features = ["wallet"] }
 # - Orchard
 # Not the workspace dependency, which selects the Halo2 backend: `v3` needs Orchard types
 # but leaves the backend to the application, like `zcash_primitives`. The `orchard`
-# feature still selects Halo2. While manifests/sources.toml has a `[common_git]`
-# table, this declaration must carry the same Git revision as the generated ones.
-orchard = { package = "zakura-orchard", version = "8.0.0-alpha.2", git = "https://github.com/zakura-core/common.git", rev = "775cf7257c11676d7cce7975da6b7a4342c07e85", default-features = false, optional = true, features = ["wallet"] }
+# feature still selects Halo2.
+orchard = { package = "zakura-orchard", version = "8.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "cf3e569cfe5530caa69b3895eae6b571cc27855c", default-features = false, optional = true, features = ["wallet"] }
 pasta_curves = { workspace = true, optional = true }
 
 # Dependencies used internally:

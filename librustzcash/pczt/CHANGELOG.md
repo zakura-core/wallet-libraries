@@ -7,6 +7,14 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.9] - 2026-12-22
+
+### Added
+
+- `v3::Pczt::update_legacy_output` lets a wallet add the BIP 32 derivation of
+  its own key to a legacy transparent output, so a signer can show the output
+  as the user's.
+
 ## [0.2.0-rc.8] - 2026-12-16
 
 ### Added
