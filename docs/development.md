@@ -54,7 +54,7 @@ python3 scripts/dev.py verify
 | `service-config` | Transport-free static/dynamic service config resolution: hash pins, mirrors and pluggable attestation |
 | `pir-config` | Wallet PIR config profile (schema, normalized server identity, explicit server selection) and its `wallet-pir-config` CLI |
 | `pq-keys` | Post-quantum transparent keys: ZIP 333 seed derivation, signer interface with a fake signer, and the key pool |
-| `recovery-tree` | Unpublished library that makes the Merkle paths of notes in the rehashed note trees, from section roots or from a public head and group rows |
+| `recovery-tree` | Library that makes the Merkle paths of notes in the rehashed note trees, from section roots or from a public head and group rows |
 | `pq-transparent-regtest` | NU8-gated single-key PQ transparent payments in ordinary builds: the ZIP 374 version 3 PCZT format, backend receivers and payments, and SQLite storage. The funded test requires a disposable node and indexer. |
 | `one-time-ivk-scenarios` | PIR-only wallet scenarios with an independent chain oracle (see its README). CI runs it nightly, not on PRs |
 
@@ -296,9 +296,9 @@ configured after that initial publication. The `verify` workflow's successful
 token exchange alone does not prove that either new crate grants permission to
 publish; confirm both crates' publisher settings before dispatching `publish`.
 
-The release also selects `zakura-pq-keys` before `zakura-pczt`. For its first
-release through this workflow, an owner must first register the name on crates.io
-and configure the same Trusted Publisher. A failed upload stops the packages that
+The release also selects `zakura-pq-keys` and `zakura-recovery-tree` before
+`zakura-pczt`. For the first release of each through this workflow, an owner must
+first register the name on crates.io and configure the same Trusted Publisher. A failed upload stops the packages that
 follow it in release order.
 
 ### Publishing and recovery

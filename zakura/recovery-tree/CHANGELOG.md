@@ -1,0 +1,11 @@
+# Changelog
+
+## [Unreleased]
+
+### Added
+
+- Rebuild the Merkle paths of single notes in the rehashed note trees from
+  section roots, the notes of their sections and the blocks after the last full
+  section.
+- Make the path of a note from a public head of the tree and the row of its
+  256-note group, and build both on a server.

@@ -1,6 +1,6 @@
 [package]
 name = "zakura-recovery-tree"
-description = "Merkle paths of a wallet's notes in the rehashed Zcash note trees, from section roots or from a public head and group rows (unpublished)"
+description = "Merkle paths of a wallet's notes in the rehashed Zcash note trees, from section roots or from a public head and group rows"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -8,8 +8,6 @@ license.workspace = true
 repository.workspace = true
 categories.workspace = true
 keywords = ["zcash", "wallet", "post-quantum", "merkle"]
-# This crate is not published and is not a supported API yet.
-publish = false
 
 # Keep this list to the hash and the error derive: no node, wallet, network,
 # async or Common crate. scripts/dependency_graph.py checks the resolved graph.
