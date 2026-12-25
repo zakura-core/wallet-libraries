@@ -604,7 +604,7 @@ async fn compact_and_private_updates_reuse_the_same_completed_section_path() {
         }
         let db = test.st.wallet_mut().db_mut();
         db.replace_recovery_sections(pool, tip, &[section]).unwrap();
-        db.put_recovery_tail_blocks(pool, tip, 1, None, &[tail], &[])
+        db.put_recovery_tail_blocks(pool, tip, &[section], None, &[tail], &[])
             .unwrap();
         let compact = db
             .get_recovery_path(level, pool, 3, &trusted)
