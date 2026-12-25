@@ -94,7 +94,9 @@ The update then works as follows.
    more that the head's block is in the wallet's chain.
 
 If anything fails, nothing is stored and the caller gets an error. The step never retries and
-never downloads the notes another way; the caller may run it again.
+never downloads the notes another way; the caller may start again with a new head. An
+update keeps nothing when it fails, so a wallet with notes in thousands of groups may need
+longer than the time an old table stays available.
 
 The SQLite wallet, with its `recovery-trees` and `orchard` features, keeps one head (`recovery_heads`) and,
 for each note in a full group, 8 or 16 siblings (`recovery_lower_siblings`). The leaf is
@@ -117,14 +119,18 @@ name. A wallet that repeats a plan, or plans again after an answer, makes that v
 For this reason every query of a plan is sent and answered before any answer is read:
 `Batch::finish` takes all responses at once, and a transport error ends the whole plan.
 
+The time of a request can also tell which group a wallet wants. If an application updates at
+every block, it asks as soon as the group of its note fills, so its note is likely in the group
+that just filled. Even an honest server learns this if it keeps logs. An application can instead
+update when it needs a path, rather than at every block.
+
 This privacy assumes an honest server, as Receiver's assumes an honest publisher. A
 dishonest server can answer some queries with wrong rows and learn from whether the wallet
 asks again that the row it wanted was among them. It can also give each wallet a head with
 its own table ID, since a wallet cannot check the digest of rows it never downloads, and so
-tell wallets apart. A wallet that asks right after a table change hints that its note is in
-the group that just filled. None of this gets a wrong row accepted: `Head::check_row` ties
-every row to the root the wallet trusts. The wallet follows no schedule to hide these: it
-asks when it needs a row and reports an error if the lookup fails.
+tell wallets apart. None of this gets a wrong row accepted: `Head::check_row` ties every row
+to the root the wallet trusts. The wallet step follows no schedule to hide any of this: it asks
+when it is called and a row is needed, and reports an error if the lookup fails.
 
 ## Messages
 
@@ -136,7 +142,8 @@ asks when it needs a row and reports an error if the lookup fails.
 | Response | the 52-byte header, then 12,800 bytes: 12,852 |
 
 A lookup of one note sends at least 4 queries: about 170 KB up and 51 KB down at 8,192
-rows, and 0.97 MB up at 65,536. The session file is fetched once per table.
+rows, and 0.97 MB up at 65,536. `update_note_paths` keeps no session file: every
+update that needs a row downloads it again (56 KB).
 
 ## Measurements
 

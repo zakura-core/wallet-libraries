@@ -49,8 +49,9 @@
 //!
 //! # Paths from a public head
 //!
-//! With the `orchard` feature, `RecoveryHeadRead` and `RecoveryHeadWrite` store the data for a second way to a path, which
-//! downloads no blocks. It shares only the wallet's notes with the rest of this module.
+//! With the `orchard` feature, `RecoveryHeadRead` and `RecoveryHeadWrite` store the data for a
+//! second way to a path, which downloads no blocks. It shares only the wallet's notes with the
+//! rest of this module.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

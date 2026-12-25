@@ -31,7 +31,12 @@ pub trait RecoveryHeadRead: WalletRead {
     /// block.
     fn recovery_head(&self) -> Result<Option<Head>, Self::Error>;
 
-    /// The wallet's mined Ironwood notes without a mined spend, in order of position.
+    /// The wallet's mined Ironwood notes without a mined spend, in order of position. A note whose
+    /// block is not scanned is left out, unless it was received with a one-time key.
+    ///
+    /// The SQLite wallet leaves out notes of accounts without a full viewing key and notes without
+    /// a key scope. [`get_recovery_path_at_head`](Self::get_recovery_path_at_head) stays `None`
+    /// for them, whatever is updated.
     fn recovery_head_notes(&self) -> Result<Vec<RecoveryHeadNote>, Self::Error>;
 
     /// The path of the unspent Ironwood note at `position`, in the tree of the stored head.
@@ -41,7 +46,8 @@ pub trait RecoveryHeadRead: WalletRead {
     ///
     /// Returns `None` if a new update is needed: there is no head, the note is newer than the
     /// head, or its stored siblings are missing or do not match the head, for example because
-    /// they are from before a rollback. Also returns `None` if the wallet has no such note.
+    /// they are from before a rollback. Also returns `None` if
+    /// [`recovery_head_notes`](Self::recovery_head_notes) does not list the note.
     fn get_recovery_path_at_head(&self, position: u32)
     -> Result<Option<RecoveryPath>, Self::Error>;
 }
@@ -51,9 +57,10 @@ pub trait RecoveryHeadWrite: RecoveryHeadRead {
     /// Replaces the stored head, and stores the siblings of the notes at the given positions, in
     /// one transaction.
     ///
-    /// The caller has compared the head with a tree it trusts, and has checked the siblings with
-    /// it. This fails without a change if the head's block is not in the wallet's scanned chain,
-    /// which can have changed since the caller looked.
+    /// The head is one of the Ironwood tree, since everything in [`RecoveryHeadRead`] reads only
+    /// that one. The caller has compared it with a tree it trusts, and has checked the siblings
+    /// with it. This fails without a change if the head's block is not in the wallet's scanned
+    /// chain, which can have changed since the caller looked.
     fn put_recovery_head(
         &mut self,
         head: &Head,
