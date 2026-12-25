@@ -1,9 +1,9 @@
 //! Real encrypted queries against a query server, from publisher trees to checked paths.
 use super::*;
-use crate::note_paths::{GroupRow, NO_TABLE_ID, Plan, Pool, ROW_BYTES, decode_row};
+use crate::recovery_witness::{GroupRow, NO_TABLE_ID, Plan, Pool, ROW_BYTES, decode_row};
 use std::collections::BTreeMap;
-use zakura_pir_publisher::note_paths::{BuiltTable, NoteTree};
-use zakura_pir_query_server::note_paths::server::Server;
+use zakura_pir_publisher::recovery_witness::{BuiltTable, NoteTree};
+use zakura_pir_query_server::recovery_witness::server::Server;
 use zakura_recovery_tree::{HeadBlock, Leaf};
 
 const NETWORK: &str = "Testnet";

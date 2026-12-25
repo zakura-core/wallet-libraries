@@ -1,19 +1,22 @@
-# Note paths PIR
+# Recovery witness PIR
 
-Note paths PIR lets a wallet fetch the row of a full note group, the 256 leaf hashes of the
-group and the siblings above it up to its section root, without revealing which group it
-asks for. Joined with a public head of the pool's tree (`zakura-recovery-tree`'s `Head`),
-a row gives the complete Merkle path of the wallet's note. It follows the [PIR
-package](pir-packages.md) structure: each role package has a `note_paths` module, selected
-with its `note-paths` feature.
+A recovery witness is the Merkle path of a note in its pool's recovery tree, the rehashed note
+tree. A recovery proof needs it to show that the note is in the tree.
+
+Recovery witness PIR lets a wallet fetch the row of a full note group, the 256 leaf hashes of
+the group and the siblings above it up to its section root, without revealing which group it
+asks for. Joined with a public head of the pool's tree (`zakura-recovery-tree`'s `Head`), a row
+gives the complete recovery witness of the wallet's note. It follows the [PIR
+package](pir-packages.md) structure: each role package has a `recovery_witness` module, selected
+with its `recovery-witness` feature.
 
 | Role | Package and feature | Main contents |
 | --- | --- | --- |
-| Shared formats | `zakura-pir-protocol`, `note-paths` | `Manifest`, `Table`, `Session`, `SessionFile`, `encode_row`, `decode_row`, `expected_table`, sizes and limits, and `native::profile` with the `native` feature |
-| Publication builder | `zakura-pir-publisher`, `note-paths` | `NoteTree`, `TableRows`, `BuiltTable` |
-| Query server | `zakura-pir-query-server`, `note-paths` | `server::Server` |
-| Wallet client | `zakura-pir-client`, `note-paths` | `Client`, `Plan`, `Batch`, `transport` |
-| Wallet step | `zakura-pir-client`, `note-paths-wallet` | `update_note_paths` |
+| Shared formats | `zakura-pir-protocol`, `recovery-witness` | `Manifest`, `Table`, `Session`, `SessionFile`, `encode_row`, `decode_row`, `expected_table`, sizes and limits, and `native::profile` with the `native` feature |
+| Publication builder | `zakura-pir-publisher`, `recovery-witness` | `NoteTree`, `TableRows`, `BuiltTable` |
+| Query server | `zakura-pir-query-server`, `recovery-witness` | `server::Server` |
+| Wallet client | `zakura-pir-client`, `recovery-witness` | `Client`, `Plan`, `Batch`, `transport` |
+| Wallet step | `zakura-pir-client`, `recovery-witness-wallet` | `update_recovery_witness` |
 
 The formats without `native` need only the path library and SHA-256. The wallet client
 compiles neither server role.
@@ -53,16 +56,16 @@ derives the same ID and public setup. Its `respond` answers one query.
 
 ## Lookups
 
-1. Download the head (`/note-paths/v1/head`) and compare its height, block hash, note count
+1. Download the head (`/recovery-witness/v1/head`) and compare its height, block hash, note count
    and root with the wallet's own chain source, with `Head::check`. Nothing
    else may use a head that has not passed it: the server chose every byte.
 2. Notes in the unfinished last group get their path from the head alone. For each other
    note, `Head::needs_row` says whether its stored siblings still fit.
-3. Open a `Client` from the table's session file (`/note-paths/v1/public/{table}`, the ID
+3. Open a `Client` from the table's session file (`/recovery-witness/v1/public/{table}`, the ID
    in lowercase hex). The file must be for the wallet's network and the head's pool, cover
    exactly the head's full groups and derive the ID the head carries.
 4. Make one `Plan` for all groups that need a row, send every query of it to
-   `/note-paths/v1/query`, and give all responses to `Batch::finish`.
+   `/recovery-witness/v1/query`, and give all responses to `Batch::finish`.
 5. Check each returned row with `Head::check_row` for the wallet's note, store the siblings
    it returns, and make the path with `Head::path`.
 
@@ -73,13 +76,13 @@ starts again from the head.
 
 ## The wallet step
 
-`update_note_paths` does the rest for a wallet's unspent Ironwood notes, once the caller has a
+`update_recovery_witness` does the rest for a wallet's unspent Ironwood notes, once the caller has a
 head and a tree to compare it with. The caller
 
 1. downloads the Ironwood head with `transport::head`,
 2. scans at least up to the height of the head,
 3. gets the `TreeState` after the block at that height from a source it trusts,
-4. and calls `update_note_paths` with both.
+4. and calls `update_recovery_witness` with both.
 
 The update then works as follows.
 
@@ -138,16 +141,16 @@ when it is called and a row is needed, and reports an error if the lookup fails.
 | --- | --- |
 | Head | at most about 24 KB; clients read at most 32 KiB |
 | Session file | the manifest (at most 134 bytes), then the 56,320-byte public setup |
-| Query | 52-byte header (`NPQ1`, the table ID, a fresh 16-byte nonce), the 13,824-byte packing key, then 28 bits per allocated row: 21,044 at 2,048 rows, 42,548 at 8,192, 243,252 at 65,536 |
+| Query | 52-byte header (`RWQ1`, the table ID, a fresh 16-byte nonce), the 13,824-byte packing key, then 28 bits per allocated row: 21,044 at 2,048 rows, 42,548 at 8,192, 243,252 at 65,536 |
 | Response | the 52-byte header, then 12,800 bytes: 12,852 |
 
 A lookup of one note sends at least 4 queries: about 170 KB up and 51 KB down at 8,192
-rows, and 0.97 MB up at 65,536. `update_note_paths` keeps no session file: every
+rows, and 0.97 MB up at 65,536. `update_recovery_witness` keeps no session file: every
 update that needs a row downloads it again (56 KB).
 
 ## Measurements
 
-`examples/note_paths/measure.rs` in `zakura-pir-client` prepares a table of every allocated
+`examples/recovery_witness/measure.rs` in `zakura-pir-client` prepares a table of every allocated
 row with generated hashes and times one plan. Measured on a laptop-class machine with an
 optimized test build, while other builds kept it busy (load average above 40), so times are
 upper bounds:

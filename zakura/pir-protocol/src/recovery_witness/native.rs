@@ -1,4 +1,4 @@
-//! The note paths PIR profile: P8 tables of five-block rows, their public query masks,
+//! The recovery witness PIR profile: P8 tables of five-block rows, their public query masks,
 //! packing setups and exact message sizes.
 use super::{
     Error, HEADER_BYTES, MAX_ROWS, PUBLIC_BYTES, QUERY_BLOCK_ROWS, RESPONSE_BYTES, ROW_BLOCKS,
@@ -52,7 +52,7 @@ pub fn profile(rows: u32) -> Result<&'static Profile, Error> {
             rows: rows as usize,
             masks: P8
                 .public_query_masks(seed(b"query-masks"), rows as usize, COLS)
-                .expect("supported note paths geometry"),
+                .expect("supported recovery witness geometry"),
             setup: NativeSetup::new(P8.params(), seed(b"packing-setup")),
         }
     }))

@@ -1,7 +1,7 @@
 //! The evaluator's admission and its agreement with the publisher.
 use super::*;
-use zakura_pir_protocol::note_paths::{NO_TABLE_ID, Pool, RESPONSE_BYTES, query_bytes};
-use zakura_pir_publisher::note_paths::{BuiltTable, NoteTree};
+use zakura_pir_protocol::recovery_witness::{NO_TABLE_ID, Pool, RESPONSE_BYTES, query_bytes};
+use zakura_pir_publisher::recovery_witness::{BuiltTable, NoteTree};
 
 fn built(notes: u32) -> BuiltTable {
     let mut tree = NoteTree::new("Testnet", Pool::Ironwood).unwrap();

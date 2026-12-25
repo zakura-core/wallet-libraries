@@ -1,5 +1,5 @@
-//! Note paths: private queries for the rows of full note groups, which a wallet joins with a
-//! public head into the Merkle path of its note.
+//! Recovery witnesses: private queries for the rows of full note groups, which a wallet joins
+//! with a public head into the Merkle path of its note.
 //!
 //! The head and the rows are `zakura-recovery-tree`'s [`Head`] and [`GroupRow`]. This module
 //! defines how the rows of all full groups are served as one PIR table:
@@ -16,8 +16,8 @@
 //!   as Receiver's session ID does. The head carries it, which ties every head to exactly one
 //!   table. A tree without a full group has no table, and its head carries
 //!   [`NO_TABLE_ID`] instead (see [`expected_table`]).
-//! - **Messages.** `/note-paths/v1/public/{table}` serves the [`SessionFile`]: the manifest,
-//!   then the public setup. A query is [`HEADER_BYTES`] of header (the magic `NPQ1`, the
+//! - **Messages.** `/recovery-witness/v1/public/{table}` serves the [`SessionFile`]: the manifest,
+//!   then the public setup. A query is [`HEADER_BYTES`] of header (the magic `RWQ1`, the
 //!   table ID and a fresh 16-byte nonce), then the P8 upload over every allocated row. The
 //!   response echoes the header, then carries the encrypted row. [`query_bytes`] and
 //!   [`RESPONSE_BYTES`] give their exact lengths.
@@ -38,7 +38,7 @@ pub use session::{Session, SessionFile};
 pub use table::{Manifest, Table, decode_row, encode_row};
 
 /// The format every manifest names; another is [`Error::Unsupported`].
-pub const SCHEMA: &str = "zakura-note-paths-v1";
+pub const SCHEMA: &str = "zakura-recovery-witness-v1";
 /// The group and section sizes every table uses: 256 notes to a group, 65,536 to a section.
 pub const LAYOUT: GroupLayout = GroupLayout::PRODUCTION;
 /// P8 packing blocks in one row.
@@ -54,7 +54,7 @@ pub const MAX_ROWS: u32 = GroupLayout::MAX_GROUPS;
 /// Request header length: the magic, the table ID and a fresh nonce.
 pub const HEADER_BYTES: usize = 52;
 /// Leading bytes of every request header, which responses echo.
-pub const MAGIC: &[u8; 4] = b"NPQ1";
+pub const MAGIC: &[u8; 4] = b"RWQ1";
 /// The ID a head carries when its tree has no full group, so that no table exists.
 ///
 /// A real ID is a SHA-256 output, and nobody can find an input that hashes to all zeros, so
@@ -76,28 +76,28 @@ const _: () = assert!(PUBLIC_BYTES == 56_320 && RESPONSE_BYTES == 12_852);
 /// Why a table, session, message or query was refused.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("malformed note paths PIR data")]
+    #[error("malformed recovery witness PIR data")]
     Malformed,
     /// A schema, version or layout that a newer client may support.
-    #[error("unsupported note paths PIR format or geometry")]
+    #[error("unsupported recovery witness PIR format or geometry")]
     Unsupported,
     /// The table, or the head that names it, is not the one this was made for.
-    #[error("note paths table changed")]
+    #[error("recovery witness table changed")]
     Revision,
-    #[error("note paths PIR operation failed")]
+    #[error("recovery witness PIR operation failed")]
     Pir,
     /// The head's tree has no full group, so it names no table and no row can be fetched.
-    #[error("the head names no note paths table")]
+    #[error("the head names no recovery witness table")]
     NoTable,
     /// A group that the table does not cover was asked for: one past the head's full groups.
-    #[error("group {0} is not covered by the note paths table")]
+    #[error("group {0} is not covered by the recovery witness table")]
     NotCovered(u32),
-    #[error("note paths transport failed: {0}")]
+    #[error("recovery witness transport failed: {0}")]
     Transport(String),
     /// The configured server base is not a supported HTTP(S) endpoint, or an operation would
-    /// leave the note paths route namespace below it.
+    /// leave the recovery witness route namespace below it.
     #[cfg(feature = "http-endpoint")]
-    #[error("invalid note paths PIR server endpoint: {0}")]
+    #[error("invalid recovery witness PIR server endpoint: {0}")]
     Endpoint(#[from] crate::endpoint::InvalidEndpoint),
 }
 

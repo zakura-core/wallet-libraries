@@ -4,7 +4,7 @@
 
 ### Added
 
-- `note_paths`, behind the `note-paths` feature: a client for the table of note group rows
+- `recovery_witness`, behind the `recovery-witness` feature: a client for the table of note group rows
   a head names, a query plan that hides the wanted groups among random cover rows, and
   lookups over a caller-supplied transport.
 - `note_paths::update_note_paths`, behind the `note-paths-wallet` feature: brings the stored

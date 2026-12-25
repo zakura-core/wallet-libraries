@@ -3,10 +3,10 @@
 pub mod enhance;
 #[cfg(feature = "native")]
 pub mod native;
-#[cfg(feature = "note-paths")]
-pub mod note_paths;
 #[cfg(feature = "receiver")]
 pub mod receiver;
+#[cfg(feature = "recovery-witness")]
+pub mod recovery_witness;
 #[cfg(feature = "status")]
 pub mod status;
 #[cfg(feature = "transparent")]

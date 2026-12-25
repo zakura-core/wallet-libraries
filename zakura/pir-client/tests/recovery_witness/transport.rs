@@ -1,11 +1,11 @@
-//! Note path lookups over an in-memory transport, through the three public routes.
+//! Recovery witness lookups over an in-memory transport, through the three public routes.
 use std::sync::Mutex;
-use zakura_pir_client::note_paths::{
+use zakura_pir_client::recovery_witness::{
     Error, GroupRow, Head, Leaf, MAX_HEAD_BYTES, MIN_QUERIES, Pool, RESPONSE_BYTES, SessionFile,
     transport::{self, Transport},
 };
-use zakura_pir_publisher::note_paths::NoteTree;
-use zakura_pir_query_server::note_paths::server::Server;
+use zakura_pir_publisher::recovery_witness::NoteTree;
+use zakura_pir_query_server::recovery_witness::server::Server;
 
 const NETWORK: &str = "Testnet";
 const ORIGIN: &str = "https://pir.example/base";
@@ -21,7 +21,7 @@ impl Transport for Fixture {
     async fn get(&self, url: &str, limit: usize) -> Result<Vec<u8>, Error> {
         self.requests.lock().unwrap().push((url.to_owned(), limit));
         let route = url
-            .strip_prefix("https://pir.example/base/note-paths/v1")
+            .strip_prefix("https://pir.example/base/recovery-witness/v1")
             .unwrap();
         if route == "/head" {
             return Ok(self.head.clone());
@@ -33,7 +33,7 @@ impl Transport for Fixture {
 
     async fn post(&self, url: &str, body: Vec<u8>, limit: usize) -> Result<Vec<u8>, Error> {
         self.requests.lock().unwrap().push((url.to_owned(), limit));
-        assert_eq!(url, "https://pir.example/base/note-paths/v1/query");
+        assert_eq!(url, "https://pir.example/base/recovery-witness/v1/query");
         self.server.as_ref().unwrap().respond(&body)
     }
 }

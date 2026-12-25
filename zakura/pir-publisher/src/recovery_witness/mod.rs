@@ -1,4 +1,4 @@
-//! Note paths publication: the table of full group rows and the head that names it.
+//! Recovery witness publication: the table of full group rows and the head that names it.
 //!
 //! [`NoteTree`] holds a pool's leaf hashes as the chain adds and removes them. Whenever a
 //! group fills, or a rollback removes one, its full part changes and it needs a new table:
@@ -9,12 +9,12 @@
 //! is built never serves a head whose rows are missing.
 //!
 //! Formats and IDs are shared with the other roles.
-pub use zakura_pir_protocol::note_paths::*;
+pub use zakura_pir_protocol::recovery_witness::*;
 pub use zakura_recovery_tree::{BlockHash, GroupTree, GroupTreeError, HeadBlock, NodeHash};
 
 use crate::native::{P8, ProfilePublicationExt as _, byte_columns, hint, preprocess};
 use std::sync::atomic::{AtomicU64, Ordering};
-use zakura_pir_protocol::note_paths::native::{COLS, profile};
+use zakura_pir_protocol::recovery_witness::native::{COLS, profile};
 
 #[cfg(test)]
 mod tests;
@@ -257,7 +257,7 @@ impl BuiltTable {
         &self.public
     }
 
-    /// What `/note-paths/v1/public/{table}` serves.
+    /// What `/recovery-witness/v1/public/{table}` serves.
     pub fn session_file(&self) -> Vec<u8> {
         SessionFile::encode(&self.table.manifest, &self.public)
             .expect("a built table has a valid manifest and a public setup of the exact length")
