@@ -41,6 +41,9 @@ pub enum GroupTreeError {
 /// So adding a block hashes only the groups and sections it fills, and a head hashes only the
 /// last unfinished group and the few nodes above.
 ///
+/// Everything is kept in memory. With the most notes one table can cover, that is up to about
+/// 1.1 GB, and up to 1.6 GB for a moment while its lists grow.
+///
 /// It takes leaf hashes as they are. Hash each [`Leaf`](crate::Leaf) with its own position.
 ///
 /// ```

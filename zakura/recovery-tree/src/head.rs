@@ -141,11 +141,13 @@ pub struct HeadBlock {
 /// them, and the leaf hashes of the last unfinished group. Together with the lower siblings of a
 /// note, if its group is full, this gives the note's complete path:
 ///
-/// | Where the note is | Lowest 8 siblings | Next 8 | Top 16 |
+/// | Where the note is | Lowest 8 siblings | Next 8 | The rest |
 /// | --- | --- | --- | --- |
 /// | full section | row | row | head |
 /// | open section, full group | row | head | head |
 /// | last unfinished group | head | head | head |
+///
+/// The rest are 16 siblings in Ironwood, and 11 in Sapling and Orchard.
 ///
 /// A head is not checked when it is parsed. It has to pass [`check`](Self::check) before any
 /// answer of [`needs_row`](Self::needs_row), [`check_row`](Self::check_row) or
