@@ -55,7 +55,7 @@ python3 scripts/dev.py verify
 | `service-config` | Transport-free static/dynamic service config resolution: hash pins, mirrors and pluggable attestation |
 | `pir-config` | Wallet PIR config profile (schema, normalized server identity, explicit server selection) and its `wallet-pir-config` CLI |
 | `pq-keys` | Post-quantum transparent keys: ZIP 333 seed derivation, signer interface with a fake signer, and the key pool |
-| `recovery-tree` | Library that makes the Merkle paths of notes in the rehashed note trees, from section roots or from a public head and group rows |
+| `recovery-tree` | Library that makes the Merkle paths of notes in the rehashed note trees, from section roots or from a public head and group rows. Call `Head::check` and use the returned `CheckedHead` for row lookups and paths |
 | `recovery-trees` | Backend + SQLite; `orchard,transparent-inputs,recovery-trees,test-dependencies,unstable`: downloads and storage of those paths, and storage of paths made from a public head. CI runs its `wallet::recovery` and `init::` tests |
 | `pq-transparent-regtest` | NU8-gated single-key PQ transparent payments in ordinary builds: the ZIP 374 version 3 PCZT format, backend receivers and payments, and SQLite storage. The funded test requires a disposable node and indexer. |
 | `one-time-ivk-scenarios` | PIR-only wallet scenarios with an independent chain oracle (see its README). CI runs it nightly, not on PRs |

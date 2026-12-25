@@ -149,9 +149,7 @@ pub struct HeadBlock {
 ///
 /// The rest are 16 siblings in Ironwood, and 11 in Sapling and Orchard.
 ///
-/// A head is not checked when it is parsed. It has to pass [`check`](Self::check) before any
-/// answer of [`needs_row`](Self::needs_row), [`check_row`](Self::check_row) or
-/// [`path`](Self::path) is relied on.
+/// Parsing checks the encoding. Call [`Head::check`] to get a [`CheckedHead`] for note lookups.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Head {
     pool: Pool,
@@ -268,7 +266,7 @@ impl Head {
         Ok(bytes)
     }
 
-    /// Checks that the head describes a tree the caller trusts.
+    /// Returns a view for note lookups only if the block, note count and root all match.
     ///
     /// `trusted` must be the tree of the head's pool after a block that the wallet scanned.
     ///
@@ -279,7 +277,7 @@ impl Head {
     ///
     /// The ID of the table is not checked. A tree without notes has no root, so its head is
     /// always refused. It has no paths either.
-    pub fn check(&self, trusted: &TreeState) -> Result<(), HeadCheckError> {
+    pub fn check(&self, trusted: &TreeState) -> Result<CheckedHead<'_>, HeadCheckError> {
         if self.block.height != trusted.height {
             return Err(HeadCheckError::WrongHeight {
                 trusted: trusted.height,
@@ -298,7 +296,7 @@ impl Head {
         if self.root() != Some(trusted.root) {
             return Err(HeadCheckError::WrongRoot);
         }
-        Ok(())
+        Ok(CheckedHead(self))
     }
 
     /// The pool of the tree.
@@ -337,7 +335,53 @@ impl Head {
     pub fn root(&self) -> Option<NodeHash> {
         self.upper.root()
     }
+}
 
+/// A head matched to a trusted tree by [`Head::check`]. Only this view can select or
+/// check a row and construct a path. It borrows the exact head that passed the check.
+///
+/// Use the returned view for all notes at this block. The caller still supplies the trusted
+/// tree state and checks the table manifest separately.
+///
+/// An unchecked head cannot select a row:
+///
+/// ```compile_fail,E0599
+/// # use zakura_recovery_tree::{Head, Leaf};
+/// # fn lookup(head: &Head, leaf: &Leaf) {
+/// let _ = head.needs_row(0, leaf, None);
+/// # }
+/// ```
+///
+/// It cannot validate a row:
+///
+/// ```compile_fail,E0599
+/// # use zakura_recovery_tree::{GroupRow, Head, Leaf};
+/// # fn lookup(head: &Head, leaf: &Leaf, row: &GroupRow) {
+/// let _ = head.check_row(0, leaf, row);
+/// # }
+/// ```
+///
+/// It cannot construct a path:
+///
+/// ```compile_fail,E0599
+/// # use zakura_recovery_tree::{Head, Leaf};
+/// # fn lookup(head: &Head, leaf: &Leaf) {
+/// let _ = head.path(0, leaf, None);
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "use the checked head for note lookups"]
+pub struct CheckedHead<'a>(&'a Head);
+
+impl std::ops::Deref for CheckedHead<'_> {
+    type Target = Head;
+
+    fn deref(&self) -> &Head {
+        self.0
+    }
+}
+
+impl CheckedHead<'_> {
     /// The complete path of the wallet's note at `position`.
     ///
     /// `stored` are the note's lower siblings from [`check_row`](Self::check_row), under this
@@ -345,8 +389,7 @@ impl Head {
     /// returns [`HeadPathError::RowNeeded`] or [`HeadPathError::StoredMismatch`] if a new row is
     /// needed.
     ///
-    /// The path leads from `leaf` to [`root`](Self::root). The head has to pass
-    /// [`check`](Self::check) first.
+    /// The path leads from `leaf` to the checked [root](Head::root).
     pub fn path(
         &self,
         position: u32,
@@ -399,9 +442,6 @@ impl Head {
     /// This is so if nothing is stored for a note in a full group, if the note's section has
     /// filled since, or if the stored siblings do not match the head, for example after a
     /// rollback. If this returns `false`, `path` succeeds with the same arguments.
-    ///
-    /// The head has to pass [`check`](Self::check) first. Otherwise the row can be one that does
-    /// not exist.
     pub fn needs_row(
         &self,
         position: u32,
@@ -420,9 +460,6 @@ impl Head {
     ///
     /// The row has to hold the wallet's own leaf at its position, and to hash to the root of the
     /// group or, once the section is full, of the section.
-    ///
-    /// This proves only that the row fits the head. The head has to pass [`check`](Self::check)
-    /// before the result is stored.
     pub fn check_row(
         &self,
         position: u32,

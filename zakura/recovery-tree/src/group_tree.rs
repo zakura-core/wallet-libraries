@@ -62,7 +62,7 @@ pub enum GroupTreeError {
 /// # let trusted = TreeState { height: 9, block_hash: [1; 32], notes: 300, root };
 ///
 /// // `trusted` is the tree after the same block, from a source the wallet trusts.
-/// head.check(&trusted)?;
+/// let head = head.check(&trusted)?;
 ///
 /// // The first group is full, so a wallet with a note in it needs the group's row.
 /// let (position, leaf) = (40, &leaves[40]);
