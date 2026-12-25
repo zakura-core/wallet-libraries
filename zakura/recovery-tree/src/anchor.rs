@@ -266,9 +266,9 @@ impl AnchorTree {
 /// The complete path of a note, from its leaf to the root of the pool's tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MerklePath {
-    pool: Pool,
-    position: u32,
-    siblings: Vec<Option<NodeHash>>,
+    pub(crate) pool: Pool,
+    pub(crate) position: u32,
+    pub(crate) siblings: Vec<Option<NodeHash>>,
 }
 
 impl MerklePath {

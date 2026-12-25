@@ -1,6 +1,6 @@
 [package]
 name = "zakura-recovery-tree"
-description = "Merkle paths of a wallet's notes in the rehashed Zcash note trees, rebuilt from section roots (unpublished)"
+description = "Merkle paths of a wallet's notes in the rehashed Zcash note trees, from section roots or from a public head and group rows (unpublished)"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true

@@ -11,6 +11,24 @@ def levels(tag, depth, leaves):
         row = out[-1]
         out.append([h(tag, lv, (i * 2) << lv, b"".join(row[2*i:2*i+2])) for i in range((len(row) + 1) // 2)])
     return out
+def head_and_rows():
+    """The head and two rows of an Ironwood tree with one full section, two full groups and three notes."""
+    tag, depth, n = POOLS["ironwood"]
+    group, section, notes = 8, 16, 65536 + 2 * 256 + 3
+    lv = levels(tag, depth, [leaf(i, n) for i in range(notes)])
+    network, block_hash, table_id = b"Regtest", bytes(range(32)), bytes(range(32, 64))
+    head = b"ZRNH" + bytes([1, len(network)]) + network + b"I" + bytes([group, section])
+    head += struct.pack("<I", 1234567) + block_hash + struct.pack("<Q", notes) + table_id
+    head += lv[section][0] + lv[group][256] + lv[group][257] + b"".join(lv[0][notes - 3:])
+    rows = []
+    for g in (3, 257):
+        row = b"".join(lv[0][g << group:(g + 1) << group])
+        # The siblings from the group up to its section, or zeros while the section is not full.
+        row += b"".join(lv[k][(g >> (k - group)) ^ 1] for k in range(group, section)) if g < 256 else bytes(8 * 32)
+        assert len(row) == 8448
+        rows.append({"group": g, "blake2s": hashlib.blake2s(row).hexdigest(), "upper": row[256 * 32:].hex()})
+    return {"notes": notes, "height": 1234567, "block_hash": block_hash.hex(), "table_id": table_id.hex(),
+            "root": lv[depth][0].hex(), "encoded": head.hex(), "rows": rows}
 def main():
     # The frozen Ironwood vectors of common#1047. The leaf has an odd position, so it is a right child.
     l = bytes(range(64)); d = h(b"ZcashIRW", 0xFF, 0x81234567, l)
@@ -39,7 +57,8 @@ def main():
             out[name].append({"notes": size, "root": lv[depth][0].hex(), "section_roots_level_2": [x.hex() for x in lv[2]]})
         lv = levels(tag, depth, [leaf(i, n) for i in range(13)])
         out[name].append({"path_of": 9, "notes": 13, "siblings": [(lv[k][(9 >> k) ^ 1].hex() if (9 >> k) ^ 1 < len(lv[k]) else None) for k in range(depth)]})
+    out["head"] = head_and_rows()
     json.dump(out, open("vectors.json", "w"), indent=1)
     for k, v in out.items():
-        if k != "leaf_hashes": print(k, [(e["notes"], e["root"][:16]) for e in v if "root" in e])
+        if k not in ("leaf_hashes", "head"): print(k, [(e["notes"], e["root"][:16]) for e in v if "root" in e])
 main()
