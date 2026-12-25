@@ -6,6 +6,8 @@ mod rebuild;
 mod tail;
 mod vectors;
 
+use std::ops::Range;
+
 use blake2s_simd::Params;
 
 use crate::{
@@ -27,7 +29,7 @@ fn leaf(pool: Pool, position: u32) -> Leaf {
     Leaf::from_bytes(pool, &bytes[..pool.leaf_len()]).unwrap()
 }
 
-fn leaves(pool: Pool, positions: std::ops::Range<u32>) -> Vec<Leaf> {
+fn leaves(pool: Pool, positions: Range<u32>) -> Vec<Leaf> {
     positions.map(|position| leaf(pool, position)).collect()
 }
 
@@ -49,33 +51,61 @@ fn naive_hash(pool: Pool, layer: u8, position: u32, message: &[u8]) -> NodeHash 
     *Params::new().personal(&personal).hash(message).as_array()
 }
 
+/// The hashes of leaves at consecutive positions from `first` on.
+fn naive_leaf_hashes(pool: Pool, first: u32, leaves: &[Leaf]) -> Vec<NodeHash> {
+    (first..=u32::MAX)
+        .zip(leaves)
+        .map(|(position, leaf)| naive_hash(pool, 0xff, position, leaf.as_bytes()))
+        .collect()
+}
+
+/// Hashes nodes up through the given levels and returns every row, the given one included.
+/// `first` is the position of the first leaf below the first node.
+fn naive_rows(
+    pool: Pool,
+    nodes: Vec<NodeHash>,
+    first: u32,
+    levels: Range<u8>,
+) -> Vec<Vec<NodeHash>> {
+    let mut rows = vec![nodes];
+    for level in levels {
+        let row = rows[rows.len() - 1]
+            .chunks(2)
+            .zip(0u32..)
+            .map(|(children, index)| {
+                // Twice, because the shift by the full depth does not fit in 32 bits.
+                let position = first + ((index << level) << 1);
+                naive_hash(pool, level, position, &children.concat())
+            })
+            .collect();
+        rows.push(row);
+    }
+    rows
+}
+
+/// The siblings of the node with this index in the lowest row, one for each row but the last.
+fn naive_siblings(rows: &[Vec<NodeHash>], index: u32) -> Vec<Option<NodeHash>> {
+    (0..rows.len() - 1)
+        .map(|level| rows[level].get((index as usize >> level) ^ 1).copied())
+        .collect()
+}
+
 /// Every node of a tree, one row for each level.
 struct NaiveTree {
-    pool: Pool,
     rows: Vec<Vec<NodeHash>>,
 }
 
 impl NaiveTree {
     /// The tree of the first `notes` test leaves.
     fn new(pool: Pool, notes: u32) -> Self {
-        let mut rows = vec![
-            (0..notes)
-                .map(|position| naive_hash(pool, 0xff, position, leaf(pool, position).as_bytes()))
-                .collect::<Vec<_>>(),
-        ];
-        for level in 0..pool.depth() {
-            let row = rows[usize::from(level)]
-                .chunks(2)
-                .zip(0u32..)
-                .map(|(children, index)| {
-                    // Twice, because the shift by the full depth does not fit in 32 bits.
-                    let position = (index << level) << 1;
-                    naive_hash(pool, level, position, &children.concat())
-                })
-                .collect();
-            rows.push(row);
+        Self::of(pool, &leaves(pool, 0..notes))
+    }
+
+    fn of(pool: Pool, leaves: &[Leaf]) -> Self {
+        let hashes = naive_leaf_hashes(pool, 0, leaves);
+        Self {
+            rows: naive_rows(pool, hashes, 0, 0..pool.depth()),
         }
-        Self { pool, rows }
     }
 
     fn root(&self) -> Option<NodeHash> {
@@ -87,10 +117,7 @@ impl NaiveTree {
     }
 
     fn siblings(&self, position: u32) -> Vec<Option<NodeHash>> {
-        let position = position as usize;
-        (0..usize::from(self.pool.depth()))
-            .map(|level| self.rows[level].get((position >> level) ^ 1).copied())
-            .collect()
+        naive_siblings(&self.rows, position)
     }
 }
 

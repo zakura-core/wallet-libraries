@@ -204,6 +204,26 @@ impl SectionRoots {
         Ok(())
     }
 
+    /// Removes every section that ends above `height`, for a rollback to that height. This
+    /// includes a partly filled last section whose last block is removed.
+    ///
+    /// Cut the [`Tail`](crate::Tail) to the same height too, as described at
+    /// [`Tail::truncate_to_height`](crate::Tail::truncate_to_height). Stored
+    /// [`SectionPath`](crate::SectionPath)s of the removed sections are no longer valid.
+    ///
+    /// This relies on the end heights, which a check of the file does not cover. If one is too
+    /// low, a removed section can stay, and later trees have a wrong root.
+    pub fn truncate_to_height(&mut self, height: u32) {
+        let kept = self
+            .sections
+            .partition_point(|section| section.end_height <= height);
+        if kept < self.sections.len() {
+            self.sections.truncate(kept);
+            // Only the last section can be partly filled, and it was removed.
+            self.notes = kept as u64 * self.level.notes();
+        }
+    }
+
     /// The pool the sections belong to.
     pub fn pool(&self) -> Pool {
         self.pool

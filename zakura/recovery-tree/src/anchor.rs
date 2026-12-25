@@ -129,7 +129,8 @@ impl AnchorTree {
     /// The tree that the section roots describe, with a partly filled last section included.
     ///
     /// This is the anchor of a closed pool, whose tree no longer grows. Every path in it needs a
-    /// [`SectionPath`].
+    /// [`SectionPath`]. After a section was added to `sections` or removed from them, they hold
+    /// full sections only, and this tree leaves out any notes after those.
     pub fn final_tree(sections: &SectionRoots) -> Self {
         let count = sections.sections().len();
         Self {

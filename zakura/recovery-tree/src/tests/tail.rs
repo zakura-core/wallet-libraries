@@ -1,6 +1,6 @@
 use super::{Chain, FIRST_HEIGHT, NaiveTree, POOLS, block_hash, leaf, leaves, no_sections, small};
 use crate::{
-    AnchorTree, FilledSection, Leaf, Pool, PoolMismatch, SectionListError, SectionRoot,
+    AnchorTree, FilledSection, Leaf, PathError, Pool, PoolMismatch, SectionListError, SectionRoot,
     SectionRoots, Tail, TailBlock, TailError,
 };
 
@@ -49,7 +49,7 @@ fn every_anchor_matches_a_naive_tree_while_the_tail_grows_and_is_cut_back() {
 
         let whole = tail.clone();
         for cut in (FIRST_HEIGHT..chain.last_height()).rev() {
-            tail.truncate_to_height(cut);
+            tail = tail.truncate_to_height(cut).unwrap();
             check(&tail, cut);
             // Adding the removed blocks again gives the same tail.
             let mut again = tail.clone();
@@ -62,7 +62,8 @@ fn every_anchor_matches_a_naive_tree_while_the_tail_grows_and_is_cut_back() {
             }
             assert_eq!(again, whole);
         }
-        tail.truncate_to_height(FIRST_HEIGHT - 1);
+        // Without a section before it, an empty tail can still be continued.
+        let tail = tail.truncate_to_height(FIRST_HEIGHT - 1).unwrap();
         assert!(tail.blocks().is_empty());
         assert_eq!(tail.notes(), 0);
     }
@@ -310,6 +311,80 @@ fn only_the_next_filled_section_can_be_added() {
             end_height: 102
         }
     );
+}
+
+#[test]
+fn a_rollback_across_section_ends_continues_with_other_blocks() {
+    let pool = Pool::Ironwood;
+    let chain = Chain::new(pool, &SIZES);
+    let old_blocks = chain.blocks();
+    let full = chain.checked_sections(small()).full_sections();
+    for first_section in 0..=full {
+        for cut in FIRST_HEIGHT - 1..=chain.last_height() {
+            // The last section is partly filled, so its root is cut like the others.
+            let mut sections = chain.checked_sections(small());
+            sections.truncate_to_height(cut);
+            let kept_notes = if cut < FIRST_HEIGHT {
+                0
+            } else {
+                chain.notes_at(cut)
+            };
+            let kept = kept_notes / 4;
+            assert_eq!(sections.full_sections(), kept);
+            if cut < chain.last_height() {
+                assert_eq!(sections.notes(), u64::from(kept * 4));
+            }
+
+            // The new chain has blocks of the same sizes with other notes.
+            let mut new_leaves = leaves(pool, 0..kept_notes);
+            let mut new_blocks = old_blocks.clone();
+            for (height, _, block) in &mut new_blocks {
+                if *height > cut {
+                    for leaf in &mut *block {
+                        *leaf =
+                            Leaf::ironwood(&[0xee; 32], leaf.as_bytes()[..32].try_into().unwrap());
+                    }
+                    new_leaves.extend(block.iter().copied());
+                }
+            }
+
+            let old_tail = chain.tail(small(), first_section);
+            let mut tail = match old_tail.clone().truncate_to_height(cut) {
+                Some(tail) => tail,
+                None => {
+                    // The old tail starts after a section that is no longer known.
+                    if kept < first_section {
+                        let tree = AnchorTree::as_of(&sections, &old_tail, chain.last_height());
+                        assert_eq!(
+                            tree.map(|_| ()),
+                            Err(PathError::MissingSections {
+                                first_section,
+                                full_sections: kept
+                            })
+                        );
+                    }
+                    Tail::new(pool, small(), sections.full_sections()).unwrap()
+                }
+            };
+            // A new tail starts with the block in which the last known section ended.
+            let from = match (tail.blocks().last(), sections.sections().last()) {
+                (Some(last), _) => last.height + 1,
+                (None, Some(last)) => last.end_height,
+                (None, None) => FIRST_HEIGHT,
+            };
+            extend(
+                &mut sections,
+                &mut tail,
+                &new_blocks[(from - FIRST_HEIGHT) as usize..],
+            );
+            for height in cut.max(FIRST_HEIGHT)..=chain.last_height() {
+                let notes = chain.notes_at(height) as usize;
+                let tree = AnchorTree::as_of(&sections, &tail, height).unwrap();
+                let naive = NaiveTree::of(pool, &new_leaves[..notes]);
+                assert_eq!(tree.root(), naive.root(), "cut {cut}, anchor {height}");
+            }
+        }
+    }
 }
 
 #[test]

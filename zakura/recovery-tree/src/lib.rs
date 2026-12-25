@@ -82,6 +82,12 @@
 //!   Without this, one wrong block makes every later root and path wrong, and the blocks that
 //!   would show the mistake are gone.
 //!
+//! # Rollbacks
+//!
+//! After a rollback, cut both the [`SectionRoots`] and the [`Tail`] to the new height, as shown
+//! at [`Tail::truncate_to_height`]. If only one of them is cut, a section root of the old chain
+//! can be joined with blocks of the new one.
+//!
 //! # Positions and counts
 //!
 //! The position of a note is a `u32`. A number of notes, or the position at which a block

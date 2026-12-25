@@ -111,7 +111,8 @@ impl Tail {
     /// [`append_block`](Self::append_block).
     ///
     /// The first block can still hold notes of the section before `first_section`. They are
-    /// skipped.
+    /// skipped. Without blocks this is the same as [`new`](Self::new), so `first_section` then
+    /// has to be the number of full sections that are still known.
     pub fn from_stored(
         pool: Pool,
         level: SectionLevel,
@@ -172,12 +173,31 @@ impl Tail {
             .collect())
     }
 
-    /// Removes every block above `height`.
+    /// Removes every block above `height`, for a rollback to that height. Returns `None` if the
+    /// tail cannot be continued, because it has no blocks left and the section before it may no
+    /// longer be full. A tail that starts with section 0 can always be continued.
     ///
-    /// If the block in which the previous section ended is removed too, that section is no
-    /// longer full. This tail is then empty and useless: start one at an earlier section.
-    pub fn truncate_to_height(&mut self, height: u32) {
+    /// The section roots have to be cut too. They also give the start of a new tail, whose first
+    /// block is then the one in which the last remaining full section ended:
+    ///
+    /// ```
+    /// # use zakura_recovery_tree::{SectionRoots, Tail, TailError};
+    /// fn roll_back(
+    ///     sections: &mut SectionRoots,
+    ///     tail: Tail,
+    ///     height: u32,
+    /// ) -> Result<Tail, TailError> {
+    ///     sections.truncate_to_height(height);
+    ///     match tail.truncate_to_height(height) {
+    ///         Some(tail) => Ok(tail),
+    ///         None => Tail::new(sections.pool(), sections.level(), sections.full_sections()),
+    ///     }
+    /// }
+    /// ```
+    #[must_use = "the tail is consumed, and `None` means that a new one is needed"]
+    pub fn truncate_to_height(mut self, height: u32) -> Option<Self> {
         self.blocks.retain(|block| block.height <= height);
+        (self.first_section == 0 || !self.blocks.is_empty()).then_some(self)
     }
 
     /// Drops the leaf hashes of the leading sections that ended at or below `height`.
