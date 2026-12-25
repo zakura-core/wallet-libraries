@@ -3,7 +3,9 @@
 use serde_json::Value;
 
 use super::{NaiveTree, POOLS, block_hash, leaf, leaves, no_sections, small};
-use crate::{AnchorTree, Leaf, NodeHash, Pool, Tail, hash::parent_hash};
+use crate::{
+    AnchorTree, GroupLayout, GroupTree, HeadBlock, Leaf, NodeHash, Pool, Tail, hash::parent_hash,
+};
 
 fn node(value: &Value) -> Option<NodeHash> {
     let text = value.as_str()?;
@@ -100,5 +102,43 @@ fn leaves_made_from_their_fields_match_the_python_vectors() {
             let error = Leaf::from_bytes(pool, wrong).unwrap_err();
             assert_eq!((error.pool, error.found), (pool, wrong.len()));
         }
+    }
+}
+
+#[test]
+fn a_production_head_and_its_rows_match_the_python_vectors() {
+    let vectors: Value =
+        serde_json::from_str(include_str!("../test_vectors/vectors.json")).unwrap();
+    let vector = &vectors["head"];
+    let notes = u32::try_from(vector["notes"].as_u64().unwrap()).unwrap();
+    let hashes: Vec<_> = (0..notes)
+        .map(|position| leaf(Pool::Ironwood, position).hash(position))
+        .collect();
+    let mut tree = GroupTree::new(Pool::Ironwood, GroupLayout::PRODUCTION);
+    tree.append(0, &hashes).unwrap();
+    let head = tree.head(HeadBlock {
+        height: u32::try_from(vector["height"].as_u64().unwrap()).unwrap(),
+        block_hash: node(&vector["block_hash"]).unwrap(),
+        table_id: node(&vector["table_id"]).unwrap(),
+    });
+    assert!(head.root().is_some());
+    assert_eq!(head.root(), node(&vector["root"]));
+    let encoded = head.encode("Regtest").unwrap();
+    assert_eq!(hex::encode(encoded), vector["encoded"].as_str().unwrap());
+
+    let rows = vector["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for expected in rows {
+        let group = u32::try_from(expected["group"].as_u64().unwrap()).unwrap();
+        let bytes = tree.row(group).unwrap().encode();
+        assert_eq!(
+            hex::encode(&bytes[256 * 32..]),
+            expected["upper"].as_str().unwrap()
+        );
+        let digest = blake2s_simd::blake2s(&bytes);
+        assert_eq!(
+            digest.to_hex().as_str(),
+            expected["blake2s"].as_str().unwrap()
+        );
     }
 }
