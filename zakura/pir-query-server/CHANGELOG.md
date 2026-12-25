@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `note_paths::server::Server`, behind the `note-paths` feature: prepares one table of note
+  group rows and answers encrypted queries for it.
+
 ## [0.2.0-rc.7] - 2026-12-16
 
 ### Changed

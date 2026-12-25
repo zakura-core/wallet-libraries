@@ -13,6 +13,8 @@ default = []
 enhance = ["zakura-pir-protocol/enhance"]
 receiver = ["zakura-pir-protocol/receiver", "dep:sha2"]
 status = ["zakura-pir-protocol/status"]
+# The evaluator of note path tables.
+note-paths = ["zakura-pir-protocol/note-paths", "dep:sha2"]
 transparent = ["zakura-pir-protocol/transparent", "zakura-pir-server-core/transparent"]
 testing = []
 
@@ -26,5 +28,5 @@ sha2 = { version = "0.10", optional = true }
 [dev-dependencies]
 hex = { workspace = true }
 serde_json = { workspace = true }
-zakura-pir-publisher = { path = "../pir-publisher", version = "=0.2.0-rc.7", features = ["receiver"] }
+zakura-pir-publisher = { path = "../pir-publisher", version = "=0.2.0-rc.7", features = ["receiver", "note-paths"] }
 sha2 = { workspace = true }
