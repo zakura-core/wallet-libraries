@@ -32,7 +32,7 @@ pub trait RecoveryHeadRead: WalletRead {
     fn recovery_head(&self) -> Result<Option<Head>, Self::Error>;
 
     /// The wallet's mined Ironwood notes without a mined spend, in order of position. A note whose
-    /// block is not scanned is left out, unless it was received with a one-time key.
+    /// block is not scanned is left out.
     ///
     /// The SQLite wallet leaves out notes of accounts without a full viewing key and notes without
     /// a key scope. [`get_recovery_path_at_head`](Self::get_recovery_path_at_head) stays `None`
