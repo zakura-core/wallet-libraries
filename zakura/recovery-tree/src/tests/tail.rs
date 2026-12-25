@@ -163,6 +163,15 @@ fn a_tree_can_be_filled_but_not_overfilled() {
         tail.forget_sections(2);
         assert_eq!(tail.first_section(), sections);
         assert_eq!(tail.notes(), capacity);
+
+        // A tail can also start at the end of a full tree. It then takes only empty blocks.
+        let mut tail = Tail::new(pool, small(), sections).unwrap();
+        assert_eq!(
+            tail.append_block(2, block_hash(2), capacity, &leaves(pool, 0..1)),
+            Err(TailError::TooManyNotes(capacity + 1))
+        );
+        tail.append_block(2, block_hash(2), capacity, &[]).unwrap();
+        assert_eq!(tail.notes(), capacity);
     }
 }
 

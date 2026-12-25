@@ -74,6 +74,13 @@ fn an_anchor_before_a_section_filled_ignores_its_later_notes() {
         Err(PathError::SectionNotFull(1))
     );
     assert_eq!(tree.path(6, None), Err(PathError::NoteNotInTree(6)));
+
+    // One note is missing, and then none.
+    for (size, refused) in [(3, Some(PathError::SectionNotFull(1))), (4, None)] {
+        let tail = Chain::new(pool, &[4, size]).tail(small(), 1);
+        let tree = AnchorTree::as_of(&sections, &tail, FIRST_HEIGHT + 1).unwrap();
+        assert_eq!(tree.section_path(5, &leaf(pool, 5)).err(), refused);
+    }
 }
 
 #[test]
@@ -131,6 +138,15 @@ fn parts_that_do_not_belong_together_are_refused() {
         PathError::MissingSections {
             first_section: 1,
             full_sections: 0
+        }
+    );
+    // The second section has a known root, but it is only half full.
+    let half_full = Chain::new(pool, &[4, 2]).checked_sections(small());
+    assert_eq!(
+        refused(&half_full, &chain.tail(small(), 2)),
+        PathError::MissingSections {
+            first_section: 2,
+            full_sections: 1
         }
     );
 
