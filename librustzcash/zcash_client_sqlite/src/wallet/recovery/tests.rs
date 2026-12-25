@@ -29,10 +29,11 @@ use zcash_client_backend::{
         service::{BlockRange, PoolType, compact_tx_streamer_client::CompactTxStreamerClient},
     },
     recovery::{
-        BlockProblem, RecoveryRoots, UpdateError, start_over, unconfirmed_section_ends,
-        update_recovery_trees,
+        BlockProblem, RecoveryHeadRead as _, RecoveryHeadWrite as _, RecoveryRoots, UpdateError,
+        start_over, unconfirmed_section_ends, update_recovery_trees,
         zakura_recovery_tree::{
-            PoolSectionRoots, SectionRootsFile, Tail, TreeState, encode_section_roots,
+            GroupLayout, GroupTree, Head, HeadBlock, LowerSiblings, PoolSectionRoots,
+            SectionRootsFile, Tail, TreeState, encode_section_roots,
         },
     },
 };
@@ -1402,4 +1403,95 @@ fn a_block_that_does_not_continue_the_stored_tail_is_not_stored() {
         Tail::new(Pool::Sapling, LEVEL, 0).unwrap(),
         restore_tail(Pool::Sapling, LEVEL, 0, vec![]).unwrap()
     );
+}
+
+/// The head after the block at `height`, and the siblings of the wallet's note at position 1, as
+/// if other people's notes had filled its group.
+fn head_of_full_group(test: &Test, height: u32) -> (Head, LowerSiblings) {
+    let mut leaves = test
+        .leaves(Pool::Ironwood, height)
+        .iter()
+        .map(|leaf| Leaf::from_bytes(Pool::Ironwood, leaf).unwrap())
+        .collect::<Vec<_>>();
+    leaves.resize(300, Leaf::ironwood(&[1; 32], &[2; 32]));
+    let mut tree = GroupTree::new(Pool::Ironwood, GroupLayout::PRODUCTION);
+    let hashes = (0..)
+        .zip(&leaves)
+        .map(|(position, leaf)| leaf.hash(position))
+        .collect::<Vec<_>>();
+    tree.append(0, &hashes).unwrap();
+    let head = tree.head(HeadBlock {
+        height,
+        block_hash: test.trusted(Pool::Ironwood, height).block_hash,
+        table_id: [3; 32],
+    });
+    let siblings = head
+        .check_row(1, &leaves[1], &tree.row(0).unwrap())
+        .unwrap();
+    (head, siblings)
+}
+
+#[test]
+fn a_head_is_stored_only_for_a_block_in_the_wallets_chain() {
+    let mut test = Test::new(&[(Pool::Ironwood, &[NOT, OWN]), (Pool::Ironwood, &[NOT])]);
+    let tip = test.tip();
+    let (head, siblings) = head_of_full_group(&test, tip);
+    let (earlier_head, _) = head_of_full_group(&test, START);
+    let siblings = [(1, siblings)];
+
+    test.roll_back(START);
+    let db = test.st.wallet_mut().db_mut();
+    assert!(matches!(
+        db.put_recovery_head(&head, &siblings),
+        Err(SqliteClientError::RecoveryTreesChanged)
+    ));
+    assert_eq!(db.recovery_head().unwrap(), None);
+    assert_eq!(db.recovery_head_notes().unwrap()[0].siblings, None);
+
+    test.extend(&[(Pool::Ironwood, &[OWN])]);
+    let db = test.st.wallet_mut().db_mut();
+    assert!(matches!(
+        db.put_recovery_head(&head, &siblings),
+        Err(SqliteClientError::RecoveryTreesChanged)
+    ));
+    db.put_recovery_head(&earlier_head, &siblings).unwrap();
+
+    // A rollback above the head's block keeps it.
+    test.roll_back(START);
+    assert_eq!(test.db().recovery_head().unwrap(), Some(earlier_head));
+}
+
+#[test]
+fn stored_siblings_are_checked_and_go_with_their_note() {
+    let mut test = Test::new(&[(Pool::Ironwood, &[NOT, OWN])]);
+    let (head, siblings) = head_of_full_group(&test, START);
+    let db = test.st.wallet_mut().db_mut();
+    db.put_recovery_head(&head, &[(1, siblings)]).unwrap();
+    let path = db.get_recovery_path_at_head(1).unwrap().unwrap();
+    assert_eq!(Some(*path.root()), head.root());
+    // The wallet has no note here.
+    assert_eq!(db.get_recovery_path_at_head(0).unwrap(), None);
+
+    db.conn
+        .execute_batch("UPDATE recovery_lower_siblings SET siblings = zeroblob(256)")
+        .unwrap();
+    assert_eq!(db.get_recovery_path_at_head(1).unwrap(), None);
+    db.conn
+        .execute_batch("UPDATE recovery_heads SET head = zeroblob(length(head))")
+        .unwrap();
+    assert!(matches!(
+        db.get_recovery_path_at_head(1),
+        Err(SqliteClientError::CorruptedData(_))
+    ));
+
+    let account = test.st.test_account().unwrap().id();
+    let db = test.st.wallet_mut().db_mut();
+    db.delete_account(account).unwrap();
+    let stored = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM recovery_lower_siblings", [], |row| {
+            row.get::<_, u32>(0)
+        })
+        .unwrap();
+    assert_eq!(stored, 0);
 }

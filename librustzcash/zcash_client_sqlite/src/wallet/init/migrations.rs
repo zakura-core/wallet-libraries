@@ -60,6 +60,8 @@ mod pq_transparent_schema_repair;
 mod received_notes_nullable_nf;
 mod receiving_key_scopes;
 #[cfg(feature = "recovery-trees")]
+mod recovery_heads;
+#[cfg(feature = "recovery-trees")]
 mod recovery_trees;
 mod sapling_memo_consistency;
 mod sent_notes_to_internal;
@@ -146,6 +148,8 @@ use super::WalletMigrationError;
 /// [`WalletMigrator::with_external_migrations`]: super::WalletMigrator::with_external_migrations
 #[cfg(feature = "unstable")]
 pub mod ids {
+    #[cfg(feature = "recovery-trees")]
+    pub use super::recovery_heads::MIGRATION_ID as RECOVERY_HEADS;
     #[cfg(feature = "recovery-trees")]
     pub use super::recovery_trees::MIGRATION_ID as RECOVERY_TREES;
     pub use super::{
@@ -463,6 +467,8 @@ pub(super) fn all_migrations<
         Box::new(pq_transparent_change_holds::Migration),
         #[cfg(feature = "recovery-trees")]
         Box::new(recovery_trees::Migration),
+        #[cfg(feature = "recovery-trees")]
+        Box::new(recovery_heads::Migration),
         Box::new(orchard_ironwood_migration_tables::Migration),
         Box::new(tree_retained_checkpoints::Migration),
         Box::new(note_locking::Migration),
@@ -782,7 +788,7 @@ pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_change_holds::MIGR
 
 /// Leaf migrations as of the current repository state.
 #[cfg(feature = "recovery-trees")]
-pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[recovery_trees::MIGRATION_ID];
+pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[recovery_heads::MIGRATION_ID];
 
 pub(super) fn verify_network_compatibility<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
@@ -900,6 +906,8 @@ pub(crate) mod tests {
             ids::PQ_TRANSPARENT_PCZT_V3,
             ids::PQ_TRANSPARENT_COMPACT_STORAGE,
             ids::PQ_TRANSPARENT_CHANGE_HOLDS,
+            #[cfg(feature = "recovery-trees")]
+            ids::RECOVERY_HEADS,
             #[cfg(feature = "recovery-trees")]
             ids::RECOVERY_TREES,
             ids::DROP_ZIP318_POOL_MIGRATION,

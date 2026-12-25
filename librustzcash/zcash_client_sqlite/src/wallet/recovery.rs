@@ -8,6 +8,8 @@
 //!   added once the section's root is stored.
 //! - `recovery_tail_blocks` holds the leaf hashes of the blocks after those sections, and of
 //!   sections that a rollback can still reach.
+//!
+//! The `head` module has the storage for paths made from a public head of the tree.
 
 use std::borrow::{Borrow, BorrowMut};
 
@@ -39,14 +41,10 @@ impl<C: Borrow<Connection>, P: consensus::Parameters, CL, R> RecoveryTreeRead
         position: u32,
         anchor_height: BlockHeight,
     ) -> Result<Option<RecoveryPath>, Self::Error> {
-        let conn = self.conn.borrow();
         // Sections, tail and path must come from one consistent read.
-        if conn.is_autocommit() {
-            let tx = conn.unchecked_transaction()?;
-            path(&tx, level, pool, position, anchor_height)
-        } else {
+        in_one_read(self.conn.borrow(), |conn| {
             path(conn, level, pool, position, anchor_height)
-        }
+        })
     }
 
     fn recovery_sections(&self, pool: Pool) -> Result<Vec<SectionRoot>, Self::Error> {
@@ -116,6 +114,18 @@ impl<C: BorrowMut<Connection>, P: consensus::Parameters, CL: Clock, R: Rng> Reco
 
     fn clear_recovery_tail(&mut self, pool: Pool, sections: u32) -> Result<(), Self::Error> {
         self.transactionally(|wdb| clear_tail(wdb.conn.0, pool, sections))
+    }
+}
+
+/// Runs several reads in one transaction, so that they see the same state of the database.
+fn in_one_read<T>(
+    conn: &Connection,
+    read: impl FnOnce(&Connection) -> Result<T, SqliteClientError>,
+) -> Result<T, SqliteClientError> {
+    if conn.is_autocommit() {
+        read(&*conn.unchecked_transaction()?)
+    } else {
+        read(conn)
     }
 }
 
@@ -324,6 +334,8 @@ pub(crate) fn truncate_to_height(
         "DELETE FROM recovery_sections WHERE end_height > ?",
         [height],
     )?;
+    // The lower siblings stay, because every head checks them again.
+    conn.execute("DELETE FROM recovery_heads WHERE height > ?", [height])?;
     remove_dependents(conn)
 }
 
@@ -355,19 +367,21 @@ pub(crate) fn start(
     Ok(())
 }
 
-/// Removes the leaves of notes that no account has any more.
+/// Removes the leaves and siblings of notes that no account has any more.
 pub(crate) fn remove_unowned_notes(conn: &rusqlite::Transaction) -> Result<(), SqliteClientError> {
     for pool in [Pool::Sapling, Pool::Orchard, Pool::Ironwood] {
-        conn.execute(
-            &format!(
-                "DELETE FROM recovery_note_paths WHERE pool = ? AND position NOT IN (
-                    SELECT commitment_tree_position FROM {}_received_notes
-                    WHERE commitment_tree_position IS NOT NULL
-                )",
-                table_prefix(pool)
-            ),
-            [code(pool)],
-        )?;
+        for table in ["recovery_note_paths", "recovery_lower_siblings"] {
+            conn.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE pool = ? AND position NOT IN (
+                        SELECT commitment_tree_position FROM {}_received_notes
+                        WHERE commitment_tree_position IS NOT NULL
+                    )",
+                    table_prefix(pool)
+                ),
+                [code(pool)],
+            )?;
+        }
     }
     Ok(())
 }
@@ -568,5 +582,7 @@ pub(crate) fn clear_tail(
     remove_dependents(conn)
 }
 
+#[cfg(feature = "orchard")]
+mod head;
 #[cfg(all(test, feature = "orchard"))]
 mod tests;

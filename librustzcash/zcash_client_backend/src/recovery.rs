@@ -46,6 +46,11 @@
 //! So compare [`RecoveryPath::root`] with a root from a trusted source before using a path. If
 //! they differ, pass the trusted tree to [`RecoveryRoots::trust`] and update again: the tail is
 //! then found to be wrong and downloaded again.
+//!
+//! # Paths from a public head
+//!
+//! With the `orchard` feature, `RecoveryHeadRead` and `RecoveryHeadWrite` store the data for a second way to a path, which
+//! downloads no blocks. It shares only the wallet's notes with the rest of this module.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -74,6 +79,11 @@ use crate::{
         service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
     },
 };
+
+#[cfg(feature = "orchard")]
+mod head;
+#[cfg(feature = "orchard")]
+pub use head::{RecoveryHeadNote, RecoveryHeadRead, RecoveryHeadWrite};
 
 /// The number of blocks a wallet can roll back without downloading a section again. This is the
 /// depth to which wallets keep checkpoints of the ordinary note trees.
@@ -159,8 +169,10 @@ impl RecoveryPath {
         &self.leaf
     }
 
-    /// The root of the tree as computed from downloaded blocks. Compare it with a root from a
-    /// trusted source before using the path: see the [module documentation](self).
+    /// The root of the tree this path leads to. If the path comes from
+    /// [`RecoveryTreeRead::get_recovery_path`], the root was computed from downloaded blocks:
+    /// compare it with a root from a trusted source before using the path. See the [module
+    /// documentation](self).
     pub fn root(&self) -> &NodeHash {
         &self.root
     }

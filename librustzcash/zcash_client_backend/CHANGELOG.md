@@ -12,7 +12,9 @@ and this library adheres to Rust's notion of
 - `recovery` module, behind the new `recovery-trees` feature: rebuilds the
   Merkle paths of the wallet's notes in the rehashed note trees and keeps them
   up to date. It adds `update_recovery_trees`, `start_over` and the storage traits
-  `RecoveryTreeRead` and `RecoveryTreeWrite`.
+  `RecoveryTreeRead` and `RecoveryTreeWrite`. With `orchard`, it also has
+  `RecoveryHeadRead` and `RecoveryHeadWrite`, the storage traits for Ironwood
+  paths made from a public head of the tree.
 
 ## [0.2.0-rc.14] - 2026-12-22
 

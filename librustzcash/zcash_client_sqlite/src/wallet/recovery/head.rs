@@ -1,0 +1,202 @@
+//! Storage for note paths made from a public head of the Ironwood tree.
+//!
+//! - `recovery_heads` holds the last head the caller accepted. A rollback below its block removes
+//!   it.
+//! - `recovery_lower_siblings` holds the lowest siblings of the wallet's notes in full groups. They
+//!   can be from before a rollback, so nothing uses them without checking them against a head.
+
+use std::borrow::{Borrow, BorrowMut};
+
+use orchard::note::ExtractedNoteCommitment;
+use rand::Rng;
+use rusqlite::{Connection, OptionalExtension, named_params, params};
+
+use zcash_client_backend::recovery::{
+    RecoveryHeadNote, RecoveryHeadRead, RecoveryHeadWrite, RecoveryPath,
+    zakura_recovery_tree::{GroupLayout, Head, HeadPathError, Leaf, LowerSiblings, Pool},
+};
+use zcash_protocol::{ShieldedPool, consensus};
+
+use super::{code, corrupted, in_one_read, node_hashes};
+use crate::{
+    WalletDb,
+    error::SqliteClientError,
+    util::Clock,
+    wallet::{KeyScope, orchard::to_received_note},
+};
+
+/// Stands for the network in the encoding of a stored head. A wallet database belongs to one
+/// network, so it does not have to name it here.
+const STORED_NETWORK: &str = "wallet";
+
+impl<C: Borrow<Connection>, P: consensus::Parameters, CL, R> RecoveryHeadRead
+    for WalletDb<C, P, CL, R>
+{
+    fn recovery_head(&self) -> Result<Option<Head>, Self::Error> {
+        head(self.conn.borrow())
+    }
+
+    fn recovery_head_notes(&self) -> Result<Vec<RecoveryHeadNote>, Self::Error> {
+        notes(self.conn.borrow(), &self.params, None)
+    }
+
+    fn get_recovery_path_at_head(
+        &self,
+        position: u32,
+    ) -> Result<Option<RecoveryPath>, Self::Error> {
+        in_one_read(self.conn.borrow(), |conn| {
+            path(conn, &self.params, position)
+        })
+    }
+}
+
+impl<C: BorrowMut<Connection>, P: consensus::Parameters, CL: Clock, R: Rng> RecoveryHeadWrite
+    for WalletDb<C, P, CL, R>
+{
+    fn put_recovery_head(
+        &mut self,
+        head: &Head,
+        siblings: &[(u32, LowerSiblings)],
+    ) -> Result<(), Self::Error> {
+        self.transactionally(|wdb| put_head(wdb.conn.0, head, siblings))
+    }
+}
+
+fn head(conn: &Connection) -> Result<Option<Head>, SqliteClientError> {
+    conn.query_row(
+        "SELECT head FROM recovery_heads WHERE pool = ?",
+        [code(Pool::Ironwood)],
+        |row| row.get::<_, Vec<u8>>(0),
+    )
+    .optional()?
+    .map(|bytes| {
+        Head::parse(
+            &bytes,
+            STORED_NETWORK,
+            Pool::Ironwood,
+            GroupLayout::PRODUCTION,
+        )
+        .map_err(corrupted)
+    })
+    .transpose()
+}
+
+/// The unspent notes, or only the one at `position`. Notes whose keys the wallet does not know are
+/// left out, as it cannot spend them.
+fn notes<P: consensus::Parameters>(
+    conn: &Connection,
+    params: &P,
+    position: Option<u32>,
+) -> Result<Vec<RecoveryHeadNote>, SqliteClientError> {
+    let (external, internal) = (KeyScope::EXTERNAL.encode(), KeyScope::INTERNAL.encode());
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT rn.id, tx.txid, rn.action_index, rn.diversifier, rn.value, rn.rho, rn.rseed,
+            rn.note_version, rn.one_time_key_id, rn.commitment_tree_position,
+            accounts.ufvk, rn.recipient_key_scope, tx.mined_height,
+            NULL AS max_shielding_input_height, lower.siblings
+         FROM ironwood_received_notes rn
+         JOIN accounts ON accounts.id = rn.account_id
+         JOIN transactions tx ON tx.id_tx = rn.transaction_id
+         LEFT JOIN recovery_lower_siblings lower
+            ON lower.pool = :pool AND lower.position = rn.commitment_tree_position
+         WHERE rn.commitment_tree_position IS NOT NULL
+         AND (:position IS NULL OR rn.commitment_tree_position = :position)
+         AND tx.mined_height IS NOT NULL
+         AND accounts.ufvk IS NOT NULL
+         AND rn.recipient_key_scope IN ({external}, {internal})
+         AND rn.id NOT IN (
+            SELECT rns.ironwood_received_note_id
+            FROM ironwood_received_note_spends rns
+            JOIN transactions stx ON stx.id_tx = rns.transaction_id
+            WHERE stx.mined_height IS NOT NULL
+         )
+         ORDER BY rn.commitment_tree_position"
+    ))?;
+    stmt.query_and_then(
+        named_params! {":pool": code(Pool::Ironwood), ":position": position},
+        |row| {
+            let Some(received) = to_received_note(conn, params, ShieldedPool::Ironwood, row)?
+            else {
+                return Ok(None);
+            };
+            let note = received.note();
+            let cmx = ExtractedNoteCommitment::from(note.commitment());
+            let siblings = row
+                .get::<_, Option<Vec<u8>>>("siblings")?
+                .map(|bytes| {
+                    LowerSiblings::from_stored(GroupLayout::PRODUCTION, node_hashes(&bytes)?)
+                        .map_err(corrupted)
+                })
+                .transpose()?;
+            Ok(Some(RecoveryHeadNote {
+                position: row.get("commitment_tree_position")?,
+                leaf: Leaf::ironwood(&cmx.to_bytes(), &note.rho().to_bytes()),
+                siblings,
+            }))
+        },
+    )?
+    .filter_map(Result::transpose)
+    .collect()
+}
+
+/// The caller provides a consistent view of the database, as this reads several tables.
+fn path<P: consensus::Parameters>(
+    conn: &Connection,
+    params: &P,
+    position: u32,
+) -> Result<Option<RecoveryPath>, SqliteClientError> {
+    let Some(head) = head(conn)? else {
+        return Ok(None);
+    };
+    let Some(note) = notes(conn, params, Some(position))?.pop() else {
+        return Ok(None);
+    };
+    match head.path(position, &note.leaf, note.siblings.as_ref()) {
+        Ok(path) => RecoveryPath::new(path, note.leaf)
+            .map(Some)
+            .map_err(corrupted),
+        // The next update takes a newer head, or fetches the siblings again.
+        Err(
+            HeadPathError::NoteNotInTree(_)
+            | HeadPathError::RowNeeded(_)
+            | HeadPathError::StoredMismatch(_),
+        ) => Ok(None),
+        Err(error) => Err(corrupted(error)),
+    }
+}
+
+fn put_head(
+    conn: &rusqlite::Transaction,
+    head: &Head,
+    siblings: &[(u32, LowerSiblings)],
+) -> Result<(), SqliteClientError> {
+    let block = head.block();
+    // The wallet may have rolled back while the head and the rows were on their way.
+    let scanned = conn
+        .query_row(
+            "SELECT hash FROM blocks WHERE height = ?",
+            [block.height],
+            |row| row.get::<_, [u8; 32]>(0),
+        )
+        .optional()?;
+    if scanned != Some(block.block_hash) {
+        return Err(SqliteClientError::RecoveryTreesChanged);
+    }
+    let pool = code(head.pool());
+    conn.execute(
+        "INSERT OR REPLACE INTO recovery_heads (pool, height, head) VALUES (?, ?, ?)",
+        params![
+            pool,
+            block.height,
+            head.encode(STORED_NETWORK).map_err(corrupted)?
+        ],
+    )?;
+    for (position, siblings) in siblings {
+        conn.execute(
+            "INSERT OR REPLACE INTO recovery_lower_siblings (pool, position, siblings)
+             VALUES (?, ?, ?)",
+            params![pool, position, siblings.siblings().concat()],
+        )?;
+    }
+    Ok(())
+}

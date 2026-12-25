@@ -1047,6 +1047,10 @@ mod tests {
             db::TABLE_PQ_TRANSPARENT_RECEIPTS,
             db::TABLE_PQ_TRANSPARENT_TRANSACTIONS,
             #[cfg(feature = "recovery-trees")]
+            db::TABLE_RECOVERY_HEADS,
+            #[cfg(feature = "recovery-trees")]
+            db::TABLE_RECOVERY_LOWER_SIBLINGS,
+            #[cfg(feature = "recovery-trees")]
             db::TABLE_RECOVERY_NOTE_PATHS,
             #[cfg(feature = "recovery-trees")]
             db::TABLE_RECOVERY_SECTIONS,

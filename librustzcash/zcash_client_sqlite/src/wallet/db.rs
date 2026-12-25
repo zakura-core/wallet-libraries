@@ -2332,6 +2332,23 @@ pub(super) const TABLE_RECOVERY_SECTIONS: &str = "CREATE TABLE recovery_sections
     PRIMARY KEY(pool, section)
 )";
 
+/// The last accepted public head of a rehashed note tree.
+#[cfg(all(test, feature = "recovery-trees"))]
+pub(super) const TABLE_RECOVERY_HEADS: &str = "CREATE TABLE recovery_heads (
+    pool INTEGER PRIMARY KEY NOT NULL,
+    height INTEGER NOT NULL,
+    head BLOB NOT NULL
+)";
+
+/// The lowest siblings of the wallet's notes, which a head completes to a path.
+#[cfg(all(test, feature = "recovery-trees"))]
+pub(super) const TABLE_RECOVERY_LOWER_SIBLINGS: &str = "CREATE TABLE recovery_lower_siblings (
+    pool INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    siblings BLOB NOT NULL CHECK(length(siblings) IN (256, 512)),
+    PRIMARY KEY(pool, position)
+)";
+
 /// Leaves of the wallet's notes, with their siblings inside a section whose root is stored.
 #[cfg(all(test, feature = "recovery-trees"))]
 pub(super) const TABLE_RECOVERY_NOTE_PATHS: &str = "CREATE TABLE recovery_note_paths (

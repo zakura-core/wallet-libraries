@@ -102,8 +102,10 @@
       "paths": [
         "zakura/recovery-tree/**",
         "librustzcash/zcash_client_backend/src/recovery.rs",
+        "librustzcash/zcash_client_backend/src/recovery/**",
         "librustzcash/zcash_client_sqlite/src/wallet/recovery.rs",
         "librustzcash/zcash_client_sqlite/src/wallet/recovery/**",
+        "librustzcash/zcash_client_sqlite/src/wallet/init/migrations/recovery_heads.rs",
         "librustzcash/zcash_client_sqlite/src/wallet/init/migrations/recovery_trees.rs"
       ],
       "argv": [

@@ -11,8 +11,10 @@ and this library adheres to Rust's notion of
 
 - `recovery-trees` feature: `WalletDb` stores and serves the paths of its notes
   in the rehashed note trees (`RecoveryTreeRead` and `RecoveryTreeWrite`), and
-  removes what a rollback replaces. The feature adds a migration, so a build
-  without it refuses a database that was opened with it.
+  removes what a rollback replaces. With `orchard`, it also stores the last
+  accepted public head of the Ironwood tree and the lower siblings of the
+  wallet's notes (`RecoveryHeadRead` and `RecoveryHeadWrite`). The feature adds
+  two migrations, so a build without it refuses a database that was opened with it.
 
 ## [0.2.0-rc.14] - 2026-12-22
 
