@@ -1,7 +1,7 @@
 //! Note path lookups over an in-memory transport, through the three public routes.
 use std::sync::Mutex;
 use zakura_pir_client::note_paths::{
-    Error, GroupRow, Head, Leaf, MAX_HEAD_BYTES, Pool, RESPONSE_BYTES, SessionFile,
+    Error, GroupRow, Head, Leaf, MAX_HEAD_BYTES, MIN_QUERIES, Pool, RESPONSE_BYTES, SessionFile,
     transport::{self, Transport},
 };
 use zakura_pir_publisher::note_paths::NoteTree;
@@ -35,6 +35,30 @@ impl Transport for Fixture {
         self.requests.lock().unwrap().push((url.to_owned(), limit));
         assert_eq!(url, "https://pir.example/base/note-paths/v1/query");
         self.server.as_ref().unwrap().respond(&body)
+    }
+}
+
+/// A transport whose first POST fails, counting every POST.
+struct FirstPostFails<'a> {
+    inner: &'a Fixture,
+    posts: Mutex<usize>,
+}
+
+impl Transport for FirstPostFails<'_> {
+    async fn get(&self, url: &str, limit: usize) -> Result<Vec<u8>, Error> {
+        self.inner.get(url, limit).await
+    }
+
+    async fn post(&self, url: &str, body: Vec<u8>, limit: usize) -> Result<Vec<u8>, Error> {
+        let posts = {
+            let mut posts = self.posts.lock().unwrap();
+            *posts += 1;
+            *posts
+        };
+        if posts == 1 {
+            return Err(Error::Transport("refused".into()));
+        }
+        self.inner.post(url, body, limit).await
     }
 }
 
@@ -107,6 +131,27 @@ async fn a_head_without_a_full_group_opens_no_session() {
             .is_err()
     );
     assert_eq!(http.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_query_still_sends_the_rest_of_the_plan() {
+    let (fixture, _) = fixture(3 * 256 + 7);
+    let http = FirstPostFails {
+        inner: &fixture,
+        posts: Mutex::default(),
+    };
+    let head = transport::head(ORIGIN, &http, NETWORK, Pool::Ironwood)
+        .await
+        .unwrap();
+    let client = transport::open(ORIGIN, &http, &head, NETWORK)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        transport::fetch(ORIGIN, &http, &client, [1]).await,
+        Err(Error::Transport(_))
+    ));
+    assert_eq!(*http.posts.lock().unwrap(), MIN_QUERIES);
 }
 
 #[tokio::test]
