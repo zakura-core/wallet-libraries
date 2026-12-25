@@ -2,8 +2,8 @@
 //!
 //! A recovery witness is a note's Merkle path in its pool's rehashed note tree. A wallet that
 //! needs one first downloads the public head of that tree and compares its height, block hash,
-//! note count and root with what it knows from its own chain source. Only a head that passes that comparison may be used to plan queries or check rows:
-//! the server chose every byte of it.
+//! note count and root with what it knows from its own chain source. Only a head that passes
+//! that comparison may be used to plan queries or check rows: the server chose every byte of it.
 //!
 //! Notes in the unfinished last group get their path from the head alone. For a note in a full
 //! group whose stored siblings no longer fit the head, the wallet needs the group's row: it

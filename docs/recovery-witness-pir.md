@@ -140,7 +140,7 @@ when it is called and a row is needed, and reports an error if the lookup fails.
 | Message | Bytes |
 | --- | --- |
 | Head | at most about 24 KB; clients read at most 32 KiB |
-| Session file | the manifest (at most 134 bytes), then the 56,320-byte public setup |
+| Session file | the manifest (at most 140 bytes), then the 56,320-byte public setup |
 | Query | 52-byte header (`RWQ1`, the table ID, a fresh 16-byte nonce), the 13,824-byte packing key, then 28 bits per allocated row: 21,044 at 2,048 rows, 42,548 at 8,192, 243,252 at 65,536 |
 | Response | the 52-byte header, then 12,800 bytes: 12,852 |
 
