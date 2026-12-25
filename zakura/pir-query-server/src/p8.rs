@@ -14,7 +14,10 @@ pub(crate) enum Selection {
     All,
     /// A selection over every row, or over exactly the first `n`, which the table's public
     /// geometry fixes for every client.
-    #[cfg_attr(not(feature = "receiver"), expect(dead_code, reason = "only Receiver trims"))]
+    #[cfg_attr(
+        not(feature = "receiver"),
+        expect(dead_code, reason = "only Receiver trims")
+    )]
     AllOrPrefix(u32),
 }
 

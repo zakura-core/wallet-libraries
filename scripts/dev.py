@@ -46,6 +46,7 @@ CONFIGS = {
     "transaction-status-core": (["-p", "zakura-pir-client"], ["status"]),
     "transaction-status-lightwalletd": (["-p", "zakura-pir-client"], ["status", "lightwalletd"]),
     "receiver-protocol": (["-p", "zakura-pir-protocol"], ["receiver"]),
+    "note-paths-protocol": (["-p", "zakura-pir-protocol"], ["note-paths"]),
     "one-time-ivk-scenarios": (["-p", "zakura-one-time-ivk-scenarios"], []),
     # Unpublished borrowed transaction reader; its typed oracles are dev-only.
     "transaction-wire": (["-p", "zakura-transaction-wire"], []),
@@ -60,11 +61,11 @@ CONFIGS = {
     # Unpublished single-key PQ transparent payments on Regtest.
     "pq-transparent-regtest": (["-p", "zakura-pczt", "-p", "zakura-client-backend", "-p", "zakura-client-sqlite"], ["zakura-client-sqlite/orchard", "zakura-client-backend/lightwalletd-tonic-transport"]),
     # Role lanes cover formats and server-only helpers independently.
-    "pir-protocol": (["-p", "zakura-pir-protocol"], ["enhance", "status", "transparent-inputs", "receiver-crypto", "native", "http-endpoint"]),
-    "pir-server": (["-p", "zakura-pir-server-core", "-p", "zakura-pir-publisher", "-p", "zakura-pir-query-server"], ["enhance", "status", "transparent", "receiver", "receiver-crypto"]),
-    "pir-client": (["-p", "zakura-pir-client"], ["enhance", "status", "transparent", "receiver", "native"]),
+    "pir-protocol": (["-p", "zakura-pir-protocol"], ["enhance", "status", "transparent-inputs", "receiver-crypto", "note-paths", "native", "http-endpoint"]),
+    "pir-server": (["-p", "zakura-pir-server-core", "-p", "zakura-pir-publisher", "-p", "zakura-pir-query-server"], ["enhance", "status", "transparent", "receiver", "receiver-crypto", "note-paths"]),
+    "pir-client": (["-p", "zakura-pir-client"], ["enhance", "status", "transparent", "receiver", "note-paths", "native"]),
     # Final local feature-interaction coverage; independent CI lanes remain authoritative.
-    "pir-integration": (["-p", "zakura-pir-protocol", "-p", "zakura-pir-server-core", "-p", "zakura-pir-publisher", "-p", "zakura-pir-query-server", "-p", "zakura-pir-client"], ["enhance", "status", "transparent", "transparent-inputs", "receiver-wallet", "receiver-crypto", "native", "http-endpoint", "sqlite", "testing", "engine-conformance", "reqwest", "lightwalletd", "cli"]),
+    "pir-integration": (["-p", "zakura-pir-protocol", "-p", "zakura-pir-server-core", "-p", "zakura-pir-publisher", "-p", "zakura-pir-query-server", "-p", "zakura-pir-client"], ["enhance", "status", "transparent", "transparent-inputs", "receiver-wallet", "receiver-crypto", "note-paths", "native", "http-endpoint", "sqlite", "testing", "engine-conformance", "reqwest", "lightwalletd", "cli"]),
 }
 
 VERIFY = ("dependency-boundary", "zakura-graph", "wallet-lib-modes", "vendor-ancestry", "dependency-graph")

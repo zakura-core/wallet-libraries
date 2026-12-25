@@ -64,6 +64,17 @@ See the [wallet integration guide](transparent-pir-wallet-integration.md) and
 application boundary and traffic-reaction limitations. These packages do not
 hide whether or when a client contacts a service.
 
+## Note paths
+
+A head and the rows of its table are server assertions until the wallet checks them. The
+wallet compares the head's height, block hash, note count and root with its own chain
+source before it plans queries or checks rows, then checks every row against the head for
+its own note. A row that does not fit is not evidence that the note is absent.
+
+Queries hide which group a wallet asks for among cover rows of the same table. The server
+still sees how many queries a lookup sends, when, from where and for which table. See
+[Note paths PIR](note-paths-pir.md).
+
 ## Application transports
 
 Applications retain route policy, cancellation and timeouts. Transports should

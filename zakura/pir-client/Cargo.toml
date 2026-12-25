@@ -309,6 +309,11 @@ path = "tests/receiver/discovery.rs"
 required-features = ["receiver-wallet"]
 
 [[example]]
+name = "note_paths_measure"
+path = "examples/note_paths/measure.rs"
+required-features = ["note-paths"]
+
+[[example]]
 name = "transparent_recover-activity"
 path = "examples/transparent/recover-activity.rs"
 required-features = ["transparent", "sqlite"]

@@ -1,0 +1,152 @@
+# Note paths PIR
+
+Note paths PIR lets a wallet fetch the row of a full note group, the 256 leaf hashes of the
+group and the siblings above it up to its section root, without revealing which group it
+asks for. Joined with a public head of the pool's tree (`zakura-recovery-tree`'s `Head`),
+a row gives the complete Merkle path of the wallet's note. It follows the [PIR
+package](pir-packages.md) structure: each role package has a `note_paths` module, selected
+with its `note-paths` feature.
+
+| Role | Package and feature | Main contents |
+| --- | --- | --- |
+| Shared formats | `zakura-pir-protocol`, `note-paths` | `Manifest`, `Table`, `Session`, `SessionFile`, `encode_row`, `decode_row`, `expected_table`, sizes and limits, and `native::profile` with the `native` feature |
+| Publication builder | `zakura-pir-publisher`, `note-paths` | `NoteTree`, `TableRows`, `BuiltTable` |
+| Query server | `zakura-pir-query-server`, `note-paths` | `server::Server` |
+| Wallet client | `zakura-pir-client`, `note-paths` | `Client`, `Plan`, `Batch`, `transport` |
+
+The formats without `native` need only the path library and SHA-256. The wallet client
+compiles neither server role.
+
+## Tables
+
+A table holds one row for each full group of a pool's tree, group `g` in row `g`. Each row
+is the group's 8,448-byte row followed by 1,792 zero bytes: five P8 packing blocks of
+2,048 one-byte coefficients. Rows are allocated in whole blocks of 2,048, up to 65,536, the
+groups of the largest tree a head describes; rows past the covered groups are zero.
+`Table::validate` checks all of this, and that a row has the siblings above its group
+exactly when its section is full.
+
+The manifest names the network, the pool, the group and section sizes, the covered groups,
+the allocated rows and the SHA-256 of all rows. It names no block. A table depends only on
+its rows, so blocks that fill no group, and rollbacks inside the unfinished last group,
+keep the same table. The table changes about every 40 blocks on today's chain.
+
+The table ID is a SHA-256 of a domain, the encoded manifest and the SHA-256 of the public
+setup, as Receiver's session ID is. Every head carries the ID of its table, so a head
+names exactly one table, including the number of groups it covers. A tree without a full
+group has no table, and its head carries the all-zero ID, which no SHA-256 output takes in
+practice.
+
+## Publishing
+
+`NoteTree` follows a pool's tree as blocks are added and rolled back. When its full groups
+change, `NoteTree::rows` copies their rows out and `TableRows::build` makes the public
+setup and the ID. Building takes about 4 seconds at 8,192 rows and 22 at 65,536 on a
+laptop-class machine (see below), so a server builds on another thread and keeps serving
+its previous head and table meanwhile. `NoteTree::head` gives a head only together with
+the table of the tree's present full groups: it refuses a table covering another number of
+groups, one built before a rollback into a full group, or one from another tree.
+
+The query server's `Server::new` checks the whole table, prepares it the same way and
+derives the same ID and public setup. Its `respond` answers one query.
+
+## Lookups
+
+1. Download the head (`/note-paths/v1/head`) and compare its height, block hash, note count
+   and root with the wallet's own chain source, using the head's check for that. Nothing
+   else may use a head that has not passed it: the server chose every byte.
+2. Notes in the unfinished last group get their path from the head alone. For each other
+   note, `Head::needs_row` says whether its stored siblings still fit.
+3. Open a `Client` from the table's session file (`/note-paths/v1/public/{table}`, the ID
+   in lowercase hex). The file must be for the wallet's network and the head's pool, cover
+   exactly the head's full groups and derive the ID the head carries.
+4. Make one `Plan` for all groups that need a row, send every query of it to
+   `/note-paths/v1/query`, and give all responses to `Batch::finish`.
+5. Check each returned row with `Head::check_row` for the wallet's note, store the siblings
+   it returns, and make the path with `Head::path`.
+
+`transport::{head, open, fetch}` do steps 1 (without the comparison), 3 and 4 over a
+caller-supplied `Transport`, which enforces the response limits it is given. A table
+change between steps is reported as `Error::Revision` (HTTP 410), after which the wallet
+starts again from the head.
+
+## What the server sees
+
+Each query is encrypted over every allocated row. A plan asks for each wanted group once
+and fills up with cover rows drawn uniformly, with repetition, from all covered groups, to
+the next power of two of at least 4, then shuffles them. Cover rows select rows exactly as
+wanted ones do, so the server cannot tell them apart. A table of fewer than 4 groups still
+gets 4 queries, repeating its groups.
+
+The server still sees the number of queries (which tells how many groups a wallet needs to
+within a factor of two), when they arrive, the address they come from, and the table they
+name. A wallet that repeats a plan, or plans again after an answer, makes that visible too.
+For this reason every query of a plan is sent and answered before any answer is read:
+`Batch::finish` takes all responses at once, and a transport error ends the whole plan.
+
+## Messages
+
+| Message | Bytes |
+| --- | --- |
+| Head | at most about 24 KB; clients read at most 32 KiB |
+| Session file | the manifest (at most 134 bytes), then the 56,320-byte public setup |
+| Query | 52-byte header (`NPQ1`, the table ID, a fresh 16-byte nonce), the 13,824-byte packing key, then 28 bits per allocated row: 21,044 at 2,048 rows, 42,548 at 8,192, 243,252 at 65,536 |
+| Response | the 52-byte header, then 12,800 bytes: 12,852 |
+
+A lookup of one note sends at least 4 queries: about 170 KB up and 51 KB down at 8,192
+rows, and 0.97 MB up at 65,536. The session file is fetched once per table.
+
+## Measurements
+
+`examples/note_paths/measure.rs` in `zakura-pir-client` prepares a table of every allocated
+row with generated hashes and times one plan. Measured on a laptop-class machine with an
+optimized test build, while other builds kept it busy (load average above 40), so times are
+upper bounds:
+
+| Allocated rows | 8,192 | 65,536 |
+| --- | --- | --- |
+| Table | 84 MB | 671 MB |
+| Preparation | 4.3 s | 22.0 s |
+| Server memory after preparation | 255 MB | 842 MB |
+| Peak server memory during preparation | 827 MB | 1,361 MB |
+| Client query preparation | 8 ms | 143 ms |
+| Server answer, per query | 10 ms | 45 ms |
+| Client decoding, one row | 8 ms | 8 ms |
+| Upload, per query | 42,548 B | 243,252 B |
+| Download, per query | 12,852 B | 12,852 B |
+| Public setup | 56,320 B | 56,320 B |
+
+Memory counts the heap, with the table's rows included. The publisher's tree adds about
+1.0 GB of heap (1.5 GB at its peak) at 16.7 million notes.
+
+## Correctness of decryption
+
+P8 decryption fails if a response coefficient's error passes half the plaintext step,
+2^45. Receiver certifies each finished table with the pinned checker before serving it;
+note path tables change too often for a manual step, so the same check has to run each
+time a table is built.
+
+The certificate's query term can be bounded for any rows: a byte column of `n` rows has
+L1 norm at most 255n. Its packing weights, which come from the public hint (the query masks
+times the rows), cannot be bounded usefully that way. Replacing them with the largest
+values the gadget and mask rounding allow gives a bound of 0 bits at both sizes, so there
+is no certificate that holds for any contents with these parameters.
+
+Measured per table with the worst-case query term, the certificates give:
+
+| Rows | Random | All 255 | Alternating rows of 0 and 255 | Random rows of 0 or 255 | All zero |
+| --- | --- | --- | --- | --- | --- |
+| 8,192 | 226 bits | 227 | 227 | 224 and 227 | 822 |
+| 65,536 | 70 bits | 70 | 70 | 70 | 89 |
+
+The weights barely move with the contents: a hint entry is a sum of uniformly random public
+masks times the column's bytes, which is uniformly distributed for any column holding an odd
+byte. This holds for rows chosen without knowledge of the masks; it is an argument, not a
+bound. A full table of 65,536 rows has 20 bits of margin over the 50 required. Each report
+takes 3 to 13 seconds to export and check, so certifying every built table before serving it
+is practical, and a table that fails is not served.
+
+## Not built here
+
+The HTTP routes, the head and table refresh loop, persistence of trees and tables, and the
+wallet's storage of returned siblings belong to the service and the wallet.
