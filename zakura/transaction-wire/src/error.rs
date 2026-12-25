@@ -54,9 +54,6 @@ pub enum DecodeError {
         first: usize,
         second: usize,
     },
-    /// The Ironwood opaque payload variant declares an `opaquePayloadLen` of `len` bytes, outside
-    /// [`crate::MIN_OPAQUE_PAYLOAD_LEN`]`..=`[`crate::MAX_OPAQUE_PAYLOAD_LEN`].
-    OpaquePayloadLenOutOfRange { len: usize },
     /// The Ironwood opaque payload variant appears under a known consensus branch that does
     /// not activate it (any branch before NU9).
     OpaquePayloadsNotActiveInBranch { branch_id: u32 },
@@ -122,12 +119,6 @@ impl fmt::Display for DecodeError {
             } => write!(
                 f,
                 "v7 bundle type {bundle_type} appears as variant {first} and variant {second}"
-            ),
-            DecodeError::OpaquePayloadLenOutOfRange { len } => write!(
-                f,
-                "opaque payloads of {len} bytes; {} to {} are allowed",
-                crate::MIN_OPAQUE_PAYLOAD_LEN,
-                crate::MAX_OPAQUE_PAYLOAD_LEN
             ),
             DecodeError::OpaquePayloadsNotActiveInBranch { branch_id } => write!(
                 f,

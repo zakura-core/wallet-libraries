@@ -264,14 +264,13 @@ fn action_digest(bundle: Option<&ActionBundle<'_>>, domain: &ActionDomain, v7: b
     h.update(memos.finalize().as_bytes());
     h.update(noncompact.finalize().as_bytes());
     h.update(&[bundle.flags]);
-    if let Some(len) = bundle.opaque_payload_len {
-        h.update(&ironwood_opaque_payloads_digest(
-            len,
-            bundle.actions.iter().map(|a| {
+    if bundle.has_opaque_payloads() {
+        h.update(&ironwood_opaque_payloads_digest(bundle.actions.iter().map(
+            |a| {
                 a.opaque_payload
                     .expect("every action of the variant has an entry")
-            }),
-        ));
+            },
+        )));
     }
     if !v7 {
         h.update(&i64::from(bundle.value_balance).to_le_bytes());
@@ -292,31 +291,12 @@ pub fn ironwood_opaque_payload_hash(payload: &[u8]) -> [u8; 32] {
         .expect("32-byte hash")
 }
 
-/// `ironwood_opaque_payloads_digest`: BLAKE2b-256 personalized with `ZTxIdIrnPaylList` over
-/// the CompactSize encoding of `opaquePayloadLen` (`payload_len`), then the
-/// [`ironwood_opaque_payload_hash`] of each payload, in action order. The `(4, 2)`
-/// Ironwood effects digest appends it after the flags byte.
-///
-/// # Panics
-///
-/// If `payload_len` is outside [`crate::MIN_OPAQUE_PAYLOAD_LEN`]`..=`[`crate::MAX_OPAQUE_PAYLOAD_LEN`]
-/// or a payload is not `payload_len` bytes long, which no parsed transaction allows.
+/// Hashes the Action payload hashes in wire order without a count or length.
 pub fn ironwood_opaque_payloads_digest<'d>(
-    payload_len: usize,
     payloads: impl IntoIterator<Item = &'d [u8]>,
 ) -> [u8; 32] {
-    assert!(
-        (crate::MIN_OPAQUE_PAYLOAD_LEN..=crate::MAX_OPAQUE_PAYLOAD_LEN).contains(&payload_len),
-        "opaque payload length out of range"
-    );
     let mut h = hasher(IRONWOOD_OPAQUE_PAYLOADS);
-    write_compact_size(&mut h, payload_len);
     for payload in payloads {
-        assert_eq!(
-            payload.len(),
-            payload_len,
-            "opaque payloads differ in length"
-        );
         h.update(&ironwood_opaque_payload_hash(payload));
     }
     h.finalize().as_bytes().try_into().expect("32-byte hash")

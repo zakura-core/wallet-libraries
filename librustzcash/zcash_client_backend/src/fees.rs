@@ -822,7 +822,6 @@ pub(crate) mod tests {
     #[cfg(feature = "orchard")]
     fn standard_fee_prices_each_ironwood_payload() {
         use super::{FeeRule, IronwoodFeeInputs, StandardFeeRule};
-        use ::orchard::bundle::opaque_payloads::OpaquePayloadLen;
 
         let fee = StandardFeeRule::Zip317
             .fee_required(
@@ -835,11 +834,11 @@ pub(crate) mod tests {
                 0,
                 IronwoodFeeInputs {
                     action_count: 2,
-                    opaque_payload_len: Some(OpaquePayloadLen::new(1120).unwrap()),
+                    has_opaque_payloads: true,
                 },
             )
             .unwrap();
-        assert_eq!(fee, (MARGINAL_FEE * 8u64).unwrap());
+        assert_eq!(fee, (MARGINAL_FEE * 10u64).unwrap());
     }
 
     use super::sapling;

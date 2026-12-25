@@ -25,18 +25,12 @@ The v7 encodings come from the ZIP 248 transaction vectors and PQ transparent ve
 [Common](https://github.com/zakura-core/common/tree/eb96225c88a9bb1d4315c07f97baa9277d0aeca9/crates/zcash_primitives/src/transaction/v7/tests).
 Their expected transaction IDs were checked with Common's independent Python oracle.
 
-The six `v7/opaque_payload_*.hex` fixtures come from Common's oracle-checked
-`crates/zcash_primitives/src/transaction/v7/tests/opaque_payload_vectors.rs` at
-`faf6b470` (provisional NU9 branch `0x3d9f4c21`). Each has two Ironwood
-Actions unless otherwise indicated.
-
-- `opaque_payload_empty_1` and `opaque_payload_empty_2`: one and two Actions with empty payloads.
-- `opaque_payload_shortest`: 1-byte payloads; transparent inputs shielded to Ironwood.
-- `opaque_payload_three_byte_length`: 253-byte payloads, the shortest length whose
-  CompactSize takes three bytes; transparent inputs shielded to Ironwood.
-- `opaque_payload_1088`: 1,088-byte payloads with transparent, Sapling, Orchard and Ironwood bundles.
-- `opaque_payload_longest`: 2,048-byte payloads, the longest allowed; transparent,
-  Sapling, Orchard and Ironwood bundles.
+The three `v7/opaque_payload_*.hex` fixtures come from Common’s fixed-width NU9 vectors. Mixed and shielding each have two Actions. Single has one. Each Action carries 1,600 bytes.
 
 The variant number and branch ID are placeholders, so these vectors change when
 they are assigned.
+
+`v7/signed_ironwood.hex` is the first transaction built by Common's
+`signed_opaque_payload_transaction_verifies_as_a_full_node_checks_it`
+test. Common checked the proof and signatures with the test prevout.
+The expected txid is from the independent ZIP 248 Python oracle.
