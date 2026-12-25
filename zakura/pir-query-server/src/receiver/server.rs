@@ -3,6 +3,7 @@
 use super::*;
 use crate::native::{NativePreprocessed, P8, ProfileQueryExt as _, Q};
 use rayon::prelude::*;
+use reinspiring::native_kernel::PreparedU16Query;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use zakura_pir_protocol::receiver::{
@@ -18,7 +19,8 @@ struct Prepared {
     profile: &'static Profile,
     query_rows: u32,
     public: Vec<u8>,
-    /// The rows as byte coefficients, column-major, scanned modulo the native `q`.
+    /// The rows as byte coefficients, column-major on non-VNNI CPUs or
+    /// interleaved 16-column byte tiles on AVX-512 VNNI CPUs.
     database: Database,
     preprocessed: Vec<NativePreprocessed>,
 }
@@ -30,13 +32,18 @@ impl Prepared {
     fn new<M: Table>(manifest: &M, data: Vec<u8>) -> Result<Self, Error> {
         let kind = M::KIND;
         let profile = profile(kind, manifest.rows())?;
-        let database = Database::new(profile.rows, &data)?;
+        let mut database = Database::new(profile.rows, &data)?;
+        // Release the raw row buffer before hint and interleave allocations so
+        // peak preparation memory stays inside Receiver's documented budget.
+        drop(data);
         let hint = hint(&profile.masks, profile.rows, COLS, |col| {
             &database.values[col * profile.rows..(col + 1) * profile.rows]
         })
         .map_err(|_| Error::Pir)?;
         let preprocessed = preprocess(&profile.setup, &hint).map_err(|_| Error::Pir)?;
+        drop(hint);
         let public = P8.publish(&preprocessed).map_err(|_| Error::Pir)?;
+        database.interleave_if_supported();
         Ok(Self {
             kind,
             profile,
@@ -74,9 +81,15 @@ impl Prepared {
     }
 }
 
-/// Column-major byte plaintexts for the receiver's P8 ring scan.
+/// Byte plaintexts for the receiver's P8 ring scan.
+///
+/// Stored column-major during hint generation, and converted in place to
+/// 16-column byte tiles on AVX-512 VNNI hosts for `multiply_interleaved_u8`.
+/// On non-VNNI CPUs it remains column-major and exploits the 28-bit P8 query's
+/// 26 trailing zero bits for exact 32-bit wrapping dot products.
 struct Database {
     rows: usize,
+    interleaved: bool,
     values: Vec<u8>,
 }
 
@@ -102,7 +115,29 @@ impl Database {
                 }
             }
         }
-        Ok(Self { rows, values })
+        Ok(Self {
+            rows,
+            interleaved: false,
+            values,
+        })
+    }
+
+    /// Convert column-major bytes into 16-column byte tiles when AVX-512 VNNI
+    /// is available, using `reinspiring`'s byte-tile layout.
+    fn interleave_if_supported(&mut self) {
+        const _: () = assert!(COLS.is_multiple_of(16));
+        if self.rows > 0 && self.rows.is_multiple_of(4) && PreparedU16Query::supports_interleaved()
+        {
+            self.interleave_columns();
+        }
+    }
+
+    fn interleave_columns(&mut self) {
+        let rows = self.rows;
+        self.values
+            .par_chunks_mut(rows * 16)
+            .for_each(|band| PreparedU16Query::interleave_u8_columns(band, rows));
+        self.interleaved = true;
     }
 
     /// Multiplies `query`, one coefficient below `Q` per row, by every column modulo `Q`.
@@ -111,17 +146,68 @@ impl Database {
         if query.len() != self.rows || query.iter().any(|&value| value >= Q) {
             return Err(Error::Pir);
         }
-        // Wrapping products and sums preserve the low bits modulo Q.
-        Ok(self
-            .values
-            .par_chunks_exact(self.rows)
-            .map(|column| {
-                column.iter().zip(query).fold(0u64, |sum, (&a, &b)| {
-                    sum.wrapping_add(u64::from(a).wrapping_mul(b))
-                }) & (Q - 1)
-            })
-            .collect())
+        if self.interleaved {
+            let prepared = PreparedU16Query::new(query, Q).map_err(|_| Error::Pir)?;
+            let mut out = vec![0u64; COLS];
+            out.par_chunks_mut(16)
+                .zip(self.values.par_chunks(self.rows * 16))
+                .for_each(|(dst, band)| prepared.multiply_interleaved_u8(band, dst));
+            return Ok(out);
+        }
+
+        // P8 28-bit dithered queries are shifted left by 26 bits into q = 2^54.
+        // Whenever every query coefficient shares enough trailing zero bits that
+        // the remaining precision fits in 32 bits, wrapping u32 accumulation is
+        // exact modulo Q. Query words are server-visible LWE ciphertexts, so
+        // branching on shared trailing zeros reveals no client secret.
+        let or_all = query.iter().fold(0u64, |acc, &x| acc | x);
+        if or_all == 0 {
+            return Ok(vec![0u64; COLS]);
+        }
+        let shift = or_all.trailing_zeros();
+        let rows = self.rows;
+        const BAND_COLS: usize = 64;
+        let mut out = vec![0u64; COLS];
+        if Q.trailing_zeros() - shift <= 32 {
+            let shifted: Vec<u32> = query.iter().map(|&x| (x >> shift) as u32).collect();
+            out.par_chunks_mut(BAND_COLS)
+                .zip(self.values.par_chunks(BAND_COLS * rows))
+                .for_each(|(dst_band, col_band)| {
+                    for (dst, column) in dst_band.iter_mut().zip(col_band.chunks_exact(rows)) {
+                        let sum = dot_u8_u32(column, &shifted);
+                        *dst = (u64::from(sum) << shift) & (Q - 1);
+                    }
+                });
+            return Ok(out);
+        }
+
+        // Fallback for unshifted queries (not reachable from the P8 wire parser;
+        // exercised by direct Database::multiply tests and fixtures).
+        out.par_chunks_mut(BAND_COLS)
+            .zip(self.values.par_chunks(BAND_COLS * rows))
+            .for_each(|(dst_band, col_band)| {
+                for (dst, column) in dst_band.iter_mut().zip(col_band.chunks_exact(rows)) {
+                    *dst = dot_u8_u64(column, query) & (Q - 1);
+                }
+            });
+        Ok(out)
     }
+}
+
+// Plain fold lets LLVM widen to full SIMD lanes (for example, 8x NEON mla.4s
+// on aarch64); manual 4-way unrolling constrained codegen to 4-lane chains.
+#[inline]
+fn dot_u8_u32(column: &[u8], query: &[u32]) -> u32 {
+    column.iter().zip(query).fold(0u32, |sum, (&c, &q)| {
+        sum.wrapping_add(u32::from(c).wrapping_mul(q))
+    })
+}
+
+#[inline]
+fn dot_u8_u64(column: &[u8], query: &[u64]) -> u64 {
+    column.iter().zip(query).fold(0u64, |sum, (&c, &q)| {
+        sum.wrapping_add(u64::from(c).wrapping_mul(q))
+    })
 }
 
 /// A prepared directory or companion and its session.
