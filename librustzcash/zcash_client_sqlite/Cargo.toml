@@ -31,6 +31,7 @@ futures-util = { version = "0.3", default-features = false, features = ["alloc"]
 sha2.workspace = true
 tonic = { workspace = true, features = ["transport"] }
 zakura-pq-keys = { path = "../../zakura/pq-keys", version = "=0.2.0-rc.11" }
+zakura-recovery-tree = { path = "../../zakura/recovery-tree", version = "=0.1.0", optional = true }
 zcash_address.workspace = true
 zcash_client_backend = { workspace = true, features = ["unstable-serialization", "unstable-spanning-tree", "lightwalletd-tonic-transport"] }
 zcash_keys = { workspace = true, features = ["sapling", "zip32-addresses"] }
@@ -99,6 +100,7 @@ zcash_note_encryption = { workspace = true, optional = true }
 tempfile = { version = "3.5.0", optional = true }
 
 [dev-dependencies]
+blake2s_simd.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 serde_json.workspace = true
 regex.workspace = true
@@ -149,6 +151,11 @@ orchard = [
     "pczt/spend-finalizer",
     "pczt/tx-extractor",
 ]
+
+## Stores the Merkle paths of the wallet's notes in the rehashed note trees (see
+## `zcash_client_backend::recovery`). A database opened with this feature has tables that builds
+## without it do not know, so they refuse to open it.
+recovery-trees = ["dep:zakura-recovery-tree", "zcash_client_backend/recovery-trees"]
 
 ## Exposes APIs that are useful for testing, such as `proptest` strategies.
 test-dependencies = [

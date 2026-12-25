@@ -120,6 +120,11 @@ pub enum SqliteClientError {
     #[cfg(feature = "transparent-inputs")]
     TransparentAddress(TransparentCodecError),
 
+    /// The stored recovery trees changed during an update, by a rollback or by another update.
+    /// Nothing was stored, and the update can be repeated.
+    #[cfg(feature = "recovery-trees")]
+    RecoveryTreesChanged,
+
     /// Wrapper for rusqlite errors.
     DbError(rusqlite::Error),
 
@@ -749,6 +754,13 @@ impl fmt::Display for SqliteClientError {
                 "A block hash conflict occurred at height {}; rewind required.",
                 u32::from(*h)
             ),
+            #[cfg(feature = "recovery-trees")]
+            SqliteClientError::RecoveryTreesChanged => {
+                write!(
+                    f,
+                    "The stored recovery trees changed during the update; repeat it."
+                )
+            }
             SqliteClientError::NonSequentialBlocks => write!(
                 f,
                 "`put_blocks` requires that the provided block range be sequential"
