@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 /// A PIR session for the table one head names.
 #[derive(Clone)]
-pub struct Client {
+pub struct Client<'a> {
+    pub(super) head: CheckedHead<'a>,
     session: Session,
     id: [u8; 32],
     profile: &'static Profile,
@@ -23,14 +24,14 @@ pub(crate) struct Query {
     secret: NativeSecret,
 }
 
-impl Client {
+impl<'a> Client<'a> {
     /// Opens a session from the served [`SessionFile`] of the table `head` names.
     ///
     /// `head` has to have passed the wallet's comparison with its own chain source first. The
     /// file has to be for `network` and the head's pool, cover exactly the head's full groups,
     /// and derive the table ID the head carries; any other file is [`Error::Revision`]. A head
     /// without a full group is [`Error::NoTable`].
-    pub fn open(head: &CheckedHead<'_>, network: &str, file: &[u8]) -> Result<Self, Error> {
+    pub fn open(head: &CheckedHead<'a>, network: &str, file: &[u8]) -> Result<Self, Error> {
         let expected = expected_table(head)?.ok_or(Error::NoTable)?;
         if head.layout() != LAYOUT {
             return Err(Error::Unsupported);
@@ -45,6 +46,7 @@ impl Client {
             return Err(Error::Revision);
         }
         Ok(Self {
+            head: *head,
             profile: profile(manifest.rows)?,
             id: expected,
             session,
@@ -91,7 +93,7 @@ impl Client {
     }
 
     /// Checks that `response` answers `query`: its exact length and echoed header.
-    pub(crate) fn check_response(query: &Query, response: &[u8]) -> Result<(), Error> {
+    fn check_response(query: &Query, response: &[u8]) -> Result<(), Error> {
         if response.len() != RESPONSE_BYTES
             || response[..HEADER_BYTES] != query.body[..HEADER_BYTES]
         {

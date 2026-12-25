@@ -52,12 +52,12 @@ pub async fn head<T: Transport>(
 }
 
 /// Opens a session for the table a checked `head` names, or `None` if it names none.
-pub async fn open<T: Transport>(
+pub async fn open<'a, T: Transport>(
     origin: &str,
     http: &T,
-    head: &CheckedHead<'_>,
+    head: &CheckedHead<'a>,
     network: &str,
-) -> Result<Option<Client>, Error> {
+) -> Result<Option<Client<'a>>, Error> {
     let Some(id) = expected_table(head)? else {
         return Ok(None);
     };
@@ -72,11 +72,12 @@ pub async fn open<T: Transport>(
 ///
 /// Every query of the plan is sent, one after another, whatever happens to the others; only
 /// then is any answer read. If any request failed, the first failure is returned and no row
-/// is. The rows are untrusted: check each with [`CheckedHead::check_row`].
+/// is. Every row is checked against the head. Use [`CheckedHead::check_row`] to bind
+/// a returned row to the wallet's own leaf and obtain its siblings.
 pub async fn fetch<T: Transport>(
     origin: &str,
     http: &T,
-    client: &Client,
+    client: &Client<'_>,
     wanted: impl IntoIterator<Item = u32>,
 ) -> Result<BTreeMap<u32, GroupRow>, Error> {
     let batch = Plan::new(client, wanted)?.prepare(client)?;

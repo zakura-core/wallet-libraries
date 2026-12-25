@@ -4,6 +4,7 @@
 
 ### Added
 
+- Check a group row against a trusted head even when the wallet owns no note in it.
 - Rebuild the Merkle paths of single notes in the rehashed note trees from
   section roots, the notes of their sections and the blocks after the last full
   section.

@@ -62,7 +62,7 @@ impl Published {
         self.head.check(&self.trusted).unwrap()
     }
 
-    fn client(&self) -> Client {
+    fn client(&self) -> Client<'_> {
         Client::open(&self.checked(), NETWORK, &self.server.session_file()).unwrap()
     }
 
@@ -192,8 +192,7 @@ fn responses_for_other_queries_and_tables_are_refused() {
     ));
 
     // A plan refuses an answer whose header is not its own query's, cover rows included. A
-    // plan without wanted groups is all covers, so this swaps two of them. Covers are checked
-    // for their framing only, since their rows are never decoded.
+    // plan without wanted groups is all covers, so this swaps two of them.
     let batch = Plan::new(&client, []).unwrap().prepare(&client).unwrap();
     let mut responses: Vec<_> = batch
         .bodies()
@@ -208,6 +207,48 @@ fn responses_for_other_queries_and_tables_are_refused() {
         .map(|body| published.server.respond(body).unwrap())
         .collect();
     assert!(matches!(batch.finish(&responses), Err(Error::Malformed)));
+}
+
+#[test]
+fn cover_and_wanted_answers_must_both_match_the_checked_tree() {
+    let published = publish(&tree(4 * 256), 7);
+    let client = published.client();
+    assert!(published.fetch(&client, &[]).is_empty());
+
+    // The table ID matches the session, but its valid rows belong to another tree.
+    let mut other = NoteTree::new(NETWORK, Pool::Ironwood).unwrap();
+    other.append(0, &[[7; 32]; 4 * 256]).unwrap();
+    let head = other.tree().head(*published.head.block());
+    let checked = head
+        .check(&TreeState {
+            root: head.root().unwrap(),
+            ..published.trusted
+        })
+        .unwrap();
+    let mismatched = Client::open(&checked, NETWORK, &published.server.session_file()).unwrap();
+    // All covers, then all wanted. Neither case depends on the shuffle.
+    for wanted in [vec![], vec![0, 1, 2, 3]] {
+        let batch = Plan::new(&mismatched, wanted.clone())
+            .unwrap()
+            .prepare(&mismatched)
+            .unwrap();
+        let answers: Vec<_> = batch
+            .bodies()
+            .map(|body| published.server.respond(body).unwrap())
+            .collect();
+        assert!(matches!(batch.finish(&answers), Err(Error::Malformed)));
+
+        let batch = Plan::new(&client, wanted)
+            .unwrap()
+            .prepare(&client)
+            .unwrap();
+        let mut answers: Vec<_> = batch
+            .bodies()
+            .map(|body| published.server.respond(body).unwrap())
+            .collect();
+        answers[0][HEADER_BYTES..].fill(0);
+        assert!(batch.finish(&answers).is_err());
+    }
 }
 
 #[test]

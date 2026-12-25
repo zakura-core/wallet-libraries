@@ -455,6 +455,21 @@ impl CheckedHead<'_> {
         }
     }
 
+    /// Checks that a full group's row leads to its root or its section root in this head.
+    ///
+    /// This also works for cover queries where the wallet owns no leaf. To obtain siblings
+    /// for a wallet note, use [`Self::check_row`] with its position and leaf instead.
+    pub fn check_group_row(&self, group: u32, row: &GroupRow) -> Result<(), HeadPathError> {
+        if group >= self.table_groups() {
+            return Err(HeadPathError::GroupNotFull(group));
+        }
+        // The group is full and within the layout's bound of 2^24 notes. Its first
+        // hash and the siblings derived from the entire row commit to every leaf.
+        let position = group << self.layout.group_level();
+        self.checked_siblings(position, row.leaf_hashes[0], row)
+            .map(|_| ())
+    }
+
     /// Checks the row of the note's group, and returns the siblings to store and to give to
     /// [`path`](Self::path).
     ///
@@ -467,6 +482,15 @@ impl CheckedHead<'_> {
         row: &GroupRow,
     ) -> Result<LowerSiblings, HeadPathError> {
         self.check_note(position, leaf)?;
+        self.checked_siblings(position, leaf.hash(position), row)
+    }
+
+    fn checked_siblings(
+        &self,
+        position: u32,
+        leaf_hash: NodeHash,
+        row: &GroupRow,
+    ) -> Result<LowerSiblings, HeadPathError> {
         if row.layout != self.layout {
             return Err(HeadPathError::WrongRowLayout);
         }
@@ -479,7 +503,6 @@ impl CheckedHead<'_> {
             return Err(HeadPathError::WrongTable(group));
         }
         let index = self.layout.index_in_group(position);
-        let leaf_hash = leaf.hash(position);
         if row.leaf_hashes.get(index) != Some(&leaf_hash) {
             return Err(HeadPathError::WrongLeaf(position));
         }

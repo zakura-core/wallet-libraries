@@ -257,6 +257,15 @@ fn a_tree_with_more_groups_than_a_table_has_rows_is_refused() {
         tree.append(most, &[[1; 32]]),
         Err(GroupTreeError::TooManyNotes(most + 1))
     );
+    assert_eq!(tree.notes(), most);
+    tree.truncate(most - 1).unwrap();
+    let before = encode(&tree);
+    assert_eq!(
+        tree.append(most - 1, &[[2; 32]; 2]),
+        Err(GroupTreeError::TooManyNotes(most + 1))
+    );
+    assert_eq!(encode(&tree), before);
+    tree.append(most - 1, &[[1; 32]]).unwrap();
     let mut bytes = encode(&tree);
     assert_eq!(parse(&bytes).unwrap().table_groups(), 65_536);
 
@@ -503,6 +512,10 @@ fn a_wrong_row_leaf_or_position_is_refused() {
     let tree = small_tree(13);
     let head = tree.head(block());
     let head = head.check(&trusted(13)).unwrap();
+    assert_eq!(
+        head.check_group_row(u32::MAX, &tree.row(0).unwrap()),
+        Err(HeadPathError::GroupNotFull(u32::MAX))
+    );
     let check = |position, leaf: &Leaf, row: &GroupRow| head.check_row(position, leaf, row);
 
     // One note in the full section, and one in a full group of the open section.
@@ -511,6 +524,8 @@ fn a_wrong_row_leaf_or_position_is_refused() {
         let own = leaf(POOL, position);
         let row = tree.row(group).unwrap();
         assert!(check(position, &own, &row).is_ok());
+        assert_eq!(head.check_group_row(group, &row), Ok(()));
+        assert!(head.check_group_row(group ^ 1, &row).is_err());
 
         assert_eq!(
             check(position, &leaf(POOL, 99), &row),
@@ -532,6 +547,10 @@ fn a_wrong_row_leaf_or_position_is_refused() {
             let mut bytes = row.encode();
             bytes[index * 32] ^= 1;
             let changed = GroupRow::parse(&bytes, small_groups()).unwrap();
+            assert_eq!(
+                head.check_group_row(group, &changed),
+                Err(HeadPathError::WrongRow(group))
+            );
             let expected = if index == own_index {
                 HeadPathError::WrongLeaf(position)
             } else {

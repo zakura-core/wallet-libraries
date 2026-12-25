@@ -71,7 +71,7 @@ impl Plan {
 
     /// Encrypts every query of the plan for `client`'s table, refusing the client of any
     /// other table than the plan was made for ([`Error::Revision`]).
-    pub fn prepare(self, client: &Client) -> Result<Batch, Error> {
+    pub fn prepare<'a>(self, client: &Client<'a>) -> Result<Batch<'a>, Error> {
         if client.id() != self.table {
             return Err(Error::Revision);
         }
@@ -92,13 +92,13 @@ impl Plan {
 ///
 /// Its rows are read only by [`finish`](Self::finish), which takes every response at once, so
 /// no answer can be read before every query has been sent.
-pub struct Batch {
-    client: Client,
+pub struct Batch<'a> {
+    client: Client<'a>,
     plan: Plan,
     queries: Vec<Query>,
 }
 
-impl Batch {
+impl Batch<'_> {
     /// The request bodies to POST, in order. Send every one of them, each once.
     pub fn bodies(&self) -> impl ExactSizeIterator<Item = &[u8]> {
         self.queries.iter().map(|query| query.body.as_slice())
@@ -107,9 +107,9 @@ impl Batch {
     /// Decodes the rows of the wanted groups from the responses to [`bodies`](Self::bodies),
     /// given in the same order.
     ///
-    /// Every response has to answer its own query, so a response for another table, query or
-    /// nonce is refused, cover responses included. The rows are untrusted: check each with
-    /// [`CheckedHead::check_row`](super::CheckedHead::check_row) for the wallet's note before using it.
+    /// A malformed or unauthenticated answer fails the entire batch, even for a cover.
+    /// Use [`CheckedHead::check_row`](super::CheckedHead::check_row) to check the wallet's
+    /// own leaf and obtain its siblings from a returned row.
     pub fn finish(self, responses: &[impl AsRef<[u8]>]) -> Result<BTreeMap<u32, GroupRow>, Error> {
         if responses.len() != self.queries.len() {
             return Err(Error::Malformed);
@@ -119,12 +119,16 @@ impl Batch {
         for ((query, response), (&group, &wanted)) in
             answers.zip(self.plan.rows.iter().zip(&self.plan.wanted))
         {
-            let response = response.as_ref();
+            // Whether the wallet retries a failed batch must not reveal which queries
+            // were covers. Only retention depends on the wallet's selection.
+            let bytes = self.client.decode(query, response.as_ref())?;
+            let row = decode_row(&bytes)?;
+            self.client
+                .head
+                .check_group_row(group, &row)
+                .map_err(|_| Error::Malformed)?;
             if wanted {
-                let bytes = self.client.decode(query, response)?;
-                rows.insert(group, decode_row(&bytes)?);
-            } else {
-                Client::check_response(&query, response)?;
+                rows.insert(group, row);
             }
         }
         Ok(rows)
