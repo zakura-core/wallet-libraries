@@ -20,6 +20,7 @@ and this library adheres to Rust's notion of
   not fit to them end it with `UpdateError::BlocksDoNotFit`.
   With `orchard`, it also has `RecoveryHeadRead` and `RecoveryHeadWrite`, the
   storage traits for Ironwood paths made from a public head of the tree.
+  Reading a path requires the trusted tree state for the stored block.
 
 ## [0.2.0-rc.14] - 2026-12-22
 

@@ -69,11 +69,13 @@ pub async fn update_recovery_witnesses<T: Transport, DbT: RecoveryHeadWrite>(
     if scanned != Some(BlockHash(trusted.block_hash)) {
         return Err(UpdateError::NotInWalletChain(trusted.height));
     }
-    match head.check(trusted) {
+    let head = match head.check(trusted) {
         // A tree without notes has no root to compare. Everything else was compared before it.
-        Err(HeadCheckError::WrongRoot) if head.notes() == 0 => {}
+        Err(HeadCheckError::WrongRoot) if head.notes() == 0 => {
+            return db.put_recovery_head(head, &[]).map_err(UpdateError::Wallet);
+        }
         result => result?,
-    }
+    };
 
     let mut wanted = Vec::new();
     for note in db.recovery_head_notes().map_err(UpdateError::Wallet)? {
@@ -85,7 +87,7 @@ pub async fn update_recovery_witnesses<T: Transport, DbT: RecoveryHeadWrite>(
     }
     let mut siblings = Vec::new();
     if !wanted.is_empty() {
-        let client = transport::open(origin, http, head, network)
+        let client = transport::open(origin, http, &head, network)
             .await?
             .ok_or(Error::NoTable)?;
         let groups = wanted.iter().map(|(group, _)| *group);
@@ -96,6 +98,6 @@ pub async fn update_recovery_witnesses<T: Transport, DbT: RecoveryHeadWrite>(
             siblings.push((note.position, checked));
         }
     }
-    db.put_recovery_head(head, &siblings)
+    db.put_recovery_head(&head, &siblings)
         .map_err(UpdateError::Wallet)
 }

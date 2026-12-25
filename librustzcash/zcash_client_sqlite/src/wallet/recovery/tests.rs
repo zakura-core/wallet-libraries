@@ -2406,7 +2406,7 @@ fn error_messages_do_not_say_where_the_notes_are() {
 
 /// The head after the block at `height`, and the siblings of the wallet's note at position 1, as
 /// if other people's notes had filled its group.
-fn head_of_full_group(test: &Test, height: u32) -> (Head, LowerSiblings) {
+fn head_of_full_group(test: &Test, height: u32) -> (Head, TreeState, LowerSiblings) {
     let mut leaves = test
         .leaves(Pool::Ironwood, height)
         .iter()
@@ -2424,18 +2424,30 @@ fn head_of_full_group(test: &Test, height: u32) -> (Head, LowerSiblings) {
         block_hash: test.trusted(Pool::Ironwood, height).block_hash,
         table_id: [3; 32],
     });
+    let encoded = leaves
+        .iter()
+        .map(|leaf| leaf.as_bytes().to_vec())
+        .collect::<Vec<_>>();
+    let trusted = TreeState {
+        height,
+        block_hash: test.trusted(Pool::Ironwood, height).block_hash,
+        notes: leaves.len() as u64,
+        root: NaiveTree::new(Pool::Ironwood, &encoded).root(),
+    };
     let siblings = head
+        .check(&trusted)
+        .unwrap()
         .check_row(1, &leaves[1], &tree.row(0).unwrap())
         .unwrap();
-    (head, siblings)
+    (head, trusted, siblings)
 }
 
 #[test]
 fn a_head_is_stored_only_for_a_block_in_the_wallets_chain() {
     let mut test = Test::new(&[(Pool::Ironwood, &[NOT, OWN]), (Pool::Ironwood, &[NOT])]);
     let tip = test.tip();
-    let (head, siblings) = head_of_full_group(&test, tip);
-    let (earlier_head, _) = head_of_full_group(&test, START);
+    let (head, _, siblings) = head_of_full_group(&test, tip);
+    let (earlier_head, _, _) = head_of_full_group(&test, START);
     let siblings = [(1, siblings)];
 
     test.roll_back(START);
@@ -2463,23 +2475,44 @@ fn a_head_is_stored_only_for_a_block_in_the_wallets_chain() {
 #[test]
 fn stored_siblings_are_checked_and_go_with_their_note() {
     let mut test = Test::new(&[(Pool::Ironwood, &[NOT, OWN])]);
-    let (head, siblings) = head_of_full_group(&test, START);
+    let (head, trusted, siblings) = head_of_full_group(&test, START);
     let db = test.st.wallet_mut().db_mut();
     db.put_recovery_head(&head, &[(1, siblings)]).unwrap();
-    let path = db.get_recovery_path_at_head(1).unwrap().unwrap();
-    assert_eq!(Some(*path.root()), head.root());
+    let path = db.get_recovery_path_at_head(1, &trusted).unwrap().unwrap();
+    assert_eq!(*path.root(), trusted.root);
+    // Even valid stored siblings cannot authorize a path for another tree state.
+    for other in [
+        TreeState {
+            root: [9; 32],
+            ..trusted
+        },
+        TreeState {
+            notes: trusted.notes + 1,
+            ..trusted
+        },
+        TreeState {
+            block_hash: [9; 32],
+            ..trusted
+        },
+        TreeState {
+            height: trusted.height + 1,
+            ..trusted
+        },
+    ] {
+        assert_eq!(db.get_recovery_path_at_head(1, &other).unwrap(), None);
+    }
     // The wallet has no note here.
-    assert_eq!(db.get_recovery_path_at_head(0).unwrap(), None);
+    assert_eq!(db.get_recovery_path_at_head(0, &trusted).unwrap(), None);
 
     db.conn
         .execute_batch("UPDATE recovery_lower_siblings SET siblings = zeroblob(256)")
         .unwrap();
-    assert_eq!(db.get_recovery_path_at_head(1).unwrap(), None);
+    assert_eq!(db.get_recovery_path_at_head(1, &trusted).unwrap(), None);
     db.conn
         .execute_batch("UPDATE recovery_heads SET head = zeroblob(length(head))")
         .unwrap();
     assert!(matches!(
-        db.get_recovery_path_at_head(1),
+        db.get_recovery_path_at_head(1, &trusted),
         Err(SqliteClientError::CorruptedData(_))
     ));
 

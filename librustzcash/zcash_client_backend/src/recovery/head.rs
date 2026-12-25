@@ -8,7 +8,7 @@
 //! Only Ironwood notes are covered. The `recovery-witness-wallet` feature of `zakura-pir-client` has the
 //! update that fetches a head and the missing siblings with private queries.
 
-use zakura_recovery_tree::{Head, Leaf, LowerSiblings};
+use zakura_recovery_tree::{Head, Leaf, LowerSiblings, TreeState};
 
 use super::RecoveryPath;
 use crate::data_api::WalletRead;
@@ -20,7 +20,7 @@ pub struct RecoveryHeadNote {
     pub position: u32,
     /// The leaf of the note, computed from the wallet's own copy of the note.
     pub leaf: Leaf,
-    /// The stored siblings, which can be from before a rollback. A [`Head`] checks them at every
+    /// The stored siblings, which can be from before a rollback. A checked head verifies them at every
     /// use.
     pub siblings: Option<LowerSiblings>,
 }
@@ -41,15 +41,18 @@ pub trait RecoveryHeadRead: WalletRead {
 
     /// The path of the unspent Ironwood note at `position`, in the tree of the stored head.
     ///
-    /// The path leads to the root of that head, which was compared with a trusted tree before it
-    /// was stored.
+    /// Supply the trusted Ironwood tree for that block, independently of the stored head.
+    /// Returns `None` if the head no longer matches it or the pool has no notes.
     ///
     /// Returns `None` if a new update is needed: there is no head, the note is newer than the
     /// head, or its stored siblings are missing or do not match the head, for example because
     /// they are from before a rollback. Also returns `None` if
     /// [`recovery_head_notes`](Self::recovery_head_notes) does not list the note.
-    fn get_recovery_path_at_head(&self, position: u32)
-    -> Result<Option<RecoveryPath>, Self::Error>;
+    fn get_recovery_path_at_head(
+        &self,
+        position: u32,
+        trusted: &TreeState,
+    ) -> Result<Option<RecoveryPath>, Self::Error>;
 }
 
 /// Stores a head and siblings.

@@ -104,8 +104,9 @@ longer than the time an old table stays available.
 The SQLite wallet, with its `recovery-trees` and `orchard` features, keeps one head (`recovery_heads`) and,
 for each note in a full group, 8 or 16 siblings (`recovery_lower_siblings`). The leaf is
 computed from the wallet's own note, so no block is downloaded. `get_recovery_path_at_head`
-gives the path of one note at the stored head. It checks the siblings again, and gives no path
-if they do not fit, which means that a new update is needed. A rollback below the head's block
+takes the trusted tree state for the same block and rechecks the stored head before using
+any siblings. It gives no path if the head differs from the trusted state or
+if the siblings do not fit, which means that a new update is needed. A rollback below the head's block
 removes the head. The siblings stay, since every head checks them.
 
 ## What the server sees

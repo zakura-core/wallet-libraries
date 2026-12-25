@@ -307,28 +307,33 @@ impl Test {
     async fn update_from(&mut self, service: &Service) -> [usize; 3] {
         let trusted = self.trusted();
         self.update(service, &trusted).await.unwrap();
-        self.check_paths();
+        self.check_paths(&trusted);
         service.requests()
     }
 
     /// Compares the path of each of the wallet's notes with the full tree.
-    fn check_paths(&self) {
+    fn check_paths(&self, trusted: &TreeState) {
         let tree = NaiveTree::new(&self.leaves);
         let db = self.st.wallet().db();
         let notes = db.recovery_head_notes().unwrap();
         let positions: Vec<_> = notes.iter().map(|note| note.position).collect();
         assert_eq!(positions, self.own);
         for position in &self.own {
-            let path = db.get_recovery_path_at_head(*position).unwrap().unwrap();
+            let path = db
+                .get_recovery_path_at_head(*position, trusted)
+                .unwrap()
+                .unwrap();
             assert_eq!(path.leaf(), &self.leaves[*position as usize]);
             assert_eq!(path.path().siblings(), tree.siblings(*position));
             assert_eq!(path.root(), &tree.root());
         }
     }
 
-    fn has_path(&self, position: u32) -> bool {
+    fn has_path(&self, position: u32, trusted: &TreeState) -> bool {
         let db = self.st.wallet().db();
-        db.get_recovery_path_at_head(position).unwrap().is_some()
+        db.get_recovery_path_at_head(position, trusted)
+            .unwrap()
+            .is_some()
     }
 
     /// The stored head, and the number of siblings stored for each note.
@@ -388,7 +393,7 @@ async fn siblings_from_before_a_rollback_are_fetched_again() {
 
     test.roll_back(fork, 11);
     assert_eq!(test.stored(), (None, vec![8]));
-    assert!(!test.has_path(10));
+    assert!(!test.has_path(10, &test.trusted()));
 
     // The new branch fills the group with other notes.
     test.grow_to(GROUP + 20);
@@ -396,7 +401,10 @@ async fn siblings_from_before_a_rollback_are_fetched_again() {
     let head = Head::parse(&service.head, NETWORK, Pool::Ironwood, LAYOUT).unwrap();
     let db = test.st.wallet_mut().db_mut();
     db.put_recovery_head(&head, &[]).unwrap();
-    assert!(!test.has_path(10), "the old siblings must not give a path");
+    assert!(
+        !test.has_path(10, &test.trusted()),
+        "the old siblings must not give a path"
+    );
 
     assert_eq!(test.update_from(&service).await, ONE_PLAN);
 
@@ -547,6 +555,6 @@ async fn an_empty_pool_and_notes_newer_than_the_head_are_no_error() {
     test.receive_at(0);
     test.update(&service, &trusted).await.unwrap();
     assert_eq!(service.requests(), [2, 0, 0]);
-    assert!(!test.has_path(0));
+    assert!(!test.has_path(0, &trusted));
     assert_eq!(test.update_and_check().await, HEAD_ONLY);
 }

@@ -13,7 +13,9 @@ use rusqlite::{Connection, OptionalExtension, named_params, params};
 
 use zcash_client_backend::recovery::{
     RecoveryHeadNote, RecoveryHeadRead, RecoveryHeadWrite, RecoveryPath,
-    zakura_recovery_tree::{GroupLayout, Head, HeadPathError, Leaf, LowerSiblings, Pool},
+    zakura_recovery_tree::{
+        GroupLayout, Head, HeadPathError, Leaf, LowerSiblings, Pool, TreeState,
+    },
 };
 use zcash_protocol::{ShieldedPool, consensus};
 
@@ -43,9 +45,10 @@ impl<C: Borrow<Connection>, P: consensus::Parameters, CL, R> RecoveryHeadRead
     fn get_recovery_path_at_head(
         &self,
         position: u32,
+        trusted: &TreeState,
     ) -> Result<Option<RecoveryPath>, Self::Error> {
         in_one_read(self.conn.borrow(), |conn| {
-            path(conn, &self.params, position)
+            path(conn, &self.params, position, trusted)
         })
     }
 }
@@ -147,8 +150,13 @@ fn path<P: consensus::Parameters>(
     conn: &Connection,
     params: &P,
     position: u32,
+    trusted: &TreeState,
 ) -> Result<Option<RecoveryPath>, SqliteClientError> {
     let Some(head) = head(conn)? else {
+        return Ok(None);
+    };
+    // Stored bytes alone cannot establish the root or note count after a restart.
+    let Ok(head) = head.check(trusted) else {
         return Ok(None);
     };
     let Some(note) = notes(conn, params, Some(position))?.pop() else {
