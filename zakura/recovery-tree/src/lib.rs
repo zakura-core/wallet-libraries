@@ -131,7 +131,13 @@
 //! it has to pass [`Head::check`] before anything else it gives is relied on. This compares the
 //! block, the number of notes and the root with a [`TreeState`] the wallet trusts. The root alone
 //! is not enough, because it does not prove the number of notes. The ID of the table is only
-//! carried along.
+//! carried along. The table itself has to state as many groups as [`Head::table_groups`].
+//!
+//! **If something is refused.** If [`Head::check`] fails, drop the head and keep the stored
+//! siblings, which a later head checks again. After it has passed, [`HeadPathError::WrongLeaf`]
+//! from [`Head::needs_row`] or [`Head::path`] means that the wallet's own leaf or position is
+//! wrong. [`Head::check_row`] can also refuse a row because the row itself is wrong. Then fetch
+//! the row again, if possible from another source.
 //!
 //! **Privacy.** Fetching a head does not show which notes a wallet has. Asking for a row does:
 //! it shows whoever serves it which 256 notes the wallet is interested in, unless the row is

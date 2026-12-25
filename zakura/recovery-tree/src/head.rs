@@ -96,8 +96,8 @@ pub enum HeadPathError {
     /// The tree has no note at this position yet.
     #[error("the tree has no note at position {0}")]
     NoteNotInTree(u32),
-    /// The wallet's leaf is not the one at its position, so the head or row is for another
-    /// chain, or the wallet has a wrong leaf or position.
+    /// The wallet's leaf is not the one at its position. If the head passed
+    /// [`check`](Head::check), the wallet has a wrong leaf or position, or the row is wrong.
     #[error("the leaf at position {0} is another one")]
     WrongLeaf(u32),
     /// The stored siblings do not reach a root in the head, so the row of this group is needed.
