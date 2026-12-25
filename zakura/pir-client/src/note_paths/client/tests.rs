@@ -4,7 +4,7 @@ use crate::note_paths::{GroupRow, NO_TABLE_ID, Plan, Pool, ROW_BYTES, decode_row
 use std::collections::BTreeMap;
 use zakura_pir_publisher::note_paths::{BuiltTable, NoteTree};
 use zakura_pir_query_server::note_paths::server::Server;
-use zakura_recovery_tree::Leaf;
+use zakura_recovery_tree::{HeadBlock, Leaf};
 
 const NETWORK: &str = "Testnet";
 
@@ -174,8 +174,10 @@ fn responses_for_other_queries_and_tables_are_refused() {
         Err(Error::Malformed)
     ));
 
-    // A plan refuses a single wrong answer, cover rows included.
-    let batch = Plan::new(&client, [2]).unwrap().prepare(&client).unwrap();
+    // A plan refuses an answer whose header is not its own query's, cover rows included. A
+    // plan without wanted groups is all covers, so this swaps two of them. Covers are checked
+    // for their framing only, since their rows are never decoded.
+    let batch = Plan::new(&client, []).unwrap().prepare(&client).unwrap();
     let mut responses: Vec<_> = batch
         .bodies()
         .map(|body| published.server.respond(body).unwrap())
@@ -235,6 +237,24 @@ fn sessions_open_only_for_the_table_the_head_names() {
     let orchard = orchard.rows().unwrap().build().unwrap();
     assert!(matches!(
         Client::open(&published.head, NETWORK, &orchard.session_file()),
+        Err(Error::Revision)
+    ));
+
+    // A head carrying the ID of a table that covers another number of groups, or of another
+    // pool's table, with that table's file.
+    let block = |table_id| HeadBlock {
+        height: 7,
+        block_hash: [7; 32],
+        table_id,
+    };
+    let head = tree.tree().head(block(other.built.id()));
+    assert!(matches!(
+        Client::open(&head, NETWORK, &other.server.session_file()),
+        Err(Error::Revision)
+    ));
+    let head = tree.tree().head(block(orchard.id()));
+    assert!(matches!(
+        Client::open(&head, NETWORK, &orchard.session_file()),
         Err(Error::Revision)
     ));
 
