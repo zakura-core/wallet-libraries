@@ -22,6 +22,7 @@ import dependency_boundary  # noqa: E402
 ORDER = (
     "zakura/service-config",
     "zakura/filters",
+    "zakura/recovery-tree",
     "zakura/pir-protocol",
     "zakura/pir-config",
     "zakura/pir-server-core",

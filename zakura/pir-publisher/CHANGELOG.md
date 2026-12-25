@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `note_paths`, behind the `note-paths` feature: `NoteTree` follows a pool's note tree, and
+  builds the table of its full group rows and heads that name exactly that table.
+
 ## [0.2.0-rc.3] - 2026-12-14
 
 ### Changed

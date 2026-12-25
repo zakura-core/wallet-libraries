@@ -78,6 +78,37 @@ pub fn hint<'a, T: Entry + 'a>(
         .collect()
 }
 
+/// The bytes of `rows` equal rows, one coefficient each under [`P8`], as one column after
+/// another: byte `c` of row `r` goes to `c * rows + r`, the layout [`hint`] and a scan read.
+///
+/// Refuses no rows, or bytes that are not whole rows. Allocation failure is an error rather
+/// than an abort, since a table can be large.
+pub fn byte_columns(rows: usize, data: &[u8]) -> Result<Vec<u8>, String> {
+    if rows == 0 || !data.len().is_multiple_of(rows) {
+        return Err("byte table shape".into());
+    }
+    let cols = data.len() / rows;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(data.len())
+        .map_err(|e| e.to_string())?;
+    values.resize(data.len(), 0);
+    // Transpose short row tiles so each destination write is contiguous,
+    // without repeatedly scanning the entire input at a row-sized stride.
+    const TILE_ROWS: usize = 32;
+    for (tile, input) in data.chunks(TILE_ROWS * cols).enumerate() {
+        let start = tile * TILE_ROWS;
+        let count = input.len() / cols;
+        for col in 0..cols {
+            let output = &mut values[col * rows + start..][..count];
+            for (value, row) in output.iter_mut().zip(input.chunks_exact(cols)) {
+                *value = row[col];
+            }
+        }
+    }
+    Ok(values)
+}
+
 /// Two-mask preprocessing for every block of a hint.
 pub fn preprocess(
     setup: &NativeSetup,
@@ -101,4 +132,24 @@ impl Entry for u16 {
 
 impl Entry for u8 {
     const MAX: u64 = u8::MAX as u64;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::byte_columns;
+
+    #[test]
+    fn byte_columns_transposes_a_partial_last_tile_and_refuses_partial_rows() {
+        // 70 rows of 3 bytes: two whole 32-row tiles and a last tile of 6 rows.
+        let (rows, cols) = (70, 3);
+        let data: Vec<u8> = (0..=u8::MAX).cycle().take(rows * cols).collect();
+        let columns = byte_columns(rows, &data).unwrap();
+        for row in 0..rows {
+            for col in 0..cols {
+                assert_eq!(columns[col * rows + row], data[row * cols + col]);
+            }
+        }
+        assert!(byte_columns(rows, &data[1..]).is_err());
+        assert!(byte_columns(0, &data).is_err());
+    }
 }

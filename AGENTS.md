@@ -26,6 +26,10 @@ Use ‘PQ transparent’ for outputs, receivers, coins, payments, balances, and 
   post-quantum transparent keys (ZIP 333 key derivation, `PqSigner`, key
   pool). Keep it free of Common crates other than
   `zakura-protocol`.
+- `zakura/recovery-tree`: package `zakura-recovery-tree`, a
+  library that rebuilds the Merkle paths of a wallet's notes in the rehashed
+  note trees. It depends only on the hash and error crates; keep it free of
+  node, wallet, network, async and Common crates.
 - Node chain readers live in wallet-pir; never add node or wallet-pir packages
   to this repository's dependency graph.
 - `wallet-lib/`: package `zakura-wallet-lib`; its `zakura` and `lrz` backends

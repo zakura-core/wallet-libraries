@@ -153,15 +153,18 @@ pub enum PirProduct {
     Transparent,
     /// Receiver inventory, filters, payment lookup and witnesses.
     Receiver,
+    /// Public note tree heads and private rows of note groups.
+    NotePaths,
 }
 
 impl PirProduct {
     /// Every product, in route-table order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Enhance,
         Self::Status,
         Self::Transparent,
         Self::Receiver,
+        Self::NotePaths,
     ];
 
     /// The canonical route prefix, without a trailing slash.
@@ -171,6 +174,7 @@ impl PirProduct {
             Self::Status => "/status/v1",
             Self::Transparent => "/transparent/v1",
             Self::Receiver => "/receiver/v1",
+            Self::NotePaths => "/note-paths/v1",
         }
     }
 }
@@ -263,6 +267,7 @@ mod tests {
                 "https://wallet-pir.example/edge/status/v1/init",
                 "https://wallet-pir.example/edge/transparent/v1/init",
                 "https://wallet-pir.example/edge/receiver/v1/init",
+                "https://wallet-pir.example/edge/note-paths/v1/init",
             ]
         );
         assert_eq!(

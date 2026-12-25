@@ -4834,6 +4834,7 @@ dependencies = [
  "zakura-pq-keys",
  "zakura-primitives",
  "zakura-protocol",
+ "zakura-recovery-tree",
  "zakura-transparent",
  "zip32 0.2.1",
 ]
@@ -4871,6 +4872,7 @@ dependencies = [
  "zakura-note-encryption",
  "zakura-orchard",
  "zakura-protocol",
+ "zakura-recovery-tree",
  "zakura-transparent",
 ]
 
@@ -4887,6 +4889,7 @@ dependencies = [
  "zakura-orchard",
  "zakura-pir-protocol",
  "zakura-pir-server-core",
+ "zakura-recovery-tree",
 ]
 
 [[package]]
@@ -4987,6 +4990,16 @@ dependencies = [
  "incrementalmerkletree-testing",
  "nonempty",
  "proptest",
+]
+
+[[package]]
+name = "zakura-recovery-tree"
+version = "0.1.0"
+dependencies = [
+ "blake2s_simd",
+ "hex",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

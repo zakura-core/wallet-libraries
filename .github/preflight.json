@@ -85,6 +85,19 @@
       ]
     },
     {
+      "name": "recovery-tree",
+      "paths": [
+        "zakura/recovery-tree/**"
+      ],
+      "argv": [
+        "python3",
+        "scripts/dev.py",
+        "test",
+        "--config",
+        "recovery-tree"
+      ]
+    },
+    {
       "name": "pczt-pq-spend",
       "paths": [
         "librustzcash/pczt/src/v3/roles.rs",
