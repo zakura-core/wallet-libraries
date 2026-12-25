@@ -32,6 +32,7 @@ impl RusqliteMigration for Migration {
     type Error = WalletMigrationError;
 
     fn up(&self, conn: &rusqlite::Transaction) -> Result<(), Self::Error> {
+        // A leaf has 64 bytes in Ironwood, 116 in Sapling and 148 in Orchard.
         conn.execute_batch(
             "CREATE TABLE recovery_sections (
     pool INTEGER NOT NULL,
@@ -43,9 +44,9 @@ impl RusqliteMigration for Migration {
 CREATE TABLE recovery_note_paths (
     pool INTEGER NOT NULL,
     position INTEGER NOT NULL,
-    leaf BLOB NOT NULL,
+    leaf BLOB NOT NULL CHECK(length(leaf) IN (64, 116, 148)),
     section INTEGER,
-    siblings BLOB,
+    siblings BLOB CHECK(length(siblings) % 32 = 0),
     PRIMARY KEY(pool, position),
     CHECK((section IS NULL) = (siblings IS NULL))
 );

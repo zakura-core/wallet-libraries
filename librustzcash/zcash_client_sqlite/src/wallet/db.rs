@@ -2337,9 +2337,9 @@ pub(super) const TABLE_RECOVERY_SECTIONS: &str = "CREATE TABLE recovery_sections
 pub(super) const TABLE_RECOVERY_NOTE_PATHS: &str = "CREATE TABLE recovery_note_paths (
     pool INTEGER NOT NULL,
     position INTEGER NOT NULL,
-    leaf BLOB NOT NULL,
+    leaf BLOB NOT NULL CHECK(length(leaf) IN (64, 116, 148)),
     section INTEGER,
-    siblings BLOB,
+    siblings BLOB CHECK(length(siblings) % 32 = 0),
     PRIMARY KEY(pool, position),
     CHECK((section IS NULL) = (siblings IS NULL))
 )";
