@@ -57,6 +57,8 @@ CONFIGS = {
     "pq-keys": (["-p", "zakura-pq-keys"], ["test-dependencies"]),
     # Library that rebuilds note paths of the rehashed trees.
     "recovery-tree": (["-p", "zakura-recovery-tree"], []),
+    # Downloads and storage for those paths in the wallet crates.
+    "recovery-trees": (["-p", "zakura-client-backend", "-p", "zakura-client-sqlite"], ["orchard", "recovery-trees", "test-dependencies", "unstable"]),
     # Unpublished single-key PQ transparent payments on Regtest.
     "pq-transparent-regtest": (["-p", "zakura-pczt", "-p", "zakura-client-backend", "-p", "zakura-client-sqlite"], ["zakura-client-sqlite/orchard", "zakura-client-backend/lightwalletd-tonic-transport"]),
     # Role lanes cover formats and server-only helpers independently.

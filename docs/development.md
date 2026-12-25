@@ -54,6 +54,7 @@ python3 scripts/dev.py verify
 | `pir-config` | Wallet PIR config profile (schema, normalized server identity, explicit server selection) and its `wallet-pir-config` CLI |
 | `pq-keys` | Post-quantum transparent keys: ZIP 333 seed derivation, signer interface with a fake signer, and the key pool |
 | `recovery-tree` | Library that rebuilds the Merkle paths of notes in the rehashed note trees from section roots |
+| `recovery-trees` | Backend + SQLite; `orchard,recovery-trees,test-dependencies,unstable`: downloads and storage of those paths. CI runs its `recovery` and `init::` tests |
 | `pq-transparent-regtest` | NU8-gated single-key PQ transparent payments in ordinary builds: the ZIP 374 version 3 PCZT format, backend receivers and payments, and SQLite storage. The funded test requires a disposable node and indexer. |
 | `one-time-ivk-scenarios` | PIR-only wallet scenarios with an independent chain oracle (see its README). CI runs it nightly, not on PRs |
 

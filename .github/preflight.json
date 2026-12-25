@@ -98,6 +98,26 @@
       ]
     },
     {
+      "name": "recovery-trees",
+      "paths": [
+        "zakura/recovery-tree/**",
+        "librustzcash/zcash_client_backend/src/recovery.rs",
+        "librustzcash/zcash_client_sqlite/src/wallet/recovery.rs",
+        "librustzcash/zcash_client_sqlite/src/wallet/recovery/**",
+        "librustzcash/zcash_client_sqlite/src/wallet/init/migrations/recovery_trees.rs"
+      ],
+      "argv": [
+        "python3",
+        "scripts/dev.py",
+        "test",
+        "--config",
+        "recovery-trees",
+        "-p",
+        "zakura-client-sqlite",
+        "recovery"
+      ]
+    },
+    {
       "name": "pczt-pq-spend",
       "paths": [
         "librustzcash/pczt/src/v3/roles.rs",
