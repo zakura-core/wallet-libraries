@@ -34,7 +34,8 @@ pub enum PathError {
     /// The tail does not hold the anchor block.
     #[error("the tail does not hold the anchor block at height {0}")]
     AnchorNotInTail(u32),
-    /// The known root of a section differs from the one the tail's blocks give.
+    /// The known root of a section, or of the part of it that was filled when the root was
+    /// made, differs from the one the tail's blocks give.
     #[error("the blocks of section {0} do not hash to its known root")]
     SectionConflict(u32),
     /// The tree has no note at this position yet.
@@ -70,8 +71,12 @@ pub struct AnchorTree {
 impl AnchorTree {
     /// The tree after the block at `anchor_height`, which the tail has to hold.
     ///
-    /// Sections before the tail come from `sections`. Sections that both of them hold are
-    /// compared.
+    /// Sections before the tail come from `sections`. Where the tail holds notes that `sections`
+    /// has a root for, they are compared with it. This includes the first notes of a section that
+    /// was partly filled when its root was made. A section is not compared if the tree at this
+    /// anchor does not yet hold all notes below its known root.
+    ///
+    /// Nothing else about the tail is checked. See the [crate documentation](crate#what-is-checked).
     pub fn as_of(
         sections: &SectionRoots,
         tail: &Tail,
@@ -87,7 +92,6 @@ impl AnchorTree {
         }
         let first_section = tail.first_section();
         let full_sections = sections.full_sections();
-        let known = &sections.sections()[..full_sections as usize];
         if first_section > full_sections {
             return Err(PathError::MissingSections {
                 first_section,
@@ -103,15 +107,24 @@ impl AnchorTree {
         let mut roots = Vec::new();
         // A section has at most 2^16 notes, so its size fits.
         for (section, leaves) in (first_section..).zip(leaf_hashes.chunks(level.notes() as usize)) {
-            let is_full = leaves.len() as u64 == level.notes();
-            let section_rows =
-                Rows::build(pool, leaves.to_vec(), level.start(section), 0, level.get());
+            let start = level.start(section);
+            let build =
+                |leaves: &[NodeHash]| Rows::build(pool, leaves.to_vec(), start, 0, level.get());
+            let section_rows = build(leaves);
             let root = section_rows.root();
-            if is_full
-                && let Some(known) = known.get(section as usize)
-                && root != Some(known.root)
-            {
-                return Err(PathError::SectionConflict(section));
+            if let Some(known) = sections.sections().get(section as usize) {
+                // The known root of a partly filled section covers only its first notes.
+                let covered = (sections.notes() - start).min(level.notes()) as usize;
+                if let Some(covered_leaves) = leaves.get(..covered) {
+                    let computed = if covered == leaves.len() {
+                        root
+                    } else {
+                        build(covered_leaves).root()
+                    };
+                    if computed != Some(known.root) {
+                        return Err(PathError::SectionConflict(section));
+                    }
+                }
             }
             roots.extend(root);
             rows.push(section_rows);

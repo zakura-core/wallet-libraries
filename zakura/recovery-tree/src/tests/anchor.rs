@@ -159,6 +159,50 @@ fn parts_that_do_not_belong_together_are_refused() {
 }
 
 #[test]
+fn a_partly_filled_known_section_is_compared_with_the_tail() {
+    let pool = Pool::Orchard;
+    // The roots are known up to the block at height 101, where the second section has two notes.
+    let sections = Chain::new(pool, &[4, 2]).checked_sections(small());
+    let sizes = [4, 2, 1, 2];
+    let chain = Chain::new(pool, &sizes);
+    let tail = chain.tail(small(), 1);
+    for height in FIRST_HEIGHT..=chain.last_height() {
+        let tree = AnchorTree::as_of(&sections, &tail, height).unwrap();
+        assert_eq!(
+            tree.root(),
+            NaiveTree::new(pool, chain.notes_at(height)).root()
+        );
+    }
+
+    let with_wrong_note = |wrong: u32| {
+        let mut tail = Tail::new(pool, small(), 1).unwrap();
+        for (height, first_position, mut leaves) in chain.blocks() {
+            for (position, leaf) in (first_position..).zip(&mut leaves) {
+                if position == u64::from(wrong) {
+                    *leaf = super::leaf(pool, 99);
+                }
+            }
+            tail.append_block(height, block_hash(height), first_position, &leaves)
+                .unwrap();
+        }
+        tail
+    };
+    for position in [4, 5] {
+        let tail = with_wrong_note(position);
+        // The section holds two, three and then all four of its notes.
+        for height in 101..=103 {
+            assert_eq!(
+                AnchorTree::as_of(&sections, &tail, height).map(|_| ()),
+                Err(PathError::SectionConflict(1))
+            );
+        }
+    }
+    // The known root does not cover later notes, so only the tree's root shows this one.
+    let tree = AnchorTree::as_of(&sections, &with_wrong_note(6), 102).unwrap();
+    assert_ne!(tree.root(), NaiveTree::new(pool, 7).root());
+}
+
+#[test]
 fn stored_section_lists_have_to_fit_the_note_count() {
     let section = |end_height| SectionRoot {
         root: [0; 32],
