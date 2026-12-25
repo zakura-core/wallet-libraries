@@ -108,3 +108,14 @@ async fn a_head_without_a_full_group_opens_no_session() {
     );
     assert_eq!(http.requests.lock().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn a_head_of_a_newer_version_is_unsupported() {
+    let (mut http, _) = fixture(100);
+    // The version byte follows the four-byte magic.
+    http.head[4] += 1;
+    assert!(matches!(
+        transport::head(ORIGIN, &http, NETWORK, Pool::Ironwood).await,
+        Err(Error::Unsupported)
+    ));
+}

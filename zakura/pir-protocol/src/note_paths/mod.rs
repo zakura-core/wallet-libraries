@@ -101,6 +101,19 @@ pub enum Error {
     Endpoint(#[from] crate::endpoint::InvalidEndpoint),
 }
 
+/// A head of a newer version or other group sizes is [`Error::Unsupported`], as a manifest is;
+/// any other head that does not parse is [`Error::Malformed`].
+impl From<zakura_recovery_tree::HeadError> for Error {
+    fn from(error: zakura_recovery_tree::HeadError) -> Self {
+        use zakura_recovery_tree::{EncodingError, HeadError};
+        match error {
+            HeadError::Encoding(EncodingError::UnsupportedVersion(_))
+            | HeadError::WrongLayout { .. } => Error::Unsupported,
+            _ => Error::Malformed,
+        }
+    }
+}
+
 /// The rows a table covering `groups` full groups has: whole [`QUERY_BLOCK_ROWS`], or `None`
 /// if no table covers that many. A tree without a full group has no table.
 pub const fn allocated_rows(groups: u32) -> Option<u32> {

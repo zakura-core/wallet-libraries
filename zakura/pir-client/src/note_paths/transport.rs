@@ -39,7 +39,8 @@ impl<T: Transport> Transport for &T {
 /// Downloads and parses the head of `pool`'s tree on `network`.
 ///
 /// The head is untrusted: compare its height, block hash, note count and root with the
-/// wallet's own chain source before using it.
+/// wallet's own chain source before using it. A head of a newer version is
+/// [`Error::Unsupported`]: the service needs a newer client.
 pub async fn head<T: Transport>(
     origin: &str,
     http: &T,
@@ -47,7 +48,7 @@ pub async fn head<T: Transport>(
     pool: Pool,
 ) -> Result<Head, Error> {
     let bytes = http.get(&url(origin, "/head")?, MAX_HEAD_BYTES).await?;
-    Head::parse(&bytes, network, pool, LAYOUT).map_err(|_| Error::Malformed)
+    Ok(Head::parse(&bytes, network, pool, LAYOUT)?)
 }
 
 /// Opens a session for the table a checked `head` names, or `None` if it names none.
