@@ -55,8 +55,10 @@ CONFIGS = {
     "pir-config": (["-p", "zakura-pir-config"], []),
     # Encoding-independent PQ key derivation, signer interface and pool.
     "pq-keys": (["-p", "zakura-pq-keys"], ["test-dependencies"]),
-    # Unpublished library that rebuilds note paths of the rehashed trees.
+    # Library that rebuilds note paths of the rehashed trees.
     "recovery-tree": (["-p", "zakura-recovery-tree"], []),
+    # Downloads and storage for those paths in the wallet crates.
+    "recovery-trees": (["-p", "zakura-client-backend", "-p", "zakura-client-sqlite"], ["orchard", "transparent-inputs", "recovery-trees", "test-dependencies", "unstable"]),
     # Unpublished single-key PQ transparent payments on Regtest.
     "pq-transparent-regtest": (["-p", "zakura-pczt", "-p", "zakura-client-backend", "-p", "zakura-client-sqlite"], ["zakura-client-sqlite/orchard", "zakura-client-backend/lightwalletd-tonic-transport"]),
     # Role lanes cover formats and server-only helpers independently.

@@ -144,6 +144,13 @@ jobs:
             python3 scripts/dev.py check --profile test --config "$cfg"
           done
           python3 scripts/dev.py test --config orchard --doc
+      - name: Check and test recovery trees feature
+        run: |
+          # Other wallet tests do not depend on this feature. The schema tests do.
+          python3 scripts/dev.py check --profile test --config recovery-trees
+          for filter in wallet::recovery init::; do
+            python3 scripts/dev.py test --config recovery-trees -p zakura-client-sqlite "$filter"
+          done
       - name: Check and test sync feature
         run: |
           python3 scripts/dev.py check --profile test --config sync

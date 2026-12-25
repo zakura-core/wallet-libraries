@@ -250,6 +250,10 @@ fn sqlite_client_error_to_wallet_migration_error(e: SqliteClientError) -> Wallet
         | SqliteClientError::BackendError(_) => {
             unreachable!("we only call WalletRead methods; mutations can't occur")
         }
+        #[cfg(feature = "recovery-trees")]
+        SqliteClientError::RecoveryTreesChanged => {
+            unreachable!("migrations do not update the recovery trees")
+        }
         #[cfg(feature = "transparent-inputs")]
         SqliteClientError::AddressNotRecognized(_) => {
             unreachable!("we only call WalletRead methods; mutations can't occur")
@@ -1042,6 +1046,12 @@ mod tests {
             db::TABLE_PQ_TRANSPARENT_PROPOSALS,
             db::TABLE_PQ_TRANSPARENT_RECEIPTS,
             db::TABLE_PQ_TRANSPARENT_TRANSACTIONS,
+            #[cfg(feature = "recovery-trees")]
+            db::TABLE_RECOVERY_NOTE_PATHS,
+            #[cfg(feature = "recovery-trees")]
+            db::TABLE_RECOVERY_SECTIONS,
+            #[cfg(feature = "recovery-trees")]
+            db::TABLE_RECOVERY_TAIL_BLOCKS,
             db::TABLE_SAPLING_RECEIVED_NOTE_SPENDS,
             db::TABLE_SAPLING_RECEIVED_NOTES,
             db::TABLE_SAPLING_TREE_CAP,
