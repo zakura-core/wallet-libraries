@@ -52,11 +52,12 @@
 //! - A tree root proves the notes and their order, but not which block added them. So the section
 //!   roots file can state a wrong end height for a section, and after a rollback that section may
 //!   no longer be full. Honest blocks then do not fit to it.
-//! - For the same reason, if the wallet did not scan the block where a section ends, a server can
-//!   move its last notes to a later block. A trusted tree at that later block then confirms the
-//!   section with **too late an end**. Paths from that block on stay right. But when the tail is
-//!   downloaded again, it starts at the wrong block. If the true last block also added notes of the
-//!   next section, honest blocks then do not fit, and every update ends in
+//! - For the same reason, if the wallet did not scan the block where a section ends, or does not
+//!   know its number of notes, a server can move the section's last notes to a later block. A
+//!   trusted tree at that later block then confirms the section with **too late an end**. Paths from
+//!   that block on stay right. But when the tail or the next section is downloaded again, the
+//!   download starts at the wrong block. If a block before that one also added notes of the next
+//!   section, honest blocks then do not fit, and every update ends in
 //!   [`UpdateError::BlocksDoNotFit`] until [`start_over`] with a right file.
 //!
 //! The light wallet protocol has no source for a trusted root today: the caller has to bring one,
@@ -151,7 +152,9 @@ impl RecoveryRoots {
     /// No section roots beyond those the wallet stored earlier.
     ///
     /// If it stored nothing, all blocks since the pool's activation are downloaded. That is right
-    /// for a pool that the section roots file leaves out because it had no notes.
+    /// for a pool that the section roots file leaves out because it had no notes. For a pool with
+    /// many notes it is slow, and until trusted trees confirm the sections, every update and every
+    /// read of paths loads 32 bytes for each note into memory.
     pub fn stored(pool: Pool, level: SectionLevel) -> Self {
         Self {
             sections: SectionRoots::from_stored(pool, level, 0, vec![])
