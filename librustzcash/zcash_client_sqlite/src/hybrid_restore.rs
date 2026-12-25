@@ -92,6 +92,40 @@ fn hybrid_restore_rejects_incomplete_ranges_and_persists_the_memo() {
     let outputs = bob.scan(id, &tx);
     assert_eq!(outputs.len(), 1);
     let note_id = NoteId::new(tx.txid(), ShieldedPool::Ironwood, outputs[0].index() as u16);
+    let mut history = zcash_client_backend::regtest_hybrid::History::default();
+    history.append(&bob, &tx).unwrap();
+    assert_eq!(history.balance(), 100_000_000);
+    let alice = regtest_hybrid::Account::restore(NetworkType::Regtest, &[11; 32], 0).unwrap();
+    let destination = alice.receiver(orchard::keys::Scope::External, 0);
+    assert!(
+        history
+            .pay(
+                &bob,
+                params,
+                1u32.into(),
+                &destination,
+                50_000_000,
+                b"return"
+            )
+            .is_err()
+    );
+    let spend = history
+        .pay(
+            &bob,
+            params,
+            102u32.into(),
+            &destination,
+            50_000_000,
+            b"return",
+        )
+        .unwrap();
+    assert_eq!(
+        alice.scan((), &spend)[0].note().0.value().inner(),
+        50_000_000
+    );
+    history.append(&bob, &spend).unwrap();
+    assert_eq!(history.balance(), 49_950_000);
+    assert!(history.append(&bob, &spend).is_err());
     let keys = std::collections::HashMap::from([(id, bob)]);
     let hash = BlockHash([4; 32]);
     db.update_chain_tip(101u32.into()).unwrap();
