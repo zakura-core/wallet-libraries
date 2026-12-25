@@ -274,6 +274,11 @@ path = "tests/note_paths/transport.rs"
 required-features = ["note-paths"]
 
 [[test]]
+name = "note_paths_golden"
+path = "tests/note_paths/golden.rs"
+required-features = ["note-paths"]
+
+[[test]]
 name = "receiver_golden"
 path = "tests/receiver/golden.rs"
 required-features = ["receiver"]
