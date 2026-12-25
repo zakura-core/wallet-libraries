@@ -225,3 +225,136 @@ fn native_database_handles_partial_tiles() {
         }
     }
 }
+
+#[test]
+fn shifted_u32_and_interleaved_paths_match_u128_oracle() {
+    let make_data = |rows: usize| -> Vec<u8> {
+        (0..rows * COLS)
+            .map(|i| {
+                let row = i / COLS;
+                let col = i % COLS;
+                ((row.wrapping_mul(131))
+                    .wrapping_add(col.wrapping_mul(173))
+                    .wrapping_add(row ^ col)) as u8
+            })
+            .collect()
+    };
+    let check_all_cols = |data: &[u8], rows: usize, query: &[u64], actual: &[u64], label: &str| {
+        assert_eq!(actual.len(), COLS);
+        for col in 0..COLS {
+            let exact: u128 = (0..rows)
+                .map(|row| u128::from(data[row * COLS + col]) * u128::from(query[row]))
+                .sum();
+            assert_eq!(
+                actual[col],
+                (exact % u128::from(Q)) as u64,
+                "{label} col={col}"
+            );
+        }
+    };
+
+    // Exercise odd/tail row counts and full 2,048-row directory shape.
+    for rows in [1usize, 2, 3, 5, 35, 64] {
+        let data = make_data(rows);
+        let column_major = Database::new(rows, &data).unwrap();
+        let interleaved = if rows.is_multiple_of(4) {
+            let mut db = Database::new(rows, &data).unwrap();
+            db.interleave_columns();
+            Some(db)
+        } else {
+            None
+        };
+
+        let mut single_nonzero = vec![0u64; rows];
+        single_nonzero[rows / 2] = 0x0abc_def1u64 << 26;
+
+        let queries: Vec<(&str, Vec<u64>)> = vec![
+            ("zero", vec![0; rows]),
+            ("single_nonzero", single_nonzero),
+            // Exact crossover: shift = 21 leaves 33 active bits -> u64 fallback.
+            (
+                "shift_21_u64_fallback",
+                (0..rows)
+                    .map(|i| (((i as u64).wrapping_mul(0x9e37_79b9) | 1) << 21) & (Q - 1))
+                    .collect(),
+            ),
+            // Exact crossover: shift = 22 leaves 32 active bits -> u32 fast path.
+            (
+                "shift_22_u32_fast",
+                (0..rows)
+                    .map(|i| (((i as u64).wrapping_mul(0x9e37_79b9) | 1) << 22) & (Q - 1))
+                    .collect(),
+            ),
+            // 28-bit dithered P8 query shifted left by 26 bits (u32 fast path).
+            (
+                "shift_26_p8",
+                (0..rows)
+                    .map(|i| (((i as u64).wrapping_mul(0x9e37_79b9) & 0x0FFF_FFFF) << 26) & (Q - 1))
+                    .collect(),
+            ),
+            // 1-bit high-shift query (shift = 53).
+            (
+                "shift_53",
+                (0..rows).map(|i| ((i as u64) & 1) << 53).collect(),
+            ),
+            // Full-width unshifted query (u64 fallback).
+            (
+                "full_width_u64",
+                (0..rows)
+                    .map(|i| (i as u64).wrapping_mul(0x517c_c1b7_2722_0a95) & (Q - 1))
+                    .collect(),
+            ),
+            ("all_q_minus_1", vec![Q - 1; rows]),
+        ];
+
+        for (name, query) in &queries {
+            let got_col = column_major.multiply(query).unwrap();
+            check_all_cols(&data, rows, query, &got_col, &format!("rows={rows} {name}"));
+            if let Some(interleaved) = &interleaved {
+                let got_int = interleaved.multiply(query).unwrap();
+                assert_eq!(got_col, got_int, "rows={rows} {name} interleaved mismatch");
+            }
+        }
+    }
+
+    // Repeated u32 wraparound: 64 * 255 * 0xFFFF_FFFF overflows u32 thousands of times.
+    let rows = 64;
+    let max_data = vec![u8::MAX; rows * COLS];
+    let wrap_query = vec![0xFFFF_FFFFu64 << 22; rows];
+    let col_db = Database::new(rows, &max_data).unwrap();
+    let mut int_db = Database::new(rows, &max_data).unwrap();
+    int_db.interleave_columns();
+    let got_col = col_db.multiply(&wrap_query).unwrap();
+    let got_int = int_db.multiply(&wrap_query).unwrap();
+    assert_eq!(got_col, got_int);
+    check_all_cols(&max_data, rows, &wrap_query, &got_col, "u32_wraparound");
+
+    // Realistic 2,048-row directory shape: verify shifted P8 query on both layouts
+    // and check trimmed vs zero-padded 4,096-row companion equivalence.
+    let dir_rows = DIRECTORY_ROWS as usize;
+    let dir_data = make_data(dir_rows);
+    let p8_query: Vec<u64> = (0..dir_rows)
+        .map(|i| (((i as u64).wrapping_mul(0x9e37_79b9) & 0x0FFF_FFFF) << 26) & (Q - 1))
+        .collect();
+    let dir_col = Database::new(dir_rows, &dir_data).unwrap();
+    let mut dir_int = Database::new(dir_rows, &dir_data).unwrap();
+    dir_int.interleave_columns();
+    let got_dir_col = dir_col.multiply(&p8_query).unwrap();
+    let got_dir_int = dir_int.multiply(&p8_query).unwrap();
+    assert_eq!(got_dir_col, got_dir_int);
+    for col in [0, 1, 15, 16, 1023, 2048, COLS - 1] {
+        let exact: u128 = (0..dir_rows)
+            .map(|row| u128::from(dir_data[row * COLS + col]) * u128::from(p8_query[row]))
+            .sum();
+        assert_eq!(got_dir_col[col], (exact % u128::from(Q)) as u64);
+    }
+
+    // Companion zero-padded suffix: 2,048-row trimmed query matches 4,096-row query.
+    let mut padded_data = dir_data;
+    padded_data.resize(2 * dir_rows * COLS, 0);
+    let mut padded_query = p8_query;
+    padded_query.resize(2 * dir_rows, 0x0123_4567u64 << 26);
+    let mut padded_int = Database::new(2 * dir_rows, &padded_data).unwrap();
+    padded_int.interleave_columns();
+    assert_eq!(padded_int.multiply(&padded_query).unwrap(), got_dir_int);
+}

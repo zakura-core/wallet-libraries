@@ -2322,6 +2322,39 @@ pub(super) const TABLE_PQ_TRANSPARENT_CHANGE_HOLDS: &str =
     address_id INTEGER NOT NULL UNIQUE REFERENCES addresses(id) ON DELETE CASCADE
 )";
 
+/// Roots of full sections of the rehashed note trees, once a trusted tree root covers them.
+#[cfg(all(test, feature = "recovery-trees"))]
+pub(super) const TABLE_RECOVERY_SECTIONS: &str = "CREATE TABLE recovery_sections (
+    pool INTEGER NOT NULL,
+    section INTEGER NOT NULL,
+    root BLOB NOT NULL CHECK(length(root) = 32),
+    end_height INTEGER NOT NULL,
+    PRIMARY KEY(pool, section)
+)";
+
+/// Leaves of the wallet's notes, with their siblings inside a section whose root is stored.
+#[cfg(all(test, feature = "recovery-trees"))]
+pub(super) const TABLE_RECOVERY_NOTE_PATHS: &str = "CREATE TABLE recovery_note_paths (
+    pool INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    leaf BLOB NOT NULL CHECK(length(leaf) IN (64, 116, 148)),
+    section INTEGER,
+    siblings BLOB CHECK(length(siblings) % 32 = 0),
+    PRIMARY KEY(pool, position),
+    CHECK((section IS NULL) = (siblings IS NULL))
+)";
+
+/// Leaf hashes of the blocks after the stored sections.
+#[cfg(all(test, feature = "recovery-trees"))]
+pub(super) const TABLE_RECOVERY_TAIL_BLOCKS: &str = "CREATE TABLE recovery_tail_blocks (
+    pool INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    block_hash BLOB NOT NULL CHECK(length(block_hash) = 32),
+    first_position INTEGER NOT NULL,
+    leaf_hashes BLOB NOT NULL CHECK(length(leaf_hashes) % 32 = 0),
+    PRIMARY KEY(pool, height)
+)";
+
 pub(super) const TABLE_PQ_TRANSPARENT_PROPOSALS: &str = "CREATE TABLE pq_transparent_proposals (
     id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
     account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,

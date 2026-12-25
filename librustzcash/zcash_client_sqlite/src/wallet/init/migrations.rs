@@ -59,6 +59,8 @@ pub(crate) use pq_transparent_pczt_v3::MIGRATION_ID as PQ_TRANSPARENT_PCZT_V3;
 mod pq_transparent_schema_repair;
 mod received_notes_nullable_nf;
 mod receiving_key_scopes;
+#[cfg(feature = "recovery-trees")]
+mod recovery_trees;
 mod sapling_memo_consistency;
 mod sent_notes_to_internal;
 mod shardtree_support;
@@ -144,6 +146,8 @@ use super::WalletMigrationError;
 /// [`WalletMigrator::with_external_migrations`]: super::WalletMigrator::with_external_migrations
 #[cfg(feature = "unstable")]
 pub mod ids {
+    #[cfg(feature = "recovery-trees")]
+    pub use super::recovery_trees::MIGRATION_ID as RECOVERY_TREES;
     pub use super::{
         account_delete_cascade::MIGRATION_ID as ACCOUNT_DELETE_CASCADE,
         add_account_birthdays::MIGRATION_ID as ADD_ACCOUNT_BIRTHDAYS,
@@ -457,6 +461,8 @@ pub(super) fn all_migrations<
         }),
         Box::new(pq_transparent_compact_storage::Migration),
         Box::new(pq_transparent_change_holds::Migration),
+        #[cfg(feature = "recovery-trees")]
+        Box::new(recovery_trees::Migration),
         Box::new(orchard_ironwood_migration_tables::Migration),
         Box::new(tree_retained_checkpoints::Migration),
         Box::new(note_locking::Migration),
@@ -771,7 +777,12 @@ pub(crate) fn forget_txid_enhancement(conn: &rusqlite::Connection) {
 }
 
 /// Leaf migrations as of the current repository state.
+#[cfg(not(feature = "recovery-trees"))]
 pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_change_holds::MIGRATION_ID];
+
+/// Leaf migrations as of the current repository state.
+#[cfg(feature = "recovery-trees")]
+pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[recovery_trees::MIGRATION_ID];
 
 pub(super) fn verify_network_compatibility<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
@@ -889,6 +900,8 @@ pub(crate) mod tests {
             ids::PQ_TRANSPARENT_PCZT_V3,
             ids::PQ_TRANSPARENT_COMPACT_STORAGE,
             ids::PQ_TRANSPARENT_CHANGE_HOLDS,
+            #[cfg(feature = "recovery-trees")]
+            ids::RECOVERY_TREES,
             ids::DROP_ZIP318_POOL_MIGRATION,
             ids::ENSURE_DEFAULT_TRANSPARENT_ADDRESS,
             ids::ENSURE_ORCHARD_UA_RECEIVER,

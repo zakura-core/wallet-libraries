@@ -73,6 +73,8 @@ pub mod fees;
 pub mod pq_transparent;
 pub mod proposal;
 pub mod proto;
+#[cfg(feature = "recovery-trees")]
+pub mod recovery;
 pub mod scan;
 pub mod scanning;
 pub mod wallet;

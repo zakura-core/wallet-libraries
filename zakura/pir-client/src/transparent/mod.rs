@@ -99,13 +99,13 @@ pub use wallet_boundary::RecoveryHash;
 // What a caller implements for `pass` and `discover_active_addresses`: the chain view
 // (or `WalletChain`), and transports that reach the service and map its refusals.
 #[cfg(feature = "recovery")]
-pub use crate::transparent::engine::ChainView;
-#[cfg(feature = "recovery")]
 pub use crate::transparent::engine::client::Table;
 #[cfg(feature = "recovery")]
 pub use crate::transparent::engine::transport::{
     BoxError, FilterSource, Overloaded, ShardRequest, ShardTransport, StaleRevision, refusal,
 };
+#[cfg(feature = "recovery")]
+pub use crate::transparent::engine::{Anchor, ChainView};
 
 pub mod filter;
 pub mod native;

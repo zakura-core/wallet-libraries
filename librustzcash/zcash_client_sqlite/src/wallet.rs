@@ -203,6 +203,8 @@ pub(crate) mod one_time_rewind;
 #[cfg(feature = "orchard")]
 pub(crate) mod orchard;
 pub mod pq_transparent;
+#[cfg(feature = "recovery-trees")]
+pub(crate) mod recovery;
 pub(crate) mod sapling;
 pub(crate) mod scanning;
 pub(crate) mod transaction_reconfirmation;
@@ -887,6 +889,8 @@ pub(crate) fn delete_account(
     ironwood_hooks::suspend_orphaned_ironwood_enhancement(conn)?;
     #[cfg(feature = "orchard")]
     enhance_pir::retire_after_account_deletion(conn)?;
+    #[cfg(feature = "recovery-trees")]
+    recovery::remove_unowned_notes(conn)?;
 
     Ok(())
 }
@@ -4534,6 +4538,8 @@ pub(crate) fn truncate_to_height_internal<P: consensus::Parameters>(
     // truncation height.
     one_time_rewind::truncate(conn, rescan_floor)?;
     pq_transparent::invalidate_above(conn, rescan_floor)?;
+    #[cfg(feature = "recovery-trees")]
+    recovery::truncate_to_height(conn, rescan_floor)?;
     // Mark transparent utxos as un-mined. Since the TXO is now not mined, it would ideally be
     // considered to have been returned to the mempool; it _might_ be spendable in this state, but
     // we must also set its max_observed_unspent_height field to NULL because the transaction may

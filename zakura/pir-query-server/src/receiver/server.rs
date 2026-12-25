@@ -31,6 +31,7 @@ fn prepare_rows<M: Table>(manifest: &M, data: Vec<u8>) -> Result<Prepared, Error
         Kind::Companion => Selection::AllOrPrefix(manifest.query_rows()),
     };
     let database = Database::new(profile.rows, &data)?;
+    drop(data);
     let shape = Shape {
         rows: profile.rows,
         masks: &profile.masks,
