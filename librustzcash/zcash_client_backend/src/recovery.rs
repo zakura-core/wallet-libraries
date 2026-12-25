@@ -48,7 +48,7 @@
 //!   update compares them. This ties them to the wallet's chain, but **not their notes**: the
 //!   server states both the hash and the notes of a compact block, and nothing in it connects
 //!   them. Wrong notes in the tail are noticed only once a trusted root covers them, and until
-//!   then they give paths that lead to a wrong root.
+//!   then the wallet cannot return a verified path for that anchor.
 //! - A tree root proves the notes and their order, but not which block added them. So the section
 //!   roots file can state a wrong end height for a section, and after a rollback that section may
 //!   no longer be full. Honest blocks then do not fit to it.
@@ -70,15 +70,12 @@
 //! downloads, and after too late an end a [`start_over`], but no update loses a root that the
 //! caller vouched for.
 //!
-//! Always compare [`RecoveryPath::root`] with a root from a trusted source before using a path. If
-//! they differ, pass the trusted tree to [`RecoveryRoots::trust`] and update again: the tail is
-//! then found to be wrong and downloaded again.
+//! Path reads require the independently trusted tree for the requested block. If the stored
+//! tree disagrees, no path is returned. Pass that tree to [`RecoveryRoots::trust`] and update
+//! again to repair the tail.
 //!
-//! # Paths from a public head
-//!
-//! With the `orchard` feature, `RecoveryHeadRead` and `RecoveryHeadWrite` store the data for a
-//! second way to a path, which downloads no blocks. It shares only the wallet's notes with the
-//! rest of this module.
+//! With the `orchard` feature, `RecoveryHeadRead` and `RecoveryHeadWrite` also support
+//! paths from a public Ironwood head and private queries.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -211,9 +208,16 @@ pub struct RecoveryPath {
 }
 
 impl RecoveryPath {
-    /// Joins a path with its leaf, and computes the root they lead to.
-    pub fn new(path: MerklePath, leaf: Leaf) -> Result<Self, PathError> {
+    /// Accepts a path only if the note is in range and the path leads to the trusted root.
+    /// The caller must check the block and tree size when selecting the anchor.
+    pub fn new(path: MerklePath, leaf: Leaf, trusted: &TreeState) -> Result<Self, PathError> {
+        if u64::from(path.position()) >= trusted.notes {
+            return Err(PathError::NoteNotInTree(path.position()));
+        }
         let root = path.root(&leaf)?;
+        if root != trusted.root {
+            return Err(PathError::PathMismatch(path.position()));
+        }
         Ok(Self { path, leaf, root })
     }
 
@@ -227,10 +231,7 @@ impl RecoveryPath {
         &self.leaf
     }
 
-    /// The root of the tree this path leads to. If the path comes from
-    /// [`RecoveryTreeRead::get_recovery_path`], the root was computed from downloaded blocks:
-    /// compare it with a root from a trusted source before using the path. See the [module
-    /// documentation](self).
+    /// The trusted root verified when constructing this path.
     pub fn root(&self) -> &NodeHash {
         &self.root
     }
@@ -250,8 +251,9 @@ pub struct RecoveryNote {
 /// Reads the data for paths in the rehashed trees.
 pub trait RecoveryTreeRead: WalletRead {
     /// The paths of the unspent notes at `positions`, in the same order, in the tree after the
-    /// block at `anchor_height`. This builds the tree once for all of them, so ask for all notes
-    /// together.
+    /// block identified by `trusted`. Supply the tree state for this pool from an independent
+    /// source. The stored anchor must match its height, block hash, note count and root.
+    /// A mismatch returns `None` for every position. The tree is built once for the batch.
     ///
     /// `level` is the section size the data was stored with, [`SectionLevel::PRODUCTION`] outside
     /// of tests.
@@ -265,7 +267,7 @@ pub trait RecoveryTreeRead: WalletRead {
         level: SectionLevel,
         pool: Pool,
         positions: &[u32],
-        anchor_height: BlockHeight,
+        trusted: &TreeState,
     ) -> Result<Vec<Option<RecoveryPath>>, Self::Error>;
 
     /// [`get_recovery_paths`](Self::get_recovery_paths) for a single note.
@@ -274,9 +276,9 @@ pub trait RecoveryTreeRead: WalletRead {
         level: SectionLevel,
         pool: Pool,
         position: u32,
-        anchor_height: BlockHeight,
+        trusted: &TreeState,
     ) -> Result<Option<RecoveryPath>, Self::Error> {
-        let paths = self.get_recovery_paths(level, pool, &[position], anchor_height)?;
+        let paths = self.get_recovery_paths(level, pool, &[position], trusted)?;
         Ok(paths.into_iter().flatten().next())
     }
 
@@ -303,7 +305,8 @@ pub trait RecoveryTreeRead: WalletRead {
 /// `tip` is the height and hash of the last block that the wallet had scanned when the update
 /// started. A method that takes it fails without a change if the wallet no longer has this block, or
 /// if it would store something from a later block. So after a rollback nothing from the old branch
-/// is stored.
+/// is stored. Writes of note data must check in the same transaction that the wallet still
+/// owns each position, since an account can be deleted during a download.
 pub trait RecoveryTreeWrite: RecoveryTreeRead {
     /// Removes everything stored for the pool without reading it, so that this also replaces
     /// damaged data, and stores `sections`. The caller vouches for their roots.

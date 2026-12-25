@@ -20,7 +20,7 @@ use zcash_client_backend::recovery::{
     BlockRef, RecoveryNote, RecoveryPath, RecoveryTreeRead, RecoveryTreeWrite, restore_tail,
     zakura_recovery_tree::{
         AnchorTree, Leaf, NodeHash, PathError, Pool, SectionLevel, SectionPath, SectionRoot,
-        SectionRoots, TailBlock,
+        SectionRoots, TailBlock, TreeState,
     },
 };
 use zcash_protocol::{
@@ -39,11 +39,11 @@ impl<C: Borrow<Connection>, P: consensus::Parameters, CL, R> RecoveryTreeRead
         level: SectionLevel,
         pool: Pool,
         positions: &[u32],
-        anchor_height: BlockHeight,
+        trusted: &TreeState,
     ) -> Result<Vec<Option<RecoveryPath>>, Self::Error> {
         // Sections, tail and paths must come from one consistent read.
         in_one_read(self.conn.borrow(), |conn| {
-            paths(conn, level, pool, positions, anchor_height)
+            paths(conn, level, pool, positions, trusted)
         })
     }
 
@@ -288,16 +288,39 @@ pub(crate) fn paths(
     level: SectionLevel,
     pool: Pool,
     positions: &[u32],
-    anchor_height: BlockHeight,
+    trusted: &TreeState,
 ) -> Result<Vec<Option<RecoveryPath>>, SqliteClientError> {
+    // Check both the downloaded block and any matching scan record in this read snapshot.
+    let matches_block = conn.query_row(
+        &format!(
+            "SELECT EXISTS (
+                SELECT 1 FROM recovery_tail_blocks t LEFT JOIN blocks b ON b.height = t.height
+                WHERE t.pool = ? AND t.height = ? AND t.block_hash = ?
+                  AND (b.height IS NULL OR b.hash = t.block_hash)
+                  AND COALESCE(b.{}_commitment_tree_size = ?, 1)
+            )",
+            table_prefix(pool)
+        ),
+        params![
+            code(pool),
+            trusted.height,
+            trusted.block_hash,
+            trusted.notes
+        ],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !matches_block {
+        return Ok(vec![None; positions.len()]);
+    }
     let sections = sections(conn, pool)?;
     // A vector length always fits in 64 bits, and only full sections are stored.
     let notes = (sections.len() as u64).saturating_mul(level.notes());
     let sections = SectionRoots::from_stored(pool, level, notes, sections).map_err(corrupted)?;
     let tail = restore_tail(pool, level, sections.full_sections(), tail(conn, pool)?)
         .map_err(corrupted)?;
-    let tree = match AnchorTree::as_of(&sections, &tail, anchor_height.into()) {
-        Ok(tree) => tree,
+    let tree = match AnchorTree::as_of(&sections, &tail, trusted.height) {
+        Ok(tree) if tree.notes() == trusted.notes && tree.root() == Some(trusted.root) => tree,
+        Ok(_) => return Ok(vec![None; positions.len()]),
         // The next update fills the gap, or downloads the tail again.
         Err(
             PathError::AnchorNotInTail(_)
@@ -308,7 +331,7 @@ pub(crate) fn paths(
     };
     positions
         .iter()
-        .map(|position| path(conn, &tree, pool, *position))
+        .map(|position| path(conn, &tree, pool, *position, trusted))
         .collect()
 }
 
@@ -317,6 +340,7 @@ fn path(
     tree: &AnchorTree,
     pool: Pool,
     position: u32,
+    trusted: &TreeState,
 ) -> Result<Option<RecoveryPath>, SqliteClientError> {
     let Some((leaf, siblings)) = conn
         .prepare_cached(
@@ -334,11 +358,11 @@ fn path(
         .map(|siblings| section_path(position, leaf, &siblings))
         .transpose()?;
     match tree.path(position, section_path.as_ref()) {
-        Ok(path) => {
-            let path = RecoveryPath::new(path, leaf).map_err(corrupted_path)?;
-            // The next update replaces a leaf that does not match.
-            Ok(Some(path).filter(|path| tree.root().as_ref() == Some(path.root())))
-        }
+        Ok(path) => match RecoveryPath::new(path, leaf, trusted) {
+            Ok(path) => Ok(Some(path)),
+            Err(PathError::PathMismatch(_)) => Ok(None),
+            Err(error) => Err(corrupted_path(error)),
+        },
         // The next update rebuilds a path that does not match.
         Err(
             PathError::NoteNotInTree(_)
@@ -492,6 +516,31 @@ pub(crate) fn remove_unowned_notes(conn: &rusqlite::Transaction) -> Result<(), S
     Ok(())
 }
 
+/// An account can disappear while a request is in flight. Check the whole batch inside
+/// the write transaction, scanning the pool's received notes at most once.
+fn check_owned_positions(
+    conn: &rusqlite::Transaction,
+    pool: Pool,
+    positions: impl Iterator<Item = u32>,
+) -> Result<(), SqliteClientError> {
+    let mut missing = positions.collect::<std::collections::BTreeSet<_>>();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT commitment_tree_position FROM {}_received_notes
+         WHERE commitment_tree_position IS NOT NULL",
+        table_prefix(pool)
+    ))?;
+    for position in stmt.query_map([], |row| row.get::<_, u32>(0))? {
+        missing.remove(&position?);
+        if missing.is_empty() {
+            return Ok(());
+        }
+    }
+    Err(SqliteClientError::RecoveryTreesChanged)
+}
+
 pub(crate) fn put_paths(
     conn: &rusqlite::Transaction,
     pool: Pool,
@@ -509,6 +558,7 @@ pub(crate) fn put_paths(
     if stored != Some(*root) {
         return Err(SqliteClientError::RecoveryTreesChanged);
     }
+    check_owned_positions(conn, pool, paths.iter().map(SectionPath::position))?;
     for path in paths {
         // Every node of a full section exists.
         let siblings = path
@@ -545,6 +595,7 @@ pub(crate) fn put_tail_blocks(
     notes: &[(u32, Leaf)],
 ) -> Result<(), SqliteClientError> {
     check_tip(conn, tip, blocks.iter().map(|block| block.height))?;
+    check_owned_positions(conn, pool, notes.iter().map(|(position, _)| *position))?;
     for block in blocks {
         put_tail_block(conn, pool, sections_before, previous, block)?;
         previous = Some((block.height, block.block_hash));

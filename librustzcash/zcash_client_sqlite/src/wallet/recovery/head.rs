@@ -163,7 +163,7 @@ fn path<P: consensus::Parameters>(
         return Ok(None);
     };
     match head.path(position, &note.leaf, note.siblings.as_ref()) {
-        Ok(path) => RecoveryPath::new(path, note.leaf)
+        Ok(path) => RecoveryPath::new(path, note.leaf, trusted)
             .map(Some)
             .map_err(corrupted),
         // The next update takes a newer head, or fetches the siblings again.

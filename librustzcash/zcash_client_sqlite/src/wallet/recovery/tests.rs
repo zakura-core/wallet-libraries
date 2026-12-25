@@ -410,7 +410,13 @@ impl Test {
             height,
             block_hash: self.chain().blocks[index].hash[..].try_into().unwrap(),
             notes: tree.rows[0].len() as u64,
-            root: tree.root(),
+            // Before the first note there is no root. Even a supplied placeholder
+            // must yield no paths for that block.
+            root: if tree.rows[0].is_empty() {
+                [0; 32]
+            } else {
+                tree.root()
+            },
         }
     }
 
@@ -464,7 +470,7 @@ impl Test {
 
     fn path(&self, pool: Pool, position: u32, height: u32) -> Option<RecoveryPath> {
         self.db()
-            .get_recovery_path(self.level, pool, position, height.into())
+            .get_recovery_path(self.level, pool, position, &self.trusted(pool, height))
             .unwrap()
     }
 
@@ -482,7 +488,7 @@ impl Test {
             let tree = self.naive_tree(pool, height);
             let paths = self
                 .db()
-                .get_recovery_paths(self.level, pool, &notes, height.into())
+                .get_recovery_paths(self.level, pool, &notes, &self.trusted(pool, height))
                 .unwrap();
             assert_eq!(paths.len(), notes.len());
             for (position, path) in notes.iter().zip(paths) {
@@ -764,13 +770,11 @@ fn a_lie_about_a_note_in_a_filling_section_can_be_corrected() {
     let filled = START + 5;
     let tip = test.tip();
     let honest = test.trusted(Pool::Sapling, filled);
-    let honest_root = test.naive_tree(Pool::Sapling, tip).root();
 
-    // Nothing the wallet has can show the lie, but the path leads to a wrong root.
+    // The update has no trusted root for the new blocks. The read does and rejects the path.
     test.fault(Fault::Changes(filled, change_note));
     test.update(from_ref(&roots)).unwrap();
-    let path = test.path(Pool::Sapling, 9, tip).unwrap();
-    assert_ne!(path.root(), &honest_root);
+    assert_eq!(test.path(Pool::Sapling, 9, tip), None);
     // The root of the wrong section was not stored as known, and its leaves were kept.
     assert_eq!(test.stored_sections(Pool::Sapling), 2);
 
@@ -1470,6 +1474,70 @@ fn a_rollback_across_the_true_end_of_a_section_with_a_too_low_end() {
         let notes = test.check_paths(Pool::Sapling, test.tip());
         assert_eq!(notes, if has_note { 3 } else { 2 });
     }
+}
+
+#[test]
+fn deleting_an_account_during_a_download_cannot_restore_its_note_data() {
+    // The first request fetches a completed section, the second fetches the tail.
+    for request in [1, 2] {
+        let mut test = Test::new(SAPLING);
+        let roots = test.roots(Pool::Sapling, test.tip());
+        let account = test.st.test_account().unwrap().id();
+        let mut other = test.second_wallet();
+        test.during_request(request, move |_| {
+            other.delete_account(account).unwrap();
+        });
+        assert!(matches!(
+            test.update(&[roots]),
+            Err(UpdateError::Wallet(SqliteClientError::RecoveryTreesChanged))
+        ));
+        let stored: u32 = test
+            .db()
+            .conn
+            .query_row("SELECT COUNT(*) FROM recovery_note_paths", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, 0);
+    }
+}
+
+#[test]
+fn path_reads_require_the_trusted_block_count_and_root() {
+    let mut test = Test::new(SAPLING);
+    let pool = Pool::Sapling;
+    let trusted = test.trusted(pool, test.tip());
+    test.update(&[test.roots(pool, test.tip())]).unwrap();
+    let db = test.db();
+    let paths = |state: &TreeState| db.get_recovery_paths(LEVEL, pool, &[1, 9], state).unwrap();
+    assert!(paths(&trusted).iter().all(Option::is_some));
+    let mut wrong_root = trusted;
+    wrong_root.root[0] ^= 1;
+    let mut wrong_hash = trusted;
+    wrong_hash.block_hash[0] ^= 1;
+    for mismatch in [
+        wrong_root,
+        wrong_hash,
+        TreeState {
+            height: trusted.height - 1,
+            ..trusted
+        },
+        TreeState {
+            notes: trusted.notes + 1,
+            ..trusted
+        },
+    ] {
+        assert_eq!(paths(&mismatch), [None, None]);
+        assert_eq!(
+            db.get_recovery_path(LEVEL, pool, 1, &mismatch).unwrap(),
+            None
+        );
+    }
+    let path = test.path(pool, 1, trusted.height).unwrap();
+    assert!(matches!(
+        RecoveryPath::new(path.path().clone(), *path.leaf(), &wrong_root),
+        Err(PathError::PathMismatch(1))
+    ));
 }
 
 #[test]
