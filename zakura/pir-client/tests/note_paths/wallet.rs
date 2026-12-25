@@ -8,7 +8,8 @@ use std::sync::Mutex;
 use orchard::keys::{FullViewingKey, SpendingKey};
 use zakura_pir_client::note_paths::{
     Error, Head, LAYOUT, Leaf, MIN_QUERIES, NO_TABLE_ID, Pool, TreeState, UpdateError,
-    transport::Transport, update_note_paths,
+    transport::{self, Transport},
+    update_note_paths,
 };
 use zakura_pir_publisher::note_paths::{HeadBlock, NodeHash, NoteTree};
 use zakura_pir_query_server::note_paths::server::Server;
@@ -128,7 +129,8 @@ impl Service {
         Ok(route)
     }
 
-    /// The number of head, table and query requests since the last call. There are no others.
+    /// The number of head, table and query requests since the last call. There are no others. The
+    /// head is the one that [`Test::update`] gets for the wallet step.
     fn requests(&self) -> [usize; 3] {
         let requests = std::mem::take(&mut *self.requests.lock().unwrap());
         let counts = ["/head", "/public/", "/query"]
@@ -159,7 +161,7 @@ fn note_tree(leaves: &[Leaf]) -> NoteTree {
     tree
 }
 
-/// A request for the head only.
+/// A request for the head only, so none by the wallet step.
 const HEAD_ONLY: [usize; 3] = [1, 0, 0];
 /// One lookup of up to four groups.
 const ONE_PLAN: [usize; 3] = [1, 1, MIN_QUERIES];
@@ -286,13 +288,15 @@ impl Test {
         Service::new(&self.leaves, table_leaves, height, block_hash)
     }
 
+    /// Gets the head and runs the wallet step with it, as an application would.
     async fn update(
         &mut self,
         service: &Service,
         trusted: &TreeState,
     ) -> Result<(), UpdateError<SqliteClientError>> {
+        let head = transport::head(ORIGIN, service, NETWORK, Pool::Ironwood).await?;
         let db = self.st.wallet_mut().db_mut();
-        update_note_paths(ORIGIN, service, NETWORK, db, trusted).await
+        update_note_paths(ORIGIN, service, NETWORK, db, &head, trusted).await
     }
 
     /// Updates to the last block and compares every path. Returns the requests made.
@@ -412,7 +416,6 @@ async fn a_failing_service_stores_nothing_and_gets_no_other_request() {
     let trusted = test.trusted();
     let mut service = test.service();
     for (route, requests) in [
-        ("/head", HEAD_ONLY),
         ("/public/", [1, 1, 0]),
         // The rest of the plan is sent all the same, so that the failure shows nothing.
         ("/query", ONE_PLAN),
@@ -470,7 +473,7 @@ async fn a_head_that_is_not_the_trusted_tree_is_refused() {
     let service = test.service();
     let nothing = (None, vec![0]);
 
-    // A block above the wallet's, and another block at a scanned height. No request is made.
+    // A block above the wallet's, and another block at a scanned height.
     for unknown in [
         TreeState {
             height: trusted.height + 1,
@@ -486,7 +489,7 @@ async fn a_head_that_is_not_the_trusted_tree_is_refused() {
             matches!(result, Err(UpdateError::NotInWalletChain(height)) if height == unknown.height),
             "{result:?}"
         );
-        assert_eq!(service.requests(), [0, 0, 0]);
+        assert_eq!(service.requests(), HEAD_ONLY);
     }
 
     let (height, block_hash) = test.tip();
@@ -540,10 +543,11 @@ async fn an_empty_pool_and_notes_newer_than_the_head_are_no_error() {
     test.update(&service, &trusted).await.unwrap();
     assert_eq!(test.stored().0.unwrap().notes(), 0);
 
-    // The same head again, after the wallet has found a note in a later block.
-    test.receive_at(10);
+    // The same head again, after the wallet has found a note in a later block. The note is right
+    // after the last one of the head's tree.
+    test.receive_at(0);
     test.update(&service, &trusted).await.unwrap();
     assert_eq!(service.requests(), [2, 0, 0]);
-    assert!(!test.has_path(10));
+    assert!(!test.has_path(0));
     assert_eq!(test.update_and_check().await, HEAD_ONLY);
 }

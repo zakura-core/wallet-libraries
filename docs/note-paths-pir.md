@@ -73,13 +73,19 @@ starts again from the head.
 
 ## The wallet step
 
-`update_note_paths` does all of this for a wallet's unspent Ironwood notes. The caller gives
-it a `TreeState` it trusts, the tree after one block the wallet has scanned.
+`update_note_paths` does the rest for a wallet's unspent Ironwood notes, once the caller has a
+head and a tree to compare it with. The caller
 
-1. It compares the block hash of that tree with the wallet's own. If they differ, it asks
-   for nothing.
-2. It downloads the head and compares it with the trusted tree. If the head is for another
-   height, the error says which, and the caller gets the trusted tree of that height.
+1. downloads the Ironwood head with `transport::head`,
+2. scans at least up to the height of the head,
+3. gets the `TreeState` after the block at that height from a source it trusts,
+4. and calls `update_note_paths` with both.
+
+The update then works as follows.
+
+1. It compares the block hash of the trusted tree with the wallet's own. If they differ, it
+   asks for nothing.
+2. It compares the head with the trusted tree.
 3. It looks for notes whose stored siblings are missing or do not fit the head. A note newer
    than the head is left out.
 4. If there are any, it opens the table, sends one plan for their groups and checks each row

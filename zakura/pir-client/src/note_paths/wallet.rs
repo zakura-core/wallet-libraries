@@ -1,6 +1,6 @@
 //! The wallet step: brings the stored note paths of a wallet up to one block.
 use super::{
-    Error, LAYOUT, Pool, TreeState,
+    Error, Head, LAYOUT, TreeState,
     transport::{self, Transport},
 };
 use zcash_client_backend::recovery::{
@@ -9,15 +9,17 @@ use zcash_client_backend::recovery::{
 };
 use zcash_primitives::block::BlockHash;
 
-/// Why an update stopped. It stored nothing, and the caller can run it again.
+/// Why an update stopped. It stored nothing, and the caller can start again with a new head.
+///
+/// [`HeadPathError::WrongLeaf`] does not go away by repeating, unless the service sent a wrong row:
+/// the wallet has a wrong note or position.
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError<DbErr> {
     /// The wallet has not scanned the block of the trusted tree, or scanned another block at its
     /// height. Nothing was requested.
     #[error("the block of the trusted tree at height {0} is not in the wallet's scanned chain")]
     NotInWalletChain(u32),
-    /// The served head does not describe the trusted tree. If it is for another height, get the
-    /// trusted tree of that height.
+    /// The head does not describe the trusted tree.
     #[error(transparent)]
     Head(#[from] HeadCheckError),
     /// A row does not fit the head, or the wallet's own note does not.
@@ -26,24 +28,31 @@ pub enum UpdateError<DbErr> {
     /// The service failed, or served something unusable.
     #[error(transparent)]
     Pir(#[from] Error),
-    /// The wallet database failed.
-    #[error("the wallet database failed: {0}")]
+    /// The wallet could not be read, or did not store the result. This includes a chain that
+    /// changed during the update, so that the head's block is no longer in it.
+    #[error("the wallet did not complete the update: {0}")]
     Wallet(#[source] DbErr),
 }
 
-/// Brings the paths of the wallet's unspent Ironwood notes up to the block of `trusted`, the tree
-/// after that block from a source the caller trusts.
+/// Brings the paths of the wallet's unspent Ironwood notes up to the block of `head`.
 ///
-/// This fetches the head and compares it with `trusted`. If stored siblings are missing or do not
-/// fit the head, it then fetches the rows of those notes' groups with one [`Plan`](super::Plan)
-/// and checks each row for the wallet's own notes. The head and the new siblings are stored in
-/// one transaction at the end, so an update that fails stores nothing. Nothing is retried, and
-/// nothing is downloaded from elsewhere.
+/// The caller
+///
+/// 1. gets the Ironwood head with [`transport::head`],
+/// 2. scans at least up to the height in [`Head::block`],
+/// 3. gets `trusted`, the Ironwood tree after the block at that height, from a source it trusts,
+/// 4. and calls this.
+///
+/// This compares `head` with `trusted`. If stored siblings are missing or do not fit the head, it
+/// then fetches the rows of those notes' groups with one [`Plan`](super::Plan) and checks each row
+/// for the wallet's own notes. The head and the new siblings are stored in one transaction at the
+/// end, so an update that fails stores nothing. Nothing is retried, and nothing is downloaded from
+/// elsewhere.
 ///
 /// Afterwards [`get_recovery_path_at_head`] gives the path of every note that is in the tree. A
 /// note newer than the head waits for a later update.
 ///
-/// `network` is the name the service gives its network, as in [`transport::head`].
+/// `network` is the name given to [`transport::head`].
 ///
 /// [`get_recovery_path_at_head`]: zcash_client_backend::recovery::RecoveryHeadRead::get_recovery_path_at_head
 pub async fn update_note_paths<T: Transport, DbT: RecoveryHeadWrite>(
@@ -51,6 +60,7 @@ pub async fn update_note_paths<T: Transport, DbT: RecoveryHeadWrite>(
     http: &T,
     network: &str,
     db: &mut DbT,
+    head: &Head,
     trusted: &TreeState,
 ) -> Result<(), UpdateError<DbT::Error>> {
     let scanned = db
@@ -59,7 +69,6 @@ pub async fn update_note_paths<T: Transport, DbT: RecoveryHeadWrite>(
     if scanned != Some(BlockHash(trusted.block_hash)) {
         return Err(UpdateError::NotInWalletChain(trusted.height));
     }
-    let head = transport::head(origin, http, network, Pool::Ironwood).await?;
     match head.check(trusted) {
         // A tree without notes has no root to compare. Everything else was compared before it.
         Err(HeadCheckError::WrongRoot) if head.notes() == 0 => {}
@@ -76,7 +85,7 @@ pub async fn update_note_paths<T: Transport, DbT: RecoveryHeadWrite>(
     }
     let mut siblings = Vec::new();
     if !wanted.is_empty() {
-        let client = transport::open(origin, http, &head, network)
+        let client = transport::open(origin, http, head, network)
             .await?
             .ok_or(Error::NoTable)?;
         let groups = wanted.iter().map(|(group, _)| *group);
@@ -87,6 +96,6 @@ pub async fn update_note_paths<T: Transport, DbT: RecoveryHeadWrite>(
             siblings.push((note.position, checked));
         }
     }
-    db.put_recovery_head(&head, &siblings)
+    db.put_recovery_head(head, &siblings)
         .map_err(UpdateError::Wallet)
 }
