@@ -127,9 +127,11 @@
 //! to the group or section root in the head, or is in the head itself. This is done again at
 //! every use of stored siblings, so those from before a rollback are found out.
 //!
-//! **What is not checked.** A head can be made up, together with rows that fit it. So before
-//! using a path or storing siblings, compare the head's block with one the wallet scanned, and
-//! [`Head::root`] with a trusted root for that block. The ID of the table is only carried along.
+//! **What the caller has to check.** A head can be made up, together with rows that fit it. So
+//! it has to pass [`Head::check`] before anything else it gives is relied on. This compares the
+//! block, the number of notes and the root with a [`TreeState`] the wallet trusts. The root alone
+//! is not enough, because it does not prove the number of notes. The ID of the table is only
+//! carried along.
 //!
 //! **Privacy.** Fetching a head does not show which notes a wallet has. Asking for a row does:
 //! it shows whoever serves it which 256 notes the wallet is interested in, unless the row is
@@ -167,7 +169,7 @@ pub use groups::{
     GroupLayout, GroupLayoutError, GroupRow, LowerSiblings, LowerSiblingsError, RowError,
 };
 pub use hash::{BlockHash, Leaf, LeafLengthError, NodeHash, Pool, PoolMismatch};
-pub use head::{Head, HeadBlock, HeadError, HeadPathError};
+pub use head::{Head, HeadBlock, HeadCheckError, HeadError, HeadPathError};
 pub use rebuild::{RebuildError, SectionPath, SectionPathError, SectionRebuild};
 pub use sections::{SectionLevel, SectionLevelError, SectionListError, SectionRoot, SectionRoots};
 pub use tail::{FilledSection, Tail, TailBlock, TailError};

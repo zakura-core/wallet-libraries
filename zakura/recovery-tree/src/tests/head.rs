@@ -1,7 +1,8 @@
 use super::{NETWORK, NaiveTree, POOLS, block_hash, leaf, leaves, no_sections};
 use crate::{
     AnchorTree, EncodingError, GroupLayout, GroupRow, GroupTree, GroupTreeError, Head, HeadBlock,
-    HeadError, HeadPathError, Leaf, LowerSiblings, MerklePath, Pool, RowError, SectionLevel, Tail,
+    HeadCheckError, HeadError, HeadPathError, Leaf, LowerSiblings, MerklePath, Pool, RowError,
+    SectionLevel, Tail, TreeState,
 };
 
 const POOL: Pool = Pool::Ironwood;
@@ -16,6 +17,16 @@ fn block() -> HeadBlock {
         height: 7,
         block_hash: block_hash(7),
         table_id: [0x1d; 32],
+    }
+}
+
+/// What a wallet trusts about the tree of the first `notes` test leaves.
+fn trusted(notes: u32) -> TreeState {
+    TreeState {
+        height: block().height,
+        block_hash: block().block_hash,
+        notes: u64::from(notes),
+        root: NaiveTree::new(POOL, notes).root().unwrap(),
     }
 }
 
@@ -285,6 +296,77 @@ fn a_changed_byte_of_a_head_is_refused_or_changes_what_the_wallet_compares() {
                 assert!(parsed.is_err(), "offset {offset}, bit {bit}");
             }
         }
+    }
+}
+
+#[test]
+fn a_head_passes_the_check_only_for_the_tree_the_wallet_trusts() {
+    for notes in 1..=26 {
+        let head = small_tree(notes).head(block());
+        assert_eq!(head.check(&trusted(notes)), Ok(()));
+    }
+
+    let head = small_tree(13).head(block());
+    let good = trusted(13);
+    let check = |tree| head.check(&tree).unwrap_err();
+    assert_eq!(
+        check(TreeState { height: 8, ..good }),
+        HeadCheckError::WrongHeight {
+            trusted: 8,
+            found: 7
+        }
+    );
+    let block_hash = block_hash(8);
+    assert_eq!(
+        check(TreeState { block_hash, ..good }),
+        HeadCheckError::WrongBlockHash
+    );
+    assert_eq!(
+        check(TreeState { notes: 14, ..good }),
+        HeadCheckError::WrongNoteCount {
+            trusted: 14,
+            found: 13
+        }
+    );
+    let root = trusted(12).root;
+    assert_eq!(check(TreeState { root, ..good }), HeadCheckError::WrongRoot);
+    // A tree without notes has no root to compare.
+    let empty = small_tree(0).head(block());
+    assert_eq!(
+        empty.check(&TreeState { notes: 0, ..good }),
+        Err(HeadCheckError::WrongRoot)
+    );
+}
+
+#[test]
+fn a_note_count_rounded_up_to_a_full_group_or_section_is_refused_although_the_root_is_right() {
+    // The real tree has 13 notes: one full section, two full groups and one more note.
+    let naive = NaiveTree::new(POOL, 13);
+    let section_root = naive.rows[3][0];
+    let group_roots = &naive.rows[1][4..=6];
+    // The root of the unfinished group, or of the open section, is listed as that of a full one.
+    let group_filled = (14, [&[section_root], group_roots].concat());
+    let section_filled = (16, vec![section_root, naive.rows[3][1]]);
+    for (notes, hashes) in [group_filled, section_filled] {
+        let mut bytes = encode(&small_tree(13));
+        bytes.truncate(HASHES);
+        bytes[NOTES..NOTES + 8].copy_from_slice(&u64::to_le_bytes(notes));
+        bytes[TABLE_GROUPS] = u8::try_from(notes / 2).unwrap();
+        bytes.extend(hashes.as_flattened());
+        let head = parse(&bytes).unwrap();
+        assert_eq!(head.block(), &block());
+        assert_eq!(head.root(), naive.root());
+
+        // Without the check, the wallet asks for the row of a group that is not full.
+        assert_eq!(head.needs_row(12, &leaf(POOL, 12), None), Ok(true));
+
+        assert_eq!(
+            head.check(&trusted(13)),
+            Err(HeadCheckError::WrongNoteCount {
+                trusted: 13,
+                found: notes
+            })
+        );
     }
 }
 

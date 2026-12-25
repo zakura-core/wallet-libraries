@@ -45,6 +45,7 @@ pub enum GroupTreeError {
 ///
 /// ```
 /// use zakura_recovery_tree::{GroupLayout, GroupTree, HeadBlock, Leaf, Pool};
+/// # use zakura_recovery_tree::TreeState;
 ///
 /// let layout = GroupLayout::PRODUCTION;
 /// let mut tree = GroupTree::new(Pool::Ironwood, layout);
@@ -54,6 +55,11 @@ pub enum GroupTreeError {
 /// let hashes: Vec<_> = (0..).zip(&leaves).map(|(position, leaf)| leaf.hash(position)).collect();
 /// tree.append(0, &hashes)?;
 /// let head = tree.head(HeadBlock { height: 9, block_hash: [1; 32], table_id: [2; 32] });
+/// # let root = head.root().unwrap();
+/// # let trusted = TreeState { height: 9, block_hash: [1; 32], notes: 300, root };
+///
+/// // `trusted` is the tree after the same block, from a source the wallet trusts.
+/// head.check(&trusted)?;
 ///
 /// // The first group is full, so a wallet with a note in it needs the group's row.
 /// let (position, leaf) = (40, &leaves[40]);
@@ -61,7 +67,7 @@ pub enum GroupTreeError {
 /// let row = tree.row(layout.group_of(position))?;
 /// let stored = head.check_row(position, leaf, &row)?;
 /// let path = head.path(position, leaf, Some(&stored))?;
-/// assert_eq!(Some(path.root(leaf)?), head.root());
+/// assert_eq!(path.root(leaf)?, trusted.root);
 ///
 /// // The head alone is enough for a note in the last group.
 /// assert!(!head.needs_row(299, &leaves[299], None)?);

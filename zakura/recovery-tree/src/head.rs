@@ -29,6 +29,7 @@ use thiserror::Error;
 use crate::{
     anchor::MerklePath,
     encoding::{self, EncodingError, Reader, pool_byte},
+    file::TreeState,
     groups::{GroupLayout, GroupRow, LowerSiblings},
     hash::{BlockHash, Leaf, NodeHash, Pool, PoolMismatch, Rows, fold_siblings},
 };
@@ -66,6 +67,33 @@ pub enum HeadError {
         /// The number of groups the table covers.
         found: u32,
     },
+}
+
+/// A head that does not describe the tree the caller trusts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum HeadCheckError {
+    /// The head is for another block height.
+    #[error("the trusted tree is at height {trusted}, the head at {found}")]
+    WrongHeight {
+        /// The height of the trusted tree.
+        trusted: u32,
+        /// The height in the head.
+        found: u32,
+    },
+    /// The head is for a block with another hash.
+    #[error("the head is for a different block")]
+    WrongBlockHash,
+    /// The head states another number of notes.
+    #[error("the trusted tree has {trusted} notes, the head {found}")]
+    WrongNoteCount {
+        /// The number of notes in the trusted tree.
+        trusted: u64,
+        /// The number of notes in the head.
+        found: u64,
+    },
+    /// The hashes in the head do not lead to the trusted root.
+    #[error("the head does not hash to the trusted root")]
+    WrongRoot,
 }
 
 /// A path, or the lower part of one, that a head and the other given parts do not make.
@@ -128,8 +156,9 @@ pub struct HeadBlock {
 /// | open section, full group | row | head | head |
 /// | last unfinished group | head | head | head |
 ///
-/// A head is not checked when it is parsed. Before using a path from it, compare its block with
-/// one the wallet scanned, and [`root`](Self::root) with a trusted root for that block.
+/// A head is not checked when it is parsed. It has to pass [`check`](Self::check) before any
+/// answer of [`needs_row`](Self::needs_row), [`check_row`](Self::check_row) or
+/// [`path`](Self::path) is relied on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Head {
     pool: Pool,
@@ -254,6 +283,39 @@ impl Head {
         Ok(bytes)
     }
 
+    /// Checks that the head describes a tree the caller trusts.
+    ///
+    /// `trusted` must be the tree of the head's pool after a block that the wallet scanned.
+    ///
+    /// Comparing the root alone is not enough, because it does not prove the number of notes. The
+    /// root of a partly filled group or section can be listed as that of a full one, together
+    /// with a higher number of notes. The root of the tree stays the same, but the wallet would
+    /// then ask for a row that does not exist.
+    ///
+    /// The ID of the table is not checked. A tree without notes has no root, so its head is
+    /// always refused. It has no paths either.
+    pub fn check(&self, trusted: &TreeState) -> Result<(), HeadCheckError> {
+        if self.block.height != trusted.height {
+            return Err(HeadCheckError::WrongHeight {
+                trusted: trusted.height,
+                found: self.block.height,
+            });
+        }
+        if self.block.block_hash != trusted.block_hash {
+            return Err(HeadCheckError::WrongBlockHash);
+        }
+        if self.notes != trusted.notes {
+            return Err(HeadCheckError::WrongNoteCount {
+                trusted: trusted.notes,
+                found: self.notes,
+            });
+        }
+        if self.root() != Some(trusted.root) {
+            return Err(HeadCheckError::WrongRoot);
+        }
+        Ok(())
+    }
+
     /// The pool of the tree.
     pub fn pool(&self) -> Pool {
         self.pool
@@ -291,8 +353,8 @@ impl Head {
     /// returns [`HeadPathError::RowNeeded`] or [`HeadPathError::StoredMismatch`] if a new row is
     /// needed.
     ///
-    /// The path leads from `leaf` to [`root`](Self::root), which the caller has to compare with a
-    /// trusted root.
+    /// The path leads from `leaf` to [`root`](Self::root). The head has to pass
+    /// [`check`](Self::check) first.
     pub fn path(
         &self,
         position: u32,
@@ -345,6 +407,9 @@ impl Head {
     /// This is so if nothing is stored for a note in a full group, if the note's section has
     /// filled since, or if the stored siblings do not match the head, for example after a
     /// rollback. If this returns `false`, `path` succeeds with the same arguments.
+    ///
+    /// The head has to pass [`check`](Self::check) first. Otherwise the row can be one that does
+    /// not exist.
     pub fn needs_row(
         &self,
         position: u32,
@@ -364,8 +429,8 @@ impl Head {
     /// The row has to hold the wallet's own leaf at its position, and to hash to the root of the
     /// group or, once the section is full, of the section.
     ///
-    /// This proves only that the row fits the head. Compare [`root`](Self::root) with a trusted
-    /// root before storing the result.
+    /// This proves only that the row fits the head. The head has to pass [`check`](Self::check)
+    /// before the result is stored.
     pub fn check_row(
         &self,
         position: u32,
