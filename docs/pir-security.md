@@ -72,8 +72,11 @@ source before it plans queries or checks rows, then checks every row against the
 its own note. A row that does not fit is not evidence that the note is absent.
 
 Queries hide which group a wallet asks for among cover rows of the same table. The server
-still sees how many queries a lookup sends, when, from where and for which table. See
-[Note paths PIR](note-paths-pir.md).
+still sees how many queries a lookup sends, when, from where and for which table. This
+assumes an honest server: a dishonest one can serve wrong rows and see whether the wallet
+asks again, or give each wallet a head with its own table ID. It cannot get a wrong row
+accepted. Note path tables are not certified one by one; their chance of a wrong
+decryption was measured instead. See [Note paths PIR](note-paths-pir.md).
 
 ## Application transports
 

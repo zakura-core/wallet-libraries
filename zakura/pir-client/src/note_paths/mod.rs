@@ -21,6 +21,11 @@
 //! visible too. The plan's size reveals roughly how many groups a wallet needs, to within a
 //! factor of two.
 //!
+//! This assumes an honest server. A dishonest one can serve wrong rows and see whether the
+//! wallet asks again, or give each wallet a head with its own table ID, which a wallet cannot
+//! check without the rows. It cannot get a wrong row accepted: [`Head::check_row`] ties every
+//! row to the root the wallet trusts.
+//!
 //! Every query of a plan is sent and answered before any answer is read: [`Batch::finish`]
 //! takes all responses at once. A wallet must not stop or resend part of a plan because of
 //! what an earlier answer held; a transport error ends the whole plan.

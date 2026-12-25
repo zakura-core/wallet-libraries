@@ -91,10 +91,10 @@ pub struct WalletPirStaticConfig {
 ///  "servers":[{"label":"Example server","url":"https://server.example"}]}
 /// ```
 ///
-/// Each server `url` is a base serving all four PIR products (enhance,
-/// status, transparent and receiver); product routes are appended by the
-/// clients, never configured here. An empty `servers` list is a valid
-/// inactive config: no server is selectable and no private queries are sent.
+/// Each server `url` is a base below which the clients append every PIR
+/// product's routes; product routes are never configured here. An empty
+/// `servers` list is a valid inactive config: no server is selectable and no
+/// private queries are sent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WalletPirDynamicConfig {

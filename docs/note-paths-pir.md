@@ -84,6 +84,15 @@ name. A wallet that repeats a plan, or plans again after an answer, makes that v
 For this reason every query of a plan is sent and answered before any answer is read:
 `Batch::finish` takes all responses at once, and a transport error ends the whole plan.
 
+This privacy assumes an honest server, as Receiver's assumes an honest publisher. A
+dishonest server can answer some queries with wrong rows and learn from whether the wallet
+asks again that the row it wanted was among them. It can also give each wallet a head with
+its own table ID, since a wallet cannot check the digest of rows it never downloads, and so
+tell wallets apart. A wallet that asks right after a table change hints that its note is in
+the group that just filled. None of this gets a wrong row accepted: `Head::check_row` ties
+every row to the root the wallet trusts. The wallet follows no schedule to hide these: it
+asks when it needs a row and reports an error if the lookup fails.
+
 ## Messages
 
 | Message | Bytes |
@@ -122,29 +131,17 @@ Memory counts the heap, with the table's rows included. The publisher's tree add
 ## Correctness of decryption
 
 P8 decryption fails if a response coefficient's error passes half the plaintext step,
-2^45. Receiver certifies each finished table with the pinned checker before serving it;
-note path tables change too often for a manual step, so the same check has to run each
-time a table is built.
+2^45. The service does not certify each table it builds. Instead, the pinned checker
+measured the tables tried here, with random rows, rows of all 255, of 0 and 255, and all
+zero: at least 224 bits at 8,192 rows and 70 bits at 65,536, where `n` bits is a chance of
+at most 2^-n that a decryption is wrong. The contents barely change this, since the packing
+weights come from the public hint, sums of uniformly random masks times the rows.
 
-The certificate's query term can be bounded for any rows: a byte column of `n` rows has
-L1 norm at most 255n. Its packing weights, which come from the public hint (the query masks
-times the rows), cannot be bounded usefully that way. Replacing them with the largest
-values the gadget and mask rounding allow gives a bound of 0 bits at both sizes, so there
-is no certificate that holds for any contents with these parameters.
-
-Measured per table with the worst-case query term, the certificates give:
-
-| Rows | Random | All 255 | Alternating rows of 0 and 255 | Random rows of 0 or 255 | All zero |
-| --- | --- | --- | --- | --- | --- |
-| 8,192 | 226 bits | 227 | 227 | 224 and 227 | 822 |
-| 65,536 | 70 bits | 70 | 70 | 70 | 89 |
-
-The weights barely move with the contents: a hint entry is a sum of uniformly random public
-masks times the column's bytes, which is uniformly distributed for any column holding an odd
-byte. This holds for rows chosen without knowledge of the masks; it is an argument, not a
-bound. A full table of 65,536 rows has 20 bits of margin over the 50 required. Each report
-takes 3 to 13 seconds to export and check, so certifying every built table before serving it
-is practical, and a table that fails is not served.
+This is a measurement of those tables, not a proof for every table. The simple worst-case
+bound, which replaces the weights with the largest values the parameters allow, gives
+nothing. Rerun the checker if the row format, the table sizes or the P8 parameters change.
+A wrong decryption is refused, since its row does not hash to the head's root
+(`Head::check_row`), and the lookup can be repeated.
 
 ## Not built here
 

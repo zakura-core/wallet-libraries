@@ -201,8 +201,8 @@ impl TableRows {
     /// Checks the rows, prepares the public setup a query server will serve for them, and
     /// derives the table ID.
     ///
-    /// This hashes the whole table, so it takes about a second per 8,192 rows and holds the
-    /// rows twice while it runs.
+    /// This prepares the whole table, so it takes seconds (about 4 at 8,192 rows and 22 at
+    /// 65,536 on a laptop-class machine) and holds the rows twice while it runs.
     pub fn build(self) -> Result<BuiltTable, Error> {
         let table = self.table;
         table.validate()?;
