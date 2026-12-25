@@ -84,6 +84,12 @@ pub enum Error {
     Revision,
     #[error("note paths PIR operation failed")]
     Pir,
+    /// The head's tree has no full group, so it names no table and no row can be fetched.
+    #[error("the head names no note paths table")]
+    NoTable,
+    /// A group that the table does not cover was asked for: one past the head's full groups.
+    #[error("group {0} is not covered by the note paths table")]
+    NotCovered(u32),
     #[error("note paths transport failed: {0}")]
     Transport(String),
     /// The configured server base is not a supported HTTP(S) endpoint, or an operation would

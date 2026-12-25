@@ -4834,6 +4834,7 @@ dependencies = [
  "zakura-pq-keys",
  "zakura-primitives",
  "zakura-protocol",
+ "zakura-recovery-tree",
  "zakura-transparent",
  "zip32 0.2.1",
 ]
