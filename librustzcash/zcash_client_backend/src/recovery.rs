@@ -28,10 +28,10 @@
 //!   is, and no further section is taken from the file.
 //! - Otherwise all further sections of the file are stored, and a new tail starts after them.
 //!
-//! So sections that were removed by a rollback, or by adding an account with an older birthday, are
-//! not downloaded. If blocks do not fit to a section and the update removes it, that update does not
-//! use the file again. When it is done, the tail holds the section, so later updates do not take it
-//! from the file either unless the blocks agree with it.
+//! So after a rollback, or after adding an account with an older birthday, only sections with unspent
+//! notes are downloaded. If blocks do not fit to a section and the update removes it, that update
+//! does not use the file again. When it is done, the tail holds the section, so later updates do not
+//! take it from the file either unless the blocks agree with it.
 //!
 //! # What a dishonest server can do
 //!
@@ -405,9 +405,9 @@ impl fmt::Display for BlockProblem {
 
 /// An update that stopped. What it stored before that stays, and the next update continues there.
 ///
-/// The messages of these errors do not say where the wallet's notes are. The fields of
-/// [`Section`](Self::Section) and [`Path`](Self::Path) can, and so can their [`Debug`] output, so
-/// keep those out of logs.
+/// The messages do not name the sections or positions of the wallet's notes. The fields of
+/// [`Section`](Self::Section) and [`Path`](Self::Path) and the [`Debug`] output can, so keep those
+/// out of logs. The height in a message about a block can lie in a section with a note.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum UpdateError<DbErr> {
