@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- `note_paths`, behind the `note-paths` feature: the table of note group rows that note
+  paths PIR serves, its manifest, table ID and session file, and with `native` its P8
+  profile of five-block rows.
+- `endpoint::PirProduct::NotePaths`, the `/note-paths/v1` route namespace.
+
 ## [0.2.0-rc.7] - 2026-12-16
 
 ### Changed

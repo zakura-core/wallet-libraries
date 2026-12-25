@@ -4871,6 +4871,7 @@ dependencies = [
  "zakura-note-encryption",
  "zakura-orchard",
  "zakura-protocol",
+ "zakura-recovery-tree",
  "zakura-transparent",
 ]
 
