@@ -53,7 +53,7 @@ derives the same ID and public setup. Its `respond` answers one query.
 ## Lookups
 
 1. Download the head (`/note-paths/v1/head`) and compare its height, block hash, note count
-   and root with the wallet's own chain source, using the head's check for that. Nothing
+   and root with the wallet's own chain source, with `Head::check`. Nothing
    else may use a head that has not passed it: the server chose every byte.
 2. Notes in the unfinished last group get their path from the head alone. For each other
    note, `Head::needs_row` says whether its stored siblings still fit.
