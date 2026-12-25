@@ -1477,27 +1477,35 @@ fn a_rollback_across_the_true_end_of_a_section_with_a_too_low_end() {
 
 #[test]
 fn deleting_an_account_during_a_download_cannot_restore_its_note_data() {
-    // The first request fetches a completed section, the second fetches the tail.
-    for request in [1, 2] {
-        let mut test = Test::new(SAPLING);
-        let roots = test.roots(Pool::Sapling, test.tip());
-        let account = test.st.test_account().unwrap().id();
-        let mut other = test.second_wallet();
-        test.during_request(request, move |_| {
-            other.delete_account(account).unwrap();
-        });
-        assert!(matches!(
-            test.update(&[roots]),
-            Err(UpdateError::Wallet(SqliteClientError::RecoveryTreesChanged))
-        ));
-        let stored: u32 = test
-            .db()
-            .conn
-            .query_row("SELECT COUNT(*) FROM recovery_note_paths", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(stored, 0);
+    for foreign_keys in [true, false] {
+        // The first request fetches a completed section, the second fetches the tail.
+        for request in [1, 2] {
+            let mut test = Test::new(SAPLING);
+            let roots = test.roots(Pool::Sapling, test.tip());
+            let account = test.st.test_account().unwrap().id();
+            let mut other = test.second_wallet();
+            if !foreign_keys {
+                other
+                    .conn
+                    .execute_batch("PRAGMA foreign_keys = OFF")
+                    .unwrap();
+            }
+            test.during_request(request, move |_| {
+                other.delete_account(account).unwrap();
+            });
+            assert!(matches!(
+                test.update(&[roots]),
+                Err(UpdateError::Wallet(SqliteClientError::RecoveryTreesChanged))
+            ));
+            let stored: u32 = test
+                .db()
+                .conn
+                .query_row("SELECT COUNT(*) FROM recovery_note_paths", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(stored, 0);
+        }
     }
 }
 
@@ -1541,21 +1549,29 @@ fn path_reads_require_the_trusted_block_count_and_root() {
 
 #[test]
 fn deleting_an_account_removes_the_leaves_of_its_notes() {
-    let mut test = Test::new(&POOLS.map(|pool| (pool, &[OWN, NOT][..])));
-    test.update(&POOLS.map(|pool| RecoveryRoots::stored(pool, LEVEL)))
-        .unwrap();
-    let account = test.st.test_account().unwrap().id();
-    let db = test.st.wallet_mut().db_mut();
-    let leaves = |db: &Wallet| {
-        db.conn
-            .query_row("SELECT COUNT(*) FROM recovery_note_paths", [], |row| {
-                row.get::<_, u32>(0)
-            })
-            .unwrap()
-    };
-    assert_eq!(leaves(db), 3);
-    db.delete_account(account).unwrap();
-    assert_eq!(leaves(db), 0);
+    for foreign_keys in [true, false] {
+        let mut test = Test::new(&POOLS.map(|pool| (pool, &[OWN, NOT][..])));
+        test.update(&POOLS.map(|pool| RecoveryRoots::stored(pool, LEVEL)))
+            .unwrap();
+        let account = test.st.test_account().unwrap().id();
+        let db = test.st.wallet_mut().db_mut();
+        if !foreign_keys {
+            db.conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        }
+        let leaves = |db: &Wallet| {
+            db.conn
+                .query_row("SELECT COUNT(*) FROM recovery_note_paths", [], |row| {
+                    row.get::<_, u32>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(leaves(db), 3);
+        db.delete_account(account).unwrap();
+        assert_eq!(leaves(db), 0);
+        for pool in POOLS {
+            assert!(db.recovery_notes(pool).unwrap().is_empty());
+        }
+    }
 }
 
 #[test]
@@ -1642,7 +1658,7 @@ fn a_block_that_does_not_continue_the_stored_tail_is_not_stored() {
     let db = test.st.wallet_mut().db_mut();
 
     // The same block again changes nothing.
-    db.put_recovery_tail_blocks(Pool::Sapling, tip, 0, previous, from_ref(last), &[])
+    db.put_recovery_tail_blocks(Pool::Sapling, tip, &[], previous, from_ref(last), &[])
         .unwrap();
     let mut other_notes = last.clone();
     other_notes.leaf_hashes[0][0] ^= 1;
@@ -1651,24 +1667,25 @@ fn a_block_that_does_not_continue_the_stored_tail_is_not_stored() {
     let mut not_scanned = last.clone();
     not_scanned.height += 1;
     let after_last = Some((last.height, last.block_hash));
-    let is_refused_at = |db: &mut Wallet, tip, sections, previous, block: &TailBlock| {
-        matches!(
-            db.put_recovery_tail_blocks(
-                Pool::Sapling,
-                tip,
-                sections,
-                previous,
-                from_ref(block),
-                &[]
-            ),
-            Err(SqliteClientError::RecoveryTreesChanged)
-        )
-    };
-    let is_refused = |db: &mut Wallet, sections, previous, block: &TailBlock| {
+    let is_refused_at =
+        |db: &mut Wallet, tip, sections: &[SectionRoot], previous, block: &TailBlock| {
+            matches!(
+                db.put_recovery_tail_blocks(
+                    Pool::Sapling,
+                    tip,
+                    sections,
+                    previous,
+                    from_ref(block),
+                    &[]
+                ),
+                Err(SqliteClientError::RecoveryTreesChanged)
+            )
+        };
+    let is_refused = |db: &mut Wallet, sections: &[SectionRoot], previous, block: &TailBlock| {
         is_refused_at(db, tip, sections, previous, block)
     };
-    assert!(is_refused(db, 0, previous, &other_notes));
-    assert!(is_refused(db, 0, after_last, &not_scanned));
+    assert!(is_refused(db, &[], previous, &other_notes));
+    assert!(is_refused(db, &[], after_last, &not_scanned));
 
     // Without the last block, only the wallet's own block shows the wrong hash.
     db.conn
@@ -1677,25 +1694,33 @@ fn a_block_that_does_not_continue_the_stored_tail_is_not_stored() {
             [last.height],
         )
         .unwrap();
-    assert!(is_refused(db, 0, previous, &other_hash));
+    assert!(is_refused(db, &[], previous, &other_hash));
     // As if the wallet had rolled back and scanned another branch since the update started.
-    assert!(is_refused_at(db, (tip.0, [0; 32]), 0, previous, last));
+    assert!(is_refused_at(db, (tip.0, [0; 32]), &[], previous, last));
     // As if another update had stored or removed blocks.
     let [.., second_last, _, _] = &tail[..] else {
         panic!("the tail has five blocks");
     };
     let other_previous = Some((second_last.height, second_last.block_hash));
     for other_previous in [None, other_previous] {
-        assert!(is_refused(db, 0, other_previous, last));
+        assert!(is_refused(db, &[], other_previous, last));
     }
-    db.put_recovery_tail_blocks(Pool::Sapling, tip, 0, previous, from_ref(last), &[])
+    db.put_recovery_tail_blocks(Pool::Sapling, tip, &[], previous, from_ref(last), &[])
         .unwrap();
     assert_eq!(db.recovery_tail(Pool::Sapling).unwrap(), tail);
 
     // A tail that starts after sections that are not stored.
     db.replace_recovery_sections(Pool::Sapling, tip, &[])
         .unwrap();
-    assert!(is_refused(db, 1, None, last));
+    assert!(is_refused(
+        db,
+        &[SectionRoot {
+            root: [0; 32],
+            end_height: START
+        }],
+        None,
+        last
+    ));
     assert_eq!(db.recovery_tail(Pool::Sapling).unwrap(), []);
     assert_eq!(
         Tail::new(Pool::Sapling, LEVEL, 0).unwrap(),
@@ -1824,22 +1849,24 @@ fn sections_and_paths_of_other_data_are_not_stored() {
     let other_tip = (tip.0, [0; 32]);
     let pool = Pool::Sapling;
     let db = test.st.wallet_mut().db_mut();
+    let mut longer = sections.clone();
+    longer.push(other);
     let results = [
         db.put_recovery_paths(pool, 0, &sections[1].root, from_ref(&path)),
         db.put_recovery_paths(pool, 2, &sections[0].root, from_ref(&path)),
         // Another root for a stored section, and a section after a gap.
-        db.put_confirmed_recovery_sections(pool, tip, 1, &[other], &[]),
-        db.put_confirmed_recovery_sections(pool, tip, 3, &[next], &[]),
-        db.restart_recovery_tail(pool, tip, 3, &[next]),
+        db.put_confirmed_recovery_sections(pool, tip, &sections[..1], &[other], &[]),
+        db.put_confirmed_recovery_sections(pool, tip, &longer, &[next], &[]),
+        db.restart_recovery_tail(pool, tip, &longer, &[next]),
         // Another update stored one more section.
-        db.restart_recovery_tail(pool, tip, 1, &[]),
+        db.restart_recovery_tail(pool, tip, &sections[..1], &[]),
         // The wallet rolled back, and scanned another branch since the update started.
-        db.put_confirmed_recovery_sections(pool, other_tip, 2, &[next], &[]),
-        db.restart_recovery_tail(pool, other_tip, 2, &[next]),
+        db.put_confirmed_recovery_sections(pool, other_tip, &sections, &[next], &[]),
+        db.restart_recovery_tail(pool, other_tip, &sections, &[next]),
         db.replace_recovery_sections(pool, other_tip, &sections),
         // The section ends in a block that the wallet did not scan.
-        db.put_confirmed_recovery_sections(pool, tip, 2, &[not_scanned], &[]),
-        db.restart_recovery_tail(pool, tip, 2, &[not_scanned]),
+        db.put_confirmed_recovery_sections(pool, tip, &sections, &[not_scanned], &[]),
+        db.restart_recovery_tail(pool, tip, &sections, &[not_scanned]),
         db.replace_recovery_sections(pool, tip, &[not_scanned]),
     ];
     for result in results {
@@ -2469,4 +2496,84 @@ fn error_messages_do_not_say_where_the_notes_are() {
             next = error.source();
         }
     }
+}
+
+#[test]
+fn a_replaced_section_prefix_invalidates_pending_writes() {
+    let mut test = Test::new(SAPLING);
+    let pool = Pool::Sapling;
+    test.update(&[test.roots(pool, test.tip())]).unwrap();
+    let tip = test.scanned();
+    let old = test.db().recovery_sections(pool).unwrap();
+    let mut other = test.second_wallet();
+    for change_root in [true, false] {
+        let mut replacement = old.clone();
+        if change_root {
+            replacement[0].root[0] ^= 1;
+        } else {
+            replacement[0].end_height = START;
+        }
+        assert_ne!(old, replacement);
+        other
+            .replace_recovery_sections(pool, tip, &replacement)
+            .unwrap();
+        let before = test.stored();
+        let db = test.st.wallet_mut().db_mut();
+        let next = SectionRoot {
+            end_height: tip.0,
+            root: [7; 32],
+        };
+        let block = TailBlock {
+            height: tip.0,
+            block_hash: tip.1,
+            first_position: 8,
+            leaf_hashes: vec![],
+        };
+        for result in [
+            db.restart_recovery_tail(pool, tip, &old, &[next]),
+            db.put_confirmed_recovery_sections(pool, tip, &old, &[next], &[]),
+            db.put_recovery_tail_blocks(pool, tip, &old, None, &[block], &[]),
+        ] {
+            assert!(matches!(
+                result,
+                Err(SqliteClientError::RecoveryTreesChanged)
+            ));
+        }
+        assert!(test.stored() == before);
+    }
+}
+
+#[test]
+fn an_interrupted_download_cannot_reset_the_tail_limit() {
+    let pool = Pool::Orchard;
+    let level = SectionLevel::new(16).unwrap();
+    let mut test = Test::with_level(level, &[(pool, &[NOT]), (pool, &[NOT])]);
+    let roots = [RecoveryRoots::stored(pool, level)];
+    test.sql("UPDATE blocks SET orchard_commitment_tree_size = NULL");
+    test.fault(Fault::StopsAfter(1));
+    assert!(test.update(&roots).is_err());
+    // Simulate an earlier download that used the entire allowance.
+    test.sql(&format!(
+        "UPDATE recovery_tail_blocks SET leaf_hashes=zeroblob({})",
+        MAX_TAIL_HASHES * 32
+    ));
+    test.fault(Fault::Changes(START + 1, |block| {
+        block
+            .chain_metadata
+            .as_mut()
+            .unwrap()
+            .orchard_commitment_tree_size = MAX_TAIL_HASHES as u32 + 1;
+    }));
+    for _ in 0..2 {
+        assert!(matches!(test.update(&roots), Err(UpdateError::TailLimit)));
+        assert_eq!(test.db().recovery_tail(pool).unwrap().len(), 1);
+    }
+    test.sql(&format!(
+        "UPDATE recovery_tail_blocks SET leaf_hashes=zeroblob({})",
+        (MAX_TAIL_HASHES + 1) * 32
+    ));
+    assert!(test.db().recovery_tail(pool).is_err());
+    test.start_over(&roots[0]).unwrap();
+    test.fault(Fault::None);
+    test.update(&roots).unwrap();
 }

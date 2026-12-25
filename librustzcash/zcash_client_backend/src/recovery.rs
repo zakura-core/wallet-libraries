@@ -13,9 +13,13 @@
 //!   section roots file, or later with a trusted tree at exactly the block that ends the section.
 //! - **Note paths**, the part of each unspent note's path that lies inside such a section.
 //! - **The tail**, the leaf hashes of every block after those sections. A section that fills in the
-//!   tail stays there, however long, until the caller vouches for it and it is [`ROLLBACK_DEPTH`]
+//!   tail stays there until the caller vouches for it and it is [`ROLLBACK_DEPTH`]
 //!   blocks deep. So the data to correct a wrong note is never replaced by a root computed from
 //!   that note. [`unconfirmed_section_ends`] gives the heights at which trusted trees are needed.
+//!
+//! The wallet stops at [`MAX_TAIL_BLOCKS`] blocks or [`MAX_TAIL_HASHES`] hashes per pool.
+//! On [`UpdateError::TailLimit`], provide trusted section ends to let the next update
+//! prune old blocks, or restart with a newer verified file. A retry alone cannot raise the limits.
 //!
 //! # When the section roots file is used
 //!
@@ -111,6 +115,12 @@ use crate::{
 /// recent, a shorter rollback to before the section's end can already mean a download.
 pub const ROLLBACK_DEPTH: u32 = 100;
 
+/// A pool can retain four production sections of hashes (8 MiB), including blocks
+/// kept for rollbacks. A separate block limit bounds memory even for empty blocks.
+pub const MAX_TAIL_HASHES: usize = 4 * 65_536;
+/// Maximum number of blocks retained per pool, including across interrupted downloads.
+pub const MAX_TAIL_BLOCKS: usize = 262_144;
+
 /// The largest number of tail blocks stored in one transaction, and so the largest number that is
 /// downloaded again if the application is closed during an update.
 const BLOCKS_STORED_TOGETHER: usize = 100;
@@ -153,8 +163,8 @@ impl RecoveryRoots {
     ///
     /// If it stored nothing, all blocks since the pool's activation are downloaded. That is right
     /// for a pool that the section roots file leaves out because it had no notes. For a pool with
-    /// many notes it is slow, and until trusted trees confirm the sections, every update and every
-    /// read of paths loads 32 bytes for each note into memory.
+    /// many notes it is slow, and until trusted trees confirm the sections, each read loads 32 bytes
+    /// per note. Updates stop at the per-pool limits described above.
     pub fn stored(pool: Pool, level: SectionLevel) -> Self {
         Self {
             sections: SectionRoots::from_stored(pool, level, 0, vec![])
@@ -312,12 +322,12 @@ pub trait RecoveryTreeWrite: RecoveryTreeRead {
     /// Removes the whole tail, and stores `more` sections after the stored ones. The caller
     /// vouches for their roots.
     ///
-    /// `sections` is the number of sections stored before.
+    /// `sections` must match all stored roots and end heights in the write transaction.
     fn restart_recovery_tail(
         &mut self,
         pool: Pool,
         tip: BlockRef,
-        sections: u32,
+        sections: &[SectionRoot],
         more: &[SectionRoot],
     ) -> Result<(), Self::Error>;
 
@@ -332,13 +342,13 @@ pub trait RecoveryTreeWrite: RecoveryTreeRead {
 
     /// Adds blocks to the tail, with the leaves of the wallet's notes in them.
     ///
-    /// `sections` is the number of stored sections. `previous` is the height and hash of the last
+    /// `sections` must match the stored roots and end heights. `previous` identifies the last
     /// stored tail block, if there is one. Storing the same blocks twice has no effect.
     fn put_recovery_tail_blocks(
         &mut self,
         pool: Pool,
         tip: BlockRef,
-        sections: u32,
+        sections: &[SectionRoot],
         previous: Option<BlockRef>,
         blocks: &[TailBlock],
         notes: &[(u32, Leaf)],
@@ -347,13 +357,12 @@ pub trait RecoveryTreeWrite: RecoveryTreeRead {
     /// Stores sections that the tail completed, and paths of notes in them. The caller vouches for
     /// their roots.
     ///
-    /// `first_section` is the number of the first of `sections`, which is also the number of
-    /// sections stored before.
+    /// The stored sections must start with `prefix`, including their end heights.
     fn put_confirmed_recovery_sections(
         &mut self,
         pool: Pool,
         tip: BlockRef,
-        first_section: u32,
+        prefix: &[SectionRoot],
         sections: &[SectionRoot],
         paths: &[SectionPath],
     ) -> Result<(), Self::Error>;
@@ -460,6 +469,9 @@ impl fmt::Display for BlockProblem {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum UpdateError<DbErr> {
+    /// The tail cannot grow until old blocks are released. Supply trusted section ends or
+    /// use [`start_over`] with a more recent verified section file.
+    TailLimit,
     /// The wallet has not scanned up to a trusted tree yet. Sync first.
     WalletBehind {
         /// The height of the trusted tree.
@@ -544,6 +556,9 @@ pub enum UpdateError<DbErr> {
 impl<DbErr: fmt::Display> fmt::Display for UpdateError<DbErr> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            UpdateError::TailLimit => f.write_str(
+                "recovery tail is full, supply trusted section ends or restart with a newer section file",
+            ),
             UpdateError::WalletBehind { trusted, scanned } => match scanned {
                 Some(scanned) => write!(
                     f,
@@ -882,8 +897,11 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
         self.store_filled_sections()?;
         self.store_sections_from_file()?;
         self.rebuild_sections(client).await?;
-        self.extend_tail(client).await?;
-        self.forget_old_sections()
+        let result = self.extend_tail(client).await;
+        if result.is_ok() || matches!(result, Err(UpdateError::TailLimit)) {
+            self.forget_old_sections()?;
+        }
+        result
     }
 
     fn pool(&self) -> Pool {
@@ -941,13 +959,24 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
             .map_err(UpdateError::Wallet)
     }
 
+    // Keep the exact prefix we wrote. A fresh database read could pick up a concurrent
+    // replacement and pair it with our old tail.
+    fn extend_sections(&mut self, more: &[SectionRoot]) -> Result<(), UpdateError<DbT::Error>> {
+        let sections = [self.sections.sections(), more].concat();
+        let level = self.roots.level();
+        let notes = (sections.len() as u64).saturating_mul(level.notes());
+        self.sections = SectionRoots::from_stored(self.pool(), level, notes, sections)
+            .map_err(UpdateError::Sections)?;
+        Ok(())
+    }
+
     /// Stores more sections after the stored ones, and starts a new tail after them.
     fn restart_tail(&mut self, more: &[SectionRoot]) -> Result<(), UpdateError<DbT::Error>> {
-        let (pool, level) = (self.pool(), self.roots.level());
+        let pool = self.pool();
         self.db
-            .restart_recovery_tail(pool, self.tip, self.sections.full_sections(), more)
+            .restart_recovery_tail(pool, self.tip, self.sections.sections(), more)
             .map_err(UpdateError::Wallet)?;
-        self.sections = load_sections(self.db, pool, level)?;
+        self.extend_sections(more)?;
         self.tail = new_tail(&self.sections);
         Ok(())
     }
@@ -1041,9 +1070,15 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(UpdateError::Path)?;
         self.db
-            .put_confirmed_recovery_sections(pool, self.tip, first_section, &sections, &paths)
+            .put_confirmed_recovery_sections(
+                pool,
+                self.tip,
+                self.sections.sections(),
+                &sections,
+                &paths,
+            )
             .map_err(UpdateError::Wallet)?;
-        self.sections = load_sections(self.db, pool, level)?;
+        self.extend_sections(&sections)?;
         Ok(())
     }
 
@@ -1187,7 +1222,17 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
         new: &mut NewBlocks,
     ) -> Result<(), UpdateError<DbT::Error>> {
         let pool = self.pool();
+        // Count what was already persisted, including a partial previous download.
+        let mut remaining = MAX_TAIL_HASHES;
+        for stored in self.tail.blocks() {
+            remaining = remaining
+                .checked_sub(stored.leaf_hashes.len())
+                .ok_or(UpdateError::TailLimit)?;
+        }
         while let Some(block) = blocks.next(self.db).await? {
+            if self.tail.blocks().len() >= MAX_TAIL_BLOCKS {
+                return Err(UpdateError::TailLimit);
+            }
             let height = block.height;
             let trusted = self
                 .roots
@@ -1210,6 +1255,13 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
             }
             // The first tail block can start with notes of the last stored section.
             let tail_start = self.tail.notes();
+            // The overlap with the preceding section is discarded by append_block.
+            // Charge only new leaves, before hashing them or adding to the pending batch.
+            let overlap = tail_start.saturating_sub(block.first_position);
+            let added = (block.leaves.len() as u64).saturating_sub(overlap);
+            remaining = remaining
+                .checked_sub(added as usize)
+                .ok_or(UpdateError::TailLimit)?;
             let filled = self
                 .tail
                 .append_block(height, block.hash, block.first_position, &block.leaves)
@@ -1245,7 +1297,7 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
         if blocks.is_empty() {
             return Ok(());
         }
-        let (pool, sections) = (self.pool(), self.sections.full_sections());
+        let (pool, sections) = (self.pool(), self.sections.sections());
         self.db
             .put_recovery_tail_blocks(pool, self.tip, sections, new.previous, blocks, &new.notes)
             .map_err(UpdateError::Wallet)?;
