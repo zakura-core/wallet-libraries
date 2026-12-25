@@ -14,8 +14,8 @@
 //! - **Note paths**, the part of each unspent note's path that lies inside such a section.
 //! - **The tail**, the leaf hashes of every block after those sections. A section that fills in the
 //!   tail stays there, however long, until the caller vouches for it and it is [`ROLLBACK_DEPTH`]
-//!   blocks deep. So the data to correct a wrong block is never replaced by a root computed from
-//!   that block. [`unconfirmed_section_ends`] gives the heights at which trusted trees are needed.
+//!   blocks deep. So the data to correct a wrong note is never replaced by a root computed from
+//!   that note. [`unconfirmed_section_ends`] gives the heights at which trusted trees are needed.
 //!
 //! # When the section roots file is used
 //!
@@ -34,8 +34,8 @@
 //! In the second case the tail can keep a section, and all later ones, for good: the file states a
 //! wrong end height, or the server moved a note between two blocks that the wallet did not scan.
 //! Newer paths stay right, but the tail grows. The way out is a trusted tree at a height from
-//! [`unconfirmed_section_ends`]. If the blocks are right, it confirms the section. If not, the tail
-//! is downloaded again.
+//! [`unconfirmed_section_ends`]. If the notes up to there are right, it confirms the section, though
+//! its end can be too late, as described below. If not, the tail is downloaded again.
 //!
 //! # What a dishonest server can do
 //!
@@ -52,6 +52,12 @@
 //! - A tree root proves the notes and their order, but not which block added them. So the section
 //!   roots file can state a wrong end height for a section, and after a rollback that section may
 //!   no longer be full. Honest blocks then do not fit to it.
+//! - For the same reason, if the wallet did not scan the block where a section ends, a server can
+//!   move its last notes to a later block. A trusted tree at that later block then confirms the
+//!   section with **too late an end**. Paths from that block on stay right. But when the tail is
+//!   downloaded again, it starts at the wrong block. If the true last block also added notes of the
+//!   next section, honest blocks then do not fit, and every update ends in
+//!   [`UpdateError::BlocksDoNotFit`] until [`start_over`] with a right file.
 //!
 //! The light wallet protocol has no source for a trusted root today: the caller has to bring one,
 //! for example from its own full node.
@@ -60,7 +66,8 @@
 //! sections or to a trusted root, the update downloads them once more. If this does not help, it
 //! stops with [`UpdateError::BlocksDoNotFit`], and a tail that did not fit is cleared. An update
 //! never removes a section root or a path that leads to one. So a dishonest server costs
-//! downloads, but nothing that the caller vouched for.
+//! downloads, and after too late an end a [`start_over`], but no update loses a root that the
+//! caller vouched for.
 //!
 //! Always compare [`RecoveryPath::root`] with a root from a trusted source before using a path. If
 //! they differ, pass the trusted tree to [`RecoveryRoots::trust`] and update again: the tail is
@@ -96,8 +103,11 @@ use crate::{
     },
 };
 
-/// The number of blocks a wallet can roll back without downloading a section again. This is the
-/// depth to which wallets keep checkpoints of the ordinary note trees.
+/// The number of blocks a wallet can roll back without downloading a section again that filled in
+/// the tail. This is the depth to which wallets keep checkpoints of the ordinary note trees.
+///
+/// A section taken from the section roots file has no leaf hashes in the tail. So if that file is
+/// recent, a shorter rollback to before the section's end can already mean a download.
 pub const ROLLBACK_DEPTH: u32 = 100;
 
 /// The largest number of tail blocks stored in one transaction, and so the largest number that is
@@ -152,9 +162,13 @@ impl RecoveryRoots {
 
     /// Adds another tree of the same pool that the caller trusts, usually a later one.
     ///
+    /// The tree has to be from the wallet's chain, with the same rule as in [`check`](Self::check)
+    /// if the wallet did not scan its block.
+    ///
     /// The update compares the downloaded blocks with it. If this is the tree at exactly the block
-    /// that ends a section, the section no longer depends on the server, and its leaf hashes can
-    /// be dropped. See [`unconfirmed_section_ends`].
+    /// that ends a section, the section's root no longer depends on the server, and its leaf hashes
+    /// can be dropped. Its end height still can: see the [module documentation](self). For the
+    /// heights to use, see [`unconfirmed_section_ends`].
     pub fn trust(mut self, tree: TreeState) -> Self {
         self.trusted.push(tree);
         self
@@ -360,7 +374,8 @@ pub fn restore_tail(
     Tail::from_stored(pool, level, first_section, blocks)
 }
 
-/// The heights at which sections ended that wait for a trusted tree, for one pool.
+/// The heights at which sections ended that wait for a trusted tree, for one pool. They come from
+/// the downloaded blocks.
 ///
 /// Pass the trees at exactly these heights to [`RecoveryRoots::trust`]. Until then the wallet
 /// keeps the leaf hashes of these sections, 32 bytes for each note. The light wallet protocol has
@@ -484,11 +499,12 @@ pub enum UpdateError<DbErr> {
     /// The server's blocks do not fit to what the caller vouched for, and neither did a second
     /// download. The stored section roots and the paths that lead to them are unchanged.
     ///
-    /// Usually the server is wrong. The same update works with an honest one, so try again, if
+    /// Usually the server is wrong, and the same update works with an honest one. So try again, if
     /// possible with another server.
     ///
-    /// If this keeps failing, what the caller vouched for is wrong: a trusted tree, or a stored
-    /// section root or its end height. Get new trusted trees and a new section roots file, and call
+    /// If this keeps failing, a trusted tree, a stored section root or its end height is wrong. The
+    /// end height can also come from an earlier dishonest server: see the
+    /// [module documentation](self). Get new trusted trees and a new section roots file, and call
     /// [`start_over`] with them. Without a right file, [`RecoveryRoots::stored`] works too, but then
     /// all blocks since the pool's activation are downloaded.
     BlocksDoNotFit {
@@ -503,9 +519,11 @@ pub enum UpdateError<DbErr> {
     Path(PathError),
     /// The wallet database failed.
     ///
-    /// This includes a rollback or another update that changed the stored data during this one.
-    /// Then nothing is wrong, and the update can be repeated. Only the database's own error type
-    /// tells this apart: with SQLite it is `SqliteClientError::RecoveryTreesChanged`.
+    /// This includes a rollback or another update that changed the stored data during this one, and
+    /// a database that was busy because another connection was writing. Then nothing is wrong, and
+    /// the update can be repeated. Only the database's own error type tells this apart: with SQLite
+    /// it is `SqliteClientError::RecoveryTreesChanged`, or a `SqliteClientError::DbError` that says
+    /// that the database is busy.
     ///
     /// If the database reports invalid data of the recovery trees every time, the stored rows are
     /// damaged. Call [`start_over`], which replaces them without reading them.
@@ -788,7 +806,8 @@ struct PoolUpdate<'a, P, DbT> {
     roots: &'a RecoveryRoots,
     /// The height and hash of the last block the wallet scanned.
     tip: BlockRef,
-    /// The number of notes in the tree after that block, if the wallet knows it.
+    /// The number of notes in the tree after that block, if the wallet knows it. Downloaded blocks
+    /// cannot go beyond it. Without it, if an old version scanned that block, there is no limit.
     tip_notes: Option<u64>,
     sections: SectionRoots,
     tail: Tail,

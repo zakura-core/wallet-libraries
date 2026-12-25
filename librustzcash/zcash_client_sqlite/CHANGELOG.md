@@ -14,6 +14,8 @@ and this library adheres to Rust's notion of
   removes what a rollback replaces. The feature adds a migration, so a build
   without it refuses a database that was opened with it. With the feature,
   `wallet::init::migrations::CURRENT_LEAF_MIGRATIONS` is `[recovery_trees]`.
+- `wallet::init::migrations::ids::RECOVERY_TREES`, the migration of the
+  `recovery-trees` feature.
 - `SqliteClientError::RecoveryTreesChanged`, behind the `recovery-trees` feature:
   a rollback or another update changed the wallet's blocks or the stored data
   during an update, which can be repeated.
