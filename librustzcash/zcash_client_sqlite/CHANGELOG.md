@@ -11,7 +11,9 @@ and this library adheres to Rust's notion of
 
 - `recovery-trees` feature: `WalletDb` stores and serves the paths of its notes
   in the rehashed note trees (`RecoveryTreeRead` and `RecoveryTreeWrite`), and
-  removes what a rollback replaces. The feature adds a migration, so a build
+  removes what a rollback replaces. Reads check the trusted tree state, and
+  pending downloads cannot restore deleted accounts’ note data.
+  The feature adds a migration, so a build
   without it refuses a database that was opened with it. With the feature,
   `wallet::init::migrations::CURRENT_LEAF_MIGRATIONS` is `[recovery_trees]`.
 - `wallet::init::migrations::ids::RECOVERY_TREES`, the migration of the

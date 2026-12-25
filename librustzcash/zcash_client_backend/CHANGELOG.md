@@ -11,7 +11,8 @@ and this library adheres to Rust's notion of
 
 - `recovery` module, behind the new `recovery-trees` feature: rebuilds the
   Merkle paths of the wallet's notes in the rehashed note trees and keeps them
-  up to date. It adds `update_recovery_trees`, `start_over`,
+  up to date. Reading a path requires independently trusted tree state for
+  the requested block. It adds `update_recovery_trees`, `start_over`,
   `unconfirmed_section_ends`, `restore_tail`, the storage traits
   `RecoveryTreeRead` and `RecoveryTreeWrite`, and the types they use:
   `RecoveryRoots`, `RecoveryPath`, `RecoveryNote`, `BlockRef`, `UpdateError`,
