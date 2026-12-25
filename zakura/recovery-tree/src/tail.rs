@@ -32,11 +32,7 @@ impl TailBlock {
 
 /// A section that a block completed.
 ///
-/// The root and the end height come from the blocks the [`Tail`] was given, which are not
-/// checked. Before storing them with
-/// [`SectionRoots::add_filled_section`](crate::SectionRoots::add_filled_section), compare
-/// [`AnchorTree::root`](crate::AnchorTree::root) with a trusted root, for the anchor at
-/// `end_height`. A later anchor does not prove the [end height](crate#end-heights).
+/// It is not checked. See [what to compare](crate#what-is-checked) before storing it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FilledSection {
     pub(crate) pool: Pool,
@@ -82,7 +78,7 @@ pub enum TailError {
 /// its last block, and after a rollback. [`forget_sections`](Self::forget_sections) drops it once
 /// neither can happen.
 ///
-/// The blocks are not checked against any root. See the [crate documentation](crate).
+/// The blocks are [not checked](crate#what-is-checked).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tail {
     pool: Pool,
@@ -222,10 +218,8 @@ impl Tail {
 
     /// Drops the leaf hashes of the leading sections that ended at or below `height`.
     ///
-    /// Do this only for sections whose root and [`SectionPath`](crate::SectionPath)s are stored,
-    /// and only after comparing [`AnchorTree::root`](crate::AnchorTree::root) with a trusted
-    /// root, for an anchor at or after the end of the last section to forget. The leaf hashes
-    /// are what a wrong block could still be found with.
+    /// Do this only for sections that were [compared](crate#what-is-checked) and whose root and
+    /// [`SectionPath`](crate::SectionPath)s are stored.
     ///
     /// Afterwards the tail has no anchor below its new first block, and storage can drop the
     /// blocks below it.

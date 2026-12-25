@@ -129,12 +129,9 @@ pub(crate) fn section_count(
 ///
 /// Roots from [`SectionRootsFile::check`] belong to a tree the caller trusts. Roots that
 /// [`from_stored`](Self::from_stored) or [`add_filled_section`](Self::add_filled_section) put
-/// here are taken as they are, and later rebuilds and paths are checked only against them. The
-/// root of a section that a [`Tail`] filled is only as good as the blocks the tail was given:
-/// see the [crate documentation](crate#what-is-checked) for what to compare first.
+/// here are taken as they are, and later rebuilds and paths are checked only against them.
 ///
 /// [`SectionRootsFile::check`]: crate::SectionRootsFile::check
-/// [`Tail`]: crate::Tail
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SectionRoots {
     pool: Pool,
@@ -183,8 +180,8 @@ impl SectionRoots {
     /// Adds the next section that a [`Tail`](crate::Tail) filled. If the last section here is
     /// that section, partly filled, its root is replaced. The number of notes follows.
     ///
-    /// A section of another pool or size is refused. Its root and end height are not checked, and
-    /// they replace a root that may have been: first compare as described at [`FilledSection`].
+    /// A section of another pool or size is refused. Its root is not checked: see [what to
+    /// compare](crate#what-is-checked) first.
     ///
     /// Nothing changes if this returns an error.
     pub fn add_filled_section(&mut self, filled: FilledSection) -> Result<(), SectionListError> {

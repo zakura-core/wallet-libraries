@@ -199,7 +199,20 @@ impl Chain {
 
     /// The section roots after a trip through the file and the check.
     fn checked_sections(&self, level: SectionLevel) -> SectionRoots {
-        let record = self.section_roots(level);
+        self.check_file(level, self.section_roots(level))
+    }
+
+    /// Like [`Self::checked_sections`], for a file that states these end heights.
+    fn checked_sections_with_ends(&self, level: SectionLevel, ends: &[u32]) -> SectionRoots {
+        let mut record = self.section_roots(level);
+        assert_eq!(record.sections.len(), ends.len());
+        for (section, end_height) in record.sections.iter_mut().zip(ends) {
+            section.end_height = *end_height;
+        }
+        self.check_file(level, record)
+    }
+
+    fn check_file(&self, level: SectionLevel, record: PoolSectionRoots) -> SectionRoots {
         let bytes = encode_section_roots(NETWORK, level, std::slice::from_ref(&record)).unwrap();
         SectionRootsFile::parse(&bytes, NETWORK, level)
             .unwrap()

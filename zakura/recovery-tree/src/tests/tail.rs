@@ -521,6 +521,7 @@ fn a_root_at_the_end_height_proves_that_the_section_is_full() {
         .map(|notes| NaiveTree::new(pool, notes).root())
         .collect();
     let sections = no_sections(pool, level);
+    let mut too_high_matched = false;
     for claimed in &chains {
         let tail = claimed.tail(level, 0);
         for filled in tail.filled_sections() {
@@ -528,11 +529,132 @@ fn a_root_at_the_end_height_proves_that_the_section_is_full() {
             let root = AnchorTree::as_of(&sections, &tail, anchor).unwrap().root();
             for truth in &chains {
                 if root == trusted[truth.notes_at(anchor) as usize] {
-                    assert!(truth.notes_at(filled.end_height) >= (filled.section + 1) * 2);
+                    let end = (filled.section + 1) * 2;
+                    assert!(truth.notes_at(filled.end_height) >= end);
+                    too_high_matched |= truth.height_of(end - 1) < filled.end_height;
                 }
             }
         }
     }
+    // The section can have been full before the stated height.
+    assert!(too_high_matched);
+}
+
+/// Appends the chain's blocks from `height` on.
+fn append_from(tail: &mut Tail, chain: &Chain, height: u32) -> Result<(), TailError> {
+    for (height, first_position, leaves) in &chain.blocks()[(height - FIRST_HEIGHT) as usize..] {
+        tail.append_block(*height, block_hash(*height), *first_position, leaves)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_tail_after_a_too_low_end_height_in_the_file() {
+    let pool = Pool::Sapling;
+    let level = SectionLevel::new(1).unwrap();
+    // One note in each block. The last section ends at height 105, not 104.
+    let chain = Chain::new(pool, &[1; 6]);
+    let mut sections = chain.checked_sections_with_ends(level, &[101, 103, 104]);
+    let new_tail =
+        |sections: &SectionRoots| Tail::new(pool, level, sections.full_sections()).unwrap();
+    let root = |sections: &SectionRoots, tail: &Tail| {
+        AnchorTree::as_of(sections, tail, 105).unwrap().root()
+    };
+    let too_early = Err(TailError::PositionGap {
+        expected: 6,
+        found: 4,
+    });
+    let mut tail = new_tail(&sections);
+    assert_eq!(append_from(&mut tail, &chain, 104), too_early);
+    append_from(&mut tail, &chain, 105).unwrap();
+    assert_eq!(root(&sections, &tail), NaiveTree::new(pool, 6).root());
+
+    // The last block is replaced by one with another note.
+    let other = leaf(pool, 99);
+    let mut notes = leaves(pool, 0..5);
+    notes.push(other);
+    let trusted = NaiveTree::of(pool, &notes).root();
+    sections.truncate_to_height(104);
+    assert_eq!(sections.full_sections(), 3);
+    assert_eq!(
+        append_from(&mut new_tail(&sections), &chain, 104),
+        too_early
+    );
+    // A later first block is accepted now too, but the removed note is still in the section root.
+    let mut tail = new_tail(&sections);
+    tail.append_block(105, block_hash(105), 5, &[other])
+        .unwrap();
+    assert_ne!(root(&sections, &tail), trusted);
+
+    // Cutting to before the stated end removes the section.
+    sections.truncate_to_height(103);
+    let mut tail = new_tail(&sections);
+    for (height, position) in [(103, 3), (104, 4)] {
+        let leaves = [leaf(pool, position)];
+        tail.append_block(height, block_hash(height), u64::from(position), &leaves)
+            .unwrap();
+    }
+    tail.append_block(105, block_hash(105), 5, &[other])
+        .unwrap();
+    assert_eq!(root(&sections, &tail), trusted);
+}
+
+#[test]
+fn a_tail_after_a_too_high_end_height_in_the_file() {
+    let pool = Pool::Orchard;
+    // The first section ends at height 100, not 102.
+    let chain = Chain::new(pool, &[4, 1, 1]);
+    let mut sections = chain.checked_sections_with_ends(small(), &[102, 102]);
+    let mut tail = Tail::new(pool, small(), 1).unwrap();
+    assert_eq!(
+        append_from(&mut tail, &chain, 102),
+        Err(TailError::PositionGap {
+            expected: 4,
+            found: 5
+        })
+    );
+    append_from(&mut tail, &chain, 101).unwrap();
+    let root_at = |sections: &SectionRoots, tail: &Tail, height| {
+        AnchorTree::as_of(sections, tail, height).map(|tree| tree.root())
+    };
+    assert_eq!(
+        root_at(&sections, &tail, 102),
+        Ok(NaiveTree::new(pool, 6).root())
+    );
+
+    // A rollback removes the section, although it is still full, and the tail starts after it.
+    sections.truncate_to_height(101);
+    let tail = tail.truncate_to_height(101).unwrap();
+    assert_eq!(
+        root_at(&sections, &tail, 101),
+        Err(PathError::MissingSections {
+            first_section: 1,
+            full_sections: 0
+        })
+    );
+    // Cutting lower gives a new tail that starts with the section.
+    sections.truncate_to_height(100);
+    assert_eq!(tail.truncate_to_height(100), None);
+    let mut tail = Tail::new(pool, small(), sections.full_sections()).unwrap();
+    append_from(&mut tail, &chain, 100).unwrap();
+    assert_eq!(
+        root_at(&sections, &tail, 101),
+        Ok(NaiveTree::new(pool, 5).root())
+    );
+}
+
+#[test]
+fn section_roots_that_are_not_cut_are_joined_with_new_blocks() {
+    let pool = Pool::Ironwood;
+    let sections = Chain::new(pool, &[4, 4]).checked_sections(small());
+    // The second block is replaced by one with other notes.
+    let new_leaves = leaves(pool, 10..14);
+    let mut tail = Tail::new(pool, small(), sections.full_sections()).unwrap();
+    tail.append_block(101, block_hash(101), 4, &new_leaves)
+        .unwrap();
+    let tree = AnchorTree::as_of(&sections, &tail, 101).unwrap();
+    let notes = [leaves(pool, 0..4), new_leaves].concat();
+    assert_ne!(tree.root(), NaiveTree::of(pool, &notes).root());
 }
 
 #[test]
