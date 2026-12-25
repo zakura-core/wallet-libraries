@@ -87,15 +87,15 @@ fn the_protocol_reproduces_its_pinned_bytes() {
     let want = [
         (
             "manifest",
-            "5a525754011a7a616b7572612d7265636f766572792d7769746e6573732d763107546573746e65744908100200000000080000af5085df1f40bbc70fbb4bf51d5a5fb545c22597533042b93e5081524f10ff97",
+            "5a525754011a7a616b7572612d7265636f766572792d7769746e6573732d763107546573746e65744908100200000000080000326fedbe8af8622a915cf539a7fffe14c9a8f09673ebd75589adf97b3c6845b0",
         ),
         (
             "table",
-            "d43b37ab60dd6dba822b1ec83665cbdcea7047c549fdc9fdca15eaf6b2493f63",
+            "79244c25bd39567066e90be2715048942242157a63319668433f3568c9120c2e",
         ),
         (
             "public",
-            "378a7eb4a4d8900423c2b340962cc69e5e72995bcd4b4d688938fdaabd5236c5",
+            "d525146cf600fa65e6cc75ff5560125e903fed01b89d9d8c152908f5ab2242d9",
         ),
         (
             "masks seed",
@@ -107,11 +107,11 @@ fn the_protocol_reproduces_its_pinned_bytes() {
         ),
         (
             "request",
-            "febd1e79544d6f150e6e4d2aad20b9558eafdc24914cea3c6cc4a6b98b7551a7",
+            "7782927e08a8c8f2c819223e9c9760e08f62d8a0325f4de16882169a520ba856",
         ),
         (
             "response",
-            "39f56f0dd8ef3b49e8fb6a8c8a652618fabb715bf81d57000b346ac2784f41e2",
+            "594c7940950128b337bb7968bdea4162520f08fe4625d2a6f62eee7edca83afc",
         ),
     ];
     assert_eq!(got, want.map(|(name, value)| (name, value.to_owned())));
