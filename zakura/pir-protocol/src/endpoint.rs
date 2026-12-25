@@ -154,7 +154,7 @@ pub enum PirProduct {
     /// Receiver inventory, filters, payment lookup and witnesses.
     Receiver,
     /// Public note tree heads and private rows of note groups.
-    NotePaths,
+    RecoveryWitness,
 }
 
 impl PirProduct {
@@ -164,7 +164,7 @@ impl PirProduct {
         Self::Status,
         Self::Transparent,
         Self::Receiver,
-        Self::NotePaths,
+        Self::RecoveryWitness,
     ];
 
     /// The canonical route prefix, without a trailing slash.
@@ -174,7 +174,7 @@ impl PirProduct {
             Self::Status => "/status/v1",
             Self::Transparent => "/transparent/v1",
             Self::Receiver => "/receiver/v1",
-            Self::NotePaths => "/note-paths/v1",
+            Self::RecoveryWitness => "/recovery-witness/v1",
         }
     }
 }
@@ -267,7 +267,7 @@ mod tests {
                 "https://wallet-pir.example/edge/status/v1/init",
                 "https://wallet-pir.example/edge/transparent/v1/init",
                 "https://wallet-pir.example/edge/receiver/v1/init",
-                "https://wallet-pir.example/edge/note-paths/v1/init",
+                "https://wallet-pir.example/edge/recovery-witness/v1/init",
             ]
         );
         assert_eq!(

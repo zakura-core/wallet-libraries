@@ -4,7 +4,7 @@
 
 ### Added
 
-- `note_paths::server::Server`, behind the `note-paths` feature: prepares one table of note
+- `recovery_witness::server::Server`, behind the `recovery-witness` feature: prepares one table of note
   group rows and answers encrypted queries for it.
 
 ## [0.2.0-rc.3] - 2026-12-14

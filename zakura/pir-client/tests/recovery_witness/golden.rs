@@ -1,14 +1,14 @@
-//! Pinned bytes for what note paths PIR adds to the shared `pir-native` P8 profile (the
+//! Pinned bytes for what recovery witness PIR adds to the shared `pir-native` P8 profile (the
 //! manifest, table ID, seeds and framing), from a request built without `Client`.
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 use sha2::{Digest, Sha256};
 use zakura_pir_client::native::{NativeSetup, P8, ProfileClientExt as _};
-use zakura_pir_client::note_paths::{
+use zakura_pir_client::recovery_witness::{
     HEADER_BYTES, Leaf, Pool, ROW_BYTES, SCHEMA,
     native::{COLS, profile},
 };
-use zakura_pir_publisher::note_paths::NoteTree;
-use zakura_pir_query_server::note_paths::server::Server;
+use zakura_pir_publisher::recovery_witness::NoteTree;
+use zakura_pir_query_server::recovery_witness::server::Server;
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
@@ -46,7 +46,7 @@ fn the_protocol_reproduces_its_pinned_bytes() {
 
     // The table ID is a SHA-256 of the domain, the manifest and the public setup's digest.
     let id: [u8; 32] = Sha256::new()
-        .chain_update(b"zakura-note-paths-pir/v1/table\0")
+        .chain_update(b"zakura-recovery-witness-pir/v1/table\0")
         .chain_update(&manifest)
         .chain_update(digest(built.public()))
         .finalize()
@@ -55,7 +55,7 @@ fn the_protocol_reproduces_its_pinned_bytes() {
     let server = Server::new(built.table().clone()).unwrap();
     assert_eq!((server.id(), server.public()), (id, built.public()));
 
-    // `NPQ1`, the table ID, a nonce, then the packing key and the dithered selection.
+    // `RWQ1`, the table ID, a nonce, then the packing key and the dithered selection.
     let (masks_seed, setup_seed) = (seed(b"query-masks", rows), seed(b"packing-setup", rows));
     let masks = P8
         .public_query_masks(masks_seed, rows as usize, COLS)
@@ -67,7 +67,7 @@ fn the_protocol_reproduces_its_pinned_bytes() {
     let (secret, upload) = P8
         .prepare_dithered_with(&setup, &masks, rows as usize, target, &mut rng)
         .unwrap();
-    let request = [&b"NPQ1"[..], &id, &[22; 16], &upload].concat();
+    let request = [&b"RWQ1"[..], &id, &[22; 16], &upload].concat();
     let response = server.respond(&request).unwrap();
     assert_eq!(response[..HEADER_BYTES], request[..HEADER_BYTES]);
     let row = P8
@@ -87,31 +87,31 @@ fn the_protocol_reproduces_its_pinned_bytes() {
     let want = [
         (
             "manifest",
-            "5a4e505401147a616b7572612d6e6f74652d70617468732d763107546573746e65744908100200000000080000af5085df1f40bbc70fbb4bf51d5a5fb545c22597533042b93e5081524f10ff97",
+            "5a525754011a7a616b7572612d7265636f766572792d7769746e6573732d763107546573746e65744908100200000000080000af5085df1f40bbc70fbb4bf51d5a5fb545c22597533042b93e5081524f10ff97",
         ),
         (
             "table",
-            "3a8ba7ec4b7f41f22ea0aac49edf7271da9493eacbacc3475593704f8fd732d2",
+            "d43b37ab60dd6dba822b1ec83665cbdcea7047c549fdc9fdca15eaf6b2493f63",
         ),
         (
             "public",
-            "e8b46f1b4e4926bf1f3b2db24e8f8afde1404919ba7bad8ec3d1c714f083091a",
+            "378a7eb4a4d8900423c2b340962cc69e5e72995bcd4b4d688938fdaabd5236c5",
         ),
         (
             "masks seed",
-            "ae6ac5b841fa29167012c33f5aa572034a0d59c4f70440e6b80ebd797b14d9c8",
+            "ed4a369e16e4c4c90de144e2ef988f93a0251d0441f06c829490bcfb8e782faf",
         ),
         (
             "setup seed",
-            "64a3bc8fea13c2a151c96227a7e97c9ff53a8abe0f9c003eadea32dbd84af6c1",
+            "604744cef55c7e1c53ab3edb1e917f86c7340748db1ca6f80452d30b19532761",
         ),
         (
             "request",
-            "316c6070f292c9846679a0162c4ee3e3b4baad5830f5dde0c15fd259c96d1c02",
+            "febd1e79544d6f150e6e4d2aad20b9558eafdc24914cea3c6cc4a6b98b7551a7",
         ),
         (
             "response",
-            "25b7d4606307efcbc126ed04ecfcf061f26c12cf5fa3b4053562d711423a5a4d",
+            "39f56f0dd8ef3b49e8fb6a8c8a652618fabb715bf81d57000b346ac2784f41e2",
         ),
     ];
     assert_eq!(got, want.map(|(name, value)| (name, value.to_owned())));
