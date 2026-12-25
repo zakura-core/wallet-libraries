@@ -160,21 +160,37 @@ impl Tail {
             first_position,
             leaf_hashes,
         })?;
-        Ok((full_before..self.full_sections())
-            .filter_map(|section| {
-                let start = self.level.start(section);
-                let leaf_hashes = self.leaf_hashes(start, start + self.level.notes());
-                let root =
-                    Rows::build(self.pool, leaf_hashes, start, 0, self.level.get()).root()?;
-                Some(FilledSection {
-                    pool: self.pool,
-                    level: self.level,
-                    section,
-                    root,
-                    end_height: height,
-                })
-            })
-            .collect())
+        Ok(self.filled_from(full_before))
+    }
+
+    /// Every full section the tail holds, in order. This hashes all their notes again.
+    ///
+    /// [`append_block`](Self::append_block) returns a section only once, and a wallet can be
+    /// restarted before it has a trusted root to compare. This finds the section again:
+    ///
+    /// ```
+    /// # use zakura_recovery_tree::{AnchorTree, NodeHash, SectionRoots, Tail};
+    /// /// Adds the sections the tail filled. `trusted_root` gives the root after a block.
+    /// fn add_filled_sections(
+    ///     sections: &mut SectionRoots,
+    ///     tail: &Tail,
+    ///     trusted_root: impl Fn(u32) -> NodeHash,
+    /// ) -> Result<(), Box<dyn std::error::Error>> {
+    ///     for filled in tail.filled_sections() {
+    ///         if filled.section < sections.full_sections() {
+    ///             continue; // Added before.
+    ///         }
+    ///         let tree = AnchorTree::as_of(sections, tail, filled.end_height)?;
+    ///         if tree.root() != Some(trusted_root(filled.end_height)) {
+    ///             return Err("a block in the tail is wrong".into());
+    ///         }
+    ///         sections.add_filled_section(filled)?;
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn filled_sections(&self) -> Vec<FilledSection> {
+        self.filled_from(self.first_section)
     }
 
     /// Removes every block above `height`, for a rollback to that height. Returns `None` if the
@@ -278,6 +294,27 @@ impl Tail {
     fn full_sections(&self) -> u32 {
         // At most 2^32 notes in sections of at least 2 notes.
         (self.notes() / self.level.notes()) as u32
+    }
+
+    /// The full sections from `first` on, which the tail has to hold.
+    fn filled_from(&self, first: u32) -> Vec<FilledSection> {
+        (first..self.full_sections())
+            .filter_map(|section| {
+                let start = self.level.start(section);
+                let end = start + self.level.notes();
+                let last_block = self.blocks.iter().find(|block| block.end() >= end)?;
+                let leaf_hashes = self.leaf_hashes(start, end);
+                let root =
+                    Rows::build(self.pool, leaf_hashes, start, 0, self.level.get()).root()?;
+                Some(FilledSection {
+                    pool: self.pool,
+                    level: self.level,
+                    section,
+                    root,
+                    end_height: last_block.height,
+                })
+            })
+            .collect()
     }
 
     fn check_capacity(&self, notes: u64) -> Result<(), TailError> {

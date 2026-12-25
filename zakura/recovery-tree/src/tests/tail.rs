@@ -199,6 +199,36 @@ fn a_tail_is_restored_from_its_stored_blocks() {
 }
 
 #[test]
+fn a_restored_tail_lists_the_sections_it_filled() {
+    let pool = Pool::Orchard;
+    let chain = Chain::new(pool, &SIZES);
+    let roots = chain.checked_sections(small());
+    let full = roots.full_sections();
+    for first_section in 0..=full {
+        let tail = chain.tail(small(), first_section);
+        for cut in FIRST_HEIGHT..=chain.last_height() {
+            let Some(tail) = tail.clone().truncate_to_height(cut) else {
+                continue;
+            };
+            let blocks = tail.blocks().to_vec();
+            let restored = Tail::from_stored(pool, small(), first_section, blocks).unwrap();
+            let expected: Vec<_> = (0..full)
+                .zip(roots.sections())
+                .filter(|(section, root)| *section >= first_section && root.end_height <= cut)
+                .map(|(section, root)| FilledSection {
+                    pool,
+                    level: small(),
+                    section,
+                    root: root.root,
+                    end_height: root.end_height,
+                })
+                .collect();
+            assert_eq!(restored.filled_sections(), expected);
+        }
+    }
+}
+
+#[test]
 fn forgetting_sections_keeps_every_later_anchor() {
     let pool = Pool::Sapling;
     let chain = Chain::new(pool, &SIZES);
