@@ -527,6 +527,11 @@ pub enum AuthorityRefusal {
     /// it may succeed; nothing else will. That is not a promise: recovery may find an input
     /// spent or outside the ledger, and if the chain moves past the target first, the target is
     /// stale and the transaction must be rebuilt.
+    ///
+    /// Under public input freshness (`WalletDb::set_public_input_freshness`), `accounts` own
+    /// inputs that pass every other check but were not yet observed unspent through the block
+    /// before the target. Retrying once observation catches up may succeed, or find an input
+    /// spent.
     Pending {
         /// The accounts owning the refused inputs, each listed once, in input order.
         accounts: Vec<AccountUuid>,

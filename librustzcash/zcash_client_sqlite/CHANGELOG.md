@@ -7,6 +7,24 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.14] - 2026-12-22
+
+### Added
+
+- `WalletDb::set_public_input_freshness` (and `with_public_input_freshness`) lets a wallet in public transparent mode spend a transparent output only once it has been observed unspent through the block before the target. Selection leaves out an output that lags, and `check_transparent_transaction_inputs` refuses it as `AuthorityRefusal::Pending`. Off by default.
+- `WalletDb::put_received_transparent_utxo_checked_at` records a UTXO query result as observed only through the height the query checked.
+
+### Fixed
+
+- A transparent output stored as known unspent is recorded as observed through its observation height, not through a later chain tip.
+- A rewind that un-mines the spend of a wallet transparent output queues the search for that output's spend again.
+
+## [0.2.0-rc.13] - 2026-12-21
+
+### Changed
+
+- Use the 0.2.0-rc.13 backend for opt-in shielded note consolidation during payments.
+
 ## [0.2.0-rc.12] - 2026-12-19
 
 ### Added
