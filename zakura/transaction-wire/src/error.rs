@@ -47,6 +47,19 @@ pub enum DecodeError {
     },
     /// `parse_exact` found bytes after the end of the transaction.
     TrailingBytes { count: usize },
+    /// A bundle type appears with different variants in the v7 value pool delta,
+    /// effecting and authorizing maps.
+    MismatchedBundleVariant {
+        bundle_type: usize,
+        first: usize,
+        second: usize,
+    },
+    /// The Ironwood opaque payload variant declares an `opaquePayloadLen` of `len` bytes, outside
+    /// [`crate::MIN_OPAQUE_PAYLOAD_LEN`]`..=`[`crate::MAX_OPAQUE_PAYLOAD_LEN`].
+    OpaquePayloadLenOutOfRange { len: usize },
+    /// The Ironwood opaque payload variant appears under a known consensus branch that does
+    /// not activate it (any branch before NU9).
+    OpaquePayloadsNotActiveInBranch { branch_id: u32 },
 }
 
 impl fmt::Display for DecodeError {
@@ -102,6 +115,24 @@ impl fmt::Display for DecodeError {
             DecodeError::TrailingBytes { count } => {
                 write!(f, "{count} trailing bytes after the transaction")
             }
+            DecodeError::MismatchedBundleVariant {
+                bundle_type,
+                first,
+                second,
+            } => write!(
+                f,
+                "v7 bundle type {bundle_type} appears as variant {first} and variant {second}"
+            ),
+            DecodeError::OpaquePayloadLenOutOfRange { len } => write!(
+                f,
+                "opaque payloads of {len} bytes; {} to {} are allowed",
+                crate::MIN_OPAQUE_PAYLOAD_LEN,
+                crate::MAX_OPAQUE_PAYLOAD_LEN
+            ),
+            DecodeError::OpaquePayloadsNotActiveInBranch { branch_id } => write!(
+                f,
+                "the Ironwood opaque payload variant is not active in consensus branch {branch_id:#010x}"
+            ),
         }
     }
 }

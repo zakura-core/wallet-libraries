@@ -88,9 +88,12 @@ fn main() {
                 parsed.sapling_bundle().cloned(),
                 parsed.orchard_bundle().cloned(),
                 parsed.ironwood_bundle().cloned(),
-            )
-            .freeze()
-            .unwrap();
+            );
+            // The current constructor rejects Ironwood opaque payloads before v7.
+            // Published writers use an infallible constructor.
+            #[cfg(feature = "current")]
+            let tx = tx.unwrap();
+            let tx = tx.freeze().unwrap();
             let decrypted = DecryptedTransaction::new(
                 Some(BlockHeight::from_u32(TIP)),
                 &tx,

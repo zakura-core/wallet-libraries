@@ -161,7 +161,7 @@ impl Pczt {
                 None => None,
             },
             self.fields()?,
-            self.pq.extract_effects(),
+            self.pq.extract_effects().map_err(pq_extract_error)?,
         )
         .map_err(|_| Error::EffectsMismatch)
     }
@@ -1118,6 +1118,7 @@ impl Pczt {
             | section::SpendFinalizerError::Sighash(_) => Error::EffectsMismatch,
             section::SpendFinalizerError::InvalidInputScript(_) => Error::InvalidSignature,
             section::SpendFinalizerError::InvalidIndex(_) => Error::InvalidIndex,
+            section::SpendFinalizerError::SharedSection(err) => Error::InvalidPq(err),
             section::SpendFinalizerError::MissingBody(_)
             | section::SpendFinalizerError::MissingSignature(_)
             | section::SpendFinalizerError::UnsupportedBody(_)
@@ -1143,6 +1144,7 @@ impl Pczt {
                 | section::SpendFinalizerError::TransactionRule(_)
                 | section::SpendFinalizerError::Sighash(_) => Error::EffectsMismatch,
                 section::SpendFinalizerError::InvalidIndex(_) => Error::InvalidIndex,
+                section::SpendFinalizerError::SharedSection(err) => Error::InvalidPq(err),
                 section::SpendFinalizerError::InvalidInputScript(_) => Error::InvalidSignature,
                 section::SpendFinalizerError::StandardBody(_)
                 | section::SpendFinalizerError::MissingBody(_)
@@ -1263,7 +1265,7 @@ impl Pczt {
             orchard,
             ironwood,
             self.fields()?,
-            self.pq.extract().map_err(|_| Error::Unfinalized)?,
+            self.pq.extract().map_err(pq_extract_error)?,
         )
         .map_err(|_| Error::EffectsMismatch)?
         .freeze()
@@ -1426,4 +1428,12 @@ fn ironwood_signature_digests(
     digests
         .into_orchard_digests(orchard::ValuePool::Ironwood)
         .map_err(|_| Error::EffectsMismatch)
+}
+
+/// Distinguish a malformed shared section from an input that still needs a signature.
+fn pq_extract_error(err: section::TxExtractorError) -> Error {
+    match err {
+        section::TxExtractorError::SharedSection(err) => Error::InvalidPq(err),
+        section::TxExtractorError::MissingInputScript(_) => Error::Unfinalized,
+    }
 }

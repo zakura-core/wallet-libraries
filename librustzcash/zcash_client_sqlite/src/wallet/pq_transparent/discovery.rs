@@ -910,6 +910,7 @@ mod tests {
             nu6_3: first,
             nu7: first,
             nu8: Some(12.into()),
+            nu9: None,
         };
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng()).unwrap();

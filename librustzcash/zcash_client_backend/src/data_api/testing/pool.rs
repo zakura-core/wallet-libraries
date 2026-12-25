@@ -150,7 +150,7 @@ use {
     zcash_keys::keys::{UnifiedAddressRequest, transparent::gap_limits::GapLimits},
     zcash_primitives::transaction::{
         builder::PRE_NU7_DEFAULT_TX_EXPIRY_DELTA,
-        fees::{FeeRule, transparent::InputSize, zip317},
+        fees::{FeeRule, IronwoodFeeInputs, transparent::InputSize, zip317},
     },
     zcash_protocol::{
         TxId,
@@ -1233,7 +1233,7 @@ pub fn send_max_fee_overflow_is_an_error<T: ShieldedPoolTester>(
             _sapling_input_count: usize,
             _sapling_output_count: usize,
             _orchard_action_count: usize,
-            _ironwood_action_count: usize,
+            _ironwood: IronwoodFeeInputs,
         ) -> Result<Zatoshis, Self::Error> {
             Ok(Zatoshis::const_from_u64(MAX_MONEY))
         }

@@ -38,7 +38,7 @@ let id: [u8; 32] = tx.txid(); // protocol byte order; reverse for display
 | `v7()` | PQ inputs with their prevouts and authorization scripts, PQ outputs with their shared outpoint indices, signed pool deltas, the explicit fee and monetary removal, and the coinbase height and payload |
 | `sprout()` | `SproutBundle { joinsplits: [JoinSplit { vpub_old, vpub_new, nullifiers, commitments, .. }], .. }` |
 | `sapling()` | `SaplingBundle { spends: [SaplingSpend { nullifier, cv, rk, anchor, .. }], outputs: [SaplingOutput { cmu, ephemeral_key, enc_ciphertext, out_ciphertext, .. }], value_balance, .. }` |
-| `orchard()`, `ironwood()` | `ActionBundle { pool, actions: [Action { cv, nullifier, rk, cmx, ephemeral_key, enc_ciphertext /*580*/, out_ciphertext /*80*/, .. }], flags, value_balance, anchor, proof, binding_sig }` |
+| `orchard()`, `ironwood()` | `ActionBundle { pool, actions: [Action { cv, nullifier, rk, cmx, ephemeral_key, enc_ciphertext /*580*/, out_ciphertext /*80*/, opaque_payload, .. }], flags, value_balance, anchor, proof, binding_sig, opaque_payload_len }` |
 | `has_shielded_components()` | any shielded pool has descriptions |
 | `sprout_value_balance()` | `Option<ZatBalance>`: `None` if a partial sum leaves the money range |
 | `sapling_value_balance()`, `orchard_value_balance()`, `ironwood_value_balance()` | `ZatBalance`, zero when the pool is absent |
@@ -74,7 +74,13 @@ Do not treat a parsed transaction as a valid one. A transaction taken from a
 node's block or mempool was validated by that node; one from anywhere else was
 not.
 
-Version 7 supports the registered NU8 bundle types at variant zero, including the ZIP 233 removal. It checks map ordering, the association of each authorization with its effecting payload, and the layout of each payload. Coinbase heights and deposits must be nonzero, lockbox IDs and miner signal codes must strictly increase, and miner data is limited to 94 bytes. Unknown types or variants return an explicit error. The reader cannot identify an opaque effect without an external digest. It does not validate the balance between bundles or the economic rules for coinbase transactions.
+Version 7 supports the registered NU8 bundle types at variant zero, including the ZIP 233 removal. It also reads the draft Ironwood opaque payload variant `(4, 2)` (NU9, regtest only). After the flags byte, a single canonical CompactSize `opaquePayloadLen` gives the length of each action's payload, from 0 to 2,048 bytes. The reader checks this length before reading the payloads. Each action then carries exactly that many bytes without its own prefix.
+
+Each `Action::opaque_payload` borrows bytes from the input. An empty slice means the payload is present with length zero. An absent payload means the bundle uses a different variant. The transaction ID commits to the shared length and the ordered payload hashes through `ironwood_opaque_payloads_digest`. A bundle must have at least one action, and all three maps must name the same Ironwood variant.
+
+Variant 2 uses the same coinbase wire layout as variant 0. The reader rejects variant 2 under known branches before NU9. It accepts unknown branch IDs for forward compatibility. To check activation at a block height, callers must also compare the transaction's branch ID with the branch active at that height.
+
+The reader checks map ordering, the association of each authorization with its effecting payload, and the layout of each payload. Coinbase heights and deposits must be nonzero, lockbox IDs and miner signal codes must strictly increase, and miner data is limited to 94 bytes. Unknown types or variants return an explicit error. The reader cannot identify an opaque effect without an external digest. It does not validate the balance between bundles or the economic rules for coinbase transactions.
 
 ## Transaction IDs
 

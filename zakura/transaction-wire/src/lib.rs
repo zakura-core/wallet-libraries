@@ -19,7 +19,8 @@
 //! - proofs or signatures;
 //! - contextual consensus rules: whether the branch ID matches the block height,
 //!   whether value balances sum to a non-negative fee, coinbase rules, script
-//!   validity, expiry, or whether inputs exist.
+//!   validity, expiry, or whether inputs exist. The reader rejects Ironwood variant 2 on known
+//!   branches before NU9. An unknown branch ID leaves activation to the caller.
 //!
 //! Callers must not treat a parsed transaction as a valid one. A transaction
 //! that reaches this reader from a node's block or mempool was already
@@ -53,6 +54,7 @@ pub use v7::{PqInput, PqOutput, V7Fields};
 
 pub use error::DecodeError;
 use reader::Reader;
+pub use txid::{ironwood_opaque_payload_hash, ironwood_opaque_payloads_digest};
 
 /// The size of a Groth16 proof (Sapling, and Sprout in v4 transactions).
 pub const GROTH_PROOF_SIZE: usize = 192;
@@ -347,7 +349,18 @@ pub struct Action<'a> {
     pub out_ciphertext: &'a [u8; OUT_CIPHERTEXT_SIZE],
     /// The spend authorization signature.
     pub spend_auth_sig: &'a [u8; 64],
+    /// The action's opaque payload when the bundle is the v7 Ironwood opaque payload
+    /// variant `(4, 2)`: exactly [`ActionBundle::opaque_payload_len`] bytes, possibly empty;
+    /// `None` for every other bundle. Consensus bounds and commits to these bytes but
+    /// never interprets them.
+    pub opaque_payload: Option<&'a [u8]>,
 }
+
+/// The shortest opaque payload the v7 Ironwood opaque payload variant `(4, 2)` allows.
+pub const MIN_OPAQUE_PAYLOAD_LEN: usize = 0;
+
+/// The longest opaque payload the v7 Ironwood opaque payload variant `(4, 2)` allows.
+pub const MAX_OPAQUE_PAYLOAD_LEN: usize = 2048;
 
 /// An Orchard or Ironwood bundle with at least one action.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -366,6 +379,10 @@ pub struct ActionBundle<'a> {
     pub proof: &'a [u8],
     /// The binding signature.
     pub binding_sig: &'a [u8; 64],
+    /// The length of every opaque payload, `opaquePayloadLen`, when this is a v7 Ironwood
+    /// bundle of the opaque payload variant `(4, 2)`; `None` for every other bundle. It is
+    /// in `MIN_OPAQUE_PAYLOAD_LEN..=MAX_OPAQUE_PAYLOAD_LEN`.
+    pub opaque_payload_len: Option<usize>,
 }
 
 impl ActionBundle<'_> {
@@ -377,6 +394,12 @@ impl ActionBundle<'_> {
     /// Whether the outputs-enabled flag is set.
     pub fn outputs_enabled(&self) -> bool {
         self.flags & FLAG_OUTPUTS_ENABLED != 0
+    }
+
+    /// Whether this is Ironwood variant `(4, 2)`. Each [`Action::opaque_payload`] then
+    /// contains exactly [`Self::opaque_payload_len`] bytes, even when the length is zero.
+    pub fn has_opaque_payloads(&self) -> bool {
+        self.opaque_payload_len.is_some()
     }
 }
 
@@ -850,6 +873,7 @@ fn read_action_bundle<'a>(
             enc_ciphertext: r.array("action enc_ciphertext")?,
             out_ciphertext: r.array("action out_ciphertext")?,
             spend_auth_sig: &ZERO_64,
+            opaque_payload: None,
         })
     })?;
 
@@ -908,5 +932,6 @@ fn read_action_bundle<'a>(
         anchor,
         proof,
         binding_sig: r.array("bindingSig")?,
+        opaque_payload_len: None,
     }))
 }

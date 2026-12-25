@@ -6,7 +6,7 @@ use std::{
 
 use ::transparent::bundle::OutPoint;
 use zcash_primitives::transaction::fees::{
-    FeeRule,
+    FeeRule, IronwoodFeeInputs,
     transparent::{self, InputSize},
     zip317 as prim_zip317,
 };
@@ -46,7 +46,7 @@ impl FeeRule for StandardFeeRule {
         sapling_input_count: usize,
         sapling_output_count: usize,
         orchard_action_count: usize,
-        ironwood_action_count: usize,
+        ironwood: IronwoodFeeInputs,
     ) -> Result<Zatoshis, Self::Error> {
         #[allow(deprecated)]
         match self {
@@ -58,7 +58,7 @@ impl FeeRule for StandardFeeRule {
                 sapling_input_count,
                 sapling_output_count,
                 orchard_action_count,
-                ironwood_action_count,
+                ironwood,
             ),
         }
     }
@@ -239,7 +239,7 @@ pub fn canonical_crossing_fee<P: consensus::Parameters>(
         0,
         0,
         CANONICAL_CROSSING_ORCHARD_ACTIONS,
-        CANONICAL_CROSSING_IRONWOOD_ACTIONS,
+        IronwoodFeeInputs::without_payloads(CANONICAL_CROSSING_IRONWOOD_ACTIONS),
     )
 }
 
@@ -816,6 +816,30 @@ pub(crate) mod tests {
             .expect("the canonical shape is a valid input to the ZIP 317 rule");
         assert_eq!(fee, (MARGINAL_FEE * 3u64).expect("a valid amount"));
         assert_eq!(u64::from(fee), 15_000);
+    }
+
+    #[test]
+    #[cfg(feature = "orchard")]
+    fn standard_fee_prices_each_ironwood_payload() {
+        use super::{FeeRule, IronwoodFeeInputs, StandardFeeRule};
+        use ::orchard::bundle::opaque_payloads::OpaquePayloadLen;
+
+        let fee = StandardFeeRule::Zip317
+            .fee_required(
+                &MAIN_NETWORK,
+                BlockHeight::from_u32(2_000_000),
+                [],
+                [],
+                0,
+                0,
+                0,
+                IronwoodFeeInputs {
+                    action_count: 2,
+                    opaque_payload_len: Some(OpaquePayloadLen::new(1120).unwrap()),
+                },
+            )
+            .unwrap();
+        assert_eq!(fee, (MARGINAL_FEE * 8u64).unwrap());
     }
 
     use super::sapling;

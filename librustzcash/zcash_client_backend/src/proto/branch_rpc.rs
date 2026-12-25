@@ -219,8 +219,9 @@ mod tests {
         fn network_type(&self) -> NetworkType {
             NetworkType::Regtest
         }
-        fn activation_height(&self, _: NetworkUpgrade) -> Option<BlockHeight> {
-            Some(10.into())
+        fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
+            // NU8 is the latest upgrade these tests know; NU9 stays inactive.
+            (nu != NetworkUpgrade::Nu9).then(|| 10.into())
         }
     }
 
@@ -313,6 +314,7 @@ mod tests {
             .unwrap(),
             TxVersion::V6 => {
                 TransactionData::from_parts_v6(branch, 0, 25.into(), transparent, None, None, None)
+                    .unwrap()
             }
             _ => TransactionData::from_parts(
                 version,

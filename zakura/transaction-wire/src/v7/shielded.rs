@@ -2,9 +2,9 @@
 use super::sighash;
 use crate::{
     ACTION_PROOF_BASE_SIZE, ACTION_PROOF_PER_ACTION_SIZE, ACTION_SIZE, Action, ActionBundle,
-    ActionPool, DecodeError, FLAG_CROSS_ADDRESS_ENABLED, FLAGS_ALWAYS_UNSET, Reader,
-    SAPLING_OUTPUT_V5_SIZE, SAPLING_SPEND_V5_SIZE, SaplingBundle, SaplingSpend, ZERO_32, ZERO_64,
-    ZERO_PROOF, read_output,
+    ActionPool, DecodeError, FLAG_CROSS_ADDRESS_ENABLED, FLAGS_ALWAYS_UNSET,
+    MAX_OPAQUE_PAYLOAD_LEN, MIN_OPAQUE_PAYLOAD_LEN, Reader, SAPLING_OUTPUT_V5_SIZE,
+    SAPLING_SPEND_V5_SIZE, SaplingBundle, SaplingSpend, ZERO_32, ZERO_64, ZERO_PROOF, read_output,
 };
 use zcash_protocol::value::ZatBalance;
 fn signature<'a>(r: &mut Reader<'a>) -> Result<&'a [u8; 64], DecodeError> {
@@ -58,6 +58,7 @@ pub(super) fn actions<'a>(
     a: &mut Reader<'a>,
     value_balance: ZatBalance,
     pool: ActionPool,
+    has_opaque_payloads: bool,
 ) -> Result<ActionBundle<'a>, DecodeError> {
     let n = e.count("actions", ACTION_SIZE)?;
     if n == 0 {
@@ -73,6 +74,7 @@ pub(super) fn actions<'a>(
             enc_ciphertext: r.array("note ciphertext")?,
             out_ciphertext: r.array("outgoing ciphertext")?,
             spend_auth_sig: &ZERO_64,
+            opaque_payload: None,
         })
     })?;
     let flags = e.u8("flags")?;
@@ -84,6 +86,22 @@ pub(super) fn actions<'a>(
             flags,
         });
     }
+    let opaque_payload_len = if has_opaque_payloads {
+        // The opaque payload variant appends one CompactSize `opaquePayloadLen` for the whole
+        // bundle, then exactly one payload of that many bytes per action, with no
+        // prefix of its own. The length is checked before any payload is taken, and the
+        // payloads are borrowed, never copied.
+        let len = e.compact_size("opaque payload length")?;
+        if !(MIN_OPAQUE_PAYLOAD_LEN..=MAX_OPAQUE_PAYLOAD_LEN).contains(&len) {
+            return Err(DecodeError::OpaquePayloadLenOutOfRange { len });
+        }
+        for action in &mut actions {
+            action.opaque_payload = Some(e.take(len, "opaque payload")?);
+        }
+        Some(len)
+    } else {
+        None
+    };
     let anchor = a.array("anchor")?;
     let proof = a.var_bytes("proof")?;
     let expected = n
@@ -107,5 +125,6 @@ pub(super) fn actions<'a>(
         anchor,
         proof,
         binding_sig: signature(a)?,
+        opaque_payload_len,
     })
 }
