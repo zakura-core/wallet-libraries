@@ -1,5 +1,7 @@
 //! query-server operations, independent of wallet clients.
 pub mod native;
+#[cfg(feature = "receiver")]
+mod p8;
 #[cfg(feature = "enhance")]
 pub mod enhance {
     pub use crate::native;

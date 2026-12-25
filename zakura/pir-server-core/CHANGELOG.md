@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `native::byte_columns`, the column-major layout of a table of byte rows, shared by
+  publishers and query servers.
+
 ## [0.2.0-rc.7] - 2026-12-16
 
 ### Changed

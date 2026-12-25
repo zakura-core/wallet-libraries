@@ -78,6 +78,37 @@ pub fn hint<'a, T: Entry + 'a>(
         .collect()
 }
 
+/// The bytes of `rows` equal rows, one coefficient each under [`P8`], as one column after
+/// another: byte `c` of row `r` goes to `c * rows + r`, the layout [`hint`] and a scan read.
+///
+/// Refuses no rows, or bytes that are not whole rows. Allocation failure is an error rather
+/// than an abort, since a table can be large.
+pub fn byte_columns(rows: usize, data: &[u8]) -> Result<Vec<u8>, String> {
+    if rows == 0 || !data.len().is_multiple_of(rows) {
+        return Err("byte table shape".into());
+    }
+    let cols = data.len() / rows;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(data.len())
+        .map_err(|e| e.to_string())?;
+    values.resize(data.len(), 0);
+    // Transpose short row tiles so each destination write is contiguous,
+    // without repeatedly scanning the entire input at a row-sized stride.
+    const TILE_ROWS: usize = 32;
+    for (tile, input) in data.chunks(TILE_ROWS * cols).enumerate() {
+        let start = tile * TILE_ROWS;
+        let count = input.len() / cols;
+        for col in 0..cols {
+            let output = &mut values[col * rows + start..][..count];
+            for (value, row) in output.iter_mut().zip(input.chunks_exact(cols)) {
+                *value = row[col];
+            }
+        }
+    }
+    Ok(values)
+}
+
 /// Two-mask preprocessing for every block of a hint.
 pub fn preprocess(
     setup: &NativeSetup,
