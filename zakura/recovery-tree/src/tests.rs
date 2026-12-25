@@ -2,6 +2,7 @@
 
 mod anchor;
 mod file;
+mod head;
 mod rebuild;
 mod tail;
 mod vectors;

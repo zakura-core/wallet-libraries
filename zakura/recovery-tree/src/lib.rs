@@ -106,6 +106,35 @@
 //! [`Tail::truncate_to_height`]. Otherwise a section root of the old chain can be joined with
 //! blocks of the new one.
 //!
+//! # Heads and rows
+//!
+//! There is a second way to a path, without downloading whole sections. It divides a section
+//! into **groups** of 256 consecutive notes and has two parts:
+//!
+//! - The [`Head`] is public and the same for every wallet. It describes the tree after one
+//!   block: the root of every full section, the root of every full group after them, and the
+//!   leaf hashes of the last unfinished group. It is at most 25 KB.
+//! - A [`GroupRow`] belongs to one full group. It has the group's 256 leaf hashes and, once the
+//!   section is full, the 8 siblings from the group's root up to the section's root. All rows of
+//!   a tree make up a table.
+//!
+//! [`Head::needs_row`] tells whether a note needs its row. [`Head::check_row`] turns the row into
+//! the [`LowerSiblings`] to store with the note, and [`Head::path`] makes the complete path from
+//! them. When the tree grows, a new head is enough, except once when the note's group fills and
+//! once when its section fills. [`GroupTree`] is the server's side, and has an example.
+//!
+//! **What is checked.** A path is given only if the wallet's own leaf, at its position, hashes
+//! to the group or section root in the head, or is in the head itself. This is done again at
+//! every use of stored siblings, so those from before a rollback are found out.
+//!
+//! **What is not checked.** A head can be made up, together with rows that fit it. So before
+//! using a path or storing siblings, compare the head's block with one the wallet scanned, and
+//! [`Head::root`] with a trusted root for that block. The ID of the table is only carried along.
+//!
+//! **Privacy.** Fetching a head does not show which notes a wallet has. Asking for a row does:
+//! it shows whoever serves it which 256 notes the wallet is interested in, unless the row is
+//! fetched with a private query. This crate fetches nothing and leaves that to the caller.
+//!
 //! # Positions and counts
 //!
 //! The position of a note is a `u32`. A number of notes, or the position at which a block
@@ -117,7 +146,10 @@
 mod anchor;
 mod encoding;
 mod file;
+mod group_tree;
+mod groups;
 mod hash;
+mod head;
 mod rebuild;
 mod sections;
 mod tail;
@@ -126,10 +158,16 @@ mod tail;
 mod tests;
 
 pub use anchor::{AnchorTree, MerklePath, PathError};
+pub use encoding::EncodingError;
 pub use file::{
     CheckError, FileError, PoolSectionRoots, SectionRootsFile, TreeState, encode_section_roots,
 };
+pub use group_tree::{GroupTree, GroupTreeError};
+pub use groups::{
+    GroupLayout, GroupLayoutError, GroupRow, LowerSiblings, LowerSiblingsError, RowError,
+};
 pub use hash::{BlockHash, Leaf, LeafLengthError, NodeHash, Pool, PoolMismatch};
+pub use head::{Head, HeadBlock, HeadError, HeadPathError};
 pub use rebuild::{RebuildError, SectionPath, SectionPathError, SectionRebuild};
 pub use sections::{SectionLevel, SectionLevelError, SectionListError, SectionRoot, SectionRoots};
 pub use tail::{FilledSection, Tail, TailBlock, TailError};
