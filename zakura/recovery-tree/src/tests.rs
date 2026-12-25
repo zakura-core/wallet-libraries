@@ -42,14 +42,18 @@ fn block_hash(height: u32) -> BlockHash {
 
 /// The hash rules, written out separately from the library.
 fn naive_hash(pool: Pool, layer: u8, position: u32, message: &[u8]) -> NodeHash {
-    let mut personal = match pool {
-        Pool::Sapling => b"STS".to_vec(),
-        Pool::Orchard => b"STO".to_vec(),
-        Pool::Ironwood => b"IRW".to_vec(),
+    let personal = match pool {
+        Pool::Sapling => b"ZcashSAP",
+        Pool::Orchard => b"ZcashORC",
+        Pool::Ironwood => b"ZcashIRW",
     };
-    personal.push(layer);
-    personal.extend(position.to_le_bytes());
-    *Params::new().personal(&personal).hash(message).as_array()
+    let mut salt = vec![layer, 0, 0, 0];
+    salt.extend(position.to_le_bytes());
+    *Params::new()
+        .personal(personal)
+        .salt(&salt)
+        .hash(message)
+        .as_array()
 }
 
 /// The hashes of leaves at consecutive positions from `first` on.
