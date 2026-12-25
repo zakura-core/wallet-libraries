@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::transparent::engine::transport::{FilterSource, ShardTransport};
+use crate::transparent::engine::transport::{BoxError, FilterSource, ShardTransport};
 use crate::transparent::engine::{
     Acceptance, Anchor, ChainView, Completion, IncompleteReason, MemoryStore, ScriptEntry,
     ScriptOrigin, StaticChain, StaticScripts, SyncError, WalletStore, WorkLimits,
@@ -53,20 +53,32 @@ pub struct Discovery {
     pub active: Vec<usize>,
     /// How far the candidates were covered, and why the pass stopped.
     pub progress: Progress,
+    /// The publication's terminal block (`end_height` and display-hex hash)
+    /// for the shard map this pass checked. Callers verify this anchor
+    /// against their own chain view before trusting `active`.
+    pub anchor: Anchor,
 }
 
 /// Finds which of `addresses` hold transparent history at or above `floor`,
-/// through the caller's transports, with no wallet.
+/// through the caller's transports, with no wallet, requiring the publication
+/// to cover at least `min_tip`.
 ///
 /// Before any filter or private retrieval, in order: the candidates must be
 /// nonempty, within the script limit and distinct; the bounds positive;
 /// `filters` must not use the parent filter experiment; the shard map must be
 /// well formed, within the shard limit, name Zcash mainnet's network and
-/// genesis block, and start at or below `floor`; and the service's init must
-/// name [`crate::transparent::SCHEMA`] or v12 for a pre-NU8 publication.
+/// genesis block, and start at or below `floor`; the publication's end must
+/// reach `floor.max(min_tip)`; and the service's init must name
+/// [`crate::transparent::SCHEMA`] or v12 for a pre-NU8 publication.
 /// A failed check returns [`RecoveryError::Invalid`]
-/// without further requests. A floor above the publication's end is
-/// [`Outcome::Behind`] with nothing found, after only the map was fetched.
+/// without further requests. A publication ending below `floor.max(min_tip)`
+/// returns [`Outcome::Behind`] with nothing found and the publication's
+/// terminal [`Anchor`], after only the map was fetched (with
+/// `covered_through` set to `last.end_height` when `floor > last.end_height`,
+/// or `0` when `floor <= last.end_height < min_tip` because no shard was
+/// scanned). A stale-revision refusal during the pass also returns
+/// [`Outcome::Behind`] without refreshing the map, so every read stays bound
+/// to [`Discovery::anchor`].
 ///
 /// A pass the private budget stops after confirming a candidate is followed
 /// by one over the candidates not yet confirmed, from the same map and with the
@@ -80,9 +92,9 @@ pub struct Discovery {
 /// candidate a filter matched, except for the private retrieval that confirms
 /// a match, which reveals the matched shard as a recovery pass does, and, from
 /// how many queries it takes, roughly how much history that shard holds for
-/// the candidates. The pass
-/// covers through the end of the publication's tail, and so misses history in
-/// blocks published after its map.
+/// the candidates. The pass covers through the publication's terminal
+/// [`Anchor`], returned in [`Discovery::anchor`] so the caller can verify it
+/// against an independent chain tip before accepting the result.
 ///
 /// A spend counts as history: an address paid below the floor and spent at or
 /// above it is active. The first shard may start below the floor; history
@@ -99,6 +111,7 @@ pub struct Discovery {
 pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
     addresses: &[TransparentAddress],
     floor: u64,
+    min_tip: u64,
     limits: &DiscoveryLimits,
     filters: &mut F,
     transport: &mut T,
@@ -135,19 +148,24 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
         .shards
         .last()
         .ok_or_else(|| RecoveryError::Invalid("publication has no shards".into()))?;
-    if floor > last.end_height {
-        return Ok(Discovery {
-            active: Vec::new(),
-            progress: Progress {
-                covered_through: last.end_height,
-                outcome: Outcome::Behind,
-            },
-        });
-    }
     let target = Anchor {
         height: last.end_height,
         hash: last.terminal_block_hash.clone(),
     };
+    if floor.max(min_tip) > last.end_height {
+        return Ok(Discovery {
+            active: Vec::new(),
+            progress: Progress {
+                covered_through: if floor > last.end_height {
+                    last.end_height
+                } else {
+                    0
+                },
+                outcome: Outcome::Behind,
+            },
+            anchor: target,
+        });
+    }
     let (geometry, schema) = legacy_geometry(transport, &map, &raw_map, target.height)?
         .ok_or_else(|| failure("init and shard map disagree"))?;
     let chain = PublicationChain::of(&map);
@@ -180,6 +198,10 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
                 })
                 .collect(),
         );
+        let mut pinned = FixedMapFilters {
+            inner: filters,
+            refresh_attempted: false,
+        };
         let report = match crate::transparent::engine::sync::sync_into_tracking(
             &mut store,
             &map,
@@ -187,7 +209,7 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
             &geometry,
             &chain,
             &mut candidates,
-            filters,
+            &mut pinned,
             transport,
             &work,
             &target,
@@ -195,6 +217,18 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
             &mut None,
         ) {
             Ok(report) => report,
+            // Never adopt a refreshed tail mid-pass: its blocks would not be
+            // bound to `target`, which is the anchor returned to the caller.
+            Err(_) if pinned.refresh_attempted => {
+                return Ok(Discovery {
+                    active: found.into_iter().collect(),
+                    progress: Progress {
+                        covered_through: 0,
+                        outcome: Outcome::Behind,
+                    },
+                    anchor: target,
+                });
+            }
             // A map refreshed mid-pass that does not continue the first: a later
             // discovery starts from the publication it then finds.
             Err(SyncError::MapDiverged(_)) => {
@@ -204,6 +238,7 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
                         covered_through: 0,
                         outcome: Outcome::Behind,
                     },
+                    anchor: target,
                 });
             }
             Err(other) => return Err(failure(other)),
@@ -245,6 +280,7 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
                         covered_through: progress.covered_through,
                         outcome: Outcome::Complete,
                     },
+                    anchor: target,
                 });
             }
             // The budget stopped a pass that confirmed a candidate, typically a
@@ -256,9 +292,32 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
                 return Ok(Discovery {
                     active: found.into_iter().collect(),
                     progress,
+                    anchor: target,
                 });
             }
         }
+    }
+}
+
+/// Refuses any mid-pass shard-map refresh so every filter and shard read stays
+/// bound to the initial map whose terminal `Anchor` is returned.
+struct FixedMapFilters<'a, F> {
+    inner: &'a mut F,
+    refresh_attempted: bool,
+}
+
+impl<F: FilterSource> FilterSource for FixedMapFilters<'_, F> {
+    fn uses_parents(&self) -> bool {
+        self.inner.uses_parents()
+    }
+
+    fn shard_map(&mut self) -> Result<(Vec<u8>, u64), BoxError> {
+        self.refresh_attempted = true;
+        Err("discovery requires a fresh pass after a stale revision".into())
+    }
+
+    fn filter(&mut self, shard_id: u64) -> Result<(Vec<u8>, u64), BoxError> {
+        self.inner.filter(shard_id)
     }
 }
 
@@ -365,7 +424,7 @@ mod tests {
         filters: &mut CountingFilters,
         shards: &mut CountingShards,
     ) -> Result<Discovery, RecoveryError> {
-        discover_active_addresses(addresses, floor, limits, filters, shards)
+        discover_active_addresses(addresses, floor, floor, limits, filters, shards)
     }
 
     #[test]
@@ -438,7 +497,13 @@ mod tests {
 
     #[test]
     fn a_floor_above_the_publication_is_behind_with_only_the_map_fetched() {
-        let end = map().shards.last().unwrap().end_height;
+        let map = map();
+        let last = map.shards.last().unwrap();
+        let end = last.end_height;
+        let expected_anchor = Anchor {
+            height: end,
+            hash: last.terminal_block_hash.clone(),
+        };
         let mut filters = CountingFilters::default();
         let mut shards = CountingShards::serving(SCHEMA);
         let discovery =
@@ -451,6 +516,41 @@ mod tests {
                     covered_through: end,
                     outcome: Outcome::Behind,
                 },
+                anchor: expected_anchor,
+            }
+        );
+        assert_eq!((filters.maps, filters.filters, shards.calls()), (1, 0, 0));
+    }
+
+    #[test]
+    fn a_min_tip_above_the_publication_is_behind_with_only_the_map_fetched() {
+        let map = map();
+        let last = map.shards.last().unwrap();
+        let end = last.end_height;
+        let expected_anchor = Anchor {
+            height: end,
+            hash: last.terminal_block_hash.clone(),
+        };
+        let mut filters = CountingFilters::default();
+        let mut shards = CountingShards::serving(SCHEMA);
+        let discovery = discover_active_addresses(
+            &candidates(2),
+            floor(),
+            end + 1,
+            &LIMITS,
+            &mut filters,
+            &mut shards,
+        )
+        .unwrap();
+        assert_eq!(
+            discovery,
+            Discovery {
+                active: vec![],
+                progress: Progress {
+                    covered_through: 0,
+                    outcome: Outcome::Behind,
+                },
+                anchor: expected_anchor,
             }
         );
         assert_eq!((filters.maps, filters.filters, shards.calls()), (1, 0, 0));
