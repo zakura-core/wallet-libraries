@@ -47,22 +47,32 @@ fn trees_and_paths_match_the_python_vectors() {
     }
 }
 
-/// The frozen values of the proof system's own tests, for the first bytes of three hashes.
+/// The frozen values of the proof system's own tests.
 #[test]
 fn ironwood_hashes_match_the_frozen_proof_vectors() {
     let bytes: Vec<u8> = (0..64).collect();
     let leaf = Leaf::from_bytes(Pool::Ironwood, &bytes).unwrap();
 
     let hash = leaf.hash(0x8123_4567);
-    assert_eq!(hash[..4], [141, 13, 73, 121]);
+    assert_eq!(
+        hex::encode(hash),
+        "d6ec819be28e172447557fa3650dec9da22857147fe6bc8ec8134d65b10d2c2d"
+    );
 
-    let parent = parent_hash(Pool::Ironwood, 0, 0x8123_4567, &hash, Some(&[0; 32]));
-    assert_eq!(parent[..4], [250, 34, 253, 125]);
+    // The position is odd, so this leaf is a right child.
+    let parent = parent_hash(Pool::Ironwood, 0, 0x8123_4567, &[0; 32], Some(&hash));
+    assert_eq!(
+        hex::encode(parent),
+        "95711ad8159565d79663a5ad75aca7478a5a3ff43199e6fd23eb5168a041d7ec"
+    );
 
     let mut tail = Tail::new(Pool::Ironwood, small(), 0).unwrap();
     tail.append_block(1, block_hash(1), 0, &[leaf]).unwrap();
     let tree = AnchorTree::as_of(&no_sections(Pool::Ironwood, small()), &tail, 1).unwrap();
-    assert_eq!(tree.root().unwrap()[..4], [245, 128, 22, 216]);
+    assert_eq!(
+        hex::encode(tree.root().unwrap()),
+        "74e1cbf6dcdb41fae8043b29f7e0a32a6fb4901bfe114e2ce8cce810bb749d32"
+    );
 }
 
 /// Every field of these leaves differs, so fields in the wrong order change the hash.
