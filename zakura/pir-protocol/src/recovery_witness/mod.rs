@@ -101,13 +101,14 @@ pub enum Error {
     Endpoint(#[from] crate::endpoint::InvalidEndpoint),
 }
 
-/// A head of another version or with other group sizes is [`Error::Unsupported`];
+/// A head beyond this version’s capacity, or with a different version or group size, is [`Error::Unsupported`];
 /// any other head that does not parse is [`Error::Malformed`].
 impl From<zakura_recovery_tree::HeadError> for Error {
     fn from(error: zakura_recovery_tree::HeadError) -> Self {
         use zakura_recovery_tree::{EncodingError, HeadError};
         match error {
             HeadError::Encoding(EncodingError::UnsupportedVersion(_))
+            | HeadError::TooManyNotes(_)
             | HeadError::WrongLayout { .. } => Error::Unsupported,
             _ => Error::Malformed,
         }

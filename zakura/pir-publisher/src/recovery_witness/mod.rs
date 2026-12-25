@@ -93,7 +93,19 @@ impl NoteTree {
         &self.network
     }
 
-    /// Adds the leaf hashes of the notes from `first_position` on; see [`GroupTree::append`].
+    /// How many additional notes this pool's single table can accommodate.
+    ///
+    /// A publisher can compare this with the next block's note count before fetching leaves.
+    /// Version 1 covers at most 16,777,216 notes per pool, including the unfinished group.
+    pub fn remaining_capacity(&self) -> u64 {
+        LAYOUT.max_notes() - self.tree.notes()
+    }
+
+    /// Adds a block's leaf hashes starting at `first_position`.
+    ///
+    /// A block exceeding [`Self::remaining_capacity`] is rejected in full with
+    /// [`GroupTreeError::TooManyNotes`]. Stop publishing for that pool at the last
+    /// accepted block. Never label the old tree with the rejected block's height or hash.
     pub fn append(
         &mut self,
         first_position: u64,

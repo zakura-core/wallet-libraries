@@ -97,6 +97,16 @@ fn tables_of_replaced_groups_are_refused() {
 }
 
 #[test]
+fn capacity_counts_partial_groups_and_rollbacks() {
+    let mut tree = tree(0);
+    assert_eq!(tree.remaining_capacity(), 16_777_216);
+    tree.append(0, &hashes(0, 257, 0)).unwrap();
+    assert_eq!(tree.remaining_capacity(), 16_777_216 - 257);
+    tree.truncate(255).unwrap();
+    assert_eq!(tree.remaining_capacity(), 16_777_216 - 255);
+}
+
+#[test]
 fn network_names_are_checked() {
     assert!(NoteTree::new("", Pool::Ironwood).is_err());
     assert!(NoteTree::new(&"n".repeat(65), Pool::Ironwood).is_err());

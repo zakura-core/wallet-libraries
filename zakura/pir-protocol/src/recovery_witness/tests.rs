@@ -39,6 +39,12 @@ fn table(tree: &GroupTree) -> Table {
 }
 
 #[test]
+fn heads_beyond_the_single_table_limit_are_unsupported() {
+    let error = zakura_recovery_tree::HeadError::TooManyNotes(LAYOUT.max_notes() + 1);
+    assert!(matches!(Error::from(error), Error::Unsupported));
+}
+
+#[test]
 fn rows_are_allocated_in_whole_query_blocks() {
     assert_eq!(allocated_rows(0), None);
     assert_eq!(allocated_rows(1), Some(2048));

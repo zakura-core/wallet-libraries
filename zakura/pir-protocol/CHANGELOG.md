@@ -4,6 +4,7 @@
 
 ### Added
 
+- Oversized recovery heads are reported as unsupported.
 - `recovery_witness`, behind the `recovery-witness` feature: the table of note group rows that
   recovery witness PIR serves, its manifest, table ID and session file, and with `native` its P8
   profile of five-block rows.
