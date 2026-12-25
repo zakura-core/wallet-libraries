@@ -918,14 +918,14 @@ fn a_wrong_number_of_notes_is_refused() {
     test.update(&roots).unwrap();
     test.check_paths(Pool::Sapling, START);
 
-    // The wallet counted fewer notes in all its blocks.
+    // The wallet counted 10 notes in all its blocks, and this one would end after 11.
     let mut test = Test::new(SAPLING);
     test.forget_scanned_block(START + 3);
     test.fault(Fault::Changes(START + 3, |block| {
         let outputs = &mut block.vtx[0].outputs;
-        outputs.extend(vec![outputs[0].clone(); 10]);
+        outputs.extend(vec![outputs[0].clone(); 2]);
         let sizes = block.chain_metadata.as_mut().unwrap();
-        sizes.sapling_commitment_tree_size += 10;
+        sizes.sapling_commitment_tree_size += 2;
     }));
     assert!(matches!(
         test.update(&roots),
@@ -1128,6 +1128,63 @@ fn a_note_moved_to_an_earlier_block_does_not_block_later_updates() {
 }
 
 #[test]
+fn a_section_that_a_server_ended_too_late_needs_starting_over() {
+    let mut test = Test::new(SAPLING);
+    let tip = test.tip();
+    let old_file = test.roots(Pool::Sapling, START + 1);
+    let file = test.roots(Pool::Sapling, tip);
+    let true_end = tip - 1;
+    test.sql(&format!(
+        "CREATE TEMP TABLE scanned AS SELECT * FROM blocks WHERE height = {true_end}"
+    ));
+    test.forget_scanned_block(true_end);
+
+    // The server moves the last note of the second section, and the first one of the third, to the
+    // next block.
+    {
+        let mut chain = test.chain();
+        let [.., block, next] = &mut chain.blocks[..] else {
+            panic!("the chain has five blocks");
+        };
+        let notes = block.vtx[0].outputs.split_off(1);
+        next.vtx[0].outputs.splice(0..0, notes);
+        let sizes = block.chain_metadata.as_mut().unwrap();
+        sizes.sapling_commitment_tree_size -= 2;
+    }
+    test.update(&[old_file]).unwrap();
+    test.serve_scanned_blocks();
+
+    // By the next block all notes are there, so its tree confirms the section.
+    test.update(from_ref(&file)).unwrap();
+    let ends = |test: &Test| {
+        let sections = test.db().recovery_sections(Pool::Sapling).unwrap();
+        sections.iter().map(|s| s.end_height).collect::<Vec<_>>()
+    };
+    assert_eq!(ends(&test), [START + 1, tip]);
+    assert_eq!(test.check_paths(Pool::Sapling, tip), 2);
+
+    // Once the wallet scans the block, its count shows the move, and the tail is cleared. Honest
+    // blocks do not fit to the late end.
+    test.sql("INSERT INTO blocks SELECT * FROM scanned");
+    for _ in 0..2 {
+        assert!(matches!(
+            cause(test.update(from_ref(&file))),
+            UpdateError::Tail { height, .. } if height == tip
+        ));
+        for height in START..=tip {
+            for position in test.positions(Pool::Sapling) {
+                assert_eq!(test.path(Pool::Sapling, position, height), None);
+            }
+        }
+    }
+
+    test.start_over(&file).unwrap();
+    assert_eq!(ends(&test), [START + 1, true_end]);
+    test.update(&[file]).unwrap();
+    assert_eq!(test.check_paths(Pool::Sapling, true_end), 2);
+}
+
+#[test]
 fn a_section_that_a_rollback_made_partly_filled_gives_no_wrong_path() {
     let mut test = Test::new(SAPLING);
     test.extend(MORE_SAPLING);
@@ -1307,6 +1364,21 @@ fn a_tail_without_the_sections_before_it_starts_again_after_the_remaining_ones()
         assert_eq!(test.requests(), [(start, test.tip())]);
         assert_eq!(test.check_paths(Pool::Sapling, start), 2);
     }
+}
+
+#[test]
+fn a_stored_tail_with_a_missing_block_is_downloaded_again() {
+    let mut test = Test::new(SAPLING);
+    let roots = [RecoveryRoots::stored(Pool::Sapling, LEVEL)];
+    test.update(&roots).unwrap();
+    test.sql(&format!(
+        "DELETE FROM recovery_tail_blocks WHERE height = {}",
+        START + 2
+    ));
+    test.requests();
+    test.update(&roots).unwrap();
+    assert_eq!(test.requests(), [(START, test.tip())]);
+    assert_eq!(test.check_paths(Pool::Sapling, START), 2);
 }
 
 #[test]
@@ -1918,6 +1990,47 @@ fn a_rollback_from_another_connection_stops_the_update() {
             let roots = if height < START + 3 { stored } else { roots };
             test.update(&[roots]).unwrap();
             test.check_paths(Pool::Sapling, test.tip());
+        }
+    }
+}
+
+#[test]
+fn a_rollback_while_one_pool_is_updated_counts_for_the_next_one() {
+    for with_trusted_tree in [false, true] {
+        let mut test = Test::new(SAPLING);
+        test.extend(&[(Pool::Orchard, &[NOT, OWN]), (Pool::Orchard, &[NOT])]);
+        let (tip, new_tip) = (test.tip(), test.tip() - 1);
+        let sapling = test.roots(Pool::Sapling, START + 4);
+        test.update(from_ref(&sapling)).unwrap();
+        // The first pool then needs only an old section, which the rollback does not change.
+        test.sql("DELETE FROM recovery_note_paths WHERE position = 1");
+        let mut orchard = RecoveryRoots::stored(Pool::Orchard, LEVEL);
+        if with_trusted_tree {
+            orchard = orchard.trust(test.trusted(Pool::Orchard, tip));
+        }
+        test.requests();
+        let mut other = test.second_wallet();
+        test.during_request(1, move |_| {
+            other.truncate_to_height(new_tip.into()).unwrap();
+        });
+
+        let result = test.update(&[sapling, orchard]);
+        let first_section = (START, START + 1);
+        if with_trusted_tree {
+            assert!(matches!(
+                result,
+                Err(UpdateError::WalletBehind { trusted, scanned: Some(scanned) })
+                    if trusted == tip && scanned == new_tip
+            ));
+            assert_eq!(test.requests(), [first_section]);
+        } else {
+            result.unwrap();
+            assert_eq!(test.requests(), [first_section, (START, new_tip)]);
+        }
+        test.roll_back(new_tip);
+        test.check_paths(Pool::Sapling, new_tip);
+        if !with_trusted_tree {
+            assert_eq!(test.check_paths(Pool::Orchard, START), 1);
         }
     }
 }
