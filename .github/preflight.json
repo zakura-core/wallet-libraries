@@ -37,6 +37,22 @@
   ],
   "focused": [
     {
+      "name": "transparent-input-selection",
+      "paths": [
+        "librustzcash/zcash_client_sqlite/src/wallet/transparent.rs"
+      ],
+      "argv": [
+        "python3",
+        "scripts/dev.py",
+        "test",
+        "--config",
+        "transparent",
+        "-p",
+        "zakura-client-sqlite",
+        "value_bounded_transparent_gather"
+      ]
+    },
+    {
       "name": "pq-transparent",
       "paths": [
         "librustzcash/zcash_client_sqlite/src/wallet/pq_transparent.rs",
