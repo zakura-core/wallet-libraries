@@ -42,8 +42,8 @@ receiver-crypto = [
     "dep:zcash_note_encryption",
     "dep:zcash_protocol",
 ]
-# Rows of full note groups served as one table, for note paths in the rehashed trees.
-note-paths = ["dep:sha2", "dep:thiserror", "dep:zakura-recovery-tree"]
+# Rows of full note groups served as one table, for recovery witnesses in the rehashed trees.
+recovery-witness = ["dep:sha2", "dep:thiserror", "dep:zakura-recovery-tree"]
 http-endpoint = ["dep:http"]
 
 [dependencies]

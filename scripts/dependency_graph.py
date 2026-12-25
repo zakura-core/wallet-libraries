@@ -87,7 +87,7 @@ def check_pczt_features(directory):
 
 
 # Each product's module; its feature is the module name with `-` for `_`.
-PRODUCT_MODULES = ("enhance", "status", "transparent", "receiver", "note_paths")
+PRODUCT_MODULES = ("enhance", "status", "transparent", "receiver", "recovery_witness")
 
 
 def check_role_api(directory, product, role):
@@ -256,8 +256,8 @@ def main():
         ("filter-cli", "zakura/pir-client", ["cli"], {"clap", "clap_builder", "clap_derive", "clap_lex", "anstyle", "anstream", "anstyle-parse", "colorchoice"}, {"zakura-pir-publisher"}),
         ("filters", "zakura/filters", [], bitcoin_helpers | {"secp256k1", "secp256k1-sys"}, {"siphasher"}),
         ("receiver-formats", "zakura/pir-protocol", ["receiver"], bitcoin_helpers | {"secp256k1", "secp256k1-sys"} | server_roles | wallet_roles, {"zakura-filters", "siphasher"}),
-        # Note path formats need the path library and SHA-256, not the native profile.
-        ("note-paths-formats", "zakura/pir-protocol", ["note-paths"], native_evaluators | server_roles | wallet_roles | endpoint_stack | {"reinspiring"}, {"zakura-recovery-tree", "sha2"}),
+        # Recovery witness formats need the path library and SHA-256, not the native profile.
+        ("recovery-witness-formats", "zakura/pir-protocol", ["recovery-witness"], native_evaluators | server_roles | wallet_roles | endpoint_stack | {"reinspiring"}, {"zakura-recovery-tree", "sha2"}),
         ("receiver-wallet", "zakura/pir-client", ["receiver-wallet"], {"bitcoin", "base58ck", "bitcoin-units", "hex_lit"} | native_evaluators | server_roles, {"zakura-filters", "reinspiring"}),
         # The borrowed reader needs only protocol value types and the txid hashes.
         ("transaction-wire", "zakura/transaction-wire", [], recovery_forbidden | wallet_roles - {"zakura-protocol"} | server_roles | {"zakura-transparent", "zakura-redjubjub", "zakura-pasta-curves", "zakura-jubjub", "zakura-bls12-381"}, {"zakura-protocol", "sha2", "blake2b_simd"}),

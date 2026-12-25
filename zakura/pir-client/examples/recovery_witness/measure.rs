@@ -1,9 +1,9 @@
-//! Measures a note paths table of every allocated row: message sizes, preparation time and
+//! Measures a recovery witness table of every allocated row: message sizes, preparation time and
 //! memory, and the time of one query on each side.
 //!
 //! ```text
-//! cargo run --release -p zakura-pir-client --features note-paths --example note_paths_measure -- 8192
-//! cargo run --release -p zakura-pir-client --features note-paths --example note_paths_measure -- 65536
+//! cargo run --release -p zakura-pir-client --features recovery-witness --example recovery_witness_measure -- 8192
+//! cargo run --release -p zakura-pir-client --features recovery-witness --example recovery_witness_measure -- 65536
 //! ```
 //!
 //! Rows hold generated hashes, every group in a full section. The process prepares one table,
@@ -11,11 +11,11 @@
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use std::time::Instant;
-use zakura_pir_client::note_paths::{
+use zakura_pir_client::recovery_witness::{
     Client, Manifest, Plan, Pool, ROW_BYTES, Table, USED_BYTES, allocated_rows,
 };
-use zakura_pir_publisher::note_paths::NoteTree;
-use zakura_pir_query_server::note_paths::server::Server;
+use zakura_pir_publisher::recovery_witness::NoteTree;
+use zakura_pir_query_server::recovery_witness::server::Server;
 
 /// Counts live heap bytes and their peak, so the table's charge is measured exactly rather
 /// than through the allocator's retained pages.
@@ -93,7 +93,7 @@ fn main() {
     tree.append(0, &hashes).unwrap();
     let head = tree
         .tree()
-        .head(zakura_pir_publisher::note_paths::HeadBlock {
+        .head(zakura_pir_publisher::recovery_witness::HeadBlock {
             height: 1,
             block_hash: [1; 32],
             table_id: server.id(),

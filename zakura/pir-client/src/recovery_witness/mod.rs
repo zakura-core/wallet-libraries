@@ -1,8 +1,8 @@
-//! Private note path lookups: the rows of full note groups, fetched with PIR from one table.
+//! Private recovery witness lookups: the rows of full note groups, fetched with PIR from one table.
 //!
-//! A wallet recovering note paths first downloads the public head of a pool's note tree and
-//! compares its height, block hash, note count and root with what it knows from its own chain
-//! source. Only a head that passes that comparison may be used to plan queries or check rows:
+//! A recovery witness is a note's Merkle path in its pool's rehashed note tree. A wallet that
+//! needs one first downloads the public head of that tree and compares its height, block hash,
+//! note count and root with what it knows from its own chain source. Only a head that passes that comparison may be used to plan queries or check rows:
 //! the server chose every byte of it.
 //!
 //! Notes in the unfinished last group get their path from the head alone. For a note in a full
@@ -29,7 +29,7 @@
 //! Every query of a plan is sent and answered before any answer is read: [`Batch::finish`]
 //! takes all responses at once. A wallet must not stop or resend part of a plan because of
 //! what an earlier answer held; a transport error ends the whole plan.
-pub use zakura_pir_protocol::note_paths::*;
+pub use zakura_pir_protocol::recovery_witness::*;
 mod client;
 mod plan;
 pub mod transport;

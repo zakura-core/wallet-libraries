@@ -62,8 +62,8 @@ mixed ordinary, refund, and incoming inputs. The
 normalizes 1Click swap statuses into the observations one-time IVK stores record.
 [Receiver PIR](docs/receiver-pir.md), the `receiver` product of the PIR packages,
 provides the bounded network steps the wallet's recovery queue uses to find payments
-to those keys in a receiver directory. [Note paths PIR](docs/note-paths-pir.md), the
-`note-paths` product, fetches the rows of full note groups privately, which a wallet joins
+to those keys in a receiver directory. [Recovery witness PIR](docs/recovery-witness-pir.md), the
+`recovery-witness` product, fetches the rows of full note groups privately, which a wallet joins
 with a public head into the Merkle paths of its notes.
 
 ## How the rewiring works
