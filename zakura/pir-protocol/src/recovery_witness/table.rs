@@ -139,7 +139,7 @@ pub fn encode_row(row: &GroupRow) -> Result<Vec<u8>, Error> {
 /// Reads a served row: [`ROW_BYTES`] bytes whose padding is zero and whose first
 /// [`USED_BYTES`] are a [`GroupRow`] in the table's layout.
 ///
-/// The row is not checked against a head; see [`Head::check_row`](super::Head::check_row).
+/// The row is not checked against a head; see [`CheckedHead::check_row`](super::CheckedHead::check_row).
 pub fn decode_row(bytes: &[u8]) -> Result<GroupRow, Error> {
     if bytes.len() != ROW_BYTES || bytes[USED_BYTES..].iter().any(|byte| *byte != 0) {
         return Err(Error::Malformed);

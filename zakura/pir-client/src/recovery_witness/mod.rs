@@ -9,7 +9,7 @@
 //! group whose stored siblings no longer fit the head, the wallet needs the group's row: it
 //! opens a [`Client`] for the table the head names, makes a [`Plan`] for all such groups at
 //! once, sends every query of the plan, and checks each returned row with
-//! [`Head::check_row`] before storing what it returns.
+//! [`CheckedHead::check_row`] before storing what it returns.
 //!
 //! # What the server sees
 //!
@@ -23,7 +23,7 @@
 //!
 //! This assumes an honest server. A dishonest one can serve wrong rows and see whether the
 //! wallet asks again, or give each wallet a head with its own table ID, which a wallet cannot
-//! check without the rows. It cannot get a wrong row accepted: [`Head::check_row`] ties every
+//! check without the rows. It cannot get a wrong row accepted: [`CheckedHead::check_row`] ties every
 //! row to the root the wallet trusts.
 //!
 //! Every query of a plan is sent and answered before any answer is read: [`Batch::finish`]
