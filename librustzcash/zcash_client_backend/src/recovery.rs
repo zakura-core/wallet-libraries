@@ -6,8 +6,8 @@
 //! It uses [`zakura_recovery_tree`] for the trees, and its own downloads: ordinary scanning does
 //! not change.
 //!
-//! An application calls [`update_recovery_trees`] after a sync, and then reads single paths with
-//! [`RecoveryTreeRead::get_recovery_path`]. The wallet stores three things for each pool:
+//! An application calls [`update_recovery_trees`] after a sync, and then reads paths with
+//! [`RecoveryTreeRead::get_recovery_paths`]. The wallet stores three things for each pool:
 //!
 //! - **Section roots**, the root of every full section that the caller vouched for: with the
 //!   section roots file, or later with a trusted tree at exactly the block that ends the section.
@@ -17,14 +17,31 @@
 //!   blocks deep. So the data to correct a wrong block is never replaced by a root computed from
 //!   that block. [`unconfirmed_section_ends`] gives the heights at which trusted trees are needed.
 //!
+//! # When the section roots file is used
+//!
+//! Every update compares the caller's file with what is stored:
+//!
+//! - If the stored sections are not the first ones of the file, the file is not used. Only
+//!   [`start_over`] replaces stored sections by different ones.
+//! - If the tail already holds the whole next section, the downloaded blocks decide. If they give
+//!   the root and the end height of the file, the section is stored. If not, the tail stays as it
+//!   is, and no further section is taken from the file.
+//! - Otherwise all further sections of the file are stored, and a new tail starts after them.
+//!
+//! So sections that were removed by a rollback, or by adding an account with an older birthday, are
+//! not downloaded. If blocks do not fit to a section and the update removes it, that update does not
+//! use the file again. When it is done, the tail holds the section, so later updates do not take it
+//! from the file either unless the blocks agree with it.
+//!
 //! # What a dishonest server can do
 //!
 //! Compact blocks come from a server the wallet does not trust, and do not contain the roots of
 //! the new trees.
 //!
 //! - Wrong notes in a section with a stored root are noticed when the section is downloaded.
-//! - Tail blocks must follow each other by hash, and must have the hash the wallet stored if it
-//!   scanned the same block. This ties them to the wallet's chain, but **not their notes**: the
+//! - Tail blocks must follow each other by hash, and must have the hash and the number of notes
+//!   that the wallet found if it scanned the same block. If it scans the block only later, the next
+//!   update compares them. This ties them to the wallet's chain, but **not their notes**: the
 //!   server states both the hash and the notes of a compact block, and nothing in it connects
 //!   them. Wrong notes in the tail are noticed only once a trusted root covers them, and until
 //!   then they give paths that lead to a wrong root.
@@ -38,10 +55,11 @@
 //! If the blocks of an old section do not give its root, the update downloads the section once more.
 //! If the tail does not fit to the stored sections or to a trusted root, the update downloads the
 //! tail again, and then removes the last sections one by one and downloads them too, a few times at
-//! most. If this does not help, it stops with [`UpdateError::NewSectionRootsNeeded`]. The caller
-//! then gets a new section roots file and calls [`start_over`], which replaces everything stored
-//! for the pool. The notes of a removed section are tail notes again: only a trusted root shows
-//! whether they are right.
+//! most. If this does not help, it puts the removed sections and their paths back, and stops with
+//! [`UpdateError::NewSectionRootsNeeded`]. The caller then gets a new section roots file and calls
+//! [`start_over`], which replaces everything stored for the pool. If the update is interrupted
+//! before that, the next one takes the removed sections from the file again. The notes of a removed
+//! section are tail notes again: only a trusted root shows whether they are right.
 //!
 //! So compare [`RecoveryPath::root`] with a root from a trusted source before using a path. If
 //! they differ, pass the trusted tree to [`RecoveryRoots::trust`] and update again: the tail is
@@ -50,6 +68,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    future::Future,
+    time::Duration,
 };
 
 use tonic::{
@@ -81,6 +101,16 @@ pub const ROLLBACK_DEPTH: u32 = 100;
 
 /// The number of sections that one update can remove because blocks do not fit to them.
 const MAX_REMOVED_SECTIONS: u32 = 3;
+
+/// The largest number of tail blocks stored in one transaction, and so the largest number that is
+/// downloaded again if the application is closed during an update.
+const BLOCKS_STORED_TOGETHER: usize = 100;
+
+/// How long the server has to start its answer.
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(20);
+/// How long an answer may go without its next block. Since the wait restarts with each block, a
+/// long answer that keeps arriving is never cut off.
+const MESSAGE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// What the caller knows about one pool from sources it trusts.
 #[derive(Clone, Debug)]
@@ -132,6 +162,11 @@ impl RecoveryRoots {
     fn level(&self) -> SectionLevel {
         self.sections.level()
     }
+
+    /// The caller's sections without a partly filled last one, whose root changes later.
+    fn full_sections(&self) -> &[SectionRoot] {
+        &self.sections.sections()[..self.sections.full_sections() as usize]
+    }
 }
 
 /// The path of a wallet's note in a rehashed tree, and the root it leads to.
@@ -179,29 +214,46 @@ pub struct RecoveryNote {
 
 /// Reads the data for paths in the rehashed trees.
 pub trait RecoveryTreeRead: WalletRead {
-    /// The path of the unspent note at `position`, in the tree after the block at
-    /// `anchor_height`.
+    /// The paths of the unspent notes at `positions`, in the same order, in the tree after the
+    /// block at `anchor_height`. This builds the tree once for all of them, so ask for all notes
+    /// together.
     ///
     /// `level` is the section size the data was stored with, [`SectionLevel::PRODUCTION`] outside
     /// of tests.
     ///
-    /// Returns `None` if the stored data does not cover the note or the anchor. An
+    /// A path is `None` if the stored data does not cover the note or the anchor. An
     /// [update](update_recovery_trees) makes paths available for the wallet's unspent notes and
     /// for anchors up to its last scanned block. The oldest anchor is the end of an earlier
     /// section, normally at least [`ROLLBACK_DEPTH`] blocks back.
+    fn get_recovery_paths(
+        &self,
+        level: SectionLevel,
+        pool: Pool,
+        positions: &[u32],
+        anchor_height: BlockHeight,
+    ) -> Result<Vec<Option<RecoveryPath>>, Self::Error>;
+
+    /// [`get_recovery_paths`](Self::get_recovery_paths) for a single note.
     fn get_recovery_path(
         &self,
         level: SectionLevel,
         pool: Pool,
         position: u32,
         anchor_height: BlockHeight,
-    ) -> Result<Option<RecoveryPath>, Self::Error>;
+    ) -> Result<Option<RecoveryPath>, Self::Error> {
+        let paths = self.get_recovery_paths(level, pool, &[position], anchor_height)?;
+        Ok(paths.into_iter().flatten().next())
+    }
 
     /// The stored section roots, in order from section 0. All of them are full sections.
     fn recovery_sections(&self, pool: Pool) -> Result<Vec<SectionRoot>, Self::Error>;
 
     /// The stored tail blocks, in order. [`restore_tail`] turns them into a [`Tail`].
     fn recovery_tail(&self, pool: Pool) -> Result<Vec<TailBlock>, Self::Error>;
+
+    /// Whether every stored tail block has the hash and the number of notes in the tree that the
+    /// wallet found when it scanned that block. Blocks it did not scan are left out.
+    fn recovery_tail_matches_scan(&self, pool: Pool) -> Result<bool, Self::Error>;
 
     /// The wallet's mined notes without a mined spend, in order of position.
     fn recovery_notes(&self, pool: Pool) -> Result<Vec<RecoveryNote>, Self::Error>;
@@ -210,11 +262,20 @@ pub trait RecoveryTreeRead: WalletRead {
 /// Stores the data for paths in the rehashed trees.
 ///
 /// Every method is one transaction. A method that extends stored data fails without a change if
-/// that data is no longer what its caller read, so two updates at the same time cannot mix.
+/// that data is no longer what its caller read, so two updates at the same time cannot mix. After
+/// such a failure the update can be repeated.
 pub trait RecoveryTreeWrite: RecoveryTreeRead {
-    /// Replaces everything stored for the pool with the full sections of `roots`, which hash to a
-    /// tree the caller trusts.
-    fn start_recovery(&mut self, roots: &SectionRoots) -> Result<(), Self::Error>;
+    /// Removes the whole tail and all but the first `keep` sections, and stores `sections` after
+    /// those, with `paths` of notes in them. The caller vouches for their roots.
+    ///
+    /// What is removed is not read, so with `keep` 0 this also replaces damaged data.
+    fn replace_recovery_sections(
+        &mut self,
+        pool: Pool,
+        keep: u32,
+        sections: &[SectionRoot],
+        paths: &[SectionPath],
+    ) -> Result<(), Self::Error>;
 
     /// Stores paths of notes in a section whose stored root is `root`.
     fn put_recovery_paths(
@@ -225,16 +286,16 @@ pub trait RecoveryTreeWrite: RecoveryTreeRead {
         paths: &[SectionPath],
     ) -> Result<(), Self::Error>;
 
-    /// Adds a block to the tail, with the leaves of the wallet's notes in it.
+    /// Adds blocks to the tail, with the leaves of the wallet's notes in them.
     ///
     /// `sections` is the number of stored sections. `previous` is the height and hash of the last
-    /// stored tail block, if there is one. Storing the same block twice has no effect.
-    fn put_recovery_tail_block(
+    /// stored tail block, if there is one. Storing the same blocks twice has no effect.
+    fn put_recovery_tail_blocks(
         &mut self,
         pool: Pool,
         sections: u32,
         previous: Option<(u32, [u8; 32])>,
-        block: &TailBlock,
+        blocks: &[TailBlock],
         notes: &[(u32, Leaf)],
     ) -> Result<(), Self::Error>;
 
@@ -261,10 +322,6 @@ pub trait RecoveryTreeWrite: RecoveryTreeRead {
         section: u32,
         end_height: u32,
     ) -> Result<(), Self::Error>;
-
-    /// Removes the whole tail and all but the first `sections` sections, so that they are
-    /// downloaded again.
-    fn clear_recovery_tail(&mut self, pool: Pool, sections: u32) -> Result<(), Self::Error>;
 }
 
 /// Restores a tail from [`RecoveryTreeRead::recovery_tail`]. An empty one starts after the
@@ -347,6 +404,10 @@ impl fmt::Display for BlockProblem {
 }
 
 /// An update that stopped. What it stored before that stays, and the next update continues there.
+///
+/// The messages of these errors do not say where the wallet's notes are. The fields of
+/// [`Section`](Self::Section) and [`Path`](Self::Path) can, and so can their [`Debug`] output, so
+/// keep those out of logs.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum UpdateError<DbErr> {
@@ -406,11 +467,18 @@ pub enum UpdateError<DbErr> {
         /// The last failure.
         cause: Box<UpdateError<DbErr>>,
     },
-    /// The stored section roots do not fit together.
+    /// The stored section roots do not fit together. They are damaged: call [`start_over`].
     Sections(SectionListError),
     /// The stored notes and paths do not fit together.
     Path(PathError),
     /// The wallet database failed.
+    ///
+    /// This includes a rollback or another update that changed the stored data during this one.
+    /// Then nothing is wrong, and the update can be repeated. Only the database's own error type
+    /// tells this apart: with SQLite it is `SqliteClientError::RecoveryTreesChanged`.
+    ///
+    /// If the database reports invalid data of the recovery trees every time, the stored rows are
+    /// damaged. Call [`start_over`], which replaces them without reading them.
     Wallet(DbErr),
 }
 
@@ -435,13 +503,9 @@ impl<DbErr: fmt::Display> fmt::Display for UpdateError<DbErr> {
             UpdateError::Block { height, problem } => {
                 write!(f, "unusable block at height {height}: {problem}")
             }
-            UpdateError::Section {
-                pool,
-                section,
-                error,
-            } => write!(
+            UpdateError::Section { pool, .. } => write!(
                 f,
-                "{pool:?} section {section} could not be rebuilt: {error}"
+                "the blocks of an old {pool:?} section do not give its root"
             ),
             UpdateError::Tail {
                 pool,
@@ -460,7 +524,7 @@ impl<DbErr: fmt::Display> fmt::Display for UpdateError<DbErr> {
                 "start over with a new section roots file for {pool:?}: {cause}"
             ),
             UpdateError::Sections(e) => write!(f, "the stored section roots are inconsistent: {e}"),
-            UpdateError::Path(e) => write!(f, "the stored note paths are inconsistent: {e}"),
+            UpdateError::Path(_) => write!(f, "the stored note paths are inconsistent"),
             UpdateError::Wallet(e) => write!(f, "the wallet database failed: {e}"),
         }
     }
@@ -470,11 +534,9 @@ impl<DbErr: std::error::Error + 'static> std::error::Error for UpdateError<DbErr
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             UpdateError::Server(e) => Some(e),
-            UpdateError::Section { error, .. } => Some(error),
             UpdateError::Tail { error, .. } => Some(error),
             UpdateError::NewSectionRootsNeeded { cause, .. } => Some(cause.as_ref()),
             UpdateError::Sections(e) => Some(e),
-            UpdateError::Path(e) => Some(e),
             UpdateError::Wallet(e) => Some(e),
             _ => None,
         }
@@ -500,22 +562,25 @@ impl<DbErr> UpdateError<DbErr> {
 /// Replaces everything stored for a pool with the section roots of the caller, in one transaction.
 /// The next update downloads the rest again.
 ///
-/// Call this after [`UpdateError::NewSectionRootsNeeded`]. It can also be used to move to a newer
-/// section roots file, as an update ignores the sections of a file once the pool has data.
+/// Call this after [`UpdateError::NewSectionRootsNeeded`], or if the stored data is damaged: see
+/// [`UpdateError::Sections`] and [`UpdateError::Wallet`].
 pub fn start_over<DbT: RecoveryTreeWrite>(
     db: &mut DbT,
     roots: &RecoveryRoots,
 ) -> Result<(), DbT::Error> {
-    db.start_recovery(&roots.sections)
+    db.replace_recovery_sections(roots.pool(), 0, roots.full_sections(), &[])
 }
 
 /// Brings the paths of the wallet's unspent notes up to its last scanned block.
 ///
-/// Call this after a sync, with one entry for each pool. For a pool without stored data it stores
-/// the section roots. Then it downloads the sections that hold unspent notes without a path, and
+/// Call this after a sync, with one entry for each pool. It stores the section roots that the
+/// wallet does not have. Then it downloads the sections that hold unspent notes without a path, and
 /// then the blocks after the last full section. Everything it stores is complete in itself, so
 /// after an interruption the next call continues with the first missing section or block. A note
 /// that the wallet finds later in an old section gets its path in the next update.
+///
+/// A server that stops answering ends the update with [`UpdateError::Server`]. This needs a Tokio
+/// runtime with time enabled.
 ///
 /// Every pool is treated alike, including one that takes no new notes any more.
 ///
@@ -523,11 +588,21 @@ pub fn start_over<DbT: RecoveryTreeWrite>(
 ///
 /// # Privacy
 ///
-/// The server learns which sections the wallet asks for, and so that the wallet has unspent notes
-/// among the 65,536 notes of each of them, and in which pool. It can link this to the client's
-/// network address and to its other requests. The blocks after the last full section are the same
-/// for every wallet, but the height at which a request continues shows when the wallet updated
-/// last.
+/// The server can link every request to the client's network address and to its other requests. It
+/// learns:
+///
+/// - **From a request for a section**, that the wallet has unspent notes among its 65,536 notes,
+///   and in which pool.
+/// - **From the start of the request for the newest blocks**, what the wallet has stored. The first
+///   such request starts at the end of the file's last full section, which is the same for every
+///   wallet with that file. A later one starts after the last block of the update before.
+/// - **From its end**, the last block the wallet scanned.
+///
+/// A rollback cuts the stored blocks, and adding an account with an older birthday is a rollback to
+/// that birthday. If the file has no further section, the next request can start right after that
+/// height, so the server can learn the birthday. If it has one, the request starts at the end of
+/// the file's last full section again. Without a file it can also start at the end of the last
+/// section before the birthday.
 pub async fn update_recovery_trees<P, ChT, DbT>(
     client: &mut CompactTxStreamerClient<ChT>,
     params: &P,
@@ -542,11 +617,12 @@ where
     <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
     DbT: RecoveryTreeWrite,
 {
-    let scanned = db
-        .get_max_height_hash()
-        .map_err(UpdateError::Wallet)?
-        .map(|(height, _)| u32::from(height));
     for roots in pools {
+        // The wallet can roll back while another pool is updated.
+        let scanned = db
+            .get_max_height_hash()
+            .map_err(UpdateError::Wallet)?
+            .map(|(height, _)| u32::from(height));
         for tree in &roots.trusted {
             if scanned.is_none_or(|scanned| scanned < tree.height) {
                 return Err(UpdateError::WalletBehind {
@@ -568,7 +644,8 @@ where
 }
 
 /// Updates one pool. If the tail does not fit to the stored data, this downloads it again, and then
-/// removes the last sections one by one, up to [`MAX_REMOVED_SECTIONS`].
+/// removes the last sections one by one, up to [`MAX_REMOVED_SECTIONS`]. If this does not help, it
+/// puts them back.
 ///
 /// A block that is refused is never skipped: after a rollback, a later block can be accepted after
 /// a section that is no longer full, and only the tree's root would show it.
@@ -588,49 +665,55 @@ where
     DbT: RecoveryTreeWrite,
 {
     let pool = roots.pool();
-    let has_data = !db
-        .recovery_sections(pool)
-        .map_err(UpdateError::Wallet)?
-        .is_empty()
-        || !db
-            .recovery_tail(pool)
-            .map_err(UpdateError::Wallet)?
-            .is_empty();
-    if !has_data {
-        start_over(db, roots).map_err(UpdateError::Wallet)?;
-    }
-
-    let new_roots_needed = |error| UpdateError::NewSectionRootsNeeded {
-        pool,
-        cause: Box::new(error),
-    };
+    let tip_hash = wallet_hash(db, tip)?;
     let mut downloaded_again = false;
     let mut removed = 0;
+    // The sections and paths stored before the first removal, and the lowest section removed.
+    let mut before_removal = None::<(Vec<SectionRoot>, Vec<SectionPath>)>;
+    let mut lowest = u32::MAX;
     loop {
-        let mut update = PoolUpdate::load(params, db, roots, tip)?;
+        let mut update = PoolUpdate::load(params, db, roots, tip, removed == 0)?;
         let Err(error) = update.run(client).await else {
             return Ok(());
         };
         // An old section was downloaded twice. Nothing stored for later blocks can help it.
-        if matches!(error, UpdateError::Section { .. }) {
-            return Err(new_roots_needed(error));
-        }
-        if !error.tail_does_not_fit() {
+        let is_old_section = matches!(error, UpdateError::Section { .. });
+        // If the wallet rolled back, the next update continues with what is left.
+        let rolled_back = wallet_hash(update.db, tip)? != tip_hash;
+        if rolled_back || !(is_old_section || error.tail_does_not_fit()) {
             return Err(error);
         }
+
         let sections = update.sections.full_sections();
-        let give_up = downloaded_again && (sections == 0 || removed == MAX_REMOVED_SECTIONS);
-        // Without any section, the new tail starts with the first block that can hold notes.
-        let keep = if downloaded_again && !give_up {
+        let nothing_left = sections == 0 || removed == MAX_REMOVED_SECTIONS;
+        if is_old_section || (downloaded_again && nothing_left) {
+            if let Some((sections, mut paths)) = before_removal {
+                paths.retain(|path| roots.level().section_of(path.position()) >= lowest);
+                db.replace_recovery_sections(pool, lowest, &sections[lowest as usize..], &paths)
+                    .map_err(UpdateError::Wallet)?;
+            } else if !is_old_section {
+                update.restart_tail(&[])?;
+            }
+            return Err(UpdateError::NewSectionRootsNeeded {
+                pool,
+                cause: Box::new(error),
+            });
+        }
+        if downloaded_again {
+            if before_removal.is_none() {
+                let notes = update.notes()?.into_iter();
+                before_removal = Some((
+                    update.sections.sections().to_vec(),
+                    notes.filter_map(|note| note.section_path).collect(),
+                ));
+            }
             removed += 1;
-            sections - 1
+            lowest = lowest.min(sections - 1);
+            // Without any section, the new tail starts with the first block that can hold notes.
+            db.replace_recovery_sections(pool, sections - 1, &[], &[])
+                .map_err(UpdateError::Wallet)?;
         } else {
-            sections
-        };
-        db.clear_recovery_tail(pool, keep)
-            .map_err(UpdateError::Wallet)?;
-        if give_up {
-            return Err(new_roots_needed(error));
+            update.restart_tail(&[])?;
         }
         downloaded_again = true;
     }
@@ -676,8 +759,19 @@ struct PoolUpdate<'a, P, DbT> {
     roots: &'a RecoveryRoots,
     /// The last block the wallet scanned.
     tip: u32,
+    /// Whether sections can be taken from the caller's file.
+    use_file: bool,
     sections: SectionRoots,
     tail: Tail,
+}
+
+/// The blocks at the end of the tail that are not stored yet.
+struct NewBlocks {
+    /// The height and hash of the last stored block.
+    previous: Option<(u32, [u8; 32])>,
+    count: usize,
+    /// The leaves of the wallet's notes in these blocks.
+    notes: Vec<(u32, Leaf)>,
 }
 
 impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
@@ -687,34 +781,31 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
         db: &'a mut DbT,
         roots: &'a RecoveryRoots,
         tip: u32,
+        use_file: bool,
     ) -> Result<Self, UpdateError<DbT::Error>> {
         let (pool, level) = (roots.pool(), roots.level());
         let sections = load_sections(db, pool, level)?;
         let stored = db.recovery_tail(pool).map_err(UpdateError::Wallet)?;
-        let empty = |error| UpdateError::Tail {
-            pool,
-            height: tip,
-            error,
-        };
-        let new_tail = Tail::new(pool, level, sections.full_sections()).map_err(empty)?;
-        // Blocks that do not form a tail are of no use, so they are downloaded again.
         let tail = restore_tail(pool, level, sections.full_sections(), stored);
         let mut update = Self {
             params,
             db,
             roots,
             tip,
+            use_file,
+            tail: new_tail(&sections),
             sections,
-            tail: new_tail,
         };
-        match tail {
+        // Blocks that do not form a tail are of no use, so they are downloaded again.
+        let is_usable = match tail {
             Ok(tail) => {
                 update.tail = tail;
-                if !update.tail_is_usable()? {
-                    update.clear_tail()?;
-                }
+                update.tail_is_usable()?
             }
-            Err(_) => update.clear_tail()?,
+            Err(_) => false,
+        };
+        if !is_usable {
+            update.restart_tail(&[])?;
         }
         Ok(update)
     }
@@ -731,6 +822,7 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
     {
         // The caller can vouch for sections that an earlier update completed.
         self.store_filled_sections()?;
+        self.store_sections_from_file()?;
         self.rebuild_sections(client).await?;
         self.extend_tail(client).await?;
         self.forget_old_sections()
@@ -752,9 +844,10 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
             return Ok(true);
         };
         if last.height > self.tip
-            || wallet_hash(self.db, last.height)?.is_some_and(|hash| hash != last.block_hash)
-            || wallet_notes(self.db, self.pool(), last.height)?
-                .is_some_and(|notes| notes != self.tail.notes())
+            || !self
+                .db
+                .recovery_tail_matches_scan(self.pool())
+                .map_err(UpdateError::Wallet)?
             || self.tail.notes() < self.notes_in_sections()
             // This compares the sections that both hold, and finds a gap between them.
             || AnchorTree::as_of(&self.sections, &self.tail, last.height).is_err()
@@ -768,10 +861,10 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
         }
         let in_tail = self.notes_in_sections()..self.tail.notes();
         let has_leaf = |note: &RecoveryNote| {
-            let block = self.tail.blocks().iter().rfind(|block| {
-                block.first_position <= u64::from(note.position) && !block.leaf_hashes.is_empty()
-            });
-            let hash = block.and_then(|block| {
+            let blocks = self.tail.blocks();
+            // A block without notes starts at the same position as the next one.
+            let after = blocks.partition_point(|b| b.first_position <= u64::from(note.position));
+            let hash = blocks[..after].last().and_then(|block| {
                 let index = u64::from(note.position) - block.first_position;
                 block.leaf_hashes.get(usize::try_from(index).ok()?)
             });
@@ -790,19 +883,49 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
             .map_err(UpdateError::Wallet)
     }
 
-    fn clear_tail(&mut self) -> Result<(), UpdateError<DbT::Error>> {
+    /// Stores more sections after the stored ones, and starts a new tail after them.
+    fn restart_tail(&mut self, more: &[SectionRoot]) -> Result<(), UpdateError<DbT::Error>> {
         let (pool, level) = (self.pool(), self.roots.level());
         self.db
-            .clear_recovery_tail(pool, self.sections.full_sections())
+            .replace_recovery_sections(pool, self.sections.full_sections(), more, &[])
             .map_err(UpdateError::Wallet)?;
-        self.tail = Tail::new(pool, level, self.sections.full_sections()).map_err(|error| {
-            UpdateError::Tail {
-                pool,
-                height: self.tip,
-                error,
-            }
-        })?;
+        self.sections = load_sections(self.db, pool, level)?;
+        self.tail = new_tail(&self.sections);
         Ok(())
+    }
+
+    /// The sections of the caller's file after the stored ones. Empty if the file has others in
+    /// place of the stored ones.
+    fn further_sections(&self) -> &'a [SectionRoot] {
+        let file = if self.use_file {
+            self.roots.full_sections()
+        } else {
+            &[]
+        };
+        file.strip_prefix(self.sections.sections())
+            .unwrap_or_default()
+    }
+
+    /// The height at which a section of the tail ended, if the tail holds all of it. This does not
+    /// hash the tail.
+    fn section_end(&self, section: u32) -> Option<u32> {
+        let notes = (u64::from(section) + 1) * self.roots.level().notes();
+        let blocks = self.tail.blocks();
+        // A vector length always fits in 64 bits.
+        let end =
+            blocks.partition_point(|b| b.first_position + (b.leaf_hashes.len() as u64) < notes);
+        blocks.get(end).map(|block| block.height)
+    }
+
+    /// Stores the further sections of the caller's file, unless the tail holds the next one. It
+    /// was compared with the file before, and differs.
+    fn store_sections_from_file(&mut self) -> Result<(), UpdateError<DbT::Error>> {
+        let further = self.further_sections();
+        let next = self.sections.full_sections();
+        if further.is_empty() || self.section_end(next).is_some() {
+            return Ok(());
+        }
+        self.restart_tail(further)
     }
 
     /// Whether the tail holds the last block of a trusted tree and gives the same tree.
@@ -814,28 +937,38 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
             })
     }
 
-    /// Stores the sections that the tail completed and for which the caller has a trusted tree at
-    /// exactly the block that ends the section.
+    /// Stores the sections that the tail completed and that the caller vouches for: with a trusted
+    /// tree at exactly the block that ends the section, or with the same section in the file.
     fn store_filled_sections(&mut self) -> Result<(), UpdateError<DbT::Error>> {
-        let Some(last_block) = last_block(&self.tail) else {
+        let further = self.further_sections();
+        let first_section = self.sections.full_sections();
+        let is_trusted =
+            |end_height| (self.roots.trusted.iter()).any(|tree| tree.height == end_height);
+        // Everything below hashes the whole tail, so this first looks at the heights only.
+        let (Some(last_block), Some(end_height)) =
+            (last_block(&self.tail), self.section_end(first_section))
+        else {
             return Ok(());
         };
+        if !is_trusted(end_height) && further.first().is_none_or(|s| s.end_height != end_height) {
+            return Ok(());
+        }
         let (pool, level) = (self.pool(), self.roots.level());
-        let first_section = self.sections.full_sections();
         // Every trusted tree up to the last block was compared with the tail before.
         let sections = self
             .tail
             .filled_sections()
             .into_iter()
             .filter(|filled| filled.section >= first_section)
-            .take_while(|filled| {
-                let mut trusted = self.roots.trusted.iter();
-                trusted.any(|tree| tree.height == filled.end_height)
-            })
             .map(|filled| SectionRoot {
                 root: filled.root,
                 end_height: filled.end_height,
             })
+            .enumerate()
+            .take_while(|(index, section)| {
+                is_trusted(section.end_height) || further.get(*index) == Some(section)
+            })
+            .map(|(_, section)| section)
             .collect::<Vec<_>>();
         if sections.is_empty() {
             return Ok(());
@@ -963,8 +1096,7 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
         ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
         <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
     {
-        let pool = self.pool();
-        let mut previous = last_block(&self.tail);
+        let previous = last_block(&self.tail);
         let start = match previous {
             Some((height, _)) => height.checked_add(1),
             None => self.first_height(self.sections.full_sections()),
@@ -979,7 +1111,27 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
             .collect::<BTreeSet<_>>();
 
         let parent = previous.map(|(_, hash)| hash);
-        let mut blocks = BlockStream::open(client, pool, start, self.tip, parent).await?;
+        let mut blocks = BlockStream::open(client, self.pool(), start, self.tip, parent).await?;
+        let mut new = NewBlocks {
+            previous,
+            count: 0,
+            notes: vec![],
+        };
+        let result = self
+            .append_blocks(&mut blocks, &own_positions, &mut new)
+            .await;
+        // After an error too, so that the next update continues after the last usable block.
+        self.store_new_blocks(&mut new)?;
+        result
+    }
+
+    async fn append_blocks(
+        &mut self,
+        blocks: &mut BlockStream,
+        own_positions: &BTreeSet<u32>,
+        new: &mut NewBlocks,
+    ) -> Result<(), UpdateError<DbT::Error>> {
+        let pool = self.pool();
         while let Some(block) = blocks.next(self.db).await? {
             let height = block.height;
             let trusted = self
@@ -994,6 +1146,8 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
                     problem: BlockProblem::NotInTrustedChain,
                 });
             }
+            // The first tail block can start with notes of the last stored section.
+            let tail_start = self.tail.notes();
             let filled = self
                 .tail
                 .append_block(height, block.hash, block.first_position, &block.leaves)
@@ -1002,33 +1156,42 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
                     height,
                     error,
                 })?;
-            if let Some(stored) = self.tail.blocks().last() {
-                let own_notes = (block.first_position..)
+            new.count += 1;
+            new.notes.extend(
+                (block.first_position..)
                     .zip(&block.leaves)
+                    .filter(|(position, _)| *position >= tail_start)
                     .filter_map(|(position, leaf)| Some((u32::try_from(position).ok()?, *leaf)))
-                    .filter(|(position, _)| {
-                        own_positions.contains(position)
-                            && u64::from(*position) >= stored.first_position
-                    })
-                    .collect::<Vec<_>>();
-                self.db
-                    .put_recovery_tail_block(
-                        pool,
-                        self.sections.full_sections(),
-                        previous,
-                        stored,
-                        &own_notes,
-                    )
-                    .map_err(UpdateError::Wallet)?;
-            }
+                    .filter(|(position, _)| own_positions.contains(position)),
+            );
             if trusted.iter().any(|tree| !self.gives_trusted_tree(tree)) {
                 return Err(UpdateError::WrongTreeRoot { pool, height });
+            }
+            if new.count == BLOCKS_STORED_TOGETHER || !filled.is_empty() {
+                self.store_new_blocks(new)?;
             }
             if !filled.is_empty() {
                 self.store_filled_sections()?;
             }
-            previous = Some((height, block.hash));
         }
+        Ok(())
+    }
+
+    fn store_new_blocks(&mut self, new: &mut NewBlocks) -> Result<(), UpdateError<DbT::Error>> {
+        let blocks = self.tail.blocks();
+        let blocks = &blocks[blocks.len() - new.count..];
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let (pool, sections) = (self.pool(), self.sections.full_sections());
+        self.db
+            .put_recovery_tail_blocks(pool, sections, new.previous, blocks, &new.notes)
+            .map_err(UpdateError::Wallet)?;
+        *new = NewBlocks {
+            previous: last_block(&self.tail),
+            count: 0,
+            notes: vec![],
+        };
         Ok(())
     }
 
@@ -1036,12 +1199,14 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
     /// back.
     fn forget_old_sections(&mut self) -> Result<(), UpdateError<DbT::Error>> {
         let limit = self.tip.saturating_sub(ROLLBACK_DEPTH);
-        let last = self.tail.filled_sections().into_iter().rfind(|filled| {
-            filled.section < self.sections.full_sections() && filled.end_height <= limit
+        let stored = self.tail.first_section()..self.sections.full_sections();
+        let last = stored.rev().find_map(|section| {
+            let end = self.section_end(section)?;
+            (end <= limit).then_some((section, end))
         });
-        if let Some(filled) = last {
+        if let Some((section, end)) = last {
             self.db
-                .forget_recovery_tail(self.pool(), filled.section, filled.end_height)
+                .forget_recovery_tail(self.pool(), section, end)
                 .map_err(UpdateError::Wallet)?;
         }
         Ok(())
@@ -1057,6 +1222,12 @@ fn load_sections<DbT: RecoveryTreeRead>(
     // A vector length always fits in 64 bits, and only full sections are stored.
     let notes = (sections.len() as u64).saturating_mul(level.notes());
     SectionRoots::from_stored(pool, level, notes, sections).map_err(UpdateError::Sections)
+}
+
+/// An empty tail after the last full section.
+fn new_tail(sections: &SectionRoots) -> Tail {
+    Tail::new(sections.pool(), sections.level(), sections.full_sections())
+        .expect("the tree has room for the sections, so the tail can start after them")
 }
 
 fn last_block(tail: &Tail) -> Option<(u32, [u8; 32])> {
@@ -1143,6 +1314,20 @@ impl PoolBlock {
     }
 }
 
+/// Awaits `answer`, failing with DEADLINE_EXCEEDED once `deadline` passes.
+async fn within<T>(
+    deadline: Duration,
+    answer: impl Future<Output = Result<T, tonic::Status>>,
+) -> Result<T, tonic::Status> {
+    tokio::time::timeout(deadline, answer)
+        .await
+        .unwrap_or_else(|_| {
+            Err(tonic::Status::deadline_exceeded(
+                "the server stopped answering",
+            ))
+        })
+}
+
 /// The blocks of one request, read one at a time.
 struct BlockStream {
     pool: Pool,
@@ -1180,12 +1365,12 @@ impl BlockStream {
             Pool::Orchard => service::PoolType::Orchard,
             Pool::Ironwood => service::PoolType::Ironwood,
         };
-        let stream = client
-            .get_block_range(service::BlockRange {
-                start: Some(block_id(start)),
-                end: Some(block_id(end)),
-                pool_types: vec![pool_type.into()],
-            })
+        let answer = client.get_block_range(service::BlockRange {
+            start: Some(block_id(start)),
+            end: Some(block_id(end)),
+            pool_types: vec![pool_type.into()],
+        });
+        let stream = within(RESPONSE_DEADLINE, answer)
             .await
             .map_err(UpdateError::Server)?
             .into_inner();
@@ -1211,9 +1396,7 @@ impl BlockStream {
             return Ok(None);
         };
         let refuse = |problem| UpdateError::Block { height, problem };
-        let block = self
-            .stream
-            .message()
+        let block = within(MESSAGE_DEADLINE, self.stream.message())
             .await
             .map_err(UpdateError::Server)?
             .ok_or_else(|| refuse(BlockProblem::Missing))?;
