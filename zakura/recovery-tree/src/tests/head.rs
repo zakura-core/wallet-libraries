@@ -1,8 +1,8 @@
 use super::{NETWORK, NaiveTree, POOLS, block_hash, leaf, leaves, no_sections};
 use crate::{
-    AnchorTree, EncodingError, GroupLayout, GroupRow, GroupTree, GroupTreeError, Head, HeadBlock,
-    HeadCheckError, HeadError, HeadPathError, Leaf, LowerSiblings, MerklePath, Pool, RowError,
-    SectionLevel, Tail, TreeState,
+    AnchorTree, CheckedHead, EncodingError, GroupLayout, GroupRow, GroupTree, GroupTreeError, Head,
+    HeadBlock, HeadCheckError, HeadError, HeadPathError, Leaf, LowerSiblings, MerklePath, Pool,
+    RowError, SectionLevel, Tail, TreeState,
 };
 
 const POOL: Pool = Pool::Ironwood;
@@ -28,6 +28,16 @@ fn trusted(notes: u32) -> TreeState {
         notes: u64::from(notes),
         root: NaiveTree::new(POOL, notes).root().unwrap(),
     }
+}
+
+fn checked<'a>(head: &'a Head, notes: u32, tree: &NaiveTree) -> CheckedHead<'a> {
+    head.check(&TreeState {
+        height: block().height,
+        block_hash: block().block_hash,
+        notes: u64::from(notes),
+        root: tree.root().unwrap(),
+    })
+    .unwrap()
 }
 
 fn append(tree: &mut GroupTree, leaves: &[Leaf]) {
@@ -68,7 +78,7 @@ fn published(tree: &GroupTree) -> (Vec<u8>, Vec<Vec<u8>>) {
 
 /// Gets a note's path the way a wallet without stored siblings does, from encoded bytes.
 fn fetch_path(
-    head: &Head,
+    head: &CheckedHead<'_>,
     tree: &GroupTree,
     position: u32,
     leaf: &Leaf,
@@ -118,6 +128,10 @@ fn every_note_gets_the_path_of_the_whole_tree_at_every_note_count() {
                 assert_eq!(head.root(), naive.root());
                 assert_eq!(head.root(), anchor.root());
 
+                if notes == 0 {
+                    continue; // An empty tree has no root to check.
+                }
+                let head = checked(&head, notes, &naive);
                 for (position, leaf) in (0..notes).zip(&all) {
                     let (path, stored) = fetch_path(&head, &tree, position, leaf);
                     assert_eq!(path.siblings(), naive.siblings(position));
@@ -162,6 +176,7 @@ fn production_sizes_give_the_paths_of_the_whole_tree() {
     let head = tree.head(block());
     let naive = NaiveTree::of(POOL, &all);
     assert_eq!(head.root(), naive.root());
+    let head = checked(&head, notes, &naive);
     assert_eq!(GroupRow::encoded_len(layout), 8_448);
     for (position, siblings) in [
         (0, Some(16)),
@@ -301,7 +316,7 @@ fn a_changed_byte_of_a_head_is_refused_or_changes_what_the_wallet_compares() {
 fn a_head_passes_the_check_only_for_the_tree_the_wallet_trusts() {
     for notes in 1..=26 {
         let head = small_tree(notes).head(block());
-        assert_eq!(head.check(&trusted(notes)), Ok(()));
+        assert_eq!(*head.check(&trusted(notes)).unwrap(), head);
     }
 
     let head = small_tree(13).head(block());
@@ -354,9 +369,7 @@ fn a_note_count_rounded_up_to_a_full_group_or_section_is_refused_although_the_ro
         assert_eq!(head.block(), &block());
         assert_eq!(head.root(), naive.root());
 
-        // Without the check, the wallet asks for the row of a group that is not full.
-        assert_eq!(head.needs_row(12, &leaf(POOL, 12), None), Ok(true));
-
+        // A matching root alone must not grant access to row selection.
         assert_eq!(
             head.check(&trusted(13)),
             Err(HeadCheckError::WrongNoteCount {
@@ -489,6 +502,7 @@ fn a_row_has_all_upper_siblings_or_zeros() {
 fn a_wrong_row_leaf_or_position_is_refused() {
     let tree = small_tree(13);
     let head = tree.head(block());
+    let head = head.check(&trusted(13)).unwrap();
     let check = |position, leaf: &Leaf, row: &GroupRow| head.check_row(position, leaf, row);
 
     // One note in the full section, and one in a full group of the open section.
@@ -564,6 +578,7 @@ fn a_wrong_row_leaf_or_position_is_refused() {
 #[test]
 fn a_wrong_leaf_gets_no_path_from_the_head_alone() {
     let head = small_tree(13).head(block());
+    let head = head.check(&trusted(13)).unwrap();
     let wrong = leaf(POOL, 11);
     let refused = HeadPathError::WrongLeaf(12);
     assert_eq!(head.path(12, &wrong, None), Err(refused));
@@ -582,6 +597,7 @@ fn a_note_needs_a_row_when_its_group_fills_and_when_its_section_fills() {
     for notes in 9..=26 {
         let tree = small_tree(notes);
         let head = tree.head(block());
+        let head = head.check(&trusted(notes)).unwrap();
         if head.needs_row(position, &own, stored.as_ref()).unwrap() {
             stored = Some(
                 head.check_row(position, &own, &tree.row(4).unwrap())
@@ -605,6 +621,8 @@ fn stored_siblings_from_before_a_rollback_are_found_out() {
     let old = small_tree(16);
     let from_full_section = old
         .head(block())
+        .check(&trusted(16))
+        .unwrap()
         .check_row(8, &own, &old.row(4).unwrap())
         .unwrap();
     let from_open_section = LowerSiblings(from_full_section.0[..1].to_vec());
@@ -620,27 +638,32 @@ fn stored_siblings_from_before_a_rollback_are_found_out() {
     let row_needed = Err(HeadPathError::RowNeeded(4));
 
     // The rest of the note's group is new.
-    let (head, _) = new_head(9, 12);
+    let (head, naive) = new_head(9, 12);
+    let head = checked(&head, 12, &naive);
     for stored in [&from_open_section, &from_full_section] {
         assert_eq!(head.path(8, &own, Some(stored)), mismatch);
         assert_eq!(head.needs_row(8, &own, Some(stored)), Ok(true));
     }
-    let (head, _) = new_head(9, 16);
+    let (head, naive) = new_head(9, 16);
+    let head = checked(&head, 16, &naive);
     assert_eq!(head.path(8, &own, Some(&from_open_section)), row_needed);
     assert_eq!(head.path(8, &own, Some(&from_full_section)), mismatch);
 
     // Only later groups of the section are new, so the siblings inside the group stay valid.
     let (head, naive) = new_head(10, 15);
+    let head = checked(&head, 15, &naive);
     for stored in [&from_open_section, &from_full_section] {
         let path = head.path(8, &own, Some(stored)).unwrap();
         assert_eq!(path.siblings(), naive.siblings(8));
     }
-    let (head, _) = new_head(10, 16);
+    let (head, naive) = new_head(10, 16);
+    let head = checked(&head, 16, &naive);
     assert_eq!(head.path(8, &own, Some(&from_open_section)), row_needed);
     assert_eq!(head.path(8, &own, Some(&from_full_section)), mismatch);
 
     // The group is unfinished again, so the head alone gives the path.
     let (head, naive) = new_head(9, 9);
+    let head = checked(&head, 9, &naive);
     let path = head.path(8, &own, Some(&from_full_section)).unwrap();
     assert_eq!(path.siblings(), naive.siblings(8));
 }
@@ -649,6 +672,7 @@ fn stored_siblings_from_before_a_rollback_are_found_out() {
 fn changed_stored_siblings_or_a_wrong_leaf_or_position_are_refused() {
     let tree = small_tree(13);
     let head = tree.head(block());
+    let head = head.check(&trusted(13)).unwrap();
     for position in [2, 11] {
         let group = position / 2;
         let own = leaf(POOL, position);
