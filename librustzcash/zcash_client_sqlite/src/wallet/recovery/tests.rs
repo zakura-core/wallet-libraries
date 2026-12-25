@@ -734,6 +734,23 @@ fn a_filled_section_is_final_only_after_a_trusted_root_and_the_rollback_depth() 
     assert_eq!(test.check_paths(Pool::Sapling, filled), 3);
 }
 
+#[test]
+fn a_section_is_forgotten_only_at_the_rollback_depth() {
+    let mut test = Test::new(SAPLING);
+    // One more block, and the second section is as deep as a rollback can reach.
+    test.extend_empty(ROLLBACK_BLOCKS - 2);
+    let roots = [test.roots(Pool::Sapling, START + 3)];
+    let first_tail_block = |test: &Test| test.db().recovery_tail(Pool::Sapling).unwrap()[0].height;
+    test.update(&[RecoveryRoots::stored(Pool::Sapling, LEVEL)])
+        .unwrap();
+    test.update(&roots).unwrap();
+    assert_eq!(test.stored_sections(Pool::Sapling), 2);
+    assert_eq!(first_tail_block(&test), START + 1);
+    test.extend_empty(1);
+    test.update(&roots).unwrap();
+    assert_eq!(first_tail_block(&test), START + 3);
+}
+
 const ROLLBACK_BLOCKS: u32 = zcash_client_backend::recovery::ROLLBACK_DEPTH;
 
 #[test]
@@ -1276,6 +1293,7 @@ fn a_tail_without_the_sections_before_it_starts_again_after_the_remaining_ones()
         test.sql(&format!(
             "DELETE FROM recovery_sections WHERE section IN ({missing})"
         ));
+        assert_eq!(test.path(Pool::Sapling, 9, test.tip()), None);
         test.requests();
         test.update(&[RecoveryRoots::stored(Pool::Sapling, LEVEL)])
             .unwrap();
@@ -2052,7 +2070,15 @@ fn a_server_that_stops_answering_ends_the_update() {
     let roots = [RecoveryRoots::stored(Pool::Sapling, LEVEL)];
     for (fault, blocks) in [(Fault::Hangs, 0), (Fault::HangsAfter(2), 2)] {
         test.fault(fault);
-        match test.update(&roots) {
+        let mut client = CompactTxStreamerClient::new(test.server.clone());
+        let network = *test.st.network();
+        let db = test.st.wallet_mut().db_mut();
+        let minute = std::time::Duration::from_secs(60);
+        let result = block_on(async {
+            let update = update_recovery_trees(&mut client, &network, db, &roots);
+            tokio::time::timeout(minute, update).await.unwrap()
+        });
+        match result {
             Err(UpdateError::Server(status)) => {
                 assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
             }
@@ -2161,4 +2187,95 @@ fn a_rollback_that_runs_when_the_update_starts_leaves_no_later_section() {
     assert_eq!(test.scanned().0, START + 2);
     let sections = test.db().recovery_sections(Pool::Sapling).unwrap();
     assert!(sections.iter().all(|root| root.end_height <= START + 2));
+}
+
+#[test]
+fn a_file_confirms_every_section_with_the_same_end_and_keeps_its_paths() {
+    let blocks: &[(Pool, &[bool])] = &[
+        (Pool::Sapling, &[OWN, NOT, NOT, NOT]),
+        (Pool::Sapling, &[NOT, OWN, NOT]),
+        (Pool::Sapling, &[NOT, NOT]),
+        (Pool::Sapling, &[NOT, OWN, NOT, NOT]),
+    ];
+    for wrong_end in [false, true] {
+        let mut test = Test::new(blocks);
+        test.update(&[RecoveryRoots::stored(Pool::Sapling, LEVEL)])
+            .unwrap();
+        test.requests();
+        let file = test.roots_with(Pool::Sapling, test.tip(), |sections| {
+            if wrong_end {
+                sections[1].end_height = START + 1;
+            }
+        });
+        test.update(&[file]).unwrap();
+        assert_eq!(test.requests(), []);
+        let confirmed = if wrong_end { 1 } else { 3 };
+        assert_eq!(test.stored_sections(Pool::Sapling), confirmed);
+        let ends = unconfirmed_section_ends(test.db(), Pool::Sapling, LEVEL).unwrap();
+        assert_eq!(ends.len(), 3 - confirmed);
+        let notes = test.db().recovery_notes(Pool::Sapling).unwrap();
+        let paths = notes.iter().filter(|note| note.section_path.is_some());
+        assert_eq!(paths.count(), confirmed);
+        test.check_paths(Pool::Sapling, START);
+    }
+}
+
+#[test]
+fn a_dropped_update_loses_nothing_that_was_stored() {
+    let first_blocks = Test::new(SAPLING).tip();
+    // The server goes silent after some blocks, in the first download or in one after a wrong note.
+    for request in 1..=4 {
+        for blocks in 0..3 {
+            let mut test = Test::new(SAPLING);
+            let file = test.roots(Pool::Sapling, first_blocks);
+            test.extend(MORE_SAPLING);
+            let trusted = file.trust(test.trusted(Pool::Sapling, test.tip()));
+            test.fault(Fault::Changes(test.tip(), change_note));
+            test.during_request(request, move |chain| {
+                chain.fault = Fault::HangsAfter(blocks);
+            });
+            let mut client = CompactTxStreamerClient::new(test.server.clone());
+            let network = *test.st.network();
+            let db = test.st.wallet_mut().db_mut();
+            let is_dropped = block_on(async {
+                let update = update_recovery_trees(&mut client, &network, db, from_ref(&trusted));
+                let second = std::time::Duration::from_secs(1);
+                tokio::time::timeout(second, update).await.is_err()
+            });
+            // An update with only wrong answers makes three requests.
+            assert_eq!(is_dropped, request < 4);
+            assert_eq!(test.stored_sections(Pool::Sapling), 2);
+            test.chain().during_request = None;
+            test.fault(Fault::None);
+            test.update(&[trusted]).unwrap();
+            test.check_paths(Pool::Sapling, first_blocks);
+        }
+    }
+}
+
+#[test]
+fn error_messages_do_not_say_where_the_notes_are() {
+    use zcash_client_backend::recovery::zakura_recovery_tree::RebuildError;
+
+    let (pool, number) = (Pool::Sapling, 12_345);
+    let errors = [
+        Error::Path(PathError::NoteNotInTree(number)),
+        Error::Section {
+            pool,
+            section: number,
+            error: RebuildError::PositionOutsideSection(number),
+        },
+        Error::Wallet(corrupted_path(PathError::PathMismatch(number))),
+    ];
+    for error in errors {
+        let error = Error::BlocksDoNotFit {
+            pool,
+            cause: Box::new(error),
+        };
+        let mut next = Some(&error as &dyn std::error::Error);
+        while let Some(error) = next {
+            assert!(!error.to_string().contains("12345"), "{error}");
+            next = error.source();
+        }
+    }
 }
