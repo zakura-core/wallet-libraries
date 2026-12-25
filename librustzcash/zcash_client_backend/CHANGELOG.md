@@ -7,6 +7,13 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- `recovery` module, behind the new `recovery-trees` feature: rebuilds the
+  Merkle paths of the wallet's notes in the rehashed note trees and keeps them
+  up to date. It adds `update_recovery_trees`, `start_over` and the storage traits
+  `RecoveryTreeRead` and `RecoveryTreeWrite`.
+
 ## [0.2.0-rc.14] - 2026-12-22
 
 ### Changed

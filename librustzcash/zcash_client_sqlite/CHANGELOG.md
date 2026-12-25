@@ -7,6 +7,13 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- `recovery-trees` feature: `WalletDb` stores and serves the paths of its notes
+  in the rehashed note trees (`RecoveryTreeRead` and `RecoveryTreeWrite`), and
+  removes what a rollback replaces. The feature adds a migration, so a build
+  without it refuses a database that was opened with it.
+
 ## [0.2.0-rc.14] - 2026-12-22
 
 ### Added

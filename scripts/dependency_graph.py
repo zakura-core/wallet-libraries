@@ -270,6 +270,7 @@ def main():
         ("pq-keys", "zakura/pq-keys", [], recovery_forbidden | wallet_roles - {"zakura-protocol"} | server_roles | {"zakura-transparent", "zakura-keys"}, {"zpq-blake2-160", "zip32", "zakura-protocol"}),
         # The path library needs only its hash and the error derive.
         ("recovery-tree", "zakura/recovery-tree", [], recovery_forbidden | wallet_roles | server_roles | endpoint_stack | {"zakura-transparent", "zakura-keys", "incrementalmerkletree", "zcashlabs-shardtree", "tokio", "reqwest", "hyper", "rusqlite"}, {"blake2s_simd", "thiserror"}),
+        ("recovery-trees", "librustzcash/zcash_client_sqlite", ["recovery-trees"], server_roles | native_evaluators, {"zakura-recovery-tree"}),
         ("test-support", "librustzcash/zcash_client_sqlite", ["test-dependencies"], {"wagyu-zcash-parameters"}, set()),
         ("proving", "librustzcash/zcash_client_sqlite", ["pczt-tests"], set(), {"wagyu-zcash-parameters"}),
     ]
