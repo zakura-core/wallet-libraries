@@ -17,7 +17,7 @@ use rand::Rng;
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 
 use zcash_client_backend::recovery::{
-    RecoveryNote, RecoveryPath, RecoveryTreeRead, RecoveryTreeWrite, restore_tail,
+    BlockRef, RecoveryNote, RecoveryPath, RecoveryTreeRead, RecoveryTreeWrite, restore_tail,
     zakura_recovery_tree::{
         AnchorTree, Leaf, NodeHash, PathError, Pool, SectionLevel, SectionPath, SectionRoot,
         SectionRoots, TailBlock,
@@ -34,16 +34,16 @@ use crate::{WalletDb, error::SqliteClientError, util::Clock};
 impl<C: Borrow<Connection>, P: consensus::Parameters, CL, R> RecoveryTreeRead
     for WalletDb<C, P, CL, R>
 {
-    fn get_recovery_path(
+    fn get_recovery_paths(
         &self,
         level: SectionLevel,
         pool: Pool,
-        position: u32,
+        positions: &[u32],
         anchor_height: BlockHeight,
-    ) -> Result<Option<RecoveryPath>, Self::Error> {
-        // Sections, tail and path must come from one consistent read.
+    ) -> Result<Vec<Option<RecoveryPath>>, Self::Error> {
+        // Sections, tail and paths must come from one consistent read.
         in_one_read(self.conn.borrow(), |conn| {
-            path(conn, level, pool, position, anchor_height)
+            paths(conn, level, pool, positions, anchor_height)
         })
     }
 
@@ -55,6 +55,10 @@ impl<C: Borrow<Connection>, P: consensus::Parameters, CL, R> RecoveryTreeRead
         tail(self.conn.borrow(), pool)
     }
 
+    fn recovery_tail_matches_scan(&self, pool: Pool) -> Result<bool, Self::Error> {
+        tail_matches_scan(self.conn.borrow(), pool)
+    }
+
     fn recovery_notes(&self, pool: Pool) -> Result<Vec<RecoveryNote>, Self::Error> {
         notes(self.conn.borrow(), pool)
     }
@@ -63,8 +67,23 @@ impl<C: Borrow<Connection>, P: consensus::Parameters, CL, R> RecoveryTreeRead
 impl<C: BorrowMut<Connection>, P: consensus::Parameters, CL: Clock, R: Rng> RecoveryTreeWrite
     for WalletDb<C, P, CL, R>
 {
-    fn start_recovery(&mut self, roots: &SectionRoots) -> Result<(), Self::Error> {
-        self.transactionally(|wdb| start(wdb.conn.0, roots))
+    fn replace_recovery_sections(
+        &mut self,
+        pool: Pool,
+        tip: BlockRef,
+        sections: &[SectionRoot],
+    ) -> Result<(), Self::Error> {
+        self.transactionally(|wdb| replace_sections(wdb.conn.0, pool, tip, sections))
+    }
+
+    fn restart_recovery_tail(
+        &mut self,
+        pool: Pool,
+        tip: BlockRef,
+        sections: u32,
+        more: &[SectionRoot],
+    ) -> Result<(), Self::Error> {
+        self.transactionally(|wdb| restart_tail(wdb.conn.0, pool, tip, sections, more))
     }
 
     fn put_recovery_paths(
@@ -77,29 +96,30 @@ impl<C: BorrowMut<Connection>, P: consensus::Parameters, CL: Clock, R: Rng> Reco
         self.transactionally(|wdb| put_paths(wdb.conn.0, pool, section, root, paths))
     }
 
-    fn put_recovery_tail_block(
+    fn put_recovery_tail_blocks(
         &mut self,
         pool: Pool,
+        tip: BlockRef,
         sections: u32,
-        previous: Option<(u32, [u8; 32])>,
-        block: &TailBlock,
+        previous: Option<BlockRef>,
+        blocks: &[TailBlock],
         notes: &[(u32, Leaf)],
     ) -> Result<(), Self::Error> {
         self.transactionally(|wdb| {
-            put_tail_block(wdb.conn.0, pool, sections, previous, block, notes)
+            put_tail_blocks(wdb.conn.0, pool, tip, sections, previous, blocks, notes)
         })
     }
 
     fn put_confirmed_recovery_sections(
         &mut self,
         pool: Pool,
-        last_block: (u32, [u8; 32]),
+        tip: BlockRef,
         first_section: u32,
         sections: &[SectionRoot],
         paths: &[SectionPath],
     ) -> Result<(), Self::Error> {
         self.transactionally(|wdb| {
-            put_confirmed_sections(wdb.conn.0, pool, last_block, first_section, sections, paths)
+            put_confirmed_sections(wdb.conn.0, pool, tip, first_section, sections, paths)
         })
     }
 
@@ -110,10 +130,6 @@ impl<C: BorrowMut<Connection>, P: consensus::Parameters, CL: Clock, R: Rng> Reco
         end_height: u32,
     ) -> Result<(), Self::Error> {
         self.transactionally(|wdb| forget_tail(wdb.conn.0, pool, section, end_height))
-    }
-
-    fn clear_recovery_tail(&mut self, pool: Pool, sections: u32) -> Result<(), Self::Error> {
-        self.transactionally(|wdb| clear_tail(wdb.conn.0, pool, sections))
     }
 }
 
@@ -139,6 +155,11 @@ fn code(pool: Pool) -> i64 {
 
 fn corrupted(error: impl std::fmt::Display) -> SqliteClientError {
     SqliteClientError::CorruptedData(format!("Invalid recovery tree data: {error}"))
+}
+
+/// Leaves out the details, which can hold the position of a note. Applications log this message.
+fn corrupted_path<E>(_: E) -> SqliteClientError {
+    corrupted("a note path does not fit to the tree")
 }
 
 fn node_hashes(bytes: &[u8]) -> Result<Vec<NodeHash>, SqliteClientError> {
@@ -180,6 +201,26 @@ pub(crate) fn tail(conn: &Connection, pool: Pool) -> Result<Vec<TailBlock>, Sqli
     )?
     .query_and_then([code(pool)], tail_block)?
     .collect()
+}
+
+/// Compares the tail with the blocks the wallet scanned.
+pub(crate) fn tail_matches_scan(conn: &Connection, pool: Pool) -> Result<bool, SqliteClientError> {
+    // The tree size is missing in blocks scanned by old versions.
+    Ok(conn.query_row(
+        &format!(
+            "SELECT NOT EXISTS(
+                SELECT 1 FROM recovery_tail_blocks t JOIN blocks b ON b.height = t.height
+                WHERE t.pool = ? AND (
+                    b.hash != t.block_hash
+                    OR b.{}_commitment_tree_size
+                        != t.first_position + length(t.leaf_hashes) / 32
+                )
+             )",
+            table_prefix(pool)
+        ),
+        [code(pool)],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn notes(conn: &Connection, pool: Pool) -> Result<Vec<RecoveryNote>, SqliteClientError> {
@@ -230,7 +271,7 @@ fn section_path(
     let level = u8::try_from(siblings.len()).map_err(corrupted)?;
     let level = SectionLevel::new(level).map_err(corrupted)?;
     let siblings = siblings.into_iter().map(Some).collect();
-    SectionPath::from_stored(level, position, leaf, siblings).map_err(corrupted)
+    SectionPath::from_stored(level, position, leaf, siblings).map_err(corrupted_path)
 }
 
 fn table_prefix(pool: Pool) -> &'static str {
@@ -242,28 +283,13 @@ fn table_prefix(pool: Pool) -> &'static str {
 }
 
 /// The caller provides a consistent view of the database, as this reads several tables.
-pub(crate) fn path(
+pub(crate) fn paths(
     conn: &Connection,
     level: SectionLevel,
     pool: Pool,
-    position: u32,
+    positions: &[u32],
     anchor_height: BlockHeight,
-) -> Result<Option<RecoveryPath>, SqliteClientError> {
-    let Some((leaf, siblings)) = conn
-        .query_row(
-            "SELECT leaf, siblings FROM recovery_note_paths WHERE pool = ? AND position = ?",
-            params![code(pool), position],
-            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
-        )
-        .optional()?
-    else {
-        return Ok(None);
-    };
-    let leaf = Leaf::from_bytes(pool, &leaf).map_err(corrupted)?;
-    let section_path = siblings
-        .map(|siblings| section_path(position, leaf, &siblings))
-        .transpose()?;
-
+) -> Result<Vec<Option<RecoveryPath>>, SqliteClientError> {
     let sections = sections(conn, pool)?;
     // A vector length always fits in 64 bits, and only full sections are stored.
     let notes = (sections.len() as u64).saturating_mul(level.notes());
@@ -277,12 +303,39 @@ pub(crate) fn path(
             PathError::AnchorNotInTail(_)
             | PathError::MissingSections { .. }
             | PathError::SectionConflict(_),
-        ) => return Ok(None),
+        ) => return Ok(vec![None; positions.len()]),
         Err(error) => return Err(corrupted(error)),
     };
+    positions
+        .iter()
+        .map(|position| path(conn, &tree, pool, *position))
+        .collect()
+}
+
+fn path(
+    conn: &Connection,
+    tree: &AnchorTree,
+    pool: Pool,
+    position: u32,
+) -> Result<Option<RecoveryPath>, SqliteClientError> {
+    let Some((leaf, siblings)) = conn
+        .prepare_cached(
+            "SELECT leaf, siblings FROM recovery_note_paths WHERE pool = ? AND position = ?",
+        )?
+        .query_row(params![code(pool), position], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
+        })
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let leaf = Leaf::from_bytes(pool, &leaf).map_err(corrupted)?;
+    let section_path = siblings
+        .map(|siblings| section_path(position, leaf, &siblings))
+        .transpose()?;
     match tree.path(position, section_path.as_ref()) {
         Ok(path) => {
-            let path = RecoveryPath::new(path, leaf).map_err(corrupted)?;
+            let path = RecoveryPath::new(path, leaf).map_err(corrupted_path)?;
             // The next update replaces a leaf that does not match.
             Ok(Some(path).filter(|path| tree.root().as_ref() == Some(path.root())))
         }
@@ -292,7 +345,7 @@ pub(crate) fn path(
             | PathError::SectionPathNeeded(_)
             | PathError::PathMismatch(_),
         ) => Ok(None),
-        Err(error) => Err(corrupted(error)),
+        Err(error) => Err(corrupted_path(error)),
     }
 }
 
@@ -304,12 +357,18 @@ fn remove_dependents(conn: &Connection) -> Result<(), SqliteClientError> {
             SELECT 1 FROM recovery_sections s
             WHERE s.pool = recovery_note_paths.pool AND s.section = recovery_note_paths.section
          );
+         -- The tail has no gaps, so it covers one range of positions in each pool.
+         WITH tails AS MATERIALIZED (
+            SELECT pool, MIN(first_position) AS first,
+                MAX(first_position + length(leaf_hashes) / 32) AS after_last
+            FROM recovery_tail_blocks GROUP BY pool
+         )
          DELETE FROM recovery_note_paths
          WHERE siblings IS NULL AND NOT EXISTS (
-            SELECT 1 FROM recovery_tail_blocks t
+            SELECT 1 FROM tails t
             WHERE t.pool = recovery_note_paths.pool
-            AND recovery_note_paths.position >= t.first_position
-            AND recovery_note_paths.position < t.first_position + length(t.leaf_hashes) / 32
+            AND recovery_note_paths.position >= t.first
+            AND recovery_note_paths.position < t.after_last
          );",
     )?;
     Ok(())
@@ -339,32 +398,79 @@ pub(crate) fn truncate_to_height(
     remove_dependents(conn)
 }
 
-/// Stores a section, unless another update stored it already.
-fn put_section(
+/// Fails if the wallet no longer has the last block it had scanned when an update started, or if
+/// one of the heights that the update is about to store is above that block.
+fn check_tip(
     conn: &Connection,
-    pool: Pool,
-    section: u32,
-    root: &SectionRoot,
+    tip: BlockRef,
+    mut new_heights: impl Iterator<Item = u32>,
 ) -> Result<(), SqliteClientError> {
-    conn.execute(
-        "INSERT INTO recovery_sections (pool, section, root, end_height) VALUES (?, ?, ?, ?)
-         ON CONFLICT (pool, section) DO NOTHING",
-        params![code(pool), section, root.root, root.end_height],
+    let (height, hash) = tip;
+    let has_tip = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM blocks WHERE height = ? AND hash = ?)",
+        params![height, hash],
+        |row| row.get::<_, bool>(0),
     )?;
+    if !has_tip || new_heights.any(|new| new > height) {
+        return Err(SqliteClientError::RecoveryTreesChanged);
+    }
     Ok(())
 }
 
-pub(crate) fn start(
+/// Stores sections from number `first` on, unless another update stored them already, and those of
+/// the given paths that lie in them.
+fn put_sections(
     conn: &rusqlite::Transaction,
-    roots: &SectionRoots,
+    pool: Pool,
+    tip: BlockRef,
+    first: u32,
+    sections: &[SectionRoot],
+    paths: &[SectionPath],
 ) -> Result<(), SqliteClientError> {
-    let pool = roots.pool();
-    clear_tail(conn, pool, 0)?;
-    // Only full sections are stored, so a partly filled last one is left out.
-    for (section, root) in (0..roots.full_sections()).zip(roots.sections()) {
-        put_section(conn, pool, section, root)?;
+    check_tip(conn, tip, sections.iter().map(|section| section.end_height))?;
+    for (section, root) in (first..).zip(sections) {
+        conn.prepare_cached(
+            "INSERT INTO recovery_sections (pool, section, root, end_height) VALUES (?, ?, ?, ?)
+             ON CONFLICT (pool, section) DO NOTHING",
+        )?
+        .execute(params![code(pool), section, root.root, root.end_height])?;
+        let in_section = paths
+            .iter()
+            .filter(|path| path.position() >> path.siblings().len() == section)
+            .cloned()
+            .collect::<Vec<_>>();
+        put_paths(conn, pool, section, &root.root, &in_section)?;
     }
     Ok(())
+}
+
+pub(crate) fn replace_sections(
+    conn: &rusqlite::Transaction,
+    pool: Pool,
+    tip: BlockRef,
+    sections: &[SectionRoot],
+) -> Result<(), SqliteClientError> {
+    conn.execute("DELETE FROM recovery_sections WHERE pool = ?", [code(pool)])?;
+    restart_tail(conn, pool, tip, 0, sections)
+}
+
+pub(crate) fn restart_tail(
+    conn: &rusqlite::Transaction,
+    pool: Pool,
+    tip: BlockRef,
+    sections_before: u32,
+    more: &[SectionRoot],
+) -> Result<(), SqliteClientError> {
+    // Writing first makes this wait for another connection's transaction before it reads.
+    conn.execute(
+        "DELETE FROM recovery_tail_blocks WHERE pool = ?",
+        [code(pool)],
+    )?;
+    remove_dependents(conn)?;
+    if section_count(conn, pool)? != sections_before {
+        return Err(SqliteClientError::RecoveryTreesChanged);
+    }
+    put_sections(conn, pool, tip, sections_before, more, &[])
 }
 
 /// Removes the leaves and siblings of notes that no account has any more.
@@ -429,28 +535,44 @@ pub(crate) fn put_paths(
     Ok(())
 }
 
-pub(crate) fn put_tail_block(
+pub(crate) fn put_tail_blocks(
     conn: &rusqlite::Transaction,
     pool: Pool,
+    tip: BlockRef,
     sections_before: u32,
-    previous: Option<(u32, [u8; 32])>,
-    block: &TailBlock,
+    mut previous: Option<BlockRef>,
+    blocks: &[TailBlock],
     notes: &[(u32, Leaf)],
 ) -> Result<(), SqliteClientError> {
-    // The wallet may have rolled back while the block was on its way.
-    let (scanned, hash) = conn.query_row(
-        "SELECT (SELECT MAX(height) FROM blocks), (SELECT hash FROM blocks WHERE height = ?)",
-        [block.height],
-        |row| {
-            Ok((
-                row.get::<_, Option<u32>>(0)?,
-                row.get::<_, Option<[u8; 32]>>(1)?,
-            ))
-        },
-    )?;
-    if scanned.is_none_or(|scanned| scanned < block.height)
-        || hash.is_some_and(|hash| hash != block.block_hash)
-    {
+    check_tip(conn, tip, blocks.iter().map(|block| block.height))?;
+    for block in blocks {
+        put_tail_block(conn, pool, sections_before, previous, block)?;
+        previous = Some((block.height, block.block_hash));
+    }
+    for (position, leaf) in notes {
+        conn.execute(
+            "INSERT INTO recovery_note_paths (pool, position, leaf) VALUES (?, ?, ?)
+             ON CONFLICT (pool, position) DO UPDATE SET leaf = excluded.leaf
+             WHERE siblings IS NULL",
+            params![code(pool), position, leaf.as_bytes()],
+        )?;
+    }
+    Ok(())
+}
+
+fn put_tail_block(
+    conn: &Connection,
+    pool: Pool,
+    sections_before: u32,
+    previous: Option<BlockRef>,
+    block: &TailBlock,
+) -> Result<(), SqliteClientError> {
+    // The wallet may have scanned the block while it was on its way.
+    let scanned = conn
+        .prepare_cached("SELECT hash FROM blocks WHERE height = ?")?
+        .query_row([block.height], |row| row.get::<_, [u8; 32]>(0))
+        .optional()?;
+    if scanned.is_some_and(|hash| hash != block.block_hash) {
         return Err(SqliteClientError::RecoveryTreesChanged);
     }
 
@@ -466,39 +588,30 @@ pub(crate) fn put_tail_block(
         if stored != *block {
             return Err(SqliteClientError::RecoveryTreesChanged);
         }
-    } else {
-        let last = conn
-            .query_row(
-                "SELECT height, block_hash FROM recovery_tail_blocks
-                 WHERE pool = ? ORDER BY height DESC LIMIT 1",
-                [code(pool)],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if last != previous || (last.is_none() && section_count(conn, pool)? != sections_before) {
-            return Err(SqliteClientError::RecoveryTreesChanged);
-        }
-        conn.execute(
-            "INSERT INTO recovery_tail_blocks
-                (pool, height, block_hash, first_position, leaf_hashes)
-             VALUES (?, ?, ?, ?, ?)",
-            params![
-                code(pool),
-                block.height,
-                block.block_hash,
-                i64::try_from(block.first_position).map_err(corrupted)?,
-                block.leaf_hashes.concat()
-            ],
-        )?;
+        return Ok(());
     }
-    for (position, leaf) in notes {
-        conn.execute(
-            "INSERT INTO recovery_note_paths (pool, position, leaf) VALUES (?, ?, ?)
-             ON CONFLICT (pool, position) DO UPDATE SET leaf = excluded.leaf
-             WHERE siblings IS NULL",
-            params![code(pool), position, leaf.as_bytes()],
-        )?;
+    let last = conn
+        .prepare_cached(
+            "SELECT height, block_hash FROM recovery_tail_blocks
+             WHERE pool = ? ORDER BY height DESC LIMIT 1",
+        )?
+        .query_row([code(pool)], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    if last != previous || (last.is_none() && section_count(conn, pool)? != sections_before) {
+        return Err(SqliteClientError::RecoveryTreesChanged);
     }
+    conn.prepare_cached(
+        "INSERT INTO recovery_tail_blocks
+            (pool, height, block_hash, first_position, leaf_hashes)
+         VALUES (?, ?, ?, ?, ?)",
+    )?
+    .execute(params![
+        code(pool),
+        block.height,
+        block.block_hash,
+        i64::try_from(block.first_position).map_err(corrupted)?,
+        block.leaf_hashes.concat()
+    ])?;
     Ok(())
 }
 
@@ -513,40 +626,19 @@ fn section_count(conn: &Connection, pool: Pool) -> Result<u32, SqliteClientError
 pub(crate) fn put_confirmed_sections(
     conn: &rusqlite::Transaction,
     pool: Pool,
-    last_block: (u32, [u8; 32]),
+    tip: BlockRef,
     first_section: u32,
     new_sections: &[SectionRoot],
     paths: &[SectionPath],
 ) -> Result<(), SqliteClientError> {
-    let (height, block_hash) = last_block;
-    let has_block = conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM recovery_tail_blocks WHERE pool = ? AND height = ? AND block_hash = ?
-         )",
-        params![code(pool), height, block_hash],
-        |row| row.get::<_, bool>(0),
-    )?;
-    let stored = sections(conn, pool)?;
     // Another update may have stored the same sections already.
-    let continues = stored.get(first_section as usize..).is_some_and(|stored| {
-        stored
-            .iter()
-            .zip(new_sections)
-            .all(|(a, b)| a.root == b.root)
-    });
-    if !has_block || !continues {
+    let continues = sections(conn, pool)?
+        .get(first_section as usize..)
+        .is_some_and(|stored| stored.iter().zip(new_sections).all(|(a, b)| a == b));
+    if !continues {
         return Err(SqliteClientError::RecoveryTreesChanged);
     }
-    for (section, root) in (first_section..).zip(new_sections) {
-        put_section(conn, pool, section, root)?;
-        let in_section = paths
-            .iter()
-            .filter(|path| path.position() >> path.siblings().len() == section)
-            .cloned()
-            .collect::<Vec<_>>();
-        put_paths(conn, pool, section, &root.root, &in_section)?;
-    }
-    Ok(())
+    put_sections(conn, pool, tip, first_section, new_sections, paths)
 }
 
 pub(crate) fn forget_tail(
@@ -562,22 +654,6 @@ pub(crate) fn forget_tail(
             WHERE pool = :pool AND section = :section AND end_height = :end_height
          )",
         named_params! {":pool": code(pool), ":section": section, ":end_height": end_height},
-    )?;
-    remove_dependents(conn)
-}
-
-pub(crate) fn clear_tail(
-    conn: &rusqlite::Transaction,
-    pool: Pool,
-    sections: u32,
-) -> Result<(), SqliteClientError> {
-    conn.execute(
-        "DELETE FROM recovery_tail_blocks WHERE pool = ?",
-        [code(pool)],
-    )?;
-    conn.execute(
-        "DELETE FROM recovery_sections WHERE pool = ? AND section >= ?",
-        params![code(pool), sections],
     )?;
     remove_dependents(conn)
 }

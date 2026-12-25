@@ -120,8 +120,9 @@ pub enum SqliteClientError {
     #[cfg(feature = "transparent-inputs")]
     TransparentAddress(TransparentCodecError),
 
-    /// The stored recovery trees changed during an update, by a rollback or by another update.
-    /// Nothing was stored, and the update can be repeated.
+    /// The wallet's blocks or the stored recovery trees changed during an update, by a rollback or
+    /// by another update. What the update was about to store then was not stored, and the update
+    /// can be repeated.
     #[cfg(feature = "recovery-trees")]
     RecoveryTreesChanged,
 

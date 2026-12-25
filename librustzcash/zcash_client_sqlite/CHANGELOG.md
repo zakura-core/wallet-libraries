@@ -15,6 +15,13 @@ and this library adheres to Rust's notion of
   accepted public head of the Ironwood tree and the lower siblings of the
   wallet's notes (`RecoveryHeadRead` and `RecoveryHeadWrite`). The feature adds
   two migrations, so a build without it refuses a database that was opened with it.
+  With the feature, `wallet::init::migrations::CURRENT_LEAF_MIGRATIONS` is
+  `[recovery_heads]`.
+- `wallet::init::migrations::ids::RECOVERY_TREES` and `RECOVERY_HEADS`, the
+  migrations of the `recovery-trees` feature.
+- `SqliteClientError::RecoveryTreesChanged`, behind the `recovery-trees` feature:
+  a rollback or another update changed the wallet's blocks or the stored data
+  during an update, which can be repeated.
 
 ## [0.2.0-rc.14] - 2026-12-22
 

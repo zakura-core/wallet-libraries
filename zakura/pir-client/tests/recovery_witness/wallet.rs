@@ -45,11 +45,10 @@ struct NaiveTree(Vec<Vec<NodeHash>>);
 impl NaiveTree {
     fn new(leaves: &[Leaf]) -> Self {
         let hash = |layer: u8, position: usize, message: &[u8]| -> NodeHash {
-            let mut personal = b"IRW".to_vec();
-            personal.push(layer);
-            personal.extend((position as u32).to_le_bytes());
+            let salt = [u32::from(layer), position as u32].map(u32::to_le_bytes);
             *blake2s_simd::Params::new()
-                .personal(&personal)
+                .personal(b"ZcashIRW")
+                .salt(salt.as_flattened())
                 .hash(message)
                 .as_array()
         };

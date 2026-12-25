@@ -116,7 +116,7 @@
         "recovery-trees",
         "-p",
         "zakura-client-sqlite",
-        "recovery"
+        "wallet::recovery"
       ]
     },
     {
