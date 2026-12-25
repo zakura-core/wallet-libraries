@@ -70,17 +70,34 @@
 //! Section roots that [`SectionRootsFile::check`] returned are tied to the trusted root, and so
 //! is a section rebuilt from them. Three things are not:
 //!
-//! - **The end heights in the file.** A wrong one makes a wallet download the wrong blocks, and
-//!   the rebuild then fails. One that is too low can also keep a section that a rollback removed.
+//! - **The end heights in the file.** See [End heights](#end-heights).
 //! - **The blocks given to a [`Tail`].** [`AnchorTree::as_of`] compares them only with the
 //!   section roots it is given, so later blocks are not checked at all. Compare
 //!   [`AnchorTree::root`] with a root from a trusted source, or take the blocks from one.
 //! - **Whatever is made from those blocks.** The root of a [`FilledSection`] and the paths from
 //!   [`AnchorTree::section_path`] are only as good as the blocks. Before storing them, adding the
 //!   section to the [`SectionRoots`] or calling [`Tail::forget_sections`], compare
-//!   [`AnchorTree::root`] with a trusted root, for an anchor at or after the section's end.
-//!   Without this, one wrong block makes every later root and path wrong, and the blocks that
-//!   would show the mistake are gone.
+//!   [`AnchorTree::root`] with a trusted root, for the anchor at the section's end height. A
+//!   later anchor proves the notes, but not the end height. Without this, one wrong block makes
+//!   every later root and path wrong, and the blocks that would show the mistake are gone.
+//!   [`Tail::filled_sections`] lists the sections to compare, also after a restart.
+//!
+//! # End heights
+//!
+//! A tree root depends on the notes, not on the blocks that added them. So a matching root at a
+//! later block does not prove where a section ended, neither in the file nor in a
+//! [`FilledSection`].
+//!
+//! - **An end height that is too low** does harm in a rollback: a section that is no longer full
+//!   can stay. Later roots are then wrong, and a [`Tail`] refuses the right blocks with
+//!   [`TailError::PositionGap`]. For a [`FilledSection`], comparing the root at exactly its end
+//!   height rules this out, because the trusted tree then holds the whole section. For the file,
+//!   only a rebuild of that section shows it, because notes are missing.
+//! - **One that is too high** can go unnoticed. A rollback can then remove a section that is
+//!   still full, and a download that starts at this height can miss notes, which is refused.
+//!
+//! To recover, cut the [`SectionRoots`] and the [`Tail`] to a height below the end height of the
+//! last section, and download the blocks from there again. If they are still refused, cut lower.
 //!
 //! # Rollbacks
 //!

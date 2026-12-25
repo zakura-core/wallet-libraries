@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use super::{Chain, FIRST_HEIGHT, NaiveTree, POOLS, block_hash, leaf, leaves, no_sections, small};
 use crate::{
     AnchorTree, FilledSection, Leaf, PathError, Pool, PoolMismatch, SectionLevel, SectionListError,
@@ -456,6 +458,78 @@ fn a_rollback_across_section_ends_continues_with_other_blocks() {
                 let tree = AnchorTree::as_of(&sections, &tail, height).unwrap();
                 let naive = NaiveTree::of(pool, &new_leaves[..notes]);
                 assert_eq!(tree.root(), naive.root(), "cut {cut}, anchor {height}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_root_at_a_later_anchor_does_not_prove_an_end_height() {
+    let pool = Pool::Ironwood;
+    let level = SectionLevel::new(1).unwrap();
+    let block = |tail: &mut Tail, height, notes: Range<u32>| {
+        let first = u64::from(notes.start);
+        tail.append_block(height, block_hash(height), first, &leaves(pool, notes))
+    };
+    // Each of the first two blocks adds one note, but the server puts both in the first one.
+    let trusted = |notes| NaiveTree::new(pool, notes).root();
+    let mut tail = Tail::new(pool, level, 0).unwrap();
+    let filled = block(&mut tail, 1, 0..2).unwrap()[0];
+    block(&mut tail, 2, 2..2).unwrap();
+    let mut sections = no_sections(pool, level);
+    let root_at = |height| AnchorTree::as_of(&sections, &tail, height).unwrap().root();
+    assert_eq!(filled.end_height, 1);
+    assert_eq!(root_at(2), trusted(2));
+    // Only the anchor at the claimed end height shows the mistake.
+    assert_ne!(root_at(1), trusted(1));
+    sections.add_filled_section(filled).unwrap();
+
+    // The second block is replaced. Its first note now has position 1.
+    sections.truncate_to_height(1);
+    let mut tail = tail.truncate_to_height(1).unwrap();
+    assert_eq!(sections.notes(), 2);
+    let refused = Err(TailError::PositionGap {
+        expected: 2,
+        found: 1,
+    });
+    assert_eq!(block(&mut tail, 2, 1..3), refused);
+    let mut new_tail = Tail::new(pool, level, sections.full_sections()).unwrap();
+    assert!(matches!(
+        block(&mut new_tail, 1, 0..1),
+        Err(TailError::PositionGap { .. })
+    ));
+
+    // Going back to before the claimed end height helps.
+    sections.truncate_to_height(0);
+    let mut tail = tail.truncate_to_height(0).unwrap();
+    block(&mut tail, 1, 0..1).unwrap();
+    let filled = block(&mut tail, 2, 1..3).unwrap()[0];
+    sections.add_filled_section(filled).unwrap();
+    let tree = AnchorTree::as_of(&sections, &tail, 2).unwrap();
+    assert_eq!(tree.root(), trusted(3));
+}
+
+#[test]
+fn a_root_at_the_end_height_proves_that_the_section_is_full() {
+    let pool = Pool::Ironwood;
+    let level = SectionLevel::new(1).unwrap();
+    // Every way to spread up to two notes a block over three blocks.
+    let chains: Vec<_> = (0..27)
+        .map(|i| Chain::new(pool, &[i % 3, i / 3 % 3, i / 9]))
+        .collect();
+    let trusted: Vec<_> = (0..=6)
+        .map(|notes| NaiveTree::new(pool, notes).root())
+        .collect();
+    let sections = no_sections(pool, level);
+    for claimed in &chains {
+        let tail = claimed.tail(level, 0);
+        for filled in tail.filled_sections() {
+            let anchor = filled.end_height;
+            let root = AnchorTree::as_of(&sections, &tail, anchor).unwrap().root();
+            for truth in &chains {
+                if root == trusted[truth.notes_at(anchor) as usize] {
+                    assert!(truth.notes_at(filled.end_height) >= (filled.section + 1) * 2);
+                }
             }
         }
     }

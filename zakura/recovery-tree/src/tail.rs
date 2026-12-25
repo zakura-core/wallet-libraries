@@ -32,11 +32,11 @@ impl TailBlock {
 
 /// A section that a block completed.
 ///
-/// The root is computed from the blocks the [`Tail`] was given, which are not checked. Before
-/// storing it with
+/// The root and the end height come from the blocks the [`Tail`] was given, which are not
+/// checked. Before storing them with
 /// [`SectionRoots::add_filled_section`](crate::SectionRoots::add_filled_section), compare
-/// [`AnchorTree::root`](crate::AnchorTree::root) with a trusted root, for an anchor at or after
-/// `end_height`.
+/// [`AnchorTree::root`](crate::AnchorTree::root) with a trusted root, for the anchor at
+/// `end_height`. A later anchor does not prove the [end height](crate#end-heights).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FilledSection {
     pub(crate) pool: Pool,

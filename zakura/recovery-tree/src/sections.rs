@@ -183,10 +183,8 @@ impl SectionRoots {
     /// Adds the next section that a [`Tail`](crate::Tail) filled. If the last section here is
     /// that section, partly filled, its root is replaced. The number of notes follows.
     ///
-    /// A section of another pool or size is refused. Its root is not checked, and it replaces a
-    /// root that may have been: first compare
-    /// [`AnchorTree::root`](crate::AnchorTree::root) with a trusted root, for an anchor at or
-    /// after the section's end height.
+    /// A section of another pool or size is refused. Its root and end height are not checked, and
+    /// they replace a root that may have been: first compare as described at [`FilledSection`].
     ///
     /// Nothing changes if this returns an error.
     pub fn add_filled_section(&mut self, filled: FilledSection) -> Result<(), SectionListError> {
@@ -234,8 +232,8 @@ impl SectionRoots {
     /// [`Tail::truncate_to_height`](crate::Tail::truncate_to_height). Stored
     /// [`SectionPath`](crate::SectionPath)s of the removed sections are no longer valid.
     ///
-    /// This relies on the end heights, which a check of the file does not cover. If one is too
-    /// low, a removed section can stay, and later trees have a wrong root.
+    /// This relies on the end heights. If one is [too low](crate#end-heights), a section that is
+    /// no longer full stays.
     pub fn truncate_to_height(&mut self, height: u32) {
         let kept = self
             .sections

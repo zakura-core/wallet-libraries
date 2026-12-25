@@ -1,7 +1,7 @@
-use super::{Chain, FIRST_HEIGHT, NaiveTree, POOLS, block_hash, leaf, leaves, small};
+use super::{Chain, FIRST_HEIGHT, NETWORK, NaiveTree, POOLS, block_hash, leaf, leaves, small};
 use crate::{
     AnchorTree, Leaf, PathError, Pool, PoolMismatch, RebuildError, SectionLevel, SectionPath,
-    SectionPathError, SectionRoots, Tail,
+    SectionPathError, SectionRoots, SectionRootsFile, Tail, encode_section_roots,
 };
 
 /// Feeds a section the blocks a wallet would download for it, and returns all its paths.
@@ -51,6 +51,45 @@ fn rebuilt_paths_match_a_naive_tree_around_section_edges() {
             }
         }
     }
+}
+
+#[test]
+fn a_wrong_end_height_in_the_file_shows_only_if_it_is_too_low() {
+    let pool = Pool::Sapling;
+    // The sections end at heights 100, 101 and 102.
+    let chain = Chain::new(pool, &[4, 4, 4]);
+    let record = chain.section_roots(small());
+    let with_ends = |ends: [u32; 3]| {
+        let mut record = record.clone();
+        for (section, end_height) in record.sections.iter_mut().zip(ends) {
+            section.end_height = end_height;
+        }
+        let bytes = encode_section_roots(NETWORK, small(), &[record.clone()]).unwrap();
+        let file = SectionRootsFile::parse(&bytes, NETWORK, small()).unwrap();
+        file.check(pool, &record.tree).unwrap()
+    };
+    let full_after_rollback = |mut sections: SectionRoots| {
+        sections.truncate_to_height(100);
+        sections.full_sections()
+    };
+
+    let too_high = with_ends([101, 101, 102]);
+    for section in 0..3 {
+        assert_eq!(rebuild_all(&chain, &too_high, section).len(), 4);
+    }
+    assert_eq!(full_after_rollback(too_high), 0);
+
+    let too_low = with_ends([100, 100, 102]);
+    let mut rebuild = too_low.rebuild(1, [4]).unwrap();
+    rebuild
+        .append_block(0, &leaves(pool, 0..4))
+        .expect("the block at height 100 ends where section 1 starts");
+    assert_eq!(
+        rebuild.finish(),
+        Err(RebuildError::Incomplete { missing: 4 })
+    );
+    // The rollback removed section 1, but its root stays.
+    assert_eq!(full_after_rollback(too_low), 2);
 }
 
 #[test]
