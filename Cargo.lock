@@ -4888,6 +4888,7 @@ dependencies = [
  "zakura-orchard",
  "zakura-pir-protocol",
  "zakura-pir-server-core",
+ "zakura-recovery-tree",
 ]
 
 [[package]]

@@ -7,6 +7,8 @@ pub mod enhance {
     pub use crate::native;
     pub use zakura_pir_protocol::enhance::*;
 }
+#[cfg(feature = "note-paths")]
+pub mod note_paths;
 #[cfg(feature = "receiver")]
 pub mod receiver;
 #[cfg(feature = "status")]
