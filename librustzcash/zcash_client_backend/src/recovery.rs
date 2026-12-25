@@ -391,7 +391,8 @@ pub enum BlockProblem {
     NotAfterStoredBlock,
     /// The wallet scanned a different block at this height.
     NotInWalletChain,
-    /// The wallet found another number of notes up to this block when it scanned it.
+    /// The wallet found another number of notes up to this block when it scanned it, or it found
+    /// fewer up to its last scanned block.
     WrongTreeSize,
     /// The block is not the one of the trusted tree at this height.
     NotInTrustedChain,
@@ -761,6 +762,8 @@ struct PoolUpdate<'a, P, DbT> {
     roots: &'a RecoveryRoots,
     /// The height and hash of the last block the wallet scanned.
     tip: BlockRef,
+    /// The number of notes in the tree after that block, if the wallet knows it.
+    tip_notes: Option<u64>,
     sections: SectionRoots,
     tail: Tail,
 }
@@ -788,6 +791,7 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
         let tail = restore_tail(pool, level, sections.full_sections(), stored);
         let mut update = Self {
             params,
+            tip_notes: wallet_notes(db, pool, tip.0)?,
             db,
             roots,
             tip,
@@ -1139,6 +1143,13 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
                 return Err(UpdateError::Block {
                     height,
                     problem: BlockProblem::NotInTrustedChain,
+                });
+            }
+            // Limits what a server can make the wallet store for blocks it did not scan.
+            if self.tip_notes.is_some_and(|notes| block.end() > notes) {
+                return Err(UpdateError::Block {
+                    height,
+                    problem: BlockProblem::WrongTreeSize,
                 });
             }
             // The first tail block can start with notes of the last stored section.

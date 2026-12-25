@@ -893,6 +893,30 @@ fn a_wrong_number_of_notes_is_refused() {
     test.fault(Fault::None);
     test.update(&roots).unwrap();
     test.check_paths(Pool::Sapling, START);
+
+    // The wallet counted fewer notes in all its blocks.
+    let mut test = Test::new(SAPLING);
+    test.forget_scanned_block(START + 3);
+    test.fault(Fault::Changes(START + 3, |block| {
+        let outputs = &mut block.vtx[0].outputs;
+        outputs.extend(vec![outputs[0].clone(); 10]);
+        let sizes = block.chain_metadata.as_mut().unwrap();
+        sizes.sapling_commitment_tree_size += 10;
+    }));
+    assert!(matches!(
+        test.update(&roots),
+        Err(UpdateError::Block { height, problem: BlockProblem::WrongTreeSize })
+            if height == START + 3
+    ));
+    let tail = test.db().recovery_tail(Pool::Sapling).unwrap();
+    assert_eq!(tail.last().unwrap().height, START + 2);
+
+    // Blocks scanned by an old version have no count, and are accepted.
+    let mut test = Test::new(&[(Pool::Orchard, &[NOT, OWN])]);
+    test.sql("UPDATE blocks SET orchard_commitment_tree_size = NULL");
+    test.update(&[RecoveryRoots::stored(Pool::Orchard, LEVEL)])
+        .unwrap();
+    test.check_paths(Pool::Orchard, START);
 }
 
 #[test]
