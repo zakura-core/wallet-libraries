@@ -1,11 +1,11 @@
-//! Storage for note paths that are made from a public [`Head`] of the tree.
+//! Storage for recovery witnesses that are made from a public [`Head`] of the tree.
 //!
 //! This is the second way to a path, beside the section roots and downloaded blocks of the
 //! [parent module](super). A wallet keeps the last head it accepted and, for each of its notes in
 //! a full group, the note's [`LowerSiblings`]. The leaf is not stored: it is computed from the
 //! wallet's own note, so no block is downloaded.
 //!
-//! Only Ironwood notes are covered. The `note-paths-wallet` feature of `zakura-pir-client` has the
+//! Only Ironwood notes are covered. The `recovery-witness-wallet` feature of `zakura-pir-client` has the
 //! update that fetches a head and the missing siblings with private queries.
 
 use zakura_recovery_tree::{Head, Leaf, LowerSiblings};

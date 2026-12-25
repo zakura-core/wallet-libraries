@@ -6,13 +6,13 @@
 use std::sync::Mutex;
 
 use orchard::keys::{FullViewingKey, SpendingKey};
-use zakura_pir_client::note_paths::{
+use zakura_pir_client::recovery_witness::{
     Error, Head, LAYOUT, Leaf, MIN_QUERIES, NO_TABLE_ID, Pool, TreeState, UpdateError,
     transport::{self, Transport},
-    update_note_paths,
+    update_recovery_witnesses,
 };
-use zakura_pir_publisher::note_paths::{HeadBlock, NodeHash, NoteTree};
-use zakura_pir_query_server::note_paths::server::Server;
+use zakura_pir_publisher::recovery_witness::{HeadBlock, NodeHash, NoteTree};
+use zakura_pir_query_server::recovery_witness::server::Server;
 use zcash_client_backend::{
     data_api::{
         chain::BlockSource as _,
@@ -115,7 +115,7 @@ impl Service {
 
     fn record(&self, url: &str) -> Result<String, Error> {
         let route = url
-            .strip_prefix("https://pir.example/note-paths/v1")
+            .strip_prefix("https://pir.example/recovery-witness/v1")
             .unwrap()
             .to_owned();
         let mut requests = self.requests.lock().unwrap();
@@ -296,7 +296,7 @@ impl Test {
     ) -> Result<(), UpdateError<SqliteClientError>> {
         let head = transport::head(ORIGIN, service, NETWORK, Pool::Ironwood).await?;
         let db = self.st.wallet_mut().db_mut();
-        update_note_paths(ORIGIN, service, NETWORK, db, &head, trusted).await
+        update_recovery_witnesses(ORIGIN, service, NETWORK, db, &head, trusted).await
     }
 
     /// Updates to the last block and compares every path. Returns the requests made.

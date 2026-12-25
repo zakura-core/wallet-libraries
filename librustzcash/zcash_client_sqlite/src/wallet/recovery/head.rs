@@ -1,4 +1,4 @@
-//! Storage for note paths made from a public head of the Ironwood tree.
+//! Storage for recovery witnesses made from a public head of the Ironwood tree.
 //!
 //! - `recovery_heads` holds the last head the caller accepted. A rollback below its block removes
 //!   it.

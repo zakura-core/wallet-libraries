@@ -33,10 +33,10 @@ pub use zakura_pir_protocol::recovery_witness::*;
 mod client;
 mod plan;
 pub mod transport;
-#[cfg(feature = "note-paths-wallet")]
+#[cfg(feature = "recovery-witness-wallet")]
 mod wallet;
 
 pub use client::Client;
 pub use plan::{Batch, MIN_QUERIES, Plan};
-#[cfg(feature = "note-paths-wallet")]
-pub use wallet::{UpdateError, update_note_paths};
+#[cfg(feature = "recovery-witness-wallet")]
+pub use wallet::{UpdateError, update_recovery_witnesses};

@@ -16,7 +16,7 @@ with its `recovery-witness` feature.
 | Publication builder | `zakura-pir-publisher`, `recovery-witness` | `NoteTree`, `TableRows`, `BuiltTable` |
 | Query server | `zakura-pir-query-server`, `recovery-witness` | `server::Server` |
 | Wallet client | `zakura-pir-client`, `recovery-witness` | `Client`, `Plan`, `Batch`, `transport` |
-| Wallet step | `zakura-pir-client`, `recovery-witness-wallet` | `update_recovery_witness` |
+| Wallet step | `zakura-pir-client`, `recovery-witness-wallet` | `update_recovery_witnesses` |
 
 The formats without `native` need only the path library and SHA-256. The wallet client
 compiles neither server role.
@@ -76,13 +76,13 @@ starts again from the head.
 
 ## The wallet step
 
-`update_recovery_witness` does the rest for a wallet's unspent Ironwood notes, once the caller has a
+`update_recovery_witnesses` does the rest for a wallet's unspent Ironwood notes, once the caller has a
 head and a tree to compare it with. The caller
 
 1. downloads the Ironwood head with `transport::head`,
 2. scans at least up to the height of the head,
 3. gets the `TreeState` after the block at that height from a source it trusts,
-4. and calls `update_recovery_witness` with both.
+4. and calls `update_recovery_witnesses` with both.
 
 The update then works as follows.
 
@@ -145,7 +145,7 @@ when it is called and a row is needed, and reports an error if the lookup fails.
 | Response | the 52-byte header, then 12,800 bytes: 12,852 |
 
 A lookup of one note sends at least 4 queries: about 170 KB up and 51 KB down at 8,192
-rows, and 0.97 MB up at 65,536. `update_recovery_witness` keeps no session file: every
+rows, and 0.97 MB up at 65,536. `update_recovery_witnesses` keeps no session file: every
 update that needs a row downloads it again (56 KB).
 
 ## Measurements

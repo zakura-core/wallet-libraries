@@ -182,7 +182,7 @@ jobs:
           done
       - name: Test non-subset PIR client configurations
         run: |
-          for cfg in pir-client enhance-wallet enhance-testing note-paths-wallet transaction-status-lightwalletd; do
+          for cfg in pir-client enhance-wallet enhance-testing recovery-witness-wallet transaction-status-lightwalletd; do
             python3 scripts/dev.py test --config "$cfg"
           done
       - run: git diff --exit-code

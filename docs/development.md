@@ -46,7 +46,7 @@ python3 scripts/dev.py verify
 | `transparent-pir-sqlite` | Transparent PIR adapter; `sqlite` (`wallet` plus the SQLite apply-and-acknowledge integration and the in-process end-to-end tests) |
 | `transparent-pir-testing` | Transparent PIR adapter; `sqlite`, `testing` and `reqwest` (the test support applications build their recovery and txid display tests on; the private recovery and discovery tests go through the HTTP transport) |
 | `receiver-wallet` | PIR client; `receiver-wallet` (which enables the backend's `orchard`; its tests use SQLite with `orchard`) |
-| `note-paths-wallet` | PIR client; `note-paths-wallet`: the wallet step of note paths, tested with a SQLite wallet and encrypted queries |
+| `recovery-witness-wallet` | PIR client; `recovery-witness-wallet`: the wallet step of recovery witnesses, tested with a SQLite wallet and encrypted queries |
 | `transaction-status-core` | Status source selection and observations, without the bundled lightwalletd adapter |
 | `transaction-status-lightwalletd` | Status policy plus the explicit lightwalletd adapter, including payload validation and cancellation |
 | `receiver-protocol` | PIR protocol; `receiver` alone: the receiver codec and formats without Common |

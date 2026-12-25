@@ -1,4 +1,4 @@
-//! The wallet step: brings the stored note paths of a wallet up to one block.
+//! The wallet step: brings the stored recovery witnesses of a wallet up to one block.
 use super::{
     Error, Head, LAYOUT, TreeState,
     transport::{self, Transport},
@@ -55,7 +55,7 @@ pub enum UpdateError<DbErr> {
 /// `network` is the name given to [`transport::head`].
 ///
 /// [`get_recovery_path_at_head`]: zcash_client_backend::recovery::RecoveryHeadRead::get_recovery_path_at_head
-pub async fn update_note_paths<T: Transport, DbT: RecoveryHeadWrite>(
+pub async fn update_recovery_witnesses<T: Transport, DbT: RecoveryHeadWrite>(
     origin: &str,
     http: &T,
     network: &str,

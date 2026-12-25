@@ -102,10 +102,10 @@ receiver-wallet = [
     "zakura-pir-protocol/receiver-crypto",
     "zcash_client_backend/orchard",
 ]
-# The wallet step of note paths, over the backend's storage traits. A selected SQLite wallet gets
+# The wallet step of recovery witnesses, over the backend's storage traits. A selected SQLite wallet gets
 # the matching storage.
-note-paths-wallet = [
-    "note-paths",
+recovery-witness-wallet = [
+    "recovery-witness",
     "wallet",
     "zcash_client_backend/orchard",
     "zcash_client_backend/recovery-trees",
@@ -290,9 +290,9 @@ path = "tests/recovery_witness/golden.rs"
 required-features = ["recovery-witness"]
 
 [[test]]
-name = "note_paths_wallet"
-path = "tests/note_paths/wallet.rs"
-required-features = ["note-paths-wallet"]
+name = "recovery_witness_wallet"
+path = "tests/recovery_witness/wallet.rs"
+required-features = ["recovery-witness-wallet"]
 
 [[test]]
 name = "receiver_golden"

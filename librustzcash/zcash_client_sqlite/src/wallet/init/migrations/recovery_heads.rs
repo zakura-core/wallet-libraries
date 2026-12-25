@@ -24,7 +24,7 @@ impl schemerz::Migration<Uuid> for Migration {
     }
 
     fn description(&self) -> &'static str {
-        "Add tables for note paths made from a public head of the tree."
+        "Add tables for recovery witnesses made from a public head of the tree."
     }
 }
 
