@@ -1220,20 +1220,21 @@ fn stored_paths_and_leaves_that_do_not_match_are_replaced() {
 }
 
 #[test]
-fn a_tail_without_the_sections_before_it_starts_again_from_the_first() {
-    let mut test = Test::new(SAPLING);
-    test.update(&[test.roots(Pool::Sapling, START + 4)])
-        .unwrap();
-    test.st
-        .wallet()
-        .conn()
-        .execute("DELETE FROM recovery_sections", [])
-        .unwrap();
-    test.requests();
-    test.update(&[RecoveryRoots::stored(Pool::Sapling, LEVEL)])
-        .unwrap();
-    assert_eq!(test.requests(), [(START, test.tip())]);
-    assert_eq!(test.check_paths(Pool::Sapling, START), 2);
+fn a_tail_without_the_sections_before_it_starts_again_after_the_remaining_ones() {
+    // The wallet has no note in the second section, so only the gap shows that it is missing.
+    for (missing, start) in [("0, 1", START), ("1", START + 1)] {
+        let mut test = Test::new(SAPLING);
+        test.update(&[test.roots(Pool::Sapling, START + 4)])
+            .unwrap();
+        test.sql(&format!(
+            "DELETE FROM recovery_sections WHERE section IN ({missing})"
+        ));
+        test.requests();
+        test.update(&[RecoveryRoots::stored(Pool::Sapling, LEVEL)])
+            .unwrap();
+        assert_eq!(test.requests(), [(start, test.tip())]);
+        assert_eq!(test.check_paths(Pool::Sapling, start), 2);
+    }
 }
 
 #[test]
@@ -1658,6 +1659,33 @@ fn a_file_vouches_for_the_sections_that_the_tail_holds() {
         [(START + 3, THIRD_END), (THIRD_END, test.tip())]
     );
     test.check_paths(Pool::Sapling, THIRD_END);
+}
+
+#[test]
+fn a_file_replaces_a_section_that_was_downloaded_with_a_wrong_note() {
+    let mut test = Test::new(SAPLING);
+    test.fault(Fault::Changes(START + 1, change_note));
+    test.update(&[RecoveryRoots::stored(Pool::Sapling, LEVEL)])
+        .unwrap();
+
+    // The end height is right, and only the root shows the wrong note.
+    test.extend(MORE_SAPLING);
+    test.fault(Fault::None);
+    test.update(&[test.roots(Pool::Sapling, test.tip())])
+        .unwrap();
+    assert_eq!(test.stored_sections(Pool::Sapling), 3);
+    test.check_paths(Pool::Sapling, THIRD_END);
+}
+
+#[test]
+fn blocks_that_give_a_wrong_root_are_not_kept_without_a_stored_section() {
+    let mut test = Test::new(&SAPLING[..1]);
+    let tip = test.tip();
+    let stored = RecoveryRoots::stored(Pool::Sapling, LEVEL);
+    test.fault(Fault::Changes(tip, change_note));
+    let error = test.update(&[stored.trust(test.trusted(Pool::Sapling, tip))]);
+    assert!(matches!(cause(error), UpdateError::WrongTreeRoot { .. }));
+    assert_eq!(test.path(Pool::Sapling, 1, tip), None);
 }
 
 #[test]
