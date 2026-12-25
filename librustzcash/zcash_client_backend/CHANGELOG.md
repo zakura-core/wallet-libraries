@@ -11,8 +11,11 @@ and this library adheres to Rust's notion of
 
 - `recovery` module, behind the new `recovery-trees` feature: rebuilds the
   Merkle paths of the wallet's notes in the rehashed note trees and keeps them
-  up to date. It adds `update_recovery_trees`, `start_over` and the storage traits
-  `RecoveryTreeRead` and `RecoveryTreeWrite`.
+  up to date. It adds `update_recovery_trees`, `start_over`,
+  `unconfirmed_section_ends`, `restore_tail`, the storage traits
+  `RecoveryTreeRead` and `RecoveryTreeWrite`, and the types they use:
+  `RecoveryRoots`, `RecoveryPath`, `RecoveryNote`, `UpdateError`, `BlockProblem`
+  and `ROLLBACK_DEPTH`. It re-exports `zakura_recovery_tree`.
 
 ## [0.2.0-rc.14] - 2026-12-22
 
