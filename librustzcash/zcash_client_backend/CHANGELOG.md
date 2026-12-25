@@ -7,8 +7,19 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.2.0-rc.14] - 2026-12-22
+
+### Changed
+
+- Use the 0.2.0-rc.9 PCZT crate.
+
+## [0.2.0-rc.13] - 2026-12-21
+
 ### Added
 
+- Wallets can opt in to spending extra shielded notes during a payment and
+  combining the change into one note. This can increase the fee and the number
+  of shielded actions visible on chain.
 - `ConsolidationOptions` (`proactive_default()`, `shape_neutral()`,
   `shape_neutral_with_max_actions()`, `new()`, `try_new()`) and
   `NoteSelection::ProactiveConsolidation(ConsolidationOptions)` (note: `NoteSelection`
