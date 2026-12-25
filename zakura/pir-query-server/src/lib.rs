@@ -1,7 +1,7 @@
 //! query-server operations, independent of wallet clients.
-pub mod native;
 #[cfg(any(feature = "receiver", feature = "recovery-witness"))]
-mod p8;
+mod byte_table;
+pub mod native;
 #[cfg(feature = "recovery-witness")]
 pub mod recovery_witness;
 #[cfg(feature = "enhance")]
