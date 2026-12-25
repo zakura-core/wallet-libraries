@@ -108,6 +108,12 @@ arti-client = { package = "zakura-arti-client", version = "=0.47.0-zakura.1", re
 fs-mistrust = { package = "zakura-fs-mistrust", version = "=0.16.0-zakura.1" }
 tor-rtcompat = { package = "zakura-tor-rtcompat", version = "=0.47.0-zakura.1" }
 
+# The Regtest wallet uses the hybrid payment APIs in zakura-core/common#1006.
+[common_git]
+git = "https://github.com/zakura-core/common.git"
+rev = "cf3e569cfe5530caa69b3895eae6b571cc27855c"
+
+
 # Non-renamed ecosystem crates selected independently of upstream. The generated
 # workspace keeps upstream's other dependency metadata while replacing these
 # version requirements.

@@ -73,6 +73,8 @@ pub mod fees;
 pub mod pq_transparent;
 pub mod proposal;
 pub mod proto;
+#[cfg(feature = "regtest-mlkem")]
+pub mod regtest_hybrid;
 pub mod scan;
 pub mod scanning;
 pub mod wallet;

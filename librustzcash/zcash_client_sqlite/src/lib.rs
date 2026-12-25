@@ -7360,3 +7360,6 @@ mod tests {
         account_rowid
     }
 }
+
+#[cfg(all(test, feature = "regtest-mlkem"))]
+mod hybrid_restore;

@@ -662,6 +662,157 @@ where
     Ok(scan_summary)
 }
 
+/// Scan a single verified local block. The caller supplies all Ironwood
+/// transactions from the full block, in block order, even for unrelated wallets.
+/// Keep this operation inside a wallet transaction so memo writes and the tip
+/// checkpoint commit together.
+#[cfg(feature = "regtest-mlkem")]
+pub fn scan_regtest_block<P, D>(
+    params: &P,
+    db: &mut D,
+    prior: &ChainState,
+    compact: &CompactBlock,
+    full_hash: BlockHash,
+    transactions: &[zcash_primitives::transaction::Transaction],
+    accounts: &HashMap<<D as WalletRead>::AccountId, crate::regtest_hybrid::Account>,
+) -> Result<ScanSummary, Error<<D as WalletRead>::Error, &'static str>>
+where
+    P: consensus::Parameters + Send + 'static,
+    D: WalletWrite,
+    <D as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
+{
+    use crate::data_api::DecryptedTransaction;
+    use zcash_protocol::consensus::NetworkType;
+    struct One<'a>(&'a CompactBlock);
+    impl BlockSource for One<'_> {
+        type Error = &'static str;
+        fn with_blocks<F, E>(
+            &self,
+            start: Option<BlockHeight>,
+            limit: Option<usize>,
+            mut apply: F,
+        ) -> Result<(), Error<E, Self::Error>>
+        where
+            F: FnMut(&CompactBlock) -> Result<(), Error<E, Self::Error>>,
+        {
+            if start != Some(self.0.height()) || limit != Some(1) {
+                return Err(Error::BlockSource("unexpected scan range"));
+            }
+            apply(self.0)
+        }
+    }
+    let height = prior.block_height() + 1;
+    if params.network_type() != NetworkType::Regtest
+        || accounts.is_empty()
+        || compact.height != u64::from(height)
+        || compact.hash.len() != 32
+        || compact.prev_hash.len() != 32
+        || compact.hash() != full_hash
+        || compact.prev_hash() != prior.block_hash()
+    {
+        return Err(Error::BlockSource(
+            "unavailable wallet or mismatched local block",
+        ));
+    }
+    let expected = compact
+        .vtx
+        .iter()
+        .filter(|tx| !tx.ironwood_actions.is_empty())
+        .collect::<Vec<_>>();
+    let count = expected
+        .iter()
+        .map(|tx| tx.ironwood_actions.len() as u64)
+        .sum::<u64>();
+    if expected.len() != transactions.len()
+        || compact.vtx.iter().any(|tx| tx.txid.len() != 32)
+        || compact
+            .chain_metadata
+            .as_ref()
+            .map(|m| u64::from(m.ironwood_commitment_tree_size))
+            != Some(prior.final_ironwood_tree().tree_size() + count)
+    {
+        return Err(Error::BlockSource("incomplete Ironwood block"));
+    }
+    let keys = account_ufvks_for_range(&*db, height, 1).map_err(Error::Wallet)?;
+    for (id, account) in accounts {
+        if keys.get(id).and_then(|key| key.orchard()) != account.viewing_key().orchard() {
+            return Err(Error::BlockSource("unrecognized hybrid viewing key"));
+        }
+    }
+    let source = One(compact);
+    let mut pass = decrypt_cached_blocks(params, &source, &*db, height, 1)?;
+    let mut memos = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (tx, short) in transactions.iter().zip(expected) {
+        let bundle = tx
+            .ironwood_bundle()
+            .ok_or(Error::BlockSource("missing Ironwood bundle"))?;
+        if tx.txid() != short.txid()
+            || !seen.insert(tx.txid())
+            || bundle.actions().len() != short.ironwood_actions.len()
+        {
+            return Err(Error::BlockSource("transaction mismatch"));
+        }
+        for (action, item) in bundle.actions().iter().zip(&short.ironwood_actions) {
+            let enc = action.encrypted_note();
+            if action.cmx().to_bytes() != item.cmx.as_slice()
+                || action.nullifier().to_bytes() != item.nullifier.as_slice()
+                || enc.epk_bytes != item.ephemeral_key.as_slice()
+                || enc.enc_ciphertext[..52] != item.ciphertext
+            {
+                return Err(Error::BlockSource("action mismatch"));
+            }
+        }
+        let mut outputs = Vec::new();
+        for (id, account) in accounts {
+            for output in account.scan(*id, tx) {
+                let scope = match output.transfer_type() {
+                    crate::TransferType::AccountInternal => Scope::Internal,
+                    _ => Scope::External,
+                };
+                let note = output.note().0;
+                pass.runners.hybrid.entry(tx.txid()).or_default().insert(
+                    output.index(),
+                    crate::scan::DecryptedOutput {
+                        ivk_tag: (*id, scope),
+                        recipient: note.recipient(),
+                        note,
+                        memo: (),
+                    },
+                );
+                outputs.push(output);
+            }
+        }
+        if !outputs.is_empty() {
+            memos.push(DecryptedTransaction::new(
+                Some(height),
+                tx,
+                vec![],
+                vec![],
+                outputs,
+            ));
+        }
+    }
+    let ScanPass::Scanned(summary, blocks) = scan_with_runners(
+        params,
+        &source,
+        &*db,
+        height,
+        1,
+        &pass.scanning_keys,
+        Some(pass.runners),
+        Some(&pass.blocks),
+    )?
+    else {
+        return Err(Error::BlockSource("block changed during trial decryption"));
+    };
+    db.put_blocks(prior, blocks).map_err(Error::Wallet)?;
+    for tx in memos {
+        db.store_decrypted_tx(tx).map_err(Error::Wallet)?;
+    }
+    Ok(summary)
+}
+
 /// Trial decryption of a range of cached blocks, started by [`decrypt_cached_blocks`]
 /// before the range is scanned with [`scan_decrypted_blocks`].
 ///
