@@ -109,7 +109,7 @@ impl Batch {
     ///
     /// Every response has to answer its own query, so a response for another table, query or
     /// nonce is refused, cover responses included. The rows are untrusted: check each with
-    /// [`Head::check_row`](super::Head::check_row) for the wallet's note before using it.
+    /// [`CheckedHead::check_row`](super::CheckedHead::check_row) for the wallet's note before using it.
     pub fn finish(self, responses: &[impl AsRef<[u8]>]) -> Result<BTreeMap<u32, GroupRow>, Error> {
         if responses.len() != self.queries.len() {
             return Err(Error::Malformed);

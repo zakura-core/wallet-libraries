@@ -60,14 +60,14 @@ derives the same ID and public setup. Its `respond` answers one query.
    and root with the wallet's own chain source, with `Head::check`. Nothing
    else may use a head that has not passed it: the server chose every byte.
 2. Notes in the unfinished last group get their path from the head alone. For each other
-   note, `Head::needs_row` says whether its stored siblings still fit.
+   note, `CheckedHead::needs_row` says whether its stored siblings still fit.
 3. Open a `Client` from the table's session file (`/recovery-witness/v1/public/{table}`, the ID
    in lowercase hex). The file must be for the wallet's network and the head's pool, cover
    exactly the head's full groups and derive the ID the head carries.
 4. Make one `Plan` for all groups that need a row, send every query of it to
    `/recovery-witness/v1/query`, and give all responses to `Batch::finish`.
-5. Check each returned row with `Head::check_row` for the wallet's note, store the siblings
-   it returns, and make the path with `Head::path`.
+5. Check each returned row with `CheckedHead::check_row` for the wallet's note, store the siblings
+   it returns, and make the path with `CheckedHead::path`.
 
 `transport::{head, open, fetch}` do steps 1 (without the comparison), 3 and 4 over a
 caller-supplied `Transport`, which enforces the response limits it is given. A table
@@ -132,7 +132,7 @@ This privacy assumes an honest server, as Receiver's assumes an honest publisher
 dishonest server can answer some queries with wrong rows and learn from whether the wallet
 asks again that the row it wanted was among them. It can also give each wallet a head with
 its own table ID, since a wallet cannot check the digest of rows it never downloads, and so
-tell wallets apart. None of this gets a wrong row accepted: `Head::check_row` ties every row
+tell wallets apart. None of this gets a wrong row accepted: `CheckedHead::check_row` ties every row
 to the root the wallet trusts. The wallet step follows no schedule to hide any of this: it asks
 when it is called and a row is needed, and reports an error if the lookup fails.
 
@@ -185,7 +185,7 @@ This is a measurement of those tables, not a proof for every table. The simple w
 bound, which replaces the weights with the largest values the parameters allow, gives
 nothing. Rerun the checker if the row format, the table sizes or the P8 parameters change.
 A wrong decryption is refused, since its row does not hash to the head's root
-(`Head::check_row`), and the lookup can be repeated.
+(`CheckedHead::check_row`), and the lookup can be repeated.
 
 ## Not built here
 

@@ -1,5 +1,6 @@
 use super::{
-    Error, HEADER_BYTES, Head, LAYOUT, MAGIC, RESPONSE_BYTES, Session, SessionFile, expected_table,
+    CheckedHead, Error, HEADER_BYTES, LAYOUT, MAGIC, RESPONSE_BYTES, Session, SessionFile,
+    expected_table,
     native::{COLS, Profile, profile},
 };
 use crate::native::{NativeSecret, P8, ProfileClientExt as _};
@@ -29,7 +30,7 @@ impl Client {
     /// file has to be for `network` and the head's pool, cover exactly the head's full groups,
     /// and derive the table ID the head carries; any other file is [`Error::Revision`]. A head
     /// without a full group is [`Error::NoTable`].
-    pub fn open(head: &Head, network: &str, file: &[u8]) -> Result<Self, Error> {
+    pub fn open(head: &CheckedHead<'_>, network: &str, file: &[u8]) -> Result<Self, Error> {
         let expected = expected_table(head)?.ok_or(Error::NoTable)?;
         if head.layout() != LAYOUT {
             return Err(Error::Unsupported);

@@ -23,10 +23,10 @@
 //!   [`RESPONSE_BYTES`] give their exact lengths.
 //!
 //! Everything here parses structure only. A row proves nothing until
-//! [`Head::check_row`] compares it with a head whose root the wallet trusts.
+//! [`CheckedHead::check_row`] compares it with a head whose root the wallet trusts.
 use sha2::{Digest, Sha256};
 pub use zakura_recovery_tree::{
-    GroupLayout, GroupRow, Head, Leaf, LowerSiblings, MerklePath, Pool, TreeState,
+    CheckedHead, GroupLayout, GroupRow, Head, Leaf, LowerSiblings, MerklePath, Pool, TreeState,
 };
 
 #[cfg(feature = "native")]
