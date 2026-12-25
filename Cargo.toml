@@ -30,6 +30,7 @@ members = [
     "zakura/service-config",
     "zakura/pir-config",
     "zakura/pq-keys",
+    "zakura/recovery-tree",
 ]
 
 resolver = "2"

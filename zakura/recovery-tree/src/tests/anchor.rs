@@ -1,0 +1,181 @@
+use super::{Chain, FIRST_HEIGHT, NaiveTree, POOLS, block_hash, leaf, leaves, no_sections, small};
+use crate::{
+    AnchorTree, PathError, Pool, SectionLevel, SectionListError, SectionPath, SectionRoot,
+    SectionRoots, Tail,
+};
+
+/// The path of every note in the full sections, as a wallet would have stored them.
+fn stored_paths(chain: &Chain) -> Vec<SectionPath> {
+    let tail = chain.tail(small(), 0);
+    let sections = no_sections(chain.pool, small());
+    let tree = AnchorTree::as_of(&sections, &tail, chain.last_height()).unwrap();
+    let full = u32::try_from(tree.notes()).unwrap() / 4 * 4;
+    (0..full)
+        .map(|position| {
+            tree.section_path(position, &leaf(chain.pool, position))
+                .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn full_sections_and_a_tail_give_the_paths_of_the_whole_tree() {
+    for pool in POOLS {
+        for notes in [4, 5, 7, 8, 9, 12, 13, 16, 17] {
+            let chain = Chain::new(pool, &[3, notes - 3]);
+            let sections = chain.checked_sections(small());
+            let tip = chain.last_height();
+            let naive = NaiveTree::new(pool, notes);
+            let stored = stored_paths(&chain);
+            for first_section in 0..=sections.full_sections() {
+                let tail = chain.tail(small(), first_section);
+                let tree = AnchorTree::as_of(&sections, &tail, tip).unwrap();
+                assert_eq!(tree.root(), naive.root());
+                assert_eq!(tree.section_roots(), naive.section_roots(small()));
+                for position in 0..notes {
+                    let lower = stored.get(position as usize);
+                    let path = tree.path(position, lower).unwrap();
+                    assert_eq!(path.siblings(), naive.siblings(position));
+                    assert_eq!(path.root(&leaf(pool, position)).ok(), naive.root());
+
+                    let section = position / 4;
+                    let without = tree.path(position, None);
+                    if section < first_section {
+                        assert_eq!(without, Err(PathError::SectionPathNeeded(section)));
+                    } else {
+                        assert_eq!(without, Ok(path));
+                    }
+                }
+                assert_eq!(tree.path(notes, None), Err(PathError::NoteNotInTree(notes)));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_anchor_before_a_section_filled_ignores_its_later_notes() {
+    let pool = Pool::Ironwood;
+    // The second section fills in the last block, which also starts the third.
+    let chain = Chain::new(pool, &[4, 2, 3]);
+    let stored = stored_paths(&chain);
+    let sections = chain.checked_sections(small());
+    let tail = chain.tail(small(), 1);
+    let tree = AnchorTree::as_of(&sections, &tail, FIRST_HEIGHT + 1).unwrap();
+    let naive = NaiveTree::new(pool, 6);
+    assert_eq!(tree.root(), naive.root());
+    // The stored path of the now full section does not replace the path at this anchor.
+    let path = tree.path(5, stored.get(5)).unwrap();
+    assert_eq!(path.siblings(), naive.siblings(5));
+    assert_eq!(
+        tree.section_path(5, &leaf(pool, 5)),
+        Err(PathError::SectionNotFull(1))
+    );
+    assert_eq!(tree.path(6, None), Err(PathError::NoteNotInTree(6)));
+}
+
+#[test]
+fn an_anchor_outside_the_tail_is_refused() {
+    let chain = Chain::new(Pool::Sapling, &[4, 2, 1]);
+    let sections = chain.checked_sections(small());
+    let mut tail = Tail::new(Pool::Sapling, small(), 1).unwrap();
+    let as_of = |tail: &Tail, height| AnchorTree::as_of(&sections, tail, height).map(|_| ());
+    assert_eq!(as_of(&tail, 100), Err(PathError::AnchorNotInTail(100)));
+    tail.append_block(101, block_hash(101), 4, &leaves(Pool::Sapling, 4..6))
+        .unwrap();
+    assert_eq!(as_of(&tail, 100), Err(PathError::AnchorNotInTail(100)));
+    assert_eq!(as_of(&tail, 101), Ok(()));
+    assert_eq!(as_of(&tail, 102), Err(PathError::AnchorNotInTail(102)));
+}
+
+#[test]
+fn a_pool_without_notes_has_no_root() {
+    let sections = no_sections(Pool::Ironwood, small());
+    let mut tail = Tail::new(Pool::Ironwood, small(), 0).unwrap();
+    tail.append_block(7, block_hash(7), 0, &[]).unwrap();
+    for tree in [
+        AnchorTree::as_of(&sections, &tail, 7).unwrap(),
+        AnchorTree::final_tree(&sections),
+    ] {
+        assert_eq!(tree.root(), None);
+        assert_eq!(tree.path(0, None), Err(PathError::NoteNotInTree(0)));
+    }
+}
+
+#[test]
+fn parts_that_do_not_belong_together_are_refused() {
+    let pool = Pool::Orchard;
+    let chain = Chain::new(pool, &[4, 5, 1]);
+    let sections = chain.checked_sections(small());
+    let tip = chain.last_height();
+    let refused = |sections: &SectionRoots, tail: &Tail| {
+        AnchorTree::as_of(sections, tail, tip)
+            .map(|_| ())
+            .unwrap_err()
+    };
+
+    let other_pool = Chain::new(Pool::Sapling, &[4, 5, 1]).tail(small(), 1);
+    assert!(matches!(
+        refused(&sections, &other_pool),
+        PathError::WrongPool(_)
+    ));
+    let level = SectionLevel::new(3).unwrap();
+    assert!(matches!(
+        refused(&sections, &chain.tail(level, 1)),
+        PathError::WrongSectionLevel { .. }
+    ));
+    assert_eq!(
+        refused(&no_sections(pool, small()), &chain.tail(small(), 1)),
+        PathError::MissingSections {
+            first_section: 1,
+            full_sections: 0
+        }
+    );
+
+    // A wrong block is noticed where the tail overlaps a known section.
+    let mut tail = Tail::new(pool, small(), 1).unwrap();
+    tail.append_block(100, block_hash(100), 4, &[]).unwrap();
+    tail.append_block(101, block_hash(101), 4, &leaves(pool, 5..10))
+        .unwrap();
+    tail.append_block(102, block_hash(102), 9, &[]).unwrap();
+    assert_eq!(refused(&sections, &tail), PathError::SectionConflict(1));
+
+    let tree = AnchorTree::as_of(&sections, &chain.tail(small(), 1), tip).unwrap();
+    let wrong_leaf = leaf(pool, 5);
+    assert_eq!(
+        tree.section_path(4, &wrong_leaf),
+        Err(PathError::PathMismatch(4))
+    );
+    let stored = SectionPath::from_stored(small(), 4, wrong_leaf, vec![None; 2]).unwrap();
+    assert_eq!(tree.path(4, Some(&stored)), Err(PathError::PathMismatch(4)));
+    let stored = SectionPath::from_stored(level, 4, leaf(pool, 4), vec![None; 3]).unwrap();
+    assert!(matches!(
+        tree.path(4, Some(&stored)),
+        Err(PathError::WrongSectionLevel { .. })
+    ));
+    assert_eq!(
+        tree.section_path(0, &leaf(pool, 0)),
+        Err(PathError::SectionPathNeeded(0))
+    );
+}
+
+#[test]
+fn stored_section_lists_have_to_fit_the_note_count() {
+    let section = |end_height| SectionRoot {
+        root: [0; 32],
+        end_height,
+    };
+    let restore = |notes, sections| {
+        SectionRoots::from_stored(Pool::Sapling, small(), notes, sections).unwrap_err()
+    };
+    let count = |expected, found| SectionListError::WrongSectionCount { expected, found };
+    assert_eq!(restore(0, vec![section(1)]), count(0, 1));
+    assert_eq!(restore(5, vec![section(1)]), count(2, 1));
+    assert_eq!(
+        restore(8, vec![section(2), section(1)]),
+        SectionListError::EndHeightsDecrease(1)
+    );
+    assert_eq!(
+        restore(1 << 28, vec![]),
+        SectionListError::TooManyNotes(1 << 28)
+    );
+}

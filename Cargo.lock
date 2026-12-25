@@ -4990,6 +4990,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zakura-recovery-tree"
+version = "0.1.0"
+dependencies = [
+ "blake2s_simd",
+ "hex",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "zakura-reddsa"
 version = "7.0.1-rc.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

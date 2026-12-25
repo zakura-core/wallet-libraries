@@ -1,0 +1,206 @@
+//! Section sizes, and the section roots of one pool.
+
+use thiserror::Error;
+
+use crate::{
+    hash::{NodeHash, Pool, Rows},
+    rebuild::{RebuildError, SectionRebuild},
+};
+
+/// The size of a section: a section at level `L` holds 2^`L` notes.
+///
+/// Wallets use [`SectionLevel::PRODUCTION`]. Smaller sections are for tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectionLevel(u8);
+
+/// A section level outside 1 to 16.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+#[error("the section level must be from 1 to 16, found {0}")]
+pub struct SectionLevelError(pub u8);
+
+impl SectionLevel {
+    /// The level real section roots use: 65,536 notes to a section.
+    pub const PRODUCTION: Self = Self(16);
+
+    /// A level from 1 to 16.
+    pub const fn new(level: u8) -> Result<Self, SectionLevelError> {
+        if level >= 1 && level <= Self::PRODUCTION.0 {
+            Ok(Self(level))
+        } else {
+            Err(SectionLevelError(level))
+        }
+    }
+
+    /// The level as a number, which is also the number of siblings in a [`SectionPath`].
+    ///
+    /// [`SectionPath`]: crate::SectionPath
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    /// The number of notes in a full section.
+    pub const fn notes(self) -> u64 {
+        1 << self.0
+    }
+
+    /// The section that holds the note at `position`.
+    pub const fn section_of(self, position: u32) -> u32 {
+        position >> self.0
+    }
+
+    /// The number of notes in all sections before this one.
+    pub(crate) const fn start(self, section: u32) -> u64 {
+        (section as u64) << self.0
+    }
+
+    /// The index of a note inside its section.
+    pub(crate) const fn index_in_section(self, position: u32) -> usize {
+        // A section has at most 2^16 notes, so the index fits.
+        (position & ((1 << self.0) - 1)) as usize
+    }
+}
+
+/// The root of one section and where the section ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectionRoot {
+    /// The hash of the section's top node.
+    pub root: NodeHash,
+    /// The height of the block that adds the section's last note. For a partly filled last
+    /// section, the height of the last block of the tree. The next section can start in the
+    /// same block.
+    pub end_height: u32,
+}
+
+/// A list of sections that does not describe a tree of the stated size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum SectionListError {
+    /// The pool's tree cannot hold this many notes.
+    #[error("{0} notes do not fit in the tree")]
+    TooManyNotes(u64),
+    /// The number of sections does not follow from the number of notes.
+    #[error("expected {expected} sections for the note count, found {found}")]
+    WrongSectionCount {
+        /// The number of sections the notes fill, with a partly filled one counted.
+        expected: u64,
+        /// The number of sections listed.
+        found: u64,
+    },
+    /// A section ends before the one in front of it.
+    #[error("section {0} ends before the section in front of it")]
+    EndHeightsDecrease(u32),
+}
+
+/// The number of sections that `notes` notes fill, with a partly filled one counted.
+pub(crate) fn section_count(
+    pool: Pool,
+    level: SectionLevel,
+    notes: u64,
+) -> Result<u64, SectionListError> {
+    if notes > pool.capacity() {
+        return Err(SectionListError::TooManyNotes(notes));
+    }
+    Ok(notes.div_ceil(level.notes()))
+}
+
+/// The section roots of one pool, as [checked against a trusted root][check] or as stored by the
+/// caller after such a check.
+///
+/// They describe a tree of [`notes`](Self::notes) notes. Its last section can be partly filled.
+///
+/// [check]: crate::SectionRootsFile::check
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SectionRoots {
+    pool: Pool,
+    level: SectionLevel,
+    notes: u64,
+    sections: Vec<SectionRoot>,
+}
+
+impl SectionRoots {
+    /// Restores section roots from the caller's own storage.
+    ///
+    /// This does not check the roots themselves. Pass only roots that came from
+    /// [`SectionRootsFile::check`](crate::SectionRootsFile::check), or that a
+    /// [`Tail`](crate::Tail) reported as full. `notes` is the number of notes in all the
+    /// listed sections, which is 0 for a pool without sections.
+    pub fn from_stored(
+        pool: Pool,
+        level: SectionLevel,
+        notes: u64,
+        sections: Vec<SectionRoot>,
+    ) -> Result<Self, SectionListError> {
+        let expected = section_count(pool, level, notes)?;
+        // A slice length always fits in 64 bits.
+        let found = sections.len() as u64;
+        if found != expected {
+            return Err(SectionListError::WrongSectionCount { expected, found });
+        }
+        for (index, pair) in (1u32..).zip(sections.windows(2)) {
+            if pair[1].end_height < pair[0].end_height {
+                return Err(SectionListError::EndHeightsDecrease(index));
+            }
+        }
+        Ok(Self {
+            pool,
+            level,
+            notes,
+            sections,
+        })
+    }
+
+    /// The pool the sections belong to.
+    pub fn pool(&self) -> Pool {
+        self.pool
+    }
+
+    /// The size of the sections.
+    pub fn level(&self) -> SectionLevel {
+        self.level
+    }
+
+    /// The number of notes in all sections.
+    pub fn notes(&self) -> u64 {
+        self.notes
+    }
+
+    /// Every section in order. The last one is partly filled if [`full_sections`] is lower than
+    /// the number of sections.
+    ///
+    /// [`full_sections`]: Self::full_sections
+    pub fn sections(&self) -> &[SectionRoot] {
+        &self.sections
+    }
+
+    /// The number of full sections, which is also the section a [`Tail`](crate::Tail) that
+    /// continues this tree starts with.
+    pub fn full_sections(&self) -> u32 {
+        // At most 2^32 notes in sections of at least 2 notes.
+        (self.notes / self.level.notes()) as u32
+    }
+
+    /// Starts to rebuild one section, to get the paths of the notes at the `wanted` positions.
+    pub fn rebuild(
+        &self,
+        section: u32,
+        wanted: impl IntoIterator<Item = u32>,
+    ) -> Result<SectionRebuild, RebuildError> {
+        let root = usize::try_from(section)
+            .ok()
+            .and_then(|index| self.sections.get(index))
+            .ok_or(RebuildError::UnknownSection(section))?
+            .root;
+        let start = self.level.start(section);
+        let end = self.notes.min(start + self.level.notes());
+        SectionRebuild::new(self.pool, self.level, start..end, root, wanted)
+    }
+
+    /// The nodes above the first `count` sections and any `more` sections after them.
+    pub(crate) fn upper_rows(&self, count: usize, more: impl Iterator<Item = NodeHash>) -> Rows {
+        let roots = self.sections[..count]
+            .iter()
+            .map(|section| section.root)
+            .chain(more)
+            .collect();
+        Rows::build(self.pool, roots, 0, self.level.get(), self.pool.depth())
+    }
+}
