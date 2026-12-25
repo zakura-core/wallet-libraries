@@ -131,10 +131,10 @@ Memory counts the heap, with the table's rows included. The publisher's tree add
 ## Correctness of decryption
 
 P8 decryption fails if a response coefficient's error passes half the plaintext step,
-2^45. The service does not certify each table it builds. Instead, the pinned checker
-measured the tables tried here, with random rows, rows of all 255, of 0 and 255, and all
+2^45. The service does not certify each table it builds. Instead, the checker of
+the `ipir-sp` dependency (`tools/security/certify_native.py`) measured the tables tried here, with random rows, rows of all 255, of 0 and 255, and all
 zero: at least 224 bits at 8,192 rows and 70 bits at 65,536, where `n` bits is a chance of
-at most 2^-n that a decryption is wrong. The contents barely change this, since the packing
+at most 2^-n that a decryption is wrong. Contents with any odd byte barely change this, since the packing
 weights come from the public hint, sums of uniformly random masks times the rows.
 
 This is a measurement of those tables, not a proof for every table. The simple worst-case

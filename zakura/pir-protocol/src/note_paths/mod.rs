@@ -101,7 +101,7 @@ pub enum Error {
     Endpoint(#[from] crate::endpoint::InvalidEndpoint),
 }
 
-/// A head of a newer version or other group sizes is [`Error::Unsupported`], as a manifest is;
+/// A head of another version or with other group sizes is [`Error::Unsupported`];
 /// any other head that does not parse is [`Error::Malformed`].
 impl From<zakura_recovery_tree::HeadError> for Error {
     fn from(error: zakura_recovery_tree::HeadError) -> Self {

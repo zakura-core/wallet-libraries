@@ -72,8 +72,9 @@ pub const P16: Profile = Profile {
 
 /// The 8-bit profile: one byte per coefficient, one 27-bit `K_g` digit,
 /// 22-bit masks, 28-bit dithered selections and 10-bit responses. These are
-/// the floors ipir-sp rc.7 certified for two-mask output at p = 2^8; each
-/// served snapshot still needs its own certificate.
+/// the floors ipir-sp rc.7 certified for two-mask output at p = 2^8. A finished
+/// Receiver table still needs its own certificate. Note path tables change too
+/// often for one: docs/note-paths-pir.md has what was measured for them.
 pub const P8: Profile = Profile {
     p_bits: 8,
     gadget_bits: 27,

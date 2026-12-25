@@ -39,8 +39,8 @@ impl<T: Transport> Transport for &T {
 /// Downloads and parses the head of `pool`'s tree on `network`.
 ///
 /// The head is untrusted: compare its height, block hash, note count and root with the
-/// wallet's own chain source before using it. A head of a newer version is
-/// [`Error::Unsupported`]: the service needs a newer client.
+/// wallet's own chain source before using it. A head of another version is
+/// [`Error::Unsupported`]: the service and the client do not match.
 pub async fn head<T: Transport>(
     origin: &str,
     http: &T,
