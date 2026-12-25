@@ -30,6 +30,7 @@ ORDER = (
     "zakura/one-time-ivk",
     "zakura/near-intents",
     "zakura/pq-keys",
+    "zakura/recovery-tree",
     "librustzcash/pczt",
     "librustzcash/zcash_client_backend",
     "librustzcash/zcash_client_sqlite",
