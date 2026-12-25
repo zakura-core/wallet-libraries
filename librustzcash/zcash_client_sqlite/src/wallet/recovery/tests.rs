@@ -1403,3 +1403,66 @@ fn a_block_that_does_not_continue_the_stored_tail_is_not_stored() {
         restore_tail(Pool::Sapling, LEVEL, 0, vec![]).unwrap()
     );
 }
+
+#[test]
+fn a_rollback_removes_exactly_the_paths_without_stored_data() {
+    let mut test = Test::new(&[
+        (Pool::Sapling, &[NOT, OWN, NOT, NOT, OWN]),
+        (Pool::Orchard, &[OWN, NOT, NOT]),
+        (Pool::Ironwood, &[OWN, NOT]),
+        (Pool::Orchard, &[OWN, OWN]),
+        (Pool::Sapling, &[OWN, NOT, NOT, OWN]),
+        (Pool::Ironwood, &[NOT, OWN, OWN, NOT]),
+        (Pool::Orchard, &[NOT, NOT, NOT, OWN]),
+        (Pool::Sapling, &[OWN]),
+    ]);
+    // Two pools have sections and paths in them, and the third has only a tail.
+    let tip = test.tip();
+    test.update(&[
+        test.roots(Pool::Sapling, tip),
+        test.roots(Pool::Orchard, tip),
+        RecoveryRoots::stored(Pool::Ironwood, LEVEL),
+    ])
+    .unwrap();
+    let conn = test.st.wallet().conn();
+    let rows = |sql: &str| {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    for height in START - 1..=tip {
+        // This looks at every tail block for every note.
+        let expected = rows(&format!(
+            "SELECT pool, position, has_section FROM (
+                SELECT p.pool, p.position,
+                    EXISTS (
+                        SELECT 1 FROM recovery_sections s
+                        WHERE s.pool = p.pool AND s.section = p.section AND end_height <= {height}
+                    ) AS has_section,
+                    EXISTS (
+                        SELECT 1 FROM recovery_tail_blocks t
+                        WHERE t.pool = p.pool AND t.height <= {height}
+                        AND p.position >= t.first_position
+                        AND p.position < t.first_position + length(t.leaf_hashes) / 32
+                    ) AS is_in_tail
+                FROM recovery_note_paths p
+             ) WHERE has_section OR is_in_tail ORDER BY pool, position"
+        ));
+        let tx = conn.unchecked_transaction().unwrap();
+        truncate_to_height(&tx, height.into()).unwrap();
+        let left = rows(
+            "SELECT pool, position, siblings IS NOT NULL FROM recovery_note_paths
+             ORDER BY pool, position",
+        );
+        assert_eq!(left, expected, "after a rollback to {height}");
+    }
+}

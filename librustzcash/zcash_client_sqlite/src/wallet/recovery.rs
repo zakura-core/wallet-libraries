@@ -294,12 +294,18 @@ fn remove_dependents(conn: &Connection) -> Result<(), SqliteClientError> {
             SELECT 1 FROM recovery_sections s
             WHERE s.pool = recovery_note_paths.pool AND s.section = recovery_note_paths.section
          );
+         -- The tail has no gaps, so it covers one range of positions in each pool.
+         WITH tails AS MATERIALIZED (
+            SELECT pool, MIN(first_position) AS first,
+                MAX(first_position + length(leaf_hashes) / 32) AS after_last
+            FROM recovery_tail_blocks GROUP BY pool
+         )
          DELETE FROM recovery_note_paths
          WHERE siblings IS NULL AND NOT EXISTS (
-            SELECT 1 FROM recovery_tail_blocks t
+            SELECT 1 FROM tails t
             WHERE t.pool = recovery_note_paths.pool
-            AND recovery_note_paths.position >= t.first_position
-            AND recovery_note_paths.position < t.first_position + length(t.leaf_hashes) / 32
+            AND recovery_note_paths.position >= t.first
+            AND recovery_note_paths.position < t.after_last
          );",
     )?;
     Ok(())
