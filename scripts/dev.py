@@ -42,6 +42,8 @@ CONFIGS = {
     "transparent-pir-sqlite": (["-p", "zakura-pir-client"], ["transparent", "sqlite"]),
     "transparent-pir-testing": (["-p", "zakura-pir-client"], ["transparent", "sqlite", "testing", "engine-conformance", "reqwest"]),
     "receiver-wallet": (["-p", "zakura-pir-client"], ["receiver-wallet"]),
+    # The wallet step of note paths; its tests use a SQLite wallet and in-process queries.
+    "note-paths-wallet": (["-p", "zakura-pir-client"], ["note-paths-wallet"]),
     # Public lightwalletd transport remains explicitly selected.
     "transaction-status-core": (["-p", "zakura-pir-client"], ["status"]),
     "transaction-status-lightwalletd": (["-p", "zakura-pir-client"], ["status", "lightwalletd"]),
@@ -67,7 +69,7 @@ CONFIGS = {
     "pir-server": (["-p", "zakura-pir-server-core", "-p", "zakura-pir-publisher", "-p", "zakura-pir-query-server"], ["enhance", "status", "transparent", "receiver", "receiver-crypto", "note-paths"]),
     "pir-client": (["-p", "zakura-pir-client"], ["enhance", "status", "transparent", "receiver", "note-paths", "native"]),
     # Final local feature-interaction coverage; independent CI lanes remain authoritative.
-    "pir-integration": (["-p", "zakura-pir-protocol", "-p", "zakura-pir-server-core", "-p", "zakura-pir-publisher", "-p", "zakura-pir-query-server", "-p", "zakura-pir-client"], ["enhance", "status", "transparent", "transparent-inputs", "receiver-wallet", "receiver-crypto", "note-paths", "native", "http-endpoint", "sqlite", "testing", "engine-conformance", "reqwest", "lightwalletd", "cli"]),
+    "pir-integration": (["-p", "zakura-pir-protocol", "-p", "zakura-pir-server-core", "-p", "zakura-pir-publisher", "-p", "zakura-pir-query-server", "-p", "zakura-pir-client"], ["enhance", "status", "transparent", "transparent-inputs", "receiver-wallet", "receiver-crypto", "note-paths", "note-paths-wallet", "native", "http-endpoint", "sqlite", "testing", "engine-conformance", "reqwest", "lightwalletd", "cli"]),
 }
 
 VERIFY = ("dependency-boundary", "zakura-graph", "wallet-lib-modes", "vendor-ancestry", "dependency-graph")

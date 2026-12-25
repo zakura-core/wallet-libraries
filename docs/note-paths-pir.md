@@ -13,6 +13,7 @@ with its `note-paths` feature.
 | Publication builder | `zakura-pir-publisher`, `note-paths` | `NoteTree`, `TableRows`, `BuiltTable` |
 | Query server | `zakura-pir-query-server`, `note-paths` | `server::Server` |
 | Wallet client | `zakura-pir-client`, `note-paths` | `Client`, `Plan`, `Batch`, `transport` |
+| Wallet step | `zakura-pir-client`, `note-paths-wallet` | `update_note_paths` |
 
 The formats without `native` need only the path library and SHA-256. The wallet client
 compiles neither server role.
@@ -69,6 +70,32 @@ derives the same ID and public setup. Its `respond` answers one query.
 caller-supplied `Transport`, which enforces the response limits it is given. A table
 change between steps is reported as `Error::Revision` (HTTP 410), after which the wallet
 starts again from the head.
+
+## The wallet step
+
+`update_note_paths` does all of this for a wallet's unspent Ironwood notes. The caller gives
+it a `TreeState` it trusts, the tree after one block the wallet has scanned.
+
+1. It compares the block hash of that tree with the wallet's own. If they differ, it asks
+   for nothing.
+2. It downloads the head and compares it with the trusted tree. If the head is for another
+   height, the error says which, and the caller gets the trusted tree of that height.
+3. It looks for notes whose stored siblings are missing or do not fit the head. A note newer
+   than the head is left out.
+4. If there are any, it opens the table, sends one plan for their groups and checks each row
+   for the wallet's own note.
+5. It stores the head and the new siblings in one database transaction, after checking once
+   more that the head's block is in the wallet's chain.
+
+If anything fails, nothing is stored and the caller gets an error. The step never retries and
+never downloads the notes another way; the caller may run it again.
+
+The SQLite wallet, with its `recovery-trees` and `orchard` features, keeps one head (`recovery_heads`) and,
+for each note in a full group, 8 or 16 siblings (`recovery_lower_siblings`). The leaf is
+computed from the wallet's own note, so no block is downloaded. `get_recovery_path_at_head`
+gives the path of one note at the stored head. It checks the siblings again, and gives no path
+if they do not fit, which means that a new update is needed. A rollback below the head's block
+removes the head. The siblings stay, since every head checks them.
 
 ## What the server sees
 
@@ -145,5 +172,5 @@ A wrong decryption is refused, since its row does not hash to the head's root
 
 ## Not built here
 
-The HTTP routes, the head and table refresh loop, persistence of trees and tables, and the
-wallet's storage of returned siblings belong to the service and the wallet.
+The HTTP routes, the head and table refresh loop and the persistence of trees and tables
+belong to the service. A source for the trusted tree belongs to the application.

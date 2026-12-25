@@ -46,6 +46,7 @@ python3 scripts/dev.py verify
 | `transparent-pir-sqlite` | Transparent PIR adapter; `sqlite` (`wallet` plus the SQLite apply-and-acknowledge integration and the in-process end-to-end tests) |
 | `transparent-pir-testing` | Transparent PIR adapter; `sqlite`, `testing` and `reqwest` (the test support applications build their recovery and txid display tests on; the private recovery and discovery tests go through the HTTP transport) |
 | `receiver-wallet` | PIR client; `receiver-wallet` (which enables the backend's `orchard`; its tests use SQLite with `orchard`) |
+| `note-paths-wallet` | PIR client; `note-paths-wallet`: the wallet step of note paths, tested with a SQLite wallet and encrypted queries |
 | `transaction-status-core` | Status source selection and observations, without the bundled lightwalletd adapter |
 | `transaction-status-lightwalletd` | Status policy plus the explicit lightwalletd adapter, including payload validation and cancellation |
 | `receiver-protocol` | PIR protocol; `receiver` alone: the receiver codec and formats without Common |
@@ -55,7 +56,7 @@ python3 scripts/dev.py verify
 | `pir-config` | Wallet PIR config profile (schema, normalized server identity, explicit server selection) and its `wallet-pir-config` CLI |
 | `pq-keys` | Post-quantum transparent keys: ZIP 333 seed derivation, signer interface with a fake signer, and the key pool |
 | `recovery-tree` | Library that makes the Merkle paths of notes in the rehashed note trees, from section roots or from a public head and group rows |
-| `recovery-trees` | Backend + SQLite; `orchard,recovery-trees,test-dependencies,unstable`: downloads and storage of those paths. CI runs its `recovery` and `init::` tests |
+| `recovery-trees` | Backend + SQLite; `orchard,recovery-trees,test-dependencies,unstable`: downloads and storage of those paths, and storage of paths made from a public head. CI runs its `recovery` and `init::` tests |
 | `pq-transparent-regtest` | NU8-gated single-key PQ transparent payments in ordinary builds: the ZIP 374 version 3 PCZT format, backend receivers and payments, and SQLite storage. The funded test requires a disposable node and indexer. |
 | `one-time-ivk-scenarios` | PIR-only wallet scenarios with an independent chain oracle (see its README). CI runs it nightly, not on PRs |
 

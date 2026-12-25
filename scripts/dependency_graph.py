@@ -259,6 +259,7 @@ def main():
         # Note path formats need the path library and SHA-256, not the native profile.
         ("note-paths-formats", "zakura/pir-protocol", ["note-paths"], native_evaluators | server_roles | wallet_roles | endpoint_stack | {"reinspiring"}, {"zakura-recovery-tree", "sha2"}),
         ("receiver-wallet", "zakura/pir-client", ["receiver-wallet"], {"bitcoin", "base58ck", "bitcoin-units", "hex_lit"} | native_evaluators | server_roles, {"zakura-filters", "reinspiring"}),
+        ("note-paths-wallet", "zakura/pir-client", ["note-paths-wallet"], native_evaluators | server_roles | {"zakura-client-sqlite"}, {"zakura-client-backend", "zakura-recovery-tree", "reinspiring"}),
         # The borrowed reader needs only protocol value types and the txid hashes.
         ("transaction-wire", "zakura/transaction-wire", [], recovery_forbidden | wallet_roles - {"zakura-protocol"} | server_roles | {"zakura-transparent", "zakura-redjubjub", "zakura-pasta-curves", "zakura-jubjub", "zakura-bls12-381"}, {"zakura-protocol", "sha2", "blake2b_simd"}),
         # Config resolution is shared with zcash_voting and must stay free of

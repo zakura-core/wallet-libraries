@@ -4799,6 +4799,7 @@ name = "zakura-pir-client"
 version = "0.2.0-rc.14"
 dependencies = [
  "base64 0.22.1",
+ "blake2s_simd",
  "flate2",
  "futures",
  "futures-util",

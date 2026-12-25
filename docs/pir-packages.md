@@ -73,7 +73,9 @@ in wallet-pir.
 Note paths serves the rows of full note groups of `zakura-recovery-tree`, one table per
 state of a pool's full groups. Its formats and table ID are in the protocol's
 `note_paths`, the publisher's `NoteTree` builds tables and the heads that name them, and
-Receiver and note paths share the query server's preparation of byte-row tables. See
+Receiver and note paths share the query server's preparation of byte-row tables.
+`note-paths-wallet` in the client adds the wallet step over the backend's storage traits,
+which the SQLite wallet implements with its `recovery-trees` and `orchard` features. See
 [Note paths PIR](note-paths-pir.md).
 
 Transparent and Receiver share their directory primitives. The protocol's `directory`

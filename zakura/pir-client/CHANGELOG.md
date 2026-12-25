@@ -7,6 +7,8 @@
 - `note_paths`, behind the `note-paths` feature: a client for the table of note group rows
   a head names, a query plan that hides the wanted groups among random cover rows, and
   lookups over a caller-supplied transport.
+- `note_paths::update_note_paths`, behind the `note-paths-wallet` feature: brings the stored
+  paths of a wallet's unspent Ironwood notes up to one block with private queries.
 
 ## [0.2.0-rc.14] - 2026-12-22
 

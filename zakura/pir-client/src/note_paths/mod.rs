@@ -33,6 +33,10 @@ pub use zakura_pir_protocol::note_paths::*;
 mod client;
 mod plan;
 pub mod transport;
+#[cfg(feature = "note-paths-wallet")]
+mod wallet;
 
 pub use client::Client;
 pub use plan::{Batch, MIN_QUERIES, Plan};
+#[cfg(feature = "note-paths-wallet")]
+pub use wallet::{UpdateError, update_note_paths};
