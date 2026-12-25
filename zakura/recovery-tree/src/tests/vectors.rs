@@ -65,33 +65,40 @@ fn ironwood_hashes_match_the_frozen_proof_vectors() {
     assert_eq!(tree.root().unwrap()[..4], [245, 128, 22, 216]);
 }
 
+/// Every field of these leaves differs, so fields in the wrong order change the hash.
 #[test]
-fn leaf_contents_are_joined_in_the_specified_order() {
-    let (first, second, ciphertext) = ([1; 32], [2; 32], [3; 52]);
-    let mut long = [[1; 32], [2; 32]].concat();
-    let short = long.clone();
-    long.extend([3; 52]);
-
-    let sapling = Leaf::sapling(&first, &second, &ciphertext);
-    let orchard = Leaf::orchard(&first, &second, &ciphertext);
-    let ironwood = Leaf::ironwood(&first, &second);
-    assert_eq!(
-        (sapling.pool(), sapling.as_bytes()),
-        (Pool::Sapling, &long[..])
-    );
-    assert_eq!(
-        (orchard.pool(), orchard.as_bytes()),
-        (Pool::Orchard, &long[..])
-    );
-    assert_eq!(
-        (ironwood.pool(), ironwood.as_bytes()),
-        (Pool::Ironwood, &short[..])
-    );
-
-    for leaf in [sapling, orchard, ironwood] {
-        assert_eq!(Leaf::from_bytes(leaf.pool(), leaf.as_bytes()), Ok(leaf));
-        let too_short = &leaf.as_bytes()[1..];
-        assert!(Leaf::from_bytes(leaf.pool(), too_short).is_err());
+fn leaves_made_from_their_fields_match_the_python_vectors() {
+    fn field<const N: usize>(contents: &[u8], start: usize) -> [u8; N] {
+        contents[start..start + N].try_into().unwrap()
     }
-    assert!(Leaf::from_bytes(Pool::Ironwood, &long).is_err());
+
+    let vectors: Value =
+        serde_json::from_str(include_str!("../test_vectors/vectors.json")).unwrap();
+    for (pool, name) in POOLS.into_iter().zip(["sapling", "orchard", "ironwood"]) {
+        let vector = &vectors["leaf_hashes"][name];
+        let contents = hex::decode(vector["contents"].as_str().unwrap()).unwrap();
+        let commitment = field(&contents, 0);
+        let leaf = match pool {
+            Pool::Sapling => {
+                Leaf::sapling(&commitment, &field(&contents, 32), &field(&contents, 64))
+            }
+            Pool::Orchard => Leaf::orchard(
+                &commitment,
+                &field(&contents, 32),
+                &field(&contents, 64),
+                &field(&contents, 96),
+            ),
+            Pool::Ironwood => Leaf::ironwood(&commitment, &field(&contents, 32)),
+        };
+        assert_eq!(leaf.pool(), pool);
+        assert_eq!(leaf.as_bytes(), contents);
+        assert_eq!(Leaf::from_bytes(pool, &contents), Ok(leaf));
+        assert_eq!(Some(leaf.hash(5)), node(&vector["hash"]));
+
+        let too_long = [&contents[..], &[0]].concat();
+        for wrong in [&contents[1..], &too_long] {
+            let error = Leaf::from_bytes(pool, wrong).unwrap_err();
+            assert_eq!((error.pool, error.found), (pool, wrong.len()));
+        }
+    }
 }

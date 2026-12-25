@@ -13,7 +13,7 @@ pub type BlockHash = [u8; 32];
 const LEAF_LAYER: u8 = 0xff;
 
 /// The longest leaf contents of any pool.
-const MAX_LEAF_BYTES: usize = 116;
+const MAX_LEAF_BYTES: usize = 148;
 
 /// A shielded pool with a rehashed note tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -38,7 +38,8 @@ impl Pool {
     /// The number of bytes in the contents of a leaf.
     pub const fn leaf_len(self) -> usize {
         match self {
-            Pool::Sapling | Pool::Orchard => MAX_LEAF_BYTES,
+            Pool::Sapling => 116,
+            Pool::Orchard => MAX_LEAF_BYTES,
             Pool::Ironwood => 64,
         }
     }
@@ -105,10 +106,17 @@ impl Leaf {
         Self::from_parts(Pool::Sapling, &[cmu, ephemeral_key, ciphertext])
     }
 
-    /// The leaf of an Orchard Action: its note commitment, its ephemeral key and the first 52
-    /// bytes of its note ciphertext.
-    pub fn orchard(cmx: &[u8; 32], ephemeral_key: &[u8; 32], ciphertext: &[u8; 52]) -> Self {
-        Self::from_parts(Pool::Orchard, &[cmx, ephemeral_key, ciphertext])
+    /// The leaf of an Orchard Action: its note commitment, the note's `rho`, its ephemeral key
+    /// and the first 52 bytes of its note ciphertext.
+    ///
+    /// The `rho` of the note is the nullifier the same Action reveals.
+    pub fn orchard(
+        cmx: &[u8; 32],
+        rho: &[u8; 32],
+        ephemeral_key: &[u8; 32],
+        ciphertext: &[u8; 52],
+    ) -> Self {
+        Self::from_parts(Pool::Orchard, &[cmx, rho, ephemeral_key, ciphertext])
     }
 
     /// The leaf of an Ironwood Action: its note commitment and the nullifier the same Action

@@ -25,7 +25,7 @@ fn small() -> SectionLevel {
 
 /// The leaf the vectors use: its position as four little-endian bytes, repeated.
 fn leaf(pool: Pool, position: u32) -> Leaf {
-    let bytes = position.to_le_bytes().repeat(32);
+    let bytes = position.to_le_bytes().repeat(64);
     Leaf::from_bytes(pool, &bytes[..pool.leaf_len()]).unwrap()
 }
 
