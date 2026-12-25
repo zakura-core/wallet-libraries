@@ -3,6 +3,7 @@ use super::{
     Error, Head, LAYOUT, TreeState,
     transport::{self, Transport},
 };
+use std::num::NonZeroU16;
 use zcash_client_backend::recovery::{
     RecoveryHeadWrite,
     zakura_recovery_tree::{HeadCheckError, HeadPathError},
@@ -45,6 +46,8 @@ pub enum UpdateError<DbErr> {
 ///
 /// This compares `head` with `trusted`. If stored siblings are missing or do not fit the head, it
 /// fetches the missing groups in one batch and reuses each checked group across its notes.
+/// The default minimum is one query. For more cover, use
+/// [`update_recovery_witnesses_with_min_queries`].
 /// The head and the new siblings are stored in one transaction at the
 /// end, so an update that fails stores nothing. Nothing is retried, and nothing is downloaded from
 /// elsewhere.
@@ -62,6 +65,30 @@ pub async fn update_recovery_witnesses<T: Transport, DbT: RecoveryHeadWrite>(
     db: &mut DbT,
     head: &Head,
     trusted: &TreeState,
+) -> Result<(), UpdateError<DbT::Error>> {
+    update_recovery_witnesses_with_min_queries(
+        origin,
+        http,
+        network,
+        db,
+        head,
+        trusted,
+        NonZeroU16::MIN,
+    )
+    .await
+}
+
+/// Like [`update_recovery_witnesses`], with a minimum total query count for a nonempty
+/// batch. The count rounds up to a power of two. A minimum of four hides the difference
+/// between one and four distinct groups. If no rows are needed, no queries are sent.
+pub async fn update_recovery_witnesses_with_min_queries<T: Transport, DbT: RecoveryHeadWrite>(
+    origin: &str,
+    http: &T,
+    network: &str,
+    db: &mut DbT,
+    head: &Head,
+    trusted: &TreeState,
+    min_queries: NonZeroU16,
 ) -> Result<(), UpdateError<DbT::Error>> {
     let scanned = db
         .get_block_hash(trusted.height.into())
@@ -89,7 +116,8 @@ pub async fn update_recovery_witnesses<T: Transport, DbT: RecoveryHeadWrite>(
     if !wanted.is_empty() {
         let client = transport::open(origin, http, &head, network)
             .await?
-            .ok_or(Error::NoTable)?;
+            .ok_or(Error::NoTable)?
+            .with_min_queries(min_queries);
         let groups = wanted.iter().map(|(group, _)| *group);
         let checked = transport::fetch(origin, http, &client, groups).await?;
         for (group, note) in wanted {

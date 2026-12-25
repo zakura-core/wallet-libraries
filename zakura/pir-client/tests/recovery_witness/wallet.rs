@@ -7,9 +7,9 @@ use std::sync::Mutex;
 
 use orchard::keys::{FullViewingKey, SpendingKey};
 use zakura_pir_client::recovery_witness::{
-    Error, Head, LAYOUT, Leaf, MIN_QUERIES, NO_TABLE_ID, Pool, TreeState, UpdateError,
+    Error, Head, LAYOUT, Leaf, NO_TABLE_ID, Pool, TreeState, UpdateError,
     transport::{self, Transport},
-    update_recovery_witnesses,
+    update_recovery_witnesses, update_recovery_witnesses_with_min_queries,
 };
 use zakura_pir_publisher::recovery_witness::{HeadBlock, NodeHash, NoteTree};
 use zakura_pir_query_server::recovery_witness::server::Server;
@@ -161,8 +161,8 @@ fn note_tree(leaves: &[Leaf]) -> NoteTree {
 
 /// A request for the head only, so none by the wallet step.
 const HEAD_ONLY: [usize; 3] = [1, 0, 0];
-/// One lookup of up to four groups.
-const ONE_PLAN: [usize; 3] = [1, 1, MIN_QUERIES];
+/// One lookup of one group.
+const ONE_GROUP: [usize; 3] = [1, 1, 1];
 
 struct Test {
     st: TestState<BlockCache, TestDb, LocalNetwork>,
@@ -353,7 +353,7 @@ async fn notes_in_every_part_of_the_tree_get_paths() {
     test.receive_at(SECTION + 10);
     test.receive_at(SECTION + GROUP + 5);
     let service = test.service();
-    assert_eq!(test.update_from(&service).await, ONE_PLAN);
+    assert_eq!(test.update_from(&service).await, [1, 1, 2]);
     assert_eq!(test.stored().1, [16, 8, 0]);
 
     // Everything fits now, so another update needs only the head.
@@ -361,15 +361,40 @@ async fn notes_in_every_part_of_the_tree_get_paths() {
 }
 
 #[tokio::test]
-async fn five_notes_in_one_group_share_one_padded_lookup() {
+async fn the_app_can_pad_a_lookup_without_querying_again_for_cached_paths() {
+    let mut test = Test::new();
+    test.receive_at(3);
+    test.grow_to(GROUP);
+    let service = test.service();
+    let trusted = test.trusted();
+    for expected in [[1, 1, 4], HEAD_ONLY] {
+        let head = transport::head(ORIGIN, &service, NETWORK, Pool::Ironwood)
+            .await
+            .unwrap();
+        update_recovery_witnesses_with_min_queries(
+            ORIGIN,
+            &service,
+            NETWORK,
+            test.st.wallet_mut().db_mut(),
+            &head,
+            &trusted,
+            std::num::NonZeroU16::new(4).unwrap(),
+        )
+        .await
+        .unwrap();
+        test.check_paths(&trusted);
+        assert_eq!(service.requests(), expected);
+    }
+}
+
+#[tokio::test]
+async fn five_notes_in_one_group_share_one_query() {
     let mut test = Test::new();
     for pos in [0, 3, 51, 127, GROUP - 1] {
         test.receive_at(pos);
     }
-    // Five distinct groups would need eight requests. Here four suffice, and
-    // update_from compares every note's path with the full reference tree.
     let service = test.service();
-    assert_eq!(test.update_from(&service).await, ONE_PLAN);
+    assert_eq!(test.update_from(&service).await, ONE_GROUP);
     assert_eq!(test.stored().1, [8; 5]);
     assert_eq!(test.update_from(&service).await, HEAD_ONLY);
 }
@@ -382,7 +407,7 @@ async fn a_note_needs_a_row_when_its_group_fills_and_when_its_section_fills() {
     assert_eq!(test.stored().1, [0]);
 
     test.grow_to(GROUP);
-    assert_eq!(test.update_and_check().await, ONE_PLAN);
+    assert_eq!(test.update_and_check().await, ONE_GROUP);
     assert_eq!(test.stored().1, [8]);
 
     // Other groups fill, but the section stays open. The service has no table, as nothing may ask
@@ -392,7 +417,7 @@ async fn a_note_needs_a_row_when_its_group_fills_and_when_its_section_fills() {
     assert_eq!(test.update_from(&service).await, HEAD_ONLY);
 
     test.grow_to(SECTION);
-    assert_eq!(test.update_and_check().await, ONE_PLAN);
+    assert_eq!(test.update_and_check().await, ONE_GROUP);
     assert_eq!(test.stored().1, [16]);
 }
 
@@ -402,7 +427,7 @@ async fn siblings_from_before_a_rollback_are_fetched_again() {
     test.receive_at(10);
     let (fork, _) = test.tip();
     test.grow_to(GROUP + 20);
-    assert_eq!(test.update_and_check().await, ONE_PLAN);
+    assert_eq!(test.update_and_check().await, ONE_GROUP);
 
     test.roll_back(fork, 11);
     assert_eq!(test.stored(), (None, vec![8]));
@@ -419,7 +444,7 @@ async fn siblings_from_before_a_rollback_are_fetched_again() {
         "the old siblings must not give a path"
     );
 
-    assert_eq!(test.update_from(&service).await, ONE_PLAN);
+    assert_eq!(test.update_from(&service).await, ONE_GROUP);
 
     // Back to before the group was full: the head alone gives the path.
     test.roll_back(fork, 11);
@@ -435,11 +460,7 @@ async fn a_failing_service_stores_nothing_and_gets_no_other_request() {
     let stored = test.stored();
     let trusted = test.trusted();
     let mut service = test.service();
-    for (route, requests) in [
-        ("/public/", [1, 1, 0]),
-        // The rest of the plan is sent all the same, so that the failure shows nothing.
-        ("/query", ONE_PLAN),
-    ] {
+    for (route, requests) in [("/public/", [1, 1, 0]), ("/query", ONE_GROUP)] {
         service.fails = Some(route);
         let result = test.update(&service, &trusted).await;
         assert!(
@@ -450,7 +471,7 @@ async fn a_failing_service_stores_nothing_and_gets_no_other_request() {
         assert_eq!(test.stored(), stored, "{route}");
     }
     service.fails = None;
-    assert_eq!(test.update_from(&service).await, ONE_PLAN);
+    assert_eq!(test.update_from(&service).await, ONE_GROUP);
 }
 
 #[tokio::test]
@@ -471,7 +492,7 @@ async fn wrong_rows_and_tables_are_refused() {
         matches!(result, Err(UpdateError::Pir(Error::Malformed))),
         "{result:?}"
     );
-    assert_eq!(service.requests(), ONE_PLAN);
+    assert_eq!(service.requests(), [1, 1, 2]);
     assert_eq!(test.stored(), nothing);
 
     // The head names a table that covers only the first group.
@@ -613,7 +634,7 @@ async fn compact_and_private_updates_reuse_the_same_completed_section_path() {
                 HEAD_ONLY
             );
         } else {
-            assert_eq!(test.update_and_check().await, ONE_PLAN);
+            assert_eq!(test.update_and_check().await, ONE_GROUP);
         }
         let db = test.st.wallet_mut().db_mut();
         db.replace_recovery_sections(pool, tip, &[section]).unwrap();

@@ -1,8 +1,7 @@
 //! Recovery witness lookups over an in-memory transport, through the three public routes.
 use std::sync::Mutex;
 use zakura_pir_client::recovery_witness::{
-    CheckedGroup, Error, Head, Leaf, MAX_HEAD_BYTES, MIN_QUERIES, Pool, RESPONSE_BYTES,
-    SessionFile, TreeState,
+    CheckedGroup, Error, Head, Leaf, MAX_HEAD_BYTES, Pool, RESPONSE_BYTES, SessionFile, TreeState,
     transport::{self, Transport},
 };
 use zakura_pir_publisher::recovery_witness::NoteTree;
@@ -114,14 +113,7 @@ async fn a_lookup_reads_the_head_the_setup_and_sends_the_whole_plan() {
     let limits: Vec<_> = requests.iter().map(|(_, limit)| *limit).collect();
     assert_eq!(
         limits,
-        [
-            MAX_HEAD_BYTES,
-            SessionFile::MAX_BYTES,
-            RESPONSE_BYTES,
-            RESPONSE_BYTES,
-            RESPONSE_BYTES,
-            RESPONSE_BYTES
-        ]
+        [MAX_HEAD_BYTES, SessionFile::MAX_BYTES, RESPONSE_BYTES]
     );
 }
 
@@ -160,12 +152,13 @@ async fn a_failed_query_still_sends_the_rest_of_the_plan() {
     let client = transport::open(ORIGIN, &http, &head, NETWORK)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .with_min_queries(std::num::NonZeroU16::new(4).unwrap());
     assert!(matches!(
         transport::fetch(ORIGIN, &http, &client, [1]).await,
         Err(Error::Transport(_))
     ));
-    assert_eq!(*http.posts.lock().unwrap(), MIN_QUERIES);
+    assert_eq!(*http.posts.lock().unwrap(), 4);
 }
 
 #[tokio::test]

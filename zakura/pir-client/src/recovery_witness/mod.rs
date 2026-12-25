@@ -16,10 +16,10 @@
 //! Each query is encrypted over every row of the table, so the server cannot tell which row
 //! it selects, and a plan mixes the wanted groups with uniformly random cover rows of the same
 //! table, sent in random order. The server still sees how many queries a plan has (a power of
-//! two, at least 4), when they arrive, the address they come from, and which table they are
+//! two, default minimum one), when they arrive, the address they come from, and which table they are
 //! for. A wallet that wants groups from several heads' tables, or repeats a plan, makes that
-//! visible too. The plan's size reveals roughly how many groups a wallet needs, to within a
-//! factor of two.
+//! visible too. With the default minimum, one or two queries reveal the exact number of
+//! distinct groups in a nonempty plan.
 //!
 //! Every answer, including a cover, must reach the checked head's group or section root.
 //! A bad answer fails the entire batch. The server still sees retries and can give each
@@ -36,6 +36,8 @@ pub mod transport;
 mod wallet;
 
 pub use client::Client;
-pub use plan::{Batch, MIN_QUERIES};
+pub use plan::Batch;
 #[cfg(feature = "recovery-witness-wallet")]
-pub use wallet::{UpdateError, update_recovery_witnesses};
+pub use wallet::{
+    UpdateError, update_recovery_witnesses, update_recovery_witnesses_with_min_queries,
+};

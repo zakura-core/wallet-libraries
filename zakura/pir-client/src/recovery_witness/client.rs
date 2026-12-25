@@ -5,12 +5,13 @@ use super::{
 };
 use crate::native::{NativeSecret, P8, ProfileClientExt as _};
 use rand::{Rng, rngs::OsRng};
-use std::sync::Arc;
+use std::{num::NonZeroU16, sync::Arc};
 
 /// A PIR session for the table one head names.
 #[derive(Clone)]
 pub struct Client<'a> {
     pub(super) head: CheckedHead<'a>,
+    pub(super) min_queries: NonZeroU16,
     session: Session,
     id: [u8; 32],
     profile: &'static Profile,
@@ -47,11 +48,20 @@ impl<'a> Client<'a> {
         }
         Ok(Self {
             head: *head,
+            min_queries: NonZeroU16::MIN,
             profile: profile(manifest.rows)?,
             id: expected,
             session,
             public: Arc::new(public),
         })
+    }
+
+    /// Sets the minimum total queries per batch before rounding up to a power of two.
+    /// The server sees the batch size. The default of one leaves single groups unpadded.
+    /// A minimum of four gives one through four groups the same query count.
+    pub fn with_min_queries(mut self, min_queries: NonZeroU16) -> Self {
+        self.min_queries = min_queries;
+        self
     }
 
     /// The table ID every query names.

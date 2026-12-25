@@ -94,6 +94,10 @@ head and a tree to compare it with. The caller
 3. gets the `TreeState` after the block at that height from a source it trusts,
 4. and calls `update_recovery_witnesses` with both.
 
+The default minimum is one query. To request more cover, call
+`update_recovery_witnesses_with_min_queries` with a final argument such as
+`NonZeroU16::new(4).unwrap()`. Both calls skip the session and queries if no rows are missing.
+
 The update then works as follows.
 
 1. It compares the block hash of the trusted tree with the wallet's own. If they differ, it
@@ -129,15 +133,17 @@ state against the tree built from section roots and recent blocks.
 
 ## What the server sees
 
-Each query is encrypted over every allocated row. A plan asks for each wanted group once
-and fills up with cover rows drawn uniformly, with repetition, from all covered groups, to
-the next power of two of at least 4, then shuffles them. Cover rows select rows exactly as
-wanted ones do, so the server cannot tell them apart. A table of fewer than 4 groups still
-gets 4 queries, repeating its groups.
+Each query is encrypted over every allocated row. The client counts distinct wanted groups,
+takes the larger of that count and the app's minimum, then rounds up to a power of two.
+It fills any remaining slots with random groups drawn uniformly with replacement and shuffles
+the batch. An empty call to `Client::prepare` produces only cover queries.
 
-The server still sees the number of queries (which tells how many groups a wallet needs to
-within a factor of two), when they arrive, the address they come from, and the table they
-name. A wallet that repeats a plan, or plans again after an answer, makes that visible too.
+The default minimum is one. For nonempty batches the server can distinguish one group from
+two. Set `client.with_min_queries(NonZeroU16::new(4).unwrap())` to give one through four
+groups the same query count.
+
+The server sees the number of queries, when they arrive, the address they come from, and
+the table they name. A wallet that repeats a plan, or plans again after an answer, makes that visible too.
 For this reason every query of a plan is sent and answered before any answer is read:
 `Batch::finish` takes all responses at once, and a transport error ends the whole plan.
 
@@ -163,9 +169,9 @@ when it is called and a row is needed, and reports an error if the lookup fails.
 | Query | 52-byte header (`RWQ1`, the table ID, a fresh 16-byte nonce), the 13,824-byte packing key, then 28 bits per allocated row: 21,044 at 2,048 rows, 42,548 at 8,192, 243,252 at 65,536 |
 | Response | the 52-byte header, then 12,800 bytes: 12,852 |
 
-A lookup of one note sends at least 4 queries: about 170 KB up and 51 KB down at 8,192
-rows, and 0.97 MB up at 65,536. `update_recovery_witnesses` keeps no session file: every
-update that needs a row downloads it again (56 KB).
+At 8,192 rows a single group costs about 43 KB up and 13 KB down by default,
+or 170 KB up and 51 KB down with a minimum of four. Each wallet update that needs
+a row also downloads the session file (56 KB).
 
 ## Measurements
 

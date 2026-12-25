@@ -188,6 +188,7 @@ fn responses_for_other_queries_and_tables_are_refused() {
 
     // A plan refuses an answer whose header is not its own query's, cover rows included. A
     // plan without wanted groups is all covers, so this swaps two of them.
+    let client = client.with_min_queries(std::num::NonZeroU16::new(4).unwrap());
     let batch = client.prepare([]).unwrap();
     let mut responses: Vec<_> = batch
         .bodies()
@@ -207,7 +208,9 @@ fn responses_for_other_queries_and_tables_are_refused() {
 #[test]
 fn cover_and_wanted_answers_must_both_match_the_checked_tree() {
     let published = publish(&tree(4 * 256), 7);
-    let client = published.client();
+    let client = published
+        .client()
+        .with_min_queries(std::num::NonZeroU16::new(4).unwrap());
     assert!(published.fetch(&client, &[]).is_empty());
 
     // The table ID matches the session, but its valid rows belong to another tree.
@@ -220,7 +223,9 @@ fn cover_and_wanted_answers_must_both_match_the_checked_tree() {
             ..published.trusted
         })
         .unwrap();
-    let mismatched = Client::open(&checked, NETWORK, &published.server.session_file()).unwrap();
+    let mismatched = Client::open(&checked, NETWORK, &published.server.session_file())
+        .unwrap()
+        .with_min_queries(std::num::NonZeroU16::new(4).unwrap());
     // All covers, then all wanted. Neither case depends on the shuffle.
     for wanted in [vec![], vec![0, 1, 2, 3]] {
         let batch = mismatched.prepare(wanted.clone()).unwrap();
