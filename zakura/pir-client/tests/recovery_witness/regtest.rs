@@ -306,9 +306,6 @@ fn check_services(
         .arg(rpc)
         .arg(hex::encode(blocks[0].prev_hash().0))
         .arg(trusted.height.to_string())
-        .arg(hex::encode(trusted.block_hash))
-        .arg(trusted.notes.to_string())
-        .arg(hex::encode(trusted.root))
         .current_dir(dir)
         .status()
         .unwrap();
