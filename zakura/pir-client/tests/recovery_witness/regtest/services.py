@@ -11,6 +11,8 @@ import sys
 import time
 from urllib.request import build_opener, ProxyHandler
 
+from isolate import scanner
+
 
 def listener():
     with socket.socket() as sock:
@@ -63,28 +65,7 @@ def compact_blocks(address, height):
              for key in ("nullifier", "cmx", "ephemeralKey", "ciphertext")]
             for tx in block.get("vtx", []) for a in tx.get("ironwoodActions", [])
         ]
-        def octets(encoded):
-            return list(base64.b64decode(encoded, validate=True))
-
-        wallet_block = {
-            "height": int(block["height"]),
-            "hash": octets(block["hash"]),
-            "parent": octets(block["prevHash"]),
-            "time": block["time"],
-            "size": block["chainMetadata"]["ironwoodCommitmentTreeSize"],
-            "transactions": [
-                {
-                    "index": int(tx.get("index", 0)),
-                    "id": octets(tx["txid"]),
-                    "actions": [
-                        [octets(a[key]) for key in ("nullifier", "cmx", "ephemeralKey", "ciphertext")]
-                        for a in tx.get("ironwoodActions", [])
-                    ],
-                }
-                for tx in block.get("vtx", [])
-            ],
-        }
-        yield [int(block["height"]), base64.b64decode(block["hash"]).hex(), actions], wallet_block
+        yield [int(block["height"]), base64.b64decode(block["hash"]).hex(), actions]
 
 
 def start_pir(stack, rpc, genesis):
@@ -127,7 +108,7 @@ def start_pir(stack, rpc, genesis):
 
 
 def main():
-    rpc, genesis, height, block_hash, count, root = sys.argv[1:]
+    rpc, genesis, height = sys.argv[1:]
     if not rpc.startswith("http://127.0.0.1:"):
         raise ValueError("only local regtest is supported")
     height = int(height)
@@ -145,6 +126,12 @@ def main():
             try:
                 tip = json.loads(grpc(grpc_address, "GetLatestBlock", {}))
                 if int(tip.get("height", 0)) == height:
+                    subprocess.run([
+                        "grpcurl", "-plaintext", "-max-time", "10", "-d",
+                        json.dumps({"height": height}), grpc_address,
+                        "ztreamer.recovery.Recovery/GetRecoveryTreeState",
+                    ], timeout=15, check=True, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE, text=True)
                     with http.open(origin + "/recovery-witness/v1/head", timeout=3) as head:
                         head.read()
                     break
@@ -155,20 +142,15 @@ def main():
             time.sleep(0.5)
         else:
             raise RuntimeError(last)
-        blocks, records = zip(*compact_blocks(grpc_address, height))
+        blocks = list(compact_blocks(grpc_address, height))
         request = {
-            "blocks": records,
-            "height": height,
-            "hash": list(bytes.fromhex(block_hash)),
-            "count": int(count),
-            "root": list(bytes.fromhex(root)),
             "grpc": int(grpc_address.rsplit(":", 1)[1]),
             "pir": int(origin.rsplit(":", 1)[1]),
         }
         previous = None
         for methods in (["compact", "pir"], ["pir", "compact"]):
             owned = subprocess.check_output(
-                [os.environ["RECOVERY_SCAN"]],
+                scanner([request["grpc"], request["pir"]]),
                 input=json.dumps(dict(request, methods=methods)),
                 text=True, timeout=240,
             )
