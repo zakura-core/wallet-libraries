@@ -133,6 +133,7 @@ async fn main() {
         nu6_3: first,
         nu7: None,
         nu8: None,
+        nu9: None,
     };
     let genesis = ChainState::empty(
         BlockHeight::from_u32(0),
