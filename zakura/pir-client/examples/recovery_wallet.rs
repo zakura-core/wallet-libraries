@@ -1,5 +1,5 @@
 //! Regtest-only scanner for the live recovery harness. The fixed seed is public.
-//! Feed the Ironwood compact records of a newly mined chain on stdin.
+//! Read the service ports and recovery order from stdin.
 use rand_10::{rand_core::UnwrapErr, rngs::SysRng};
 use secrecy::SecretVec;
 use serde_json::Value;
@@ -9,59 +9,22 @@ use zcash_client_backend::{
         chain::{ChainState, scan_cached_blocks},
         testing::TestCache,
     },
-    proto::compact_formats::{ChainMetadata, CompactBlock, CompactOrchardAction, CompactTx},
+    proto::service::{BlockId, BlockRange, PoolType},
 };
 use zcash_client_sqlite::{
     WalletDb, testing::BlockCache, util::SystemClock, wallet::init::init_wallet_db,
 };
-use zcash_primitives::block::BlockHash;
 use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork};
 
-fn bytes(value: &Value) -> Vec<u8> {
-    serde_json::from_value(value.clone()).expect("byte array")
-}
-
-fn block(record: &Value) -> CompactBlock {
-    let mut vtx = vec![];
-    for tx in record["transactions"].as_array().unwrap() {
-        let ironwood_actions = tx["actions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|a| CompactOrchardAction {
-                nullifier: bytes(&a[0]),
-                cmx: bytes(&a[1]),
-                ephemeral_key: bytes(&a[2]),
-                ciphertext: bytes(&a[3]),
-            })
-            .collect();
-        vtx.push(CompactTx {
-            index: tx["index"].as_u64().unwrap(),
-            txid: bytes(&tx["id"]),
-            ironwood_actions,
-            ..Default::default()
-        });
-    }
-    CompactBlock {
-        height: record["height"].as_u64().unwrap(),
-        hash: bytes(&record["hash"]),
-        prev_hash: bytes(&record["parent"]),
-        time: serde_json::from_value(record["time"].clone()).unwrap(),
-        chain_metadata: Some(ChainMetadata {
-            ironwood_commitment_tree_size: serde_json::from_value(record["size"].clone()).unwrap(),
-            ..Default::default()
-        }),
-        vtx,
-        ..Default::default()
-    }
-}
-
 use std::time::Duration;
-use zakura_pir_client::recovery_witness::{Error, transport, update_recovery_witnesses};
-use zakura_recovery_tree::{Pool, SectionLevel, TreeState};
+use zakura_pir_client::recovery_witness::{
+    Error, transport,
+    ztreamer::{Method, Trust, Ztreamer},
+};
+use zakura_recovery_tree::{Pool, SectionLevel};
 use zcash_client_backend::{
     proto::service::compact_tx_streamer_client::CompactTxStreamerClient,
-    recovery::{RecoveryHeadRead, RecoveryRoots, RecoveryTreeRead, update_recovery_trees},
+    recovery::{RecoveryHeadRead, RecoveryTreeRead},
 };
 
 struct Http(reqwest::Client);
@@ -102,14 +65,42 @@ fn endpoint(value: &Value) -> String {
 async fn main() {
     let request: Value =
         serde_json::from_reader(std::io::stdin().lock()).expect("live test data required");
-    let records = request["blocks"].as_array().unwrap();
-    let trusted = TreeState {
-        height: serde_json::from_value(request["height"].clone()).unwrap(),
-        block_hash: bytes(&request["hash"]).try_into().unwrap(),
-        notes: request["count"].as_u64().unwrap(),
-        root: bytes(&request["root"]).try_into().unwrap(),
-    };
-    assert_eq!(trusted.height as usize, records.len());
+    let channel = tonic::transport::Endpoint::from_shared(endpoint(&request["grpc"]))
+        .unwrap()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .connect()
+        .await
+        .unwrap();
+    let recovery = Ztreamer::new(channel.clone(), "Regtest", Trust::TrustedEndpoint);
+    let mut compact = CompactTxStreamerClient::new(channel);
+    let tip = compact
+        .get_latest_block(zcash_client_backend::proto::service::ChainSpec {})
+        .await
+        .unwrap()
+        .into_inner();
+    let mut stream = compact
+        .get_block_range(BlockRange {
+            start: Some(BlockId {
+                height: 1,
+                hash: vec![],
+            }),
+            end: Some(BlockId {
+                height: tip.height,
+                hash: vec![],
+            }),
+            pool_types: vec![PoolType::Ironwood as i32],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let mut records = Vec::new();
+    while let Some(block) = stream.message().await.unwrap() {
+        assert_eq!(block.height, records.len() as u64 + 1);
+        records.push(block);
+    }
+    assert_eq!(records.len() as u64, tip.height);
+    assert_eq!(records.last().unwrap().hash, tip.hash);
     let http = Http(
         reqwest::Client::builder()
             .no_proxy()
@@ -135,15 +126,10 @@ async fn main() {
         nu8: None,
         nu9: None,
     };
-    let genesis = ChainState::empty(
-        BlockHeight::from_u32(0),
-        BlockHash(bytes(&records[0]["parent"]).try_into().unwrap()),
-    );
+    let genesis = ChainState::empty(BlockHeight::from_u32(0), records[0].prev_hash());
     let mut cache = BlockCache::new();
-    for (index, record) in records.iter().enumerate() {
-        let cb = block(record);
-        assert_eq!(cb.height, index as u64 + 1);
-        cache.insert(&cb);
+    for cb in &records {
+        cache.insert(cb);
     }
     let dir = tempfile::tempdir().unwrap();
     let open = |path| WalletDb::for_path(path, network, SystemClock, UnwrapErr(SysRng)).unwrap();
@@ -210,48 +196,38 @@ async fn main() {
         assert!(!methods.is_empty());
         for method in methods {
             let mut db = open(path.clone());
-            let paths = match method.as_str().unwrap() {
-                "compact" => {
-                    let channel =
-                        tonic::transport::Endpoint::from_shared(endpoint(&request["grpc"]))
-                            .unwrap()
-                            .connect_timeout(Duration::from_secs(10))
-                            .timeout(Duration::from_secs(60))
-                            .connect()
-                            .await
-                            .unwrap();
-                    let mut client = CompactTxStreamerClient::new(channel);
-                    let roots = RecoveryRoots::stored(Pool::Ironwood, SectionLevel::PRODUCTION)
-                        .trust(trusted);
-                    update_recovery_trees(&mut client, &network, &mut db, &[roots])
-                        .await
-                        .unwrap();
-                    drop(db);
-                    open(path.clone())
-                        .get_recovery_paths(
-                            SectionLevel::PRODUCTION,
-                            Pool::Ironwood,
-                            &positions,
-                            &trusted,
-                        )
-                        .unwrap()
-                }
-                "pir" => {
-                    let origin = endpoint(&request["pir"]);
-                    let head = transport::head(&origin, &http, "Regtest", Pool::Ironwood)
-                        .await
-                        .unwrap();
-                    update_recovery_witnesses(&origin, &http, "Regtest", &mut db, &head, &trusted)
-                        .await
-                        .unwrap();
-                    drop(db);
-                    let reopened = open(path.clone());
-                    positions
-                        .iter()
-                        .map(|&pos| reopened.get_recovery_path_at_head(pos, &trusted).unwrap())
-                        .collect()
-                }
+            let origin = endpoint(&request["pir"]);
+            let method = match method.as_str().unwrap() {
+                "compact" => Method::Compact(Pool::Ironwood),
+                "pir" => Method::Private {
+                    origin: &origin,
+                    http: &http,
+                },
                 _ => panic!("unknown recovery method"),
+            };
+            let private = matches!(method, Method::Private { .. });
+            let trusted = recovery
+                .update(&network, &mut db, method)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(trusted.height, u32::from(tip));
+            drop(db);
+            let reopened = open(path.clone());
+            let paths = if private {
+                positions
+                    .iter()
+                    .map(|&pos| reopened.get_recovery_path_at_head(pos, &trusted).unwrap())
+                    .collect()
+            } else {
+                reopened
+                    .get_recovery_paths(
+                        SectionLevel::PRODUCTION,
+                        Pool::Ironwood,
+                        &positions,
+                        &trusted,
+                    )
+                    .unwrap()
             };
             assert_eq!(paths.len(), positions.len());
             let materialized: Vec<_> = paths

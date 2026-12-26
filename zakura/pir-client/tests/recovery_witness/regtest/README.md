@@ -21,6 +21,11 @@ SQLite and check a proof at each of two heights. They do not submit transactions
 
 ## Live services
 
+Use Ztreamer with the recovery gRPC service. The scanner runs under
+sandbox-exec on macOS or Landlock ABI 4 or later on x86-64 and arm64 Linux.
+The harness fails if it cannot restrict outbound TCP to the two service ports.
+Only the test driver and backend services have access to the node.
+
 Use absolute paths for all binaries and checkouts. Install grpcurl and OpenSSL
 with `req -addext` support. Set the following variables before running the test.
 
@@ -38,6 +43,7 @@ export RECOVERY_SCAN="$PWD/target/debug/examples/recovery_wallet"
 python3 scripts/dev.py test --config recovery-regtest --ignored regtest::live_services_agree
 ```
 
-The scanner restores a wallet in each order, compact first and private first.
+The scanner downloads blocks and recovery roots directly from Ztreamer.
+It restores a wallet in each order, compact first and private first.
 The test checks every indexed action and every path against the mined blocks
 before using two paths in a proof.
