@@ -361,6 +361,7 @@ mod tests {
             None,
             Some(bundle),
         )
+        .unwrap()
         .freeze()
         .unwrap()
     }

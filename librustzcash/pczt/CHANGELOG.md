@@ -7,6 +7,11 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+
+- Use Common 8.0.0-alpha.6 for transaction assembly. Accept v6 transactions on
+  NU9 and report invalid shared PQ transparent sections during extraction.
+
 ## [0.2.0-rc.9] - 2026-12-22
 
 ### Added

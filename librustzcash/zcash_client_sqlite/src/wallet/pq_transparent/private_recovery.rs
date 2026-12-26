@@ -501,6 +501,7 @@ mod tests {
             nu6_3: Some(1.into()),
             nu7: Some(1.into()),
             nu8: Some(NU8.into()),
+            nu9: None,
         }
     }
 
