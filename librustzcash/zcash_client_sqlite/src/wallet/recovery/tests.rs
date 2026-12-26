@@ -661,6 +661,45 @@ fn old_notes_and_new_notes_of_every_pool_get_paths() {
     }
 }
 
+/// Each pool has one note under a published root and one in the growing tail.
+/// Read both from a new connection before and after the tail becomes a stored section.
+#[test]
+fn recovered_notes_survive_reopen_and_section_promotion() {
+    for pool in POOLS {
+        let mut test = Test::new(&[(pool, &[NOT, OWN, NOT, NOT])]);
+        let roots = test.roots(pool, test.tip());
+        test.extend(&[(pool, &[NOT, OWN])]);
+        test.update(from_ref(&roots)).unwrap();
+
+        let read = |test: &Test| {
+            let trusted = test.trusted(pool, test.tip());
+            let wallet = test.second_wallet();
+            let positions = [1, 5];
+            assert_eq!(test.positions(pool), positions);
+            let paths = wallet
+                .get_recovery_paths(LEVEL, pool, &positions, &trusted)
+                .unwrap();
+            let tree = test.naive_tree(pool, test.tip());
+            assert_eq!(paths.len(), positions.len());
+            for (path, position) in paths.into_iter().zip(positions) {
+                let path = path.expect("the scanned note has a recovery path");
+                assert_eq!(path.path().position(), position);
+                assert_eq!(path.path().siblings(), tree.siblings(position as usize));
+                assert_eq!(path.root(), &trusted.root);
+            }
+            trusted.root
+        };
+        let before = read(&test);
+        assert_eq!(test.stored_sections(pool), 1);
+        test.extend(&[(pool, &[NOT, NOT])]);
+        let filled = test.trusted(pool, test.tip());
+        test.extend_empty(ROLLBACK_BLOCKS);
+        test.update(&[roots.trust(filled)]).unwrap();
+        assert_eq!(test.stored_sections(pool), 2);
+        assert_ne!(read(&test), before);
+    }
+}
+
 #[test]
 fn only_sections_with_unspent_notes_and_the_tail_are_requested() {
     let mut test = Test::new(SAPLING);

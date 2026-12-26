@@ -32,6 +32,9 @@ use zcash_client_sqlite::{
 use zcash_primitives::block::BlockHash;
 use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork, value::Zatoshis};
 
+#[cfg(feature = "recovery-regtest")]
+mod regtest;
+
 const NETWORK: &str = "Testnet";
 const ORIGIN: &str = "https://pir.example";
 const ACTIVATION: u32 = 100_000;
@@ -94,8 +97,18 @@ struct Service {
 impl Service {
     /// The head of a tree with `leaves`, naming the table of a tree with `table_leaves`.
     fn new(leaves: &[Leaf], table_leaves: &[Leaf], height: u32, block_hash: [u8; 32]) -> Self {
-        let tree = note_tree(leaves);
-        let built = note_tree(table_leaves)
+        Self::on_network(NETWORK, leaves, table_leaves, height, block_hash)
+    }
+
+    fn on_network(
+        network: &str,
+        leaves: &[Leaf],
+        table_leaves: &[Leaf],
+        height: u32,
+        block_hash: [u8; 32],
+    ) -> Self {
+        let tree = note_tree(network, leaves);
+        let built = note_tree(network, table_leaves)
             .rows()
             .map(|rows| rows.build().unwrap());
         let head = tree.tree().head(HeadBlock {
@@ -104,7 +117,7 @@ impl Service {
             table_id: built.as_ref().map_or(NO_TABLE_ID, |built| built.id()),
         });
         Self {
-            head: head.encode(NETWORK).unwrap(),
+            head: head.encode(network).unwrap(),
             table: built.map(|built| Server::new(built.into_table()).unwrap()),
             fails: None,
             requests: Mutex::default(),
@@ -152,9 +165,9 @@ impl Transport for Service {
     }
 }
 
-fn note_tree(leaves: &[Leaf]) -> NoteTree {
+fn note_tree(network: &str, leaves: &[Leaf]) -> NoteTree {
     let hashes: Vec<_> = (0..).zip(leaves).map(|(p, leaf)| leaf.hash(p)).collect();
-    let mut tree = NoteTree::new(NETWORK, Pool::Ironwood).unwrap();
+    let mut tree = NoteTree::new(network, Pool::Ironwood).unwrap();
     tree.append(0, &hashes).unwrap();
     tree
 }

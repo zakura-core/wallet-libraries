@@ -1,0 +1,43 @@
+# Recovery on Regtest
+
+These opt-in checks mine rewards on a temporary loopback node and generate real
+Ironwood recovery proofs. Run them when changing the scanner, path retrieval,
+or the external service formats. The regular SQLite recovery suite covers
+Sapling, Orchard and Ironwood path storage without a node or prover.
+
+Set `ZAKURAD` to the absolute path of a zakurad binary with Regtest mining
+and recovery tree RPC support. From the wallet-libraries root, run
+
+```sh
+export CARGO_PROFILE_TEST_OPT_LEVEL=2
+python3 scripts/dev.py test --config recovery-regtest --ignored regtest::compact_paths_prove_recovery
+python3 scripts/dev.py test --config recovery-regtest --ignored regtest::private_paths_prove_recovery
+```
+
+The compact test builds a small section from four mined rewards and checks it
+against the node. The private test mines 514 blocks to fill two groups and
+uses the in-process publisher and query server. Both read the paths back from
+SQLite and check a proof at each of two heights. They do not submit transactions.
+
+## Live services
+
+Use absolute paths for all binaries and checkouts. Install grpcurl and OpenSSL
+with `req -addext` support. Set the following variables before running the test.
+
+| Variable | Value |
+| --- | --- |
+| `ZTREAMER_REPO` | Ztreamer checkout containing the lightwalletd protocol definitions |
+| `ZTREAMERD` | Its ztreamerd binary |
+| `WALLET_PIR_REPO` | wallet-pir checkout containing the distribution TLS test helper |
+| `WALLET_PIR_BIN` | Directory containing pir-publisher and pir-query-server |
+| `RECOVERY_SCAN` | The recovery_wallet example built from this checkout |
+
+```sh
+cargo build --locked -p zakura-pir-client --features recovery-regtest --example recovery_wallet --profile test
+export RECOVERY_SCAN="$PWD/target/debug/examples/recovery_wallet"
+python3 scripts/dev.py test --config recovery-regtest --ignored regtest::live_services_agree
+```
+
+The scanner restores a wallet in each order, compact first and private first.
+The test checks every indexed action and every path against the mined blocks
+before using two paths in a proof.

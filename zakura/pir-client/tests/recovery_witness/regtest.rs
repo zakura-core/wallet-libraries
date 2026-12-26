@@ -1,0 +1,345 @@
+//! Recover two mined notes from SQLite, first while the recent one is in the tail,
+//! then after more blocks have filled its section or PIR group.
+use std::{path::Path, process::Command};
+
+use incrementalmerkletree::frontier::Frontier;
+use orchard::{
+    circuit::{
+        JoinSplitRecoveryInput, JoinSplitRecoveryKey, JoinSplitRecoveryWitness, LegacyLeaf,
+        RecoveryAnchor, RecoveryPath,
+    },
+    keys::{FullViewingKey, Scope, SpendingKey},
+    tree::MerkleHashOrchard,
+    value::NoteValue,
+};
+use secrecy::SecretVec;
+use zakura_pir_client::recovery_witness::{
+    Leaf, Pool, TreeState, transport, update_recovery_witnesses,
+};
+use zakura_recovery_tree::{
+    PoolSectionRoots, SectionLevel, SectionRoot, SectionRootsFile, encode_section_roots,
+};
+use zcash_client_backend::{
+    data_api::{
+        AccountBirthday, WalletWrite,
+        chain::{ChainState, scan_cached_blocks},
+        testing::TestCache,
+    },
+    proto::{
+        compact_formats::CompactBlock, service::compact_tx_streamer_client::CompactTxStreamerClient,
+    },
+    recovery::{RecoveryHeadRead, RecoveryRoots, RecoveryTreeRead, update_recovery_trees},
+};
+use zcash_client_sqlite::{
+    WalletDb, testing::BlockCache, util::SystemClock, wallet::init::init_wallet_db,
+};
+use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork};
+
+use super::{NaiveTree, ORIGIN, Service};
+use node::Node;
+
+mod compact;
+mod node;
+
+const NETWORK: &str = "Regtest";
+const POOL: Pool = Pool::Ironwood;
+// Public Regtest fixture, shared with the recovery_wallet example.
+const SEED: [u8; 32] = [7; 32];
+
+#[tokio::test]
+#[ignore = "requires ZAKURAD and optimized proof generation"]
+async fn compact_paths_prove_recovery() {
+    recover(Mode::Compact).await;
+}
+
+#[tokio::test]
+#[ignore = "requires ZAKURAD, two groups of mined notes and optimized proof generation"]
+async fn private_paths_prove_recovery() {
+    recover(Mode::Private).await;
+}
+
+#[tokio::test]
+#[ignore = "requires ZAKURAD, Ztreamer, wallet-pir and the recovery_wallet example"]
+async fn live_services_agree() {
+    recover(Mode::Live).await;
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Compact,
+    Private,
+    Live,
+}
+
+fn network() -> LocalNetwork {
+    let first = Some(BlockHeight::from_u32(1));
+    LocalNetwork {
+        overwinter: first,
+        sapling: first,
+        blossom: first,
+        heartwood: first,
+        canopy: first,
+        nu5: first,
+        nu6: first,
+        nu6_1: first,
+        nu6_2: first,
+        nu6_3: first,
+        nu7: None,
+        nu8: None,
+        nu9: None,
+    }
+}
+
+// The node has not finalized these recent blocks. Build the file independently
+// from the first four rewards and authenticate it against the node's RPC.
+fn published(leaves: &[Leaf], level: SectionLevel, trusted: TreeState) -> RecoveryRoots {
+    let root = NaiveTree::new(&leaves[..4]).0[usize::from(level.get())][0];
+    let entry = PoolSectionRoots {
+        pool: POOL,
+        tree: trusted,
+        sections: vec![SectionRoot {
+            root,
+            end_height: 4,
+        }],
+    };
+    let bytes = encode_section_roots(NETWORK, level, &[entry]).unwrap();
+    let file = SectionRootsFile::parse(&bytes, NETWORK, level).unwrap();
+    RecoveryRoots::check(&file, POOL, trusted).unwrap()
+}
+
+type Siblings = Vec<Option<[u8; 32]>>;
+
+fn checked_siblings(
+    path: Option<zcash_client_backend::recovery::RecoveryPath>,
+    position: u32,
+) -> Siblings {
+    let path = path.expect("the wallet has a path for the mined note");
+    assert_eq!(path.path().position(), position);
+    path.path().siblings().to_vec()
+}
+
+async fn recover(mode: Mode) {
+    let dir = tempfile::tempdir().unwrap();
+    let network = network();
+    let key = SpendingKey::from_zip32_seed(&SEED, 1, zip32::AccountId::ZERO).unwrap();
+    let receiver = FullViewingKey::from(&key).address_at(0u32, Scope::External);
+    let node = Node::start(dir.path(), receiver).await;
+    let group = match mode {
+        Mode::Compact => 4,
+        Mode::Private | Mode::Live => 256,
+    };
+    let first = group + 2;
+    node.mine(first).await;
+    let genesis = node.block(&network, 1).await.prev_hash();
+    let mut prior = ChainState::empty(0.into(), genesis);
+    let path = dir.path().join("wallet.sqlite");
+    let open = || WalletDb::for_path(&path, network, SystemClock, rand_10::rng()).unwrap();
+    let mut db = open();
+    init_wallet_db(&mut db, None).unwrap();
+    let birthday = AccountBirthday::from_parts(prior.clone(), None);
+    let (account, usk) = db
+        .create_account("miner", &SecretVec::new(SEED.to_vec()), &birthday, None)
+        .unwrap();
+    drop(db);
+
+    let mut cache = BlockCache::new();
+    let mut blocks = vec![];
+    let mut leaves = vec![];
+    let mut frontier = Frontier::empty();
+    let level = SectionLevel::new(2).unwrap();
+    let positions = [1, first - 1];
+    let mut proofs = vec![];
+    for height in [first, first + group] {
+        if height != first {
+            node.mine(group).await;
+        }
+        let start = prior.block_height() + 1;
+        for h in u32::from(start)..=height {
+            let block = node.block(&network, h).await;
+            let action = &block.vtx[0].ironwood_actions[0];
+            assert!(
+                frontier.append(
+                    MerkleHashOrchard::from_bytes(&action.cmx().unwrap().to_bytes()).unwrap()
+                )
+            );
+            leaves.push(Leaf::ironwood(
+                action.cmx.as_slice().try_into().unwrap(),
+                action.nullifier.as_slice().try_into().unwrap(),
+            ));
+            cache.insert(&block);
+            blocks.push(block);
+        }
+        let trusted = node.trusted(height).await;
+        assert_eq!(trusted.notes, u64::from(height));
+        let tip = blocks.last().unwrap();
+        assert_eq!(tip.hash().0, trusted.block_hash);
+        let expected = NaiveTree::new(&leaves);
+        assert_eq!(expected.root(), trusted.root);
+        let mut db = open();
+        db.update_chain_tip(height.into()).unwrap();
+        let summary = scan_cached_blocks(
+            &network,
+            cache.block_source(),
+            &mut db,
+            start,
+            &prior,
+            (height + 1 - u32::from(start)) as usize,
+        )
+        .unwrap();
+        assert_eq!(
+            summary.scanned_range().end,
+            BlockHeight::from_u32(height) + 1
+        );
+        prior = ChainState::new(
+            height.into(),
+            tip.hash(),
+            Frontier::empty(),
+            Frontier::empty(),
+            frontier.clone(),
+        );
+
+        let siblings = match mode {
+            Mode::Compact => {
+                let roots = if height == first {
+                    published(&leaves, level, node.trusted(4).await)
+                } else {
+                    RecoveryRoots::stored(POOL, level)
+                };
+                let mut client =
+                    CompactTxStreamerClient::new(compact::Blocks(blocks.clone().into()));
+                update_recovery_trees(&mut client, &network, &mut db, &[roots.trust(trusted)])
+                    .await
+                    .unwrap();
+                drop(db);
+                let paths = open()
+                    .get_recovery_paths(level, POOL, &positions, &trusted)
+                    .unwrap();
+                let mut paths = paths.into_iter();
+                assert_eq!(paths.len(), positions.len());
+                positions.map(|pos| checked_siblings(paths.next().unwrap(), pos))
+            }
+            Mode::Private => {
+                let server =
+                    Service::on_network(NETWORK, &leaves, &leaves, height, trusted.block_hash);
+                let head = transport::head(ORIGIN, &server, NETWORK, POOL)
+                    .await
+                    .unwrap();
+                update_recovery_witnesses(ORIGIN, &server, NETWORK, &mut db, &head, &trusted)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    server.requests(),
+                    super::ONE_GROUP,
+                    "only the newly filled group needs a query"
+                );
+                drop(db);
+                let db = open();
+                positions.map(|pos| {
+                    checked_siblings(db.get_recovery_path_at_head(pos, &trusted).unwrap(), pos)
+                })
+            }
+            Mode::Live => {
+                drop(db);
+                let all = check_services(dir.path(), &node.url, &blocks, &trusted, &expected);
+                positions.map(|p| all[p as usize].clone())
+            }
+        };
+        let notes = open()
+            .get_unspent_ironwood_notes_at_historical_height(account, height.into())
+            .unwrap();
+        assert_eq!(notes.len(), height as usize);
+        let inputs = std::array::from_fn(|i| {
+            let position = positions[i];
+            assert_eq!(siblings[i], expected.siblings(position));
+            let note = *notes
+                .iter()
+                .find(|n| u64::from(n.note_commitment_tree_position()) == u64::from(position))
+                .unwrap()
+                .note();
+            let path = RecoveryPath::new(
+                position,
+                LegacyLeaf::from(&note),
+                siblings[i].as_slice().try_into().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(path.root().to_bytes(), trusted.root);
+            (
+                JoinSplitRecoveryInput::new(note, path),
+                (receiver, NoteValue::from_raw(note.value().inner() - 1)),
+            )
+        });
+        let outputs = inputs.each_ref().map(|(_, output)| *output);
+        let witness = JoinSplitRecoveryWitness::<2>::new(
+            *usk.orchard(),
+            RecoveryAnchor::from_bytes(trusted.root),
+            inputs.map(|(input, _)| input),
+            outputs,
+            rand_10::rng(),
+        )
+        .unwrap();
+        assert_eq!(witness.statement().value_balance, 2);
+        proofs.push(witness);
+        if matches!(mode, Mode::Live) {
+            break;
+        }
+    }
+    drop(node);
+    let key = JoinSplitRecoveryKey::<2>::new().unwrap();
+    let sighash = [0x5a; 32];
+    for witness in proofs {
+        let proof = key.prove(&witness, &sighash).unwrap();
+        assert!(key.verify(witness.statement(), &sighash, &proof));
+    }
+}
+
+fn check_services(
+    dir: &Path,
+    rpc: &str,
+    blocks: &[CompactBlock],
+    trusted: &TreeState,
+    expected: &NaiveTree,
+) -> Vec<Siblings> {
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recovery_witness/regtest/services.py");
+    let status = Command::new("python3")
+        .arg(script)
+        .arg(rpc)
+        .arg(hex::encode(blocks[0].prev_hash().0))
+        .arg(trusted.height.to_string())
+        .arg(hex::encode(trusted.block_hash))
+        .arg(trusted.notes.to_string())
+        .arg(hex::encode(trusted.root))
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(status.success(), "live recovery service check failed");
+    let indexed: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(dir.join("compact.json")).unwrap()).unwrap();
+    assert_eq!(indexed.len(), blocks.len());
+    for (found, block) in indexed.iter().zip(blocks) {
+        let a = &block.vtx[0].ironwood_actions[0];
+        assert_eq!(
+            *found,
+            serde_json::json!([
+                block.height,
+                hex::encode(&block.hash),
+                [[
+                    hex::encode(&a.nullifier),
+                    hex::encode(&a.cmx),
+                    hex::encode(&a.ephemeral_key),
+                    hex::encode(&a.ciphertext)
+                ]]
+            ])
+        );
+    }
+    let mut restored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("wallet.json")).unwrap()).unwrap();
+    let positions: Vec<u32> = serde_json::from_value(restored["positions"].take()).unwrap();
+    let paths: Vec<Siblings> = serde_json::from_value(restored["siblings"].take()).unwrap();
+    assert_eq!(positions, (0..trusted.height).collect::<Vec<_>>());
+    assert_eq!(paths.len(), positions.len());
+    for (position, path) in positions.into_iter().zip(&paths) {
+        assert_eq!(*path, expected.siblings(position));
+    }
+    paths
+}
