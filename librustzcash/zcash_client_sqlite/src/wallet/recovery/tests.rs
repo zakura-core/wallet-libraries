@@ -21,7 +21,7 @@ use tonic::{
 
 use zcash_client_backend::{
     data_api::{
-        Account, AccountBirthday, WalletRead, WalletWrite,
+        Account, AccountBirthday, TransactionStatus, WalletRead, WalletWrite,
         testing::{
             AddressType, FakeCompactOutput, IronwoodFvk, TestBuilder, TestRng, TestState,
             orchard::OrchardPoolTester, pool::ShieldedPoolTester, sapling::SaplingPoolTester,
@@ -32,10 +32,11 @@ use zcash_client_backend::{
         service::{BlockRange, PoolType, compact_tx_streamer_client::CompactTxStreamerClient},
     },
     recovery::{
-        BlockProblem, RecoveryRoots, UpdateError, start_over, unconfirmed_section_ends,
-        update_recovery_trees,
+        BlockProblem, RecoveryHeadRead as _, RecoveryHeadWrite as _, RecoveryRoots, UpdateError,
+        start_over, unconfirmed_section_ends, update_recovery_trees,
         zakura_recovery_tree::{
-            PoolSectionRoots, SectionRootsFile, Tail, TreeState, encode_section_roots,
+            GroupLayout, GroupTree, Head, HeadBlock, LowerSiblings, PoolSectionRoots,
+            SectionRootsFile, Tail, TreeState, encode_section_roots,
         },
     },
 };
@@ -2576,4 +2577,327 @@ fn an_interrupted_download_cannot_reset_the_tail_limit() {
     test.start_over(&roots[0]).unwrap();
     test.fault(Fault::None);
     test.update(&roots).unwrap();
+}
+
+/// The head after the block at `height`, and the siblings of the wallet's note at position 1, as
+/// if other people's notes had filled its group.
+fn head_of_full_group(test: &Test, height: u32) -> (Head, TreeState, LowerSiblings) {
+    let mut leaves = test
+        .leaves(Pool::Ironwood, height)
+        .iter()
+        .map(|leaf| Leaf::from_bytes(Pool::Ironwood, leaf).unwrap())
+        .collect::<Vec<_>>();
+    leaves.resize(300, Leaf::ironwood(&[1; 32], &[2; 32]));
+    let mut tree = GroupTree::new(Pool::Ironwood, GroupLayout::PRODUCTION);
+    let hashes = (0..)
+        .zip(&leaves)
+        .map(|(position, leaf)| leaf.hash(position))
+        .collect::<Vec<_>>();
+    tree.append(0, &hashes).unwrap();
+    let head = tree.head(HeadBlock {
+        height,
+        block_hash: test.trusted(Pool::Ironwood, height).block_hash,
+        table_id: [3; 32],
+    });
+    let encoded = leaves
+        .iter()
+        .map(|leaf| leaf.as_bytes().to_vec())
+        .collect::<Vec<_>>();
+    let trusted = TreeState {
+        height,
+        block_hash: test.trusted(Pool::Ironwood, height).block_hash,
+        notes: leaves.len() as u64,
+        root: NaiveTree::new(Pool::Ironwood, &encoded).root(),
+    };
+    let siblings = head
+        .check(&trusted)
+        .unwrap()
+        .check_row(1, &leaves[1], &tree.row(0).unwrap())
+        .unwrap();
+    (head, trusted, siblings)
+}
+
+#[test]
+fn a_head_is_stored_only_for_a_block_in_the_wallets_chain() {
+    let mut test = Test::new(&[(Pool::Ironwood, &[NOT, OWN]), (Pool::Ironwood, &[NOT])]);
+    let tip = test.tip();
+    let (head, _, siblings) = head_of_full_group(&test, tip);
+    let (earlier_head, _, _) = head_of_full_group(&test, START);
+    let siblings = [(
+        1,
+        test.db().recovery_head_notes().unwrap()[0].leaf,
+        siblings,
+    )];
+
+    test.roll_back(START);
+    let db = test.st.wallet_mut().db_mut();
+    assert!(matches!(
+        db.put_recovery_head(&head, &siblings),
+        Err(SqliteClientError::RecoveryTreesChanged)
+    ));
+    assert_eq!(db.recovery_head().unwrap(), None);
+    assert_eq!(db.recovery_head_notes().unwrap()[0].siblings, None);
+
+    test.extend(&[(Pool::Ironwood, &[OWN])]);
+    let db = test.st.wallet_mut().db_mut();
+    assert!(matches!(
+        db.put_recovery_head(&head, &siblings),
+        Err(SqliteClientError::RecoveryTreesChanged)
+    ));
+    db.put_recovery_head(&earlier_head, &siblings).unwrap();
+
+    // A rollback above the head's block keeps it.
+    test.roll_back(START);
+    assert_eq!(test.db().recovery_head().unwrap(), Some(earlier_head));
+}
+
+#[test]
+fn stored_siblings_are_checked_and_go_with_their_note() {
+    let mut test = Test::new(&[(Pool::Ironwood, &[NOT, OWN])]);
+    let (head, trusted, siblings) = head_of_full_group(&test, START);
+    let db = test.st.wallet_mut().db_mut();
+    let leaf = db.recovery_head_notes().unwrap()[0].leaf;
+    db.put_recovery_head(&head, &[(1, leaf, siblings)]).unwrap();
+    let path = db.get_recovery_path_at_head(1, &trusted).unwrap().unwrap();
+    assert_eq!(*path.root(), trusted.root);
+    // Even valid stored siblings cannot authorize a path for another tree state.
+    for other in [
+        TreeState {
+            root: [9; 32],
+            ..trusted
+        },
+        TreeState {
+            notes: trusted.notes + 1,
+            ..trusted
+        },
+        TreeState {
+            block_hash: [9; 32],
+            ..trusted
+        },
+        TreeState {
+            height: trusted.height + 1,
+            ..trusted
+        },
+    ] {
+        assert_eq!(db.get_recovery_path_at_head(1, &other).unwrap(), None);
+    }
+    // The wallet has no note here.
+    assert_eq!(db.get_recovery_path_at_head(0, &trusted).unwrap(), None);
+
+    db.conn
+        .execute_batch("UPDATE recovery_note_paths SET siblings = zeroblob(256)")
+        .unwrap();
+    assert_eq!(db.get_recovery_path_at_head(1, &trusted).unwrap(), None);
+    db.conn
+        .execute_batch("UPDATE recovery_heads SET head = zeroblob(length(head))")
+        .unwrap();
+    assert!(matches!(
+        db.get_recovery_path_at_head(1, &trusted),
+        Err(SqliteClientError::CorruptedData(_))
+    ));
+
+    let account = test.st.test_account().unwrap().id();
+    let db = test.st.wallet_mut().db_mut();
+    db.delete_account(account).unwrap();
+    let stored = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM recovery_note_paths", [], |row| {
+            row.get::<_, u32>(0)
+        })
+        .unwrap();
+    assert_eq!(stored, 0);
+}
+
+/// The positions and leaves of the notes that a head has to give a path for.
+fn head_notes(test: &Test) -> Vec<(u32, Vec<u8>)> {
+    let notes = test.db().recovery_head_notes().unwrap();
+    notes
+        .iter()
+        .map(|note| (note.position, note.leaf.as_bytes().to_vec()))
+        .collect()
+}
+
+#[test]
+fn a_spent_note_is_left_out_until_its_spend_is_rolled_back() {
+    let mut test = Test::new(&[(Pool::Ironwood, &[NOT])]);
+    let key = IronwoodFvk(OrchardPoolTester::test_account_fvk(&test.st));
+    let value = Zatoshis::const_from_u64(50_000);
+    let (received, _, nullifier) =
+        test.st
+            .generate_next_block(&key, AddressType::DefaultExternal, value);
+    test.st.scan_cached_blocks(received, 1);
+    let positions = |test: &Test| {
+        let notes = head_notes(test);
+        notes.iter().map(|note| note.0).collect::<Vec<_>>()
+    };
+    assert_eq!(positions(&test), [1]);
+
+    let stranger = OrchardPoolTester::sk_default_address(&OrchardPoolTester::sk(&[7; 32]));
+    let payment = Zatoshis::const_from_u64(10_000);
+    let (spent, _) =
+        test.st
+            .generate_next_block_spending(&key, (nullifier, value), stranger, payment);
+    test.st.scan_cached_blocks(spent, 1);
+    assert_eq!(positions(&test), [2], "only the change is unspent");
+
+    test.roll_back(received.into());
+    assert_eq!(positions(&test), [1]);
+}
+
+#[test]
+fn a_note_is_left_out_after_a_rollback_until_its_new_block_is_scanned() {
+    let mut test = Test::new(&[(Pool::Ironwood, &[NOT]), (Pool::Ironwood, &[OWN])]);
+    let txid = test.chain().blocks[1].vtx[0].txid();
+    test.roll_back(START);
+    assert_eq!(head_notes(&test), []);
+
+    // Another note of the wallet takes its place.
+    test.extend(&[(Pool::Ironwood, &[OWN])]);
+    let new = [(1, test.leaves(Pool::Ironwood, START + 1).remove(1))];
+    assert_eq!(head_notes(&test), new);
+
+    // The old transaction is mined again, in a block the wallet has not scanned.
+    let mined = TransactionStatus::Mined((START + 2).into());
+    let db = test.st.wallet_mut().db_mut();
+    db.set_transaction_status(txid, mined).unwrap();
+    assert_eq!(head_notes(&test), new);
+}
+
+#[test]
+fn a_private_query_cannot_restore_a_deleted_accounts_note() {
+    let mut test = Test::new(&[(Pool::Ironwood, &[NOT, OWN])]);
+    let (head, _, siblings) = head_of_full_group(&test, START);
+    let leaf = test.db().recovery_head_notes().unwrap()[0].leaf;
+    let account = test.st.test_account().unwrap().id();
+    test.second_wallet().delete_account(account).unwrap();
+    let db = test.st.wallet_mut().db_mut();
+    assert!(matches!(
+        db.put_recovery_head(&head, &[(1, leaf, siblings)]),
+        Err(SqliteClientError::RecoveryTreesChanged)
+    ));
+    assert_eq!(db.recovery_head().unwrap(), None);
+    let rows: u32 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM recovery_note_paths", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn compact_tail_and_private_group_share_one_note_in_either_order() {
+    for compact_first in [true, false] {
+        let mut test = Test::with_level(SectionLevel::PRODUCTION, &[(Pool::Ironwood, &[NOT, OWN])]);
+        let (head, trusted, siblings) = head_of_full_group(&test, START);
+        let compact = test.trusted(Pool::Ironwood, START);
+        let roots = [RecoveryRoots::stored(
+            Pool::Ironwood,
+            SectionLevel::PRODUCTION,
+        )];
+        if compact_first {
+            test.update(&roots).unwrap();
+        }
+        let leaf = test.db().recovery_head_notes().unwrap()[0].leaf;
+        test.st
+            .wallet_mut()
+            .db_mut()
+            .put_recovery_head(&head, &[(1, leaf, siblings)])
+            .unwrap();
+        if !compact_first {
+            let note = test.db().recovery_notes(Pool::Ironwood).unwrap().remove(0);
+            assert!(note.leaf.is_none() && note.section_path.is_none());
+            test.update(&roots).unwrap();
+        }
+        assert_eq!(
+            *test.path(Pool::Ironwood, 1, START).unwrap().root(),
+            compact.root
+        );
+        assert_eq!(
+            *test
+                .db()
+                .get_recovery_path_at_head(1, &trusted)
+                .unwrap()
+                .unwrap()
+                .root(),
+            trusted.root
+        );
+        let rows: u32 = test
+            .db()
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM recovery_note_paths WHERE leaf IS NOT NULL
+             AND section IS NULL AND length(siblings) = 256",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+}
+
+#[test]
+fn late_private_update_cannot_replace_a_newer_head() {
+    let pool = Pool::Ironwood;
+    let mut test = Test::new(&[(pool, &[NOT, OWN]), (pool, &[NOT])]);
+    let (older, _, siblings) = head_of_full_group(&test, START);
+    let (newer, _, _) = head_of_full_group(&test, test.tip());
+    let db = test.st.wallet_mut().db_mut();
+    let pending = [(1, db.recovery_head_notes().unwrap()[0].leaf, siblings)];
+    db.put_recovery_head(&newer, &[]).unwrap();
+    assert!(matches!(
+        db.put_recovery_head(&older, &pending),
+        Err(SqliteClientError::RecoveryTreesChanged)
+    ));
+    assert_eq!(db.recovery_head().unwrap(), Some(newer));
+    assert_eq!(db.recovery_head_notes().unwrap()[0].siblings, None);
+
+    // Once a rollback removes the newer head, the earlier one is usable again.
+    test.roll_back(START);
+    test.st
+        .wallet_mut()
+        .db_mut()
+        .put_recovery_head(&older, &pending)
+        .unwrap();
+    assert_eq!(test.db().recovery_head().unwrap(), Some(older));
+}
+
+#[test]
+fn late_private_update_keeps_a_matching_compact_section_path() {
+    let pool = Pool::Ironwood;
+    let level = SectionLevel::PRODUCTION;
+    let mut test = Test::with_level(level, &[(pool, &[NOT, OWN]), (pool, &[NOT])]);
+    let (head, trusted, siblings) = head_of_full_group(&test, START);
+    let tip = test.scanned();
+    let mut leaves = test.leaves(pool, START);
+    leaves.resize(
+        1 << level.get(),
+        Leaf::ironwood(&[1; 32], &[2; 32]).as_bytes().to_vec(),
+    );
+    let tree = NaiveTree::new(pool, &leaves);
+    let section = SectionRoot {
+        root: tree.rows[16][0],
+        end_height: tip.0,
+    };
+    let db = test.st.wallet_mut().db_mut();
+    let leaf = db.recovery_head_notes().unwrap()[0].leaf;
+    let path = SectionPath::from_stored(level, 1, leaf, tree.siblings(1)[..16].to_vec()).unwrap();
+    db.replace_recovery_sections(pool, tip, &[section]).unwrap();
+    db.put_recovery_paths(pool, 0, &section.root, from_ref(&path))
+        .unwrap();
+
+    let pending = [(1, leaf, siblings)];
+    db.put_recovery_head(&head, &pending).unwrap();
+    assert_eq!(
+        db.recovery_notes(pool).unwrap()[0].section_path.as_ref(),
+        Some(&path)
+    );
+    assert!(db.get_recovery_path_at_head(1, &trusted).unwrap().is_some());
+
+    // A stale section whose lower hashes no longer match must still be repairable.
+    db.conn
+        .execute_batch("UPDATE recovery_note_paths SET siblings = zeroblob(512)")
+        .unwrap();
+    assert!(db.get_recovery_path_at_head(1, &trusted).unwrap().is_none());
+    db.put_recovery_head(&head, &pending).unwrap();
+    assert!(db.get_recovery_path_at_head(1, &trusted).unwrap().is_some());
+    assert!(db.recovery_notes(pool).unwrap()[0].section_path.is_none());
 }

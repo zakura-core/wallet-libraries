@@ -19,6 +19,10 @@ and this library adheres to Rust's notion of
   `BlockProblem` and `ROLLBACK_DEPTH`. It re-exports `zakura_recovery_tree`. An
   update never removes section roots that the caller vouched for: blocks that do
   not fit to them end it with `UpdateError::BlocksDoNotFit`.
+  With `orchard`, it also has `RecoveryHeadRead` and `RecoveryHeadWrite`, the
+  storage traits for Ironwood paths made from a public head of the tree.
+  Private updates supply the leaf with each checked set of siblings so both
+  recovery methods can reuse the same completed path.
 
 ## [0.2.0-rc.14] - 2026-12-22
 

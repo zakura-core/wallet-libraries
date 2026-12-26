@@ -32,6 +32,12 @@ pub use zakura_pir_protocol::recovery_witness::*;
 mod client;
 mod plan;
 pub mod transport;
+#[cfg(feature = "recovery-witness-wallet")]
+mod wallet;
 
 pub use client::Client;
 pub use plan::Batch;
+#[cfg(feature = "recovery-witness-wallet")]
+pub use wallet::{
+    UpdateError, update_recovery_witnesses, update_recovery_witnesses_with_min_queries,
+};

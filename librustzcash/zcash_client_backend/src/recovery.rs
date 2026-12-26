@@ -77,6 +77,9 @@
 //! Path reads require the independently trusted tree for the requested block. If the stored
 //! tree disagrees, no path is returned. Pass that tree to [`RecoveryRoots::trust`] and update
 //! again to repair the tail.
+//!
+//! With the `orchard` feature, `RecoveryHeadRead` and `RecoveryHeadWrite` also support
+//! paths from a public Ironwood head and private queries.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -107,6 +110,11 @@ use crate::{
         service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
     },
 };
+
+#[cfg(feature = "orchard")]
+mod head;
+#[cfg(feature = "orchard")]
+pub use head::{RecoveryHeadNote, RecoveryHeadRead, RecoveryHeadWrite};
 
 /// The number of blocks a wallet can roll back without downloading a section again that filled in
 /// the tail. This is the depth to which wallets keep checkpoints of the ordinary note trees.

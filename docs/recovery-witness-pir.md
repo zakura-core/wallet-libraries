@@ -16,6 +16,7 @@ with its `recovery-witness` feature.
 | Publication builder | `zakura-pir-publisher`, `recovery-witness` | `NoteTree`, `TableRows`, `BuiltTable` |
 | Query server | `zakura-pir-query-server`, `recovery-witness` | `server::Server` |
 | Wallet client | `zakura-pir-client`, `recovery-witness` | `Client`, `Batch`, `CheckedGroup`, `transport` |
+| Wallet step | `zakura-pir-client`, `recovery-witness-wallet` | `update_recovery_witnesses` |
 
 The formats without `native` need only the path library and SHA-256. The wallet client
 compiles neither server role.
@@ -83,6 +84,55 @@ caller-supplied `Transport`, which enforces the response limits it is given. A t
 change between steps is reported as `Error::Revision` (HTTP 410), after which the wallet
 starts again from the head.
 
+## The wallet step
+
+`update_recovery_witnesses` does the rest for a wallet's unspent Ironwood notes, once the caller has a
+head and a tree to compare it with. The caller
+
+1. downloads the Ironwood head with `transport::head`,
+2. scans at least up to the height of the head,
+3. gets the `TreeState` after the block at that height from a source it trusts,
+4. and calls `update_recovery_witnesses` with both.
+
+The default minimum is one query. To request more cover, call
+`update_recovery_witnesses_with_min_queries` with a final argument such as
+`NonZeroU16::new(4).unwrap()`. Both calls skip the session and queries if no rows are missing.
+
+The update then works as follows.
+
+1. It compares the block hash of the trusted tree with the wallet's own. If they differ, it
+   asks for nothing.
+2. It compares the head with the trusted tree.
+3. It looks for notes whose stored siblings are missing or do not fit the head. A note newer
+   than the head is left out.
+4. If rows are needed, it sends one batch and verifies each answer against the head.
+   Notes in the same group reuse a single verified tree. The wallet checks each leaf and
+   position separately before saving its siblings.
+5. It stores the head and the new siblings in one database transaction, after checking once
+   more that the head's block is in the wallet's chain. If a newer head was saved during
+   the download, the update fails without writing. If compact recovery completed a section,
+   the wallet keeps the full path when its lower hashes match the downloaded group.
+
+If anything fails, nothing is stored and the caller gets an error. The step never retries and
+never downloads the notes another way; the caller may start again with a new head. An
+update keeps nothing when it fails, so a wallet with notes in thousands of groups may need
+longer than the time an old table stays available.
+
+The SQLite wallet keeps the accepted public head in `recovery_heads`. Both recovery methods
+share one row per pool and note position in `recovery_note_paths`. While a section is open,
+PIR stores eight siblings for each completed group. Compact recovery ignores those siblings
+and can add a leaf from a downloaded block. When the section fills, either method can store
+the full 16 siblings and the leaf in the same row. A later private update can then skip
+the row request, and a compact update can skip downloading that section. The methods do
+not switch automatically.
+
+PIR derives the leaf from the wallet's own note. Both methods check ownership again in
+the write transaction, so a pending download cannot put a deleted account's notes back.
+A rollback below the head's block removes the head. Cached siblings can survive, but
+`get_recovery_path_at_head` checks them against a head verified with the caller's trusted
+tree state before returning a path. Compact reads independently check the same trusted
+state against the tree built from section roots and recent blocks.
+
 ## What the server sees
 
 Each query is encrypted over every allocated row. The client counts distinct wanted groups,
@@ -99,14 +149,18 @@ the table they name. A wallet that repeats a plan, or plans again after an answe
 For this reason every query of a plan is sent and answered before any answer is read:
 `Batch::finish` takes all responses at once, and a transport error ends the whole plan.
 
+The time of a request can also tell which group a wallet wants. If an application updates at
+every block, it asks as soon as the group of its note fills, so its note is likely in the group
+that just filled. Even an honest server learns this if it keeps logs. An application can instead
+update when it needs a path, rather than at every block.
+
 This privacy assumes an honest server, as Receiver's assumes an honest publisher. A
 bad answer causes the same failure whether it was wanted or cover. Retries are still
 visible. A dishonest server can also give each wallet a head with
 its own table ID, since a wallet cannot check the digest of rows it never downloads, and so
-tell wallets apart. A wallet that asks right after a table change hints that its note is in
-the group that just filled. None of this gets a wrong row accepted: `CheckedHead::check_group` ties
-every row to the root the wallet trusts. The wallet follows no schedule to hide these: it
-asks when it needs a row and reports an error if the lookup fails.
+tell wallets apart. None of this gets a wrong row accepted: `CheckedHead::check_group` ties every row
+to the root the wallet trusts. The wallet step follows no schedule to hide any of this: it asks
+when it is called and a row is needed, and reports an error if the lookup fails.
 
 ## Messages
 
@@ -118,7 +172,8 @@ asks when it needs a row and reports an error if the lookup fails.
 | Response | the 52-byte header, then 12,800 bytes: 12,852 |
 
 At 8,192 rows a single group costs about 43 KB up and 13 KB down by default,
-or 170 KB up and 51 KB down with a minimum of four. The session file is fetched once per table.
+or 170 KB up and 51 KB down with a minimum of four. Each wallet update that needs
+a row also downloads the session file (56 KB).
 
 ## Measurements
 
@@ -161,5 +216,5 @@ A wrong decryption is refused, since its row does not hash to the head's root
 
 ## Not built here
 
-The HTTP routes, the head and table refresh loop, persistence of trees and tables, and the
-wallet's storage of returned siblings belong to the service and the wallet.
+The HTTP routes, the head and table refresh loop and the persistence of trees and tables
+belong to the service. A source for the trusted tree belongs to the application.

@@ -267,6 +267,7 @@ mod tests {
             "ironwood_one_time_unchecked_raw",
             "ironwood_spend_journal",
             "ironwood_spend_journal_nullifiers",
+            "recovery_heads",
             "recovery_note_paths",
             "recovery_sections",
             "recovery_tail_blocks",

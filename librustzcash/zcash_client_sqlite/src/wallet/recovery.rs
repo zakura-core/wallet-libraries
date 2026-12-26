@@ -4,10 +4,12 @@
 //! - `recovery_sections` holds the roots of full sections that the caller vouched for, without gaps
 //!   from section 0. A partly filled section is never stored, so the number of rows also gives
 //!   the number of notes.
-//! - `recovery_note_paths` holds the leaves of the wallet's notes. The path inside the section is
-//!   added once the section's root is stored.
+//! - `recovery_note_paths` shares one row per note. A section number marks a complete
+//!   section path. Without it, siblings cover only a PIR group and the leaf is optional.
 //! - `recovery_tail_blocks` holds the leaf hashes of the blocks after those sections, and of
 //!   sections that a rollback can still reach.
+//!
+//! The `head` module has the storage for paths made from a public head of the tree.
 
 use std::borrow::{Borrow, BorrowMut};
 
@@ -40,14 +42,10 @@ impl<C: Borrow<Connection>, P: consensus::Parameters, CL, R> RecoveryTreeRead
         positions: &[u32],
         trusted: &TreeState,
     ) -> Result<Vec<Option<RecoveryPath>>, Self::Error> {
-        let conn = self.conn.borrow();
         // Sections, tail and paths must come from one consistent read.
-        if conn.is_autocommit() {
-            let tx = conn.unchecked_transaction()?;
-            paths(&tx, level, pool, positions, trusted)
-        } else {
+        in_one_read(self.conn.borrow(), |conn| {
             paths(conn, level, pool, positions, trusted)
-        }
+        })
     }
 
     fn recovery_sections(&self, pool: Pool) -> Result<Vec<SectionRoot>, Self::Error> {
@@ -133,6 +131,18 @@ impl<C: BorrowMut<Connection>, P: consensus::Parameters, CL: Clock, R: Rng> Reco
         end_height: u32,
     ) -> Result<(), Self::Error> {
         self.transactionally(|wdb| forget_tail(wdb.conn.0, pool, section, end_height))
+    }
+}
+
+/// Runs several reads in one transaction, so that they see the same state of the database.
+fn in_one_read<T>(
+    conn: &Connection,
+    read: impl FnOnce(&Connection) -> Result<T, SqliteClientError>,
+) -> Result<T, SqliteClientError> {
+    if conn.is_autocommit() {
+        read(&*conn.unchecked_transaction()?)
+    } else {
+        read(conn)
     }
 }
 
@@ -230,7 +240,8 @@ pub(crate) fn tail_matches_scan(conn: &Connection, pool: Pool) -> Result<bool, S
 pub(crate) fn notes(conn: &Connection, pool: Pool) -> Result<Vec<RecoveryNote>, SqliteClientError> {
     let prefix = table_prefix(pool);
     conn.prepare_cached(&format!(
-        "SELECT DISTINCT rn.commitment_tree_position, path.leaf, path.siblings
+        "SELECT DISTINCT rn.commitment_tree_position, path.leaf,
+            CASE WHEN path.section IS NOT NULL THEN path.siblings END
          FROM {prefix}_received_notes rn
          JOIN accounts a ON a.id = rn.account_id
          JOIN transactions tx ON tx.id_tx = rn.transaction_id
@@ -349,7 +360,8 @@ fn path(
 ) -> Result<Option<RecoveryPath>, SqliteClientError> {
     let Some((leaf, siblings)) = conn
         .prepare_cached(
-            "SELECT leaf, siblings FROM recovery_note_paths WHERE pool = ? AND position = ?",
+            "SELECT leaf, CASE WHEN section IS NOT NULL THEN siblings END
+             FROM recovery_note_paths WHERE pool = ? AND position = ? AND leaf IS NOT NULL",
         )?
         .query_row(params![code(pool), position], |row| {
             Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
@@ -383,6 +395,8 @@ fn remove_dependents(conn: &Connection) -> Result<(), SqliteClientError> {
     conn.execute_batch(
         "UPDATE recovery_note_paths SET section = NULL, siblings = NULL
          WHERE section IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM recovery_heads h WHERE h.pool = recovery_note_paths.pool
+         ) AND NOT EXISTS (
             SELECT 1 FROM recovery_sections s
             WHERE s.pool = recovery_note_paths.pool AND s.section = recovery_note_paths.section
          );
@@ -422,6 +436,8 @@ pub(crate) fn truncate_to_height(
         "DELETE FROM recovery_sections WHERE end_height > ?",
         [height],
     )?;
+    // A later head must recheck any siblings that survive this rollback.
+    conn.execute("DELETE FROM recovery_heads WHERE height > ?", [height])?;
     remove_dependents(conn)
 }
 
@@ -500,7 +516,7 @@ pub(crate) fn restart_tail(
     put_sections(conn, pool, tip, sections_before.len() as u32, more, &[])
 }
 
-/// Removes the leaves of notes that no account has any more.
+/// Removes the leaves and siblings of notes that no account has any more.
 pub(crate) fn remove_unowned_notes(conn: &rusqlite::Transaction) -> Result<(), SqliteClientError> {
     for pool in [Pool::Sapling, Pool::Orchard, Pool::Ironwood] {
         conn.execute(
@@ -610,7 +626,10 @@ pub(crate) fn put_tail_blocks(
         conn.execute(
             "INSERT INTO recovery_note_paths (pool, position, leaf) VALUES (?, ?, ?)
              ON CONFLICT (pool, position) DO UPDATE SET leaf = excluded.leaf
-             WHERE siblings IS NULL",
+             WHERE section IS NULL OR NOT EXISTS (
+                SELECT 1 FROM recovery_sections s
+                WHERE s.pool = recovery_note_paths.pool AND s.section = recovery_note_paths.section
+             )",
             params![code(pool), position, leaf.as_bytes()],
         )?;
     }
@@ -706,5 +725,7 @@ pub(crate) fn forget_tail(
     remove_dependents(conn)
 }
 
+#[cfg(feature = "orchard")]
+mod head;
 #[cfg(all(test, feature = "orchard"))]
 mod tests;
