@@ -4,6 +4,8 @@
 
 ### Added
 
+- Update compact and private recovery paths through a configured Ztreamer channel after scanning.
+
 - Choose a minimum batch size with `Client::with_min_queries`. The default is one query.
 - Prepare an encrypted batch with `Client::prepare` and reuse each verified group across notes.
 - Each batch verifies every row against the checked head, including covers.
