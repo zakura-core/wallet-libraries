@@ -197,7 +197,11 @@ mod tests {
         }
 
         fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
-            Some(if nu == NetworkUpgrade::Nu8 { 10 } else { 1 }.into())
+            match nu {
+                NetworkUpgrade::Nu9 => None,
+                NetworkUpgrade::Nu8 => Some(10.into()),
+                _ => Some(1.into()),
+            }
         }
     }
 

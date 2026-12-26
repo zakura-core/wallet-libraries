@@ -4,7 +4,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 #[cfg(feature = "orchard")]
 use zcash_primitives::transaction::builder::BundlePadding;
 use zcash_primitives::transaction::fees::{
-    FeeRule, transparent, zip317::MINIMUM_FEE, zip317::P2PKH_STANDARD_OUTPUT_SIZE,
+    FeeRule, IronwoodFeeInputs, transparent, zip317::MINIMUM_FEE,
+    zip317::P2PKH_STANDARD_OUTPUT_SIZE,
 };
 #[cfg(feature = "orchard")]
 use zcash_protocol::zip318::PoolMigrationConstants;
@@ -545,7 +546,7 @@ where
             sapling_input_count,
             sapling_output_count(0)?,
             orchard_action_count(0)?,
-            ironwood_action_count(OutputManifest::ZERO)?,
+            IronwoodFeeInputs::without_payloads(ironwood_action_count(OutputManifest::ZERO)?),
         )
         .map_err(|fee_error| ChangeError::StrategyError(E::from(fee_error)))?;
 
@@ -680,7 +681,9 @@ where
                         sapling_input_count,
                         sapling_output_count(target_change_counts.sapling())?,
                         orchard_action_count(target_change_counts.orchard())?,
-                        ironwood_action_count(target_change_counts)?,
+                        IronwoodFeeInputs::without_payloads(ironwood_action_count(
+                            target_change_counts,
+                        )?),
                     )
                     .map_err(|fee_error| ChangeError::StrategyError(E::from(fee_error)))?,
             );
@@ -725,7 +728,9 @@ where
                         } else {
                             0
                         })?,
-                        ironwood_action_count(OutputManifest::for_pool(change_pool, split_count))?,
+                        IronwoodFeeInputs::without_payloads(ironwood_action_count(
+                            OutputManifest::for_pool(change_pool, split_count),
+                        )?),
                     )
                     .map_err(|fee_error| ChangeError::StrategyError(E::from(fee_error)))?
             } else {

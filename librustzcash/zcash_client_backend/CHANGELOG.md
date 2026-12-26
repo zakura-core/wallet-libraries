@@ -24,6 +24,11 @@ and this library adheres to Rust's notion of
   Private updates supply the leaf with each checked set of siblings so both
   recovery methods can reuse the same completed path.
 
+### Changed
+
+- Use Common 8.0.0-alpha.6. The standard fee rule now takes `IronwoodFeeInputs`
+  so fees account for opaque payloads as well as the number of actions.
+
 ## [0.2.0-rc.14] - 2026-12-22
 
 ### Changed

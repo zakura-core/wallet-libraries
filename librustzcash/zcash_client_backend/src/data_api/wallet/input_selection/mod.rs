@@ -28,7 +28,7 @@ use zcash_address::{ConversionError, ZcashAddress};
 use zcash_keys::address::{Address, UnifiedAddress};
 use zcash_primitives::transaction::{
     TxVersion,
-    fees::{FeeRule, zip317::P2PKH_STANDARD_OUTPUT_SIZE},
+    fees::{FeeRule, IronwoodFeeInputs, zip317::P2PKH_STANDARD_OUTPUT_SIZE},
 };
 use zcash_protocol::{
     PoolType, ShieldedPool,
@@ -2183,7 +2183,7 @@ fn send_max_from_notes<
                 spendable_notes.sapling().len(),
                 sapling_output_count,
                 orchard_action_count,
-                ironwood_action_count,
+                IronwoodFeeInputs::without_payloads(ironwood_action_count),
             )
             .map(|fee| (fee, None)),
         Address::Transparent(_) => fee_rule
@@ -2195,7 +2195,7 @@ fn send_max_from_notes<
                 spendable_notes.sapling().len(),
                 sapling_output_count,
                 orchard_action_count,
-                ironwood_action_count,
+                IronwoodFeeInputs::without_payloads(ironwood_action_count),
             )
             .map(|fee| (fee, None)),
         Address::Unified(_) => fee_rule
@@ -2211,7 +2211,7 @@ fn send_max_from_notes<
                 spendable_notes.sapling().len(),
                 sapling_output_count,
                 orchard_action_count,
-                ironwood_action_count,
+                IronwoodFeeInputs::without_payloads(ironwood_action_count),
             )
             .map(|fee| (fee, None)),
         // Paying a TEX recipient requires a second, purely transparent transaction that
@@ -2233,7 +2233,7 @@ fn send_max_from_notes<
                 spendable_notes.sapling().len(),
                 sapling_output_count,
                 orchard_action_count,
-                ironwood_action_count,
+                IronwoodFeeInputs::without_payloads(ironwood_action_count),
             )
             .and_then(|tr0_fee| {
                 let tr1_fee = fee_rule.fee_required(
@@ -2244,7 +2244,7 @@ fn send_max_from_notes<
                     0,
                     0,
                     0,
-                    0,
+                    IronwoodFeeInputs::default(),
                 )?;
 
                 Ok((tr0_fee, Some(tr1_fee)))
@@ -2653,7 +2653,7 @@ impl<DbT: InputSource> ShieldingSelector for GreedyInputSelector<DbT> {
                 0,
                 sapling_output_count,
                 orchard_action_count,
-                ironwood_action_count,
+                IronwoodFeeInputs::without_payloads(ironwood_action_count),
             )
             // The `InputSelectorError::Change` variant is the only existing
             // carrier capable of holding an arbitrary fee-rule error

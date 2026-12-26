@@ -45,6 +45,7 @@ fn network() -> LocalNetwork {
         nu6_3: later,
         nu7: later,
         nu8: later,
+        nu9: None,
     }
 }
 fn port(name: &str) -> u16 {

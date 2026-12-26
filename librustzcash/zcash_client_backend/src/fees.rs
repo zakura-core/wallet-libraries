@@ -6,7 +6,7 @@ use std::{
 
 use ::transparent::bundle::OutPoint;
 use zcash_primitives::transaction::fees::{
-    FeeRule,
+    FeeRule, IronwoodFeeInputs,
     transparent::{self, InputSize},
     zip317 as prim_zip317,
 };
@@ -46,7 +46,7 @@ impl FeeRule for StandardFeeRule {
         sapling_input_count: usize,
         sapling_output_count: usize,
         orchard_action_count: usize,
-        ironwood_action_count: usize,
+        ironwood: IronwoodFeeInputs,
     ) -> Result<Zatoshis, Self::Error> {
         #[allow(deprecated)]
         match self {
@@ -58,7 +58,7 @@ impl FeeRule for StandardFeeRule {
                 sapling_input_count,
                 sapling_output_count,
                 orchard_action_count,
-                ironwood_action_count,
+                ironwood,
             ),
         }
     }
@@ -239,7 +239,7 @@ pub fn canonical_crossing_fee<P: consensus::Parameters>(
         0,
         0,
         CANONICAL_CROSSING_ORCHARD_ACTIONS,
-        CANONICAL_CROSSING_IRONWOOD_ACTIONS,
+        IronwoodFeeInputs::without_payloads(CANONICAL_CROSSING_IRONWOOD_ACTIONS),
     )
 }
 
@@ -804,6 +804,31 @@ pub(crate) mod tests {
     use ::transparent::bundle::{OutPoint, TxOut};
     use zcash_primitives::transaction::fees::transparent;
     use zcash_protocol::value::Zatoshis;
+
+    #[test]
+    fn standard_fee_preserves_ironwood_payload_charges() {
+        use super::{FeeRule, IronwoodFeeInputs, StandardFeeRule, prim_zip317};
+        use zcash_protocol::consensus::{BlockHeight, MAIN_NETWORK};
+
+        for (has_opaque_payloads, logical_actions) in [(false, 2u64), (true, 10)] {
+            let fee = StandardFeeRule::Zip317
+                .fee_required(
+                    &MAIN_NETWORK,
+                    BlockHeight::from_u32(2_000_000),
+                    [],
+                    [],
+                    0,
+                    0,
+                    0,
+                    IronwoodFeeInputs {
+                        action_count: 2,
+                        has_opaque_payloads,
+                    },
+                )
+                .unwrap();
+            assert_eq!(fee, (prim_zip317::MARGINAL_FEE * logical_actions).unwrap());
+        }
+    }
 
     /// The canonical crossing fee is three ZIP 317 marginal fees: the Orchard bundle's two actions
     /// plus the single unpadded Ironwood one, which together exceed the grace allowance. Pinning it
