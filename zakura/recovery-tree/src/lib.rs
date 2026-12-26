@@ -154,6 +154,7 @@
 mod anchor;
 mod encoding;
 mod file;
+mod frontier;
 mod group_tree;
 mod groups;
 mod hash;
@@ -170,6 +171,7 @@ pub use encoding::EncodingError;
 pub use file::{
     CheckError, FileError, PoolSectionRoots, SectionRootsFile, TreeState, encode_section_roots,
 };
+pub use frontier::RecoveryFrontier;
 pub use group_tree::{GroupTree, GroupTreeError};
 pub use groups::{
     GroupLayout, GroupLayoutError, GroupRow, LowerSiblings, LowerSiblingsError, RowError,

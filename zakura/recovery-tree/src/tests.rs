@@ -246,3 +246,34 @@ impl Chain {
 fn no_sections(pool: Pool, level: SectionLevel) -> SectionRoots {
     SectionRoots::from_stored(pool, level, 0, Vec::new()).unwrap()
 }
+
+#[test]
+fn resumed_frontiers_match_every_prefix_and_partial_section() {
+    for pool in POOLS {
+        let mut tree = crate::RecoveryFrontier::new(pool);
+        for count in 0..=65 {
+            let reference = NaiveTree::new(pool, count);
+            assert_eq!(tree.root(), reference.rows.last().unwrap().last().copied());
+            assert_eq!(
+                tree.section_root(small()),
+                reference.rows[2].last().copied()
+            );
+            let mut bytes = tree.to_bytes();
+            let mut expected = u64::from(count).to_le_bytes().to_vec();
+            if count > 0 {
+                expected.extend(reference.rows[0].last().unwrap());
+                for sibling in naive_siblings(&reference.rows, count - 1)
+                    .into_iter()
+                    .flatten()
+                {
+                    expected.extend(sibling);
+                }
+            }
+            assert_eq!(bytes, expected);
+            tree = crate::RecoveryFrontier::from_bytes(pool, &bytes).unwrap();
+            bytes.pop();
+            assert!(crate::RecoveryFrontier::from_bytes(pool, &bytes).is_none());
+            assert_eq!(tree.append(&leaf(pool, count)), Some(count));
+        }
+    }
+}
