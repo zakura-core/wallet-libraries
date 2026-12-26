@@ -4,8 +4,8 @@ use crate::{ActionPool, DecodeError, Reader, TransactionView, read_balance};
 use alloc::vec::Vec;
 use zcash_protocol::value::{ZatBalance, Zatoshis};
 
-mod recovery;
-pub use recovery::{RecoveryBundle, RecoveryPair};
+mod ironwood_joinsplit;
+pub use ironwood_joinsplit::{IronwoodJoinSplitBundle, IronwoodJoinSplitPair};
 mod shielded;
 mod transparent;
 
@@ -46,16 +46,16 @@ pub struct V7Fields<'a> {
     pub(super) deltas_raw: &'a [u8],
     pub(super) pq_effects: &'a [u8],
     pub(super) effects: [Option<&'a [u8]>; 5],
-    recovery: Option<RecoveryBundle<'a>>,
+    ironwood_joinsplit: Option<IronwoodJoinSplitBundle<'a>>,
     deltas: [ZatBalance; 7],
     coinbase_height: Option<u32>,
     pq_inputs: Vec<PqInput<'a>>,
     pq_outputs: Vec<PqOutput<'a>>,
 }
 impl<'a> V7Fields<'a> {
-    /// Candidate recovery bundle, separate from ordinary Ironwood actions.
-    pub fn recovery(&self) -> Option<&RecoveryBundle<'a>> {
-        self.recovery.as_ref()
+    /// Candidate Ironwood JoinSplit bundle, separate from ordinary Ironwood actions.
+    pub fn ironwood_joinsplit(&self) -> Option<&IronwoodJoinSplitBundle<'a>> {
+        self.ironwood_joinsplit.as_ref()
     }
     /// PQ inputs, in wire order, independent of legacy input indices.
     pub fn pq_inputs(&self) -> &[PqInput<'a>] {
@@ -155,10 +155,12 @@ pub(super) fn read<'a>(
             || deltas[4] < ZatBalance::zero()
             || (deltas[4] + deltas[5]) != Some(ZatBalance::zero()))
     {
-        return Err(DecodeError::InvalidV7("recovery must only fund its fee"));
+        return Err(DecodeError::InvalidV7(
+            "Ironwood JoinSplit must only fund its fee",
+        ));
     }
     let mut fields = V7Fields {
-        recovery: None,
+        ironwood_joinsplit: None,
         deltas_raw,
         coinbase_height: None,
         pq_effects: &[],
@@ -186,7 +188,8 @@ pub(super) fn read<'a>(
             }
             2 => view.sapling = Some(shielded::sapling(&mut e, required(&mut a)?, deltas[ty])?),
             4 if *ironwood == Some(3) => {
-                fields.recovery = Some(recovery::read(&mut e, required(&mut a)?)?)
+                fields.ironwood_joinsplit =
+                    Some(ironwood_joinsplit::read(&mut e, required(&mut a)?)?)
             }
             3 | 4 => {
                 let pool = if ty == 3 {

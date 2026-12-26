@@ -112,7 +112,7 @@ recovery-witness-wallet = [
     "zcash_client_sqlite?/orchard",
     "zcash_client_sqlite?/recovery-trees",
 ]
-# Opt-in Regtest integration with an external node and real recovery proofs.
+# Opt-in Regtest integration with an external node and real Ironwood JoinSplit payment proofs.
 recovery-regtest = ["recovery-witness-wallet", "sqlite", "testing", "lightwalletd", "orchard/recovery-circuit"]
 reqwest = ["dep:reqwest"]
 lightwalletd = [
