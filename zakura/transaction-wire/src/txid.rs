@@ -293,6 +293,9 @@ fn v7(tx: &TransactionView<'_>, fields: &crate::V7Fields<'_>) -> [u8; 32] {
                 },
                 true,
             ),
+            4 if fields.recovery().is_some() => {
+                hasher(b"ZTxIdIWRecovery_").update(payload).finalize()
+            }
             4 => action_digest(
                 tx.ironwood(),
                 &ActionDomain {
@@ -303,7 +306,12 @@ fn v7(tx: &TransactionView<'_>, fields: &crate::V7Fields<'_>) -> [u8; 32] {
             ),
             _ => unreachable!("registered effecting bundle"),
         };
-        effects.update(&[ty as u8, 0]).update(hash.as_bytes());
+        let variant = if ty == 4 && fields.recovery().is_some() {
+            3
+        } else {
+            0
+        };
+        effects.update(&[ty as u8, variant]).update(hash.as_bytes());
     }
     let mut personal = *b"ZcashTxHash_0000";
     personal[12..].copy_from_slice(&tx.raw[8..12]);
