@@ -7,6 +7,13 @@ requires the pinned compiler described below; ordinary builds do not.
 
 The PIR package and feature map is in [PIR packages](pir-packages.md).
 
+## Recovery protocol
+
+The recovery schema in `librustzcash/zcash_client_backend/proto/recovery.proto` is
+copied from [Ztreamer](https://github.com/zcashlabs/ztreamer/blob/baf9a92c2e78a9d8df08a7b30427965313ed50e4/crates/protocol/proto/ztreamer/recovery.proto).
+Use the existing protobuf generator after updating this pinned copy. It is
+independent of the lightwallet-protocol files.
+
 ## Commands
 
 ```sh

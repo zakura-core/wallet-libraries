@@ -1,0 +1,43 @@
+// Wallet recovery at canonical blocks. All hashes use internal byte order.
+syntax = "proto3";
+package ztreamer.recovery;
+
+service Recovery {
+    // Resolve a block on the current chain. A root alone does not establish spend eligibility.
+    rpc GetRecoveryTreeState(Block) returns (TreeState);
+    // Stream one complete versioned section file at the requested finalized block hash.
+    rpc GetRecoverySectionRoots(SectionRequest) returns (stream SectionChunk);
+}
+
+message Block {
+    oneof selector {
+        uint32 height = 1;
+        bytes hash = 2;
+    }
+}
+
+message TreeState {
+    string network = 1;
+    uint32 height = 2;
+    bytes hash = 3;
+    // An absent tree is unavailable. A present tree with zero notes is empty.
+    PoolState sapling = 4;
+    PoolState orchard = 5;
+    PoolState ironwood = 6;
+}
+
+message PoolState {
+    uint64 notes = 1;
+    // Absent for an empty tree.
+    optional bytes root = 2;
+    // Little-endian count, last leaf hash, then left subtrees from smallest to largest.
+    bytes frontier = 3;
+}
+
+message SectionRequest {
+    bytes hash = 1;
+}
+
+message SectionChunk {
+    bytes data = 1;
+}
