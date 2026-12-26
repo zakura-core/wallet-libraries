@@ -5053,8 +5053,8 @@ dependencies = [
 
 [[package]]
 name = "zakura-recovery-primitives"
-version = "0.1.0"
-source = "git+https://github.com/zakura-core/common.git?rev=c4cb5aff02aa0467a8432a9bd7f342c74eb68dc8#c4cb5aff02aa0467a8432a9bd7f342c74eb68dc8"
+version = "8.0.0-alpha.7"
+source = "git+https://github.com/zakura-core/common.git?rev=ceed774460f1bc3b106588ff9ef96013e1e59fe1#ceed774460f1bc3b106588ff9ef96013e1e59fe1"
 dependencies = [
  "blake2s_simd",
  "thiserror 2.0.21",

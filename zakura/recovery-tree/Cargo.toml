@@ -10,7 +10,7 @@ categories.workspace = true
 keywords = ["zcash", "wallet", "post-quantum", "merkle"]
 
 [dependencies]
-zakura-recovery-primitives = { git = "https://github.com/zakura-core/common.git", rev = "c4cb5aff02aa0467a8432a9bd7f342c74eb68dc8" }
+zakura-recovery-primitives.workspace = true
 thiserror = "2"
 
 [dev-dependencies]
