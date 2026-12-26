@@ -79,7 +79,7 @@ version = "0.2.0-rc.14"
 # Use the Ironwood JoinSplit API from zakura-core/common#1097 until its release.
 [common_git]
 git = "https://github.com/zakura-core/common.git"
-rev = "cb977e477079e81db52d035bae1df5e52402a2a4"
+rev = "6c8b07ce69e8f1830d3d893e004c8b65e538272a"
 
 # Minimum compatible Common release; Cargo.lock records the tested versions.
 # The upstream dependency key is kept, so crate sources continue to say
