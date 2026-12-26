@@ -26,9 +26,9 @@
 use thiserror::Error;
 
 use crate::{
+    TreeState,
     anchor::MerklePath,
     encoding::{self, EncodingError, Reader, pool_byte},
-    file::TreeState,
     groups::{GroupLayout, GroupRow, LowerSiblings},
     hash::{BlockHash, Leaf, NodeHash, Pool, PoolMismatch, Rows, fold_from_level, fold_siblings},
 };
@@ -222,9 +222,9 @@ impl Head {
         }
         let table_id = reader.array()?;
         let counts = layout.divide(notes);
-        let section_roots = reader.hashes(counts.sections)?;
-        let group_roots = reader.hashes(counts.groups)?;
-        let leaf_hashes = reader.hashes(counts.notes)?;
+        let section_roots = read_hashes(&mut reader, counts.sections)?;
+        let group_roots = read_hashes(&mut reader, counts.groups)?;
+        let leaf_hashes = read_hashes(&mut reader, counts.notes)?;
         reader.expect_end()?;
         let block = HeadBlock {
             height,
@@ -590,4 +590,14 @@ impl CheckedGroup {
 pub(crate) fn full_groups(layout: GroupLayout, notes: u64) -> u32 {
     // At most 2^16, so it fits.
     (notes / layout.group_notes()) as u32
+}
+
+/// Reads `count` hashes. Nothing is allocated unless the bytes hold them all.
+fn read_hashes(reader: &mut Reader<'_>, count: usize) -> Result<Vec<NodeHash>, EncodingError> {
+    let len = count
+        .checked_mul(size_of::<NodeHash>())
+        .ok_or(EncodingError::Truncated)?;
+    // The length is a multiple of 32, so there is no remainder.
+    let (hashes, _) = reader.take(len)?.as_chunks();
+    Ok(hashes.to_vec())
 }
