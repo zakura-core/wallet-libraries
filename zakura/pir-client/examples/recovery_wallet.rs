@@ -146,6 +146,11 @@ async fn main() {
     }
     let dir = tempfile::tempdir().unwrap();
     let open = |path| WalletDb::for_path(path, network, SystemClock, UnwrapErr(SysRng)).unwrap();
+    let seed_byte = match request["account"].as_str() {
+        None | Some("miner") => 7,
+        Some("recipient") => 8,
+        Some(_) => panic!("unknown regtest account"),
+    };
     let mut expected = None;
     let mut restored_paths = None;
     for name in ["original", "restore"] {
@@ -154,7 +159,12 @@ async fn main() {
         init_wallet_db(&mut db, None).unwrap();
         let birthday = AccountBirthday::from_parts(genesis.clone(), None);
         let (account, _) = db
-            .create_account("Regtest", &SecretVec::new(vec![7; 32]), &birthday, None)
+            .create_account(
+                "Regtest",
+                &SecretVec::new(vec![seed_byte; 32]),
+                &birthday,
+                None,
+            )
             .unwrap();
         let tip = BlockHeight::from_u32(records.len().try_into().unwrap());
         db.update_chain_tip(tip).unwrap();
