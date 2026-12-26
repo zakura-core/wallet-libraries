@@ -535,6 +535,37 @@ pub trait LowLevelWalletWrite: LowLevelWalletRead {
         nfs: &[(TxIndex, TxId, Vec<::orchard::note::Nullifier>)],
     ) -> Result<(), Self::Error>;
 
+    /// Tracks nullifiers across an entire scanned batch.
+    ///
+    /// Stores backed by an indexed database (such as SQLite) can override this to write
+    /// transaction locators sequentially and insert nullifiers sorted by `(spend_pool, nf)`.
+    #[allow(clippy::type_complexity)]
+    fn track_batch_nullifiers(
+        &mut self,
+        sapling: &[(BlockHeight, Vec<(TxIndex, TxId, Vec<::sapling::Nullifier>)>)],
+        #[cfg(feature = "orchard")] orchard: &[(
+            BlockHeight,
+            Vec<(TxIndex, TxId, Vec<::orchard::note::Nullifier>)>,
+        )],
+        #[cfg(feature = "orchard")] ironwood: &[(
+            BlockHeight,
+            Vec<(TxIndex, TxId, Vec<::orchard::note::Nullifier>)>,
+        )],
+    ) -> Result<(), Self::Error> {
+        for (height, nfs) in sapling {
+            self.track_block_sapling_nullifiers(*height, nfs)?;
+        }
+        #[cfg(feature = "orchard")]
+        for (height, nfs) in orchard {
+            self.track_block_orchard_nullifiers(*height, nfs)?;
+        }
+        #[cfg(feature = "orchard")]
+        for (height, nfs) in ironwood {
+            self.track_block_ironwood_nullifiers(*height, nfs)?;
+        }
+        Ok(())
+    }
+
     /// Removes tracked nullifiers that are no longer needed for spend detection.
     ///
     /// This function prunes nullifiers that were recorded at block heights less than
