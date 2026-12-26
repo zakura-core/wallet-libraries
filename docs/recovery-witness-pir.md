@@ -214,6 +214,20 @@ nothing. Rerun the checker if the row format, the table sizes or the P8 paramete
 A wrong decryption is refused, since its row does not hash to the head's root
 (`CheckedHead::check_group`), and the lookup can be repeated.
 
+## Recovery from Ztreamer
+
+With `recovery-witness-wallet` and `lightwalletd` enabled, construct
+`recovery_witness::ztreamer::Ztreamer` with the existing compact block channel,
+the network name and an explicit trust policy. Choose `Trust::TrustedEndpoint`
+only when the application authenticates and trusts the operator for recovery roots.
+Use `Trust::Verify` to require an independent check on each root. Matching the
+scanned block hash alone does not authenticate the recovery tree.
+
+After scanning, call `update` with `Method::Private` for Ironwood, or use
+`compact` with any pool. Use the returned tree for the corresponding path read.
+When the service is behind, retry after sync. Older servers can still provide ordinary
+wallet sync. A private request never triggers compact downloads.
+
 ## Not built here
 
 The HTTP routes, the head and table refresh loop and the persistence of trees and tables

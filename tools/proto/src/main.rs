@@ -88,6 +88,16 @@ fn build(mode: &str) -> io::Result<()> {
         )
         .compile_protos(&[SERVICE_PROTO], &["proto/"])?;
 
+    // Ztreamer serves recovery separately on the same channel.
+    tonic_prost_build::configure()
+        .build_server(false)
+        .compile_protos(&["proto/recovery.proto"], &["proto/"])?;
+    install_binding(
+        &out.join("ztreamer.recovery.rs"),
+        "src/proto/recovery.rs",
+        mode,
+    )?;
+
     // Build the proposal types.
     tonic_prost_build::compile_protos(PROPOSAL_PROTO)?;
 
