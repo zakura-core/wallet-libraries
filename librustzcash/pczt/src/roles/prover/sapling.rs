@@ -1,17 +1,26 @@
+<<<<<<< HEAD
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
+=======
+use rand_core::{CryptoRng, Rng};
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
 use sapling::prover::{OutputProver, SpendProver};
 
 use crate::{Pczt, common::AnchorRequirement};
 
 impl super::Prover {
-    pub fn create_sapling_proofs<S, O>(
+    /// Creates the Sapling proofs for this PCZT.
+    ///
+    /// `rng` provides the randomness for the proofs.
+    pub fn create_sapling_proofs<S, O, R>(
         self,
+        rng: R,
         spend_prover: &S,
         output_prover: &O,
     ) -> Result<Self, SaplingError>
     where
         S: SpendProver,
         O: OutputProver,
+        R: Rng + CryptoRng,
     {
         let Pczt {
             global,
@@ -25,19 +34,20 @@ impl super::Prover {
             .into_parsed(AnchorRequirement::Required)
             .map_err(SaplingError::Parser)?;
 
-        crate::sapling::verify_witnesses_root_to_anchor(&parsed.bundle, *parsed.bundle.anchor())
-            .map_err(SaplingError::InconsistentWitness)?;
-
         parsed
+<<<<<<< HEAD
             .bundle
             .create_proofs(spend_prover, output_prover, UnwrapErr(SysRng))
+=======
+            .create_proofs(spend_prover, output_prover, rng)
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
             .map_err(SaplingError::Prover)?;
 
         Ok(Self {
             pczt: Pczt {
                 global,
                 transparent,
-                sapling: parsed.reserialize(),
+                sapling: crate::sapling::Bundle::serialize_from(parsed),
                 orchard,
                 ironwood,
             },
@@ -48,8 +58,6 @@ impl super::Prover {
 /// Errors that can occur while creating Sapling proofs for a PCZT.
 #[derive(Debug)]
 pub enum SaplingError {
-    /// A non-zero-valued spend's `witness` does not root to the bundle's anchor.
-    InconsistentWitness(crate::sapling::AnchorConsistencyError),
     Parser(crate::sapling::ParseError),
     Prover(sapling::pczt::ProverError),
 }
@@ -57,6 +65,7 @@ pub enum SaplingError {
 #[cfg(all(test, feature = "proving-tests"))]
 mod tests {
     use alloc::collections::BTreeMap;
+    use rand::{rand_core::UnwrapErr, rngs::SysRng};
 
     use zcash_proofs::prover::LocalTxProver;
     use zcash_protocol::consensus::BranchId;
@@ -84,7 +93,11 @@ mod tests {
             rseed: None,
             rcv: None,
             proof_generation_key: None,
+<<<<<<< HEAD
             position: (),
+=======
+            position: None,
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
             witness: None,
             alpha: None,
             zip32_derivation: None,
@@ -94,18 +107,18 @@ mod tests {
 
         let prover = LocalTxProver::bundled();
         assert!(matches!(
-            Prover::new(pczt).create_sapling_proofs(&prover, &prover),
+            Prover::new(pczt)
+                .expect("valid PCZT")
+                .create_sapling_proofs(UnwrapErr(SysRng), &prover, &prover),
             Err(SaplingError::Parser(
                 crate::sapling::ParseError::MissingAnchor
             ))
         ));
     }
 
-    /// An untouched, empty Sapling bundle has no spends or outputs, so `into_parsed`
-    /// substitutes a placeholder anchor for its absent one even though the Prover
-    /// requires the anchor to be set. Proving such a bundle is a no-op, but the wire
-    /// anchor MUST stay absent afterwards rather than picking up the placeholder, so
-    /// that the bundle remains canonically empty.
+    /// An untouched, empty Sapling bundle has no spends or outputs, so the Prover can
+    /// parse it with its anchor absent. Proving such a bundle does nothing, and the wire
+    /// anchor stays absent afterwards, so the bundle remains the canonical empty bundle.
     #[test]
     fn create_sapling_proofs_preserves_absent_anchor_for_untouched_bundle() {
         let pczt = Creator::new(BranchId::Nu6_3.into(), 100, 133, None, None)
@@ -115,7 +128,8 @@ mod tests {
 
         let prover = LocalTxProver::bundled();
         let pczt = Prover::new(pczt)
-            .create_sapling_proofs(&prover, &prover)
+            .expect("valid PCZT")
+            .create_sapling_proofs(UnwrapErr(SysRng), &prover, &prover)
             .unwrap()
             .finish();
 

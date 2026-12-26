@@ -12,7 +12,9 @@
 //!
 //! 1. Verifies that every wallet in the document was recorded for the network the
 //!    database's [`Parameters`] describe.
-//! 2. Delivers every entry of the document's secret store to the [`SecretSink`],
+//! 2. Checks each seed in the document's secret store against its fingerprint,
+//!    and each standalone transparent spending key against its recorded public
+//!    key. Then delivers every entry of the secret store to the [`SecretSink`],
 //!    recording which seeds and spending keys are available so that account
 //!    spendability can be determined.
 //! 3. Imports each account: seed-derived accounts whose seed material is present are
@@ -67,7 +69,11 @@ use bip0039::{
     Mnemonic, Portuguese, Spanish,
 };
 use rand::Rng;
+<<<<<<< HEAD
 use secrecy::{ExposeSecret, SecretVec};
+=======
+use secrecy::{ExposeSecret, SecretString, SecretVec};
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
 use zcash_client_backend::{
     data_api::{
         Account as _, AccountBirthday, AccountPurpose, WalletRead, WalletWrite, Zip32Derivation,
@@ -77,18 +83,19 @@ use zcash_client_backend::{
 };
 use zcash_keys::{
     encoding::AddressCodec,
-    keys::{UnifiedFullViewingKey, UnifiedSpendingKey},
+    keys::{
+        UnifiedFullViewingKey, UnifiedSpendingKey,
+        transparent::{Key, TransparentKeyScope},
+    },
 };
 use zcash_primitives::block::BlockHash;
 use zcash_protocol::{
     PoolType, ShieldedPool,
-    consensus::{
-        self, BlockHeight, BranchId, NetworkConstants as _, NetworkType, NetworkUpgrade, Parameters,
-    },
+    consensus::{self, BlockHeight, BranchId, NetworkType, NetworkUpgrade, Parameters},
 };
 use zip32::fingerprint::SeedFingerprint;
 
-use ::transparent::{address::TransparentAddress, keys::TransparentKeyScope};
+use ::transparent::address::TransparentAddress;
 
 use crate::{AccountUuid, WalletDb, error::SqliteClientError, util::Clock};
 use ::zewif::MnemonicLanguage as L;
@@ -544,13 +551,18 @@ pub struct ZewifImportReport {
     /// The number of transactions from the document that were stored because
     /// they involve the imported accounts.
     pub transactions_stored: usize,
-    /// The number of transactions from the document that were not stored,
-    /// either because trial decryption found no involvement with any imported
-    /// account, or because no imported account had established a chain tip
-    /// against which to store them. Such transactions are expected to be
-    /// recovered by the post-import rescan if they do in fact involve the
-    /// wallet.
+    /// The number of transactions from the document that were not stored
+    /// because trial decryption and transparent-output matching found no
+    /// involvement with any imported account. Such transactions are expected
+    /// to be recovered by the post-import rescan if they do in fact involve
+    /// the wallet.
     pub transactions_without_wallet_relevance: usize,
+    /// The number of transactions from the document that were deferred to the
+    /// post-import rescan because the wallet had no view of the chain tip
+    /// against which to store them. [`import_wallet`] seeds a chain view from
+    /// the document whenever at least one account is imported, so this is
+    /// nonzero primarily when no account could be imported.
+    pub transactions_deferred_no_chain_tip: usize,
     /// The number of transactions in the document that carried no raw
     /// transaction data and therefore could not be stored.
     pub transactions_without_raw_data: usize,
@@ -596,6 +608,7 @@ fn decode_seed_fingerprint<S>(encoding: &str) -> Result<SeedFingerprint, ZewifIm
     if checked.hrp().to_lowercase() != SEED_FP_HRP {
         return Err(err());
     }
+    checked.validate_segwit_padding().map_err(|_| err())?;
     let bytes = checked.byte_iter().collect::<Vec<_>>();
     let bytes: [u8; 32] = bytes.try_into().map_err(|_| err())?;
     Ok(SeedFingerprint::from_bytes(bytes))
@@ -870,7 +883,10 @@ where
 /// The database is populated within a single transaction: if the import fails,
 /// no partial state is committed and the import can be retried. Secret material
 /// delivered to `sink` is external to the database and is not covered by that
-/// rollback, so `sink` should be idempotent under re-delivery.
+/// rollback, so `sink` should be idempotent under re-delivery. The import fails
+/// before `sink` receives any entry if a seed or a standalone transparent
+/// spending key is invalid. The import also fails first if one of these does
+/// not match the fingerprint or public key that the document records for it.
 ///
 /// Returns a report describing the accounts imported and any items that could
 /// not be represented.
@@ -906,19 +922,30 @@ where
         }
     }
 
-    // Deliver all secret material to the sink, indexing what account import can
-    // use.
+    // Check the seeds and the standalone transparent keys before any entry
+    // reaches the sink, so that the sink receives nothing from a document with
+    // an invalid seed or transparent key entry.
     let secret_store = plaintext_secret_store::<S::Error>(document)?;
     let mut available = AvailableSecrets::empty();
+    let transparent_keys = secret_store
+        .map_or(&[][..], |s| s.transparent_keys())
+        .iter()
+        .map(|entry| check_transparent_key(&params, entry))
+        .collect::<Result<Vec<_>, _>>()?;
     if let Some(store) = secret_store {
         for entry in store.seeds() {
-            sink.store_seed(entry).map_err(ZewifImportError::Sink)?;
             let (fingerprint, seed_bytes) = seed_entry_bytes(entry)?;
             // The material was verified against its fingerprint by
             // `seed_entry_bytes`; index it by the canonical fingerprint bytes so
             // that account key sources resolve to it regardless of how their
             // fingerprint encoding is spelled.
             available.seeds.insert(fingerprint.to_bytes(), seed_bytes);
+        }
+
+        // Deliver all secret material to the sink, indexing what account
+        // import can use.
+        for entry in store.seeds() {
+            sink.store_seed(entry).map_err(ZewifImportError::Sink)?;
         }
         for entry in store.transparent_keys() {
             sink.store_transparent_key(entry)
@@ -961,7 +988,7 @@ where
             }
         }
 
-        register_transparent_keys(wdb, &params, secret_store, &taddrs, &mut report)?;
+        register_transparent_keys(wdb, &transparent_keys, &taddrs, &mut report)?;
 
         let accounts: std::collections::HashSet<AccountUuid> =
             taddrs.owners.values().map(|(uuid, _)| *uuid).collect();
@@ -972,6 +999,38 @@ where
         // no evidence that the indices below it were ever handed out; only the
         // exposures the document itself accounts for may be used to infer that.
         let pre_existing_exposures = exposed_receivers(wdb, &accounts)?;
+
+        // Storing transactions requires a view of the chain tip, which account
+        // import establishes only when an account's birthday lies above Sapling
+        // activation. Otherwise seed one from the document: its transactions
+        // exist at or below the maximum of its export height and their recorded
+        // mined heights, clamped to the wallet birthday so that scanning is
+        // never requested below it.
+        if !report.imported_accounts.is_empty()
+            && wdb
+                .chain_height()
+                .map_err(ZewifImportError::Wallet)?
+                .is_none()
+        {
+            let document_tip = document
+                .transactions()
+                .values()
+                .filter_map(|tx| tx.mined_height())
+                .max()
+                .map_or(document.export_height(), |h| {
+                    h.max(document.export_height())
+                });
+            let mut assumed_tip = BlockHeight::from(u32::from(document_tip));
+            if let Some(birthday) = wdb
+                .get_wallet_birthday()
+                .map_err(ZewifImportError::Wallet)?
+            {
+                assumed_tip = assumed_tip.max(birthday);
+            }
+            wdb.update_chain_tip(assumed_tip)
+                .map_err(ZewifImportError::Wallet)?;
+        }
+
         // Import transactions before marking document-recorded exposures, so
         // that the wallet's exposure state already reflects every address the
         // document's transactions reveal to have been used on-chain.
@@ -1002,6 +1061,7 @@ struct TransparentAddressRecords {
     redeem_scripts: Vec<(AccountUuid, Vec<u8>)>,
 }
 
+<<<<<<< HEAD
 /// Decodes a WIF-encoded transparent spending key, accepting both the
 /// uncompressed and the compressed (`0x01`-suffixed) payload forms.
 fn decode_wif(expected_prefix: u8, wif: &str) -> Option<secp256k1::SecretKey> {
@@ -1015,23 +1075,100 @@ fn decode_wif(expected_prefix: u8, wif: &str) -> Option<secp256k1::SecretKey> {
         }
         _ => None,
     }
+=======
+/// A standalone transparent spending key from the document's secret store,
+/// after [`check_transparent_key`] has checked it.
+enum CheckedTransparentKey {
+    /// The recorded public key is compressed, and the spending key derives it.
+    Compressed(CompressedTransparentKey),
+    /// The recorded public key is uncompressed. The wallet cannot register
+    /// such a key, so the import does not check its spending key.
+    Uncompressed,
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
 }
 
-/// Registers the secret store's standalone transparent spending keys with the
-/// accounts that record their addresses, and the recorded P2SH redeem scripts
-/// with the accounts that carry them.
-fn register_transparent_keys<DbT, P, S>(
-    wdb: &mut DbT,
+/// A standalone transparent key whose spending key derives its recorded
+/// compressed public key.
+struct CompressedTransparentKey {
+    /// The recorded public key.
+    pubkey: secp256k1::PublicKey,
+    /// The encoded pay-to-public-key-hash address of `pubkey`.
+    address: String,
+}
+
+/// Checks a standalone transparent spending key from the document's secret
+/// store against the public key that the document records for it.
+///
+/// Preconditions: None.
+///
+/// Inputs:
+/// - `params`: the consensus parameters of the wallet database. The function
+///   uses their network to decode the spending key and to encode the address.
+/// - `entry`: the secret store entry to check.
+///
+/// Outputs:
+/// - [`CheckedTransparentKey::Uncompressed`] if the recorded public key is
+///   uncompressed. The function does not check the spending key of such an
+///   entry.
+/// - [`CheckedTransparentKey::Compressed`] if the spending key derives the
+///   recorded compressed public key, and its WIF encoding marks the key as
+///   compressed.
+/// - [`ZewifImportError::InvalidTransparentPubKey`] if the recorded public key
+///   is not a valid secp256k1 point.
+/// - [`ZewifImportError::InvalidTransparentKeyEncoding`] if the spending key is
+///   not a valid WIF encoding for the network of `params`.
+/// - [`ZewifImportError::TransparentKeyMismatch`] if the spending key derives
+///   a different public key, or if its WIF encoding marks the key as
+///   uncompressed.
+///
+/// Side effects: None.
+fn check_transparent_key<P, S>(
     params: &P,
-    store: Option<&::zewif::SecretStore>,
+    entry: &::zewif::TransparentKeyEntry,
+) -> Result<CheckedTransparentKey, ZewifImportError<S>>
+where
+    P: consensus::Parameters,
+{
+    if !entry.pubkey().is_compressed() {
+        return Ok(CheckedTransparentKey::Uncompressed);
+    }
+    let pubkey = secp256k1::PublicKey::from_slice(entry.pubkey().as_slice())
+        .map_err(|source| ZewifImportError::InvalidTransparentPubKey { source })?;
+    let address = TransparentAddress::from_pubkey(&pubkey).encode(params);
+
+    let wif = entry.spending_key().encoding().to_owned();
+    let encoded = SecretString::new(wif);
+    let network = params.network_type();
+    let key = Key::decode_base58(network, &encoded).map_err(|_| {
+        ZewifImportError::InvalidTransparentKeyEncoding {
+            address: address.clone(),
+        }
+    })?;
+    // A WIF encoding without the compression flag designates the uncompressed
+    // public key, whose pay-to-public-key-hash address differs from `address`.
+    if !key.compressed() || key.pubkey() != pubkey {
+        return Err(ZewifImportError::TransparentKeyMismatch { address });
+    }
+
+    Ok(CheckedTransparentKey::Compressed(
+        CompressedTransparentKey { pubkey, address },
+    ))
+}
+
+/// Registers the checked standalone transparent keys with the accounts that
+/// record their addresses, and the recorded P2SH redeem scripts with the
+/// accounts that carry them.
+fn register_transparent_keys<DbT, S>(
+    wdb: &mut DbT,
+    keys: &[CheckedTransparentKey],
     taddrs: &TransparentAddressRecords,
     report: &mut ZewifImportReport,
 ) -> Result<(), ZewifImportError<S>>
 where
     DbT: WalletRead<AccountId = AccountUuid, Error = SqliteClientError> + WalletWrite,
-    P: consensus::Parameters,
     S: std::error::Error,
 {
+<<<<<<< HEAD
     let wif_prefix = match params.network_type() {
         NetworkType::Main => 0x80,
         NetworkType::Test | NetworkType::Regtest => 0xEF,
@@ -1061,12 +1198,28 @@ where
         }
 
         match taddrs.owners.get(&address) {
+=======
+    for checked in keys {
+        let key = match checked {
+            CheckedTransparentKey::Compressed(key) => key,
+            CheckedTransparentKey::Uncompressed => {
+                report.skipped_transparent_keys.push(SkippedTransparentKey {
+                    address: None,
+                    reason: TransparentKeySkipReason::UncompressedPubKey,
+                });
+                continue;
+            }
+        };
+
+        match taddrs.owners.get(&key.address) {
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
             Some((account_uuid, _)) => {
-                wdb.import_standalone_transparent_pubkey(*account_uuid, pubkey)
+                wdb.import_standalone_transparent_pubkey(*account_uuid, key.pubkey)
                     .map_err(ZewifImportError::Wallet)?;
                 report.transparent_keys_registered += 1;
             }
             None => {
+                let address = key.address.clone();
                 report.skipped_transparent_keys.push(SkippedTransparentKey {
                     address: Some(address),
                     reason: TransparentKeySkipReason::NoOwningAccount,
@@ -1116,7 +1269,7 @@ where
                 .map_err(ZewifImportError::Wallet)?
                 .into_iter()
                 .filter(|(_, meta)| matches!(meta.exposure(), Exposure::Exposed { .. }))
-                .map(|(taddr, _)| taddr),
+                .filter_map(|(receiver, _)| receiver.legacy().copied()),
         );
     }
     Ok(exposed)
@@ -1177,7 +1330,12 @@ where
             wdb.get_transparent_receivers(*account_uuid, true, true)
                 .map_err(ZewifImportError::Wallet)?
                 .into_iter()
-                .map(|(taddr, meta)| (taddr, (*account_uuid, meta))),
+                .filter_map(|(receiver, meta)| {
+                    receiver
+                        .legacy()
+                        .copied()
+                        .map(|address| (address, (*account_uuid, meta)))
+                }),
         );
     }
 
@@ -1271,8 +1429,13 @@ where
     exposures.sort();
 
     if !exposures.is_empty() {
-        wdb.mark_transparent_addresses_exposed(&exposures)
-            .map_err(ZewifImportError::Wallet)?;
+        wdb.mark_transparent_addresses_exposed(
+            &exposures
+                .iter()
+                .map(|(address, height)| ((*address).into(), *height))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(ZewifImportError::Wallet)?;
     }
     report.addresses_marked_exposed = exposures.len();
 
@@ -1291,12 +1454,22 @@ where
 /// and decrypted against the wallet's ordinary account viewing keys. Derived receiver
 /// history is recovered separately through PIR.
 ///
+<<<<<<< HEAD
 /// [`decrypt_and_store_transaction`] stores a transaction only
 /// when trial decryption or transparent-output matching shows wallet involvement,
 /// so the count of stored transactions is determined by querying for each
 /// transaction id after the attempt. Storage additionally requires a known chain
 /// tip, which only an imported account establishes; if none was imported, every
 /// transaction is deferred to the post-import rescan.
+=======
+/// [`decrypt_and_store_transaction`] stores a transaction only when trial
+/// decryption or transparent-output matching shows wallet involvement, so the
+/// count of stored transactions is determined by querying for each transaction
+/// id after the attempt. Storage additionally requires a known chain tip;
+/// [`import_wallet`] establishes one from the document whenever at least one
+/// account was imported, so only a document from which no account could be
+/// imported has every transaction deferred to the post-import rescan.
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
 fn import_transactions<DbT, P, S>(
     wdb: &mut DbT,
     params: &P,
@@ -1348,7 +1521,7 @@ where
         if !chain_tip_known {
             // No chain tip against which to store the transaction; defer it to
             // the post-import rescan.
-            report.transactions_without_wallet_relevance += 1;
+            report.transactions_deferred_no_chain_tip += 1;
             continue;
         }
         let recorded_txid = zcash_protocol::TxId::from_bytes(*tx.txid().as_bytes());
@@ -1454,10 +1627,14 @@ where
         match account.viewing_key() {
             ::zewif::AccountViewingKey::Ufvk(ufvk) => {
                 let decoded =
-                    UnifiedFullViewingKey::decode(params, ufvk.encoding()).map_err(|message| {
+                    UnifiedFullViewingKey::decode(params, ufvk.encoding()).map_err(|e| {
                         ZewifImportError::UfvkDecoding {
                             account_name: account.name().to_owned(),
+<<<<<<< HEAD
                             message: message.to_string(),
+=======
+                            message: e.to_string(),
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
                         }
                     })?;
                 let purpose = account_purpose(
@@ -1472,9 +1649,9 @@ where
             }
             ::zewif::AccountViewingKey::SaplingExtFvk(efvk) => {
                 let decoded = zcash_keys::encoding::decode_extended_full_viewing_key(
-                    params
-                        .network_type()
-                        .hrp_sapling_extended_full_viewing_key(),
+                    zcash_keys::constants::hrp_sapling_extended_full_viewing_key(
+                        params.network_type(),
+                    ),
                     efvk.encoding(),
                 )
                 .map_err(|_| ZewifImportError::SaplingFvkDecoding {
@@ -1583,7 +1760,7 @@ fn ufvk_components_consistent(
     derived: &UnifiedFullViewingKey,
     recorded: &UnifiedFullViewingKey,
 ) -> bool {
-    let transparent_ok = match (derived.transparent(), recorded.transparent()) {
+    let transparent_ok = match (derived.p2pkh(), recorded.p2pkh()) {
         (Some(a), Some(b)) => a.serialize() == b.serialize(),
         _ => true,
     };
@@ -1608,10 +1785,14 @@ fn verify_hd_derivation<P: Parameters, S>(
     seed: &SecretVec<u8>,
     account_index: zip32::AccountId,
 ) -> Result<(), ZewifImportError<S>> {
-    let recorded = UnifiedFullViewingKey::decode(params, ufvk.encoding()).map_err(|message| {
+    let recorded = UnifiedFullViewingKey::decode(params, ufvk.encoding()).map_err(|e| {
         ZewifImportError::UfvkDecoding {
             account_name: account_name.to_owned(),
+<<<<<<< HEAD
             message: message.to_string(),
+=======
+            message: e.to_string(),
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
         }
     })?;
     let derived = UnifiedSpendingKey::from_seed(params, seed.expose_secret(), account_index)
@@ -1632,21 +1813,32 @@ fn verify_hd_derivation<P: Parameters, S>(
 mod tests {
     use ::transparent::{
         address::Script,
-        bundle as transparent,
         bundle::{Authorized, OutPoint, TxIn, TxOut},
-        keys::{IncomingViewingKey, NonHardenedChildIndex},
     };
+    use ::zewif::{
+        TransparentKeyEntry,
+        transparent::{TransparentPubKey, TransparentSpendingKey},
+    };
+    use bech32::{Bech32m, Fe32, Fe32IterExt};
     use bip0039::{English, Mnemonic};
     use incrementalmerkletree::Hashable as _;
+    use proptest::{array::uniform32, prelude::*};
     use std::collections::BTreeMap;
     use tempfile::NamedTempFile;
     use zcash_client_backend::{
+<<<<<<< HEAD
         data_api::{Account as _, AccountPurpose, AccountSource, WalletRead, testing::TestRng},
+=======
+        data_api::{AccountPurpose, AccountSource, WalletRead},
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
         wallet::Exposure,
     };
     use zcash_keys::{
         encoding::AddressCodec,
-        keys::{UnifiedFullViewingKey, UnifiedSpendingKey},
+        keys::{
+            UnifiedFullViewingKey, UnifiedSpendingKey,
+            transparent::{IncomingViewingKey, NonHardenedChildIndex},
+        },
     };
     use zcash_protocol::{consensus, local_consensus::LocalNetwork, value::Zatoshis};
     use zip32::fingerprint::SeedFingerprint;
@@ -1729,6 +1921,7 @@ mod tests {
     /// A regtest network that activates every upgrade through NU7 at height 1, as a typical
     /// `regtest` node does.
     fn regtest_local_network() -> LocalNetwork {
+<<<<<<< HEAD
         let one = Some(BlockHeight::from_u32(1));
         LocalNetwork {
             overwinter: one,
@@ -1745,6 +1938,10 @@ mod tests {
             nu8: None,
             nu9: None,
         }
+=======
+        LocalNetwork::new(&[(NetworkUpgrade::Nu7, BlockHeight::from_u32(1))])
+            .expect("a single step is in activation order")
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
     }
 
     /// Creates an initialized empty wallet database on a regtest network.
@@ -2030,9 +2227,10 @@ mod tests {
         }
         // The account's UFVK is re-derived from the seed and matches the
         // document's record of it.
-        assert_eq!(
-            imported.ufvk().map(|k| k.encode(&TEST_NETWORK)),
-            Some(ts.ufvk.encode(&TEST_NETWORK)),
+        assert!(
+            imported
+                .ufvk()
+                .is_some_and(|k| k.is_equivalent_to(&ts.ufvk))
         );
     }
 
@@ -2064,10 +2262,17 @@ mod tests {
 
         let secret_key = secp256k1::SecretKey::from_secret_bytes([0x42; 32]).unwrap();
         let pubkey = secret_key.public_key();
+<<<<<<< HEAD
         let mut wif_payload = vec![0xEF];
         wif_payload.extend_from_slice(&secret_key.to_secret_bytes());
         wif_payload.push(0x01);
         let wif = bs58::encode(wif_payload).with_check().into_string();
+=======
+        let wif = Key::new(secret_key, true)
+            .encode_base58(NetworkType::Test)
+            .expose_secret()
+            .to_owned();
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
 
         let mut store = ::zewif::SecretStore::new();
         store.add_seed(seed_entry(&ts));
@@ -2114,10 +2319,17 @@ mod tests {
         let secret_key = secp256k1::SecretKey::from_secret_bytes([0x42; 32]).unwrap();
         let pubkey = secret_key.public_key();
         let address = TransparentAddress::from_pubkey(&pubkey).encode(&TEST_NETWORK);
+<<<<<<< HEAD
         let mut wif_payload = vec![0xEF];
         wif_payload.extend_from_slice(&secret_key.to_secret_bytes());
         wif_payload.push(0x01);
         let wif = bs58::encode(wif_payload).with_check().into_string();
+=======
+        let wif = Key::new(secret_key, true)
+            .encode_base58(NetworkType::Test)
+            .expose_secret()
+            .to_owned();
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
 
         let mut store = ::zewif::SecretStore::new();
         store.add_seed(seed_entry(&ts));
@@ -2174,10 +2386,17 @@ mod tests {
         let secret_key = secp256k1::SecretKey::from_secret_bytes([0x42; 32]).unwrap();
         let pubkey = secret_key.public_key();
         let address = TransparentAddress::from_pubkey(&pubkey).encode(&TEST_NETWORK);
+<<<<<<< HEAD
         let mut wif_payload = vec![0xEF];
         wif_payload.extend_from_slice(&secret_key.to_secret_bytes());
         wif_payload.push(0x01);
         let wif = bs58::encode(wif_payload).with_check().into_string();
+=======
+        let wif = Key::new(secret_key, true)
+            .encode_base58(NetworkType::Test)
+            .expose_secret()
+            .to_owned();
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
 
         let mut store = ::zewif::SecretStore::new();
         store.add_seed(seed_entry(&ts));
@@ -2224,6 +2443,145 @@ mod tests {
         assert_eq!(report.addresses_never_exposed, 1);
     }
 
+    #[test]
+    fn invalid_transparent_key_encoding_is_rejected_before_any_secret_reaches_the_sink() {
+        let ts = test_seed(0);
+        let secret_key = secp256k1::SecretKey::from_secret_bytes([0x42; 32]).unwrap();
+        let pubkey = secret_key.public_key();
+        let exp_address = TransparentAddress::from_pubkey(&pubkey).encode(&TEST_NETWORK);
+
+        let mainnet_wif = Key::new(secret_key, true)
+            .encode_base58(NetworkType::Main)
+            .expose_secret()
+            .to_owned();
+
+        for bad_wif in [mainnet_wif, "not-valid-base58!!!".to_owned()] {
+            let (_file, mut wdb) = test_wallet_db();
+            let mut store = ::zewif::SecretStore::new();
+            store.add_seed(seed_entry(&ts));
+            store.add_transparent_key(::zewif::TransparentKeyEntry::new(
+                ::zewif::transparent::TransparentPubKey::from_bytes(pubkey.serialize().to_vec())
+                    .unwrap(),
+                ::zewif::transparent::TransparentSpendingKey::new(bad_wif),
+            ));
+
+            let (mut doc, wallet) = document(::zewif::Network::Testnet);
+            doc.add_wallet(wallet);
+            doc.set_secrets(::zewif::Secrets::Plain(store));
+
+            let mut sink = RecordingSink::default();
+            let err = import_wallet(&mut wdb, &doc, &mut sink).unwrap_err();
+
+            assert_matches!(
+                err,
+                ZewifImportError::InvalidTransparentKeyEncoding { address }
+                    if address == exp_address
+            );
+            assert!(sink.seeds.is_empty());
+            assert!(sink.transparent.is_empty());
+        }
+    }
+
+    #[test]
+    fn mismatched_transparent_key_is_rejected_before_any_secret_reaches_the_sink() {
+        let (_file, mut wdb) = test_wallet_db();
+        let ts = test_seed(0);
+
+        let recorded_key = secp256k1::SecretKey::from_secret_bytes([0x42; 32]).unwrap();
+        let other_key = secp256k1::SecretKey::from_secret_bytes([0x43; 32]).unwrap();
+        let pubkey = recorded_key.public_key();
+        let exp_address = TransparentAddress::from_pubkey(&pubkey).encode(&TEST_NETWORK);
+        let wif = Key::new(other_key, true)
+            .encode_base58(NetworkType::Test)
+            .expose_secret()
+            .to_owned();
+
+        let mut store = ::zewif::SecretStore::new();
+        store.add_seed(seed_entry(&ts));
+        store.add_transparent_key(::zewif::TransparentKeyEntry::new(
+            ::zewif::transparent::TransparentPubKey::from_bytes(pubkey.serialize().to_vec())
+                .unwrap(),
+            ::zewif::transparent::TransparentSpendingKey::new(wif),
+        ));
+
+        let (mut doc, wallet) = document(::zewif::Network::Testnet);
+        doc.add_wallet(wallet);
+        doc.set_secrets(::zewif::Secrets::Plain(store));
+
+        let mut sink = RecordingSink::default();
+        let err = import_wallet(&mut wdb, &doc, &mut sink).unwrap_err();
+
+        assert_matches!(
+            err,
+            ZewifImportError::TransparentKeyMismatch { address }
+                if address == exp_address
+        );
+        assert!(sink.seeds.is_empty());
+        assert!(sink.transparent.is_empty());
+    }
+
+    #[test]
+    fn seed_that_does_not_match_its_fingerprint_is_rejected_before_it_reaches_the_sink() {
+        let (_file, mut wdb) = test_wallet_db();
+        let ts = test_seed(0);
+        // Any fingerprint other than that of the seed in `ts`.
+        let wrong_fingerprint = encode_seed_fp(&SeedFingerprint::from_bytes([0x42; 32]));
+
+        let mut store = ::zewif::SecretStore::new();
+        store.add_seed(::zewif::SeedEntry::new(
+            ::zewif::SeedFingerprint::new(wrong_fingerprint.clone()),
+            ::zewif::SeedMaterial::Bip39Mnemonic(::zewif::Bip39Mnemonic::new(
+                ts.mnemonic_phrase.clone(),
+                None,
+            )),
+        ));
+
+        let (mut doc, wallet) = document(::zewif::Network::Testnet);
+        doc.add_wallet(wallet);
+        doc.set_secrets(::zewif::Secrets::Plain(store));
+
+        let mut sink = RecordingSink::default();
+        let err = import_wallet(&mut wdb, &doc, &mut sink).unwrap_err();
+
+        assert_matches!(
+            err,
+            ZewifImportError::SeedFingerprintMismatch { claimed }
+                if claimed == wrong_fingerprint
+        );
+        assert!(sink.seeds.is_empty());
+    }
+
+    proptest! {
+        #[test]
+        fn uncompressed_wif_for_a_compressed_public_key_is_a_mismatch(
+            secret_key in uniform32(any::<u8>()).prop_filter_map(
+                "not a valid secp256k1 secret key",
+                |bytes| secp256k1::SecretKey::from_secret_bytes(bytes).ok(),
+            ),
+        ) {
+            let pubkey = secret_key.public_key();
+            let exp_address = TransparentAddress::from_pubkey(&pubkey).encode(&TEST_NETWORK);
+            let pubkey_bytes = pubkey.serialize().to_vec();
+            let recorded_pubkey = TransparentPubKey::from_bytes(pubkey_bytes).unwrap();
+            let uncompressed_wif = Key::new(secret_key, false)
+                .encode_base58(NetworkType::Test)
+                .expose_secret()
+                .to_owned();
+            let spending_key = TransparentSpendingKey::new(uncompressed_wif);
+            let entry = TransparentKeyEntry::new(recorded_pubkey, spending_key);
+
+            let result =
+                check_transparent_key::<_, core::convert::Infallible>(&TEST_NETWORK, &entry);
+
+            let is_exp_mismatch = matches!(
+                result,
+                Err(ZewifImportError::TransparentKeyMismatch { address })
+                    if address == exp_address
+            );
+            prop_assert!(is_exp_mismatch);
+        }
+    }
+
     /// Transparent addresses are handed out in child index order, so an address
     /// recorded without an exposure height is nonetheless exposed if an address
     /// at a higher index under the same account and key scope was exposed.
@@ -2238,7 +2596,7 @@ mod tests {
 
         let external_ivk = ts
             .ufvk
-            .transparent()
+            .p2pkh()
             .expect("the test UFVK has a transparent component")
             .derive_external_ivk()
             .unwrap();
@@ -2286,7 +2644,11 @@ mod tests {
             .unwrap();
         let exposure_at = |index: u32| {
             receivers
-                .get(&TransparentAddress::decode(&TEST_NETWORK, &addr_at(index)).unwrap())
+                .get(
+                    &TransparentAddress::decode(&TEST_NETWORK, &addr_at(index))
+                        .unwrap()
+                        .into(),
+                )
                 .expect("the address is a receiver of the imported account")
                 .exposure()
         };
@@ -2455,18 +2817,25 @@ mod tests {
             BranchId::for_height(&TEST_NETWORK, height),
             0,
             height + 100,
+<<<<<<< HEAD
             Some(transparent::Bundle {
                 vin: vec![TxIn::from_parts(OutPoint::fake(), Script::default(), 0)],
                 vout: vec![TxOut::new(
+=======
+            Some(transparent::bundle::Bundle::from_legacy_parts(
+                vec![TxIn::from_parts(OutPoint::fake(), Script::default(), 0)],
+                vec![TxOut::new(
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
                     Zatoshis::const_from_u64(value),
                     to.script().into(),
                 )],
-                authorization: Authorized,
-            }),
+                Authorized,
+            )),
             None,
             None,
             None,
         )
+        .unwrap()
         .freeze()
         .unwrap();
 
@@ -2487,20 +2856,27 @@ mod tests {
             BranchId::for_height(&TEST_NETWORK, height),
             0,
             height + 100,
+<<<<<<< HEAD
             Some(transparent::Bundle {
                 vin: vec![TxIn::from_parts(OutPoint::fake(), Script::default(), 0)],
                 vout: outputs
+=======
+            Some(transparent::bundle::Bundle::from_legacy_parts(
+                vec![TxIn::from_parts(OutPoint::fake(), Script::default(), 0)],
+                outputs
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
                     .iter()
                     .map(|(to, value)| {
                         TxOut::new(Zatoshis::const_from_u64(*value), to.script().into())
                     })
                     .collect(),
-                authorization: Authorized,
-            }),
+                Authorized,
+            )),
             None,
             None,
             None,
         )
+        .unwrap()
         .freeze()
         .unwrap();
 
@@ -2623,7 +2999,7 @@ mod tests {
             .get_transparent_receivers(report.imported_accounts[0].account_uuid, true, true)
             .unwrap();
         let exposure = receivers
-            .get(&taddr)
+            .get(&taddr.into())
             .expect("the receiver is tracked by the account")
             .exposure();
         assert!(
@@ -2648,6 +3024,7 @@ mod tests {
         // The account's internal (change) transparent address.
         let change_addr = usk
             .transparent()
+            .unwrap()
             .to_account_pubkey()
             .derive_internal_ivk()
             .unwrap()
@@ -2684,7 +3061,7 @@ mod tests {
             .get_transparent_receivers(report.imported_accounts[0].account_uuid, true, true)
             .unwrap();
         let exposure = receivers
-            .get(&change_addr)
+            .get(&change_addr.into())
             .expect("the change address is tracked by the account")
             .exposure();
         assert!(
@@ -2723,8 +3100,121 @@ mod tests {
 
         assert!(report.imported_accounts.is_empty());
         assert_eq!(report.transactions_stored, 0);
-        assert_eq!(report.transactions_without_wallet_relevance, 1);
+        assert_eq!(report.transactions_without_wallet_relevance, 0);
+        assert_eq!(report.transactions_deferred_no_chain_tip, 1);
         assert_eq!(report.transactions_without_raw_data, 0);
+    }
+
+    /// Builds an unmined transparent-only v5 transaction with a zero expiry
+    /// height (never expiring, as for a coinbase transaction), under the
+    /// consensus rules in force at `height`.
+    fn transparent_zero_expiry_tx_to<P: consensus::Parameters>(
+        params: &P,
+        to: &TransparentAddress,
+        value: u64,
+        height: u32,
+    ) -> (zcash_protocol::TxId, Vec<u8>) {
+        let height = consensus::BlockHeight::from(height);
+        let tx = TransactionData::from_parts(
+            TxVersion::V5,
+            BranchId::for_height(params, height),
+            0,
+            consensus::BlockHeight::from(0),
+            Some(transparent::bundle::Bundle::from_legacy_parts(
+                vec![TxIn::from_parts(OutPoint::fake(), Script::default(), 0)],
+                vec![TxOut::new(
+                    Zatoshis::const_from_u64(value),
+                    to.script().into(),
+                )],
+                Authorized,
+            )),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .freeze()
+        .unwrap();
+
+        let mut bytes = vec![];
+        tx.write(&mut bytes).unwrap();
+        (tx.txid(), bytes)
+    }
+
+    /// A document whose only account has a birthday at Sapling activation (as
+    /// for a pre-Sapling zcashd wallet) establishes no chain tip as a side
+    /// effect of account import; the importer must seed one from the document
+    /// so that the document's transactions — including unmined transactions
+    /// with a zero expiry height, such as coinbase transactions recorded
+    /// before any chain scan — are stored rather than deferred.
+    #[test]
+    fn pre_sapling_birthday_document_stores_unmined_zero_expiry_transaction() {
+        let (_file, mut wdb) = regtest_wallet_db();
+        let params = regtest_local_network();
+
+        let mnemonic = <Mnemonic<English>>::from_entropy([0xAB; 32]).unwrap();
+        let seed = mnemonic.to_seed("");
+        let fp = SeedFingerprint::from_seed(&seed).unwrap();
+        let fingerprint_encoding = encode_seed_fp(&fp);
+        let usk = UnifiedSpendingKey::from_seed(&params, &seed, zip32::AccountId::ZERO).unwrap();
+        let (taddr, _) = usk.default_transparent_address();
+
+        let (txid, raw) = transparent_zero_expiry_tx_to(&params, &taddr, 100_000, 100);
+
+        let mut store = ::zewif::SecretStore::new();
+        store.add_seed(::zewif::SeedEntry::new(
+            ::zewif::SeedFingerprint::new(fingerprint_encoding.clone()),
+            ::zewif::SeedMaterial::Bip39Mnemonic(::zewif::Bip39Mnemonic::new(
+                mnemonic.phrase(),
+                None,
+            )),
+        ));
+
+        let mut account = ::zewif::Account::new(::zewif::AccountViewingKey::Ufvk(
+            ::zewif::UnifiedFullViewingKey::new(
+                usk.to_unified_full_viewing_key().encode(&params).unwrap(),
+            ),
+        ));
+        account.set_name("pre-sapling");
+        // A birthday at Sapling activation (height 1 on regtest) writes no
+        // scan queue entries as a side effect of account import.
+        account.set_birthday_height(::zewif::BlockHeight::from(1));
+        account.set_key_source(::zewif::KeySource::Derived(::zewif::DerivedKeySource::new(
+            ::zewif::SeedFingerprint::new(fingerprint_encoding),
+            0,
+            None,
+        )));
+
+        let mut doc = ::zewif::Zewif::new(
+            ::zewif::BlockHeight::from(100),
+            ::zewif::BlockHash::from_bytes([0xEE; 32]),
+        );
+        let mut wallet = ::zewif::ZewifWallet::new(regtest_network(BTreeMap::new()));
+        wallet.add_account(account);
+        doc.add_wallet(wallet);
+        doc.set_secrets(::zewif::Secrets::Plain(store));
+
+        let mut tx = ::zewif::Transaction::new(::zewif::TxId::from_bytes(*txid.as_ref()));
+        tx.set_tx_data(::zewif::TransactionData::Raw(::zewif::RawTxData::new(
+            ::zewif::Data::from_bytes(&raw),
+        )));
+        doc.add_transaction(tx.txid(), tx);
+
+        let report = import_wallet(&mut wdb, &doc, &mut RecordingSink::default()).unwrap();
+
+        assert_eq!(report.imported_accounts.len(), 1);
+        assert_eq!(report.transactions_stored, 1);
+        assert_eq!(report.transactions_deferred_no_chain_tip, 0);
+        assert_eq!(report.transactions_without_wallet_relevance, 0);
+
+        // The stored transaction can be read back despite being unmined with a
+        // zero expiry height.
+        let stored = wdb
+            .get_transaction(txid)
+            .unwrap()
+            .expect("transaction was stored");
+        assert_eq!(stored.txid(), txid);
+        assert_eq!(stored.expiry_height(), consensus::BlockHeight::from(0));
     }
 
     #[test]
@@ -2762,5 +3252,32 @@ mod tests {
 
         // Nothing was committed, so the wallet has no account and no birthday.
         assert_eq!(wdb.get_wallet_birthday().unwrap(), None);
+    }
+
+    #[test]
+    fn decode_seed_fingerprint_rejects_nonzero_padding() {
+        let fp = SeedFingerprint::from_bytes([0x42; 32]);
+        let encoded = encode_seed_fp(&fp);
+        assert_eq!(decode_seed_fingerprint::<()>(&encoded).unwrap(), fp);
+
+        // 32 bytes = 256 bits -> 52 5-bit groups with 4 trailing padding bits.
+        let parsed = CheckedHrpstring::new::<Bech32m>(&encoded).unwrap();
+        let mut groups = parsed
+            .data_part_ascii_no_checksum()
+            .iter()
+            .map(|&c| Fe32::from_char(c.into()).unwrap())
+            .collect::<Vec<_>>();
+        let last = groups.last_mut().unwrap();
+        *last = Fe32::try_from(last.to_u8() | 1).unwrap();
+        let mutated: String = groups
+            .into_iter()
+            .with_checksum::<Bech32m>(&parsed.hrp())
+            .chars()
+            .collect();
+
+        assert!(matches!(
+            decode_seed_fingerprint::<()>(&mutated),
+            Err(ZewifImportError::SeedFingerprintDecoding { .. })
+        ));
     }
 }

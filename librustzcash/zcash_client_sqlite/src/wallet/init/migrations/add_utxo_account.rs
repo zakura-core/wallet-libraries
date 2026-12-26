@@ -11,22 +11,26 @@ use crate::wallet::init::WalletMigrationError;
 #[cfg(feature = "transparent-inputs")]
 use {
     crate::{error::SqliteClientError, wallet::encoding::decode_diversifier_index_be},
-    ::transparent::{
-        address::TransparentAddress,
-        keys::{IncomingViewingKey, NonHardenedChildIndex},
-    },
+    ::transparent::address::TransparentAddress,
     rusqlite::{OptionalExtension, named_params},
     std::collections::HashMap,
-    transparent::keys::TransparentKeyScope,
     zcash_client_backend::wallet::{Exposure, TransparentAddressMetadata},
-    zcash_keys::{address::Address, encoding::AddressCodec, keys::UnifiedFullViewingKey},
+    zcash_keys::{
+        address::{Address, TransparentReceiver},
+        encoding::AddressCodec,
+        keys::{
+            UnifiedFullViewingKey,
+            transparent::{IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope},
+        },
+    },
     zip32::{AccountId, Scope},
 };
 
 /// This migration adds an account identifier column to the UTXOs table.
 pub const MIGRATION_ID: Uuid = Uuid::from_u128(0x761884d6_30d8_44ef_b204_0b82551c4ca1);
 
-const DEPENDENCIES: &[Uuid] = &[utxos_table::MIGRATION_ID, addresses_table::MIGRATION_ID];
+pub(super) const DEPENDENCIES: &[Uuid] =
+    &[utxos_table::MIGRATION_ID, addresses_table::MIGRATION_ID];
 
 pub(super) struct Migration<P> {
     pub(super) _params: P,
@@ -159,7 +163,7 @@ fn get_transparent_receivers<P: consensus::Parameters>(
                 ))),
             })?;
 
-        if let Some(taddr) = ua.transparent() {
+        if let Some(taddr) = ua.transparent().and_then(TransparentReceiver::legacy) {
             let index = NonHardenedChildIndex::from_index(u32::try_from(di).map_err(|_| {
                 SqliteClientError::CorruptedData(
                     "Unable to get diversifier for transparent address.".to_owned(),

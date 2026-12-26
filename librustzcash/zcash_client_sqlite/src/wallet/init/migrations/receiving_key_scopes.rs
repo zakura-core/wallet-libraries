@@ -36,7 +36,7 @@ use crate::{
 /// This migration adds decryption key scope to persisted information about received notes.
 pub const MIGRATION_ID: Uuid = Uuid::from_u128(0xee89ed2b_c1c2_421e_9e98_c1e3e54a7fc2);
 
-const DEPENDENCIES: &[Uuid] = &[shardtree_support::MIGRATION_ID];
+pub(super) const DEPENDENCIES: &[Uuid] = &[shardtree_support::MIGRATION_ID];
 
 pub(super) struct Migration<P> {
     pub(super) params: P,
@@ -161,15 +161,12 @@ impl<P: consensus::Parameters> RusqliteMigration for Migration<P> {
                 |h| Ok(Some(h)),
             )?;
 
-            let zip212_enforcement = zip212_height.map_or_else(
-                || {
-                    // If the transaction has not been mined and the expiry height is set to 0 (no
-                    // expiry) an no chain tip information is available, then we assume it can only
-                    // be mined under ZIP 212 enforcement rules, so we default to `On`
-                    Zip212Enforcement::On
-                },
-                |h| zip212_enforcement(&self.params, h),
-            );
+            // If the transaction has not been mined and the expiry height is set to 0 (no
+            // expiry) an no chain tip information is available, then we assume it can only
+            // be mined under ZIP 212 enforcement rules, so we default to `On`
+            let zip212_enforcement = zip212_height.map_or(Zip212Enforcement::On, |h| {
+                zip212_enforcement(&self.params, h)
+            });
 
             let ufvk_str: String = row.get(5)?;
             let ufvk = UnifiedFullViewingKey::decode(&self.params, &ufvk_str).map_err(|e| {
@@ -282,11 +279,7 @@ mod tests {
     use rusqlite::{Connection, OptionalExtension, named_params, params};
     use tempfile::NamedTempFile;
 
-    use ::transparent::{
-        builder::TransparentSigningSet,
-        bundle as transparent,
-        keys::{IncomingViewingKey, NonHardenedChildIndex},
-    };
+    use ::transparent::{builder::TransparentSigningSet, bundle as transparent};
     use zcash_client_backend::{
         TransferType,
         data_api::{
@@ -294,10 +287,13 @@ mod tests {
         },
         decrypt_transaction,
         proto::compact_formats::{CompactBlock, CompactTx},
-        scanning::{Nullifiers, ScanningKeys, scan_block},
+        scanning::{SpendIdentifiers, ScanningKeys, scan_block},
         wallet::WalletTx,
     };
-    use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey};
+    use zcash_keys::keys::{
+        UnifiedFullViewingKey, UnifiedSpendingKey,
+        transparent::{IncomingViewingKey, NonHardenedChildIndex},
+    };
     use zcash_primitives::{
         block::BlockHash,
         transaction::{
@@ -348,12 +344,16 @@ mod tests {
             .conn
             .execute(
                 "INSERT INTO accounts (account, ufvk, birthday_height) VALUES (0, ?, ?)",
+<<<<<<< HEAD
                 params![
                     ufvk0
                         .encode_revision(&db_data.params, zcash_address::unified::Revision::R0)
                         .expect("historical account supports Revision 0"),
                     u32::from(height)
                 ],
+=======
+                params![ufvk0.encode(&db_data.params).unwrap(), u32::from(height)],
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
             )
             .unwrap();
         let sapling_dfvk = ufvk0.sapling().unwrap();
@@ -377,14 +377,14 @@ mod tests {
         builder
             .add_transparent_p2pkh_input(
                 transparent_signing_set.add_key(
-                    usk0.transparent()
+                    usk0.transparent().unwrap()
                         .derive_external_secret_key(NonHardenedChildIndex::ZERO)
                         .unwrap(),
                 ),
                 transparent::OutPoint::fake(),
                 transparent::TxOut::new(
                     Zatoshis::const_from_u64(EXTERNAL_VALUE + INTERNAL_VALUE),
-                    usk0.transparent()
+                    usk0.transparent().unwrap()
                         .to_account_pubkey()
                         .derive_external_ivk()
                         .unwrap()
@@ -415,6 +415,7 @@ mod tests {
         let res = builder
             .build(
                 &transparent_signing_set,
+                &::transparent::builder::NoPqKeys,
                 &[],
                 &[],
                 UnwrapErr(SysRng),
@@ -674,7 +675,7 @@ mod tests {
             &params,
             block,
             &scanning_keys,
-            &Nullifiers::empty(),
+            &SpendIdentifiers::empty(),
             Some(&BlockMetadata::from_parts(
                 height - 1,
                 prev_hash,
@@ -684,6 +685,8 @@ mod tests {
                 #[cfg(feature = "orchard")]
                 Some(0),
             )),
+            #[cfg(feature = "transparent-inputs")]
+            |_addr| Ok::<_, std::convert::Infallible>(None),
         )
         .unwrap();
 

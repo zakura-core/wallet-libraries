@@ -23,7 +23,7 @@ use crate::{
 };
 
 #[cfg(feature = "transparent-inputs")]
-use ::transparent::address::TransparentAddress;
+use ::transparent::{address::TransparentAddress, bundle::OutPoint};
 
 /// Errors that can occur as a consequence of wallet operations.
 #[derive(Debug)]
@@ -71,8 +71,14 @@ pub enum Error<DataSourceError, CommitmentTreeError, SelectionError, FeeError, C
         required: Zatoshis,
     },
 
-    /// The wallet must first perform a scan of the blockchain before other
-    /// operations can be performed.
+    /// The wallet must scan more of the chain before it can perform the operation.
+    ///
+    /// A proposal returns this error when the wallet has no anchor for the transaction, that is,
+    /// when [`WalletRead::get_target_and_anchor_heights`] returns `None`. This occurs when the
+    /// chain tip is unknown, and while the wallet scans the blocks it missed when it was offline
+    /// for `min_confirmations` blocks or more.
+    ///
+    /// [`WalletRead::get_target_and_anchor_heights`]: crate::data_api::WalletRead::get_target_and_anchor_heights
     ScanRequired,
 
     /// An error occurred building a new transaction.
@@ -94,6 +100,26 @@ pub enum Error<DataSourceError, CommitmentTreeError, SelectionError, FeeError, C
     /// A proposed transaction cannot be built because it requires spending an input of
     /// a type for which a key required to construct the transaction is not available.
     KeyNotAvailable(PoolType),
+
+    /// A ZIP 333 input lacks the public data needed to construct its spend for this account.
+    #[cfg(feature = "transparent-inputs")]
+    PqSpendingDataUnavailable(OutPoint),
+
+    /// A ZIP 333 input requires a PQ signer, but none was configured.
+    #[cfg(feature = "transparent-inputs")]
+    PqSignerNotConfigured,
+
+    /// The PQ signer does not hold the key for this input.
+    #[cfg(feature = "transparent-inputs")]
+    PqSigningKeyUnavailable(OutPoint),
+
+    /// The PQ signer failed while authorizing the transaction.
+    #[cfg(feature = "transparent-inputs")]
+    PqSigner(Box<dyn error::Error + Send + Sync>),
+
+    /// The account has no provisioned ZIP 333 receiver at external index zero.
+    #[cfg(feature = "transparent-inputs")]
+    PqChangeReceiverUnavailable,
 
     /// A note being spent does not correspond to either the internal or external
     /// full viewing key for an account.
@@ -134,9 +160,19 @@ pub enum Error<DataSourceError, CommitmentTreeError, SelectionError, FeeError, C
     /// Pass `None` to accept the canonical expiry.
     ExpiryHeightConflictsWithCanonicalCrossing { requested: BlockHeight },
 
+<<<<<<< HEAD
     /// The transaction would not be acceptable for sending at the current candidate height.
     /// Rebuild it from a fresh proposal, then prove and sign it again.
     Acceptance(AcceptanceError),
+=======
+    /// A ZIP 316 Revision 2 recipient address of the payment at the given index has
+    /// expired, or has expiry metadata that conflicts with the transaction's expiry
+    /// height. A currently-valid address should be obtained for the intended recipient.
+    RecipientAddressExpiry {
+        payment_index: usize,
+        error: AddressExpiryError,
+    },
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
 
     /// An error occurred while working with PCZTs.
     #[cfg(feature = "pczt")]
@@ -304,7 +340,98 @@ pub enum PcztError {
 
     /// PCZT parsing resulted in an invalid condition.
     Invalid(String),
+
+    /// The wallet PCZT operation does not support post-quantum transparent components.
+    PqReceiverNotSupported,
+
+    /// The PCZT has no transparent inputs, but the operation requires at least one.
+    #[cfg(feature = "zip-48")]
+    NoTransparentInputs,
+
+    /// The transparent input at the given index does not spend from a P2PKH or P2SH address.
+    #[cfg(feature = "zip-48")]
+    UnrecognizedTransparentInput(usize),
+
+    /// The BIP 32 derivation of a key of a ZIP 48 cosigner cannot be computed for an input or
+    /// output of the PCZT.
+    #[cfg(feature = "zip-48")]
+    Zip48CosignerDerivation(zcash_keys::keys::transparent::zip48::CosignerDerivationError),
+
+    /// The transparent output at the given index is not to an address of the account, but
+    /// carries a BIP 32 derivation from the seed of the participant that verifies it. A Signer
+    /// that holds that seed might then treat the output as an output of the account.
+    #[cfg(feature = "zip-48")]
+    ForeignOutputDerivation {
+        /// The index of the transparent output.
+        output_index: usize,
+    },
 }
+
+/// The ways in which a ZIP 316 Revision 2 recipient address's expiry metadata can
+/// prevent a payment from being constructed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AddressExpiryError {
+    /// The address's expiry time is earlier than the current time.
+    TimeExpired {
+        /// The address's expiry time, in seconds since the Unix epoch.
+        expiry_time: u64,
+    },
+    /// The chain has advanced past the address's expiry height.
+    HeightExpired {
+        /// The address's expiry height.
+        address_expiry: BlockHeight,
+        /// The height of the chain tip against which expiry was evaluated.
+        chain_height: BlockHeight,
+    },
+    /// The transaction's expiry height would exceed the address's expiry height.
+    ///
+    /// ZIP 316 forbids sending in this case rather than lowering the transaction's
+    /// expiry height to match, since an expiry height derived from the address's
+    /// metadata would leak information about the destination on chain.
+    ExpiryHeightConflict {
+        address_expiry: BlockHeight,
+        transaction_expiry: BlockHeight,
+    },
+    /// The address defines an expiry height, which requires the transaction to carry a
+    /// nonzero expiry height, but transaction expiry was disabled.
+    TransactionExpiryDisabled { address_expiry: BlockHeight },
+}
+
+impl fmt::Display for AddressExpiryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AddressExpiryError::TimeExpired { expiry_time } => write!(
+                f,
+                "the address expired at {expiry_time} (seconds since the Unix epoch)"
+            ),
+            AddressExpiryError::HeightExpired {
+                address_expiry,
+                chain_height,
+            } => write!(
+                f,
+                "the address expired at height {address_expiry}, and the chain has \
+                 reached height {chain_height}"
+            ),
+            AddressExpiryError::ExpiryHeightConflict {
+                address_expiry,
+                transaction_expiry,
+            } => write!(
+                f,
+                "the transaction would expire at height {transaction_expiry}, after the \
+                 address's expiry height {address_expiry}"
+            ),
+            AddressExpiryError::TransactionExpiryDisabled { address_expiry } => write!(
+                f,
+                "the address expires at height {address_expiry}, which requires the \
+                 transaction to carry a nonzero expiry height, but transaction expiry \
+                 was disabled"
+            ),
+        }
+    }
+}
+
+impl error::Error for AddressExpiryError {}
 
 impl<DE, TE, SE, FE, CE, N> fmt::Display for Error<DE, TE, SE, FE, CE, N>
 where
@@ -400,6 +527,25 @@ where
                 f,
                 "A key required for transaction construction was not available for pool type {pool}"
             ),
+            #[cfg(feature = "transparent-inputs")]
+            Error::PqSpendingDataUnavailable(outpoint) => {
+                write!(f, "Spending data unavailable for PQ input {outpoint:?}")
+            }
+            #[cfg(feature = "transparent-inputs")]
+            Error::PqSignerNotConfigured => write!(f, "No PQ signer was configured"),
+            #[cfg(feature = "transparent-inputs")]
+            Error::PqSigningKeyUnavailable(outpoint) => {
+                write!(f, "The signer has no key for PQ input {outpoint:?}")
+            }
+            #[cfg(feature = "transparent-inputs")]
+            Error::PqSigner(e) => write!(f, "The PQ signer failed: {e}"),
+            #[cfg(feature = "transparent-inputs")]
+            Error::PqChangeReceiverUnavailable => {
+                write!(
+                    f,
+                    "The account has no ZIP 333 receiver at external index zero"
+                )
+            }
             Error::NoteMismatch(n) => write!(
                 f,
                 "A note being spent ({n:?}) does not correspond to either the internal or external full viewing key for the provided spending key."
@@ -433,6 +579,15 @@ where
                 f,
                 "An expiry height of {requested} was requested for a canonical ZIP 318 crossing, \
                  which takes the ZIP 318 rolling expiry; pass `None` to accept it."
+            ),
+            Error::RecipientAddressExpiry {
+                payment_index,
+                error,
+            } => write!(
+                f,
+                "The recipient address of the payment at index {payment_index} cannot be \
+                 paid: {error}. Try to obtain a currently-valid address for the intended \
+                 recipient."
             ),
             Error::ExpiryHeightBelowTargetHeight {
                 expiry_height,
@@ -481,6 +636,29 @@ impl fmt::Display for PcztError {
             PcztError::Invalid(e) => {
                 write!(f, "PCZT parsing resulted in an invalid condition: {e}.")
             }
+            PcztError::PqReceiverNotSupported => {
+                write!(
+                    f,
+                    "This wallet PCZT operation does not support post-quantum transparent components."
+                )
+            }
+            #[cfg(feature = "zip-48")]
+            PcztError::NoTransparentInputs => write!(f, "The PCZT has no transparent inputs."),
+            #[cfg(feature = "zip-48")]
+            PcztError::UnrecognizedTransparentInput(index) => write!(
+                f,
+                "Transparent input {index} does not spend from a P2PKH or P2SH address."
+            ),
+            #[cfg(feature = "zip-48")]
+            PcztError::Zip48CosignerDerivation(e) => write!(
+                f,
+                "The derivation of a key of the ZIP 48 cosigner cannot be computed: {e}."
+            ),
+            #[cfg(feature = "zip-48")]
+            PcztError::ForeignOutputDerivation { output_index } => write!(
+                f,
+                "Transparent output {output_index} is not to an address of the account, but carries a derivation from the seed of this participant."
+            ),
         }
     }
 }
@@ -501,7 +679,12 @@ where
             Error::NoteSelection(e) => Some(e),
             Error::Proposal(e) => Some(e),
             Error::Builder(e) => Some(e),
+<<<<<<< HEAD
             Error::Acceptance(e) => Some(e),
+=======
+            #[cfg(feature = "transparent-inputs")]
+            Error::PqSigner(e) => Some(e.as_ref()),
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
             #[cfg(feature = "pczt")]
             Error::Pczt(e) => Some(e),
             _ => None,

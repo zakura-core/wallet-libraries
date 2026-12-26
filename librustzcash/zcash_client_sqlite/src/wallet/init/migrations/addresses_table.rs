@@ -5,17 +5,17 @@ use schemerz_rusqlite::RusqliteMigration;
 use uuid::Uuid;
 
 use zcash_keys::{
-    address::{Address, UnifiedAddress},
+    address::{Address, TransparentReceiver, UnifiedAddress},
     encoding::AddressCodec,
     keys::{ReceiverRequirement::*, UnifiedAddressRequest, UnifiedFullViewingKey},
 };
-use zcash_protocol::consensus;
+use zcash_protocol::{consensus};
 use zip32::{AccountId, DiversifierIndex};
 
 use crate::{UA_TRANSPARENT, wallet::init::WalletMigrationError};
 
 #[cfg(feature = "transparent-inputs")]
-use ::transparent::keys::IncomingViewingKey;
+use zcash_keys::keys::transparent::IncomingViewingKey;
 
 use super::ufvk_support;
 
@@ -23,7 +23,7 @@ use super::ufvk_support;
 /// the `accounts` table.
 pub const MIGRATION_ID: Uuid = Uuid::from_u128(0xd956978c_9c87_4d6e_815d_fb8f088d094c);
 
-const DEPENDENCIES: &[Uuid] = &[ufvk_support::MIGRATION_ID];
+pub(super) const DEPENDENCIES: &[Uuid] = &[ufvk_support::MIGRATION_ID];
 
 pub(crate) struct Migration<P: consensus::Parameters> {
     pub(crate) params: P,
@@ -83,7 +83,7 @@ impl<P: consensus::Parameters> RusqliteMigration for Migration<P> {
                 ))
             })?;
             let decoded_address = if let Address::Unified(ua) = decoded {
-                ua
+                *ua
             } else {
                 return Err(WalletMigrationError::CorruptedData(
                     "Address in accounts table was not a Unified Address.".to_string(),
@@ -155,7 +155,11 @@ impl<P: consensus::Parameters> RusqliteMigration for Migration<P> {
                  VALUES (:account, :ufvk)",
                 named_params![
                     ":account": u32::from(account),
+<<<<<<< HEAD
                     ":ufvk": ufvk.encode_revision(&self.params, zcash_address::unified::Revision::R0).map_err(|e| WalletMigrationError::CorruptedData(e.to_string()))?,
+=======
+                    ":ufvk": ufvk.encode(&self.params)?,
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
                 ],
             )?;
 
@@ -187,7 +191,7 @@ fn insert_address<P: consensus::Parameters>(
     account: AccountId,
     diversifier_index: DiversifierIndex,
     address: &UnifiedAddress,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), WalletMigrationError> {
     let mut stmt = conn.prepare_cached(
         "INSERT INTO addresses (
             account,
@@ -210,7 +214,7 @@ fn insert_address<P: consensus::Parameters>(
         ":account": u32::from(account),
         ":diversifier_index_be": &di_be[..],
         ":address": &address.encode(params),
-        ":cached_transparent_receiver_address": &address.transparent().map(|r| r.encode(params)),
+        ":cached_transparent_receiver_address": &address.transparent().and_then(TransparentReceiver::legacy).map(|r| r.encode(params)),
     ])?;
 
     Ok(())

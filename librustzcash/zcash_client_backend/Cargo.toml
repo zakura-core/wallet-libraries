@@ -1,12 +1,15 @@
 [package]
 name = "zakura-client-backend"
 description = "APIs for creating shielded Zcash light clients"
+<<<<<<< HEAD
 version = "0.2.0-rc.14"
+=======
+version = "0.26.0"
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
 authors = [
     "Jack Grigg <jack@z.cash>",
     "Kris Nuttycombe <kris@electriccoin.co>"
 ]
-homepage = "https://github.com/zcash/librustzcash"
 repository.workspace = true
 readme = "README.md"
 license.workspace = true
@@ -151,9 +154,14 @@ http-body-util.workspace = true
 incrementalmerkletree = { workspace = true, features = ["test-dependencies"] }
 jubjub.workspace = true
 proptest.workspace = true
+<<<<<<< HEAD
 rand.workspace = true
 rand_08 = { package = "rand", version = "0.8" }
+=======
+rand = { workspace = true, features = ["sys_rng"] }
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
 rand_chacha.workspace = true
+redjubjub.workspace = true
 shardtree = { workspace = true, features = ["test-dependencies"] }
 tempfile = "3.5.0"
 tokio = { version = "1.21.0", features = ["macros", "rt-multi-thread", "test-util"] }
@@ -169,7 +177,14 @@ name = "diversify-address"
 test = true
 
 [features]
+<<<<<<< HEAD
 default = ["time/default"]
+=======
+default = ["time/default", "orchard", "zeroize"]
+
+## Erases shielded spending key material from memory on drop.
+zeroize = ["zcash_keys/zeroize"]
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
 
 ## Enables the `tonic` gRPC client bindings for connecting to a `lightwalletd` server.
 lightwalletd-tonic = ["dep:tonic", "dep:tonic-prost", "hyper-util?/tokio", "dep:tokio", "tokio/time"]
@@ -193,7 +208,17 @@ transparent-inputs = [
 # with an account in the wallet. Applications that rely on this feature must
 # maintain spending keys corresponding to all imported pubkeys for any account
 # from which it permits spending.
-transparent-key-import = ["transparent-inputs"]
+transparent-key-import = [
+    "transparent-inputs",
+    "zcash_script/descriptor",
+]
+
+## Enables tracking of ZIP 48 transparent multisig wallets.
+##
+## Applications that enable this feature **MUST** also enable the
+## `transparent-inputs` feature of the crate they are using that implements the
+## `zcash_client_backend` traits.
+zip-48 = ["transparent-inputs"]
 
 ## Enables per-outpoint transparent spend queries, for consumers that have access
 ## to a spent-outpoint index (e.g. a full node's spend index). Adds the
@@ -206,9 +231,8 @@ spend-index = ["transparent-inputs"]
 ## Enables receiving and spending Orchard funds, including through one-time IVKs
 ## (see `data_api::one_time_ivk`).
 ##
-## The `orchard` crate itself is an unconditional dependency (via
-## `zcash_primitives`, which always requires it because every v5+ transaction
-## carries an Orchard bundle type); this feature gates the wallet's
+## The `orchard` crate itself is linked through `zcash_primitives`, which this
+## crate depends on with both protocol features; this feature gates the wallet's
 ## Orchard note-handling code, not the crate linkage.
 orchard = ["zakura-pir-protocol/receiver", "dep:pasta_curves", "dep:zakura-one-time-ivk", "zcash_keys/orchard"]
 
@@ -281,6 +305,7 @@ tor-client = [
     "dep:tokio",
     "tokio?/time",
     "dep:tokio-rustls",
+    "tokio-rustls?/ring",
     "dep:tor-rtcompat",
     "dep:tower",
     "dep:webpki-roots",
@@ -294,6 +319,11 @@ test-dependencies = [
     "dep:assert_matches",
     "dep:proptest",
     "dep:jubjub",
+<<<<<<< HEAD
+=======
+    "dep:rand",
+    "rand/sys_rng",
+>>>>>>> db08edae8c59323b76f5ab075252266f30cae55d
     "dep:rand_chacha",
     "dep:rand_08",
     "transparent/test-dependencies",
