@@ -4,6 +4,8 @@ use crate::{ActionPool, DecodeError, Reader, TransactionView, read_balance};
 use alloc::vec::Vec;
 use zcash_protocol::value::{ZatBalance, Zatoshis};
 
+mod recovery;
+pub use recovery::{RecoveryBundle, RecoveryPair};
 mod shielded;
 mod transparent;
 
@@ -44,12 +46,17 @@ pub struct V7Fields<'a> {
     pub(super) deltas_raw: &'a [u8],
     pub(super) pq_effects: &'a [u8],
     pub(super) effects: [Option<&'a [u8]>; 5],
+    recovery: Option<RecoveryBundle<'a>>,
     deltas: [ZatBalance; 7],
     coinbase_height: Option<u32>,
     pq_inputs: Vec<PqInput<'a>>,
     pq_outputs: Vec<PqOutput<'a>>,
 }
 impl<'a> V7Fields<'a> {
+    /// Candidate recovery bundle, separate from ordinary Ironwood actions.
+    pub fn recovery(&self) -> Option<&RecoveryBundle<'a>> {
+        self.recovery.as_ref()
+    }
     /// PQ inputs, in wire order, independent of legacy input indices.
     pub fn pq_inputs(&self) -> &[PqInput<'a>] {
         &self.pq_inputs
@@ -82,14 +89,21 @@ impl<'a> V7Fields<'a> {
     }
 }
 
-fn id(r: &mut Reader<'_>, previous: &mut Option<usize>) -> Result<usize, DecodeError> {
+fn id(
+    r: &mut Reader<'_>,
+    previous: &mut Option<usize>,
+    ironwood: &mut Option<usize>,
+) -> Result<usize, DecodeError> {
     let ty = r.compact_size("bundle type")?;
     let variant = r.compact_size("bundle variant")?;
     if previous.is_some_and(|p| ty <= p) {
         return Err(DecodeError::InvalidV7("map keys must increase"));
     }
     *previous = Some(ty);
-    if ty > 6 || variant != 0 {
+    if ty == 4 && ironwood.replace(variant).is_some_and(|v| v != variant) {
+        return Err(DecodeError::InvalidV7("inconsistent Ironwood variants"));
+    }
+    if ty > 6 || (variant != 0 && (ty, variant) != (4, 3)) {
         return Err(DecodeError::UnsupportedBundle {
             bundle_type: ty,
             variant,
@@ -97,12 +111,15 @@ fn id(r: &mut Reader<'_>, previous: &mut Option<usize>) -> Result<usize, DecodeE
     }
     Ok(ty)
 }
-fn payloads<'a>(r: &mut Reader<'a>) -> Result<[Option<&'a [u8]>; 5], DecodeError> {
+fn payloads<'a>(
+    r: &mut Reader<'a>,
+    ironwood: &mut Option<usize>,
+) -> Result<[Option<&'a [u8]>; 5], DecodeError> {
     let mut result = [None; 5];
     let mut previous = None;
     let count = r.count("bundle payloads", 3)?;
     for _ in 0..count {
-        let ty = id(r, &mut previous)?;
+        let ty = id(r, &mut previous, ironwood)?;
         let slot = result
             .get_mut(ty)
             .ok_or(DecodeError::InvalidV7("delta-only bundle has a payload"))?;
@@ -116,12 +133,13 @@ pub(super) fn read<'a>(
 ) -> Result<(), DecodeError> {
     view.read_branch_id(r)?;
     view.expiry_height = Some(r.u32_le("expiry height")?);
+    let ironwood = &mut None;
     let mut deltas = [ZatBalance::zero(); 7];
     let mut previous = None;
     let count = r.count("value pool deltas", 10)?;
     let start = r.position();
     for _ in 0..count {
-        let ty = id(r, &mut previous)?;
+        let ty = id(r, &mut previous, ironwood)?;
         let balance = read_balance(r, "v7 value pool delta")?;
         if balance == ZatBalance::zero() {
             return Err(DecodeError::InvalidV7("zero delta must be omitted"));
@@ -129,9 +147,18 @@ pub(super) fn read<'a>(
         deltas[ty] = balance;
     }
     let deltas_raw = r.since(start);
-    let effects = payloads(r)?;
-    let auths = payloads(r)?;
+    let effects = payloads(r, ironwood)?;
+    let auths = payloads(r, ironwood)?;
+    if *ironwood == Some(3)
+        && (effects[..4].iter().any(Option::is_some)
+            || deltas[6] != ZatBalance::zero()
+            || deltas[4] < ZatBalance::zero()
+            || (deltas[4] + deltas[5]) != Some(ZatBalance::zero()))
+    {
+        return Err(DecodeError::InvalidV7("recovery must only fund its fee"));
+    }
     let mut fields = V7Fields {
+        recovery: None,
         deltas_raw,
         coinbase_height: None,
         pq_effects: &[],
@@ -158,6 +185,9 @@ pub(super) fn read<'a>(
                 fields.coinbase_height = Some(coinbase(&mut e)?);
             }
             2 => view.sapling = Some(shielded::sapling(&mut e, required(&mut a)?, deltas[ty])?),
+            4 if *ironwood == Some(3) => {
+                fields.recovery = Some(recovery::read(&mut e, required(&mut a)?)?)
+            }
             3 | 4 => {
                 let pool = if ty == 3 {
                     ActionPool::Orchard

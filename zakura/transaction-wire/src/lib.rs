@@ -49,7 +49,7 @@ mod error;
 mod reader;
 mod txid;
 mod v7;
-pub use v7::{PqInput, PqOutput, V7Fields};
+pub use v7::{PqInput, PqOutput, RecoveryBundle, RecoveryPair, V7Fields};
 
 pub use error::DecodeError;
 use reader::Reader;
@@ -403,6 +403,19 @@ impl<'a> TransactionView<'a> {
     /// Parses one transaction from the start of `input` and returns it with the
     /// bytes that follow it (for example, the next transaction in a block).
     pub fn parse_prefix(input: &'a [u8]) -> Result<(Self, &'a [u8]), DecodeError> {
+        let (view, rest) = Self::parse_prefix_with_recovery(input)?;
+        if view.v7().and_then(V7Fields::recovery).is_some() {
+            return Err(DecodeError::UnsupportedBundle {
+                bundle_type: 4,
+                variant: 3,
+            });
+        }
+        Ok((view, rest))
+    }
+
+    /// Also recognize experimental recovery transactions. Callers must index
+    /// every pair from V7Fields::recovery in addition to ordinary actions.
+    pub fn parse_prefix_with_recovery(input: &'a [u8]) -> Result<(Self, &'a [u8]), DecodeError> {
         let mut r = Reader::new(input);
         let view = Self::read(&mut r, input)?;
         Ok((view, &input[r.position()..]))
@@ -631,6 +644,7 @@ impl<'a> TransactionView<'a> {
             || self.sapling.is_some()
             || self.orchard.is_some()
             || self.ironwood.is_some()
+            || self.v7().and_then(V7Fields::recovery).is_some()
     }
 
     /// The net value the Sprout JoinSplits move into the transparent pool,
@@ -665,6 +679,9 @@ impl<'a> TransactionView<'a> {
 
     /// The Ironwood value balance; zero without an Ironwood bundle.
     pub fn ironwood_value_balance(&self) -> ZatBalance {
+        if let Some(fields) = self.v7() {
+            return fields.value_pool_delta(4).expect("Ironwood delta");
+        }
         self.ironwood
             .as_ref()
             .map_or(ZatBalance::zero(), |b| b.value_balance)
