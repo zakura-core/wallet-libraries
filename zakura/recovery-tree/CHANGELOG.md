@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Share recovery tree hashing, frontiers and section files with indexers through Common.
+  Existing wallet path APIs and stored formats are unchanged.
+
 ### Added
 
 - Resume a recovery tree from its frontier and compute roots for compact block indexes.

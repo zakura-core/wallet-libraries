@@ -9,13 +9,12 @@ repository.workspace = true
 categories.workspace = true
 keywords = ["zcash", "wallet", "post-quantum", "merkle"]
 
-# Keep this list to the hash and the error derive: no node, wallet, network,
-# async or Common crate. scripts/dependency_graph.py checks the resolved graph.
 [dependencies]
-blake2s_simd.workspace = true
+zakura-recovery-primitives.workspace = true
 thiserror = "2"
 
 [dev-dependencies]
+blake2s_simd.workspace = true
 hex.workspace = true
 serde_json.workspace = true
 

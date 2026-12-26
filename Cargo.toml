@@ -71,6 +71,7 @@ zcash_proofs = { version = "8.0.0-alpha.7", default-features = false, package = 
 pczt = { version = "0.2.0-rc.9", path = "librustzcash/pczt", package = "zakura-pczt" }
 
 # Shielded protocols
+zakura-recovery-primitives = { package = "zakura-recovery-primitives", version = "8.0.0-alpha.7", git = "https://github.com/zakura-core/common.git", rev = "ceed774460f1bc3b106588ff9ef96013e1e59fe1" }
 bellman = { version = "8.0.0-alpha.7", default-features = false, features = ["groth16"], package = "zakura-bellman" }
 ff = { version = "0.14", default-features = false }
 group = { version = "0.14" }
