@@ -5,6 +5,8 @@ pub mod enhance;
 pub mod native;
 #[cfg(feature = "receiver")]
 pub mod receiver;
+#[cfg(feature = "recovery-witness")]
+pub mod recovery_witness;
 #[cfg(feature = "status")]
 pub mod status;
 #[cfg(feature = "transparent")]

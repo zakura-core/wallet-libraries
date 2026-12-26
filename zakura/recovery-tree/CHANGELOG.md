@@ -4,6 +4,10 @@
 
 ### Added
 
+- `CheckedHead::check_group` authenticates a group once for all its notes.
+- Check a group row against a trusted head even when the wallet owns no note in it.
 - Rebuild the Merkle paths of single notes in the rehashed note trees from
   section roots, the notes of their sections and the blocks after the last full
   section.
+- Make the path of a note from a public head of the tree and the row of its
+  256-note group, and build both on a server.

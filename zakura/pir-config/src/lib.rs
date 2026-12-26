@@ -2,8 +2,8 @@
 //!
 //! A wallet ships one hash-pinned static config source per network. The static
 //! document names the dynamic config mirrors and the attestation method; the
-//! dynamic document lists wallet PIR servers, each a single base URL serving
-//! all four products (enhance, status, transparent and receiver).
+//! dynamic document lists wallet PIR servers, each a single base URL below which
+//! the clients append every PIR product's routes.
 //!
 //! ```text
 //!   pinned source + static bytes ──resolve_static_config──▶ WalletPirStaticAnchor

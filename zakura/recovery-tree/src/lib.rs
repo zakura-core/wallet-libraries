@@ -175,7 +175,9 @@ pub use groups::{
     GroupLayout, GroupLayoutError, GroupRow, LowerSiblings, LowerSiblingsError, RowError,
 };
 pub use hash::{BlockHash, Leaf, LeafLengthError, NodeHash, Pool, PoolMismatch};
-pub use head::{CheckedHead, Head, HeadBlock, HeadCheckError, HeadError, HeadPathError};
+pub use head::{
+    CheckedGroup, CheckedHead, Head, HeadBlock, HeadCheckError, HeadError, HeadPathError,
+};
 pub use rebuild::{RebuildError, SectionPath, SectionPathError, SectionRebuild};
 pub use sections::{SectionLevel, SectionLevelError, SectionListError, SectionRoot, SectionRoots};
 pub use tail::{FilledSection, Tail, TailBlock, TailError};

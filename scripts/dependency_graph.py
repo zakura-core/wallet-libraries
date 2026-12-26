@@ -86,13 +86,17 @@ def check_pczt_features(directory):
         print(f"PCZT consumer {features}: passed", flush=True)
 
 
+# Each product's module; its feature is the module name with `-` for `_`.
+PRODUCT_MODULES = ("enhance", "status", "transparent", "receiver", "recovery_witness")
+
+
 def check_role_api(directory, product, role):
     """Compile a selected product, then reject APIs belonging to another product or role."""
     source = directory / "src/lib.rs"
     command = ["cargo", "check", "--locked", "--quiet", "--manifest-path", str(directory / "Cargo.toml")]
     source.write_text(f"pub use subject::{product};\n")
     subprocess.run(command, check=True)
-    forbidden = [f"subject::{other}" for other in ("enhance", "status", "transparent", "receiver") if other != product]
+    forbidden = [f"subject::{other}" for other in PRODUCT_MODULES if other != product]
     forbidden.append({"client": "subject::native::parse_selection", "publisher": "subject::native::ProfileQueryExt", "query-server": "subject::native::prepare_with"}[role])
     for symbol in forbidden:
         source.write_text(f"pub use {symbol};\n")
@@ -252,6 +256,8 @@ def main():
         ("filter-cli", "zakura/pir-client", ["cli"], {"clap", "clap_builder", "clap_derive", "clap_lex", "anstyle", "anstream", "anstyle-parse", "colorchoice"}, {"zakura-pir-publisher"}),
         ("filters", "zakura/filters", [], bitcoin_helpers | {"secp256k1", "secp256k1-sys"}, {"siphasher"}),
         ("receiver-formats", "zakura/pir-protocol", ["receiver"], bitcoin_helpers | {"secp256k1", "secp256k1-sys"} | server_roles | wallet_roles, {"zakura-filters", "siphasher"}),
+        # Recovery witness formats need the path library and SHA-256, not the native profile.
+        ("recovery-witness-formats", "zakura/pir-protocol", ["recovery-witness"], native_evaluators | server_roles | wallet_roles | endpoint_stack | {"reinspiring"}, {"zakura-recovery-tree", "sha2"}),
         ("receiver-wallet", "zakura/pir-client", ["receiver-wallet"], {"bitcoin", "base58ck", "bitcoin-units", "hex_lit"} | native_evaluators | server_roles, {"zakura-filters", "reinspiring"}),
         # The borrowed reader needs only protocol value types and the txid hashes.
         ("transaction-wire", "zakura/transaction-wire", [], recovery_forbidden | wallet_roles - {"zakura-protocol"} | server_roles | {"zakura-transparent", "zakura-redjubjub", "zakura-pasta-curves", "zakura-jubjub", "zakura-bls12-381"}, {"zakura-protocol", "sha2", "blake2b_simd"}),
@@ -268,7 +274,8 @@ def main():
         ("test-support", "librustzcash/zcash_client_sqlite", ["test-dependencies"], {"wagyu-zcash-parameters"}, set()),
         ("proving", "librustzcash/zcash_client_sqlite", ["pczt-tests"], set(), {"wagyu-zcash-parameters"}),
     ]
-    for product in ("enhance", "status", "transparent", "receiver"):
+    for module in PRODUCT_MODULES:
+        product = module.replace("_", "-")
         cases.extend([
             (f"{product}-client", "zakura/pir-client", [product], server_roles | native_evaluators | endpoint_stack | {"futures-macro"}, {"zakura-pir-protocol", "reinspiring"}),
             (f"{product}-publisher", "zakura/pir-publisher", [product], wallet_roles | {"zakura-pir-query-server", "zakura-server-chain"}, {"zakura-pir-protocol", "zakura-pir-server-core"}),
@@ -341,10 +348,10 @@ def main():
                 (Path(temporary) / name / "src/lib.rs").write_text("pub use subject::receiver::server::Server;\n")
                 subprocess.run(["cargo", "check", "--locked", "--quiet", "--manifest-path",
                                 str(Path(temporary) / name / "Cargo.toml")], check=True)
-            for product in ("enhance", "status", "transparent", "receiver"):
+            for module in PRODUCT_MODULES:
                 for role in ("client", "publisher", "query-server"):
-                    if name == f"{product}-{role}":
-                        check_role_api(Path(temporary) / name, product, role)
+                    if name == f"{module.replace('_', '-')}-{role}":
+                        check_role_api(Path(temporary) / name, module, role)
             receipt[name] = graph
             print(f"{name}: {len(graph) - 1} dependency packages; boundary passed", flush=True)
         check_pczt_features(Path(temporary) / "pczt-features")

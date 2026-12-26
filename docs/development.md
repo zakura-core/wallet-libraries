@@ -33,9 +33,9 @@ python3 scripts/dev.py verify
 | `pczt` | PCZT; `internal-tests`, including signing and end-to-end proof construction |
 | `proving` | Backend + SQLite; real Sapling proving fixtures, migration tests, standalone-key shielding and PCZT integration tests |
 | `sqlite` | SQLite; `test-dependencies`, without Orchard |
-| `pir-protocol` | Shared formats, native identities and byte compatibility, with Receiver validation |
-| `pir-client` | All four transport-free product clients, including the Receiver client/evaluator golden vectors |
-| `pir-server` | Publisher and query-server packages, all four products, with Receiver witness paths |
+| `pir-protocol` | Shared formats, native identities and byte compatibility, with Receiver validation and recovery witness tables |
+| `pir-client` | All five transport-free product clients, including the Receiver client/evaluator golden vectors and recovery witness queries against the query server |
+| `pir-server` | Publisher and query-server packages, all five products, with Receiver witness paths |
 | `enhance-wallet` | Enhance PIR; `wallet` |
 | `enhance` | Enhance PIR; default features |
 | `enhance-testing` | Enhance PIR; `testing` (the synthetic Ironwood output fixture service tests authenticate PIR-returned records with) |
@@ -49,6 +49,7 @@ python3 scripts/dev.py verify
 | `transaction-status-core` | Status source selection and observations, without the bundled lightwalletd adapter |
 | `transaction-status-lightwalletd` | Status policy plus the explicit lightwalletd adapter, including payload validation and cancellation |
 | `receiver-protocol` | PIR protocol; `receiver` alone: the receiver codec and formats without Common |
+| `recovery-witness-protocol` | PIR protocol; `recovery-witness` alone: the recovery witness table formats without the native profile |
 | `transaction-wire` | Unpublished borrowed transaction wire reader, with the typed decoders as dev-only differential oracles |
 | `service-config` | Transport-free static/dynamic service config resolution: hash pins, mirrors and pluggable attestation |
 | `pir-config` | Wallet PIR config profile (schema, normalized server identity, explicit server selection) and its `wallet-pir-config` CLI |

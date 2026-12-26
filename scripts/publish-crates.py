@@ -22,6 +22,7 @@ import dependency_boundary  # noqa: E402
 ORDER = (
     "zakura/service-config",
     "zakura/filters",
+    "zakura/recovery-tree",
     "zakura/pir-protocol",
     "zakura/pir-config",
     "zakura/pir-server-core",
@@ -30,7 +31,6 @@ ORDER = (
     "zakura/one-time-ivk",
     "zakura/near-intents",
     "zakura/pq-keys",
-    "zakura/recovery-tree",
     "librustzcash/pczt",
     "librustzcash/zcash_client_backend",
     "librustzcash/zcash_client_sqlite",

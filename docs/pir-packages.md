@@ -1,13 +1,14 @@
 # PIR packages
 
-Enhance, Status, Transparent and Receiver use the same package structure. Select
-products with `enhance`, `status`, `transparent` and `receiver`; defaults select none.
+Enhance, Status, Transparent, Receiver and Recovery witness use the same package structure.
+Select products with `enhance`, `status`, `transparent`, `receiver` and `recovery-witness`
+(module `recovery_witness`); defaults select none.
 
 | Consumer | Entry package | Main modules |
 | --- | --- | --- |
-| Wallet or probe | `zakura-pir-client` | `enhance`, `status`, `transparent`, `receiver` |
-| Publication builder | `zakura-pir-publisher` | `enhance`, `status`, `transparent`, `receiver` |
-| Query server | `zakura-pir-query-server` | `enhance`, `status`, `transparent`, `receiver` |
+| Wallet or probe | `zakura-pir-client` | `enhance`, `status`, `transparent`, `receiver`, `recovery_witness` |
+| Publication builder | `zakura-pir-publisher` | `enhance`, `status`, `transparent`, `receiver`, `recovery_witness` |
+| Query server | `zakura-pir-query-server` | `enhance`, `status`, `transparent`, `receiver`, `recovery_witness` |
 | Shared formats | `zakura-pir-protocol` | records, manifests, codecs and identities |
 
 Publishers and query servers independently use `zakura-pir-server-core` for
@@ -68,6 +69,12 @@ in `zakura-filters`. Node readers are owned by wallet-pir
 and are selected explicitly by ingestion/publisher
 consumers. Operational services, HTTP routing, activation and cache policy remain
 in wallet-pir.
+
+Recovery witness serves the rows of full note groups of `zakura-recovery-tree`, one table per
+state of a pool's full groups. Its formats and table ID are in the protocol's
+`recovery_witness`, the publisher's `NoteTree` builds tables and the heads that name them, and
+Receiver and Recovery witness share the query server's preparation of byte-row tables. See
+[Recovery witness PIR](recovery-witness-pir.md).
 
 Transparent and Receiver share their directory primitives. The protocol's `directory`
 module holds choice tables, bucket rows and tag salts, and the publisher's holds

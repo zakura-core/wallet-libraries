@@ -1,5 +1,9 @@
 //! query-server operations, independent of wallet clients.
+#[cfg(any(feature = "receiver", feature = "recovery-witness"))]
+mod byte_table;
 pub mod native;
+#[cfg(feature = "recovery-witness")]
+pub mod recovery_witness;
 #[cfg(feature = "enhance")]
 pub mod enhance {
     pub use crate::native;

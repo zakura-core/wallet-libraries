@@ -204,7 +204,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test standalone workspace crates
         run: |
-          for cfg in pir-protocol pir-server receiver-protocol transaction-wire service-config pir-config pq-keys recovery-tree; do
+          for cfg in pir-protocol pir-server receiver-protocol recovery-witness-protocol transaction-wire service-config pir-config pq-keys recovery-tree; do
             python3 scripts/dev.py test --config "$cfg"
           done
       - run: git diff --exit-code

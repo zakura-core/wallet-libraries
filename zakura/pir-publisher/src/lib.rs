@@ -9,6 +9,8 @@ pub mod enhance {
 }
 #[cfg(feature = "receiver")]
 pub mod receiver;
+#[cfg(feature = "recovery-witness")]
+pub mod recovery_witness;
 #[cfg(feature = "status")]
 pub mod status {
     pub use crate::native;

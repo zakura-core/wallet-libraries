@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- Oversized recovery heads are reported as unsupported.
+- `recovery_witness`, behind the `recovery-witness` feature: the table of note group rows that
+  recovery witness PIR serves, its manifest, table ID and session file, and with `native` its P8
+  profile of five-block rows.
+
+### Changed
+
+- Breaking: `endpoint::PirProduct`, behind the `http-endpoint` feature, gains
+  `RecoveryWitness`, the `/recovery-witness/v1` route namespace, and `PirProduct::ALL` lists
+  five products. A `match` over every product needs the new arm.
+
 ## [0.2.0-rc.7] - 2026-12-16
 
 ### Changed

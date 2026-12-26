@@ -44,6 +44,15 @@ receiver = [
     "dep:sha2",
     "dep:thiserror",
 ]
+recovery-witness = [
+    "zakura-pir-publisher?/recovery-witness",
+    "zakura-pir-query-server?/recovery-witness",
+    "native",
+    "zakura-pir-protocol/recovery-witness",
+    "zakura-pir-protocol/http-endpoint",
+    "dep:hex",
+    "dep:thiserror",
+]
 status = [
     "zakura-pir-publisher?/status",
     "zakura-pir-query-server?/status",
@@ -168,8 +177,9 @@ rand_chacha = { workspace = true }
 flate2 = "1"
 orchard = { workspace = true }
 zcash_primitives = { workspace = true }
-zakura-pir-query-server = { path = "../pir-query-server", version = "=0.2.0-rc.7", features = ["transparent", "enhance", "status", "receiver", "testing"] }
-zakura-pir-publisher = { path = "../pir-publisher", version = "=0.2.0-rc.7", features = ["transparent", "enhance", "status", "receiver-crypto"] }
+zakura-pir-query-server = { path = "../pir-query-server", version = "=0.2.0-rc.7", features = ["transparent", "enhance", "status", "receiver", "recovery-witness", "testing"] }
+zakura-pir-publisher = { path = "../pir-publisher", version = "=0.2.0-rc.7", features = ["transparent", "enhance", "status", "receiver-crypto", "recovery-witness"] }
+zakura-recovery-tree = { path = "../recovery-tree", version = "=0.1.0" }
 zakura-pir-server-core = { path = "../pir-server-core", version = "=0.2.0-rc.7", features = ["transparent"] }
 zakura-pq-keys = { path = "../pq-keys", version = "=0.2.0-rc.11" }
 secrecy = { workspace = true }
@@ -259,6 +269,16 @@ path = "tests/transparent/previous_companion.rs"
 required-features = ["recovery"]
 
 [[test]]
+name = "recovery_witness_transport"
+path = "tests/recovery_witness/transport.rs"
+required-features = ["recovery-witness"]
+
+[[test]]
+name = "recovery_witness_golden"
+path = "tests/recovery_witness/golden.rs"
+required-features = ["recovery-witness"]
+
+[[test]]
 name = "receiver_golden"
 path = "tests/receiver/golden.rs"
 required-features = ["receiver"]
@@ -292,6 +312,11 @@ required-features = ["receiver-wallet"]
 name = "receiver_discovery"
 path = "tests/receiver/discovery.rs"
 required-features = ["receiver-wallet"]
+
+[[example]]
+name = "recovery_witness_measure"
+path = "examples/recovery_witness/measure.rs"
+required-features = ["recovery-witness"]
 
 [[example]]
 name = "transparent_recover-activity"

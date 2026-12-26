@@ -30,7 +30,7 @@ use crate::{
     encoding::{self, EncodingError, Reader, pool_byte},
     file::TreeState,
     groups::{GroupLayout, GroupRow, LowerSiblings},
-    hash::{BlockHash, Leaf, NodeHash, Pool, PoolMismatch, Rows, fold_siblings},
+    hash::{BlockHash, Leaf, NodeHash, Pool, PoolMismatch, Rows, fold_from_level, fold_siblings},
 };
 
 const MAGIC: [u8; 4] = *b"ZRNH";
@@ -455,11 +455,55 @@ impl CheckedHead<'_> {
         }
     }
 
-    /// Checks the row of the note's group, and returns the siblings to store and to give to
-    /// [`path`](Self::path).
-    ///
-    /// The row has to hold the wallet's own leaf at its position, and to hash to the root of the
-    /// group or, once the section is full, of the section.
+    /// Authenticates a full group once against its group or section root in this head.
+    /// This also works for covers, where the wallet owns no leaf. Only retain the
+    /// returned tree for groups whose notes need [`CheckedGroup::siblings`].
+    pub fn check_group(&self, group: u32, row: GroupRow) -> Result<CheckedGroup, HeadPathError> {
+        if group >= self.table_groups() {
+            return Err(HeadPathError::GroupNotFull(group));
+        }
+        if row.layout != self.layout {
+            return Err(HeadPathError::WrongRowLayout);
+        }
+        let layout = self.layout;
+        // The group is full and the layout covers at most 2^24 notes.
+        let position = group << layout.group_level();
+        let (level, root) = self
+            .known_root(position)
+            .ok_or(HeadPathError::GroupNotFull(group))?;
+        if row.upper.is_some() != (level == layout.section_level().get()) {
+            return Err(HeadPathError::WrongTable(group));
+        }
+        let nodes = Rows::build(
+            self.pool,
+            row.leaf_hashes,
+            position.into(),
+            0,
+            layout.group_level(),
+        );
+        let upper = row.upper.unwrap_or_default();
+        let group_root = nodes.root().ok_or(HeadPathError::WrongRow(group))?;
+        if fold_from_level(
+            self.pool,
+            position,
+            layout.group_level(),
+            group_root,
+            upper.iter().copied().map(Some),
+        ) != Some(root)
+        {
+            return Err(HeadPathError::WrongRow(group));
+        }
+        Ok(CheckedGroup {
+            pool: self.pool,
+            layout,
+            group,
+            nodes,
+            upper,
+        })
+    }
+
+    /// Checks a single note and its row. For several notes in one group, use
+    /// [`Self::check_group`] once and [`CheckedGroup::siblings`] for each note.
     pub fn check_row(
         &self,
         position: u32,
@@ -470,34 +514,12 @@ impl CheckedHead<'_> {
         if row.layout != self.layout {
             return Err(HeadPathError::WrongRowLayout);
         }
-        let group = self.layout.group_of(position);
-        let (level, root) = self
-            .known_root(position)
-            .ok_or(HeadPathError::GroupNotFull(group))?;
-        let section_is_full = level == self.layout.section_level().get();
-        if row.upper.is_some() != section_is_full {
-            return Err(HeadPathError::WrongTable(group));
-        }
-        let index = self.layout.index_in_group(position);
-        let leaf_hash = leaf.hash(position);
-        if row.leaf_hashes.get(index) != Some(&leaf_hash) {
+        let hash = leaf.hash(position);
+        if row.leaf_hashes.get(self.layout.index_in_group(position)) != Some(&hash) {
             return Err(HeadPathError::WrongLeaf(position));
         }
-        let start = u64::from(group) * self.layout.group_notes();
-        let nodes = Rows::build(
-            self.pool,
-            row.leaf_hashes.clone(),
-            start,
-            0,
-            self.layout.group_level(),
-        );
-        let mut siblings = nodes.siblings(index);
-        siblings.extend(row.upper.iter().flatten().copied().map(Some));
-        if fold_siblings(self.pool, position, leaf_hash, &siblings) != Some(root) {
-            return Err(HeadPathError::WrongRow(group));
-        }
-        // A full group has every sibling, so none is left out here.
-        Ok(LowerSiblings(siblings.into_iter().flatten().collect()))
+        let checked = self.check_group(self.layout.group_of(position), row.clone())?;
+        Ok(checked.lower(self.layout.index_in_group(position)))
     }
 
     fn check_note(&self, position: u32, leaf: &Leaf) -> Result<(), HeadPathError> {
@@ -523,6 +545,44 @@ impl CheckedHead<'_> {
         let group = self.layout.index_in_section(self.layout.group_of(position));
         (group < counts.groups)
             .then(|| (self.layout.group_level(), self.open_section.bottom()[group]))
+    }
+}
+
+/// A full group authenticated against a [`CheckedHead`]. Its nodes are reused
+/// for all wallet notes in this group. Store only the resulting lower siblings.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckedGroup {
+    pool: Pool,
+    layout: GroupLayout,
+    group: u32,
+    nodes: Rows,
+    upper: Vec<NodeHash>,
+}
+
+impl CheckedGroup {
+    /// Returns the siblings for a wallet note, rejecting a different pool, group
+    /// or leaf. [`CheckedHead::path`] checks these siblings against the current head.
+    pub fn siblings(&self, position: u32, leaf: &Leaf) -> Result<LowerSiblings, HeadPathError> {
+        PoolMismatch::check(self.pool, leaf.pool())?;
+        let index = self.layout.index_in_group(position);
+        if self.layout.group_of(position) != self.group
+            || self.nodes.bottom().get(index) != Some(&leaf.hash(position))
+        {
+            return Err(HeadPathError::WrongLeaf(position));
+        }
+        Ok(self.lower(index))
+    }
+
+    fn lower(&self, index: usize) -> LowerSiblings {
+        // Full groups have a sibling at every level.
+        LowerSiblings(
+            self.nodes
+                .siblings(index)
+                .into_iter()
+                .flatten()
+                .chain(self.upper.iter().copied())
+                .collect(),
+        )
     }
 }
 
