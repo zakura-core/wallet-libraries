@@ -219,8 +219,8 @@ mod tests {
         fn network_type(&self) -> NetworkType {
             NetworkType::Regtest
         }
-        fn activation_height(&self, _: NetworkUpgrade) -> Option<BlockHeight> {
-            Some(10.into())
+        fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
+            (nu != NetworkUpgrade::Nu9).then(|| 10.into())
         }
     }
 
