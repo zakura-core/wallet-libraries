@@ -2833,3 +2833,71 @@ fn compact_tail_and_private_group_share_one_note_in_either_order() {
         assert_eq!(rows, 1);
     }
 }
+
+#[test]
+fn late_private_update_cannot_replace_a_newer_head() {
+    let pool = Pool::Ironwood;
+    let mut test = Test::new(&[(pool, &[NOT, OWN]), (pool, &[NOT])]);
+    let (older, _, siblings) = head_of_full_group(&test, START);
+    let (newer, _, _) = head_of_full_group(&test, test.tip());
+    let db = test.st.wallet_mut().db_mut();
+    let pending = [(1, db.recovery_head_notes().unwrap()[0].leaf, siblings)];
+    db.put_recovery_head(&newer, &[]).unwrap();
+    assert!(matches!(
+        db.put_recovery_head(&older, &pending),
+        Err(SqliteClientError::RecoveryTreesChanged)
+    ));
+    assert_eq!(db.recovery_head().unwrap(), Some(newer));
+    assert_eq!(db.recovery_head_notes().unwrap()[0].siblings, None);
+
+    // Once a rollback removes the newer head, the earlier one is usable again.
+    test.roll_back(START);
+    test.st
+        .wallet_mut()
+        .db_mut()
+        .put_recovery_head(&older, &pending)
+        .unwrap();
+    assert_eq!(test.db().recovery_head().unwrap(), Some(older));
+}
+
+#[test]
+fn late_private_update_keeps_a_matching_compact_section_path() {
+    let pool = Pool::Ironwood;
+    let level = SectionLevel::PRODUCTION;
+    let mut test = Test::with_level(level, &[(pool, &[NOT, OWN]), (pool, &[NOT])]);
+    let (head, trusted, siblings) = head_of_full_group(&test, START);
+    let tip = test.scanned();
+    let mut leaves = test.leaves(pool, START);
+    leaves.resize(
+        1 << level.get(),
+        Leaf::ironwood(&[1; 32], &[2; 32]).as_bytes().to_vec(),
+    );
+    let tree = NaiveTree::new(pool, &leaves);
+    let section = SectionRoot {
+        root: tree.rows[16][0],
+        end_height: tip.0,
+    };
+    let db = test.st.wallet_mut().db_mut();
+    let leaf = db.recovery_head_notes().unwrap()[0].leaf;
+    let path = SectionPath::from_stored(level, 1, leaf, tree.siblings(1)[..16].to_vec()).unwrap();
+    db.replace_recovery_sections(pool, tip, &[section]).unwrap();
+    db.put_recovery_paths(pool, 0, &section.root, from_ref(&path))
+        .unwrap();
+
+    let pending = [(1, leaf, siblings)];
+    db.put_recovery_head(&head, &pending).unwrap();
+    assert_eq!(
+        db.recovery_notes(pool).unwrap()[0].section_path.as_ref(),
+        Some(&path)
+    );
+    assert!(db.get_recovery_path_at_head(1, &trusted).unwrap().is_some());
+
+    // A stale section whose lower hashes no longer match must still be repairable.
+    db.conn
+        .execute_batch("UPDATE recovery_note_paths SET siblings = zeroblob(512)")
+        .unwrap();
+    assert!(db.get_recovery_path_at_head(1, &trusted).unwrap().is_none());
+    db.put_recovery_head(&head, &pending).unwrap();
+    assert!(db.get_recovery_path_at_head(1, &trusted).unwrap().is_some());
+    assert!(db.recovery_notes(pool).unwrap()[0].section_path.is_none());
+}

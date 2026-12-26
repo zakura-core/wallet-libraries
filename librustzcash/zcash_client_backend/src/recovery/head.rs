@@ -63,7 +63,8 @@ pub trait RecoveryHeadWrite: RecoveryHeadRead {
     /// The head is one of the Ironwood tree, since everything in [`RecoveryHeadRead`] reads only
     /// that one. The caller has compared it with a tree it trusts, and has checked the siblings
     /// with it. This fails without a change if the head's block is not in the wallet's scanned
-    /// chain, which can have changed since the caller looked.
+    /// chain, or if a newer head is already stored. Keep a completed section path
+    /// when its lower hashes match an incoming group path.
     fn put_recovery_head(
         &mut self,
         head: &Head,

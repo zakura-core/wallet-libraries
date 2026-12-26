@@ -15,7 +15,8 @@ and this library adheres to Rust's notion of
   accepted public head of the Ironwood tree and the lower siblings of the
   wallet's notes (`RecoveryHeadRead` and `RecoveryHeadWrite`). A path read checks
   the stored head against the caller’s trusted tree state. Compact and private
-  updates share one row per note and recheck ownership before saving. The feature adds
+  updates share one row per note and recheck ownership before saving. Late private
+  updates cannot replace a newer head or shorten a matching section path. The feature adds
   two migrations, so a build without it refuses a database that was opened with it.
   With the feature, `wallet::init::migrations::CURRENT_LEAF_MIGRATIONS` is
   `[recovery_heads]`.

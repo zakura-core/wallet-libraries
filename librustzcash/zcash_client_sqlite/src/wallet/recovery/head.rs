@@ -202,18 +202,25 @@ fn put_head(
         siblings.iter().map(|(position, _, _)| *position),
     )?;
     let pool = code(head.pool());
-    conn.execute(
-        "INSERT OR REPLACE INTO recovery_heads (pool, height, head) VALUES (?, ?, ?)",
+    // A slower download can finish after a newer one while both blocks are still scanned.
+    let written = conn.execute(
+        "INSERT INTO recovery_heads (pool, height, head) VALUES (?, ?, ?)
+         ON CONFLICT (pool) DO UPDATE SET height = excluded.height, head = excluded.head
+         WHERE excluded.height >= recovery_heads.height",
         params![
             pool,
             block.height,
             head.encode(STORED_NETWORK).map_err(corrupted)?
         ],
     )?;
+    if written == 0 {
+        return Err(SqliteClientError::RecoveryTreesChanged);
+    }
     let level = GroupLayout::PRODUCTION.section_level();
     for (position, leaf, siblings) in siblings {
-        // A full path can also serve compact recovery. For a group alone, preserve any
-        // leaf already downloaded with the tail without treating it as a section path.
+        // Compact recovery may have completed this section during the download.
+        // Keep it if its lower hashes match the group. After a rollback those
+        // hashes can differ, in which case the checked group must replace them.
         let section = (siblings.siblings().len() == usize::from(level.get()))
             .then(|| level.section_of(*position));
         conn.execute(
@@ -221,7 +228,9 @@ fn put_head(
              VALUES (?, ?, ?, ?, ?)
              ON CONFLICT (pool, position) DO UPDATE SET
                 leaf = COALESCE(excluded.leaf, recovery_note_paths.leaf),
-                section = excluded.section, siblings = excluded.siblings",
+                section = excluded.section, siblings = excluded.siblings
+             WHERE excluded.section IS NOT NULL OR recovery_note_paths.section IS NULL
+                OR substr(recovery_note_paths.siblings, 1, length(excluded.siblings)) != excluded.siblings",
             params![
                 pool,
                 position,

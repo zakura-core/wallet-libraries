@@ -109,7 +109,9 @@ The update then works as follows.
    Notes in the same group reuse a single verified tree. The wallet checks each leaf and
    position separately before saving its siblings.
 5. It stores the head and the new siblings in one database transaction, after checking once
-   more that the head's block is in the wallet's chain.
+   more that the head's block is in the wallet's chain. If a newer head was saved during
+   the download, the update fails without writing. If compact recovery completed a section,
+   the wallet keeps the full path when its lower hashes match the downloaded group.
 
 If anything fails, nothing is stored and the caller gets an error. The step never retries and
 never downloads the notes another way; the caller may start again with a new head. An
