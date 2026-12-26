@@ -43,6 +43,13 @@ use super::{
 use super::sapling_spends::check_sapling_paths;
 use crate::common::AnchorRequirement;
 
+fn pq_extraction_error(error: section::TxExtractorError) -> Error {
+    match error {
+        section::TxExtractorError::MissingInputScript(_) => Error::Unfinalized,
+        section::TxExtractorError::SharedSection(err) => Error::InvalidPq(err),
+    }
+}
+
 /// The effects of a v7 transaction: what every signature commits to, without proofs,
 /// anchors, or signatures.
 struct Effects;
@@ -161,7 +168,7 @@ impl Pczt {
                 None => None,
             },
             self.fields()?,
-            self.pq.extract_effects(),
+            self.pq.extract_effects().map_err(pq_extraction_error)?,
         )
         .map_err(|_| Error::EffectsMismatch)
     }
@@ -1113,6 +1120,7 @@ impl Pczt {
             V7SignatureHashes::new(&effects, &pq_coins).map_err(|_| Error::EffectsMismatch)?;
         self.legacy = finalize_legacy(self.legacy, &hashes)?;
         self.pq.finalize_spends(&effects).map_err(|err| match err {
+            section::SpendFinalizerError::SharedSection(err) => Error::InvalidPq(err),
             section::SpendFinalizerError::EffectsMismatch
             | section::SpendFinalizerError::TransactionRule(_)
             | section::SpendFinalizerError::Sighash(_) => Error::EffectsMismatch,
@@ -1139,6 +1147,7 @@ impl Pczt {
         self.pq
             .finalize_input_with_script(&effects, index, input_script)
             .map_err(|err| match err {
+                section::SpendFinalizerError::SharedSection(err) => Error::InvalidPq(err),
                 section::SpendFinalizerError::EffectsMismatch
                 | section::SpendFinalizerError::TransactionRule(_)
                 | section::SpendFinalizerError::Sighash(_) => Error::EffectsMismatch,
@@ -1263,7 +1272,7 @@ impl Pczt {
             orchard,
             ironwood,
             self.fields()?,
-            self.pq.extract().map_err(|_| Error::Unfinalized)?,
+            self.pq.extract().map_err(pq_extraction_error)?,
         )
         .map_err(|_| Error::EffectsMismatch)?
         .freeze()

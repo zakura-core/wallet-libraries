@@ -168,7 +168,7 @@ impl<C: BorrowMut<Connection>, P: Parameters + Clone, CL, R> WalletDb<C, P, CL, 
                                     0,
                                     0,
                                     0,
-                                    count,
+                                    zcash_primitives::transaction::fees::IronwoodFeeInputs::without_payloads(count),
                                 )
                                 .map_err(|_| {
                                     PqTransparentWalletError::Payment(PaymentError::Build)

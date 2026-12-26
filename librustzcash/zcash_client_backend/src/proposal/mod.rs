@@ -2396,6 +2396,7 @@ mod tests {
             nu6_3: first,
             nu7: first,
             nu8: Some(activation),
+            nu9: None,
         };
         let check = |step, allowed| {
             let mut proposal = Proposal {

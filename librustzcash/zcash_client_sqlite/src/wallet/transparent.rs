@@ -2086,7 +2086,7 @@ pub(crate) fn select_spendable_transparent_outputs<P: consensus::Parameters>(
                     0,
                     0,
                     0,
-                    0,
+                    zcash_primitives::transaction::fees::IronwoodFeeInputs::default(),
                 )
                 .map_err(SqliteClientError::from)?;
             if accumulated_value.saturating_sub(u64::from(cumulative_fee)) >= target {

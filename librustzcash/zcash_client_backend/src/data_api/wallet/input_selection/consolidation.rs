@@ -2,7 +2,7 @@
 
 use transparent::bundle::TxOut;
 use zcash_primitives::transaction::fees::{
-    FeeRule,
+    FeeRule, IronwoodFeeInputs,
     transparent::{InputView, OutputView},
     zip317::{MARGINAL_FEE, P2PKH_STANDARD_OUTPUT_SIZE},
 };
@@ -734,7 +734,7 @@ where
             counts.sapling_spends as usize,
             counts.sapling_outputs as usize,
             counts.orchard_actions as usize,
-            counts.ironwood_actions as usize,
+            IronwoodFeeInputs::without_payloads(counts.ironwood_actions as usize),
         ) else {
             return false;
         };

@@ -1545,6 +1545,7 @@ fn pre_nu6_3_test_network() -> zcash_protocol::local_consensus::LocalNetwork {
         nu6_3: None,
         nu7: None,
         nu8: None,
+        nu9: None,
     }
 }
 
@@ -1563,6 +1564,7 @@ fn nu6_3_test_network() -> zcash_protocol::local_consensus::LocalNetwork {
         nu6_3: Some(BlockHeight::from_u32(10)),
         nu7: None,
         nu8: None,
+        nu9: None,
     }
 }
 
@@ -2029,37 +2031,34 @@ fn anchor_setters_reject_unsupported_transaction_formats() {
 }
 
 #[test]
-fn anchor_setters_accept_an_nu8_v6_pczt() {
-    let sapling_anchor = sapling::Anchor::empty_tree();
-    let orchard_anchor = orchard::Anchor::empty_tree();
-    // Without post-quantum parts, an NU8 PCZT uses the v6 format, whose shielded signatures do
-    // not commit to the anchors.
-    let pczt = Creator::new(
-        zcash_protocol::consensus::BranchId::Nu8.into(),
-        10_000_000,
-        133,
-        None,
-        None,
-    )
-    .unwrap()
-    .build()
-    .unwrap();
+fn anchor_setters_accept_nu8_and_nu9_v6_pczts() {
+    use zcash_protocol::consensus::BranchId;
+    for branch in [BranchId::Nu8, BranchId::Nu9] {
+        let sapling_anchor = sapling::Anchor::empty_tree();
+        let orchard_anchor = orchard::Anchor::empty_tree();
+        // Without post-quantum parts, the PCZT uses the v6 format, whose shielded signatures do
+        // not commit to the anchors.
+        let pczt = Creator::new(branch.into(), 10_000_000, 133, None, None)
+            .unwrap()
+            .build()
+            .unwrap();
 
-    let updated = Updater::new(pczt)
-        .set_sapling_anchor(sapling_anchor)
-        .unwrap()
-        .set_orchard_anchor(orchard_anchor)
-        .unwrap()
-        .set_ironwood_anchor(orchard_anchor)
-        .unwrap()
-        .finish();
+        let updated = Updater::new(pczt)
+            .set_sapling_anchor(sapling_anchor)
+            .unwrap()
+            .set_orchard_anchor(orchard_anchor)
+            .unwrap()
+            .set_ironwood_anchor(orchard_anchor)
+            .unwrap()
+            .finish();
 
-    assert_eq!(*updated.sapling().anchor(), Some(sapling_anchor.to_bytes()));
-    assert_eq!(*updated.orchard().anchor(), Some(orchard_anchor.to_bytes()));
-    assert_eq!(
-        *updated.ironwood().anchor(),
-        Some(orchard_anchor.to_bytes())
-    );
+        assert_eq!(*updated.sapling().anchor(), Some(sapling_anchor.to_bytes()));
+        assert_eq!(*updated.orchard().anchor(), Some(orchard_anchor.to_bytes()));
+        assert_eq!(
+            *updated.ironwood().anchor(),
+            Some(orchard_anchor.to_bytes())
+        );
+    }
 }
 
 #[test]
