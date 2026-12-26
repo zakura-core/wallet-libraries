@@ -1,7 +1,7 @@
 # Recovery witness PIR
 
 A recovery witness is the Merkle path of a note in its pool's recovery tree, the rehashed note
-tree. A recovery proof needs it to show that the note is in the tree.
+tree. An Ironwood JoinSplit payment proof needs it to show that the note is in the tree.
 
 Recovery witness PIR lets a wallet fetch the row of a full note group, the 256 leaf hashes of
 the group and the siblings above it up to its section root, without revealing which group it
