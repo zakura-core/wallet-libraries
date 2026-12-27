@@ -220,12 +220,18 @@ With `recovery-witness-wallet` and `lightwalletd` enabled, construct
 `recovery_witness::ztreamer::Ztreamer` with the existing compact block channel,
 the network name and an explicit trust policy. Choose `Trust::TrustedEndpoint`
 only when the application authenticates and trusts the operator for recovery roots.
-Use `Trust::Verify` to require an independent check on each root. Matching the
+Use `Trust::Verify` to check each pool at the claimed height and block hash.
+For `TreeClaim::NonEmpty`, verify the root and note count. For `TreeClaim::Empty`,
+independently confirm that the pool has no notes at that block. Matching the
 scanned block hash alone does not authenticate the recovery tree.
 
 After scanning, call `update` with `Method::Private` for Ironwood, or use
 `compact` with any pool. Use the returned tree for the corresponding path read.
-When the service is behind, retry after sync. Older servers can still provide ordinary
+Private updates require the publisher to match the latest scanned height and
+block hash. A different height returns `Behind` before any private lookup, so
+the publisher cannot choose an earlier subset of the wallet's notes. A different
+hash at the same height returns `Invalid`. Retry a lagging service after sync.
+Older servers can still provide ordinary
 wallet sync. A private request never triggers compact downloads.
 
 ## Not built here

@@ -2,7 +2,10 @@
 //! effecting and authorizing payloads into the same views used by older formats.
 use crate::{ActionPool, DecodeError, Reader, TransactionView, read_balance};
 use alloc::vec::Vec;
-use zcash_protocol::value::{ZatBalance, Zatoshis};
+use zcash_protocol::{
+    consensus::BranchId,
+    value::{ZatBalance, Zatoshis},
+};
 
 mod recovery;
 pub use recovery::{RecoveryBundle, RecoveryPair};
@@ -89,6 +92,8 @@ impl<'a> V7Fields<'a> {
     }
 }
 
+pub(super) const OPAQUE_PAYLOADS_VARIANT: usize = 2;
+
 fn id(
     r: &mut Reader<'_>,
     previous: &mut Option<usize>,
@@ -100,10 +105,16 @@ fn id(
         return Err(DecodeError::InvalidV7("map keys must increase"));
     }
     *previous = Some(ty);
-    if ty == 4 && ironwood.replace(variant).is_some_and(|v| v != variant) {
-        return Err(DecodeError::InvalidV7("inconsistent Ironwood variants"));
+    if ty == 4
+        && let Some(first) = ironwood.replace(variant).filter(|v| *v != variant)
+    {
+        return Err(DecodeError::MismatchedBundleVariant {
+            bundle_type: ty,
+            first,
+            second: variant,
+        });
     }
-    if ty > 6 || (variant != 0 && (ty, variant) != (4, 3)) {
+    if ty > 6 || (variant != 0 && !matches!((ty, variant), (4, OPAQUE_PAYLOADS_VARIANT | 3))) {
         return Err(DecodeError::UnsupportedBundle {
             bundle_type: ty,
             variant,
@@ -131,7 +142,7 @@ pub(super) fn read<'a>(
     view: &mut TransactionView<'a>,
     r: &mut Reader<'a>,
 ) -> Result<(), DecodeError> {
-    view.read_branch_id(r)?;
+    let branch = view.read_branch_id(r)?;
     view.expiry_height = Some(r.u32_le("expiry height")?);
     let ironwood = &mut None;
     let mut deltas = [ZatBalance::zero(); 7];
@@ -194,7 +205,21 @@ pub(super) fn read<'a>(
                 } else {
                     ActionPool::Ironwood
                 };
-                let bundle = shielded::actions(&mut e, required(&mut a)?, deltas[ty], pool)?;
+                let has_opaque_payloads = ty == 4 && *ironwood == Some(OPAQUE_PAYLOADS_VARIANT);
+                if has_opaque_payloads
+                    && let Some(branch) = branch.filter(|b| !opaque_payloads_active(*b))
+                {
+                    return Err(DecodeError::OpaquePayloadsNotActiveInBranch {
+                        branch_id: u32::from(branch),
+                    });
+                }
+                let bundle = shielded::actions(
+                    &mut e,
+                    required(&mut a)?,
+                    deltas[ty],
+                    pool,
+                    has_opaque_payloads,
+                )?;
                 match pool {
                     ActionPool::Orchard => view.orchard = Some(bundle),
                     ActionPool::Ironwood => view.ironwood = Some(bundle),
@@ -213,6 +238,29 @@ pub(super) fn read<'a>(
     }
     view.v7 = Some(fields);
     Ok(())
+}
+/// Whether a known consensus branch activates the Ironwood opaque payload variant, as
+/// Common's bundle registry decides it. Unknown branch IDs are accepted as future
+/// upgrades, as for transaction versions; a caller that needs activation checked
+/// against the block height must check the branch ID itself.
+fn opaque_payloads_active(branch: BranchId) -> bool {
+    use BranchId::*;
+    !matches!(
+        branch,
+        Sprout
+            | Overwinter
+            | Sapling
+            | Blossom
+            | Heartwood
+            | Canopy
+            | Nu5
+            | Nu6
+            | Nu6_1
+            | Nu6_2
+            | Nu6_3
+            | Nu7
+            | Nu8
+    )
 }
 fn required<'r, 'a>(a: &'r mut Option<Reader<'a>>) -> Result<&'r mut Reader<'a>, DecodeError> {
     a.as_mut()
