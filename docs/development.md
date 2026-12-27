@@ -7,13 +7,6 @@ requires the pinned compiler described below; ordinary builds do not.
 
 The PIR package and feature map is in [PIR packages](pir-packages.md).
 
-## Recovery protocol
-
-The recovery schema in `librustzcash/zcash_client_backend/proto/recovery.proto` is
-copied from [Ztreamer](https://github.com/zcashlabs/ztreamer/blob/baf9a92c2e78a9d8df08a7b30427965313ed50e4/crates/protocol/proto/ztreamer/recovery.proto).
-Use the existing protobuf generator after updating this pinned copy. It is
-independent of the lightwallet-protocol files.
-
 ## Commands
 
 ```sh
@@ -153,8 +146,13 @@ compile-and-test configuration merely because compilation alone improves.
 
 ## Protobufs
 
+The recovery schema in `librustzcash/zcash_client_backend/proto/recovery.proto` is
+copied from [Ztreamer](https://github.com/zcashlabs/ztreamer/blob/baf9a92c2e78a9d8df08a7b30427965313ed50e4/crates/protocol/proto/ztreamer/recovery.proto).
+Use the existing protobuf generator after updating this pinned copy. It is
+independent of the lightwallet-protocol files.
+
 `python3 scripts/proto.py check` generates into Cargo build output and compares
-with all three checked-in bindings. `python3 scripts/proto.py write` explicitly
+with the checked-in bindings. `python3 scripts/proto.py write` explicitly
 updates them. Both require `libprotoc 34.1`; set `PROTOC` to that executable.
 The locked Rust generator dependencies determine the remaining output.
 Source packages without `.proto` files keep using checked-in bindings.
