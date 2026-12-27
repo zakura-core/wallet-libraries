@@ -5,8 +5,10 @@ use std::{path::Path, process::Command};
 use incrementalmerkletree::frontier::Frontier;
 use orchard::{
     circuit::{
-        JoinSplitRecoveryInput, JoinSplitRecoveryKey, JoinSplitRecoveryWitness, LegacyLeaf,
-        RecoveryAnchor, RecoveryPath,
+        LegacyLeaf, RecoveryAnchor, RecoveryPath,
+        ironwood_joinsplit::{
+            SpendingKeyJoinSplitInput, SpendingKeyJoinSplitKey, SpendingKeyJoinSplitWitness,
+        },
     },
     keys::{FullViewingKey, Scope, SpendingKey},
     tree::MerkleHashOrchard,
@@ -39,7 +41,43 @@ use super::{NaiveTree, ORIGIN, Service};
 use node::Node;
 
 mod compact;
+mod funding;
 mod node;
+
+#[tokio::test]
+#[ignore = "requires Regtest, Ztreamer and optimized wallet proofs"]
+async fn live_recovery_transfers() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = funding::fund(dir.path()).await;
+    for (phase, height, count) in [("closed", 122, 2), ("ironwood", 123, 1), ("verify", 124, 0)] {
+        let result = Command::new("python3")
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/recovery_witness/regtest/services.py"),
+            )
+            .args([&node.url, "", &height.to_string(), phase])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(result.success(), "wallet failed during {phase}");
+        let ids: Vec<String> =
+            serde_json::from_slice(&std::fs::read(dir.path().join("transfers.json")).unwrap())
+                .unwrap();
+        assert_eq!(ids.len(), count);
+        if count > 0 {
+            node.mine(1).await;
+            let block = node
+                .call("getblock", serde_json::json!([(height + 1).to_string(), 1]))
+                .await;
+            for id in ids {
+                assert!(
+                    block["tx"].as_array().unwrap().iter().any(|tx| tx == &id),
+                    "missing {phase} transfer {id}"
+                );
+            }
+        }
+    }
+}
 
 const NETWORK: &str = "Regtest";
 const POOL: Pool = Pool::Ironwood;
@@ -264,12 +302,12 @@ async fn recover(mode: Mode) {
             .unwrap();
             assert_eq!(path.root().to_bytes(), trusted.root);
             (
-                JoinSplitRecoveryInput::new(note, path),
+                SpendingKeyJoinSplitInput::new(note, path),
                 (receiver, NoteValue::from_raw(note.value().inner() - 1)),
             )
         });
         let outputs = inputs.each_ref().map(|(_, output)| *output);
-        let witness = JoinSplitRecoveryWitness::<2>::new(
+        let witness = SpendingKeyJoinSplitWitness::<2>::new(
             *usk.orchard(),
             RecoveryAnchor::from_bytes(trusted.root),
             inputs.map(|(input, _)| input),
@@ -284,7 +322,7 @@ async fn recover(mode: Mode) {
         }
     }
     drop(node);
-    let key = JoinSplitRecoveryKey::<2>::new().unwrap();
+    let key = SpendingKeyJoinSplitKey::<2>::new().unwrap();
     let sighash = [0x5a; 32];
     for witness in proofs {
         let proof = key.prove(&witness, &sighash).unwrap();

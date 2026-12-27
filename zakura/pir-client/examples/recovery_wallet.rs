@@ -27,6 +27,10 @@ use zcash_client_backend::{
     recovery::{RecoveryHeadRead, RecoveryTreeRead},
 };
 
+#[cfg(feature = "recovery-regtest")]
+#[path = "recovery_wallet/transfers.rs"]
+mod transfers;
+
 struct Http(reqwest::Client);
 fn transport_error(error: reqwest::Error) -> Error {
     Error::Transport(error.without_url().to_string())
@@ -89,7 +93,15 @@ async fn main() {
                 height: tip.height,
                 hash: vec![],
             }),
-            pool_types: vec![PoolType::Ironwood as i32],
+            pool_types: if request.get("phase").is_some() {
+                vec![
+                    PoolType::Sapling as i32,
+                    PoolType::Orchard as i32,
+                    PoolType::Ironwood as i32,
+                ]
+            } else {
+                vec![PoolType::Ironwood as i32]
+            },
         })
         .await
         .unwrap()
@@ -126,6 +138,10 @@ async fn main() {
         nu8: None,
         nu9: None,
     };
+    #[cfg(feature = "recovery-regtest")]
+    if let Some(phase) = request["phase"].as_str() {
+        return transfers::run(phase, network, &records, recovery, compact).await;
+    }
     let genesis = ChainState::empty(BlockHeight::from_u32(0), records[0].prev_hash());
     let mut cache = BlockCache::new();
     for cb in &records {

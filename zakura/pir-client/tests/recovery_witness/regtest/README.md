@@ -47,3 +47,26 @@ The scanner downloads blocks and recovery roots directly from Ztreamer.
 It restores a wallet in each order, compact first and private first.
 The test checks every indexed action and every path against the mined blocks
 before using two paths in a proof.
+
+## Fund and spend all three pools
+
+Use a Zakura build with Regtest recovery transfers enabled and a Ztreamer
+build that understands NU9 and recovery bundles. Set the paths above for
+Zakura, Ztreamer and the scanner. This test uses only Ztreamer for the
+wallet and does not need a PIR service.
+
+```sh
+python3 scripts/dev.py test --config recovery-regtest --ignored regtest::live_recovery_transfers
+```
+
+The driver shields a mature mining reward before NU6.3. Only this funding
+step uses the historical transaction builder, since the current builder
+does not originate deposits into the old Orchard pool. After NU9 activates,
+a sandboxed wallet scans the chain, checks both frozen roots and submits
+one withdrawal from each pool to Ironwood. A second wallet spends one
+output from each withdrawal. The driver checks the transaction IDs in
+mined blocks and a third wallet scans for the resulting payment.
+
+The scanner explicitly trusts the local Ztreamer endpoint for roots.
+The node is reachable only from the driver and backend. The fixed Regtest
+accounts are public test data.

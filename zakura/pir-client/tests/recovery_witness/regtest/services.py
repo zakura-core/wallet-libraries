@@ -108,21 +108,23 @@ def start_pir(stack, rpc, genesis):
 
 
 def main():
-    rpc, genesis, height = sys.argv[1:]
+    rpc, genesis, height, *phases = sys.argv[1:]
     if not rpc.startswith("http://127.0.0.1:"):
         raise ValueError("only local regtest is supported")
     height = int(height)
     grpc_address = listener()
     with ExitStack() as stack:
-        stack.enter_context(service([
+        indexer = stack.enter_context(service([
             os.environ["ZTREAMERD"], "--remote-rpc", rpc, "--grpc-listen", grpc_address,
             "--metrics-listen", listener(), "--index-dir", str(Path("index").absolute()),
         ], stdout=sys.stderr))
-        origin = start_pir(stack, rpc, list(bytes.fromhex(genesis)))
+        origin = None if phases else start_pir(stack, rpc, list(bytes.fromhex(genesis)))
         http = build_opener(ProxyHandler({}))
         deadline = time.monotonic() + 180
         last = "waiting for the regtest tip"
         while time.monotonic() < deadline:
+            if indexer.poll() is not None:
+                raise RuntimeError(f"Ztreamer exited with status {indexer.returncode}")
             try:
                 tip = json.loads(grpc(grpc_address, "GetLatestBlock", {}))
                 if int(tip.get("height", 0)) == height:
@@ -132,6 +134,9 @@ def main():
                         "ztreamer.recovery.Recovery/GetRecoveryTreeState",
                     ], timeout=15, check=True, stdout=subprocess.DEVNULL,
                         stderr=subprocess.PIPE, text=True)
+                    if phases:
+                        port = int(grpc_address.rsplit(":", 1)[1])
+                        break
                     with http.open(origin + "/recovery-witness/v1/head", timeout=3) as head:
                         head.read()
                     break
@@ -142,6 +147,13 @@ def main():
             time.sleep(0.5)
         else:
             raise RuntimeError(last)
+        if phases:
+            result = subprocess.check_output(
+                scanner([port]), input=json.dumps({"grpc": port, "phase": phases[0]}),
+                text=True, timeout=600,
+            )
+            Path("transfers.json").write_text(result)
+            return
         blocks = list(compact_blocks(grpc_address, height))
         request = {
             "grpc": int(grpc_address.rsplit(":", 1)[1]),

@@ -31,14 +31,23 @@ impl Drop for Node {
 
 impl Node {
     pub(super) async fn start(dir: &Path, receiver: Address) -> Self {
-        let miner = unified::Address::try_from_items(
-            unified::Revision::R0,
-            vec![unified::Uitem::Data(unified::Receiver::Orchard(
-                receiver.to_raw_address_bytes(),
-            ))],
-        )
-        .unwrap()
-        .encode(&NetworkType::Regtest);
+        Self::configured(dir, receiver, None).await
+    }
+
+    pub(super) async fn configured(
+        dir: &Path,
+        receiver: Address,
+        transparent: Option<[u8; 20]>,
+    ) -> Self {
+        let mut receivers = vec![unified::Uitem::Data(unified::Receiver::Orchard(
+            receiver.to_raw_address_bytes(),
+        ))];
+        if let Some(hash) = transparent {
+            receivers.push(unified::Uitem::Data(unified::Receiver::P2pkh(hash)));
+        }
+        let miner = unified::Address::try_from_items(unified::Revision::R0, receivers)
+            .unwrap()
+            .encode(&NetworkType::Regtest);
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -47,6 +56,12 @@ impl Node {
         let config = include_str!("regtest.toml")
             .replace("PORT", &port.to_string())
             .replace("ADDRESS", &miner);
+        let config = if transparent.is_some() {
+            config.replace("activation_heights = { \"NU6.3\" = 1 }",r#"activation_heights = { "NU6.2" = 1, "NU6.3" = 110, NU7 = 112, NU8 = 114, NU9 = 120 }
+recovery_activation_height = 120"#)
+        } else {
+            config
+        };
         fs::write(dir.join("node.toml"), config).unwrap();
         let child = Command::new(
             std::env::var_os("ZAKURAD").expect("set ZAKURAD to an absolute binary path"),
@@ -94,7 +109,7 @@ impl Node {
         Ok(serde_json::from_slice(&bytes).expect("JSON-RPC response"))
     }
 
-    async fn call(&self, method: &str, params: Value) -> Value {
+    pub(super) async fn call(&self, method: &str, params: Value) -> Value {
         let mut reply = self.request(method, params).await.unwrap();
         assert!(reply["error"].is_null(), "{method}: {}", reply["error"]);
         reply["result"].take()
