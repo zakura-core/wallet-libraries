@@ -2,11 +2,7 @@
 
 use thiserror::Error;
 
-use crate::{
-    encoding::{EncodingError, Reader},
-    hash::NodeHash,
-    sections::SectionLevel,
-};
+use crate::{hash::NodeHash, sections::SectionLevel};
 
 /// Stands for each of the upper siblings of a row whose section is not full yet.
 ///
@@ -260,17 +256,5 @@ impl LowerSiblings {
     /// The siblings, lowest first.
     pub fn siblings(&self) -> &[NodeHash] {
         &self.0
-    }
-}
-
-impl Reader<'_> {
-    /// Reads `count` hashes. Nothing is allocated unless the bytes hold them all.
-    pub(crate) fn hashes(&mut self, count: usize) -> Result<Vec<NodeHash>, EncodingError> {
-        let len = count
-            .checked_mul(size_of::<NodeHash>())
-            .ok_or(EncodingError::Truncated)?;
-        // The length is a multiple of 32, so there is no remainder.
-        let (hashes, _) = self.take(len)?.as_chunks();
-        Ok(hashes.to_vec())
     }
 }

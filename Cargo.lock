@@ -5031,6 +5031,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zakura-recovery-primitives"
+version = "8.0.0-alpha.7"
+source = "git+https://github.com/zakura-core/common.git?rev=352dbbba0d1cf5be3e9881c2966b6338a15a3cb4#352dbbba0d1cf5be3e9881c2966b6338a15a3cb4"
+dependencies = [
+ "blake2s_simd",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "zakura-recovery-tree"
 version = "0.1.0"
 dependencies = [
@@ -5038,6 +5047,7 @@ dependencies = [
  "hex",
  "serde_json",
  "thiserror 2.0.21",
+ "zakura-recovery-primitives",
 ]
 
 [[package]]
