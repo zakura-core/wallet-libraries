@@ -41,7 +41,7 @@ with `req -addext` support. Set the following variables before running the test.
 ```sh
 cargo build --locked -p zakura-pir-client --features recovery-regtest --example recovery_wallet --profile test
 export RECOVERY_SCAN="$PWD/target/debug/examples/recovery_wallet"
-python3 scripts/dev.py test --config recovery-regtest --ignored regtest::live_services_agree
+python3 scripts/dev.py test --config recovery-regtest --ignored regtest::compact_and_private_paths_agree
 ```
 
 The filter runs each backend on a separate Regtest chain. Append `_remote`
@@ -64,7 +64,7 @@ stay out of wallet builds.
 export CARGO_TARGET_DIR="$PWD/target"
 cargo build --release --locked --manifest-path zakura/pir-client/tests/recovery_witness/regtest/funder/Cargo.toml
 export RECOVERY_FUNDER="$CARGO_TARGET_DIR/release/regtest-funder"
-python3 scripts/dev.py test --config recovery-regtest --ignored regtest::live_recovery_transfers
+python3 scripts/dev.py test --config recovery-regtest --ignored regtest::recover_and_spend_all_pools
 ```
 
 The filter runs both backends on independent chains. The remote test restarts

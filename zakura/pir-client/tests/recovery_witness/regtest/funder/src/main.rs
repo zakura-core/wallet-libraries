@@ -14,12 +14,16 @@ use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
 use std::convert::Infallible;
 use zip32::ChildIndex;
 
-const SEED: [u8; 32] = [7; 32];
+const SOURCE_SEED: u8 = 7;
+const FUNDING_HEIGHT: u32 = 104;
+const NU6_3_HEIGHT: u32 = 110;
+const NU7_HEIGHT: u32 = 112;
+const FUNDING_FEE: u64 = 200_000;
 
 fn main() {
     let params = zcash_protocol::local_consensus::LocalNetwork {
-        nu6_3: Some(110.into()),
-        nu7: Some(112.into()),
+        nu6_3: Some(NU6_3_HEIGHT.into()),
+        nu7: Some(NU7_HEIGHT.into()),
         overwinter: Some(1.into()),
         sapling: Some(1.into()),
         blossom: Some(1.into()),
@@ -58,7 +62,7 @@ fn main() {
         .unwrap();
     let mut builder = Builder::new(
         params,
-        104.into(),
+        FUNDING_HEIGHT.into(),
         BuildConfig::Standard {
             sapling_anchor: Some(sapling::Anchor::empty_tree()),
             orchard_anchor: Some(orchard::Anchor::empty_tree()),
@@ -75,11 +79,11 @@ fn main() {
         )
         .unwrap();
     let account = ExtendedSpendingKey::from_path(
-        &ExtendedSpendingKey::master(&SEED).unwrap(),
+        &ExtendedSpendingKey::master(&[SOURCE_SEED; 32]).unwrap(),
         &[32, 1, 0].map(ChildIndex::hardened),
     )
     .unwrap();
-    let value = (coin.value().into_u64() - 200_000) / 4;
+    let value = (coin.value().into_u64() - FUNDING_FEE) / 4;
     for _ in 0..2 {
         builder
             .add_sapling_output::<Infallible>(
@@ -92,7 +96,7 @@ fn main() {
         builder
             .add_orchard_output::<Infallible>(
                 None,
-                receiver(7),
+                receiver(SOURCE_SEED),
                 Zatoshis::const_from_u64(value),
                 MemoBytes::empty(),
             )

@@ -62,8 +62,10 @@ impl Node {
             .replace("PORT", &port.to_string())
             .replace("ADDRESS", &miner);
         let config = if transparent.is_some() {
-            config.replace("activation_heights = { \"NU6.3\" = 1 }",r#"activation_heights = { "NU6.2" = 1, "NU6.3" = 110, NU7 = 112, NU8 = 114, NU9 = 120 }
-recovery_activation_height = 120"#)
+            use super::fixture::{NU6_3_HEIGHT, NU7_HEIGHT, NU8_HEIGHT, NU9_HEIGHT};
+            config.replace(r#"activation_heights = { "NU6.3" = 1 }"#, &format!(
+                r#"activation_heights = {{ "NU6.2" = 1, "NU6.3" = {NU6_3_HEIGHT}, NU7 = {NU7_HEIGHT}, NU8 = {NU8_HEIGHT}, NU9 = {NU9_HEIGHT} }}
+recovery_activation_height = {NU9_HEIGHT}"#))
         } else {
             config
         };

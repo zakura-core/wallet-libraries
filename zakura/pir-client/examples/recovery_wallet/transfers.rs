@@ -74,7 +74,7 @@ fn closed_path(
     }
 }
 
-async fn submit(client: &mut CompactTxStreamerClient<tonic::transport::Channel>, tx: &Envelope) {
+async fn submit(client: &mut Client, tx: &Envelope) {
     let mut data = vec![];
     tx.write(&mut data).unwrap();
     let response = client
@@ -85,226 +85,269 @@ async fn submit(client: &mut CompactTxStreamerClient<tonic::transport::Channel>,
     assert_eq!(response.error_code, 0, "{}", response.error_message);
 }
 
+type Client = CompactTxStreamerClient<tonic::transport::Channel>;
+type IronwoodNote =
+    zcash_client_backend::wallet::ReceivedNote<zcash_client_sqlite::ReceivedNoteId, orchard::Note>;
+
+#[path = "fixture.rs"]
+mod fixture;
+pub(super) use fixture::Phase;
+use fixture::{NU6_3_HEIGHT, NU7_HEIGHT, NU8_HEIGHT, NU9_HEIGHT};
+const LAST_ACTIVE_HEIGHT: u32 = NU9_HEIGHT - 1;
+const FINAL_RECIPIENT_SEED: u8 = 9;
+const WITHDRAWAL_FEE: u64 = 128_000;
+const PAYMENT_FEE: u64 = 64_000;
+
+fn header(tip: BlockHeight) -> Header {
+    Header {
+        consensus_branch_id: 0x3d9f4c21,
+        expiry_height: u32::from(tip) + 20,
+    }
+}
+
 pub(super) async fn run(
-    phase: &str,
+    phase: Phase,
     mut network: LocalNetwork,
     records: &[CompactBlock],
     recovery: Ztreamer<'_>,
-    mut compact: CompactTxStreamerClient<tonic::transport::Channel>,
+    mut compact: Client,
 ) {
-    network.nu6_3 = Some(110.into());
-    network.nu7 = Some(112.into());
-    network.nu8 = Some(114.into());
-    network.nu9 = Some(120.into());
+    network.nu6_3 = Some(NU6_3_HEIGHT.into());
+    network.nu7 = Some(NU7_HEIGHT.into());
+    network.nu8 = Some(NU8_HEIGHT.into());
+    network.nu9 = Some(NU9_HEIGHT.into());
     let seed = match phase {
-        "closed" => 7,
-        "ironwood" => 8,
-        "verify" => 9,
-        _ => panic!("unknown phase"),
+        Phase::Closed => SOURCE_SEED,
+        Phase::Ironwood => RECIPIENT_SEED,
+        Phase::Verify => FINAL_RECIPIENT_SEED,
     };
-    let genesis = ChainState::empty(0.into(), records[0].prev_hash());
-    let mut cache = BlockCache::new();
-    for block in records {
-        cache.insert(block);
-    }
     let dir = tempfile::tempdir().unwrap();
-    let mut db = WalletDb::for_path(
+    let mut db = Wallet::for_path(
         dir.path().join("scan"),
         network,
         SystemClock,
         UnwrapErr(SysRng),
     )
     .unwrap();
-    init_wallet_db(&mut db, None).unwrap();
-    let (account, _) = db
-        .create_account(
-            "recovery",
-            &SecretVec::new(vec![seed; 32]),
-            &AccountBirthday::from_parts(genesis.clone(), None),
-            None,
-        )
-        .unwrap();
-    let tip = BlockHeight::from_u32(records.len().try_into().unwrap());
-    db.update_chain_tip(tip).unwrap();
-    let scan = scan_cached_blocks(
-        &network,
-        cache.block_source(),
-        &mut db,
-        1.into(),
-        &genesis,
-        records.len(),
-    )
-    .unwrap();
-    assert_eq!(scan.scanned_range().end, tip + 1);
-    let mut ids = vec![];
-    let mut received = vec![];
+    let (account, tip) = scan_wallet(&mut db, &network, records, seed);
     let iw = recovery
-        .compact(&network, &mut db, Pool::Ironwood)
+        .update_compact(&network, &mut db, Pool::Ironwood)
         .await
         .unwrap()
         .unwrap();
-    let mut rng = rand_10::rng();
-    let sk = key(seed);
-    let recipient = FullViewingKey::from(&key(seed + 1)).address_at(0u32, Scope::External);
-    let header = Header {
-        consensus_branch_id: 0x3d9f4c21,
-        expiry_height: u32::from(tip) + 20,
-    };
-    if phase == "closed" {
-        let sap = recovery
-            .compact_frozen(&network, &mut db, Pool::Sapling, 119)
+    let mut received = vec![];
+    let ids = match phase {
+        Phase::Closed => {
+            withdraw_closed_pools(
+                &network,
+                &mut db,
+                account,
+                records,
+                &recovery,
+                &mut compact,
+                &iw,
+            )
             .await
-            .unwrap()
-            .unwrap();
-        let orc = recovery
-            .compact_frozen(&network, &mut db, Pool::Orchard, 119)
-            .await
-            .unwrap()
-            .unwrap();
-        let parent = ExtendedSpendingKey::from_path(
-            &ExtendedSpendingKey::master(&[seed; 32]),
-            &[32, 1].map(zip32::ChildIndex::hardened),
-        );
-        let mut inputs = vec![];
-        for tx in records.iter().flat_map(|b| &b.vtx) {
-            for i in 0..tx.outputs.len() {
-                if let Some(note) = db
-                    .get_spendable_note(
-                        &tx.txid(),
-                        ShieldedPool::Sapling,
-                        i as u32,
-                        (tip + 1).into(),
-                        LockFilter::Unfiltered,
-                    )
-                    .unwrap()
-                {
-                    let pos = u64::from(note.note_commitment_tree_position()) as u32;
-                    let Note::Sapling(n) = note.note() else {
-                        unreachable!()
-                    };
-                    inputs.push((
-                        n.clone(),
-                        zip32::Scope::External,
-                        closed_path(&db, Pool::Sapling, pos, &sap),
-                    ));
-                }
+        }
+        Phase::Ironwood | Phase::Verify => {
+            let mut notes = db
+                .get_unspent_ironwood_notes_at_historical_height(account, tip)
+                .unwrap();
+            notes.sort_by_key(|n| n.note_commitment_tree_position());
+            received = verify_restored_payments(&notes, phase);
+            if matches!(phase, Phase::Ironwood) {
+                vec![spend_ironwood_notes(&db, &mut compact, &iw, &notes).await]
+            } else {
+                vec![]
             }
         }
-        let sapling =
-            SaplingRecoveryWitness::new(&parent, 0, sap.root, inputs.try_into().unwrap()).unwrap();
-        let orchard_notes = db
-            .get_unspent_orchard_notes_at_historical_height(account, tip)
-            .unwrap();
-        assert_eq!(orchard_notes.len(), 2);
-        let orchard = OrchardRecoveryWitness::new(
-            sk,
-            orc.root,
-            std::array::from_fn(|i| {
-                let note = &orchard_notes[i];
-                let pos = u64::from(note.note_commitment_tree_position()) as u32;
-                (
-                    *note.note(),
-                    Scope::External,
-                    closed_path(&db, Pool::Orchard, pos, &orc),
-                )
-            }),
-        )
+    };
+    println!("{}", serde_json::to_string(&(ids, received)).unwrap());
+}
+
+// The driver independently checks the mined transaction IDs and exact amounts.
+fn verify_restored_payments(notes: &[IronwoodNote], phase: Phase) -> Vec<(String, u64)> {
+    assert_eq!(
+        notes.len(),
+        if matches!(phase, Phase::Verify) { 2 } else { 4 }
+    );
+    assert!(notes.iter().all(|n| n.note().value().inner() > 0));
+    notes
+        .iter()
+        .map(|n| (n.txid().to_string(), n.note().value().inner()))
+        .collect()
+}
+
+async fn withdraw_closed_pools(
+    network: &LocalNetwork,
+    db: &mut Wallet,
+    account: zcash_client_sqlite::AccountUuid,
+    records: &[CompactBlock],
+    recovery: &Ztreamer<'_>,
+    compact: &mut Client,
+    iw: &TreeState,
+) -> Vec<String> {
+    let mut ids = vec![];
+    let mut rng = rand_10::rng();
+    let sk = key(SOURCE_SEED);
+    let recipient = FullViewingKey::from(&key(RECIPIENT_SEED)).address_at(0u32, Scope::External);
+    let tip = BlockHeight::from_u32(iw.height);
+    let header = header(tip);
+    let sap = recovery
+        .update_compact_frozen(network, db, Pool::Sapling, LAST_ACTIVE_HEIGHT)
+        .await
+        .unwrap()
         .unwrap();
-        let iw_key = SpendingKeyJoinSplitKey::<2>::new().unwrap();
-        let sap_key = SaplingRecoveryKey::compile().unwrap();
-        let orc_key = OrchardRecoveryKey::compile().unwrap();
-        for (source, value) in [
-            (
-                Source::Sapling(&sap_key, &sapling),
-                sapling.effects().balance,
-            ),
-            (
-                Source::Orchard(&orc_key, &orchard),
-                orchard.effects().balance,
-            ),
-        ] {
-            let fvk = FullViewingKey::from(&sk);
-            let inputs = std::array::from_fn(|_| SpendingKeyJoinSplitInput::dummy(&fvk, &mut rng));
-            let outputs = [(recipient, NoteValue::from_raw((value as u64 - 128000) / 2)); 2];
-            let witness = SpendingKeyJoinSplitWitness::new(
-                sk,
-                RecoveryAnchor::from_bytes(iw.root),
-                inputs,
-                outputs,
-                &mut rng,
-            )
-            .unwrap();
-            let pool = match &source {
-                Source::Sapling(..) => "Sapling",
-                Source::Orchard(..) => "Orchard",
-            };
-            eprintln!("Proving {pool} withdrawal");
-            let transfer = Transfer::prove(
-                source,
-                &iw_key,
-                witness,
-                header,
-                Zatoshis::const_from_u64(128000),
-                &mut rng,
-            )
-            .unwrap_or_else(|err| panic!("{pool} transfer: {err:?}"));
-            submit(&mut compact, transfer.envelope()).await;
-            ids.push(transfer.txid().to_string());
-        }
-    } else {
-        let mut notes = db
-            .get_unspent_ironwood_notes_at_historical_height(account, tip)
-            .unwrap();
-        notes.sort_by_key(|n| n.note_commitment_tree_position());
-        received.extend(
-            notes
-                .iter()
-                .map(|n| (n.txid().to_string(), n.note().value().inner())),
-        );
-        if phase == "verify" {
-            assert_eq!(notes.len(), 2);
-            assert!(notes.iter().all(|n| n.note().value().inner() > 0));
-        } else {
-            assert_eq!(notes.len(), 4);
-            assert_ne!(notes[0].txid(), notes[2].txid());
-            let inputs = [0, 2].map(|i| {
-                let note = *notes[i].note();
-                let pos = u64::from(notes[i].note_commitment_tree_position()) as u32;
-                let proof = RecoveryPath::new(
-                    pos,
-                    LegacyLeaf::from(&note),
-                    path(&db, Pool::Ironwood, pos, &iw),
+    let orc = recovery
+        .update_compact_frozen(network, db, Pool::Orchard, LAST_ACTIVE_HEIGHT)
+        .await
+        .unwrap()
+        .unwrap();
+    let parent = ExtendedSpendingKey::from_path(
+        &ExtendedSpendingKey::master(&[SOURCE_SEED; 32]),
+        &[32, 1].map(zip32::ChildIndex::hardened),
+    );
+    let mut inputs = vec![];
+    for tx in records.iter().flat_map(|b| &b.vtx) {
+        for i in 0..tx.outputs.len() {
+            if let Some(note) = db
+                .get_spendable_note(
+                    &tx.txid(),
+                    ShieldedPool::Sapling,
+                    i as u32,
+                    (tip + 1).into(),
+                    LockFilter::Unfiltered,
                 )
-                .unwrap();
-                SpendingKeyJoinSplitInput::new(note, proof)
-            });
-            let outputs = [0, 2].map(|i| {
-                (
-                    recipient,
-                    NoteValue::from_raw(notes[i].note().value().inner() - 32000),
-                )
-            });
-            let witness = SpendingKeyJoinSplitWitness::new(
-                sk,
-                RecoveryAnchor::from_bytes(iw.root),
-                inputs,
-                outputs,
-                &mut rng,
-            )
-            .unwrap();
-            let tx = Transaction::prove(
-                &SpendingKeyJoinSplitKey::new().unwrap(),
-                witness,
-                header,
-                Zatoshis::const_from_u64(64000),
-                None,
-                [[0; 512]; 2],
-                &mut rng,
-            )
-            .unwrap();
-            submit(&mut compact, tx.envelope()).await;
-            ids.push(tx.txid().to_string());
+                .unwrap()
+            {
+                let pos = u64::from(note.note_commitment_tree_position()) as u32;
+                let Note::Sapling(n) = note.note() else {
+                    unreachable!()
+                };
+                inputs.push((
+                    n.clone(),
+                    zip32::Scope::External,
+                    closed_path(db, Pool::Sapling, pos, &sap),
+                ));
+            }
         }
     }
-    println!("{}", serde_json::to_string(&(ids, received)).unwrap());
+    let sapling =
+        SaplingRecoveryWitness::new(&parent, 0, sap.root, inputs.try_into().unwrap()).unwrap();
+    let orchard_notes = db
+        .get_unspent_orchard_notes_at_historical_height(account, tip)
+        .unwrap();
+    assert_eq!(orchard_notes.len(), 2);
+    let orchard = OrchardRecoveryWitness::new(
+        sk,
+        orc.root,
+        std::array::from_fn(|i| {
+            let note = &orchard_notes[i];
+            let pos = u64::from(note.note_commitment_tree_position()) as u32;
+            (
+                *note.note(),
+                Scope::External,
+                closed_path(db, Pool::Orchard, pos, &orc),
+            )
+        }),
+    )
+    .unwrap();
+    let iw_key = SpendingKeyJoinSplitKey::<2>::new().unwrap();
+    let sap_key = SaplingRecoveryKey::compile().unwrap();
+    let orc_key = OrchardRecoveryKey::compile().unwrap();
+    for (source, value) in [
+        (
+            Source::Sapling(&sap_key, &sapling),
+            sapling.effects().balance,
+        ),
+        (
+            Source::Orchard(&orc_key, &orchard),
+            orchard.effects().balance,
+        ),
+    ] {
+        let fvk = FullViewingKey::from(&sk);
+        let inputs = std::array::from_fn(|_| SpendingKeyJoinSplitInput::dummy(&fvk, &mut rng));
+        let outputs = [(
+            recipient,
+            NoteValue::from_raw((value as u64 - WITHDRAWAL_FEE) / 2),
+        ); 2];
+        let witness = SpendingKeyJoinSplitWitness::new(
+            sk,
+            RecoveryAnchor::from_bytes(iw.root),
+            inputs,
+            outputs,
+            &mut rng,
+        )
+        .unwrap();
+        let pool = match &source {
+            Source::Sapling(..) => "Sapling",
+            Source::Orchard(..) => "Orchard",
+        };
+        eprintln!("Proving {pool} withdrawal");
+        let transfer = Transfer::prove(
+            source,
+            &iw_key,
+            witness,
+            header,
+            Zatoshis::const_from_u64(WITHDRAWAL_FEE),
+            &mut rng,
+        )
+        .unwrap_or_else(|err| panic!("{pool} transfer: {err:?}"));
+        submit(compact, transfer.envelope()).await;
+        ids.push(transfer.txid().to_string());
+    }
+
+    ids
+}
+
+async fn spend_ironwood_notes(
+    db: &Wallet,
+    compact: &mut Client,
+    iw: &TreeState,
+    notes: &[IronwoodNote],
+) -> String {
+    let mut rng = rand_10::rng();
+    let sk = key(RECIPIENT_SEED);
+    let recipient =
+        FullViewingKey::from(&key(FINAL_RECIPIENT_SEED)).address_at(0u32, Scope::External);
+    let header = header(iw.height.into());
+    assert_ne!(notes[0].txid(), notes[2].txid());
+    let inputs = [0, 2].map(|i| {
+        let note = *notes[i].note();
+        let pos = u64::from(notes[i].note_commitment_tree_position()) as u32;
+        let proof = RecoveryPath::new(
+            pos,
+            LegacyLeaf::from(&note),
+            path(db, Pool::Ironwood, pos, &iw),
+        )
+        .unwrap();
+        SpendingKeyJoinSplitInput::new(note, proof)
+    });
+    let outputs = [0, 2].map(|i| {
+        (
+            recipient,
+            NoteValue::from_raw(notes[i].note().value().inner() - PAYMENT_FEE / 2),
+        )
+    });
+    let witness = SpendingKeyJoinSplitWitness::new(
+        sk,
+        RecoveryAnchor::from_bytes(iw.root),
+        inputs,
+        outputs,
+        &mut rng,
+    )
+    .unwrap();
+    let tx = Transaction::prove(
+        &SpendingKeyJoinSplitKey::new().unwrap(),
+        witness,
+        header,
+        Zatoshis::const_from_u64(PAYMENT_FEE),
+        None,
+        [[0; 512]; 2],
+        &mut rng,
+    )
+    .unwrap();
+    submit(compact, tx.envelope()).await;
+
+    tx.txid().to_string()
 }

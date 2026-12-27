@@ -21,20 +21,24 @@ fn fixture(block: Option<&str>) -> String {
 }
 
 pub(super) async fn fund(dir: &Path, backend: super::node::Backend) -> (Node, u64) {
+    const MINER_SEED: [u8; 32] = [6; 32];
+    const FUNDING_HEIGHT: u32 = 104;
     let mut hash = [0; 20];
     hex::decode_to_slice(fixture(None).trim(), &mut hash).unwrap();
-    let miner = SpendingKey::from_zip32_seed(&[6; 32], 1, zip32::AccountId::ZERO).unwrap();
+    let miner = SpendingKey::from_zip32_seed(&MINER_SEED, 1, zip32::AccountId::ZERO).unwrap();
     let receiver = FullViewingKey::from(&miner).address_at(0u32, Scope::External);
     let node = Node::start(dir, receiver, Some(hash), backend).await;
-    node.mine(103).await;
+    node.mine(FUNDING_HEIGHT - 1).await;
     let raw = node.call("getblock", json!(["2", 0])).await;
     let response = fixture(Some(raw.as_str().unwrap()));
     let (value, transaction) = response.trim().split_once(' ').unwrap();
     let value = value.parse().unwrap();
     let id = node.call("sendrawtransaction", json!([transaction])).await;
     node.mine(1).await;
-    let mined = node.call("getblock", json!(["104", 1])).await;
+    let mined = node
+        .call("getblock", json!([FUNDING_HEIGHT.to_string(), 1]))
+        .await;
     assert!(mined["tx"].as_array().unwrap().contains(&id));
-    node.mine(18).await;
+    node.mine(super::WITHDRAWAL_HEIGHT - FUNDING_HEIGHT).await;
     (node, value)
 }

@@ -41,37 +41,50 @@ use super::{NaiveTree, ORIGIN, Service};
 use node::{Backend, Node};
 
 mod compact;
+#[path = "../../examples/recovery_wallet/fixture.rs"]
+mod fixture;
+use fixture::Phase;
 mod funding;
 mod node;
 
 #[tokio::test]
 #[ignore = "requires Regtest, Ztreamer and optimized wallet proofs"]
-async fn live_recovery_transfers_remote() {
+async fn recover_and_spend_all_pools_remote() {
     recovery_transfers(Backend::Remote).await;
 }
 
 #[tokio::test]
 #[ignore = "requires Ztreamer with embedded Regtest and optimized wallet proofs"]
-async fn live_recovery_transfers_embedded() {
+async fn recover_and_spend_all_pools_embedded() {
     recovery_transfers(Backend::Embedded).await;
 }
 
+const WITHDRAWAL_HEIGHT: u32 = fixture::NU9_HEIGHT + 2;
+
 async fn recovery_transfers(backend: Backend) {
+    // Check fees independently of the scanner that builds the transactions.
+    const WITHDRAWAL_FEE_PER_OUTPUT: u64 = 64_000;
+    const PAYMENT_FEE_PER_OUTPUT: u64 = 32_000;
     let dir = tempfile::tempdir().unwrap();
     let (node, value) = funding::fund(dir.path(), backend).await;
     let mut expected = Vec::<String>::new();
-    for (phase, height, count) in [("closed", 122, 2), ("ironwood", 123, 1), ("verify", 124, 0)] {
-        run_services(dir.path(), &node, "", height, phase);
+    for (phase, height, count) in [
+        (Phase::Closed, WITHDRAWAL_HEIGHT, 2),
+        (Phase::Ironwood, WITHDRAWAL_HEIGHT + 1, 1),
+        (Phase::Verify, WITHDRAWAL_HEIGHT + 2, 0),
+    ] {
+        let name = serde_json::to_value(phase).unwrap();
+        run_services(dir.path(), &node, "", height, name.as_str().unwrap());
         let (ids, mut received): (Vec<String>, Vec<(String, u64)>) =
             serde_json::from_slice(&std::fs::read(dir.path().join("transfers.json")).unwrap())
                 .unwrap();
         assert_eq!(ids.len(), count);
         // Each withdrawal pays half its fee per output. The final payment
         // spends one output of each withdrawal and splits its own fee too.
-        let amount = if phase == "verify" {
-            value - 64_000 - 32_000
+        let amount = if matches!(phase, Phase::Verify) {
+            value - WITHDRAWAL_FEE_PER_OUTPUT - PAYMENT_FEE_PER_OUTPUT
         } else {
-            value - 64_000
+            value - WITHDRAWAL_FEE_PER_OUTPUT
         };
         let mut want = expected
             .into_iter()
@@ -79,20 +92,20 @@ async fn recovery_transfers(backend: Backend) {
             .collect::<Vec<_>>();
         want.sort();
         received.sort();
-        assert_eq!(received, want, "restored payments during {phase}");
-        expected = ids.clone();
+        assert_eq!(received, want, "restored payments during {phase:?}");
         if count > 0 {
             node.mine(1).await;
             let block = node
                 .call("getblock", serde_json::json!([(height + 1).to_string(), 1]))
                 .await;
-            for id in ids {
+            for id in &ids {
                 assert!(
-                    block["tx"].as_array().unwrap().iter().any(|tx| tx == &id),
-                    "missing {phase} transfer {id}"
+                    block["tx"].as_array().unwrap().iter().any(|tx| tx == id),
+                    "missing {phase:?} transfer {id}"
                 );
             }
         }
+        expected = ids;
     }
 }
 
@@ -115,13 +128,13 @@ async fn private_paths_prove_ironwood_joinsplit() {
 
 #[tokio::test]
 #[ignore = "requires ZAKURAD, Ztreamer, wallet-pir and the recovery_wallet example"]
-async fn live_services_agree_remote() {
+async fn compact_and_private_paths_agree_remote() {
     recover(Mode::Live(Backend::Remote)).await;
 }
 
 #[tokio::test]
 #[ignore = "requires embedded Ztreamer, wallet-pir and the recovery_wallet example"]
-async fn live_services_agree_embedded() {
+async fn compact_and_private_paths_agree_embedded() {
     recover(Mode::Live(Backend::Embedded)).await;
 }
 
