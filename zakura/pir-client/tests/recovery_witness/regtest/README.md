@@ -1,7 +1,8 @@
 # Recovery on Regtest
 
 These opt-in checks mine rewards on a temporary loopback node and generate real
-Ironwood recovery proofs. Run them when changing the scanner, path retrieval,
+2x2 Ironwood JoinSplit payment proofs with spending-key authorization.
+Run them when changing the scanner, path retrieval,
 or the external service formats. The regular SQLite recovery suite covers
 Sapling, Orchard and Ironwood path storage without a node or prover.
 
@@ -10,8 +11,8 @@ and recovery tree RPC support. From the wallet-libraries root, run
 
 ```sh
 export CARGO_PROFILE_TEST_OPT_LEVEL=2
-python3 scripts/dev.py test --config recovery-regtest --ignored regtest::compact_paths_prove_recovery
-python3 scripts/dev.py test --config recovery-regtest --ignored regtest::private_paths_prove_recovery
+python3 scripts/dev.py test --config recovery-regtest --ignored regtest::compact_paths_prove_ironwood_joinsplit
+python3 scripts/dev.py test --config recovery-regtest --ignored regtest::private_paths_prove_ironwood_joinsplit
 ```
 
 The compact test builds a small section from four mined rewards and checks it

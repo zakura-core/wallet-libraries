@@ -103,13 +103,13 @@ const SEED: [u8; 32] = [7; 32];
 
 #[tokio::test]
 #[ignore = "requires ZAKURAD and optimized proof generation"]
-async fn compact_paths_prove_recovery() {
+async fn compact_paths_prove_ironwood_joinsplit() {
     recover(Mode::Compact).await;
 }
 
 #[tokio::test]
 #[ignore = "requires ZAKURAD, two groups of mined notes and optimized proof generation"]
-async fn private_paths_prove_recovery() {
+async fn private_paths_prove_ironwood_joinsplit() {
     recover(Mode::Private).await;
 }
 
