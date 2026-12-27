@@ -19,13 +19,17 @@ use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork};
 use std::time::Duration;
 use zakura_pir_client::recovery_witness::{
     Error, transport,
-    ztreamer::{Method, Trust, Ztreamer},
+    ztreamer::{RootTrust, Ztreamer},
 };
 use zakura_recovery_tree::{Pool, SectionLevel};
 use zcash_client_backend::{
     proto::service::compact_tx_streamer_client::CompactTxStreamerClient,
     recovery::{RecoveryHeadRead, RecoveryTreeRead},
 };
+
+#[cfg(feature = "recovery-regtest")]
+#[path = "recovery_wallet/transfers.rs"]
+mod transfers;
 
 struct Http(reqwest::Client);
 fn transport_error(error: reqwest::Error) -> Error {
@@ -61,6 +65,46 @@ fn endpoint(value: &Value) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
+const SOURCE_SEED: u8 = 7;
+const RECIPIENT_SEED: u8 = 8;
+
+type Wallet = WalletDb<rusqlite::Connection, LocalNetwork, SystemClock, UnwrapErr<SysRng>>;
+
+fn scan_wallet(
+    db: &mut Wallet,
+    network: &LocalNetwork,
+    records: &[zcash_client_backend::proto::compact_formats::CompactBlock],
+    seed: u8,
+) -> (zcash_client_sqlite::AccountUuid, BlockHeight) {
+    let genesis = ChainState::empty(0.into(), records[0].prev_hash());
+    let mut cache = BlockCache::new();
+    for block in records {
+        cache.insert(block);
+    }
+    init_wallet_db(db, None).unwrap();
+    let (account, _) = db
+        .create_account(
+            "Regtest",
+            &SecretVec::new(vec![seed; 32]),
+            &AccountBirthday::from_parts(genesis.clone(), None),
+            None,
+        )
+        .unwrap();
+    let tip = BlockHeight::from_u32(records.len().try_into().unwrap());
+    db.update_chain_tip(tip).unwrap();
+    let scan = scan_cached_blocks(
+        network,
+        cache.block_source(),
+        db,
+        1.into(),
+        &genesis,
+        records.len(),
+    )
+    .unwrap();
+    assert_eq!(scan.scanned_range().end, tip + 1);
+    (account, tip)
+}
+
 #[tokio::main]
 async fn main() {
     let request: Value =
@@ -72,7 +116,7 @@ async fn main() {
         .connect()
         .await
         .unwrap();
-    let recovery = Ztreamer::new(channel.clone(), "Regtest", Trust::TrustedEndpoint);
+    let recovery = Ztreamer::new(channel.clone(), "Regtest", RootTrust::TrustedEndpoint);
     let mut compact = CompactTxStreamerClient::new(channel);
     let tip = compact
         .get_latest_block(zcash_client_backend::proto::service::ChainSpec {})
@@ -89,7 +133,15 @@ async fn main() {
                 height: tip.height,
                 hash: vec![],
             }),
-            pool_types: vec![PoolType::Ironwood as i32],
+            pool_types: if request.get("phase").is_some() {
+                vec![
+                    PoolType::Sapling as i32,
+                    PoolType::Orchard as i32,
+                    PoolType::Ironwood as i32,
+                ]
+            } else {
+                vec![PoolType::Ironwood as i32]
+            },
         })
         .await
         .unwrap()
@@ -126,46 +178,23 @@ async fn main() {
         nu8: None,
         nu9: None,
     };
-    let genesis = ChainState::empty(BlockHeight::from_u32(0), records[0].prev_hash());
-    let mut cache = BlockCache::new();
-    for cb in &records {
-        cache.insert(cb);
+    #[cfg(feature = "recovery-regtest")]
+    if let Some(value) = request.get("phase") {
+        let phase = serde_json::from_value(value.clone()).expect("unknown recovery phase");
+        return transfers::run(phase, network, &records, recovery, compact).await;
     }
     let dir = tempfile::tempdir().unwrap();
     let open = |path| WalletDb::for_path(path, network, SystemClock, UnwrapErr(SysRng)).unwrap();
     let seed_byte = match request["account"].as_str() {
-        None | Some("miner") => 7,
-        Some("recipient") => 8,
+        None | Some("miner") => SOURCE_SEED,
+        Some("recipient") => RECIPIENT_SEED,
         Some(_) => panic!("unknown regtest account"),
     };
     let mut expected = None;
     let mut restored_paths = None;
     for name in ["original", "restore"] {
         let path = dir.path().join(name);
-        let mut db = open(path.clone());
-        init_wallet_db(&mut db, None).unwrap();
-        let birthday = AccountBirthday::from_parts(genesis.clone(), None);
-        let (account, _) = db
-            .create_account(
-                "Regtest",
-                &SecretVec::new(vec![seed_byte; 32]),
-                &birthday,
-                None,
-            )
-            .unwrap();
-        let tip = BlockHeight::from_u32(records.len().try_into().unwrap());
-        db.update_chain_tip(tip).unwrap();
-        let summary = scan_cached_blocks(
-            &network,
-            cache.block_source(),
-            &mut db,
-            BlockHeight::from_u32(1),
-            &genesis,
-            records.len(),
-        )
-        .unwrap();
-        assert_eq!(summary.scanned_range().end, tip + 1);
-        drop(db);
+        let (account, tip) = scan_wallet(&mut open(path.clone()), &network, &records, seed_byte);
         let db = open(path.clone());
         let mut owned: Vec<_> = db
             .get_ironwood_nullifiers(NullifierQuery::Unspent)
@@ -196,21 +225,24 @@ async fn main() {
         assert!(!methods.is_empty());
         for method in methods {
             let mut db = open(path.clone());
-            let origin = endpoint(&request["pir"]);
-            let method = match method.as_str().unwrap() {
-                "compact" => Method::Compact(Pool::Ironwood),
-                "pir" => Method::Private {
-                    origin: &origin,
-                    http: &http,
-                },
+            let (trusted, private) = match method.as_str().unwrap() {
+                "compact" => (
+                    recovery
+                        .update_compact(&network, &mut db, Pool::Ironwood)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    false,
+                ),
+                "pir" => (
+                    recovery
+                        .update_private(&mut db, &endpoint(&request["pir"]), &http)
+                        .await
+                        .unwrap(),
+                    true,
+                ),
                 _ => panic!("unknown recovery method"),
             };
-            let private = matches!(method, Method::Private { .. });
-            let trusted = recovery
-                .update(&network, &mut db, method)
-                .await
-                .unwrap()
-                .unwrap();
             assert_eq!(trusted.height, u32::from(tip));
             drop(db);
             let reopened = open(path.clone());

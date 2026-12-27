@@ -41,10 +41,45 @@ with `req -addext` support. Set the following variables before running the test.
 ```sh
 cargo build --locked -p zakura-pir-client --features recovery-regtest --example recovery_wallet --profile test
 export RECOVERY_SCAN="$PWD/target/debug/examples/recovery_wallet"
-python3 scripts/dev.py test --config recovery-regtest --ignored regtest::live_services_agree
+python3 scripts/dev.py test --config recovery-regtest --ignored regtest::compact_and_private_paths_agree
 ```
 
-The scanner downloads blocks and recovery roots directly from Ztreamer.
+The filter runs each backend on a separate Regtest chain. Append `_remote`
+or `_embedded` to select one. The scanner downloads blocks and recovery roots directly from Ztreamer.
 It restores a wallet in each order, compact first and private first.
 The test checks every indexed action and every path against the mined blocks
 before using two paths in a proof.
+
+## Fund and spend all three pools
+
+Use a Zakura build with Regtest recovery transfers enabled and a Ztreamer
+build that understands NU9 and recovery bundles. Set the paths above for
+Zakura, Ztreamer and the scanner. This test uses only Ztreamer for the
+wallet and does not need a PIR service.
+
+Build the funding executable in its own workspace so the historical crates
+stay out of wallet builds.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --release --locked --manifest-path zakura/pir-client/tests/recovery_witness/regtest/funder/Cargo.toml
+export RECOVERY_FUNDER="$CARGO_TARGET_DIR/release/regtest-funder"
+python3 scripts/dev.py test --config recovery-regtest --ignored regtest::recover_and_spend_all_pools
+```
+
+The filter runs both backends on independent chains. The remote test restarts
+Ztreamer between phases. The embedded test keeps one Ztreamer process alive
+because it owns the ephemeral Regtest chain. Append `_remote` or `_embedded`
+to the filter to select one backend.
+
+The driver shields a mature mining reward before NU6.3. Only this funding
+step uses the historical transaction builder, since the current builder
+does not originate deposits into the old Orchard pool. After NU9 activates,
+a sandboxed wallet scans the chain, checks both frozen roots and submits
+one withdrawal from each pool to Ironwood. A second wallet spends one
+output from each withdrawal. The driver checks the transaction IDs in
+mined blocks and a third wallet scans for the resulting payment.
+
+The scanner explicitly trusts the local Ztreamer endpoint for roots.
+The node is reachable only from the driver and backend. The fixed Regtest
+accounts are public test data.

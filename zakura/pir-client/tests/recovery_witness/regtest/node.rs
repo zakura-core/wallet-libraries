@@ -1,4 +1,4 @@
-//! A fresh, isolated Regtest node. Only the RPC supplies trusted recovery anchors.
+//! A fresh, isolated Regtest node. The test driver uses RPC to fund and mine blocks.
 use std::{
     fs,
     net::TcpListener,
@@ -16,7 +16,18 @@ use zcash_protocol::{consensus::NetworkType, local_consensus::LocalNetwork};
 
 use super::TreeState;
 
+#[derive(Clone, Copy)]
+pub(super) enum Backend {
+    Remote,
+    Embedded,
+}
+
+fn listener() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").unwrap()
+}
+
 pub(super) struct Node {
+    pub(super) embedded_grpc: Option<u16>,
     child: Child,
     pub(super) url: String,
     http: reqwest::Client,
@@ -30,35 +41,68 @@ impl Drop for Node {
 }
 
 impl Node {
-    pub(super) async fn start(dir: &Path, receiver: Address) -> Self {
-        let miner = unified::Address::try_from_items(
-            unified::Revision::R0,
-            vec![unified::Uitem::Data(unified::Receiver::Orchard(
-                receiver.to_raw_address_bytes(),
-            ))],
-        )
-        .unwrap()
-        .encode(&NetworkType::Regtest);
-        let port = TcpListener::bind("127.0.0.1:0")
+    pub(super) async fn start(
+        dir: &Path,
+        receiver: Address,
+        transparent: Option<[u8; 20]>,
+        backend: Backend,
+    ) -> Self {
+        let mut receivers = vec![unified::Uitem::Data(unified::Receiver::Orchard(
+            receiver.to_raw_address_bytes(),
+        ))];
+        if let Some(hash) = transparent {
+            receivers.push(unified::Uitem::Data(unified::Receiver::P2pkh(hash)));
+        }
+        let miner = unified::Address::try_from_items(unified::Revision::R0, receivers)
             .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+            .encode(&NetworkType::Regtest);
+        let rpc = listener();
+        let port = rpc.local_addr().unwrap().port();
         let config = include_str!("regtest.toml")
             .replace("PORT", &port.to_string())
             .replace("ADDRESS", &miner);
+        let config = if transparent.is_some() {
+            use super::fixture::{NU6_3_HEIGHT, NU7_HEIGHT, NU8_HEIGHT, NU9_HEIGHT};
+            config.replace(r#"activation_heights = { "NU6.3" = 1 }"#, &format!(
+                r#"activation_heights = {{ "NU6.2" = 1, "NU6.3" = {NU6_3_HEIGHT}, NU7 = {NU7_HEIGHT}, NU8 = {NU8_HEIGHT}, NU9 = {NU9_HEIGHT} }}
+recovery_activation_height = {NU9_HEIGHT}"#))
+        } else {
+            config
+        };
         fs::write(dir.join("node.toml"), config).unwrap();
-        let child = Command::new(
-            std::env::var_os("ZAKURAD").expect("set ZAKURAD to an absolute binary path"),
-        )
-        .current_dir(dir)
-        .args(["--config", "node.toml", "start"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn()
-        .expect("launch zakurad");
+        let (mut command, embedded_grpc) = match backend {
+            Backend::Remote => {
+                let mut command = Command::new(std::env::var_os("ZAKURAD").expect("set ZAKURAD"));
+                command.args(["--config", "node.toml", "start"]);
+                (command, None)
+            }
+            Backend::Embedded => {
+                let grpc = listener().local_addr().unwrap().port();
+                let mut command =
+                    Command::new(std::env::var_os("ZTREAMERD").expect("set ZTREAMERD"));
+                command.args([
+                    "--zakura-config",
+                    "node.toml",
+                    "--grpc-listen",
+                    &format!("127.0.0.1:{grpc}"),
+                    "--metrics-listen",
+                    "127.0.0.1:0",
+                    "--index-dir",
+                    "index",
+                ]);
+                (command, Some(grpc))
+            }
+        };
+        drop(rpc);
+        let child = command
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("launch Regtest backend");
         let mut node = Self {
             child,
+            embedded_grpc,
             url: format!("http://127.0.0.1:{port}"),
             http: reqwest::Client::builder()
                 .no_proxy()
@@ -94,7 +138,7 @@ impl Node {
         Ok(serde_json::from_slice(&bytes).expect("JSON-RPC response"))
     }
 
-    async fn call(&self, method: &str, params: Value) -> Value {
+    pub(super) async fn call(&self, method: &str, params: Value) -> Value {
         let mut reply = self.request(method, params).await.unwrap();
         assert!(reply["error"].is_null(), "{method}: {}", reply["error"]);
         reply["result"].take()

@@ -107,22 +107,28 @@ def start_pir(stack, rpc, genesis):
     return f"http://{public}"
 
 
-def main():
-    rpc, genesis, height = sys.argv[1:]
+def main(rpc, genesis, height, phase=None, embedded_port=None):
     if not rpc.startswith("http://127.0.0.1:"):
         raise ValueError("only local regtest is supported")
     height = int(height)
-    grpc_address = listener()
     with ExitStack() as stack:
-        stack.enter_context(service([
-            os.environ["ZTREAMERD"], "--remote-rpc", rpc, "--grpc-listen", grpc_address,
-            "--metrics-listen", listener(), "--index-dir", str(Path("index").absolute()),
-        ], stdout=sys.stderr))
-        origin = start_pir(stack, rpc, list(bytes.fromhex(genesis)))
+        indexer = None
+        if embedded_port is not None:
+            # The driver owns the embedded node for the entire chain lifetime.
+            grpc_address = f"127.0.0.1:{int(embedded_port)}"
+        else:
+            grpc_address = listener()
+            indexer = stack.enter_context(service([
+                os.environ["ZTREAMERD"], "--remote-rpc", rpc, "--grpc-listen", grpc_address,
+                "--metrics-listen", listener(), "--index-dir", str(Path("index").absolute()),
+            ], stdout=sys.stderr))
+        origin = None if phase else start_pir(stack, rpc, list(bytes.fromhex(genesis)))
         http = build_opener(ProxyHandler({}))
         deadline = time.monotonic() + 180
         last = "waiting for the regtest tip"
         while time.monotonic() < deadline:
+            if indexer is not None and indexer.poll() is not None:
+                raise RuntimeError(f"Ztreamer exited with status {indexer.returncode}")
             try:
                 tip = json.loads(grpc(grpc_address, "GetLatestBlock", {}))
                 if int(tip.get("height", 0)) == height:
@@ -132,6 +138,9 @@ def main():
                         "ztreamer.recovery.Recovery/GetRecoveryTreeState",
                     ], timeout=15, check=True, stdout=subprocess.DEVNULL,
                         stderr=subprocess.PIPE, text=True)
+                    if phase:
+                        port = int(grpc_address.rsplit(":", 1)[1])
+                        break
                     with http.open(origin + "/recovery-witness/v1/head", timeout=3) as head:
                         head.read()
                     break
@@ -142,6 +151,13 @@ def main():
             time.sleep(0.5)
         else:
             raise RuntimeError(last)
+        if phase:
+            result = subprocess.check_output(
+                scanner([port]), input=json.dumps({"grpc": port, "phase": phase}),
+                text=True, timeout=600,
+            )
+            Path("transfers.json").write_text(result)
+            return
         blocks = list(compact_blocks(grpc_address, height))
         request = {
             "grpc": int(grpc_address.rsplit(":", 1)[1]),
@@ -165,4 +181,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(*sys.argv[1:])
