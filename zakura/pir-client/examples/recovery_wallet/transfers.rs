@@ -130,6 +130,30 @@ pub(super) async fn run(
     )
     .unwrap();
     let (account, tip) = scan_wallet(&mut db, &network, records, seed);
+    if matches!(phase, Phase::Verify) {
+        // Restore the sender independently so only mined compact spends can mark its notes spent.
+        let mut sender = Wallet::for_path(
+            dir.path().join("sender"),
+            network,
+            SystemClock,
+            UnwrapErr(SysRng),
+        )
+        .unwrap();
+        scan_wallet(&mut sender, &network, records, SOURCE_SEED);
+        assert_eq!(
+            sender
+                .get_orchard_nullifiers(NullifierQuery::All)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            sender
+                .get_orchard_nullifiers(NullifierQuery::Unspent)
+                .unwrap()
+                .is_empty()
+        );
+    }
     let iw = recovery
         .update_compact(&network, &mut db, Pool::Ironwood)
         .await

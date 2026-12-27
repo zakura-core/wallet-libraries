@@ -117,6 +117,7 @@ pub fn is_ironwood_pir_candidate(tx: &CompactTx) -> bool {
         && tx.spends.is_empty()
         && tx.outputs.is_empty()
         && tx.actions.is_empty()
+        && tx.orchard_spend_nullifiers.is_empty()
         && tx.vin.is_empty()
         && tx.vout.is_empty()
 }
