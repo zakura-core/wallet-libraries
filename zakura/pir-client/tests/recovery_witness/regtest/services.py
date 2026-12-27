@@ -11,6 +11,8 @@ import sys
 import time
 from urllib.request import build_opener, ProxyHandler
 
+from isolate import scanner
+
 
 def listener():
     with socket.socket() as sock:
@@ -63,28 +65,7 @@ def compact_blocks(address, height):
              for key in ("nullifier", "cmx", "ephemeralKey", "ciphertext")]
             for tx in block.get("vtx", []) for a in tx.get("ironwoodActions", [])
         ]
-        def octets(encoded):
-            return list(base64.b64decode(encoded, validate=True))
-
-        wallet_block = {
-            "height": int(block["height"]),
-            "hash": octets(block["hash"]),
-            "parent": octets(block["prevHash"]),
-            "time": block["time"],
-            "size": block["chainMetadata"]["ironwoodCommitmentTreeSize"],
-            "transactions": [
-                {
-                    "index": int(tx.get("index", 0)),
-                    "id": octets(tx["txid"]),
-                    "actions": [
-                        [octets(a[key]) for key in ("nullifier", "cmx", "ephemeralKey", "ciphertext")]
-                        for a in tx.get("ironwoodActions", [])
-                    ],
-                }
-                for tx in block.get("vtx", [])
-            ],
-        }
-        yield [int(block["height"]), base64.b64decode(block["hash"]).hex(), actions], wallet_block
+        yield [int(block["height"]), base64.b64decode(block["hash"]).hex(), actions]
 
 
 def start_pir(stack, rpc, genesis):
@@ -126,25 +107,40 @@ def start_pir(stack, rpc, genesis):
     return f"http://{public}"
 
 
-def main():
-    rpc, genesis, height, block_hash, count, root = sys.argv[1:]
+def main(rpc, genesis, height, phase=None, embedded_port=None):
     if not rpc.startswith("http://127.0.0.1:"):
         raise ValueError("only local regtest is supported")
     height = int(height)
-    grpc_address = listener()
     with ExitStack() as stack:
-        stack.enter_context(service([
-            os.environ["ZTREAMERD"], "--remote-rpc", rpc, "--grpc-listen", grpc_address,
-            "--metrics-listen", listener(), "--index-dir", str(Path("index").absolute()),
-        ], stdout=sys.stderr))
-        origin = start_pir(stack, rpc, list(bytes.fromhex(genesis)))
+        indexer = None
+        if embedded_port is not None:
+            # The driver owns the embedded node for the entire chain lifetime.
+            grpc_address = f"127.0.0.1:{int(embedded_port)}"
+        else:
+            grpc_address = listener()
+            indexer = stack.enter_context(service([
+                os.environ["ZTREAMERD"], "--remote-rpc", rpc, "--grpc-listen", grpc_address,
+                "--metrics-listen", listener(), "--index-dir", str(Path("index").absolute()),
+            ], stdout=sys.stderr))
+        origin = None if phase else start_pir(stack, rpc, list(bytes.fromhex(genesis)))
         http = build_opener(ProxyHandler({}))
         deadline = time.monotonic() + 180
         last = "waiting for the regtest tip"
         while time.monotonic() < deadline:
+            if indexer is not None and indexer.poll() is not None:
+                raise RuntimeError(f"Ztreamer exited with status {indexer.returncode}")
             try:
                 tip = json.loads(grpc(grpc_address, "GetLatestBlock", {}))
                 if int(tip.get("height", 0)) == height:
+                    subprocess.run([
+                        "grpcurl", "-plaintext", "-max-time", "10", "-d",
+                        json.dumps({"height": height}), grpc_address,
+                        "ztreamer.recovery.Recovery/GetRecoveryTreeState",
+                    ], timeout=15, check=True, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE, text=True)
+                    if phase:
+                        port = int(grpc_address.rsplit(":", 1)[1])
+                        break
                     with http.open(origin + "/recovery-witness/v1/head", timeout=3) as head:
                         head.read()
                     break
@@ -155,20 +151,22 @@ def main():
             time.sleep(0.5)
         else:
             raise RuntimeError(last)
-        blocks, records = zip(*compact_blocks(grpc_address, height))
+        if phase:
+            result = subprocess.check_output(
+                scanner([port]), input=json.dumps({"grpc": port, "phase": phase}),
+                text=True, timeout=600,
+            )
+            Path("transfers.json").write_text(result)
+            return
+        blocks = list(compact_blocks(grpc_address, height))
         request = {
-            "blocks": records,
-            "height": height,
-            "hash": list(bytes.fromhex(block_hash)),
-            "count": int(count),
-            "root": list(bytes.fromhex(root)),
             "grpc": int(grpc_address.rsplit(":", 1)[1]),
             "pir": int(origin.rsplit(":", 1)[1]),
         }
         previous = None
         for methods in (["compact", "pir"], ["pir", "compact"]):
             owned = subprocess.check_output(
-                [os.environ["RECOVERY_SCAN"]],
+                scanner([request["grpc"], request["pir"]]),
                 input=json.dumps(dict(request, methods=methods)),
                 text=True, timeout=240,
             )
@@ -183,4 +181,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(*sys.argv[1:])

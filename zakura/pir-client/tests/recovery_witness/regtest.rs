@@ -38,10 +38,76 @@ use zcash_client_sqlite::{
 use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork};
 
 use super::{NaiveTree, ORIGIN, Service};
-use node::Node;
+use node::{Backend, Node};
 
 mod compact;
+#[path = "../../examples/recovery_wallet/fixture.rs"]
+mod fixture;
+use fixture::Phase;
+mod funding;
 mod node;
+
+#[tokio::test]
+#[ignore = "requires Regtest, Ztreamer and optimized wallet proofs"]
+async fn recover_and_spend_all_pools_remote() {
+    recovery_transfers(Backend::Remote).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Ztreamer with embedded Regtest and optimized wallet proofs"]
+async fn recover_and_spend_all_pools_embedded() {
+    recovery_transfers(Backend::Embedded).await;
+}
+
+const WITHDRAWAL_HEIGHT: u32 = fixture::NU9_HEIGHT + 2;
+
+async fn recovery_transfers(backend: Backend) {
+    // Check fees independently of the scanner that builds the transactions.
+    const WITHDRAWAL_FEE_PER_OUTPUT: u64 = 64_000;
+    const PAYMENT_FEE_PER_OUTPUT: u64 = 32_000;
+    let dir = tempfile::tempdir().unwrap();
+    let (node, value) = funding::fund(dir.path(), backend).await;
+    let mut expected = Vec::<String>::new();
+    for (phase, height, count) in [
+        (Phase::Closed, WITHDRAWAL_HEIGHT, 2),
+        (Phase::Ironwood, WITHDRAWAL_HEIGHT + 1, 1),
+        (Phase::Verify, WITHDRAWAL_HEIGHT + 2, 0),
+    ] {
+        let name = serde_json::to_value(phase).unwrap();
+        run_services(dir.path(), &node, "", height, name.as_str().unwrap());
+        let (ids, mut received): (Vec<String>, Vec<(String, u64)>) =
+            serde_json::from_slice(&std::fs::read(dir.path().join("transfers.json")).unwrap())
+                .unwrap();
+        assert_eq!(ids.len(), count);
+        // Each withdrawal pays half its fee per output. The final payment
+        // spends one output of each withdrawal and splits its own fee too.
+        let amount = if matches!(phase, Phase::Verify) {
+            value - WITHDRAWAL_FEE_PER_OUTPUT - PAYMENT_FEE_PER_OUTPUT
+        } else {
+            value - WITHDRAWAL_FEE_PER_OUTPUT
+        };
+        let mut want = expected
+            .into_iter()
+            .flat_map(|id| [(id.clone(), amount), (id, amount)])
+            .collect::<Vec<_>>();
+        want.sort();
+        received.sort();
+        assert_eq!(received, want, "restored payments during {phase:?}");
+        if count > 0 {
+            node.mine(1).await;
+            let block = node
+                .call("getblock", serde_json::json!([(height + 1).to_string(), 1]))
+                .await;
+            for id in &ids {
+                assert!(
+                    block["tx"].as_array().unwrap().iter().any(|tx| tx == id),
+                    "missing {phase:?} transfer {id}"
+                );
+            }
+        }
+        expected = ids;
+    }
+}
 
 const NETWORK: &str = "Regtest";
 const POOL: Pool = Pool::Ironwood;
@@ -62,15 +128,21 @@ async fn private_paths_prove_ironwood_joinsplit() {
 
 #[tokio::test]
 #[ignore = "requires ZAKURAD, Ztreamer, wallet-pir and the recovery_wallet example"]
-async fn live_services_agree() {
-    recover(Mode::Live).await;
+async fn compact_and_private_paths_agree_remote() {
+    recover(Mode::Live(Backend::Remote)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires embedded Ztreamer, wallet-pir and the recovery_wallet example"]
+async fn compact_and_private_paths_agree_embedded() {
+    recover(Mode::Live(Backend::Embedded)).await;
 }
 
 #[derive(Clone, Copy)]
 enum Mode {
     Compact,
     Private,
-    Live,
+    Live(Backend),
 }
 
 fn network() -> LocalNetwork {
@@ -125,10 +197,14 @@ async fn recover(mode: Mode) {
     let network = network();
     let key = SpendingKey::from_zip32_seed(&SEED, 1, zip32::AccountId::ZERO).unwrap();
     let receiver = FullViewingKey::from(&key).address_at(0u32, Scope::External);
-    let node = Node::start(dir.path(), receiver).await;
+    let backend = match mode {
+        Mode::Live(backend) => backend,
+        Mode::Compact | Mode::Private => Backend::Remote,
+    };
+    let node = Node::start(dir.path(), receiver, None, backend).await;
     let group = match mode {
         Mode::Compact => 4,
-        Mode::Private | Mode::Live => 256,
+        Mode::Private | Mode::Live(_) => 256,
     };
     let first = group + 2;
     node.mine(first).await;
@@ -240,9 +316,9 @@ async fn recover(mode: Mode) {
                     checked_siblings(db.get_recovery_path_at_head(pos, &trusted).unwrap(), pos)
                 })
             }
-            Mode::Live => {
+            Mode::Live(_) => {
                 drop(db);
-                let all = check_services(dir.path(), &node.url, &blocks, &trusted, &expected);
+                let all = check_services(dir.path(), &node, &blocks, &trusted, &expected);
                 positions.map(|p| all[p as usize].clone())
             }
         };
@@ -281,7 +357,7 @@ async fn recover(mode: Mode) {
         .unwrap();
         assert_eq!(witness.statement().value_balance, 2);
         proofs.push(witness);
-        if matches!(mode, Mode::Live) {
+        if matches!(mode, Mode::Live(_)) {
             break;
         }
     }
@@ -294,27 +370,36 @@ async fn recover(mode: Mode) {
     }
 }
 
-fn check_services(
-    dir: &Path,
-    rpc: &str,
-    blocks: &[CompactBlock],
-    trusted: &TreeState,
-    expected: &NaiveTree,
-) -> Vec<Siblings> {
+fn run_services(dir: &Path, node: &Node, genesis: &str, height: u32, phase: &str) {
     let script =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recovery_witness/regtest/services.py");
     let status = Command::new("python3")
         .arg(script)
-        .arg(rpc)
-        .arg(hex::encode(blocks[0].prev_hash().0))
-        .arg(trusted.height.to_string())
-        .arg(hex::encode(trusted.block_hash))
-        .arg(trusted.notes.to_string())
-        .arg(hex::encode(trusted.root))
+        .args([&node.url, genesis, &height.to_string(), phase])
+        .args(node.embedded_grpc.map(|port| port.to_string()))
         .current_dir(dir)
         .status()
         .unwrap();
-    assert!(status.success(), "live recovery service check failed");
+    assert!(
+        status.success(),
+        "live recovery service check failed at height {height}"
+    );
+}
+
+fn check_services(
+    dir: &Path,
+    node: &Node,
+    blocks: &[CompactBlock],
+    trusted: &TreeState,
+    expected: &NaiveTree,
+) -> Vec<Siblings> {
+    run_services(
+        dir,
+        node,
+        &hex::encode(blocks[0].prev_hash().0),
+        trusted.height,
+        "",
+    );
     let indexed: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(dir.join("compact.json")).unwrap()).unwrap();
     assert_eq!(indexed.len(), blocks.len());
