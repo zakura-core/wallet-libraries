@@ -34,6 +34,8 @@ mod plan;
 pub mod transport;
 #[cfg(feature = "recovery-witness-wallet")]
 mod wallet;
+#[cfg(all(feature = "recovery-witness-wallet", feature = "lightwalletd"))]
+pub mod ztreamer;
 
 pub use client::Client;
 pub use plan::Batch;

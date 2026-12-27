@@ -590,6 +590,52 @@ async fn a_head_that_is_not_the_trusted_tree_is_refused() {
     }
 }
 
+#[cfg(feature = "lightwalletd")]
+#[tokio::test]
+async fn private_updates_refuse_a_historical_head_before_contacting_ztreamer() {
+    use zakura_pir_client::recovery_witness::ztreamer::{Error, RootTrust, Ztreamer};
+
+    let mut test = Test::new();
+    test.receive_at(3);
+    test.grow_to(GROUP);
+    let old = test.service();
+    test.grow_to(GROUP + 1);
+
+    // A failed connection can itself return Behind, so observe the connection attempt.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(format!(
+        "http://{}",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap()
+    .connect_lazy();
+    let client = Ztreamer::new(channel, NETWORK, RootTrust::TrustedEndpoint);
+    let (height, mut other_hash) = test.tip();
+    other_hash[0] ^= 1;
+    let fork = Service::new(&test.leaves, &test.leaves, height, other_hash);
+    let current = test.service();
+    let db = test.st.wallet_mut().db_mut();
+    for (service, same_height) in [(&old, false), (&fork, true)] {
+        let result = tokio::select! {
+            _ = listener.accept() => panic!("mismatched head reached the recovery RPC"),
+            result = client.update_private(db, ORIGIN, service) => result,
+        };
+        if same_height {
+            assert!(matches!(result, Err(Error::Invalid)), "{result:?}");
+        } else {
+            assert!(matches!(result, Err(Error::Behind)), "{result:?}");
+        }
+        assert_eq!(service.requests(), HEAD_ONLY);
+    }
+    // The matching head must reach the tree lookup before any encrypted queries.
+    tokio::select! {
+        connection = listener.accept() => { connection.unwrap(); },
+        result = client.update_private(db, ORIGIN, &current) => panic!("current head did not reach the recovery RPC: {result:?}"),
+    }
+    assert_eq!(current.requests(), HEAD_ONLY);
+    assert!(test.stored().0.is_none());
+}
+
 #[tokio::test]
 async fn an_empty_pool_and_notes_newer_than_the_head_are_no_error() {
     let mut test = Test::new();

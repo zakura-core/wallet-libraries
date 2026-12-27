@@ -727,6 +727,36 @@ fn only_sections_with_unspent_notes_and_the_tail_are_requested() {
 }
 
 #[test]
+fn frozen_pools_stop_at_the_last_block_before_closure() {
+    for pool in [Pool::Sapling, Pool::Orchard] {
+        let mut test = Test::new(&[(pool, &[OWN])]);
+        test.extend_empty(1);
+        let last = test.tip();
+        let frozen = test.trusted(pool, last);
+        test.extend_empty(3);
+        let mut fork = frozen;
+        fork.block_hash[0] ^= 1;
+        assert!(matches!(
+            test.update(&[RecoveryRoots::stored(pool, LEVEL).freeze_at(fork)]),
+            Err(UpdateError::DifferentChain { trusted }) if trusted == last
+        ));
+        assert_eq!(test.requests(), []);
+
+        let roots = [RecoveryRoots::stored(pool, LEVEL).freeze_at(frozen)];
+
+        test.update(&roots).unwrap();
+        assert_eq!(test.requests(), [(START, last)]);
+        let tail = test.db().recovery_tail(pool).unwrap();
+        assert_eq!(tail.last().unwrap().height, last);
+        assert_eq!(test.path(pool, 0, last).unwrap().root(), &frozen.root);
+
+        test.extend_empty(1);
+        test.update(&roots).unwrap();
+        assert_eq!(test.requests(), []);
+    }
+}
+
+#[test]
 fn a_pool_without_section_roots_is_downloaded_from_its_activation() {
     let mut test = Test::new(SAPLING);
     let roots = POOLS.map(|pool| RecoveryRoots::stored(pool, LEVEL));

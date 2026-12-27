@@ -68,6 +68,12 @@ pub mod proposal;
 #[allow(clippy::doc_overindented_list_items)]
 pub mod service;
 
+/// Ztreamer's standalone recovery service.
+#[cfg(feature = "recovery-trees")]
+#[rustfmt::skip]
+#[allow(clippy::derive_partial_eq_without_eq, clippy::doc_overindented_list_items)]
+pub mod recovery;
+
 mod branch;
 pub use branch::{BranchError, PaymentBranch};
 #[cfg(feature = "lightwalletd-tonic")]

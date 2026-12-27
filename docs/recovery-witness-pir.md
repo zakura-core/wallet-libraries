@@ -214,6 +214,32 @@ nothing. Rerun the checker if the row format, the table sizes or the P8 paramete
 A wrong decryption is refused, since its row does not hash to the head's root
 (`CheckedHead::check_group`), and the lookup can be repeated.
 
+## Recovery from Ztreamer
+
+With `recovery-witness-wallet` and `lightwalletd` enabled, construct
+`recovery_witness::ztreamer::Ztreamer` with the existing compact block channel,
+the network name and an explicit trust policy. Choose `RootTrust::TrustedEndpoint`
+only when the application authenticates and trusts the operator for recovery roots.
+Use `RootTrust::Verify` to check each pool at the claimed height and block hash.
+For `TreeClaim::NonEmpty`, verify the root and note count. For `TreeClaim::Empty`,
+independently confirm that the pool has no notes at that block. Matching the
+scanned block hash alone does not authenticate the recovery tree.
+
+After scanning, call `update_private` for Ironwood, or use
+`update_compact` with any pool. Use the returned tree for the corresponding path read.
+Private updates require the publisher to match the latest scanned height and
+block hash. A different height returns `Behind` before any private lookup, so
+the publisher cannot choose an earlier subset of the wallet's notes. A different
+hash at the same height returns `Invalid`. Retry a lagging service after sync.
+
+For closed Sapling and Orchard pools, use `update_compact_frozen` with the last
+block before closure. The wallet checks that the tree at the scanned tip still
+matches the final tree, then downloads compact blocks only through that final
+block. Both heights must be present in the wallet's scan.
+
+Older servers can still provide ordinary wallet sync.
+A private request never triggers compact downloads.
+
 ## Not built here
 
 The HTTP routes, the head and table refresh loop and the persistence of trees and tables
