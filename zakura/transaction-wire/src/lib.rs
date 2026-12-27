@@ -19,7 +19,8 @@
 //! - proofs or signatures;
 //! - contextual consensus rules: whether the branch ID matches the block height,
 //!   whether value balances sum to a non-negative fee, coinbase rules, script
-//!   validity, expiry, or whether inputs exist.
+//!   validity, expiry, or whether inputs exist. The reader rejects Ironwood variant 2 on known
+//!   branches before NU9. An unknown branch ID leaves activation to the caller.
 //!
 //! Callers must not treat a parsed transaction as a valid one. A transaction
 //! that reaches this reader from a node's block or mempool was already
@@ -53,6 +54,7 @@ pub use v7::{PqInput, PqOutput, RecoveryBundle, RecoveryPair, V7Fields};
 
 pub use error::DecodeError;
 use reader::Reader;
+pub use txid::{ironwood_opaque_payload_hash, ironwood_opaque_payloads_digest};
 
 /// The size of a Groth16 proof (Sapling, and Sprout in v4 transactions).
 pub const GROTH_PROOF_SIZE: usize = 192;
@@ -347,7 +349,15 @@ pub struct Action<'a> {
     pub out_ciphertext: &'a [u8; OUT_CIPHERTEXT_SIZE],
     /// The spend authorization signature.
     pub spend_auth_sig: &'a [u8; 64],
+    /// The action's opaque payload when the bundle is the v7 Ironwood opaque payload
+    /// variant `(4, 2)`: exactly [`OPAQUE_PAYLOAD_LEN`] bytes;
+    /// `None` for every other bundle. Consensus bounds and commits to these bytes but
+    /// never interprets them.
+    pub opaque_payload: Option<&'a [u8]>,
 }
+
+/// Width of an Ironwood variant 2 payload in bytes.
+pub const OPAQUE_PAYLOAD_LEN: usize = 1600;
 
 /// An Orchard or Ironwood bundle with at least one action.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -377,6 +387,14 @@ impl ActionBundle<'_> {
     /// Whether the outputs-enabled flag is set.
     pub fn outputs_enabled(&self) -> bool {
         self.flags & FLAG_OUTPUTS_ENABLED != 0
+    }
+
+    /// Whether this is Ironwood variant `(4, 2)`. Each [`Action::opaque_payload`] then
+    /// contains exactly [`OPAQUE_PAYLOAD_LEN`] bytes.
+    pub fn has_opaque_payloads(&self) -> bool {
+        self.actions
+            .first()
+            .is_some_and(|a| a.opaque_payload.is_some())
     }
 }
 
@@ -867,6 +885,7 @@ fn read_action_bundle<'a>(
             enc_ciphertext: r.array("action enc_ciphertext")?,
             out_ciphertext: r.array("action out_ciphertext")?,
             spend_auth_sig: &ZERO_64,
+            opaque_payload: None,
         })
     })?;
 
