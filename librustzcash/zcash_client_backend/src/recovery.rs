@@ -148,6 +148,7 @@ pub struct RecoveryRoots {
     sections: SectionRoots,
     /// Trees the downloaded blocks have to match.
     trusted: Vec<TreeState>,
+    frozen_height: Option<u32>,
 }
 
 impl RecoveryRoots {
@@ -164,6 +165,7 @@ impl RecoveryRoots {
         Ok(Self {
             sections: file.check(pool, &trusted)?,
             trusted: vec![trusted],
+            frozen_height: None,
         })
     }
 
@@ -178,6 +180,7 @@ impl RecoveryRoots {
             sections: SectionRoots::from_stored(pool, level, 0, vec![])
                 .expect("a tree without notes has no sections"),
             trusted: vec![],
+            frozen_height: None,
         }
     }
 
@@ -193,6 +196,14 @@ impl RecoveryRoots {
     pub fn trust(mut self, tree: TreeState) -> Self {
         self.trusted.push(tree);
         self
+    }
+
+    /// Trust the final tree of a closed pool and stop downloading at its block.
+    /// The caller must verify that the pool no longer changes. The wallet must
+    /// have scanned this block, even when it has already scanned later blocks.
+    pub fn freeze_at(mut self, tree: TreeState) -> Self {
+        self.frozen_height = Some(tree.height);
+        self.trust(tree)
     }
 
     fn pool(&self) -> Pool {
@@ -312,9 +323,9 @@ pub trait RecoveryTreeRead: WalletRead {
 /// that data is no longer what its caller read, so two updates at the same time cannot mix. After
 /// such a failure the update can be repeated.
 ///
-/// `tip` is the height and hash of the last block that the wallet had scanned when the update
-/// started. A method that takes it fails without a change if the wallet no longer has this block, or
-/// if it would store something from a later block. So after a rollback nothing from the old branch
+/// `tip` is the height and hash of the scanned block ending the update. A method that
+/// takes it fails without a change if the wallet no longer has this block, or if it would store
+/// something from a later block. So after a rollback nothing from the old branch
 /// is stored. Writes of note data must check in the same transaction that the wallet still
 /// owns each position, since an account can be deleted during a download.
 pub trait RecoveryTreeWrite: RecoveryTreeRead {
@@ -660,16 +671,19 @@ pub fn start_over<DbT: RecoveryTreeWrite>(
         .map_err(UpdateError::Wallet)
 }
 
-/// The height and hash of the last block the wallet scanned, if any. Fails unless the wallet
+/// The scanned block ending this update, if any. Fails unless the wallet
 /// scanned up to every trusted tree and has no other block at its height.
 fn scanned_tip<DbT: WalletRead>(
     db: &DbT,
     roots: &RecoveryRoots,
 ) -> Result<Option<BlockRef>, UpdateError<DbT::Error>> {
-    let tip = db
-        .get_max_height_hash()
-        .map_err(UpdateError::Wallet)?
-        .map(|(height, BlockHash(hash))| (u32::from(height), hash));
+    let tip = match roots.frozen_height {
+        Some(height) => wallet_hash(db, height)?.map(|hash| (height, hash)),
+        None => db
+            .get_max_height_hash()
+            .map_err(UpdateError::Wallet)?
+            .map(|(height, BlockHash(hash))| (u32::from(height), hash)),
+    };
     let scanned = tip.map(|(height, _)| height);
     for tree in &roots.trusted {
         if scanned.is_none_or(|scanned| scanned < tree.height) {
@@ -678,7 +692,11 @@ fn scanned_tip<DbT: WalletRead>(
                 scanned,
             });
         }
-        if wallet_hash(db, tree.height)?.is_some_and(|hash| hash != tree.block_hash) {
+        let hash = match tip {
+            Some((height, hash)) if height == tree.height => Some(hash),
+            _ => wallet_hash(db, tree.height)?,
+        };
+        if hash.is_some_and(|hash| hash != tree.block_hash) {
             return Err(UpdateError::DifferentChain {
                 trusted: tree.height,
             });
@@ -704,7 +722,7 @@ fn scanned_tip<DbT: WalletRead>(
 /// The pools are updated in the given order, and an error in one also stops those after it. To
 /// update them independently, call this once for each pool.
 ///
-/// Every pool is treated alike, including one that takes no new notes any more.
+/// For a closed pool, use [`RecoveryRoots::freeze_at`] to stop at its final block.
 ///
 /// See the [module documentation](self) for what is checked, and what is not.
 ///
@@ -838,7 +856,7 @@ struct PoolUpdate<'a, P, DbT> {
     params: &'a P,
     db: &'a mut DbT,
     roots: &'a RecoveryRoots,
-    /// The height and hash of the last block the wallet scanned.
+    /// The height and hash of the scanned block ending this update.
     tip: BlockRef,
     /// The number of notes in the tree after that block, if the wallet knows it. Downloaded blocks
     /// cannot go beyond it. Without it, if an old version scanned that block, there is no limit.
@@ -1183,7 +1201,7 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
         }
     }
 
-    /// Downloads the blocks after the tail up to the wallet's last scanned block.
+    /// Downloads the blocks after the tail through the selected anchor.
     async fn extend_tail<ChT>(
         &mut self,
         client: &mut CompactTxStreamerClient<ChT>,
