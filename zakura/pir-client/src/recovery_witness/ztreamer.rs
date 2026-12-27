@@ -142,6 +142,31 @@ impl<'a> Ztreamer<'a> {
         }
     }
 
+    /// Check a closed pool at its final block and update paths through the scanned tip.
+    /// The caller supplies the last block before the pool closed, from the network rules.
+    /// Both blocks must have been scanned and both roots must pass the trust policy.
+    pub async fn compact_frozen<P: Parameters, D: RecoveryTreeWrite>(
+        &self,
+        params: &P,
+        db: &mut D,
+        pool: Pool,
+        last: u32,
+    ) -> Result<Option<TreeState>, Error<D::Error>> {
+        if pool == Pool::Ironwood {
+            return Err(Error::Invalid);
+        }
+        let hash = db
+            .get_block_hash(last.into())
+            .map_err(Error::Wallet)?
+            .ok_or(Error::Behind)?;
+        let frozen = self.tree(db, pool, last, Some(hash.0)).await?;
+        self.compact_checked(params, db, pool, Some(frozen)).await?;
+        if db.get_block_hash(last.into()).map_err(Error::Wallet)? != Some(hash) {
+            return Err(Error::Behind);
+        }
+        Ok(frozen)
+    }
+
     /// Update compact paths without requiring a PIR transport.
     pub async fn compact<P: Parameters, D: RecoveryTreeWrite>(
         &self,
@@ -149,11 +174,27 @@ impl<'a> Ztreamer<'a> {
         db: &mut D,
         pool: Pool,
     ) -> Result<Option<TreeState>, Error<D::Error>> {
+        self.compact_checked(params, db, pool, None).await
+    }
+
+    async fn compact_checked<P: Parameters, D: RecoveryTreeWrite>(
+        &self,
+        params: &P,
+        db: &mut D,
+        pool: Pool,
+        frozen: Option<Option<TreeState>>,
+    ) -> Result<Option<TreeState>, Error<D::Error>> {
         let (height, hash) = db
             .get_max_height_hash()
             .map_err(Error::Wallet)?
             .ok_or(Error::Behind)?;
-        let Some(tip) = self.tree(db, pool, height.into(), Some(hash.0)).await? else {
+        let scanned = self.tree(db, pool, height.into(), Some(hash.0)).await?;
+        if let Some(expected) = frozen
+            && expected.map(|t| (t.notes, t.root)) != scanned.map(|t| (t.notes, t.root))
+        {
+            return Err(Error::Invalid);
+        }
+        let Some(tip) = scanned else {
             return Ok(None);
         };
         let mut roots = RecoveryRoots::stored(pool, LEVEL);
