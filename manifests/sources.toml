@@ -81,7 +81,7 @@ version = "0.2.0-rc.14"
 # `orchard::` and `zcash_primitives::` while resolving to the forks.
 [common_git]
 git = "https://github.com/zakura-core/common.git"
-rev = "4236840a4ad868aa6d535bd96287501397255e49"
+rev = "a661b4b72aa4ec551b6b9ee086984c757e7c5f37"
 
 [common_rewire]
 bellman = { package = "zakura-bellman", version = "8.0.0-alpha.7" }
@@ -237,6 +237,8 @@ forbidden = [
 # The facade uses separate aliases to keep its optional dependencies and
 # feature defaults independent of the vendored crates.
 [facade_common]
+# Recovery trees use this standalone Common crate outside the upstream workspace.
+zakura-recovery-primitives = { package = "zakura-recovery-primitives", version = "8.0.0-alpha.7" }
 zcash-keys = { package = "zakura-keys", version = "8.0.0-alpha.7", default-features = false }
 zcash-primitives = { package = "zakura-primitives", version = "8.0.0-alpha.7", default-features = false }
 zakura-bellman-pin = { package = "zakura-bellman", version = "8.0.0-alpha.7", default-features = false }
