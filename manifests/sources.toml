@@ -81,7 +81,7 @@ version = "0.2.0-rc.14"
 # `orchard::` and `zcash_primitives::` while resolving to the forks.
 [common_git]
 git = "https://github.com/zakura-core/common.git"
-rev = "a661b4b72aa4ec551b6b9ee086984c757e7c5f37"
+rev = "d8b1bf9c6134ec413ce8c24ee0ea10800faa16bf"
 
 [common_rewire]
 bellman = { package = "zakura-bellman", version = "8.0.0-alpha.7" }
