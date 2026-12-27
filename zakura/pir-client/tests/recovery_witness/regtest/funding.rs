@@ -20,12 +20,12 @@ fn fixture(block: Option<&str>) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-pub(super) async fn fund(dir: &Path) -> (Node, u64) {
+pub(super) async fn fund(dir: &Path, backend: super::node::Backend) -> (Node, u64) {
     let mut hash = [0; 20];
     hex::decode_to_slice(fixture(None).trim(), &mut hash).unwrap();
     let miner = SpendingKey::from_zip32_seed(&[6; 32], 1, zip32::AccountId::ZERO).unwrap();
     let receiver = FullViewingKey::from(&miner).address_at(0u32, Scope::External);
-    let node = Node::configured(dir, receiver, Some(hash)).await;
+    let node = Node::start(dir, receiver, Some(hash), backend).await;
     node.mine(103).await;
     let raw = node.call("getblock", json!(["2", 0])).await;
     let response = fixture(Some(raw.as_str().unwrap()));

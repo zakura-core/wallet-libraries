@@ -43,7 +43,8 @@ export RECOVERY_SCAN="$PWD/target/debug/examples/recovery_wallet"
 python3 scripts/dev.py test --config recovery-regtest --ignored regtest::live_services_agree
 ```
 
-The scanner downloads blocks and recovery roots directly from Ztreamer.
+The filter runs each backend on a separate Regtest chain. Append `_remote`
+or `_embedded` to select one. The scanner downloads blocks and recovery roots directly from Ztreamer.
 It restores a wallet in each order, compact first and private first.
 The test checks every indexed action and every path against the mined blocks
 before using two paths in a proof.
@@ -64,6 +65,11 @@ cargo build --release --locked --manifest-path zakura/pir-client/tests/recovery_
 export RECOVERY_FUNDER="$CARGO_TARGET_DIR/release/regtest-funder"
 python3 scripts/dev.py test --config recovery-regtest --ignored regtest::live_recovery_transfers
 ```
+
+The filter runs both backends on independent chains. The remote test restarts
+Ztreamer between phases. The embedded test keeps one Ztreamer process alive
+because it owns the ephemeral Regtest chain. Append `_remote` or `_embedded`
+to the filter to select one backend.
 
 The driver shields a mature mining reward before NU6.3. Only this funding
 step uses the historical transaction builder, since the current builder

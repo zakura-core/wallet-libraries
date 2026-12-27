@@ -1,4 +1,4 @@
-//! A fresh, isolated Regtest node. Only the RPC supplies trusted recovery anchors.
+//! A fresh, isolated Regtest node. The test driver uses RPC to fund and mine blocks.
 use std::{
     fs,
     net::TcpListener,
@@ -16,7 +16,18 @@ use zcash_protocol::{consensus::NetworkType, local_consensus::LocalNetwork};
 
 use super::TreeState;
 
+#[derive(Clone, Copy)]
+pub(super) enum Backend {
+    Remote,
+    Embedded,
+}
+
+fn listener() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").unwrap()
+}
+
 pub(super) struct Node {
+    pub(super) embedded_grpc: Option<u16>,
     child: Child,
     pub(super) url: String,
     http: reqwest::Client,
@@ -30,14 +41,11 @@ impl Drop for Node {
 }
 
 impl Node {
-    pub(super) async fn start(dir: &Path, receiver: Address) -> Self {
-        Self::configured(dir, receiver, None).await
-    }
-
-    pub(super) async fn configured(
+    pub(super) async fn start(
         dir: &Path,
         receiver: Address,
         transparent: Option<[u8; 20]>,
+        backend: Backend,
     ) -> Self {
         let mut receivers = vec![unified::Uitem::Data(unified::Receiver::Orchard(
             receiver.to_raw_address_bytes(),
@@ -48,11 +56,8 @@ impl Node {
         let miner = unified::Address::try_from_items(unified::Revision::R0, receivers)
             .unwrap()
             .encode(&NetworkType::Regtest);
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let rpc = listener();
+        let port = rpc.local_addr().unwrap().port();
         let config = include_str!("regtest.toml")
             .replace("PORT", &port.to_string())
             .replace("ADDRESS", &miner);
@@ -63,17 +68,39 @@ recovery_activation_height = 120"#)
             config
         };
         fs::write(dir.join("node.toml"), config).unwrap();
-        let child = Command::new(
-            std::env::var_os("ZAKURAD").expect("set ZAKURAD to an absolute binary path"),
-        )
-        .current_dir(dir)
-        .args(["--config", "node.toml", "start"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn()
-        .expect("launch zakurad");
+        let (mut command, embedded_grpc) = match backend {
+            Backend::Remote => {
+                let mut command = Command::new(std::env::var_os("ZAKURAD").expect("set ZAKURAD"));
+                command.args(["--config", "node.toml", "start"]);
+                (command, None)
+            }
+            Backend::Embedded => {
+                let grpc = listener().local_addr().unwrap().port();
+                let mut command =
+                    Command::new(std::env::var_os("ZTREAMERD").expect("set ZTREAMERD"));
+                command.args([
+                    "--zakura-config",
+                    "node.toml",
+                    "--grpc-listen",
+                    &format!("127.0.0.1:{grpc}"),
+                    "--metrics-listen",
+                    "127.0.0.1:0",
+                    "--index-dir",
+                    "index",
+                ]);
+                (command, Some(grpc))
+            }
+        };
+        drop(rpc);
+        let child = command
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("launch Regtest backend");
         let mut node = Self {
             child,
+            embedded_grpc,
             url: format!("http://127.0.0.1:{port}"),
             http: reqwest::Client::builder()
                 .no_proxy()
