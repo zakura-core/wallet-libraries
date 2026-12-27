@@ -43,24 +43,16 @@ pub enum TreeClaim {
 
 /// How to authenticate the tree. Checking the block hash alone is insufficient.
 #[derive(Clone, Copy)]
-pub enum Trust<'a> {
+pub enum RootTrust<'a> {
     /// The caller has authenticated this channel and trusts its operator for recovery roots.
     TrustedEndpoint,
     /// Approve each tree independently, including empty pools. Returning false rejects the update.
     Verify(&'a dyn Fn(Pool, &TreeClaim) -> bool),
 }
 
-/// The source to use for this update.
-pub enum Method<'a, T> {
-    /// Downloads can reveal which sections contain wallet notes.
-    Compact(Pool),
-    /// Encrypted group queries for Ironwood, with no compact fallback.
-    Private {
-        /// Configured wallet-pir base URL.
-        origin: &'a str,
-        /// Caller-supplied bounded HTTP client.
-        http: &'a T,
-    },
+enum RecoveryTarget {
+    ScannedTip,
+    Frozen(Option<TreeState>),
 }
 
 /// A caller can retry a lagging server without changing the wallet's sync settings.
@@ -109,12 +101,12 @@ impl<E> From<tonic::Status> for Error<E> {
 pub struct Ztreamer<'a> {
     channel: Channel,
     network: &'a str,
-    trust: Trust<'a>,
+    trust: RootTrust<'a>,
 }
 
 impl<'a> Ztreamer<'a> {
     /// Reuse the compact block channel. The network name must match the index and publisher.
-    pub fn new(channel: Channel, network: &'a str, trust: Trust<'a>) -> Self {
+    pub fn new(channel: Channel, network: &'a str, trust: RootTrust<'a>) -> Self {
         Self {
             channel,
             network,
@@ -122,83 +114,86 @@ impl<'a> Ztreamer<'a> {
         }
     }
 
-    /// Update one pool after sync. The returned tree is the anchor for path reads.
-    /// An empty compact pool has no anchor. Private updates require the latest scanned block.
-    pub async fn update<P: Parameters, D: RecoveryTreeWrite + RecoveryHeadWrite, T: Transport>(
+    /// Fetch private Ironwood paths at the latest scanned block, without compact fallback.
+    /// Supply the wallet-pir origin and a bounded HTTP client.
+    pub async fn update_private<D: RecoveryHeadWrite, T: Transport>(
         &self,
-        params: &P,
         db: &mut D,
-        method: Method<'_, T>,
-    ) -> Result<Option<TreeState>, Error<D::Error>> {
-        match method {
-            Method::Compact(pool) => self.compact(params, db, pool).await,
-            Method::Private { origin, http } => {
-                let head = transport::head(origin, http, self.network, Pool::Ironwood)
-                    .await
-                    .map_err(Error::Head)?;
-                let block = head.block();
-                // The publisher must not select which subset of the wallet's notes triggers queries.
-                let check_tip = |db: &D| {
-                    let (height, hash) = db
-                        .get_max_height_hash()
-                        .map_err(Error::Wallet)?
-                        .ok_or(Error::Behind)?;
-                    if block.height != u32::from(height) {
-                        return Err(Error::Behind);
-                    }
-                    if block.block_hash != hash.0 {
-                        return Err(Error::Invalid);
-                    }
-                    Ok(())
-                };
-                check_tip(db)?;
-                let tree = self
-                    .tree(db, Pool::Ironwood, block.height, Some(block.block_hash))
-                    .await?
-                    .ok_or(Error::Invalid)?;
-                // Another wallet connection may have advanced the scan during the RPC.
-                check_tip(db)?;
-                update_recovery_witnesses(origin, http, self.network, db, &head, &tree)
-                    .await
-                    .map_err(Error::Private)?;
-                Ok(Some(tree))
+        origin: &str,
+        http: &T,
+    ) -> Result<TreeState, Error<D::Error>> {
+        let head = transport::head(origin, http, self.network, Pool::Ironwood)
+            .await
+            .map_err(Error::Head)?;
+        let block = head.block();
+        // The publisher must not select which subset of the wallet's notes triggers queries.
+        let check_tip = |db: &D| {
+            let (height, hash) = db
+                .get_max_height_hash()
+                .map_err(Error::Wallet)?
+                .ok_or(Error::Behind)?;
+            if block.height != u32::from(height) {
+                return Err(Error::Behind);
             }
-        }
+            if block.block_hash != hash.0 {
+                return Err(Error::Invalid);
+            }
+            Ok(())
+        };
+        check_tip(db)?;
+        let tree = self
+            .verified_tree(db, Pool::Ironwood, block.height, Some(block.block_hash))
+            .await?
+            .ok_or(Error::Invalid)?;
+        // Another wallet connection may have advanced the scan during the RPC.
+        check_tip(db)?;
+        update_recovery_witnesses(origin, http, self.network, db, &head, &tree)
+            .await
+            .map_err(Error::Private)?;
+        Ok(tree)
     }
 
     /// Check that the scanned tip still has the final tree, then update paths only through closure.
     /// The caller supplies the last block before the pool closed, from the network rules.
     /// Both blocks must have been scanned and both roots must pass the trust policy.
-    pub async fn compact_frozen<P: Parameters, D: RecoveryTreeWrite>(
+    pub async fn update_compact_frozen<P: Parameters, D: RecoveryTreeWrite>(
         &self,
         params: &P,
         db: &mut D,
         pool: Pool,
-        last: u32,
+        last_active_height: u32,
     ) -> Result<Option<TreeState>, Error<D::Error>> {
         if pool == Pool::Ironwood {
             return Err(Error::Invalid);
         }
         let hash = db
-            .get_block_hash(last.into())
+            .get_block_hash(last_active_height.into())
             .map_err(Error::Wallet)?
             .ok_or(Error::Behind)?;
-        let frozen = self.tree(db, pool, last, Some(hash.0)).await?;
-        self.compact_checked(params, db, pool, Some(frozen)).await?;
-        if db.get_block_hash(last.into()).map_err(Error::Wallet)? != Some(hash) {
+        let frozen = self
+            .verified_tree(db, pool, last_active_height, Some(hash.0))
+            .await?;
+        self.compact_checked(params, db, pool, RecoveryTarget::Frozen(frozen))
+            .await?;
+        if db
+            .get_block_hash(last_active_height.into())
+            .map_err(Error::Wallet)?
+            != Some(hash)
+        {
             return Err(Error::Behind);
         }
         Ok(frozen)
     }
 
     /// Update compact paths without requiring a PIR transport.
-    pub async fn compact<P: Parameters, D: RecoveryTreeWrite>(
+    pub async fn update_compact<P: Parameters, D: RecoveryTreeWrite>(
         &self,
         params: &P,
         db: &mut D,
         pool: Pool,
     ) -> Result<Option<TreeState>, Error<D::Error>> {
-        self.compact_checked(params, db, pool, None).await
+        self.compact_checked(params, db, pool, RecoveryTarget::ScannedTip)
+            .await
     }
 
     async fn compact_checked<P: Parameters, D: RecoveryTreeWrite>(
@@ -206,46 +201,54 @@ impl<'a> Ztreamer<'a> {
         params: &P,
         db: &mut D,
         pool: Pool,
-        frozen: Option<Option<TreeState>>,
+        target: RecoveryTarget,
     ) -> Result<Option<TreeState>, Error<D::Error>> {
         let (height, hash) = db
             .get_max_height_hash()
             .map_err(Error::Wallet)?
             .ok_or(Error::Behind)?;
-        let scanned = self.tree(db, pool, height.into(), Some(hash.0)).await?;
-        if let Some(expected) = frozen
-            && expected.map(|t| (t.notes, t.root)) != scanned.map(|t| (t.notes, t.root))
-        {
-            return Err(Error::Invalid);
-        }
-        let Some(tip) = scanned else {
+        let scanned = self
+            .verified_tree(db, pool, height.into(), Some(hash.0))
+            .await?;
+        let anchor = match target {
+            RecoveryTarget::ScannedTip => scanned,
+            RecoveryTarget::Frozen(expected) => {
+                if expected.map(|t| (t.notes, t.root)) != scanned.map(|t| (t.notes, t.root)) {
+                    return Err(Error::Invalid);
+                }
+                expected
+            }
+        };
+        let Some(anchor) = anchor else {
             return Ok(None);
         };
-        let anchor = frozen.flatten().unwrap_or(tip);
         let mut roots = RecoveryRoots::stored(pool, LEVEL);
         // A finalized closure block already supplies the newest useful section file.
-        let base = match tip.height.checked_sub(ROLLBACK_DEPTH) {
+        let base = match u32::from(height).checked_sub(ROLLBACK_DEPTH) {
             Some(h) if h >= anchor.height => Some(anchor),
-            Some(h) => self.tree(db, pool, h, None).await?,
+            Some(h) => self.verified_tree(db, pool, h, None).await?,
             None => None,
         };
         if let Some(base) = base {
             let stored = db.recovery_sections(pool).map_err(Error::Wallet)?.len() as u64;
             if base.notes / LEVEL.notes() > stored {
-                let file = self.sections(base.block_hash).await?;
+                let file = self.fetch_section_roots(base.block_hash).await?;
                 roots = RecoveryRoots::check(&file, pool, base).map_err(|_| Error::Invalid)?;
             }
         }
         let mut ends = unconfirmed_section_ends(db, pool, LEVEL).map_err(Error::Wallet)?;
         ends.dedup();
         for h in ends.into_iter().filter(|h| *h < anchor.height) {
-            roots = roots.trust(self.tree(db, pool, h, None).await?.ok_or(Error::Invalid)?);
+            roots = roots.trust(
+                self.verified_tree(db, pool, h, None)
+                    .await?
+                    .ok_or(Error::Invalid)?,
+            );
         }
         let mut client = CompactTxStreamerClient::new(self.channel.clone());
-        let roots = if frozen.is_some() {
-            roots.freeze_at(anchor)
-        } else {
-            roots.trust(anchor)
+        let roots = match target {
+            RecoveryTarget::ScannedTip => roots.trust(anchor),
+            RecoveryTarget::Frozen(_) => roots.freeze_at(anchor),
         };
         update_recovery_trees(&mut client, params, db, &[roots])
             .await
@@ -253,10 +256,10 @@ impl<'a> Ztreamer<'a> {
         if db.get_block_hash(height).map_err(Error::Wallet)? != Some(hash) {
             return Err(Error::Behind);
         }
-        Ok(Some(tip))
+        Ok(Some(anchor))
     }
 
-    async fn tree<D: WalletRead>(
+    async fn verified_tree<D: WalletRead>(
         &self,
         db: &D,
         pool: Pool,
@@ -292,7 +295,7 @@ impl<'a> Ztreamer<'a> {
         Ok(tree)
     }
 
-    async fn sections<E>(&self, hash: [u8; 32]) -> Result<SectionRootsFile, Error<E>> {
+    async fn fetch_section_roots<E>(&self, hash: [u8; 32]) -> Result<SectionRootsFile, Error<E>> {
         let mut stream = RecoveryClient::new(self.channel.clone())
             .get_recovery_section_roots(SectionRequest {
                 hash: hash.to_vec(),
@@ -312,7 +315,7 @@ impl<'a> Ztreamer<'a> {
 
 fn validate<E>(
     network: &str,
-    trust: Trust<'_>,
+    trust: RootTrust<'_>,
     pool: Pool,
     height: u32,
     hash: Option<[u8; 32]>,
@@ -341,7 +344,7 @@ fn validate<E>(
         notes: state.notes,
         root,
     });
-    if let Trust::Verify(check) = trust {
+    if let RootTrust::Verify(check) = trust {
         let claim = match tree {
             Some(tree) => TreeClaim::NonEmpty(tree),
             None => TreeClaim::Empty { height, block_hash },
@@ -378,7 +381,7 @@ mod tests {
             let check =
                 |reply, trust| validate::<()>("Regtest", trust, pool, 4, Some([8; 32]), reply);
             assert!(matches!(
-                check(reply.clone(), Trust::TrustedEndpoint),
+                check(reply.clone(), RootTrust::TrustedEndpoint),
                 Err(Error::Behind)
             ));
             let set = |reply: &mut Reply, state| match pool {
@@ -388,14 +391,14 @@ mod tests {
             };
             set(&mut reply, state.clone());
             assert_eq!(
-                check(reply.clone(), Trust::TrustedEndpoint)
+                check(reply.clone(), RootTrust::TrustedEndpoint)
                     .unwrap()
                     .unwrap()
                     .root,
                 tree.root().unwrap()
             );
             assert!(matches!(
-                check(reply.clone(), Trust::Verify(&|_, _| false)),
+                check(reply.clone(), RootTrust::Verify(&|_, _| false)),
                 Err(Error::Invalid)
             ));
             let approve = |actual, claim: &TreeClaim| {
@@ -409,7 +412,7 @@ mod tests {
                         })
             };
             assert!(
-                check(reply.clone(), Trust::Verify(&approve))
+                check(reply.clone(), RootTrust::Verify(&approve))
                     .unwrap()
                     .is_some()
             );
@@ -428,7 +431,7 @@ mod tests {
                 },
             ] {
                 assert!(matches!(
-                    check(invalid, Trust::TrustedEndpoint),
+                    check(invalid, RootTrust::TrustedEndpoint),
                     Err(Error::Invalid)
                 ));
             }
@@ -448,7 +451,7 @@ mod tests {
             ] {
                 set(&mut reply, invalid);
                 assert!(matches!(
-                    check(reply.clone(), Trust::TrustedEndpoint),
+                    check(reply.clone(), RootTrust::TrustedEndpoint),
                     Err(Error::Invalid)
                 ));
             }
@@ -478,10 +481,10 @@ mod tests {
                         block_hash: [8; 32],
                     }
         };
-        assert!(check(Trust::Verify(&approve)).unwrap().is_none());
-        assert!(check(Trust::TrustedEndpoint).unwrap().is_none());
+        assert!(check(RootTrust::Verify(&approve)).unwrap().is_none());
+        assert!(check(RootTrust::TrustedEndpoint).unwrap().is_none());
         assert!(matches!(
-            check(Trust::Verify(&|_, _| false)),
+            check(RootTrust::Verify(&|_, _| false)),
             Err(Error::Invalid)
         ));
     }
