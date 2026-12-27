@@ -82,6 +82,11 @@ pub struct CompactTx {
     pub actions: ::prost::alloc::vec::Vec<CompactOrchardAction>,
     #[prost(message, repeated, tag = "9")]
     pub ironwood_actions: ::prost::alloc::vec::Vec<CompactOrchardAction>,
+    /// Ztreamer extension. Each entry is a 32-byte Orchard withdrawal nullifier
+    /// in transaction order. Mark matching notes spent without appending a leaf.
+    /// Ordinary Orchard spends appear only in actions.
+    #[prost(bytes = "vec", repeated, tag = "12")]
+    pub orchard_spend_nullifiers: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
     /// `CompactTxIn` values corresponding to the `vin` entries of the full transaction.
     ///
     /// Note: the single null-outpoint input for coinbase transactions is omitted. Light

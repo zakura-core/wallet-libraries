@@ -250,6 +250,17 @@ impl TryFrom<&compact_formats::CompactOrchardAction> for orchard::note_encryptio
 }
 
 #[cfg(feature = "orchard")]
+pub(crate) fn orchard_nullifier(
+    bytes: &[u8],
+) -> Result<orchard::note::Nullifier, CompactFormatError> {
+    let nf_bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(CompactFormatError::InvalidLength)?;
+    Option::from(orchard::note::Nullifier::from_bytes(&nf_bytes))
+        .ok_or(CompactFormatError::InvalidValue)
+}
+
+#[cfg(feature = "orchard")]
 impl compact_formats::CompactOrchardAction {
     /// Returns the note commitment for the output of this action.
     ///
@@ -267,11 +278,7 @@ impl compact_formats::CompactOrchardAction {
     ///
     /// A convenience method that parses [`field@Self::nullifier`].
     pub fn nf(&self) -> Result<orchard::note::Nullifier, CompactFormatError> {
-        let nf_bytes: [u8; 32] = self.nullifier[..]
-            .try_into()
-            .map_err(CompactFormatError::InvalidLength)?;
-        Option::from(orchard::note::Nullifier::from_bytes(&nf_bytes))
-            .ok_or(CompactFormatError::InvalidValue)
+        orchard_nullifier(&self.nullifier)
     }
 
     /// Returns the ephemeral public key for the output of this action.

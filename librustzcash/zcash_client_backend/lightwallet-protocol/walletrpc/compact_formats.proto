@@ -73,6 +73,11 @@ message CompactTx {
     repeated CompactOrchardAction actions = 6;
     repeated CompactOrchardAction ironwoodActions = 9;
 
+    // Ztreamer extension. Each entry is a 32-byte Orchard withdrawal nullifier
+    // in transaction order. Mark matching notes spent without appending a leaf.
+    // Ordinary Orchard spends appear only in actions.
+    repeated bytes orchardSpendNullifiers = 12;
+
     // `CompactTxIn` values corresponding to the `vin` entries of the full transaction.
     //
     // Note: the single null-outpoint input for coinbase transactions is omitted. Light

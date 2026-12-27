@@ -342,12 +342,15 @@ where
 
         #[cfg(feature = "orchard")]
         let orchard_spends = {
+            // Withdrawals spend Orchard notes without adding Orchard outputs.
             let orchard_spend_nfs = tx
                 .actions
                 .iter()
+                .map(|action| &action.nullifier)
+                .chain(&tx.orchard_spend_nullifiers)
                 .enumerate()
-                .map(|(index, spend)| {
-                    spend.nf().map_err(|_| ScanError::EncodingInvalid {
+                .map(|(index, bytes)| {
+                    crate::proto::orchard_nullifier(bytes).map_err(|_| ScanError::EncodingInvalid {
                         at_height: cur_height,
                         txid,
                         pool_type: ShieldedPool::Orchard,
@@ -1125,6 +1128,74 @@ mod tests {
 
             prop_assert_eq!(scanned_block.ironwood().final_tree_size(), 1);
             prop_assert_eq!(scanned_block.orchard().final_tree_size(), 0);
+        }
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn orchard_withdrawal_spends_notes_without_adding_commitments() {
+        use prost::Message;
+
+        let account = AccountId::ZERO;
+        let owned = orchard::note::Nullifier::from_bytes(&[2; 32]).unwrap();
+        let other = orchard::note::Nullifier::from_bytes(&[1; 32]).unwrap();
+        // Two length-delimited occurrences of Ztreamer CompactTx field 12.
+        let mut wire = vec![0x62, 32];
+        wire.extend(other.to_bytes());
+        wire.extend([0x62, 32]);
+        wire.extend(owned.to_bytes());
+        let mut tx = CompactTx::decode(wire.as_slice()).unwrap();
+        tx.txid = vec![3; 32];
+        let mut block = CompactBlock {
+            height: 1,
+            hash: vec![1; 32],
+            prev_hash: vec![0; 32],
+            vtx: vec![tx],
+            chain_metadata: Some(ChainMetadata {
+                orchard_commitment_tree_size: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let keys = ScanningKeys::<AccountId, Infallible>::empty();
+        let nullifiers = Nullifiers::new(vec![], vec![(account, owned)], vec![]);
+        let prior = BlockMetadata::from_parts(
+            BlockHeight::from(0),
+            BlockHash([0; 32]),
+            Some(0),
+            Some(7),
+            Some(0),
+        );
+        let scan = |block: &CompactBlock| {
+            scan_block_with_runners::<_, _, _, (), (), ()>(
+                &Network::TestNetwork,
+                block,
+                &keys,
+                &nullifiers,
+                Some(&prior),
+                None,
+            )
+        };
+        let scanned = scan(&block).unwrap();
+        let spends = scanned.transactions()[0].orchard_spends();
+        assert_eq!(spends.len(), 1);
+        assert_eq!(spends[0].index(), 1);
+        assert_eq!(spends[0].nf(), &owned);
+        assert_eq!(spends[0].account_id(), &account);
+        assert_eq!(scanned.orchard().nullifier_map()[0].2, [other]);
+        assert!(scanned.orchard().commitments().is_empty());
+        assert_eq!(scanned.orchard().final_tree_size(), 7);
+
+        for malformed in [vec![0; 31], vec![0xff; 32]] {
+            block.vtx[0].orchard_spend_nullifiers[1] = malformed;
+            assert!(matches!(
+                scan(&block),
+                Err(ScanError::EncodingInvalid {
+                    pool_type: ShieldedPool::Orchard,
+                    index: 1,
+                    ..
+                })
+            ));
         }
     }
 
