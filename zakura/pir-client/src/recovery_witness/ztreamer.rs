@@ -27,13 +27,27 @@ const LEVEL: SectionLevel = SectionLevel::PRODUCTION;
 // At most 2^16 Ironwood and 2^11 sections per closed pool, plus the header.
 const MAX_FILE: usize = (65536 + 2 * 2048) * 36 + 1024;
 
-/// How to authenticate the root. Checking the block hash alone is insufficient.
+/// A structurally checked pool state awaiting independent authentication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeClaim {
+    /// The pool is claimed to have no notes and therefore no root.
+    Empty {
+        /// Height at which to verify that the pool is empty.
+        height: u32,
+        /// Hash of the block at that height.
+        block_hash: [u8; 32],
+    },
+    /// Verify the note count and root at the specified block.
+    NonEmpty(TreeState),
+}
+
+/// How to authenticate the tree. Checking the block hash alone is insufficient.
 #[derive(Clone, Copy)]
 pub enum Trust<'a> {
     /// The caller has authenticated this channel and trusts its operator for recovery roots.
     TrustedEndpoint,
-    /// Require an independently authenticated value for every root used by the update.
-    Verify(&'a dyn Fn(Pool, &TreeState) -> bool),
+    /// Approve each tree independently, including empty pools. Returning false rejects the update.
+    Verify(&'a dyn Fn(Pool, &TreeClaim) -> bool),
 }
 
 /// The source to use for this update.
@@ -109,7 +123,7 @@ impl<'a> Ztreamer<'a> {
     }
 
     /// Update one pool after sync. The returned tree is the anchor for path reads.
-    /// An empty compact pool has no anchor. A PIR update always uses the head's exact block.
+    /// An empty compact pool has no anchor. Private updates require the latest scanned block.
     pub async fn update<P: Parameters, D: RecoveryTreeWrite + RecoveryHeadWrite, T: Transport>(
         &self,
         params: &P,
@@ -123,17 +137,27 @@ impl<'a> Ztreamer<'a> {
                     .await
                     .map_err(Error::Head)?;
                 let block = head.block();
-                if db
-                    .get_block_hash(block.height.into())
-                    .map_err(Error::Wallet)?
-                    .is_none()
-                {
-                    return Err(Error::Behind);
-                }
+                // The publisher must not select which subset of the wallet's notes triggers queries.
+                let check_tip = |db: &D| {
+                    let (height, hash) = db
+                        .get_max_height_hash()
+                        .map_err(Error::Wallet)?
+                        .ok_or(Error::Behind)?;
+                    if block.height != u32::from(height) {
+                        return Err(Error::Behind);
+                    }
+                    if block.block_hash != hash.0 {
+                        return Err(Error::Invalid);
+                    }
+                    Ok(())
+                };
+                check_tip(db)?;
                 let tree = self
                     .tree(db, Pool::Ironwood, block.height, Some(block.block_hash))
                     .await?
                     .ok_or(Error::Invalid)?;
+                // Another wallet connection may have advanced the scan during the RPC.
+                check_tip(db)?;
                 update_recovery_witnesses(origin, http, self.network, db, &head, &tree)
                     .await
                     .map_err(Error::Private)?;
@@ -301,19 +325,22 @@ fn validate<E>(
     {
         return Err(Error::Invalid);
     }
-    let Some(root) = root else { return Ok(None) };
-    let tree = TreeState {
+    let tree = root.map(|root| TreeState {
         height,
         block_hash,
         notes: state.notes,
         root,
-    };
-    if let Trust::Verify(check) = trust
-        && !check(pool, &tree)
-    {
-        return Err(Error::Invalid);
+    });
+    if let Trust::Verify(check) = trust {
+        let claim = match tree {
+            Some(tree) => TreeClaim::NonEmpty(tree),
+            None => TreeClaim::Empty { height, block_hash },
+        };
+        if !check(pool, &claim) {
+            return Err(Error::Invalid);
+        }
     }
-    Ok(Some(tree))
+    Ok(tree)
 }
 
 #[cfg(test)]
@@ -361,6 +388,21 @@ mod tests {
                 check(reply.clone(), Trust::Verify(&|_, _| false)),
                 Err(Error::Invalid)
             ));
+            let approve = |actual, claim: &TreeClaim| {
+                actual == pool
+                    && *claim
+                        == TreeClaim::NonEmpty(TreeState {
+                            height: 4,
+                            block_hash: [8; 32],
+                            notes: 1,
+                            root: tree.root().unwrap(),
+                        })
+            };
+            assert!(
+                check(reply.clone(), Trust::Verify(&approve))
+                    .unwrap()
+                    .is_some()
+            );
             for invalid in [
                 Reply {
                     height: 3,
@@ -401,6 +443,37 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn an_empty_tree_needs_independent_approval() {
+        let pool = Pool::Ironwood;
+        let reply = Reply {
+            network: "Regtest".into(),
+            height: 4,
+            hash: vec![8; 32],
+            ironwood: Some(PoolState {
+                notes: 0,
+                root: None,
+                frontier: RecoveryFrontier::new(pool).to_bytes(),
+            }),
+            ..Reply::default()
+        };
+        let check = |trust| validate::<()>("Regtest", trust, pool, 4, Some([8; 32]), reply.clone());
+        let approve = |actual, claim: &TreeClaim| {
+            actual == pool
+                && *claim
+                    == TreeClaim::Empty {
+                        height: 4,
+                        block_hash: [8; 32],
+                    }
+        };
+        assert!(check(Trust::Verify(&approve)).unwrap().is_none());
+        assert!(check(Trust::TrustedEndpoint).unwrap().is_none());
+        assert!(matches!(
+            check(Trust::Verify(&|_, _| false)),
+            Err(Error::Invalid)
+        ));
     }
 
     #[test]
