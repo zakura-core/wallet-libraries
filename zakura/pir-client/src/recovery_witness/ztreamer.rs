@@ -166,7 +166,7 @@ impl<'a> Ztreamer<'a> {
         }
     }
 
-    /// Check a closed pool at its final block and update paths through the scanned tip.
+    /// Check that the scanned tip still has the final tree, then update paths only through closure.
     /// The caller supplies the last block before the pool closed, from the network rules.
     /// Both blocks must have been scanned and both roots must pass the trust policy.
     pub async fn compact_frozen<P: Parameters, D: RecoveryTreeWrite>(
@@ -221,10 +221,15 @@ impl<'a> Ztreamer<'a> {
         let Some(tip) = scanned else {
             return Ok(None);
         };
+        let anchor = frozen.flatten().unwrap_or(tip);
         let mut roots = RecoveryRoots::stored(pool, LEVEL);
-        if let Some(h) = tip.height.checked_sub(ROLLBACK_DEPTH)
-            && let Some(base) = self.tree(db, pool, h, None).await?
-        {
+        // A finalized closure block already supplies the newest useful section file.
+        let base = match tip.height.checked_sub(ROLLBACK_DEPTH) {
+            Some(h) if h >= anchor.height => Some(anchor),
+            Some(h) => self.tree(db, pool, h, None).await?,
+            None => None,
+        };
+        if let Some(base) = base {
             let stored = db.recovery_sections(pool).map_err(Error::Wallet)?.len() as u64;
             if base.notes / LEVEL.notes() > stored {
                 let file = self.sections(base.block_hash).await?;
@@ -233,11 +238,16 @@ impl<'a> Ztreamer<'a> {
         }
         let mut ends = unconfirmed_section_ends(db, pool, LEVEL).map_err(Error::Wallet)?;
         ends.dedup();
-        for h in ends.into_iter().filter(|h| *h < tip.height) {
+        for h in ends.into_iter().filter(|h| *h < anchor.height) {
             roots = roots.trust(self.tree(db, pool, h, None).await?.ok_or(Error::Invalid)?);
         }
         let mut client = CompactTxStreamerClient::new(self.channel.clone());
-        update_recovery_trees(&mut client, params, db, &[roots.trust(tip)])
+        let roots = if frozen.is_some() {
+            roots.freeze_at(anchor)
+        } else {
+            roots.trust(anchor)
+        };
+        update_recovery_trees(&mut client, params, db, &[roots])
             .await
             .map_err(Error::Compact)?;
         if db.get_block_hash(height).map_err(Error::Wallet)? != Some(hash) {

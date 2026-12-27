@@ -231,8 +231,14 @@ Private updates require the publisher to match the latest scanned height and
 block hash. A different height returns `Behind` before any private lookup, so
 the publisher cannot choose an earlier subset of the wallet's notes. A different
 hash at the same height returns `Invalid`. Retry a lagging service after sync.
-Older servers can still provide ordinary
-wallet sync. A private request never triggers compact downloads.
+
+For closed Sapling and Orchard pools, use `compact_frozen` with the last
+block before closure. The wallet checks that the tree at the scanned tip still
+matches the final tree, then downloads compact blocks only through that final
+block. Both heights must be present in the wallet's scan.
+
+Older servers can still provide ordinary wallet sync.
+A private request never triggers compact downloads.
 
 ## Not built here
 

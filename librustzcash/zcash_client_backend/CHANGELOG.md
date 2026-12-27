@@ -10,6 +10,7 @@ and this library adheres to Rust's notion of
 ### Added
 
 - Client bindings for Ztreamer recovery queries under `recovery-trees`.
+  `RecoveryRoots::freeze_at` stops block downloads at a closed pool’s final tree.
 
 - `recovery` module, behind the new `recovery-trees` feature: rebuilds the
   Merkle paths of the wallet's notes in the rehashed note trees and keeps them
