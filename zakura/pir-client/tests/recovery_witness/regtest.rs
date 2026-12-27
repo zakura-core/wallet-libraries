@@ -5,8 +5,10 @@ use std::{path::Path, process::Command};
 use incrementalmerkletree::frontier::Frontier;
 use orchard::{
     circuit::{
-        JoinSplitRecoveryInput, JoinSplitRecoveryKey, JoinSplitRecoveryWitness, LegacyLeaf,
-        RecoveryAnchor, RecoveryPath,
+        LegacyLeaf, RecoveryAnchor, RecoveryPath,
+        ironwood_joinsplit::{
+            SpendingKeyJoinSplitInput, SpendingKeyJoinSplitKey, SpendingKeyJoinSplitWitness,
+        },
     },
     keys::{FullViewingKey, Scope, SpendingKey},
     tree::MerkleHashOrchard,
@@ -48,13 +50,13 @@ const SEED: [u8; 32] = [7; 32];
 
 #[tokio::test]
 #[ignore = "requires ZAKURAD and optimized proof generation"]
-async fn compact_paths_prove_recovery() {
+async fn compact_paths_prove_ironwood_joinsplit() {
     recover(Mode::Compact).await;
 }
 
 #[tokio::test]
 #[ignore = "requires ZAKURAD, two groups of mined notes and optimized proof generation"]
-async fn private_paths_prove_recovery() {
+async fn private_paths_prove_ironwood_joinsplit() {
     recover(Mode::Private).await;
 }
 
@@ -264,12 +266,12 @@ async fn recover(mode: Mode) {
             .unwrap();
             assert_eq!(path.root().to_bytes(), trusted.root);
             (
-                JoinSplitRecoveryInput::new(note, path),
+                SpendingKeyJoinSplitInput::new(note, path),
                 (receiver, NoteValue::from_raw(note.value().inner() - 1)),
             )
         });
         let outputs = inputs.each_ref().map(|(_, output)| *output);
-        let witness = JoinSplitRecoveryWitness::<2>::new(
+        let witness = SpendingKeyJoinSplitWitness::<2>::new(
             *usk.orchard(),
             RecoveryAnchor::from_bytes(trusted.root),
             inputs.map(|(input, _)| input),
@@ -284,7 +286,7 @@ async fn recover(mode: Mode) {
         }
     }
     drop(node);
-    let key = JoinSplitRecoveryKey::<2>::new().unwrap();
+    let key = SpendingKeyJoinSplitKey::<2>::new().unwrap();
     let sighash = [0x5a; 32];
     for witness in proofs {
         let proof = key.prove(&witness, &sighash).unwrap();

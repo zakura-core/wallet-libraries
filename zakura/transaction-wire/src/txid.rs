@@ -324,7 +324,7 @@ fn v7(tx: &TransactionView<'_>, fields: &crate::V7Fields<'_>) -> [u8; 32] {
                 },
                 true,
             ),
-            4 if fields.recovery().is_some() => {
+            4 if fields.ironwood_joinsplit().is_some() => {
                 hasher(b"ZTxIdIWRecovery_").update(payload).finalize()
             }
             4 => action_digest(
@@ -341,7 +341,7 @@ fn v7(tx: &TransactionView<'_>, fields: &crate::V7Fields<'_>) -> [u8; 32] {
             ),
             _ => unreachable!("registered effecting bundle"),
         };
-        let variant = if ty == 4 && fields.recovery().is_some() {
+        let variant = if ty == 4 && fields.ironwood_joinsplit().is_some() {
             3
         } else if ty == 4 && tx.ironwood().is_some_and(ActionBundle::has_opaque_payloads) {
             crate::v7::OPAQUE_PAYLOADS_VARIANT as u8
