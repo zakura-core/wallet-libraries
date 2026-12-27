@@ -55,7 +55,13 @@ build that understands NU9 and recovery bundles. Set the paths above for
 Zakura, Ztreamer and the scanner. This test uses only Ztreamer for the
 wallet and does not need a PIR service.
 
+Build the funding executable in its own workspace so the historical crates
+stay out of wallet builds.
+
 ```sh
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --release --locked --manifest-path zakura/pir-client/tests/recovery_witness/regtest/funder/Cargo.toml
+export RECOVERY_FUNDER="$CARGO_TARGET_DIR/release/regtest-funder"
 python3 scripts/dev.py test --config recovery-regtest --ignored regtest::live_recovery_transfers
 ```
 

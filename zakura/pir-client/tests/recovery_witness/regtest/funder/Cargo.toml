@@ -1,0 +1,21 @@
+# Pre-NU6.3 deposits require the historical builder. This executable is
+# only run by the Regtest driver and never linked into a wallet.
+[workspace]
+
+[package]
+name = "regtest-funder"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+hex = "0.4"
+orchard = "0.16"
+rand = "0.10"
+sapling = { package = "sapling-crypto", version = "0.9" }
+secp256k1 = "0.33"
+transparent = { package = "zcash_transparent", version = "0.11" }
+zcash_primitives = { version = "0.31.1", features = ["non-standard-fees", "transparent-inputs"] }
+zcash_protocol = { version = "0.11", features = ["local-consensus"] }
+zcash_proofs = { version = "0.31", features = ["bundled-prover"] }
+zip32 = "0.3"
