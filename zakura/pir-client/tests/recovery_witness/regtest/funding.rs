@@ -17,7 +17,7 @@ use serde_json::json;
 use std::{convert::Infallible, path::Path};
 use zip32::ChildIndex;
 
-pub(super) async fn fund(dir: &Path) -> Node {
+pub(super) async fn fund(dir: &Path) -> (Node, u64) {
     let params = legacy_protocol::local_consensus::LocalNetwork {
         nu6_3: Some(110.into()),
         nu7: Some(112.into()),
@@ -117,5 +117,5 @@ pub(super) async fn fund(dir: &Path) -> Node {
     let mined = node.call("getblock", json!(["104", 1])).await;
     assert!(mined["tx"].as_array().unwrap().contains(&id));
     node.mine(18).await;
-    node
+    (node, value)
 }

@@ -137,6 +137,7 @@ pub(super) async fn run(
     .unwrap();
     assert_eq!(scan.scanned_range().end, tip + 1);
     let mut ids = vec![];
+    let mut received = vec![];
     let iw = recovery
         .compact(&network, &mut db, Pool::Ironwood)
         .await
@@ -255,6 +256,11 @@ pub(super) async fn run(
             .get_unspent_ironwood_notes_at_historical_height(account, tip)
             .unwrap();
         notes.sort_by_key(|n| n.note_commitment_tree_position());
+        received.extend(
+            notes
+                .iter()
+                .map(|n| (n.txid().to_string(), n.note().value().inner())),
+        );
         if phase == "verify" {
             assert_eq!(notes.len(), 2);
             assert!(notes.iter().all(|n| n.note().value().inner() > 0));
@@ -300,5 +306,5 @@ pub(super) async fn run(
             ids.push(tx.txid().to_string());
         }
     }
-    println!("{}", serde_json::to_string(&ids).unwrap());
+    println!("{}", serde_json::to_string(&(ids, received)).unwrap());
 }

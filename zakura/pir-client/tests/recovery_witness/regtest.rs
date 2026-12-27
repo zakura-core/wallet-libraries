@@ -48,7 +48,8 @@ mod node;
 #[ignore = "requires Regtest, Ztreamer and optimized wallet proofs"]
 async fn live_recovery_transfers() {
     let dir = tempfile::tempdir().unwrap();
-    let node = funding::fund(dir.path()).await;
+    let (node, value) = funding::fund(dir.path()).await;
+    let mut expected = Vec::<String>::new();
     for (phase, height, count) in [("closed", 122, 2), ("ironwood", 123, 1), ("verify", 124, 0)] {
         let result = Command::new("python3")
             .arg(
@@ -60,10 +61,25 @@ async fn live_recovery_transfers() {
             .status()
             .unwrap();
         assert!(result.success(), "wallet failed during {phase}");
-        let ids: Vec<String> =
+        let (ids, mut received): (Vec<String>, Vec<(String, u64)>) =
             serde_json::from_slice(&std::fs::read(dir.path().join("transfers.json")).unwrap())
                 .unwrap();
         assert_eq!(ids.len(), count);
+        // Each withdrawal pays half its fee per output. The final payment
+        // spends one output of each withdrawal and splits its own fee too.
+        let amount = if phase == "verify" {
+            value - 64_000 - 32_000
+        } else {
+            value - 64_000
+        };
+        let mut want = expected
+            .into_iter()
+            .flat_map(|id| [(id.clone(), amount), (id, amount)])
+            .collect::<Vec<_>>();
+        want.sort();
+        received.sort();
+        assert_eq!(received, want, "restored payments during {phase}");
+        expected = ids.clone();
         if count > 0 {
             node.mine(1).await;
             let block = node
