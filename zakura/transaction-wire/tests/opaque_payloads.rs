@@ -331,7 +331,7 @@ fn every_map_must_name_the_same_ironwood_variant() {
 }
 
 #[test]
-fn opaque_actions_reject_recovery_authorization() {
+fn opaque_actions_reject_joinsplit_authorization() {
     let mut maps = shielding();
     Maps::ironwood(&mut maps.auths).1 = 3;
     assert_eq!(

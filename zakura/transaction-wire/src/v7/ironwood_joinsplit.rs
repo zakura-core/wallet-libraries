@@ -1,10 +1,10 @@
-//! Borrowed view of the experimental standalone recovery JoinSplit.
+//! Borrowed view of the experimental standalone Ironwood JoinSplit.
 use super::{DecodeError, Reader};
 use alloc::vec::Vec;
 
 /// A spent nullifier paired with an output in commitment tree order.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecoveryPair<'a> {
+pub struct IronwoodJoinSplitPair<'a> {
     /// Also the rho for this output.
     pub nullifier: &'a [u8; 32],
     /// Extracted commitment.
@@ -21,11 +21,11 @@ pub struct RecoveryPair<'a> {
 
 /// Structural view only. The proof and root have not been verified.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecoveryBundle<'a> {
+pub struct IronwoodJoinSplitBundle<'a> {
     /// Recovery tree root.
     pub anchor: &'a [u8; 32],
     /// Includes every padding pair.
-    pub pairs: Vec<RecoveryPair<'a>>,
+    pub pairs: Vec<IronwoodJoinSplitPair<'a>>,
     /// Encoded authorization.
     pub proof: &'a [u8],
 }
@@ -33,21 +33,23 @@ pub struct RecoveryBundle<'a> {
 pub(super) fn read<'a>(
     e: &mut Reader<'a>,
     a: &mut Reader<'a>,
-) -> Result<RecoveryBundle<'a>, DecodeError> {
+) -> Result<IronwoodJoinSplitBundle<'a>, DecodeError> {
     let count = e.u8("pair count")?;
     if !matches!(count, 2 | 5) || a.remaining() == 0 {
         return Err(DecodeError::InvalidV7(
-            "invalid recovery shape or missing proof",
+            "invalid Ironwood JoinSplit shape or missing proof",
         ));
     }
     let anchor = e.array("recovery root")?;
-    let mut pairs: Vec<RecoveryPair<'a>> = Vec::with_capacity(count.into());
+    let mut pairs: Vec<IronwoodJoinSplitPair<'a>> = Vec::with_capacity(count.into());
     for _ in 0..count {
         let nullifier = e.array("nullifier")?;
         if pairs.iter().any(|p| p.nullifier == nullifier) {
-            return Err(DecodeError::InvalidV7("repeated recovery nullifier"));
+            return Err(DecodeError::InvalidV7(
+                "repeated Ironwood JoinSplit nullifier",
+            ));
         }
-        pairs.push(RecoveryPair {
+        pairs.push(IronwoodJoinSplitPair {
             nullifier,
             cmx: e.array("cmx")?,
             ephemeral_key: e.array("ephemeral key")?,
@@ -56,7 +58,7 @@ pub(super) fn read<'a>(
             payload: e.array("opaque payload")?,
         });
     }
-    Ok(RecoveryBundle {
+    Ok(IronwoodJoinSplitBundle {
         anchor,
         pairs,
         proof: a.take(a.remaining(), "proof")?,
