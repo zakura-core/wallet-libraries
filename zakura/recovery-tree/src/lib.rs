@@ -152,9 +152,7 @@
 #![deny(missing_docs)]
 
 mod anchor;
-mod encoding;
-mod file;
-mod frontier;
+use zakura_recovery_primitives::encoding;
 mod group_tree;
 mod groups;
 mod hash;
@@ -167,11 +165,6 @@ mod tail;
 mod tests;
 
 pub use anchor::{AnchorTree, MerklePath, PathError};
-pub use encoding::EncodingError;
-pub use file::{
-    CheckError, FileError, PoolSectionRoots, SectionRootsFile, TreeState, encode_section_roots,
-};
-pub use frontier::RecoveryFrontier;
 pub use group_tree::{GroupTree, GroupTreeError};
 pub use groups::{
     GroupLayout, GroupLayoutError, GroupRow, LowerSiblings, LowerSiblingsError, RowError,
@@ -181,5 +174,11 @@ pub use head::{
     CheckedGroup, CheckedHead, Head, HeadBlock, HeadCheckError, HeadError, HeadPathError,
 };
 pub use rebuild::{RebuildError, SectionPath, SectionPathError, SectionRebuild};
-pub use sections::{SectionLevel, SectionLevelError, SectionListError, SectionRoot, SectionRoots};
+pub use sections::{
+    SectionLevel, SectionLevelError, SectionListError, SectionRoot, SectionRoots, SectionRootsFile,
+};
 pub use tail::{FilledSection, Tail, TailBlock, TailError};
+pub use zakura_recovery_primitives::{
+    CheckError, EncodingError, FileError, PoolSectionRoots, RecoveryFrontier, TreeState,
+    encode_section_roots,
+};
