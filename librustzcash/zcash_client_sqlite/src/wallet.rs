@@ -3332,24 +3332,14 @@ pub(crate) fn get_transaction<P: Parameters>(
     .optional()?
     .and_then(|(raw, mined, expiry, created)| {
         raw.map(|bytes| {
+            let (height, tx) = parse_tx(params, &bytes, mined, expiry)?;
             // The bytes of a transaction that this wallet made must still give its ID.
-            if created
-                && bytes.starts_with(&[7, 0, 0, 128])
-                && let Some(height) = mined.or_else(|| expiry.filter(|h| *h > BlockHeight::from(0)))
-            {
-                let tx = zcash_client_backend::data_api::read_transaction_for_broadcast(
-                    &bytes,
-                    BranchId::for_height(params, height),
-                )?;
-                if tx.txid() != txid {
-                    return Err(SqliteClientError::CorruptedData(
-                        "Stored transaction ID does not match its bytes".to_owned(),
-                    ));
-                }
-                Ok((height, tx))
-            } else {
-                parse_tx(params, &bytes, mined, expiry)
+            if created && tx.txid() != txid {
+                return Err(SqliteClientError::CorruptedData(
+                    "Stored transaction ID does not match its bytes".to_owned(),
+                ));
             }
+            Ok((height, tx))
         })
     })
     .transpose()

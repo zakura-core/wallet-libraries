@@ -71,16 +71,6 @@ pub fn read_history_transaction(bytes: &[u8], legacy: BranchId) -> std::io::Resu
     Ok(tx)
 }
 
-/// Decode exactly one locally constructed transaction for broadcast or retry.
-///
-/// This checks encoding only. It does not verify proofs or the active branch.
-pub fn read_transaction_for_broadcast(
-    bytes: &[u8],
-    legacy: BranchId,
-) -> std::io::Result<Transaction> {
-    read_history_transaction(bytes, legacy)
-}
-
 /// Decode a funding transaction or spend for transparent coin tracking.
 ///
 /// Refuses a PQ shielded transaction that carries no coins. Callers must check the chain and
