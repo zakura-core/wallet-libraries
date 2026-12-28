@@ -4,7 +4,10 @@
 use std::rc::Rc;
 
 use rusqlite::{named_params, types::Value};
-use zcash_client_backend::data_api::transparent_ledger::{EffectCompleteness, PoolEffect};
+use zcash_client_backend::data_api::{
+    ll::TxMeta as _,
+    transparent_ledger::{EffectCompleteness, PoolEffect},
+};
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::{PoolType, ShieldedPool, consensus::BlockHeight};
 
@@ -86,23 +89,19 @@ fn has_unlinked_shielded_spend(
 ) -> Result<bool, SqliteClientError> {
     let nullifiers: Vec<Value> = match pool {
         ShieldedPool::Sapling => tx
-            .sapling_bundle()
-            .iter()
-            .flat_map(|bundle| bundle.shielded_spends())
-            .map(|spend| Value::Blob(spend.nullifier().0.to_vec()))
+            .sapling_spent_note_nullifiers()
+            .map(|nf| Value::Blob(nf.0.to_vec()))
             .collect(),
         #[cfg(feature = "orchard")]
-        ShieldedPool::Orchard | ShieldedPool::Ironwood => {
-            let bundle = match pool {
-                ShieldedPool::Orchard => tx.orchard_bundle(),
-                _ => tx.ironwood_bundle(),
-            };
-            bundle
-                .iter()
-                .flat_map(|bundle| bundle.actions().iter())
-                .map(|action| Value::Blob(action.nullifier().to_bytes().to_vec()))
-                .collect()
-        }
+        ShieldedPool::Orchard => tx
+            .orchard_spent_note_nullifiers()
+            .map(|nf| Value::Blob(nf.to_bytes().to_vec()))
+            .collect(),
+        #[cfg(feature = "orchard")]
+        ShieldedPool::Ironwood => tx
+            .ironwood_spent_note_nullifiers()
+            .map(|nf| Value::Blob(nf.to_bytes().to_vec()))
+            .collect(),
         #[cfg(not(feature = "orchard"))]
         _ => {
             return Err(SqliteClientError::UnsupportedPoolType(PoolType::Shielded(

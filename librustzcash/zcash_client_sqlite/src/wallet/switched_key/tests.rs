@@ -8,8 +8,9 @@ use orchard::{
 };
 use transparent::pq::ParameterSet;
 use zcash_client_backend::data_api::{
-    Account as _, WalletRead as _, read_history_transaction,
+    Account as _, WalletRead as _, WalletWrite as _, read_history_transaction,
     testing::{AddressType, IronwoodFvk, TestBuilder, TestState},
+    transparent_ledger::{EffectCompleteness, TransparentLedgerMode, TransparentLedgerRead as _},
     wallet::{
         ConfirmationsPolicy, TargetHeight, decrypt_and_store_transaction,
         input_selection::LockFilter,
@@ -30,7 +31,7 @@ use zcash_primitives::{
     },
 };
 use zcash_protocol::{
-    ShieldedPool,
+    PoolType, ShieldedPool,
     consensus::{BlockHeight, BranchId},
     local_consensus::LocalNetwork,
     value::{ZatBalance, Zatoshis},
@@ -417,5 +418,48 @@ fn a_note_is_held_back_until_the_chain_tip_is_scanned() {
     assert_eq!(
         available(&st),
         (made.len(), Zatoshis::const_from_u64(total))
+    );
+}
+
+/// The history of an unmined key switch stays incomplete while one of its spends is not linked,
+/// as when the wallet has the transaction before it finds the note.
+#[test]
+fn an_unlinked_spend_leaves_the_history_of_a_key_switch_incomplete() {
+    let mut st = wallet();
+    let new = keys(&st).1;
+    set_key(&mut st, &new).unwrap();
+    let account = st.test_account().unwrap().id();
+    let (tx, _, _) = key_switch(&st, &spendable(&st)[0], 0);
+
+    // Forget the second note, which the block before NU9 has.
+    let last = BlockHeight::from_u32(NU9 - 1);
+    st.truncate_to_height_retaining_cache(last - 1);
+    let forgotten = (st.wallet().conn()).execute(
+        "DELETE FROM ironwood_received_notes WHERE value = ?1",
+        [OLD[1]],
+    );
+    assert_eq!(forgotten.unwrap(), 1);
+    (st.wallet_mut().db_mut()).transparent_ledger_mode = Some(TransparentLedgerMode::Public);
+    let network = *st.network();
+    let store = |st: &mut State| {
+        decrypt_and_store_transaction(&network, st.wallet_mut(), &tx, None).unwrap();
+    };
+    let effect = |st: &State| {
+        let db = st.wallet().db();
+        let details = db.transaction_history_details(account, &[tx.txid()]);
+        let details = details.unwrap().remove(0);
+        let ironwood = PoolType::Shielded(ShieldedPool::Ironwood);
+        let effect = details.effects.iter().find(|e| e.pool == ironwood).unwrap();
+        (u64::from(effect.spent), effect.completeness)
+    };
+    store(&mut st);
+    st.wallet_mut().update_chain_tip(last).unwrap();
+    st.scan_cached_blocks(last, 1);
+    assert_eq!(effect(&st), (OLD[0], EffectCompleteness::Incomplete));
+
+    store(&mut st);
+    assert_eq!(
+        effect(&st),
+        (OLD.iter().sum(), EffectCompleteness::Complete)
     );
 }
