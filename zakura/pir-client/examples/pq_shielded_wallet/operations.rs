@@ -1,4 +1,4 @@
-//! Recover real Regtest notes and submit each transfer from the sandbox.
+//! Submit a withdrawal, a key switch and a payment from the Regtest sandbox.
 use super::*;
 use zakura_pir_client::recovery_witness::TreeState;
 use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, SeedPqSigner};
@@ -207,11 +207,11 @@ async fn send(
     ));
     let id = create(db, network, &keys, &proposal, anchor, frozen.as_ref()).unwrap();
 
-    // A pending recovery must survive a database read and prevent a second spend.
+    // A pending transaction must survive a database read and prevent a second spend.
     let tx = db
         .get_transaction(id)
         .unwrap()
-        .expect("missing signed recovery");
+        .expect("missing signed transaction");
     assert_eq!(tx.txid(), id);
     assert!(matches!(
         create(db, network, &keys, &proposal, anchor, frozen.as_ref()),
