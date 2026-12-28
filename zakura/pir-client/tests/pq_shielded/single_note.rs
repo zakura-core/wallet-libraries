@@ -1,11 +1,14 @@
 //! A single funded note uses padding without changing the reviewed amount.
 use super::*;
-use orchard::circuit::{
-    KeySwitchAuthKey, KeySwitchOrchardKey, KeySwitchValidityKey, SaplingRecoveryKey,
-    ironwood_joinsplit::BonsaiJoinSplitKey,
+use orchard::{
+    circuit::{
+        KeySwitchAuthKey, KeySwitchOrchardKey, KeySwitchValidityKey, SaplingRecoveryKey,
+        ironwood_joinsplit::BonsaiJoinSplitKey,
+    },
+    keys::FullViewingKey,
 };
 use zakura_recovery_tree::{RecoveryFrontier, TailBlock};
-use zcash_client_backend::data_api::{chain::BlockSource as _, wallet::ConfirmationsPolicy};
+use zcash_client_backend::data_api::chain::BlockSource as _;
 use zcash_client_backend::{pq_shielded::create, recovery::RecoveryTreeWrite};
 use zcash_primitives::transaction::v7::pq_shielded::{Operation, Verifier};
 
@@ -144,7 +147,7 @@ fn store_path(st: &mut Wallet, pool: Pool) -> TreeState {
 }
 
 #[test]
-fn a_key_switch_only_pays_the_switched_key_that_the_account_stores() {
+fn key_switches_and_payments_wait_for_the_switched_key() {
     let mut st = wallet();
     let account = st.test_account().unwrap().id();
     let key = IronwoodFvk(st.test_account_orchard().unwrap().clone());
@@ -155,16 +158,47 @@ fn a_key_switch_only_pays_the_switched_key_that_the_account_stores() {
     let review = |st: &Wallet, request| {
         propose(st.wallet().db(), st.network(), account, request).map(|p| p.terms().outputs().len())
     };
-    let own = request(&st, Pool::Ironwood);
-    let refused = "A key switch must pay the account's own switched key";
-    assert!(matches!(review(&st, own), Err(TransactionError::Invalid(e)) if e == refused));
-    store_switched_key(&mut st);
-    st.scan_cached_blocks(ACTIVATION.into(), 4);
-    assert!(matches!(review(&st, own), Ok(2)));
-    for request in [Request::OrchardKeySwitch, Request::IronwoodKeySwitch] {
-        let result = review(&st, request(stranger(&st)));
+    let refused = "Store the account's switched key first";
+    for request in [
+        Request::OrchardKeySwitch,
+        Request::IronwoodKeySwitch,
+        Request::IronwoodPayment(stranger(&st)),
+    ] {
+        let result = review(&st, request);
         assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == refused));
     }
+    store_switched_key(&mut st);
+    st.scan_cached_blocks(ACTIVATION.into(), 4);
+    assert!(matches!(review(&st, Request::IronwoodKeySwitch), Ok(2)));
+}
+
+#[test]
+fn a_payment_needs_the_keys_behind_the_switched_key_that_the_account_stores() {
+    let mut st = wallet();
+    let network = *st.network();
+    let account = st.test_account().unwrap().id();
+    // The account's own `ak` and `nk`, with a `rivk` that its spending keys do not derive.
+    let mut other = keys(&st).payment_viewing_key().unwrap().to_bytes();
+    other[64] ^= 1;
+    let other = FullViewingKey::from_bytes(&other).unwrap();
+    let db = st.wallet_mut().db_mut();
+    db.set_switched_ironwood_key(account, &other).unwrap();
+    st.generate_and_scan_empty_blocks(3);
+    let value = Zatoshis::const_from_u64(500_000);
+    let (tip, _, _) =
+        st.generate_next_block(&IronwoodFvk(other), AddressType::DefaultExternal, value);
+    st.scan_cached_blocks(tip, 1);
+    let to = Request::IronwoodPayment(stranger(&st));
+    let proposal = propose(st.wallet().db(), &network, account, to).unwrap();
+    let (keys, tree) = (keys(&st), store_path(&mut st, Pool::Ironwood));
+    let db = st.wallet_mut().db_mut();
+    let result = create(db, &network, &keys, &proposal, Some(&tree), None);
+    assert!(matches!(
+        result,
+        Err(TransactionError::Invalid(
+            "Spending keys do not match the selected account"
+        ))
+    ));
 }
 
 #[test]
@@ -277,9 +311,15 @@ fn prove_save_and_verify_one_note_from_each_pool() {
         } else {
             proposal.terms().outputs().iter().sum()
         };
-        let summary = st.wallet().get_wallet_summary(ConfirmationsPolicy::MIN);
-        let summary = summary.unwrap().unwrap();
-        let balance = &summary.account_balances()[&account];
-        assert_eq!(u64::from(balance.switched_ironwood_balance().total()), held);
+        let balance = |st: &Wallet| {
+            let summary = st.wallet().get_wallet_summary(Default::default());
+            *summary.unwrap().unwrap().account_balances()[&account].switched_ironwood_balance()
+        };
+        assert_eq!(u64::from(balance(&st).total()), held);
+        // It waits as long as other change, not the ten blocks of a payment from someone else.
+        let (height, _) = st.generate_next_block_from_tx(1, &tx);
+        st.scan_cached_blocks(height, 1);
+        st.generate_and_scan_empty_blocks(3);
+        assert_eq!(u64::from(balance(&st).spendable_value()), held);
     }
 }

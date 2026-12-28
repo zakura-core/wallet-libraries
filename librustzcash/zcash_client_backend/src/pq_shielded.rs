@@ -14,7 +14,7 @@ use crate::{
             input_selection::{LockFilter, LockedInputPolicy},
         },
     },
-    decrypt::decrypt_transaction_with_switched_keys,
+    decrypt::{TransferType, decrypt_transaction_with_switched_keys},
     pq_transparent::PqTransparentReceiver,
     recovery::RecoveryTreeRead,
     wallet::{Note, NoteId, ReceivedNote, Recipient},
@@ -133,10 +133,10 @@ impl IronwoodReceiver {
 pub enum Request {
     /// Withdraw to one PQ transparent receiver.
     SaplingWithdrawal(PqTransparentReceiver),
-    /// Switch legacy Orchard notes to Ironwood, at an address of the account's switched key.
-    OrchardKeySwitch(IronwoodReceiver),
-    /// Switch legacy Ironwood notes to an address of the account's switched key.
-    IronwoodKeySwitch(IronwoodReceiver),
+    /// Switch legacy Orchard notes to the account's switched key.
+    OrchardKeySwitch,
+    /// Switch legacy Ironwood notes to the account's switched key.
+    IronwoodKeySwitch,
     /// Spend notes already held under the account's switched key.
     IronwoodPayment(IronwoodReceiver),
 }
@@ -146,15 +146,15 @@ impl Request {
     pub fn pool(self) -> Pool {
         match self {
             Self::SaplingWithdrawal(_) => Pool::Sapling,
-            Self::OrchardKeySwitch(_) => Pool::Orchard,
-            Self::IronwoodKeySwitch(_) | Self::IronwoodPayment(_) => Pool::Ironwood,
+            Self::OrchardKeySwitch => Pool::Orchard,
+            Self::IronwoodKeySwitch | Self::IronwoodPayment(_) => Pool::Ironwood,
         }
     }
 
     fn fee_inputs(self) -> FeeInputs {
         match self {
             Self::SaplingWithdrawal(_) => FeeInputs::SaplingWithdrawal,
-            Self::OrchardKeySwitch(_) | Self::IronwoodKeySwitch(_) => FeeInputs::KeySwitch {
+            Self::OrchardKeySwitch | Self::IronwoodKeySwitch => FeeInputs::KeySwitch {
                 joinsplits: 1,
                 orchard_spends: usize::from(self.pool() == Pool::Orchard),
             },
@@ -188,7 +188,7 @@ impl ReviewedTerms {
     pub fn inputs(&self) -> &[(NoteId, u32)] {
         &self.inputs
     }
-    /// Operation and shielded or withdrawal receiver. Review [Self::coins] as well.
+    /// Operation and its receiver, unless it pays the account itself. Review [Self::coins] as well.
     pub fn request(&self) -> Request {
         self.request
     }
@@ -446,15 +446,9 @@ where
             "Invalid PQ transparent receiver for this network",
         ));
     }
-    // Notes at any other address would leave the account.
-    if let Request::OrchardKeySwitch(to) | Request::IronwoodKeySwitch(to) = request
-        && switched_key(db, account)?
-            .and_then(|key| key.scope_for_address(&to.address()))
-            .is_none()
-    {
-        return Err(Error::Invalid(
-            "A key switch must pay the account's own switched key",
-        ));
+    // Without it the account would lose sight of what a key switch makes.
+    if request.pool() != Pool::Sapling && switched_key(db, account)?.is_none() {
+        return Err(Error::Invalid("Store the account's switched key first"));
     }
     let notes = select(db, account, request, coins.as_deref(), tip)?;
     let inputs = identities(&notes).ok_or(Error::Invalid("Invalid transaction inputs"))?;
@@ -561,9 +555,7 @@ where
     let switched = switched_key(db, proposal.account)?;
     if account.ufvk().and_then(|k| k.orchard()) != Some(&FullViewingKey::from(&keys.orchard))
         || (terms.pool() != Pool::Sapling
-            && keys
-                .payment_viewing_key()
-                .is_none_or(|key| switched.as_ref() != Some(&key)))
+            && (switched.is_none() || switched != keys.payment_viewing_key()))
     {
         return Err(Error::Invalid(
             "Spending keys do not match the selected account",
@@ -578,6 +570,14 @@ where
         return Err(Error::Invalid("Input values changed. Review again"));
     }
     let network = params.network_type();
+    let to = match terms.request {
+        Request::SaplingWithdrawal(_) => None,
+        Request::IronwoodPayment(to) => Some(to.address()),
+        // An internal address, so that the wallet trusts the notes like any other change.
+        Request::OrchardKeySwitch | Request::IronwoodKeySwitch => switched
+            .as_ref()
+            .map(|key| key.address_at(0u32, zip32::Scope::Internal)),
+    };
     let (address, pool, tree) = match terms.request {
         Request::SaplingWithdrawal(receiver) => (
             UnifiedAddress::from_pq_transparent_receiver(
@@ -589,18 +589,22 @@ where
             PoolType::Transparent,
             None,
         ),
-        Request::IronwoodPayment(to)
-        | Request::OrchardKeySwitch(to)
-        | Request::IronwoodKeySwitch(to) => (
-            UnifiedAddress::from_receivers(Some(to.address()), None, None, None, None)
+        _ => (
+            UnifiedAddress::from_receivers(to, None, None, None, None)
                 .ok_or(Error::Invalid("Invalid Ironwood recipient"))?,
             PoolType::Shielded(ShieldedPool::Ironwood),
             Some(NoteCommitmentTree::Ironwood),
         ),
     };
     let address = address.to_zcash_address(network);
-    let tx = prove::build(db, keys, proposal, &notes, ironwood, source, network, sign)?;
-    // The account's own outputs, which it holds from now on instead of having sent them.
+    let coin_outputs = terms
+        .coins()
+        .map(|coins| coin_outputs(params, coins))
+        .transpose()?;
+    let tx = prove::build(
+        db, keys, proposal, &notes, to, ironwood, source, network, sign,
+    )?;
+    // The account's own change, which it holds from now on instead of having sent it.
     let own: HashMap<_, _> = decrypt_transaction_with_switched_keys(
         params,
         None,
@@ -611,9 +615,10 @@ where
     )
     .ironwood_outputs()
     .iter()
+    .filter(|output| output.transfer_type() == TransferType::AccountInternal)
     .map(|output| (output.index(), ironwood_note(output.note().0)))
     .collect();
-    let mut outputs = terms
+    let outputs = terms
         .outputs
         .iter()
         .enumerate()
@@ -638,10 +643,8 @@ where
                 None,
             )
         })
+        .chain(coin_outputs.into_iter().flatten())
         .collect::<Vec<_>>();
-    if let Some(coins) = terms.coins() {
-        append_coin_outputs(params, coins, &mut outputs)?;
-    }
     if let Some(coins) = terms.coins() {
         coins
             .verify_vault_signatures(&tx)
@@ -687,12 +690,13 @@ where
     Ok(tx.txid())
 }
 
-fn append_coin_outputs<A, E>(
+/// The legacy and vault coins that a mixed payment creates.
+fn coin_outputs<A, E>(
     params: &impl Parameters,
     coins: &IronwoodPayment,
-    outputs: &mut Vec<SentTransactionOutput<A>>,
-) -> Result<(), Error<E>> {
+) -> Result<Vec<SentTransactionOutput<A>>, Error<E>> {
     let network = coins.network();
+    let mut outputs = vec![];
     let mut add = |index, recipient_address, value| {
         outputs.push(SentTransactionOutput::from_parts(
             index,
@@ -728,7 +732,7 @@ fn append_coin_outputs<A, E>(
             .ok_or(Error::Invalid("Invalid vault output index"))?;
         add(idx as usize, addr.to_zcash_address(network), coin.value());
     }
-    Ok(())
+    Ok(outputs)
 }
 
 #[cfg(test)]

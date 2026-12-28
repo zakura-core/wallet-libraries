@@ -24,7 +24,7 @@ and this library adheres to Rust's notion of
   `pq_shielded::create` for Sapling withdrawals to PQ transparent, Orchard
   or Ironwood key switches, and Ironwood payments. Store
   `SpendingKeys::payment_viewing_key` as the account's switched key first. A key
-  switch only pays that key, and a payment spends the notes it received.
+  switch pays that key, and a payment spends the notes it received.
 
 - Client bindings for Ztreamer recovery queries under `recovery-trees`.
   `RecoveryRoots::freeze_at` stops block downloads at a closed pool’s final tree.

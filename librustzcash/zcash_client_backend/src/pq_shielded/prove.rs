@@ -62,6 +62,7 @@ pub(super) fn build<D: RecoveryTreeRead, A, R>(
     keys: &SpendingKeys,
     proposal: &Proposal<A>,
     notes: &[InputNote<R>],
+    to: Option<orchard::Address>,
     ironwood: Option<&TreeState>,
     source: &TreeState,
     network: NetworkType,
@@ -136,9 +137,7 @@ pub(super) fn build<D: RecoveryTreeRead, A, R>(
                 .map_err(Error::Proof)?;
             return effects.authorize(proof).map_err(|_| invalid());
         }
-        Request::IronwoodPayment(to)
-        | Request::OrchardKeySwitch(to)
-        | Request::IronwoodKeySwitch(to) => to.address(),
+        _ => to.ok_or_else(invalid)?,
     };
     let outputs = [0, 1].map(|i| (to, NoteValue::from_raw(terms.outputs[i])));
     let anchor = RecoveryAnchor::from_bytes(ironwood.ok_or_else(invalid)?.root);
@@ -349,9 +348,8 @@ mod tests {
         assert_eq!(fee, 65_200);
         assert_eq!(values, vec![42_400, 42_400]);
         assert!(terms(request, Some(&coins), 150_000 + fee - 1).is_none());
-        assert!(terms(Request::IronwoodKeySwitch(to), Some(&coins), 300_000).is_none());
-        let mut outputs = Vec::new();
-        append_coin_outputs::<(), ()>(&MAIN_NETWORK, &coins, &mut outputs).unwrap();
+        assert!(terms(Request::IronwoodKeySwitch, Some(&coins), 300_000).is_none());
+        let outputs = coin_outputs::<(), ()>(&MAIN_NETWORK, &coins).unwrap();
         assert_eq!(outputs[0].output_index(), 0);
         assert_eq!(outputs[1].output_index(), 1);
     }

@@ -41,15 +41,14 @@ fn stranger(st: &Wallet) -> IronwoodReceiver {
 /// What moves the old notes of `pool` out of it.
 fn request(st: &Wallet, pool: Pool) -> Request {
     use zcash_address::unified::PqScheme;
-    let own = IronwoodReceiver::from_keys(&keys(st), 0).unwrap();
     match pool {
         Pool::Sapling => Request::SaplingWithdrawal(PqTransparentReceiver::from_commitment(
             st.network().network_type(),
             PqScheme::Bonsai,
             [3; 32],
         )),
-        Pool::Orchard => Request::OrchardKeySwitch(own),
-        Pool::Ironwood => Request::IronwoodKeySwitch(own),
+        Pool::Orchard => Request::OrchardKeySwitch,
+        Pool::Ironwood => Request::IronwoodKeySwitch,
     }
 }
 

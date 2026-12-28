@@ -179,7 +179,7 @@ async fn send(
             .unwrap();
             Request::SaplingWithdrawal(receivers[0].receiver)
         }
-        Pool::Orchard => Request::OrchardKeySwitch(IronwoodReceiver::from_keys(&keys, 0).unwrap()),
+        Pool::Orchard => Request::OrchardKeySwitch,
         Pool::Ironwood => {
             Request::IronwoodPayment(IronwoodReceiver::from_keys(&stranger, 0).unwrap())
         }
