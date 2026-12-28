@@ -5314,7 +5314,8 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
     /// confirmations that `confirmations_policy` requires, except those in `exclude` and those
     /// that `lock_filter` rules out.
     ///
-    /// Leaves out a note while a later block that may spend it is unscanned.
+    /// Leaves out a note while a later block that may spend it is unscanned. Like the other
+    /// selectors, it also leaves out notes that the balance counts as uneconomic.
     ///
     /// Ordinary transactions cannot spend them. A Bonsai payment does, with paths in the
     /// rehashed Ironwood note tree.
