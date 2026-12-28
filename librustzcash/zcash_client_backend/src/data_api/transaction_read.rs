@@ -49,16 +49,22 @@ impl std::error::Error for TransactionReadError {}
 /// untrusted bytes does not authorize spending. Use the independently
 /// resolved network parameters when building or approving payments.
 pub fn read_history_transaction(bytes: &[u8], legacy: BranchId) -> std::io::Result<Transaction> {
-    let branch = match bytes.get(..12) {
+    let encoded = match bytes.get(..12) {
         Some([5..=7, 0, 0, 128, _, _, _, _, a, b, c, d]) => {
-            let id = u32::from_le_bytes([*a, *b, *c, *d]);
-            zcash_primitives::transaction::TransactionBranch::compatible_nu8(id)
+            Some(u32::from_le_bytes([*a, *b, *c, *d]))
         }
         _ => None,
     };
     let mut reader = bytes;
+    let branch = encoded.and_then(zcash_primitives::transaction::TransactionBranch::compatible_nu8);
     let tx = match branch {
         Some(branch) => Transaction::read_for_branch(&mut reader, branch)?,
+        // Common requires an explicit opt-in to read the recoveries we save for broadcast.
+        // Keep the ordinary reader for earlier epochs and builds without recovery support.
+        #[cfg(feature = "recovery-transactions")]
+        None if bytes.first() == Some(&7) && encoded == Some(BranchId::Nu9.into()) => {
+            Transaction::from_v7_envelope_with_recovery(Envelope::read(&mut reader)?)?
+        }
         None => Transaction::read(&mut reader, legacy)?,
     };
     if !reader.is_empty() {

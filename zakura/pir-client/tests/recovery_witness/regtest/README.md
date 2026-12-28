@@ -80,6 +80,12 @@ one withdrawal from each pool to Ironwood. A second wallet spends one
 output from each withdrawal. The driver checks the transaction IDs in
 mined blocks and a third wallet scans for the resulting payment.
 
+The scanner asks the wallet for a proposal before supplying spending keys.
+The wallet checks the selected notes and anchors, uses Common to prove the
+transaction, then records the spent notes and signed bytes together. The
+scanner reads those bytes back by transaction ID for submission. It also
+checks that a different account, a changed tip or a repeat send is rejected.
+
 The scanner explicitly trusts the local Ztreamer endpoint for roots.
 The node is reachable only from the driver and backend. The fixed Regtest
 accounts are public test data.

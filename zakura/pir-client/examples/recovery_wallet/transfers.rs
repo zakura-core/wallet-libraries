@@ -4,7 +4,9 @@ use orchard::keys::{FullViewingKey, Scope, SpendingKey};
 use zakura_pir_client::recovery_witness::TreeState;
 use zcash_client_backend::{
     proto::{compact_formats::CompactBlock, service::RawTransaction},
-    recovery::transaction::{RecoveryKeys, create_proposed_recovery, propose_recovery},
+    recovery::transaction::{
+        Error as RecoveryError, RecoveryKeys, create_proposed_recovery, propose_recovery,
+    },
 };
 
 fn key(seed: u8) -> SpendingKey {
@@ -164,6 +166,17 @@ async fn send(
             .unwrap()
     };
     let keys = RecoveryKeys::from_seed(network, &[sender; 32], zip32::AccountId::ZERO).unwrap();
+    let wrong_keys = RecoveryKeys::from_seed(network, &[to; 32], zip32::AccountId::ZERO).unwrap();
+    assert!(matches!(
+        create_proposed_recovery(db, network, &wrong_keys, &proposal, iw, frozen.as_ref()),
+        Err(RecoveryError::Invalid(_))
+    ));
+    let mut stale = *iw;
+    stale.block_hash[0] ^= 1;
+    assert!(matches!(
+        create_proposed_recovery(db, network, &keys, &proposal, &stale, frozen.as_ref()),
+        Err(RecoveryError::Invalid(_))
+    ));
     let id = create_proposed_recovery(db, network, &keys, &proposal, iw, frozen.as_ref()).unwrap();
 
     // A pending recovery must survive a database read and prevent a second spend.
@@ -172,7 +185,10 @@ async fn send(
         .unwrap()
         .expect("missing signed recovery");
     assert_eq!(tx.txid(), id);
-    assert!(create_proposed_recovery(db, network, &keys, &proposal, iw, frozen.as_ref()).is_err());
+    assert!(matches!(
+        create_proposed_recovery(db, network, &keys, &proposal, iw, frozen.as_ref()),
+        Err(RecoveryError::Invalid(_))
+    ));
     let mut data = vec![];
     tx.write(&mut data).unwrap();
     let response = compact
