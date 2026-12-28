@@ -1,5 +1,6 @@
 //! Two-input NU9 software recoveries. Review a proposal before providing spending keys.
-//! Refresh checked paths through the wallet's chosen recovery source before creation.
+//! Refresh the compact recovery paths before creation. Private head paths alone are
+//! insufficient for this transaction builder.
 //! As with ordinary sends, broadcast the stored transaction returned by
 //! [`WalletRead::get_transaction`]. A submission timeout does not require another proof.
 mod prove;
@@ -195,7 +196,23 @@ fn identities<R>(notes: &Pair<R>) -> Option<[(NoteId, u32); 2]> {
     (pair[0].0 != pair[1].0 && pair[0].1 != pair[1].1).then_some(pair)
 }
 
+// A recovery path establishes inclusion, even if a block we skipped spent the note.
+fn recovery_tip<D: WalletRead>(db: &D) -> Result<(BlockHeight, [u8; 32]), Error<D::Error>> {
+    let scanned = db
+        .block_fully_scanned()
+        .map_err(Error::Wallet)?
+        .ok_or(Error::Invalid("Scan the wallet before recovery"))?;
+    let tip = scanned.block_height();
+    if db.chain_height().map_err(Error::Wallet)? != Some(tip)
+        || db.get_max_height_hash().map_err(Error::Wallet)? != Some((tip, scanned.block_hash()))
+    {
+        return Err(Error::Invalid("Finish scanning the wallet before recovery"));
+    }
+    Ok((tip, scanned.block_hash().0))
+}
+
 /// Select a pair of mined notes, paying the entire net value to one Ironwood receiver.
+/// The wallet must have scanned every block through its current tip.
 /// No spending keys are required for review.
 pub fn propose_recovery<D, A, E>(
     db: &D,
@@ -208,10 +225,7 @@ where
     D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    let (tip, hash) = db
-        .get_max_height_hash()
-        .map_err(Error::Wallet)?
-        .ok_or(Error::Invalid("Scan the wallet before recovery"))?;
+    let (tip, hash) = recovery_tip(db)?;
     if u32::from(tip).checked_add(20).is_none()
         || BranchId::for_height(params, tip + 1) != BranchId::Nu9
     {
@@ -226,7 +240,7 @@ where
     Ok(RecoveryProposal {
         account,
         tip,
-        hash: hash.0,
+        hash,
         payment: RecoveryPayment {
             pool,
             inputs,
@@ -261,12 +275,7 @@ where
     let target = tip + 1;
     if ironwood.height != u32::from(tip)
         || ironwood.block_hash != proposal.hash
-        || db
-            .get_max_height_hash()
-            .map_err(Error::Wallet)?
-            .map(|(h, b)| (h, b.0))
-            != Some((tip, proposal.hash))
-        || db.chain_height().map_err(Error::Wallet)? != Some(tip)
+        || recovery_tip(db)? != (tip, proposal.hash)
         || BranchId::for_height(params, target) != BranchId::Nu9
     {
         return Err(Error::Invalid("The recovery tip changed. Review again"));
