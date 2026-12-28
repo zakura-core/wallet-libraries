@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn unregistered_types_and_unknown_variants_are_reported() {
-        let unknown_variant = BundleId::new(BundleType::ORCHARD, BundleVariant::new(1));
+        let unknown_variant = BundleId::new(BundleType::ORCHARD, BundleVariant::new(99));
         let unregistered_type = BundleId::new(BundleType::new(9), BundleVariant::V0);
         let bytes = encode(
             vec![

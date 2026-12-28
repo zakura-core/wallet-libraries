@@ -163,17 +163,7 @@ fn assert_actions_match(
         &<[u8; 64]>::from(t.authorization().binding_signature())
     );
     assert_eq!(w.actions.len(), t.actions().len());
-    assert_eq!(
-        w.has_opaque_payloads(),
-        t.opaque_payloads().is_some(),
-        "opaque payload variant"
-    );
-    for (i, (wa, ta)) in w.actions.iter().zip(t.actions().iter()).enumerate() {
-        assert_eq!(
-            wa.opaque_payload,
-            t.opaque_payloads().and_then(|d| d.payload(i)),
-            "opaque payload of action {i}"
-        );
+    for (wa, ta) in w.actions.iter().zip(t.actions().iter()) {
         assert_eq!(wa.cv, &ta.cv_net().to_bytes());
         assert_eq!(wa.nullifier, &ta.nullifier().to_bytes());
         assert_eq!(wa.rk, &<[u8; 32]>::from(ta.rk()));

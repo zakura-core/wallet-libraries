@@ -119,7 +119,7 @@ recovery-regtest = [
     "testing",
     "lightwalletd",
     "orchard/closed-pool-recovery",
-    "zcash_primitives/closed-pool-transaction",
+    "zcash_primitives/recovery-transaction",
     "dep:rand_10",
     "dep:sapling",
 ]

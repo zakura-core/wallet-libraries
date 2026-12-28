@@ -92,7 +92,7 @@ impl<'a> V7Fields<'a> {
     }
 }
 
-pub(super) const OPAQUE_PAYLOADS_VARIANT: usize = 2;
+pub(super) const JOINSPLIT_VARIANT: usize = 1;
 
 fn id(
     r: &mut Reader<'_>,
@@ -114,7 +114,7 @@ fn id(
             second: variant,
         });
     }
-    if ty > 6 || (variant != 0 && !matches!((ty, variant), (4, OPAQUE_PAYLOADS_VARIANT | 3))) {
+    if ty > 6 || (variant != 0 && (ty, variant) != (4, JOINSPLIT_VARIANT)) {
         return Err(DecodeError::UnsupportedBundle {
             bundle_type: ty,
             variant,
@@ -160,7 +160,10 @@ pub(super) fn read<'a>(
     let deltas_raw = r.since(start);
     let effects = payloads(r, ironwood)?;
     let auths = payloads(r, ironwood)?;
-    if *ironwood == Some(3)
+    if *ironwood == Some(JOINSPLIT_VARIANT) && branch.is_some_and(|b| !joinsplit_active(b)) {
+        return Err(DecodeError::InvalidV7("Ironwood JoinSplit before NU9"));
+    }
+    if *ironwood == Some(JOINSPLIT_VARIANT)
         && (effects[..4].iter().any(Option::is_some)
             || deltas[6] != ZatBalance::zero()
             || deltas[4] < ZatBalance::zero()
@@ -198,7 +201,7 @@ pub(super) fn read<'a>(
                 fields.coinbase_height = Some(coinbase(&mut e)?);
             }
             2 => view.sapling = Some(shielded::sapling(&mut e, required(&mut a)?, deltas[ty])?),
-            4 if *ironwood == Some(3) => {
+            4 if *ironwood == Some(JOINSPLIT_VARIANT) => {
                 fields.ironwood_joinsplit =
                     Some(ironwood_joinsplit::read(&mut e, required(&mut a)?)?)
             }
@@ -208,21 +211,7 @@ pub(super) fn read<'a>(
                 } else {
                     ActionPool::Ironwood
                 };
-                let has_opaque_payloads = ty == 4 && *ironwood == Some(OPAQUE_PAYLOADS_VARIANT);
-                if has_opaque_payloads
-                    && let Some(branch) = branch.filter(|b| !opaque_payloads_active(*b))
-                {
-                    return Err(DecodeError::OpaquePayloadsNotActiveInBranch {
-                        branch_id: u32::from(branch),
-                    });
-                }
-                let bundle = shielded::actions(
-                    &mut e,
-                    required(&mut a)?,
-                    deltas[ty],
-                    pool,
-                    has_opaque_payloads,
-                )?;
+                let bundle = shielded::actions(&mut e, required(&mut a)?, deltas[ty], pool)?;
                 match pool {
                     ActionPool::Orchard => view.orchard = Some(bundle),
                     ActionPool::Ironwood => view.ironwood = Some(bundle),
@@ -242,11 +231,7 @@ pub(super) fn read<'a>(
     view.v7 = Some(fields);
     Ok(())
 }
-/// Whether a known consensus branch activates the Ironwood opaque payload variant, as
-/// Common's bundle registry decides it. Unknown branch IDs are accepted as future
-/// upgrades, as for transaction versions; a caller that needs activation checked
-/// against the block height must check the branch ID itself.
-fn opaque_payloads_active(branch: BranchId) -> bool {
+fn joinsplit_active(branch: BranchId) -> bool {
     use BranchId::*;
     !matches!(
         branch,

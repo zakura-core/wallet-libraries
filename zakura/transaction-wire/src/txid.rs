@@ -264,14 +264,6 @@ fn action_digest(bundle: Option<&ActionBundle<'_>>, domain: &ActionDomain, v7: b
     h.update(memos.finalize().as_bytes());
     h.update(noncompact.finalize().as_bytes());
     h.update(&[bundle.flags]);
-    if bundle.has_opaque_payloads() {
-        h.update(&ironwood_opaque_payloads_digest(bundle.actions.iter().map(
-            |a| {
-                a.opaque_payload
-                    .expect("every action of the variant has an entry")
-            },
-        )));
-    }
     if !v7 {
         h.update(&i64::from(bundle.value_balance).to_le_bytes());
     }
@@ -291,7 +283,7 @@ pub fn ironwood_opaque_payload_hash(payload: &[u8]) -> [u8; 32] {
         .expect("32-byte hash")
 }
 
-/// Hashes the Action payload hashes in wire order without a count or length.
+/// Hashes the JoinSplit payload hashes in wire order without a count or length.
 pub fn ironwood_opaque_payloads_digest<'d>(
     payloads: impl IntoIterator<Item = &'d [u8]>,
 ) -> [u8; 32] {
@@ -300,6 +292,31 @@ pub fn ironwood_opaque_payloads_digest<'d>(
         h.update(&ironwood_opaque_payload_hash(payload));
     }
     h.finalize().as_bytes().try_into().expect("32-byte hash")
+}
+
+fn joinsplit_digest(bundle: &crate::IronwoodJoinSplitBundle<'_>) -> Hash {
+    let mut compact = hasher(b"ZTxIdIWJSCompact");
+    let mut memos = hasher(b"ZTxIdIWJSMemos__");
+    let mut remaining = hasher(b"ZTxIdIWJSNonComp");
+    for pair in &bundle.pairs {
+        compact.update(pair.nullifier);
+        compact.update(pair.cmx);
+        compact.update(pair.ephemeral_key);
+        compact.update(&pair.enc_ciphertext[..52]);
+        memos.update(&pair.enc_ciphertext[52..564]);
+        remaining.update(&pair.enc_ciphertext[564..]);
+        remaining.update(pair.out_ciphertext);
+    }
+    let payloads =
+        ironwood_opaque_payloads_digest(bundle.pairs.iter().map(|p| p.payload.as_slice()));
+    hasher(b"ZTxIdIWJoinSplit")
+        .update(&[bundle.pairs.len() as u8])
+        .update(bundle.anchor)
+        .update(compact.finalize().as_bytes())
+        .update(memos.finalize().as_bytes())
+        .update(remaining.finalize().as_bytes())
+        .update(&payloads)
+        .finalize()
 }
 
 /// ZIP 248 commits to the map entries in wire order, excluding the map counts.
@@ -325,16 +342,12 @@ fn v7(tx: &TransactionView<'_>, fields: &crate::V7Fields<'_>) -> [u8; 32] {
                 true,
             ),
             4 if fields.ironwood_joinsplit().is_some() => {
-                hasher(b"ZTxIdIWRecovery_").update(payload).finalize()
+                joinsplit_digest(fields.ironwood_joinsplit().expect("parsed JoinSplit"))
             }
             4 => action_digest(
                 tx.ironwood(),
                 &ActionDomain {
-                    bundle: if tx.ironwood().is_some_and(ActionBundle::has_opaque_payloads) {
-                        b"ZTxIdIrnV2Effect"
-                    } else {
-                        b"ZTxIdIronwd_Hash"
-                    },
+                    bundle: b"ZTxIdIronwd_Hash",
                     ..IRONWOOD_V6
                 },
                 true,
@@ -342,9 +355,7 @@ fn v7(tx: &TransactionView<'_>, fields: &crate::V7Fields<'_>) -> [u8; 32] {
             _ => unreachable!("registered effecting bundle"),
         };
         let variant = if ty == 4 && fields.ironwood_joinsplit().is_some() {
-            3
-        } else if ty == 4 && tx.ironwood().is_some_and(ActionBundle::has_opaque_payloads) {
-            crate::v7::OPAQUE_PAYLOADS_VARIANT as u8
+            crate::v7::JOINSPLIT_VARIANT as u8
         } else {
             0
         };
