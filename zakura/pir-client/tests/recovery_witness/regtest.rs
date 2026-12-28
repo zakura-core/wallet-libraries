@@ -1,6 +1,6 @@
 //! Recover two mined notes from SQLite, first while the recent one is in the tail,
 //! then after more blocks have filled its section or PIR group.
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 use incrementalmerkletree::frontier::Frontier;
 use orchard::{
@@ -38,79 +38,10 @@ use zcash_client_sqlite::{
 use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork};
 
 use super::{NaiveTree, ORIGIN, Service};
-use node::{Backend, Node};
+use crate::services::{Backend, Node, run_services};
 
+mod blocks;
 mod compact;
-#[path = "../../examples/pq_shielded_wallet/fixture.rs"]
-mod fixture;
-use fixture::Phase;
-mod funding;
-mod node;
-
-#[tokio::test]
-#[ignore = "requires Regtest, Ztreamer and optimized wallet proofs"]
-async fn withdraw_switch_and_pay_remote() {
-    withdraw_switch_and_pay(Backend::Remote).await;
-}
-
-#[tokio::test]
-#[ignore = "requires Ztreamer with embedded Regtest and optimized wallet proofs"]
-async fn withdraw_switch_and_pay_embedded() {
-    withdraw_switch_and_pay(Backend::Embedded).await;
-}
-
-const WITHDRAWAL_HEIGHT: u32 = fixture::NU9_HEIGHT + 2;
-
-async fn withdraw_switch_and_pay(backend: Backend) {
-    // Check fees independently of the scanner that builds the transactions.
-    const SWITCH_FEE_PER_OUTPUT: u64 = 94_000;
-    const PAYMENT_FEE_PER_OUTPUT: u64 = 32_000;
-    let dir = tempfile::tempdir().unwrap();
-    let (node, value) = funding::fund(dir.path(), backend).await;
-    let mut expected = Vec::<String>::new();
-    for (phase, height, count) in [
-        (Phase::WithdrawAndSwitch, WITHDRAWAL_HEIGHT, 2),
-        (Phase::Pay, WITHDRAWAL_HEIGHT + 1, 1),
-        (Phase::Verify, WITHDRAWAL_HEIGHT + 2, 0),
-    ] {
-        let name = serde_json::to_value(phase).unwrap();
-        run_services(dir.path(), &node, "", height, name.as_str().unwrap());
-        let (ids, mut received): (Vec<String>, Vec<(String, u64)>) =
-            serde_json::from_slice(&std::fs::read(dir.path().join("transfers.json")).unwrap())
-                .unwrap();
-        assert_eq!(ids.len(), count);
-        // Only the Orchard switch creates Ironwood notes. Both are then spent
-        // together, so the payment splits its fee across the two outputs.
-        let amount = if matches!(phase, Phase::Verify) {
-            value - SWITCH_FEE_PER_OUTPUT - PAYMENT_FEE_PER_OUTPUT
-        } else {
-            value - SWITCH_FEE_PER_OUTPUT
-        };
-        let mut want = expected
-            .into_iter()
-            .flat_map(|id| [(id.clone(), amount), (id, amount)])
-            .collect::<Vec<_>>();
-        want.sort();
-        received.sort();
-        assert_eq!(received, want, "restored payments during {phase:?}");
-        if count > 0 {
-            node.mine(1).await;
-            let block = node
-                .call("getblock", serde_json::json!([(height + 1).to_string(), 1]))
-                .await;
-            for id in &ids {
-                assert!(
-                    block["tx"].as_array().unwrap().iter().any(|tx| tx == id),
-                    "missing {phase:?} transfer {id}"
-                );
-            }
-        }
-        expected = ids
-            .into_iter()
-            .skip(usize::from(matches!(phase, Phase::WithdrawAndSwitch)))
-            .collect();
-    }
-}
 
 const NETWORK: &str = "Regtest";
 const POOL: Pool = Pool::Ironwood;
@@ -400,22 +331,6 @@ async fn recover(mode: Mode) {
     }
 }
 
-fn run_services(dir: &Path, node: &Node, genesis: &str, height: u32, phase: &str) {
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recovery_witness/regtest/services.py");
-    let status = Command::new("python3")
-        .arg(script)
-        .args([&node.url, genesis, &height.to_string(), phase])
-        .args(node.embedded_grpc.map(|port| port.to_string()))
-        .current_dir(dir)
-        .status()
-        .unwrap();
-    assert!(
-        status.success(),
-        "live Regtest service check failed at height {height}"
-    );
-}
-
 fn check_services(
     dir: &Path,
     node: &Node,
@@ -428,7 +343,7 @@ fn check_services(
         node,
         &hex::encode(blocks[0].prev_hash().0),
         trusted.height,
-        "",
+        None,
     );
     let indexed: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(dir.join("compact.json")).unwrap()).unwrap();

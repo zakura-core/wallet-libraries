@@ -5,6 +5,7 @@ use orchard::circuit::{
 };
 use secrecy::ExposeSecret;
 use zakura_recovery_tree::{RecoveryFrontier, TailBlock};
+use zcash_client_backend::data_api::chain::BlockSource as _;
 use zcash_client_backend::{pq_shielded::create, recovery::RecoveryTreeWrite};
 use zcash_primitives::transaction::v7::pq_shielded::{Operation, Verifier};
 

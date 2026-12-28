@@ -1,12 +1,27 @@
 //! Exercise NU9 proposals on scanned SQLite wallets without a node.
-mod single;
-use super::*;
+#[path = "single_note.rs"]
+mod single_note;
+use zakura_pir_client::recovery_witness::{Leaf, Pool, TreeState};
 use zcash_client_backend::{
-    data_api::{Account, WalletRead, WalletWrite},
+    data_api::{
+        Account, WalletRead, WalletWrite,
+        testing::{AddressType, FakeCompactOutput, IronwoodFvk, TestBuilder, TestState},
+    },
     pq_shielded::{Error as TransactionError, IronwoodReceiver, Request, SpendingKeys, propose},
     pq_transparent::PqTransparentReceiver,
 };
-use zcash_protocol::consensus::{BranchId, Parameters};
+use zcash_client_sqlite::testing::{
+    BlockCache,
+    db::{TestDb, TestDbFactory},
+};
+use zcash_primitives::block::BlockHash;
+use zcash_protocol::{
+    consensus::{BlockHeight, BranchId, Parameters},
+    local_consensus::LocalNetwork,
+    value::Zatoshis,
+};
+
+const ACTIVATION: u32 = 100_000;
 
 fn request(network: &LocalNetwork, pool: Pool) -> Request {
     use zcash_address::unified::PqScheme;
