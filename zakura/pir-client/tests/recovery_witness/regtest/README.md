@@ -76,9 +76,10 @@ The driver shields a mature mining reward before NU6.3. Only this funding
 step uses the historical transaction builder, since the current builder
 does not originate deposits into the old Orchard pool. After NU9 activates,
 a sandboxed wallet scans the chain, checks both frozen roots and submits
-one withdrawal from each pool to Ironwood. A second wallet spends one
-output from each withdrawal. The driver checks the transaction IDs in
-mined blocks and a third wallet scans for the resulting payment.
+a Sapling withdrawal to one PQ transparent output and an Orchard key switch
+to two Ironwood notes. A second wallet imports its post-switch viewing key
+and spends both notes in a payment. The driver checks the transaction IDs
+in mined blocks and a third wallet scans for the resulting payment.
 
 The scanner asks the wallet for a proposal before supplying spending keys.
 The wallet checks the selected notes and anchors, uses Common to prove the

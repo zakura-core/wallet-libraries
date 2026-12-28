@@ -5,11 +5,11 @@ use std::{path::Path, process::Command};
 use incrementalmerkletree::frontier::Frontier;
 use orchard::{
     circuit::{
-        LegacyLeaf, RecoveryAnchor, RecoveryPath,
-        ironwood_joinsplit::{
-            SpendingKeyJoinSplitInput, SpendingKeyJoinSplitKey, SpendingKeyJoinSplitWitness,
-        },
+        KeyCommitment, KeyCommitmentExtra, KeySwitchAuthKey, KeySwitchOrchardKey,
+        KeySwitchValidityKey, LegacyLeaf, RecoveryAnchor, RecoveryPath,
+        ironwood_joinsplit::JoinSplitWitness,
     },
+    hardware_wallet::DeviceSecrets,
     keys::{FullViewingKey, Scope, SpendingKey},
     tree::MerkleHashOrchard,
     value::NoteValue,
@@ -63,7 +63,7 @@ const WITHDRAWAL_HEIGHT: u32 = fixture::NU9_HEIGHT + 2;
 
 async fn recovery_transfers(backend: Backend) {
     // Check fees independently of the scanner that builds the transactions.
-    const WITHDRAWAL_FEE_PER_OUTPUT: u64 = 64_000;
+    const SWITCH_FEE_PER_OUTPUT: u64 = 94_000;
     const PAYMENT_FEE_PER_OUTPUT: u64 = 32_000;
     let dir = tempfile::tempdir().unwrap();
     let (node, value) = funding::fund(dir.path(), backend).await;
@@ -79,12 +79,12 @@ async fn recovery_transfers(backend: Backend) {
             serde_json::from_slice(&std::fs::read(dir.path().join("transfers.json")).unwrap())
                 .unwrap();
         assert_eq!(ids.len(), count);
-        // Each withdrawal pays half its fee per output. The final payment
-        // spends one output of each withdrawal and splits its own fee too.
+        // Only the Orchard switch creates Ironwood notes. Both are then spent
+        // together, so the payment splits its fee across the two outputs.
         let amount = if matches!(phase, Phase::Verify) {
-            value - WITHDRAWAL_FEE_PER_OUTPUT - PAYMENT_FEE_PER_OUTPUT
+            value - SWITCH_FEE_PER_OUTPUT - PAYMENT_FEE_PER_OUTPUT
         } else {
-            value - WITHDRAWAL_FEE_PER_OUTPUT
+            value - SWITCH_FEE_PER_OUTPUT
         };
         let mut want = expected
             .into_iter()
@@ -105,7 +105,10 @@ async fn recovery_transfers(backend: Backend) {
                 );
             }
         }
-        expected = ids;
+        expected = ids
+            .into_iter()
+            .skip(usize::from(matches!(phase, Phase::Closed)))
+            .collect();
     }
 }
 
@@ -326,7 +329,7 @@ async fn recover(mode: Mode) {
             .get_unspent_ironwood_notes_at_historical_height(account, height.into())
             .unwrap();
         assert_eq!(notes.len(), height as usize);
-        let inputs = std::array::from_fn(|i| {
+        let inputs: [_; 2] = std::array::from_fn(|i| {
             let position = positions[i];
             assert_eq!(siblings[i], expected.siblings(position));
             let note = *notes
@@ -342,31 +345,58 @@ async fn recover(mode: Mode) {
             .unwrap();
             assert_eq!(path.root().to_bytes(), trusted.root);
             (
-                SpendingKeyJoinSplitInput::new(note, path),
+                (note, path),
                 (receiver, NoteValue::from_raw(note.value().inner() - 1)),
             )
         });
         let outputs = inputs.each_ref().map(|(_, output)| *output);
-        let witness = SpendingKeyJoinSplitWitness::<2>::new(
-            *usk.orchard(),
+        let fvk = FullViewingKey::from(usk.orchard());
+        let inputs = std::array::from_fn(|i| {
+            inputs
+                .get(i)
+                .map(|(input, _)| input.clone())
+                .unwrap_or_else(|| {
+                    JoinSplitWitness::<10, 2>::dummy_input(&fvk, &mut rand_10::rng())
+                })
+        });
+        let witness = JoinSplitWitness::<10, 2>::new(
+            fvk,
             RecoveryAnchor::from_bytes(trusted.root),
-            inputs.map(|(input, _)| input),
+            inputs,
             outputs,
             rand_10::rng(),
         )
         .unwrap();
-        assert_eq!(witness.statement().value_balance, 2);
+        assert_eq!(witness.value_balance(), 2);
         proofs.push(witness);
         if matches!(mode, Mode::Live(_)) {
             break;
         }
     }
     drop(node);
-    let key = SpendingKeyJoinSplitKey::<2>::new().unwrap();
+    let key = KeySwitchValidityKey::new().unwrap();
+    let auth = KeySwitchAuthKey::new().unwrap();
+    let orchard = KeySwitchOrchardKey::new().unwrap();
     let sighash = [0x5a; 32];
     for witness in proofs {
-        let proof = key.prove(&witness, &sighash).unwrap();
-        assert!(key.verify(witness.statement(), &sighash, &proof));
+        let extra = KeyCommitmentExtra::for_key_switch(&witness.nullifiers()[0]);
+        let trapdoor = DeviceSecrets::derive(usk.orchard())
+            .trapdoor_secret
+            .trapdoor(&extra);
+        let commitment =
+            KeyCommitment::derive(&FullViewingKey::from(usk.orchard()), &extra, &trapdoor);
+        let approval = auth
+            .prove(usk.orchard(), &extra, &trapdoor, &sighash)
+            .unwrap();
+        let proof = key.prove(&witness, &extra, &trapdoor, sighash).unwrap();
+        assert!(key.verify(
+            &auth,
+            &orchard,
+            &commitment,
+            approval.as_bytes(),
+            &[(&witness.instance(sighash), &proof)],
+            &[]
+        ));
     }
 }
 
