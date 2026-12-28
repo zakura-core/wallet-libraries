@@ -48,11 +48,9 @@ impl std::error::Error for TransactionReadError {}
 /// Parse a transaction for history or identification. Reading an ID from
 /// untrusted bytes does not authorize spending. Use the independently
 /// resolved network parameters when building or approving payments.
-/// Key switches and Bonsai payments are included. Recovery bundles are excluded
-/// because ordinary wallet ingestion cannot discover their spends or decrypt
-/// their outputs.
+/// Key switches, Bonsai payments and recoveries are included.
 pub fn read_history_transaction(bytes: &[u8], legacy: BranchId) -> std::io::Result<Transaction> {
-    if let Some(envelope) = read_nu9_envelope(bytes, BundleId::BONSAI_JOINSPLIT)? {
+    if let Some(envelope) = read_nu9_envelope(bytes)? {
         return Transaction::from_v7_envelope_with_recovery(envelope);
     }
     let branch = match bytes.get(..12) {
@@ -75,23 +73,17 @@ pub fn read_history_transaction(bytes: &[u8], legacy: BranchId) -> std::io::Resu
 
 /// Decode exactly one locally constructed transaction for broadcast or retry.
 ///
-/// With `recovery-transactions`, also accepts NU9 recoveries whose spends the
-/// wallet recorded at creation. Use [`read_history_transaction`] for ingestion.
 /// This checks encoding only. It does not verify proofs or the active branch.
 pub fn read_transaction_for_broadcast(
     bytes: &[u8],
     legacy: BranchId,
 ) -> std::io::Result<Transaction> {
-    #[cfg(feature = "recovery-transactions")]
-    if let Some(envelope) = read_nu9_envelope(bytes, BundleId::IRONWOOD_JOINSPLIT)? {
-        return Transaction::from_v7_envelope_with_recovery(envelope);
-    }
     read_history_transaction(bytes, legacy)
 }
 
-/// Reads the envelope of a v7 transaction in the NU9 branch that has a `bundle` in its effects,
-/// or returns `None` for any other transaction.
-fn read_nu9_envelope(bytes: &[u8], bundle: BundleId) -> std::io::Result<Option<Envelope>> {
+/// Reads the envelope of a v7 transaction in the NU9 branch with JoinSplits, or returns `None`
+/// for any other transaction.
+fn read_nu9_envelope(bytes: &[u8]) -> std::io::Result<Option<Envelope>> {
     if !bytes.starts_with(&[7, 0, 0, 128])
         || bytes.get(8..12) != Some(&u32::from(BranchId::Nu9).to_le_bytes()[..])
     {
@@ -102,7 +94,8 @@ fn read_nu9_envelope(bytes: &[u8], bundle: BundleId) -> std::io::Result<Option<E
     if !reader.is_empty() {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
-    let found = (envelope.effect_bundles().iter()).any(|b| b.bundle == bundle);
+    let joinsplits = [BundleId::BONSAI_JOINSPLIT, BundleId::IRONWOOD_JOINSPLIT];
+    let found = (envelope.effect_bundles().iter()).any(|b| joinsplits.contains(&b.bundle));
     Ok(found.then_some(envelope))
 }
 

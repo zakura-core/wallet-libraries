@@ -15,8 +15,9 @@ and this library adheres to Rust's notion of
   addresses, and `decrypt_transaction_with_switched_keys` takes it.
   `AccountBalance::switched_ironwood_balance` counts these notes, and
   `AccountBalance::ironwood_balance` leaves them out.
-- `decrypt_transaction` and `read_history_transaction` read key switches and
-  Bonsai payments, and storing one marks every note it spends as spent.
+- `decrypt_transaction` and `read_history_transaction` read key switches,
+  Bonsai payments and recoveries, and storing one marks every note it spends as
+  spent.
 - `CompactTx::ironwood_spend_nullifiers`, the nullifiers of a key switch that
   none of its outputs takes. Scans mark the matching notes as spent.
 
@@ -25,7 +26,6 @@ and this library adheres to Rust's notion of
   lists only funded notes. Both proposal and creation
   require a continuous wallet scan through the current tip.
   `read_transaction_for_broadcast` decodes signed recoveries for submission.
-  Ordinary history readers continue to reject them.
 
 - Client bindings for Ztreamer recovery queries under `recovery-trees`.
   `RecoveryRoots::freeze_at` stops block downloads at a closed pool’s final tree.
@@ -47,6 +47,7 @@ and this library adheres to Rust's notion of
 
 ### Changed
 
+- `data_api::ll::TxMeta` returns the nullifiers of spent notes by value.
 - Use Common 8.0.0-alpha.6. The standard fee rule now takes `IronwoodFeeInputs`
   so fees account for opaque payloads as well as the number of actions.
 

@@ -444,11 +444,11 @@ where
                 tx_ref,
                 #[cfg(feature = "transparent-inputs")]
                 None.iter(),
-                tx.sapling_spends().iter().map(|spend| spend.nf()),
+                tx.sapling_spends().iter().map(|spend| *spend.nf()),
                 #[cfg(feature = "orchard")]
-                tx.orchard_spends().iter().map(|spend| spend.nf()),
+                tx.orchard_spends().iter().map(|spend| *spend.nf()),
                 #[cfg(feature = "orchard")]
-                tx.ironwood_spends().iter().map(|spend| spend.nf()),
+                tx.ironwood_spends().iter().map(|spend| *spend.nf()),
             )
             .map_err(PutBlocksError::Storage)?;
 
@@ -1089,11 +1089,7 @@ where
             .iter()
             .flat_map(|b| b.vin.iter())
             .map(|txin| txin.prevout()),
-        d_tx.tx()
-            .sapling_bundle()
-            .iter()
-            .flat_map(|b| b.shielded_spends().iter())
-            .map(|spend| spend.nullifier()),
+        d_tx.tx().sapling_spent_note_nullifiers(),
         #[cfg(feature = "orchard")]
         d_tx.tx().orchard_spent_note_nullifiers(),
         #[cfg(feature = "orchard")]
@@ -1353,9 +1349,9 @@ fn mark_notes_spent<'a, DbT>(
     #[cfg(feature = "transparent-inputs")] transparent_prevouts: impl Iterator<
         Item = &'a transparent::bundle::OutPoint,
     >,
-    sapling_nfs: impl Iterator<Item = &'a sapling::Nullifier>,
-    #[cfg(feature = "orchard")] orchard_nfs: impl Iterator<Item = &'a orchard::note::Nullifier>,
-    #[cfg(feature = "orchard")] ironwood_nfs: impl Iterator<Item = &'a orchard::note::Nullifier>,
+    sapling_nfs: impl Iterator<Item = sapling::Nullifier>,
+    #[cfg(feature = "orchard")] orchard_nfs: impl Iterator<Item = orchard::note::Nullifier>,
+    #[cfg(feature = "orchard")] ironwood_nfs: impl Iterator<Item = orchard::note::Nullifier>,
 ) -> Result<bool, <DbT as LowLevelWalletRead>::Error>
 where
     DbT: LowLevelWalletWrite,
@@ -1370,19 +1366,19 @@ where
 
     // Mark Sapling notes as spent when we observe their nullifiers.
     for nf in sapling_nfs {
-        has_wallet_shielded_spend |= wallet_db.mark_sapling_note_spent(nf, tx_ref)?;
+        has_wallet_shielded_spend |= wallet_db.mark_sapling_note_spent(&nf, tx_ref)?;
     }
 
     // Mark Orchard notes as spent when we observe their nullifiers.
     #[cfg(feature = "orchard")]
     for nf in orchard_nfs {
-        has_wallet_shielded_spend |= wallet_db.mark_orchard_note_spent(nf, tx_ref)?;
+        has_wallet_shielded_spend |= wallet_db.mark_orchard_note_spent(&nf, tx_ref)?;
     }
 
     // Mark Ironwood notes as spent when we observe their nullifiers.
     #[cfg(feature = "orchard")]
     for nf in ironwood_nfs {
-        has_wallet_shielded_spend |= wallet_db.mark_ironwood_note_spent(nf, tx_ref)?;
+        has_wallet_shielded_spend |= wallet_db.mark_ironwood_note_spent(&nf, tx_ref)?;
     }
 
     Ok(has_wallet_shielded_spend)

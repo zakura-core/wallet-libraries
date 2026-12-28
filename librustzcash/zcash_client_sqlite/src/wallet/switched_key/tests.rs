@@ -7,7 +7,7 @@ use orchard::{
     value::NoteValue,
 };
 use zcash_client_backend::data_api::{
-    Account as _, WalletRead as _,
+    Account as _, WalletRead as _, read_history_transaction,
     testing::{AddressType, IronwoodFvk, TestBuilder, TestState},
     wallet::{
         ConfirmationsPolicy, TargetHeight, decrypt_and_store_transaction,
@@ -23,6 +23,7 @@ use zcash_primitives::{
             bonsai_joinsplit::{
                 Authorization, Effects, JoinSplit, KeySwitchAuthorization, Kind, minimum_fee,
             },
+            ironwood_joinsplit::{self, Pair},
         },
     },
 };
@@ -116,6 +117,28 @@ fn spendable(st: &State) -> [Vec<Note>; 2] {
     [old, switched].map(|notes| notes.unwrap().iter().map(|note| *note.note()).collect())
 }
 
+/// Two notes of the switched key, made from the inputs with these nullifiers, and their outputs.
+fn switched_notes(
+    st: &State,
+    values: [u64; 2],
+    nullifiers: [[u8; 32]; 2],
+) -> [(Note, JoinSplitOutput); 2] {
+    let new = keys(st).1;
+    [0, 1].map(|i| {
+        let rho = Rho::from_bytes(&nullifiers[i]).unwrap();
+        let note = Note::from_parts(
+            new.address_at(0u32, Scope::Internal),
+            NoteValue::from_raw(values[i]),
+            rho,
+            RandomSeed::from_bytes([3 + i as u8; 32], &rho).unwrap(),
+            NoteVersion::V3,
+        )
+        .unwrap();
+        let output = JoinSplitOutput::rebuild(&new.to_ovk(Scope::Internal), note, [0; 512]);
+        (note, output.unwrap())
+    })
+}
+
 /// Moves `notes` of the account to two notes of the switched key, with bytes in place of the
 /// proofs. They are the inputs of the JoinSplit from `first_input` on. Returns the transaction,
 /// its fee and the new notes.
@@ -124,7 +147,7 @@ fn key_switch(
     notes: &[Note],
     first_input: usize,
 ) -> (Transaction, Zatoshis, [Note; 2]) {
-    let (old, new) = keys(st);
+    let old = keys(st).0;
     // The unused inputs reveal nullifiers of notes that don't exist.
     let nullifiers: Vec<_> = (0..10)
         .map(
@@ -137,25 +160,13 @@ fn key_switch(
     let fee = minimum_fee(&[10], 0).unwrap();
     let total: u64 = notes.iter().map(|note| note.value().inner()).sum();
     let first = 1_000_000;
-    let made = [first, total - u64::from(fee) - first];
-    let made = [0, 1].map(|i| {
-        let rho = Rho::from_bytes(&nullifiers[i].to_bytes()).unwrap();
-        Note::from_parts(
-            new.address_at(0u32, Scope::Internal),
-            NoteValue::from_raw(made[i]),
-            rho,
-            RandomSeed::from_bytes([3 + i as u8; 32], &rho).unwrap(),
-            NoteVersion::V3,
-        )
-        .unwrap()
-    });
-    let ovk = new.to_ovk(Scope::Internal);
-    let outputs = made.map(|note| JoinSplitOutput::rebuild(&ovk, note, [0; 512]).unwrap());
+    let values = [first, total - u64::from(fee) - first];
+    let made = switched_notes(st, values, [0, 1].map(|i| nullifiers[i].to_bytes()));
     let payloads = vec![OpaquePayload::from_bytes(vec![0; 1600]).unwrap(); 2];
     let joinsplit = JoinSplit {
         nullifiers,
         value_balance: fee.into(),
-        outputs: outputs.to_vec(),
+        outputs: made.iter().map(|(_, output)| output.clone()).collect(),
     };
     let kind = Kind::KeySwitch {
         commitment: [0; 64],
@@ -176,7 +187,7 @@ fn key_switch(
             }),
         })
         .unwrap();
-    (tx, fee, made)
+    (tx, fee, made.map(|(note, _)| note))
 }
 
 /// What the wallet's one transaction since NU9 did to the account's balance, and the number of
@@ -238,6 +249,51 @@ fn a_key_switch_moves_the_notes_of_an_account_to_its_switched_key() {
     let (height, _) = st.generate_next_block_from_tx(1, &tx);
     st.scan_cached_blocks(height, 1);
     assert_switched(&st, fee, made);
+}
+
+/// A wallet that reads a recovery which pays its switched key counts the new notes, and not the
+/// ones it spends, before the transaction is mined.
+#[test]
+fn a_recovery_moves_notes_to_the_switched_key() {
+    let mut st = wallet();
+    let (old, new) = keys(&st);
+    set_key(&mut st, &new).unwrap();
+    let spent = &spendable(&st)[0];
+    let nullifiers = [0, 1].map(|i| spent[i].nullifier(&old).to_bytes());
+    let fee = Zatoshis::const_from_u64(128_000);
+    let left = OLD.iter().sum::<u64>() - u64::from(fee);
+    let pairs = switched_notes(&st, [1_000_000, left - 1_000_000], nullifiers)
+        .into_iter()
+        .zip(nullifiers)
+        .map(|((_, output), nullifier)| Pair {
+            nullifier,
+            cmx: output.cmx().to_bytes(),
+            epk: output.ephemeral_key().0,
+            enc_ciphertext: *output.enc_ciphertext(),
+            out_ciphertext: *output.out_ciphertext(),
+            payload: [0; 1600],
+        })
+        .collect::<Vec<_>>();
+    let header = Header {
+        consensus_branch_id: BranchId::Nu9.into(),
+        expiry_height: NU9 + 20,
+    };
+    let tx = ironwood_joinsplit::Effects::new(header, fee, [0; 32], &pairs)
+        .and_then(|effects| effects.with_proof(vec![1]))
+        .unwrap();
+    let mut bytes = vec![];
+    tx.envelope().write(&mut bytes).unwrap();
+    let tx = read_history_transaction(&bytes, BranchId::Nu9).unwrap();
+
+    let network = *st.network();
+    decrypt_and_store_transaction(&network, st.wallet_mut().db_mut(), &tx, None).unwrap();
+    let account = st.test_account().unwrap().id();
+    let summary = (st.get_wallet_summary(ConfirmationsPolicy::MIN)).unwrap();
+    let balance = &summary.account_balances()[&account];
+    assert_eq!(balance.total(), Zatoshis::const_from_u64(left));
+    assert_eq!(balance.total(), balance.switched_ironwood_balance().total());
+    let delta = -i64::from(ZatBalance::from(fee));
+    assert_eq!(history(&st, account), (delta, 0));
 }
 
 /// A wallet restored from its seed has only the chain. It finds the switched notes and that the

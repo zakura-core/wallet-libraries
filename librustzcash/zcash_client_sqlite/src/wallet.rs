@@ -167,10 +167,9 @@ use {
     zcash_client_backend::{data_api::DecryptedTransaction, wallet::WalletTransparentOutput},
 };
 
+use zcash_client_backend::data_api::ll::TxMeta as _;
 #[cfg(feature = "orchard")]
-use zcash_client_backend::data_api::{
-    IRONWOOD_SHARD_HEIGHT, ORCHARD_SHARD_HEIGHT, ll::TxMeta as _,
-};
+use zcash_client_backend::data_api::{IRONWOOD_SHARD_HEIGHT, ORCHARD_SHARD_HEIGHT};
 #[cfg(not(feature = "orchard"))]
 use zcash_client_backend::data_api::{
     PublicTransactionEnhancementRequest, enhance_pir::TransactionEnhancementWork,
@@ -3833,31 +3832,6 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
 
     let mut detectable_via_scanning = false;
 
-    // NU9 withdrawals and JoinSplits are separate from ordinary pool bundles.
-    // Record their spends in the same transaction as the bytes and sent outputs.
-    #[cfg(feature = "orchard")]
-    if let Some(recovery) = sent_tx.tx().recovery_bundles() {
-        use zcash_primitives::transaction::v7::ironwood_joinsplit::closed;
-        let nullifier = |bytes: &[u8; 32]| {
-            Option::from(::orchard::note::Nullifier::from_bytes(bytes)).ok_or_else(|| {
-                SqliteClientError::CorruptedData("Invalid recovery nullifier".to_string())
-            })
-        };
-        if let Some(source) = recovery.withdrawal() {
-            for nf in source.statement().nullifiers {
-                detectable_via_scanning |= if source.bundle() == closed::SAPLING {
-                    sapling::mark_sapling_note_spent(conn, tx_ref, &::sapling::Nullifier(nf))?
-                } else {
-                    orchard::mark_orchard_note_spent(conn, tx_ref, &nullifier(&nf)?)?
-                };
-            }
-        }
-        for pair in recovery.joinsplit().pairs() {
-            detectable_via_scanning |=
-                orchard::mark_ironwood_note_spent(conn, tx_ref, &nullifier(&pair.nullifier)?)?;
-        }
-    }
-
     // Mark notes as spent.
     //
     // This locks the notes so they aren't selected again by a subsequent call to
@@ -3866,11 +3840,8 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
     //
     // Assumes that create_spend_to_address() will never be called in parallel, which is a
     // reasonable assumption for a light client such as a mobile phone.
-    if let Some(bundle) = sent_tx.tx().sapling_bundle() {
-        for spend in bundle.shielded_spends() {
-            detectable_via_scanning |=
-                sapling::mark_sapling_note_spent(conn, tx_ref, spend.nullifier())?;
-        }
+    for nf in sent_tx.tx().sapling_spent_note_nullifiers() {
+        detectable_via_scanning |= sapling::mark_sapling_note_spent(conn, tx_ref, &nf)?;
     }
     #[cfg(not(feature = "orchard"))]
     if sent_tx.tx().orchard_bundle().is_some() || sent_tx.tx().ironwood_bundle().is_some() {
@@ -3879,10 +3850,10 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
     #[cfg(feature = "orchard")]
     {
         for nf in sent_tx.tx().orchard_spent_note_nullifiers() {
-            detectable_via_scanning |= orchard::mark_orchard_note_spent(conn, tx_ref, nf)?;
+            detectable_via_scanning |= orchard::mark_orchard_note_spent(conn, tx_ref, &nf)?;
         }
         for nf in sent_tx.tx().ironwood_spent_note_nullifiers() {
-            detectable_via_scanning |= orchard::mark_ironwood_note_spent(conn, tx_ref, nf)?;
+            detectable_via_scanning |= orchard::mark_ironwood_note_spent(conn, tx_ref, &nf)?;
         }
     }
 

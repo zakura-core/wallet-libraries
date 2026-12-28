@@ -17,7 +17,10 @@ use zcash_address::ZcashAddress;
 use zcash_keys::address::Receiver;
 use zcash_primitives::{
     block::BlockHash,
-    transaction::{Transaction, TransactionData},
+    transaction::{
+        Transaction, TransactionData,
+        v7::{BundleId, ironwood_joinsplit::closed},
+    },
 };
 use zcash_protocol::{
     ShieldedPool, TxId,
@@ -53,18 +56,18 @@ pub trait TxMeta {
     fn transparent_spends(&self) -> impl Iterator<Item = &OutPoint>;
 
     /// Returns an iterator over the nullifiers of Sapling notes spent in this transaction.
-    fn sapling_spent_note_nullifiers(&self) -> impl Iterator<Item = &::sapling::Nullifier>;
+    fn sapling_spent_note_nullifiers(&self) -> impl Iterator<Item = ::sapling::Nullifier>;
 
     /// Returns an iterator over the nullifiers of Orchard notes spent in this transaction.
     #[cfg(feature = "orchard")]
-    fn orchard_spent_note_nullifiers(&self) -> impl Iterator<Item = &::orchard::note::Nullifier>;
+    fn orchard_spent_note_nullifiers(&self) -> impl Iterator<Item = ::orchard::note::Nullifier>;
 
     /// Returns an iterator over the nullifiers of Ironwood notes spent in this transaction.
     ///
     /// Ironwood nullifiers share the Orchard nullifier type, but identify notes in the Ironwood
     /// pool (the transaction's Ironwood bundle, distinct from its Orchard bundle).
     #[cfg(feature = "orchard")]
-    fn ironwood_spent_note_nullifiers(&self) -> impl Iterator<Item = &::orchard::note::Nullifier>;
+    fn ironwood_spent_note_nullifiers(&self) -> impl Iterator<Item = ::orchard::note::Nullifier>;
 
     /// Returns the fee paid by this transaction, given a function that can retrieve the value of
     /// prior transparent outputs spent in the transaction.
@@ -83,6 +86,23 @@ pub trait TxMeta {
         F: FnMut(&OutPoint) -> Result<Option<Zatoshis>, E>;
 }
 
+/// The nullifiers that a recovery reveals in the closed pool `source`.
+fn withdrawn_nullifiers(tx: &Transaction, source: BundleId) -> impl Iterator<Item = [u8; 32]> {
+    tx.recovery_bundles()
+        .and_then(|bundles| bundles.withdrawal())
+        .filter(|withdrawal| withdrawal.bundle() == source)
+        .into_iter()
+        .flat_map(|withdrawal| withdrawal.statement().nullifiers)
+}
+
+/// The nullifiers among `encodings`. A valid recovery has no others.
+#[cfg(feature = "orchard")]
+fn orchard_nullifiers(
+    encodings: impl Iterator<Item = [u8; 32]>,
+) -> impl Iterator<Item = ::orchard::note::Nullifier> {
+    encodings.filter_map(|bytes| ::orchard::note::Nullifier::from_bytes(&bytes).into())
+}
+
 impl TxMeta for Transaction {
     #[cfg(feature = "transparent-inputs")]
     fn transparent_spends(&self) -> impl Iterator<Item = &OutPoint> {
@@ -91,33 +111,46 @@ impl TxMeta for Transaction {
             .flat_map(|bundle| bundle.vin.iter().map(|txin| txin.prevout()))
     }
 
-    fn sapling_spent_note_nullifiers(&self) -> impl Iterator<Item = &::sapling::Nullifier> {
-        self.sapling_bundle().into_iter().flat_map(|bundle| {
-            bundle
-                .shielded_spends()
-                .iter()
-                .map(|spend| spend.nullifier())
-        })
+    fn sapling_spent_note_nullifiers(&self) -> impl Iterator<Item = ::sapling::Nullifier> {
+        self.sapling_bundle()
+            .into_iter()
+            .flat_map(|bundle| {
+                bundle
+                    .shielded_spends()
+                    .iter()
+                    .map(|spend| *spend.nullifier())
+            })
+            .chain(withdrawn_nullifiers(self, closed::SAPLING).map(::sapling::Nullifier))
     }
 
     #[cfg(feature = "orchard")]
-    fn orchard_spent_note_nullifiers(&self) -> impl Iterator<Item = &::orchard::note::Nullifier> {
+    fn orchard_spent_note_nullifiers(&self) -> impl Iterator<Item = ::orchard::note::Nullifier> {
         let key_switch = (self.orchard_key_switch().into_iter())
-            .flat_map(|bundle| bundle.spends().iter().flat_map(|spend| &spend.nullifiers));
+            .flat_map(|bundle| bundle.spends().iter().flat_map(|spend| spend.nullifiers));
         self.orchard_bundle()
             .into_iter()
-            .flat_map(|bundle| bundle.actions().iter().map(|action| action.nullifier()))
+            .flat_map(|bundle| bundle.actions().iter().map(|action| *action.nullifier()))
             .chain(key_switch)
+            .chain(orchard_nullifiers(withdrawn_nullifiers(
+                self,
+                closed::ORCHARD,
+            )))
     }
 
     #[cfg(feature = "orchard")]
-    fn ironwood_spent_note_nullifiers(&self) -> impl Iterator<Item = &::orchard::note::Nullifier> {
+    fn ironwood_spent_note_nullifiers(&self) -> impl Iterator<Item = ::orchard::note::Nullifier> {
         let joinsplits = (self.bonsai_joinsplits().into_iter())
-            .flat_map(|bundle| bundle.joinsplits().iter().flat_map(|js| &js.nullifiers));
+            .flat_map(|bundle| bundle.joinsplits().iter().flat_map(|js| &js.nullifiers))
+            .copied();
+        let recovery = self.recovery_bundles().into_iter().flat_map(|bundles| {
+            let pairs = bundles.joinsplit().pairs();
+            pairs.map(|pair| pair.nullifier).collect::<Vec<_>>()
+        });
         self.ironwood_bundle()
             .into_iter()
-            .flat_map(|bundle| bundle.actions().iter().map(|action| action.nullifier()))
+            .flat_map(|bundle| bundle.actions().iter().map(|action| *action.nullifier()))
             .chain(joinsplits)
+            .chain(orchard_nullifiers(recovery))
     }
 
     fn fee_paid<E, F>(&self, get_prevout: F) -> Result<Option<Zatoshis>, E>
@@ -176,14 +209,16 @@ pub trait LowLevelWalletRead {
         #[cfg(feature = "transparent-inputs")]
         funding_accounts.extend(self.detect_accounts_transparent(tx.transparent_spends())?);
 
-        funding_accounts.extend(self.detect_accounts_sapling(tx.sapling_spent_note_nullifiers())?);
+        let sapling = tx.sapling_spent_note_nullifiers().collect::<Vec<_>>();
+        funding_accounts.extend(self.detect_accounts_sapling(sapling.iter())?);
 
         #[cfg(feature = "orchard")]
-        funding_accounts.extend(self.detect_accounts_orchard(tx.orchard_spent_note_nullifiers())?);
-
-        #[cfg(feature = "orchard")]
-        funding_accounts
-            .extend(self.detect_accounts_ironwood(tx.ironwood_spent_note_nullifiers())?);
+        {
+            let orchard = tx.orchard_spent_note_nullifiers().collect::<Vec<_>>();
+            funding_accounts.extend(self.detect_accounts_orchard(orchard.iter())?);
+            let ironwood = tx.ironwood_spent_note_nullifiers().collect::<Vec<_>>();
+            funding_accounts.extend(self.detect_accounts_ironwood(ironwood.iter())?);
+        }
 
         Ok(funding_accounts)
     }
