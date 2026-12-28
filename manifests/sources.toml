@@ -76,12 +76,6 @@ path = "zcash_client_sqlite"
 package = "zakura-client-sqlite"
 version = "0.2.0-rc.14"
 
-# Use the merged Bonsai changes until the next Common release.
-[common_git]
-git = "https://github.com/zakura-core/common.git"
-rev = "797ac95595adf0aac9353f146a2a7053f5f610c6"
-
-
 # Minimum compatible Common release; Cargo.lock records the tested versions.
 # The upstream dependency key is kept, so crate sources continue to say
 # `orchard::` and `zcash_primitives::` while resolving to the forks.
