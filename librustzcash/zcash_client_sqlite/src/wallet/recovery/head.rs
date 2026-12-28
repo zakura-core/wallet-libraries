@@ -97,7 +97,8 @@ fn notes<P: consensus::Parameters>(
     let (external, internal) = (KeyScope::EXTERNAL.encode(), KeyScope::INTERNAL.encode());
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT rn.id, tx.txid, rn.action_index, rn.diversifier, rn.value, rn.rho, rn.rseed,
-            rn.note_version, rn.one_time_key_id, rn.commitment_tree_position,
+            rn.note_version, rn.one_time_key_id, rn.switched_recipient,
+            rn.commitment_tree_position,
             accounts.ufvk, rn.recipient_key_scope, tx.mined_height,
             NULL AS max_shielding_input_height, lower.siblings
          FROM ironwood_received_notes rn

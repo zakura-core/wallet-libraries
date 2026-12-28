@@ -220,7 +220,7 @@ fn register<P: Parameters>(
 }
 
 /// Queues `range` for a forced rescan with historic priority.
-fn queue_rescan(
+pub(super) fn queue_rescan(
     conn: &rusqlite::Transaction<'_>,
     range: Range<BlockHeight>,
 ) -> Result<(), SqliteClientError> {
@@ -413,7 +413,7 @@ fn index_after(index: u64, by: u64) -> Result<u64, SqliteClientError> {
 }
 
 /// A corrupted-data error with `message`.
-fn corrupt(message: &str) -> SqliteClientError {
+pub(super) fn corrupt(message: &str) -> SqliteClientError {
     SqliteClientError::CorruptedData(message.to_owned())
 }
 

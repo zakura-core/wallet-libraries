@@ -45,11 +45,12 @@ pub(crate) fn to_received_note<P: consensus::Parameters>(
     // `ReceivedNoteId` must carry the pool the note was selected from, so that pool-filtered
     // exclusion (see `select_unspent_notes`) matches it rather than misrouting it to Orchard.
     let note_id = ReceivedNoteId(pool, row.get("id")?);
-    let one_time_key_id: Option<i64> = if pool == ShieldedPool::Ironwood {
-        row.get("one_time_key_id")?
-    } else {
-        None
-    };
+    let (one_time_key_id, switched_recipient): (Option<i64>, Option<[u8; 43]>) =
+        if pool == ShieldedPool::Ironwood {
+            (row.get("one_time_key_id")?, row.get("switched_recipient")?)
+        } else {
+            (None, None)
+        };
     let txid = row.get::<_, [u8; 32]>("txid").map(TxId::from_bytes)?;
     let action_index = row.get("action_index")?;
     let diversifier = {
@@ -139,6 +140,10 @@ pub(crate) fn to_received_note<P: consensus::Parameters>(
                 })
                 .transpose()?;
             let recipient = one_time_key.map_or(recipient, |(_, recipient)| recipient);
+            let recipient = match switched_recipient {
+                Some(bytes) => super::switched_key::recipient(&bytes)?,
+                None => recipient,
+            };
 
             let note = Option::from(Note::from_parts(
                 recipient,
@@ -381,11 +386,15 @@ fn get_unspent_orchard_shaped_notes_at_historical_height<P: consensus::Parameter
         ValuePool::Orchard => ShieldedPool::Orchard,
         ValuePool::Ironwood => ShieldedPool::Ironwood,
     };
-    let TableConstants { table_prefix, .. } = table_constants::<SqliteClientError>(shielded_pool)?;
+    let TableConstants {
+        table_prefix,
+        switched_note,
+        ..
+    } = table_constants::<SqliteClientError>(shielded_pool)?;
     let external_scope = KeyScope::EXTERNAL.encode();
     let internal_scope = KeyScope::INTERNAL.encode();
-    let one_time_column = if shielded_pool == ShieldedPool::Ironwood {
-        " rn.one_time_key_id,"
+    let ironwood_columns = if shielded_pool == ShieldedPool::Ironwood {
+        " rn.one_time_key_id, rn.switched_recipient,"
     } else {
         ""
     };
@@ -393,7 +402,7 @@ fn get_unspent_orchard_shaped_notes_at_historical_height<P: consensus::Parameter
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT
              rn.id AS id, t.txid, rn.action_index,
-             rn.diversifier, rn.value, rn.rho, rn.rseed, rn.note_version,{one_time_column}
+             rn.diversifier, rn.value, rn.rho, rn.rseed, rn.note_version,{ironwood_columns}
              rn.commitment_tree_position,
              accounts.ufvk AS ufvk, rn.recipient_key_scope,
              t.mined_height,
@@ -403,6 +412,7 @@ fn get_unspent_orchard_shaped_notes_at_historical_height<P: consensus::Parameter
          INNER JOIN transactions t ON t.id_tx = rn.transaction_id
          WHERE accounts.uuid = :account_uuid
            AND t.mined_height <= :height
+           AND NOT {switched_note}
            AND rn.nf IS NOT NULL
            AND rn.commitment_tree_position IS NOT NULL
            AND rn.recipient_key_scope IN ({external_scope}, {internal_scope})
@@ -548,10 +558,13 @@ pub(crate) fn put_received_note<
     let account_id = get_account_ref(conn, output.account_id())?;
     let one_time_key_id =
         super::one_time_ivk::received_note_key(conn, params, shielded_pool, output, tx_ref)?;
-    // One-time-key receivers are not addresses under the ordinary account UIVK.
-    let address_id = match one_time_key_id {
-        Some(_) => None,
-        None => ensure_address(conn, params, output, target_or_mined_height)?,
+    let switched_recipient =
+        super::switched_key::received_note_recipient(conn, shielded_pool, account_id, output)?;
+    // One-time and switched receivers are not addresses under the ordinary account UIVK.
+    let address_id = if one_time_key_id.is_some() || switched_recipient.is_some() {
+        None
+    } else {
+        ensure_address(conn, params, output, target_or_mined_height)?
     };
     let note_version = output.note().version();
     let mut stmt_upsert_received_note = conn.prepare_cached(&format!(
@@ -610,6 +623,9 @@ pub(crate) fn put_received_note<
 
     if let Some(key) = one_time_key_id {
         super::one_time_ivk::bind_received_note(conn, key, received_note_id)?;
+    }
+    if let Some(recipient) = switched_recipient {
+        super::switched_key::bind_received_note(conn, &recipient, received_note_id)?;
     }
     super::ironwood_hooks::put_received_note_encryption_fields(
         conn,

@@ -460,6 +460,51 @@ impl<AccountId: Copy + Eq + Hash + Send + Sync + 'static>
     }
 }
 
+/// Which key of an account decrypted an output: its scope, and whether it is the account's
+/// switched Ironwood key.
+pub(crate) type AccountKeyTag<AccountId> = (AccountId, Scope, bool);
+
+impl<AccountId: Copy + Eq + Hash + Send + Sync + 'static>
+    ScanningKeys<AccountId, (AccountId, Scope)>
+{
+    /// Adds the accounts' switched Ironwood keys, see
+    /// [`WalletRead::get_switched_ironwood_keys`].
+    ///
+    /// [`WalletRead::get_switched_ironwood_keys`]: crate::data_api::WalletRead::get_switched_ironwood_keys
+    pub(crate) fn with_switched_ironwood_keys(
+        self,
+        #[cfg(feature = "orchard")] switched: impl IntoIterator<
+            Item = (AccountId, orchard::keys::FullViewingKey),
+        >,
+    ) -> ScanningKeys<AccountId, AccountKeyTag<AccountId>> {
+        fn tag<A, K>(keys: HashMap<(A, Scope), K>) -> impl Iterator<Item = (AccountKeyTag<A>, K)> {
+            (keys.into_iter()).map(|((account, scope), key)| ((account, scope, false), key))
+        }
+
+        #[cfg(feature = "orchard")]
+        let switched = switched.into_iter().flat_map(|(account_id, fvk)| {
+            [Scope::External, Scope::Internal].map(|scope| {
+                let key: Box<
+                    dyn ScanningKeyOps<IronwoodDomain, AccountId, IronwoodNullifier> + Send + Sync,
+                > = Box::new(ScanningKey {
+                    ivk: fvk.to_ivk(scope),
+                    nk: Some(fvk.clone()),
+                    account_id,
+                    key_scope: Some(scope),
+                });
+                ((account_id, scope, true), key)
+            })
+        });
+        ScanningKeys {
+            sapling: tag(self.sapling).collect(),
+            #[cfg(feature = "orchard")]
+            orchard: tag(self.orchard).collect(),
+            #[cfg(feature = "orchard")]
+            ironwood: tag(self.ironwood).chain(switched).collect(),
+        }
+    }
+}
+
 /// The set of nullifiers being tracked by a wallet.
 pub struct Nullifiers<AccountId> {
     sapling: Vec<(AccountId, sapling::Nullifier)>,

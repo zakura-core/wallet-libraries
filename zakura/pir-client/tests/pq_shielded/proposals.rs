@@ -57,7 +57,7 @@ fn wallet() -> TestState<BlockCache, TestDb, LocalNetwork> {
 }
 
 #[test]
-fn coin_tracking_and_broadcast_do_not_enable_ordinary_shielded_ingestion() {
+fn history_reads_pq_shielded_transactions_and_coin_tracking_only_those_with_coins() {
     use zcash_client_backend::data_api::{
         read_coin_transaction, read_history_transaction, read_transaction,
     };
@@ -85,8 +85,9 @@ fn coin_tracking_and_broadcast_do_not_enable_ordinary_shielded_ingestion() {
         } else {
             assert!(read_coin_transaction(&bytes, BranchId::Nu9).is_err());
         }
-        assert!(read_history_transaction(&bytes, BranchId::Nu9).is_err());
-        assert!(read_transaction(&bytes, BranchId::Nu9).is_err());
+        let read = read_history_transaction(&bytes, BranchId::Nu9).unwrap();
+        assert_eq!(read.txid(), tx.txid());
+        assert!(read_transaction(&bytes, BranchId::Nu9).is_ok());
 
         let st = wallet();
         let conn = st.wallet().conn();
@@ -102,7 +103,7 @@ fn coin_tracking_and_broadcast_do_not_enable_ordinary_shielded_ingestion() {
             ),
         )
         .unwrap();
-        assert!(st.wallet().get_transaction(id).is_err());
+        assert!(st.wallet().get_transaction(id).unwrap().is_some());
         conn.execute(
             "UPDATE transactions SET created = CURRENT_TIMESTAMP WHERE txid = ?",
             [id.as_ref()],

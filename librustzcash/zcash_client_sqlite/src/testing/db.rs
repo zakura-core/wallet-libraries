@@ -518,6 +518,13 @@ impl WalletRead for TestDb {
         self.wallet_db.get_unified_full_viewing_keys()
     }
 
+    #[cfg(feature = "orchard")]
+    fn get_switched_ironwood_keys(
+        &self,
+    ) -> Result<HashMap<Self::AccountId, orchard::keys::FullViewingKey>, Self::Error> {
+        self.wallet_db.get_switched_ironwood_keys()
+    }
+
     fn get_memo(&self, note_id: NoteId) -> Result<Option<Memo>, Self::Error> {
         self.wallet_db.get_memo(note_id)
     }

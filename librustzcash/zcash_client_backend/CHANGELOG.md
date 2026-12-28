@@ -9,11 +9,19 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- Scans and `decrypt_and_store_transaction` find the Ironwood notes at an
+  account's addresses that commit to a Bonsai public key.
+  `WalletRead::get_switched_ironwood_keys` returns the viewing key of these
+  addresses, and `decrypt_transaction_with_switched_keys` takes it.
+  `AccountBalance::switched_ironwood_balance` counts these notes, and
+  `AccountBalance::ironwood_balance` leaves them out.
+- `decrypt_transaction` and `read_history_transaction` read the Sapling
+  withdrawals, key switches and Ironwood payments of NU9, and storing one marks
+  every note it spends as spent.
 - With `pq-shielded-transactions`, use `pq_shielded::propose` and
   `pq_shielded::create` for Sapling withdrawals to PQ transparent, Orchard
   or Ironwood key switches, and Ironwood payments. Import the payment
-  viewing key to scan new notes. Only local readback and broadcast opt
-  into decoding these transactions.
+  viewing key to scan new notes.
 
 - Client bindings for Ztreamer recovery queries under `recovery-trees`.
   `RecoveryRoots::freeze_at` stops block downloads at a closed pool’s final tree.
@@ -35,6 +43,7 @@ and this library adheres to Rust's notion of
 
 ### Changed
 
+- `data_api::ll::TxMeta` returns the nullifiers of spent notes by value.
 - Use Common 8.0.0-alpha.6. The standard fee rule now takes `IronwoodFeeInputs`
   so fees account for opaque payloads as well as the number of actions.
 

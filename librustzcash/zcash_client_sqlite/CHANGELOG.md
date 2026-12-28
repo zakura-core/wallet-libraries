@@ -9,9 +9,16 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `WalletDb::set_switched_ironwood_key` records the viewing key of an account's
+  Ironwood addresses that commit to a Bonsai public key, and
+  `WalletDb::select_switched_ironwood_notes` lists the notes they received. The
+  account's balance and history include these notes. Ordinary input selection
+  leaves them out, since only a Bonsai payment can spend them.
+- `wallet::init::migrations::ids::SWITCHED_IRONWOOD_KEYS`, the migration that
+  stores them.
+
 - Locally created NU9 recoveries record spent notes together with the signed
-  bytes. The wallet can read them back for broadcast without enabling recovery
-  decoding for ordinary transaction imports.
+  bytes.
 
 - `recovery-trees` feature: `WalletDb` stores and serves the paths of its notes
   in the rehashed note trees (`RecoveryTreeRead` and `RecoveryTreeWrite`), and
@@ -22,8 +29,8 @@ and this library adheres to Rust's notion of
   updates share one row per note and recheck ownership before saving. Late private
   updates cannot replace a newer head or shorten a matching section path. The feature adds
   two migrations, so a build without it refuses a database that was opened with it.
-  With the feature, `wallet::init::migrations::CURRENT_LEAF_MIGRATIONS` is
-  `[recovery_heads]`.
+  With the feature, `wallet::init::migrations::CURRENT_LEAF_MIGRATIONS` also has
+  `recovery_heads`.
 - `wallet::init::migrations::ids::RECOVERY_TREES` and `RECOVERY_HEADS`, the
   migrations of the `recovery-trees` feature.
 - `SqliteClientError::RecoveryTreesChanged`, behind the `recovery-trees` feature:

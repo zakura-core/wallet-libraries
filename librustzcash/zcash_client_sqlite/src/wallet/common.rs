@@ -52,6 +52,8 @@ pub(crate) struct TableConstants {
     pub(crate) output_index_col: &'static str,
     pub(crate) output_count_col: &'static str,
     pub(crate) note_reconstruction_cols: &'static str,
+    /// Whether the account's switched key received note `rn`, see [`super::switched_key`].
+    pub(crate) switched_note: &'static str,
     pub(crate) shard_height: u8,
 }
 
@@ -66,6 +68,7 @@ const SAPLING_TABLE_CONSTANTS: TableConstants = TableConstants {
     output_index_col: "output_index",
     output_count_col: "sapling_output_count",
     note_reconstruction_cols: "rcm",
+    switched_note: "0",
     shard_height: SAPLING_SHARD_HEIGHT,
 };
 
@@ -75,6 +78,7 @@ const ORCHARD_TABLE_CONSTANTS: TableConstants = TableConstants {
     output_index_col: "action_index",
     output_count_col: "orchard_action_count",
     note_reconstruction_cols: "rho, rseed, note_version",
+    switched_note: "0",
     shard_height: ORCHARD_SHARD_HEIGHT,
 };
 
@@ -85,7 +89,8 @@ const IRONWOOD_TABLE_CONSTANTS: TableConstants = TableConstants {
     table_prefix: IRONWOOD_TABLES_PREFIX,
     output_index_col: "action_index",
     output_count_col: "ironwood_action_count",
-    note_reconstruction_cols: "rho, rseed, note_version, one_time_key_id",
+    note_reconstruction_cols: "rho, rseed, note_version, one_time_key_id, switched_recipient",
+    switched_note: "(rn.switched_recipient IS NOT NULL)",
     shard_height: IRONWOOD_SHARD_HEIGHT,
 };
 
@@ -317,6 +322,28 @@ fn unscanned_tip_exists(
     )
 }
 
+/// The height from which the wallet has scanned every block up to `tip`. A block that it has
+/// not scanned may spend any older note, and a switched key that is set late leaves such blocks
+/// above notes that the wallet has already found.
+pub(crate) fn scanned_from(
+    conn: &Connection,
+    tip: BlockHeight,
+) -> Result<BlockHeight, SqliteClientError> {
+    let unscanned_end: Option<u32> = conn
+        .prepare_cached(
+            "SELECT MAX(block_range_end) FROM scan_queue
+             WHERE priority > :scanned AND block_range_start <= :tip",
+        )?
+        .query_row(
+            named_params![
+                ":scanned": priority_code(&ScanPriority::Scanned),
+                ":tip": u32::from(tip),
+            ],
+            |row| row.get(0),
+        )?;
+    Ok(unscanned_end.unwrap_or(0).into())
+}
+
 /// Retrieves the set of nullifiers for "potentially spendable" notes that the wallet is tracking.
 ///
 /// "Potentially spendable" means:
@@ -397,6 +424,7 @@ where
         table_prefix,
         output_index_col,
         note_reconstruction_cols,
+        switched_note,
         ..
     } = table_constants::<SqliteClientError>(protocol)?;
 
@@ -430,6 +458,7 @@ where
              WHERE t.txid = :txid
              AND t.block IS NOT NULL
              AND rn.{output_index_col} = :output_index
+             AND NOT {switched_note}
              AND accounts.ufvk IS NOT NULL
              AND rn.recipient_key_scope IS NOT NULL
              AND rn.nf IS NOT NULL
@@ -457,6 +486,16 @@ where
         Err(SqliteClientError::DbError(rusqlite::Error::QueryReturnedNoRows)) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Which of an account's viewing keys received the notes that `select_unspent_notes` returns.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NoteKeys {
+    /// The unified viewing key, whose notes ordinary transactions spend.
+    Account,
+    /// The switched Ironwood key, whose notes only Bonsai payments spend.
+    #[cfg(feature = "orchard")]
+    Switched,
 }
 
 /// A directive that specifies how `select_unspent_notes` should filter and/or error on unspendable
@@ -526,6 +565,7 @@ where
             confirmations_policy,
             exclude,
             protocol,
+            NoteKeys::Account,
             &to_spendable_note,
             NoteRequest::from_max_spend_mode(mode, anchor_height),
             lock_filter,
@@ -666,6 +706,7 @@ pub(crate) fn select_unspent_notes<P: consensus::Parameters, F, Note>(
     confirmations_policy: ConfirmationsPolicy,
     exclude: &[ReceivedNoteId],
     protocol: ShieldedPool,
+    note_keys: NoteKeys,
     to_received_note: F,
     note_request: NoteRequest,
     lock_filter: LockFilter<'_>,
@@ -681,8 +722,14 @@ where
         table_prefix,
         output_index_col,
         note_reconstruction_cols,
+        switched_note,
         ..
     } = table_constants::<SqliteClientError>(protocol)?;
+    let received_with = match note_keys {
+        NoteKeys::Account => "NOT ",
+        #[cfg(feature = "orchard")]
+        NoteKeys::Switched => "",
+    };
 
     let pending_exposure = super::confirmations::load_for_account(
         conn,
@@ -718,6 +765,7 @@ where
          LEFT OUTER JOIN transactions tt
             ON tt.id_tx = tro.transaction_id
          WHERE accounts.uuid = :account_uuid
+         AND {received_with}{switched_note}
          AND rn.value > :min_value
          AND accounts.ufvk IS NOT NULL
          AND recipient_key_scope IS NOT NULL
@@ -899,6 +947,7 @@ where
         table_prefix,
         output_index_col,
         note_reconstruction_cols,
+        switched_note,
         ..
     } = table_constants::<SqliteClientError>(protocol)?;
 
@@ -986,6 +1035,7 @@ where
              LEFT OUTER JOIN transactions tt
                 ON tt.id_tx = tro.transaction_id
              WHERE accounts.uuid = :account_uuid
+             AND NOT {switched_note}
              AND rn.value > :min_value
              AND accounts.ufvk IS NOT NULL
              AND recipient_key_scope IS NOT NULL
@@ -1385,7 +1435,11 @@ pub(crate) fn unspent_notes_meta(
     exclude: &[ReceivedNoteId],
     lock_filter: LockFilter<'_>,
 ) -> Result<Option<PoolMeta>, SqliteClientError> {
-    let TableConstants { table_prefix, .. } = table_constants::<SqliteClientError>(protocol)?;
+    let TableConstants {
+        table_prefix,
+        switched_note,
+        ..
+    } = table_constants::<SqliteClientError>(protocol)?;
 
     let excluded: Vec<Value> = exclude
         .iter()
@@ -1428,6 +1482,7 @@ pub(crate) fn unspent_notes_meta(
                  INNER JOIN accounts a ON a.id = rn.account_id
                  INNER JOIN transactions ON transactions.id_tx = rn.transaction_id
                  WHERE a.uuid = :account_uuid
+                 AND NOT {switched_note}
                  AND a.ufvk IS NOT NULL
                  AND rn.value > :min_value
                  AND transactions.mined_height IS NOT NULL

@@ -207,6 +207,8 @@ pub mod pq_transparent;
 pub(crate) mod recovery;
 pub(crate) mod sapling;
 pub(crate) mod scanning;
+#[cfg(feature = "orchard")]
+pub(crate) mod switched_key;
 pub(crate) mod transaction_reconfirmation;
 #[cfg(feature = "transparent-inputs")]
 pub(crate) mod transparent;
@@ -486,6 +488,12 @@ pub(crate) fn add_account<P: consensus::Parameters>(
 ) -> Result<Account, SqliteClientError> {
     // Check whether any IVK component collides with an existing account.
     let uivk = viewing_key.uivk();
+    #[cfg(feature = "orchard")]
+    if let Some(ivk) = uivk.orchard()
+        && let Some(owner) = switched_key::owner(conn, ivk)?
+    {
+        return Err(SqliteClientError::AccountCollision(owner));
+    }
     if let Some(existing_account) = get_account_for_uivk(conn, params, &uivk)? {
         match (&viewing_key, existing_account.ufvk()) {
             (ViewingKey::Full(new_ufvk), _) => {
@@ -2851,6 +2859,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
     where
         F: Fn(
             &mut AccountBalance,
+            bool,
             Zatoshis,
             Zatoshis,
             Zatoshis,
@@ -2858,7 +2867,11 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
             Zatoshis,
         ) -> Result<(), SqliteClientError>,
     {
-        let TableConstants { table_prefix, .. } = table_constants::<SqliteClientError>(protocol)?;
+        let TableConstants {
+            table_prefix,
+            switched_note,
+            ..
+        } = table_constants::<SqliteClientError>(protocol)?;
 
         // If the shard containing the anchor height contains any unscanned ranges that start
         // below or including that height, none of our shielded balance is currently spendable.
@@ -2889,6 +2902,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
 
         let any_spendable =
             anchor_height.map_or(Ok(false), |h| is_any_spendable(tx, h, table_prefix))?;
+        let scanned_from = common::scanned_from(tx, target_height - 1)?;
 
         let shielding_input_cols =
             common::shielding_input_height_and_trust_sql("tt", "accounts.id", "t");
@@ -2899,7 +2913,8 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
                     t.mined_height,
                     IFNULL(t.trust_status, 0) AS trust_status,
                     {shielding_input_cols},
-                    rn.lock_expiry_height
+                    rn.lock_expiry_height,
+                    {switched_note} AS is_switched
              FROM {table_prefix}_received_notes rn
              INNER JOIN accounts ON accounts.id = rn.account_id
              INNER JOIN transactions t ON t.id_tx = rn.transaction_id
@@ -2999,6 +3014,11 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
                         pending_exposures.for_account(account),
                         value,
                     ) == 0);
+            // Selection holds back a switched note while a later block that may spend it is
+            // unscanned.
+            let is_switched = row.get::<_, bool>("is_switched")?;
+            let is_spendable = is_spendable
+                && (!is_switched || received_height.is_some_and(|h| h >= scanned_from));
 
             let is_pending_change =
                 is_change && received_height.iter().all(|h| h > &trusted_height);
@@ -3031,6 +3051,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
             if let Some(balances) = account_balances.get_mut(&account) {
                 with_pool_balance(
                     balances,
+                    is_switched,
                     spendable_value,
                     locked_value,
                     change_pending_confirmation,
@@ -3058,6 +3079,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
             &mut account_balances,
             ShieldedPool::Orchard,
             |balances,
+             _,
              spendable_value,
              locked_value,
              change_pending_confirmation,
@@ -3092,19 +3114,25 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
             &mut account_balances,
             ShieldedPool::Ironwood,
             |balances,
+             is_switched,
              spendable_value,
              locked_value,
              change_pending_confirmation,
              value_pending_spendability,
              uneconomic_value| {
-                balances.with_ironwood_balance_mut::<_, SqliteClientError>(|bal| {
+                let add = |bal: &mut zcash_client_backend::data_api::Balance| {
                     bal.add_spendable_value(spendable_value)?;
                     bal.add_locked_value(locked_value)?;
                     bal.add_pending_change_value(change_pending_confirmation)?;
                     bal.add_pending_spendable_value(value_pending_spendability)?;
                     bal.add_uneconomic_value(uneconomic_value)?;
-                    Ok(())
-                })
+                    Ok::<_, SqliteClientError>(())
+                };
+                if is_switched {
+                    balances.with_switched_ironwood_balance_mut(add)
+                } else {
+                    balances.with_ironwood_balance_mut(add)
+                }
             },
         )?;
         drop(ironwood_trace);
@@ -3124,6 +3152,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
         &mut account_balances,
         ShieldedPool::Sapling,
         |balances,
+         _,
          spendable_value,
          locked_value,
          change_pending_confirmation,
@@ -3309,24 +3338,14 @@ pub(crate) fn get_transaction<P: Parameters>(
     .optional()?
     .and_then(|(raw, mined, expiry, created)| {
         raw.map(|bytes| {
-            // Only locally created V7 transactions can be saved PQ shielded transactions.
-            if created
-                && bytes.starts_with(&[7, 0, 0, 128])
-                && let Some(height) = mined.or_else(|| expiry.filter(|h| *h > BlockHeight::from(0)))
-            {
-                let tx = zcash_client_backend::data_api::read_transaction_for_broadcast(
-                    &bytes,
-                    BranchId::for_height(params, height),
-                )?;
-                if tx.txid() != txid {
-                    return Err(SqliteClientError::CorruptedData(
-                        "Stored transaction ID does not match its bytes".to_owned(),
-                    ));
-                }
-                Ok((height, tx))
-            } else {
-                parse_tx(params, &bytes, mined, expiry)
+            let (height, tx) = parse_tx(params, &bytes, mined, expiry)?;
+            // The bytes of a transaction that this wallet made must still give its ID.
+            if created && tx.txid() != txid {
+                return Err(SqliteClientError::CorruptedData(
+                    "Stored transaction ID does not match its bytes".to_owned(),
+                ));
             }
+            Ok((height, tx))
         })
     })
     .transpose()

@@ -592,9 +592,16 @@ CREATE TABLE ironwood_received_notes (
     CHECK ((ephemeral_key IS NULL AND compact_ciphertext IS NULL) OR
            (ephemeral_key IS NOT NULL AND compact_ciphertext IS NOT NULL AND
             length(ephemeral_key) = 32 AND length(compact_ciphertext) = 52)), one_time_key_id INTEGER
-                REFERENCES ironwood_one_time_keys(id),
+                REFERENCES ironwood_one_time_keys(id), switched_recipient BLOB
+                CHECK (length(switched_recipient) = 43),
     UNIQUE (transaction_id, action_index)
 )";
+/// The viewing key of each account's Ironwood addresses that commit to a Bonsai public key.
+/// Notes that it received have their whole address in `switched_recipient`.
+pub(super) const TABLE_SWITCHED_IRONWOOD_KEYS: &str = "CREATE TABLE switched_ironwood_keys (
+                account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                fvk BLOB NOT NULL CHECK (length(fvk) = 96)
+            )";
 pub(super) const INDEX_IRONWOOD_RECEIVED_NOTES_ACCOUNT: &str = "
 CREATE INDEX idx_ironwood_received_notes_account ON ironwood_received_notes (
     account_id ASC

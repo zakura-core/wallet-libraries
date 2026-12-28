@@ -30,10 +30,18 @@ fn fixture_with_factory(factory: TestDbFactory) -> (State, crate::TxRef, Enhance
     fixture_from_state(state_with_factory(factory))
 }
 
-fn fixture_from_state(mut st: State) -> (State, crate::TxRef, EnhancePirRequest) {
-    let fvk = IronwoodFvk(OrchardPoolTester::test_account_fvk(&st));
+fn fixture_from_state(st: State) -> (State, crate::TxRef, EnhancePirRequest) {
+    let fvk = OrchardPoolTester::test_account_fvk(&st);
+    fixture_paying(st, fvk)
+}
+
+/// Scans a block that pays the default address of `fvk`, a key of the wallet.
+fn fixture_paying(
+    mut st: State,
+    fvk: orchard::keys::FullViewingKey,
+) -> (State, crate::TxRef, EnhancePirRequest) {
     let (height, _, _) = st.generate_next_block(
-        &fvk,
+        &IronwoodFvk(fvk),
         AddressType::DefaultExternal,
         Zatoshis::const_from_u64(10_000),
     );
@@ -64,13 +72,20 @@ fn fixture_from_state(mut st: State) -> (State, crate::TxRef, EnhancePirRequest)
     (st, tx_ref, request)
 }
 
+const ACTIVATION: BlockHeight = BlockHeight::from_u32(100_000);
+
 fn unscanned_state_with_factory(factory: TestDbFactory) -> State {
-    let activation = BlockHeight::from_u32(100_000);
+    unscanned_state(factory, None)
+}
+
+/// A wallet that has scanned nothing, on a network where NU9 activates at `nu9`, if ever.
+fn unscanned_state(factory: TestDbFactory, nu9: Option<BlockHeight>) -> State {
     let network = LocalNetwork {
-        nu6: Some(activation),
-        nu6_1: Some(activation),
-        nu6_2: Some(activation),
-        nu6_3: Some(activation),
+        nu6: Some(ACTIVATION),
+        nu6_1: Some(ACTIVATION),
+        nu6_2: Some(ACTIVATION),
+        nu6_3: Some(ACTIVATION),
+        nu9,
         ..TestBuilder::<(), ()>::DEFAULT_NETWORK
     };
     TestBuilder::new()
@@ -1653,6 +1668,25 @@ fn incoming_record_with_memo(
         )
         .unwrap(),
     })
+}
+
+#[test]
+fn a_note_of_the_switched_key_decrypts_with_that_key() {
+    let mut st = unscanned_state(TestDbFactory::default(), Some(ACTIVATION));
+    let account = st.test_account().unwrap().id();
+    let mut key = OrchardPoolTester::test_account_fvk(&st).to_bytes();
+    key[64..].copy_from_slice(&[7; 32]);
+    let key = orchard::keys::FullViewingKey::from_bytes(&key).unwrap();
+    st.wallet_mut()
+        .db_mut()
+        .set_switched_ironwood_key(account, &key)
+        .unwrap();
+    let (mut st, _, request) = fixture_paying(st, key);
+    let record = authentic_incoming_record(&st, request);
+    assert_eq!(
+        apply_record(st.wallet_mut().db_mut(), request, &record).unwrap(),
+        EnhancePirStoreResult::Stored
+    );
 }
 
 #[test]

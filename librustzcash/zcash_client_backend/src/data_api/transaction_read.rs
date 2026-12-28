@@ -48,9 +48,11 @@ impl std::error::Error for TransactionReadError {}
 /// Parse a transaction for history or identification. Reading an ID from
 /// untrusted bytes does not authorize spending. Use the independently
 /// resolved network parameters when building or approving payments.
-/// PQ shielded bundles are excluded because ordinary wallet ingestion cannot
-/// discover their spends or decrypt their outputs.
+/// The key switches, Ironwood payments and Sapling withdrawals of NU9 are included.
 pub fn read_history_transaction(bytes: &[u8], legacy: BranchId) -> std::io::Result<Transaction> {
+    if let Some(envelope) = read_pq_shielded_envelope(bytes)? {
+        return Transaction::from_v7_envelope_with_pq_shielded(envelope);
+    }
     let branch = match bytes.get(..12) {
         Some([5..=7, 0, 0, 128, _, _, _, _, a, b, c, d]) => {
             let id = u32::from_le_bytes([*a, *b, *c, *d]);
@@ -69,26 +71,12 @@ pub fn read_history_transaction(bytes: &[u8], legacy: BranchId) -> std::io::Resu
     Ok(tx)
 }
 
-/// Decode exactly one locally constructed transaction for broadcast or retry.
-///
-/// With `pq-shielded-transactions`, also accepts NU9 PQ shielded transactions whose spends the
-/// wallet recorded at creation. Use [`read_history_transaction`] for ingestion.
-/// This checks encoding only. It does not verify proofs or the active branch.
-pub fn read_transaction_for_broadcast(
-    bytes: &[u8],
-    legacy: BranchId,
-) -> std::io::Result<Transaction> {
-    read_with_pq_shielded(bytes, legacy)
-}
-
 /// Decode a funding transaction or spend for transparent coin tracking.
 ///
-/// With `pq-shielded-transactions`, this also handles NU9 withdrawals and
-/// Ironwood payments carrying coins. Callers must check the chain and the
-/// outpoint. This does not verify proofs or process shielded notes.
+/// Refuses a PQ shielded transaction that carries no coins. Callers must check the chain and
+/// the outpoint. This does not verify proofs or process shielded notes.
 pub fn read_coin_transaction(bytes: &[u8], legacy: BranchId) -> std::io::Result<Transaction> {
-    let tx = read_with_pq_shielded(bytes, legacy)?;
-    #[cfg(feature = "pq-shielded-transactions")]
+    let tx = read_history_transaction(bytes, legacy)?;
     if tx.pq_shielded().is_some()
         && tx.transparent_bundle().is_none()
         && tx.pq_parts().is_none_or(|pq| pq.is_empty())
@@ -98,28 +86,28 @@ pub fn read_coin_transaction(bytes: &[u8], legacy: BranchId) -> std::io::Result<
     Ok(tx)
 }
 
-fn read_with_pq_shielded(bytes: &[u8], legacy: BranchId) -> std::io::Result<Transaction> {
-    #[cfg(feature = "pq-shielded-transactions")]
-    if bytes.starts_with(&[7, 0, 0, 128])
-        && bytes.get(8..12) == Some(&u32::from(BranchId::Nu9).to_le_bytes()[..])
+/// Reads the envelope of a PQ shielded transaction, or returns `None` for any other
+/// transaction. Common's ordinary reader refuses these bundles.
+fn read_pq_shielded_envelope(bytes: &[u8]) -> std::io::Result<Option<Envelope>> {
+    if !bytes.starts_with(&[7, 0, 0, 128])
+        || bytes.get(8..12) != Some(&u32::from(BranchId::Nu9).to_le_bytes()[..])
     {
-        let mut reader = bytes;
-        let envelope = Envelope::read(&mut reader)?;
-        if !reader.is_empty() {
-            return Err(std::io::ErrorKind::InvalidData.into());
-        }
-        if envelope.effect_bundles().iter().any(|b| {
-            matches!(
-                b.bundle,
-                BundleId::SAPLING_WITHDRAWAL
-                    | BundleId::ORCHARD_KEY_SWITCH
-                    | BundleId::IRONWOOD_JOINSPLIT
-            )
-        }) {
-            return Transaction::from_v7_envelope_with_pq_shielded(envelope);
-        }
+        return Ok(None);
     }
-    read_history_transaction(bytes, legacy)
+    let mut reader = bytes;
+    let envelope = Envelope::read(&mut reader)?;
+    if !reader.is_empty() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let found = envelope.effect_bundles().iter().any(|b| {
+        matches!(
+            b.bundle,
+            BundleId::SAPLING_WITHDRAWAL
+                | BundleId::ORCHARD_KEY_SWITCH
+                | BundleId::IRONWOOD_JOINSPLIT
+        )
+    });
+    Ok(found.then_some(envelope))
 }
 
 /// Reads one transaction from `bytes`, which must hold exactly its encoding.

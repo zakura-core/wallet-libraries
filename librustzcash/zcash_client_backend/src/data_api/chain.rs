@@ -159,14 +159,15 @@ use sapling::note_encryption::Zip212Enforcement;
 use subtle::ConditionallySelectable;
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::{block::BlockHash, transaction::components::sapling::zip212_enforcement};
+#[cfg(feature = "orchard")]
+use zcash_protocol::consensus::NetworkUpgrade;
 use zcash_protocol::consensus::{self, BlockHeight};
-use zip32::Scope;
 
 use crate::{
     data_api::{ScannedBlock, WalletWrite},
     proto::compact_formats::CompactBlock,
     scanning::{
-        Nullifiers, ScanningKeys,
+        AccountKeyTag, Nullifiers, ScanningKeys,
         compact::{BatchRunners, scan_block_with_runners},
     },
 };
@@ -644,9 +645,9 @@ where
 {
     assert_eq!(from_height, from_state.block_height + 1);
 
-    let account_ufvks =
-        account_ufvks_for_range(&*data_db, from_height, limit).map_err(Error::Wallet)?;
-    let scanning_keys = ScanningKeys::from_account_ufvks(account_ufvks);
+    let scanning_keys = account_keys_for_range(params, &*data_db, from_height, limit)
+        .map_err(Error::Wallet)?
+        .into_scanning_keys();
     let (scan_summary, scanned_blocks) = scan_blocks(
         params,
         block_source,
@@ -677,9 +678,9 @@ pub struct BlockDecryption<AccountId: Copy + Eq + std::hash::Hash + Send + Sync 
     blocks: Vec<DecryptedBlock>,
     /// The encoded viewing keys the decryption used, so that a scan after an account
     /// change decrypts again.
-    encoded_ufvks: Option<HashMap<AccountId, String>>,
-    scanning_keys: ScanningKeys<AccountId, (AccountId, Scope)>,
-    runners: BatchRunners<(AccountId, Scope), (), (), ()>,
+    encoded_keys: Option<EncodedKeys<AccountId>>,
+    scanning_keys: ScanningKeys<AccountId, AccountKeyTag<AccountId>>,
+    runners: BatchRunners<AccountKeyTag<AccountId>, (), (), ()>,
 }
 
 /// Starts trial decryption of at most `limit` cached blocks from `from_height` with the
@@ -711,10 +712,10 @@ where
     DbT: WalletRead,
     <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
 {
-    let account_ufvks =
-        account_ufvks_for_range(data_db, from_height, limit).map_err(Error::Wallet)?;
-    let encoded_ufvks = encode_ufvks(params, &account_ufvks);
-    let scanning_keys = ScanningKeys::from_account_ufvks(account_ufvks);
+    let account_keys =
+        account_keys_for_range(params, data_db, from_height, limit).map_err(Error::Wallet)?;
+    let encoded_keys = account_keys.encode(params);
+    let scanning_keys = account_keys.into_scanning_keys();
     let mut runners = BatchRunners::<_, (), (), ()>::for_keys(100, &scanning_keys);
     let mut blocks = vec![];
     block_source.with_blocks::<_, <DbT as WalletRead>::Error>(
@@ -731,7 +732,7 @@ where
         from_height,
         limit,
         blocks,
-        encoded_ufvks,
+        encoded_keys,
         scanning_keys,
         runners,
     })
@@ -778,12 +779,12 @@ where
 {
     assert_eq!(from_height, from_state.block_height + 1);
 
-    let current_ufvks =
-        account_ufvks_for_range(&*data_db, from_height, limit).map_err(Error::Wallet)?;
+    let current_keys =
+        account_keys_for_range(params, &*data_db, from_height, limit).map_err(Error::Wallet)?;
     let scan_pass = if decryption.from_height == from_height
         && decryption.limit == limit
-        && decryption.encoded_ufvks.is_some()
-        && decryption.encoded_ufvks == encode_ufvks(params, &current_ufvks)
+        && decryption.encoded_keys.is_some()
+        && decryption.encoded_keys == current_keys.encode(params)
     {
         let BlockDecryption {
             blocks,
@@ -813,7 +814,7 @@ where
             data_db,
             from_height,
             limit,
-            &ScanningKeys::from_account_ufvks(current_ufvks),
+            &current_keys.into_scanning_keys(),
         )?,
     };
 
@@ -823,35 +824,78 @@ where
     Ok(scan_summary)
 }
 
-fn encode_ufvks<ParamsT: consensus::Parameters, AccountId: Copy + Eq + std::hash::Hash>(
-    params: &ParamsT,
-    account_ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
-) -> Option<HashMap<AccountId, String>> {
-    account_ufvks
-        .iter()
-        .map(|(account, ufvk)| ufvk.encode(params).ok().map(|encoded| (*account, encoded)))
-        .collect()
+/// The viewing keys that a range of blocks is scanned with.
+struct AccountKeys<AccountId> {
+    ufvks: HashMap<AccountId, UnifiedFullViewingKey>,
+    /// See [`WalletRead::get_switched_ironwood_keys`].
+    #[cfg(feature = "orchard")]
+    switched: HashMap<AccountId, orchard::keys::FullViewingKey>,
+}
+
+/// The encoding of each account's unified and switched viewing keys, to compare.
+type EncodedKeys<AccountId> = HashMap<AccountId, (String, Option<[u8; 96]>)>;
+
+impl<AccountId: Copy + Eq + std::hash::Hash + Send + Sync + 'static> AccountKeys<AccountId> {
+    /// Encodes the keys, or returns `None` if a unified key has no encoding.
+    fn encode<ParamsT: consensus::Parameters>(
+        &self,
+        params: &ParamsT,
+    ) -> Option<EncodedKeys<AccountId>> {
+        self.ufvks
+            .iter()
+            .map(|(account, ufvk)| {
+                #[cfg(feature = "orchard")]
+                let switched = self.switched.get(account).map(|fvk| fvk.to_bytes());
+                #[cfg(not(feature = "orchard"))]
+                let switched = None;
+                Some((*account, (ufvk.encode(params).ok()?, switched)))
+            })
+            .collect()
+    }
+
+    /// The keys to try on each output of the blocks.
+    fn into_scanning_keys(self) -> ScanningKeys<AccountId, AccountKeyTag<AccountId>> {
+        ScanningKeys::from_account_ufvks(self.ufvks).with_switched_ironwood_keys(
+            #[cfg(feature = "orchard")]
+            self.switched,
+        )
+    }
 }
 
 /// The viewing keys of the accounts that the at most `limit` blocks from `from_height` are
-/// scanned for: those whose birthday is at or below the last of these heights.
+/// scanned for: those whose birthday is at or below the last of these heights. Their
+/// switched keys are left out of a range that ends before NU9, which has none of their notes.
 ///
 /// An account's birthday is the first block that can hold its notes, and the wallet stores
 /// only blocks from `from_height` in sequence, so the scan stores no block above that last
 /// height.
-fn account_ufvks_for_range<DbT: WalletRead>(
+fn account_keys_for_range<ParamsT: consensus::Parameters, DbT: WalletRead>(
+    _params: &ParamsT,
     data_db: &DbT,
     from_height: BlockHeight,
     limit: usize,
-) -> Result<HashMap<<DbT as WalletRead>::AccountId, UnifiedFullViewingKey>, DbT::Error> {
+) -> Result<AccountKeys<<DbT as WalletRead>::AccountId>, DbT::Error> {
     let end = u64::from(from_height).saturating_add(u64::try_from(limit).unwrap_or(u64::MAX));
-    let mut account_ufvks = HashMap::new();
+    let mut ufvks = HashMap::new();
     for (account, ufvk) in data_db.get_unified_full_viewing_keys()? {
         if u64::from(data_db.get_account_birthday(account)?) < end {
-            account_ufvks.insert(account, ufvk);
+            ufvks.insert(account, ufvk);
         }
     }
-    Ok(account_ufvks)
+    #[cfg(feature = "orchard")]
+    let switched = match _params.activation_height(NetworkUpgrade::Nu9) {
+        Some(activation) if u64::from(activation) < end => {
+            let mut switched = data_db.get_switched_ironwood_keys()?;
+            switched.retain(|account, _| ufvks.contains_key(account));
+            switched
+        }
+        _ => HashMap::new(),
+    };
+    Ok(AccountKeys {
+        ufvks,
+        #[cfg(feature = "orchard")]
+        switched,
+    })
 }
 
 /// What the trial decryption of a block depends on besides the viewing keys.
