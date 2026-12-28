@@ -1,4 +1,4 @@
-use std::{collections::HashMap, hash::Hash};
+use std::collections::HashMap;
 
 use sapling::note_encryption::{PreparedIncomingViewingKey, SaplingDomain};
 use zcash_keys::keys::UnifiedFullViewingKey;
@@ -139,7 +139,7 @@ impl<A> DecryptedOutput<orchard::note::Note, A> {
 ///
 /// This does not find the outputs of an account's switched Ironwood key, see
 /// [`decrypt_transaction_with_switched_keys`].
-pub fn decrypt_transaction<'a, P: consensus::Parameters, AccountId: Copy + Eq + Hash>(
+pub fn decrypt_transaction<'a, P: consensus::Parameters, AccountId: Copy + Eq>(
     params: &P,
     mined_height: Option<BlockHeight>,
     chain_tip_height: Option<BlockHeight>,
@@ -164,7 +164,7 @@ pub fn decrypt_transaction<'a, P: consensus::Parameters, AccountId: Copy + Eq + 
 pub fn decrypt_transaction_with_switched_keys<
     'a,
     P: consensus::Parameters,
-    AccountId: Copy + Eq + Hash,
+    AccountId: Copy + Eq,
 >(
     params: &P,
     mined_height: Option<BlockHeight>,

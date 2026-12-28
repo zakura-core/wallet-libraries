@@ -2861,7 +2861,11 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
             Zatoshis,
         ) -> Result<(), SqliteClientError>,
     {
-        let TableConstants { table_prefix, .. } = table_constants::<SqliteClientError>(protocol)?;
+        let TableConstants {
+            table_prefix,
+            switched_note,
+            ..
+        } = table_constants::<SqliteClientError>(protocol)?;
 
         // If the shard containing the anchor height contains any unscanned ranges that start
         // below or including that height, none of our shielded balance is currently spendable.
@@ -2896,10 +2900,6 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
 
         let shielding_input_cols =
             common::shielding_input_height_and_trust_sql("tt", "accounts.id", "t");
-        let is_switched = match protocol {
-            ShieldedPool::Ironwood => "rn.switched_recipient IS NOT NULL",
-            ShieldedPool::Sapling | ShieldedPool::Orchard => "0",
-        };
         let mut stmt_select_notes = tx.prepare_cached(&format!(
             "SELECT accounts.uuid, rn.id, rn.value, rn.is_change, rn.recipient_key_scope,
                     scan_state.max_priority,
@@ -2908,7 +2908,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
                     IFNULL(t.trust_status, 0) AS trust_status,
                     {shielding_input_cols},
                     rn.lock_expiry_height,
-                    {is_switched} AS is_switched
+                    {switched_note} AS is_switched
              FROM {table_prefix}_received_notes rn
              INNER JOIN accounts ON accounts.id = rn.account_id
              INNER JOIN transactions t ON t.id_tx = rn.transaction_id

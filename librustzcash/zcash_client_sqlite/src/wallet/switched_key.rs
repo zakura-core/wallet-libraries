@@ -12,22 +12,14 @@ use orchard::{
     keys::{FullViewingKey, IncomingViewingKey, Scope},
 };
 use rusqlite::{Connection, OptionalExtension, named_params};
-use zcash_client_backend::data_api::{
-    Account as _,
-    ll::ReceivedOrchardOutput,
-    scanning::{ScanPriority, ScanRange},
-};
+use zcash_client_backend::data_api::{Account as _, ll::ReceivedOrchardOutput};
 use zcash_protocol::{
     ShieldedPool,
     consensus::{NetworkUpgrade, Parameters},
 };
 
-use super::scanning::replace_queue_entries;
+use super::one_time_ivk::{corrupt, queue_rescan};
 use crate::{AccountRef, AccountUuid, error::SqliteClientError};
-
-fn corrupt(what: &str) -> SqliteClientError {
-    SqliteClientError::CorruptedData(what.to_owned())
-}
 
 /// Decodes a stored switched key.
 fn decode(bytes: [u8; 96]) -> Result<FullViewingKey, SqliteClientError> {
@@ -93,11 +85,7 @@ pub(crate) fn set_key<P: Parameters>(
     let scanned = super::get_max_height_hash(conn)?.map(|(height, _)| height);
     if let (Some(nu9), Some(scanned)) = (params.activation_height(NetworkUpgrade::Nu9), scanned) {
         let start = nu9.max(super::account_birthday(conn, account_uuid)?);
-        if start <= scanned {
-            let range = start..scanned + 1;
-            let rescan = ScanRange::from_parts(range.clone(), ScanPriority::Historic);
-            replace_queue_entries::<SqliteClientError>(conn, &range, [rescan].into_iter(), true)?;
-        }
+        queue_rescan(conn, start..scanned + 1)?;
     }
     Ok(())
 }

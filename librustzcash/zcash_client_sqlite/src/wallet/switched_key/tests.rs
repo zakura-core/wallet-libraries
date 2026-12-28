@@ -87,6 +87,7 @@ fn keys(st: &State) -> (FullViewingKey, FullViewingKey) {
     (old, FullViewingKey::from_bytes(&bytes).unwrap())
 }
 
+/// Records `key` as the account's switched key.
 fn set_key(st: &mut State, key: &FullViewingKey) -> Result<(), SqliteClientError> {
     let account = st.test_account().unwrap().id();
     (st.wallet_mut().db_mut()).set_switched_ironwood_key(account, key)

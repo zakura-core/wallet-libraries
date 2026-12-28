@@ -836,6 +836,7 @@ struct AccountKeys<AccountId> {
 type EncodedKeys<AccountId> = HashMap<AccountId, (String, Option<[u8; 96]>)>;
 
 impl<AccountId: Copy + Eq + std::hash::Hash + Send + Sync + 'static> AccountKeys<AccountId> {
+    /// Encodes the keys, or returns `None` if a unified key has no encoding.
     fn encode<ParamsT: consensus::Parameters>(
         &self,
         params: &ParamsT,
@@ -852,6 +853,7 @@ impl<AccountId: Copy + Eq + std::hash::Hash + Send + Sync + 'static> AccountKeys
             .collect()
     }
 
+    /// The keys to try on each output of the blocks.
     fn into_scanning_keys(self) -> ScanningKeys<AccountId, AccountKeyTag<AccountId>> {
         ScanningKeys::from_account_ufvks(self.ufvks).with_switched_ironwood_keys(
             #[cfg(feature = "orchard")]
