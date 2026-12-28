@@ -7,24 +7,31 @@ use zcash_client_backend::{
     data_api::{
         Account, WalletRead, WalletWrite,
         testing::{AddressType, FakeCompactOutput, IronwoodFvk, TestBuilder, TestState},
+        wallet::ConfirmationsPolicy,
     },
-    pq_shielded::{Error as TransactionError, IronwoodReceiver, Request, SpendingKeys, propose},
+    pq_shielded::{
+        Error as TransactionError, IronwoodReceiver, Payment, Request, ReviewedTerms, SpendingKeys,
+        largest_payment, propose,
+    },
     pq_transparent::PqTransparentReceiver,
 };
 use zcash_client_sqlite::testing::{
     BlockCache,
     db::{TestDb, TestDbFactory},
 };
+use zcash_keys::address::UnifiedAddress;
 use zcash_primitives::block::BlockHash;
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId, Parameters},
     local_consensus::LocalNetwork,
+    memo::{Memo, MemoBytes},
     value::Zatoshis,
 };
 
 type Wallet = TestState<BlockCache, TestDb, LocalNetwork>;
 
 const ACTIVATION: u32 = 100_000;
+const MIN: ConfirmationsPolicy = ConfirmationsPolicy::MIN;
 
 /// The test account's spending keys.
 fn keys(st: &Wallet) -> SpendingKeys {
@@ -32,10 +39,25 @@ fn keys(st: &Wallet) -> SpendingKeys {
     SpendingKeys::from_seed(st.network(), seed, zip32::AccountId::ZERO).unwrap()
 }
 
-/// A new address of another wallet.
-fn stranger(st: &Wallet) -> IronwoodReceiver {
-    let keys = SpendingKeys::from_seed(st.network(), &[42; 32], zip32::AccountId::ZERO).unwrap();
-    IronwoodReceiver::from_keys(&keys, 0).unwrap()
+/// Another wallet's spending keys.
+fn stranger(st: &Wallet) -> SpendingKeys {
+    SpendingKeys::from_seed(st.network(), &[42; 32], zip32::AccountId::ZERO).unwrap()
+}
+
+/// A payment of `amount` with a memo to a new address of another wallet.
+fn payment(st: &Wallet, amount: u64) -> Request {
+    let to = IronwoodReceiver::from_keys(&stranger(st), 0).unwrap();
+    let to = UnifiedAddress::from_receivers(Some(to.address()), None, None, None, None).unwrap();
+    let to = to.to_zcash_address(st.network().network_type());
+    let (amount, memo) = (Zatoshis::from_u64(amount).unwrap(), memo("Lunch"));
+    Request::IronwoodPayment(
+        Payment::new(to, Some(amount), Some(memo), None, None, vec![]).unwrap(),
+    )
+}
+
+/// The memo that says `text`.
+fn memo(text: &str) -> MemoBytes {
+    text.parse::<Memo>().unwrap().into()
 }
 
 /// What moves the old notes of `pool` out of it.
@@ -166,7 +188,7 @@ fn a_later_note_can_cover_the_withdrawal_fee() {
     let (tip, _) = st.generate_empty_block();
     st.wallet_mut().update_chain_tip(tip).unwrap();
     st.scan_cached_blocks(ACTIVATION.into(), 4);
-    let proposal = propose(st.wallet().db(), st.network(), account, recipient).unwrap();
+    let proposal = propose(st.wallet().db(), st.network(), account, recipient, MIN).unwrap();
     assert_eq!(proposal.terms().outputs(), [454_000]);
     assert!(matches!(proposal.terms().inputs(), [(_, 2), (_, 0)]));
 }
@@ -190,12 +212,70 @@ fn ironwood_prefers_a_different_transaction_only_if_it_can_pay_the_fee() {
     let (tip, _, _) = st.generate_next_block_multi(&[output(10_000)]);
     st.wallet_mut().update_chain_tip(tip).unwrap();
     st.scan_cached_blocks(start, 2);
-    let review = |st: &Wallet| propose(st.wallet().db(), st.network(), account, recipient).unwrap();
+    let review = |st: &Wallet| {
+        let request = recipient.clone();
+        propose(st.wallet().db(), st.network(), account, request, MIN).unwrap()
+    };
     assert_eq!(review(&st).terms().outputs(), [8_000; 2]);
     let (tip, _, _) = st.generate_next_block_multi(&[output(60_000)]);
     st.wallet_mut().update_chain_tip(tip).unwrap();
     st.scan_cached_blocks(tip, 1);
     assert!(matches!(review(&st).terms().inputs(), [(_, 0), (_, 3)]));
+}
+
+/// A payment spends its largest notes first and no more than it needs, once they have the
+/// confirmations that the app asks for.
+#[test]
+fn a_payment_spends_the_fewest_confirmed_notes() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    let account = st.test_account().unwrap().id();
+    let key = IronwoodFvk(keys(&st).payment_viewing_key().unwrap());
+    st.generate_and_scan_empty_blocks(3);
+    let note = |value| {
+        let value = Zatoshis::const_from_u64(value);
+        FakeCompactOutput::new(key.clone(), AddressType::DefaultExternal, value)
+    };
+    let notes = [vec![note(70_000), note(300_000)], vec![note(100_000); 15]].concat();
+    let (tip, _, _) = st.generate_next_block_multi(&notes);
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    st.scan_cached_blocks(tip, 1);
+
+    let review = |st: &Wallet, request, confirmations| {
+        let db = st.wallet().db();
+        propose(db, st.network(), account, request, confirmations).map(|p| p.terms().clone())
+    };
+    let spent = |terms: &ReviewedTerms| {
+        let positions = terms.inputs().iter().map(|input| input.1);
+        positions.collect::<Vec<_>>()
+    };
+    let one = review(&st, payment(&st, 236_000), MIN).unwrap();
+    assert_eq!((spent(&one), one.outputs()), (vec![1], &[236_000, 0][..]));
+    let two = review(&st, payment(&st, 236_001), MIN).unwrap();
+    assert_eq!((spent(&two), two.fee()), (vec![1, 2], 64_000));
+    assert_eq!(two.outputs(), [236_001, 99_999]);
+
+    // It never spends more than fifteen notes, whatever the account has.
+    let largest = largest_payment(st.wallet().db(), account, MIN).unwrap();
+    let largest = u64::from(largest.unwrap());
+    assert_eq!(largest, 300_000 + 14 * 100_000 - 3 * 80_000);
+    let most = review(&st, payment(&st, largest), MIN).unwrap();
+    assert_eq!(spent(&most), (1..16).collect::<Vec<_>>());
+    let refused = |result: Result<ReviewedTerms, _>, why: &str| {
+        assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+    };
+    let over = review(&st, payment(&st, largest + 1), MIN);
+    refused(over, "Invalid transaction amount or insufficient funds");
+
+    let policy = ConfirmationsPolicy::default();
+    let waits = "Transaction requires an unlocked note with enough confirmations";
+    let mined = u32::from(policy.untrusted()) - 1;
+    st.generate_and_scan_empty_blocks(mined as usize - 1);
+    refused(review(&st, payment(&st, 1), policy), waits);
+    let none = largest_payment(st.wallet().db(), account, policy).unwrap();
+    assert_eq!(none, None);
+    st.generate_and_scan_empty_blocks(1);
+    assert!(review(&st, payment(&st, 1), policy).is_ok());
 }
 
 #[test]
@@ -221,7 +301,7 @@ fn a_missing_block_can_hide_a_spend_even_when_the_tip_was_scanned() {
         gap - 1
     );
     assert!(matches!(
-        propose(db, st.network(), account, recipient),
+        propose(db, st.network(), account, recipient.clone(), MIN),
         Err(TransactionError::Invalid(
             "Finish scanning the wallet before proposing a transaction"
         ))
@@ -235,7 +315,7 @@ fn a_missing_block_can_hide_a_spend_even_when_the_tip_was_scanned() {
             .block_height(),
         tip
     );
-    let proposal = propose(st.wallet().db(), st.network(), account, recipient).unwrap();
+    let proposal = propose(st.wallet().db(), st.network(), account, recipient, MIN).unwrap();
     assert!(
         proposal
             .terms()

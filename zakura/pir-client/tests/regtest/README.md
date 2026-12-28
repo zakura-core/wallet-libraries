@@ -2,7 +2,7 @@
 
 These opt-in checks mine rewards on a temporary loopback node. The witness
 checks use recovered paths for two mined notes in a padded Ironwood key switch
-proof. The transaction checks submit a withdrawal, a key switch and a payment.
+proof. The transaction checks submit a withdrawal, a key switch and payments.
 Run them when changing the scanner, path retrieval or service formats. The regular SQLite recovery suite covers
 Sapling, Orchard and Ironwood path storage without a node or prover.
 
@@ -78,8 +78,9 @@ does not originate deposits into the old Orchard pool. After NU9 activates,
 a sandboxed wallet scans the chain, checks both frozen roots and submits
 a Sapling withdrawal to one PQ transparent output and an Orchard key switch
 to two Ironwood notes at its own new address. The same account, restored from
-its seed, finds both notes and pays them to another wallet. The driver checks
-the transaction IDs in mined blocks, and that wallet scans for the payment.
+its seed, pays half of each note to itself and then an exact amount with a memo
+from all four notes to another wallet. The driver checks the transaction IDs in
+mined blocks. That wallet scans for the payment, and the account for its change.
 
 The scanner asks the wallet for a proposal before supplying spending keys.
 The wallet checks the selected notes and anchors, uses Common to prove the
