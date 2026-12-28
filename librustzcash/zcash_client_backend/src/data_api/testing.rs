@@ -3040,7 +3040,7 @@ fn fake_compact_block_from_tx(
     }
 
     #[cfg(feature = "orchard")]
-    if let Some(bundle) = tx.bonsai_joinsplits() {
+    if let Some(bundle) = tx.ironwood_joinsplits() {
         for joinsplit in bundle.joinsplits() {
             let (rhos, others) = joinsplit.nullifiers.split_at(joinsplit.outputs.len());
             for (nullifier, output) in rhos.iter().zip(&joinsplit.outputs) {

@@ -40,7 +40,7 @@ fn outgoing_candidates<A>(
 }
 
 #[test]
-fn pir_candidate_rejects_every_explicit_non_ironwood_field() {
+fn pir_candidate_rejects_other_pools_and_unpaired_spends() {
     use crate::proto::compact_formats::CompactTx;
     let empty = CompactTx::default();
     assert!(!super::is_ironwood_pir_candidate(&empty));

@@ -1,9 +1,9 @@
-# Recovery on Regtest
+# PQ shielded transactions and witness recovery on Regtest
 
-These opt-in checks mine rewards on a temporary loopback node and generate real
-2x2 Ironwood JoinSplit payment proofs with spending-key authorization.
-Run them when changing the scanner, path retrieval,
-or the external service formats. The regular SQLite recovery suite covers
+These opt-in checks mine rewards on a temporary loopback node. The witness
+checks use recovered paths for two mined notes in a padded Ironwood key switch
+proof. The transaction checks submit a withdrawal, a key switch and a payment.
+Run them when changing the scanner, path retrieval or service formats. The regular SQLite recovery suite covers
 Sapling, Orchard and Ironwood path storage without a node or prover.
 
 Set `ZAKURAD` to the absolute path of a zakurad binary with Regtest mining
@@ -11,8 +11,8 @@ and recovery tree RPC support. From the wallet-libraries root, run
 
 ```sh
 export CARGO_PROFILE_TEST_OPT_LEVEL=2
-python3 scripts/dev.py test --config recovery-regtest --ignored regtest::compact_paths_prove_ironwood_joinsplit
-python3 scripts/dev.py test --config recovery-regtest --ignored regtest::private_paths_prove_ironwood_joinsplit
+python3 scripts/dev.py test --config pq-shielded-regtest --ignored regtest::compact_paths_prove_ironwood_joinsplit
+python3 scripts/dev.py test --config pq-shielded-regtest --ignored regtest::private_paths_prove_ironwood_joinsplit
 ```
 
 The compact test builds a small section from four mined rewards and checks it
@@ -36,12 +36,12 @@ with `req -addext` support. Set the following variables before running the test.
 | `ZTREAMERD` | Its ztreamerd binary |
 | `WALLET_PIR_REPO` | wallet-pir checkout containing the distribution TLS test helper |
 | `WALLET_PIR_BIN` | Directory containing pir-publisher and pir-query-server |
-| `RECOVERY_SCAN` | The recovery_wallet example built from this checkout |
+| `PQ_SHIELDED_WALLET` | The pq_shielded_wallet example built from this checkout |
 
 ```sh
-cargo build --locked -p zakura-pir-client --features recovery-regtest --example recovery_wallet --profile test
-export RECOVERY_SCAN="$PWD/target/debug/examples/recovery_wallet"
-python3 scripts/dev.py test --config recovery-regtest --ignored regtest::compact_and_private_paths_agree
+cargo build --locked -p zakura-pir-client --features pq-shielded-regtest --example pq_shielded_wallet --profile test
+export PQ_SHIELDED_WALLET="$PWD/target/debug/examples/pq_shielded_wallet"
+python3 scripts/dev.py test --config pq-shielded-regtest --ignored regtest::compact_and_private_paths_agree
 ```
 
 The filter runs each backend on a separate Regtest chain. Append `_remote`
@@ -50,10 +50,10 @@ It restores a wallet in each order, compact first and private first.
 The test checks every indexed action and every path against the mined blocks
 before using two paths in a proof.
 
-## Fund and spend all three pools
+## Withdraw Sapling, switch Orchard keys and pay from Ironwood
 
-Use a Zakura build with Regtest recovery transfers enabled and a Ztreamer
-build that understands NU9 and recovery bundles. Set the paths above for
+Use a Zakura build with NU9 PQ shielded transactions enabled and a Ztreamer
+build that understands NU9 withdrawals, key switches and payments. Set the paths above for
 Zakura, Ztreamer and the scanner. This test uses only Ztreamer for the
 wallet and does not need a PIR service.
 
@@ -62,9 +62,9 @@ stay out of wallet builds.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target"
-cargo build --release --locked --manifest-path zakura/pir-client/tests/recovery_witness/regtest/funder/Cargo.toml
-export RECOVERY_FUNDER="$CARGO_TARGET_DIR/release/regtest-funder"
-python3 scripts/dev.py test --config recovery-regtest --ignored regtest::recover_and_spend_all_pools
+cargo build --release --locked --manifest-path zakura/pir-client/tests/pq_shielded/regtest/funder/Cargo.toml
+export PQ_SHIELDED_FUNDER="$CARGO_TARGET_DIR/release/regtest-funder"
+python3 scripts/dev.py test --config pq-shielded-regtest --ignored regtest::withdraw_switch_and_pay
 ```
 
 The filter runs both backends on independent chains. The remote test restarts
@@ -76,9 +76,10 @@ The driver shields a mature mining reward before NU6.3. Only this funding
 step uses the historical transaction builder, since the current builder
 does not originate deposits into the old Orchard pool. After NU9 activates,
 a sandboxed wallet scans the chain, checks both frozen roots and submits
-one withdrawal from each pool to Ironwood. A second wallet spends one
-output from each withdrawal. The driver checks the transaction IDs in
-mined blocks and a third wallet scans for the resulting payment.
+a Sapling withdrawal to one PQ transparent output and an Orchard key switch
+to two Ironwood notes. A second wallet imports its post-switch viewing key
+and spends both notes in a payment. The driver checks the transaction IDs
+in mined blocks and a third wallet scans for the resulting payment.
 
 The scanner asks the wallet for a proposal before supplying spending keys.
 The wallet checks the selected notes and anchors, uses Common to prove the

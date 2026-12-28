@@ -167,7 +167,6 @@ use {
     zcash_client_backend::{data_api::DecryptedTransaction, wallet::WalletTransparentOutput},
 };
 
-use zcash_client_backend::data_api::ll::TxMeta as _;
 #[cfg(feature = "orchard")]
 use zcash_client_backend::data_api::{IRONWOOD_SHARD_HEIGHT, ORCHARD_SHARD_HEIGHT};
 #[cfg(not(feature = "orchard"))]
@@ -3327,7 +3326,7 @@ pub(crate) fn get_transaction<P: Parameters>(
     .optional()?
     .and_then(|(raw, mined, expiry, created)| {
         raw.map(|bytes| {
-            // Only locally created V7 transactions can be saved recoveries.
+            // The bytes of a transaction that this wallet made must still give its ID.
             if created
                 && bytes.starts_with(&[7, 0, 0, 128])
                 && let Some(height) = mined.or_else(|| expiry.filter(|h| *h > BlockHeight::from(0)))
@@ -3810,11 +3809,23 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
     #[cfg(feature = "transparent-inputs")] gap_limits: &GapLimits,
     sent_tx: &SentTransaction<AccountUuid>,
 ) -> Result<(), SqliteClientError> {
-    if let Some(bundle) = sent_tx.tx().transparent_bundle() {
+    let pq_inputs = sent_tx.tx().pq_parts().map_or(&[][..], |pq| pq.inputs());
+    let legacy = sent_tx.tx().transparent_bundle();
+    if legacy.is_some() || !pq_inputs.is_empty() {
         let target: BlockHeight = sent_tx.target_height().into();
         let target = chain_tip_height(conn)?.map_or(target, |tip| target.min(tip + 1));
-        for input in &bundle.vin {
+        for input in legacy.into_iter().flat_map(|bundle| &bundle.vin) {
             transparent_reservations::require_unreserved(conn, input.prevout(), target)?;
+        }
+        for input in pq_inputs {
+            transparent_reservations::require_unreserved(conn, input.prevout(), target)?;
+            pq_transparent::proposals::check_spend_conflict(
+                conn,
+                params,
+                input.prevout(),
+                target,
+                Some(sent_tx.tx().txid()),
+            )?;
         }
     }
     let tx_ref = put_tx_data(
@@ -3832,6 +3843,35 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
 
     let mut detectable_via_scanning = false;
 
+    // NU9 operations have no ordinary pool actions. Record every signed
+    // nullifier atomically with the bytes, including those from additional spends.
+    #[cfg(feature = "orchard")]
+    if let Some(operation) = sent_tx.tx().pq_shielded() {
+        use zcash_primitives::transaction::v7::pq_shielded::Operation;
+        match operation {
+            Operation::SaplingWithdrawal { withdrawal, .. } => {
+                for nf in withdrawal.statement().nullifiers {
+                    detectable_via_scanning |=
+                        sapling::mark_sapling_note_spent(conn, tx_ref, &::sapling::Nullifier(nf))?;
+                }
+            }
+            Operation::KeySwitch {
+                orchard: Some(bundle),
+                ..
+            } => {
+                for nf in bundle.spends().iter().flat_map(|s| &s.nullifiers) {
+                    detectable_via_scanning |= orchard::mark_orchard_note_spent(conn, tx_ref, nf)?;
+                }
+            }
+            _ => {}
+        }
+        if let Some(bundle) = sent_tx.tx().ironwood_joinsplits() {
+            for nf in bundle.nullifiers() {
+                detectable_via_scanning |= orchard::mark_ironwood_note_spent(conn, tx_ref, nf)?;
+            }
+        }
+    }
+
     // Mark notes as spent.
     //
     // This locks the notes so they aren't selected again by a subsequent call to
@@ -3840,25 +3880,50 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
     //
     // Assumes that create_spend_to_address() will never be called in parallel, which is a
     // reasonable assumption for a light client such as a mobile phone.
-    for nf in sent_tx.tx().sapling_spent_note_nullifiers() {
-        detectable_via_scanning |= sapling::mark_sapling_note_spent(conn, tx_ref, &nf)?;
-    }
-    #[cfg(not(feature = "orchard"))]
-    if sent_tx.tx().orchard_bundle().is_some() || sent_tx.tx().ironwood_bundle().is_some() {
-        panic!("Sent a transaction with Orchard or Ironwood Actions without `orchard` enabled?");
-    }
-    #[cfg(feature = "orchard")]
-    {
-        for nf in sent_tx.tx().orchard_spent_note_nullifiers() {
-            detectable_via_scanning |= orchard::mark_orchard_note_spent(conn, tx_ref, &nf)?;
+    if let Some(bundle) = sent_tx.tx().sapling_bundle() {
+        for spend in bundle.shielded_spends() {
+            detectable_via_scanning |=
+                sapling::mark_sapling_note_spent(conn, tx_ref, spend.nullifier())?;
         }
-        for nf in sent_tx.tx().ironwood_spent_note_nullifiers() {
-            detectable_via_scanning |= orchard::mark_ironwood_note_spent(conn, tx_ref, &nf)?;
+    }
+    if let Some(_bundle) = sent_tx.tx().orchard_bundle() {
+        #[cfg(feature = "orchard")]
+        {
+            for action in _bundle.actions() {
+                detectable_via_scanning |=
+                    orchard::mark_orchard_note_spent(conn, tx_ref, action.nullifier())?;
+            }
         }
+
+        #[cfg(not(feature = "orchard"))]
+        panic!("Sent a transaction with Orchard Actions without `orchard` enabled?");
+    }
+    if let Some(_bundle) = sent_tx.tx().ironwood_bundle() {
+        #[cfg(feature = "orchard")]
+        {
+            for action in _bundle.actions() {
+                detectable_via_scanning |=
+                    orchard::mark_ironwood_note_spent(conn, tx_ref, action.nullifier())?;
+            }
+        }
+
+        #[cfg(not(feature = "orchard"))]
+        panic!("Sent a transaction with Ironwood Actions without `orchard` enabled?");
     }
 
+    // Vault receipts live outside transparent_received_outputs. Keep the spender by
+    // outpoint even before discovery, without changing the mined receipt's spent_by.
+    for input in pq_inputs {
+        common::record_unlinked_spend(conn, tx_ref, input.prevout())?;
+    }
     #[cfg(feature = "transparent-inputs")]
-    for utxo_outpoint in sent_tx.utxos_spent() {
+    let vaults: HashSet<_> = pq_inputs.iter().map(|input| input.prevout()).collect();
+    #[cfg(feature = "transparent-inputs")]
+    for utxo_outpoint in sent_tx
+        .utxos_spent()
+        .iter()
+        .filter(|p| !vaults.contains(*p))
+    {
         transparent::mark_transparent_utxo_spent(
             conn,
             tx_ref,

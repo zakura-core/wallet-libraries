@@ -1,4 +1,4 @@
-//! Regtest-only scanner for the live recovery harness. The fixed seed is public.
+//! Regtest scanner for PQ shielded operations and witness recovery. The fixed seed is public.
 //! Read the service ports and recovery order from stdin.
 use rand_10::{rand_core::UnwrapErr, rngs::SysRng};
 use secrecy::SecretVec;
@@ -27,9 +27,9 @@ use zcash_client_backend::{
     recovery::{RecoveryHeadRead, RecoveryTreeRead},
 };
 
-#[cfg(feature = "recovery-regtest")]
-#[path = "recovery_wallet/transfers.rs"]
-mod transfers;
+#[cfg(feature = "pq-shielded-regtest")]
+#[path = "pq_shielded_wallet/operations.rs"]
+mod operations;
 
 struct Http(reqwest::Client);
 fn transport_error(error: reqwest::Error) -> Error {
@@ -76,20 +76,26 @@ fn scan_wallet(
     records: &[zcash_client_backend::proto::compact_formats::CompactBlock],
     seed: u8,
 ) -> (zcash_client_sqlite::AccountUuid, BlockHeight) {
+    scan_with_account(db, network, records, |db, birthday| {
+        db.create_account("Regtest", &SecretVec::new(vec![seed; 32]), birthday, None)
+            .unwrap()
+            .0
+    })
+}
+
+fn scan_with_account(
+    db: &mut Wallet,
+    network: &LocalNetwork,
+    records: &[zcash_client_backend::proto::compact_formats::CompactBlock],
+    add: impl FnOnce(&mut Wallet, &AccountBirthday) -> zcash_client_sqlite::AccountUuid,
+) -> (zcash_client_sqlite::AccountUuid, BlockHeight) {
     let genesis = ChainState::empty(0.into(), records[0].prev_hash());
     let mut cache = BlockCache::new();
     for block in records {
         cache.insert(block);
     }
     init_wallet_db(db, None).unwrap();
-    let (account, _) = db
-        .create_account(
-            "Regtest",
-            &SecretVec::new(vec![seed; 32]),
-            &AccountBirthday::from_parts(genesis.clone(), None),
-            None,
-        )
-        .unwrap();
+    let account = add(db, &AccountBirthday::from_parts(genesis.clone(), None));
     let tip = BlockHeight::from_u32(records.len().try_into().unwrap());
     db.update_chain_tip(tip).unwrap();
     let scan = scan_cached_blocks(
@@ -178,10 +184,10 @@ async fn main() {
         nu8: None,
         nu9: None,
     };
-    #[cfg(feature = "recovery-regtest")]
+    #[cfg(feature = "pq-shielded-regtest")]
     if let Some(value) = request.get("phase") {
-        let phase = serde_json::from_value(value.clone()).expect("unknown recovery phase");
-        return transfers::run(phase, network, &records, recovery, compact).await;
+        let phase = serde_json::from_value(value.clone()).expect("unknown PQ shielded phase");
+        return operations::run(phase, network, &records, recovery, compact).await;
     }
     let dir = tempfile::tempdir().unwrap();
     let open = |path| WalletDb::for_path(path, network, SystemClock, UnwrapErr(SysRng)).unwrap();

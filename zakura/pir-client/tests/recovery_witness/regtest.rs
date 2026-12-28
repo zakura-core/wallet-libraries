@@ -1,15 +1,15 @@
 //! Recover two mined notes from SQLite, first while the recent one is in the tail,
 //! then after more blocks have filled its section or PIR group.
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 use incrementalmerkletree::frontier::Frontier;
 use orchard::{
     circuit::{
-        LegacyLeaf, RecoveryAnchor, RecoveryPath,
-        ironwood_joinsplit::{
-            SpendingKeyJoinSplitInput, SpendingKeyJoinSplitKey, SpendingKeyJoinSplitWitness,
-        },
+        KeyCommitment, KeyCommitmentExtra, KeySwitchAuthKey, KeySwitchOrchardKey,
+        KeySwitchValidityKey, LegacyLeaf, RecoveryAnchor, RecoveryPath,
+        ironwood_joinsplit::JoinSplitWitness,
     },
+    hardware_wallet::DeviceSecrets,
     keys::{FullViewingKey, Scope, SpendingKey},
     tree::MerkleHashOrchard,
     value::NoteValue,
@@ -38,80 +38,14 @@ use zcash_client_sqlite::{
 use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork};
 
 use super::{NaiveTree, ORIGIN, Service};
-use node::{Backend, Node};
+use crate::services::{Backend, Node, run_services};
 
+mod blocks;
 mod compact;
-#[path = "../../examples/recovery_wallet/fixture.rs"]
-mod fixture;
-use fixture::Phase;
-mod funding;
-mod node;
-
-#[tokio::test]
-#[ignore = "requires Regtest, Ztreamer and optimized wallet proofs"]
-async fn recover_and_spend_all_pools_remote() {
-    recovery_transfers(Backend::Remote).await;
-}
-
-#[tokio::test]
-#[ignore = "requires Ztreamer with embedded Regtest and optimized wallet proofs"]
-async fn recover_and_spend_all_pools_embedded() {
-    recovery_transfers(Backend::Embedded).await;
-}
-
-const WITHDRAWAL_HEIGHT: u32 = fixture::NU9_HEIGHT + 2;
-
-async fn recovery_transfers(backend: Backend) {
-    // Check fees independently of the scanner that builds the transactions.
-    const WITHDRAWAL_FEE_PER_OUTPUT: u64 = 64_000;
-    const PAYMENT_FEE_PER_OUTPUT: u64 = 32_000;
-    let dir = tempfile::tempdir().unwrap();
-    let (node, value) = funding::fund(dir.path(), backend).await;
-    let mut expected = Vec::<String>::new();
-    for (phase, height, count) in [
-        (Phase::Closed, WITHDRAWAL_HEIGHT, 2),
-        (Phase::Ironwood, WITHDRAWAL_HEIGHT + 1, 1),
-        (Phase::Verify, WITHDRAWAL_HEIGHT + 2, 0),
-    ] {
-        let name = serde_json::to_value(phase).unwrap();
-        run_services(dir.path(), &node, "", height, name.as_str().unwrap());
-        let (ids, mut received): (Vec<String>, Vec<(String, u64)>) =
-            serde_json::from_slice(&std::fs::read(dir.path().join("transfers.json")).unwrap())
-                .unwrap();
-        assert_eq!(ids.len(), count);
-        // Each withdrawal pays half its fee per output. The final payment
-        // spends one output of each withdrawal and splits its own fee too.
-        let amount = if matches!(phase, Phase::Verify) {
-            value - WITHDRAWAL_FEE_PER_OUTPUT - PAYMENT_FEE_PER_OUTPUT
-        } else {
-            value - WITHDRAWAL_FEE_PER_OUTPUT
-        };
-        let mut want = expected
-            .into_iter()
-            .flat_map(|id| [(id.clone(), amount), (id, amount)])
-            .collect::<Vec<_>>();
-        want.sort();
-        received.sort();
-        assert_eq!(received, want, "restored payments during {phase:?}");
-        if count > 0 {
-            node.mine(1).await;
-            let block = node
-                .call("getblock", serde_json::json!([(height + 1).to_string(), 1]))
-                .await;
-            for id in &ids {
-                assert!(
-                    block["tx"].as_array().unwrap().iter().any(|tx| tx == id),
-                    "missing {phase:?} transfer {id}"
-                );
-            }
-        }
-        expected = ids;
-    }
-}
 
 const NETWORK: &str = "Regtest";
 const POOL: Pool = Pool::Ironwood;
-// Public Regtest fixture, shared with the recovery_wallet example.
+// Public Regtest fixture, shared with the pq_shielded_wallet example.
 const SEED: [u8; 32] = [7; 32];
 
 #[tokio::test]
@@ -127,13 +61,13 @@ async fn private_paths_prove_ironwood_joinsplit() {
 }
 
 #[tokio::test]
-#[ignore = "requires ZAKURAD, Ztreamer, wallet-pir and the recovery_wallet example"]
+#[ignore = "requires ZAKURAD, Ztreamer, wallet-pir and the pq_shielded_wallet example"]
 async fn compact_and_private_paths_agree_remote() {
     recover(Mode::Live(Backend::Remote)).await;
 }
 
 #[tokio::test]
-#[ignore = "requires embedded Ztreamer, wallet-pir and the recovery_wallet example"]
+#[ignore = "requires embedded Ztreamer, wallet-pir and the pq_shielded_wallet example"]
 async fn compact_and_private_paths_agree_embedded() {
     recover(Mode::Live(Backend::Embedded)).await;
 }
@@ -326,7 +260,7 @@ async fn recover(mode: Mode) {
             .get_unspent_ironwood_notes_at_historical_height(account, height.into())
             .unwrap();
         assert_eq!(notes.len(), height as usize);
-        let inputs = std::array::from_fn(|i| {
+        let inputs: [_; 2] = std::array::from_fn(|i| {
             let position = positions[i];
             assert_eq!(siblings[i], expected.siblings(position));
             let note = *notes
@@ -342,48 +276,59 @@ async fn recover(mode: Mode) {
             .unwrap();
             assert_eq!(path.root().to_bytes(), trusted.root);
             (
-                SpendingKeyJoinSplitInput::new(note, path),
+                (note, path),
                 (receiver, NoteValue::from_raw(note.value().inner() - 1)),
             )
         });
         let outputs = inputs.each_ref().map(|(_, output)| *output);
-        let witness = SpendingKeyJoinSplitWitness::<2>::new(
-            *usk.orchard(),
+        let fvk = FullViewingKey::from(usk.orchard());
+        let inputs = std::array::from_fn(|i| {
+            inputs
+                .get(i)
+                .map(|(input, _)| input.clone())
+                .unwrap_or_else(|| {
+                    JoinSplitWitness::<10, 2>::dummy_input(&fvk, &mut rand_10::rng())
+                })
+        });
+        let witness = JoinSplitWitness::<10, 2>::new(
+            fvk,
             RecoveryAnchor::from_bytes(trusted.root),
-            inputs.map(|(input, _)| input),
+            inputs,
             outputs,
             rand_10::rng(),
         )
         .unwrap();
-        assert_eq!(witness.statement().value_balance, 2);
+        assert_eq!(witness.value_balance(), 2);
         proofs.push(witness);
         if matches!(mode, Mode::Live(_)) {
             break;
         }
     }
     drop(node);
-    let key = SpendingKeyJoinSplitKey::<2>::new().unwrap();
+    let key = KeySwitchValidityKey::new().unwrap();
+    let auth = KeySwitchAuthKey::new().unwrap();
+    let orchard = KeySwitchOrchardKey::new().unwrap();
     let sighash = [0x5a; 32];
     for witness in proofs {
-        let proof = key.prove(&witness, &sighash).unwrap();
-        assert!(key.verify(witness.statement(), &sighash, &proof));
+        let extra = KeyCommitmentExtra::for_key_switch(&witness.nullifiers()[0]);
+        let trapdoor = DeviceSecrets::derive(usk.orchard())
+            .trapdoor_secret
+            .trapdoor(&extra);
+        let commitment =
+            KeyCommitment::derive(&FullViewingKey::from(usk.orchard()), &extra, &trapdoor);
+        let approval = auth
+            .prove(usk.orchard(), &extra, &trapdoor, &sighash)
+            .unwrap();
+        let proof = key.prove(&witness, &extra, &trapdoor, sighash).unwrap();
+        assert!(key.verify(
+            &auth,
+            &orchard,
+            &commitment,
+            approval.as_bytes(),
+            &[(&witness.instance(sighash), &proof)],
+            &[]
+        ));
     }
-}
-
-fn run_services(dir: &Path, node: &Node, genesis: &str, height: u32, phase: &str) {
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recovery_witness/regtest/services.py");
-    let status = Command::new("python3")
-        .arg(script)
-        .args([&node.url, genesis, &height.to_string(), phase])
-        .args(node.embedded_grpc.map(|port| port.to_string()))
-        .current_dir(dir)
-        .status()
-        .unwrap();
-    assert!(
-        status.success(),
-        "live recovery service check failed at height {height}"
-    );
 }
 
 fn check_services(
@@ -398,7 +343,7 @@ fn check_services(
         node,
         &hex::encode(blocks[0].prev_hash().0),
         trusted.height,
-        "",
+        None,
     );
     let indexed: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(dir.join("compact.json")).unwrap()).unwrap();

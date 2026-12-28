@@ -18,8 +18,7 @@ and this library adheres to Rust's notion of
   stores them.
 
 - Locally created NU9 recoveries record spent notes together with the signed
-  bytes. The wallet can read them back for broadcast without enabling recovery
-  decoding for ordinary transaction imports.
+  bytes.
 
 - `recovery-trees` feature: `WalletDb` stores and serves the paths of its notes
   in the rehashed note trees (`RecoveryTreeRead` and `RecoveryTreeWrite`), and
@@ -37,6 +36,12 @@ and this library adheres to Rust's notion of
 - `SqliteClientError::RecoveryTreesChanged`, behind the `recovery-trees` feature:
   a rollback or another update changed the wallet's blocks or the stored data
   during an update, which can be repeated.
+
+### Fixed
+
+- Saving a payment now rejects reserved PQ transparent inputs. Pending spends
+  keep their coins out of the spendable balance and coin selection until they
+  expire or a mined spend takes their place.
 
 ## [0.2.0-rc.14] - 2026-12-22
 

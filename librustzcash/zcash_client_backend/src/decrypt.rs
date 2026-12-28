@@ -20,10 +20,8 @@ use crate::data_api::DecryptedTransaction;
 use {
     orchard::{
         keys::{FullViewingKey, OutgoingViewingKey},
-        note::{ExtractedNoteCommitment, Rho},
         note_encryption::{
-            DomainVersion, IronwoodDomain, IronwoodVersion, JoinSplitOutput, NoteEncryptionDomain,
-            OrchardVersion,
+            DomainVersion, IronwoodDomain, IronwoodVersion, NoteEncryptionDomain, OrchardVersion,
         },
     },
     zcash_note_encryption::{ENC_CIPHERTEXT_SIZE, ShieldedOutput},
@@ -295,7 +293,7 @@ fn decrypt_actions<V: DomainVersion, AccountId: Copy>(
     })
 }
 
-/// Decrypts the outputs of a key switch, a Bonsai payment or a recovery, see
+/// Decrypts the Ironwood outputs of a key switch or an Ironwood payment, see
 /// [`decrypt_orchard_outputs`].
 #[cfg(feature = "orchard")]
 fn decrypt_joinsplits<AccountId: Copy>(
@@ -303,32 +301,11 @@ fn decrypt_joinsplits<AccountId: Copy>(
     pool: orchard::ValuePool,
     tx: &Transaction,
 ) -> Vec<DecryptedOutput<(orchard::Note, orchard::ValuePool), AccountId>> {
-    // Output `i` of a JoinSplit takes nullifier `i` as its `rho`.
-    let recovery = tx.recovery_bundles().map(|bundles| bundles.joinsplit());
-    let recovered = (recovery.iter())
-        .flat_map(|joinsplit| joinsplit.pairs())
-        .filter_map(|pair| {
-            let output = JoinSplitOutput::from_parts(
-                Option::from(ExtractedNoteCommitment::from_bytes(&pair.cmx))?,
-                pair.epk.into(),
-                pair.enc_ciphertext,
-                pair.out_ciphertext,
-            );
-            Some((pair.nullifier, output))
-        })
-        .collect::<Vec<_>>();
-    let (rhos, outputs): (Vec<_>, Vec<_>) = (tx.bonsai_joinsplits().into_iter())
-        .flat_map(|bundle| bundle.joinsplits())
-        .flat_map(|joinsplit| joinsplit.nullifiers.iter().zip(&joinsplit.outputs))
-        .map(|(nullifier, output)| (nullifier.to_bytes(), output))
-        .chain(
-            recovered
-                .iter()
-                .map(|(nullifier, output)| (*nullifier, output)),
-        )
-        .filter_map(|(nullifier, output)| {
-            let rho = Option::from(Rho::from_bytes(&nullifier))?;
-            Some((rho, (IronwoodDomain::for_rho(rho), output)))
+    let (rhos, outputs): (Vec<_>, Vec<_>) = (tx.ironwood_joinsplits().into_iter())
+        .flat_map(|bundle| bundle.outputs())
+        .map(|output| {
+            let domain = IronwoodDomain::for_rho(output.rho);
+            (output.rho, (domain, output.output))
         })
         .unzip();
     decrypt_orchard_outputs(keys, pool, &outputs, |index, ovk| {

@@ -112,13 +112,13 @@ recovery-witness-wallet = [
     "zcash_client_sqlite?/orchard",
     "zcash_client_sqlite?/recovery-trees",
 ]
-# Regtest proofs for Sapling and Orchard withdrawals and Ironwood JoinSplit payments.
-recovery-regtest = [
+# Regtest proofs for withdrawals, key switches and Ironwood payments.
+pq-shielded-regtest = [
     "recovery-witness-wallet",
     "sqlite",
     "testing",
     "lightwalletd",
-    "zcash_client_backend/recovery-transactions",
+    "zcash_client_backend/pq-shielded-transactions",
     "dep:rand_10",
 ]
 reqwest = ["dep:reqwest"]
@@ -307,6 +307,11 @@ path = "tests/recovery_witness/wallet.rs"
 required-features = ["recovery-witness-wallet"]
 
 [[test]]
+name = "pq_shielded"
+path = "tests/pq_shielded/main.rs"
+required-features = ["pq-shielded-regtest"]
+
+[[test]]
 name = "receiver_golden"
 path = "tests/receiver/golden.rs"
 required-features = ["receiver"]
@@ -378,5 +383,5 @@ path = "src/bin/transparent-filter-cli.rs"
 required-features = ["cli"]
 
 [[example]]
-name = "recovery_wallet"
+name = "pq_shielded_wallet"
 required-features = ["recovery-witness-wallet", "sqlite", "testing", "lightwalletd"]

@@ -42,8 +42,8 @@ CONFIGS = {
     "transparent-pir-sqlite": (["-p", "zakura-pir-client"], ["transparent", "sqlite"]),
     "transparent-pir-testing": (["-p", "zakura-pir-client"], ["transparent", "sqlite", "testing", "engine-conformance", "reqwest"]),
     "receiver-wallet": (["-p", "zakura-pir-client"], ["receiver-wallet"]),
-    "recovery-transactions": (["-p", "zakura-client-backend"], ["recovery-transactions"]),
-    "recovery-regtest": (["-p", "zakura-pir-client"], ["recovery-regtest"]),
+    "pq-shielded-transactions": (["-p", "zakura-client-backend"], ["pq-shielded-transactions"]),
+    "pq-shielded-regtest": (["-p", "zakura-pir-client"], ["pq-shielded-regtest"]),
     # The wallet step of recovery witnesses; its tests use a SQLite wallet and in-process queries.
     "recovery-witness-wallet": (["-p", "zakura-pir-client"], ["recovery-witness-wallet"]),
     # Public lightwalletd transport remains explicitly selected.

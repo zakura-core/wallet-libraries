@@ -173,10 +173,44 @@ impl Pczt {
         .map_err(|_| Error::EffectsMismatch)
     }
 
+    pub(super) fn check_coin_addresses(
+        network: NetworkType,
+        legacy: &super::legacy::Bundle,
+        pq: &section::Bundle,
+    ) -> Result<(), Error> {
+        use transparent::address::TransparentAddress;
+        for output in legacy.outputs() {
+            if let Some(address) = output.user_address() {
+                let script = output.script_pubkey();
+                let to = TransparentAddress::from_script_pubkey(script)
+                    .filter(|to| &to.script() == script)
+                    .ok_or(Error::InvalidUserAddress)?;
+                let receiver = match to {
+                    TransparentAddress::PublicKeyHash(hash) => Receiver::P2pkh(hash),
+                    TransparentAddress::ScriptHash(hash) => Receiver::P2sh(hash),
+                };
+                check_receiver(network, address, receiver)?;
+            }
+        }
+        for output in pq.outputs() {
+            if let Some(address) = output.user_address() {
+                let coin = output.txout();
+                check_receiver(
+                    network,
+                    address,
+                    Receiver::PqTransparent(unified::PqReceiver::new(
+                        unified::PqScheme::from_byte(coin.scheme()),
+                        *coin.commitment(),
+                    )),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// ZIP 374 requires every signer to check the entire request, including
     /// outputs and dummy spends in pools the signer does not authorize.
     fn check_signing_request(&self) -> Result<(), Error> {
-        use transparent::address::TransparentAddress;
         let orchard_bundles = [&self.orchard, &self.ironwood].into_iter().flatten();
         if self
             .sapling
@@ -189,32 +223,7 @@ impl Pczt {
             return Err(Error::Unfinalized);
         }
         self.check_value_balance()?;
-        for output in self.legacy.outputs() {
-            if let Some(address) = output.user_address() {
-                let script = output.script_pubkey();
-                let to = TransparentAddress::from_script_pubkey(script)
-                    .filter(|to| &to.script() == script)
-                    .ok_or(Error::InvalidUserAddress)?;
-                let receiver = match to {
-                    TransparentAddress::PublicKeyHash(hash) => Receiver::P2pkh(hash),
-                    TransparentAddress::ScriptHash(hash) => Receiver::P2sh(hash),
-                };
-                check_receiver(self.network, address, receiver)?;
-            }
-        }
-        for output in self.pq.outputs() {
-            if let Some(address) = output.user_address() {
-                let coin = output.txout();
-                check_receiver(
-                    self.network,
-                    address,
-                    Receiver::PqTransparent(unified::PqReceiver::new(
-                        unified::PqScheme::from_byte(coin.scheme()),
-                        *coin.commitment(),
-                    )),
-                )?;
-            }
-        }
+        Self::check_coin_addresses(self.network, &self.legacy, &self.pq)?;
         if let Some(bundle) = &self.sapling {
             for output in &bundle.outputs {
                 if let Some(address) = &output.user_address {
@@ -870,9 +879,18 @@ impl Pczt {
     /// coin from a coinbase transaction may fund only a payment without legacy or PQ
     /// transparent outputs. Regtest nodes allow such spends.
     pub fn verify_spent_coins(&self, funding: &[Transaction]) -> Result<(), Error> {
+        Self::check_funding(self.network, &self.legacy, &self.pq, funding)
+    }
+
+    pub(super) fn check_funding(
+        network: NetworkType,
+        legacy: &super::legacy::Bundle,
+        pq: &section::Bundle,
+        funding: &[Transaction],
+    ) -> Result<(), Error> {
         let by_txid: BTreeMap<_, _> = funding.iter().map(|tx| (tx.txid(), tx)).collect();
-        let coinbase_allowed = self.network == NetworkType::Regtest
-            || (self.legacy.outputs().is_empty() && self.pq.outputs().is_empty());
+        let coinbase_allowed = network == NetworkType::Regtest
+            || (legacy.outputs().is_empty() && pq.outputs().is_empty());
         let lookup = |id| {
             let tx = by_txid.get(id).copied().ok_or(Error::EffectsMismatch)?;
             if tx.is_coinbase() && !coinbase_allowed {
@@ -880,7 +898,7 @@ impl Pczt {
             }
             Ok(tx)
         };
-        for input in self.legacy.inputs() {
+        for input in legacy.inputs() {
             let coin = lookup(input.prevout_txid())?
                 .transparent_bundle()
                 .and_then(|b| b.vout.get(*input.prevout_index() as usize))
@@ -891,7 +909,7 @@ impl Pczt {
                 return Err(Error::EffectsMismatch);
             }
         }
-        for input in self.pq.inputs() {
+        for input in pq.inputs() {
             let tx = lookup(input.prevout_txid())?;
             let index = (input.prevout_index() as usize)
                 .checked_sub(tx.transparent_bundle().map_or(0, |b| b.vout.len()))
@@ -1399,7 +1417,11 @@ fn finalize_legacy(
 
 /// Verifies a P2PKH `scriptSig` with a compressed public key and `SIGHASH_ALL`.
 #[cfg(feature = "v3")]
-fn verify_p2pkh(sig_script: &[u8], prev_script: &Script, digest: [u8; 32]) -> Result<(), Error> {
+pub(super) fn verify_p2pkh(
+    sig_script: &[u8],
+    prev_script: &Script,
+    digest: [u8; 32],
+) -> Result<(), Error> {
     let (&len, rest) = sig_script.split_first().ok_or(Error::InvalidSignature)?;
     if !(2..=73).contains(&len) {
         return Err(Error::InvalidSignature);

@@ -6,8 +6,8 @@ use std::{path::Path, process::Command};
 
 fn fixture(block: Option<&str>) -> String {
     let output = Command::new(
-        std::env::var_os("RECOVERY_FUNDER")
-            .expect("set RECOVERY_FUNDER to the Regtest funding binary"),
+        std::env::var_os("PQ_SHIELDED_FUNDER")
+            .expect("set PQ_SHIELDED_FUNDER to the Regtest funding binary"),
     )
     .args(block)
     .output()
@@ -20,7 +20,7 @@ fn fixture(block: Option<&str>) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-pub(super) async fn fund(dir: &Path, backend: super::node::Backend) -> (Node, u64) {
+pub(super) async fn fund(dir: &Path, backend: super::Backend) -> (Node, u64) {
     const MINER_SEED: [u8; 32] = [6; 32];
     const FUNDING_HEIGHT: u32 = 104;
     let mut hash = [0; 20];

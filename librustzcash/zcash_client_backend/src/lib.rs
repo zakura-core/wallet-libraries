@@ -70,6 +70,8 @@
 pub mod data_api;
 mod decrypt;
 pub mod fees;
+#[cfg(feature = "pq-shielded-transactions")]
+pub mod pq_shielded;
 pub mod pq_transparent;
 pub mod proposal;
 pub mod proto;

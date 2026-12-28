@@ -39,7 +39,7 @@ def linux_ports(ports):
 
 def scanner(ports):
     """Run the denial check under the same policy as the scanner, before exec."""
-    command = [sys.executable, os.path.abspath(__file__), os.environ["RECOVERY_SCAN"]]
+    command = [sys.executable, os.path.abspath(__file__), os.environ["PQ_SHIELDED_WALLET"]]
     if sys.platform == "darwin":
         profile = "(version 1)(allow default)(deny network-outbound)"
         for port in ports:

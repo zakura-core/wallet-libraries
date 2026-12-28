@@ -1,15 +1,13 @@
-//! A single funded note still produces two Ironwood outputs.
+//! A single funded note uses padding without changing the reviewed amount.
 use super::*;
 use orchard::circuit::{
-    OrchardRecoveryKey, SaplingRecoveryKey, ironwood_joinsplit::SpendingKeyJoinSplitKey,
+    KeySwitchAuthKey, KeySwitchOrchardKey, KeySwitchValidityKey, SaplingRecoveryKey,
 };
 use secrecy::ExposeSecret;
 use zakura_recovery_tree::{RecoveryFrontier, TailBlock};
-use zcash_client_backend::recovery::{
-    RecoveryTreeWrite,
-    transaction::{RecoveryKeys, create_proposed_recovery},
-};
-use zcash_primitives::transaction::v7::ironwood_joinsplit::{RecoveryVerifier, closed::Verifier};
+use zcash_client_backend::data_api::chain::BlockSource as _;
+use zcash_client_backend::{pq_shielded::create, recovery::RecoveryTreeWrite};
+use zcash_primitives::transaction::v7::pq_shielded::{Operation, Verifier};
 
 type Wallet = TestState<BlockCache, TestDb, LocalNetwork>;
 
@@ -42,37 +40,38 @@ fn funded(pool: Pool, amount: u64) -> Wallet {
 #[test]
 fn review_shows_only_the_funded_note_and_charges_the_full_fee() {
     for (pool, fee) in [
-        (Pool::Sapling, 128_000),
-        (Pool::Orchard, 128_000),
-        (Pool::Ironwood, 64_000),
+        (Pool::Sapling, 56_000),
+        (Pool::Orchard, 188_000),
+        (Pool::Ironwood, 120_000),
     ] {
         for net in [1, 20_001] {
             let st = funded(pool, fee + net);
-            let result = propose_recovery(
+            let result = propose(
                 st.wallet().db(),
                 st.network(),
                 st.test_account().unwrap().id(),
-                pool,
-                st.test_account_orchard()
-                    .unwrap()
-                    .address_at(0u32, zip32::Scope::External),
+                request(st.network(), pool),
             );
-            if net == 1 {
+            if net == 1 && pool != Pool::Sapling {
                 assert!(matches!(
                     result,
-                    Err(RecoveryError::Invalid(
-                        "Invalid recovery amount or insufficient funds"
+                    Err(TransactionError::Invalid(
+                        "Invalid transaction amount or insufficient funds"
                     ))
                 ));
                 continue;
             }
             let proposal = result.unwrap();
-            let payment = proposal.payment();
-            assert!(matches!(payment.inputs(), [(_, 0)]));
-            assert_eq!(payment.pool(), pool);
-            assert_eq!(payment.value(), fee + net);
-            assert_eq!(payment.fee(), fee);
-            assert_eq!(payment.outputs(), [10_000, 10_001]);
+            let terms = proposal.terms();
+            assert!(matches!(terms.inputs(), [(_, 0)]));
+            assert_eq!(terms.pool(), pool);
+            assert_eq!(terms.value(), fee + net);
+            assert_eq!(terms.fee(), fee);
+            if pool == Pool::Sapling {
+                assert_eq!(terms.outputs(), [net]);
+            } else {
+                assert_eq!(terms.outputs(), [10_000, 10_001]);
+            }
         }
     }
 }
@@ -141,73 +140,94 @@ fn store_path(st: &mut Wallet, pool: Pool) -> TreeState {
 
 #[test]
 fn prove_save_and_verify_one_note_from_each_pool() {
-    let joinsplit = SpendingKeyJoinSplitKey::<2>::new().unwrap();
+    let auth = KeySwitchAuthKey::new().unwrap();
+    let validity = KeySwitchValidityKey::new().unwrap();
+    let orchard = KeySwitchOrchardKey::new().unwrap();
     for pool in [Pool::Sapling, Pool::Orchard, Pool::Ironwood] {
         let mut st = funded(pool, 500_000);
         let network = *st.network();
         let account = st.test_account().unwrap().id();
-        let keys = RecoveryKeys::from_seed(
+        let keys = SpendingKeys::from_seed(
             &network,
             st.test_seed().unwrap().expose_secret(),
             zip32::AccountId::ZERO,
         )
         .unwrap();
-        let recipient = st
-            .test_account_orchard()
-            .unwrap()
-            .address_at(0u32, zip32::Scope::External);
-        let proposal =
-            propose_recovery(st.wallet().db(), &network, account, pool, recipient).unwrap();
-        let ironwood = store_path(&mut st, Pool::Ironwood);
+        let recipient = request(&network, pool);
+        let proposal = propose(st.wallet().db(), &network, account, recipient).unwrap();
+        let ironwood = (pool != Pool::Sapling).then(|| store_path(&mut st, Pool::Ironwood));
         let frozen = (pool != Pool::Ironwood).then(|| store_path(&mut st, pool));
         let db = st.wallet_mut().db_mut();
         let mut wrong_ironwood = ironwood;
         let mut wrong_frozen = frozen;
-        wrong_frozen.as_mut().unwrap_or(&mut wrong_ironwood).root[0] ^= 1;
+        wrong_frozen
+            .as_mut()
+            .or(wrong_ironwood.as_mut())
+            .unwrap()
+            .root[0] ^= 1;
         assert!(matches!(
-            create_proposed_recovery(
+            create(
                 db,
                 &network,
                 &keys,
                 &proposal,
-                &wrong_ironwood,
+                wrong_ironwood.as_ref(),
                 wrong_frozen.as_ref()
             ),
-            Err(RecoveryError::Invalid("Missing recovery paths"))
+            Err(TransactionError::Invalid("Missing recovery paths"))
         ));
-        let id =
-            create_proposed_recovery(db, &network, &keys, &proposal, &ironwood, frozen.as_ref())
-                .unwrap();
+        let id = create(
+            db,
+            &network,
+            &keys,
+            &proposal,
+            ironwood.as_ref(),
+            frozen.as_ref(),
+        )
+        .unwrap();
         let tx = db.get_transaction(id).unwrap().unwrap();
         assert_eq!(tx.txid(), id);
-        let recovery = tx.recovery_bundles().unwrap();
-        assert_eq!(recovery.joinsplit().anchor(), ironwood.root);
+        let operation = tx.pq_shielded().unwrap();
         assert_eq!(
-            recovery.withdrawal().map(|w| w.statement().root),
-            frozen.map(|t| t.root)
+            u64::from(operation.fee_inputs().unwrap().minimum_fee().unwrap()),
+            proposal.terms().fee()
         );
-        assert_eq!(recovery.withdrawal().is_some(), pool != Pool::Ironwood);
-        assert_eq!(recovery.joinsplit().pairs().count(), 2);
-        let (sapling, orchard);
-        let verifier = match pool {
-            Pool::Sapling => {
-                sapling = SaplingRecoveryKey::compile().unwrap();
-                RecoveryVerifier::Withdrawal(Verifier::Sapling(&sapling), &joinsplit)
+        match operation {
+            Operation::SaplingWithdrawal { output, withdrawal } => {
+                assert_eq!(pool, Pool::Sapling);
+                let root = frozen.unwrap().root;
+                assert_eq!(withdrawal.statement().root, root);
+                assert_eq!(proposal.terms().outputs(), [u64::from(output.value())]);
+                let sapling = SaplingRecoveryKey::compile().unwrap();
+                assert!(!tx.verify_pq_shielded(Verifier::SaplingWithdrawal {
+                    sapling: &sapling,
+                    frozen_root: [0; 32]
+                }));
+                assert!(tx.verify_pq_shielded(Verifier::SaplingWithdrawal {
+                    sapling: &sapling,
+                    frozen_root: root
+                }));
             }
-            Pool::Orchard => {
-                orchard = OrchardRecoveryKey::compile().unwrap();
-                RecoveryVerifier::Withdrawal(Verifier::Orchard(&orchard), &joinsplit)
+            Operation::KeySwitch {
+                ironwood: bundle,
+                orchard: spends,
+            } => {
+                assert_eq!(bundle.anchor(), ironwood.unwrap().root);
+                assert_eq!(spends.map(|s| s.anchor()), frozen.map(|t| t.root));
+                assert_eq!(bundle.outputs().count(), 2);
+                assert_eq!(bundle.nullifiers().count(), 10);
+                assert!(tx.verify_pq_shielded(Verifier::KeySwitch {
+                    authorization: &auth,
+                    validity: &validity,
+                    orchard: &orchard
+                }));
             }
-            Pool::Ironwood => RecoveryVerifier::Two(&joinsplit),
-        };
-        assert!(
-            tx.verify_recovery(verifier),
-            "{pool:?} proof failed after readback"
-        );
+            Operation::Payment { .. } => panic!("legacy inputs require a key switch"),
+        }
         assert!(matches!(
-            propose_recovery(db, &network, account, pool, recipient),
-            Err(RecoveryError::Invalid(
-                "Recovery requires an unlocked mined note"
+            propose(db, &network, account, recipient),
+            Err(TransactionError::Invalid(
+                "Transaction requires an unlocked mined note"
             ))
         ));
     }

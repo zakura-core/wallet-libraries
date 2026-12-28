@@ -97,6 +97,22 @@ impl PqTransparentReceiver {
         Ok(Self::from_commitment(network, scheme, commitment))
     }
 
+    #[cfg(feature = "pq-shielded-transactions")]
+    pub(crate) fn withdrawal_output(
+        &self,
+        network: NetworkType,
+        value: zcash_protocol::value::Zatoshis,
+    ) -> Option<zcash_primitives::transaction::v7::PqTxOut> {
+        if self.network != network {
+            return None;
+        }
+        Some(zcash_primitives::transaction::v7::PqTxOut::new(
+            value,
+            Self::parameters(self.scheme).ok()?,
+            self.commitment,
+        ))
+    }
+
     fn parameters(scheme: PqScheme) -> Result<ParameterSet, PqTransparentError> {
         match scheme {
             PqScheme::Bonsai => Ok(ParameterSet::Bonsai),

@@ -1353,3 +1353,70 @@ fn offline_branch_selection_still_requires_a_supported_v7_header() {
     request.global.tx_version += 1;
     assert!(matches!(parse(&request), Err(Error::InvalidVersion)));
 }
+
+#[test]
+fn ironwood_payment_preserves_coins_and_keeps_ordinary_signers_out() {
+    use zcash_script::script::Evaluable as _;
+    let recipient = orchard::keys::FullViewingKey::from(
+        &orchard::keys::SpendingKey::from_bytes([0; 32]).unwrap(),
+    )
+    .address_at(0u32, orchard::keys::Scope::External);
+    let address = TransparentAddress::PublicKeyHash([7; 20]);
+    let seed = seed_coin(&address, &[200_000]);
+    let make = |amount, sizes| {
+        let input = legacy::Input::parse(
+            *seed.txid().as_ref(),
+            0,
+            None,
+            None,
+            None,
+            None,
+            amount,
+            address.script().to_bytes(),
+            None,
+            BTreeMap::new(),
+            1,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        IronwoodPayment::new(
+            NetworkType::Regtest,
+            recipient,
+            Funding::CoinsOnly,
+            legacy::Bundle::parse(vec![input], vec![]).unwrap(),
+            section::Bundle::parse(vec![], vec![]).unwrap(),
+            sizes,
+        )
+    };
+    let payment = make(200_000, vec![107]).unwrap();
+    let mut bytes = payment.serialize().unwrap();
+    let received = IronwoodPayment::parse(&bytes, NetworkType::Regtest).unwrap();
+    assert_eq!(received.serialize().unwrap(), bytes);
+    assert_eq!(received.recipient(), recipient);
+    assert_eq!(received.funding(), Funding::CoinsOnly);
+    assert_eq!(
+        received.fee_inputs().minimum_fee().unwrap().into_u64(),
+        64_400
+    );
+    received
+        .verify_spent_coins(core::slice::from_ref(&seed))
+        .unwrap();
+    assert!(
+        make(200_001, vec![107])
+            .unwrap()
+            .verify_spent_coins(core::slice::from_ref(&seed))
+            .is_err()
+    );
+    assert!(make(64_400, vec![107]).is_err());
+    assert!(make(200_000, vec![]).is_err());
+    assert!(Pczt::parse_on_device(&bytes, NetworkType::Regtest).is_err());
+    assert!(IronwoodPayment::parse(&bytes, NetworkType::Test).is_err());
+    assert!(IronwoodPayment::parse(&bytes[..bytes.len() - 1], NetworkType::Regtest).is_err());
+    bytes.push(0);
+    assert!(IronwoodPayment::parse(&bytes, NetworkType::Regtest).is_err());
+}

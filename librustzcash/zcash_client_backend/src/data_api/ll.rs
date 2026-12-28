@@ -17,10 +17,7 @@ use zcash_address::ZcashAddress;
 use zcash_keys::address::Receiver;
 use zcash_primitives::{
     block::BlockHash,
-    transaction::{
-        Transaction, TransactionData,
-        v7::{BundleId, ironwood_joinsplit::closed},
-    },
+    transaction::{Transaction, TransactionData},
 };
 use zcash_protocol::{
     ShieldedPool, TxId,
@@ -86,23 +83,6 @@ pub trait TxMeta {
         F: FnMut(&OutPoint) -> Result<Option<Zatoshis>, E>;
 }
 
-/// The nullifiers that a recovery reveals in the closed pool `source`.
-fn withdrawn_nullifiers(tx: &Transaction, source: BundleId) -> impl Iterator<Item = [u8; 32]> {
-    tx.recovery_bundles()
-        .and_then(|bundles| bundles.withdrawal())
-        .filter(|withdrawal| withdrawal.bundle() == source)
-        .into_iter()
-        .flat_map(|withdrawal| withdrawal.statement().nullifiers)
-}
-
-/// The nullifiers among `encodings`. A valid recovery has no others.
-#[cfg(feature = "orchard")]
-fn orchard_nullifiers(
-    encodings: impl Iterator<Item = [u8; 32]>,
-) -> impl Iterator<Item = ::orchard::note::Nullifier> {
-    encodings.filter_map(|bytes| ::orchard::note::Nullifier::from_bytes(&bytes).into())
-}
-
 impl TxMeta for Transaction {
     #[cfg(feature = "transparent-inputs")]
     fn transparent_spends(&self) -> impl Iterator<Item = &OutPoint> {
@@ -112,6 +92,9 @@ impl TxMeta for Transaction {
     }
 
     fn sapling_spent_note_nullifiers(&self) -> impl Iterator<Item = ::sapling::Nullifier> {
+        let withdrawal = (self.sapling_withdrawal().into_iter())
+            .flat_map(|withdrawal| withdrawal.statement().nullifiers)
+            .map(::sapling::Nullifier);
         self.sapling_bundle()
             .into_iter()
             .flat_map(|bundle| {
@@ -120,7 +103,7 @@ impl TxMeta for Transaction {
                     .iter()
                     .map(|spend| *spend.nullifier())
             })
-            .chain(withdrawn_nullifiers(self, closed::SAPLING).map(::sapling::Nullifier))
+            .chain(withdrawal)
     }
 
     #[cfg(feature = "orchard")]
@@ -131,26 +114,17 @@ impl TxMeta for Transaction {
             .into_iter()
             .flat_map(|bundle| bundle.actions().iter().map(|action| *action.nullifier()))
             .chain(key_switch)
-            .chain(orchard_nullifiers(withdrawn_nullifiers(
-                self,
-                closed::ORCHARD,
-            )))
     }
 
     #[cfg(feature = "orchard")]
     fn ironwood_spent_note_nullifiers(&self) -> impl Iterator<Item = ::orchard::note::Nullifier> {
-        let joinsplits = (self.bonsai_joinsplits().into_iter())
-            .flat_map(|bundle| bundle.joinsplits().iter().flat_map(|js| &js.nullifiers))
+        let joinsplits = (self.ironwood_joinsplits().into_iter())
+            .flat_map(|bundle| bundle.nullifiers())
             .copied();
-        let recovery = self.recovery_bundles().into_iter().flat_map(|bundles| {
-            let pairs = bundles.joinsplit().pairs();
-            pairs.map(|pair| pair.nullifier).collect::<Vec<_>>()
-        });
         self.ironwood_bundle()
             .into_iter()
             .flat_map(|bundle| bundle.actions().iter().map(|action| *action.nullifier()))
             .chain(joinsplits)
-            .chain(orchard_nullifiers(recovery))
     }
 
     fn fee_paid<E, F>(&self, get_prevout: F) -> Result<Option<Zatoshis>, E>

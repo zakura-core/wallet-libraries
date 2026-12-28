@@ -49,7 +49,10 @@ mod error;
 mod reader;
 mod txid;
 mod v7;
-pub use v7::{IronwoodJoinSplitBundle, IronwoodJoinSplitPair, PqInput, PqOutput, V7Fields};
+pub use v7::{
+    IronwoodJoinSplit, IronwoodJoinSplitBundle, IronwoodOutput, OrchardKeySwitch, OrchardSpend,
+    PqInput, PqOutput, SaplingWithdrawal, V7Fields,
+};
 
 pub use error::DecodeError;
 use reader::Reader;
@@ -407,21 +410,27 @@ impl<'a> TransactionView<'a> {
     /// Parses one transaction from the start of `input` and returns it with the
     /// bytes that follow it (for example, the next transaction in a block).
     pub fn parse_prefix(input: &'a [u8]) -> Result<(Self, &'a [u8]), DecodeError> {
-        let (view, rest) = Self::parse_prefix_with_ironwood_joinsplit(input)?;
-        if view.v7().and_then(V7Fields::ironwood_joinsplit).is_some() {
+        let (view, rest) = Self::parse_prefix_with_pq_shielded(input)?;
+        if let Some(fields) = view.v7()
+            && (fields.sapling_withdrawal().is_some() || fields.ironwood_joinsplit().is_some())
+        {
             return Err(DecodeError::UnsupportedBundle {
-                bundle_type: 4,
-                variant: v7::JOINSPLIT_VARIANT,
+                bundle_type: if fields.sapling_withdrawal().is_some() {
+                    2
+                } else if fields.orchard_key_switch().is_some() {
+                    3
+                } else {
+                    4
+                },
+                variant: 1,
             });
         }
         Ok((view, rest))
     }
 
-    /// Also recognize experimental Ironwood JoinSplit transactions. Callers must index
-    /// every pair from V7Fields::ironwood_joinsplit in addition to ordinary actions.
-    pub fn parse_prefix_with_ironwood_joinsplit(
-        input: &'a [u8],
-    ) -> Result<(Self, &'a [u8]), DecodeError> {
+    /// Opt into NU9 withdrawals, key switches and payments. Index their nullifiers
+    /// and outputs separately from ordinary shielded actions.
+    pub fn parse_prefix_with_pq_shielded(input: &'a [u8]) -> Result<(Self, &'a [u8]), DecodeError> {
         let mut r = Reader::new(input);
         let view = Self::read(&mut r, input)?;
         Ok((view, &input[r.position()..]))
@@ -650,6 +659,7 @@ impl<'a> TransactionView<'a> {
             || self.sapling.is_some()
             || self.orchard.is_some()
             || self.ironwood.is_some()
+            || self.v7().and_then(V7Fields::sapling_withdrawal).is_some()
             || self.v7().and_then(V7Fields::ironwood_joinsplit).is_some()
     }
 

@@ -665,6 +665,8 @@ fn check_funding<P: Parameters>(
         check_legacy_conflict(conn, params, &outpoint, target, retry)?;
     }
     for input in proposal.pq_transparent().inputs() {
+        let outpoint = OutPoint::new(*input.prevout_txid().as_ref(), input.prevout_index());
+        check_spend_conflict(conn, params, &outpoint, target, retry)?;
         let is_coinbase = check_pq_funding(
             conn,
             account,
@@ -680,7 +682,7 @@ fn check_funding<P: Parameters>(
     Ok(())
 }
 
-pub(in crate::wallet) fn check_legacy_conflict<P: Parameters>(
+pub(in crate::wallet) fn check_spend_conflict<P: Parameters>(
     conn: &Connection,
     params: &P,
     outpoint: &OutPoint,
@@ -698,6 +700,17 @@ pub(in crate::wallet) fn check_legacy_conflict<P: Parameters>(
             RefusalReason::CompetingSpend,
         ));
     }
+    Ok(())
+}
+
+pub(in crate::wallet) fn check_legacy_conflict<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    outpoint: &OutPoint,
+    target: BlockHeight,
+    retry: Option<TxId>,
+) -> Result<(), SqliteClientError> {
+    check_spend_conflict(conn, params, outpoint, target, retry)?;
     let mut lock_expiries = conn.prepare_cached(
         "SELECT u.lock_expiry_height FROM transparent_received_outputs u
         JOIN transactions t ON t.id_tx = u.transaction_id

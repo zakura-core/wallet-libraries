@@ -1,11 +1,12 @@
 use orchard::{
-    Note,
+    ClosedPoolStatement, Note,
     bundle::opaque_payloads::OpaquePayload,
     keys::{FullViewingKey, Scope},
     note::{NoteVersion, Nullifier, RandomSeed, Rho},
     note_encryption::JoinSplitOutput,
     value::NoteValue,
 };
+use transparent::pq::ParameterSet;
 use zcash_client_backend::data_api::{
     Account as _, WalletRead as _, read_history_transaction,
     testing::{AddressType, IronwoodFvk, TestBuilder, TestState},
@@ -19,11 +20,12 @@ use zcash_primitives::{
     transaction::{
         Transaction,
         v7::{
-            Header,
-            bonsai_joinsplit::{
-                Authorization, Effects, JoinSplit, KeySwitchAuthorization, Kind, minimum_fee,
+            Header, PqTxOut,
+            ironwood_joinsplit::{
+                Authorization, Effects, EncryptedJoinSplit, JoinSplit, KeySwitchAuthorization,
+                Kind, minimum_fee,
             },
-            ironwood_joinsplit::{self, Pair},
+            sapling_withdrawal,
         },
     },
 };
@@ -176,7 +178,8 @@ fn key_switch(
         consensus_branch_id: BranchId::Nu9.into(),
         expiry_height: NU9 + 40,
     };
-    let tx = Effects::new(header, fee, kind, vec![joinsplit], payloads)
+    let encrypted = EncryptedJoinSplit::new(joinsplit, payloads).unwrap();
+    let tx = Effects::new(header, fee, kind, vec![encrypted])
         .unwrap()
         .authorize(Authorization {
             anchor: [0; 32],
@@ -251,49 +254,50 @@ fn a_key_switch_moves_the_notes_of_an_account_to_its_switched_key() {
     assert_switched(&st, fee, made);
 }
 
-/// A wallet that reads a recovery which pays its switched key counts the new notes, and not the
-/// ones it spends, before the transaction is mined.
+/// A wallet that reads one of its Sapling withdrawals, which another copy of it may have made,
+/// counts the withdrawn note as spent before the transaction is mined.
 #[test]
-fn a_recovery_moves_notes_to_the_switched_key() {
+fn a_withdrawal_spends_the_sapling_notes_of_an_account() {
     let mut st = wallet();
-    let (old, new) = keys(&st);
-    set_key(&mut st, &new).unwrap();
-    let spent = &spendable(&st)[0];
-    let nullifiers = [0, 1].map(|i| spent[i].nullifier(&old).to_bytes());
-    let fee = Zatoshis::const_from_u64(128_000);
-    let left = OLD.iter().sum::<u64>() - u64::from(fee);
-    let pairs = switched_notes(&st, [1_000_000, left - 1_000_000], nullifiers)
-        .into_iter()
-        .zip(nullifiers)
-        .map(|((_, output), nullifier)| Pair {
-            nullifier,
-            cmx: output.cmx().to_bytes(),
-            epk: output.ephemeral_key().0,
-            enc_ciphertext: *output.enc_ciphertext(),
-            out_ciphertext: *output.out_ciphertext(),
-            payload: [0; 1600],
+    let value = Zatoshis::const_from_u64(OLD[0]);
+    let sapling = st.test_account_sapling().unwrap().clone();
+    let (height, _, _) = st.generate_next_block(&sapling, AddressType::DefaultExternal, value);
+    st.scan_cached_blocks(height, 1);
+    let account = st.test_account().unwrap().id();
+    let balance = |st: &State| {
+        let summary = (st.get_wallet_summary(ConfirmationsPolicy::MIN)).unwrap();
+        summary.account_balances()[&account]
+            .sapling_balance()
+            .total()
+    };
+    assert_eq!(balance(&st), value);
+
+    let nullifier = (st.wallet().conn())
+        .query_row("SELECT nf FROM sapling_received_notes", [], |row| {
+            row.get(0)
         })
-        .collect::<Vec<_>>();
+        .unwrap();
+    let fee = Zatoshis::const_from_u64(56_000);
+    let statement = ClosedPoolStatement {
+        root: [0; 32],
+        nullifiers: [nullifier, [1; 32]],
+        balance: ZatBalance::from(value).into(),
+    };
+    let coin = PqTxOut::new((value - fee).unwrap(), ParameterSet::Bonsai, [2; 32]);
     let header = Header {
         consensus_branch_id: BranchId::Nu9.into(),
         expiry_height: NU9 + 20,
     };
-    let tx = ironwood_joinsplit::Effects::new(header, fee, [0; 32], &pairs)
-        .and_then(|effects| effects.with_proof(vec![1]))
+    let tx = sapling_withdrawal::Effects::new(header, statement, coin, fee)
+        .and_then(|effects| effects.authorize(vec![1]))
         .unwrap();
     let mut bytes = vec![];
-    tx.envelope().write(&mut bytes).unwrap();
+    tx.write(&mut bytes).unwrap();
     let tx = read_history_transaction(&bytes, BranchId::Nu9).unwrap();
 
     let network = *st.network();
     decrypt_and_store_transaction(&network, st.wallet_mut().db_mut(), &tx, None).unwrap();
-    let account = st.test_account().unwrap().id();
-    let summary = (st.get_wallet_summary(ConfirmationsPolicy::MIN)).unwrap();
-    let balance = &summary.account_balances()[&account];
-    assert_eq!(balance.total(), Zatoshis::const_from_u64(left));
-    assert_eq!(balance.total(), balance.switched_ironwood_balance().total());
-    let delta = -i64::from(ZatBalance::from(fee));
-    assert_eq!(history(&st, account), (delta, 0));
+    assert_eq!(balance(&st), Zatoshis::ZERO);
 }
 
 /// A wallet restored from its seed has only the chain. It finds the switched notes and that the

@@ -295,28 +295,38 @@ pub fn ironwood_opaque_payloads_digest<'d>(
 }
 
 fn joinsplit_digest(bundle: &crate::IronwoodJoinSplitBundle<'_>) -> Hash {
-    let mut compact = hasher(b"ZTxIdIWJSCompact");
-    let mut memos = hasher(b"ZTxIdIWJSMemos__");
-    let mut remaining = hasher(b"ZTxIdIWJSNonComp");
-    for pair in &bundle.pairs {
-        compact.update(pair.nullifier);
-        compact.update(pair.cmx);
-        compact.update(pair.ephemeral_key);
-        compact.update(&pair.enc_ciphertext[..52]);
-        memos.update(&pair.enc_ciphertext[52..564]);
-        remaining.update(&pair.enc_ciphertext[564..]);
-        remaining.update(pair.out_ciphertext);
+    let mut compact = hasher(b"ZTxIdIrnJSplCHsh");
+    let mut memos = hasher(b"ZTxIdIrnJSplMHsh");
+    let mut remaining = hasher(b"ZTxIdIrnJSplNHsh");
+    for js in &bundle.joinsplits {
+        compact.update(js.nullifiers.as_flattened());
+        remaining.update(&[js.nullifiers.len() as u8, js.outputs.len() as u8]);
+        remaining.update(&js.value_balance.to_i64_le_bytes());
+        for output in &js.outputs {
+            compact.update(output.cmx);
+            compact.update(output.ephemeral_key);
+            compact.update(&output.enc_ciphertext[..52]);
+            memos.update(&output.enc_ciphertext[52..564]);
+            remaining.update(&output.enc_ciphertext[564..]);
+            remaining.update(output.out_ciphertext);
+        }
     }
-    let payloads =
-        ironwood_opaque_payloads_digest(bundle.pairs.iter().map(|p| p.payload.as_slice()));
-    hasher(b"ZTxIdIWJoinSplit")
-        .update(&[bundle.pairs.len() as u8])
-        .update(bundle.anchor)
+    let payloads = ironwood_opaque_payloads_digest(
+        bundle
+            .joinsplits
+            .iter()
+            .flat_map(|js| js.outputs.iter().map(|o| o.payload.as_slice())),
+    );
+    let mut digest = hasher(b"ZTxIdIrnJSpl_Hsh");
+    digest
         .update(compact.finalize().as_bytes())
         .update(memos.finalize().as_bytes())
-        .update(remaining.finalize().as_bytes())
-        .update(&payloads)
-        .finalize()
+        .update(remaining.finalize().as_bytes());
+    match bundle.key_switch {
+        Some((key, _)) => digest.update(&[3]).update(key),
+        None => digest.update(&[1]),
+    };
+    digest.update(&payloads).finalize()
 }
 
 /// ZIP 248 commits to the map entries in wire order, excluding the map counts.
@@ -332,6 +342,17 @@ fn v7(tx: &TransactionView<'_>, fields: &crate::V7Fields<'_>) -> [u8; 32] {
         let hash = match ty {
             0 => transparent_digest(tx),
             1 => hasher(b"ZTxIdCoinbasHash").update(payload).finalize(),
+            2 if fields.sapling_withdrawal().is_some() => {
+                hasher(b"ZTxIdIWRecovery_").update(payload).finalize()
+            }
+            3 if fields.orchard_key_switch().is_some() => hasher(b"ZTxIdOrchRecHash")
+                .update(
+                    fields
+                        .orchard_key_switch()
+                        .expect("parsed Orchard spends")
+                        .records,
+                )
+                .finalize(),
             2 => sapling_digest(tx.sapling().expect("parsed Sapling bundle"), TxVersion::V7),
             3 => action_digest(
                 tx.orchard(),
@@ -354,11 +375,12 @@ fn v7(tx: &TransactionView<'_>, fields: &crate::V7Fields<'_>) -> [u8; 32] {
             ),
             _ => unreachable!("registered effecting bundle"),
         };
-        let variant = if ty == 4 && fields.ironwood_joinsplit().is_some() {
-            crate::v7::JOINSPLIT_VARIANT as u8
-        } else {
-            0
-        };
+        let variant = u8::from(match ty {
+            2 => fields.sapling_withdrawal().is_some(),
+            3 => fields.orchard_key_switch().is_some(),
+            4 => fields.ironwood_joinsplit().is_some(),
+            _ => false,
+        });
         effects.update(&[ty as u8, variant]).update(hash.as_bytes());
     }
     let mut personal = *b"ZcashTxHash_0000";

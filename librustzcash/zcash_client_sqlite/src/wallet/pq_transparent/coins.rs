@@ -196,7 +196,19 @@ pub(super) fn visit_receipts<P: Parameters>(
     let Some(policy) = optional_account_policy(conn, account, params.network_type())? else {
         return Ok(());
     };
-    let available = wallet::transparent_reservations::unreserved_output("r.txid", "r.output_index");
+    let unreserved =
+        wallet::transparent_reservations::unreserved_output("r.txid", "r.output_index");
+    let active = wallet::common::tx_unexpired_condition_at(
+        params.activation_height(zcash_protocol::consensus::NetworkUpgrade::Nu7),
+        "spender",
+    );
+    let available = format!(
+        "{unreserved} AND NOT EXISTS (
+        SELECT 1 FROM transparent_spend_map m
+        JOIN transactions spender ON spender.id_tx = m.spending_transaction_id
+        WHERE m.prevout_txid = r.txid AND m.prevout_output_index = r.output_index
+          AND ({active}))"
+    );
     let mut query = conn.prepare_cached(&format!("SELECT r.txid,r.output_index,r.value_zat,k.public_key,k.commitment,k.key_index,t.raw,t.is_coinbase,k.scope,t.mined_height,a.hd_account_index, {available}
         FROM pq_transparent_receipts r JOIN accounts a ON a.id=r.account_id
         JOIN pq_transparent_keys k ON (k.account_id,k.scope,k.key_index)=(r.account_id,r.scope,r.key_index)
@@ -290,7 +302,7 @@ pub(super) fn visit_receipts<P: Parameters>(
 
 /// Decodes the indexed funding transaction and verifies its identity.
 pub(super) fn read_funding(raw: &[u8], txid: &[u8; 32]) -> Result<Transaction, SqliteClientError> {
-    let funding = zcash_client_backend::data_api::read_history_transaction(raw, BranchId::Nu8)?;
+    let funding = zcash_client_backend::data_api::read_coin_transaction(raw, BranchId::Nu8)?;
     if funding.txid().as_ref() != txid {
         return Err(invalid(
             "indexed funding transaction does not match its outpoint",

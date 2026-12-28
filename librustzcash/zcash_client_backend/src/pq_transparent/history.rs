@@ -194,10 +194,12 @@ pub async fn receiver_history_at<P: Parameters>(
         if !(start..=tip.height).contains(&raw.height) {
             return Err(Status::data_loss("transaction outside requested range"));
         }
-        let tx = crate::data_api::read_history_transaction(
-            &raw.data,
-            BranchId::for_height(params, height),
-        )
+        let branch = BranchId::for_height(params, height);
+        let tx = if branch == BranchId::Nu9 {
+            crate::data_api::read_coin_transaction(&raw.data, branch)
+        } else {
+            crate::data_api::read_history_transaction(&raw.data, branch)
+        }
         .map_err(|_| Status::data_loss("invalid indexed transaction"))?;
         let id = tx.txid();
         let offset = tx.transparent_bundle().map_or(0, |b| b.vout.len());

@@ -48,10 +48,10 @@ impl std::error::Error for TransactionReadError {}
 /// Parse a transaction for history or identification. Reading an ID from
 /// untrusted bytes does not authorize spending. Use the independently
 /// resolved network parameters when building or approving payments.
-/// Key switches, Bonsai payments and recoveries are included.
+/// The key switches, Ironwood payments and Sapling withdrawals of NU9 are included.
 pub fn read_history_transaction(bytes: &[u8], legacy: BranchId) -> std::io::Result<Transaction> {
-    if let Some(envelope) = read_nu9_envelope(bytes)? {
-        return Transaction::from_v7_envelope_with_recovery(envelope);
+    if let Some(envelope) = read_pq_shielded_envelope(bytes)? {
+        return Transaction::from_v7_envelope_with_pq_shielded(envelope);
     }
     let branch = match bytes.get(..12) {
         Some([5..=7, 0, 0, 128, _, _, _, _, a, b, c, d]) => {
@@ -81,9 +81,24 @@ pub fn read_transaction_for_broadcast(
     read_history_transaction(bytes, legacy)
 }
 
-/// Reads the envelope of a v7 transaction in the NU9 branch with JoinSplits, or returns `None`
-/// for any other transaction.
-fn read_nu9_envelope(bytes: &[u8]) -> std::io::Result<Option<Envelope>> {
+/// Decode a funding transaction or spend for transparent coin tracking.
+///
+/// Refuses a PQ shielded transaction that carries no coins. Callers must check the chain and
+/// the outpoint. This does not verify proofs or process shielded notes.
+pub fn read_coin_transaction(bytes: &[u8], legacy: BranchId) -> std::io::Result<Transaction> {
+    let tx = read_history_transaction(bytes, legacy)?;
+    if tx.pq_shielded().is_some()
+        && tx.transparent_bundle().is_none()
+        && tx.pq_parts().is_none_or(|pq| pq.is_empty())
+    {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(tx)
+}
+
+/// Reads the envelope of a PQ shielded transaction, or returns `None` for any other
+/// transaction. Common's ordinary reader refuses these bundles.
+fn read_pq_shielded_envelope(bytes: &[u8]) -> std::io::Result<Option<Envelope>> {
     if !bytes.starts_with(&[7, 0, 0, 128])
         || bytes.get(8..12) != Some(&u32::from(BranchId::Nu9).to_le_bytes()[..])
     {
@@ -94,8 +109,14 @@ fn read_nu9_envelope(bytes: &[u8]) -> std::io::Result<Option<Envelope>> {
     if !reader.is_empty() {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
-    let joinsplits = [BundleId::BONSAI_JOINSPLIT, BundleId::IRONWOOD_JOINSPLIT];
-    let found = (envelope.effect_bundles().iter()).any(|b| joinsplits.contains(&b.bundle));
+    let found = envelope.effect_bundles().iter().any(|b| {
+        matches!(
+            b.bundle,
+            BundleId::SAPLING_WITHDRAWAL
+                | BundleId::ORCHARD_KEY_SWITCH
+                | BundleId::IRONWOOD_JOINSPLIT
+        )
+    });
     Ok(found.then_some(envelope))
 }
 

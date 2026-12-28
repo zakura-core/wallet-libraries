@@ -15,17 +15,13 @@ and this library adheres to Rust's notion of
   addresses, and `decrypt_transaction_with_switched_keys` takes it.
   `AccountBalance::switched_ironwood_balance` counts these notes, and
   `AccountBalance::ironwood_balance` leaves them out.
-- `decrypt_transaction` and `read_history_transaction` read key switches,
-  Bonsai payments and recoveries, and storing one marks every note it spends as
-  spent.
-- `CompactTx::ironwood_spend_nullifiers`, the nullifiers of a key switch that
-  none of its outputs takes. Scans mark the matching notes as spent.
-
-- With `recovery-transactions`, applications can review a NU9 payment of one
-  or two notes into Ironwood before supplying software keys. The input slice
-  lists only funded notes. Both proposal and creation
-  require a continuous wallet scan through the current tip.
-  `read_transaction_for_broadcast` decodes signed recoveries for submission.
+- `decrypt_transaction` and `read_history_transaction` read the Sapling
+  withdrawals, key switches and Ironwood payments of NU9, and storing one marks
+  every note it spends as spent.
+- With `pq-shielded-transactions`, use `pq_shielded::propose` and
+  `pq_shielded::create` for Sapling withdrawals to PQ transparent, Orchard
+  or Ironwood key switches, and Ironwood payments. Import the payment
+  viewing key to scan new notes.
 
 - Client bindings for Ztreamer recovery queries under `recovery-trees`.
   `RecoveryRoots::freeze_at` stops block downloads at a closed pool’s final tree.

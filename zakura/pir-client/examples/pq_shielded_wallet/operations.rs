@@ -1,17 +1,15 @@
-//! Recover real Regtest notes and submit each transfer from the sandbox.
+//! Submit a withdrawal, a key switch and a payment from the Regtest sandbox.
 use super::*;
-use orchard::keys::{FullViewingKey, Scope, SpendingKey};
 use zakura_pir_client::recovery_witness::TreeState;
+use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, SeedPqSigner};
 use zcash_client_backend::{
-    proto::{compact_formats::CompactBlock, service::RawTransaction},
-    recovery::transaction::{
-        Error as RecoveryError, RecoveryKeys, create_proposed_recovery, propose_recovery,
+    data_api::{Account, AccountPurpose},
+    pq_shielded::{
+        Error as TransactionError, IronwoodReceiver, Request, SpendingKeys, create, propose,
     },
+    pq_transparent::export_pq_receivers,
+    proto::{compact_formats::CompactBlock, service::RawTransaction},
 };
-
-fn key(seed: u8) -> SpendingKey {
-    SpendingKey::from_zip32_seed(&[seed; 32], 1, zip32::AccountId::ZERO).unwrap()
-}
 
 type Client = CompactTxStreamerClient<tonic::transport::Channel>;
 type IronwoodNote =
@@ -35,8 +33,8 @@ pub(super) async fn run(
     network.nu8 = Some(NU8_HEIGHT.into());
     network.nu9 = Some(NU9_HEIGHT.into());
     let seed = match phase {
-        Phase::Closed => SOURCE_SEED,
-        Phase::Ironwood => RECIPIENT_SEED,
+        Phase::WithdrawAndSwitch => SOURCE_SEED,
+        Phase::Pay => RECIPIENT_SEED,
         Phase::Verify => FINAL_RECIPIENT_SEED,
     };
     let dir = tempfile::tempdir().unwrap();
@@ -47,7 +45,22 @@ pub(super) async fn run(
         UnwrapErr(SysRng),
     )
     .unwrap();
-    let (account, tip) = scan_wallet(&mut db, &network, records, seed);
+    let (account, tip) = if matches!(phase, Phase::WithdrawAndSwitch) {
+        scan_wallet(&mut db, &network, records, seed)
+    } else {
+        let keys = SpendingKeys::from_seed(&network, &[seed; 32], zip32::AccountId::ZERO).unwrap();
+        scan_with_account(&mut db, &network, records, |db, birthday| {
+            db.import_account_ufvk(
+                "Payment account",
+                &keys.payment_account().unwrap(),
+                birthday,
+                AccountPurpose::Spending { derivation: None },
+                None,
+            )
+            .unwrap()
+            .id()
+        })
+    };
     if matches!(phase, Phase::Verify) {
         // Restore the sender independently so only mined compact spends can mark its notes spent.
         let mut sender = Wallet::for_path(
@@ -79,7 +92,7 @@ pub(super) async fn run(
         .unwrap();
     let mut received = vec![];
     let ids = match phase {
-        Phase::Closed => {
+        Phase::WithdrawAndSwitch => {
             let mut ids = vec![];
             for pool in [Pool::Sapling, Pool::Orchard] {
                 ids.push(
@@ -97,13 +110,13 @@ pub(super) async fn run(
             }
             ids
         }
-        Phase::Ironwood | Phase::Verify => {
+        Phase::Pay | Phase::Verify => {
             let mut notes = db
                 .get_unspent_ironwood_notes_at_historical_height(account, tip)
                 .unwrap();
             notes.sort_by_key(|n| n.note_commitment_tree_position());
-            received = verify_restored_payments(&notes, phase);
-            if matches!(phase, Phase::Ironwood) {
+            received = verify_restored_payments(&notes);
+            if matches!(phase, Phase::Pay) {
                 vec![
                     send(
                         &mut db,
@@ -125,11 +138,8 @@ pub(super) async fn run(
 }
 
 // The driver independently checks the mined transaction IDs and exact amounts.
-fn verify_restored_payments(notes: &[IronwoodNote], phase: Phase) -> Vec<(String, u64)> {
-    assert_eq!(
-        notes.len(),
-        if matches!(phase, Phase::Verify) { 2 } else { 4 }
-    );
+fn verify_restored_payments(notes: &[IronwoodNote]) -> Vec<(String, u64)> {
+    assert_eq!(notes.len(), 2);
     assert!(notes.iter().all(|n| n.note().value().inner() > 0));
     notes
         .iter()
@@ -151,14 +161,31 @@ async fn send(
     } else {
         (SOURCE_SEED, RECIPIENT_SEED)
     };
-    let recipient = FullViewingKey::from(&key(to)).address_at(0u32, Scope::External);
-    let proposal = propose_recovery(db, network, account, pool, recipient).unwrap();
-    if pool == Pool::Ironwood {
-        let [a, b] = proposal.payment().inputs() else {
-            panic!("expected a note from each withdrawal");
-        };
-        assert_ne!(a.0.txid(), b.0.txid());
-    }
+    let destination = SpendingKeys::from_seed(network, &[to; 32], zip32::AccountId::ZERO).unwrap();
+    let request = match pool {
+        Pool::Sapling => {
+            let seed = SecretVec::new(vec![to; 32]);
+            let height = BlockHeight::from_u32(iw.height + 1);
+            let mut signer = SeedPqSigner::new(&seed, network, height).unwrap();
+            let receivers = export_pq_receivers(
+                &mut signer,
+                network,
+                zip32::AccountId::ZERO,
+                PqKeyPolicy::first_slice(),
+                PqKeyIndex::new(0).unwrap()..PqKeyIndex::new(1).unwrap(),
+                height,
+            )
+            .unwrap();
+            Request::SaplingWithdrawal(receivers[0].receiver)
+        }
+        Pool::Orchard => {
+            Request::OrchardKeySwitch(IronwoodReceiver::from_keys(&destination, 0).unwrap())
+        }
+        Pool::Ironwood => {
+            Request::IronwoodPayment(IronwoodReceiver::from_keys(&destination, 0).unwrap())
+        }
+    };
+    let proposal = propose(db, network, account, request).unwrap();
     let frozen = if pool == Pool::Ironwood {
         None
     } else {
@@ -167,29 +194,30 @@ async fn send(
             .await
             .unwrap()
     };
-    let keys = RecoveryKeys::from_seed(network, &[sender; 32], zip32::AccountId::ZERO).unwrap();
-    let wrong_keys = RecoveryKeys::from_seed(network, &[to; 32], zip32::AccountId::ZERO).unwrap();
+    let keys = SpendingKeys::from_seed(network, &[sender; 32], zip32::AccountId::ZERO).unwrap();
+    let wrong_keys = destination;
+    let anchor = (pool != Pool::Sapling).then_some(iw);
     assert!(matches!(
-        create_proposed_recovery(db, network, &wrong_keys, &proposal, iw, frozen.as_ref()),
-        Err(RecoveryError::Invalid(_))
+        create(db, network, &wrong_keys, &proposal, anchor, frozen.as_ref()),
+        Err(TransactionError::Invalid(_))
     ));
     let mut stale = *iw;
     stale.block_hash[0] ^= 1;
     assert!(matches!(
-        create_proposed_recovery(db, network, &keys, &proposal, &stale, frozen.as_ref()),
-        Err(RecoveryError::Invalid(_))
+        create(db, network, &keys, &proposal, Some(&stale), frozen.as_ref()),
+        Err(TransactionError::Invalid(_))
     ));
-    let id = create_proposed_recovery(db, network, &keys, &proposal, iw, frozen.as_ref()).unwrap();
+    let id = create(db, network, &keys, &proposal, anchor, frozen.as_ref()).unwrap();
 
-    // A pending recovery must survive a database read and prevent a second spend.
+    // A pending transaction must survive a database read and prevent a second spend.
     let tx = db
         .get_transaction(id)
         .unwrap()
-        .expect("missing signed recovery");
+        .expect("missing signed transaction");
     assert_eq!(tx.txid(), id);
     assert!(matches!(
-        create_proposed_recovery(db, network, &keys, &proposal, iw, frozen.as_ref()),
-        Err(RecoveryError::Invalid(_))
+        create(db, network, &keys, &proposal, anchor, frozen.as_ref()),
+        Err(TransactionError::Invalid(_))
     ));
     let mut data = vec![];
     tx.write(&mut data).unwrap();

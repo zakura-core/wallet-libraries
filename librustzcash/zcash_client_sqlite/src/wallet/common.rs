@@ -232,6 +232,22 @@ pub(crate) fn tx_unexpired_condition_at(
     )
 }
 
+/// Records a spend that has no legacy received-output row to link to.
+pub(super) fn record_unlinked_spend(
+    conn: &Connection,
+    spender: crate::TxRef,
+    point: &transparent::bundle::OutPoint,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO transparent_spend_map
+         (spending_transaction_id, prevout_txid, prevout_output_index)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT (spending_transaction_id, prevout_txid, prevout_output_index) DO NOTHING",
+    )?
+    .execute(rusqlite::params![spender.0, point.hash(), point.n()])?;
+    Ok(())
+}
+
 /// Checks both linked wallet spends and spends recorded before a receive was discovered.
 pub(crate) fn has_competing_transparent_spend(
     nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,

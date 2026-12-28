@@ -7,8 +7,11 @@ use zcash_protocol::{
     value::{ZatBalance, Zatoshis},
 };
 
-mod ironwood_joinsplit;
-pub use ironwood_joinsplit::{IronwoodJoinSplitBundle, IronwoodJoinSplitPair};
+mod pq_shielded;
+pub use pq_shielded::{
+    IronwoodJoinSplit, IronwoodJoinSplitBundle, IronwoodOutput, OrchardKeySwitch, OrchardSpend,
+    SaplingWithdrawal,
+};
 mod shielded;
 mod transparent;
 
@@ -49,6 +52,8 @@ pub struct V7Fields<'a> {
     pub(super) deltas_raw: &'a [u8],
     pub(super) pq_effects: &'a [u8],
     pub(super) effects: [Option<&'a [u8]>; 5],
+    sapling_withdrawal: Option<SaplingWithdrawal<'a>>,
+    orchard_key_switch: Option<OrchardKeySwitch<'a>>,
     ironwood_joinsplit: Option<IronwoodJoinSplitBundle<'a>>,
     deltas: [ZatBalance; 7],
     coinbase_height: Option<u32>,
@@ -56,6 +61,14 @@ pub struct V7Fields<'a> {
     pq_outputs: Vec<PqOutput<'a>>,
 }
 impl<'a> V7Fields<'a> {
+    /// Sapling withdrawal to one PQ transparent output.
+    pub fn sapling_withdrawal(&self) -> Option<&SaplingWithdrawal<'a>> {
+        self.sapling_withdrawal.as_ref()
+    }
+    /// Orchard spends included in a key switch.
+    pub fn orchard_key_switch(&self) -> Option<&OrchardKeySwitch<'a>> {
+        self.orchard_key_switch.as_ref()
+    }
     /// Candidate Ironwood JoinSplit bundle, separate from ordinary Ironwood actions.
     pub fn ironwood_joinsplit(&self) -> Option<&IronwoodJoinSplitBundle<'a>> {
         self.ironwood_joinsplit.as_ref()
@@ -92,12 +105,12 @@ impl<'a> V7Fields<'a> {
     }
 }
 
-pub(super) const JOINSPLIT_VARIANT: usize = 1;
+type Variants = [Option<usize>; 7];
 
 fn id(
     r: &mut Reader<'_>,
     previous: &mut Option<usize>,
-    ironwood: &mut Option<usize>,
+    variants: &mut Variants,
 ) -> Result<usize, DecodeError> {
     let ty = r.compact_size("bundle type")?;
     let variant = r.compact_size("bundle variant")?;
@@ -105,8 +118,8 @@ fn id(
         return Err(DecodeError::InvalidV7("map keys must increase"));
     }
     *previous = Some(ty);
-    if ty == 4
-        && let Some(first) = ironwood.replace(variant).filter(|v| *v != variant)
+    if let Some(slot) = variants.get_mut(ty)
+        && let Some(first) = slot.replace(variant).filter(|v| *v != variant)
     {
         return Err(DecodeError::MismatchedBundleVariant {
             bundle_type: ty,
@@ -114,7 +127,7 @@ fn id(
             second: variant,
         });
     }
-    if ty > 6 || (variant != 0 && (ty, variant) != (4, JOINSPLIT_VARIANT)) {
+    if ty > 6 || (variant != 0 && !matches!((ty, variant), (2..=4, 1))) {
         return Err(DecodeError::UnsupportedBundle {
             bundle_type: ty,
             variant,
@@ -124,13 +137,13 @@ fn id(
 }
 fn payloads<'a>(
     r: &mut Reader<'a>,
-    ironwood: &mut Option<usize>,
+    variants: &mut Variants,
 ) -> Result<[Option<&'a [u8]>; 5], DecodeError> {
     let mut result = [None; 5];
     let mut previous = None;
     let count = r.count("bundle payloads", 3)?;
     for _ in 0..count {
-        let ty = id(r, &mut previous, ironwood)?;
+        let ty = id(r, &mut previous, variants)?;
         let slot = result
             .get_mut(ty)
             .ok_or(DecodeError::InvalidV7("delta-only bundle has a payload"))?;
@@ -144,13 +157,13 @@ pub(super) fn read<'a>(
 ) -> Result<(), DecodeError> {
     let branch = view.read_branch_id(r)?;
     view.expiry_height = Some(r.u32_le("expiry height")?);
-    let ironwood = &mut None;
+    let variants = &mut [None; 7];
     let mut deltas = [ZatBalance::zero(); 7];
     let mut previous = None;
     let count = r.count("value pool deltas", 10)?;
     let start = r.position();
     for _ in 0..count {
-        let ty = id(r, &mut previous, ironwood)?;
+        let ty = id(r, &mut previous, variants)?;
         let balance = read_balance(r, "v7 value pool delta")?;
         if balance == ZatBalance::zero() {
             return Err(DecodeError::InvalidV7("zero delta must be omitted"));
@@ -158,22 +171,15 @@ pub(super) fn read<'a>(
         deltas[ty] = balance;
     }
     let deltas_raw = r.since(start);
-    let effects = payloads(r, ironwood)?;
-    let auths = payloads(r, ironwood)?;
-    if *ironwood == Some(JOINSPLIT_VARIANT) && branch.is_some_and(|b| !joinsplit_active(b)) {
-        return Err(DecodeError::InvalidV7("Ironwood JoinSplit before NU9"));
-    }
-    if *ironwood == Some(JOINSPLIT_VARIANT)
-        && (effects[..4].iter().any(Option::is_some)
-            || deltas[6] != ZatBalance::zero()
-            || deltas[4] < ZatBalance::zero()
-            || (deltas[4] + deltas[5]) != Some(ZatBalance::zero()))
-    {
-        return Err(DecodeError::InvalidV7(
-            "Ironwood JoinSplit must only fund its fee",
-        ));
+    let effects = payloads(r, variants)?;
+    let auths = payloads(r, variants)?;
+    let pq = variants.contains(&Some(1));
+    if pq && branch != Some(BranchId::Nu9) {
+        return Err(DecodeError::InvalidV7("PQ shielded bundles require NU9"));
     }
     let mut fields = V7Fields {
+        orchard_key_switch: None,
+        sapling_withdrawal: None,
         ironwood_joinsplit: None,
         deltas_raw,
         coinbase_height: None,
@@ -200,10 +206,17 @@ pub(super) fn read<'a>(
                 }
                 fields.coinbase_height = Some(coinbase(&mut e)?);
             }
+            2 if variants[2] == Some(1) => {
+                fields.sapling_withdrawal = Some(pq_shielded::sapling(&mut e, required(&mut a)?)?);
+            }
+            3 if variants[3] == Some(1) => {
+                fields.orchard_key_switch =
+                    Some(pq_shielded::orchard(&mut e, required(&mut a)?, deltas[3])?);
+            }
             2 => view.sapling = Some(shielded::sapling(&mut e, required(&mut a)?, deltas[ty])?),
-            4 if *ironwood == Some(JOINSPLIT_VARIANT) => {
+            4 if variants[4] == Some(1) => {
                 fields.ironwood_joinsplit =
-                    Some(ironwood_joinsplit::read(&mut e, required(&mut a)?)?)
+                    Some(pq_shielded::ironwood(&mut e, required(&mut a)?, deltas[4])?)
             }
             3 | 4 => {
                 let pool = if ty == 3 {
@@ -228,27 +241,11 @@ pub(super) fn read<'a>(
             "non-coinbase expiry height is out of range",
         ));
     }
+    if pq {
+        pq_shielded::check(&fields)?;
+    }
     view.v7 = Some(fields);
     Ok(())
-}
-fn joinsplit_active(branch: BranchId) -> bool {
-    use BranchId::*;
-    !matches!(
-        branch,
-        Sprout
-            | Overwinter
-            | Sapling
-            | Blossom
-            | Heartwood
-            | Canopy
-            | Nu5
-            | Nu6
-            | Nu6_1
-            | Nu6_2
-            | Nu6_3
-            | Nu7
-            | Nu8
-    )
 }
 fn required<'r, 'a>(a: &'r mut Option<Reader<'a>>) -> Result<&'r mut Reader<'a>, DecodeError> {
     a.as_mut()
