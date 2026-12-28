@@ -135,8 +135,8 @@ fn a_later_note_can_cover_the_withdrawal_fee() {
     st.wallet_mut().update_chain_tip(tip).unwrap();
     st.scan_cached_blocks(ACTIVATION.into(), 4);
     let proposal = propose(st.wallet().db(), st.network(), account, recipient).unwrap();
-    assert_eq!(proposal.payment().outputs(), [454_000]);
-    assert!(matches!(proposal.payment().inputs(), [(_, 2), (_, 0)]));
+    assert_eq!(proposal.terms().outputs(), [454_000]);
+    assert!(matches!(proposal.terms().inputs(), [(_, 2), (_, 0)]));
 }
 
 #[test]
@@ -160,11 +160,11 @@ fn ironwood_prefers_a_different_transaction_only_if_it_can_pay_the_fee() {
     let review = |st: &TestState<BlockCache, TestDb, LocalNetwork>| {
         propose(st.wallet().db(), st.network(), account, recipient).unwrap()
     };
-    assert_eq!(review(&st).payment().outputs(), [8_000; 2]);
+    assert_eq!(review(&st).terms().outputs(), [8_000; 2]);
     let (tip, _, _) = st.generate_next_block_multi(&[output(60_000)]);
     st.wallet_mut().update_chain_tip(tip).unwrap();
     st.scan_cached_blocks(tip, 1);
-    assert!(matches!(review(&st).payment().inputs(), [(_, 0), (_, 3)]));
+    assert!(matches!(review(&st).terms().inputs(), [(_, 0), (_, 3)]));
 }
 
 #[test]
@@ -207,7 +207,7 @@ fn a_missing_block_can_hide_a_spend_even_when_the_tip_was_scanned() {
     let proposal = propose(st.wallet().db(), st.network(), account, recipient).unwrap();
     assert!(
         proposal
-            .payment()
+            .terms()
             .inputs()
             .iter()
             .all(|(_, position)| *position != 0)

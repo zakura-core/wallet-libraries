@@ -62,15 +62,15 @@ fn review_shows_only_the_funded_note_and_charges_the_full_fee() {
                 continue;
             }
             let proposal = result.unwrap();
-            let payment = proposal.payment();
-            assert!(matches!(payment.inputs(), [(_, 0)]));
-            assert_eq!(payment.pool(), pool);
-            assert_eq!(payment.value(), fee + net);
-            assert_eq!(payment.fee(), fee);
+            let terms = proposal.terms();
+            assert!(matches!(terms.inputs(), [(_, 0)]));
+            assert_eq!(terms.pool(), pool);
+            assert_eq!(terms.value(), fee + net);
+            assert_eq!(terms.fee(), fee);
             if pool == Pool::Sapling {
-                assert_eq!(payment.outputs(), [net]);
+                assert_eq!(terms.outputs(), [net]);
             } else {
-                assert_eq!(payment.outputs(), [10_000, 10_001]);
+                assert_eq!(terms.outputs(), [10_000, 10_001]);
             }
         }
     }
@@ -190,14 +190,14 @@ fn prove_save_and_verify_one_note_from_each_pool() {
         let operation = tx.pq_shielded().unwrap();
         assert_eq!(
             u64::from(operation.fee_inputs().unwrap().minimum_fee().unwrap()),
-            proposal.payment().fee()
+            proposal.terms().fee()
         );
         match operation {
             Operation::SaplingWithdrawal { output, withdrawal } => {
                 assert_eq!(pool, Pool::Sapling);
                 let root = frozen.unwrap().root;
                 assert_eq!(withdrawal.statement().root, root);
-                assert_eq!(proposal.payment().outputs(), [u64::from(output.value())]);
+                assert_eq!(proposal.terms().outputs(), [u64::from(output.value())]);
                 let sapling = SaplingRecoveryKey::compile().unwrap();
                 assert!(!tx.verify_pq_shielded(Verifier::SaplingWithdrawal {
                     sapling: &sapling,

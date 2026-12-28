@@ -65,10 +65,10 @@ pub(super) fn build<D: RecoveryTreeRead, A, R>(
     source: &TreeState,
     network: NetworkType,
 ) -> Result<Transaction, Error<D::Error>> {
-    let p = &proposal.payment;
-    let positions: Vec<_> = p.inputs().iter().map(|&(_, pos)| pos).collect();
+    let terms = proposal.terms();
+    let positions: Vec<_> = terms.inputs().iter().map(|&(_, pos)| pos).collect();
     let paths = db
-        .get_recovery_paths(SectionLevel::PRODUCTION, p.pool(), &positions, source)
+        .get_recovery_paths(SectionLevel::PRODUCTION, terms.pool(), &positions, source)
         .map_err(Error::Wallet)?;
     // Never replace a reviewed input with padding if its path disappeared.
     if paths.len() != positions.len() || paths.iter().any(Option::is_none) {
@@ -78,7 +78,7 @@ pub(super) fn build<D: RecoveryTreeRead, A, R>(
     for (path, pos) in paths.iter().zip(positions) {
         if path.root() != &source.root
             || path.path().position() != pos
-            || path.leaf().pool() != p.pool()
+            || path.leaf().pool() != terms.pool()
         {
             return Err(Error::Invalid("Mismatched recovery path"));
         }
@@ -87,11 +87,11 @@ pub(super) fn build<D: RecoveryTreeRead, A, R>(
         consensus_branch_id: BranchId::Nu9.into(),
         expiry_height: u32::from(proposal.tip) + 20,
     };
-    let fee = Zatoshis::const_from_u64(p.fee);
+    let fee = Zatoshis::const_from_u64(terms.fee);
     let sk = &keys.orchard;
     let mut rng = rand::rng();
     let invalid = || Error::Invalid("Inputs do not match their witnesses");
-    let to = match p.request {
+    let to = match terms.request {
         Request::SaplingWithdrawal(receiver) => {
             let input = |i: usize| {
                 let n = &notes[i];
@@ -122,7 +122,7 @@ pub(super) fn build<D: RecoveryTreeRead, A, R>(
             }
             .ok_or_else(invalid)?;
             let output = receiver
-                .withdrawal_output(network, Zatoshis::const_from_u64(p.outputs[0]))
+                .withdrawal_output(network, Zatoshis::const_from_u64(terms.outputs[0]))
                 .ok_or_else(invalid)?;
             let effects = sapling_withdrawal::Effects::new(header, witness.effects(), output, fee)
                 .map_err(|_| invalid())?;
@@ -131,14 +131,14 @@ pub(super) fn build<D: RecoveryTreeRead, A, R>(
                 .map_err(Error::Proof)?;
             return effects.authorize(proof).map_err(|_| invalid());
         }
-        Request::Payment(to) | Request::OrchardKeySwitch(to) | Request::IronwoodKeySwitch(to) => {
-            to.address()
-        }
+        Request::IronwoodPayment(to)
+        | Request::OrchardKeySwitch(to)
+        | Request::IronwoodKeySwitch(to) => to.address(),
     };
-    let outputs = [0, 1].map(|i| (to, NoteValue::from_raw(p.outputs[i])));
+    let outputs = [0, 1].map(|i| (to, NoteValue::from_raw(terms.outputs[i])));
     let anchor = RecoveryAnchor::from_bytes(ironwood.ok_or_else(invalid)?.root);
     let mut inputs = vec![];
-    let orchard = if p.pool() == Pool::Orchard {
+    let orchard = if terms.pool() == Pool::Orchard {
         let paths = paths
             .iter()
             .map(|p| orchard_path(p).ok_or_else(invalid))
@@ -172,7 +172,7 @@ pub(super) fn build<D: RecoveryTreeRead, A, R>(
         None
     };
     let err = |e| Error::Proof(format!("{e:?}"));
-    if matches!(p.request, Request::Payment(_)) {
+    if matches!(terms.request, Request::IronwoodPayment(_)) {
         let signer = keys.signer();
         let fvk = bonsai_viewing_key(&FullViewingKey::from(sk), &signer.public_key())
             .ok_or_else(invalid)?;
