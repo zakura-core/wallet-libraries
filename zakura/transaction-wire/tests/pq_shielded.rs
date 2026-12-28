@@ -2,9 +2,9 @@ mod common;
 
 use zcash_transaction_wire::TransactionView;
 
-const SAPLING: &[u8] = include_bytes!("fixtures/v7/sapling-paid.bin");
-const ORCHARD: &[u8] = include_bytes!("fixtures/v7/orchard-switch.bin");
-const IRONWOOD: &[u8] = include_bytes!("fixtures/v7/ironwood-switch.bin");
+const SAPLING: &[u8] = include_bytes!("fixtures/v7/sapling-withdrawal.bin");
+const ORCHARD: &[u8] = include_bytes!("fixtures/v7/orchard-key-switch.bin");
+const IRONWOOD: &[u8] = include_bytes!("fixtures/v7/ironwood-key-switch.bin");
 const MIXED: &[u8] = include_bytes!("fixtures/v7/mixed-payment.bin");
 
 fn read(bytes: &[u8]) -> TransactionView<'_> {
@@ -28,8 +28,8 @@ fn pq_shielded_requires_an_explicit_nu9_reader() {
         assert!(TransactionView::parse_prefix_with_pq_shielded(&bytes[..bytes.len() - 1]).is_err());
     }
     for old in [
-        include_bytes!("fixtures/v7/ironwood-joinsplit-2x2.bin").as_slice(),
-        include_bytes!("fixtures/v7/ironwood-joinsplit-5x5.bin").as_slice(),
+        include_bytes!("fixtures/v7/retired-2x2.bin").as_slice(),
+        include_bytes!("fixtures/v7/retired-5x5.bin").as_slice(),
     ] {
         assert!(TransactionView::parse_prefix_with_pq_shielded(old).is_err());
     }

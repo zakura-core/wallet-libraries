@@ -69,8 +69,8 @@ async fn withdraw_switch_and_pay(backend: Backend) {
     let (node, value) = funding::fund(dir.path(), backend).await;
     let mut expected = Vec::<String>::new();
     for (phase, height, count) in [
-        (Phase::Closed, WITHDRAWAL_HEIGHT, 2),
-        (Phase::Ironwood, WITHDRAWAL_HEIGHT + 1, 1),
+        (Phase::WithdrawAndSwitch, WITHDRAWAL_HEIGHT, 2),
+        (Phase::Pay, WITHDRAWAL_HEIGHT + 1, 1),
         (Phase::Verify, WITHDRAWAL_HEIGHT + 2, 0),
     ] {
         let name = serde_json::to_value(phase).unwrap();
@@ -107,7 +107,7 @@ async fn withdraw_switch_and_pay(backend: Backend) {
         }
         expected = ids
             .into_iter()
-            .skip(usize::from(matches!(phase, Phase::Closed)))
+            .skip(usize::from(matches!(phase, Phase::WithdrawAndSwitch)))
             .collect();
     }
 }

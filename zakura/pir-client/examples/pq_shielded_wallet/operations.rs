@@ -33,8 +33,8 @@ pub(super) async fn run(
     network.nu8 = Some(NU8_HEIGHT.into());
     network.nu9 = Some(NU9_HEIGHT.into());
     let seed = match phase {
-        Phase::Closed => SOURCE_SEED,
-        Phase::Ironwood => RECIPIENT_SEED,
+        Phase::WithdrawAndSwitch => SOURCE_SEED,
+        Phase::Pay => RECIPIENT_SEED,
         Phase::Verify => FINAL_RECIPIENT_SEED,
     };
     let dir = tempfile::tempdir().unwrap();
@@ -45,7 +45,7 @@ pub(super) async fn run(
         UnwrapErr(SysRng),
     )
     .unwrap();
-    let (account, tip) = if matches!(phase, Phase::Closed) {
+    let (account, tip) = if matches!(phase, Phase::WithdrawAndSwitch) {
         scan_wallet(&mut db, &network, records, seed)
     } else {
         let keys = SpendingKeys::from_seed(&network, &[seed; 32], zip32::AccountId::ZERO).unwrap();
@@ -92,7 +92,7 @@ pub(super) async fn run(
         .unwrap();
     let mut received = vec![];
     let ids = match phase {
-        Phase::Closed => {
+        Phase::WithdrawAndSwitch => {
             let mut ids = vec![];
             for pool in [Pool::Sapling, Pool::Orchard] {
                 ids.push(
@@ -110,13 +110,13 @@ pub(super) async fn run(
             }
             ids
         }
-        Phase::Ironwood | Phase::Verify => {
+        Phase::Pay | Phase::Verify => {
             let mut notes = db
                 .get_unspent_ironwood_notes_at_historical_height(account, tip)
                 .unwrap();
             notes.sort_by_key(|n| n.note_commitment_tree_position());
             received = verify_restored_payments(&notes);
-            if matches!(phase, Phase::Ironwood) {
+            if matches!(phase, Phase::Pay) {
                 vec![
                     send(
                         &mut db,

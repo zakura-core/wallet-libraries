@@ -1,9 +1,9 @@
 # PQ shielded transactions and witness recovery on Regtest
 
-These opt-in checks mine rewards on a temporary loopback node and generate real
-2x2 Ironwood JoinSplit payment proofs with spending-key authorization.
-Run them when changing the scanner, path retrieval,
-or the external service formats. The regular SQLite recovery suite covers
+These opt-in checks mine rewards on a temporary loopback node. The witness
+checks use recovered paths for two mined notes in a padded Ironwood key switch
+proof. The transaction checks submit a withdrawal, a key switch and a payment.
+Run them when changing the scanner, path retrieval or service formats. The regular SQLite recovery suite covers
 Sapling, Orchard and Ironwood path storage without a node or prover.
 
 Set `ZAKURAD` to the absolute path of a zakurad binary with Regtest mining

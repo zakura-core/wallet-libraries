@@ -46,9 +46,11 @@ fn only_local_pq_shielded_transactions_are_read_back_for_broadcast() {
     use zcash_client_backend::data_api::{read_history_transaction, read_transaction};
     use zcash_primitives::transaction::{Transaction, v7::Envelope};
     for data in [
-        include_bytes!("../../../transaction-wire/tests/fixtures/v7/sapling-paid.bin").as_slice(),
-        include_bytes!("../../../transaction-wire/tests/fixtures/v7/orchard-switch.bin").as_slice(),
-        include_bytes!("../../../transaction-wire/tests/fixtures/v7/ironwood-switch.bin")
+        include_bytes!("../../../transaction-wire/tests/fixtures/v7/sapling-withdrawal.bin")
+            .as_slice(),
+        include_bytes!("../../../transaction-wire/tests/fixtures/v7/orchard-key-switch.bin")
+            .as_slice(),
+        include_bytes!("../../../transaction-wire/tests/fixtures/v7/ironwood-key-switch.bin")
             .as_slice(),
         include_bytes!("../../../transaction-wire/tests/fixtures/v7/mixed-payment.bin").as_slice(),
     ] {
