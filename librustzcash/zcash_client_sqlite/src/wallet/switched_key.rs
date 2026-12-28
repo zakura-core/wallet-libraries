@@ -19,10 +19,10 @@ use zcash_client_backend::data_api::{
 };
 use zcash_protocol::{
     ShieldedPool,
-    consensus::{BlockHeight, NetworkUpgrade, Parameters},
+    consensus::{NetworkUpgrade, Parameters},
 };
 
-use super::scanning::{priority_code, replace_queue_entries};
+use super::scanning::replace_queue_entries;
 use crate::{AccountRef, AccountUuid, error::SqliteClientError};
 
 fn corrupt(what: &str) -> SqliteClientError {
@@ -100,28 +100,6 @@ pub(crate) fn set_key<P: Parameters>(
         }
     }
     Ok(())
-}
-
-/// The height from which the wallet has scanned every block up to `anchor`. A block that it has
-/// not scanned may spend any older note, and a key that is set late leaves such blocks above
-/// notes that the wallet has already found.
-pub(crate) fn scanned_from(
-    conn: &Connection,
-    anchor: BlockHeight,
-) -> Result<BlockHeight, SqliteClientError> {
-    let unscanned_end: Option<u32> = conn
-        .prepare_cached(
-            "SELECT MAX(block_range_end) FROM scan_queue
-             WHERE priority > :scanned AND block_range_start <= :anchor",
-        )?
-        .query_row(
-            named_params![
-                ":scanned": priority_code(&ScanPriority::Scanned),
-                ":anchor": u32::from(anchor),
-            ],
-            |row| row.get(0),
-        )?;
-    Ok(unscanned_end.unwrap_or(0).into())
 }
 
 /// The incoming viewing key of the switched key of `account` for `scope`.

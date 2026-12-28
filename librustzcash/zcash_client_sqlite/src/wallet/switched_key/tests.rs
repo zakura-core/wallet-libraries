@@ -343,10 +343,18 @@ fn a_late_key_holds_a_note_back_until_later_blocks_are_scanned() {
         [],
     );
     assert_eq!(marked.unwrap(), OLD.len() + made.len());
+    let account = st.test_account().unwrap().id();
+    let balance = |st: &State| {
+        let summary = (st.get_wallet_summary(ConfirmationsPolicy::MIN)).unwrap();
+        *summary.account_balances()[&account].switched_ironwood_balance()
+    };
+    let held = balance(&st);
     assert_eq!(spendable(&st)[1], []);
+    assert_eq!(held.spendable_value(), Zatoshis::ZERO);
 
     st.scan_cached_blocks(later, 1);
     assert_eq!(spendable(&st)[1].len(), made.len());
+    assert_eq!(balance(&st).spendable_value(), held.total());
 }
 
 /// An account has one switched key, with the account's `ak` and `nk`.

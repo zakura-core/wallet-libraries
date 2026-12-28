@@ -2892,6 +2892,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
 
         let any_spendable =
             anchor_height.map_or(Ok(false), |h| is_any_spendable(tx, h, table_prefix))?;
+        let scanned_from = common::scanned_from(tx, trusted_height)?;
 
         let shielding_input_cols =
             common::shielding_input_height_and_trust_sql("tt", "accounts.id", "t");
@@ -3007,6 +3008,11 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
                         pending_exposures.for_account(account),
                         value,
                     ) == 0);
+            // Selection holds back a switched note while a later block that may spend it is
+            // unscanned.
+            let is_switched = row.get::<_, bool>("is_switched")?;
+            let is_spendable = is_spendable
+                && (!is_switched || received_height.is_some_and(|h| h >= scanned_from));
 
             let is_pending_change =
                 is_change && received_height.iter().all(|h| h > &trusted_height);
@@ -3039,7 +3045,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
             if let Some(balances) = account_balances.get_mut(&account) {
                 with_pool_balance(
                     balances,
-                    row.get("is_switched")?,
+                    is_switched,
                     spendable_value,
                     locked_value,
                     change_pending_confirmation,
