@@ -342,7 +342,7 @@ where
 
         #[cfg(feature = "orchard")]
         let orchard_spends = {
-            // Withdrawals spend Orchard notes without adding Orchard outputs.
+            // Key switches spend Orchard notes without adding Orchard outputs.
             let orchard_spend_nfs = tx
                 .actions
                 .iter()
@@ -373,9 +373,11 @@ where
             let ironwood_spend_nfs = tx
                 .ironwood_actions
                 .iter()
+                .map(|action| &action.nullifier)
+                .chain(&tx.ironwood_spend_nullifiers)
                 .enumerate()
-                .map(|(index, spend)| {
-                    spend.nf().map_err(|_| ScanError::EncodingInvalid {
+                .map(|(index, bytes)| {
+                    crate::proto::orchard_nullifier(bytes).map_err(|_| ScanError::EncodingInvalid {
                         at_height: cur_height,
                         txid,
                         pool_type: ShieldedPool::Ironwood,
@@ -1133,16 +1135,20 @@ mod tests {
 
     #[cfg(feature = "orchard")]
     #[test]
-    fn orchard_withdrawal_spends_notes_without_adding_commitments() {
+    fn key_switch_spends_notes_without_adding_commitments() {
         use prost::Message;
 
         let account = AccountId::ZERO;
         let owned = orchard::note::Nullifier::from_bytes(&[2; 32]).unwrap();
         let other = orchard::note::Nullifier::from_bytes(&[1; 32]).unwrap();
-        // Two length-delimited occurrences of Ztreamer CompactTx field 12.
+        // Two length-delimited occurrences of Ztreamer CompactTx fields 12 and 13.
         let mut wire = vec![0x62, 32];
         wire.extend(other.to_bytes());
         wire.extend([0x62, 32]);
+        wire.extend(owned.to_bytes());
+        wire.extend([0x6a, 32]);
+        wire.extend(other.to_bytes());
+        wire.extend([0x6a, 32]);
         wire.extend(owned.to_bytes());
         let mut tx = CompactTx::decode(wire.as_slice()).unwrap();
         tx.txid = vec![3; 32];
@@ -1158,7 +1164,7 @@ mod tests {
             ..Default::default()
         };
         let keys = ScanningKeys::<AccountId, Infallible>::empty();
-        let nullifiers = Nullifiers::new(vec![], vec![(account, owned)], vec![]);
+        let nullifiers = Nullifiers::new(vec![], vec![(account, owned)], vec![(account, owned)]);
         let prior = BlockMetadata::from_parts(
             BlockHeight::from(0),
             BlockHash([0; 32]),
@@ -1186,7 +1192,26 @@ mod tests {
         assert!(scanned.orchard().commitments().is_empty());
         assert_eq!(scanned.orchard().final_tree_size(), 7);
 
+        let spends = scanned.transactions()[0].ironwood_spends();
+        assert_eq!(spends.len(), 1);
+        assert_eq!(spends[0].index(), 1);
+        assert_eq!(spends[0].nf(), &owned);
+        assert_eq!(scanned.ironwood().nullifier_map()[0].2, [other]);
+        assert!(scanned.ironwood().commitments().is_empty());
+        assert_eq!(scanned.ironwood().final_tree_size(), 0);
+
         for malformed in [vec![0; 31], vec![0xff; 32]] {
+            block.vtx[0].orchard_spend_nullifiers[1] = owned.to_bytes().to_vec();
+            block.vtx[0].ironwood_spend_nullifiers[1] = malformed.clone();
+            assert!(matches!(
+                scan(&block),
+                Err(ScanError::EncodingInvalid {
+                    pool_type: ShieldedPool::Ironwood,
+                    index: 1,
+                    ..
+                })
+            ));
+            block.vtx[0].ironwood_spend_nullifiers[1] = owned.to_bytes().to_vec();
             block.vtx[0].orchard_spend_nullifiers[1] = malformed;
             assert!(matches!(
                 scan(&block),

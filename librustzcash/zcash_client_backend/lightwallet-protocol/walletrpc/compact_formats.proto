@@ -73,10 +73,14 @@ message CompactTx {
     repeated CompactOrchardAction actions = 6;
     repeated CompactOrchardAction ironwoodActions = 9;
 
-    // Ztreamer extension. Each entry is a 32-byte Orchard withdrawal nullifier
+    // Ztreamer extension. Each entry is a 32-byte Orchard key-switch nullifier
     // in transaction order. Mark matching notes spent without appending a leaf.
     // Ordinary Orchard spends appear only in actions.
     repeated bytes orchardSpendNullifiers = 12;
+
+    // Ironwood key-switch nullifiers without corresponding outputs, in record
+    // order. Each is 32 bytes. Nullifiers paired with outputs stay in ironwoodActions.
+    repeated bytes ironwoodSpendNullifiers = 13;
 
     // `CompactTxIn` values corresponding to the `vin` entries of the full transaction.
     //
