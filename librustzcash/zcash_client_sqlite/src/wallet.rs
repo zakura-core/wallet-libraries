@@ -3792,11 +3792,23 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
     #[cfg(feature = "transparent-inputs")] gap_limits: &GapLimits,
     sent_tx: &SentTransaction<AccountUuid>,
 ) -> Result<(), SqliteClientError> {
-    if let Some(bundle) = sent_tx.tx().transparent_bundle() {
+    let pq_inputs = sent_tx.tx().pq_parts().map_or(&[][..], |pq| pq.inputs());
+    let legacy = sent_tx.tx().transparent_bundle();
+    if legacy.is_some() || !pq_inputs.is_empty() {
         let target: BlockHeight = sent_tx.target_height().into();
         let target = chain_tip_height(conn)?.map_or(target, |tip| target.min(tip + 1));
-        for input in &bundle.vin {
+        for input in legacy.into_iter().flat_map(|bundle| &bundle.vin) {
             transparent_reservations::require_unreserved(conn, input.prevout(), target)?;
+        }
+        for input in pq_inputs {
+            transparent_reservations::require_unreserved(conn, input.prevout(), target)?;
+            pq_transparent::proposals::check_spend_conflict(
+                conn,
+                params,
+                input.prevout(),
+                target,
+                Some(sent_tx.tx().txid()),
+            )?;
         }
     }
     let tx_ref = put_tx_data(
@@ -3882,8 +3894,19 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
         panic!("Sent a transaction with Ironwood Actions without `orchard` enabled?");
     }
 
+    // Vault receipts live outside transparent_received_outputs. Keep the spender by
+    // outpoint even before discovery, without changing the mined receipt's spent_by.
+    for input in pq_inputs {
+        common::record_unlinked_spend(conn, tx_ref, input.prevout())?;
+    }
     #[cfg(feature = "transparent-inputs")]
-    for utxo_outpoint in sent_tx.utxos_spent() {
+    let vaults: HashSet<_> = pq_inputs.iter().map(|input| input.prevout()).collect();
+    #[cfg(feature = "transparent-inputs")]
+    for utxo_outpoint in sent_tx
+        .utxos_spent()
+        .iter()
+        .filter(|p| !vaults.contains(*p))
+    {
         transparent::mark_transparent_utxo_spent(
             conn,
             tx_ref,

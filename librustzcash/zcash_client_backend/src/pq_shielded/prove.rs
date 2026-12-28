@@ -435,7 +435,7 @@ mod tests {
         coins.verify_vault_signatures(&tx).unwrap();
         let verifier = BonsaiJoinSplitKey::<2>::new().unwrap().into_verifier();
         assert!(tx.verify_pq_shielded_with_coins(
-            Verifier::BonsaiPayment {
+            Verifier::IronwoodPayment {
                 two: Some(&verifier),
                 five: None
             },

@@ -30,6 +30,12 @@ and this library adheres to Rust's notion of
   a rollback or another update changed the wallet's blocks or the stored data
   during an update, which can be repeated.
 
+### Fixed
+
+- Saving a payment now rejects reserved PQ transparent inputs. Pending spends
+  keep their coins out of the spendable balance and coin selection until they
+  expire or a mined spend takes their place.
+
 ## [0.2.0-rc.14] - 2026-12-22
 
 ### Added

@@ -1102,6 +1102,106 @@ mod tests {
     }
 
     #[test]
+    fn pending_vault_spend_respects_reservations_and_holds_the_coin_until_expiry() {
+        use crate::error::{AuthorityRefusal, RefusalReason};
+        use transparent::{address::Script, bundle::OutPoint};
+        use zcash_client_backend::data_api::SentTransaction;
+        use zcash_primitives::transaction::{
+            Authorized, TransactionData,
+            v7::{PqParts, PqTxIn, V7Fields},
+        };
+
+        let mut wallet = Wallet::with_coins(&[4_000_000]);
+        let account = wallet.account;
+        let (reservation, quote) = wallet.draft();
+        let point = OutPoint::new(*wallet.funding[0].txid().as_ref(), 0);
+        let payment = |expiry: u32| {
+            TransactionData::<Authorized>::from_parts_v7_with_pq(
+                BranchId::Nu8,
+                0,
+                expiry.into(),
+                None,
+                None,
+                None,
+                None,
+                V7Fields::default(),
+                Some(PqParts::from_parts(
+                    vec![PqTxIn::from_parts(
+                        point.clone(),
+                        Script::default(),
+                        u32::MAX,
+                    )],
+                    vec![],
+                )),
+            )
+            .unwrap()
+            .freeze()
+            .unwrap()
+        };
+        let store = |db: &mut Db, tx: &Transaction, _reported: &[OutPoint]| {
+            db.store_transactions_to_be_sent(&[SentTransaction::new(
+                tx,
+                time::OffsetDateTime::UNIX_EPOCH,
+                BlockHeight::from_u32(13).into(),
+                account,
+                &[],
+                Zatoshis::ZERO,
+                #[cfg(feature = "transparent-inputs")]
+                _reported,
+            )])
+        };
+        let tx = payment(16);
+        // Even without caller metadata the wallet must check the actual outpoint.
+        assert!(matches!(
+            store(&mut wallet.db, &tx, &[]),
+            Err(SqliteClientError::TransparentAuthorityUnavailable(
+                AuthorityRefusal::Refused(RefusalReason::CompetingSpend)
+            ))
+        ));
+        assert!(
+            wallet
+                .db
+                .cancel_pq_transparent_payment(reservation)
+                .unwrap()
+        );
+        store(&mut wallet.db, &tx, &[]).unwrap();
+        // Retrying the same payment with the complete spent list is harmless.
+        store(&mut wallet.db, &tx, std::slice::from_ref(&point)).unwrap();
+        assert!(matches!(
+            store(&mut wallet.db, &payment(17), &[]),
+            Err(SqliteClientError::TransparentAuthorityUnavailable(
+                AuthorityRefusal::Refused(RefusalReason::CompetingSpend)
+            ))
+        ));
+        assert!(matches!(
+            wallet
+                .db
+                .reserve_pq_transparent_payment(account, &quote.pczt),
+            Err(SqliteClientError::TransparentAuthorityUnavailable(
+                AuthorityRefusal::Refused(RefusalReason::CompetingSpend)
+            ))
+        ));
+        let PqTransparentBalanceStatus::Complete(balance) = wallet
+            .db
+            .pq_transparent_balance(account, one_confirmation())
+            .unwrap()
+        else {
+            panic!("the wallet has discovered all its coins");
+        };
+        assert_eq!(balance.spendable_value, Zatoshis::ZERO);
+        assert_eq!(balance.locked_value, Zatoshis::const_from_u64(4_000_000));
+        for (tip, expected) in [(15, 0), (16, 1)] {
+            wallet.db.update_chain_tip(tip.into()).unwrap();
+            wallet.discovered_at(tip);
+            let coins = wallet
+                .db
+                .spendable_pq_transparent_receipts(account, (tip + 1).into(), one_confirmation())
+                .unwrap();
+            assert_eq!(coins.len(), expected);
+        }
+    }
+
+    #[test]
     fn truncating_the_chain_requires_discovery_again_and_keeps_coins_and_held_inputs() {
         use crate::wallet::pq_transparent::PqTransparentBalanceStatus;
         use zcash_client_backend::data_api::WalletWrite as _;
