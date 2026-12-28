@@ -3,7 +3,10 @@ use super::*;
 use zakura_pir_client::recovery_witness::TreeState;
 use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, SeedPqSigner};
 use zcash_client_backend::{
-    data_api::{Account, AccountPurpose},
+    data_api::{
+        InputSource,
+        wallet::{ConfirmationsPolicy, input_selection::LockFilter},
+    },
     pq_shielded::{
         Error as TransactionError, IronwoodReceiver, Request, SpendingKeys, create, propose,
     },
@@ -33,8 +36,7 @@ pub(super) async fn run(
     network.nu8 = Some(NU8_HEIGHT.into());
     network.nu9 = Some(NU9_HEIGHT.into());
     let seed = match phase {
-        Phase::WithdrawAndSwitch => SOURCE_SEED,
-        Phase::Pay => RECIPIENT_SEED,
+        Phase::WithdrawAndSwitch | Phase::Pay => SOURCE_SEED,
         Phase::Verify => FINAL_RECIPIENT_SEED,
     };
     let dir = tempfile::tempdir().unwrap();
@@ -45,22 +47,9 @@ pub(super) async fn run(
         UnwrapErr(SysRng),
     )
     .unwrap();
-    let (account, tip) = if matches!(phase, Phase::WithdrawAndSwitch) {
-        scan_wallet(&mut db, &network, records, seed)
-    } else {
-        let keys = SpendingKeys::from_seed(&network, &[seed; 32], zip32::AccountId::ZERO).unwrap();
-        scan_with_account(&mut db, &network, records, |db, birthday| {
-            db.import_account_ufvk(
-                "Payment account",
-                &keys.payment_account().unwrap(),
-                birthday,
-                AccountPurpose::Spending { derivation: None },
-                None,
-            )
-            .unwrap()
-            .id()
-        })
-    };
+    // Each phase restores its account from the seed, with both of its keys.
+    let switched = |seed| spending_keys(&network, seed).payment_viewing_key().unwrap();
+    let (account, tip) = scan_wallet(&mut db, &network, records, seed, Some(&switched(seed)));
     if matches!(phase, Phase::Verify) {
         // Restore the sender independently so only mined compact spends can mark its notes spent.
         let mut sender = Wallet::for_path(
@@ -70,7 +59,9 @@ pub(super) async fn run(
             UnwrapErr(SysRng),
         )
         .unwrap();
-        scan_wallet(&mut sender, &network, records, SOURCE_SEED);
+        let key = switched(SOURCE_SEED);
+        let (account, _) = scan_wallet(&mut sender, &network, records, SOURCE_SEED, Some(&key));
+        assert!(switched_notes(&sender, account, tip).is_empty());
         assert_eq!(
             sender
                 .get_orchard_nullifiers(NullifierQuery::All)
@@ -111,9 +102,7 @@ pub(super) async fn run(
             ids
         }
         Phase::Pay | Phase::Verify => {
-            let mut notes = db
-                .get_unspent_ironwood_notes_at_historical_height(account, tip)
-                .unwrap();
+            let mut notes = switched_notes(&db, account, tip);
             notes.sort_by_key(|n| n.note_commitment_tree_position());
             received = verify_restored_payments(&notes);
             if matches!(phase, Phase::Pay) {
@@ -137,6 +126,22 @@ pub(super) async fn run(
     println!("{}", serde_json::to_string(&(ids, received)).unwrap());
 }
 
+/// The keys of the first account of the wallet whose seed repeats `seed`.
+fn spending_keys(network: &LocalNetwork, seed: u8) -> SpendingKeys {
+    SpendingKeys::from_seed(network, &[seed; 32], zip32::AccountId::ZERO).unwrap()
+}
+
+/// The unspent notes at the account's post-switch addresses.
+fn switched_notes(
+    db: &Wallet,
+    account: zcash_client_sqlite::AccountUuid,
+    tip: BlockHeight,
+) -> Vec<IronwoodNote> {
+    let (target, policy) = ((tip + 1).into(), ConfirmationsPolicy::MIN);
+    db.select_switched_ironwood_notes(account, target, policy, &[], LockFilter::Unfiltered)
+        .unwrap()
+}
+
 // The driver independently checks the mined transaction IDs and exact amounts.
 fn verify_restored_payments(notes: &[IronwoodNote]) -> Vec<(String, u64)> {
     assert_eq!(notes.len(), 2);
@@ -156,15 +161,11 @@ async fn send(
     iw: &TreeState,
     pool: Pool,
 ) -> String {
-    let (sender, to) = if pool == Pool::Ironwood {
-        (RECIPIENT_SEED, FINAL_RECIPIENT_SEED)
-    } else {
-        (SOURCE_SEED, RECIPIENT_SEED)
-    };
-    let destination = SpendingKeys::from_seed(network, &[to; 32], zip32::AccountId::ZERO).unwrap();
+    let keys = spending_keys(network, SOURCE_SEED);
+    let stranger = spending_keys(network, FINAL_RECIPIENT_SEED);
     let request = match pool {
         Pool::Sapling => {
-            let seed = SecretVec::new(vec![to; 32]);
+            let seed = SecretVec::new(vec![RECIPIENT_SEED; 32]);
             let height = BlockHeight::from_u32(iw.height + 1);
             let mut signer = SeedPqSigner::new(&seed, network, height).unwrap();
             let receivers = export_pq_receivers(
@@ -178,11 +179,9 @@ async fn send(
             .unwrap();
             Request::SaplingWithdrawal(receivers[0].receiver)
         }
-        Pool::Orchard => {
-            Request::OrchardKeySwitch(IronwoodReceiver::from_keys(&destination, 0).unwrap())
-        }
+        Pool::Orchard => Request::OrchardKeySwitch(IronwoodReceiver::from_keys(&keys, 0).unwrap()),
         Pool::Ironwood => {
-            Request::IronwoodPayment(IronwoodReceiver::from_keys(&destination, 0).unwrap())
+            Request::IronwoodPayment(IronwoodReceiver::from_keys(&stranger, 0).unwrap())
         }
     };
     let proposal = propose(db, network, account, request).unwrap();
@@ -194,11 +193,9 @@ async fn send(
             .await
             .unwrap()
     };
-    let keys = SpendingKeys::from_seed(network, &[sender; 32], zip32::AccountId::ZERO).unwrap();
-    let wrong_keys = destination;
     let anchor = (pool != Pool::Sapling).then_some(iw);
     assert!(matches!(
-        create(db, network, &wrong_keys, &proposal, anchor, frozen.as_ref()),
+        create(db, network, &stranger, &proposal, anchor, frozen.as_ref()),
         Err(TransactionError::Invalid(_))
     ));
     let mut stale = *iw;

@@ -300,6 +300,24 @@ impl InputSource for TestDb {
             .select_unspent_notes(account, sources, target_height, exclude, lock_filter)
     }
 
+    #[cfg(feature = "orchard")]
+    fn select_switched_ironwood_notes(
+        &self,
+        account: Self::AccountId,
+        target_height: TargetHeight,
+        confirmations_policy: ConfirmationsPolicy,
+        exclude: &[Self::NoteRef],
+        lock_filter: LockFilter<'_>,
+    ) -> Result<Vec<ReceivedNote<Self::NoteRef, orchard::note::Note>>, Self::Error> {
+        self.wallet_db.select_switched_ironwood_notes(
+            account,
+            target_height,
+            confirmations_policy,
+            exclude,
+            lock_filter,
+        )
+    }
+
     fn get_account_metadata(
         &self,
         account: Self::AccountId,

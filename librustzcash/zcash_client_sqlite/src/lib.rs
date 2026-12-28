@@ -1563,6 +1563,40 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
         })
     }
 
+    #[cfg(feature = "orchard")]
+    fn select_switched_ironwood_notes(
+        &self,
+        account: Self::AccountId,
+        target_height: TargetHeight,
+        confirmations_policy: ConfirmationsPolicy,
+        exclude: &[Self::NoteRef],
+        lock_filter: LockFilter<'_>,
+    ) -> Result<Vec<ReceivedNote<Self::NoteRef, orchard::note::Note>>, Self::Error> {
+        let conn = self.conn.borrow();
+        // The payment picks its own anchor in the rehashed tree, so only the confirmations limit
+        // how recent a note is.
+        let anchor_height = target_height - u32::from(confirmations_policy.trusted());
+        let mut notes = wallet::common::select_unspent_notes(
+            conn,
+            &self.params,
+            account,
+            target_height,
+            confirmations_policy,
+            exclude,
+            ShieldedPool::Ironwood,
+            wallet::common::NoteKeys::Switched,
+            |params, pool, row| wallet::orchard::to_received_note(conn, params, pool, row),
+            wallet::common::NoteRequest::Spendable { anchor_height },
+            lock_filter,
+        )?;
+        let scanned_from = wallet::common::scanned_from(conn, target_height - 1)?;
+        notes.retain(|note| {
+            note.mined_height()
+                .is_some_and(|mined| mined >= scanned_from)
+        });
+        Ok(notes)
+    }
+
     /// Returns metadata for the spendable notes in the wallet.
     fn get_account_metadata(
         &self,
@@ -5310,48 +5344,6 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
             account,
             height,
         )
-    }
-
-    /// Returns the unspent notes that the switched key of `account` received and that have the
-    /// confirmations that `confirmations_policy` requires, except those in `exclude` and those
-    /// that `lock_filter` rules out.
-    ///
-    /// Leaves out a note while a later block that may spend it is unscanned. Like the other
-    /// selectors, it also leaves out notes that the balance counts as uneconomic.
-    ///
-    /// Ordinary transactions cannot spend them. A Bonsai payment does, with paths in the
-    /// rehashed Ironwood note tree.
-    pub fn select_switched_ironwood_notes(
-        &self,
-        account: AccountUuid,
-        target_height: TargetHeight,
-        confirmations_policy: ConfirmationsPolicy,
-        exclude: &[ReceivedNoteId],
-        lock_filter: LockFilter<'_>,
-    ) -> Result<Vec<ReceivedNote<ReceivedNoteId, orchard::note::Note>>, SqliteClientError> {
-        let conn = self.conn.borrow();
-        // The payment picks its own anchor in the rehashed tree, so only the confirmations limit
-        // how recent a note is.
-        let anchor_height = target_height - u32::from(confirmations_policy.trusted());
-        let mut notes = wallet::common::select_unspent_notes(
-            conn,
-            &self.params,
-            account,
-            target_height,
-            confirmations_policy,
-            exclude,
-            ShieldedPool::Ironwood,
-            wallet::common::NoteKeys::Switched,
-            |params, pool, row| wallet::orchard::to_received_note(conn, params, pool, row),
-            wallet::common::NoteRequest::Spendable { anchor_height },
-            lock_filter,
-        )?;
-        let scanned_from = wallet::common::scanned_from(conn, target_height - 1)?;
-        notes.retain(|note| {
-            note.mined_height()
-                .is_some_and(|mined| mined >= scanned_from)
-        });
-        Ok(notes)
     }
 
     /// Generates Orchard Merkle witnesses at a historical height.

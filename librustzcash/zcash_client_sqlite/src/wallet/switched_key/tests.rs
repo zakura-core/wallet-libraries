@@ -9,7 +9,8 @@ use orchard::{
 use transparent::pq::ParameterSet;
 use zcash_address::unified::{Encoding as _, Fvk, Revision, Ufvk, Uitem};
 use zcash_client_backend::data_api::{
-    Account as _, AccountPurpose, WalletRead as _, WalletWrite as _, read_history_transaction,
+    Account as _, AccountPurpose, InputSource as _, WalletRead as _, WalletWrite as _,
+    read_history_transaction,
     testing::{AddressType, IronwoodFvk, TestBuilder, TestState},
     transparent_ledger::{EffectCompleteness, TransparentLedgerMode, TransparentLedgerRead as _},
     wallet::{

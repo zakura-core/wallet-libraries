@@ -2,19 +2,19 @@
 use super::*;
 use orchard::circuit::{
     KeySwitchAuthKey, KeySwitchOrchardKey, KeySwitchValidityKey, SaplingRecoveryKey,
+    ironwood_joinsplit::BonsaiJoinSplitKey,
 };
-use secrecy::ExposeSecret;
 use zakura_recovery_tree::{RecoveryFrontier, TailBlock};
-use zcash_client_backend::data_api::chain::BlockSource as _;
+use zcash_client_backend::data_api::{chain::BlockSource as _, wallet::ConfirmationsPolicy};
 use zcash_client_backend::{pq_shielded::create, recovery::RecoveryTreeWrite};
 use zcash_primitives::transaction::v7::pq_shielded::{Operation, Verifier};
 
-type Wallet = TestState<BlockCache, TestDb, LocalNetwork>;
-
 // Mine the closed-pool note in the last block before NU9. The first NU9
-// block supplies an Ironwood anchor and the sole input for an Ironwood spend.
-fn funded(pool: Pool, amount: u64) -> Wallet {
+// block supplies an Ironwood anchor and the sole input for an Ironwood spend,
+// at an address of the switched key if `switched`.
+fn funded(pool: Pool, amount: u64, switched: bool) -> Wallet {
     let mut st = wallet();
+    store_switched_key(&mut st);
     let value = Zatoshis::from_u64(amount).unwrap();
     let orchard = st.test_account_orchard().unwrap().clone();
     let sapling = st.test_account_sapling().unwrap().clone();
@@ -30,8 +30,13 @@ fn funded(pool: Pool, amount: u64) -> Wallet {
             st.generate_empty_block();
         }
     }
+    let ironwood = if switched {
+        keys(&st).payment_viewing_key().unwrap()
+    } else {
+        orchard
+    };
     let (tip, _, _) =
-        st.generate_next_block(&IronwoodFvk(orchard), AddressType::DefaultExternal, value);
+        st.generate_next_block(&IronwoodFvk(ironwood), AddressType::DefaultExternal, value);
     st.wallet_mut().update_chain_tip(tip).unwrap();
     st.scan_cached_blocks(tip - 1, 2);
     st
@@ -45,12 +50,12 @@ fn review_shows_only_the_funded_note_and_charges_the_full_fee() {
         (Pool::Ironwood, 120_000),
     ] {
         for net in [1, 20_001] {
-            let st = funded(pool, fee + net);
+            let st = funded(pool, fee + net, false);
             let result = propose(
                 st.wallet().db(),
                 st.network(),
                 st.test_account().unwrap().id(),
-                request(st.network(), pool),
+                request(&st, pool),
             );
             if net == 1 && pool != Pool::Sapling {
                 assert!(matches!(
@@ -139,21 +144,51 @@ fn store_path(st: &mut Wallet, pool: Pool) -> TreeState {
 }
 
 #[test]
+fn a_key_switch_only_pays_the_switched_key_that_the_account_stores() {
+    let mut st = wallet();
+    let account = st.test_account().unwrap().id();
+    let key = IronwoodFvk(st.test_account_orchard().unwrap().clone());
+    st.generate_and_scan_empty_blocks(3);
+    let value = Zatoshis::const_from_u64(500_000);
+    let (tip, _, _) = st.generate_next_block(&key, AddressType::DefaultExternal, value);
+    st.scan_cached_blocks(tip, 1);
+    let review = |st: &Wallet, request| {
+        propose(st.wallet().db(), st.network(), account, request).map(|p| p.terms().outputs().len())
+    };
+    let own = request(&st, Pool::Ironwood);
+    let refused = "A key switch must pay the account's own switched key";
+    assert!(matches!(review(&st, own), Err(TransactionError::Invalid(e)) if e == refused));
+    store_switched_key(&mut st);
+    st.scan_cached_blocks(ACTIVATION.into(), 4);
+    assert!(matches!(review(&st, own), Ok(2)));
+    for request in [Request::OrchardKeySwitch, Request::IronwoodKeySwitch] {
+        let result = review(&st, request(stranger(&st)));
+        assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == refused));
+    }
+}
+
+#[test]
 fn prove_save_and_verify_one_note_from_each_pool() {
     let auth = KeySwitchAuthKey::new().unwrap();
     let validity = KeySwitchValidityKey::new().unwrap();
     let orchard = KeySwitchOrchardKey::new().unwrap();
-    for pool in [Pool::Sapling, Pool::Orchard, Pool::Ironwood] {
-        let mut st = funded(pool, 500_000);
+    let payment = BonsaiJoinSplitKey::<2>::new().unwrap().into_verifier();
+    // Old notes from each pool, and then a new one, all of the same account.
+    for (pool, pays) in [
+        (Pool::Sapling, false),
+        (Pool::Orchard, false),
+        (Pool::Ironwood, false),
+        (Pool::Ironwood, true),
+    ] {
+        let mut st = funded(pool, 500_000, pays);
         let network = *st.network();
         let account = st.test_account().unwrap().id();
-        let keys = SpendingKeys::from_seed(
-            &network,
-            st.test_seed().unwrap().expose_secret(),
-            zip32::AccountId::ZERO,
-        )
-        .unwrap();
-        let recipient = request(&network, pool);
+        let keys = keys(&st);
+        let recipient = if pays {
+            Request::IronwoodPayment(stranger(&st))
+        } else {
+            request(&st, pool)
+        };
         let proposal = propose(st.wallet().db(), &network, account, recipient).unwrap();
         let ironwood = (pool != Pool::Sapling).then(|| store_path(&mut st, Pool::Ironwood));
         let frozen = (pool != Pool::Ironwood).then(|| store_path(&mut st, pool));
@@ -222,7 +257,13 @@ fn prove_save_and_verify_one_note_from_each_pool() {
                     orchard: &orchard
                 }));
             }
-            Operation::Payment { .. } => panic!("legacy inputs require a key switch"),
+            Operation::Payment { .. } => {
+                assert!(pays, "legacy inputs require a key switch");
+                assert!(tx.verify_pq_shielded(Verifier::IronwoodPayment {
+                    two: Some(&payment),
+                    five: None
+                }));
+            }
         }
         assert!(matches!(
             propose(db, &network, account, recipient),
@@ -230,5 +271,15 @@ fn prove_save_and_verify_one_note_from_each_pool() {
                 "Transaction requires an unlocked mined note"
             ))
         ));
+        // The account holds what a key switch made from the moment it is stored, and only that.
+        let held = if pool == Pool::Sapling || pays {
+            0
+        } else {
+            proposal.terms().outputs().iter().sum()
+        };
+        let summary = st.wallet().get_wallet_summary(ConfirmationsPolicy::MIN);
+        let summary = summary.unwrap().unwrap();
+        let balance = &summary.account_balances()[&account];
+        assert_eq!(u64::from(balance.switched_ironwood_balance().total()), held);
     }
 }

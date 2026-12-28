@@ -9,18 +9,25 @@ use crate::{
     data_api::{
         Account, InputSource, NoteCommitmentTree, SentTransaction, SentTransactionOutput,
         SimpleNoteRetention, WalletRead, WalletWrite,
-        wallet::input_selection::{LockFilter, LockedInputPolicy},
+        wallet::{
+            ConfirmationsPolicy,
+            input_selection::{LockFilter, LockedInputPolicy},
+        },
     },
+    decrypt::decrypt_transaction_with_switched_keys,
     pq_transparent::PqTransparentReceiver,
     recovery::RecoveryTreeRead,
     wallet::{Note, NoteId, ReceivedNote, Recipient},
 };
 use bonsai_reference::{KeyMode, SigningKey};
 use orchard::hardware_wallet::{DeviceSecrets, bonsai_viewing_key};
-use orchard::keys::{FullViewingKey, SpendingKey};
+use orchard::{
+    ValuePool,
+    keys::{FullViewingKey, SpendingKey},
+};
 pub use pczt::v3::{Funding, IronwoodPayment};
 use sapling::zip32::ExtendedSpendingKey;
-use std::{fmt, sync::Arc};
+use std::{collections::HashMap, fmt, sync::Arc};
 use transparent::address::Script;
 use zakura_recovery_tree::{Pool, TreeState};
 use zcash_keys::address::UnifiedAddress;
@@ -91,21 +98,8 @@ impl SpendingKeys {
         )
     }
 
-    /// Import this as a spending account to scan and spend post-switch notes.
-    /// Keep it separate from the legacy account used to make the switch.
-    pub fn payment_account(&self) -> Option<zcash_keys::keys::UnifiedFullViewingKey> {
-        use zcash_address::unified::{Encoding, Fvk, Revision, Ufvk, Uitem};
-        let key = Ufvk::try_from_items(
-            Revision::R0,
-            vec![Uitem::Data(Fvk::Orchard(
-                self.payment_viewing_key()?.to_bytes(),
-            ))],
-        )
-        .ok()?;
-        zcash_keys::keys::UnifiedFullViewingKey::parse(&key).ok()
-    }
-
-    /// Viewing key for the account's post-switch addresses.
+    /// Viewing key for the account's post-switch addresses. Store it as the account's switched
+    /// key before a key switch, see [`WalletRead::get_switched_ironwood_keys`].
     pub fn payment_viewing_key(&self) -> Option<FullViewingKey> {
         bonsai_viewing_key(
             &FullViewingKey::from(&self.orchard),
@@ -139,11 +133,11 @@ impl IronwoodReceiver {
 pub enum Request {
     /// Withdraw to one PQ transparent receiver.
     SaplingWithdrawal(PqTransparentReceiver),
-    /// Switch legacy Orchard notes to Ironwood.
+    /// Switch legacy Orchard notes to Ironwood, at an address of the account's switched key.
     OrchardKeySwitch(IronwoodReceiver),
-    /// Switch legacy Ironwood notes to the new key.
+    /// Switch legacy Ironwood notes to an address of the account's switched key.
     IronwoodKeySwitch(IronwoodReceiver),
-    /// Spend notes already held under the new key.
+    /// Spend notes already held under the account's switched key.
     IronwoodPayment(IronwoodReceiver),
 }
 
@@ -262,6 +256,23 @@ fn terms(request: Request, coins: Option<&IronwoodPayment>, notes: u64) -> Optio
 
 type InputNote<R> = ReceivedNote<R, Note>;
 
+/// `note` as the wallet holds it, in the Ironwood pool.
+fn ironwood_note(note: orchard::Note) -> Note {
+    Note::Orchard {
+        note,
+        pool: ValuePool::Ironwood,
+    }
+}
+
+/// The viewing key of the account's post-switch addresses, if the wallet stores it.
+fn switched_key<D: WalletRead>(
+    db: &D,
+    account: D::AccountId,
+) -> Result<Option<FullViewingKey>, Error<D::Error>> {
+    let mut keys = db.get_switched_ironwood_keys().map_err(Error::Wallet)?;
+    Ok(keys.remove(&account))
+}
+
 fn select<D: InputSource>(
     db: &D,
     account: D::AccountId,
@@ -278,20 +289,25 @@ fn select<D: InputSource>(
         Pool::Orchard => ShieldedPool::Orchard,
         Pool::Ironwood => ShieldedPool::Ironwood,
     };
-    let notes = db
-        .select_unspent_notes(
-            account,
-            &[source],
-            (tip + 1).into(),
-            &[],
-            LockFilter::Policy(&LockedInputPolicy::Exclude),
-        )
-        .map_err(Error::Wallet)?;
-    let mut eligible = notes.into_vec(&SimpleNoteRetention {
-        sapling: pool == Pool::Sapling,
-        orchard: pool == Pool::Orchard,
-        ironwood: pool == Pool::Ironwood,
-    });
+    let (target, unlocked) = (
+        (tip + 1).into(),
+        LockFilter::Policy(&LockedInputPolicy::Exclude),
+    );
+    let mut eligible = if matches!(request, Request::IronwoodPayment(_)) {
+        db.select_switched_ironwood_notes(account, target, ConfirmationsPolicy::MIN, &[], unlocked)
+            .map_err(Error::Wallet)?
+            .into_iter()
+            .map(|n| n.map_note(ironwood_note))
+            .collect()
+    } else {
+        db.select_unspent_notes(account, &[source], target, &[], unlocked)
+            .map_err(Error::Wallet)?
+            .into_vec(&SimpleNoteRetention {
+                sapling: pool == Pool::Sapling,
+                orchard: pool == Pool::Orchard,
+                ironwood: pool == Pool::Ironwood,
+            })
+    };
     eligible
         .retain(|n| n.mined_height().is_some_and(|h| h <= tip) && n.one_time_key_id().is_none());
     match eligible.len() {
@@ -430,6 +446,16 @@ where
             "Invalid PQ transparent receiver for this network",
         ));
     }
+    // Notes at any other address would leave the account.
+    if let Request::OrchardKeySwitch(to) | Request::IronwoodKeySwitch(to) = request
+        && switched_key(db, account)?
+            .and_then(|key| key.scope_for_address(&to.address()))
+            .is_none()
+    {
+        return Err(Error::Invalid(
+            "A key switch must pay the account's own switched key",
+        ));
+    }
     let notes = select(db, account, request, coins.as_deref(), tip)?;
     let inputs = identities(&notes).ok_or(Error::Invalid("Invalid transaction inputs"))?;
     let value = notes.iter().map(|n| u64::from(n.note().value())).sum();
@@ -532,13 +558,13 @@ where
         .get_account(proposal.account)
         .map_err(Error::Wallet)?
         .ok_or(Error::Invalid("Unknown account"))?;
-    let expected = match terms.request {
-        Request::IronwoodPayment(_) => keys
-            .payment_viewing_key()
-            .ok_or(Error::Invalid("Invalid payment key"))?,
-        _ => FullViewingKey::from(&keys.orchard),
-    };
-    if account.ufvk().and_then(|k| k.orchard()) != Some(&expected) {
+    let switched = switched_key(db, proposal.account)?;
+    if account.ufvk().and_then(|k| k.orchard()) != Some(&FullViewingKey::from(&keys.orchard))
+        || (terms.pool() != Pool::Sapling
+            && keys
+                .payment_viewing_key()
+                .is_none_or(|key| switched.as_ref() != Some(&key)))
+    {
         return Err(Error::Invalid(
             "Spending keys do not match the selected account",
         ));
@@ -573,19 +599,41 @@ where
         ),
     };
     let address = address.to_zcash_address(network);
+    let tx = prove::build(db, keys, proposal, &notes, ironwood, source, network, sign)?;
+    // The account's own outputs, which it holds from now on instead of having sent them.
+    let own: HashMap<_, _> = decrypt_transaction_with_switched_keys(
+        params,
+        None,
+        Some(tip),
+        &tx,
+        &HashMap::<(), _>::new(),
+        &switched.into_iter().map(|key| ((), key)).collect(),
+    )
+    .ironwood_outputs()
+    .iter()
+    .map(|output| (output.index(), ironwood_note(output.note().0)))
+    .collect();
     let mut outputs = terms
         .outputs
         .iter()
         .enumerate()
         .filter(|(_, value)| **value != 0)
         .map(|(index, &value)| {
-            SentTransactionOutput::from_parts_in_tree(
-                tree,
-                index,
-                Recipient::External {
+            let recipient = match own.get(&index) {
+                Some(note) => Recipient::InternalShielded {
+                    receiving_account: proposal.account,
+                    external_address: None,
+                    note: Box::new(note.clone()),
+                },
+                None => Recipient::External {
                     recipient_address: address.clone(),
                     output_pool: pool,
                 },
+            };
+            SentTransactionOutput::from_parts_in_tree(
+                tree,
+                index,
+                recipient,
                 Zatoshis::const_from_u64(value),
                 None,
             )
@@ -594,7 +642,6 @@ where
     if let Some(coins) = terms.coins() {
         append_coin_outputs(params, coins, &mut outputs)?;
     }
-    let tx = prove::build(db, keys, proposal, &notes, ironwood, source, network, sign)?;
     if let Some(coins) = terms.coins() {
         coins
             .verify_vault_signatures(&tx)
