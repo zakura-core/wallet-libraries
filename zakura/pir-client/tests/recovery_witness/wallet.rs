@@ -34,6 +34,8 @@ use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork, valu
 
 #[cfg(feature = "recovery-regtest")]
 mod regtest;
+#[cfg(feature = "recovery-regtest")]
+mod transactions;
 
 const NETWORK: &str = "Testnet";
 const ORIGIN: &str = "https://pir.example";

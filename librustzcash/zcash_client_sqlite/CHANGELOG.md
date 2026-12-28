@@ -9,6 +9,10 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- Locally created NU9 recoveries record spent notes together with the signed
+  bytes. The wallet can read them back for broadcast without enabling recovery
+  decoding for ordinary transaction imports.
+
 - `recovery-trees` feature: `WalletDb` stores and serves the paths of its notes
   in the rehashed note trees (`RecoveryTreeRead` and `RecoveryTreeWrite`), and
   removes what a rollback replaces. With `orchard`, it also stores the last

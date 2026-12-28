@@ -181,7 +181,7 @@ where
 // Decode before contacting the server. The legacy branch argument is unused
 // for V5 and later, where the ID comes from the transaction itself.
 fn broadcast_branch(raw: &[u8]) -> Result<Option<u32>, BranchError> {
-    let tx = crate::data_api::read_history_transaction(raw, BranchId::Sprout)
+    let tx = crate::data_api::read_transaction_for_broadcast(raw, BranchId::Sprout)
         .map_err(|_| BranchError::InvalidHeader)?;
     match tx.version() {
         TxVersion::Sprout(1 | 2) | TxVersion::V3 | TxVersion::V4 => Ok(None),

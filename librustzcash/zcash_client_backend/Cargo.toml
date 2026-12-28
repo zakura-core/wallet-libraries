@@ -258,6 +258,9 @@ sync-decryptor = [
 ## trees from section roots and compact blocks.
 recovery-trees = ["dep:zakura-recovery-tree", "lightwalletd-tonic"]
 
+## Propose and prove NU9 software recoveries of one or two notes into Ironwood.
+recovery-transactions = ["recovery-trees", "orchard", "orchard/closed-pool-recovery", "zcash_primitives/recovery-transaction"]
+
 ## Exposes a Tor client for hiding a wallet's IP address while performing certain wallet
 ## operations.
 tor = [

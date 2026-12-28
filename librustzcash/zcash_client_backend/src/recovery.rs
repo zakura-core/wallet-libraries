@@ -111,6 +111,9 @@ use crate::{
     },
 };
 
+#[cfg(feature = "recovery-transactions")]
+pub mod transaction;
+
 #[cfg(feature = "orchard")]
 mod head;
 #[cfg(feature = "orchard")]
