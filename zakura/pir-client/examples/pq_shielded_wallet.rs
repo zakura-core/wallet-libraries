@@ -186,7 +186,7 @@ async fn main() {
     };
     #[cfg(feature = "pq-shielded-regtest")]
     if let Some(value) = request.get("phase") {
-        let phase = serde_json::from_value(value.clone()).expect("unknown recovery phase");
+        let phase = serde_json::from_value(value.clone()).expect("unknown PQ shielded phase");
         return operations::run(phase, network, &records, recovery, compact).await;
     }
     let dir = tempfile::tempdir().unwrap();
