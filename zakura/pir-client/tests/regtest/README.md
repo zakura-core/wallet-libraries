@@ -62,7 +62,7 @@ stay out of wallet builds.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target"
-cargo build --release --locked --manifest-path zakura/pir-client/tests/recovery_witness/regtest/funder/Cargo.toml
+cargo build --release --locked --manifest-path zakura/pir-client/tests/pq_shielded/regtest/funder/Cargo.toml
 export PQ_SHIELDED_FUNDER="$CARGO_TARGET_DIR/release/regtest-funder"
 python3 scripts/dev.py test --config pq-shielded-regtest --ignored regtest::withdraw_switch_and_pay
 ```

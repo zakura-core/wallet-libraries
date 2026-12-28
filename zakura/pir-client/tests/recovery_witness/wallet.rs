@@ -33,9 +33,10 @@ use zcash_primitives::block::BlockHash;
 use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork, value::Zatoshis};
 
 #[cfg(feature = "pq-shielded-regtest")]
-mod pq_shielded;
-#[cfg(feature = "pq-shielded-regtest")]
 mod regtest;
+#[cfg(feature = "pq-shielded-regtest")]
+#[path = "../regtest/mod.rs"]
+mod services;
 
 const NETWORK: &str = "Testnet";
 const ORIGIN: &str = "https://pir.example";
