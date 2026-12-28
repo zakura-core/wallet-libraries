@@ -76,20 +76,26 @@ fn scan_wallet(
     records: &[zcash_client_backend::proto::compact_formats::CompactBlock],
     seed: u8,
 ) -> (zcash_client_sqlite::AccountUuid, BlockHeight) {
+    scan_with_account(db, network, records, |db, birthday| {
+        db.create_account("Regtest", &SecretVec::new(vec![seed; 32]), birthday, None)
+            .unwrap()
+            .0
+    })
+}
+
+fn scan_with_account(
+    db: &mut Wallet,
+    network: &LocalNetwork,
+    records: &[zcash_client_backend::proto::compact_formats::CompactBlock],
+    add: impl FnOnce(&mut Wallet, &AccountBirthday) -> zcash_client_sqlite::AccountUuid,
+) -> (zcash_client_sqlite::AccountUuid, BlockHeight) {
     let genesis = ChainState::empty(0.into(), records[0].prev_hash());
     let mut cache = BlockCache::new();
     for block in records {
         cache.insert(block);
     }
     init_wallet_db(db, None).unwrap();
-    let (account, _) = db
-        .create_account(
-            "Regtest",
-            &SecretVec::new(vec![seed; 32]),
-            &AccountBirthday::from_parts(genesis.clone(), None),
-            None,
-        )
-        .unwrap();
+    let account = add(db, &AccountBirthday::from_parts(genesis.clone(), None));
     let tip = BlockHeight::from_u32(records.len().try_into().unwrap());
     db.update_chain_tip(tip).unwrap();
     let scan = scan_cached_blocks(

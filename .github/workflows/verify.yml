@@ -151,9 +151,9 @@ jobs:
           for filter in wallet::recovery init::; do
             python3 scripts/dev.py test --config recovery-trees -p zakura-client-sqlite "$filter"
           done
-      - name: Check recovery proposals and the software recovery example
+      - name: Check PQ shielded proposals and the software wallet example
         run: |
-          python3 scripts/dev.py test --config recovery-transactions -p zakura-client-backend recovery::transaction
+          python3 scripts/dev.py test --config pq-shielded-transactions -p zakura-client-backend pq_shielded
           python3 scripts/dev.py check --config recovery-regtest
           python3 scripts/dev.py test --config recovery-regtest transactions::
       - name: Check and test sync feature

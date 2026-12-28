@@ -9,12 +9,11 @@ and this library adheres to Rust's notion of
 
 ### Added
 
-- With `recovery-transactions`, applications can review a NU9 payment of one
-  or two notes into Ironwood before supplying software keys. The input slice
-  lists only funded notes. Both proposal and creation
-  require a continuous wallet scan through the current tip.
-  `read_transaction_for_broadcast` decodes signed recoveries for submission.
-  Ordinary history readers continue to reject them.
+- With `pq-shielded-transactions`, use `pq_shielded::propose` and
+  `pq_shielded::create` for Sapling withdrawals to PQ transparent, Orchard
+  or Ironwood key switches, and Ironwood payments. Import the payment
+  viewing key to scan new notes. Only local readback and broadcast opt
+  into decoding these transactions.
 
 - Client bindings for Ztreamer recovery queries under `recovery-trees`.
   `RecoveryRoots::freeze_at` stops block downloads at a closed pool’s final tree.

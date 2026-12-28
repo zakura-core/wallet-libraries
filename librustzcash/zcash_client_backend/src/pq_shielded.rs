@@ -1,0 +1,540 @@
+//! NU9 withdrawals, key switches and payments of one or two notes. Review before providing spending keys.
+//! Refresh the compact recovery paths before creation. Private head paths alone are
+//! insufficient for this transaction builder.
+//! As with ordinary sends, broadcast the stored transaction returned by
+//! [`WalletRead::get_transaction`]. A submission timeout does not require another proof.
+mod prove;
+
+use crate::{
+    data_api::{
+        Account, InputSource, NoteCommitmentTree, SentTransaction, SentTransactionOutput,
+        SimpleNoteRetention, WalletRead, WalletWrite,
+        wallet::input_selection::{LockFilter, LockedInputPolicy},
+    },
+    pq_transparent::PqTransparentReceiver,
+    recovery::RecoveryTreeRead,
+    wallet::{Note, NoteId, ReceivedNote, Recipient},
+};
+use bonsai_reference::{KeyMode, SigningKey};
+use orchard::hardware_wallet::{DeviceSecrets, bonsai_viewing_key};
+use orchard::keys::{FullViewingKey, SpendingKey};
+use sapling::zip32::ExtendedSpendingKey;
+use std::fmt;
+use zakura_recovery_tree::{Pool, TreeState};
+use zcash_keys::address::UnifiedAddress;
+use zcash_primitives::transaction::v7::pq_shielded::FeeInputs;
+use zcash_protocol::{
+    PoolType, ShieldedPool, TxId,
+    consensus::{BlockHeight, BranchId, NetworkConstants, NetworkUpgrade, Parameters},
+    value::Zatoshis,
+};
+
+/// Failure before a signed transaction has been committed to wallet storage.
+#[derive(Debug)]
+pub enum Error<E> {
+    /// Storage failed.
+    Wallet(E),
+    /// The request, wallet state or proof inputs do not permit this transfer.
+    Invalid(&'static str),
+    /// Common could not construct a proof.
+    Proof(String),
+}
+
+impl<E: fmt::Debug> fmt::Display for Error<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Wallet(e) => write!(f, "Wallet error: {e:?}"),
+            Self::Invalid(reason) => f.write_str(reason),
+            Self::Proof(reason) => write!(f, "Proof failed: {reason}"),
+        }
+    }
+}
+impl<E: fmt::Debug> std::error::Error for Error<E> {}
+
+/// Account keys needed only after confirmation. Sapling proves derivation from the ZIP 32 parent.
+pub struct SpendingKeys {
+    orchard: SpendingKey,
+    parent: ExtendedSpendingKey,
+    index: u32,
+}
+
+impl SpendingKeys {
+    /// Derive software spending keys for one account without retaining the seed.
+    pub fn from_seed(
+        params: &impl Parameters,
+        seed: &[u8],
+        account: zip32::AccountId,
+    ) -> Option<Self> {
+        if !(32..=252).contains(&seed.len()) {
+            return None;
+        }
+        let coin = params.coin_type();
+        Some(Self {
+            orchard: SpendingKey::from_zip32_seed(seed, coin, account).ok()?,
+            parent: ExtendedSpendingKey::from_path(
+                &ExtendedSpendingKey::master(seed),
+                &[32, coin].map(zip32::ChildIndex::hardened),
+            ),
+            index: account.into(),
+        })
+    }
+
+    fn signer(&self) -> SigningKey {
+        let mut secrets = DeviceSecrets::derive(&self.orchard);
+        SigningKey::from_seed(
+            KeyMode::Regular,
+            &mut secrets.bonsai_secret,
+            secrets.bonsai_public_seed,
+        )
+    }
+
+    /// Import this as a spending account to scan and spend post-switch notes.
+    /// Keep it separate from the legacy account used to make the switch.
+    pub fn payment_account(&self) -> Option<zcash_keys::keys::UnifiedFullViewingKey> {
+        use zcash_address::unified::{Encoding, Fvk, Revision, Ufvk, Uitem};
+        let key = Ufvk::try_from_items(
+            Revision::R0,
+            vec![Uitem::Data(Fvk::Orchard(
+                self.payment_viewing_key()?.to_bytes(),
+            ))],
+        )
+        .ok()?;
+        zcash_keys::keys::UnifiedFullViewingKey::parse(&key).ok()
+    }
+
+    /// Viewing key for the account's post-switch addresses.
+    pub fn payment_viewing_key(&self) -> Option<FullViewingKey> {
+        bonsai_viewing_key(
+            &FullViewingKey::from(&self.orchard),
+            &self.signer().public_key(),
+        )
+    }
+}
+
+/// An Ironwood address derived from a viewing key bound to a Bonsai signer.
+#[derive(Clone, Copy)]
+pub struct IronwoodReceiver(orchard::Address);
+
+impl IronwoodReceiver {
+    /// Derive an external address for the account's payment viewing key.
+    pub fn from_keys(keys: &SpendingKeys, index: u32) -> Option<Self> {
+        Some(Self(
+            keys.payment_viewing_key()?
+                .address_at(index, zip32::Scope::External),
+        ))
+    }
+
+    /// The address the sender will pay.
+    pub fn address(self) -> orchard::Address {
+        self.0
+    }
+}
+
+/// The operation and destination reviewed before proving. A Sapling withdrawal
+/// exposes the amount and receiver commitment on chain.
+#[derive(Clone, Copy)]
+pub enum Request {
+    /// Withdraw to one PQ transparent receiver.
+    SaplingWithdrawal(PqTransparentReceiver),
+    /// Switch legacy Orchard notes to Ironwood.
+    OrchardKeySwitch(IronwoodReceiver),
+    /// Switch legacy Ironwood notes to the new key.
+    IronwoodKeySwitch(IronwoodReceiver),
+    /// Spend notes already held under the new key.
+    Payment(IronwoodReceiver),
+}
+
+impl Request {
+    /// Source of the selected inputs.
+    pub fn pool(self) -> Pool {
+        match self {
+            Self::SaplingWithdrawal(_) => Pool::Sapling,
+            Self::OrchardKeySwitch(_) => Pool::Orchard,
+            Self::IronwoodKeySwitch(_) | Self::Payment(_) => Pool::Ironwood,
+        }
+    }
+
+    fn fee_inputs(self) -> FeeInputs {
+        match self {
+            Self::SaplingWithdrawal(_) => FeeInputs::SaplingWithdrawal,
+            Self::OrchardKeySwitch(_) | Self::IronwoodKeySwitch(_) => FeeInputs::KeySwitch {
+                joinsplits: 1,
+                orchard_spends: usize::from(self.pool() == Pool::Orchard),
+            },
+            Self::Payment(_) => FeeInputs::Payment { two: 1, five: 0 },
+        }
+    }
+}
+
+/// Reviewed terms, independent of the database's local account identifier.
+/// Includes the input identifiers and positions, not just their aggregate value.
+#[derive(Clone)]
+pub struct Payment {
+    request: Request,
+    inputs: Vec<(NoteId, u32)>,
+    value: u64,
+    fee: u64,
+    outputs: Vec<u64>,
+}
+
+impl Payment {
+    /// Source pool.
+    pub fn pool(&self) -> Pool {
+        self.request.pool()
+    }
+    /// One or two selected wallet notes and their commitment positions, excluding proof padding.
+    pub fn inputs(&self) -> &[(NoteId, u32)] {
+        &self.inputs
+    }
+    /// Operation and receiver.
+    pub fn request(&self) -> Request {
+        self.request
+    }
+    /// Total value of the selected notes in zatoshis.
+    pub fn value(&self) -> u64 {
+        self.value
+    }
+    /// Fee in zatoshis.
+    pub fn fee(&self) -> u64 {
+        self.fee
+    }
+    /// Net values in zatoshis, in output order.
+    pub fn outputs(&self) -> &[u64] {
+        &self.outputs
+    }
+}
+
+/// A single wallet's PQ shielded proposal at a scanned chain tip.
+pub struct Proposal<A> {
+    account: A,
+    tip: BlockHeight,
+    hash: [u8; 32],
+    payment: Payment,
+}
+
+impl<A> Proposal<A> {
+    /// All financial terms and input identities for review.
+    pub fn payment(&self) -> &Payment {
+        &self.payment
+    }
+}
+
+fn amounts(inputs: FeeInputs, value: u64) -> Option<(u64, Vec<u64>)> {
+    Zatoshis::from_u64(value).ok()?;
+    let fee = u64::from(inputs.minimum_fee()?);
+    let net = value.checked_sub(fee)?;
+    let outputs = match inputs {
+        FeeInputs::SaplingWithdrawal if net > 0 => vec![net],
+        FeeInputs::KeySwitch { .. } | FeeInputs::Payment { .. } if net >= 2 => {
+            vec![net / 2, net - net / 2]
+        }
+        _ => return None,
+    };
+    Some((fee, outputs))
+}
+
+type InputNote<R> = ReceivedNote<R, Note>;
+
+fn select<D: InputSource>(
+    db: &D,
+    account: D::AccountId,
+    request: Request,
+    tip: BlockHeight,
+) -> Result<Vec<InputNote<D::NoteRef>>, Error<D::Error>> {
+    let pool = request.pool();
+    let source = match pool {
+        Pool::Sapling => ShieldedPool::Sapling,
+        Pool::Orchard => ShieldedPool::Orchard,
+        Pool::Ironwood => ShieldedPool::Ironwood,
+    };
+    let notes = db
+        .select_unspent_notes(
+            account,
+            &[source],
+            (tip + 1).into(),
+            &[],
+            LockFilter::Policy(&LockedInputPolicy::Exclude),
+        )
+        .map_err(Error::Wallet)?;
+    let mut eligible = notes.into_vec(&SimpleNoteRetention {
+        sapling: pool == Pool::Sapling,
+        orchard: pool == Pool::Orchard,
+        ironwood: pool == Pool::Ironwood,
+    });
+    eligible
+        .retain(|n| n.mined_height().is_some_and(|h| h <= tip) && n.one_time_key_id().is_none());
+    match eligible.len() {
+        0 => {
+            return Err(Error::Invalid(
+                "Transaction requires an unlocked mined note",
+            ));
+        }
+        1 => return Ok(eligible),
+        _ => {}
+    }
+    eligible.sort_by_key(|n| n.note_commitment_tree_position());
+    let value = |n: &InputNote<_>| u64::from(n.note().value());
+    // Keep the oldest pair when possible. If it falls short, the two largest
+    // notes cover the fee whenever any pair can. Ties retain position order.
+    if amounts(
+        request.fee_inputs(),
+        value(&eligible[0]) + value(&eligible[1]),
+    )
+    .is_none()
+    {
+        eligible.sort_by_key(|n| std::cmp::Reverse(value(n)));
+    }
+    let first = eligible.remove(0);
+    // Prefer a different funding transaction only if it still funds both outputs.
+    let second = if pool == Pool::Ironwood {
+        eligible.iter().position(|n| {
+            n.txid() != first.txid()
+                && amounts(request.fee_inputs(), value(&first) + value(n)).is_some()
+        })
+    } else {
+        None
+    };
+    let second = eligible.swap_remove(second.unwrap_or(0));
+    Ok(vec![first, second])
+}
+
+fn identities<R>(notes: &[InputNote<R>]) -> Option<Vec<(NoteId, u32)>> {
+    let id = |n: &InputNote<R>| {
+        Some((
+            NoteId::new(*n.txid(), n.note().pool(), n.output_index()),
+            u32::try_from(u64::from(n.note_commitment_tree_position())).ok()?,
+        ))
+    };
+    let inputs = notes.iter().map(id).collect::<Option<Vec<_>>>()?;
+    match inputs.as_slice() {
+        [_] => Some(inputs),
+        [a, b] if a.0 != b.0 && a.1 != b.1 => Some(inputs),
+        _ => None,
+    }
+}
+
+// A recovery path establishes inclusion, even if a block we skipped spent the note.
+fn scanned_tip<D: WalletRead>(db: &D) -> Result<(BlockHeight, [u8; 32]), Error<D::Error>> {
+    let scanned = db
+        .block_fully_scanned()
+        .map_err(Error::Wallet)?
+        .ok_or(Error::Invalid(
+            "Scan the wallet before proposing a transaction",
+        ))?;
+    let tip = scanned.block_height();
+    if db.chain_height().map_err(Error::Wallet)? != Some(tip)
+        || db.get_max_height_hash().map_err(Error::Wallet)? != Some((tip, scanned.block_hash()))
+    {
+        return Err(Error::Invalid(
+            "Finish scanning the wallet before proposing a transaction",
+        ));
+    }
+    Ok((tip, scanned.block_hash().0))
+}
+
+/// Select two mined notes, or the only eligible note, paying the reviewed receiver.
+/// The wallet must have scanned every block through its current tip.
+/// No spending keys are required for review.
+pub fn propose<D, A, E>(
+    db: &D,
+    params: &impl Parameters,
+    account: A,
+    request: Request,
+) -> Result<Proposal<A>, Error<E>>
+where
+    D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
+    A: Copy,
+{
+    let (tip, hash) = scanned_tip(db)?;
+    if u32::from(tip).checked_add(20).is_none()
+        || BranchId::for_height(params, tip + 1) != BranchId::Nu9
+    {
+        return Err(Error::Invalid("Transaction requires a NU9 target height"));
+    }
+    if let Request::SaplingWithdrawal(receiver) = request
+        && receiver
+            .withdrawal_output(params.network_type(), Zatoshis::ZERO)
+            .is_none()
+    {
+        return Err(Error::Invalid(
+            "Invalid PQ transparent receiver for this network",
+        ));
+    }
+    let notes = select(db, account, request, tip)?;
+    let inputs = identities(&notes).ok_or(Error::Invalid("Invalid transaction inputs"))?;
+    let value = notes.iter().map(|n| u64::from(n.note().value())).sum();
+    let (fee, outputs) = amounts(request.fee_inputs(), value).ok_or(Error::Invalid(
+        "Invalid transaction amount or insufficient funds",
+    ))?;
+    Ok(Proposal {
+        account,
+        tip,
+        hash,
+        payment: Payment {
+            request,
+            inputs,
+            value,
+            fee,
+            outputs,
+        },
+    })
+}
+
+/// Recheck the approved inputs, prove and store a transaction before returning its ID.
+/// Supply the current Ironwood tree for switches and payments, and the frozen
+/// source tree for Sapling and Orchard. Serialize wallet writes during creation.
+pub fn create<D, A, E>(
+    db: &mut D,
+    params: &impl Parameters,
+    keys: &SpendingKeys,
+    proposal: &Proposal<A>,
+    ironwood: Option<&TreeState>,
+    frozen: Option<&TreeState>,
+) -> Result<TxId, Error<E>>
+where
+    D: RecoveryTreeRead
+        + WalletWrite
+        + WalletRead<AccountId = A, Error = E>
+        + InputSource<AccountId = A, Error = E>,
+    A: Copy,
+{
+    let p = &proposal.payment;
+    let tip = proposal.tip;
+    let target = tip + 1;
+    if ironwood.is_some() != (p.pool() != Pool::Sapling)
+        || ironwood
+            .is_some_and(|tree| tree.height != u32::from(tip) || tree.block_hash != proposal.hash)
+        || scanned_tip(db)? != (tip, proposal.hash)
+        || BranchId::for_height(params, target) != BranchId::Nu9
+    {
+        return Err(Error::Invalid("The scanned tip changed. Review again"));
+    }
+    let source = match (p.pool(), frozen) {
+        (Pool::Ironwood, None) => ironwood.ok_or(Error::Invalid("Missing Ironwood tree"))?,
+        (Pool::Sapling | Pool::Orchard, Some(tree))
+            if tree.height.checked_add(1)
+                == params.activation_height(NetworkUpgrade::Nu9).map(u32::from)
+                && db
+                    .get_block_hash(tree.height.into())
+                    .map_err(Error::Wallet)?
+                    .map(|b| b.0)
+                    == Some(tree.block_hash) =>
+        {
+            tree
+        }
+        _ => return Err(Error::Invalid("Wrong frozen recovery tree")),
+    };
+    let account = db
+        .get_account(proposal.account)
+        .map_err(Error::Wallet)?
+        .ok_or(Error::Invalid("Unknown account"))?;
+    let expected = match p.request {
+        Request::Payment(_) => keys
+            .payment_viewing_key()
+            .ok_or(Error::Invalid("Invalid payment key"))?,
+        _ => FullViewingKey::from(&keys.orchard),
+    };
+    if account.ufvk().and_then(|k| k.orchard()) != Some(&expected) {
+        return Err(Error::Invalid(
+            "Spending keys do not match the selected account",
+        ));
+    }
+    let notes = select(db, proposal.account, p.request, tip)?;
+    if identities(&notes).as_deref() != Some(p.inputs()) {
+        return Err(Error::Invalid("Transaction inputs changed. Review again"));
+    }
+    let value: u64 = notes.iter().map(|n| u64::from(n.note().value())).sum();
+    if value != p.value {
+        return Err(Error::Invalid("Input values changed. Review again"));
+    }
+    let network = params.network_type();
+    let (address, pool, tree) = match p.request {
+        Request::SaplingWithdrawal(receiver) => (
+            UnifiedAddress::from_pq_transparent_receiver(
+                receiver.scheme(),
+                *receiver.commitment(),
+                None,
+                None,
+            ),
+            PoolType::Transparent,
+            None,
+        ),
+        Request::Payment(to) | Request::OrchardKeySwitch(to) | Request::IronwoodKeySwitch(to) => (
+            UnifiedAddress::from_receivers(Some(to.address()), None, None, None, None)
+                .ok_or(Error::Invalid("Invalid Ironwood recipient"))?,
+            PoolType::Shielded(ShieldedPool::Ironwood),
+            Some(NoteCommitmentTree::Ironwood),
+        ),
+    };
+    let address = address.to_zcash_address(network);
+    let tx = prove::build(db, keys, proposal, &notes, ironwood, source, network)?;
+    let outputs = p
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(index, &value)| {
+            SentTransactionOutput::from_parts_in_tree(
+                tree,
+                index,
+                Recipient::External {
+                    recipient_address: address.clone(),
+                    output_pool: pool,
+                },
+                Zatoshis::const_from_u64(value),
+                None,
+            )
+        })
+        .collect::<Vec<_>>();
+    let sent = SentTransaction::new(
+        &tx,
+        time::OffsetDateTime::now_utc(),
+        target.into(),
+        proposal.account,
+        &outputs,
+        Zatoshis::const_from_u64(p.fee),
+        #[cfg(feature = "transparent-inputs")]
+        &[],
+    );
+    db.store_transactions_to_be_sent(&[sent])
+        .map_err(Error::Wallet)?;
+    Ok(tx.txid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_charges_the_regtest_quote_and_never_creates_empty_outputs() {
+        for (inputs, fee) in [
+            (FeeInputs::SaplingWithdrawal, 56_000),
+            (
+                FeeInputs::KeySwitch {
+                    joinsplits: 1,
+                    orchard_spends: 1,
+                },
+                188_000,
+            ),
+            (
+                FeeInputs::KeySwitch {
+                    joinsplits: 1,
+                    orchard_spends: 0,
+                },
+                120_000,
+            ),
+            (FeeInputs::Payment { two: 1, five: 0 }, 64_000),
+        ] {
+            let withdrawal = matches!(inputs, FeeInputs::SaplingWithdrawal);
+            assert_eq!(amounts(inputs, fee), None);
+            assert_eq!(
+                amounts(inputs, fee + 1),
+                withdrawal.then_some((fee, vec![1]))
+            );
+            assert_eq!(
+                amounts(inputs, fee + 3),
+                Some((fee, if withdrawal { vec![3] } else { vec![1, 2] }))
+            );
+            assert_eq!(amounts(inputs, u64::MAX), None);
+        }
+    }
+}

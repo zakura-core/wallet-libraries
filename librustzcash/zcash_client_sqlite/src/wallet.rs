@@ -3309,7 +3309,7 @@ pub(crate) fn get_transaction<P: Parameters>(
     .optional()?
     .and_then(|(raw, mined, expiry, created)| {
         raw.map(|bytes| {
-            // Only locally created V7 transactions can be saved recoveries.
+            // Only locally created V7 transactions can be saved PQ shielded transactions.
             if created
                 && bytes.starts_with(&[7, 0, 0, 128])
                 && let Some(height) = mined.or_else(|| expiry.filter(|h| *h > BlockHeight::from(0)))
@@ -3814,28 +3814,32 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
 
     let mut detectable_via_scanning = false;
 
-    // NU9 withdrawals and JoinSplits are separate from ordinary pool bundles.
-    // Record their spends in the same transaction as the bytes and sent outputs.
+    // NU9 operations have no ordinary pool actions. Record every signed
+    // nullifier atomically with the bytes, including those from additional spends.
     #[cfg(feature = "orchard")]
-    if let Some(recovery) = sent_tx.tx().recovery_bundles() {
-        use zcash_primitives::transaction::v7::ironwood_joinsplit::closed;
-        let nullifier = |bytes: &[u8; 32]| {
-            Option::from(::orchard::note::Nullifier::from_bytes(bytes)).ok_or_else(|| {
-                SqliteClientError::CorruptedData("Invalid recovery nullifier".to_string())
-            })
-        };
-        if let Some(source) = recovery.withdrawal() {
-            for nf in source.statement().nullifiers {
-                detectable_via_scanning |= if source.bundle() == closed::SAPLING {
-                    sapling::mark_sapling_note_spent(conn, tx_ref, &::sapling::Nullifier(nf))?
-                } else {
-                    orchard::mark_orchard_note_spent(conn, tx_ref, &nullifier(&nf)?)?
-                };
+    if let Some(operation) = sent_tx.tx().pq_shielded() {
+        use zcash_primitives::transaction::v7::pq_shielded::Operation;
+        match operation {
+            Operation::SaplingWithdrawal { withdrawal, .. } => {
+                for nf in withdrawal.statement().nullifiers {
+                    detectable_via_scanning |=
+                        sapling::mark_sapling_note_spent(conn, tx_ref, &::sapling::Nullifier(nf))?;
+                }
             }
+            Operation::KeySwitch {
+                orchard: Some(bundle),
+                ..
+            } => {
+                for nf in bundle.spends().iter().flat_map(|s| &s.nullifiers) {
+                    detectable_via_scanning |= orchard::mark_orchard_note_spent(conn, tx_ref, nf)?;
+                }
+            }
+            _ => {}
         }
-        for pair in recovery.joinsplit().pairs() {
-            detectable_via_scanning |=
-                orchard::mark_ironwood_note_spent(conn, tx_ref, &nullifier(&pair.nullifier)?)?;
+        if let Some(bundle) = sent_tx.tx().ironwood_joinsplits() {
+            for nf in bundle.nullifiers() {
+                detectable_via_scanning |= orchard::mark_ironwood_note_spent(conn, tx_ref, nf)?;
+            }
         }
     }
 

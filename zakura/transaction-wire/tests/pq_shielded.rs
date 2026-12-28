@@ -108,3 +108,13 @@ fn withdrawals_bind_the_destination_and_require_distinct_inputs() {
     changed[offset..offset + 32].copy_from_slice(first);
     assert!(TransactionView::parse_prefix_with_pq_shielded(&changed).is_err());
 }
+
+#[test]
+fn transaction_ids_match_common_for_every_operation() {
+    use zcash_primitives::transaction::{Transaction, v7::Envelope};
+    for bytes in [SAPLING, ORCHARD, IRONWOOD, MIXED] {
+        let typed =
+            Transaction::from_v7_envelope_with_pq_shielded(Envelope::read(bytes).unwrap()).unwrap();
+        assert_eq!(&read(bytes).txid(), typed.txid().as_ref());
+    }
+}
