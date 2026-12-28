@@ -129,8 +129,10 @@ pub const ROLLBACK_DEPTH: u32 = 100;
 /// A pool can retain four production sections of hashes (8 MiB), including blocks
 /// kept for rollbacks. A separate block limit bounds memory even for empty blocks.
 pub const MAX_TAIL_HASHES: usize = 4 * 65_536;
-/// Maximum number of blocks retained per pool, including across interrupted downloads.
-pub const MAX_TAIL_BLOCKS: usize = 262_144;
+/// Maximum number of blocks retained per pool, including across interrupted downloads. A pool that
+/// few still use takes long to fill its last section: Testnet's Orchard pool had not after 701,130
+/// blocks.
+pub const MAX_TAIL_BLOCKS: usize = 1 << 20;
 
 /// The largest number of tail blocks stored in one transaction, and so the largest number that is
 /// downloaded again if the application is closed during an update.
