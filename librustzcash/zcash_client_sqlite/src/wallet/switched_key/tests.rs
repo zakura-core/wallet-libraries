@@ -326,6 +326,29 @@ fn a_scan_finds_a_key_switch() {
     }
 }
 
+/// A key that is set late finds a note before it scans the later blocks that may spend it.
+#[test]
+fn a_late_key_holds_a_note_back_until_later_blocks_are_scanned() {
+    let mut st = wallet();
+    let new = keys(&st).1;
+    let (tx, _, made) = key_switch(&st, &spendable(&st)[0], 0);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    let (later, _) = st.generate_empty_block();
+    st.scan_cached_blocks(height, 2);
+    set_key(&mut st, &new).unwrap();
+    st.scan_cached_blocks(height, 1);
+    // As for a note whose shard is complete, which skips the checks of the chain-tip shard.
+    let marked = st.wallet().conn().execute(
+        "UPDATE ironwood_received_notes SET witness_stabilized = 1",
+        [],
+    );
+    assert_eq!(marked.unwrap(), OLD.len() + made.len());
+    assert_eq!(spendable(&st)[1], []);
+
+    st.scan_cached_blocks(later, 1);
+    assert_eq!(spendable(&st)[1].len(), made.len());
+}
+
 /// An account has one switched key, with the account's `ak` and `nk`.
 #[test]
 fn set_key_refuses_other_keys() {

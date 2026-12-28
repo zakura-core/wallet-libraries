@@ -5314,6 +5314,8 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
     /// confirmations that `confirmations_policy` requires, except those in `exclude` and those
     /// that `lock_filter` rules out.
     ///
+    /// Leaves out a note while a later block that may spend it is unscanned.
+    ///
     /// Ordinary transactions cannot spend them. A Bonsai payment does, with paths in the
     /// rehashed Ironwood note tree.
     pub fn select_switched_ironwood_notes(
@@ -5328,7 +5330,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
         // The payment picks its own anchor in the rehashed tree, so only the confirmations limit
         // how recent a note is.
         let anchor_height = target_height - u32::from(confirmations_policy.trusted());
-        wallet::common::select_unspent_notes(
+        let mut notes = wallet::common::select_unspent_notes(
             conn,
             &self.params,
             account,
@@ -5340,7 +5342,13 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
             |params, pool, row| wallet::orchard::to_received_note(conn, params, pool, row),
             wallet::common::NoteRequest::Spendable { anchor_height },
             lock_filter,
-        )
+        )?;
+        let scanned_from = wallet::switched_key::scanned_from(conn, anchor_height)?;
+        notes.retain(|note| {
+            note.mined_height()
+                .is_some_and(|mined| mined >= scanned_from)
+        });
+        Ok(notes)
     }
 
     /// Generates Orchard Merkle witnesses at a historical height.
