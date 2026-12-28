@@ -118,3 +118,78 @@ fn transaction_ids_match_common_for_every_operation() {
         assert_eq!(&read(bytes).txid(), typed.txid().as_ref());
     }
 }
+
+// Keep the fixture's JoinSplits intact. Change the fee by the net amount
+// entering from (or paid to) a transparent coin. Proof bytes are fixtures.
+fn with_coin(bytes: &[u8], delta: i64) -> Vec<u8> {
+    use zcash_primitives::transaction::v7::{BundleData, BundleId, Envelope, ValuePoolDelta};
+    let (header, mut deltas, mut effects, mut auth) = Envelope::read(bytes).unwrap().into_parts();
+    let fee = deltas
+        .iter_mut()
+        .find(|entry| entry.bundle == BundleId::FEE)
+        .unwrap();
+    fee.value = (fee.value.get() - delta).try_into().unwrap();
+    let bundle = BundleId::TRANSPARENT;
+    deltas.insert(
+        0,
+        ValuePoolDelta {
+            bundle,
+            value: delta.try_into().unwrap(),
+        },
+    );
+    let mut data = vec![0, 0]; // No legacy inputs or outputs.
+    if delta > 0 {
+        data.push(1);
+        data.extend([7; 32]);
+        data.extend(1u32.to_le_bytes());
+        data.extend(u32::MAX.to_le_bytes());
+        data.push(0);
+        data.extend(0u32.to_le_bytes());
+        auth.insert(
+            0,
+            BundleData {
+                bundle,
+                data: vec![1, 0, 1, 42],
+            },
+        );
+    } else {
+        data.extend([0, 1]);
+        data.extend((-delta).to_le_bytes());
+        data.extend([0, 1]);
+        data.extend([9; 32]);
+    }
+    effects.insert(0, BundleData { bundle, data });
+    let mut wire = Vec::new();
+    Envelope::new(header, deltas, effects, auth)
+        .unwrap()
+        .write(&mut wire)
+        .unwrap();
+    wire
+}
+
+#[test]
+fn ironwood_payments_include_coin_inputs_and_outputs_in_the_balance_and_id() {
+    use zcash_primitives::transaction::{Transaction, v7::Envelope};
+    for delta in [400, -400] {
+        let mut bytes = with_coin(MIXED, delta);
+        let tx = read(&bytes);
+        let fields = tx.v7().unwrap();
+        assert_eq!(i64::from(fields.value_pool_delta(0).unwrap()), delta);
+        if delta > 0 {
+            assert_eq!(fields.pq_inputs()[0].prevout_index, 1);
+            assert_eq!(fields.pq_inputs()[0].script_sig, &[42]);
+        } else {
+            assert_eq!(fields.pq_outputs()[0].commitment, &[9; 32]);
+        }
+        let typed =
+            Transaction::from_v7_envelope_with_pq_shielded(Envelope::read(&bytes[..]).unwrap())
+                .unwrap();
+        assert_eq!(&tx.txid(), typed.txid().as_ref());
+        assert!(
+            TransactionView::parse_prefix_with_pq_shielded(&with_coin(IRONWOOD, delta)).is_err()
+        );
+        // The first delta belongs to the transparent pool.
+        bytes[19] ^= 1;
+        assert!(TransactionView::parse_prefix_with_pq_shielded(&bytes).is_err());
+    }
+}
