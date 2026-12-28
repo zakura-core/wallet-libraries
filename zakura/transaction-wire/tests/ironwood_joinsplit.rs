@@ -1,3 +1,5 @@
+mod common;
+
 use zcash_transaction_wire::TransactionView;
 
 #[test]
@@ -64,7 +66,7 @@ fn joinsplit_commits_to_every_payload_but_excludes_proof_bytes() {
     let bundle = tx.v7().unwrap().ironwood_joinsplit().unwrap();
     for pair in &bundle.pairs {
         let mut changed = *bytes;
-        let offset = pair.payload.as_ptr() as usize - bytes.as_ptr() as usize;
+        let offset = common::offset_of(bytes, pair.payload);
         changed[offset] ^= 1;
         assert_ne!(
             TransactionView::parse_prefix_with_ironwood_joinsplit(&changed)
@@ -83,4 +85,15 @@ fn joinsplit_commits_to_every_payload_but_excludes_proof_bytes() {
             .txid(),
         tx.txid()
     );
+}
+
+#[test]
+fn joinsplit_rejects_duplicate_nullifiers_after_splitting_the_payloads() {
+    let bytes = include_bytes!("fixtures/v7/ironwood-joinsplit-2x2.bin");
+    let (tx, _) = TransactionView::parse_prefix_with_ironwood_joinsplit(bytes).unwrap();
+    let pairs = &tx.v7().unwrap().ironwood_joinsplit().unwrap().pairs;
+    let mut changed = *bytes;
+    let second = common::offset_of(bytes, pairs[1].nullifier);
+    changed[second..second + 32].copy_from_slice(pairs[0].nullifier);
+    assert!(TransactionView::parse_prefix_with_ironwood_joinsplit(&changed).is_err());
 }
