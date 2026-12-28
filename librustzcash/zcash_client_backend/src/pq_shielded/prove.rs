@@ -56,6 +56,7 @@ fn orchard_path(path: &CheckedPath) -> Option<OrchardRecoveryPath> {
     OrchardRecoveryPath::new(path.path().position(), &action, siblings(path)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build<D: RecoveryTreeRead, A, R>(
     db: &D,
     keys: &SpendingKeys,
@@ -64,12 +65,16 @@ pub(super) fn build<D: RecoveryTreeRead, A, R>(
     ironwood: Option<&TreeState>,
     source: &TreeState,
     network: NetworkType,
+    sign: impl FnOnce(&IronwoodPayment, &Effects) -> Result<Vec<Script>, Error<D::Error>>,
 ) -> Result<Transaction, Error<D::Error>> {
     let terms = proposal.terms();
     let positions: Vec<_> = terms.inputs().iter().map(|&(_, pos)| pos).collect();
-    let paths = db
-        .get_recovery_paths(SectionLevel::PRODUCTION, terms.pool(), &positions, source)
-        .map_err(Error::Wallet)?;
+    let paths = if positions.is_empty() {
+        vec![]
+    } else {
+        db.get_recovery_paths(SectionLevel::PRODUCTION, terms.pool(), &positions, source)
+            .map_err(Error::Wallet)?
+    };
     // Never replace a reviewed input with padding if its path disappeared.
     if paths.len() != positions.len() || paths.iter().any(Option::is_none) {
         return Err(Error::Invalid("Missing recovery paths"));
@@ -173,37 +178,7 @@ pub(super) fn build<D: RecoveryTreeRead, A, R>(
     };
     let err = |e| Error::Proof(format!("{e:?}"));
     if matches!(terms.request, Request::IronwoodPayment(_)) {
-        let signer = keys.signer();
-        let fvk = bonsai_viewing_key(&FullViewingKey::from(sk), &signer.public_key())
-            .ok_or_else(invalid)?;
-        let inputs = std::array::from_fn(|i| {
-            inputs
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| JoinSplitWitness::<2>::dummy_input(&fvk, &mut rng))
-        });
-        let witness = JoinSplitWitness::<2>::new(fvk, anchor, inputs, outputs, &mut rng)
-            .map_err(Error::Proof)?;
-        let (js, witness) =
-            JoinSplit::encrypt(witness, [(None, [0; 512]); 2], &mut rng).map_err(err)?;
-        let effects = Effects::new(header, fee, JoinSplitKind::Payment, vec![js]).map_err(err)?;
-        let sighash = effects.sighash();
-        let signature = BonsaiAuthorization {
-            public_key: signer.public_key(),
-            signature: signer
-                .sign(&sighash, BONSAI_V2.context)
-                .map_err(|_| Error::Invalid("Payment signing failed"))?,
-        };
-        let proof = BonsaiJoinSplitKey::<2>::new()
-            .and_then(|key| key.prove(&signature, &witness, sighash))
-            .map_err(Error::Proof)?;
-        return effects
-            .authorize(Authorization {
-                anchor: anchor.to_bytes(),
-                proofs: vec![proof],
-                key_switch: None,
-            })
-            .map_err(err);
+        return payment(keys, terms, header, anchor, &inputs, outputs, sign);
     }
 
     let old = FullViewingKey::from(sk);
@@ -253,4 +228,219 @@ pub(super) fn build<D: RecoveryTreeRead, A, R>(
             }),
         })
         .map_err(err)
+}
+
+fn payment<E>(
+    keys: &SpendingKeys,
+    terms: &ReviewedTerms,
+    header: Header,
+    anchor: RecoveryAnchor,
+    inputs: &[(orchard::Note, RecoveryPath)],
+    outputs: [(orchard::Address, NoteValue); 2],
+    sign: impl FnOnce(&IronwoodPayment, &Effects) -> Result<Vec<Script>, Error<E>>,
+) -> Result<Transaction, Error<E>> {
+    let mut rng = rand::rng();
+    let sk = &keys.orchard;
+    let fee = Zatoshis::const_from_u64(terms.fee);
+    let invalid = || Error::Invalid("Invalid payment viewing key");
+    let err = |e| Error::Proof(format!("{e:?}"));
+    let signer = keys.signer();
+    let fvk =
+        bonsai_viewing_key(&FullViewingKey::from(sk), &signer.public_key()).ok_or_else(invalid)?;
+    let inputs = std::array::from_fn(|i| {
+        inputs
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| JoinSplitWitness::<2>::dummy_input(&fvk, &mut rng))
+    });
+    let witness =
+        JoinSplitWitness::<2>::new(fvk, anchor, inputs, outputs, &mut rng).map_err(Error::Proof)?;
+    let (js, witness) =
+        JoinSplit::encrypt(witness, [(None, [0; 512]); 2], &mut rng).map_err(err)?;
+    let (effects, scripts) = if let Some(coins) = terms.coins() {
+        let unsigned = coins
+            .unsigned()
+            .map_err(|_| Error::Invalid("Invalid reviewed coins"))?;
+        let effects = Effects::with_transparent(header, fee, vec![js], unsigned).map_err(err)?;
+        let scripts = sign(coins, &effects)?;
+        coins
+            .check_scripts(&effects, &scripts)
+            .map_err(|_| Error::Invalid("Invalid coin scripts or changed fee"))?;
+        (effects, scripts)
+    } else {
+        (
+            Effects::new(header, fee, JoinSplitKind::Payment, vec![js]).map_err(err)?,
+            vec![],
+        )
+    };
+    let sighash = effects.sighash();
+    let signature = BonsaiAuthorization {
+        public_key: signer.public_key(),
+        signature: signer
+            .sign(&sighash, BONSAI_V2.context)
+            .map_err(|_| Error::Invalid("Payment signing failed"))?,
+    };
+    let proof = BonsaiJoinSplitKey::<2>::new()
+        .and_then(|key| key.prove(&signature, &witness, sighash))
+        .map_err(Error::Proof)?;
+    effects
+        .authorize_with_transparent(
+            Authorization {
+                anchor: anchor.to_bytes(),
+                proofs: vec![proof],
+                key_switch: None,
+            },
+            scripts,
+        )
+        .map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use transparent::pq::{ParameterSet, bonsai as vault, output::SIGNING_CONTEXT, single_key};
+    use zcash_primitives::transaction::{
+        pq::{pczt as section, single_key_script_sig, single_key_script_sig_len},
+        v7::pq_shielded::Verifier,
+    };
+    use zcash_protocol::consensus::MAIN_NETWORK;
+
+    #[test]
+    fn mixed_payment_pays_both_address_types_and_preserves_the_fee() {
+        use zcash_script::script::Evaluable as _;
+        let keys =
+            SpendingKeys::from_seed(&MAIN_NETWORK, &[23; 32], zip32::AccountId::ZERO).unwrap();
+        let to = IronwoodReceiver::from_keys(&keys, 0).unwrap();
+        let legacy = transparent::pczt::Output::parse(
+            100_000,
+            transparent::address::TransparentAddress::PublicKeyHash([1; 20])
+                .script()
+                .to_bytes(),
+            None,
+            Default::default(),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let vault = section::Output::parse(
+            50_000,
+            0,
+            1,
+            [7; 32],
+            None,
+            Default::default(),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let coins = IronwoodPayment::new(
+            MAIN_NETWORK.network_type(),
+            to.address(),
+            Funding::WithNotes,
+            transparent::pczt::Bundle::parse(vec![], vec![legacy]).unwrap(),
+            section::Bundle::parse(vec![], vec![vault]).unwrap(),
+            vec![],
+        )
+        .unwrap();
+        let request = Request::IronwoodPayment(to);
+        let other = IronwoodReceiver::from_keys(&keys, 1).unwrap();
+        assert!(terms(Request::IronwoodPayment(other), Some(&coins), 300_000).is_none());
+        let (fee, values) = terms(request, Some(&coins), 300_000).unwrap();
+        assert_eq!(fee, 65_200);
+        assert_eq!(values, vec![42_400, 42_400]);
+        assert!(terms(request, Some(&coins), 150_000 + fee - 1).is_none());
+        assert!(terms(Request::IronwoodKeySwitch(to), Some(&coins), 300_000).is_none());
+        let mut outputs = Vec::new();
+        append_coin_outputs::<(), ()>(&MAIN_NETWORK, &coins, &mut outputs).unwrap();
+        assert_eq!(outputs[0].output_index(), 0);
+        assert_eq!(outputs[1].output_index(), 1);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "proof generation requires --release")]
+    fn shield_vault_coin_with_no_notes_and_verify_the_signed_quote() {
+        let keys =
+            SpendingKeys::from_seed(&MAIN_NETWORK, &[42; 32], zip32::AccountId::ZERO).unwrap();
+        let to = IronwoodReceiver::from_keys(&keys, 0).unwrap();
+        let key = vault::SigningKey::from_seed(vault::KeyMode::Regular, &[3; vault::SEED_BYTES]);
+        let body = single_key::body(ParameterSet::Bonsai, &key.public_key()).unwrap();
+        let lock = single_key::commitment(ParameterSet::Bonsai, &key.public_key()).unwrap();
+        let input = section::Input::parse(
+            [3; 32],
+            0,
+            None,
+            None,
+            None,
+            None,
+            500_000,
+            0,
+            1,
+            lock,
+            Some(body.0.clone()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let coins = IronwoodPayment::new(
+            NetworkType::Regtest,
+            to.address(),
+            Funding::CoinsOnly,
+            transparent::pczt::Bundle::parse(vec![], vec![]).unwrap(),
+            section::Bundle::parse(vec![input], vec![]).unwrap(),
+            vec![single_key_script_sig_len(
+                ParameterSet::Bonsai,
+                body.0.len(),
+            )],
+        )
+        .unwrap();
+        let request = Request::IronwoodPayment(to);
+        let (fee, outputs) = terms(request, Some(&coins), 0).unwrap();
+        let terms = ReviewedTerms {
+            request,
+            coins: Some(Arc::new(coins)),
+            inputs: vec![],
+            value: 0,
+            fee,
+            outputs,
+        };
+        let header = Header {
+            consensus_branch_id: BranchId::Nu9.into(),
+            expiry_height: 20,
+        };
+        let tx = payment::<()>(
+            &keys,
+            &terms,
+            header,
+            RecoveryAnchor::from_bytes([0; 32]),
+            &[],
+            [0, 1].map(|i| (to.address(), NoteValue::from_raw(terms.outputs[i]))),
+            |coins, effects| {
+                assert!(coins.check_scripts(effects, &[]).is_err());
+                let digest = effects
+                    .signature_hashes()
+                    .unwrap()
+                    .pq_signature_hash(0)
+                    .unwrap();
+                let signature = key.sign(digest.as_ref(), SIGNING_CONTEXT).unwrap();
+                Ok(vec![single_key_script_sig(&signature, &body.0)])
+            },
+        )
+        .unwrap();
+        let coins = terms.coins().unwrap();
+        assert_eq!(
+            tx.pq_shielded().unwrap().fee_inputs(),
+            Some(coins.fee_inputs())
+        );
+        coins.verify_vault_signatures(&tx).unwrap();
+        let verifier = BonsaiJoinSplitKey::<2>::new().unwrap().into_verifier();
+        assert!(tx.verify_pq_shielded_with_coins(
+            Verifier::BonsaiPayment {
+                two: Some(&verifier),
+                five: None
+            },
+            &[],
+            &coins.pq_transparent().coins()
+        ));
+    }
 }

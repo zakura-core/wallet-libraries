@@ -19,11 +19,13 @@ use zcash_protocol::{
     value::{ZatBalance, Zatoshis},
 };
 
+mod ironwood_payment;
 #[cfg(all(test, feature = "v3", feature = "prover"))]
 mod ironwood_tests;
 #[cfg(feature = "v3")]
 mod migration;
 mod pq;
+pub use ironwood_payment::{Funding, IronwoodPayment};
 mod roles;
 mod sapling_spends;
 #[cfg(all(test, feature = "v3"))]
@@ -621,8 +623,22 @@ impl Pczt {
         self.orchard_parsed(req)?;
         self.ironwood_parsed(req)?;
 
+        Self::validate_coins(&self.legacy, &self.pq, self.global.coin_type)?;
+        // When no modifiable bits remain (e.g., after `from_parts` or IO finalization),
+        // value pool deltas must balance.
+        if self.global.tx_modifiable == 0 {
+            self.check_value_balance()?;
+        }
+        Ok(())
+    }
+
+    fn validate_coins(
+        legacy: &legacy::Bundle,
+        pq: &section::Bundle,
+        coin_type: u32,
+    ) -> Result<(), Error> {
         let mut outpoints = BTreeSet::new();
-        for input in self.legacy.inputs() {
+        for input in legacy.inputs() {
             // ZIP 374: every legacy transparent input in a v7 transaction uses SIGHASH_ALL.
             if input.sighash_type() != &transparent::sighash::SighashType::ALL {
                 return Err(Error::InvalidLegacy);
@@ -641,12 +657,12 @@ impl Pczt {
                 return Err(Error::DuplicateInput);
             }
         }
-        for input in self.pq.inputs() {
+        for input in pq.inputs() {
             // ZIP 374: every PQ key origin must match `Global.coin_type`.
             if input
                 .key_origins()
                 .values()
-                .any(|origin| origin.path().first() != Some(&self.global.coin_type))
+                .any(|origin| origin.path().first() != Some(&coin_type))
             {
                 return Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin));
             }
@@ -654,22 +670,17 @@ impl Pczt {
                 return Err(Error::DuplicateInput);
             }
         }
-        for output in self.pq.outputs() {
+        for output in pq.outputs() {
             // ZIP 374: every PQ key origin must match `Global.coin_type`.
             if output
                 .key_origins()
                 .values()
-                .any(|origin| origin.path().first() != Some(&self.global.coin_type))
+                .any(|origin| origin.path().first() != Some(&coin_type))
             {
                 return Err(Error::InvalidPq(section::ParseError::InvalidKeyOrigin));
             }
         }
 
-        // When no modifiable bits remain (e.g., after `from_parts` or IO finalization),
-        // value pool deltas must balance.
-        if self.global.tx_modifiable == 0 {
-            self.check_value_balance()?;
-        }
         Ok(())
     }
 
@@ -976,20 +987,22 @@ impl Pczt {
     /// less what the legacy and post-quantum outputs pay. Negative when the transaction
     /// moves shielded value into transparent outputs.
     pub(super) fn transparent_balance(&self) -> Result<ZatBalance, Error> {
-        let inputs = self
-            .legacy
+        Self::coin_balance(&self.legacy, &self.pq)
+    }
+
+    fn coin_balance(legacy: &legacy::Bundle, pq: &section::Bundle) -> Result<ZatBalance, Error> {
+        let inputs = legacy
             .inputs()
             .iter()
             .map(|input| *input.value())
-            .chain(self.pq.inputs().iter().map(|input| input.coin().value()))
+            .chain(pq.inputs().iter().map(|input| input.coin().value()))
             .sum::<Option<Zatoshis>>()
             .ok_or(Error::InvalidAmounts)?;
-        let outputs = self
-            .legacy
+        let outputs = legacy
             .outputs()
             .iter()
             .map(|out| *out.value())
-            .chain(self.pq.outputs().iter().map(|out| out.txout().value()))
+            .chain(pq.outputs().iter().map(|out| out.txout().value()))
             .sum::<Option<Zatoshis>>()
             .ok_or(Error::InvalidAmounts)?;
         (ZatBalance::from(inputs) - ZatBalance::from(outputs)).ok_or(Error::InvalidAmounts)
