@@ -255,8 +255,11 @@ pub fn decrypt_transaction_with_switched_keys<
     #[cfg(feature = "orchard")]
     let ironwood_outputs = {
         let mut keys = orchard_keys;
-        for (account, account_keys) in &mut keys {
-            account_keys.extend(switched.get(account));
+        for (account, key) in switched {
+            match keys.iter_mut().find(|(id, _)| id == account) {
+                Some((_, account_keys)) => account_keys.push(key),
+                None => keys.push((*account, vec![key])),
+            }
         }
         let pool = orchard::ValuePool::Ironwood;
         let mut outputs = decrypt_actions::<IronwoodVersion, _>(&keys, pool, tx.ironwood_bundle());
@@ -389,7 +392,7 @@ mod tests {
         value::ZatBalance,
     };
 
-    use super::{TransferType, decrypt_transaction};
+    use super::{TransferType, decrypt_transaction, decrypt_transaction_with_switched_keys};
 
     /// An Ironwood transaction paying `outputs`, with placeholder proof and signatures.
     fn ironwood_tx(
@@ -455,5 +458,26 @@ mod tests {
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].note().0.recipient(), address(receive));
         assert_eq!(outputs[0].transfer_type(), TransferType::Outgoing);
+    }
+
+    /// A switched key finds its notes without another key of its account, as in a scan.
+    #[test]
+    fn a_switched_key_decrypts_without_another_key_of_its_account() {
+        let usk =
+            UnifiedSpendingKey::from_seed(&MAIN_NETWORK, &[1; 32], zip32::AccountId::ZERO).unwrap();
+        let fvk = FullViewingKey::from(usk.orchard());
+        let tx = ironwood_tx(&[(None, fvk.address_at(0u32, Scope::External))]);
+        let (ufvks, switched) = (HashMap::new(), HashMap::from([(0u32, fvk)]));
+
+        let found = decrypt_transaction_with_switched_keys(
+            &MAIN_NETWORK,
+            None,
+            None,
+            &tx,
+            &ufvks,
+            &switched,
+        );
+        assert_eq!(found.ironwood_outputs().len(), 1);
+        assert_eq!(*found.ironwood_outputs()[0].account(), 0);
     }
 }
