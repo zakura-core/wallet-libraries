@@ -3792,6 +3792,31 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
 
     let mut detectable_via_scanning = false;
 
+    // NU9 withdrawals and JoinSplits are separate from ordinary pool bundles.
+    // Record their spends in the same transaction as the bytes and sent outputs.
+    #[cfg(feature = "orchard")]
+    if let Some(recovery) = sent_tx.tx().recovery_bundles() {
+        use zcash_primitives::transaction::v7::ironwood_joinsplit::closed;
+        let nullifier = |bytes: &[u8; 32]| {
+            Option::from(::orchard::note::Nullifier::from_bytes(bytes)).ok_or_else(|| {
+                SqliteClientError::CorruptedData("Invalid recovery nullifier".to_string())
+            })
+        };
+        if let Some(source) = recovery.withdrawal() {
+            for nf in source.statement().nullifiers {
+                detectable_via_scanning |= if source.bundle() == closed::SAPLING {
+                    sapling::mark_sapling_note_spent(conn, tx_ref, &::sapling::Nullifier(nf))?
+                } else {
+                    orchard::mark_orchard_note_spent(conn, tx_ref, &nullifier(&nf)?)?
+                };
+            }
+        }
+        for pair in recovery.joinsplit().pairs() {
+            detectable_via_scanning |=
+                orchard::mark_ironwood_note_spent(conn, tx_ref, &nullifier(&pair.nullifier)?)?;
+        }
+    }
+
     // Mark notes as spent.
     //
     // This locks the notes so they aren't selected again by a subsequent call to

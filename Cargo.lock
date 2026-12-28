@@ -5110,7 +5110,6 @@ dependencies = [
  "zakura-primitives",
  "zakura-protocol",
  "zakura-recovery-tree",
- "zakura-sapling-crypto",
  "zakura-transparent",
  "zip32 0.2.1",
 ]
