@@ -33,7 +33,7 @@ def consumer_graph(directory, dependency, features, *, default_features=True):
 
 
 def check_pczt_features(directory):
-    """Compile real consumers without the workspace's Halo2 and proving dev-dependencies."""
+    """Check that signing on the Halo2 backend does not pull in proving features."""
     pczt = ROOT / "librustzcash/pczt"
     orchard = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["dependencies"]["orchard"]
     orchard_source = ", ".join(
@@ -48,14 +48,14 @@ def check_pczt_features(directory):
         '[workspace]\nresolver = "2"\n[dependencies]\n'
         f'pczt = {{ package = "zakura-pczt", path = {json.dumps(str(pczt))}, default-features = false }}\n'
         f'orchard = {{ {orchard_source}, '
-        'default-features = false, optional = true, features = ["backend-sensei"] }\n'
+        'default-features = false, optional = true, features = ["backend-halo2"] }\n'
     )
     for features, symbol, expected_orchard in (
         ([], "Pczt", set()),
         (["pczt/prover", "pczt/sapling"], "roles::prover::Prover", set()),
-        (["orchard"], "Pczt", {"backend-sensei"}),
-        (["orchard", "pczt/v3"], "v3::Pczt", {"backend-sensei"}),
-        (["orchard", "pczt/v3-signer"], "v3::LegacySigningError", {"backend-sensei"}),
+        (["orchard"], "Pczt", {"backend-halo2"}),
+        (["orchard", "pczt/v3"], "v3::Pczt", {"backend-halo2"}),
+        (["orchard", "pczt/v3-signer"], "v3::LegacySigningError", {"backend-halo2"}),
         # The v3 prover proves the request's Ironwood bundle, so it needs the circuit.
         (["pczt/default", "pczt/prover", "pczt/sapling"], "v3::Pczt",
          {"backend-halo2", "circuit", "prover", "verifier"}),
@@ -79,7 +79,7 @@ def check_pczt_features(directory):
                 orchard_features.update(enabled_features.removesuffix(" (*)").split(","))
         if len(orchard_packages) > 1:
             raise RuntimeError(f"PCZT {features}: multiple Orchard sources {sorted(orchard_packages)}")
-        checked_features = {"backend-halo2", "backend-sensei", "circuit", "prover", "verifier"}
+        checked_features = {"backend-halo2", "circuit", "prover", "verifier"}
         if orchard_features & checked_features != expected_orchard or bool(orchard_features) != bool(expected_orchard):
             raise RuntimeError(f"PCZT {features}: unexpected Orchard features {sorted(orchard_features)}")
         subprocess.run(["cargo", "check", "--quiet", "--locked", *args], check=True)
