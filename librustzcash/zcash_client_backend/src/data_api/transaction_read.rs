@@ -48,29 +48,54 @@ impl std::error::Error for TransactionReadError {}
 /// Parse a transaction for history or identification. Reading an ID from
 /// untrusted bytes does not authorize spending. Use the independently
 /// resolved network parameters when building or approving payments.
+/// Recovery bundles are excluded because ordinary wallet ingestion cannot
+/// discover their spends or decrypt their outputs.
 pub fn read_history_transaction(bytes: &[u8], legacy: BranchId) -> std::io::Result<Transaction> {
-    let encoded = match bytes.get(..12) {
+    let branch = match bytes.get(..12) {
         Some([5..=7, 0, 0, 128, _, _, _, _, a, b, c, d]) => {
-            Some(u32::from_le_bytes([*a, *b, *c, *d]))
+            let id = u32::from_le_bytes([*a, *b, *c, *d]);
+            zcash_primitives::transaction::TransactionBranch::compatible_nu8(id)
         }
         _ => None,
     };
     let mut reader = bytes;
-    let branch = encoded.and_then(zcash_primitives::transaction::TransactionBranch::compatible_nu8);
     let tx = match branch {
         Some(branch) => Transaction::read_for_branch(&mut reader, branch)?,
-        // Common requires an explicit opt-in to read the recoveries we save for broadcast.
-        // Keep the ordinary reader for earlier epochs and builds without recovery support.
-        #[cfg(feature = "recovery-transactions")]
-        None if bytes.first() == Some(&7) && encoded == Some(BranchId::Nu9.into()) => {
-            Transaction::from_v7_envelope_with_recovery(Envelope::read(&mut reader)?)?
-        }
         None => Transaction::read(&mut reader, legacy)?,
     };
     if !reader.is_empty() {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     Ok(tx)
+}
+
+/// Decode exactly one locally constructed transaction for broadcast or retry.
+///
+/// With `recovery-transactions`, also accepts NU9 recoveries whose spends the
+/// wallet recorded at creation. Use [`read_history_transaction`] for ingestion.
+/// This checks encoding only. It does not verify proofs or the active branch.
+pub fn read_transaction_for_broadcast(
+    bytes: &[u8],
+    legacy: BranchId,
+) -> std::io::Result<Transaction> {
+    #[cfg(feature = "recovery-transactions")]
+    if bytes.starts_with(&[7, 0, 0, 128])
+        && bytes.get(8..12) == Some(&u32::from(BranchId::Nu9).to_le_bytes()[..])
+    {
+        let mut reader = bytes;
+        let envelope = Envelope::read(&mut reader)?;
+        if !reader.is_empty() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        if envelope
+            .effect_bundles()
+            .iter()
+            .any(|b| b.bundle == BundleId::IRONWOOD_JOINSPLIT)
+        {
+            return Transaction::from_v7_envelope_with_recovery(envelope);
+        }
+    }
+    read_history_transaction(bytes, legacy)
 }
 
 /// Reads one transaction from `bytes`, which must hold exactly its encoding.

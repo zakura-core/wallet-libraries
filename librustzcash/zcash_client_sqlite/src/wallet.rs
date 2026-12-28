@@ -3292,7 +3292,7 @@ pub(crate) fn get_transaction<P: Parameters>(
     txid: TxId,
 ) -> Result<Option<(BlockHeight, Transaction)>, SqliteClientError> {
     conn.query_row(
-        "SELECT raw, mined_height, expiry_height FROM transactions
+        "SELECT raw, mined_height, expiry_height, created IS NOT NULL FROM transactions
         WHERE txid = ?",
         [txid.as_ref()],
         |row| {
@@ -3302,11 +3302,33 @@ pub(crate) fn get_transaction<P: Parameters>(
                 row.get::<_, Option<Vec<u8>>>(0)?,
                 h.map(BlockHeight::from),
                 expiry.map(BlockHeight::from),
+                row.get::<_, bool>(3)?,
             ))
         },
     )
     .optional()?
-    .and_then(|(t_opt, b, e)| t_opt.as_ref().map(|t| parse_tx(params, t, b, e)))
+    .and_then(|(raw, mined, expiry, created)| {
+        raw.map(|bytes| {
+            // Only locally created V7 transactions can be saved recoveries.
+            if created
+                && bytes.starts_with(&[7, 0, 0, 128])
+                && let Some(height) = mined.or_else(|| expiry.filter(|h| *h > BlockHeight::from(0)))
+            {
+                let tx = zcash_client_backend::data_api::read_transaction_for_broadcast(
+                    &bytes,
+                    BranchId::for_height(params, height),
+                )?;
+                if tx.txid() != txid {
+                    return Err(SqliteClientError::CorruptedData(
+                        "Stored transaction ID does not match its bytes".to_owned(),
+                    ));
+                }
+                Ok((height, tx))
+            } else {
+                parse_tx(params, &bytes, mined, expiry)
+            }
+        })
+    })
     .transpose()
 }
 

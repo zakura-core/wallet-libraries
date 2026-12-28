@@ -12,6 +12,8 @@ and this library adheres to Rust's notion of
 - With `recovery-transactions`, applications can review a two-note NU9 payment
   into Ironwood before supplying software keys. Both proposal and creation
   require a continuous wallet scan through the current tip.
+  `read_transaction_for_broadcast` decodes signed recoveries for submission.
+  Ordinary history readers continue to reject them.
 
 - Client bindings for Ztreamer recovery queries under `recovery-trees`.
   `RecoveryRoots::freeze_at` stops block downloads at a closed pool’s final tree.

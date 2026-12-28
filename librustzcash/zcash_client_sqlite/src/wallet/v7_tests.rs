@@ -122,6 +122,30 @@ fn an_unmined_v7_transaction_reads_back_unchanged() {
 }
 
 #[test]
+fn a_local_v7_transaction_without_expiry_does_not_supply_a_height() {
+    let st = TestBuilder::new()
+        .with_data_store_factory(TestDbFactory::default())
+        .with_block_cache(BlockCache::new())
+        .with_account_from_sapling_activation(BlockHash([0; 32]))
+        .build();
+    let conn = st.wallet().conn();
+    let tx = v7_transfer(0);
+    put_tx_data(
+        conn,
+        &tx,
+        None,
+        Some(time::OffsetDateTime::UNIX_EPOCH),
+        None,
+        100.into(),
+    )
+    .unwrap();
+    assert!(matches!(
+        super::get_transaction(conn, st.network(), tx.txid()),
+        Err(super::SqliteClientError::CorruptedData(_))
+    ));
+}
+
+#[test]
 fn a_v7_coinbase_stored_outside_scanning_is_marked_coinbase() {
     let st = TestBuilder::new()
         .with_data_store_factory(TestDbFactory::default())

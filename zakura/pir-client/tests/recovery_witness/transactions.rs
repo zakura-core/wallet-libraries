@@ -4,6 +4,7 @@ use zcash_client_backend::{
     data_api::{Account, WalletRead, WalletWrite},
     recovery::transaction::{Error as RecoveryError, propose_recovery},
 };
+use zcash_protocol::consensus::BranchId;
 
 fn wallet() -> TestState<BlockCache, TestDb, LocalNetwork> {
     let activation = Some(BlockHeight::from_u32(ACTIVATION));
@@ -18,6 +19,82 @@ fn wallet() -> TestState<BlockCache, TestDb, LocalNetwork> {
         .with_block_cache(BlockCache::new())
         .with_account_from_sapling_activation(BlockHash([0; 32]))
         .build()
+}
+
+#[test]
+fn only_local_recoveries_are_read_back_for_broadcast() {
+    use zcash_client_backend::data_api::{read_history_transaction, read_transaction};
+    use zcash_primitives::transaction::v7::{
+        Header,
+        ironwood_joinsplit::{Effects, Pair},
+    };
+
+    // Only decoding is under test. The proof is a nonempty placeholder.
+    let pair = |id| Pair {
+        nullifier: [id; 32],
+        cmx: [0; 32],
+        epk: [0; 32],
+        enc_ciphertext: [0; 580],
+        out_ciphertext: [0; 80],
+        payload: [0; orchard::bundle::opaque_payloads::OPAQUE_PAYLOAD_LEN],
+    };
+    let header = Header {
+        consensus_branch_id: BranchId::Nu9.into(),
+        expiry_height: ACTIVATION + 20,
+    };
+    let tx = Effects::new(
+        header,
+        Zatoshis::const_from_u64(64_000),
+        [3; 32],
+        &[pair(1), pair(2)],
+    )
+    .unwrap()
+    .with_proof(vec![1])
+    .unwrap();
+    let mut bytes = vec![];
+    tx.envelope().write(&mut bytes).unwrap();
+    assert!(read_history_transaction(&bytes, BranchId::Nu9).is_err());
+    assert!(read_transaction(&bytes, BranchId::Nu9).is_err());
+
+    let st = wallet();
+    let conn = st.wallet().conn();
+    let id = tx.txid();
+    conn.execute(
+        "INSERT INTO transactions (txid, raw, expiry_height, min_observed_height)
+         VALUES (?1, ?2, ?3, ?4)",
+        (
+            id.as_ref().as_slice(),
+            &bytes,
+            header.expiry_height,
+            ACTIVATION + 3,
+        ),
+    )
+    .unwrap();
+    assert!(st.wallet().get_transaction(id).is_err());
+    conn.execute(
+        "UPDATE transactions SET created = CURRENT_TIMESTAMP WHERE txid = ?",
+        [id.as_ref()],
+    )
+    .unwrap();
+    let stored = st.wallet().get_transaction(id).unwrap().unwrap();
+    assert_eq!(stored.txid(), id);
+    let mut encoded = vec![];
+    stored.write(&mut encoded).unwrap();
+    assert_eq!(encoded, bytes);
+    let wrong_id = zcash_protocol::TxId::from_bytes([9; 32]);
+    conn.execute(
+        "UPDATE transactions SET txid = ? WHERE txid = ?",
+        (wrong_id.as_ref(), id.as_ref()),
+    )
+    .unwrap();
+    assert!(st.wallet().get_transaction(wrong_id).is_err());
+    bytes.push(0);
+    conn.execute(
+        "UPDATE transactions SET raw = ?, txid = ? WHERE txid = ?",
+        (&bytes, id.as_ref(), wrong_id.as_ref()),
+    )
+    .unwrap();
+    assert!(st.wallet().get_transaction(id).is_err());
 }
 
 #[test]
@@ -125,5 +202,20 @@ fn a_missing_block_can_hide_a_spend_even_when_the_tip_was_scanned() {
             .unwrap()
             .block_height(),
         tip
+    );
+    let proposal = propose_recovery(
+        st.wallet().db(),
+        st.network(),
+        account,
+        Pool::Sapling,
+        recipient,
+    )
+    .unwrap();
+    assert!(
+        proposal
+            .payment()
+            .inputs()
+            .iter()
+            .all(|(_, position)| *position != 0)
     );
 }
