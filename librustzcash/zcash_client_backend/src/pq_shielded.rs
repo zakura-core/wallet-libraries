@@ -141,7 +141,7 @@ pub enum Request {
     /// Switch legacy Ironwood notes to the new key.
     IronwoodKeySwitch(IronwoodReceiver),
     /// Spend notes already held under the new key.
-    Payment(IronwoodReceiver),
+    IronwoodPayment(IronwoodReceiver),
 }
 
 impl Request {
@@ -150,7 +150,7 @@ impl Request {
         match self {
             Self::SaplingWithdrawal(_) => Pool::Sapling,
             Self::OrchardKeySwitch(_) => Pool::Orchard,
-            Self::IronwoodKeySwitch(_) | Self::Payment(_) => Pool::Ironwood,
+            Self::IronwoodKeySwitch(_) | Self::IronwoodPayment(_) => Pool::Ironwood,
         }
     }
 
@@ -161,7 +161,7 @@ impl Request {
                 joinsplits: 1,
                 orchard_spends: usize::from(self.pool() == Pool::Orchard),
             },
-            Self::Payment(_) => FeeInputs::Payment { two: 1, five: 0 },
+            Self::IronwoodPayment(_) => FeeInputs::Payment { two: 1, five: 0 },
         }
     }
 }
@@ -169,7 +169,7 @@ impl Request {
 /// Reviewed terms, independent of the database's local account identifier.
 /// Includes the input identifiers and positions, not just their aggregate value.
 #[derive(Clone)]
-pub struct Payment {
+pub struct ReviewedTerms {
     request: Request,
     inputs: Vec<(NoteId, u32)>,
     value: u64,
@@ -177,7 +177,7 @@ pub struct Payment {
     outputs: Vec<u64>,
 }
 
-impl Payment {
+impl ReviewedTerms {
     /// Source pool.
     pub fn pool(&self) -> Pool {
         self.request.pool()
@@ -209,13 +209,13 @@ pub struct Proposal<A> {
     account: A,
     tip: BlockHeight,
     hash: [u8; 32],
-    payment: Payment,
+    terms: ReviewedTerms,
 }
 
 impl<A> Proposal<A> {
     /// All financial terms and input identities for review.
-    pub fn payment(&self) -> &Payment {
-        &self.payment
+    pub fn terms(&self) -> &ReviewedTerms {
+        &self.terms
     }
 }
 
@@ -370,7 +370,7 @@ where
         account,
         tip,
         hash,
-        payment: Payment {
+        terms: ReviewedTerms {
             request,
             inputs,
             value,
@@ -398,10 +398,10 @@ where
         + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    let p = &proposal.payment;
+    let terms = proposal.terms();
     let tip = proposal.tip;
     let target = tip + 1;
-    if ironwood.is_some() != (p.pool() != Pool::Sapling)
+    if ironwood.is_some() != (terms.pool() != Pool::Sapling)
         || ironwood
             .is_some_and(|tree| tree.height != u32::from(tip) || tree.block_hash != proposal.hash)
         || scanned_tip(db)? != (tip, proposal.hash)
@@ -409,7 +409,7 @@ where
     {
         return Err(Error::Invalid("The scanned tip changed. Review again"));
     }
-    let source = match (p.pool(), frozen) {
+    let source = match (terms.pool(), frozen) {
         (Pool::Ironwood, None) => ironwood.ok_or(Error::Invalid("Missing Ironwood tree"))?,
         (Pool::Sapling | Pool::Orchard, Some(tree))
             if tree.height.checked_add(1)
@@ -428,8 +428,8 @@ where
         .get_account(proposal.account)
         .map_err(Error::Wallet)?
         .ok_or(Error::Invalid("Unknown account"))?;
-    let expected = match p.request {
-        Request::Payment(_) => keys
+    let expected = match terms.request {
+        Request::IronwoodPayment(_) => keys
             .payment_viewing_key()
             .ok_or(Error::Invalid("Invalid payment key"))?,
         _ => FullViewingKey::from(&keys.orchard),
@@ -439,16 +439,16 @@ where
             "Spending keys do not match the selected account",
         ));
     }
-    let notes = select(db, proposal.account, p.request, tip)?;
-    if identities(&notes).as_deref() != Some(p.inputs()) {
+    let notes = select(db, proposal.account, terms.request, tip)?;
+    if identities(&notes).as_deref() != Some(terms.inputs()) {
         return Err(Error::Invalid("Transaction inputs changed. Review again"));
     }
     let value: u64 = notes.iter().map(|n| u64::from(n.note().value())).sum();
-    if value != p.value {
+    if value != terms.value {
         return Err(Error::Invalid("Input values changed. Review again"));
     }
     let network = params.network_type();
-    let (address, pool, tree) = match p.request {
+    let (address, pool, tree) = match terms.request {
         Request::SaplingWithdrawal(receiver) => (
             UnifiedAddress::from_pq_transparent_receiver(
                 receiver.scheme(),
@@ -459,7 +459,9 @@ where
             PoolType::Transparent,
             None,
         ),
-        Request::Payment(to) | Request::OrchardKeySwitch(to) | Request::IronwoodKeySwitch(to) => (
+        Request::IronwoodPayment(to)
+        | Request::OrchardKeySwitch(to)
+        | Request::IronwoodKeySwitch(to) => (
             UnifiedAddress::from_receivers(Some(to.address()), None, None, None, None)
                 .ok_or(Error::Invalid("Invalid Ironwood recipient"))?,
             PoolType::Shielded(ShieldedPool::Ironwood),
@@ -468,7 +470,7 @@ where
     };
     let address = address.to_zcash_address(network);
     let tx = prove::build(db, keys, proposal, &notes, ironwood, source, network)?;
-    let outputs = p
+    let outputs = terms
         .outputs
         .iter()
         .enumerate()
@@ -491,7 +493,7 @@ where
         target.into(),
         proposal.account,
         &outputs,
-        Zatoshis::const_from_u64(p.fee),
+        Zatoshis::const_from_u64(terms.fee),
         #[cfg(feature = "transparent-inputs")]
         &[],
     );

@@ -181,7 +181,9 @@ async fn send(
         Pool::Orchard => {
             Request::OrchardKeySwitch(IronwoodReceiver::from_keys(&destination, 0).unwrap())
         }
-        Pool::Ironwood => Request::Payment(IronwoodReceiver::from_keys(&destination, 0).unwrap()),
+        Pool::Ironwood => {
+            Request::IronwoodPayment(IronwoodReceiver::from_keys(&destination, 0).unwrap())
+        }
     };
     let proposal = propose(db, network, account, request).unwrap();
     let frozen = if pool == Pool::Ironwood {
