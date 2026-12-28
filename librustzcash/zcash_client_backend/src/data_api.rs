@@ -114,7 +114,7 @@ mod transaction_read;
 pub mod transparent_ledger;
 
 pub use transaction_read::{
-    TransactionReadError, read_history_transaction, read_transaction,
+    TransactionReadError, read_coin_transaction, read_history_transaction, read_transaction,
     read_transaction_for_broadcast,
 };
 
