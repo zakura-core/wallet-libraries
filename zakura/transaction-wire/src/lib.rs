@@ -19,8 +19,7 @@
 //! - proofs or signatures;
 //! - contextual consensus rules: whether the branch ID matches the block height,
 //!   whether value balances sum to a non-negative fee, coinbase rules, script
-//!   validity, expiry, or whether inputs exist. The reader rejects Ironwood variant 2 on known
-//!   branches before NU9. An unknown branch ID leaves activation to the caller.
+//!   validity, expiry, or whether inputs exist.
 //!
 //! Callers must not treat a parsed transaction as a valid one. A transaction
 //! that reaches this reader from a node's block or mempool was already
@@ -349,14 +348,9 @@ pub struct Action<'a> {
     pub out_ciphertext: &'a [u8; OUT_CIPHERTEXT_SIZE],
     /// The spend authorization signature.
     pub spend_auth_sig: &'a [u8; 64],
-    /// The action's opaque payload when the bundle is the v7 Ironwood opaque payload
-    /// variant `(4, 2)`: exactly [`OPAQUE_PAYLOAD_LEN`] bytes;
-    /// `None` for every other bundle. Consensus bounds and commits to these bytes but
-    /// never interprets them.
-    pub opaque_payload: Option<&'a [u8]>,
 }
 
-/// Width of an Ironwood variant 2 payload in bytes.
+/// Width of an Ironwood JoinSplit payload in bytes.
 pub const OPAQUE_PAYLOAD_LEN: usize = 1600;
 
 /// An Orchard or Ironwood bundle with at least one action.
@@ -388,14 +382,6 @@ impl ActionBundle<'_> {
     pub fn outputs_enabled(&self) -> bool {
         self.flags & FLAG_OUTPUTS_ENABLED != 0
     }
-
-    /// Whether this is Ironwood variant `(4, 2)`. Each [`Action::opaque_payload`] then
-    /// contains exactly [`OPAQUE_PAYLOAD_LEN`] bytes.
-    pub fn has_opaque_payloads(&self) -> bool {
-        self.actions
-            .first()
-            .is_some_and(|a| a.opaque_payload.is_some())
-    }
 }
 
 /// A structurally valid transaction encoding, borrowed from its input bytes.
@@ -425,7 +411,7 @@ impl<'a> TransactionView<'a> {
         if view.v7().and_then(V7Fields::ironwood_joinsplit).is_some() {
             return Err(DecodeError::UnsupportedBundle {
                 bundle_type: 4,
-                variant: 3,
+                variant: v7::JOINSPLIT_VARIANT,
             });
         }
         Ok((view, rest))
@@ -887,7 +873,6 @@ fn read_action_bundle<'a>(
             enc_ciphertext: r.array("action enc_ciphertext")?,
             out_ciphertext: r.array("action out_ciphertext")?,
             spend_auth_sig: &ZERO_64,
-            opaque_payload: None,
         })
     })?;
 

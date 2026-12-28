@@ -16,7 +16,7 @@ pub struct IronwoodJoinSplitPair<'a> {
     /// Outgoing ciphertext.
     pub out_ciphertext: &'a [u8; 80],
     /// Fixed opaque payload.
-    pub payload: &'a [u8; 1600],
+    pub payload: &'a [u8; crate::OPAQUE_PAYLOAD_LEN],
 }
 
 /// Structural view only. The proof and root have not been verified.
@@ -41,9 +41,12 @@ pub(super) fn read<'a>(
         ));
     }
     let anchor = e.array("recovery root")?;
+    // The payloads follow all pair records in the same order, including padding.
+    const RECORD_LEN: usize = 3 * 32 + 580 + 80;
+    let mut records = Reader::new(e.take(usize::from(count) * RECORD_LEN, "pair records")?);
     let mut pairs: Vec<IronwoodJoinSplitPair<'a>> = Vec::with_capacity(count.into());
     for _ in 0..count {
-        let nullifier = e.array("nullifier")?;
+        let nullifier = records.array("nullifier")?;
         if pairs.iter().any(|p| p.nullifier == nullifier) {
             return Err(DecodeError::InvalidV7(
                 "repeated Ironwood JoinSplit nullifier",
@@ -51,10 +54,10 @@ pub(super) fn read<'a>(
         }
         pairs.push(IronwoodJoinSplitPair {
             nullifier,
-            cmx: e.array("cmx")?,
-            ephemeral_key: e.array("ephemeral key")?,
-            enc_ciphertext: e.array("note ciphertext")?,
-            out_ciphertext: e.array("outgoing ciphertext")?,
+            cmx: records.array("cmx")?,
+            ephemeral_key: records.array("ephemeral key")?,
+            enc_ciphertext: records.array("note ciphertext")?,
+            out_ciphertext: records.array("outgoing ciphertext")?,
             payload: e.array("opaque payload")?,
         });
     }

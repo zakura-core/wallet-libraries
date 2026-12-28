@@ -54,9 +54,6 @@ pub enum DecodeError {
         first: usize,
         second: usize,
     },
-    /// The Ironwood opaque payload variant appears under a known consensus branch that does
-    /// not activate it (any branch before NU9).
-    OpaquePayloadsNotActiveInBranch { branch_id: u32 },
 }
 
 impl fmt::Display for DecodeError {
@@ -119,10 +116,6 @@ impl fmt::Display for DecodeError {
             } => write!(
                 f,
                 "v7 bundle type {bundle_type} appears as variant {first} and variant {second}"
-            ),
-            DecodeError::OpaquePayloadsNotActiveInBranch { branch_id } => write!(
-                f,
-                "the Ironwood opaque payload variant is not active in consensus branch {branch_id:#010x}"
             ),
         }
     }

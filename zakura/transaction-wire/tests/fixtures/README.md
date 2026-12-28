@@ -25,12 +25,8 @@ The v7 encodings come from the ZIP 248 transaction vectors and PQ transparent ve
 [Common](https://github.com/zakura-core/common/tree/eb96225c88a9bb1d4315c07f97baa9277d0aeca9/crates/zcash_primitives/src/transaction/v7/tests).
 Their expected transaction IDs were checked with Common's independent Python oracle.
 
-The three `v7/opaque_payload_*.hex` fixtures come from Common’s fixed-width NU9 vectors. Mixed and shielding each have two Actions. Single has one. Each Action carries 1,600 bytes.
-
-The variant number and branch ID are placeholders, so these vectors change when
-they are assigned.
-
-`v7/signed_ironwood.hex` is the first transaction built by Common's
-`signed_opaque_payload_transaction_verifies_as_a_full_node_checks_it`
-test. Common checked the proof and signatures with the test prevout.
-The expected txid is from the independent ZIP 248 Python oracle.
+The two Ironwood JoinSplit binary fixtures and their expected transaction IDs come from
+[Common’s independent vectors](https://github.com/zakura-core/common/blob/797ac95595adf0aac9353f146a2a7053f5f610c6/crates/zcash_primitives/src/transaction/v7/tests/ironwood_joinsplit.rs).
+They use short placeholder proofs for framing tests.
+The three `opaque_payload_*.hex` vectors and `signed_ironwood.hex` retain the retired
+action payload encoding as negative cases.
