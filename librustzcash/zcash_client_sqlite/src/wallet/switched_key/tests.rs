@@ -7,8 +7,9 @@ use orchard::{
     value::NoteValue,
 };
 use transparent::pq::ParameterSet;
+use zcash_address::unified::{Encoding as _, Fvk, Revision, Ufvk, Uitem};
 use zcash_client_backend::data_api::{
-    Account as _, WalletRead as _, WalletWrite as _, read_history_transaction,
+    Account as _, AccountPurpose, WalletRead as _, WalletWrite as _, read_history_transaction,
     testing::{AddressType, IronwoodFvk, TestBuilder, TestState},
     transparent_ledger::{EffectCompleteness, TransparentLedgerMode, TransparentLedgerRead as _},
     wallet::{
@@ -16,6 +17,7 @@ use zcash_client_backend::data_api::{
         input_selection::LockFilter,
     },
 };
+use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::{
     block::BlockHash,
     transaction::{
@@ -462,4 +464,31 @@ fn an_unlinked_spend_leaves_the_history_of_a_key_switch_incomplete() {
         effect(&st),
         (OLD.iter().sum(), EffectCompleteness::Complete)
     );
+}
+
+/// A switched key and the viewing key of an account cannot be the same, whichever comes first.
+#[test]
+fn a_switched_key_cannot_also_be_an_account() {
+    for set_first in [true, false] {
+        let mut st = wallet();
+        let new = keys(&st).1;
+        let account = st.test_account().unwrap().clone();
+        let fvk = Uitem::Data(Fvk::Orchard(new.to_bytes()));
+        let ufvk = Ufvk::try_from_items(Revision::R0, vec![fvk]).unwrap();
+        let ufvk = UnifiedFullViewingKey::parse(&ufvk).unwrap();
+        let import = |st: &mut State| {
+            let purpose = AccountPurpose::Spending { derivation: None };
+            (st.wallet_mut().db_mut())
+                .import_account_ufvk("new keys", &ufvk, account.birthday(), purpose, None)
+                .map(|account| account.id())
+        };
+        let (refused, owner) = if set_first {
+            set_key(&mut st, &new).unwrap();
+            (import(&mut st).map(|_| ()), account.id())
+        } else {
+            let imported = import(&mut st).unwrap();
+            (set_key(&mut st, &new), imported)
+        };
+        assert!(matches!(refused, Err(SqliteClientError::AccountCollision(id)) if id == owner));
+    }
 }

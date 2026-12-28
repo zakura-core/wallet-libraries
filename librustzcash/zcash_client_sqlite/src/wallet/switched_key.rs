@@ -52,6 +52,21 @@ fn get_key(
         .transpose()
 }
 
+/// The account whose switched key has the external incoming viewing key `ivk`.
+pub(super) fn owner(
+    conn: &Connection,
+    ivk: &IncomingViewingKey,
+) -> Result<Option<AccountUuid>, SqliteClientError> {
+    // Migration tests add accounts to a database that is older than the table.
+    if !conn.table_exists(None, "switched_ironwood_keys")? {
+        return Ok(None);
+    }
+    let mut keys = get_keys(conn)?.into_iter();
+    Ok(keys
+        .find(|(_, key)| key.to_ivk(Scope::External) == *ivk)
+        .map(|(account, _)| account))
+}
+
 /// See [`crate::WalletDb::set_switched_ironwood_key`].
 pub(crate) fn set_key<P: Parameters>(
     conn: &rusqlite::Transaction<'_>,
@@ -75,6 +90,17 @@ pub(crate) fn set_key<P: Parameters>(
             return refuse("the account has another switched Ironwood key");
         }
         return Ok(());
+    }
+    // A note has one owner, so an account that was imported with this key would compete for it.
+    let other = conn
+        .query_row(
+            "SELECT uuid FROM accounts WHERE orchard_ivk_item_cache = ?1",
+            [key.to_ivk(Scope::External).to_bytes()],
+            |row| row.get(0).map(AccountUuid),
+        )
+        .optional()?;
+    if let Some(other) = other {
+        return Err(SqliteClientError::AccountCollision(other));
     }
     conn.execute(
         "INSERT INTO switched_ironwood_keys (account_id, fvk) VALUES (?1, ?2)",

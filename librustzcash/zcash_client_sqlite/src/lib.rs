@@ -1110,7 +1110,8 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
     ///
     /// Returns [`SqliteClientError::BadAccountData`] if `key` does not have the `ak` and `nk` of
     /// the account's Orchard viewing key with another `rivk`, or if the account has another
-    /// switched key.
+    /// switched key. Returns [`SqliteClientError::AccountCollision`] if `key` is the viewing key
+    /// of another account, and so does adding an account with this key later.
     #[cfg(feature = "orchard")]
     pub fn set_switched_ironwood_key(
         &mut self,
@@ -3523,7 +3524,8 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
     ///
     /// Returns [`SqliteClientError::BadAccountData`] if `key` does not have the `ak` and `nk` of
     /// the account's Orchard viewing key with another `rivk`, or if the account has another
-    /// switched key.
+    /// switched key. Returns [`SqliteClientError::AccountCollision`] if `key` is the viewing key
+    /// of another account, and so does adding an account with this key later.
     #[cfg(feature = "orchard")]
     pub fn set_switched_ironwood_key(
         &mut self,

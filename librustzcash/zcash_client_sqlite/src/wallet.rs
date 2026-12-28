@@ -488,6 +488,12 @@ pub(crate) fn add_account<P: consensus::Parameters>(
 ) -> Result<Account, SqliteClientError> {
     // Check whether any IVK component collides with an existing account.
     let uivk = viewing_key.uivk();
+    #[cfg(feature = "orchard")]
+    if let Some(ivk) = uivk.orchard()
+        && let Some(owner) = switched_key::owner(conn, ivk)?
+    {
+        return Err(SqliteClientError::AccountCollision(owner));
+    }
     if let Some(existing_account) = get_account_for_uivk(conn, params, &uivk)? {
         match (&viewing_key, existing_account.ufvk()) {
             (ViewingKey::Full(new_ufvk), _) => {
