@@ -32,10 +32,10 @@ use zcash_client_sqlite::{
 use zcash_primitives::block::BlockHash;
 use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork, value::Zatoshis};
 
-#[cfg(feature = "recovery-regtest")]
+#[cfg(feature = "pq-shielded-regtest")]
+mod pq_shielded;
+#[cfg(feature = "pq-shielded-regtest")]
 mod regtest;
-#[cfg(feature = "recovery-regtest")]
-mod transactions;
 
 const NETWORK: &str = "Testnet";
 const ORIGIN: &str = "https://pir.example";

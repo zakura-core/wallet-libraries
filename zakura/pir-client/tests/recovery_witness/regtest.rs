@@ -41,7 +41,7 @@ use super::{NaiveTree, ORIGIN, Service};
 use node::{Backend, Node};
 
 mod compact;
-#[path = "../../examples/recovery_wallet/fixture.rs"]
+#[path = "../../examples/pq_shielded_wallet/fixture.rs"]
 mod fixture;
 use fixture::Phase;
 mod funding;
@@ -49,19 +49,19 @@ mod node;
 
 #[tokio::test]
 #[ignore = "requires Regtest, Ztreamer and optimized wallet proofs"]
-async fn recover_and_spend_all_pools_remote() {
-    recovery_transfers(Backend::Remote).await;
+async fn withdraw_switch_and_pay_remote() {
+    withdraw_switch_and_pay(Backend::Remote).await;
 }
 
 #[tokio::test]
 #[ignore = "requires Ztreamer with embedded Regtest and optimized wallet proofs"]
-async fn recover_and_spend_all_pools_embedded() {
-    recovery_transfers(Backend::Embedded).await;
+async fn withdraw_switch_and_pay_embedded() {
+    withdraw_switch_and_pay(Backend::Embedded).await;
 }
 
 const WITHDRAWAL_HEIGHT: u32 = fixture::NU9_HEIGHT + 2;
 
-async fn recovery_transfers(backend: Backend) {
+async fn withdraw_switch_and_pay(backend: Backend) {
     // Check fees independently of the scanner that builds the transactions.
     const SWITCH_FEE_PER_OUTPUT: u64 = 94_000;
     const PAYMENT_FEE_PER_OUTPUT: u64 = 32_000;
@@ -114,7 +114,7 @@ async fn recovery_transfers(backend: Backend) {
 
 const NETWORK: &str = "Regtest";
 const POOL: Pool = Pool::Ironwood;
-// Public Regtest fixture, shared with the recovery_wallet example.
+// Public Regtest fixture, shared with the pq_shielded_wallet example.
 const SEED: [u8; 32] = [7; 32];
 
 #[tokio::test]
@@ -130,13 +130,13 @@ async fn private_paths_prove_ironwood_joinsplit() {
 }
 
 #[tokio::test]
-#[ignore = "requires ZAKURAD, Ztreamer, wallet-pir and the recovery_wallet example"]
+#[ignore = "requires ZAKURAD, Ztreamer, wallet-pir and the pq_shielded_wallet example"]
 async fn compact_and_private_paths_agree_remote() {
     recover(Mode::Live(Backend::Remote)).await;
 }
 
 #[tokio::test]
-#[ignore = "requires embedded Ztreamer, wallet-pir and the recovery_wallet example"]
+#[ignore = "requires embedded Ztreamer, wallet-pir and the pq_shielded_wallet example"]
 async fn compact_and_private_paths_agree_embedded() {
     recover(Mode::Live(Backend::Embedded)).await;
 }
@@ -412,7 +412,7 @@ fn run_services(dir: &Path, node: &Node, genesis: &str, height: u32, phase: &str
         .unwrap();
     assert!(
         status.success(),
-        "live recovery service check failed at height {height}"
+        "live Regtest service check failed at height {height}"
     );
 }
 

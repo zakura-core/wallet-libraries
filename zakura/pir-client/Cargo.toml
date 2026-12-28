@@ -113,7 +113,7 @@ recovery-witness-wallet = [
     "zcash_client_sqlite?/recovery-trees",
 ]
 # Regtest proofs for withdrawals, key switches and Ironwood payments.
-recovery-regtest = [
+pq-shielded-regtest = [
     "recovery-witness-wallet",
     "sqlite",
     "testing",
@@ -378,5 +378,5 @@ path = "src/bin/transparent-filter-cli.rs"
 required-features = ["cli"]
 
 [[example]]
-name = "recovery_wallet"
+name = "pq_shielded_wallet"
 required-features = ["recovery-witness-wallet", "sqlite", "testing", "lightwalletd"]

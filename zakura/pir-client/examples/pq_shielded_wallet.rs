@@ -1,4 +1,4 @@
-//! Regtest-only scanner for the live recovery harness. The fixed seed is public.
+//! Regtest scanner for PQ shielded operations and witness recovery. The fixed seed is public.
 //! Read the service ports and recovery order from stdin.
 use rand_10::{rand_core::UnwrapErr, rngs::SysRng};
 use secrecy::SecretVec;
@@ -27,9 +27,9 @@ use zcash_client_backend::{
     recovery::{RecoveryHeadRead, RecoveryTreeRead},
 };
 
-#[cfg(feature = "recovery-regtest")]
-#[path = "recovery_wallet/transfers.rs"]
-mod transfers;
+#[cfg(feature = "pq-shielded-regtest")]
+#[path = "pq_shielded_wallet/operations.rs"]
+mod operations;
 
 struct Http(reqwest::Client);
 fn transport_error(error: reqwest::Error) -> Error {
@@ -184,10 +184,10 @@ async fn main() {
         nu8: None,
         nu9: None,
     };
-    #[cfg(feature = "recovery-regtest")]
+    #[cfg(feature = "pq-shielded-regtest")]
     if let Some(value) = request.get("phase") {
         let phase = serde_json::from_value(value.clone()).expect("unknown recovery phase");
-        return transfers::run(phase, network, &records, recovery, compact).await;
+        return operations::run(phase, network, &records, recovery, compact).await;
     }
     let dir = tempfile::tempdir().unwrap();
     let open = |path| WalletDb::for_path(path, network, SystemClock, UnwrapErr(SysRng)).unwrap();
