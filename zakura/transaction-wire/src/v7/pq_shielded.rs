@@ -210,11 +210,14 @@ pub(super) fn check(fields: &V7Fields<'_>) -> Result<(), DecodeError> {
             && d[5] < zero
             && d[2] + d[5] == Some(-d[0])
     } else if let Some(bundle) = &fields.ironwood_joinsplit {
-        fields.effects[..3].iter().all(Option::is_none)
+        // Only Ironwood payments may carry transparent coins. A key switch
+        // cannot include even a transparent bundle with zero net value.
+        fields.effects[1..3].iter().all(Option::is_none)
+            && (fields.effects[0].is_none() || bundle.key_switch.is_none())
             && fields.effects[3].is_some() == fields.orchard_key_switch.is_some()
             && (fields.orchard_key_switch.is_none() || bundle.key_switch.is_some())
             && d[5] <= zero
-            && d[3] + d[4] == Some(-d[5])
+            && d[0] + d[4] + d[3] == Some(-d[5])
     } else {
         false
     };
