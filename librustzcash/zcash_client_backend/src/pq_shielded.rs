@@ -1,4 +1,4 @@
-//! NU9 withdrawals, key switches and payments of one or two notes. Review before providing spending keys.
+//! NU9 withdrawals, key switches and payments with up to two notes. Review before providing spending keys.
 //! Refresh the compact recovery paths before creation. Private head paths alone are
 //! insufficient for this transaction builder.
 //! As with ordinary sends, broadcast the stored transaction returned by
@@ -18,10 +18,13 @@ use crate::{
 use bonsai_reference::{KeyMode, SigningKey};
 use orchard::hardware_wallet::{DeviceSecrets, bonsai_viewing_key};
 use orchard::keys::{FullViewingKey, SpendingKey};
+pub use pczt::v3::{Funding, IronwoodPayment};
 use sapling::zip32::ExtendedSpendingKey;
-use std::fmt;
+use std::{fmt, sync::Arc};
+use transparent::address::Script;
 use zakura_recovery_tree::{Pool, TreeState};
 use zcash_keys::address::UnifiedAddress;
+use zcash_primitives::transaction::v7::ironwood_joinsplit::Effects;
 use zcash_primitives::transaction::v7::pq_shielded::FeeInputs;
 use zcash_protocol::{
     PoolType, ShieldedPool, TxId,
@@ -171,6 +174,7 @@ impl Request {
 #[derive(Clone)]
 pub struct ReviewedTerms {
     request: Request,
+    coins: Option<Arc<IronwoodPayment>>,
     inputs: Vec<(NoteId, u32)>,
     value: u64,
     fee: u64,
@@ -182,11 +186,15 @@ impl ReviewedTerms {
     pub fn pool(&self) -> Pool {
         self.request.pool()
     }
-    /// One or two selected wallet notes and their commitment positions, excluding proof padding.
+    /// All legacy and vault coins to review, including the spent amounts.
+    pub fn coins(&self) -> Option<&IronwoodPayment> {
+        self.coins.as_deref()
+    }
+    /// Zero to two selected wallet notes and their commitment positions, excluding proof padding.
     pub fn inputs(&self) -> &[(NoteId, u32)] {
         &self.inputs
     }
-    /// Operation and receiver.
+    /// Operation and shielded or withdrawal receiver. Review [Self::coins] as well.
     pub fn request(&self) -> Request {
         self.request
     }
@@ -198,7 +206,8 @@ impl ReviewedTerms {
     pub fn fee(&self) -> u64 {
         self.fee
     }
-    /// Net values in zatoshis, in output order.
+    /// Shielded output values in order (including zero padding), or the
+    /// withdrawal value. See [Self::coins] for mixed transparent destinations.
     pub fn outputs(&self) -> &[u64] {
         &self.outputs
     }
@@ -233,14 +242,36 @@ fn amounts(inputs: FeeInputs, value: u64) -> Option<(u64, Vec<u64>)> {
     Some((fee, outputs))
 }
 
+fn terms(request: Request, coins: Option<&IronwoodPayment>, notes: u64) -> Option<(u64, Vec<u64>)> {
+    let Some(coins) = coins else {
+        return amounts(request.fee_inputs(), notes);
+    };
+    let Request::IronwoodPayment(to) = request else {
+        return None;
+    };
+    if to.address() != coins.recipient() {
+        return None;
+    }
+    Zatoshis::from_u64(notes).ok()?;
+    let available = notes.checked_add_signed(i64::from(coins.balance()))?;
+    Zatoshis::from_u64(available).ok()?;
+    let fee = u64::from(coins.fee_inputs().minimum_fee()?);
+    let net = available.checked_sub(fee)?;
+    Some((fee, vec![net / 2, net - net / 2]))
+}
+
 type InputNote<R> = ReceivedNote<R, Note>;
 
 fn select<D: InputSource>(
     db: &D,
     account: D::AccountId,
     request: Request,
+    coins: Option<&IronwoodPayment>,
     tip: BlockHeight,
 ) -> Result<Vec<InputNote<D::NoteRef>>, Error<D::Error>> {
+    if coins.is_some_and(|c| c.funding() == Funding::CoinsOnly) {
+        return Ok(vec![]);
+    }
     let pool = request.pool();
     let source = match pool {
         Pool::Sapling => ShieldedPool::Sapling,
@@ -276,20 +307,14 @@ fn select<D: InputSource>(
     let value = |n: &InputNote<_>| u64::from(n.note().value());
     // Keep the oldest pair when possible. If it falls short, the two largest
     // notes cover the fee whenever any pair can. Ties retain position order.
-    if amounts(
-        request.fee_inputs(),
-        value(&eligible[0]) + value(&eligible[1]),
-    )
-    .is_none()
-    {
+    if terms(request, coins, value(&eligible[0]) + value(&eligible[1])).is_none() {
         eligible.sort_by_key(|n| std::cmp::Reverse(value(n)));
     }
     let first = eligible.remove(0);
     // Prefer a different funding transaction only if it still funds both outputs.
     let second = if pool == Pool::Ironwood {
         eligible.iter().position(|n| {
-            n.txid() != first.txid()
-                && amounts(request.fee_inputs(), value(&first) + value(n)).is_some()
+            n.txid() != first.txid() && terms(request, coins, value(&first) + value(n)).is_some()
         })
     } else {
         None
@@ -307,7 +332,7 @@ fn identities<R>(notes: &[InputNote<R>]) -> Option<Vec<(NoteId, u32)>> {
     };
     let inputs = notes.iter().map(id).collect::<Option<Vec<_>>>()?;
     match inputs.as_slice() {
-        [_] => Some(inputs),
+        [] | [_] => Some(inputs),
         [a, b] if a.0 != b.0 && a.1 != b.1 => Some(inputs),
         _ => None,
     }
@@ -345,6 +370,51 @@ where
     D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
+    propose_inner(db, params, account, request, None)
+}
+
+/// Review one mixed Ironwood payment. Supply the independently approved receiver
+/// for the remaining notes and the transactions funding all coin inputs.
+/// The caller supplies the PCZT sections for
+/// the selected coins and verifies their availability and ownership. The wallet
+/// selects notes only for [Funding::WithNotes]. Review amounts and addresses
+/// in [ReviewedTerms::coins] as well as the shielded outputs before signing.
+pub fn propose_mixed<D, A, E>(
+    db: &D,
+    params: &impl Parameters,
+    account: A,
+    receiver: IronwoodReceiver,
+    coins: IronwoodPayment,
+    funding: &[zcash_primitives::transaction::Transaction],
+) -> Result<Proposal<A>, Error<E>>
+where
+    D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
+    A: Copy,
+{
+    if coins.network() != params.network_type() {
+        return Err(Error::Invalid("Wrong payment network"));
+    }
+    coins
+        .verify_spent_coins(funding)
+        .map_err(|_| Error::Invalid("Coins do not match the funding transactions"))?;
+    if receiver.address() != coins.recipient() {
+        return Err(Error::Invalid("Wrong Ironwood payment receiver"));
+    }
+    let request = Request::IronwoodPayment(receiver);
+    propose_inner(db, params, account, request, Some(Arc::new(coins)))
+}
+
+fn propose_inner<D, A, E>(
+    db: &D,
+    params: &impl Parameters,
+    account: A,
+    request: Request,
+    coins: Option<Arc<IronwoodPayment>>,
+) -> Result<Proposal<A>, Error<E>>
+where
+    D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
+    A: Copy,
+{
     let (tip, hash) = scanned_tip(db)?;
     if u32::from(tip).checked_add(20).is_none()
         || BranchId::for_height(params, tip + 1) != BranchId::Nu9
@@ -360,10 +430,10 @@ where
             "Invalid PQ transparent receiver for this network",
         ));
     }
-    let notes = select(db, account, request, tip)?;
+    let notes = select(db, account, request, coins.as_deref(), tip)?;
     let inputs = identities(&notes).ok_or(Error::Invalid("Invalid transaction inputs"))?;
     let value = notes.iter().map(|n| u64::from(n.note().value())).sum();
-    let (fee, outputs) = amounts(request.fee_inputs(), value).ok_or(Error::Invalid(
+    let (fee, outputs) = terms(request, coins.as_deref(), value).ok_or(Error::Invalid(
         "Invalid transaction amount or insufficient funds",
     ))?;
     Ok(Proposal {
@@ -372,6 +442,7 @@ where
         hash,
         terms: ReviewedTerms {
             request,
+            coins,
             inputs,
             value,
             fee,
@@ -398,10 +469,43 @@ where
         + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
+    create_with_signer(db, params, keys, proposal, ironwood, frozen, |coins, _| {
+        if coins.transparent().inputs().is_empty() && coins.pq_transparent().inputs().is_empty() {
+            Ok(vec![])
+        } else {
+            Err(Error::Invalid("Supply a signer for the transparent coins"))
+        }
+    })
+}
+
+/// Create and store with a trusted external coin signer. Check the requested
+/// coins against the UTXO set and keys before approving. Use the complete
+/// [Effects::signature_hashes] and return finalized scripts in legacy then PQ
+/// order, including empty scripts for later inputs sharing a signature.
+/// The wallet checks the returned P2PKH and vault signatures before storage.
+pub fn create_with_signer<D, A, E>(
+    db: &mut D,
+    params: &impl Parameters,
+    keys: &SpendingKeys,
+    proposal: &Proposal<A>,
+    ironwood: Option<&TreeState>,
+    frozen: Option<&TreeState>,
+    sign: impl FnOnce(&IronwoodPayment, &Effects) -> Result<Vec<Script>, Error<E>>,
+) -> Result<TxId, Error<E>>
+where
+    D: RecoveryTreeRead
+        + WalletWrite
+        + WalletRead<AccountId = A, Error = E>
+        + InputSource<AccountId = A, Error = E>,
+    A: Copy,
+{
     let terms = proposal.terms();
     let tip = proposal.tip;
     let target = tip + 1;
-    if ironwood.is_some() != (terms.pool() != Pool::Sapling)
+    if terms
+        .coins()
+        .is_some_and(|c| c.network() != params.network_type())
+        || ironwood.is_some() != (terms.pool() != Pool::Sapling)
         || ironwood
             .is_some_and(|tree| tree.height != u32::from(tip) || tree.block_hash != proposal.hash)
         || scanned_tip(db)? != (tip, proposal.hash)
@@ -439,7 +543,7 @@ where
             "Spending keys do not match the selected account",
         ));
     }
-    let notes = select(db, proposal.account, terms.request, tip)?;
+    let notes = select(db, proposal.account, terms.request, terms.coins(), tip)?;
     if identities(&notes).as_deref() != Some(terms.inputs()) {
         return Err(Error::Invalid("Transaction inputs changed. Review again"));
     }
@@ -469,11 +573,11 @@ where
         ),
     };
     let address = address.to_zcash_address(network);
-    let tx = prove::build(db, keys, proposal, &notes, ironwood, source, network)?;
-    let outputs = terms
+    let mut outputs = terms
         .outputs
         .iter()
         .enumerate()
+        .filter(|(_, value)| **value != 0)
         .map(|(index, &value)| {
             SentTransactionOutput::from_parts_in_tree(
                 tree,
@@ -487,6 +591,40 @@ where
             )
         })
         .collect::<Vec<_>>();
+    if let Some(coins) = terms.coins() {
+        append_coin_outputs(params, coins, &mut outputs)?;
+    }
+    let tx = prove::build(db, keys, proposal, &notes, ironwood, source, network, sign)?;
+    if let Some(coins) = terms.coins() {
+        coins
+            .verify_vault_signatures(&tx)
+            .map_err(|_| Error::Invalid("Invalid vault signature"))?;
+    }
+    if terms.coins().is_some()
+        && tx
+            .pq_shielded()
+            .and_then(|op| op.fee_inputs())
+            .and_then(FeeInputs::minimum_fee)
+            .map(u64::from)
+            != Some(terms.fee)
+    {
+        return Err(Error::Invalid(
+            "Signed scripts changed the quoted fee. Review again",
+        ));
+    }
+    #[cfg(feature = "transparent-inputs")]
+    let spent: Vec<_> = tx
+        .transparent_bundle()
+        .into_iter()
+        .flat_map(|b| &b.vin)
+        .map(|input| input.prevout().clone())
+        .chain(
+            tx.pq_parts()
+                .into_iter()
+                .flat_map(|pq| pq.inputs())
+                .map(|i| i.prevout().clone()),
+        )
+        .collect();
     let sent = SentTransaction::new(
         &tx,
         time::OffsetDateTime::now_utc(),
@@ -495,11 +633,55 @@ where
         &outputs,
         Zatoshis::const_from_u64(terms.fee),
         #[cfg(feature = "transparent-inputs")]
-        &[],
+        &spent,
     );
     db.store_transactions_to_be_sent(&[sent])
         .map_err(Error::Wallet)?;
     Ok(tx.txid())
+}
+
+fn append_coin_outputs<A, E>(
+    params: &impl Parameters,
+    coins: &IronwoodPayment,
+    outputs: &mut Vec<SentTransactionOutput<A>>,
+) -> Result<(), Error<E>> {
+    let network = coins.network();
+    let mut add = |index, recipient_address, value| {
+        outputs.push(SentTransactionOutput::from_parts(
+            index,
+            Recipient::External {
+                recipient_address,
+                output_pool: PoolType::Transparent,
+            },
+            value,
+            None,
+        ))
+    };
+    let legacy = coins.transparent().outputs();
+    for (i, out) in legacy.iter().enumerate() {
+        let addr =
+            transparent::address::TransparentAddress::from_script_pubkey(out.script_pubkey())
+                .filter(|a| &a.script() == out.script_pubkey())
+                .ok_or(Error::Invalid("Unsupported legacy recipient"))?;
+        add(
+            i,
+            zcash_keys::address::Address::Transparent(addr).to_zcash_address(params),
+            *out.value(),
+        );
+    }
+    for (i, out) in coins.pq_transparent().outputs().iter().enumerate() {
+        let coin = out.txout();
+        let addr = UnifiedAddress::from_pq_transparent_receiver(
+            zcash_address::unified::PqScheme::from_byte(coin.scheme()),
+            *coin.commitment(),
+            None,
+            None,
+        );
+        let idx = zcash_primitives::transaction::v7::pq_output_index(legacy.len(), i)
+            .ok_or(Error::Invalid("Invalid vault output index"))?;
+        add(idx as usize, addr.to_zcash_address(network), coin.value());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
