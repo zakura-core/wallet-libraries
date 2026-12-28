@@ -1,4 +1,5 @@
-//! Exercise NU9 proposals on scanned SQLite wallets without a node or a prover.
+//! Exercise NU9 proposals on scanned SQLite wallets without a node.
+mod single;
 use super::*;
 use zcash_client_backend::{
     data_api::{Account, WalletRead, WalletWrite},
@@ -125,7 +126,7 @@ fn a_later_note_can_cover_the_withdrawal_fee() {
     )
     .unwrap();
     assert_eq!(proposal.payment().outputs(), [191_000; 2]);
-    assert_eq!(proposal.payment().inputs().map(|(_, pos)| pos), [2, 0]);
+    assert!(matches!(proposal.payment().inputs(), [(_, 2), (_, 0)]));
 }
 
 #[test]
@@ -160,7 +161,7 @@ fn ironwood_prefers_a_different_transaction_only_if_it_can_pay_the_fee() {
     let (tip, _, _) = st.generate_next_block_multi(&[output(50_000)]);
     st.wallet_mut().update_chain_tip(tip).unwrap();
     st.scan_cached_blocks(tip, 1);
-    assert_eq!(propose(&st).payment().inputs().map(|(_, pos)| pos), [0, 3]);
+    assert!(matches!(propose(&st).payment().inputs(), [(_, 0), (_, 3)]));
 }
 
 #[test]

@@ -43,19 +43,22 @@ pub(super) fn build<D: RecoveryTreeRead, A, R>(
     db: &D,
     keys: &RecoveryKeys,
     proposal: &RecoveryProposal<A>,
-    notes: Pair<R>,
+    notes: &[InputNote<R>],
     ironwood: &TreeState,
     source: &TreeState,
 ) -> Result<Transaction, Error<D::Error>> {
     let p = &proposal.payment;
-    let positions = p.inputs.map(|(_, pos)| pos);
+    let positions: Vec<_> = p.inputs().iter().map(|&(_, pos)| pos).collect();
     let paths = db
         .get_recovery_paths(SectionLevel::PRODUCTION, p.pool, &positions, source)
         .map_err(Error::Wallet)?;
-    let [Some(a), Some(b)] = paths.as_slice() else {
-        return Err(Error::Invalid("Missing recovery paths"));
+    // A missing path for a reviewed note must never turn that note into padding.
+    let (first, second) = match (notes, paths.as_slice()) {
+        ([x], [Some(a)]) => ((x, a), None),
+        ([x, y], [Some(a), Some(b)]) => ((x, a), Some((y, b))),
+        _ => return Err(Error::Invalid("Missing recovery paths")),
     };
-    for (path, pos) in [a, b].into_iter().zip(positions) {
+    for ((_, path), pos) in std::iter::once(first).chain(second).zip(positions) {
         if path.root() != &source.root || path.path().position() != pos {
             return Err(Error::Invalid("Mismatched recovery path"));
         }
@@ -71,64 +74,94 @@ pub(super) fn build<D: RecoveryTreeRead, A, R>(
     let sk = keys.orchard;
     let mut rng = rand::rng();
     let invalid = || Error::Invalid("Recovery inputs do not match their witnesses");
-    if p.pool == Pool::Ironwood {
-        let spend = |note: &Note, path: &CheckedPath| {
-            let Note::Orchard { note, .. } = note else {
-                return None;
-            };
-            let proof = RecoveryPath::new(
-                path.path().position(),
-                LegacyLeaf::from(note),
-                siblings(path)?,
-            )
-            .ok()?;
-            Some(SpendingKeyJoinSplitInput::new(*note, proof))
-        };
-        let inputs = [
-            spend(notes[0].note(), a).ok_or_else(invalid)?,
-            spend(notes[1].note(), b).ok_or_else(invalid)?,
-        ];
-        let witness = SpendingKeyJoinSplitWitness::new(sk, anchor, inputs, outputs, &mut rng)
-            .map_err(|_| invalid())?;
-        return ironwood_joinsplit::Transaction::prove(
-            &key,
-            witness,
-            header,
-            fee,
-            None,
-            [[0; 512]; 2],
-            &mut rng,
-        )
-        .map_err(|e| Error::Proof(format!("{e:?}")))?
-        .try_into()
-        .map_err(|_| Error::Invalid("Invalid Ironwood transaction"));
-    }
-
-    let [left, right] = notes.each_ref().map(|n| n.spending_key_scope());
-    let (a, b) = (
-        closed_path(a).ok_or_else(invalid)?,
-        closed_path(b).ok_or_else(invalid)?,
-    );
     let (sap_key, sap, orchard_key, orchard);
-    let withdrawal = match (p.pool, notes[0].note(), notes[1].note()) {
-        (Pool::Sapling, Note::Sapling(x), Note::Sapling(y)) => {
-            sap = SaplingRecoveryWitness::new(
-                &keys.parent,
-                keys.index,
-                source.root,
-                [(x.clone(), left, a), (y.clone(), right, b)],
+    let withdrawal = match p.pool {
+        Pool::Ironwood => {
+            let spend = |(n, path): (&InputNote<R>, &CheckedPath)| {
+                let Note::Orchard { note, .. } = n.note() else {
+                    return None;
+                };
+                let proof = RecoveryPath::new(
+                    path.path().position(),
+                    LegacyLeaf::from(note),
+                    siblings(path)?,
+                )
+                .ok()?;
+                Some(SpendingKeyJoinSplitInput::new(*note, proof))
+            };
+            let inputs = [
+                spend(first).ok_or_else(invalid)?,
+                match second {
+                    Some(input) => spend(input).ok_or_else(invalid)?,
+                    None => SpendingKeyJoinSplitInput::dummy(&FullViewingKey::from(&sk), &mut rng),
+                },
+            ];
+            let witness = SpendingKeyJoinSplitWitness::new(sk, anchor, inputs, outputs, &mut rng)
+                .map_err(|_| invalid())?;
+            return ironwood_joinsplit::Transaction::prove(
+                &key,
+                witness,
+                header,
+                fee,
+                None,
+                [[0; 512]; 2],
+                &mut rng,
             )
+            .map_err(|e| Error::Proof(format!("{e:?}")))?
+            .try_into()
+            .map_err(|_| Error::Invalid("Invalid Ironwood transaction"));
+        }
+        Pool::Sapling => {
+            let input = |(n, path): (&InputNote<R>, &CheckedPath)| {
+                let Note::Sapling(note) = n.note() else {
+                    return Err(invalid());
+                };
+                Ok((
+                    note.clone(),
+                    n.spending_key_scope(),
+                    closed_path(path).ok_or_else(invalid)?,
+                ))
+            };
+            let a = input(first)?;
+            sap = match second {
+                Some(b) => SaplingRecoveryWitness::new(
+                    &keys.parent,
+                    keys.index,
+                    source.root,
+                    [a, input(b)?],
+                ),
+                None => SaplingRecoveryWitness::single(
+                    &keys.parent,
+                    keys.index,
+                    source.root,
+                    a,
+                    &mut rng,
+                ),
+            }
             .ok_or_else(invalid)?;
             sap_key = SaplingRecoveryKey::compile().map_err(Error::Proof)?;
             Source::Sapling(&sap_key, &sap)
         }
-        (Pool::Orchard, Note::Orchard { note: x, .. }, Note::Orchard { note: y, .. }) => {
-            orchard = OrchardRecoveryWitness::new(sk, source.root, [(*x, left, a), (*y, right, b)])
-                .ok_or_else(invalid)?;
+        Pool::Orchard => {
+            let input = |(n, path): (&InputNote<R>, &CheckedPath)| {
+                let Note::Orchard { note, .. } = n.note() else {
+                    return Err(invalid());
+                };
+                Ok((
+                    *note,
+                    n.spending_key_scope(),
+                    closed_path(path).ok_or_else(invalid)?,
+                ))
+            };
+            let a = input(first)?;
+            orchard = match second {
+                Some(b) => OrchardRecoveryWitness::new(sk, source.root, [a, input(b)?]),
+                None => OrchardRecoveryWitness::single(sk, source.root, a, &mut rng),
+            }
+            .ok_or_else(invalid)?;
             orchard_key = OrchardRecoveryKey::compile().map_err(Error::Proof)?;
             Source::Orchard(&orchard_key, &orchard)
         }
-        _ => return Err(invalid()),
     };
     let fvk = FullViewingKey::from(&sk);
     let padding = std::array::from_fn(|_| SpendingKeyJoinSplitInput::dummy(&fvk, &mut rng));

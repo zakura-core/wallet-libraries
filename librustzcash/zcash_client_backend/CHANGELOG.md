@@ -9,8 +9,9 @@ and this library adheres to Rust's notion of
 
 ### Added
 
-- With `recovery-transactions`, applications can review a two-note NU9 payment
-  into Ironwood before supplying software keys. Both proposal and creation
+- With `recovery-transactions`, applications can review a NU9 payment of one
+  or two notes into Ironwood before supplying software keys. The input slice
+  lists only funded notes. Both proposal and creation
   require a continuous wallet scan through the current tip.
   `read_transaction_for_broadcast` decodes signed recoveries for submission.
   Ordinary history readers continue to reject them.

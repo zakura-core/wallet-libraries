@@ -154,7 +154,9 @@ async fn send(
     let recipient = FullViewingKey::from(&key(to)).address_at(0u32, Scope::External);
     let proposal = propose_recovery(db, network, account, pool, recipient).unwrap();
     if pool == Pool::Ironwood {
-        let [a, b] = proposal.payment().inputs();
+        let [a, b] = proposal.payment().inputs() else {
+            panic!("expected a note from each withdrawal");
+        };
         assert_ne!(a.0.txid(), b.0.txid());
     }
     let frozen = if pool == Pool::Ironwood {

@@ -1,4 +1,4 @@
-//! Two-input NU9 software recoveries. Review a proposal before providing spending keys.
+//! NU9 software recoveries of one or two notes. Review before providing spending keys.
 //! Refresh the compact recovery paths before creation. Private head paths alone are
 //! insufficient for this transaction builder.
 //! As with ordinary sends, broadcast the stored transaction returned by
@@ -81,7 +81,7 @@ impl RecoveryKeys {
 #[derive(Clone, PartialEq, Eq)]
 pub struct RecoveryPayment {
     pool: Pool,
-    inputs: [(NoteId, u32); 2],
+    inputs: Vec<(NoteId, u32)>,
     recipient: orchard::Address,
     value: u64,
     fee: u64,
@@ -93,8 +93,8 @@ impl RecoveryPayment {
     pub fn pool(&self) -> Pool {
         self.pool
     }
-    /// Selected wallet notes and commitment positions.
-    pub fn inputs(&self) -> &[(NoteId, u32); 2] {
+    /// One or two selected wallet notes and their commitment positions, excluding proof padding.
+    pub fn inputs(&self) -> &[(NoteId, u32)] {
         &self.inputs
     }
     /// Ironwood receiver for both outputs.
@@ -142,14 +142,14 @@ fn amounts(pool: Pool, value: u64) -> Option<(u64, [u64; 2])> {
     Some((fee, [net / 2, net - net / 2]))
 }
 
-type Pair<R> = [ReceivedNote<R, Note>; 2];
+type InputNote<R> = ReceivedNote<R, Note>;
 
 fn select<D: InputSource>(
     db: &D,
     account: D::AccountId,
     pool: Pool,
     tip: BlockHeight,
-) -> Result<Pair<D::NoteRef>, Error<D::Error>> {
+) -> Result<Vec<InputNote<D::NoteRef>>, Error<D::Error>> {
     let source = match pool {
         Pool::Sapling => ShieldedPool::Sapling,
         Pool::Orchard => ShieldedPool::Orchard,
@@ -171,11 +171,13 @@ fn select<D: InputSource>(
     });
     eligible
         .retain(|n| n.mined_height().is_some_and(|h| h <= tip) && n.one_time_key_id().is_none());
-    if eligible.len() < 2 {
-        return Err(Error::Invalid("Recovery requires two unlocked mined notes"));
+    match eligible.len() {
+        0 => return Err(Error::Invalid("Recovery requires an unlocked mined note")),
+        1 => return Ok(eligible),
+        _ => {}
     }
     eligible.sort_by_key(|n| n.note_commitment_tree_position());
-    let value = |n: &ReceivedNote<_, Note>| u64::from(n.note().value());
+    let value = |n: &InputNote<_>| u64::from(n.note().value());
     // Keep the oldest pair when possible. If it falls short, the two largest
     // notes cover the fee whenever any pair can. Ties retain position order.
     if amounts(pool, value(&eligible[0]) + value(&eligible[1])).is_none() {
@@ -191,18 +193,22 @@ fn select<D: InputSource>(
         None
     };
     let second = eligible.swap_remove(second.unwrap_or(0));
-    Ok([first, second])
+    Ok(vec![first, second])
 }
 
-fn identities<R>(notes: &Pair<R>) -> Option<[(NoteId, u32); 2]> {
-    let id = |n: &ReceivedNote<R, Note>| {
+fn identities<R>(notes: &[InputNote<R>]) -> Option<Vec<(NoteId, u32)>> {
+    let id = |n: &InputNote<R>| {
         Some((
             NoteId::new(*n.txid(), n.note().pool(), n.output_index()),
             u32::try_from(u64::from(n.note_commitment_tree_position())).ok()?,
         ))
     };
-    let pair = [id(&notes[0])?, id(&notes[1])?];
-    (pair[0].0 != pair[1].0 && pair[0].1 != pair[1].1).then_some(pair)
+    let inputs = notes.iter().map(id).collect::<Option<Vec<_>>>()?;
+    match inputs.as_slice() {
+        [_] => Some(inputs),
+        [a, b] if a.0 != b.0 && a.1 != b.1 => Some(inputs),
+        _ => None,
+    }
 }
 
 // A recovery path establishes inclusion, even if a block we skipped spent the note.
@@ -220,7 +226,7 @@ fn recovery_tip<D: WalletRead>(db: &D) -> Result<(BlockHeight, [u8; 32]), Error<
     Ok((tip, scanned.block_hash().0))
 }
 
-/// Select a pair of mined notes, paying the entire net value to one Ironwood receiver.
+/// Select two mined notes, or the only eligible note, paying the net value to one Ironwood receiver.
 /// The wallet must have scanned every block through its current tip.
 /// No spending keys are required for review.
 pub fn propose_recovery<D, A, E>(
@@ -314,10 +320,10 @@ where
         ));
     }
     let notes = select(db, proposal.account, p.pool, tip)?;
-    if identities(&notes) != Some(p.inputs) {
+    if identities(&notes).as_deref() != Some(p.inputs()) {
         return Err(Error::Invalid("Recovery inputs changed. Review again"));
     }
-    let tx = prove::build(db, keys, proposal, notes, ironwood, source)?;
+    let tx = prove::build(db, keys, proposal, &notes, ironwood, source)?;
     let address = UnifiedAddress::from_receivers(Some(p.recipient), None, None, None, None)
         .ok_or(Error::Invalid("Invalid recovery recipient"))?
         .to_zcash_address(params.network_type());
