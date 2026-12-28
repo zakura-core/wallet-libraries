@@ -94,3 +94,17 @@ fn reject_inconsistent_variants_amounts_and_missing_proofs() {
         assert!(TransactionView::parse_prefix_with_pq_shielded(&changed).is_err());
     }
 }
+
+#[test]
+fn withdrawals_bind_the_destination_and_require_distinct_inputs() {
+    let tx = read(SAPLING);
+    let fields = tx.v7().unwrap();
+    let output = &fields.pq_outputs()[0];
+    let mut changed = SAPLING.to_vec();
+    changed[common::offset_of(SAPLING, output.commitment)] ^= 1;
+    assert_ne!(read(&changed).txid(), tx.txid());
+    let [first, second] = fields.sapling_withdrawal().unwrap().nullifiers;
+    let offset = common::offset_of(SAPLING, second);
+    changed[offset..offset + 32].copy_from_slice(first);
+    assert!(TransactionView::parse_prefix_with_pq_shielded(&changed).is_err());
+}
