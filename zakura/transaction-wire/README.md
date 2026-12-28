@@ -74,7 +74,7 @@ Do not treat a parsed transaction as a valid one. A transaction taken from a
 node's block or mempool was validated by that node; one from anywhere else was
 not.
 
-Version 7 supports the registered NU8 bundle types at variant zero, including the ZIP 233 removal. Use `parse_prefix_with_ironwood_joinsplit` to opt into standalone NU9 Ironwood JoinSplits (4, 1). Pair records come first, then one 1,600-byte payload per pair in the same order. The transaction ID commits separately to compact fields, memos, remaining ciphertexts and payloads. Ordinary Ironwood actions no longer carry payloads. Both entry points reject the retired variant (4, 2).
+Version 7 supports NU8 variant zero. Use `parse_prefix_with_pq_shielded` to opt into NU9 Sapling withdrawals to PQ transparent, Orchard and Ironwood key switches, and Ironwood payments. Read every nullifier separately from the ordered outputs. A switch has ten inputs for two outputs per JoinSplit. Payments can combine two- and five-input records. Proofs and anchors on JoinSplits belong to authorization and do not affect the transaction ID.
 
 The reader checks map ordering, the association of each authorization with its effecting payload, and the layout of each payload. Coinbase heights and deposits must be nonzero, lockbox IDs and miner signal codes must strictly increase, and miner data is limited to 94 bytes. Unknown types or variants return an explicit error. The reader cannot identify an opaque effect without an external digest. It does not validate the balance between bundles or the economic rules for coinbase transactions.
 

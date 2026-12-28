@@ -18,7 +18,7 @@ fn retired_ironwood_action_payloads_are_rejected() {
         };
         assert_eq!(TransactionView::parse_exact(&bytes).unwrap_err(), error);
         assert_eq!(
-            TransactionView::parse_prefix_with_ironwood_joinsplit(&bytes).unwrap_err(),
+            TransactionView::parse_prefix_with_pq_shielded(&bytes).unwrap_err(),
             error
         );
     }
