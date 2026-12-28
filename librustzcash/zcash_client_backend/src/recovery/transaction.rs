@@ -171,17 +171,26 @@ fn select<D: InputSource>(
     });
     eligible
         .retain(|n| n.mined_height().is_some_and(|h| h <= tip) && n.one_time_key_id().is_none());
+    if eligible.len() < 2 {
+        return Err(Error::Invalid("Recovery requires two unlocked mined notes"));
+    }
     eligible.sort_by_key(|n| n.note_commitment_tree_position());
-    let mut iter = eligible.into_iter();
-    let missing = || Error::Invalid("Recovery requires two unlocked mined notes");
-    let first = iter.next().ok_or_else(missing)?;
-    let second = iter.next().ok_or_else(missing)?;
-    // Prefer one note per funding transaction when recovering prior withdrawal proceeds.
-    let second = if pool == Pool::Ironwood && second.txid() == first.txid() {
-        iter.find(|n| n.txid() != first.txid()).unwrap_or(second)
+    let value = |n: &ReceivedNote<_, Note>| u64::from(n.note().value());
+    // Keep the oldest pair when possible. If it falls short, the two largest
+    // notes cover the fee whenever any pair can. Ties retain position order.
+    if amounts(pool, value(&eligible[0]) + value(&eligible[1])).is_none() {
+        eligible.sort_by_key(|n| std::cmp::Reverse(value(n)));
+    }
+    let first = eligible.remove(0);
+    // Prefer a different funding transaction only if it still funds both outputs.
+    let second = if pool == Pool::Ironwood {
+        eligible.iter().position(|n| {
+            n.txid() != first.txid() && amounts(pool, value(&first) + value(n)).is_some()
+        })
     } else {
-        second
+        None
     };
+    let second = eligible.swap_remove(second.unwrap_or(0));
     Ok([first, second])
 }
 
