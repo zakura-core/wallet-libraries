@@ -2611,17 +2611,7 @@ pub(crate) fn mark_transparent_utxo_spent(
     // `transparent_received_outputs` yet, so we have to record the output as spent
     // so that when we eventually detect the output, we can create the spend record.
     if affected_rows == 0 {
-        conn.execute(
-            "INSERT INTO transparent_spend_map (
-                spending_transaction_id,
-                prevout_txid,
-                prevout_output_index
-            )
-            VALUES (:spent_in_tx, :prevout_txid, :prevout_idx)
-            ON CONFLICT (spending_transaction_id, prevout_txid, prevout_output_index)
-            DO NOTHING",
-            spend_params,
-        )?;
+        super::common::record_unlinked_spend(conn, spent_in_tx, outpoint)?;
     }
 
     Ok(affected_rows > 0)
