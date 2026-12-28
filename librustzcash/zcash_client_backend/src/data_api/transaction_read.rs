@@ -78,6 +78,27 @@ pub fn read_transaction_for_broadcast(
     bytes: &[u8],
     legacy: BranchId,
 ) -> std::io::Result<Transaction> {
+    read_with_pq_shielded(bytes, legacy)
+}
+
+/// Decode a funding transaction or spend for transparent coin tracking.
+///
+/// With `pq-shielded-transactions`, this also handles NU9 withdrawals and
+/// Ironwood payments carrying coins. Callers must check the chain and the
+/// outpoint. This does not verify proofs or process shielded notes.
+pub fn read_coin_transaction(bytes: &[u8], legacy: BranchId) -> std::io::Result<Transaction> {
+    let tx = read_with_pq_shielded(bytes, legacy)?;
+    #[cfg(feature = "pq-shielded-transactions")]
+    if tx.pq_shielded().is_some()
+        && tx.transparent_bundle().is_none()
+        && tx.pq_parts().is_none_or(|pq| pq.is_empty())
+    {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(tx)
+}
+
+fn read_with_pq_shielded(bytes: &[u8], legacy: BranchId) -> std::io::Result<Transaction> {
     #[cfg(feature = "pq-shielded-transactions")]
     if bytes.starts_with(&[7, 0, 0, 128])
         && bytes.get(8..12) == Some(&u32::from(BranchId::Nu9).to_le_bytes()[..])

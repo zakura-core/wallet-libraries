@@ -290,7 +290,7 @@ pub(super) fn visit_receipts<P: Parameters>(
 
 /// Decodes the indexed funding transaction and verifies its identity.
 pub(super) fn read_funding(raw: &[u8], txid: &[u8; 32]) -> Result<Transaction, SqliteClientError> {
-    let funding = zcash_client_backend::data_api::read_history_transaction(raw, BranchId::Nu8)?;
+    let funding = zcash_client_backend::data_api::read_coin_transaction(raw, BranchId::Nu8)?;
     if funding.txid().as_ref() != txid {
         return Err(invalid(
             "indexed funding transaction does not match its outpoint",

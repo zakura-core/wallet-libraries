@@ -57,8 +57,10 @@ fn wallet() -> TestState<BlockCache, TestDb, LocalNetwork> {
 }
 
 #[test]
-fn only_local_pq_shielded_transactions_are_read_back_for_broadcast() {
-    use zcash_client_backend::data_api::{read_history_transaction, read_transaction};
+fn coin_tracking_and_broadcast_do_not_enable_ordinary_shielded_ingestion() {
+    use zcash_client_backend::data_api::{
+        read_coin_transaction, read_history_transaction, read_transaction,
+    };
     use zcash_primitives::transaction::{Transaction, v7::Envelope};
     for data in [
         include_bytes!("../../../transaction-wire/tests/fixtures/v7/sapling-withdrawal.bin")
@@ -73,6 +75,16 @@ fn only_local_pq_shielded_transactions_are_read_back_for_broadcast() {
         let envelope = Envelope::read(data).unwrap();
         let header = *envelope.header();
         let tx = Transaction::from_v7_envelope_with_pq_shielded(envelope).unwrap();
+        if tx.pq_parts().is_some_and(|pq| !pq.is_empty()) {
+            let coin = read_coin_transaction(&bytes, BranchId::Nu9).unwrap();
+            assert_eq!(coin.txid(), tx.txid());
+            assert_eq!(coin.pq_parts().unwrap().outputs().len(), 1);
+            let mut trailing = bytes.clone();
+            trailing.push(0);
+            assert!(read_coin_transaction(&trailing, BranchId::Nu9).is_err());
+        } else {
+            assert!(read_coin_transaction(&bytes, BranchId::Nu9).is_err());
+        }
         assert!(read_history_transaction(&bytes, BranchId::Nu9).is_err());
         assert!(read_transaction(&bytes, BranchId::Nu9).is_err());
 
