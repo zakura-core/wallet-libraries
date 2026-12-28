@@ -30,3 +30,8 @@ The two Ironwood JoinSplit binary fixtures and their expected transaction IDs co
 They use short placeholder proofs for framing tests.
 The three `opaque_payload_*.hex` vectors and `signed_ironwood.hex` retain the retired
 action payload encoding as negative cases.
+
+The original pair encodings above are now rejection cases. The withdrawal,
+two switches and mixed payment come from [Zakura’s NU9 fixtures](https://github.com/zakura-core/zakura/tree/24c2de577/crates/zakura-chain/src/transaction/v7/tests).
+Each proof is replaced with one byte and its lengths adjusted. The original
+effects and anchors are unchanged. These fixtures exercise parsing only.
