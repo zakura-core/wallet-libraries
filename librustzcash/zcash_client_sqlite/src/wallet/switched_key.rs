@@ -7,7 +7,10 @@
 
 use std::collections::HashMap;
 
-use orchard::{Address, keys::FullViewingKey};
+use orchard::{
+    Address,
+    keys::{FullViewingKey, IncomingViewingKey, Scope},
+};
 use rusqlite::{Connection, OptionalExtension, named_params};
 use zcash_client_backend::data_api::{
     Account as _,
@@ -119,6 +122,17 @@ pub(crate) fn scanned_from(
             |row| row.get(0),
         )?;
     Ok(unscanned_end.unwrap_or(0).into())
+}
+
+/// The incoming viewing key of the switched key of `account` for `scope`.
+pub(super) fn ivk(
+    conn: &Connection,
+    account: AccountRef,
+    scope: Scope,
+) -> Result<IncomingViewingKey, SqliteClientError> {
+    get_key(conn, account)?
+        .map(|key| key.to_ivk(scope))
+        .ok_or_else(|| corrupt("missing switched Ironwood key"))
 }
 
 /// The address of `output` if the switched key of `account` received it.

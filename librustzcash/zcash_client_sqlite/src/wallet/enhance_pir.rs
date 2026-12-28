@@ -1123,7 +1123,7 @@ fn pending_note<P: Parameters>(
         [u8; 32],
         [u8; 52],
         Option<i64>,
-        Option<[u8; 43]>,
+        bool,
     )> = conn
         .query_row(
             concat!(
@@ -1136,7 +1136,7 @@ fn pending_note<P: Parameters>(
              )
              SELECT t.txid, rn.action_index, a.uuid, rn.diversifier, rn.value,
                     rn.rho, rn.rseed, rn.note_version, rn.recipient_key_scope, rn.ephemeral_key, rn.compact_ciphertext, rn.one_time_key_id,
-                    rn.switched_recipient
+                    rn.switched_recipient IS NOT NULL
              FROM q
              JOIN ironwood_received_notes rn ON rn.id = q.received_note_id
              JOIN transactions t ON t.id_tx = rn.transaction_id
@@ -1187,7 +1187,7 @@ fn pending_note<P: Parameters>(
         ephemeral_key,
         compact_ciphertext,
         one_time_key_id,
-        switched_recipient,
+        is_switched,
     )) = raw
     else {
         return Ok(None);
@@ -1208,6 +1208,7 @@ fn pending_note<P: Parameters>(
     let ivk = match one_time_key_id {
         #[cfg(feature = "orchard")]
         Some(id) => super::one_time_ivk::queued_note_ivk(conn, &account, id, scope, diversifier)?,
+        _ if is_switched => super::switched_key::ivk(conn, account.internal_id(), scope)?,
         _ => match scope {
             Scope::External => account.uivk().orchard().clone(),
             Scope::Internal => account
@@ -1221,10 +1222,7 @@ fn pending_note<P: Parameters>(
             )
         })?,
     };
-    let recipient = match switched_recipient {
-        Some(bytes) => super::switched_key::recipient(&bytes)?,
-        None => ivk.address(diversifier),
-    };
+    let recipient = ivk.address(diversifier);
     let rho = Option::from(Rho::from_bytes(&rho)).ok_or_else(|| {
         SqliteClientError::CorruptedData("Invalid queued Ironwood rho".to_owned())
     })?;
