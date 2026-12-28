@@ -157,7 +157,7 @@ use {
             CoinbaseFilter, TransactionsInvolvingAddress, TransparentBalances,
             ll::wallet::generate_transparent_gap_addresses,
         },
-        decrypt_transaction,
+        decrypt_transaction_with_switched_keys,
         fees::StandardFeeRule,
         wallet::TransparentAddressMetadata,
     },
@@ -1100,6 +1100,30 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
 
         Ok(())
     }
+
+    /// Records `key` as the switched Ironwood viewing key of `account`, see
+    /// [`WalletRead::get_switched_ironwood_keys`]. The blocks from NU9 on that the wallet has
+    /// scanned already are queued to be scanned again. Recording the same key again does
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteClientError::BadAccountData`] if `key` does not have the `ak` and `nk` of
+    /// the account's Orchard viewing key with another `rivk`, or if the account has another
+    /// switched key.
+    #[cfg(feature = "orchard")]
+    pub fn set_switched_ironwood_key(
+        &mut self,
+        account: AccountUuid,
+        key: &orchard::keys::FullViewingKey,
+    ) -> Result<(), SqliteClientError>
+    where
+        P: consensus::Parameters,
+    {
+        self.transactionally(|wdb| {
+            wallet::switched_key::set_key(wdb.conn.0, &wdb.params, account, key)
+        })
+    }
 }
 
 #[cfg(feature = "transparent-inputs")]
@@ -1363,6 +1387,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
                     ConfirmationsPolicy::MIN,
                     exclude,
                     ShieldedPool::Sapling,
+                    wallet::common::NoteKeys::Account,
                     wallet::sapling::to_received_note,
                     wallet::common::NoteRequest::Unspent,
                     lock_filter,
@@ -1380,6 +1405,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
                     ConfirmationsPolicy::MIN,
                     exclude,
                     ShieldedPool::Orchard,
+                    wallet::common::NoteKeys::Account,
                     |params, pool, row| {
                         wallet::orchard::to_received_note(self.conn.borrow(), params, pool, row)
                     },
@@ -1399,6 +1425,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
                     ConfirmationsPolicy::MIN,
                     exclude,
                     ShieldedPool::Ironwood,
+                    wallet::common::NoteKeys::Account,
                     |params, pool, row| {
                         wallet::orchard::to_received_note(self.conn.borrow(), params, pool, row)
                     },
@@ -1812,6 +1839,13 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
         &self,
     ) -> Result<HashMap<Self::AccountId, UnifiedFullViewingKey>, Self::Error> {
         wallet::get_unified_full_viewing_keys(self.conn.borrow(), &self.params)
+    }
+
+    #[cfg(feature = "orchard")]
+    fn get_switched_ironwood_keys(
+        &self,
+    ) -> Result<HashMap<Self::AccountId, orchard::keys::FullViewingKey>, Self::Error> {
+        wallet::switched_key::get_keys(self.conn.borrow())
     }
 
     fn get_memo(&self, note_id: NoteId) -> Result<Option<Memo>, Self::Error> {
@@ -3480,6 +3514,25 @@ where
 }
 
 impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P, CL, R> {
+    /// Records `key` as the switched Ironwood viewing key of `account`, see
+    /// [`WalletRead::get_switched_ironwood_keys`]. The blocks from NU9 on that the wallet has
+    /// scanned already are queued to be scanned again. Recording the same key again does
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteClientError::BadAccountData`] if `key` does not have the `ak` and `nk` of
+    /// the account's Orchard viewing key with another `rivk`, or if the account has another
+    /// switched key.
+    #[cfg(feature = "orchard")]
+    pub fn set_switched_ironwood_key(
+        &mut self,
+        account: AccountUuid,
+        key: &orchard::keys::FullViewingKey,
+    ) -> Result<(), SqliteClientError> {
+        wallet::switched_key::set_key(self.conn.0, &self.params, account, key)
+    }
+
     /// Derives the address at `diversifier_index` from `uivk` and records it as exposed at
     /// `exposed_at`, the shared step of [`WalletWrite::get_address_for_index`] and
     /// [`WalletWrite::get_addresses_for_index_range`]. Returns `Ok(None)` when no address
@@ -5159,8 +5212,15 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
                 continue;
             }
             tracing::info!("Attributing the sent outputs of transaction {txid} to its funder");
-            let ufvks = wallet::get_unified_full_viewing_keys(self.conn.borrow(), &params)?;
-            let d_tx = decrypt_transaction(&params, mined_height, Some(tip), &tx, &ufvks);
+            let d_tx = decrypt_transaction_with_switched_keys(
+                &params,
+                mined_height,
+                Some(tip),
+                &tx,
+                &wallet::get_unified_full_viewing_keys(self.conn.borrow(), &params)?,
+                #[cfg(feature = "orchard")]
+                &wallet::switched_key::get_keys(self.conn.borrow())?,
+            );
             store_decrypted_tx(self, &params, self.gap_limits, tip, d_tx)?;
         }
         Ok(())
@@ -5228,7 +5288,8 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
         )
     }
 
-    /// Returns every Ironwood note received by `height` that was unspent at that height.
+    /// Returns every Ironwood note received by `height` that was unspent at that height, except
+    /// those of the account's switched key.
     ///
     /// This does not apply transaction construction filters or check witness availability.
     /// Use [`Self::generate_ironwood_witnesses_at_historical_height`] to check the latter.
@@ -5246,6 +5307,39 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
             &self.params,
             account,
             height,
+        )
+    }
+
+    /// Returns the unspent notes that the switched key of `account` received and that have the
+    /// confirmations that `confirmations_policy` requires, except those in `exclude` and those
+    /// that `lock_filter` rules out.
+    ///
+    /// Ordinary transactions cannot spend them. A Bonsai payment does, with paths in the
+    /// rehashed Ironwood note tree.
+    pub fn select_switched_ironwood_notes(
+        &self,
+        account: AccountUuid,
+        target_height: TargetHeight,
+        confirmations_policy: ConfirmationsPolicy,
+        exclude: &[ReceivedNoteId],
+        lock_filter: LockFilter<'_>,
+    ) -> Result<Vec<ReceivedNote<ReceivedNoteId, orchard::note::Note>>, SqliteClientError> {
+        let conn = self.conn.borrow();
+        // The payment picks its own anchor in the rehashed tree, so only the confirmations limit
+        // how recent a note is.
+        let anchor_height = target_height - u32::from(confirmations_policy.trusted());
+        wallet::common::select_unspent_notes(
+            conn,
+            &self.params,
+            account,
+            target_height,
+            confirmations_policy,
+            exclude,
+            ShieldedPool::Ironwood,
+            wallet::common::NoteKeys::Switched,
+            |params, pool, row| wallet::orchard::to_received_note(conn, params, pool, row),
+            wallet::common::NoteRequest::Spendable { anchor_height },
+            lock_filter,
         )
     }
 

@@ -87,6 +87,12 @@ pub struct CompactTx {
     /// Ordinary Orchard spends appear only in actions.
     #[prost(bytes = "vec", repeated, tag = "12")]
     pub orchard_spend_nullifiers: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+    /// Ztreamer extension. Each entry is a 32-byte Ironwood nullifier of a JoinSplit
+    /// that spends more notes than it makes, in transaction order. Mark matching notes
+    /// spent without appending a leaf. The nullifiers that its outputs take as their
+    /// rho appear only in ironwoodActions.
+    #[prost(bytes = "vec", repeated, tag = "13")]
+    pub ironwood_spend_nullifiers: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
     /// `CompactTxIn` values corresponding to the `vin` entries of the full transaction.
     ///
     /// Note: the single null-outpoint input for coinbase transactions is omitted. Light

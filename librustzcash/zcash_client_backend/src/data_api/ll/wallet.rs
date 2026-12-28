@@ -1095,17 +1095,9 @@ where
             .flat_map(|b| b.shielded_spends().iter())
             .map(|spend| spend.nullifier()),
         #[cfg(feature = "orchard")]
-        d_tx.tx()
-            .orchard_bundle()
-            .iter()
-            .flat_map(|b| b.actions().iter())
-            .map(|action| action.nullifier()),
+        d_tx.tx().orchard_spent_note_nullifiers(),
         #[cfg(feature = "orchard")]
-        d_tx.tx()
-            .ironwood_bundle()
-            .iter()
-            .flat_map(|b| b.actions().iter())
-            .map(|action| action.nullifier()),
+        d_tx.tx().ironwood_spent_note_nullifiers(),
     )?;
 
     // A flag used to determine whether it is necessary to query for transactions that

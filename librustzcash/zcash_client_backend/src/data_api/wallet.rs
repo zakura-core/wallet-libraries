@@ -49,7 +49,7 @@ use crate::{
         error::{AcceptanceError, Error},
         wallet::input_selection::propose_send_max,
     },
-    decrypt_transaction,
+    decrypt_transaction_with_switched_keys,
     fees::{
         ChangeStrategy, DustOutputPolicy, StandardFeeRule, standard::SingleOutputChangeStrategy,
     },
@@ -271,12 +271,14 @@ where
     // Fetch the UnifiedFullViewingKeys we are tracking
     let ufvks = data.get_unified_full_viewing_keys()?;
 
-    data.store_decrypted_tx(decrypt_transaction(
+    data.store_decrypted_tx(decrypt_transaction_with_switched_keys(
         params,
         mined_height.map_or_else(|| data.get_tx_height(tx.txid()), |h| Ok(Some(h)))?,
         data.chain_height()?,
         tx,
         &ufvks,
+        #[cfg(feature = "orchard")]
+        &data.get_switched_ironwood_keys()?,
     ))?;
 
     Ok(())

@@ -49,7 +49,7 @@ fn pir_candidate_rejects_every_explicit_non_ironwood_field() {
         ..empty
     };
     assert!(super::is_ironwood_pir_candidate(&pure));
-    for field in 0..6 {
+    for field in 0..7 {
         let mut mixed = pure.clone();
         match field {
             0 => mixed.vin.push(Default::default()),
@@ -58,6 +58,7 @@ fn pir_candidate_rejects_every_explicit_non_ironwood_field() {
             3 => mixed.outputs.push(Default::default()),
             4 => mixed.actions.push(Default::default()),
             5 => mixed.orchard_spend_nullifiers.push(vec![0; 32]),
+            6 => mixed.ironwood_spend_nullifiers.push(vec![0; 32]),
             _ => unreachable!(),
         }
         assert!(!super::is_ironwood_pir_candidate(&mixed), "field {field}");

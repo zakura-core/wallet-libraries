@@ -340,24 +340,34 @@ where
 
         sapling_nullifier_map.push((tx_index, txid, sapling_unlinked_nullifiers));
 
+        // The nullifiers of a pool's actions and then `others`, those of the notes that a
+        // transaction spends without adding an output for each.
         #[cfg(feature = "orchard")]
-        let orchard_spends = {
-            // Withdrawals spend Orchard notes without adding Orchard outputs.
-            let orchard_spend_nfs = tx
-                .actions
-                .iter()
+        let spend_nfs = |pool_type,
+                         actions: &[crate::proto::compact_formats::CompactOrchardAction],
+                         others: &[Vec<u8>]| {
+            (actions.iter())
                 .map(|action| &action.nullifier)
-                .chain(&tx.orchard_spend_nullifiers)
+                .chain(others)
                 .enumerate()
                 .map(|(index, bytes)| {
                     crate::proto::orchard_nullifier(bytes).map_err(|_| ScanError::EncodingInvalid {
                         at_height: cur_height,
                         txid,
-                        pool_type: ShieldedPool::Orchard,
+                        pool_type,
                         index,
                     })
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect::<Result<Vec<_>, _>>()
+        };
+
+        #[cfg(feature = "orchard")]
+        let orchard_spends = {
+            let orchard_spend_nfs = spend_nfs(
+                ShieldedPool::Orchard,
+                &tx.actions,
+                &tx.orchard_spend_nullifiers,
+            )?;
             let (orchard_spends, orchard_unlinked_nullifiers) = find_spent(
                 &orchard_spend_nfs,
                 &nullifiers.orchard,
@@ -370,19 +380,11 @@ where
 
         #[cfg(feature = "orchard")]
         let ironwood_spends = {
-            let ironwood_spend_nfs = tx
-                .ironwood_actions
-                .iter()
-                .enumerate()
-                .map(|(index, spend)| {
-                    spend.nf().map_err(|_| ScanError::EncodingInvalid {
-                        at_height: cur_height,
-                        txid,
-                        pool_type: ShieldedPool::Ironwood,
-                        index,
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let ironwood_spend_nfs = spend_nfs(
+                ShieldedPool::Ironwood,
+                &tx.ironwood_actions,
+                &tx.ironwood_spend_nullifiers,
+            )?;
             let (ironwood_spends, ironwood_unlinked_nullifiers) = find_spent(
                 &ironwood_spend_nfs,
                 &nullifiers.ironwood,

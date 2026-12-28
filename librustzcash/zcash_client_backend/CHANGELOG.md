@@ -9,6 +9,17 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- Scans and `decrypt_and_store_transaction` find the Ironwood notes at an
+  account's addresses that commit to a Bonsai public key.
+  `WalletRead::get_switched_ironwood_keys` returns the viewing key of these
+  addresses, and `decrypt_transaction_with_switched_keys` takes it.
+  `AccountBalance::switched_ironwood_balance` counts these notes, and
+  `AccountBalance::ironwood_balance` leaves them out.
+- `decrypt_transaction` and `read_history_transaction` read key switches and
+  Bonsai payments, and storing one marks every note it spends as spent.
+- `CompactTx::ironwood_spend_nullifiers`, the nullifiers of a key switch that
+  none of its outputs takes. Scans mark the matching notes as spent.
+
 - With `recovery-transactions`, applications can review a NU9 payment of one
   or two notes into Ironwood before supplying software keys. The input slice
   lists only funded notes. Both proposal and creation

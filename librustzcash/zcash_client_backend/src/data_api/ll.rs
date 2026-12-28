@@ -102,16 +102,22 @@ impl TxMeta for Transaction {
 
     #[cfg(feature = "orchard")]
     fn orchard_spent_note_nullifiers(&self) -> impl Iterator<Item = &::orchard::note::Nullifier> {
+        let key_switch = (self.orchard_key_switch().into_iter())
+            .flat_map(|bundle| bundle.spends().iter().flat_map(|spend| &spend.nullifiers));
         self.orchard_bundle()
             .into_iter()
             .flat_map(|bundle| bundle.actions().iter().map(|action| action.nullifier()))
+            .chain(key_switch)
     }
 
     #[cfg(feature = "orchard")]
     fn ironwood_spent_note_nullifiers(&self) -> impl Iterator<Item = &::orchard::note::Nullifier> {
+        let joinsplits = (self.bonsai_joinsplits().into_iter())
+            .flat_map(|bundle| bundle.joinsplits().iter().flat_map(|js| &js.nullifiers));
         self.ironwood_bundle()
             .into_iter()
             .flat_map(|bundle| bundle.actions().iter().map(|action| action.nullifier()))
+            .chain(joinsplits)
     }
 
     fn fee_paid<E, F>(&self, get_prevout: F) -> Result<Option<Zatoshis>, E>

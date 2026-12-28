@@ -78,6 +78,12 @@ message CompactTx {
     // Ordinary Orchard spends appear only in actions.
     repeated bytes orchardSpendNullifiers = 12;
 
+    // Ztreamer extension. Each entry is a 32-byte Ironwood nullifier of a JoinSplit
+    // that spends more notes than it makes, in transaction order. Mark matching notes
+    // spent without appending a leaf. The nullifiers that its outputs take as their
+    // rho appear only in ironwoodActions.
+    repeated bytes ironwoodSpendNullifiers = 13;
+
     // `CompactTxIn` values corresponding to the `vin` entries of the full transaction.
     //
     // Note: the single null-outpoint input for coinbase transactions is omitted. Light

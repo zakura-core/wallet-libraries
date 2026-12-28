@@ -3039,6 +3039,23 @@ fn fake_compact_block_from_tx(
         }
     }
 
+    #[cfg(feature = "orchard")]
+    if let Some(bundle) = tx.bonsai_joinsplits() {
+        for joinsplit in bundle.joinsplits() {
+            let (rhos, others) = joinsplit.nullifiers.split_at(joinsplit.outputs.len());
+            for (nullifier, output) in rhos.iter().zip(&joinsplit.outputs) {
+                ctx.ironwood_actions.push(CompactOrchardAction {
+                    nullifier: nullifier.to_bytes().to_vec(),
+                    cmx: output.cmx().to_bytes().to_vec(),
+                    ephemeral_key: output.ephemeral_key().0.to_vec(),
+                    ciphertext: output.enc_ciphertext()[..52].to_vec(),
+                });
+            }
+            ctx.ironwood_spend_nullifiers
+                .extend(others.iter().map(|nf| nf.to_bytes().to_vec()));
+        }
+    }
+
     fake_compact_block_from_compact_tx(
         ctx,
         height,

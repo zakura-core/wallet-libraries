@@ -91,7 +91,9 @@ mod task;
 #[cfg(feature = "tor-client")]
 pub mod tor;
 
-pub use decrypt::{DecryptedOutput, TransferType, decrypt_transaction};
+pub use decrypt::{
+    DecryptedOutput, TransferType, decrypt_transaction, decrypt_transaction_with_switched_keys,
+};
 
 /// Starts process-lifetime Orchard proving-key warm-up if it has not started.
 ///

@@ -271,6 +271,7 @@ mod tests {
             "recovery_note_paths",
             "recovery_sections",
             "recovery_tail_blocks",
+            "switched_ironwood_keys",
             "transparent_detail_work",
             "transparent_tx_display",
             "transparent_tx_display_outputs",

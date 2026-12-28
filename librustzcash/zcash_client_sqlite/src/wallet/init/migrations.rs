@@ -72,6 +72,7 @@ mod status_inclusion_evidence;
 mod status_reconfirmation;
 mod support_legacy_sqlite;
 mod support_zcashd_wallet_import;
+mod switched_ironwood_keys;
 mod transaction_reconfirmation_receipts;
 mod transactions_mined_height_index;
 mod transparent_activation_schema;
@@ -209,6 +210,7 @@ pub mod ids {
         status_reconfirmation::MIGRATION_ID as STATUS_RECONFIRMATION,
         support_legacy_sqlite::MIGRATION_ID as SUPPORT_LEGACY_SQLITE,
         support_zcashd_wallet_import::MIGRATION_ID as SUPPORT_ZCASHD_WALLET_IMPORT,
+        switched_ironwood_keys::MIGRATION_ID as SWITCHED_IRONWOOD_KEYS,
         transaction_reconfirmation_receipts::MIGRATION_ID as TRANSACTION_RECONFIRMATION_RECEIPTS,
         transactions_mined_height_index::MIGRATION_ID as TRANSACTIONS_MINED_HEIGHT_INDEX,
         transparent_activation_schema::MIGRATION_ID as TRANSPARENT_ACTIVATION_SCHEMA,
@@ -465,6 +467,7 @@ pub(super) fn all_migrations<
         }),
         Box::new(pq_transparent_compact_storage::Migration),
         Box::new(pq_transparent_change_holds::Migration),
+        Box::new(switched_ironwood_keys::Migration),
         #[cfg(feature = "recovery-trees")]
         Box::new(recovery_trees::Migration),
         #[cfg(feature = "recovery-trees")]
@@ -784,11 +787,14 @@ pub(crate) fn forget_txid_enhancement(conn: &rusqlite::Connection) {
 
 /// Leaf migrations as of the current repository state.
 #[cfg(not(feature = "recovery-trees"))]
-pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[pq_transparent_change_holds::MIGRATION_ID];
+pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[switched_ironwood_keys::MIGRATION_ID];
 
 /// Leaf migrations as of the current repository state.
 #[cfg(feature = "recovery-trees")]
-pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[recovery_heads::MIGRATION_ID];
+pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[
+    recovery_heads::MIGRATION_ID,
+    switched_ironwood_keys::MIGRATION_ID,
+];
 
 pub(super) fn verify_network_compatibility<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
@@ -947,6 +953,7 @@ pub(crate) mod tests {
             ids::STANDALONE_P2SH,
             ids::SUPPORT_LEGACY_SQLITE,
             ids::SUPPORT_ZCASHD_WALLET_IMPORT,
+            ids::SWITCHED_IRONWOOD_KEYS,
             ids::TRANSPARENT_ACTIVITY_METADATA,
             ids::TRANSPARENT_ACTIVATION_SCHEMA,
             ids::TRANSPARENT_SHARED_DERIVATIONS,

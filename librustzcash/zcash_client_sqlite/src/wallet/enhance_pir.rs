@@ -1123,6 +1123,7 @@ fn pending_note<P: Parameters>(
         [u8; 32],
         [u8; 52],
         Option<i64>,
+        Option<[u8; 43]>,
     )> = conn
         .query_row(
             concat!(
@@ -1134,7 +1135,8 @@ fn pending_note<P: Parameters>(
                 WHERE :metadata AND rn.commitment_tree_position = m.commitment_tree_position
              )
              SELECT t.txid, rn.action_index, a.uuid, rn.diversifier, rn.value,
-                    rn.rho, rn.rseed, rn.note_version, rn.recipient_key_scope, rn.ephemeral_key, rn.compact_ciphertext, rn.one_time_key_id
+                    rn.rho, rn.rseed, rn.note_version, rn.recipient_key_scope, rn.ephemeral_key, rn.compact_ciphertext, rn.one_time_key_id,
+                    rn.switched_recipient
              FROM q
              JOIN ironwood_received_notes rn ON rn.id = q.received_note_id
              JOIN transactions t ON t.id_tx = rn.transaction_id
@@ -1167,6 +1169,7 @@ fn pending_note<P: Parameters>(
                     row.get(9)?,
                     row.get(10)?,
                     row.get(11)?,
+                    row.get(12)?,
                 ))
             },
         )
@@ -1184,6 +1187,7 @@ fn pending_note<P: Parameters>(
         ephemeral_key,
         compact_ciphertext,
         one_time_key_id,
+        switched_recipient,
     )) = raw
     else {
         return Ok(None);
@@ -1217,7 +1221,10 @@ fn pending_note<P: Parameters>(
             )
         })?,
     };
-    let recipient = ivk.address(diversifier);
+    let recipient = match switched_recipient {
+        Some(bytes) => super::switched_key::recipient(&bytes)?,
+        None => ivk.address(diversifier),
+    };
     let rho = Option::from(Rho::from_bytes(&rho)).ok_or_else(|| {
         SqliteClientError::CorruptedData("Invalid queued Ironwood rho".to_owned())
     })?;

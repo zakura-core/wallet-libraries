@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, hash::Hash};
 
 use sapling::note_encryption::{PreparedIncomingViewingKey, SaplingDomain};
 use zcash_keys::keys::UnifiedFullViewingKey;
@@ -17,8 +17,16 @@ use zip32::Scope;
 use crate::data_api::DecryptedTransaction;
 
 #[cfg(feature = "orchard")]
-use orchard::note_encryption::{
-    DomainVersion, IronwoodVersion, NoteEncryptionDomain, OrchardVersion,
+use {
+    orchard::{
+        keys::{FullViewingKey, OutgoingViewingKey},
+        note::Rho,
+        note_encryption::{
+            DomainVersion, IronwoodDomain, IronwoodVersion, NoteEncryptionDomain, OrchardVersion,
+        },
+    },
+    zcash_note_encryption::{ENC_CIPHERTEXT_SIZE, ShieldedOutput},
+    zcash_protocol::value::ZatBalance,
 };
 
 /// An enumeration of the possible relationships a TXO can have to the wallet.
@@ -129,12 +137,42 @@ impl<A> DecryptedOutput<orchard::note::Note, A> {
 /// - `tx`: The transaction to decrypt.
 /// - `ufvks`: The [`UnifiedFullViewingKey`]s to use in trial decryption, keyed
 ///   by the identifiers for the wallet accounts they correspond to.
-pub fn decrypt_transaction<'a, P: consensus::Parameters, AccountId: Copy>(
+///
+/// This does not find the outputs of an account's switched Ironwood key, see
+/// [`decrypt_transaction_with_switched_keys`].
+pub fn decrypt_transaction<'a, P: consensus::Parameters, AccountId: Copy + Eq + Hash>(
     params: &P,
     mined_height: Option<BlockHeight>,
     chain_tip_height: Option<BlockHeight>,
     tx: &'a Transaction,
     ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+) -> DecryptedTransaction<'a, Transaction, AccountId> {
+    decrypt_transaction_with_switched_keys(
+        params,
+        mined_height,
+        chain_tip_height,
+        tx,
+        ufvks,
+        #[cfg(feature = "orchard")]
+        &HashMap::new(),
+    )
+}
+
+/// Like [`decrypt_transaction`], and also tries the `switched` keys of the accounts that have
+/// one. See [`WalletRead::get_switched_ironwood_keys`].
+///
+/// [`WalletRead::get_switched_ironwood_keys`]: crate::data_api::WalletRead::get_switched_ironwood_keys
+pub fn decrypt_transaction_with_switched_keys<
+    'a,
+    P: consensus::Parameters,
+    AccountId: Copy + Eq + Hash,
+>(
+    params: &P,
+    mined_height: Option<BlockHeight>,
+    chain_tip_height: Option<BlockHeight>,
+    tx: &'a Transaction,
+    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    #[cfg(feature = "orchard")] switched: &HashMap<AccountId, FullViewingKey>,
 ) -> DecryptedTransaction<'a, Transaction, AccountId> {
     let zip212_enforcement = zip212_enforcement(
         params,
@@ -201,95 +239,31 @@ pub fn decrypt_transaction<'a, P: consensus::Parameters, AccountId: Copy>(
         })
         .collect();
 
-    // Trial-decrypt an Orchard-family (Orchard or Ironwood) bundle. The two bundle kinds are
-    // protocol-equivalent for trial decryption: both are Orchard-shaped and use the account's
-    // Orchard viewing keys. They differ only in the note plaintext version their domain accepts
-    // (selected by `V`: version 2 for [`OrchardVersion`], version 3 for [`IronwoodVersion`]) and
-    // in the value pool their notes belong to. Decrypting a bundle under the other kind's domain
-    // would silently detect nothing.
+    // Orchard and Ironwood outputs use the same viewing keys. They differ in the note plaintext
+    // version that their domain accepts and in the value pool of their notes. An account's
+    // switched key receives only Ironwood notes.
     #[cfg(feature = "orchard")]
-    fn decrypt_orchard_protocol_bundle<V: DomainVersion, AccountId: Copy>(
-        ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
-        bundle: &orchard::bundle::Bundle<
-            orchard::bundle::Authorized,
-            zcash_protocol::value::ZatBalance,
-        >,
-        pool: orchard::ValuePool,
-    ) -> impl Iterator<Item = DecryptedOutput<(orchard::Note, orchard::ValuePool), AccountId>> {
-        let shielded_pool = crate::wallet::shielded_pool_for_value_pool(pool);
-        ufvks
-            .iter()
-            .flat_map(|(account, ufvk)| ufvk.orchard().into_iter().map(|fvk| (*account, fvk)))
-            .flat_map(move |(account, fvk)| {
-                let ivk_external =
-                    orchard::keys::PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::External));
-                let ivk_internal =
-                    orchard::keys::PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::Internal));
-                let ovk = fvk.to_ovk(Scope::External);
-
-                bundle
-                    .actions()
-                    .iter()
-                    .enumerate()
-                    .flat_map(move |(index, action)| {
-                        let domain = NoteEncryptionDomain::<V>::for_action(action);
-                        let decrypted = try_note_decryption(&domain, &ivk_external, action)
-                            .map(|ret| (ret, TransferType::Incoming))
-                            .or_else(|| {
-                                try_note_decryption(&domain, &ivk_internal, action)
-                                    .map(|ret| (ret, TransferType::AccountInternal))
-                            });
-                        decrypted
-                            .or_else(|| {
-                                try_output_recovery_with_ovk(
-                                    &domain,
-                                    &ovk,
-                                    action,
-                                    action.cv_net(),
-                                    &action.encrypted_note().out_ciphertext,
-                                )
-                                .map(|ret| (ret, TransferType::Outgoing))
-                            })
-                            .into_iter()
-                            .map(move |((note, _, memo), transfer_type)| {
-                                DecryptedOutput::new(
-                                    index,
-                                    (note, pool),
-                                    shielded_pool,
-                                    account,
-                                    MemoBytes::from_bytes(&memo).expect("correct length"),
-                                    transfer_type,
-                                )
-                            })
-                    })
-            })
-    }
+    let orchard_keys = (ufvks.iter())
+        .filter_map(|(account, ufvk)| Some((*account, vec![ufvk.orchard()?])))
+        .collect::<Vec<_>>();
+    #[cfg(feature = "orchard")]
+    let orchard_outputs = decrypt_actions::<OrchardVersion, _>(
+        &orchard_keys,
+        orchard::ValuePool::Orchard,
+        tx.orchard_bundle(),
+    );
 
     #[cfg(feature = "orchard")]
-    let orchard_outputs = tx
-        .orchard_bundle()
-        .iter()
-        .flat_map(|bundle| {
-            decrypt_orchard_protocol_bundle::<OrchardVersion, _>(
-                ufvks,
-                bundle,
-                orchard::ValuePool::Orchard,
-            )
-        })
-        .collect();
-
-    #[cfg(feature = "orchard")]
-    let ironwood_outputs = tx
-        .ironwood_bundle()
-        .iter()
-        .flat_map(|bundle| {
-            decrypt_orchard_protocol_bundle::<IronwoodVersion, _>(
-                ufvks,
-                bundle,
-                orchard::ValuePool::Ironwood,
-            )
-        })
-        .collect();
+    let ironwood_outputs = {
+        let mut keys = orchard_keys;
+        for (account, account_keys) in &mut keys {
+            account_keys.extend(switched.get(account));
+        }
+        let pool = orchard::ValuePool::Ironwood;
+        let mut outputs = decrypt_actions::<IronwoodVersion, _>(&keys, pool, tx.ironwood_bundle());
+        outputs.extend(decrypt_joinsplits(&keys, pool, tx));
+        outputs
+    };
 
     DecryptedTransaction::new(
         mined_height,
@@ -300,6 +274,101 @@ pub fn decrypt_transaction<'a, P: consensus::Parameters, AccountId: Copy>(
         #[cfg(feature = "orchard")]
         ironwood_outputs,
     )
+}
+
+/// Decrypts the outputs of an Orchard-shaped bundle, see [`decrypt_orchard_outputs`].
+#[cfg(feature = "orchard")]
+fn decrypt_actions<V: DomainVersion, AccountId: Copy>(
+    keys: &[(AccountId, Vec<&FullViewingKey>)],
+    pool: orchard::ValuePool,
+    bundle: Option<&orchard::Bundle<orchard::bundle::Authorized, ZatBalance>>,
+) -> Vec<DecryptedOutput<(orchard::Note, orchard::ValuePool), AccountId>> {
+    let outputs = (bundle.into_iter())
+        .flat_map(|bundle| bundle.actions())
+        .map(|action| (NoteEncryptionDomain::<V>::for_action(action), action))
+        .collect::<Vec<_>>();
+    decrypt_orchard_outputs(keys, pool, &outputs, |index, ovk| {
+        let (domain, action) = &outputs[index];
+        let out_ciphertext = &action.encrypted_note().out_ciphertext;
+        try_output_recovery_with_ovk(domain, ovk, *action, action.cv_net(), out_ciphertext)
+    })
+}
+
+/// Decrypts the outputs of a key switch or a Bonsai payment, see [`decrypt_orchard_outputs`].
+#[cfg(feature = "orchard")]
+fn decrypt_joinsplits<AccountId: Copy>(
+    keys: &[(AccountId, Vec<&FullViewingKey>)],
+    pool: orchard::ValuePool,
+    tx: &Transaction,
+) -> Vec<DecryptedOutput<(orchard::Note, orchard::ValuePool), AccountId>> {
+    // Output `i` of a JoinSplit takes nullifier `i` as its `rho`.
+    let (rhos, outputs): (Vec<_>, Vec<_>) = (tx.bonsai_joinsplits().into_iter())
+        .flat_map(|bundle| bundle.joinsplits())
+        .flat_map(|joinsplit| joinsplit.nullifiers.iter().zip(&joinsplit.outputs))
+        .map(|(nullifier, output)| {
+            let rho = Rho::from_bytes(&nullifier.to_bytes()).expect("a nullifier is a rho");
+            (rho, (IronwoodDomain::for_rho(rho), output))
+        })
+        .unzip();
+    decrypt_orchard_outputs(keys, pool, &outputs, |index, ovk| {
+        outputs[index].1.recover(ovk, rhos[index])
+    })
+}
+
+/// Decrypts each output with the first of an account's keys that received it, or else with the
+/// first that `recover`s the output at that index as its sender.
+#[cfg(feature = "orchard")]
+fn decrypt_orchard_outputs<V: DomainVersion, Output, AccountId: Copy>(
+    keys: &[(AccountId, Vec<&FullViewingKey>)],
+    pool: orchard::ValuePool,
+    outputs: &[(NoteEncryptionDomain<V>, &Output)],
+    recover: impl Fn(usize, &OutgoingViewingKey) -> Option<(orchard::Note, orchard::Address, [u8; 512])>,
+) -> Vec<DecryptedOutput<(orchard::Note, orchard::ValuePool), AccountId>>
+where
+    Output: ShieldedOutput<NoteEncryptionDomain<V>, ENC_CIPHERTEXT_SIZE>,
+{
+    if outputs.is_empty() {
+        return vec![];
+    }
+    let mut decrypted = vec![];
+    for (account, keys) in keys {
+        let ivks = (keys.iter())
+            .flat_map(|fvk| {
+                [
+                    (Scope::External, TransferType::Incoming),
+                    (Scope::Internal, TransferType::AccountInternal),
+                ]
+                .map(|(scope, transfer)| {
+                    let ivk = fvk.to_ivk(scope);
+                    (
+                        orchard::keys::PreparedIncomingViewingKey::new(&ivk),
+                        transfer,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let ovks = (keys.iter())
+            .map(|fvk| fvk.to_ovk(Scope::External))
+            .collect::<Vec<_>>();
+        for (index, (domain, output)) in outputs.iter().enumerate() {
+            let received = (ivks.iter())
+                .find_map(|(ivk, t)| Some((try_note_decryption(domain, ivk, *output)?, *t)));
+            let found = received.or_else(|| {
+                (ovks.iter()).find_map(|ovk| Some((recover(index, ovk)?, TransferType::Outgoing)))
+            });
+            if let Some(((note, _, memo), transfer_type)) = found {
+                decrypted.push(DecryptedOutput::new(
+                    index,
+                    (note, pool),
+                    crate::wallet::shielded_pool_for_value_pool(pool),
+                    *account,
+                    MemoBytes::from_bytes(&memo).expect("correct length"),
+                    transfer_type,
+                ));
+            }
+        }
+    }
+    decrypted
 }
 
 #[cfg(all(test, feature = "orchard"))]

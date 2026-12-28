@@ -168,7 +168,9 @@ use {
 };
 
 #[cfg(feature = "orchard")]
-use zcash_client_backend::data_api::{IRONWOOD_SHARD_HEIGHT, ORCHARD_SHARD_HEIGHT};
+use zcash_client_backend::data_api::{
+    IRONWOOD_SHARD_HEIGHT, ORCHARD_SHARD_HEIGHT, ll::TxMeta as _,
+};
 #[cfg(not(feature = "orchard"))]
 use zcash_client_backend::data_api::{
     PublicTransactionEnhancementRequest, enhance_pir::TransactionEnhancementWork,
@@ -207,6 +209,8 @@ pub mod pq_transparent;
 pub(crate) mod recovery;
 pub(crate) mod sapling;
 pub(crate) mod scanning;
+#[cfg(feature = "orchard")]
+pub(crate) mod switched_key;
 pub(crate) mod transaction_reconfirmation;
 #[cfg(feature = "transparent-inputs")]
 pub(crate) mod transparent;
@@ -2851,6 +2855,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
     where
         F: Fn(
             &mut AccountBalance,
+            bool,
             Zatoshis,
             Zatoshis,
             Zatoshis,
@@ -2892,6 +2897,10 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
 
         let shielding_input_cols =
             common::shielding_input_height_and_trust_sql("tt", "accounts.id", "t");
+        let is_switched = match protocol {
+            ShieldedPool::Ironwood => "rn.switched_recipient IS NOT NULL",
+            ShieldedPool::Sapling | ShieldedPool::Orchard => "0",
+        };
         let mut stmt_select_notes = tx.prepare_cached(&format!(
             "SELECT accounts.uuid, rn.id, rn.value, rn.is_change, rn.recipient_key_scope,
                     scan_state.max_priority,
@@ -2899,7 +2908,8 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
                     t.mined_height,
                     IFNULL(t.trust_status, 0) AS trust_status,
                     {shielding_input_cols},
-                    rn.lock_expiry_height
+                    rn.lock_expiry_height,
+                    {is_switched} AS is_switched
              FROM {table_prefix}_received_notes rn
              INNER JOIN accounts ON accounts.id = rn.account_id
              INNER JOIN transactions t ON t.id_tx = rn.transaction_id
@@ -3031,6 +3041,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
             if let Some(balances) = account_balances.get_mut(&account) {
                 with_pool_balance(
                     balances,
+                    row.get("is_switched")?,
                     spendable_value,
                     locked_value,
                     change_pending_confirmation,
@@ -3058,6 +3069,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
             &mut account_balances,
             ShieldedPool::Orchard,
             |balances,
+             _,
              spendable_value,
              locked_value,
              change_pending_confirmation,
@@ -3092,19 +3104,25 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
             &mut account_balances,
             ShieldedPool::Ironwood,
             |balances,
+             is_switched,
              spendable_value,
              locked_value,
              change_pending_confirmation,
              value_pending_spendability,
              uneconomic_value| {
-                balances.with_ironwood_balance_mut::<_, SqliteClientError>(|bal| {
+                let add = |bal: &mut zcash_client_backend::data_api::Balance| {
                     bal.add_spendable_value(spendable_value)?;
                     bal.add_locked_value(locked_value)?;
                     bal.add_pending_change_value(change_pending_confirmation)?;
                     bal.add_pending_spendable_value(value_pending_spendability)?;
                     bal.add_uneconomic_value(uneconomic_value)?;
-                    Ok(())
-                })
+                    Ok::<_, SqliteClientError>(())
+                };
+                if is_switched {
+                    balances.with_switched_ironwood_balance_mut(add)
+                } else {
+                    balances.with_ironwood_balance_mut(add)
+                }
             },
         )?;
         drop(ironwood_trace);
@@ -3124,6 +3142,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
         &mut account_balances,
         ShieldedPool::Sapling,
         |balances,
+         _,
          spendable_value,
          locked_value,
          change_pending_confirmation,
@@ -3853,29 +3872,18 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
                 sapling::mark_sapling_note_spent(conn, tx_ref, spend.nullifier())?;
         }
     }
-    if let Some(_bundle) = sent_tx.tx().orchard_bundle() {
-        #[cfg(feature = "orchard")]
-        {
-            for action in _bundle.actions() {
-                detectable_via_scanning |=
-                    orchard::mark_orchard_note_spent(conn, tx_ref, action.nullifier())?;
-            }
-        }
-
-        #[cfg(not(feature = "orchard"))]
-        panic!("Sent a transaction with Orchard Actions without `orchard` enabled?");
+    #[cfg(not(feature = "orchard"))]
+    if sent_tx.tx().orchard_bundle().is_some() || sent_tx.tx().ironwood_bundle().is_some() {
+        panic!("Sent a transaction with Orchard or Ironwood Actions without `orchard` enabled?");
     }
-    if let Some(_bundle) = sent_tx.tx().ironwood_bundle() {
-        #[cfg(feature = "orchard")]
-        {
-            for action in _bundle.actions() {
-                detectable_via_scanning |=
-                    orchard::mark_ironwood_note_spent(conn, tx_ref, action.nullifier())?;
-            }
+    #[cfg(feature = "orchard")]
+    {
+        for nf in sent_tx.tx().orchard_spent_note_nullifiers() {
+            detectable_via_scanning |= orchard::mark_orchard_note_spent(conn, tx_ref, nf)?;
         }
-
-        #[cfg(not(feature = "orchard"))]
-        panic!("Sent a transaction with Ironwood Actions without `orchard` enabled?");
+        for nf in sent_tx.tx().ironwood_spent_note_nullifiers() {
+            detectable_via_scanning |= orchard::mark_ironwood_note_spent(conn, tx_ref, nf)?;
+        }
     }
 
     #[cfg(feature = "transparent-inputs")]

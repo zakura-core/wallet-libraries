@@ -48,9 +48,13 @@ impl std::error::Error for TransactionReadError {}
 /// Parse a transaction for history or identification. Reading an ID from
 /// untrusted bytes does not authorize spending. Use the independently
 /// resolved network parameters when building or approving payments.
-/// Recovery bundles are excluded because ordinary wallet ingestion cannot
-/// discover their spends or decrypt their outputs.
+/// Key switches and Bonsai payments are included. Recovery bundles are excluded
+/// because ordinary wallet ingestion cannot discover their spends or decrypt
+/// their outputs.
 pub fn read_history_transaction(bytes: &[u8], legacy: BranchId) -> std::io::Result<Transaction> {
+    if let Some(envelope) = read_nu9_envelope(bytes, BundleId::BONSAI_JOINSPLIT)? {
+        return Transaction::from_v7_envelope_with_recovery(envelope);
+    }
     let branch = match bytes.get(..12) {
         Some([5..=7, 0, 0, 128, _, _, _, _, a, b, c, d]) => {
             let id = u32::from_le_bytes([*a, *b, *c, *d]);
@@ -79,23 +83,27 @@ pub fn read_transaction_for_broadcast(
     legacy: BranchId,
 ) -> std::io::Result<Transaction> {
     #[cfg(feature = "recovery-transactions")]
-    if bytes.starts_with(&[7, 0, 0, 128])
-        && bytes.get(8..12) == Some(&u32::from(BranchId::Nu9).to_le_bytes()[..])
-    {
-        let mut reader = bytes;
-        let envelope = Envelope::read(&mut reader)?;
-        if !reader.is_empty() {
-            return Err(std::io::ErrorKind::InvalidData.into());
-        }
-        if envelope
-            .effect_bundles()
-            .iter()
-            .any(|b| b.bundle == BundleId::IRONWOOD_JOINSPLIT)
-        {
-            return Transaction::from_v7_envelope_with_recovery(envelope);
-        }
+    if let Some(envelope) = read_nu9_envelope(bytes, BundleId::IRONWOOD_JOINSPLIT)? {
+        return Transaction::from_v7_envelope_with_recovery(envelope);
     }
     read_history_transaction(bytes, legacy)
+}
+
+/// Reads the envelope of a v7 transaction in the NU9 branch that has a `bundle` in its effects,
+/// or returns `None` for any other transaction.
+fn read_nu9_envelope(bytes: &[u8], bundle: BundleId) -> std::io::Result<Option<Envelope>> {
+    if !bytes.starts_with(&[7, 0, 0, 128])
+        || bytes.get(8..12) != Some(&u32::from(BranchId::Nu9).to_le_bytes()[..])
+    {
+        return Ok(None);
+    }
+    let mut reader = bytes;
+    let envelope = Envelope::read(&mut reader)?;
+    if !reader.is_empty() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let found = (envelope.effect_bundles().iter()).any(|b| b.bundle == bundle);
+    Ok(found.then_some(envelope))
 }
 
 /// Reads one transaction from `bytes`, which must hold exactly its encoding.

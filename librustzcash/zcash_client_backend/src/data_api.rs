@@ -361,6 +361,7 @@ pub struct AccountBalance {
     sapling_balance: Balance,
     orchard_balance: Balance,
     ironwood_balance: Balance,
+    switched_ironwood_balance: Balance,
     unshielded_regular_balance: Balance,
     unshielded_coinbase_balance: Balance,
 }
@@ -371,6 +372,7 @@ impl AccountBalance {
         sapling_balance: Balance::ZERO,
         orchard_balance: Balance::ZERO,
         ironwood_balance: Balance::ZERO,
+        switched_ironwood_balance: Balance::ZERO,
         unshielded_regular_balance: Balance::ZERO,
         unshielded_coinbase_balance: Balance::ZERO,
     };
@@ -379,6 +381,7 @@ impl AccountBalance {
         (self.sapling_balance.total()
             + self.orchard_balance.total()
             + self.ironwood_balance.total()
+            + self.switched_ironwood_balance.total()
             + self.unshielded_regular_balance.total()
             + self.unshielded_coinbase_balance.total())
         .ok_or(BalanceError::Overflow)
@@ -418,7 +421,8 @@ impl AccountBalance {
         Ok(result)
     }
 
-    /// Returns the [`Balance`] of Ironwood funds in the account.
+    /// Returns the [`Balance`] of Ironwood funds in the account, without those of
+    /// [`Self::switched_ironwood_balance`].
     pub fn ironwood_balance(&self) -> &Balance {
         &self.ironwood_balance
     }
@@ -431,6 +435,24 @@ impl AccountBalance {
         f: impl FnOnce(&mut Balance) -> Result<A, E>,
     ) -> Result<A, E> {
         let result = f(&mut self.ironwood_balance)?;
+        self.check_total()?;
+        Ok(result)
+    }
+
+    /// Returns the [`Balance`] of Ironwood funds that the account's switched key received, which
+    /// ordinary transactions cannot spend. See [`WalletRead::get_switched_ironwood_keys`].
+    pub fn switched_ironwood_balance(&self) -> &Balance {
+        &self.switched_ironwood_balance
+    }
+
+    /// Provides a mutable reference to the [`Balance`] of Ironwood funds that the account's
+    /// switched key received to the specified callback, checking invariants after the callback's
+    /// action has been evaluated.
+    pub fn with_switched_ironwood_balance_mut<A, E: From<BalanceError>>(
+        &mut self,
+        f: impl FnOnce(&mut Balance) -> Result<A, E>,
+    ) -> Result<A, E> {
+        let result = f(&mut self.switched_ironwood_balance)?;
         self.check_total()?;
         Ok(result)
     }
@@ -520,6 +542,7 @@ impl AccountBalance {
         (self.sapling_balance.total()
             + self.orchard_balance.total()
             + self.ironwood_balance.total()
+            + self.switched_ironwood_balance.total()
             + self.unshielded_regular_balance.total()
             + self.unshielded_coinbase_balance.total())
         .expect("Account balance cannot overflow MAX_MONEY")
@@ -530,7 +553,8 @@ impl AccountBalance {
     pub fn spendable_value(&self) -> Zatoshis {
         (self.sapling_balance.spendable_value
             + self.orchard_balance.spendable_value
-            + self.ironwood_balance.spendable_value)
+            + self.ironwood_balance.spendable_value
+            + self.switched_ironwood_balance.spendable_value)
             .expect("Account balance cannot overflow MAX_MONEY")
     }
 
@@ -540,6 +564,7 @@ impl AccountBalance {
         (self.sapling_balance.locked_value()
             + self.orchard_balance.locked_value()
             + self.ironwood_balance.locked_value()
+            + self.switched_ironwood_balance.locked_value()
             + self.unshielded_regular_balance.locked_value()
             + self.unshielded_coinbase_balance.locked_value())
         .expect("Account balance cannot overflow MAX_MONEY")
@@ -550,7 +575,8 @@ impl AccountBalance {
     pub fn change_pending_confirmation(&self) -> Zatoshis {
         (self.sapling_balance.change_pending_confirmation
             + self.orchard_balance.change_pending_confirmation
-            + self.ironwood_balance.change_pending_confirmation)
+            + self.ironwood_balance.change_pending_confirmation
+            + self.switched_ironwood_balance.change_pending_confirmation)
             .expect("Account balance cannot overflow MAX_MONEY")
     }
 
@@ -559,7 +585,8 @@ impl AccountBalance {
     pub fn value_pending_spendability(&self) -> Zatoshis {
         (self.sapling_balance.value_pending_spendability
             + self.orchard_balance.value_pending_spendability
-            + self.ironwood_balance.value_pending_spendability)
+            + self.ironwood_balance.value_pending_spendability
+            + self.switched_ironwood_balance.value_pending_spendability)
             .expect("Account balance cannot overflow MAX_MONEY")
     }
 
@@ -569,6 +596,7 @@ impl AccountBalance {
         (self.sapling_balance.uneconomic_value
             + self.orchard_balance.uneconomic_value
             + self.ironwood_balance.uneconomic_value
+            + self.switched_ironwood_balance.uneconomic_value
             + self.unshielded_regular_balance.uneconomic_value
             + self.unshielded_coinbase_balance.uneconomic_value)
             .expect("Account balance cannot overflow MAX_MONEY")
@@ -2288,6 +2316,22 @@ pub trait WalletRead {
     fn get_unified_full_viewing_keys(
         &self,
     ) -> Result<HashMap<Self::AccountId, UnifiedFullViewingKey>, Self::Error>;
+
+    /// Returns the switched Ironwood viewing key of each account that has one.
+    ///
+    /// From NU9 on, an account can receive Ironwood notes at addresses that commit to a
+    /// Bonsai public key as well as at those of its unified viewing key. The switched key
+    /// has the account's `ak` and `nk` and another `rivk`, so a note's nullifier is the same
+    /// under both. Scans and [`decrypt_and_store_transaction`] try it, and ordinary input
+    /// selection leaves out the notes that it received.
+    ///
+    /// [`decrypt_and_store_transaction`]: wallet::decrypt_and_store_transaction
+    #[cfg(feature = "orchard")]
+    fn get_switched_ironwood_keys(
+        &self,
+    ) -> Result<HashMap<Self::AccountId, orchard::keys::FullViewingKey>, Self::Error> {
+        Ok(HashMap::new())
+    }
 
     /// Returns the memo for a note.
     ///
