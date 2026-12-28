@@ -5344,7 +5344,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
             wallet::common::NoteRequest::Spendable { anchor_height },
             lock_filter,
         )?;
-        let scanned_from = wallet::common::scanned_from(conn, anchor_height)?;
+        let scanned_from = wallet::common::scanned_from(conn, target_height - 1)?;
         notes.retain(|note| {
             note.mined_height()
                 .is_some_and(|mined| mined >= scanned_from)

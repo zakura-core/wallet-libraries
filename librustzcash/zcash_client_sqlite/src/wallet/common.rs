@@ -322,22 +322,22 @@ fn unscanned_tip_exists(
     )
 }
 
-/// The height from which the wallet has scanned every block up to `anchor`. A block that it has
+/// The height from which the wallet has scanned every block up to `tip`. A block that it has
 /// not scanned may spend any older note, and a switched key that is set late leaves such blocks
 /// above notes that the wallet has already found.
 pub(crate) fn scanned_from(
     conn: &Connection,
-    anchor: BlockHeight,
+    tip: BlockHeight,
 ) -> Result<BlockHeight, SqliteClientError> {
     let unscanned_end: Option<u32> = conn
         .prepare_cached(
             "SELECT MAX(block_range_end) FROM scan_queue
-             WHERE priority > :scanned AND block_range_start <= :anchor",
+             WHERE priority > :scanned AND block_range_start <= :tip",
         )?
         .query_row(
             named_params![
                 ":scanned": priority_code(&ScanPriority::Scanned),
-                ":anchor": u32::from(anchor),
+                ":tip": u32::from(tip),
             ],
             |row| row.get(0),
         )?;

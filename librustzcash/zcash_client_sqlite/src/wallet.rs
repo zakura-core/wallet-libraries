@@ -2896,7 +2896,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
 
         let any_spendable =
             anchor_height.map_or(Ok(false), |h| is_any_spendable(tx, h, table_prefix))?;
-        let scanned_from = common::scanned_from(tx, trusted_height)?;
+        let scanned_from = common::scanned_from(tx, target_height - 1)?;
 
         let shielding_input_cols =
             common::shielding_input_height_and_trust_sql("tt", "accounts.id", "t");

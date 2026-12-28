@@ -378,3 +378,44 @@ fn set_key_refuses_other_keys() {
     let stored = st.wallet().get_switched_ironwood_keys().unwrap();
     assert_eq!(stored[&account].to_bytes(), new.to_bytes());
 }
+
+/// A note is also held back while the unscanned blocks are too recent for a payment's anchor.
+#[test]
+fn a_note_is_held_back_until_the_chain_tip_is_scanned() {
+    let mut st = wallet();
+    let new = keys(&st).1;
+    let (tx, _, made) = key_switch(&st, &spendable(&st)[0], 0);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    for _ in 0..3 {
+        st.generate_empty_block();
+    }
+    st.scan_cached_blocks(height, 4);
+    set_key(&mut st, &new).unwrap();
+
+    let account = st.test_account().unwrap().id();
+    let policy = ConfirmationsPolicy::default();
+    let available = |st: &State| {
+        let db = st.wallet().db();
+        let target = TargetHeight::from(db.chain_height().unwrap().unwrap() + 1);
+        let notes = db
+            .select_switched_ironwood_notes(account, target, policy, &[], LockFilter::Unfiltered)
+            .unwrap();
+        let summary = st.get_wallet_summary(policy).unwrap();
+        let balance = *summary.account_balances()[&account].switched_ironwood_balance();
+        (notes.len(), balance.spendable_value())
+    };
+    st.scan_cached_blocks(height, 2);
+    let marked = st.wallet().conn().execute(
+        "UPDATE ironwood_received_notes SET witness_stabilized = 1",
+        [],
+    );
+    assert_eq!(marked.unwrap(), OLD.len() + made.len());
+    assert_eq!(available(&st), (0, Zatoshis::ZERO));
+
+    st.scan_cached_blocks(height + 2, 2);
+    let total = made.iter().map(|note| note.value().inner()).sum();
+    assert_eq!(
+        available(&st),
+        (made.len(), Zatoshis::const_from_u64(total))
+    );
+}
