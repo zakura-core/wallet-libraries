@@ -446,9 +446,7 @@ fn a_missing_block_can_hide_a_spend_even_when_the_tip_was_scanned() {
     );
     assert!(matches!(
         propose(db, st.network(), account, recipient.clone(), MIN),
-        Err(TransactionError::Invalid(
-            "Finish scanning the wallet first"
-        ))
+        Err(TransactionError::NotScanned)
     ));
     st.scan_cached_blocks(gap, 1);
     assert_eq!(

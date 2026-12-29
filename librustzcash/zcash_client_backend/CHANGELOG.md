@@ -30,8 +30,9 @@ and this library adheres to Rust's notion of
   public, in one part for each Orchard proof, and is set if it needs the frozen
   tree of an older pool. Repeat a key switch or a withdrawal until
   `pq_shielded::Error::NothingToMove`. `NotesWaiting` means that notes worth
-  moving need more confirmations or are locked. `pq_shielded::plan_key_switches`
-  lists all the key switches to come. A payment sends an exact amount and a memo
+  moving need more confirmations or are locked, and `NotScanned` that the wallet
+  has to scan a new block first. `pq_shielded::plan_key_switches` lists all the
+  key switches to come. A payment sends an exact amount and a memo
   from up to 15 notes and returns the change. `pq_shielded::largest_payment` is
   the most that one can send, and `TooManyNotes` means that the account holds
   enough for a larger one in more notes. The paths of Ironwood notes can come

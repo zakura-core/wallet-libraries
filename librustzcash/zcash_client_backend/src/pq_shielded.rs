@@ -87,6 +87,9 @@ pub enum Error<E = Infallible> {
     Wallet(E),
     /// The request, wallet state or proof inputs do not permit this transfer.
     Invalid(&'static str),
+    /// The wallet has yet to scan a block up to its current tip, which could spend the notes. Every
+    /// new block causes this for a moment, so scan it and call the same function again.
+    NotScanned,
     /// None of the old notes that the request moves are left, or none are worth their fee. More can
     /// still arrive, and those of a stored transaction come back if it expires.
     NothingToMove,
@@ -104,6 +107,7 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
         match self {
             Self::Wallet(e) => write!(f, "Wallet error: {e:?}"),
             Self::Invalid(reason) => f.write_str(reason),
+            Self::NotScanned => f.write_str("Finish scanning the wallet first"),
             Self::NothingToMove => f.write_str("No old notes are worth moving"),
             Self::NotesWaiting => f.write_str("Old notes need more confirmations or are locked"),
             Self::TooManyNotes => f.write_str("One transaction can't spend enough notes for this"),
@@ -119,6 +123,7 @@ impl Error {
         match self {
             Self::Wallet(never) => match never {},
             Self::Invalid(reason) => Error::Invalid(reason),
+            Self::NotScanned => Error::NotScanned,
             Self::NothingToMove => Error::NothingToMove,
             Self::NotesWaiting => Error::NotesWaiting,
             Self::TooManyNotes => Error::TooManyNotes,
@@ -718,12 +723,12 @@ fn scanned_tip<D: WalletRead>(db: &D) -> Result<BlockHeight, Error<D::Error>> {
     let scanned = db
         .block_fully_scanned()
         .map_err(Error::Wallet)?
-        .ok_or(Error::Invalid("Scan the wallet first"))?;
+        .ok_or(Error::NotScanned)?;
     let tip = scanned.block_height();
     if db.chain_height().map_err(Error::Wallet)? != Some(tip)
         || db.get_max_height_hash().map_err(Error::Wallet)? != Some((tip, scanned.block_hash()))
     {
-        return Err(Error::Invalid("Finish scanning the wallet first"));
+        return Err(Error::NotScanned);
     }
     Ok(tip)
 }

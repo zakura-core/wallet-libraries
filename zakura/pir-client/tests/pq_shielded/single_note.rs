@@ -401,8 +401,7 @@ fn a_plan_has_every_key_switch_to_come() {
     // A new block could spend the notes, and nothing left to move would be the wrong answer.
     let (tip, _) = st.generate_empty_block();
     st.wallet_mut().update_chain_tip(tip).unwrap();
-    let why = "Finish scanning the wallet first";
-    assert!(matches!(plan(&st), Err(TransactionError::Invalid(e)) if e == why));
+    assert!(matches!(plan(&st), Err(TransactionError::NotScanned)));
     st.scan_cached_blocks(tip, 1);
     let until = tip + 100;
     for next in &planned {
@@ -674,8 +673,7 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
                 let (height, _) = st.generate_empty_block();
                 st.wallet_mut().update_chain_tip(height).unwrap();
                 let result = proven.store(st.wallet_mut().db_mut());
-                let why = "Finish scanning the wallet first";
-                assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+                assert!(matches!(result, Err(TransactionError::NotScanned)));
                 st.scan_cached_blocks(height, 1);
                 proven.store(st.wallet_mut().db_mut()).unwrap()
             }
