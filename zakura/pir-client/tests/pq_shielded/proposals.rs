@@ -3,6 +3,7 @@
 mod single_note;
 use secrecy::ExposeSecret;
 use std::num::NonZeroU32;
+use transparent::address::TransparentAddress;
 use zakura_pir_client::recovery_witness::{Leaf, Pool, TreeState};
 use zcash_client_backend::{
     data_api::{
@@ -46,10 +47,12 @@ fn stranger(st: &Wallet) -> SpendingKeys {
     SpendingKeys::from_seed(st.network(), &[42; 32], zip32::AccountId::ZERO).unwrap()
 }
 
-/// A payment of `amount` with a memo to a new address of another wallet.
+/// A payment of `amount` with a memo to a new address of another wallet, which can also receive
+/// transparent coins.
 fn payment(st: &Wallet, amount: u64) -> Request {
     let to = IronwoodReceiver::from_keys(&stranger(st), 0).unwrap();
-    let to = UnifiedAddress::from_receivers(Some(to.address()), None, None, None, None).unwrap();
+    let coins = Some(TransparentAddress::PublicKeyHash([5; 20]));
+    let to = UnifiedAddress::from_receivers(Some(to.address()), None, coins, None, None).unwrap();
     let to = to.to_zcash_address(st.network().network_type());
     let (amount, memo) = (Zatoshis::from_u64(amount).unwrap(), memo("Lunch"));
     Request::IronwoodPayment(

@@ -20,7 +20,7 @@ use zcash_primitives::transaction::v7::{
 };
 
 const MAGIC: &[u8; 4] = b"HWKS";
-const VERSION: u8 = 13;
+const VERSION: u8 = 14;
 
 const KEYS_REQUEST: u8 = 1;
 const KEYS_REPLY: u8 = 2;
@@ -67,6 +67,8 @@ impl ViewingKeys {
 impl<A> Unsigned<A> {
     /// Asks a Keystone to approve the transaction. It has to show everything that it approves, so
     /// it takes no transparent coins, and no memo with more than printable ASCII and line feeds.
+    /// It shows the recipient's address as the [`Payment`] has it, so give that the one that the
+    /// user entered.
     pub fn keystone_request(&self) -> Result<Vec<u8>, Error> {
         if self.coins.is_some() {
             return Err(Error::Invalid("A Keystone can't approve transparent coins"));
@@ -89,9 +91,21 @@ impl<A> Unsigned<A> {
                     .transpose()?,
             }),
         };
-        let fee = Zatoshis::const_from_u64(self.record.proposal.terms.fee);
+        let terms = &self.record.proposal.terms;
+        let to = match &terms.request {
+            Request::IronwoodPayment(payment) => payment.recipient_address().encode(),
+            _ => String::new(),
+        };
+        let fee = Zatoshis::const_from_u64(terms.fee);
         let anchor = built.anchor.to_bytes();
-        request(built.header, fee, &built.joinsplits, anchor, key_switch)
+        request(
+            built.header,
+            fee,
+            &built.joinsplits,
+            &to,
+            anchor,
+            key_switch,
+        )
     }
 
     /// Checks a Keystone's `reply` to [`Self::keystone_request`]. The request can be shown again
@@ -183,10 +197,13 @@ struct KeySwitchRequest {
 type OldNotes = (OrchardSpend, [orchard::Note; KEY_SWITCH_ORCHARD_INPUTS]);
 
 /// The request for a transaction with these `joinsplits` under the `anchor` of the Ironwood tree.
+/// The first output of each JoinSplit of a payment pays the address `to`, which is empty for a key
+/// switch.
 fn request(
     header: Header,
     fee: Zatoshis,
     joinsplits: &[OpenJoinSplit],
+    to: &str,
     anchor: [u8; 32],
     key_switch: Option<KeySwitchRequest>,
 ) -> Result<Vec<u8>, Error> {
@@ -206,12 +223,13 @@ fn request(
         for input in &js.inputs {
             note(&mut out, input);
         }
-        for (output, memo) in &js.outputs {
+        for (index, (output, memo)) in js.outputs.iter().enumerate() {
             out.extend(output.recipient().to_raw_address_bytes());
             out.extend(output.value().inner().to_le_bytes());
             // The device takes its `rho` from the inputs.
             out.extend(output.rseed().as_bytes());
             prefixed(&mut out, memo.as_slice());
+            prefixed(&mut out, if index == 0 { to.as_bytes() } else { &[] });
         }
     }
     if let Some(KeySwitchRequest { orchard, .. }) = &key_switch {
@@ -326,8 +344,9 @@ mod tests {
         note_encryption::JoinSplitOutput,
         value::NoteValue,
     };
+    use transparent::address::TransparentAddress;
     use zcash_primitives::transaction::v7::ironwood_joinsplit::JoinSplit;
-    use zcash_protocol::consensus::MAIN_NETWORK;
+    use zcash_protocol::consensus::{MAIN_NETWORK, NetworkType};
     use zip32::Scope;
 
     /// The keys of the wallet whose seed repeats `seed`.
@@ -344,11 +363,11 @@ mod tests {
     /// The hash is of the bytes that the firmware sent for the same seed.
     #[test]
     fn the_keys_match_the_firmware() {
-        assert_eq!(keystone_keys_request(), b"HWKS\x0d\x01");
+        assert_eq!(keystone_keys_request(), b"HWKS\x0e\x01");
         let reply = keys(7).keystone_keys_reply();
         assert_eq!(
             digest(&reply),
-            "9691488b5eaf45606286fd94dffa7bfe12c579dfad56eacade41cb43324897bc"
+            "e44a2412f1c005f326c3ce1f0e36e49d3bcecb52dea6a15e586ec40fa65d745b"
         );
         let (read, ours) = (
             ViewingKeys::from_keystone(&reply).unwrap(),
@@ -434,8 +453,8 @@ mod tests {
             expiry_height: 1_000,
         };
         let fee = Zatoshis::const_from_u64(10_000);
-        let request = |joinsplit, key_switch| {
-            digest(&super::request(header, fee, &[joinsplit], [1; 32], key_switch).unwrap())
+        let request = |joinsplit, to: &str, key_switch| {
+            digest(&super::request(header, fee, &[joinsplit], to, [1; 32], key_switch).unwrap())
         };
 
         let inputs = notes(new, NoteVersion::V3, 1, [70_000, 40_000, 0, 0, 0]);
@@ -449,9 +468,13 @@ mod tests {
         ];
         let payment = joinsplit(&ours, new, change, inputs, outputs);
         assert!(payment.outputs.iter().all(|(_, memo)| shows(memo)));
+        // The user entered an address that can also receive transparent coins.
+        let transparent = TransparentAddress::PublicKeyHash([5; 20]);
+        let to = UnifiedAddress::from_receivers(Some(theirs), None, Some(transparent), None, None);
+        let to = to.unwrap().to_zcash_address(NetworkType::Main).encode();
         assert_eq!(
-            request(payment, None),
-            "efe8da41437a3cb550d5540eb6734fb78ad1dde1f304ac0dd20dee91036565c2"
+            request(payment, &to, None),
+            "1c353ca7788baaa342a0234bc4f324dd70ecdb6e0760abfb852b5371779b7d99"
         );
 
         let old = &ours.legacy;
@@ -469,6 +492,7 @@ mod tests {
             let commitment = commitment.to_bytes();
             request(
                 switch,
+                "",
                 Some(KeySwitchRequest {
                     commitment,
                     orchard,
@@ -477,7 +501,7 @@ mod tests {
         };
         assert_eq!(
             key_switch(100_000, None),
-            "9c4b4501c51daeafd91cb523c6dfe22e76b041ba87fe423624a14490b708b917"
+            "112f10b605bd39eb7f43e06e4a43bd38bf0d838e269e68d98377dff01902c1f2"
         );
         let notes = notes(
             old,
@@ -492,7 +516,7 @@ mod tests {
         };
         assert_eq!(
             key_switch(190_000, Some(([2; 32], vec![(spend, notes)]))),
-            "4928638150078e7dc524688960fa4333f05e6684135d19b7b309d4362a15830b"
+            "9dc91dd3021df8bfed979bffaa5a85132b36c7df507da53b6fe531e5fcb5bd67"
         );
     }
 
