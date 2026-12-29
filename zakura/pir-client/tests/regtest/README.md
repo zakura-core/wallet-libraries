@@ -76,11 +76,12 @@ The driver shields a mature mining reward before NU6.3. Only this funding
 step uses the historical transaction builder, since the current builder
 does not originate deposits into the old Orchard pool. After NU9 activates,
 a sandboxed wallet scans the chain, checks both frozen roots and submits
-a Sapling withdrawal to one PQ transparent output and an Orchard key switch
-to two Ironwood notes at its own new address. The same account, restored from
-its seed, pays half of each note to itself and then an exact amount with a memo
-from all four notes to another wallet. The driver checks the transaction IDs in
-mined blocks. That wallet scans for the payment, and the account for its change.
+a Sapling withdrawal to one PQ transparent output and two key switches, which
+move 21 old Orchard notes to one Ironwood note each at its own new address. The
+same account, restored from its seed, pays a part of each note to itself and
+then an exact amount with a memo from all four notes to another wallet. The
+driver checks the transaction IDs in mined blocks. That wallet scans for the
+payment, and the account for its change.
 
 The scanner asks the wallet for a proposal before supplying spending keys.
 The wallet checks the selected notes and anchors, uses Common to prove the
