@@ -12,11 +12,16 @@ use std::collections::HashMap;
 use zakura_recovery_tree::{RecoveryFrontier, TailBlock};
 use zcash_client_backend::data_api::chain::BlockSource as _;
 use zcash_client_backend::{
-    TransferType, decrypt_transaction_with_switched_keys, pq_shielded::create,
+    TransferType,
+    data_api::OutputLockStore,
+    decrypt_transaction_with_switched_keys,
+    pq_shielded::{create, prepare},
     recovery::RecoveryTreeWrite,
+    wallet::{LockOwner, OutputRef},
 };
 use zcash_primitives::transaction::{
     Transaction,
+    builder::default_tx_expiry_delta,
     v7::pq_shielded::{Operation, Verifier},
 };
 
@@ -231,9 +236,82 @@ fn a_payment_needs_the_keys_behind_the_switched_key_that_the_account_stores() {
     assert!(matches!(
         result,
         Err(TransactionError::Invalid(
-            "Spending keys do not match the selected account"
+            "The keys do not match the selected account"
         ))
     ));
+}
+
+/// The notes that `proposal` spends.
+fn inputs<A>(proposal: &Proposal<A>) -> Vec<OutputRef> {
+    let notes = proposal.terms().inputs().iter().map(|(note, _)| {
+        let pool = PoolType::Shielded(note.protocol());
+        OutputRef::new(*note.txid(), pool, note.output_index().into())
+    });
+    notes.collect()
+}
+
+/// The user can take a while to approve what they reviewed. New blocks and notes don't change the
+/// transaction, and only its own lock lets its inputs through.
+#[test]
+fn a_transaction_keeps_its_reviewed_inputs() {
+    for pays in [false, true] {
+        let mut st = funded(Pool::Ironwood, 500_000, pays);
+        let network = *st.network();
+        let account = st.test_account().unwrap().id();
+        let request = if pays {
+            payment(&st, 100_000)
+        } else {
+            Request::IronwoodKeySwitch
+        };
+        let proposal = propose(st.wallet().db(), &network, account, request, MIN).unwrap();
+        let tree = store_path(&mut st, Pool::Ironwood);
+        let spending = keys(&st);
+        let viewing = spending.viewing_keys().unwrap();
+
+        let owner = LockOwner::new([1; 32]);
+        let db = st.wallet_mut().db_mut();
+        let until = BlockHeight::from(tree.height + 100);
+        db.lock_outputs(&inputs(&proposal), owner, until).unwrap();
+        // The review would now pick this larger note.
+        let key = if pays {
+            viewing.payment_viewing_key()
+        } else {
+            viewing.legacy_viewing_key()
+        };
+        let value = Zatoshis::const_from_u64(1_000_000);
+        let (tip, _, _) = st.generate_next_block(
+            &IronwoodFvk(key.clone()),
+            AddressType::DefaultExternal,
+            value,
+        );
+        st.scan_cached_blocks(tip, 1);
+
+        let refused = |proposal: &Proposal<_>, tree: &TreeState, why: &str| {
+            let result = prepare(st.wallet().db(), &network, &viewing, proposal, tree, None);
+            assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+        };
+        let changed = "Transaction inputs changed. Review again";
+        refused(&proposal, &tree, changed);
+        let proposal = proposal.locked_by(LockOwner::new([2; 32]));
+        refused(&proposal, &tree, changed);
+        let proposal = proposal.locked_by(owner);
+        let mut fork = tree;
+        fork.block_hash[0] ^= 1;
+        refused(&proposal, &fork, "Wrong Ironwood recovery tree");
+        let db = st.wallet().db();
+        let unsigned = prepare(db, &network, &viewing, &proposal, &tree, None).unwrap();
+
+        let result = stranger(&st).approve(&unsigned).map(|_| ());
+        let why = "The keys do not match the selected account";
+        assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+        if pays {
+            let other = prepare(db, &network, &viewing, &proposal, &tree, None).unwrap();
+            let approval = spending.approve(&other).unwrap();
+            let result = unsigned.prove(&approval, vec![]).map(|_| ());
+            let why = "The approval is for another transaction";
+            assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+        }
+    }
 }
 
 /// The recipient reads its notes and the memo, and the sender recovers them from its keys and
@@ -323,6 +401,7 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
             propose(st.wallet().db(), &network, account, recipient.clone(), MIN).unwrap();
         let ironwood = (pool != Pool::Sapling).then(|| store_path(&mut st, Pool::Ironwood));
         let frozen = (pool != Pool::Ironwood).then(|| store_path(&mut st, pool));
+        let target = st.wallet().chain_height().unwrap().unwrap() + 1;
         let db = st.wallet_mut().db_mut();
         let mut wrong_ironwood = ironwood;
         let mut wrong_frozen = frozen;
@@ -342,17 +421,51 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
             ),
             Err(TransactionError::Invalid("Missing recovery paths"))
         ));
-        let id = create(
-            db,
-            &network,
-            &keys,
-            &proposal,
-            ironwood.as_ref(),
-            frozen.as_ref(),
-        )
-        .unwrap();
-        let tx = db.get_transaction(id).unwrap().unwrap();
+        let (ironwood_tree, frozen_tree) = (ironwood.as_ref(), frozen.as_ref());
+        if pool == Pool::Orchard {
+            // No note that it spends shows which tree is the Ironwood one.
+            let result = create(db, &network, &keys, &proposal, frozen_tree, frozen_tree);
+            let why = "Wrong Ironwood recovery tree";
+            assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+        }
+        let proven = pays.then(|| {
+            let (viewing, tree) = (keys.viewing_keys().unwrap(), ironwood_tree.unwrap());
+            let unsigned = prepare(db, &network, &viewing, &proposal, tree, None).unwrap();
+            let approval = keys.approve(&unsigned).unwrap();
+            unsigned.prove(&approval, vec![]).unwrap()
+        });
+        let id = match &proven {
+            Some(proven) => {
+                // Another payment took one of its notes while the account approved it.
+                let (note, other) = (inputs(&proposal)[0], LockOwner::new([2; 32]));
+                let until = BlockHeight::from(ironwood_tree.unwrap().height + 100);
+                db.lock_outputs(&[note], other, until).unwrap();
+                let result = proven.store(db);
+                let why = "Transaction inputs changed. Review again";
+                assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+                assert!(db.unlock_output(&note, other).unwrap());
+                // A new block could spend them too, so the wallet has to scan it first.
+                let (height, _) = st.generate_empty_block();
+                st.wallet_mut().update_chain_tip(height).unwrap();
+                let result = proven.store(st.wallet_mut().db_mut());
+                let why = "Finish scanning the wallet first";
+                assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+                st.scan_cached_blocks(height, 1);
+                proven.store(st.wallet_mut().db_mut()).unwrap()
+            }
+            None => create(db, &network, &keys, &proposal, ironwood_tree, frozen_tree).unwrap(),
+        };
+        let tx = st.wallet().db().get_transaction(id).unwrap().unwrap();
         assert_eq!(tx.txid(), id);
+        let expiry = target + default_tx_expiry_delta(&network, target);
+        assert_eq!(tx.expiry_height(), expiry);
+        // A hardware wallet has to recover every output, change and padding included.
+        let key = keys.payment_viewing_key().unwrap();
+        let ovks = [zip32::Scope::External, zip32::Scope::Internal].map(|scope| key.to_ovk(scope));
+        for made in (tx.ironwood_joinsplits().into_iter()).flat_map(|b| b.outputs()) {
+            let recovers = |ovk| made.output.recover(ovk, made.rho).is_some();
+            assert!(ovks.iter().any(recovers));
+        }
         let operation = tx.pq_shielded().unwrap();
         assert_eq!(
             u64::from(operation.fee_inputs().unwrap().minimum_fee().unwrap()),
@@ -425,5 +538,18 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
         st.scan_cached_blocks(height, 1);
         st.generate_and_scan_empty_blocks(3);
         assert_eq!(u64::from(balance(&st).spendable_value()), held);
+
+        // The wallet doesn't store a transaction that nobody can mine any more.
+        if let Some(proven) = proven {
+            let refused = |st: &mut Wallet, why: &str| {
+                let result = proven.store(st.wallet_mut().db_mut());
+                assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+            };
+            refused(&mut st, "Transaction inputs changed. Review again");
+            st.truncate_to_height((ironwood.unwrap().height - 1).into());
+            refused(&mut st, "The chain changed. Review again");
+            (st.wallet_mut().update_chain_tip(tx.expiry_height())).unwrap();
+            refused(&mut st, "The transaction expired. Review again");
+        }
     }
 }

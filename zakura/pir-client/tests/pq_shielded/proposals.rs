@@ -11,8 +11,8 @@ use zcash_client_backend::{
         wallet::{ConfirmationTier, ConfirmationsPolicy},
     },
     pq_shielded::{
-        Error as TransactionError, IronwoodReceiver, Payment, Request, ReviewedTerms, SpendingKeys,
-        largest_payment, propose,
+        Error as TransactionError, IronwoodReceiver, Payment, Proposal, Request, ReviewedTerms,
+        SpendingKeys, largest_payment, propose,
     },
     pq_transparent::PqTransparentReceiver,
 };
@@ -23,6 +23,7 @@ use zcash_client_sqlite::testing::{
 use zcash_keys::address::UnifiedAddress;
 use zcash_primitives::block::BlockHash;
 use zcash_protocol::{
+    PoolType,
     consensus::{BlockHeight, BranchId, Parameters},
     local_consensus::LocalNetwork,
     memo::{Memo, MemoBytes},
@@ -429,7 +430,7 @@ fn a_missing_block_can_hide_a_spend_even_when_the_tip_was_scanned() {
     assert!(matches!(
         propose(db, st.network(), account, recipient.clone(), MIN),
         Err(TransactionError::Invalid(
-            "Finish scanning the wallet before proposing a transaction"
+            "Finish scanning the wallet first"
         ))
     ));
     st.scan_cached_blocks(gap, 1);

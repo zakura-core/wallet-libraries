@@ -293,6 +293,15 @@ pub trait RecoveryTreeRead: WalletRead {
         trusted: &TreeState,
     ) -> Result<Vec<Option<RecoveryPath>>, Self::Error>;
 
+    /// Whether `trusted` is the stored tree of `pool` after its block, for a transaction that
+    /// refers to this tree without a note from it. [`Self::get_recovery_paths`] checks the same.
+    fn has_recovery_tree(
+        &self,
+        level: SectionLevel,
+        pool: Pool,
+        trusted: &TreeState,
+    ) -> Result<bool, Self::Error>;
+
     /// [`get_recovery_paths`](Self::get_recovery_paths) for a single note.
     fn get_recovery_path(
         &self,
