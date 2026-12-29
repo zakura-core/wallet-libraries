@@ -240,6 +240,15 @@ fn a_payment_needs_the_keys_behind_the_switched_key_that_the_account_stores() {
     ));
 }
 
+/// The notes that `proposal` spends.
+fn inputs<A>(proposal: &Proposal<A>) -> Vec<OutputRef> {
+    let notes = proposal.terms().inputs().iter().map(|(note, _)| {
+        let pool = PoolType::Shielded(note.protocol());
+        OutputRef::new(*note.txid(), pool, note.output_index().into())
+    });
+    notes.collect()
+}
+
 /// The user can take a while to approve what they reviewed. New blocks and notes don't change the
 /// transaction, and only its own lock lets its inputs through.
 #[test]
@@ -258,15 +267,10 @@ fn a_transaction_keeps_its_reviewed_inputs() {
         let spending = keys(&st);
         let viewing = spending.viewing_keys().unwrap();
 
-        let inputs = proposal.terms().inputs().iter().map(|(note, _)| {
-            let pool = PoolType::Shielded(note.protocol());
-            OutputRef::new(*note.txid(), pool, note.output_index().into())
-        });
         let owner = LockOwner::new([1; 32]);
         let db = st.wallet_mut().db_mut();
         let until = BlockHeight::from(tree.height + 100);
-        db.lock_outputs(&inputs.collect::<Vec<_>>(), owner, until)
-            .unwrap();
+        db.lock_outputs(&inputs(&proposal), owner, until).unwrap();
         // The review would now pick this larger note.
         let key = if pays {
             viewing.payment_viewing_key()
@@ -415,15 +419,27 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
             ),
             Err(TransactionError::Invalid("Missing recovery paths"))
         ));
-        let id = create(
-            db,
-            &network,
-            &keys,
-            &proposal,
-            ironwood.as_ref(),
-            frozen.as_ref(),
-        )
-        .unwrap();
+        let (ironwood_tree, frozen_tree) = (ironwood.as_ref(), frozen.as_ref());
+        let proven = pays.then(|| {
+            let (viewing, tree) = (keys.viewing_keys().unwrap(), ironwood_tree.unwrap());
+            let unsigned = prepare(db, &network, &viewing, &proposal, tree, None).unwrap();
+            let approval = keys.approve(&unsigned).unwrap();
+            unsigned.prove(&approval, vec![]).unwrap()
+        });
+        let id = match &proven {
+            Some(proven) => {
+                // Another payment took one of its notes while the account approved it.
+                let (note, other) = (inputs(&proposal)[0], LockOwner::new([2; 32]));
+                let until = BlockHeight::from(ironwood_tree.unwrap().height + 100);
+                db.lock_outputs(&[note], other, until).unwrap();
+                let result = proven.store(db);
+                let why = "Transaction inputs changed. Review again";
+                assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+                assert!(db.unlock_output(&note, other).unwrap());
+                proven.store(db).unwrap()
+            }
+            None => create(db, &network, &keys, &proposal, ironwood_tree, frozen_tree).unwrap(),
+        };
         let tx = db.get_transaction(id).unwrap().unwrap();
         assert_eq!(tx.txid(), id);
         let operation = tx.pq_shielded().unwrap();
@@ -498,5 +514,18 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
         st.scan_cached_blocks(height, 1);
         st.generate_and_scan_empty_blocks(3);
         assert_eq!(u64::from(balance(&st).spendable_value()), held);
+
+        // The wallet doesn't store a transaction that nobody can mine any more.
+        if let Some(proven) = proven {
+            let refused = |st: &mut Wallet, why: &str| {
+                let result = proven.store(st.wallet_mut().db_mut());
+                assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+            };
+            refused(&mut st, "Transaction inputs changed. Review again");
+            st.truncate_to_height((ironwood.unwrap().height - 1).into());
+            refused(&mut st, "The chain changed. Review again");
+            (st.wallet_mut().update_chain_tip(tx.expiry_height())).unwrap();
+            refused(&mut st, "The transaction expired. Review again");
+        }
     }
 }

@@ -303,6 +303,7 @@ impl ReviewedTerms {
 
 /// A single wallet's PQ shielded proposal. It holds for as long as its inputs are spendable,
 /// whatever blocks come after the review.
+#[derive(Clone)]
 pub struct Proposal<A> {
     account: A,
     confirmations: ConfirmationsPolicy,
@@ -787,7 +788,7 @@ where
             );
             let tx = prove::withdrawal(params, keys, terms, receiver, &inputs);
             Proven {
-                record: Record::new(proposal, inputs.target, vec![output]),
+                record: Record::new(proposal, &inputs, vec![output]),
                 tx: tx.map_err(Error::widen)?,
             }
         }
@@ -868,7 +869,7 @@ where
         outputs.extend(coin_outputs(params, coins)?);
     }
     Ok(Unsigned {
-        record: Record::new(proposal, inputs.target, outputs),
+        record: Record::new(proposal, &inputs, outputs),
         coins: terms.coins.clone(),
         built,
     })
@@ -880,6 +881,8 @@ const WRONG_KEYS: &str = "The keys do not match the selected account";
 struct Inputs<R> {
     /// The height of the block that the transaction is for.
     target: BlockHeight,
+    /// The latest tree that the transaction refers to.
+    anchor: TreeState,
     notes: Vec<InputNote<R>>,
     /// The path of each note to the root of its pool's tree.
     paths: Vec<RecoveryPath>,
@@ -887,6 +890,39 @@ struct Inputs<R> {
     root: [u8; 32],
     /// The root of the Ironwood tree, for all but a withdrawal.
     ironwood: Option<[u8; 32]>,
+}
+
+/// Whether the wallet's chain still has the block that `tree` is the tree after.
+fn has_block<D: WalletRead>(db: &D, tree: &TreeState) -> Result<bool, Error<D::Error>> {
+    let hash = db.get_block_hash(tree.height.into());
+    let hash = hash.map_err(Error::Wallet)?.map(|hash| hash.0);
+    Ok(hash == Some(tree.block_hash))
+}
+
+/// The notes that the user reviewed, if `proposal` can still spend each of them after `tip`.
+fn reviewed_notes<D: InputSource>(
+    db: &D,
+    proposal: &Proposal<D::AccountId>,
+    tip: BlockHeight,
+) -> Result<Vec<InputNote<D::NoteRef>>, Error<D::Error>>
+where
+    D::AccountId: Copy,
+{
+    let terms = &proposal.terms;
+    let mut eligible = eligible(
+        db,
+        proposal.account,
+        &terms.request,
+        tip,
+        proposal.confirmations,
+        &proposal.locks,
+    )?;
+    let reviewed = |input: &(NoteId, u32)| {
+        let index = (eligible.iter()).position(|note| identity(note).as_ref() == Some(input))?;
+        Some(eligible.swap_remove(index))
+    };
+    let notes: Option<Vec<_>> = terms.inputs.iter().map(reviewed).collect();
+    notes.ok_or(Error::Invalid("Transaction inputs changed. Review again"))
 }
 
 /// Rechecks the inputs that the user reviewed, and reads what proves them. The `legacy` and
@@ -923,10 +959,8 @@ where
     }
     // Nodes accept the tree of any block of their chain since the last one before NU9.
     let on_chain = |tree: &TreeState| {
-        let hash = db.get_block_hash(tree.height.into());
-        let hash = hash.map_err(Error::Wallet)?.map(|hash| hash.0);
         let scanned = (last_before..=u32::from(tip)).contains(&tree.height);
-        Ok::<_, Error<E>>(scanned && hash == Some(tree.block_hash))
+        Ok::<_, Error<E>>(scanned && has_block(db, tree)?)
     };
     if let Some(tree) = ironwood
         && !on_chain(tree)?
@@ -952,21 +986,7 @@ where
         return Err(Error::Invalid(WRONG_KEYS));
     }
 
-    let mut eligible = eligible(
-        db,
-        proposal.account,
-        &terms.request,
-        tip,
-        proposal.confirmations,
-        &proposal.locks,
-    )?;
-    let reviewed = |input: &(NoteId, u32)| {
-        let index = (eligible.iter()).position(|note| identity(note).as_ref() == Some(input))?;
-        Some(eligible.swap_remove(index))
-    };
-    let notes: Option<Vec<_>> = terms.inputs().iter().map(reviewed).collect();
-    let notes = notes.ok_or(Error::Invalid("Transaction inputs changed. Review again"))?;
-
+    let notes = reviewed_notes(db, proposal, tip)?;
     let positions: Vec<_> = terms.inputs().iter().map(|&(_, pos)| pos).collect();
     let paths = if positions.is_empty() {
         vec![]
@@ -989,6 +1009,8 @@ where
     }
     Ok(Inputs {
         target: tip + 1,
+        // The frozen trees are no later than any Ironwood tree that a transaction can use.
+        anchor: *ironwood.unwrap_or(source),
         notes,
         paths,
         root: source.root,

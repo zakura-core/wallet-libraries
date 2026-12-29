@@ -423,7 +423,8 @@ impl<A> Unsigned<A> {
                 .verify_vault_signatures(&tx)
                 .map_err(|_| Error::Invalid("Invalid vault signature"))?;
             let fee = tx.pq_shielded().and_then(|op| op.fee_inputs());
-            if fee.and_then(FeeInputs::minimum_fee) != Some(self.record.fee) {
+            let fee = fee.and_then(FeeInputs::minimum_fee).map(u64::from);
+            if fee != Some(self.record.proposal.terms.fee) {
                 return Err(Error::Invalid(
                     "Signed scripts changed the quoted fee. Review again",
                 ));
@@ -438,23 +439,24 @@ impl<A> Unsigned<A> {
 
 /// What the wallet stores of a transaction beside the transaction.
 pub(super) struct Record<A> {
-    account: A,
+    proposal: Proposal<A>,
     target: BlockHeight,
-    fee: Zatoshis,
+    /// The latest tree that the transaction refers to.
+    anchor: TreeState,
     outputs: Vec<SentTransactionOutput<A>>,
 }
 
 impl<A: Copy> Record<A> {
-    /// What to store of the transaction of `proposal`.
-    pub(super) fn new(
+    /// What to store of the transaction of `proposal` that spends `inputs`.
+    pub(super) fn new<R>(
         proposal: &Proposal<A>,
-        target: BlockHeight,
+        inputs: &Inputs<R>,
         outputs: Vec<SentTransactionOutput<A>>,
     ) -> Self {
         Self {
-            account: proposal.account,
-            target,
-            fee: Zatoshis::const_from_u64(proposal.terms.fee),
+            proposal: proposal.clone(),
+            target: inputs.target,
+            anchor: inputs.anchor,
             outputs,
         }
     }
@@ -468,11 +470,24 @@ pub struct Proven<A> {
 
 impl<A: Copy> Proven<A> {
     /// Stores the transaction, and marks the notes that it spends. Broadcast it after that.
-    pub fn store<D>(&self, db: &mut D) -> Result<TxId, Error<<D as WalletRead>::Error>>
+    ///
+    /// It refuses a transaction that can't be mined any more, because the account has spent one
+    /// of its notes since [`prepare`], the chain it was built on was replaced, or it expired.
+    pub fn store<D, E>(&self, db: &mut D) -> Result<TxId, Error<E>>
     where
-        D: WalletWrite + WalletRead<AccountId = A>,
+        D: WalletWrite
+            + WalletRead<AccountId = A, Error = E>
+            + InputSource<AccountId = A, Error = E>,
     {
         let Self { record, tx } = self;
+        let height = db.chain_height().map_err(Error::Wallet)?;
+        if height >= Some(tx.expiry_height()) {
+            return Err(Error::Invalid("The transaction expired. Review again"));
+        }
+        if !has_block(db, &record.anchor)? {
+            return Err(Error::Invalid("The chain changed. Review again"));
+        }
+        reviewed_notes(db, &record.proposal, record.target - 1)?;
         #[cfg(feature = "transparent-inputs")]
         let spent: Vec<_> = tx
             .transparent_bundle()
@@ -490,9 +505,9 @@ impl<A: Copy> Proven<A> {
             tx,
             time::OffsetDateTime::now_utc(),
             record.target.into(),
-            record.account,
+            record.proposal.account,
             &record.outputs,
-            record.fee,
+            Zatoshis::const_from_u64(record.proposal.terms.fee),
             #[cfg(feature = "transparent-inputs")]
             &spent,
         );
@@ -602,33 +617,39 @@ mod tests {
         .unwrap();
         let request = Request::MixedPayment(to);
         let (fee, outputs) = terms(&request, Some(&coins), &[]).unwrap();
-        let terms = ReviewedTerms {
-            request,
-            coins: Some(Arc::new(coins)),
-            inputs: vec![],
-            value: 0,
-            fee,
-            outputs,
+        let proposal = Proposal {
+            account: (),
+            confirmations: ConfirmationsPolicy::MIN,
+            locks: LockedInputPolicy::Exclude,
+            terms: ReviewedTerms {
+                request,
+                coins: Some(Arc::new(coins)),
+                inputs: vec![],
+                value: 0,
+                fee,
+                outputs,
+            },
         };
+        let terms = proposal.terms();
         let viewing = keys.viewing_keys().unwrap();
-        let made = ironwood_outputs(&MAIN_NETWORK, &terms, &viewing.switched).unwrap();
+        let made = ironwood_outputs(&MAIN_NETWORK, terms, &viewing.switched).unwrap();
         let inputs = Inputs::<()> {
             target: 1.into(),
+            anchor: TreeState {
+                height: 0,
+                block_hash: [0; 32],
+                notes: 0,
+                root: [0; 32],
+            },
             notes: vec![],
             paths: vec![],
             root: [0; 32],
             ironwood: Some([0; 32]),
         };
-        let record = Record {
-            account: (),
-            target: inputs.target,
-            fee: Zatoshis::const_from_u64(fee),
-            outputs: vec![],
-        };
         let unsigned = Unsigned {
-            record,
+            record: Record::new(&proposal, &inputs, vec![]),
             coins: terms.coins.clone(),
-            built: Built::new(&MAIN_NETWORK, &viewing, &terms, &inputs, &made).unwrap(),
+            built: Built::new(&MAIN_NETWORK, &viewing, terms, &inputs, &made).unwrap(),
         };
         let digest = unsigned.effects().signature_hashes().unwrap();
         let digest = digest.pq_signature_hash(0).unwrap();
