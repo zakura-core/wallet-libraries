@@ -543,10 +543,14 @@ impl<A: Copy> Proven<A> {
         if height >= Some(tx.expiry_height()) {
             return Err(Error::Invalid("The transaction expired. Review again"));
         }
-        if !has_block(db, &record.anchor)? {
+        let tip = scanned_tip(db)?;
+        // A rollback takes the block away until the wallet has scanned that height again.
+        let block = db.get_block_hash(record.anchor.height.into());
+        let block = block.map_err(Error::Wallet)?.ok_or(Error::NotScanned)?;
+        if block.0 != record.anchor.block_hash {
             return Err(Error::Invalid("The chain changed. Review again"));
         }
-        reviewed_notes(db, &record.proposal, scanned_tip(db)?)?;
+        reviewed_notes(db, &record.proposal, tip)?;
         #[cfg(feature = "transparent-inputs")]
         let spent: Vec<_> = tx
             .transparent_bundle()

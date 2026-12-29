@@ -32,11 +32,12 @@ and this library adheres to Rust's notion of
   `pq_shielded::Error::NothingToMove`. `NotesWaiting` means that notes worth
   moving need more confirmations or are locked, and `NotScanned` that the wallet
   has to scan a new block first. `pq_shielded::plan_key_switches` lists all the
-  key switches to come. A payment sends an exact amount and a memo
-  from up to 15 notes and returns the change. `pq_shielded::largest_payment` is
-  the most that one can send, and `TooManyNotes` means that the account holds
-  enough for a larger one in more notes. The paths of Ironwood notes can come
-  from downloaded blocks or a private update.
+  key switches that the account can make now. A payment sends an exact amount
+  and a memo from up to 15 notes and returns the change.
+  `pq_shielded::largest_payment` is the most that one can send, and
+  `TooManyNotes` means that the account can send an amount only in several
+  payments. The paths of Ironwood notes can come from downloaded blocks or a
+  private update.
 - `pq_shielded::create` in steps, for a wallet that approves a transaction apart
   from its other keys: `prepare` builds one from the account's `ViewingKeys`,
   `SpendingKeys::approve` signs it, `Unsigned::prove` adds the proofs and

@@ -237,11 +237,14 @@ fn store_path(st: &mut Wallet, pool: Pool) -> TreeState {
 }
 
 /// Stores the Ironwood tree at the tip as a private update does, which downloads no blocks. Every
-/// note in it has to be the wallet's own.
+/// note scanned so far has to be the wallet's own.
 fn store_head(st: &mut Wallet) -> TreeState {
     let db = st.wallet_mut().db_mut();
     let notes = db.recovery_head_notes().unwrap();
-    let hashes: Vec<_> = notes.iter().map(|n| n.leaf.hash(n.position)).collect();
+    // Other people's notes fill the group, so that the wallet needs siblings from the server.
+    let other = Leaf::ironwood(&[1; 32], &[2; 32]);
+    let leaves = notes.iter().map(|n| n.leaf).chain(std::iter::repeat(other));
+    let hashes: Vec<_> = (0..300).zip(leaves).map(|(at, l)| l.hash(at)).collect();
     let mut tree = GroupTree::new(Pool::Ironwood, GroupLayout::PRODUCTION);
     tree.append(0, &hashes).unwrap();
     let (height, hash) = db.get_max_height_hash().unwrap().unwrap();
@@ -251,13 +254,20 @@ fn store_head(st: &mut Wallet) -> TreeState {
         block_hash,
         table_id: [0; 32],
     });
-    db.put_recovery_head(&head, &[]).unwrap();
-    TreeState {
+    let trusted = TreeState {
         height,
         block_hash,
         notes: head.notes(),
         root: head.root().unwrap(),
-    }
+    };
+    let (checked, row) = (head.check(&trusted).unwrap(), tree.row(0).unwrap());
+    let siblings = notes.iter().map(|n| {
+        let siblings = checked.check_row(n.position, &n.leaf, &row).unwrap();
+        (n.position, n.leaf, siblings)
+    });
+    let siblings: Vec<_> = siblings.collect();
+    db.put_recovery_head(&head, &siblings).unwrap();
+    trusted
 }
 
 #[test]
@@ -280,7 +290,7 @@ fn key_switches_and_payments_wait_for_the_switched_key() {
         assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == refused));
     }
     // The user can see what is ahead before that.
-    let plan = plan_key_switches(st.wallet().db(), account, MIN).unwrap();
+    let plan = plan_key_switches(st.wallet().db(), st.network(), account, MIN).unwrap();
     assert_eq!(plan.len(), 1);
     store_switched_key(&mut st);
     st.scan_cached_blocks(ACTIVATION.into(), 5);
@@ -389,7 +399,7 @@ fn a_plan_has_every_key_switch_to_come() {
     let mut st = funded(Pool::Orchard, 500_000, 12, 25, false);
     let network = *st.network();
     let account = st.test_account().unwrap().id();
-    let plan = |st: &Wallet| plan_key_switches(st.wallet().db(), account, MIN);
+    let plan = |st: &Wallet| plan_key_switches(st.wallet().db(), &network, account, MIN);
     let review = |st: &Wallet| {
         let proposal = propose(st.wallet().db(), &network, account, Request::KeySwitch, MIN);
         proposal.map(|p| (inputs(&p), p.terms().clone()))
@@ -413,8 +423,16 @@ fn a_plan_has_every_key_switch_to_come() {
         db.lock_outputs(&spent, LockOwner::new([1; 32]), until)
             .unwrap();
     }
-    assert!(plan(&st).unwrap().is_empty());
+    // Both say why there is nothing now.
+    assert!(matches!(plan(&st), Err(TransactionError::NotesWaiting)));
     assert!(matches!(review(&st), Err(TransactionError::NotesWaiting)));
+    let earlier = LocalNetwork {
+        nu9: Some(tip + 2),
+        ..network
+    };
+    let early = plan_key_switches(st.wallet().db(), &earlier, account, MIN);
+    let why = "Transaction requires a NU9 target height";
+    assert!(matches!(early, Err(TransactionError::Invalid(e)) if e == why));
 }
 
 /// Without Ironwood notes, none of what a key switch spends shows which tree is the Ironwood one.
@@ -445,8 +463,12 @@ fn check_a_key_switch_of_only_orchard_notes(store_ironwood: fn(&mut Wallet) -> T
     let (db, viewing) = (st.wallet().db(), keys(&st).viewing_keys().unwrap());
     let build = |tree| prepare(db, &network, &viewing, &proposal, tree, Some(&frozen)).map(|_| ());
     assert!(build(&ironwood).is_ok());
-    let why = "Wrong Ironwood recovery tree";
-    assert!(matches!(build(&frozen), Err(TransactionError::Invalid(e)) if e == why));
+    let mut wrong_root = ironwood;
+    wrong_root.root[0] ^= 1;
+    for tree in [&frozen, &wrong_root] {
+        let why = "Wrong Ironwood recovery tree";
+        assert!(matches!(build(tree), Err(TransactionError::Invalid(e)) if e == why));
+    }
 }
 
 /// The user can take a while to approve what they reviewed. New blocks and notes don't change the
@@ -790,7 +812,11 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
                 assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
             };
             refused(&mut st, "Transaction inputs changed. Review again");
+            // A rollback is not a new chain yet.
             st.truncate_to_height((ironwood.unwrap().height - 1).into());
+            let result = proven.store(st.wallet_mut().db_mut());
+            assert!(matches!(result, Err(TransactionError::NotScanned)));
+            st.generate_and_scan_empty_blocks(1);
             refused(&mut st, "The chain changed. Review again");
             (st.wallet_mut().update_chain_tip(tx.expiry_height())).unwrap();
             refused(&mut st, "The transaction expired. Review again");
