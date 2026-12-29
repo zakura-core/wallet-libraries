@@ -35,3 +35,8 @@ The original pair encodings above are now rejection cases. The withdrawal,
 two switches and mixed payment come from [Zakura’s NU9 fixtures](https://github.com/zakura-core/zakura/tree/24c2de577/crates/zakura-chain/src/transaction/v7/tests).
 Each proof is replaced with one byte and its lengths adjusted. The original
 effects and anchors are unchanged. These fixtures exercise parsing only.
+
+The `retired-1600-*.bin` files preserve the last JoinSplit examples with
+1,600 bytes per output. The replacement examples use 1,952 bytes per output
+and the effects and anchors of the matching NU9 transactions in Zakura.
+Their one-byte proof placeholders are for parsing only.

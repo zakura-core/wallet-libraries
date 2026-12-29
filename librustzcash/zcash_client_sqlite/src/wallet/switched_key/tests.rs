@@ -1,6 +1,6 @@
 use orchard::{
     ClosedPoolStatement, Note,
-    bundle::opaque_payloads::OpaquePayload,
+    bundle::opaque_payloads::{OPAQUE_PAYLOAD_LEN, OpaquePayload},
     keys::{FullViewingKey, Scope},
     note::{NoteVersion, Nullifier, RandomSeed, Rho},
     note_encryption::JoinSplitOutput,
@@ -169,7 +169,7 @@ fn key_switch(
     let first = 1_000_000;
     let values = [first, total - u64::from(fee) - first];
     let made = switched_notes(st, values, [0, 1].map(|i| nullifiers[i].to_bytes()));
-    let payloads = vec![OpaquePayload::from_bytes(vec![0; 1600]).unwrap(); 2];
+    let payloads = vec![OpaquePayload::from_bytes(vec![0; OPAQUE_PAYLOAD_LEN]).unwrap(); 2];
     let joinsplit = JoinSplit {
         nullifiers,
         value_balance: fee.into(),
