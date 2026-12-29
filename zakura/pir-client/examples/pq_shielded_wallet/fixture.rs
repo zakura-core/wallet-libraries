@@ -8,7 +8,7 @@ pub const NU9_HEIGHT: u32 = 120;
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     WithdrawAndSwitch,
-    /// Pay half of each new note back to the account, so that it has four.
+    /// Pay a part of each new note back to the account, so that it has four.
     Split,
     /// Pay another wallet from all four.
     Pay,

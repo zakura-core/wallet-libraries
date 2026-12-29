@@ -21,10 +21,13 @@ and this library adheres to Rust's notion of
   withdrawals, key switches and Ironwood payments of NU9, and storing one marks
   every note it spends as spent.
 - With `pq-shielded-transactions`, use `pq_shielded::propose` and
-  `pq_shielded::create` for Sapling withdrawals to PQ transparent, Orchard
-  or Ironwood key switches, and Ironwood payments. Store
-  `SpendingKeys::payment_viewing_key` as the account's switched key first. A key
-  switch pays that key, and a payment spends the notes it received. A payment
+  `pq_shielded::create` for Sapling withdrawals to PQ transparent, key switches
+  and Ironwood payments. Store `SpendingKeys::payment_viewing_key` as the
+  account's switched key first. A key switch pays that key, and a payment spends
+  the notes it received. One key switch takes old notes from both the Orchard and
+  Ironwood pools, up to 30 in three proofs, and leaves those that cost more to
+  move than they are worth. `ReviewedTerms::released` is the amount that it makes
+  public, and is set if it needs the frozen tree of an older pool. A payment
   sends an exact amount and a memo from up to 15 notes and returns the change.
   `pq_shielded::largest_payment` is the most that one can send.
 - `pq_shielded::create` in steps, for a wallet that approves a transaction apart

@@ -23,28 +23,35 @@ const WITHDRAWAL_HEIGHT: u32 = fixture::NU9_HEIGHT + 2;
 
 async fn withdraw_switch_and_pay(backend: Backend) {
     // Check fees and change independently of the scanner that builds the transactions.
-    const SWITCH_FEE_PER_OUTPUT: u64 = 94_000;
+    const THREE_PROOF_SWITCH_FEE: u64 = 256_000;
+    const TWO_PROOF_SWITCH_FEE: u64 = 188_000;
     const TWO_NOTE_PAYMENT_FEE: u64 = 64_000;
     const FIVE_NOTE_PAYMENT_FEE: u64 = 80_000;
     let dir = tempfile::tempdir().unwrap();
     let (node, value) = funding::fund(dir.path(), backend).await;
-    let switched = value - SWITCH_FEE_PER_OUTPUT;
-    let split = switched - TWO_NOTE_PAYMENT_FEE;
-    let half = split / 2;
-    let paid = 3 * half;
-    let change = 2 * split - FIVE_NOTE_PAYMENT_FEE - paid;
+    // The first key switch takes twenty of the notes, and the second takes the last.
+    let switched = [
+        20 * value - THREE_PROOF_SWITCH_FEE,
+        value - TWO_PROOF_SWITCH_FEE,
+    ];
+    let split = switched.map(|note| note - TWO_NOTE_PAYMENT_FEE);
+    let half = split[1] / 2;
+    let kept = split.map(|note| note - half);
+    // Without the smallest of the four notes the others don't cover this.
+    let change = half / 2;
+    let paid = split[0] + split[1] - FIVE_NOTE_PAYMENT_FEE - change;
     let mut expected = vec![];
     // The Ironwood notes that each transaction of a phase makes. A withdrawal makes none.
     for (phase, height, made) in [
         (
             Phase::WithdrawAndSwitch,
             WITHDRAWAL_HEIGHT,
-            vec![vec![], vec![switched; 2]],
+            vec![vec![], vec![switched[0]], vec![switched[1]]],
         ),
         (
             Phase::Split,
             WITHDRAWAL_HEIGHT + 1,
-            vec![vec![half, split - half]; 2],
+            vec![vec![half, kept[0]], vec![half, kept[1]]],
         ),
         (Phase::Pay, WITHDRAWAL_HEIGHT + 2, vec![vec![paid, change]]),
         (Phase::Verify, WITHDRAWAL_HEIGHT + 3, vec![]),
