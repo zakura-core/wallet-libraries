@@ -452,9 +452,9 @@ fn largest_amount(values: &[u64]) -> Option<u64> {
 
 /// Whether notes with these `values`, largest first, cover `amount` only in several payments.
 fn needs_several_payments(values: &[u64], amount: u64) -> bool {
-    let mut payments = (values.chunks(PAYMENT_NOTES)).map(|v| largest_amount(v).unwrap_or(0));
-    let first = payments.next().unwrap_or(0);
-    first < amount && amount <= first + payments.sum::<u64>()
+    // Payments of one JoinSplit each send the most, since they have no least part.
+    let all: u64 = (values.chunks(JOINSPLIT_NOTES).filter_map(largest_amount)).sum();
+    largest_amount(values).unwrap_or(0) < amount && amount <= all
 }
 
 /// The fee and the outputs of a payment of `amount` that spends notes with these `values`. The
@@ -1402,13 +1402,12 @@ mod tests {
         assert_eq!(key_switches(&small[10..], &[]), []);
     }
 
-    /// The smallest notes pay for a payment of their own, although a fourth JoinSplit of a larger
-    /// one couldn't hold them.
+    /// The small notes pay for two payments of their own, although a larger one leaves them out.
     #[test]
     fn a_payment_can_need_several_transactions() {
-        let notes = [[100_000; 15].as_slice(), &[17_000; 5]].concat();
+        let notes = [[100_000; 15].as_slice(), &[17_000; 10]].concat();
         assert_eq!(largest_amount(&notes), Some(1_260_000));
-        for (amount, several) in [(1_260_000, false), (1_265_000, true), (1_265_001, false)] {
+        for (amount, several) in [(1_260_000, false), (1_270_000, true), (1_270_001, false)] {
             assert_eq!(needs_several_payments(&notes, amount), several);
         }
         assert!(!needs_several_payments(&[], 1));
