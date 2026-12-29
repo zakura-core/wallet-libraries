@@ -701,6 +701,39 @@ fn recovered_notes_survive_reopen_and_section_promotion() {
 }
 
 #[test]
+fn progress_covers_requested_sections_and_tail_only_once() {
+    use zcash_client_backend::recovery::update_recovery_trees_with_progress;
+
+    let mut test = Test::new(SAPLING);
+    let roots = [test.roots(Pool::Sapling, test.tip())];
+    let mut client = CompactTxStreamerClient::new(test.server.clone());
+    let network = *test.st.network();
+    let seen = Mutex::new(Vec::new());
+    for _ in 0..2 {
+        block_on(update_recovery_trees_with_progress(
+            &mut client,
+            &network,
+            test.st.wallet_mut().db_mut(),
+            &roots,
+            &|p| {
+                assert_eq!(p.pool, Pool::Sapling);
+                seen.lock().unwrap().push((p.start, p.height, p.end));
+            },
+        ))
+        .unwrap();
+    }
+    assert_eq!(
+        seen.into_inner().unwrap(),
+        [
+            (START, START, START + 1),
+            (START, START + 1, START + 1),
+            (START + 3, START + 3, START + 4),
+            (START + 3, START + 4, START + 4),
+        ]
+    );
+}
+
+#[test]
 fn only_sections_with_unspent_notes_and_the_tail_are_requested() {
     let mut test = Test::new(SAPLING);
     let roots = [test.roots(Pool::Sapling, test.tip())];
