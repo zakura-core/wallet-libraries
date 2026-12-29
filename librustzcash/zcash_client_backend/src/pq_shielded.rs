@@ -20,7 +20,7 @@ mod prove;
 
 use crate::{
     data_api::{
-        Account, InputSource, MaxSpendMode, NoteCommitmentTree, SentTransaction,
+        Account, InputSource, MaxSpendMode, NoteCommitmentTree, ReceivedNotes, SentTransaction,
         SentTransactionOutput, SimpleNoteRetention, TargetValue, WalletRead, WalletWrite,
         wallet::{
             ConfirmationsPolicy,
@@ -87,6 +87,11 @@ pub enum Error<E = Infallible> {
     Wallet(E),
     /// The request, wallet state or proof inputs do not permit this transfer.
     Invalid(&'static str),
+    /// None of the old notes that the request moves are left, or none are worth their fee. More can
+    /// still arrive, and those of a stored transaction come back if it expires.
+    NothingToMove,
+    /// Old notes that are worth moving need more confirmations or are locked. Ask again later.
+    NotesWaiting,
     /// Common could not construct a proof.
     Proof(String),
 }
@@ -96,6 +101,8 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
         match self {
             Self::Wallet(e) => write!(f, "Wallet error: {e:?}"),
             Self::Invalid(reason) => f.write_str(reason),
+            Self::NothingToMove => f.write_str("No old notes are worth moving"),
+            Self::NotesWaiting => f.write_str("Old notes need more confirmations or are locked"),
             Self::Proof(reason) => write!(f, "Proof failed: {reason}"),
         }
     }
@@ -108,6 +115,8 @@ impl Error {
         match self {
             Self::Wallet(never) => match never {},
             Self::Invalid(reason) => Error::Invalid(reason),
+            Self::NothingToMove => Error::NothingToMove,
+            Self::NotesWaiting => Error::NotesWaiting,
             Self::Proof(reason) => Error::Proof(reason),
         }
     }
@@ -254,7 +263,8 @@ pub enum Request {
     /// Withdraw to one PQ transparent receiver.
     SaplingWithdrawal(PqTransparentReceiver),
     /// Move the notes at the account's old Orchard and Ironwood addresses to its switched key. One
-    /// transaction takes as many as fit, so repeat it until [`propose`] finds none worth its fee.
+    /// transaction takes as many as fit, so repeat it until [`Error::NothingToMove`], and again if
+    /// one of them expires.
     KeySwitch,
     /// Pay an address that has an Ironwood receiver from notes already held under the account's
     /// switched key, which gets the change.
@@ -546,30 +556,35 @@ fn eligible<D: InputSource>(
     ) {
         return payment_notes(db, account, tip, confirmations, locks);
     }
-    let withdraws = matches!(request, Request::SaplingWithdrawal(_));
-    let sources: &[_] = if withdraws {
-        &[ShieldedPool::Sapling]
-    } else {
-        &[ShieldedPool::Ironwood, ShieldedPool::Orchard]
-    };
-    let mut notes = db
-        .select_spendable_notes(
-            account,
-            TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
-            sources,
-            (tip + 1).into(),
-            confirmations,
-            &[],
-            LockFilter::Policy(locks),
-        )
-        .map_err(Error::Wallet)?
-        .into_vec(&SimpleNoteRetention {
-            sapling: withdraws,
-            orchard: !withdraws,
-            ironwood: !withdraws,
-        });
+    let notes = db.select_spendable_notes(
+        account,
+        TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
+        old_pools(request),
+        (tip + 1).into(),
+        confirmations,
+        &[],
+        LockFilter::Policy(locks),
+    );
+    Ok(old_notes(notes.map_err(Error::Wallet)?))
+}
+
+/// The pools of the old notes that `request` moves.
+fn old_pools(request: &Request) -> &'static [ShieldedPool] {
+    match request {
+        Request::SaplingWithdrawal(_) => &[ShieldedPool::Sapling],
+        _ => &[ShieldedPool::Ironwood, ShieldedPool::Orchard],
+    }
+}
+
+/// Those of `notes` that the account's own keys spend.
+fn old_notes<R>(notes: ReceivedNotes<R>) -> Vec<InputNote<R>> {
+    let mut notes = notes.into_vec(&SimpleNoteRetention {
+        sapling: true,
+        orchard: true,
+        ironwood: true,
+    });
     notes.retain(|n| n.one_time_key_id().is_none());
-    Ok(notes)
+    notes
 }
 
 /// The notes that a new transaction spends, those of the Ironwood pool first.
@@ -585,43 +600,67 @@ fn select<D: InputSource>(
         return Ok(vec![]);
     }
     let unlocked = LockedInputPolicy::Exclude;
-    let mut eligible = eligible(db, account, request, tip, confirmations, &unlocked)?;
-    if eligible.is_empty() {
-        return Err(Error::Invalid(
-            "Transaction requires an unlocked note with enough confirmations",
-        ));
+    let eligible = eligible(db, account, request, tip, confirmations, &unlocked)?;
+    let none = eligible.is_empty();
+    if let Some(notes) = choose(request, coins, eligible) {
+        return Ok(notes);
     }
+    Err(match request {
+        Request::SaplingWithdrawal(_) | Request::KeySwitch => {
+            // Would there be a transaction if no note had to wait?
+            let (pools, any) = (old_pools(request), LockFilter::Unfiltered);
+            let all = db.select_unspent_notes(account, pools, (tip + 1).into(), &[], any);
+            let mut all = old_notes(all.map_err(Error::Wallet)?);
+            // The wallet keeps a note whose block is gone, but it may never come back.
+            all.retain(|n| n.mined_height().is_some());
+            if choose(request, coins, all).is_some() {
+                Error::NotesWaiting
+            } else {
+                Error::NothingToMove
+            }
+        }
+        _ if none => {
+            Error::Invalid("Transaction requires an unlocked note with enough confirmations")
+        }
+        _ => Error::Invalid(INSUFFICIENT),
+    })
+}
+
+/// Which of the `eligible` notes the transaction spends, if they cover it.
+fn choose<R>(
+    request: &Request,
+    coins: Option<&IronwoodPayment>,
+    mut eligible: Vec<InputNote<R>>,
+) -> Option<Vec<InputNote<R>>> {
     if matches!(request, Request::IronwoodPayment(_)) {
         // As few as cover it, since each JoinSplit takes a fee and a proof.
         let values = values(&eligible);
         let count = (1..=values.len().min(PAYMENT_NOTES))
-            .find(|&count| terms(request, coins, &values[..count], &[]).is_some())
-            .ok_or(Error::Invalid(INSUFFICIENT))?;
+            .find(|&count| terms(request, coins, &values[..count], &[]).is_some())?;
         eligible.truncate(count);
-        return Ok(eligible);
+        return Some(eligible);
     }
     if matches!(request, Request::KeySwitch) {
         largest_first(&mut eligible);
         let (mut ironwood, mut orchard): (Vec<_>, Vec<_>) =
             eligible.into_iter().partition(|n| is_ironwood(n.note()));
-        let count = next_key_switch(&values(&ironwood), &values(&orchard))
-            .ok_or(Error::Invalid(INSUFFICIENT))?;
+        let count = next_key_switch(&values(&ironwood), &values(&orchard))?;
         ironwood.truncate(count.0);
         orchard.truncate(count.1);
         ironwood.append(&mut orchard);
-        return Ok(ironwood);
+        return Some(ironwood);
     }
-    if eligible.len() == 1 {
-        return Ok(eligible);
+    let covers = |pair: &[u64]| match request {
+        Request::SaplingWithdrawal(_) => terms(request, coins, &[], pair).is_some(),
+        _ => terms(request, coins, pair, &[]).is_some(),
+    };
+    if eligible.len() < 2 {
+        return (!eligible.is_empty() && covers(&values(&eligible))).then_some(eligible);
     }
     eligible.sort_by_key(|n| n.note_commitment_tree_position());
     let value = |n: &InputNote<_>| u64::from(n.note().value());
     // Keep the oldest pair when possible. If it falls short, the two largest
     // notes cover the fee whenever any pair can. Ties retain position order.
-    let covers = |pair: &[u64]| match request {
-        Request::SaplingWithdrawal(_) => terms(request, coins, &[], pair).is_some(),
-        _ => terms(request, coins, pair, &[]).is_some(),
-    };
     if !covers(&values(&eligible[..2])) {
         eligible.sort_by_key(|n| Reverse(value(n)));
     }
@@ -634,7 +673,8 @@ fn select<D: InputSource>(
         None
     };
     let second = eligible.swap_remove(second.unwrap_or(0));
-    Ok(vec![first, second])
+    let pair = vec![first, second];
+    covers(&values(&pair)).then_some(pair)
 }
 
 /// Whether `note` is in the Ironwood pool.
@@ -678,6 +718,7 @@ fn scanned_tip<D: WalletRead>(db: &D) -> Result<BlockHeight, Error<D::Error>> {
 /// Review a transaction that spends notes with the confirmations that `confirmations` requires.
 /// A payment spends as few notes as cover it, largest first. A key switch moves as much value as
 /// one can, and leaves notes behind that aren't worth their fee. The others spend up to two.
+/// If a key switch or a withdrawal finds nothing now, the error tells if notes are still waiting.
 /// The wallet must have scanned every block through its current tip.
 /// No spending keys are required for review.
 pub fn propose<D, A, E>(
