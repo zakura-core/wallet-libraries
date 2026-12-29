@@ -534,14 +534,22 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
             let tree = ironwood_tree.unwrap();
             let unsigned = prepare(db, &network, &viewing, &proposal, tree, frozen_tree).unwrap();
             let request = unsigned.keystone_request().unwrap();
+            if let Request::IronwoodPayment(payment) = &recipient {
+                // Each of the two JoinSplits pays the address that the user entered.
+                let to = payment.recipient_address().encode();
+                let found = request
+                    .windows(to.len())
+                    .filter(|part| *part == to.as_bytes());
+                assert_eq!(found.count(), 2);
+            }
             let reply = keys.keystone_approval_reply(&unsigned).unwrap();
             // The firmware's tests expect the same: a payment's reply has the public key, and
             // then either has the length of the approval before it.
             let start = if pays {
                 let public_key = &viewing.to_bytes()[128..];
-                [b"HWKS\x0d\x06", public_key].concat()
+                [b"HWKS\x0e\x06", public_key].concat()
             } else {
-                b"HWKS\x0d\x04".to_vec()
+                b"HWKS\x0e\x04".to_vec()
             };
             let (len, approval) = reply.strip_prefix(&start[..]).unwrap().split_at(4);
             assert_eq!(len, (approval.len() as u32).to_le_bytes());

@@ -41,8 +41,9 @@ and this library adheres to Rust's notion of
 - Keystone approval of the key switches and payments in `pq_shielded`, by QR
   code. `keystone_keys_request` and `ViewingKeys::from_keystone` get the
   device's keys, and `Unsigned::keystone_request` and
-  `Unsigned::read_keystone_approval` its approval of a transaction. Transparent
-  coins and Sapling withdrawals still need the software keys.
+  `Unsigned::read_keystone_approval` its approval of a transaction. The device
+  shows the recipient's address as the `Payment` has it. Transparent coins and
+  Sapling withdrawals still need the software keys.
 
 - Client bindings for Ztreamer recovery queries under `recovery-trees`.
   `RecoveryRoots::freeze_at` stops block downloads at a closed pool’s final tree.
