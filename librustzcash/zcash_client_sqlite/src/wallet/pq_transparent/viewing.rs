@@ -235,7 +235,12 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let id = wallet::get_account_ref(tx, account)?.0;
             super::active_target(tx, db.params)?;
             if !matches!(
-                super::discovery::balance(tx, db.params, id, 1)?,
+                super::discovery::balance(
+                    tx,
+                    db.params,
+                    id,
+                    zcash_client_backend::data_api::wallet::ConfirmationsPolicy::MIN
+                )?,
                 PqTransparentBalanceStatus::Complete(_)
             ) {
                 return Ok(IssuedReceiver::SyncRequired);
