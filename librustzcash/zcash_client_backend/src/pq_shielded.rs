@@ -15,8 +15,9 @@
 //!
 //! As with ordinary sends, broadcast the stored transaction returned by
 //! [`WalletRead::get_transaction`]. A submission timeout does not require another proof.
-#[cfg(test)]
-mod hybrid_delivery;
+#[cfg(feature = "hybrid-delivery")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-delivery")))]
+pub mod hybrid;
 mod keystone;
 mod prove;
 
@@ -45,8 +46,12 @@ use orchard::{
     keys::{FullViewingKey, SpendingKey},
 };
 pub use pczt::v3::{Funding, IronwoodPayment};
+#[cfg(feature = "hybrid-delivery")]
+pub use prove::Delivery;
+#[cfg(not(feature = "hybrid-delivery"))]
+use prove::Delivery;
 pub use prove::{Approval, Proven, Unsigned};
-use prove::{Built, Record};
+use prove::{Built, Ordinary, Record};
 use sapling::zip32::ExtendedSpendingKey;
 use std::{cmp::Reverse, collections::BTreeSet, convert::Infallible, fmt, sync::Arc};
 use transparent::address::Script;
@@ -1054,13 +1059,54 @@ where
         + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
+    prepare_inner(db, params, keys, proposal, ironwood, frozen, &mut Ordinary)
+}
+
+/// Builds a transaction as [`prepare`] does, with its notes encrypted by `delivery`.
+#[cfg(feature = "hybrid-delivery")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-delivery")))]
+pub fn prepare_with<D, A, E>(
+    db: &D,
+    params: &impl Parameters,
+    keys: &ViewingKeys,
+    proposal: &Proposal<A>,
+    ironwood: &TreeState,
+    frozen: Option<&TreeState>,
+    delivery: &mut dyn Delivery,
+) -> Result<Unsigned<A>, Error<E>>
+where
+    D: RecoveryTreeRead
+        + RecoveryHeadRead
+        + WalletRead<AccountId = A, Error = E>
+        + InputSource<AccountId = A, Error = E>,
+    A: Copy,
+{
+    prepare_inner(db, params, keys, proposal, ironwood, frozen, delivery)
+}
+
+fn prepare_inner<D, A, E>(
+    db: &D,
+    params: &impl Parameters,
+    keys: &ViewingKeys,
+    proposal: &Proposal<A>,
+    ironwood: &TreeState,
+    frozen: Option<&TreeState>,
+    delivery: &mut dyn Delivery,
+) -> Result<Unsigned<A>, Error<E>>
+where
+    D: RecoveryTreeRead
+        + RecoveryHeadRead
+        + WalletRead<AccountId = A, Error = E>
+        + InputSource<AccountId = A, Error = E>,
+    A: Copy,
+{
     let terms = proposal.terms();
     let (legacy, switched) = (&keys.legacy, Some(&keys.switched));
     let ironwood = Some(ironwood);
     let inputs = read_inputs(db, params, legacy, switched, proposal, ironwood, frozen)?;
     let bad_recipient = || Error::Invalid("Invalid Ironwood recipient");
     let made = ironwood_outputs(params, terms, &keys.switched).ok_or_else(bad_recipient)?;
-    let built = Built::new(params, keys, terms, &inputs, &made).map_err(Error::widen)?;
+    let built = Built::new(params, keys, terms, &inputs, &made, delivery).map_err(Error::widen)?;
 
     let address = match &terms.request {
         Request::IronwoodPayment(payment) => payment.recipient_address().clone(),

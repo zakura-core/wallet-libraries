@@ -52,6 +52,13 @@ nonempty.workspace = true
 # - CSPRNG
 rand_core.workspace = true
 
+# - Hybrid note encryption
+base64 = { workspace = true, optional = true }
+blake2b_simd = { workspace = true, optional = true }
+chacha20poly1305 = { version = "0.11", default-features = false, optional = true }
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"], optional = true }
+sha2 = { workspace = true, optional = true }
+
 # - Encodings
 postcard = { workspace = true, optional = true }
 
@@ -149,16 +156,14 @@ getset.workspace = true
 [dev-dependencies]
 assert_matches.workspace = true
 blake2b_simd.workspace = true
-# The hybrid note encryption prototype of the PQ shielded tests.
-chacha20poly1305 = { version = "0.11", default-features = false }
 http-body-util.workspace = true
 incrementalmerkletree = { workspace = true, features = ["test-dependencies"] }
 jubjub.workspace = true
-libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
 proptest.workspace = true
 rand.workspace = true
 rand_08 = { package = "rand", version = "0.8" }
 rand_chacha.workspace = true
+serde_json.workspace = true
 shardtree = { workspace = true, features = ["test-dependencies"] }
 tempfile = "3.5.0"
 tokio = { version = "1.21.0", features = ["macros", "rt-multi-thread", "test-util"] }
@@ -265,6 +270,17 @@ recovery-trees = ["dep:zakura-recovery-tree", "lightwalletd-tonic"]
 
 ## Propose and prove Sapling withdrawals, key switches and Ironwood payments.
 pq-shielded-transactions = ["recovery-trees", "orchard", "dep:bonsai-reference", "zcash_primitives/pq-shielded-transaction"]
+
+## An experiment for test networks: pay with notes encrypted under both ECDH and ML-KEM-1024. See
+## `docs/hybrid-delivery.md`. Not stable, and not for Mainnet.
+hybrid-delivery = [
+    "pq-shielded-transactions",
+    "dep:base64",
+    "dep:blake2b_simd",
+    "dep:chacha20poly1305",
+    "dep:libcrux-ml-kem",
+    "dep:sha2",
+]
 
 ## Exposes a Tor client for hiding a wallet's IP address while performing certain wallet
 ## operations.

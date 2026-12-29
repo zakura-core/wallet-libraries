@@ -3,7 +3,10 @@ use super::*;
 use crate::recovery::RecoveryPath as CheckedPath;
 use orchard::{
     PreQuantumSpendLimit,
-    bundle::commitments::{OpaquePayloadHash, hash_ironwood_opaque_payload},
+    bundle::{
+        commitments::{OpaquePayloadHash, hash_ironwood_opaque_payload},
+        opaque_payloads::OpaquePayload,
+    },
     circuit::{
         ClosedPoolPath, KeyCommitment, KeyCommitmentExtra, KeyCommitmentTrapdoor, KeySwitchAuthKey,
         KeySwitchAuthProof, KeySwitchOrchardKey, KeySwitchOrchardWitness, KeySwitchValidityKey,
@@ -13,7 +16,7 @@ use orchard::{
     },
     hardware_wallet::{BONSAI_V2, payment_message},
     note::{ExtractedNoteCommitment, Nullifier},
-    note_encryption::CompactAction,
+    note_encryption::{CompactAction, JoinSplitOutput},
     value::NoteValue,
 };
 use std::ops::Range;
@@ -94,6 +97,57 @@ fn orchard_witness(
     Ok(witness)
 }
 
+/// How a transaction encrypts its Ironwood notes.
+pub trait Delivery {
+    /// Encrypts `note` and `memo`, and makes the payload that goes with them. Returns `None` to
+    /// leave the note to ordinary encryption, which fills the payload with random bytes.
+    ///
+    /// The wallet encrypts every note to its recipient with ECDH alone first, but publishes that
+    /// only if this returns `None`. Each note has its own randomness and is delivered once, in
+    /// the order of the outputs.
+    fn deliver(
+        &mut self,
+        note: &orchard::Note,
+        memo: &[u8; 512],
+    ) -> Result<Option<(JoinSplitOutput, OpaquePayload)>, Error>;
+}
+
+/// The encryption that NU9 wallets have.
+pub(super) struct Ordinary;
+
+impl Delivery for Ordinary {
+    fn deliver(
+        &mut self,
+        _: &orchard::Note,
+        _: &[u8; 512],
+    ) -> Result<Option<(JoinSplitOutput, OpaquePayload)>, Error> {
+        Ok(None)
+    }
+}
+
+/// Puts what `delivery` makes of the notes of `witness` in the place of their ciphertexts.
+fn redeliver<const N: usize, const M: usize>(
+    js: EncryptedJoinSplit,
+    witness: &EncryptedWitness<N, M>,
+    outputs: &[Output; M],
+    delivery: &mut dyn Delivery,
+) -> Result<EncryptedJoinSplit, Error> {
+    let mut joinsplit = js.joinsplit().clone();
+    let mut payloads = js.payloads().to_vec();
+    let made = joinsplit.outputs.iter_mut().zip(&mut payloads);
+    for ((note, output), (ciphertexts, payload)) in
+        witness.output_notes().iter().zip(outputs).zip(made)
+    {
+        if let Some(delivered) = delivery.deliver(note, output.memo.as_array())? {
+            if delivered.0.cmx() != ciphertexts.cmx() {
+                return Err(Error::Invalid("The delivery is of another note"));
+            }
+            (*ciphertexts, *payload) = delivered;
+        }
+    }
+    EncryptedJoinSplit::new(joinsplit, payloads).map_err(failed)
+}
+
 /// Encrypts a JoinSplit that spends the next `N` of `inputs` with `fvk`, or zero-value notes once
 /// they run out, and makes `outputs` for the account of `keys`.
 fn joinsplit<const N: usize, const M: usize>(
@@ -102,6 +156,7 @@ fn joinsplit<const N: usize, const M: usize>(
     anchor: RecoveryAnchor,
     inputs: &mut impl Iterator<Item = (orchard::Note, RecoveryPath)>,
     outputs: &[Output],
+    delivery: &mut dyn Delivery,
 ) -> Result<(EncryptedJoinSplit, OpenJoinSplit, EncryptedWitness<N, M>), Error> {
     let mut rng = rand::rng();
     let outputs: &[Output; M] = outputs
@@ -123,6 +178,7 @@ fn joinsplit<const N: usize, const M: usize>(
         .map(|output| output.sender.map(|scope| keys.switched.to_ovk(scope)));
     let sealed = std::array::from_fn(|i| (ovks[i].as_ref(), *outputs[i].memo.as_array()));
     let (js, witness) = JoinSplit::encrypt(witness, sealed, &mut rng).map_err(failed)?;
+    let js = redeliver(js, &witness, outputs, delivery)?;
     let memos = outputs.iter().map(|output| output.memo.clone());
     let open = OpenJoinSplit {
         effects: js.joinsplit().clone(),
@@ -231,6 +287,7 @@ impl Built {
         terms: &ReviewedTerms,
         inputs: &Inputs<R>,
         outputs: &[Output],
+        delivery: &mut dyn Delivery,
     ) -> Result<Self, Error> {
         let header = header(params, inputs.target);
         let fee = Zatoshis::const_from_u64(terms.fee);
@@ -261,12 +318,14 @@ impl Built {
             for outputs in outputs.chunks(JOINSPLIT_NOTES) {
                 let fvk = &keys.switched;
                 if outputs.len() == JOINSPLIT_NOTES {
-                    let (js, notes, witness) = joinsplit(keys, fvk, anchor, &mut spent, outputs)?;
+                    let (js, notes, witness) =
+                        joinsplit(keys, fvk, anchor, &mut spent, outputs, delivery)?;
                     joinsplits.push(js);
                     open.push(notes);
                     fives.push(witness);
                 } else {
-                    let (js, notes, witness) = joinsplit(keys, fvk, anchor, &mut spent, outputs)?;
+                    let (js, notes, witness) =
+                        joinsplit(keys, fvk, anchor, &mut spent, outputs, delivery)?;
                     joinsplits.push(js);
                     open.push(notes);
                     two = Some(Box::new(witness));
@@ -286,7 +345,8 @@ impl Built {
             let (mut joinsplits, mut ironwood) = (vec![], vec![]);
             for outputs in outputs.chunks(KEY_SWITCH_OUTPUTS) {
                 let fvk = &keys.legacy;
-                let (js, notes, witness) = joinsplit(keys, fvk, anchor, &mut spent, outputs)?;
+                let (js, notes, witness) =
+                    joinsplit(keys, fvk, anchor, &mut spent, outputs, delivery)?;
                 joinsplits.push(js);
                 open.push(notes);
                 ironwood.push(witness);
@@ -713,7 +773,15 @@ mod tests {
         let unsigned = Unsigned {
             record: Record::new(&proposal, &inputs, vec![]),
             coins: terms.coins.clone(),
-            built: Built::new(&MAIN_NETWORK, &viewing, terms, &inputs, &made).unwrap(),
+            built: Built::new(
+                &MAIN_NETWORK,
+                &viewing,
+                terms,
+                &inputs,
+                &made,
+                &mut Ordinary,
+            )
+            .unwrap(),
         };
         let digest = unsigned.effects().signature_hashes().unwrap();
         let digest = digest.pq_signature_hash(0).unwrap();

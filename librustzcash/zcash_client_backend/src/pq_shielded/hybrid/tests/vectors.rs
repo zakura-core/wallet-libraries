@@ -1,0 +1,124 @@
+//! The vectors of `docs/hybrid-delivery.md`. `scripts/tests/test_hybrid_vectors.py` checks them
+//! with an implementation of its own.
+use serde_json::{Value, json};
+use zcash_note_encryption::Domain;
+
+use super::*;
+use crate::pq_shielded::hybrid::{
+    encryption::Fields,
+    tags::{Sequence, channel_secret, key_digest},
+};
+
+const VECTORS: &str = include_str!("../../../../../../docs/hybrid-delivery-vectors.json");
+
+fn text(bytes: impl AsRef<[u8]>) -> Value {
+    hex::encode(bytes).into()
+}
+
+fn vectors() -> Value {
+    let mut rng = StdRng::seed_from_u64(0);
+    let rng = &mut rng;
+    let accounts = [1, 2].map(|byte| {
+        let key = account(byte);
+        let at = [(Scope::External, 0), (Scope::External, 300), CHANGE];
+        let addresses = at.map(|at| {
+            let address = key.address_at(at);
+            json!({
+                "scope": u8::from(at.0 == Scope::Internal),
+                "index": at.1,
+                "ironwood": text(address.ironwood.to_raw_address_bytes()),
+                "kem_seed": text(key.kem_seed(at)),
+                "raw_sha256": text(sha256(&[&address.to_bytes()])),
+                "text_sha256": text(sha256(&[address.encode().as_bytes()])),
+                "ek_digest": text(key_digest(&NETWORK, &address.ek)),
+                "first_tag": text(first_tag(&address)),
+            })
+        });
+        json!({
+            "sk": text([byte; 32]),
+            "root": text(key.root),
+            "change_key": text(key.change_key()),
+            "addresses": addresses,
+        })
+    });
+    let kemeleon = [1, 2].map(|scale| {
+        let encoded = core::array::from_fn(|i| ((i * i + 7 * i + 3) * (i / 256 + scale)) as u8);
+        let ciphertext = kemeleon::decode(&encoded);
+        json!({ "scale": scale, "ciphertext_sha256": text(sha256(&[&ciphertext])) })
+    });
+    let tags = |sequence: Sequence| {
+        [sequence.start(), 1 << 40].map(|counter| {
+            let (secret, cmx) = ([3; 32], [4; 32]);
+            json!({
+                "secret": text(secret),
+                "counter": counter,
+                "cmx": text(cmx),
+                "tag": text(sequence.tag(&NETWORK, &secret, counter, &cmx)),
+            })
+        })
+    };
+
+    let [alice, bob] = [1, 2].map(account);
+    let (at, to) = ((Scope::External, 0), bob.address(0));
+    let note = random_note(to.ironwood, 123_456, rng);
+    let tag = first_tag(&to);
+    let memo = core::array::from_fn(|i| i as u8);
+    let (output, payload, note_key) = encrypt(&note, &memo, &to, &alice.ovk(), tag, rng).unwrap();
+    let epk = output.ephemeral_key();
+    let ciphertext = kemeleon::decode(split(&payload).0).into();
+    let ss = mlkem1024::decapsulate(bob.kem(at).private_key(), &ciphertext);
+    let point = IronwoodDomain::prepare_epk(IronwoodDomain::epk(&epk).unwrap());
+    let shared = IronwoodDomain::ka_agree_dec(&bob.ivk(at.0), &point);
+    let native = IronwoodDomain::kdf(shared, &epk);
+    let hash = orchard::bundle::commitments::hash_ironwood_opaque_payload(&payload);
+    let fields = Fields {
+        cmx: *output.cmx(),
+        epk: epk.0,
+        payload_hash: *hash.as_bytes(),
+    };
+    let rho = note.rho().to_bytes();
+    let plaintext = IronwoodDomain::note_plaintext_bytes(&note, &memo);
+    // An incoming viewing key is the diversifier key and then the scalar.
+    let ivk = bob.payment.to_ivk(at.0).to_bytes();
+    json!({
+        "genesis_hash": text(NETWORK.genesis),
+        "accounts": accounts,
+        "kemeleon": kemeleon,
+        "tags": { "channel": tags(Sequence::Channel), "change": tags(Sequence::Change) },
+        "output": {
+            "recipient": text(to.ironwood.to_raw_address_bytes()),
+            "recipient_ivk": text(&ivk[32..]),
+            "recipient_kem_seed": text(bob.kem_seed(at)),
+            "sender_ovk": text(alice.ovk().as_ref()),
+            "rho": text(rho),
+            "note_plaintext": text(plaintext.0),
+            "tag": text(tag),
+            "cmx": text(output.cmx().to_bytes()),
+            "epk": text(epk.0),
+            "enc_ciphertext": text(output.enc_ciphertext()),
+            "out_ciphertext": text(output.out_ciphertext()),
+            "payload": text(payload.as_bytes()),
+            "ss": text(ss),
+            "native_key": text(native.as_bytes()),
+            "note_key": text(note_key),
+            "hybrid_ock": text(fields.outgoing_key(&alice.ovk(), &rho)),
+            "channel_secret": text(channel_secret(&note_key)),
+        },
+    })
+}
+
+/// To change the format, change the document first. Then run this with `WRITE_HYBRID_VECTORS` set
+/// and check the result with the Python test.
+#[test]
+fn vectors_match_the_document() {
+    let made = vectors();
+    if std::env::var_os("WRITE_HYBRID_VECTORS").is_some() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/hybrid-delivery-vectors.json"
+        );
+        std::fs::write(path, serde_json::to_string_pretty(&made).unwrap() + "\n").unwrap();
+        return;
+    }
+    assert_eq!(made, serde_json::from_str::<Value>(VECTORS).unwrap());
+}

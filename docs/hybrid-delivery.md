@@ -1,0 +1,371 @@
+# Hybrid note delivery (experimental)
+
+This document says how two wallets pay each other on NU9 with notes that are encrypted under both
+ECDH and ML-KEM-1024. It exists to test that separately written wallets can do so, and that this
+needs no change to consensus.
+
+**Status: experimental, for test networks only.** No wallet scheme has been chosen. Any part may
+change without a migration. Software must not offer it on Mainnet.
+
+It starts from the drafts
+[hybrid note encryption](https://github.com/zcashlabs/ironwood-pki-pir/blob/main/docs/zips/draft-ford-ironwood-hybrid-mlkem1024.md)
+and
+[payment discovery](https://github.com/zcashlabs/ironwood-pki-pir/blob/main/docs/zips/draft-ford-ironwood-mlkem-payment-discovery-pir.md),
+which were written for Actions with payloads of 1,600 bytes. NU9 has JoinSplits with payloads of
+1,952 bytes. [Differences from the drafts](#differences-from-the-drafts) lists what changed.
+
+"Must" marks what the other wallet, or the safety of funds, depends on.
+
+## The idea
+
+An attacker who records the chain today and has a quantum computer later can break ECDH and read
+the notes. Each Ironwood output has 1,952 bytes that consensus stores but does not interpret. The
+sender puts an ML-KEM ciphertext there. The key of the note's ciphertext then comes from both the
+ECDH secret and the ML-KEM secret, so an attacker must break both.
+
+The last 32 bytes of the payload are a tag. A recipient knows which tags to expect, so it can
+compare tags instead of trying to decrypt every output.
+
+A wallet can always ignore tags and try every output. That is the **full scan**, and it is the
+reference: a **tag scan** must find the same payments, except in the cases under
+[Known limits](#known-limits).
+
+## Notation
+
+- `||` joins byte strings. `x[a..b]` is bytes `a` up to but not including `b`.
+- `u8(x)`, `u32(x)` and `u64(x)` are little-endian integers of that many bits.
+- `BLAKE2b-n(p, x)` is unkeyed BLAKE2b of `x`, with an output of `n` bits and the 16-byte
+  personalization `p`.
+- `SHA-256(x)` is the usual hash. `\0` in a string is one zero byte.
+- `genesis_hash` is the 32-byte hash of the network's genesis block in the byte order of the block
+  header, which is the reverse of what explorers show. Testnet, and any fork of it, has
+  `382c4a332661c7ed0671f32a34d724619f086c61873bce7c99859dd9920aa605`.
+- `ExtractP`, `KA^Orchard`, `KDF^Orchard` and the note plaintext are those of the protocol
+  specification. ML-KEM-1024 and its internal functions are those of FIPS 203.
+
+| Length | Bytes |
+| --- | ---: |
+| Payload | 1,952 |
+| Encoded ML-KEM ciphertext | 1,920 |
+| Tag | 32 |
+| ML-KEM-1024 public key `ek` | 1,568 |
+| ML-KEM-1024 ciphertext | 1,568 |
+| ML-KEM-1024 seed, `d` then `z` | 64 |
+
+## Keys
+
+A hybrid account is an existing NU9 account. It has one balance.
+
+`sk` is the account's 32-byte Orchard spending key at the ZIP 32 path `m / 32' / coin_type' /
+account'`. The **payment viewing key** is the full viewing key of the account's addresses after a
+key switch, which commits to its Bonsai key. Its diversifier key, incoming viewing keys and
+outgoing viewing key are derived from it as for any Orchard full viewing key. This scheme does not
+use the viewing key from before the switch.
+
+```text
+root           = BLAKE2b-256("ZakuraIwHybRoot1", sk)
+kem_seed(s, j) = BLAKE2b-512("ZakuraIwDivKemSd", root || u8(s) || u32(j))
+change_key     = BLAKE2b-256("ZakuraIwChgTagKy", root)
+```
+
+`s` is the scope: 0 for external, 1 for internal. `j` is the diversifier index of an address, below
+2^32. The ML-KEM key pair of the address is
+
+```text
+(ek, dk) = ML-KEM.KeyGen_internal(d = kem_seed[0..32], z = kem_seed[32..64])
+```
+
+Two addresses of an account have unrelated ML-KEM keys, so whoever has both can't tell from the
+keys that they belong to one account.
+
+The payment viewing key and `root` together view every hybrid payment that the account receives
+and sends. Neither can spend. Keep `root` as private as a viewing key.
+
+## Addresses
+
+The address at `(s, j)` is the Ironwood address of the payment viewing key at diversifier index
+`j` in scope `s`, with the ML-KEM key of `(s, j)`:
+
+```text
+raw = 0x01 || diversifier (11) || pk_d (32) || ek (1,568)        1,612 bytes
+```
+
+Payers get addresses of the external scope. Change goes to the internal address at index 0.
+
+For tests, an address is written as text:
+
+```text
+prefix || base64url(raw || checksum)        without padding
+checksum = BLAKE2b-64("ZakuraIwHybAddr1", prefix || raw)
+```
+
+The prefix is `zhybridtest1` on Testnet and its forks and `zhybridregtest1` on Regtest. There is
+none for Mainnet.
+
+A parser must refuse an address if any of these fails:
+
+1. It has the prefix of the wallet's network, and the exact length.
+2. The base64url is canonical: no padding, no other characters, unused bits zero.
+3. The checksum is right.
+4. The first raw byte is `0x01`.
+5. `diversifier || pk_d` is a valid Ironwood address.
+6. `ek` passes the check of FIPS 203, section 7.2: each of its first 1,024 12-bit integers is below
+   3,329.
+
+A sender that can't pay an address in this scheme must refuse. It must never encrypt a payment to
+a hybrid address with ECDH alone.
+
+## Payload
+
+```text
+payload = Kemeleon(kem_ciphertext) (1,920) || tag (32)
+```
+
+A raw ML-KEM ciphertext does not look random, because compression makes some coefficients more
+likely than others. Wallets fill the payloads of other outputs with random bytes, so a raw
+ciphertext would show which outputs are hybrid. Kemeleon removes that difference. This follows
+sections 4.1 and 4.3 of
+[draft-irtf-cfrg-kemeleon-02](https://datatracker.ietf.org/doc/draft-irtf-cfrg-kemeleon/02/), with
+the byte order below, which that section leaves open.
+
+An ML-KEM-1024 ciphertext is five polynomials of 256 coefficients: four with 11 bits per
+coefficient (352 bytes each), then one with 5 bits (160 bytes). Coefficients are packed with the
+lowest bit first, as in `ByteEncode` of FIPS 203. Each polynomial becomes one block of 384 bytes,
+in the same order. Let `q = 3329`.
+
+**Encode** a polynomial with coefficients `y_0 .. y_255` of `d` bits:
+
+1. For each `i`, choose `x_i` uniformly among the integers in `0 .. q-1` with
+   `Compress_d(x_i) = y_i`.
+2. Choose `m` uniformly among the integers `m >= 0` with
+   `r = x_0 + x_1 q + ... + x_255 q^255 + m q^256 < 2^3072`.
+3. The block is `r` as a **big-endian** integer of 384 bytes.
+
+**Decode** a block: read `r`, let `x_i` be digit `i` of `r mod q^256` in base `q`, lowest first, and
+return `Compress_d(x_i)`. Every string of 1,920 bytes decodes to a ciphertext, so decoding never
+fails and does not tell whether an output is hybrid.
+
+One ciphertext has many encodings. The hashes below cover the bytes of the payload itself, so an
+attacker can't replace one encoding with another.
+
+## Encryption
+
+An output has the note commitment `cmx`, the ephemeral key `epk` (its 32-byte encoding), the
+ciphertexts `enc_ciphertext` (580 bytes) and `out_ciphertext` (80 bytes), and a payload. `rho` is
+the nullifier at the same position in the JoinSplit. The note is an Ironwood note: its plaintext
+has the lead byte `0x03`, and `esk`, `epk`, `rcm` and `psi` come from `rseed` and `rho` as for any
+Ironwood note. Notes, commitments, nullifiers and proofs do not change.
+
+```text
+native_key   = BLAKE2b-256("Zcash_OrchardKDF", shared_secret || epk)
+payload_hash = BLAKE2b-256("ZTxIdIrnPaylLeaf", payload)
+context_hash = BLAKE2b-256("ZcashIwDlvHybCtx", "ironwood-joinsplit-hybrid-mlkem1024-kemeleon-poc1")
+note_key     = BLAKE2b-256("ZcashIwDlvHybKDF",
+                           native_key || epk || ss || cmx || payload_hash || context_hash)
+ock          = BLAKE2b-256("Zcash_IrnJSplOck", ovk || rho || cmx || epk)
+hybrid_ock   = BLAKE2b-256("ZcashIwDlvHybOck", ock || payload_hash || context_hash)
+```
+
+`shared_secret` is the encoding of the ECDH point: `[esk] pk_d` for the sender and `[ivk] epk` for
+the recipient. `ss` is the 32-byte ML-KEM secret. `ovk` is the outgoing viewing key of the
+**external** scope of the sender's payment viewing key, for payments and for change.
+
+```text
+enc_ciphertext = ChaCha20-Poly1305(note_key,   nonce = 0, no associated data, note plaintext)
+out_ciphertext = ChaCha20-Poly1305(hybrid_ock, nonce = 0, no associated data, pk_d || note_key)
+```
+
+The nonce is twelve zero bytes. That is safe only because each key encrypts one plaintext, so a
+sender must use a new `rseed` and new ML-KEM randomness for every output that it builds, also when
+it builds a failed payment again.
+
+### Sending
+
+1. Parse the address and check it as above.
+2. Choose the tag, see [Tags](#tags).
+3. `(ss, kem_ciphertext) = ML-KEM.Encaps(ek)` with 32 fresh random bytes.
+4. `payload = Kemeleon(kem_ciphertext) || tag`.
+5. Derive the keys and encrypt.
+
+A sender must also make its change a hybrid output. An output without value does not need to be
+hybrid: it is an ordinary output to an address that nobody can view, with a random payload.
+
+### Receiving
+
+To try an output with the address `(s, j)`:
+
+1. `ss = ML-KEM.Decaps(dk, Decode(payload[0..1920]))`.
+2. `native_key` from the incoming viewing key of scope `s` and `epk`.
+3. Derive `note_key` and decrypt `enc_ciphertext`. Stop if its authentication fails.
+4. Parse the note plaintext with `rho`. Recompute `cmx` and `epk` from the note, and compare them
+   with the output.
+5. The note's recipient must be the address `(s, j)` itself. Otherwise ignore the output: someone
+   mixed the keys of two addresses, perhaps to learn whether one wallet has both.
+
+Read an output from the full transaction. The start of `enc_ciphertext` in a compact block has no
+authentication, and a compact block has no payload. Before it trusts a full transaction, a wallet
+must check that it has the transaction ID that the compact block gives, and that its nullifiers,
+`cmx`, `epk` and the first 52 bytes of `enc_ciphertext` are those of the compact block.
+
+### Recovering what the wallet sent
+
+The sender derives `hybrid_ock`, opens `out_ciphertext` to `pk_d || note_key`, opens
+`enc_ciphertext` with `note_key`, and checks `pk_d`, `cmx` and `epk`. It needs no ML-KEM secret.
+This is why a sender can be restored from its seed: `ss` itself is lost.
+
+## Tags
+
+A tag has two halves of 16 bytes. The first is what a wallet looks up. The second must also be
+right for the wallet to accept the tag.
+
+### First payment to an address
+
+```text
+D         = SHA-256("zcash/ironwood/registry/v1/ek\0" || genesis_hash || ek)
+first_tag = SHA-256("zcash/ironwood/discovery/v1/first-contact\0"
+                    || genesis_hash || diversifier || pk_d || D)
+```
+
+Anyone who has the address can compute this tag. It is the same for all first payments to it.
+
+### Later payments to the same address
+
+The first payment opens a **channel** between the sending account and the address. Both sides can
+derive its secret, the sender also after a restore:
+
+```text
+channel_secret = BLAKE2b-256("ZakuraIwChanSec1", note_key of the first payment)
+```
+
+The payment with counter `c`, from 1, has the tag
+
+```text
+lookup = SHA-256("zcash/ironwood/discovery/v1/channel\0" || genesis_hash || channel_secret || u64(c))
+bind   = SHA-256("zcash/ironwood/discovery/v1/channel-bind\0"
+                 || genesis_hash || channel_secret || u64(c) || cmx)
+tag    = lookup[0..16] || bind[0..16]
+```
+
+`bind` ties the tag to its output. Without it, someone who sees a payment before it is mined could
+copy its tag to another payment, and the recipient would take that one as payment `c` and stop
+looking for the real one.
+
+### Change
+
+Change to the internal address at index 0 has a counter `k`, from 0, for the whole account:
+
+```text
+lookup = SHA-256("zcash/ironwood/discovery/v1/change\0" || genesis_hash || change_key || u64(k))
+bind   = SHA-256("zcash/ironwood/discovery/v1/change-bind\0"
+                 || genesis_hash || change_key || u64(k) || cmx)
+tag    = lookup[0..16] || bind[0..16]
+```
+
+### What the sender keeps
+
+For each address that it paid, by `diversifier || pk_d`: the tag, `cmx` and note key of each
+payment, in chain order. For the account: the change counters that it used.
+
+To pay an address, it looks among these for the **last** payment with the `first_tag` of that
+address. That payment opened the channel, and the payments after it show which counters are used.
+If there is none, this is a first payment. Within a transaction, the sender gives out tags in the
+order of the outputs, so a second output to a new address already has counter 1.
+
+The chain does not show the `ek` of an address that was paid, so the sender can tell a first
+payment from a later one only when it has the address again. It must not guess: a sender that was
+restored from a height after its first payment sees only later ones, and would open a channel that
+the recipient does not know.
+
+- A counter must not appear in two transactions that could both be mined.
+- A counter must be at most the highest mined counter plus 20, since the recipient looks no further
+  ahead. If none is mined yet, the counters 1 to 20, or 0 to 19 for change, are allowed.
+
+A sender can rebuild this from its seed and the chain. It goes through the outputs in chain order
+and recovers each one with `ovk`. "In the window" means from the first counter up to 20 past the
+highest one mined so far, or the 20 first ones if none is.
+
+- If the output went to the internal address at index 0 and its tag is the change tag of a counter
+  in the window, the next change counter is at least one more than that counter. With any other
+  tag it changes nothing.
+- If it went to another address, the sender keeps its tag, `cmx` and note key. In a channel, a
+  payment uses a counter if its tag is the channel's tag for a counter in the window.
+
+A sender that keeps no record of its own must wait until its last transaction is mined, or can no
+longer be, before it builds the next one.
+
+### What the recipient watches
+
+| Tags | Which |
+| --- | --- |
+| First payments | External addresses with index `0 .. n + 19`, where `n` is one more than the highest index that has received a payment, or 0 |
+| Each channel | The counters from 1 to the highest one seen plus 20 that it has not seen yet |
+| Change | The counters from 0 to the highest one seen plus 20 that it has not seen yet |
+
+Before it has seen any counter, that is 1 to 20 for a channel and 0 to 19 for change. A wallet must
+not give out an address beyond the first row. A full scan tries the same external addresses, and
+the internal address at index 0.
+
+The recipient goes through the outputs in chain order: by block, then transaction, then position.
+For each output:
+
+1. Look up the first half of its tag. Without a match, go on.
+2. Check the whole tag. For a channel or change, compute `bind` with the output's `cmx`.
+3. Read the output with the keys of the address that the tag belongs to. If that fails, change
+   nothing.
+4. Record the payment. A first payment opens a channel for its address. Another payment marks its
+   counter as seen. The new expectations hold from the next output on.
+
+An address can have many channels, one or more for each sender.
+
+Tags do not find what the wallet sent. A tag scan must therefore also fetch each transaction that
+spends one of the wallet's notes, which the compact block shows, and recover its outputs.
+
+A scan that starts at a height sees only what comes after it. A sender that restores from a later
+height than its first payment opens a new channel. A recipient that does so misses the later
+payments of channels that it did not see open, unless it runs a full scan.
+
+## Test vectors
+
+[`hybrid-delivery-vectors.json`](hybrid-delivery-vectors.json) has values for every formula above
+and one complete output. `scripts/tests/test_hybrid_vectors.py` checks them with its own
+implementation of ML-KEM, Kemeleon, the curve and the cipher, and does not call this repository's
+Rust code.
+
+## Known limits
+
+- A server can hide a payment by withholding its tag or changing it. Only a full scan finds it.
+- A wallet that fetches only the blocks with a matching tag tells the server which blocks hold its
+  payments.
+- The first payments to one published address all have the same tag. Anyone with the address can
+  count them.
+- A later payment that is mined before the first one needs a full scan, since its recipient did not
+  know the channel yet.
+- This scheme shares its viewing key with ordinary payments. If a careless sender encrypts to a
+  hybrid address with ECDH alone, the wallet receives the payment and can't warn that the note
+  lacks the second secret, unless it remembers which addresses it gave out as hybrid.
+- The Kemeleon code here takes variable time.
+
+## Differences from the drafts
+
+| Topic | Drafts | Here |
+| --- | --- | --- |
+| Payload | 1,600 bytes with a raw ML-KEM ciphertext | 1,952 bytes with a Kemeleon encoding |
+| Account | A separate hybrid account | The account's NU9 payment key, with one balance |
+| ML-KEM keys | One per account, or optionally one per address | One per address |
+| Root of the hybrid keys | A registered ZIP 32 key | A hash of the account's spending key |
+| Context string | `ironwood-hybrid-mlkem1024-v1` | A new one for this format |
+| Outgoing cipher key | From the value commitment | From `rho`, since a JoinSplit has no value commitment |
+| Outgoing viewing key | Derived from the hybrid key | That of the payment viewing key |
+| Channel secret | The ML-KEM secret of the first payment | From the note key of the first payment |
+| Channel and change tags | 32 bytes of one hash | 16 bytes of it, and 16 that bind the output |
+| Outputs without value | A real ML-KEM ciphertext for a throwaway key | Random bytes |
+
+Still open, and to be settled with the author of the drafts:
+
+1. **The channel secret.** A sender restored from its seed can recover the note key but not the
+   ML-KEM secret, so with the draft's rule it could not continue its channels.
+2. **Tags bound to outputs.** Without this a copied tag can hide a payment from a tag scan.
+3. **One ML-KEM key per address.** It keeps addresses unlinkable but costs the full scan one
+   decapsulation for each address.
+4. **A shared account.** It keeps one balance but loses the drafts' property that a wallet restored
+   from its seed can tell when a payment was encrypted with ECDH alone.
