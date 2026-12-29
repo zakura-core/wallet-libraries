@@ -420,6 +420,12 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
             Err(TransactionError::Invalid("Missing recovery paths"))
         ));
         let (ironwood_tree, frozen_tree) = (ironwood.as_ref(), frozen.as_ref());
+        if pool == Pool::Orchard {
+            // No note that it spends shows which tree is the Ironwood one.
+            let result = create(db, &network, &keys, &proposal, frozen_tree, frozen_tree);
+            let why = "Wrong Ironwood recovery tree";
+            assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+        }
         let proven = pays.then(|| {
             let (viewing, tree) = (keys.viewing_keys().unwrap(), ironwood_tree.unwrap());
             let unsigned = prepare(db, &network, &viewing, &proposal, tree, None).unwrap();

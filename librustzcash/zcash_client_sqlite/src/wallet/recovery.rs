@@ -48,6 +48,17 @@ impl<C: Borrow<Connection>, P: consensus::Parameters, CL, R> RecoveryTreeRead
         })
     }
 
+    fn has_recovery_tree(
+        &self,
+        level: SectionLevel,
+        pool: Pool,
+        trusted: &TreeState,
+    ) -> Result<bool, Self::Error> {
+        in_one_read(self.conn.borrow(), |conn| {
+            Ok(anchor_tree(conn, level, pool, trusted)?.is_some())
+        })
+    }
+
     fn recovery_sections(&self, pool: Pool) -> Result<Vec<SectionRoot>, Self::Error> {
         sections(self.conn.borrow(), pool)
     }
@@ -306,6 +317,22 @@ pub(crate) fn paths(
     positions: &[u32],
     trusted: &TreeState,
 ) -> Result<Vec<Option<RecoveryPath>>, SqliteClientError> {
+    let Some(tree) = anchor_tree(conn, level, pool, trusted)? else {
+        return Ok(vec![None; positions.len()]);
+    };
+    positions
+        .iter()
+        .map(|position| path(conn, &tree, pool, *position, trusted))
+        .collect()
+}
+
+/// The stored tree after the block of `trusted`, if it is the same.
+fn anchor_tree(
+    conn: &Connection,
+    level: SectionLevel,
+    pool: Pool,
+    trusted: &TreeState,
+) -> Result<Option<AnchorTree>, SqliteClientError> {
     // Check both the downloaded block and any matching scan record in this read snapshot.
     let matches_block = conn.query_row(
         &format!(
@@ -326,7 +353,7 @@ pub(crate) fn paths(
         |row| row.get::<_, bool>(0),
     )?;
     if !matches_block {
-        return Ok(vec![None; positions.len()]);
+        return Ok(None);
     }
     let sections = sections(conn, pool)?;
     // A vector length always fits in 64 bits, and only full sections are stored.
@@ -334,21 +361,19 @@ pub(crate) fn paths(
     let sections = SectionRoots::from_stored(pool, level, notes, sections).map_err(corrupted)?;
     let tail = restore_tail(pool, level, sections.full_sections(), tail(conn, pool)?)
         .map_err(corrupted)?;
-    let tree = match AnchorTree::as_of(&sections, &tail, trusted.height) {
-        Ok(tree) if tree.notes() == trusted.notes && tree.root() == Some(trusted.root) => tree,
-        Ok(_) => return Ok(vec![None; positions.len()]),
+    match AnchorTree::as_of(&sections, &tail, trusted.height) {
+        Ok(tree) if tree.notes() == trusted.notes && tree.root() == Some(trusted.root) => {
+            Ok(Some(tree))
+        }
+        Ok(_) => Ok(None),
         // The next update fills the gap, or downloads the tail again.
         Err(
             PathError::AnchorNotInTail(_)
             | PathError::MissingSections { .. }
             | PathError::SectionConflict(_),
-        ) => return Ok(vec![None; positions.len()]),
-        Err(error) => return Err(corrupted(error)),
-    };
-    positions
-        .iter()
-        .map(|position| path(conn, &tree, pool, *position, trusted))
-        .collect()
+        ) => Ok(None),
+        Err(error) => Err(corrupted(error)),
+    }
 }
 
 fn path(

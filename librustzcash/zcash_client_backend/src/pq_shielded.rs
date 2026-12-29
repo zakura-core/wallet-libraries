@@ -988,6 +988,15 @@ where
 
     let notes = reviewed_notes(db, proposal, tip)?;
     let positions: Vec<_> = terms.inputs().iter().map(|&(_, pos)| pos).collect();
+    // The paths of Ironwood notes show that they are in this tree. Without any, nothing else does.
+    if let Some(tree) = ironwood
+        && (positions.is_empty() || terms.pool() != Pool::Ironwood)
+        && !db
+            .has_recovery_tree(SectionLevel::PRODUCTION, Pool::Ironwood, tree)
+            .map_err(Error::Wallet)?
+    {
+        return Err(Error::Invalid("Wrong Ironwood recovery tree"));
+    }
     let paths = if positions.is_empty() {
         vec![]
     } else {
