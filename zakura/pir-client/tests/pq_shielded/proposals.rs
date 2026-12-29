@@ -398,7 +398,9 @@ fn a_payment_spends_the_fewest_confirmed_notes() {
         assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
     };
     let over = review(&st, payment(&st, largest + 1), MIN);
-    refused(over, "Invalid transaction amount or insufficient funds");
+    assert!(matches!(over, Err(TransactionError::TooManyNotes)));
+    let missing = review(&st, payment(&st, 2_000_000), MIN);
+    refused(missing, "Invalid transaction amount or insufficient funds");
 
     let to = stranger(&st).payment_viewing_key().unwrap();
     let to = to.address_at(0u32, zip32::Scope::External);

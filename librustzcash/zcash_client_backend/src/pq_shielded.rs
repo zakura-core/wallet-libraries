@@ -1,6 +1,6 @@
 //! NU9 withdrawals, key switches and payments. Review before providing spending keys.
-//! Refresh the compact recovery paths before creation. Private head paths alone are
-//! insufficient for this transaction builder.
+//! Refresh the recovery paths before creation. Those of Ironwood notes can come from a private
+//! update, which stores a head of the tree, and those of older pools only from downloaded blocks.
 //!
 //! [`create`] does the rest at once for an account whose spending keys the wallet has. The
 //! approval and the proofs of a transaction can take minutes, so a wallet that has other things
@@ -29,7 +29,7 @@ use crate::{
     },
     pq_transparent::PqTransparentReceiver,
     proposal::{ProposalError, validate_payment_recipient},
-    recovery::{RecoveryPath, RecoveryTreeRead},
+    recovery::{RecoveryHeadRead, RecoveryPath, RecoveryTreeRead},
     wallet::{LockOwner, Note, NoteId, ReceivedNote, Recipient},
 };
 use bonsai_reference::{KeyMode, PUBLIC_KEY_BYTES, SigningKey};
@@ -92,6 +92,9 @@ pub enum Error<E = Infallible> {
     NothingToMove,
     /// Old notes that are worth moving need more confirmations or are locked. Ask again later.
     NotesWaiting,
+    /// The account has enough for the payment, but in more notes than one transaction spends. It
+    /// can send up to [`largest_payment`] at once.
+    TooManyNotes,
     /// Common could not construct a proof.
     Proof(String),
 }
@@ -103,6 +106,7 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
             Self::Invalid(reason) => f.write_str(reason),
             Self::NothingToMove => f.write_str("No old notes are worth moving"),
             Self::NotesWaiting => f.write_str("Old notes need more confirmations or are locked"),
+            Self::TooManyNotes => f.write_str("One transaction can't spend enough notes for this"),
             Self::Proof(reason) => write!(f, "Proof failed: {reason}"),
         }
     }
@@ -117,6 +121,7 @@ impl Error {
             Self::Invalid(reason) => Error::Invalid(reason),
             Self::NothingToMove => Error::NothingToMove,
             Self::NotesWaiting => Error::NotesWaiting,
+            Self::TooManyNotes => Error::TooManyNotes,
             Self::Proof(reason) => Error::Proof(reason),
         }
     }
@@ -603,6 +608,9 @@ fn select<D: InputSource>(
     let eligible = eligible(db, account, request, tip, confirmations, &unlocked)?;
     let none = eligible.is_empty();
     if let Some(notes) = choose(request, coins, eligible) {
+        if matches!(request, Request::IronwoodPayment(_)) && notes.len() > PAYMENT_NOTES {
+            return Err(Error::TooManyNotes);
+        }
         return Ok(notes);
     }
     Err(match request {
@@ -626,7 +634,8 @@ fn select<D: InputSource>(
     })
 }
 
-/// Which of the `eligible` notes the transaction spends, if they cover it.
+/// Which of the `eligible` notes the transaction spends, if they cover it. For a payment these can
+/// be more than [`PAYMENT_NOTES`].
 fn choose<R>(
     request: &Request,
     coins: Option<&IronwoodPayment>,
@@ -635,15 +644,13 @@ fn choose<R>(
     if matches!(request, Request::IronwoodPayment(_)) {
         // As few as cover it, since each JoinSplit takes a fee and a proof.
         let values = values(&eligible);
-        let count = (1..=values.len().min(PAYMENT_NOTES))
+        let count = (1..=values.len())
             .find(|&count| terms(request, coins, &values[..count], &[]).is_some())?;
         eligible.truncate(count);
         return Some(eligible);
     }
     if matches!(request, Request::KeySwitch) {
-        largest_first(&mut eligible);
-        let (mut ironwood, mut orchard): (Vec<_>, Vec<_>) =
-            eligible.into_iter().partition(|n| is_ironwood(n.note()));
+        let (mut ironwood, mut orchard) = by_pool(eligible);
         let count = next_key_switch(&values(&ironwood), &values(&orchard))?;
         ironwood.truncate(count.0);
         orchard.truncate(count.1);
@@ -675,6 +682,12 @@ fn choose<R>(
     let second = eligible.swap_remove(second.unwrap_or(0));
     let pair = vec![first, second];
     covers(&values(&pair)).then_some(pair)
+}
+
+/// Those of the old `notes` in the Ironwood pool and those in the Orchard pool, largest first.
+fn by_pool<R>(mut notes: Vec<InputNote<R>>) -> (Vec<InputNote<R>>, Vec<InputNote<R>>) {
+    largest_first(&mut notes);
+    notes.into_iter().partition(|n| is_ironwood(n.note()))
 }
 
 /// Whether `note` is in the Ironwood pool.
@@ -733,6 +746,31 @@ where
     A: Copy,
 {
     propose_inner(db, params, account, request, None, confirmations)
+}
+
+/// The key switches that repeated calls of [`propose`] make of the old notes that `account` can
+/// spend now, in order. There are none if no note is worth moving. The account needs no switched
+/// key for this, but the wallet must have scanned every block through its current tip.
+pub fn plan_key_switches<D, A, E>(
+    db: &D,
+    account: A,
+    confirmations: ConfirmationsPolicy,
+) -> Result<Vec<ReviewedTerms>, Error<E>>
+where
+    D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
+{
+    let tip = scanned_tip(db)?;
+    let (request, unlocked) = (Request::KeySwitch, LockedInputPolicy::Exclude);
+    let notes = eligible(db, account, &request, tip, confirmations, &unlocked)?;
+    let (ironwood, orchard) = by_pool(notes);
+    let (mut ironwood, mut orchard) = (&ironwood[..], &orchard[..]);
+    let mut plan = vec![];
+    while let Some(count) = next_key_switch(&values(ironwood), &values(orchard)) {
+        let spent = [&ironwood[..count.0], &orchard[..count.1]].concat();
+        plan.push(review(request.clone(), None, &spent)?);
+        (ironwood, orchard) = (&ironwood[count.0..], &orchard[count.1..]);
+    }
+    Ok(plan)
 }
 
 /// The largest amount that an [`Request::IronwoodPayment`] can pay now, or `None` if the
@@ -822,31 +860,39 @@ where
         return Err(Error::Invalid("Store the account's switched key first"));
     }
     let notes = select(db, account, &request, coins.as_deref(), tip, confirmations)?;
-    let inputs = identities(&notes).ok_or(Error::Invalid("Invalid transaction inputs"))?;
+    Ok(Proposal {
+        account,
+        confirmations,
+        locks: LockedInputPolicy::Exclude,
+        terms: review(request, coins, &notes)?,
+    })
+}
+
+/// The terms of a transaction that spends `notes`, those of the Ironwood pool first.
+fn review<R, E>(
+    request: Request,
+    coins: Option<Arc<IronwoodPayment>>,
+    notes: &[InputNote<R>],
+) -> Result<ReviewedTerms, Error<E>> {
+    let inputs = identities(notes).ok_or(Error::Invalid("Invalid transaction inputs"))?;
     let ironwood = notes.partition_point(|n| is_ironwood(n.note()));
     let (values, released) = (values(&notes[..ironwood]), values(&notes[ironwood..]));
     let value = values.iter().chain(&released).sum();
     let (fee, outputs) = terms(&request, coins.as_deref(), &values, &released)
         .ok_or(Error::Invalid(INSUFFICIENT))?;
-    let pool = if withdraws {
-        Pool::Sapling
-    } else {
-        Pool::Orchard
+    let pool = match request {
+        Request::SaplingWithdrawal(_) => Pool::Sapling,
+        _ => Pool::Orchard,
     };
     let released = (!released.is_empty()).then(|| (pool, released.iter().sum()));
-    Ok(Proposal {
-        account,
-        confirmations,
-        locks: LockedInputPolicy::Exclude,
-        terms: ReviewedTerms {
-            request,
-            coins,
-            inputs,
-            value,
-            released,
-            fee,
-            outputs,
-        },
+    Ok(ReviewedTerms {
+        request,
+        coins,
+        inputs,
+        value,
+        released,
+        fee,
+        outputs,
     })
 }
 
@@ -863,6 +909,7 @@ pub fn create<D, A, E>(
 ) -> Result<TxId, Error<E>>
 where
     D: RecoveryTreeRead
+        + RecoveryHeadRead
         + WalletWrite
         + WalletRead<AccountId = A, Error = E>
         + InputSource<AccountId = A, Error = E>,
@@ -893,6 +940,7 @@ pub fn create_with_signer<D, A, E>(
 ) -> Result<TxId, Error<E>>
 where
     D: RecoveryTreeRead
+        + RecoveryHeadRead
         + WalletWrite
         + WalletRead<AccountId = A, Error = E>
         + InputSource<AccountId = A, Error = E>,
@@ -953,6 +1001,7 @@ pub fn prepare<D, A, E>(
 ) -> Result<Unsigned<A>, Error<E>>
 where
     D: RecoveryTreeRead
+        + RecoveryHeadRead
         + WalletRead<AccountId = A, Error = E>
         + InputSource<AccountId = A, Error = E>,
     A: Copy,
@@ -1070,6 +1119,7 @@ fn read_inputs<D, A, E>(
 ) -> Result<Inputs<D::NoteRef>, Error<E>>
 where
     D: RecoveryTreeRead
+        + RecoveryHeadRead
         + WalletRead<AccountId = A, Error = E>
         + InputSource<AccountId = A, Error = E>,
     A: Copy,
@@ -1126,18 +1176,28 @@ where
         if positions.is_empty() {
             // The paths of Ironwood notes show that they are in this tree. Without any, nothing
             // else does.
-            let found = db.has_recovery_tree(SectionLevel::PRODUCTION, pool, tree);
-            if !found.map_err(Error::Wallet)? {
-                return Err(Error::Invalid("Wrong Ironwood recovery tree"));
+            let downloaded = db.has_recovery_tree(SectionLevel::PRODUCTION, pool, tree);
+            if !downloaded.map_err(Error::Wallet)? {
+                let head = db.recovery_head().map_err(Error::Wallet)?;
+                if head.is_none_or(|head| head.check(tree).is_err()) {
+                    return Err(Error::Invalid("Wrong Ironwood recovery tree"));
+                }
             }
             continue;
         }
         let found = db.get_recovery_paths(SectionLevel::PRODUCTION, pool, positions, tree);
+        let mut found = found.map_err(Error::Wallet)?;
+        if pool == Pool::Ironwood {
+            // A private update stores siblings for these instead.
+            for (path, &position) in found.iter_mut().zip(positions) {
+                if path.is_none() {
+                    let private = db.get_recovery_path_at_head(position, tree);
+                    *path = private.map_err(Error::Wallet)?;
+                }
+            }
+        }
         // Never replace a reviewed input with padding if its path disappeared.
-        let found: Vec<_> = (found.map_err(Error::Wallet)?)
-            .into_iter()
-            .flatten()
-            .collect();
+        let found: Vec<_> = found.into_iter().flatten().collect();
         if found.len() != positions.len() {
             return Err(Error::Invalid("Missing recovery paths"));
         }
