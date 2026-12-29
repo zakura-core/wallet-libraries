@@ -312,7 +312,8 @@ impl ReviewedTerms {
         self.value
     }
     /// The older pool that some of the notes are in, if any, and their value. The transaction
-    /// makes this amount public, and needs the frozen tree of that pool.
+    /// makes this amount public, and needs the frozen tree of that pool. More than
+    /// [`KEY_SWITCH_ORCHARD_INPUTS`] Orchard notes take two proofs, and each shows its part.
     pub fn released(&self) -> Option<(Pool, u64)> {
         self.released
     }

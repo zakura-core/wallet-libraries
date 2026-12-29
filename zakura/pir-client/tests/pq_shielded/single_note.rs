@@ -35,10 +35,10 @@ use zcash_primitives::transaction::{
 /// How many notes a payment spends here, one more than fit in its larger JoinSplit.
 const PAYMENT_NOTES: usize = 6;
 
-// Mine `count` notes of `amount` in `pool`. Those of a closed pool are in the last block before
-// NU9, and the first NU9 block then has one old Ironwood note. If the wallet `pays`, the notes
-// are the inputs of a payment from the switched key instead, one larger than the others.
-fn funded(pool: Pool, amount: u64, count: usize, pays: bool) -> Wallet {
+// Mine `closed` notes of `amount` in an older `pool`, in the last block before NU9, and
+// `ironwood` old Ironwood notes in the first NU9 block. If the wallet `pays`, those are the inputs
+// of a payment from the switched key instead, one larger than the others.
+fn funded(pool: Pool, amount: u64, closed: usize, ironwood: usize, pays: bool) -> Wallet {
     let mut st = wallet();
     store_switched_key(&mut st);
     let value = Zatoshis::from_u64(amount).unwrap();
@@ -51,27 +51,26 @@ fn funded(pool: Pool, amount: u64, count: usize, pays: bool) -> Wallet {
         }
         Pool::Orchard => {
             let old = FakeCompactOutput::new(orchard.clone(), AddressType::DefaultExternal, value);
-            st.generate_next_block_multi(&vec![old; count]);
+            st.generate_next_block_multi(&vec![old; closed]);
         }
         Pool::Ironwood => {
             st.generate_empty_block();
         }
     }
-    let ironwood = if pays {
+    let key = if pays {
         keys(&st).payment_viewing_key().unwrap()
     } else {
         orchard
     };
-    let others = if pool == Pool::Ironwood { count - 1 } else { 0 };
     let larger = Zatoshis::from_u64(amount + 100_000 * u64::from(pays)).unwrap();
     let note = |value| {
         FakeCompactOutput::new(
-            IronwoodFvk(ironwood.clone()),
+            IronwoodFvk(key.clone()),
             AddressType::DefaultExternal,
             value,
         )
     };
-    let notes = [vec![note(larger)], vec![note(value); others]].concat();
+    let notes = [vec![note(larger)], vec![note(value); ironwood - 1]].concat();
     let (tip, _, _) = st.generate_next_block_multi(&notes);
     st.wallet_mut().update_chain_tip(tip).unwrap();
     st.scan_cached_blocks(tip - 1, 2);
@@ -89,7 +88,7 @@ fn review_shows_every_funded_note_and_charges_the_full_fee() {
     ] {
         for net in [0, 20_002] {
             let amount = (fee + net) / notes;
-            let st = funded(pool, amount, 1, false);
+            let st = funded(pool, amount, 1, 1, false);
             let result = propose(
                 st.wallet().db(),
                 st.network(),
@@ -283,7 +282,7 @@ fn inputs<A>(proposal: &Proposal<A>) -> Vec<OutputRef> {
 /// Without Ironwood notes, none of what a key switch spends shows which tree is the Ironwood one.
 #[test]
 fn a_key_switch_of_only_orchard_notes_checks_the_ironwood_tree() {
-    let mut st = funded(Pool::Orchard, 500_000, 1, false);
+    let mut st = funded(Pool::Orchard, 500_000, 1, 1, false);
     let network = *st.network();
     let account = st.test_account().unwrap().id();
     let [ironwood, frozen] = [Pool::Ironwood, Pool::Orchard].map(|pool| store_path(&mut st, pool));
@@ -311,7 +310,7 @@ fn a_key_switch_of_only_orchard_notes_checks_the_ironwood_tree() {
 fn a_transaction_keeps_its_reviewed_inputs() {
     for pays in [false, true] {
         let count = if pays { PAYMENT_NOTES } else { 1 };
-        let mut st = funded(Pool::Ironwood, 500_000, count, pays);
+        let mut st = funded(Pool::Ironwood, 500_000, 0, count, pays);
         let network = *st.network();
         let account = st.test_account().unwrap().id();
         let request = if pays {
@@ -436,15 +435,17 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
     let orchard = KeySwitchOrchardKey::new().unwrap();
     let two = BonsaiJoinSplitKey::<2>::new().unwrap().into_verifier();
     let five = BonsaiJoinSplitKey::<5>::new().unwrap().into_verifier();
-    // Old notes from each pool, and then new ones, all of the same account. The key switches
-    // have one note more than fits in one of their proofs.
-    for (pool, count, pays) in [
-        (Pool::Sapling, 1, false),
-        (Pool::Orchard, 11, false),
-        (Pool::Ironwood, 11, false),
-        (Pool::Ironwood, PAYMENT_NOTES, true),
+    // Old notes from each pool, and then new ones, all of the same account. A key switch needs
+    // another proof for the eleventh note of a pool.
+    for (pool, closed, count, pays) in [
+        (Pool::Sapling, 1, 1, false),
+        (Pool::Orchard, 11, 1, false),
+        (Pool::Orchard, 2, 11, false),
+        (Pool::Ironwood, 0, 11, false),
+        (Pool::Ironwood, 0, PAYMENT_NOTES, true),
     ] {
-        let mut st = funded(pool, 500_000, count, pays);
+        let mut st = funded(pool, 500_000, closed, count, pays);
+        let notes = closed + count;
         let network = *st.network();
         let account = st.test_account().unwrap().id();
         let keys = keys(&st);
@@ -570,10 +571,18 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
                 assert_eq!(spends.map(|s| s.anchor()), frozen.map(|t| t.root));
                 let outputs = proposal.terms().outputs();
                 assert_eq!(bundle.outputs().count(), outputs.len());
-                assert_eq!(
-                    proposal.terms().inputs().len(),
-                    if frozen.is_some() { 12 } else { 11 }
-                );
+                assert_eq!(proposal.terms().inputs().len(), notes);
+                // No note's value shows on its own.
+                let shown = spends.map_or(vec![], |s| {
+                    let shown = s.spends().iter().map(|s| u64::from(s.value_balance));
+                    shown.collect()
+                });
+                let expected: &[_] = match closed {
+                    11 => &[3_000_000, 2_500_000],
+                    2 => &[1_000_000],
+                    _ => &[],
+                };
+                assert_eq!(shown, expected);
                 // Nodes relay no larger transaction.
                 let mut bytes = vec![];
                 tx.write(&mut bytes).unwrap();
