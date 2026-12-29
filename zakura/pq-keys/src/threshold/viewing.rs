@@ -4,7 +4,7 @@ use super::{
     AccountId, NetworkType, PqEncodingError, PqKeyBatch, PqKeyBatchError, PqKeyIndex,
     PqPolicyError, PqProfile, PqPublicKey, PqThresholdKeys, PqThresholdParameters, Range,
     SeedFingerprint, append_keys, check_unique,
-    encoding::{KeyList, Origin, read_batch, read_policy, write_policy},
+    encoding::{KeyList, Origin, public_policy, read_batch, read_policy},
 };
 
 /// A monitoring export could not be produced or combined.
@@ -174,26 +174,25 @@ impl PqViewingPolicy {
     /// Encode Z48P including all retained origins. Treat merged exports as
     /// sensitive because they can disclose more than either input.
     pub fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        write_policy(
+        public_policy(
             self.parameters(),
             self.threshold,
+            self.batches[0].start,
             self.batches.iter().map(PqViewingKeyBatch::list),
-            |b| bytes.extend_from_slice(b),
-        );
-        bytes
+        )
+        .encode()
+        .expect("validated viewing policy")
     }
 
     /// Parse a Z48P without establishing trust or signing authority.
     pub fn decode(network: NetworkType, bytes: &[u8]) -> Result<Self, PqEncodingError> {
-        let (parameters, threshold, lists) = read_policy(network, bytes)?;
-        check_unique(lists.iter().map(|&list| (PqKeyIndex::ZERO, list)))
-            .map_err(PqEncodingError::Policy)?;
+        let (parameters, threshold, start, lists) = read_policy(network, bytes)?;
+        check_unique(lists.iter().map(|&list| (start, list))).map_err(PqEncodingError::Policy)?;
         Ok(Self {
             threshold,
             batches: lists
                 .into_iter()
-                .map(|list| PqViewingKeyBatch::from_list(parameters, PqKeyIndex::ZERO, list))
+                .map(|list| PqViewingKeyBatch::from_list(parameters, start, list))
                 .collect(),
         })
     }
@@ -215,19 +214,26 @@ impl PqViewingPolicy {
 
     /// Indices with enough data to monitor, including any newly exposed by merging.
     pub fn defined_indices(&self) -> Range<u32> {
-        0..self
-            .batches
-            .iter()
-            .map(|b| b.keys.len() as u32)
-            .min()
-            .unwrap_or(0)
+        let start = self.batches[0].start.index();
+        start
+            ..start
+                + self
+                    .batches
+                    .iter()
+                    .map(|b| b.keys.len() as u32)
+                    .min()
+                    .unwrap_or(0)
     }
 
     /// Public keys in cosigner order, if all lists cover the index.
     pub fn keys_at(&self, index: PqKeyIndex) -> Option<Vec<PqPublicKey>> {
         self.batches
             .iter()
-            .map(|b| b.keys.get(index.index() as usize).copied())
+            .map(|b| {
+                b.keys
+                    .get(index.index().checked_sub(b.start.index())? as usize)
+                    .copied()
+            })
             .collect()
     }
 
@@ -275,7 +281,7 @@ impl PqViewingPolicy {
                 held.origin = Some(origin);
             }
             append_keys(
-                0..held.keys.len() as u32,
+                held.start.index()..held.start.index() + held.keys.len() as u32,
                 &mut held.keys,
                 next.start,
                 &next.keys,

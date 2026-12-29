@@ -190,6 +190,12 @@ impl PqKeyBatch {
             return Err(PqKeyBatchError::ScriptType(script_type));
         }
         check_range(start, keys.len())?;
+        let mut seen = HashSet::new();
+        if let Some(i) = keys.iter().position(|key| !seen.insert(key)) {
+            return Err(PqKeyBatchError::ConflictingKey {
+                index: start.index() + i as u32,
+            });
+        }
         Ok(Self {
             seed_fingerprint,
             parameters,
@@ -304,7 +310,16 @@ impl PqKeyBatch {
         if !self.same_cosigner(next) {
             return Err(PqKeyBatchError::NotAContinuation);
         }
-        append_keys(self.indices(), &mut self.keys, next.start, &next.keys)
+        let old_len = self.keys.len();
+        append_keys(self.indices(), &mut self.keys, next.start, &next.keys)?;
+        let mut seen = HashSet::new();
+        if let Some(i) = self.keys.iter().position(|key| !seen.insert(key)) {
+            self.keys.truncate(old_len);
+            return Err(PqKeyBatchError::ConflictingKey {
+                index: self.start.index() + i as u32,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -1061,7 +1076,7 @@ mod tests {
         let updates = [first.clone(), export(&mut signers[0], 1, 1), overlap, first];
         let updated = held.updated_with_batches(&updates).unwrap();
         assert_eq!(updated.defined_indices(), held.defined_indices());
-        assert_ne!(held.policy_hash(), updated.policy_hash());
+        assert_eq!(held.policy_hash(), updated.policy_hash());
         let mut full = held.batches().to_vec();
         full[0] = export(&mut signers[0], 0, 2);
         full[2] = export(&mut signers[2], 0, 4);
@@ -1666,7 +1681,8 @@ mod tests {
             })
         );
         let mut within = batches.clone();
-        within[1] = replace_key(&batches[1], 2, batches[1].keys()[0]);
+        // Bypass the batch constructor to exercise the independent policy check.
+        within[1].keys[2] = batches[1].keys()[0];
         assert_eq!(
             PqThresholdPolicy::accept(2, within, 0, &mut signers[0]).map_err(policy_error),
             Err(PqPolicyError::DuplicateKey {

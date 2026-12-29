@@ -108,6 +108,7 @@ fn compatible_branch_payment_keeps_the_selected_id_in_storage() {
     let network = LocalNetwork {
         nu7: Some(100_000.into()),
         nu8: Some(100_000.into()),
+        nu9: None,
         ..TestBuilder::<(), ()>::DEFAULT_NETWORK
     };
     let mut st = TestDsl::from(
@@ -179,6 +180,7 @@ fn nu8_sapling_payments_use_only_the_eligible_pool() {
     let network = LocalNetwork {
         nu7: Some(100_000.into()),
         nu8: Some(birthday + 3),
+        nu9: None,
         ..TestBuilder::<(), ()>::DEFAULT_NETWORK
     };
     let mut st = TestDsl::from(

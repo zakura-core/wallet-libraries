@@ -57,6 +57,7 @@ fn funded_with_notes(count: usize, value: u64) -> (State, Vec<PqPublicKeyRecord>
     let network = LocalNetwork {
         nu7: Some(activation),
         nu8: Some(activation),
+        nu9: None,
         ..TestBuilder::<(), ()>::DEFAULT_NETWORK
     };
     let mut st = TestBuilder::new()
