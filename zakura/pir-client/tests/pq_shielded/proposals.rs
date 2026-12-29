@@ -2,12 +2,13 @@
 #[path = "single_note.rs"]
 mod single_note;
 use secrecy::ExposeSecret;
+use std::num::NonZeroU32;
 use zakura_pir_client::recovery_witness::{Leaf, Pool, TreeState};
 use zcash_client_backend::{
     data_api::{
         Account, WalletRead, WalletWrite,
         testing::{AddressType, FakeCompactOutput, IronwoodFvk, TestBuilder, TestState},
-        wallet::ConfirmationsPolicy,
+        wallet::{ConfirmationTier, ConfirmationsPolicy},
     },
     pq_shielded::{
         Error as TransactionError, IronwoodReceiver, Payment, Request, ReviewedTerms, SpendingKeys,
@@ -220,6 +221,7 @@ fn ironwood_prefers_a_different_transaction_only_if_it_can_pay_the_fee() {
     let (tip, _, _) = st.generate_next_block_multi(&[output(60_000)]);
     st.wallet_mut().update_chain_tip(tip).unwrap();
     st.scan_cached_blocks(tip, 1);
+    st.generate_and_scan_empty_blocks(1);
     assert!(matches!(review(&st).terms().inputs(), [(_, 0), (_, 3)]));
 }
 
@@ -301,10 +303,41 @@ fn a_key_switch_waits_for_a_new_shielding_transaction() {
         let (db, request) = (st.wallet().db(), Request::IronwoodKeySwitch);
         propose(db, st.network(), account.id(), request, policy).is_ok()
     };
+    st.generate_and_scan_empty_blocks(1);
     assert!(review(&st, MIN));
     assert!(!review(&st, policy));
     st.generate_and_scan_empty_blocks(u32::from(policy.trusted()) as usize - 1);
     assert!(review(&st, policy));
+}
+
+/// A small amount from someone else waits less than a large one, if the policy says so.
+#[test]
+fn a_key_switch_waits_as_long_as_the_amount_requires() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    let account = st.test_account().unwrap().clone();
+    let key = IronwoodFvk(account.ufvk().unwrap().orchard().unwrap().clone());
+    let value = Zatoshis::const_from_u64(300_000);
+    let (tip, _, _) = st.generate_next_block(&key, AddressType::DefaultExternal, value);
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    st.scan_cached_blocks(tip, 1);
+    let below = |limit| {
+        let [two, three, ten] = [2, 3, 10].map(|n| NonZeroU32::new(n).unwrap());
+        let tier = ConfirmationTier::new(Zatoshis::const_from_u64(limit), three);
+        ConfirmationsPolicy::new(two, ten, false)
+            .unwrap()
+            .with_untrusted_tiers(&[tier])
+            .unwrap()
+    };
+    let review = |st: &Wallet, policy| {
+        let (db, request) = (st.wallet().db(), Request::IronwoodKeySwitch);
+        propose(db, st.network(), account.id(), request, policy).is_ok()
+    };
+    st.generate_and_scan_empty_blocks(1);
+    assert!(!review(&st, below(1_000_000)));
+    st.generate_and_scan_empty_blocks(1);
+    assert!(review(&st, below(1_000_000)));
+    assert!(!review(&st, below(100_000)));
 }
 
 /// A payment spends its largest notes first and no more than it needs, once they have the

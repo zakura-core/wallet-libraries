@@ -7,10 +7,10 @@ mod prove;
 
 use crate::{
     data_api::{
-        Account, InputSource, NoteCommitmentTree, SentTransaction, SentTransactionOutput,
-        SimpleNoteRetention, WalletRead, WalletWrite,
+        Account, InputSource, MaxSpendMode, NoteCommitmentTree, SentTransaction,
+        SentTransactionOutput, SimpleNoteRetention, TargetValue, WalletRead, WalletWrite,
         wallet::{
-            ConfirmationsPolicy, TargetHeight,
+            ConfirmationsPolicy,
             input_selection::{LockFilter, LockedInputPolicy},
         },
     },
@@ -401,34 +401,26 @@ fn select<D: InputSource>(
     ) {
         payment_notes(db, account, tip, confirmations)?
     } else {
-        let target = TargetHeight::from(tip + 1);
-        // The policy goes by the coins that a shielding transaction spent, not by its own height.
-        let newest = target - u32::from(confirmations.trusted());
+        let all = TargetValue::AllFunds(MaxSpendMode::MaxSpendable);
+        let target = (tip + 1).into();
         let unlocked = LockFilter::Policy(&LockedInputPolicy::Exclude);
-        // Not `select_spendable_notes`, which wants an anchor in the pool's ordinary tree.
         let mut notes = db
-            .select_unspent_notes(account, &[source], target, &[], unlocked)
+            .select_spendable_notes(
+                account,
+                all,
+                &[source],
+                target,
+                confirmations,
+                &[],
+                unlocked,
+            )
             .map_err(Error::Wallet)?
             .into_vec(&SimpleNoteRetention {
                 sapling: pool == Pool::Sapling,
                 orchard: pool == Pool::Orchard,
                 ironwood: pool == Pool::Ironwood,
             });
-        notes.retain(|n| {
-            // A transaction that the user trusts waits as long as any other.
-            let left = confirmations.confirmations_until_spendable(
-                target,
-                PoolType::Shielded(source),
-                Some(n.spending_key_scope()),
-                n.mined_height(),
-                false,
-                n.max_shielding_input_height(),
-                false,
-            );
-            left == 0
-                && n.mined_height().is_some_and(|mined| mined <= newest)
-                && n.one_time_key_id().is_none()
-        });
+        notes.retain(|n| n.one_time_key_id().is_none());
         notes
     };
     if eligible.is_empty() {

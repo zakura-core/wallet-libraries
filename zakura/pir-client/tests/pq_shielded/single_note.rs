@@ -52,6 +52,7 @@ fn funded(pool: Pool, amount: u64, pays: bool) -> Wallet {
     let (tip, _, _) = st.generate_next_block_multi(&vec![note; notes]);
     st.wallet_mut().update_chain_tip(tip).unwrap();
     st.scan_cached_blocks(tip - 1, 2);
+    st.generate_and_scan_empty_blocks(1);
     st
 }
 
@@ -95,12 +96,13 @@ fn review_shows_only_the_funded_note_and_charges_the_full_fee() {
     }
 }
 
-// Rebuild the tree directly from the one scanned compact block that has its notes.
+// Rebuild the tree directly from the one scanned compact block that has its notes. Only the
+// Ironwood tree goes on to the tip.
 fn store_path(st: &mut Wallet, pool: Pool) -> TreeState {
-    let height = ACTIVATION + if pool == Pool::Ironwood { 3 } else { 2 };
+    let first = ACTIVATION + if pool == Pool::Ironwood { 3 } else { 2 };
     let mut leaves = vec![];
     st.cache()
-        .with_blocks::<_, ()>(Some(height.into()), Some(1), |block| {
+        .with_blocks::<_, ()>(Some(first.into()), Some(1), |block| {
             for tx in &block.vtx {
                 match pool {
                     Pool::Sapling => leaves.extend(tx.outputs.iter().map(|o| {
@@ -135,14 +137,25 @@ fn store_path(st: &mut Wallet, pool: Pool) -> TreeState {
         assert_eq!(tree.append(leaf), Some(*position));
     }
     let db = st.wallet_mut().db_mut();
-    let block_hash = db.get_block_hash(height.into()).unwrap().unwrap().0;
-    let block = TailBlock {
-        height,
-        block_hash,
+    let height = match pool {
+        Pool::Ironwood => db.chain_height().unwrap().unwrap().into(),
+        _ => first,
+    };
+    let hash = |height: u32| db.get_block_hash(height.into()).unwrap().unwrap().0;
+    let block_hash = hash(height);
+    let mut blocks = vec![TailBlock {
+        height: first,
+        block_hash: hash(first),
         first_position: 0,
         leaf_hashes: leaves.iter().map(|(at, leaf)| leaf.hash(*at)).collect(),
-    };
-    db.put_recovery_tail_blocks(pool, (height, block_hash), &[], None, &[block], &leaves)
+    }];
+    blocks.extend((first + 1..=height).map(|height| TailBlock {
+        height,
+        block_hash: hash(height),
+        first_position: leaves.len() as u64,
+        leaf_hashes: vec![],
+    }));
+    db.put_recovery_tail_blocks(pool, (height, block_hash), &[], None, &blocks, &leaves)
         .unwrap();
     TreeState {
         height,
@@ -176,6 +189,7 @@ fn key_switches_and_payments_wait_for_the_switched_key() {
     }
     store_switched_key(&mut st);
     st.scan_cached_blocks(ACTIVATION.into(), 4);
+    st.generate_and_scan_empty_blocks(1);
     assert!(matches!(review(&st, Request::IronwoodKeySwitch), Ok(2)));
     // The note is new, and the app may ask for more confirmations.
     let (request, policy) = (Request::IronwoodKeySwitch, ConfirmationsPolicy::default());
