@@ -473,6 +473,8 @@ impl<A: Copy> Proven<A> {
     ///
     /// It refuses a transaction that can't be mined any more, because the account has spent one
     /// of its notes since [`prepare`], the chain it was built on was replaced, or it expired.
+    /// The wallet must have scanned every block through its current tip, since a new one could
+    /// spend the notes too. If it hasn't, store the same transaction again once it has.
     pub fn store<D, E>(&self, db: &mut D) -> Result<TxId, Error<E>>
     where
         D: WalletWrite
@@ -487,7 +489,7 @@ impl<A: Copy> Proven<A> {
         if !has_block(db, &record.anchor)? {
             return Err(Error::Invalid("The chain changed. Review again"));
         }
-        reviewed_notes(db, &record.proposal, record.target - 1)?;
+        reviewed_notes(db, &record.proposal, scanned_tip(db)?)?;
         #[cfg(feature = "transparent-inputs")]
         let spent: Vec<_> = tx
             .transparent_bundle()

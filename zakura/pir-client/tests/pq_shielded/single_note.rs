@@ -442,11 +442,18 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
                 let why = "Transaction inputs changed. Review again";
                 assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
                 assert!(db.unlock_output(&note, other).unwrap());
-                proven.store(db).unwrap()
+                // A new block could spend them too, so the wallet has to scan it first.
+                let (height, _) = st.generate_empty_block();
+                st.wallet_mut().update_chain_tip(height).unwrap();
+                let result = proven.store(st.wallet_mut().db_mut());
+                let why = "Finish scanning the wallet first";
+                assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+                st.scan_cached_blocks(height, 1);
+                proven.store(st.wallet_mut().db_mut()).unwrap()
             }
             None => create(db, &network, &keys, &proposal, ironwood_tree, frozen_tree).unwrap(),
         };
-        let tx = db.get_transaction(id).unwrap().unwrap();
+        let tx = st.wallet().db().get_transaction(id).unwrap().unwrap();
         assert_eq!(tx.txid(), id);
         let operation = tx.pq_shielded().unwrap();
         assert_eq!(

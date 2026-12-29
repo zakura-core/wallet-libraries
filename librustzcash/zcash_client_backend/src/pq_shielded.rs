@@ -580,16 +580,12 @@ fn scanned_tip<D: WalletRead>(db: &D) -> Result<BlockHeight, Error<D::Error>> {
     let scanned = db
         .block_fully_scanned()
         .map_err(Error::Wallet)?
-        .ok_or(Error::Invalid(
-            "Scan the wallet before proposing a transaction",
-        ))?;
+        .ok_or(Error::Invalid("Scan the wallet first"))?;
     let tip = scanned.block_height();
     if db.chain_height().map_err(Error::Wallet)? != Some(tip)
         || db.get_max_height_hash().map_err(Error::Wallet)? != Some((tip, scanned.block_hash()))
     {
-        return Err(Error::Invalid(
-            "Finish scanning the wallet before proposing a transaction",
-        ));
+        return Err(Error::Invalid("Finish scanning the wallet first"));
     }
     Ok(tip)
 }
