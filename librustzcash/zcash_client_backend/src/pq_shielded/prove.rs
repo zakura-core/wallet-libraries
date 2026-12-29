@@ -259,7 +259,7 @@ pub(super) fn build<D: RecoveryTreeRead, A, R>(
 }
 
 /// Proves a payment with a JoinSplit for each [`JOINSPLIT_NOTES`] of `outputs`. The last may make
-/// two notes instead. One signature approves them all.
+/// two notes instead. One signature approves them all. See `joinsplits` for which notes each takes.
 fn payment<E>(
     keys: &SpendingKeys,
     terms: &ReviewedTerms,
@@ -276,7 +276,7 @@ fn payment<E>(
     let signer = keys.signer();
     let fvk =
         bonsai_viewing_key(&FullViewingKey::from(sk), &signer.public_key()).ok_or_else(invalid)?;
-    let mut inputs = inputs.into_iter();
+    let mut inputs = inputs.rchunks(JOINSPLIT_NOTES).flatten().cloned();
     let (mut joinsplits, mut fives, mut two) = (vec![], vec![], None);
     for outputs in outputs.chunks(JOINSPLIT_NOTES) {
         if outputs.len() == JOINSPLIT_NOTES {

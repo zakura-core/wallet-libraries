@@ -24,7 +24,7 @@ const PAYMENT_NOTES: usize = 6;
 
 // Mine the closed-pool note in the last block before NU9. The first NU9
 // block supplies an Ironwood anchor and the sole input for an Ironwood spend,
-// or the inputs of a payment from the switched key if it `pays`.
+// or the inputs of a payment from the switched key if it `pays`, one larger than the others.
 fn funded(pool: Pool, amount: u64, pays: bool) -> Wallet {
     let mut st = wallet();
     store_switched_key(&mut st);
@@ -43,13 +43,21 @@ fn funded(pool: Pool, amount: u64, pays: bool) -> Wallet {
             st.generate_empty_block();
         }
     }
-    let (ironwood, notes) = if pays {
-        (keys(&st).payment_viewing_key().unwrap(), PAYMENT_NOTES)
+    let (ironwood, others) = if pays {
+        (keys(&st).payment_viewing_key().unwrap(), PAYMENT_NOTES - 1)
     } else {
-        (orchard, 1)
+        (orchard, 0)
     };
-    let note = FakeCompactOutput::new(IronwoodFvk(ironwood), AddressType::DefaultExternal, value);
-    let (tip, _, _) = st.generate_next_block_multi(&vec![note; notes]);
+    let larger = Zatoshis::from_u64(amount + 100_000 * u64::from(pays)).unwrap();
+    let note = |value| {
+        FakeCompactOutput::new(
+            IronwoodFvk(ironwood.clone()),
+            AddressType::DefaultExternal,
+            value,
+        )
+    };
+    let notes = [vec![note(larger)], vec![note(value); others]].concat();
+    let (tip, _, _) = st.generate_next_block_multi(&notes);
     st.wallet_mut().update_chain_tip(tip).unwrap();
     st.scan_cached_blocks(tip - 1, 2);
     st.generate_and_scan_empty_blocks(1);
@@ -250,7 +258,7 @@ fn check_who_reads_the_payment(st: &Wallet, tx: &Transaction, sender: &SpendingK
     let paid = |transfer| {
         vec![
             (0, 1_994_000, memo("Lunch"), transfer),
-            (5, 436_000, MemoBytes::empty(), transfer),
+            (5, 536_000, MemoBytes::empty(), transfer),
         ]
     };
     assert_eq!(read(&stranger(st)), paid(TransferType::Incoming));
@@ -281,7 +289,7 @@ fn check_who_reads_the_payment(st: &Wallet, tx: &Transaction, sender: &SpendingK
         [
             (0, Some(address.clone()), 1_994_000, b"Lunch".to_vec()),
             (1, None, 426_000, empty.clone()),
-            (5, Some(address), 436_000, empty),
+            (5, Some(address), 536_000, empty),
         ]
     );
 }
@@ -305,8 +313,8 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
         let account = st.test_account().unwrap().id();
         let keys = keys(&st);
         let recipient = if pays {
-            // More than the first JoinSplit holds.
-            payment(&st, 2_430_000)
+            // More than any five of the notes cover.
+            payment(&st, 2_530_000)
         } else {
             request(&st, pool)
         };
@@ -381,7 +389,7 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
             }
             Operation::Payment { .. } => {
                 assert!(pays, "legacy inputs require a key switch");
-                let outputs = [1_994_000, 426_000, 0, 0, 0, 436_000, 0];
+                let outputs = [1_994_000, 426_000, 0, 0, 0, 536_000, 0];
                 assert_eq!(proposal.terms().outputs(), outputs);
                 assert!(tx.verify_pq_shielded(Verifier::IronwoodPayment {
                     two: Some(&two),

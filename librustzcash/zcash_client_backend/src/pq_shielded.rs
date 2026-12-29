@@ -262,38 +262,53 @@ fn amounts(inputs: FeeInputs, value: u64) -> Option<(u64, Vec<u64>)> {
     Some((fee, outputs))
 }
 
+/// What each JoinSplit of a payment that spends this many `notes` has to pay more than. Ordinary
+/// wallets ignore a note this small, so only a whole payment may be one.
+fn least_part(notes: usize) -> u64 {
+    if notes > JOINSPLIT_NOTES {
+        MARGINAL_FEE.into()
+    } else {
+        0
+    }
+}
+
 /// The size of each JoinSplit of a payment that spends notes with these `values`, its fee, and
 /// what is left for its outputs. Each pays its own fee, so its value balance shows only its size.
+///
+/// With `values` sorted largest first, the largest notes go to the JoinSplit that takes the fewest.
 fn joinsplits(values: &[u64]) -> Option<Vec<(usize, u64, u64)>> {
-    let joinsplit = |(index, notes): (usize, &[u64])| {
+    let joinsplit = |notes: &[u64]| {
         let (size, inputs) = match notes.len() {
             ..=2 => (2, FeeInputs::Payment { two: 1, five: 0 }),
             _ => (JOINSPLIT_NOTES, FeeInputs::Payment { two: 0, five: 1 }),
         };
         let fee = u64::from(inputs.minimum_fee()?);
         let left = notes.iter().sum::<u64>().checked_sub(fee)?;
-        // The recipient gets all that a later one has left, and ordinary wallets ignore a note
-        // this small.
-        (index == 0 || left > MARGINAL_FEE.into()).then_some((size, fee, left))
+        (left > least_part(values.len())).then_some((size, fee, left))
     };
-    let joinsplits = values.chunks(JOINSPLIT_NOTES).enumerate();
-    joinsplits.map(joinsplit).collect()
+    values.rchunks(JOINSPLIT_NOTES).map(joinsplit).collect()
 }
 
 /// The fee and the outputs of a payment of `amount` that spends notes with these `values`. The
-/// recipient gets a note from each JoinSplit, and the change is one note of the first, which has
+/// recipient gets a note from each JoinSplit, and the change is one note of the JoinSplit with
 /// the most to spare.
 fn pay(values: &[u64], amount: u64) -> Option<(u64, Vec<u64>)> {
     let joinsplits = joinsplits(values)?;
     let held: u64 = joinsplits.iter().map(|j| j.2).sum();
-    let mut change = held.checked_sub(amount)?;
+    let change = held.checked_sub(amount)?;
+    let most = (0..joinsplits.len()).max_by_key(|&index| joinsplits[index].2)?;
     let (mut total_fee, mut outputs) = (0, vec![]);
-    for (size, fee, held) in joinsplits {
-        outputs.extend([held.checked_sub(change)?, change]);
+    for (index, (size, fee, left)) in joinsplits.into_iter().enumerate() {
+        let change = if index == most { change } else { 0 };
+        let paid = left.checked_sub(change)?;
+        if paid <= least_part(values.len()) {
+            return None;
+        }
+        outputs.extend([paid, change]);
         outputs.resize(outputs.len() + size - 2, 0);
-        (total_fee, change) = (total_fee + fee, 0);
+        total_fee += fee;
     }
-    (outputs.first()? > &0).then_some((total_fee, outputs))
+    Some((total_fee, outputs))
 }
 
 /// The fee and the outputs of a transaction that spends notes with these `values`, if they
@@ -524,9 +539,7 @@ where
     let amount = |count| Some(joinsplits(&values[..count])?.iter().map(|j| j.2).sum());
     let counts = 1..=values.len().min(PAYMENT_NOTES);
     let largest = counts.filter_map(amount).max();
-    Ok(largest
-        .and_then(|amount| Zatoshis::from_u64(amount).ok())
-        .filter(Zatoshis::is_positive))
+    Ok(largest.and_then(|amount| Zatoshis::from_u64(amount).ok()))
 }
 
 /// Review one mixed Ironwood payment. Supply the independently approved receiver
@@ -994,10 +1007,24 @@ mod tests {
             (vec![100_000], 36_000, (1, 0), vec![36_000, 0]),
             (vec![50_000; 3], 1, (0, 1), vec![1, 69_999, 0, 0, 0]),
             (
-                [vec![50_000; 5], vec![70_000]].concat(),
+                [vec![70_000], vec![50_000; 5]].concat(),
                 170_001,
                 (1, 1),
                 vec![164_001, 5_999, 0, 0, 0, 6_000, 0],
+            ),
+            // The largest note takes the smaller JoinSplit, which has fewer to cover its fee.
+            (
+                [vec![100_000; 5], vec![68_000]].concat(),
+                423_000,
+                (1, 1),
+                vec![387_000, 1_000, 0, 0, 0, 36_000, 0],
+            ),
+            // The first JoinSplit has too little to make the change.
+            (
+                [vec![100_000; 5], vec![17_100; 5]].concat(),
+                425_000,
+                (0, 2),
+                vec![5_500, 0, 0, 0, 0, 419_500, 500, 0, 0, 0],
             ),
         ] {
             let fee = FeeInputs::Payment { two, five }.minimum_fee().unwrap();
