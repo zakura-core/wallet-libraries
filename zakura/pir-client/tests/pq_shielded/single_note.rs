@@ -1,6 +1,7 @@
 //! A single funded note uses padding without changing the reviewed amount.
 use super::*;
 use orchard::{
+    PreQuantumSpendLimit,
     circuit::{
         KeySwitchAuthKey, KeySwitchOrchardKey, KeySwitchValidityKey, SaplingRecoveryKey,
         ironwood_joinsplit::BonsaiJoinSplitKey,
@@ -364,13 +365,16 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
                 assert_eq!(withdrawal.statement().root, root);
                 assert_eq!(proposal.terms().outputs(), [u64::from(output.value())]);
                 let sapling = SaplingRecoveryKey::compile().unwrap();
+                let pre_quantum_spend_limit = PreQuantumSpendLimit::from_zatoshis(0).unwrap();
                 assert!(!tx.verify_pq_shielded(Verifier::SaplingWithdrawal {
                     sapling: &sapling,
-                    frozen_root: [0; 32]
+                    frozen_root: [0; 32],
+                    pre_quantum_spend_limit,
                 }));
                 assert!(tx.verify_pq_shielded(Verifier::SaplingWithdrawal {
                     sapling: &sapling,
-                    frozen_root: root
+                    frozen_root: root,
+                    pre_quantum_spend_limit,
                 }));
             }
             Operation::KeySwitch {
