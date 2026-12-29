@@ -400,6 +400,15 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
                 })
                 .map_err(wallet_error);
         }
+        let hd: u32 = conn
+            .query_row(
+                "SELECT hd_account_index FROM accounts WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        let hd = zip32::AccountId::try_from(hd)
+            .map_err(|_| Status::data_loss("invalid account derivation index"))?;
         let scan = self
             .transactionally(|db| -> Result<_, SqliteClientError> {
                 let conn = db.conn.0;
