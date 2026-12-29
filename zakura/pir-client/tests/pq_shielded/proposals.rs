@@ -11,8 +11,8 @@ use zcash_client_backend::{
         wallet::{ConfirmationTier, ConfirmationsPolicy},
     },
     pq_shielded::{
-        Error as TransactionError, IronwoodReceiver, Payment, Proposal, Request, ReviewedTerms,
-        SpendingKeys, largest_payment, propose,
+        Error as TransactionError, Funding, IronwoodPayment, IronwoodReceiver, Payment, Proposal,
+        Request, ReviewedTerms, SpendingKeys, largest_payment, propose, propose_mixed,
     },
     pq_transparent::PqTransparentReceiver,
 };
@@ -71,8 +71,7 @@ fn request(st: &Wallet, pool: Pool) -> Request {
             PqScheme::Bonsai,
             [3; 32],
         )),
-        Pool::Orchard => Request::OrchardKeySwitch,
-        Pool::Ironwood => Request::IronwoodKeySwitch,
+        Pool::Orchard | Pool::Ironwood => Request::KeySwitch,
     }
 }
 
@@ -196,12 +195,15 @@ fn a_later_note_can_cover_the_withdrawal_fee() {
 }
 
 #[test]
-fn ironwood_prefers_a_different_transaction_only_if_it_can_pay_the_fee() {
+fn a_mixed_payment_prefers_a_different_transaction_only_if_it_can_pay() {
+    use transparent::pczt as legacy;
+    use zcash_primitives::transaction::pq::pczt as vault;
+
     let mut st = wallet();
     store_switched_key(&mut st);
     let account = st.test_account().unwrap().id();
-    let key = IronwoodFvk(st.test_account_orchard().unwrap().clone());
-    let recipient = request(&st, Pool::Ironwood);
+    let key = IronwoodFvk(keys(&st).payment_viewing_key().unwrap());
+    let to = IronwoodReceiver::from_keys(&stranger(&st), 0).unwrap();
     st.generate_and_scan_empty_blocks(3);
     let output = |v| {
         FakeCompactOutput::new(
@@ -215,10 +217,20 @@ fn ironwood_prefers_a_different_transaction_only_if_it_can_pay_the_fee() {
     st.wallet_mut().update_chain_tip(tip).unwrap();
     st.scan_cached_blocks(start, 2);
     let review = |st: &Wallet| {
-        let request = recipient.clone();
-        propose(st.wallet().db(), st.network(), account, request, MIN).unwrap()
+        let (none, empty) = (Default::default(), Default::default());
+        let paid = vault::Output::parse(20_000, 0, 1, [7; 32], None, none, None, empty);
+        let coins = IronwoodPayment::new(
+            st.network().network_type(),
+            to.address(),
+            Funding::WithNotes,
+            legacy::Bundle::parse(vec![], vec![]).unwrap(),
+            vault::Bundle::parse(vec![], vec![paid.unwrap()]).unwrap(),
+            vec![],
+        );
+        let (db, coins) = (st.wallet().db(), coins.unwrap());
+        propose_mixed(db, st.network(), account, to, coins, &[], MIN).unwrap()
     };
-    assert_eq!(review(&st).terms().outputs(), [8_000; 2]);
+    assert!(matches!(review(&st).terms().inputs(), [(_, 0), (_, 1)]));
     let (tip, _, _) = st.generate_next_block_multi(&[output(60_000)]);
     st.wallet_mut().update_chain_tip(tip).unwrap();
     st.scan_cached_blocks(tip, 1);
@@ -301,7 +313,7 @@ fn a_key_switch_waits_for_a_new_shielding_transaction() {
     assert_eq!(linked.unwrap(), 1);
 
     let review = |st: &Wallet, policy| {
-        let (db, request) = (st.wallet().db(), Request::IronwoodKeySwitch);
+        let (db, request) = (st.wallet().db(), Request::KeySwitch);
         propose(db, st.network(), account.id(), request, policy).is_ok()
     };
     st.generate_and_scan_empty_blocks(1);
@@ -331,7 +343,7 @@ fn a_key_switch_waits_as_long_as_the_amount_requires() {
             .unwrap()
     };
     let review = |st: &Wallet, policy| {
-        let (db, request) = (st.wallet().db(), Request::IronwoodKeySwitch);
+        let (db, request) = (st.wallet().db(), Request::KeySwitch);
         propose(db, st.network(), account.id(), request, policy).is_ok()
     };
     st.generate_and_scan_empty_blocks(1);

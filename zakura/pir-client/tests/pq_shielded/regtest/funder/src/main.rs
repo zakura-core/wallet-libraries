@@ -19,6 +19,9 @@ const FUNDING_HEIGHT: u32 = 104;
 const NU6_3_HEIGHT: u32 = 110;
 const NU7_HEIGHT: u32 = 112;
 const FUNDING_FEE: u64 = 200_000;
+const SAPLING_NOTES: u64 = 2;
+/// One more than fit in one key switch.
+const ORCHARD_NOTES: u64 = 21;
 
 fn main() {
     let params = zcash_protocol::local_consensus::LocalNetwork {
@@ -83,8 +86,8 @@ fn main() {
         &[32, 1, 0].map(ChildIndex::hardened),
     )
     .unwrap();
-    let value = (coin.value().into_u64() - FUNDING_FEE) / 4;
-    for _ in 0..2 {
+    let value = (coin.value().into_u64() - FUNDING_FEE) / (SAPLING_NOTES + ORCHARD_NOTES);
+    for _ in 0..SAPLING_NOTES {
         builder
             .add_sapling_output::<Infallible>(
                 None,
@@ -93,6 +96,8 @@ fn main() {
                 MemoBytes::empty(),
             )
             .unwrap();
+    }
+    for _ in 0..ORCHARD_NOTES {
         builder
             .add_orchard_output::<Infallible>(
                 None,
@@ -104,7 +109,7 @@ fn main() {
     }
     let prover = zcash_proofs::prover::LocalTxProver::bundled();
     let fee = FeeRule::non_standard(Zatoshis::const_from_u64(
-        coin.value().into_u64() - 4 * value,
+        coin.value().into_u64() - (SAPLING_NOTES + ORCHARD_NOTES) * value,
     ));
     let funded = builder
         .build(&signing, &[], &[], rand::rng(), &prover, &prover, &fee)

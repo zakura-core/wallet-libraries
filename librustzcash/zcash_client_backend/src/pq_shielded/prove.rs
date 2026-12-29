@@ -78,6 +78,22 @@ pub(super) struct OpenJoinSplit {
     pub(super) outputs: Vec<(orchard::Note, MemoBytes)>,
 }
 
+/// What proves the spends of these old Orchard `notes` of `fvk` from the tree with this `root`.
+fn orchard_witness(
+    fvk: &FullViewingKey,
+    root: [u8; 32],
+    notes: &[(orchard::Note, OrchardRecoveryPath)],
+) -> Result<KeySwitchOrchardWitness, Error> {
+    let (notes, paths): (Vec<_>, Vec<_>) = notes.iter().cloned().unzip();
+    let root = RecoveryAnchor::from_bytes(root);
+    let witness = KeySwitchOrchardWitness::new(fvk.clone(), root, &paths, rand::rng())
+        .map_err(Error::Proof)?;
+    if witness.notes()[..notes.len()] != notes {
+        return Err(MISMATCH);
+    }
+    Ok(witness)
+}
+
 /// Encrypts a JoinSplit that spends the next `N` of `inputs` with `fvk`, or zero-value notes once
 /// they run out, and makes `outputs` for the account of `keys`.
 fn joinsplit<const N: usize, const M: usize>(
@@ -150,7 +166,8 @@ pub(super) fn withdrawal<R>(
         let path = sapling_path(&inputs.paths[i]).ok_or(MISMATCH)?;
         Ok((note.clone(), n.spending_key_scope(), path))
     };
-    let (parent, index, root) = (&keys.parent, keys.index, inputs.root);
+    let (parent, index) = (&keys.parent, keys.index);
+    let root = inputs.frozen.ok_or(MISMATCH)?;
     let witness = match inputs.notes.len() {
         1 => SaplingRecoveryWitness::single(parent, index, root, input(0)?, rand::rng()),
         2 => SaplingRecoveryWitness::new(parent, index, root, [input(0)?, input(1)?]),
@@ -197,9 +214,9 @@ pub(super) enum Witnesses {
 }
 
 pub(super) struct KeySwitch {
-    ironwood: EncryptedWitness<10, 2>,
+    ironwood: Vec<EncryptedWitness<KEY_SWITCH_INPUTS, KEY_SWITCH_OUTPUTS>>,
     /// The old Orchard notes that it spends, if any, with the root of their tree.
-    pub(super) orchard: Option<([u8; 32], KeySwitchOrchardWitness)>,
+    pub(super) orchard: Option<([u8; 32], Vec<KeySwitchOrchardWitness>)>,
     /// The commitment to the account's keys, and what opens it.
     pub(super) commitment: KeyCommitment,
     extra: KeyCommitmentExtra,
@@ -218,33 +235,18 @@ impl Built {
         let header = header(params, inputs.target);
         let fee = Zatoshis::const_from_u64(terms.fee);
         let anchor = RecoveryAnchor::from_bytes(inputs.ironwood.ok_or(MISMATCH)?);
-        let mut spent = vec![];
-        let mut orchard = None;
-        if terms.pool() == Pool::Orchard {
-            let paths = inputs.paths.iter().map(orchard_path);
-            let paths = paths.collect::<Option<Vec<_>>>().ok_or(MISMATCH)?;
-            let witness = KeySwitchOrchardWitness::new(
-                keys.legacy.clone(),
-                RecoveryAnchor::from_bytes(inputs.root),
-                &paths,
-                rand::rng(),
-            )
-            .map_err(Error::Proof)?;
-            for (input, actual) in inputs.notes.iter().zip(witness.notes()) {
-                if !matches!(input.note(), Note::Orchard { note, .. } if *note == actual) {
-                    return Err(MISMATCH);
-                }
-            }
-            orchard = Some((inputs.root, witness));
-        } else {
-            for (input, path) in inputs.notes.iter().zip(&inputs.paths) {
-                let Note::Orchard { note, .. } = input.note() else {
-                    return Err(MISMATCH);
-                };
+        let (mut spent, mut old) = (vec![], vec![]);
+        for (input, path) in inputs.notes.iter().zip(&inputs.paths) {
+            let Note::Orchard { note, .. } = input.note() else {
+                return Err(MISMATCH);
+            };
+            if is_ironwood(input.note()) {
                 let siblings = siblings(path).ok_or(MISMATCH)?;
                 let path =
                     RecoveryPath::new(path.path().position(), LegacyLeaf::from(note), siblings);
                 spent.push((*note, path.map_err(|_| MISMATCH)?));
+            } else {
+                old.push((*note, orchard_path(path).ok_or(MISMATCH)?));
             }
         }
 
@@ -281,12 +283,29 @@ impl Built {
             (effects, Witnesses::Payment { fives, two })
         } else {
             let mut spent = spent.into_iter();
-            let (js, notes, ironwood) = joinsplit(keys, &keys.legacy, anchor, &mut spent, outputs)?;
-            open.push(notes);
-            let extra = KeyCommitmentExtra::for_key_switch(&ironwood.nullifiers()[0]);
+            let (mut joinsplits, mut ironwood) = (vec![], vec![]);
+            for outputs in outputs.chunks(KEY_SWITCH_OUTPUTS) {
+                let fvk = &keys.legacy;
+                let (js, notes, witness) = joinsplit(keys, fvk, anchor, &mut spent, outputs)?;
+                joinsplits.push(js);
+                open.push(notes);
+                ironwood.push(witness);
+            }
+            let orchard = inputs.frozen.map(|root| {
+                // Each proof makes the value of its notes public. Split them evenly, so that none
+                // is left alone in the last one.
+                let proofs = old.len().div_ceil(KEY_SWITCH_ORCHARD_INPUTS);
+                let witnesses = old
+                    .chunks(old.len().div_ceil(proofs))
+                    .map(|notes| orchard_witness(&keys.legacy, root, notes));
+                Ok::<_, Error>((root, witnesses.collect::<Result<Vec<_>, _>>()?))
+            });
+            let orchard = orchard.transpose()?;
+            let first = ironwood.first().ok_or(MISMATCH)?;
+            let extra = KeyCommitmentExtra::for_key_switch(&first.nullifiers()[0]);
             let trapdoor = keys.secret.trapdoor(&extra);
             let commitment = KeyCommitment::derive(&keys.legacy, &extra, &trapdoor);
-            let spends = orchard.iter().map(|(_, w)| OrchardSpend::new(w));
+            let spends = orchard.iter().flat_map(|(_, w)| w).map(OrchardSpend::new);
             let kind = JoinSplitKind::KeySwitch {
                 commitment: commitment.to_bytes(),
                 orchard: spends.collect::<Result<_, _>>().map_err(failed)?,
@@ -298,7 +317,7 @@ impl Built {
                 extra,
                 trapdoor,
             }));
-            (Effects::new(header, fee, kind, vec![js]), witnesses)
+            (Effects::new(header, fee, kind, joinsplits), witnesses)
         };
         Ok(Self {
             header,
@@ -423,13 +442,19 @@ impl<A> Unsigned<A> {
                 }
             }
             (Witnesses::KeySwitch(w), ApprovalKind::KeySwitch(proof)) => {
-                let validity = KeySwitchValidityKey::new()
-                    .and_then(|key| key.prove(&w.ironwood, &w.extra, &w.trapdoor, sighash));
-                proofs.push(validity.map_err(Error::Proof)?);
-                let orchard = w.orchard.as_ref().map(|(root, witness)| {
-                    KeySwitchOrchardKey::new()
-                        .and_then(|key| key.prove(witness, &w.extra, &w.trapdoor, sighash))
-                        .map(|proof| (*root, vec![proof]))
+                {
+                    // Freed before the next key, since either takes a lot of memory.
+                    let key = KeySwitchValidityKey::new().map_err(Error::Proof)?;
+                    for witness in &w.ironwood {
+                        let proof = key.prove(witness, &w.extra, &w.trapdoor, sighash);
+                        proofs.push(proof.map_err(Error::Proof)?);
+                    }
+                }
+                let orchard = w.orchard.as_ref().map(|(root, witnesses)| {
+                    let key = KeySwitchOrchardKey::new()?;
+                    let proofs = (witnesses.iter())
+                        .map(|witness| key.prove(witness, &w.extra, &w.trapdoor, sighash));
+                    Ok((*root, proofs.collect::<Result<_, _>>()?))
                 });
                 key_switch = Some(KeySwitchAuthorization {
                     proof: proof.as_bytes().to_vec(),
@@ -600,12 +625,12 @@ mod tests {
         .unwrap();
         let request = Request::MixedPayment(to);
         let other = IronwoodReceiver::from_keys(&keys, 1).unwrap();
-        assert!(terms(&Request::MixedPayment(other), Some(&coins), &[300_000]).is_none());
-        let (fee, values) = terms(&request, Some(&coins), &[300_000]).unwrap();
+        assert!(terms(&Request::MixedPayment(other), Some(&coins), &[300_000], &[]).is_none());
+        let (fee, values) = terms(&request, Some(&coins), &[300_000], &[]).unwrap();
         assert_eq!(fee, 65_200);
         assert_eq!(values, vec![42_400, 42_400]);
-        assert!(terms(&request, Some(&coins), &[150_000 + fee - 1]).is_none());
-        assert!(terms(&Request::IronwoodKeySwitch, Some(&coins), &[300_000]).is_none());
+        assert!(terms(&request, Some(&coins), &[150_000 + fee - 1], &[]).is_none());
+        assert!(terms(&Request::KeySwitch, Some(&coins), &[300_000], &[]).is_none());
         let outputs = coin_outputs::<(), ()>(&MAIN_NETWORK, &coins).unwrap();
         assert_eq!(outputs[0].output_index(), 0);
         assert_eq!(outputs[1].output_index(), 1);
@@ -650,7 +675,7 @@ mod tests {
         )
         .unwrap();
         let request = Request::MixedPayment(to);
-        let (fee, outputs) = terms(&request, Some(&coins), &[]).unwrap();
+        let (fee, outputs) = terms(&request, Some(&coins), &[], &[]).unwrap();
         let proposal = Proposal {
             account: (),
             confirmations: ConfirmationsPolicy::MIN,
@@ -660,6 +685,7 @@ mod tests {
                 coins: Some(Arc::new(coins)),
                 inputs: vec![],
                 value: 0,
+                released: None,
                 fee,
                 outputs,
             },
@@ -677,7 +703,7 @@ mod tests {
             },
             notes: vec![],
             paths: vec![],
-            root: [0; 32],
+            frozen: None,
             ironwood: Some([0; 32]),
         };
         let unsigned = Unsigned {

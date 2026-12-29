@@ -28,6 +28,9 @@ use fixture::{NU6_3_HEIGHT, NU7_HEIGHT, NU8_HEIGHT, NU9_HEIGHT};
 const LAST_ACTIVE_HEIGHT: u32 = NU9_HEIGHT - 1;
 const FINAL_RECIPIENT_SEED: u8 = 9;
 const TWO_NOTE_PAYMENT_FEE: u64 = 64_000;
+const FIVE_NOTE_PAYMENT_FEE: u64 = 80_000;
+/// How many old Orchard notes the account starts with.
+const ORCHARD_NOTES: usize = 21;
 
 pub(super) async fn run(
     phase: Phase,
@@ -73,7 +76,7 @@ pub(super) async fn run(
                 .get_orchard_nullifiers(NullifierQuery::All)
                 .unwrap()
                 .len(),
-            2
+            ORCHARD_NOTES
         );
         assert!(
             sender
@@ -87,19 +90,23 @@ pub(super) async fn run(
         .await
         .unwrap()
         .unwrap();
-    let (largest, smallest) = {
-        let values = || notes.iter().map(|n| n.note().value().inner());
-        (values().max().unwrap_or(0), values().min().unwrap_or(0))
-    };
+    let values = || notes.iter().map(|n| n.note().value().inner());
+    let smallest = values().min().unwrap_or(0);
     let requests = match phase {
-        Phase::WithdrawAndSwitch => {
-            vec![withdrawal(&network, iw.height), Request::OrchardKeySwitch]
-        }
+        // The notes take two key switches.
+        Phase::WithdrawAndSwitch => vec![
+            withdrawal(&network, iw.height),
+            Request::KeySwitch,
+            Request::KeySwitch,
+        ],
         Phase::Split => {
-            let half = (largest - TWO_NOTE_PAYMENT_FEE) / 2;
+            let half = (smallest - TWO_NOTE_PAYMENT_FEE) / 2;
             vec![payment(&network, SOURCE_SEED, half); 2]
         }
-        Phase::Pay => vec![payment(&network, FINAL_RECIPIENT_SEED, 3 * smallest)],
+        Phase::Pay => {
+            let amount = values().sum::<u64>() - FIVE_NOTE_PAYMENT_FEE - smallest / 2;
+            vec![payment(&network, FINAL_RECIPIENT_SEED, amount)]
+        }
         Phase::Verify => vec![],
     };
     let mut ids = vec![];
@@ -176,17 +183,16 @@ async fn send(
 ) -> String {
     let keys = spending_keys(network, SOURCE_SEED);
     let stranger = spending_keys(network, FINAL_RECIPIENT_SEED);
-    let pool = request.pool();
+    let withdraws = matches!(request, Request::SaplingWithdrawal(_));
     let proposal = propose(db, network, account, request, ConfirmationsPolicy::MIN).unwrap();
-    let frozen = if pool == Pool::Ironwood {
-        None
-    } else {
-        recovery
+    let frozen = match proposal.terms().released() {
+        None => None,
+        Some((pool, _)) => recovery
             .update_compact_frozen(network, db, pool, LAST_ACTIVE_HEIGHT)
             .await
-            .unwrap()
+            .unwrap(),
     };
-    let anchor = (pool != Pool::Sapling).then_some(iw);
+    let anchor = (!withdraws).then_some(iw);
     assert!(matches!(
         create(db, network, &stranger, &proposal, anchor, frozen.as_ref()),
         Err(TransactionError::Invalid(_))

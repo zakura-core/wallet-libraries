@@ -81,9 +81,10 @@ impl<A> Unsigned<A> {
             Witnesses::KeySwitch(w) => Some(KeySwitchRequest {
                 commitment: w.commitment.to_bytes(),
                 orchard: (w.orchard.as_ref())
-                    .map(|(root, w)| {
-                        let spend = OrchardSpend::new(w).map_err(failed)?;
-                        Ok::<_, Error>((*root, spend, w.notes()))
+                    .map(|(root, witnesses)| {
+                        let spends = (witnesses.iter())
+                            .map(|w| Ok((OrchardSpend::new(w).map_err(failed)?, w.notes())));
+                        Ok::<_, Error>((*root, spends.collect::<Result<_, Error>>()?))
                     })
                     .transpose()?,
             }),
@@ -174,9 +175,12 @@ fn shows(memo: &MemoBytes) -> bool {
 struct KeySwitchRequest {
     /// The commitment to the account's keys.
     commitment: [u8; 64],
-    /// The root of the old Orchard tree, what the proof under it spends, and the notes of that.
-    orchard: Option<([u8; 32], OrchardSpend, [orchard::Note; 10])>,
+    /// The root of the old Orchard tree, with what each proof under it spends and the notes of that.
+    orchard: Option<([u8; 32], Vec<OldNotes>)>,
 }
+
+/// What one proof spends from the old Orchard tree, and its notes.
+type OldNotes = (OrchardSpend, [orchard::Note; KEY_SWITCH_ORCHARD_INPUTS]);
 
 /// The request for a transaction with these `joinsplits` under the `anchor` of the Ironwood tree.
 fn request(
@@ -211,8 +215,9 @@ fn request(
         }
     }
     if let Some(KeySwitchRequest { orchard, .. }) = &key_switch {
-        out.push(orchard.iter().len() as u8);
-        for input in orchard.iter().flat_map(|(_, _, notes)| notes) {
+        let spends = orchard.as_ref().map_or(&[][..], |(_, spends)| spends);
+        out.push(spends.len() as u8);
+        for input in spends.iter().flat_map(|(_, notes)| notes) {
             note(&mut out, input);
         }
     }
@@ -232,13 +237,17 @@ fn unsigned_transaction(
     let mut balances = vec![];
     let mut effects = vec![];
     let mut authorization = vec![];
-    if let Some((root, spend, _)) = key_switch.and_then(|k| k.orchard.as_ref()) {
+    if let Some((root, spends)) = key_switch.and_then(|k| k.orchard.as_ref()) {
         let bundle = BundleId::ORCHARD_KEY_SWITCH;
-        let balance = i64::from(ZatBalance::from(spend.value_balance));
-        let mut data = vec![1];
-        data.extend(spend.nullifiers.iter().flat_map(|nf| nf.to_bytes()));
-        data.extend(balance.to_le_bytes());
-        balances.push((bundle, balance));
+        let mut data = vec![spends.len() as u8];
+        let mut total = 0;
+        for (spend, _) in spends {
+            let balance = i64::from(ZatBalance::from(spend.value_balance));
+            total += balance;
+            data.extend(spend.nullifiers.iter().flat_map(|nf| nf.to_bytes()));
+            data.extend(balance.to_le_bytes());
+        }
+        balances.push((bundle, total));
         effects.push(BundleData { bundle, data });
         let data = root.to_vec();
         authorization.push(BundleData { bundle, data });
@@ -482,7 +491,7 @@ mod tests {
             value_balance: Zatoshis::const_from_u64(90_000),
         };
         assert_eq!(
-            key_switch(190_000, Some(([2; 32], spend, notes))),
+            key_switch(190_000, Some(([2; 32], vec![(spend, notes)]))),
             "4928638150078e7dc524688960fa4333f05e6684135d19b7b309d4362a15830b"
         );
     }
