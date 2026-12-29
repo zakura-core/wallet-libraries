@@ -263,7 +263,8 @@ pub enum Request {
     /// Withdraw to one PQ transparent receiver.
     SaplingWithdrawal(PqTransparentReceiver),
     /// Move the notes at the account's old Orchard and Ironwood addresses to its switched key. One
-    /// transaction takes as many as fit, so repeat it until [`Error::NothingToMove`].
+    /// transaction takes as many as fit, so repeat it until [`Error::NothingToMove`], and again if
+    /// one of them expires.
     KeySwitch,
     /// Pay an address that has an Ironwood receiver from notes already held under the account's
     /// switched key, which gets the change.
