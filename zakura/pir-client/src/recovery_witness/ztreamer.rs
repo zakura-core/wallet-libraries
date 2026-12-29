@@ -11,12 +11,12 @@ use zcash_client_backend::{
         service::compact_tx_streamer_client::CompactTxStreamerClient,
     },
     recovery::{
-        self, ROLLBACK_DEPTH, RecoveryHeadWrite, RecoveryRoots, RecoveryTreeWrite,
-        unconfirmed_section_ends, update_recovery_trees,
+        self, ROLLBACK_DEPTH, RecoveryHeadWrite, RecoveryProgress, RecoveryRoots, RecoveryTreeRead,
+        RecoveryTreeWrite, unconfirmed_section_ends, update_recovery_trees_with_progress,
         zakura_recovery_tree::{Pool, RecoveryFrontier, SectionLevel, SectionRootsFile, TreeState},
     },
 };
-use zcash_protocol::consensus::Parameters;
+use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
 
 use super::{
     transport::{self, Transport},
@@ -97,11 +97,50 @@ impl<E> From<tonic::Status> for Error<E> {
     }
 }
 
+/// How far to prepare compact paths for a closing pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preparation {
+    /// Continue to follow the scan until closure.
+    ScannedTip,
+    /// Use the final active block and check its tree against the scanned tip.
+    Frozen(u32),
+}
+
+fn target(scanned: u32, activation: Option<u32>) -> Preparation {
+    match activation.and_then(|height| height.checked_sub(1)) {
+        Some(last) if scanned >= last => Preparation::Frozen(last),
+        _ => Preparation::ScannedTip,
+    }
+}
+
+/// Decide locally whether to open a connection for background recovery.
+/// Call after scanning or rewinding. Only mined notes without a mined spend
+/// need paths. Ironwood has its own recovery policy and is never selected.
+///
+/// Use [`Ztreamer::update_compact`] for a moving tip and
+/// [`Ztreamer::update_compact_frozen`] for a frozen pool. The same checks
+/// must still run when spending. Compact requests can disclose sections
+/// containing wallet notes to the server.
+pub fn compact_preparation<P: Parameters, D: RecoveryTreeRead>(
+    params: &P,
+    db: &D,
+    pool: Pool,
+) -> Result<Option<Preparation>, D::Error> {
+    if pool == Pool::Ironwood || db.recovery_notes(pool)?.is_empty() {
+        return Ok(None);
+    }
+    let activation = params.activation_height(NetworkUpgrade::Nu9).map(u32::from);
+    Ok(db
+        .get_max_height_hash()?
+        .map(|(height, _)| target(height.into(), activation)))
+}
+
 /// Recovery client bound to a specific network and trust policy.
 pub struct Ztreamer<'a> {
     channel: Channel,
     network: &'a str,
     trust: RootTrust<'a>,
+    progress: &'a (dyn Fn(RecoveryProgress) + Sync),
 }
 
 impl<'a> Ztreamer<'a> {
@@ -111,7 +150,15 @@ impl<'a> Ztreamer<'a> {
             channel,
             network,
             trust,
+            progress: &|_| {},
         }
+    }
+
+    /// Observe compact block processing locally, including partial downloads.
+    /// A completed range is not evidence of a verified path.
+    pub fn with_progress(mut self, progress: &'a (dyn Fn(RecoveryProgress) + Sync)) -> Self {
+        self.progress = progress;
+        self
     }
 
     /// Fetch private Ironwood paths at the latest scanned block, without compact fallback.
@@ -250,7 +297,7 @@ impl<'a> Ztreamer<'a> {
             RecoveryTarget::ScannedTip => roots.trust(anchor),
             RecoveryTarget::Frozen(_) => roots.freeze_at(anchor),
         };
-        update_recovery_trees(&mut client, params, db, &[roots])
+        update_recovery_trees_with_progress(&mut client, params, db, &[roots], self.progress)
             .await
             .map_err(Error::Compact)?;
         if db.get_block_hash(height).map_err(Error::Wallet)? != Some(hash) {
@@ -360,6 +407,15 @@ fn validate<E>(
 mod tests {
     use super::*;
     use zcash_client_backend::{proto::recovery::PoolState, recovery::zakura_recovery_tree::Leaf};
+
+    #[test]
+    fn preparation_tracks_the_scan_until_the_final_active_block() {
+        assert_eq!(target(98, None), Preparation::ScannedTip);
+        assert_eq!(target(98, Some(100)), Preparation::ScannedTip);
+        assert_eq!(target(99, Some(100)), Preparation::Frozen(99));
+        assert_eq!(target(105, Some(100)), Preparation::Frozen(99));
+        assert_eq!(target(0, Some(0)), Preparation::ScannedTip);
+    }
 
     #[test]
     fn validates_every_pool_before_accepting_the_root() {

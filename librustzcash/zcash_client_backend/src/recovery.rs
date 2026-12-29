@@ -765,10 +765,45 @@ where
     <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
     DbT: RecoveryTreeWrite,
 {
+    update_recovery_trees_with_progress(client, params, db, pools, &|_| {}).await
+}
+
+/// A compact block processed in one requested range. A later check may still
+/// reject the range or restart it. Only the update result indicates success.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryProgress {
+    /// Pool being recovered.
+    pub pool: Pool,
+    /// First requested height (inclusive).
+    pub start: u32,
+    /// Most recently processed height.
+    pub height: u32,
+    /// Last requested height (inclusive).
+    pub end: u32,
+}
+
+/// Like [`update_recovery_trees`], reporting each processed block in both
+/// historical sections and the tail. Keep the callback cheap and local.
+/// The requested ranges may reveal where the wallet has notes.
+pub async fn update_recovery_trees_with_progress<P, ChT, DbT>(
+    client: &mut CompactTxStreamerClient<ChT>,
+    params: &P,
+    db: &mut DbT,
+    pools: &[RecoveryRoots],
+    progress: &(dyn Fn(RecoveryProgress) + Sync),
+) -> Result<(), UpdateError<DbT::Error>>
+where
+    P: Parameters,
+    ChT: GrpcService<TonicBody>,
+    ChT::Error: Into<StdError>,
+    ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
+    DbT: RecoveryTreeWrite,
+{
     for roots in pools {
         // The wallet can roll back while another pool is updated.
         if let Some(tip) = scanned_tip(db, roots)? {
-            update_pool(client, params, db, roots, tip).await?;
+            update_pool(client, params, db, roots, tip, progress).await?;
         }
     }
     Ok(())
@@ -785,6 +820,7 @@ async fn update_pool<P, ChT, DbT>(
     db: &mut DbT,
     roots: &RecoveryRoots,
     tip: BlockRef,
+    progress: &(dyn Fn(RecoveryProgress) + Sync),
 ) -> Result<(), UpdateError<DbT::Error>>
 where
     P: Parameters,
@@ -796,7 +832,7 @@ where
 {
     let mut downloaded_again = false;
     loop {
-        let mut update = PoolUpdate::load(params, db, roots, tip)?;
+        let mut update = PoolUpdate::load(params, db, roots, tip, progress)?;
         let Err(error) = update.run(client).await else {
             return Ok(());
         };
@@ -855,6 +891,7 @@ fn wallet_hash<DbT: WalletRead>(
 
 /// The update of one pool, with a copy of what is stored for it.
 struct PoolUpdate<'a, P, DbT> {
+    progress: &'a (dyn Fn(RecoveryProgress) + Sync),
     params: &'a P,
     db: &'a mut DbT,
     roots: &'a RecoveryRoots,
@@ -883,12 +920,14 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
         db: &'a mut DbT,
         roots: &'a RecoveryRoots,
         tip: BlockRef,
+        progress: &'a (dyn Fn(RecoveryProgress) + Sync),
     ) -> Result<Self, UpdateError<DbT::Error>> {
         let (pool, level) = (roots.pool(), roots.level());
         let sections = load_sections(db, pool, level)?;
         let stored = db.recovery_tail(pool).map_err(UpdateError::Wallet)?;
         let tail = restore_tail(pool, level, sections.full_sections(), stored);
         let mut update = Self {
+            progress,
             params,
             tip_notes: wallet_notes(db, pool, tip.0)?,
             db,
@@ -1182,6 +1221,12 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
                 rebuild
                     .append_block(block.first_position, &block.leaves)
                     .map_err(failed)?;
+                (self.progress)(RecoveryProgress {
+                    pool,
+                    start,
+                    height: block.height,
+                    end,
+                });
             }
         }
         rebuild.finish().map_err(failed)
@@ -1309,6 +1354,12 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
             if trusted.iter().any(|tree| !self.gives_trusted_tree(tree)) {
                 return Err(UpdateError::WrongTreeRoot { pool, height });
             }
+            (self.progress)(RecoveryProgress {
+                pool,
+                start: blocks.start,
+                height,
+                end: blocks.end,
+            });
             if new.count == BLOCKS_STORED_TOGETHER || !filled.is_empty() {
                 self.store_new_blocks(new)?;
             }
