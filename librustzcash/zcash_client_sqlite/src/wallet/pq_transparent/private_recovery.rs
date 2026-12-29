@@ -581,6 +581,50 @@ mod tests {
     }
 
     #[test]
+    fn pairing_retains_sapling_without_granting_pq_issuance() {
+        use zcash_address::unified::{Encoding, Ivk, Revision, Uitem, Uivk, pq_viewing::Mapping};
+        use zcash_client_backend::data_api::{Account as _, WalletRead as _};
+        use zcash_keys::keys::{UnifiedAddressRequest, sapling};
+        let (mut db, _, _, net) = setup_private_wallet_at(NU8);
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty((NU8 - 1).into(), BlockHash([0x99; 32])),
+            None,
+        );
+        let sapling = sapling::spending_key(&[73; 32], 1, zip32::AccountId::ZERO)
+            .to_diversifiable_full_viewing_key()
+            .to_external_ivk();
+        let encoded = Uivk::try_from_items(
+            Revision::R2,
+            vec![
+                Uitem::Data(Ivk::Sapling(sapling.to_bytes())),
+                Uitem::Data(Ivk::Unknown {
+                    typecode: 4,
+                    data: vec![1; 33],
+                }),
+                Uitem::Metadata(Mapping::explicit([])),
+            ],
+        )
+        .unwrap()
+        .encode(&net.network_type());
+        let id = db
+            .pair_pq_viewing_key("Mixed", &birthday, &encoded, |_, _| {
+                Some(viewing::Source([77; 32]))
+            })
+            .unwrap();
+        let incoming = db.get_account(id).unwrap().unwrap().uivk();
+        assert_eq!(
+            incoming.sapling().as_ref().unwrap().to_bytes(),
+            sapling.to_bytes()
+        );
+        assert!(db.has_pq_transparent_keys(id).unwrap());
+        assert!(
+            incoming
+                .default_address(UnifiedAddressRequest::AllAvailableKeys)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn watch_only_pairing_scans_without_provisioning() {
         use zcash_address::unified::{Encoding, Ivk, Revision, Uitem, Uivk, pq_viewing::Mapping};
         let (mut db, _, _, net) = setup_private_wallet_at(NU8);
