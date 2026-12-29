@@ -46,7 +46,7 @@ pub use pczt::v3::{Funding, IronwoodPayment};
 pub use prove::{Approval, Proven, Unsigned};
 use prove::{Built, Record};
 use sapling::zip32::ExtendedSpendingKey;
-use std::{collections::BTreeSet, convert::Infallible, fmt, sync::Arc};
+use std::{cmp::Reverse, collections::BTreeSet, convert::Infallible, fmt, sync::Arc};
 use transparent::address::Script;
 use zakura_recovery_tree::{Pool, SectionLevel, TreeState};
 use zcash_keys::address::{Address, UnifiedAddress};
@@ -376,22 +376,23 @@ fn key_switch(ironwood: &[u64], orchard: &[u64]) -> Option<(u64, Vec<u64>)> {
 }
 
 /// How many of the largest old notes of each pool one key switch spends to move the most value
-/// after its fee, if it can move any. The values of each pool are in descending order.
+/// after its fee, if it can move any, and for the lower fee if two sizes move the same. The values
+/// of each pool are in descending order.
 fn next_key_switch(ironwood: &[u64], orchard: &[u64]) -> Option<(usize, usize)> {
     let moved = |joinsplits: usize, spends: usize| {
         let count = (
             ironwood.len().min(joinsplits * KEY_SWITCH_INPUTS),
             orchard.len().min(spends * KEY_SWITCH_ORCHARD_INPUTS),
         );
-        let (_, outputs) = key_switch(&ironwood[..count.0], &orchard[..count.1])?;
-        Some((outputs.iter().sum::<u64>(), count))
+        let (fee, outputs) = key_switch(&ironwood[..count.0], &orchard[..count.1])?;
+        Some((outputs.iter().sum::<u64>(), Reverse(fee), count))
     };
     (1..=KEY_SWITCH_JOINSPLITS)
         .flat_map(|joinsplits| {
             (0..=KEY_SWITCH_PROOFS - joinsplits).filter_map(move |spends| moved(joinsplits, spends))
         })
         .max()
-        .map(|(_, count)| count)
+        .map(|(_, _, count)| count)
 }
 
 /// What each JoinSplit of a payment that spends this many `notes` has to pay more than. Ordinary
@@ -519,7 +520,7 @@ fn payment_notes<D: InputSource>(
 fn largest_first<R>(notes: &mut [InputNote<R>]) {
     notes.sort_by_key(|n| {
         let value = u64::from(n.note().value());
-        (std::cmp::Reverse(value), n.note_commitment_tree_position())
+        (Reverse(value), n.note_commitment_tree_position())
     });
 }
 
@@ -622,7 +623,7 @@ fn select<D: InputSource>(
         _ => terms(request, coins, pair, &[]).is_some(),
     };
     if !covers(&values(&eligible[..2])) {
-        eligible.sort_by_key(|n| std::cmp::Reverse(value(n)));
+        eligible.sort_by_key(|n| Reverse(value(n)));
     }
     let first = eligible.remove(0);
     // Prefer a different funding transaction only if it still funds both outputs.
@@ -1249,6 +1250,10 @@ mod tests {
         assert_eq!(key_switches(&[1_000; 10], &[1_000; 10]), []);
         let notes = [vec![ZEC; 10], vec![1_000]].concat();
         assert_eq!(key_switches(&notes, &[1_000]), [(10, 0)]);
+        // Moving either of these would cost all of its value.
+        let notes = [vec![ZEC; 10], vec![72_000]].concat();
+        assert_eq!(key_switches(&notes, &[]), [(10, 0)]);
+        assert_eq!(key_switches(&[ZEC; 10], &[68_000]), [(10, 0)]);
         // These cover what another JoinSplit adds to a fee, but not a whole fee.
         let small = [vec![ZEC; 10], vec![7_201; 10]].concat();
         assert_eq!(key_switches(&small, &[]), [(20, 0)]);
