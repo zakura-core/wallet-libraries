@@ -398,7 +398,9 @@ fn a_payment_spends_the_fewest_confirmed_notes() {
         assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
     };
     let over = review(&st, payment(&st, largest + 1), MIN);
-    refused(over, "Invalid transaction amount or insufficient funds");
+    assert!(matches!(over, Err(TransactionError::TooManyNotes)));
+    let missing = review(&st, payment(&st, 2_000_000), MIN);
+    refused(missing, "Invalid transaction amount or insufficient funds");
 
     let to = stranger(&st).payment_viewing_key().unwrap();
     let to = to.address_at(0u32, zip32::Scope::External);
@@ -444,9 +446,7 @@ fn a_missing_block_can_hide_a_spend_even_when_the_tip_was_scanned() {
     );
     assert!(matches!(
         propose(db, st.network(), account, recipient.clone(), MIN),
-        Err(TransactionError::Invalid(
-            "Finish scanning the wallet first"
-        ))
+        Err(TransactionError::NotScanned)
     ));
     st.scan_cached_blocks(gap, 1);
     assert_eq!(

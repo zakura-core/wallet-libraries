@@ -1,6 +1,6 @@
 //! NU9 withdrawals, key switches and payments. Review before providing spending keys.
-//! Refresh the compact recovery paths before creation. Private head paths alone are
-//! insufficient for this transaction builder.
+//! Refresh the recovery paths before creation. Those of Ironwood notes can come from a private
+//! update, which stores a head of the tree, and those of older pools only from downloaded blocks.
 //!
 //! [`create`] does the rest at once for an account whose spending keys the wallet has. The
 //! approval and the proofs of a transaction can take minutes, so a wallet that has other things
@@ -29,7 +29,7 @@ use crate::{
     },
     pq_transparent::PqTransparentReceiver,
     proposal::{ProposalError, validate_payment_recipient},
-    recovery::{RecoveryPath, RecoveryTreeRead},
+    recovery::{RecoveryHeadRead, RecoveryPath, RecoveryTreeRead},
     wallet::{LockOwner, Note, NoteId, ReceivedNote, Recipient},
 };
 use bonsai_reference::{KeyMode, PUBLIC_KEY_BYTES, SigningKey};
@@ -87,11 +87,18 @@ pub enum Error<E = Infallible> {
     Wallet(E),
     /// The request, wallet state or proof inputs do not permit this transfer.
     Invalid(&'static str),
+    /// The wallet has yet to scan a block up to its current tip, which could spend the notes. Every
+    /// new block causes this for a moment, so scan it and call the same function again. Only
+    /// [`Proven::store`] keeps the approval and the proofs for that.
+    NotScanned,
     /// None of the old notes that the request moves are left, or none are worth their fee. More can
     /// still arrive, and those of a stored transaction come back if it expires.
     NothingToMove,
     /// Old notes that are worth moving need more confirmations or are locked. Ask again later.
     NotesWaiting,
+    /// The account can send this amount only in several payments, since one spends up to 15 notes.
+    /// Each can send up to [`largest_payment`].
+    TooManyNotes,
     /// Common could not construct a proof.
     Proof(String),
 }
@@ -101,8 +108,10 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
         match self {
             Self::Wallet(e) => write!(f, "Wallet error: {e:?}"),
             Self::Invalid(reason) => f.write_str(reason),
+            Self::NotScanned => f.write_str("Finish scanning the wallet first"),
             Self::NothingToMove => f.write_str("No old notes are worth moving"),
             Self::NotesWaiting => f.write_str("Old notes need more confirmations or are locked"),
+            Self::TooManyNotes => f.write_str("One transaction can't spend enough notes for this"),
             Self::Proof(reason) => write!(f, "Proof failed: {reason}"),
         }
     }
@@ -115,8 +124,10 @@ impl Error {
         match self {
             Self::Wallet(never) => match never {},
             Self::Invalid(reason) => Error::Invalid(reason),
+            Self::NotScanned => Error::NotScanned,
             Self::NothingToMove => Error::NothingToMove,
             Self::NotesWaiting => Error::NotesWaiting,
+            Self::TooManyNotes => Error::TooManyNotes,
             Self::Proof(reason) => Error::Proof(reason),
         }
     }
@@ -432,6 +443,20 @@ fn joinsplits(values: &[u64]) -> Option<Vec<(usize, u64, u64)>> {
     values.rchunks(JOINSPLIT_NOTES).map(joinsplit).collect()
 }
 
+/// The most that one payment can send from notes with these `values`, largest first.
+fn largest_amount(values: &[u64]) -> Option<u64> {
+    let amount = |count| Some(joinsplits(&values[..count])?.iter().map(|j| j.2).sum());
+    let counts = 1..=values.len().min(PAYMENT_NOTES);
+    counts.filter_map(amount).max()
+}
+
+/// Whether notes with these `values`, largest first, cover `amount` only in several payments.
+fn needs_several_payments(values: &[u64], amount: u64) -> bool {
+    // Payments of one JoinSplit each send the most, since they have no least part.
+    let all: u64 = (values.chunks(JOINSPLIT_NOTES).filter_map(largest_amount)).sum();
+    largest_amount(values).unwrap_or(0) < amount && amount <= all
+}
+
 /// The fee and the outputs of a payment of `amount` that spends notes with these `values`. The
 /// recipient gets a note from each JoinSplit, and the change is one note of the JoinSplit with
 /// the most to spare.
@@ -601,29 +626,46 @@ fn select<D: InputSource>(
     }
     let unlocked = LockedInputPolicy::Exclude;
     let eligible = eligible(db, account, request, tip, confirmations, &unlocked)?;
-    let none = eligible.is_empty();
+    let held = values(&eligible);
     if let Some(notes) = choose(request, coins, eligible) {
         return Ok(notes);
     }
     Err(match request {
         Request::SaplingWithdrawal(_) | Request::KeySwitch => {
-            // Would there be a transaction if no note had to wait?
-            let (pools, any) = (old_pools(request), LockFilter::Unfiltered);
-            let all = db.select_unspent_notes(account, pools, (tip + 1).into(), &[], any);
-            let mut all = old_notes(all.map_err(Error::Wallet)?);
-            // The wallet keeps a note whose block is gone, but it may never come back.
-            all.retain(|n| n.mined_height().is_some());
-            if choose(request, coins, all).is_some() {
-                Error::NotesWaiting
-            } else {
-                Error::NothingToMove
-            }
+            why_nothing_moves(db, account, request, tip)
         }
-        _ if none => {
+        _ if held.is_empty() => {
             Error::Invalid("Transaction requires an unlocked note with enough confirmations")
+        }
+        Request::IronwoodPayment(payment)
+            if (payment.amount()).is_some_and(|a| needs_several_payments(&held, a.into())) =>
+        {
+            Error::TooManyNotes
         }
         _ => Error::Invalid(INSUFFICIENT),
     })
+}
+
+/// Why `request` can move none of the old notes now.
+fn why_nothing_moves<D: InputSource>(
+    db: &D,
+    account: D::AccountId,
+    request: &Request,
+    tip: BlockHeight,
+) -> Error<D::Error> {
+    // Would there be a transaction if no note had to wait?
+    let (pools, any) = (old_pools(request), LockFilter::Unfiltered);
+    let mut all = match db.select_unspent_notes(account, pools, (tip + 1).into(), &[], any) {
+        Ok(notes) => old_notes(notes),
+        Err(e) => return Error::Wallet(e),
+    };
+    // The wallet keeps a note whose block is gone, but it may never come back.
+    all.retain(|n| n.mined_height().is_some());
+    if choose(request, None, all).is_some() {
+        Error::NotesWaiting
+    } else {
+        Error::NothingToMove
+    }
 }
 
 /// Which of the `eligible` notes the transaction spends, if they cover it.
@@ -641,9 +683,7 @@ fn choose<R>(
         return Some(eligible);
     }
     if matches!(request, Request::KeySwitch) {
-        largest_first(&mut eligible);
-        let (mut ironwood, mut orchard): (Vec<_>, Vec<_>) =
-            eligible.into_iter().partition(|n| is_ironwood(n.note()));
+        let (mut ironwood, mut orchard) = by_pool(eligible);
         let count = next_key_switch(&values(&ironwood), &values(&orchard))?;
         ironwood.truncate(count.0);
         orchard.truncate(count.1);
@@ -677,6 +717,12 @@ fn choose<R>(
     covers(&values(&pair)).then_some(pair)
 }
 
+/// Those of the old `notes` in the Ironwood pool and those in the Orchard pool, largest first.
+fn by_pool<R>(mut notes: Vec<InputNote<R>>) -> (Vec<InputNote<R>>, Vec<InputNote<R>>) {
+    largest_first(&mut notes);
+    notes.into_iter().partition(|n| is_ironwood(n.note()))
+}
+
 /// Whether `note` is in the Ironwood pool.
 fn is_ironwood(note: &Note) -> bool {
     note.pool() == ShieldedPool::Ironwood
@@ -705,12 +751,24 @@ fn scanned_tip<D: WalletRead>(db: &D) -> Result<BlockHeight, Error<D::Error>> {
     let scanned = db
         .block_fully_scanned()
         .map_err(Error::Wallet)?
-        .ok_or(Error::Invalid("Scan the wallet first"))?;
+        .ok_or(Error::NotScanned)?;
     let tip = scanned.block_height();
     if db.chain_height().map_err(Error::Wallet)? != Some(tip)
         || db.get_max_height_hash().map_err(Error::Wallet)? != Some((tip, scanned.block_hash()))
     {
-        return Err(Error::Invalid("Finish scanning the wallet first"));
+        return Err(Error::NotScanned);
+    }
+    Ok(tip)
+}
+
+/// The scanned tip, if a transaction in the next block can be one of this module.
+fn nu9_tip<D: WalletRead>(
+    db: &D,
+    params: &impl Parameters,
+) -> Result<BlockHeight, Error<D::Error>> {
+    let tip = scanned_tip(db)?;
+    if BranchId::for_height(params, tip + 1) != BranchId::Nu9 {
+        return Err(Error::Invalid("Transaction requires a NU9 target height"));
     }
     Ok(tip)
 }
@@ -735,6 +793,37 @@ where
     propose_inner(db, params, account, request, None, confirmations)
 }
 
+/// The key switches that repeated calls of [`propose`] make of the old notes that `account` can
+/// spend now, in order. Notes that need more confirmations or are locked are left out. This fails
+/// where [`propose`] does, except that the account needs no switched key for it yet.
+pub fn plan_key_switches<D, A, E>(
+    db: &D,
+    params: &impl Parameters,
+    account: A,
+    confirmations: ConfirmationsPolicy,
+) -> Result<Vec<ReviewedTerms>, Error<E>>
+where
+    D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
+    A: Copy,
+{
+    let tip = nu9_tip(db, params)?;
+    let (request, unlocked) = (Request::KeySwitch, LockedInputPolicy::Exclude);
+    let notes = eligible(db, account, &request, tip, confirmations, &unlocked)?;
+    let (ironwood, orchard) = by_pool(notes);
+    let held = (values(&ironwood), values(&orchard));
+    let (mut plan, mut moved) = (vec![], (0, 0));
+    while let Some(count) = next_key_switch(&held.0[moved.0..], &held.1[moved.1..]) {
+        let next = (moved.0 + count.0, moved.1 + count.1);
+        let spent = [&ironwood[moved.0..next.0], &orchard[moved.1..next.1]].concat();
+        plan.push(review(request.clone(), None, &spent)?);
+        moved = next;
+    }
+    if plan.is_empty() {
+        return Err(why_nothing_moves(db, account, &request, tip));
+    }
+    Ok(plan)
+}
+
 /// The largest amount that an [`Request::IronwoodPayment`] can pay now, or `None` if the
 /// account's notes don't cover a fee.
 pub fn largest_payment<D, A, E>(
@@ -748,10 +837,7 @@ where
     let tip = scanned_tip(db)?;
     let unlocked = LockedInputPolicy::Exclude;
     let values = values(&payment_notes(db, account, tip, confirmations, &unlocked)?);
-    let amount = |count| Some(joinsplits(&values[..count])?.iter().map(|j| j.2).sum());
-    let counts = 1..=values.len().min(PAYMENT_NOTES);
-    let largest = counts.filter_map(amount).max();
-    Ok(largest.and_then(|amount| Zatoshis::from_u64(amount).ok()))
+    Ok(largest_amount(&values).and_then(|amount| Zatoshis::from_u64(amount).ok()))
 }
 
 /// Review one mixed Ironwood payment. Supply the independently approved receiver
@@ -800,10 +886,7 @@ where
     D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    let tip = scanned_tip(db)?;
-    if BranchId::for_height(params, tip + 1) != BranchId::Nu9 {
-        return Err(Error::Invalid("Transaction requires a NU9 target height"));
-    }
+    let tip = nu9_tip(db, params)?;
     if let Request::SaplingWithdrawal(receiver) = &request
         && receiver
             .withdrawal_output(params.network_type(), Zatoshis::ZERO)
@@ -822,37 +905,46 @@ where
         return Err(Error::Invalid("Store the account's switched key first"));
     }
     let notes = select(db, account, &request, coins.as_deref(), tip, confirmations)?;
-    let inputs = identities(&notes).ok_or(Error::Invalid("Invalid transaction inputs"))?;
+    Ok(Proposal {
+        account,
+        confirmations,
+        locks: LockedInputPolicy::Exclude,
+        terms: review(request, coins, &notes)?,
+    })
+}
+
+/// The terms of a transaction that spends `notes`, those of the Ironwood pool first.
+fn review<R, E>(
+    request: Request,
+    coins: Option<Arc<IronwoodPayment>>,
+    notes: &[InputNote<R>],
+) -> Result<ReviewedTerms, Error<E>> {
+    let inputs = identities(notes).ok_or(Error::Invalid("Invalid transaction inputs"))?;
     let ironwood = notes.partition_point(|n| is_ironwood(n.note()));
     let (values, released) = (values(&notes[..ironwood]), values(&notes[ironwood..]));
     let value = values.iter().chain(&released).sum();
     let (fee, outputs) = terms(&request, coins.as_deref(), &values, &released)
         .ok_or(Error::Invalid(INSUFFICIENT))?;
-    let pool = if withdraws {
-        Pool::Sapling
-    } else {
-        Pool::Orchard
+    let pool = match request {
+        Request::SaplingWithdrawal(_) => Pool::Sapling,
+        _ => Pool::Orchard,
     };
     let released = (!released.is_empty()).then(|| (pool, released.iter().sum()));
-    Ok(Proposal {
-        account,
-        confirmations,
-        locks: LockedInputPolicy::Exclude,
-        terms: ReviewedTerms {
-            request,
-            coins,
-            inputs,
-            value,
-            released,
-            fee,
-            outputs,
-        },
+    Ok(ReviewedTerms {
+        request,
+        coins,
+        inputs,
+        value,
+        released,
+        fee,
+        outputs,
     })
 }
 
 /// Recheck the approved inputs, prove and store a transaction before returning its ID.
 /// Supply an Ironwood tree of the scanned chain for switches and payments, and the frozen
-/// source tree for Sapling and Orchard. Serialize wallet writes during creation.
+/// source tree for Sapling and Orchard. A tree from a private update works until the next update.
+/// Serialize wallet writes during creation.
 pub fn create<D, A, E>(
     db: &mut D,
     params: &impl Parameters,
@@ -863,6 +955,7 @@ pub fn create<D, A, E>(
 ) -> Result<TxId, Error<E>>
 where
     D: RecoveryTreeRead
+        + RecoveryHeadRead
         + WalletWrite
         + WalletRead<AccountId = A, Error = E>
         + InputSource<AccountId = A, Error = E>,
@@ -893,6 +986,7 @@ pub fn create_with_signer<D, A, E>(
 ) -> Result<TxId, Error<E>>
 where
     D: RecoveryTreeRead
+        + RecoveryHeadRead
         + WalletWrite
         + WalletRead<AccountId = A, Error = E>
         + InputSource<AccountId = A, Error = E>,
@@ -953,6 +1047,7 @@ pub fn prepare<D, A, E>(
 ) -> Result<Unsigned<A>, Error<E>>
 where
     D: RecoveryTreeRead
+        + RecoveryHeadRead
         + WalletRead<AccountId = A, Error = E>
         + InputSource<AccountId = A, Error = E>,
     A: Copy,
@@ -1024,13 +1119,6 @@ struct Inputs<R> {
     ironwood: Option<[u8; 32]>,
 }
 
-/// Whether the wallet's chain still has the block that `tree` is the tree after.
-fn has_block<D: WalletRead>(db: &D, tree: &TreeState) -> Result<bool, Error<D::Error>> {
-    let hash = db.get_block_hash(tree.height.into());
-    let hash = hash.map_err(Error::Wallet)?.map(|hash| hash.0);
-    Ok(hash == Some(tree.block_hash))
-}
-
 /// The notes that the user reviewed, if `proposal` can still spend each of them after `tip`.
 fn reviewed_notes<D: InputSource>(
     db: &D,
@@ -1070,6 +1158,7 @@ fn read_inputs<D, A, E>(
 ) -> Result<Inputs<D::NoteRef>, Error<E>>
 where
     D: RecoveryTreeRead
+        + RecoveryHeadRead
         + WalletRead<AccountId = A, Error = E>
         + InputSource<AccountId = A, Error = E>,
     A: Copy,
@@ -1092,7 +1181,9 @@ where
     // Nodes accept the tree of any block of their chain since the last one before NU9.
     let on_chain = |tree: &TreeState| {
         let scanned = (last_before..=u32::from(tip)).contains(&tree.height);
-        Ok::<_, Error<E>>(scanned && has_block(db, tree)?)
+        let hash = db.get_block_hash(tree.height.into());
+        let hash = hash.map_err(Error::Wallet)?.map(|hash| hash.0);
+        Ok::<_, Error<E>>(scanned && hash == Some(tree.block_hash))
     };
     if let Some(tree) = ironwood
         && !on_chain(tree)?
@@ -1126,18 +1217,28 @@ where
         if positions.is_empty() {
             // The paths of Ironwood notes show that they are in this tree. Without any, nothing
             // else does.
-            let found = db.has_recovery_tree(SectionLevel::PRODUCTION, pool, tree);
-            if !found.map_err(Error::Wallet)? {
-                return Err(Error::Invalid("Wrong Ironwood recovery tree"));
+            let downloaded = db.has_recovery_tree(SectionLevel::PRODUCTION, pool, tree);
+            if !downloaded.map_err(Error::Wallet)? {
+                let head = db.recovery_head().map_err(Error::Wallet)?;
+                if head.is_none_or(|head| head.check(tree).is_err()) {
+                    return Err(Error::Invalid("Wrong Ironwood recovery tree"));
+                }
             }
             continue;
         }
         let found = db.get_recovery_paths(SectionLevel::PRODUCTION, pool, positions, tree);
+        let mut found = found.map_err(Error::Wallet)?;
+        if pool == Pool::Ironwood {
+            // A private update stores siblings for these instead.
+            for (path, &position) in found.iter_mut().zip(positions) {
+                if path.is_none() {
+                    let private = db.get_recovery_path_at_head(position, tree);
+                    *path = private.map_err(Error::Wallet)?;
+                }
+            }
+        }
         // Never replace a reviewed input with padding if its path disappeared.
-        let found: Vec<_> = (found.map_err(Error::Wallet)?)
-            .into_iter()
-            .flatten()
-            .collect();
+        let found: Vec<_> = found.into_iter().flatten().collect();
         if found.len() != positions.len() {
             return Err(Error::Invalid("Missing recovery paths"));
         }
@@ -1299,6 +1400,17 @@ mod tests {
         let small = [vec![ZEC; 10], vec![7_201; 10]].concat();
         assert_eq!(key_switches(&small, &[]), [(20, 0)]);
         assert_eq!(key_switches(&small[10..], &[]), []);
+    }
+
+    /// The small notes pay for two payments of their own, although a larger one leaves them out.
+    #[test]
+    fn a_payment_can_need_several_transactions() {
+        let notes = [[100_000; 15].as_slice(), &[17_000; 10]].concat();
+        assert_eq!(largest_amount(&notes), Some(1_260_000));
+        for (amount, several) in [(1_260_000, false), (1_270_000, true), (1_270_001, false)] {
+            assert_eq!(needs_several_payments(&notes, amount), several);
+        }
+        assert!(!needs_several_payments(&[], 1));
     }
 
     /// The first JoinSplit takes in the Orchard notes and pays the whole fee.
