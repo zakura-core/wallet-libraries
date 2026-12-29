@@ -442,10 +442,13 @@ impl<A> Unsigned<A> {
                 }
             }
             (Witnesses::KeySwitch(w), ApprovalKind::KeySwitch(proof)) => {
-                let key = KeySwitchValidityKey::new().map_err(Error::Proof)?;
-                for witness in &w.ironwood {
-                    let proof = key.prove(witness, &w.extra, &w.trapdoor, sighash);
-                    proofs.push(proof.map_err(Error::Proof)?);
+                {
+                    // Freed before the next key, since either takes a lot of memory.
+                    let key = KeySwitchValidityKey::new().map_err(Error::Proof)?;
+                    for witness in &w.ironwood {
+                        let proof = key.prove(witness, &w.extra, &w.trapdoor, sighash);
+                        proofs.push(proof.map_err(Error::Proof)?);
+                    }
                 }
                 let orchard = w.orchard.as_ref().map(|(root, witnesses)| {
                     let key = KeySwitchOrchardKey::new()?;
