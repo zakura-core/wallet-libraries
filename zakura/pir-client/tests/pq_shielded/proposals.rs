@@ -11,8 +11,8 @@ use zcash_client_backend::{
         wallet::{ConfirmationTier, ConfirmationsPolicy},
     },
     pq_shielded::{
-        Error as TransactionError, IronwoodReceiver, Payment, Request, ReviewedTerms, SpendingKeys,
-        largest_payment, propose,
+        Error as TransactionError, IronwoodReceiver, Payment, Proposal, Request, ReviewedTerms,
+        SpendingKeys, largest_payment, propose,
     },
     pq_transparent::PqTransparentReceiver,
 };
@@ -23,6 +23,7 @@ use zcash_client_sqlite::testing::{
 use zcash_keys::address::UnifiedAddress;
 use zcash_primitives::block::BlockHash;
 use zcash_protocol::{
+    PoolType,
     consensus::{BlockHeight, BranchId, Parameters},
     local_consensus::LocalNetwork,
     memo::{Memo, MemoBytes},

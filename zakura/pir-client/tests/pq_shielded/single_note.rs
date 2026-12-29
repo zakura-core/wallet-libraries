@@ -12,8 +12,12 @@ use std::collections::HashMap;
 use zakura_recovery_tree::{RecoveryFrontier, TailBlock};
 use zcash_client_backend::data_api::chain::BlockSource as _;
 use zcash_client_backend::{
-    TransferType, decrypt_transaction_with_switched_keys, pq_shielded::create,
+    TransferType,
+    data_api::OutputLockStore,
+    decrypt_transaction_with_switched_keys,
+    pq_shielded::{create, prepare},
     recovery::RecoveryTreeWrite,
+    wallet::{LockOwner, OutputRef},
 };
 use zcash_primitives::transaction::{
     Transaction,
@@ -231,9 +235,78 @@ fn a_payment_needs_the_keys_behind_the_switched_key_that_the_account_stores() {
     assert!(matches!(
         result,
         Err(TransactionError::Invalid(
-            "Spending keys do not match the selected account"
+            "The keys do not match the selected account"
         ))
     ));
+}
+
+/// The user can take a while to approve what they reviewed. New blocks and notes don't change the
+/// transaction, and only its own lock lets its inputs through.
+#[test]
+fn a_transaction_keeps_its_reviewed_inputs() {
+    for pays in [false, true] {
+        let mut st = funded(Pool::Ironwood, 500_000, pays);
+        let network = *st.network();
+        let account = st.test_account().unwrap().id();
+        let request = if pays {
+            payment(&st, 100_000)
+        } else {
+            Request::IronwoodKeySwitch
+        };
+        let proposal = propose(st.wallet().db(), &network, account, request, MIN).unwrap();
+        let tree = store_path(&mut st, Pool::Ironwood);
+        let spending = keys(&st);
+        let viewing = spending.viewing_keys().unwrap();
+
+        let inputs = proposal.terms().inputs().iter().map(|(note, _)| {
+            let pool = PoolType::Shielded(note.protocol());
+            OutputRef::new(*note.txid(), pool, note.output_index().into())
+        });
+        let owner = LockOwner::new([1; 32]);
+        let db = st.wallet_mut().db_mut();
+        let until = BlockHeight::from(tree.height + 100);
+        db.lock_outputs(&inputs.collect::<Vec<_>>(), owner, until)
+            .unwrap();
+        // The review would now pick this larger note.
+        let key = if pays {
+            viewing.payment_viewing_key()
+        } else {
+            viewing.legacy_viewing_key()
+        };
+        let value = Zatoshis::const_from_u64(1_000_000);
+        let (tip, _, _) = st.generate_next_block(
+            &IronwoodFvk(key.clone()),
+            AddressType::DefaultExternal,
+            value,
+        );
+        st.scan_cached_blocks(tip, 1);
+
+        let refused = |proposal: &Proposal<_>, tree: &TreeState, why: &str| {
+            let result = prepare(st.wallet().db(), &network, &viewing, proposal, tree, None);
+            assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+        };
+        let changed = "Transaction inputs changed. Review again";
+        refused(&proposal, &tree, changed);
+        let proposal = proposal.locked_by(LockOwner::new([2; 32]));
+        refused(&proposal, &tree, changed);
+        let proposal = proposal.locked_by(owner);
+        let mut fork = tree;
+        fork.block_hash[0] ^= 1;
+        refused(&proposal, &fork, "Wrong Ironwood recovery tree");
+        let db = st.wallet().db();
+        let unsigned = prepare(db, &network, &viewing, &proposal, &tree, None).unwrap();
+
+        let result = stranger(&st).approve(&unsigned).map(|_| ());
+        let why = "The keys do not match the selected account";
+        assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+        if pays {
+            let other = prepare(db, &network, &viewing, &proposal, &tree, None).unwrap();
+            let approval = spending.approve(&other).unwrap();
+            let result = unsigned.prove(&approval, vec![]).map(|_| ());
+            let why = "The approval is for another transaction";
+            assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+        }
+    }
 }
 
 /// The recipient reads its notes and the memo, and the sender recovers them from its keys and

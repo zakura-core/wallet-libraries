@@ -1,35 +1,30 @@
-//! Prove exactly the inputs and output amounts reviewed at the scanned tip.
+//! Build, approve and prove exactly the inputs and output amounts that were reviewed.
 use super::*;
 use crate::recovery::RecoveryPath as CheckedPath;
 use orchard::{
     PreQuantumSpendLimit,
     circuit::{
-        ClosedPoolPath, KeyCommitment, KeyCommitmentExtra, KeySwitchAuthKey, KeySwitchOrchardKey,
-        KeySwitchOrchardWitness, KeySwitchValidityKey, LegacyLeaf, OrchardRecoveryPath,
-        RecoveryAnchor, RecoveryPath, SaplingRecoveryKey, SaplingRecoveryWitness,
+        ClosedPoolPath, KeyCommitment, KeyCommitmentExtra, KeyCommitmentTrapdoor, KeySwitchAuthKey,
+        KeySwitchAuthProof, KeySwitchOrchardKey, KeySwitchOrchardWitness, KeySwitchValidityKey,
+        LegacyLeaf, OrchardRecoveryPath, RecoveryAnchor, RecoveryPath, SaplingRecoveryKey,
+        SaplingRecoveryWitness,
         ironwood_joinsplit::{BonsaiAuthorization, BonsaiJoinSplitKey, JoinSplitWitness},
     },
     hardware_wallet::{BONSAI_V2, payment_message},
-    keys::OutgoingViewingKey,
     note::{ExtractedNoteCommitment, Nullifier},
     note_encryption::CompactAction,
     value::NoteValue,
 };
-use zakura_recovery_tree::SectionLevel;
+use std::ops::Range;
 use zcash_note_encryption::EphemeralKeyBytes;
-use zcash_primitives::transaction::{
-    Transaction,
-    v7::{
-        Header,
-        ironwood_joinsplit::{
-            Authorization, Effects, EncryptedJoinSplit, EncryptedWitness, JoinSplit, JoinSplitKind,
-            KeySwitchAuthorization,
-        },
-        orchard_key_switch::OrchardSpend,
-        sapling_withdrawal,
+use zcash_primitives::transaction::v7::{
+    ironwood_joinsplit::{
+        Authorization, EncryptedJoinSplit, EncryptedWitness, JoinSplit, JoinSplitKind,
+        KeySwitchAuthorization,
     },
+    orchard_key_switch::OrchardSpend,
+    sapling_withdrawal,
 };
-use zcash_protocol::consensus::NetworkType;
 
 /// What consensus lets a Sapling withdrawal take with a key that its proof doesn't derive. A
 /// withdrawal proves the derivation of its key, so nothing.
@@ -68,18 +63,19 @@ pub(super) struct Output {
     pub(super) to: orchard::Address,
     pub(super) value: u64,
     pub(super) memo: MemoBytes,
-    /// The key that recovers the note for its sender, if any.
-    pub(super) ovk: Option<OutgoingViewingKey>,
+    /// Which of the account's outgoing viewing keys recovers the note, if any.
+    pub(super) sender: Option<zip32::Scope>,
 }
 
-/// Encrypts a JoinSplit that spends the next `N` of `inputs`, or zero-value notes once they run
-/// out, and makes `outputs`.
-fn joinsplit<const N: usize, const M: usize, E>(
+/// Encrypts a JoinSplit that spends the next `N` of `inputs` with `fvk`, or zero-value notes once
+/// they run out, and makes `outputs` for the account of `keys`.
+fn joinsplit<const N: usize, const M: usize>(
+    keys: &ViewingKeys,
     fvk: &FullViewingKey,
     anchor: RecoveryAnchor,
     inputs: &mut impl Iterator<Item = (orchard::Note, RecoveryPath)>,
     outputs: &[Output],
-) -> Result<(EncryptedJoinSplit, EncryptedWitness<N, M>), Error<E>> {
+) -> Result<(EncryptedJoinSplit, EncryptedWitness<N, M>), Error> {
     let mut rng = rand::rng();
     let outputs: &[Output; M] = outputs
         .try_into()
@@ -94,263 +90,416 @@ fn joinsplit<const N: usize, const M: usize, E>(
         .map(|output| (output.to, NoteValue::from_raw(output.value)));
     let witness = JoinSplitWitness::new(fvk.clone(), anchor, inputs, notes, &mut rng)
         .map_err(Error::Proof)?;
-    let sealed = outputs
+    let ovks = outputs
         .each_ref()
-        .map(|output| (output.ovk.as_ref(), *output.memo.as_array()));
-    JoinSplit::encrypt(witness, sealed, &mut rng).map_err(|e| Error::Proof(format!("{e:?}")))
+        .map(|output| output.sender.map(|scope| keys.switched.to_ovk(scope)));
+    let sealed = std::array::from_fn(|i| (ovks[i].as_ref(), *outputs[i].memo.as_array()));
+    JoinSplit::encrypt(witness, sealed, &mut rng).map_err(failed)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build<D: RecoveryTreeRead, A, R>(
-    db: &D,
-    keys: &SpendingKeys,
-    proposal: &Proposal<A>,
-    notes: &[InputNote<R>],
-    outputs: &[Output],
-    ironwood: Option<&TreeState>,
-    source: &TreeState,
-    network: NetworkType,
-    sign: impl FnOnce(&IronwoodPayment, &Effects) -> Result<Vec<Script>, Error<D::Error>>,
-) -> Result<Transaction, Error<D::Error>> {
-    let terms = proposal.terms();
-    let positions: Vec<_> = terms.inputs().iter().map(|&(_, pos)| pos).collect();
-    let paths = if positions.is_empty() {
-        vec![]
-    } else {
-        db.get_recovery_paths(SectionLevel::PRODUCTION, terms.pool(), &positions, source)
-            .map_err(Error::Wallet)?
-    };
-    // Never replace a reviewed input with padding if its path disappeared.
-    if paths.len() != positions.len() || paths.iter().any(Option::is_none) {
-        return Err(Error::Invalid("Missing recovery paths"));
-    }
-    let paths: Vec<_> = paths.iter().flatten().collect();
-    for (path, pos) in paths.iter().zip(positions) {
-        if path.root() != &source.root
-            || path.path().position() != pos
-            || path.leaf().pool() != terms.pool()
-        {
-            return Err(Error::Invalid("Mismatched recovery path"));
-        }
-    }
-    let header = Header {
+/// Common refused what it was asked to build.
+fn failed(error: impl fmt::Debug) -> Error {
+    Error::Proof(format!("{error:?}"))
+}
+
+const MISMATCH: Error = Error::Invalid("Inputs do not match their witnesses");
+
+/// The header of a transaction for the block at `target`, with the usual time to be mined.
+fn header(params: &impl Parameters, target: BlockHeight) -> Header {
+    Header {
         consensus_branch_id: BranchId::Nu9.into(),
-        expiry_height: u32::from(proposal.tip) + 20,
-    };
-    let fee = Zatoshis::const_from_u64(terms.fee);
-    let sk = &keys.orchard;
-    let mut rng = rand::rng();
-    let invalid = || Error::Invalid("Inputs do not match their witnesses");
-    if let Request::SaplingWithdrawal(receiver) = &terms.request {
-        let input = |i: usize| {
-            let n = &notes[i];
-            let Note::Sapling(note) = n.note() else {
-                return Err(invalid());
-            };
-            Ok((
-                note.clone(),
-                n.spending_key_scope(),
-                sapling_path(paths[i]).ok_or_else(invalid)?,
-            ))
-        };
-        let witness = match notes.len() {
-            1 => SaplingRecoveryWitness::single(
-                &keys.parent,
-                keys.index,
-                source.root,
-                input(0)?,
-                &mut rng,
-            ),
-            2 => SaplingRecoveryWitness::new(
-                &keys.parent,
-                keys.index,
-                source.root,
-                [input(0)?, input(1)?],
-            ),
-            _ => None,
-        }
-        .ok_or_else(invalid)?;
-        let output = receiver
-            .withdrawal_output(network, Zatoshis::const_from_u64(terms.outputs[0]))
-            .ok_or_else(invalid)?;
-        let effects = sapling_withdrawal::Effects::new(header, witness.effects(), output, fee)
-            .map_err(|_| invalid())?;
-        let proof = SaplingRecoveryKey::compile()
-            .and_then(|key| key.prove(&witness, SAPLING_SPEND_LIMIT, effects.sighash()))
-            .map_err(Error::Proof)?;
-        return effects.authorize(proof).map_err(|_| invalid());
+        expiry_height: (target + default_tx_expiry_delta(params, target)).into(),
     }
-    let anchor = RecoveryAnchor::from_bytes(ironwood.ok_or_else(invalid)?.root);
-    let mut inputs = vec![];
-    let orchard = if terms.pool() == Pool::Orchard {
-        let paths = paths
-            .iter()
-            .map(|p| orchard_path(p).ok_or_else(invalid))
-            .collect::<Result<Vec<_>, _>>()?;
-        let witness = KeySwitchOrchardWitness::new(
-            FullViewingKey::from(sk),
-            RecoveryAnchor::from_bytes(source.root),
-            &paths,
-            &mut rng,
-        )
-        .map_err(Error::Proof)?;
-        for (input, actual) in notes.iter().zip(witness.notes()) {
-            if !matches!(input.note(), Note::Orchard {note, ..} if *note == actual) {
-                return Err(invalid());
-            }
-        }
-        Some(witness)
-    } else {
-        for (input, path) in notes.iter().zip(paths) {
-            let Note::Orchard { note, .. } = input.note() else {
-                return Err(invalid());
-            };
-            let proof = RecoveryPath::new(
-                path.path().position(),
-                LegacyLeaf::from(note),
-                siblings(path).ok_or_else(invalid)?,
-            )
-            .map_err(|_| invalid())?;
-            inputs.push((*note, proof));
-        }
-        None
-    };
-    let err = |e| Error::Proof(format!("{e:?}"));
-    if matches!(
-        terms.request,
-        Request::IronwoodPayment(_) | Request::MixedPayment(_)
-    ) {
-        return payment(keys, terms, header, anchor, inputs, outputs, sign);
-    }
-
-    let old = FullViewingKey::from(sk);
-    let (js, witness) = joinsplit::<10, 2, _>(&old, anchor, &mut inputs.into_iter(), outputs)?;
-    let extra = KeyCommitmentExtra::for_key_switch(&witness.nullifiers()[0]);
-    let trapdoor = DeviceSecrets::derive(sk).trapdoor_secret.trapdoor(&extra);
-    let kind = JoinSplitKind::KeySwitch {
-        commitment: KeyCommitment::derive(&old, &extra, &trapdoor).to_bytes(),
-        orchard: orchard
-            .iter()
-            .map(OrchardSpend::new)
-            .collect::<Result<_, _>>()
-            .map_err(err)?,
-    };
-    let effects = Effects::new(header, fee, kind, vec![js]).map_err(err)?;
-    let sighash = effects.sighash();
-    let approval = KeySwitchAuthKey::new()
-        .and_then(|key| key.prove(sk, &extra, &trapdoor, &sighash))
-        .map_err(Error::Proof)?;
-    let validity = KeySwitchValidityKey::new()
-        .and_then(|key| key.prove(&witness, &extra, &trapdoor, sighash))
-        .map_err(Error::Proof)?;
-    let orchard = orchard
-        .map(|w| {
-            KeySwitchOrchardKey::new()
-                .and_then(|key| key.prove(&w, &extra, &trapdoor, sighash))
-                .map(|proof| (source.root, vec![proof]))
-        })
-        .transpose()
-        .map_err(Error::Proof)?;
-    effects
-        .authorize(Authorization {
-            anchor: anchor.to_bytes(),
-            proofs: vec![validity],
-            key_switch: Some(KeySwitchAuthorization {
-                proof: approval.as_bytes().to_vec(),
-                orchard,
-            }),
-        })
-        .map_err(err)
 }
 
-/// Proves a payment with a JoinSplit for each [`JOINSPLIT_NOTES`] of `outputs`. The last may make
-/// two notes instead. One signature approves them all. See `joinsplits` for which notes each takes.
-fn payment<E>(
+/// Withdraws the Sapling notes of `inputs` to `receiver`.
+pub(super) fn withdrawal<R>(
+    params: &impl Parameters,
     keys: &SpendingKeys,
     terms: &ReviewedTerms,
-    header: Header,
-    anchor: RecoveryAnchor,
-    inputs: Vec<(orchard::Note, RecoveryPath)>,
-    outputs: &[Output],
-    sign: impl FnOnce(&IronwoodPayment, &Effects) -> Result<Vec<Script>, Error<E>>,
-) -> Result<Transaction, Error<E>> {
-    let sk = &keys.orchard;
+    receiver: &PqTransparentReceiver,
+    inputs: &Inputs<R>,
+) -> Result<Transaction, Error> {
+    let input = |i: usize| {
+        let n = &inputs.notes[i];
+        let Note::Sapling(note) = n.note() else {
+            return Err(MISMATCH);
+        };
+        let path = sapling_path(&inputs.paths[i]).ok_or(MISMATCH)?;
+        Ok((note.clone(), n.spending_key_scope(), path))
+    };
+    let (parent, index, root) = (&keys.parent, keys.index, inputs.root);
+    let witness = match inputs.notes.len() {
+        1 => SaplingRecoveryWitness::single(parent, index, root, input(0)?, rand::rng()),
+        2 => SaplingRecoveryWitness::new(parent, index, root, [input(0)?, input(1)?]),
+        _ => None,
+    }
+    .ok_or(MISMATCH)?;
+    let output = receiver
+        .withdrawal_output(
+            params.network_type(),
+            Zatoshis::const_from_u64(terms.outputs[0]),
+        )
+        .ok_or(MISMATCH)?;
+    let header = header(params, inputs.target);
     let fee = Zatoshis::const_from_u64(terms.fee);
-    let invalid = || Error::Invalid("Invalid payment viewing key");
-    let err = |e| Error::Proof(format!("{e:?}"));
-    let signer = keys.signer();
-    let fvk =
-        bonsai_viewing_key(&FullViewingKey::from(sk), &signer.public_key()).ok_or_else(invalid)?;
-    let mut inputs = inputs.rchunks(JOINSPLIT_NOTES).flatten().cloned();
-    let (mut joinsplits, mut fives, mut two) = (vec![], vec![], None);
-    for outputs in outputs.chunks(JOINSPLIT_NOTES) {
-        if outputs.len() == JOINSPLIT_NOTES {
-            let (js, witness) = joinsplit::<JOINSPLIT_NOTES, JOINSPLIT_NOTES, _>(
-                &fvk,
-                anchor,
-                &mut inputs,
-                outputs,
-            )?;
-            joinsplits.push(js);
-            fives.push(witness);
-        } else {
-            let (js, witness) = joinsplit::<2, 2, _>(&fvk, anchor, &mut inputs, outputs)?;
-            joinsplits.push(js);
-            two = Some(witness);
-        }
-    }
-    let (effects, scripts) = if let Some(coins) = terms.coins() {
-        let unsigned = coins
-            .unsigned()
-            .map_err(|_| Error::Invalid("Invalid reviewed coins"))?;
-        let effects = Effects::with_transparent(header, fee, joinsplits, unsigned).map_err(err)?;
-        let scripts = sign(coins, &effects)?;
-        coins
-            .check_scripts(&effects, &scripts)
-            .map_err(|_| Error::Invalid("Invalid coin scripts or changed fee"))?;
-        (effects, scripts)
-    } else {
-        (
-            Effects::new(header, fee, JoinSplitKind::Payment, joinsplits).map_err(err)?,
-            vec![],
-        )
-    };
-    let sighash = effects.sighash();
-    // The position of a JoinSplit's first input in the transaction.
-    let position = |joinsplit: usize| (joinsplit * JOINSPLIT_NOTES) as u16;
-    // All of them, since this wallet made every JoinSplit.
-    let inputs = 0..position(fives.len()) + two.as_ref().map_or(0, |_| 2);
-    let signature = BonsaiAuthorization {
-        public_key: signer.public_key(),
-        signature: signer
-            .sign(&payment_message(&sighash, &inputs), BONSAI_V2.context)
-            .map_err(|_| Error::Invalid("Payment signing failed"))?,
-        inputs,
-    };
-    let mut proofs = vec![];
-    if !fives.is_empty() {
-        let key = BonsaiJoinSplitKey::<JOINSPLIT_NOTES>::new().map_err(Error::Proof)?;
-        for (index, witness) in fives.iter().enumerate() {
-            let proof = key.prove(&signature, witness, sighash, position(index));
-            proofs.push(proof.map_err(Error::Proof)?);
-        }
-    }
-    if let Some(witness) = &two {
-        let proof = BonsaiJoinSplitKey::<2>::new()
-            .and_then(|key| key.prove(&signature, witness, sighash, position(fives.len())))
+    let effects = sapling_withdrawal::Effects::new(header, witness.effects(), output, fee)
+        .map_err(|_| MISMATCH)?;
+    let proof = SaplingRecoveryKey::compile()
+        .and_then(|key| key.prove(&witness, SAPLING_SPEND_LIMIT, effects.sighash()))
+        .map_err(Error::Proof)?;
+    effects.authorize(proof).map_err(|_| MISMATCH)
+}
+
+/// A key switch or payment without its approval and proofs.
+pub(super) struct Built {
+    effects: Effects,
+    /// The root of the Ironwood tree.
+    anchor: RecoveryAnchor,
+    /// The Bonsai public key of the account.
+    public_key: [u8; PUBLIC_KEY_BYTES],
+    witnesses: Witnesses,
+}
+
+/// What the proofs show.
+enum Witnesses {
+    /// A payment has a JoinSplit for each [`JOINSPLIT_NOTES`] of its outputs. The last may make
+    /// two notes instead.
+    Payment {
+        fives: Vec<EncryptedWitness<JOINSPLIT_NOTES>>,
+        two: Option<Box<EncryptedWitness<2>>>,
+    },
+    KeySwitch(Box<KeySwitch>),
+}
+
+struct KeySwitch {
+    ironwood: EncryptedWitness<10, 2>,
+    /// The old Orchard notes that it spends, if any, with the root of their tree.
+    orchard: Option<([u8; 32], KeySwitchOrchardWitness)>,
+    extra: KeyCommitmentExtra,
+    trapdoor: KeyCommitmentTrapdoor,
+}
+
+impl Built {
+    /// Spends `inputs` into `outputs` with the keys of their account.
+    pub(super) fn new<R>(
+        params: &impl Parameters,
+        keys: &ViewingKeys,
+        terms: &ReviewedTerms,
+        inputs: &Inputs<R>,
+        outputs: &[Output],
+    ) -> Result<Self, Error> {
+        let header = header(params, inputs.target);
+        let fee = Zatoshis::const_from_u64(terms.fee);
+        let anchor = RecoveryAnchor::from_bytes(inputs.ironwood.ok_or(MISMATCH)?);
+        let mut spent = vec![];
+        let mut orchard = None;
+        if terms.pool() == Pool::Orchard {
+            let paths = inputs.paths.iter().map(orchard_path);
+            let paths = paths.collect::<Option<Vec<_>>>().ok_or(MISMATCH)?;
+            let witness = KeySwitchOrchardWitness::new(
+                keys.legacy.clone(),
+                RecoveryAnchor::from_bytes(inputs.root),
+                &paths,
+                rand::rng(),
+            )
             .map_err(Error::Proof)?;
-        proofs.push(proof);
+            for (input, actual) in inputs.notes.iter().zip(witness.notes()) {
+                if !matches!(input.note(), Note::Orchard { note, .. } if *note == actual) {
+                    return Err(MISMATCH);
+                }
+            }
+            orchard = Some((inputs.root, witness));
+        } else {
+            for (input, path) in inputs.notes.iter().zip(&inputs.paths) {
+                let Note::Orchard { note, .. } = input.note() else {
+                    return Err(MISMATCH);
+                };
+                let siblings = siblings(path).ok_or(MISMATCH)?;
+                let path =
+                    RecoveryPath::new(path.path().position(), LegacyLeaf::from(note), siblings);
+                spent.push((*note, path.map_err(|_| MISMATCH)?));
+            }
+        }
+
+        let (effects, witnesses) = if matches!(
+            terms.request,
+            Request::IronwoodPayment(_) | Request::MixedPayment(_)
+        ) {
+            // See the function `joinsplits` for which notes each takes.
+            let mut spent = spent.rchunks(JOINSPLIT_NOTES).flatten().cloned();
+            let (mut joinsplits, mut fives, mut two) = (vec![], vec![], None);
+            for outputs in outputs.chunks(JOINSPLIT_NOTES) {
+                let fvk = &keys.switched;
+                if outputs.len() == JOINSPLIT_NOTES {
+                    let (js, witness) = joinsplit(keys, fvk, anchor, &mut spent, outputs)?;
+                    joinsplits.push(js);
+                    fives.push(witness);
+                } else {
+                    let (js, witness) = joinsplit(keys, fvk, anchor, &mut spent, outputs)?;
+                    joinsplits.push(js);
+                    two = Some(Box::new(witness));
+                }
+            }
+            let effects = match terms.coins() {
+                Some(coins) => {
+                    let coins = coins.unsigned();
+                    let coins = coins.map_err(|_| Error::Invalid("Invalid reviewed coins"))?;
+                    Effects::with_transparent(header, fee, joinsplits, coins)
+                }
+                None => Effects::new(header, fee, JoinSplitKind::Payment, joinsplits),
+            };
+            (effects, Witnesses::Payment { fives, two })
+        } else {
+            let mut spent = spent.into_iter();
+            let (js, ironwood) = joinsplit(keys, &keys.legacy, anchor, &mut spent, outputs)?;
+            let extra = KeyCommitmentExtra::for_key_switch(&ironwood.nullifiers()[0]);
+            let trapdoor = keys.secret.trapdoor(&extra);
+            let spends = orchard.iter().map(|(_, w)| OrchardSpend::new(w));
+            let kind = JoinSplitKind::KeySwitch {
+                commitment: KeyCommitment::derive(&keys.legacy, &extra, &trapdoor).to_bytes(),
+                orchard: spends.collect::<Result<_, _>>().map_err(failed)?,
+            };
+            let witnesses = Witnesses::KeySwitch(Box::new(KeySwitch {
+                ironwood,
+                orchard,
+                extra,
+                trapdoor,
+            }));
+            (Effects::new(header, fee, kind, vec![js]), witnesses)
+        };
+        Ok(Self {
+            effects: effects.map_err(failed)?,
+            anchor,
+            public_key: keys.public_key,
+            witnesses,
+        })
     }
-    effects
-        .authorize_with_transparent(
-            Authorization {
-                anchor: anchor.to_bytes(),
-                proofs,
-                key_switch: None,
-            },
-            scripts,
-        )
-        .map_err(err)
+
+    /// The Ironwood notes that it makes, in order.
+    pub(super) fn notes(&self) -> Vec<orchard::Note> {
+        match &self.witnesses {
+            Witnesses::Payment { fives, two } => {
+                let fives = fives.iter().flat_map(|witness| witness.output_notes());
+                let two = two.iter().flat_map(|witness| witness.output_notes());
+                fives.chain(two).copied().collect()
+            }
+            Witnesses::KeySwitch(witness) => witness.ironwood.output_notes().to_vec(),
+        }
+    }
+}
+
+/// A key switch or payment that its account has yet to approve. Dropping it cancels it.
+pub struct Unsigned<A> {
+    pub(super) record: Record<A>,
+    pub(super) coins: Option<Arc<IronwoodPayment>>,
+    pub(super) built: Built,
+}
+
+/// The approval of one [`Unsigned`] transaction by the holder of its account's spending keys.
+pub struct Approval {
+    /// The transaction.
+    sighash: [u8; 32],
+    kind: ApprovalKind,
+}
+
+enum ApprovalKind {
+    /// One signature for all of a payment's JoinSplits.
+    Payment(Box<BonsaiAuthorization>),
+    /// The proof that whoever holds the account's spending key approved a key switch.
+    KeySwitch(KeySwitchAuthProof),
+}
+
+/// The position in its payment of the first input of the JoinSplit at `index`.
+fn first_input(index: usize) -> u16 {
+    (index * JOINSPLIT_NOTES) as u16
+}
+
+/// The inputs of a payment with these JoinSplits. The account approves all of them, since the
+/// wallet made every JoinSplit.
+fn payment_inputs(fives: usize, two: bool) -> Range<u16> {
+    0..first_input(fives) + if two { 2 } else { 0 }
+}
+
+impl SpendingKeys {
+    /// Approves `unsigned`, which spends the inputs and pays the outputs that were reviewed.
+    pub fn approve<A>(&self, unsigned: &Unsigned<A>) -> Result<Approval, Error> {
+        let built = &unsigned.built;
+        let signer = self.signer();
+        if signer.public_key() != built.public_key {
+            return Err(Error::Invalid(WRONG_KEYS));
+        }
+        let sighash = built.effects.sighash();
+        let kind = match &built.witnesses {
+            Witnesses::Payment { fives, two } => {
+                let inputs = payment_inputs(fives.len(), two.is_some());
+                let message = payment_message(&sighash, &inputs);
+                let signature = signer.sign(&message, BONSAI_V2.context);
+                ApprovalKind::Payment(Box::new(BonsaiAuthorization {
+                    public_key: built.public_key,
+                    signature: signature.map_err(|_| Error::Invalid("Payment signing failed"))?,
+                    inputs,
+                }))
+            }
+            Witnesses::KeySwitch(w) => {
+                let proof = KeySwitchAuthKey::new()
+                    .and_then(|key| key.prove(&self.orchard, &w.extra, &w.trapdoor, &sighash));
+                ApprovalKind::KeySwitch(proof.map_err(Error::Proof)?)
+            }
+        };
+        Ok(Approval { sighash, kind })
+    }
+}
+
+impl<A> Unsigned<A> {
+    /// What the transaction does, for the signer of its transparent coins. See
+    /// [`create_with_signer`].
+    pub fn effects(&self) -> &Effects {
+        &self.built.effects
+    }
+
+    /// Makes the transaction with its `approval` and the `scripts` of its transparent coins, if
+    /// it has any.
+    pub fn prove(self, approval: &Approval, scripts: Vec<Script>) -> Result<Proven<A>, Error> {
+        let Built {
+            effects,
+            anchor,
+            witnesses,
+            ..
+        } = self.built;
+        if let Some(coins) = &self.coins {
+            coins
+                .check_scripts(&effects, &scripts)
+                .map_err(|_| Error::Invalid("Invalid coin scripts or changed fee"))?;
+        }
+        let sighash = effects.sighash();
+        if approval.sighash != sighash {
+            return Err(Error::Invalid("The approval is for another transaction"));
+        }
+        let mut proofs = vec![];
+        let mut key_switch = None;
+        match (&witnesses, &approval.kind) {
+            (Witnesses::Payment { fives, two }, ApprovalKind::Payment(signature)) => {
+                if !fives.is_empty() {
+                    let key = BonsaiJoinSplitKey::<JOINSPLIT_NOTES>::new().map_err(Error::Proof)?;
+                    for (index, witness) in fives.iter().enumerate() {
+                        let proof = key.prove(signature, witness, sighash, first_input(index));
+                        proofs.push(proof.map_err(Error::Proof)?);
+                    }
+                }
+                if let Some(witness) = two {
+                    let first = first_input(fives.len());
+                    let proof = BonsaiJoinSplitKey::<2>::new()
+                        .and_then(|key| key.prove(signature, witness, sighash, first));
+                    proofs.push(proof.map_err(Error::Proof)?);
+                }
+            }
+            (Witnesses::KeySwitch(w), ApprovalKind::KeySwitch(proof)) => {
+                let validity = KeySwitchValidityKey::new()
+                    .and_then(|key| key.prove(&w.ironwood, &w.extra, &w.trapdoor, sighash));
+                proofs.push(validity.map_err(Error::Proof)?);
+                let orchard = w.orchard.as_ref().map(|(root, witness)| {
+                    KeySwitchOrchardKey::new()
+                        .and_then(|key| key.prove(witness, &w.extra, &w.trapdoor, sighash))
+                        .map(|proof| (*root, vec![proof]))
+                });
+                key_switch = Some(KeySwitchAuthorization {
+                    proof: proof.as_bytes().to_vec(),
+                    orchard: orchard.transpose().map_err(Error::Proof)?,
+                });
+            }
+            _ => unreachable!("a SigHash is of one kind of transaction"),
+        }
+        let authorization = Authorization {
+            anchor: anchor.to_bytes(),
+            proofs,
+            key_switch,
+        };
+        let tx = effects
+            .authorize_with_transparent(authorization, scripts)
+            .map_err(failed)?;
+        if let Some(coins) = &self.coins {
+            coins
+                .verify_vault_signatures(&tx)
+                .map_err(|_| Error::Invalid("Invalid vault signature"))?;
+            let fee = tx.pq_shielded().and_then(|op| op.fee_inputs());
+            if fee.and_then(FeeInputs::minimum_fee) != Some(self.record.fee) {
+                return Err(Error::Invalid(
+                    "Signed scripts changed the quoted fee. Review again",
+                ));
+            }
+        }
+        Ok(Proven {
+            record: self.record,
+            tx,
+        })
+    }
+}
+
+/// What the wallet stores of a transaction beside the transaction.
+pub(super) struct Record<A> {
+    account: A,
+    target: BlockHeight,
+    fee: Zatoshis,
+    outputs: Vec<SentTransactionOutput<A>>,
+}
+
+impl<A: Copy> Record<A> {
+    /// What to store of the transaction of `proposal`.
+    pub(super) fn new(
+        proposal: &Proposal<A>,
+        target: BlockHeight,
+        outputs: Vec<SentTransactionOutput<A>>,
+    ) -> Self {
+        Self {
+            account: proposal.account,
+            target,
+            fee: Zatoshis::const_from_u64(proposal.terms.fee),
+            outputs,
+        }
+    }
+}
+
+/// A complete transaction that the wallet has yet to store.
+pub struct Proven<A> {
+    pub(super) record: Record<A>,
+    pub(super) tx: Transaction,
+}
+
+impl<A: Copy> Proven<A> {
+    /// Stores the transaction, and marks the notes that it spends. Broadcast it after that.
+    pub fn store<D>(&self, db: &mut D) -> Result<TxId, Error<<D as WalletRead>::Error>>
+    where
+        D: WalletWrite + WalletRead<AccountId = A>,
+    {
+        let Self { record, tx } = self;
+        #[cfg(feature = "transparent-inputs")]
+        let spent: Vec<_> = tx
+            .transparent_bundle()
+            .into_iter()
+            .flat_map(|b| &b.vin)
+            .map(|input| input.prevout().clone())
+            .chain(
+                tx.pq_parts()
+                    .into_iter()
+                    .flat_map(|pq| pq.inputs())
+                    .map(|i| i.prevout().clone()),
+            )
+            .collect();
+        let sent = SentTransaction::new(
+            tx,
+            time::OffsetDateTime::now_utc(),
+            record.target.into(),
+            record.account,
+            &record.outputs,
+            record.fee,
+            #[cfg(feature = "transparent-inputs")]
+            &spent,
+        );
+        db.store_transactions_to_be_sent(&[sent])
+            .map_err(Error::Wallet)?;
+        Ok(tx.txid())
+    }
 }
 
 #[cfg(test)]
@@ -361,7 +510,7 @@ mod tests {
         pq::{pczt as section, single_key_script_sig, single_key_script_sig_len},
         v7::pq_shielded::Verifier,
     };
-    use zcash_protocol::consensus::MAIN_NETWORK;
+    use zcash_protocol::consensus::{MAIN_NETWORK, NetworkType};
 
     #[test]
     fn mixed_payment_pays_both_address_types_and_preserves_the_fee() {
@@ -461,31 +610,34 @@ mod tests {
             fee,
             outputs,
         };
-        let header = Header {
-            consensus_branch_id: BranchId::Nu9.into(),
-            expiry_height: 20,
+        let viewing = keys.viewing_keys().unwrap();
+        let made = ironwood_outputs(&MAIN_NETWORK, &terms, &viewing.switched).unwrap();
+        let inputs = Inputs::<()> {
+            target: 1.into(),
+            notes: vec![],
+            paths: vec![],
+            root: [0; 32],
+            ironwood: Some([0; 32]),
         };
-        let switched = keys.payment_viewing_key().unwrap();
-        let tx = payment::<()>(
-            &keys,
-            &terms,
-            header,
-            RecoveryAnchor::from_bytes([0; 32]),
-            vec![],
-            &ironwood_outputs(&MAIN_NETWORK, &terms, &switched).unwrap(),
-            |coins, effects| {
-                assert!(coins.check_scripts(effects, &[]).is_err());
-                let digest = effects
-                    .signature_hashes()
-                    .unwrap()
-                    .pq_signature_hash(0)
-                    .unwrap();
-                let signature = key.sign(digest.as_ref(), SIGNING_CONTEXT).unwrap();
-                Ok(vec![single_key_script_sig(&signature, &body.0)])
-            },
-        )
-        .unwrap();
+        let record = Record {
+            account: (),
+            target: inputs.target,
+            fee: Zatoshis::const_from_u64(fee),
+            outputs: vec![],
+        };
+        let unsigned = Unsigned {
+            record,
+            coins: terms.coins.clone(),
+            built: Built::new(&MAIN_NETWORK, &viewing, &terms, &inputs, &made).unwrap(),
+        };
+        let digest = unsigned.effects().signature_hashes().unwrap();
+        let digest = digest.pq_signature_hash(0).unwrap();
+        let signature = key.sign(digest.as_ref(), SIGNING_CONTEXT).unwrap();
+        let approval = keys.approve(&unsigned).unwrap();
         let coins = terms.coins().unwrap();
+        assert!(coins.check_scripts(unsigned.effects(), &[]).is_err());
+        let scripts = vec![single_key_script_sig(&signature, &body.0)];
+        let tx = unsigned.prove(&approval, scripts).unwrap().tx;
         assert_eq!(
             tx.pq_shielded().unwrap().fee_inputs(),
             Some(coins.fee_inputs())

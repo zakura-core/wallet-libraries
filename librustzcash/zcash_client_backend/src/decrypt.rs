@@ -297,7 +297,8 @@ fn decrypt_actions<V: DomainVersion, AccountId: Copy>(
 }
 
 /// Decrypts the Ironwood outputs of a key switch or an Ironwood payment, see
-/// [`decrypt_orchard_outputs`].
+/// [`decrypt_orchard_outputs`]. It leaves out the empty outputs that the sender fills a payment
+/// with, which it can recover but nobody was paid.
 #[cfg(feature = "orchard")]
 fn decrypt_joinsplits<AccountId: Copy>(
     keys: &[(AccountId, Vec<&FullViewingKey>)],
@@ -312,7 +313,10 @@ fn decrypt_joinsplits<AccountId: Copy>(
         })
         .unzip();
     decrypt_orchard_outputs(keys, pool, &outputs, |index, ovk| {
-        outputs[index].1.recover(ovk, rhos[index])
+        let sent = outputs[index].1.recover(ovk, rhos[index]);
+        sent.filter(|(note, _, memo)| {
+            note.value().inner() != 0 || memo != MemoBytes::empty().as_array()
+        })
     })
 }
 

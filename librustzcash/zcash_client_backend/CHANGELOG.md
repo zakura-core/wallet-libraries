@@ -27,6 +27,11 @@ and this library adheres to Rust's notion of
   switch pays that key, and a payment spends the notes it received. A payment
   sends an exact amount and a memo from up to 15 notes and returns the change.
   `pq_shielded::largest_payment` is the most that one can send.
+- `pq_shielded::create` in steps, for a wallet that approves a transaction apart
+  from its other keys: `prepare` builds one from the account's `ViewingKeys`,
+  `SpendingKeys::approve` signs it, `Unsigned::prove` adds the proofs and
+  `Proven::store` saves it. `Proposal::locked_by` keeps the inputs for whoever
+  locked them. A proposal now outlives new blocks.
 
 - Client bindings for Ztreamer recovery queries under `recovery-trees`.
   `RecoveryRoots::freeze_at` stops block downloads at a closed pool’s final tree.
