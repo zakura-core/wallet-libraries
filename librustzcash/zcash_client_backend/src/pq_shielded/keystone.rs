@@ -322,9 +322,33 @@ mod tests {
     use zip32::Scope;
 
     /// The keys of the wallet whose seed repeats `seed`.
-    fn keys(seed: u8) -> ViewingKeys {
-        let keys = SpendingKeys::from_seed(&MAIN_NETWORK, &[seed; 32], zip32::AccountId::ZERO);
-        keys.unwrap().viewing_keys().unwrap()
+    fn keys(seed: u8) -> SpendingKeys {
+        SpendingKeys::from_seed(&MAIN_NETWORK, &[seed; 32], zip32::AccountId::ZERO).unwrap()
+    }
+
+    /// The BLAKE2b-256 hash of `bytes`, as the device's tests have it.
+    fn digest(bytes: &[u8]) -> String {
+        let mut hash = blake2b_simd::Params::new();
+        hex::encode(hash.hash_length(32).hash(bytes))
+    }
+
+    /// The hash is of the bytes that the firmware sent for the same seed.
+    #[test]
+    fn the_keys_match_the_firmware() {
+        assert_eq!(keystone_keys_request(), b"HWKS\x0d\x01");
+        let reply = keys(7).keystone_keys_reply();
+        assert_eq!(
+            digest(&reply),
+            "9691488b5eaf45606286fd94dffa7bfe12c579dfad56eacade41cb43324897bc"
+        );
+        let (read, ours) = (
+            ViewingKeys::from_keystone(&reply).unwrap(),
+            keys(7).viewing_keys().unwrap(),
+        );
+        assert_eq!(read.payment_viewing_key(), ours.payment_viewing_key());
+        assert_eq!(read.public_key, ours.public_key);
+        assert_eq!(read.secret.to_bytes(), ours.secret.to_bytes());
+        assert!(ViewingKeys::from_keystone(&reply[..reply.len() - 1]).is_err());
     }
 
     /// Notes of these values at the first address of `fvk`. The first takes its randomness from
@@ -390,9 +414,10 @@ mod tests {
     /// The device's own tests have the same samples, and check and approve these bytes.
     #[test]
     fn requests_match_the_firmware() {
-        let ours = keys(7);
+        let ours = keys(7).viewing_keys().unwrap();
         let new = &ours.switched;
-        let theirs = keys(9).legacy.address_at(0u32, Scope::External);
+        let theirs = keys(9).viewing_keys().unwrap();
+        let theirs = theirs.legacy.address_at(0u32, Scope::External);
         let mine = new.address_at(0u32, Scope::External);
         let change = new.address_at(0u32, Scope::Internal);
         let header = Header {
@@ -401,9 +426,7 @@ mod tests {
         };
         let fee = Zatoshis::const_from_u64(10_000);
         let request = |joinsplit, key_switch| {
-            let request = super::request(header, fee, &[joinsplit], [1; 32], key_switch).unwrap();
-            let mut hash = blake2b_simd::Params::new();
-            hex::encode(hash.hash_length(32).hash(&request))
+            digest(&super::request(header, fee, &[joinsplit], [1; 32], key_switch).unwrap())
         };
 
         let inputs = notes(new, NoteVersion::V3, 1, [70_000, 40_000, 0, 0, 0]);
@@ -429,10 +452,24 @@ mod tests {
             1,
             [70_000, 40_000, 0, 0, 0, 0, 0, 0, 0, 0],
         );
-        let outputs = [(change, 190_000, empty), (change, 0, empty)];
-        let switch = joinsplit(&ours, old, change, inputs, outputs);
-        let extra = KeyCommitmentExtra::for_key_switch(&switch.effects.nullifiers[0]);
+        let extra = KeyCommitmentExtra::for_key_switch(&inputs[0].nullifier(old));
         let commitment = KeyCommitment::derive(old, &extra, &ours.secret.trapdoor(&extra));
+        let key_switch = |value, orchard| {
+            let outputs = [(change, value, empty), (change, 0, empty)];
+            let switch = joinsplit(&ours, old, change, inputs, outputs);
+            let commitment = commitment.to_bytes();
+            request(
+                switch,
+                Some(KeySwitchRequest {
+                    commitment,
+                    orchard,
+                }),
+            )
+        };
+        assert_eq!(
+            key_switch(100_000, None),
+            "9c4b4501c51daeafd91cb523c6dfe22e76b041ba87fe423624a14490b708b917"
+        );
         let notes = notes(
             old,
             NoteVersion::V2,
@@ -444,12 +481,8 @@ mod tests {
             nullifiers: spent.nullifiers(),
             value_balance: Zatoshis::const_from_u64(90_000),
         };
-        let key_switch = KeySwitchRequest {
-            commitment: commitment.to_bytes(),
-            orchard: Some(([2; 32], spend, notes)),
-        };
         assert_eq!(
-            request(switch, Some(key_switch)),
+            key_switch(190_000, Some(([2; 32], spend, notes))),
             "4928638150078e7dc524688960fa4333f05e6684135d19b7b309d4362a15830b"
         );
     }

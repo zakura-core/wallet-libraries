@@ -688,6 +688,8 @@ mod tests {
         let digest = unsigned.effects().signature_hashes().unwrap();
         let digest = digest.pq_signature_hash(0).unwrap();
         let signature = key.sign(digest.as_ref(), SIGNING_CONTEXT).unwrap();
+        let why = "A Keystone can't approve transparent coins";
+        assert!(matches!(unsigned.keystone_request(), Err(Error::Invalid(e)) if e == why));
         let approval = keys.approve(&unsigned).unwrap();
         let coins = terms.coins().unwrap();
         assert!(coins.check_scripts(unsigned.effects(), &[]).is_err());
