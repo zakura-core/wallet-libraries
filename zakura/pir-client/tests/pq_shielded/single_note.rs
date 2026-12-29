@@ -299,6 +299,14 @@ fn moving_old_notes_is_finished_only_if_none_are_waiting() {
         let locked = review(&st, pool, MIN);
         assert!(matches!(locked, Err(TransactionError::NotesWaiting)));
 
+        // The wallet keeps a note whose block is gone, but it may never come back.
+        st.truncate_to_height((ACTIVATION + 1).into());
+        let blocks = [(); 3].map(|()| st.generate_empty_block().0);
+        st.wallet_mut().update_chain_tip(blocks[2]).unwrap();
+        st.scan_cached_blocks(blocks[0], 3);
+        let gone = review(&st, pool, MIN);
+        assert!(matches!(gone, Err(TransactionError::NothingToMove)));
+
         // Waiting for these is no use, since they never cover their fee.
         let st = funded(pool, 20_000, 1, 1, false);
         for policy in [MIN, recent] {

@@ -20,7 +20,7 @@ mod prove;
 
 use crate::{
     data_api::{
-        Account, InputSource, MaxSpendMode, NoteCommitmentTree, ReceivedNotes, SentTransaction,
+        Account, InputSource, MaxSpendMode, NoteCommitmentTree, SentTransaction,
         SentTransactionOutput, SimpleNoteRetention, TargetValue, WalletRead, WalletWrite,
         wallet::{
             ConfirmationsPolicy,
@@ -513,9 +513,8 @@ fn payment_notes<D: InputSource>(
     account: D::AccountId,
     tip: BlockHeight,
     confirmations: ConfirmationsPolicy,
-    locks: &LockedInputPolicy,
+    locks: LockFilter<'_>,
 ) -> Result<Vec<InputNote<D::NoteRef>>, Error<D::Error>> {
-    let locks = LockFilter::Policy(locks);
     let notes = db
         .select_switched_ironwood_notes(account, (tip + 1).into(), confirmations, &[], locks)
         .map_err(Error::Wallet)?;
@@ -547,7 +546,7 @@ fn eligible<D: InputSource>(
     request: &Request,
     tip: BlockHeight,
     confirmations: ConfirmationsPolicy,
-    locks: &LockedInputPolicy,
+    locks: LockFilter<'_>,
 ) -> Result<Vec<InputNote<D::NoteRef>>, Error<D::Error>> {
     if matches!(
         request,
@@ -555,35 +554,30 @@ fn eligible<D: InputSource>(
     ) {
         return payment_notes(db, account, tip, confirmations, locks);
     }
-    let notes = db.select_spendable_notes(
-        account,
-        TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
-        old_pools(request),
-        (tip + 1).into(),
-        confirmations,
-        &[],
-        LockFilter::Policy(locks),
-    );
-    Ok(old_notes(notes.map_err(Error::Wallet)?))
-}
-
-/// The pools of the old notes that `request` moves.
-fn old_pools(request: &Request) -> &'static [ShieldedPool] {
-    match request {
-        Request::SaplingWithdrawal(_) => &[ShieldedPool::Sapling],
-        _ => &[ShieldedPool::Ironwood, ShieldedPool::Orchard],
-    }
-}
-
-/// Those of `notes` that the account's own keys spend.
-fn old_notes<R>(notes: ReceivedNotes<R>) -> Vec<InputNote<R>> {
-    let mut notes = notes.into_vec(&SimpleNoteRetention {
-        sapling: true,
-        orchard: true,
-        ironwood: true,
-    });
+    let withdraws = matches!(request, Request::SaplingWithdrawal(_));
+    let sources: &[_] = if withdraws {
+        &[ShieldedPool::Sapling]
+    } else {
+        &[ShieldedPool::Ironwood, ShieldedPool::Orchard]
+    };
+    let mut notes = db
+        .select_spendable_notes(
+            account,
+            TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
+            sources,
+            (tip + 1).into(),
+            confirmations,
+            &[],
+            locks,
+        )
+        .map_err(Error::Wallet)?
+        .into_vec(&SimpleNoteRetention {
+            sapling: withdraws,
+            orchard: !withdraws,
+            ironwood: !withdraws,
+        });
     notes.retain(|n| n.one_time_key_id().is_none());
-    notes
+    Ok(notes)
 }
 
 /// The notes that a new transaction spends, those of the Ironwood pool first.
@@ -599,17 +593,17 @@ fn select<D: InputSource>(
         return Ok(vec![]);
     }
     let unlocked = LockedInputPolicy::Exclude;
-    let eligible = eligible(db, account, request, tip, confirmations, &unlocked)?;
-    let none = eligible.is_empty();
-    if let Some(notes) = choose(request, coins, eligible) {
+    let unlocked = LockFilter::Policy(&unlocked);
+    let ready = eligible(db, account, request, tip, confirmations, unlocked)?;
+    let none = ready.is_empty();
+    if let Some(notes) = choose(request, coins, ready) {
         return Ok(notes);
     }
     Err(match request {
         Request::SaplingWithdrawal(_) | Request::KeySwitch => {
             // Would there be a transaction if no note had to wait?
-            let (pools, any) = (old_pools(request), LockFilter::Unfiltered);
-            let all = db.select_unspent_notes(account, pools, (tip + 1).into(), &[], any);
-            let all = old_notes(all.map_err(Error::Wallet)?);
+            let (min, any) = (ConfirmationsPolicy::MIN, LockFilter::Unfiltered);
+            let all = eligible(db, account, request, tip, min, any)?;
             if choose(request, coins, all).is_some() {
                 Error::NotesWaiting
             } else {
@@ -744,7 +738,8 @@ where
 {
     let tip = scanned_tip(db)?;
     let unlocked = LockedInputPolicy::Exclude;
-    let values = values(&payment_notes(db, account, tip, confirmations, &unlocked)?);
+    let unlocked = LockFilter::Policy(&unlocked);
+    let values = values(&payment_notes(db, account, tip, confirmations, unlocked)?);
     let amount = |count| Some(joinsplits(&values[..count])?.iter().map(|j| j.2).sum());
     let counts = 1..=values.len().min(PAYMENT_NOTES);
     let largest = counts.filter_map(amount).max();
@@ -1044,7 +1039,7 @@ where
         &terms.request,
         tip,
         proposal.confirmations,
-        &proposal.locks,
+        LockFilter::Policy(&proposal.locks),
     )?;
     let reviewed = |input: &(NoteId, u32)| {
         let index = (eligible.iter()).position(|note| identity(note).as_ref() == Some(input))?;
