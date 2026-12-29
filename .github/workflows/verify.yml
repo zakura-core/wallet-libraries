@@ -154,6 +154,7 @@ jobs:
       - name: Check PQ shielded proposals and the software wallet example
         run: |
           python3 scripts/dev.py test --config pq-shielded-transactions -p zakura-client-backend pq_shielded
+          python3 scripts/dev.py test --config hybrid-delivery -p zakura-client-backend pq_shielded::hybrid
           python3 scripts/dev.py check --config pq-shielded-regtest
           python3 scripts/dev.py test --config pq-shielded-regtest pq_shielded::
       - name: Check and test sync feature

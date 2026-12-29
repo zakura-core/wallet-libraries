@@ -1165,6 +1165,30 @@ where
         )
     }
 
+    /// Invokes [`scan_delivered_blocks`] with the given arguments, expecting it to read the blocks.
+    ///
+    /// [`scan_delivered_blocks`]: super::chain::scan_delivered_blocks
+    #[cfg(feature = "hybrid-delivery")]
+    pub fn scan_delivered_blocks(
+        &mut self,
+        from_height: BlockHeight,
+        limit: usize,
+        delivered: &[super::chain::DeliveredNote<<DbT as WalletRead>::AccountId>],
+    ) -> Option<ScanSummary> {
+        let prior = self.latest_cached_block_below_height(from_height);
+        let prior = prior.unwrap().clone();
+        let result = super::chain::scan_delivered_blocks(
+            &self.network,
+            self.cache.block_source(),
+            &mut self.wallet_data,
+            &prior.chain_state,
+            limit,
+            delivered,
+        );
+        assert_matches!(result, Ok(_));
+        result.unwrap()
+    }
+
     /// Invokes [`decrypt_cached_blocks`] with the given arguments, expecting success.
     ///
     /// [`decrypt_cached_blocks`]: super::chain::decrypt_cached_blocks
