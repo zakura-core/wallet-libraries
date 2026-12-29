@@ -21,6 +21,7 @@ use zcash_client_backend::{
 };
 use zcash_primitives::transaction::{
     Transaction,
+    builder::default_tx_expiry_delta,
     v7::pq_shielded::{Operation, Verifier},
 };
 
@@ -400,6 +401,7 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
             propose(st.wallet().db(), &network, account, recipient.clone(), MIN).unwrap();
         let ironwood = (pool != Pool::Sapling).then(|| store_path(&mut st, Pool::Ironwood));
         let frozen = (pool != Pool::Ironwood).then(|| store_path(&mut st, pool));
+        let target = st.wallet().chain_height().unwrap().unwrap() + 1;
         let db = st.wallet_mut().db_mut();
         let mut wrong_ironwood = ironwood;
         let mut wrong_frozen = frozen;
@@ -455,6 +457,15 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
         };
         let tx = st.wallet().db().get_transaction(id).unwrap().unwrap();
         assert_eq!(tx.txid(), id);
+        let expiry = target + default_tx_expiry_delta(&network, target);
+        assert_eq!(tx.expiry_height(), expiry);
+        // A hardware wallet has to recover every output, change and padding included.
+        let key = keys.payment_viewing_key().unwrap();
+        let ovks = [zip32::Scope::External, zip32::Scope::Internal].map(|scope| key.to_ovk(scope));
+        for made in (tx.ironwood_joinsplits().into_iter()).flat_map(|b| b.outputs()) {
+            let recovers = |ovk| made.output.recover(ovk, made.rho).is_some();
+            assert!(ovks.iter().any(recovers));
+        }
         let operation = tx.pq_shielded().unwrap();
         assert_eq!(
             u64::from(operation.fee_inputs().unwrap().minimum_fee().unwrap()),
