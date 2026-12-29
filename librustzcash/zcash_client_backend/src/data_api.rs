@@ -1898,6 +1898,28 @@ pub trait InputSource {
         lock_filter: LockFilter<'_>,
     ) -> Result<ReceivedNotes<Self::NoteRef>, Self::Error>;
 
+    /// Returns the unspent notes that the switched key of `account` received (see
+    /// [`WalletRead::get_switched_ironwood_keys`]) and that have the confirmations that
+    /// `confirmations_policy` requires, except those in `exclude` and those that `lock_filter`
+    /// rules out.
+    ///
+    /// Leaves out a note while a later block that may spend it is unscanned. Like the other
+    /// selectors, it also leaves out notes that the balance counts as uneconomic.
+    ///
+    /// Ordinary transactions cannot spend them. A Bonsai payment does, with paths in the
+    /// rehashed Ironwood note tree.
+    #[cfg(feature = "orchard")]
+    fn select_switched_ironwood_notes(
+        &self,
+        _account: Self::AccountId,
+        _target_height: TargetHeight,
+        _confirmations_policy: ConfirmationsPolicy,
+        _exclude: &[Self::NoteRef],
+        _lock_filter: LockFilter<'_>,
+    ) -> Result<Vec<ReceivedNote<Self::NoteRef, orchard::note::Note>>, Self::Error> {
+        Ok(vec![])
+    }
+
     /// Returns metadata describing the structure of the wallet for the specified account.
     ///
     /// The returned metadata value must exclude:

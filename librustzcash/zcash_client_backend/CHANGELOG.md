@@ -15,13 +15,16 @@ and this library adheres to Rust's notion of
   addresses, and `decrypt_transaction_with_switched_keys` takes it.
   `AccountBalance::switched_ironwood_balance` counts these notes, and
   `AccountBalance::ironwood_balance` leaves them out.
+  `InputSource::select_switched_ironwood_notes` lists those that a payment can
+  spend.
 - `decrypt_transaction` and `read_history_transaction` read the Sapling
   withdrawals, key switches and Ironwood payments of NU9, and storing one marks
   every note it spends as spent.
 - With `pq-shielded-transactions`, use `pq_shielded::propose` and
   `pq_shielded::create` for Sapling withdrawals to PQ transparent, Orchard
-  or Ironwood key switches, and Ironwood payments. Import the payment
-  viewing key to scan new notes.
+  or Ironwood key switches, and Ironwood payments. Store
+  `SpendingKeys::payment_viewing_key` as the account's switched key first. A key
+  switch pays that key, and a payment spends the notes it received.
 
 - Client bindings for Ztreamer recovery queries under `recovery-trees`.
   `RecoveryRoots::freeze_at` stops block downloads at a closed pool’s final tree.

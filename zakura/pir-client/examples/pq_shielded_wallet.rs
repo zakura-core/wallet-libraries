@@ -75,19 +75,7 @@ fn scan_wallet(
     network: &LocalNetwork,
     records: &[zcash_client_backend::proto::compact_formats::CompactBlock],
     seed: u8,
-) -> (zcash_client_sqlite::AccountUuid, BlockHeight) {
-    scan_with_account(db, network, records, |db, birthday| {
-        db.create_account("Regtest", &SecretVec::new(vec![seed; 32]), birthday, None)
-            .unwrap()
-            .0
-    })
-}
-
-fn scan_with_account(
-    db: &mut Wallet,
-    network: &LocalNetwork,
-    records: &[zcash_client_backend::proto::compact_formats::CompactBlock],
-    add: impl FnOnce(&mut Wallet, &AccountBirthday) -> zcash_client_sqlite::AccountUuid,
+    switched: Option<&orchard::keys::FullViewingKey>,
 ) -> (zcash_client_sqlite::AccountUuid, BlockHeight) {
     let genesis = ChainState::empty(0.into(), records[0].prev_hash());
     let mut cache = BlockCache::new();
@@ -95,7 +83,14 @@ fn scan_with_account(
         cache.insert(block);
     }
     init_wallet_db(db, None).unwrap();
-    let account = add(db, &AccountBirthday::from_parts(genesis.clone(), None));
+    let birthday = AccountBirthday::from_parts(genesis.clone(), None);
+    let seed = SecretVec::new(vec![seed; 32]);
+    let (account, _) = db
+        .create_account("Regtest", &seed, &birthday, None)
+        .unwrap();
+    if let Some(key) = switched {
+        db.set_switched_ironwood_key(account, key).unwrap();
+    }
     let tip = BlockHeight::from_u32(records.len().try_into().unwrap());
     db.update_chain_tip(tip).unwrap();
     let scan = scan_cached_blocks(
@@ -200,7 +195,8 @@ async fn main() {
     let mut restored_paths = None;
     for name in ["original", "restore"] {
         let path = dir.path().join(name);
-        let (account, tip) = scan_wallet(&mut open(path.clone()), &network, &records, seed_byte);
+        let (account, tip) =
+            scan_wallet(&mut open(path.clone()), &network, &records, seed_byte, None);
         let db = open(path.clone());
         let mut owned: Vec<_> = db
             .get_ironwood_nullifiers(NullifierQuery::Unspent)

@@ -10,10 +10,9 @@ and this library adheres to Rust's notion of
 ### Added
 
 - `WalletDb::set_switched_ironwood_key` records the viewing key of an account's
-  Ironwood addresses that commit to a Bonsai public key, and
-  `WalletDb::select_switched_ironwood_notes` lists the notes they received. The
-  account's balance and history include these notes. Ordinary input selection
-  leaves them out, since only a Bonsai payment can spend them.
+  Ironwood addresses that commit to a Bonsai public key. The account's balance
+  and history include the notes they received. Ordinary input selection leaves
+  them out, since only a Bonsai payment can spend them.
 - `wallet::init::migrations::ids::SWITCHED_IRONWOOD_KEYS`, the migration that
   stores them.
 

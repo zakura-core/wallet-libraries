@@ -1,6 +1,7 @@
 //! Exercise NU9 proposals on scanned SQLite wallets without a node.
 #[path = "single_note.rs"]
 mod single_note;
+use secrecy::ExposeSecret;
 use zakura_pir_client::recovery_witness::{Leaf, Pool, TreeState};
 use zcash_client_backend::{
     data_api::{
@@ -21,27 +22,45 @@ use zcash_protocol::{
     value::Zatoshis,
 };
 
+type Wallet = TestState<BlockCache, TestDb, LocalNetwork>;
+
 const ACTIVATION: u32 = 100_000;
 
-fn request(network: &LocalNetwork, pool: Pool) -> Request {
+/// The test account's spending keys.
+fn keys(st: &Wallet) -> SpendingKeys {
+    let seed = st.test_seed().unwrap().expose_secret();
+    SpendingKeys::from_seed(st.network(), seed, zip32::AccountId::ZERO).unwrap()
+}
+
+/// A new address of another wallet.
+fn stranger(st: &Wallet) -> IronwoodReceiver {
+    let keys = SpendingKeys::from_seed(st.network(), &[42; 32], zip32::AccountId::ZERO).unwrap();
+    IronwoodReceiver::from_keys(&keys, 0).unwrap()
+}
+
+/// What moves the old notes of `pool` out of it.
+fn request(st: &Wallet, pool: Pool) -> Request {
     use zcash_address::unified::PqScheme;
-    if pool == Pool::Sapling {
-        return Request::SaplingWithdrawal(PqTransparentReceiver::from_commitment(
-            network.network_type(),
+    match pool {
+        Pool::Sapling => Request::SaplingWithdrawal(PqTransparentReceiver::from_commitment(
+            st.network().network_type(),
             PqScheme::Bonsai,
             [3; 32],
-        ));
-    }
-    let keys = SpendingKeys::from_seed(network, &[42; 32], zip32::AccountId::ZERO).unwrap();
-    let receiver = IronwoodReceiver::from_keys(&keys, 0).unwrap();
-    if pool == Pool::Orchard {
-        Request::OrchardKeySwitch(receiver)
-    } else {
-        Request::IronwoodKeySwitch(receiver)
+        )),
+        Pool::Orchard => Request::OrchardKeySwitch,
+        Pool::Ironwood => Request::IronwoodKeySwitch,
     }
 }
 
-fn wallet() -> TestState<BlockCache, TestDb, LocalNetwork> {
+/// Stores the test account's switched key.
+fn store_switched_key(st: &mut Wallet) {
+    let (account, key) = (st.test_account().unwrap().id(), keys(st));
+    let key = key.payment_viewing_key().unwrap();
+    let db = st.wallet_mut().db_mut();
+    db.set_switched_ironwood_key(account, &key).unwrap();
+}
+
+fn wallet() -> Wallet {
     let activation = Some(BlockHeight::from_u32(ACTIVATION));
     TestBuilder::new()
         .with_network(LocalNetwork {
@@ -135,7 +154,7 @@ fn history_reads_pq_shielded_transactions_and_coin_tracking_only_those_with_coin
 fn a_later_note_can_cover_the_withdrawal_fee() {
     let mut st = wallet();
     let account = st.test_account().unwrap().id();
-    let recipient = request(st.network(), Pool::Sapling);
+    let recipient = request(&st, Pool::Sapling);
     let key = st.test_account_sapling().unwrap().clone();
     for value in [10_000, 10_000, 500_000] {
         st.generate_next_block(
@@ -155,9 +174,10 @@ fn a_later_note_can_cover_the_withdrawal_fee() {
 #[test]
 fn ironwood_prefers_a_different_transaction_only_if_it_can_pay_the_fee() {
     let mut st = wallet();
+    store_switched_key(&mut st);
     let account = st.test_account().unwrap().id();
     let key = IronwoodFvk(st.test_account_orchard().unwrap().clone());
-    let recipient = request(st.network(), Pool::Ironwood);
+    let recipient = request(&st, Pool::Ironwood);
     st.generate_and_scan_empty_blocks(3);
     let output = |v| {
         FakeCompactOutput::new(
@@ -170,9 +190,7 @@ fn ironwood_prefers_a_different_transaction_only_if_it_can_pay_the_fee() {
     let (tip, _, _) = st.generate_next_block_multi(&[output(10_000)]);
     st.wallet_mut().update_chain_tip(tip).unwrap();
     st.scan_cached_blocks(start, 2);
-    let review = |st: &TestState<BlockCache, TestDb, LocalNetwork>| {
-        propose(st.wallet().db(), st.network(), account, recipient).unwrap()
-    };
+    let review = |st: &Wallet| propose(st.wallet().db(), st.network(), account, recipient).unwrap();
     assert_eq!(review(&st).terms().outputs(), [8_000; 2]);
     let (tip, _, _) = st.generate_next_block_multi(&[output(60_000)]);
     st.wallet_mut().update_chain_tip(tip).unwrap();
@@ -184,7 +202,7 @@ fn ironwood_prefers_a_different_transaction_only_if_it_can_pay_the_fee() {
 fn a_missing_block_can_hide_a_spend_even_when_the_tip_was_scanned() {
     let mut st = wallet();
     let account = st.test_account().unwrap().id();
-    let recipient = request(st.network(), Pool::Sapling);
+    let recipient = request(&st, Pool::Sapling);
     let key = st.test_account_sapling().unwrap().clone();
     let value = Zatoshis::const_from_u64(200_000);
     let (start, _, nf) = st.generate_next_block(&key, AddressType::DefaultExternal, value);
