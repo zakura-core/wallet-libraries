@@ -1,6 +1,7 @@
 //! NU9 carries opaque payloads only in JoinSplits.
 use zcash_transaction_wire::{
-    DecodeError, TransactionView, ironwood_opaque_payload_hash, ironwood_opaque_payloads_digest,
+    DecodeError, OPAQUE_PAYLOAD_LEN, TransactionView, ironwood_opaque_payload_hash,
+    ironwood_opaque_payloads_digest,
 };
 
 #[test]
@@ -26,16 +27,16 @@ fn retired_ironwood_action_payloads_are_rejected() {
 
 #[test]
 fn independent_digest_vectors() {
-    let entry = [1; 1600];
+    let entry = [1; OPAQUE_PAYLOAD_LEN];
     assert_eq!(
         hex::encode(ironwood_opaque_payload_hash(&entry)),
-        "f38d4b4dec7be47ca3c504c2649c1bf8332e1231f0437f073b6233959501773e"
+        "5881fa5847ce110794c6d8e06640426dbdee96b37e7a0b01e657326380f9af5e"
     );
     assert_eq!(
         hex::encode(ironwood_opaque_payloads_digest([
             entry.as_slice(),
-            &[2; 1600]
+            &[2; OPAQUE_PAYLOAD_LEN]
         ])),
-        "315b47e076c7f79998371cb16593d7c575182162bcf12f62756b80a4d586e677"
+        "a7eadb78bcaeb1d4aafda01fb93a9655d5c2eeb728c2e62d0836ffe542f6dbb9"
     );
 }

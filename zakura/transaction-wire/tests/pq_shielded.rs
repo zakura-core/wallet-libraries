@@ -1,6 +1,6 @@
 mod common;
 
-use zcash_transaction_wire::TransactionView;
+use zcash_transaction_wire::{OPAQUE_PAYLOAD_LEN, TransactionView};
 
 const SAPLING: &[u8] = include_bytes!("fixtures/v7/sapling-withdrawal.bin");
 const ORCHARD: &[u8] = include_bytes!("fixtures/v7/orchard-key-switch.bin");
@@ -28,6 +28,9 @@ fn pq_shielded_requires_an_explicit_nu9_reader() {
         assert!(TransactionView::parse_prefix_with_pq_shielded(&bytes[..bytes.len() - 1]).is_err());
     }
     for old in [
+        include_bytes!("fixtures/v7/retired-1600-mixed-payment.bin").as_slice(),
+        include_bytes!("fixtures/v7/retired-1600-ironwood-key-switch.bin").as_slice(),
+        include_bytes!("fixtures/v7/retired-1600-orchard-key-switch.bin").as_slice(),
         include_bytes!("fixtures/v7/retired-2x2.bin").as_slice(),
         include_bytes!("fixtures/v7/retired-5x5.bin").as_slice(),
     ] {
@@ -68,7 +71,7 @@ fn payments_bind_payloads_in_order_and_reject_duplicate_inputs_across_records() 
     for out in two.outputs.iter().chain(&five.outputs) {
         let offset = common::offset_of(MIXED, out.payload);
         if let Some(prev) = previous {
-            assert_eq!(offset, prev + 1600);
+            assert_eq!(offset, prev + OPAQUE_PAYLOAD_LEN);
         }
         previous = Some(offset);
         let mut changed = MIXED.to_vec();

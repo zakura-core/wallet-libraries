@@ -354,7 +354,7 @@ pub struct Action<'a> {
 }
 
 /// Width of an Ironwood JoinSplit payload in bytes.
-pub const OPAQUE_PAYLOAD_LEN: usize = 1600;
+pub const OPAQUE_PAYLOAD_LEN: usize = 1_952;
 
 /// An Orchard or Ironwood bundle with at least one action.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -79,7 +79,7 @@ version = "0.2.0-rc.14"
 # Use mixed Ironwood payments and the shared fee quote until the next Common release.
 [common_git]
 git = "https://github.com/zakura-core/common.git"
-rev = "4671176c8498733bbd50e77a23ca71ac9c20bdd5"
+rev = "2fbf50b354efca7f2180cb249a6199941753913b"
 
 # Minimum compatible Common release; Cargo.lock records the tested versions.
 # The upstream dependency key is kept, so crate sources continue to say
