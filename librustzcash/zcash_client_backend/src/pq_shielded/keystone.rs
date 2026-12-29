@@ -53,7 +53,10 @@ pub fn keystone_keys_request() -> Vec<u8> {
 
 impl ViewingKeys {
     /// The keys in a Keystone's `reply` to [`keystone_keys_request`]. Check that
-    /// [`legacy_viewing_key`](Self::legacy_viewing_key) is that of the account.
+    /// [`legacy_viewing_key`](Self::legacy_viewing_key) is that of the account. The reply isn't
+    /// signed, so one from somebody else could have their Bonsai key, which can spend what the new
+    /// addresses receive. Have the user check the first address of
+    /// [`payment_viewing_key`](Self::payment_viewing_key) on the device before it is shared.
     pub fn from_keystone(reply: &[u8]) -> Result<Self, Error> {
         let keys = body(reply, KEYS_REPLY)?;
         (keys.try_into().ok().and_then(Self::from_bytes))
