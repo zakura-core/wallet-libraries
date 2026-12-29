@@ -2,9 +2,12 @@
 //! secret, in the transactions of NU9 as they are.
 //!
 //! It shows that wallets can add such a scheme without a change to consensus, and that a wallet
-//! finds every payment by reading blocks, without a private query to a server. The key
-//! derivation, the tag and the addresses are stand-ins. No wallet scheme has been chosen, and
-//! this one must not be used.
+//! finds every payment from the tags of outputs alone, without trying to decrypt each output or
+//! sending a private query to a server. The tags follow the Ironwood payment discovery draft: a
+//! first payment to an address carries a hash of the address, and later payments from the same
+//! sender, and change, carry tags made from a counter and a secret that only the two sides know.
+//! The key derivation, the hashes and the addresses are stand-ins. No wallet scheme has been
+//! chosen, and this one must not be used.
 use std::{
     collections::{BTreeSet, HashMap},
     slice,
@@ -52,12 +55,20 @@ use crate::decrypt_transaction_with_switched_keys;
 mod kemeleon;
 
 const TAG_LEN: usize = 32;
+/// The part of a tag that a wallet looks up. The rest of a tag that follows a counter binds it to
+/// its output.
+const LOOKUP_LEN: usize = 16;
+/// How many counters past the highest one it has seen a wallet watches for, so that payments may
+/// arrive out of order.
+const LOOKAHEAD: u64 = 3;
 const FEE: Zatoshis = Zatoshis::const_from_u64(800);
 /// Each key encrypts one plaintext, as in note encryption.
 const NONCE: [u8; 12] = [0; 12];
 
 type Memo = [u8; 512];
 type Tag = [u8; TAG_LEN];
+type Lookup = [u8; LOOKUP_LEN];
+type NoteKey = [u8; 32];
 
 fn hash<const L: usize>(personal: &[u8; 16], parts: &[&[u8]]) -> [u8; L] {
     let mut state = Params::new().hash_length(L).personal(personal).to_state();
@@ -133,16 +144,6 @@ impl Compact {
         hash(b"HybridTestOutKey", &parts)
     }
 
-    /// A tag that the recipient can compute without the ML-KEM ciphertext, so that it need not
-    /// download the ciphertexts of others. A real scheme must also weigh that this one tells
-    /// who can break ECDH, and knows an address, which outputs paid it.
-    fn tag(&self, ecdh: &[u8; 32]) -> Tag {
-        hash(
-            b"HybridTestTag___",
-            &[ecdh, &self.epk, &self.cmx.to_bytes()],
-        )
-    }
-
     fn received_ecdh(&self, ivk: &PreparedIncomingViewingKey) -> Option<[u8; 32]> {
         let epk = EphemeralKeyBytes(self.epk);
         let point = IronwoodDomain::prepare_epk(IronwoodDomain::epk(&epk)?);
@@ -166,14 +167,16 @@ struct HybridAddress {
     kem: MlKem1024PublicKey,
 }
 
-/// Encrypts `note` to the holder of both keys of `to`, for the fields that NU9 already has.
+/// Encrypts `note` to the holder of both keys of `to`, for the fields that NU9 already has, with
+/// `tag` at the end of the payload. Returns the key of the note's ciphertext too.
 fn deliver(
     note: Note,
     memo: Memo,
     to: &HybridAddress,
     ovk: &OutgoingViewingKey,
+    tag: Tag,
     rng: &mut impl CryptoRng,
-) -> (JoinSplitOutput, OpaquePayload) {
+) -> (JoinSplitOutput, OpaquePayload, NoteKey) {
     let esk = IronwoodDomain::derive_esk(&note).unwrap();
     let epk = IronwoodDomain::epk_bytes(&IronwoodDomain::ka_derive_public(&note, &esk));
     let fields = Compact {
@@ -186,7 +189,7 @@ fn deliver(
 
     let (ciphertext, kem) = mlkem1024::encapsulate(&to.kem, rng.random());
     let mut payload = kemeleon::encode(ciphertext.as_slice(), rng);
-    payload.extend(fields.tag(ecdh));
+    payload.extend(tag);
     let payload = OpaquePayload::from_bytes(payload).unwrap();
 
     let note_key = fields.note_key(ecdh, &kem, &payload);
@@ -206,7 +209,7 @@ fn deliver(
             &outgoing.concat(),
         ),
     );
-    (output, payload)
+    (output, payload, note_key)
 }
 
 fn split(payload: &OpaquePayload) -> (&[u8; kemeleon::ENCODED_LEN], Tag) {
@@ -214,12 +217,12 @@ fn split(payload: &OpaquePayload) -> (&[u8; kemeleon::ENCODED_LEN], Tag) {
     (encoded.try_into().unwrap(), tag.try_into().unwrap())
 }
 
-/// Reads an output with the two keys of an address.
+/// Reads an output with the two keys of an address. Returns the key of the note's ciphertext too.
 fn receive(
     ivk: &PreparedIncomingViewingKey,
     kem: &MlKem1024KeyPair,
     item: &OutputRef<'_>,
-) -> Option<(Note, Memo)> {
+) -> Option<(Note, Memo, NoteKey)> {
     let fields = Compact::of(item.output);
     let ciphertext = kemeleon::decode(split(item.payload).0).into();
     let secret = mlkem1024::decapsulate(kem.private_key(), &ciphertext);
@@ -227,24 +230,26 @@ fn receive(
     let plaintext = NotePlaintextBytes(open(&key, item.output.enc_ciphertext())?);
     let domain = IronwoodDomain::for_rho(item.rho);
     let (note, _) = domain.parse_note_plaintext_without_memo_ivk(ivk, &plaintext.0)?;
-    fields
-        .is_of(&note)
-        .then(|| (note, domain.extract_memo(&plaintext)))
+    let memo = domain.extract_memo(&plaintext);
+    fields.is_of(&note).then_some((note, memo, key))
 }
 
-/// Reads an output that the holder of `ovk` sent.
-fn recover(ovk: &OutgoingViewingKey, item: &OutputRef<'_>) -> Option<(Note, Memo)> {
+/// Reads an output that the holder of `ovk` sent. Returns the key of the note's ciphertext too.
+fn recover(ovk: &OutgoingViewingKey, item: &OutputRef<'_>) -> Option<(Note, Memo, NoteKey)> {
     let fields = Compact::of(item.output);
     let key = fields.outgoing_key(ovk, item.rho, item.payload);
     let outgoing = OutPlaintextBytes(open(&key, item.output.out_ciphertext())?);
     let to = IronwoodDomain::extract_pk_d(&outgoing)?;
-    let key = outgoing.0[32..].try_into().unwrap();
-    let plaintext = NotePlaintextBytes(open(key, item.output.enc_ciphertext())?);
+    let key: NoteKey = outgoing.0[32..].try_into().unwrap();
+    let plaintext = NotePlaintextBytes(open(&key, item.output.enc_ciphertext())?);
     let domain = IronwoodDomain::for_rho(item.rho);
     let (note, _) = domain.parse_note_plaintext_without_memo_ovk(&to, &plaintext)?;
-    fields
-        .is_of(&note)
-        .then(|| (note, domain.extract_memo(&plaintext)))
+    let memo = domain.extract_memo(&plaintext);
+    fields.is_of(&note).then_some((note, memo, key))
+}
+
+fn without_key((note, memo, _): (Note, Memo, NoteKey)) -> (Note, Memo) {
+    (note, memo)
 }
 
 /// A wallet, which its spending key and the addresses it has given out restore.
@@ -290,7 +295,232 @@ impl Wallet {
 
     fn receive(&self, item: &OutputRef<'_>) -> Option<(Note, Memo)> {
         let mut issued = self.issued.iter();
-        issued.find_map(|at| receive(&self.ivk(at.0), &self.kem(*at), item))
+        let found = issued.find_map(|at| receive(&self.ivk(at.0), &self.kem(*at), item));
+        found.map(without_key)
+    }
+
+    /// The secret of the counter that tags the wallet's change.
+    fn change_key(&self) -> [u8; 32] {
+        hash(b"HybridTestChgKey", &[self.sk.to_bytes()])
+    }
+}
+
+/// The tag of a first payment to `to`, which anyone who has the address can compute. The draft
+/// also hashes the genesis block of the network.
+fn first_tag(to: &HybridAddress) -> Tag {
+    let kem: [u8; 32] = hash(b"HybridTestKemDgs", &[to.kem.as_slice()]);
+    hash(
+        b"HybridTestFirst_",
+        &[&to.address.to_raw_address_bytes(), &kem],
+    )
+}
+
+/// The secret of the channel that a first payment opens. Its recipient learns it by reading the
+/// payment, and its sender by recovering it.
+fn channel_secret(note_key: &NoteKey) -> [u8; 32] {
+    hash(b"HybridTestChanKy", &[note_key])
+}
+
+fn sequence_lookup(secret: &[u8; 32], counter: u64) -> Lookup {
+    hash(b"HybridTestSeqLkp", &[secret, &counter.to_le_bytes()])
+}
+
+/// The tag of the output with `counter` in the sequence of `secret`. Its first half finds the
+/// output, and its second binds the tag to the output, so that whoever copies the tag of a payment
+/// onto another payment that is mined first does not take its place.
+fn sequence_tag(secret: &[u8; 32], counter: u64, cmx: &ExtractedNoteCommitment) -> Tag {
+    let parts: [&[u8]; 3] = [secret, &counter.to_le_bytes(), &cmx.to_bytes()];
+    let bind: [u8; TAG_LEN - LOOKUP_LEN] = hash(b"HybridTestSeqBnd", &parts);
+    let mut tag = [0; TAG_LEN];
+    tag[..LOOKUP_LEN].copy_from_slice(&sequence_lookup(secret, counter));
+    tag[LOOKUP_LEN..].copy_from_slice(&bind);
+    tag
+}
+
+fn lookup(tag: &Tag) -> Lookup {
+    tag[..LOOKUP_LEN].try_into().unwrap()
+}
+
+/// What a sender keeps to tag its outputs: for each address it has paid, the secret of the
+/// channel that its first payment there opened and the counter of the next payment, and the
+/// counter of its next change.
+#[derive(Debug, Default, PartialEq)]
+struct Book {
+    channels: HashMap<[u8; 43], ([u8; 32], u64)>,
+    change: u64,
+}
+
+impl Book {
+    /// Delivers `note` to `to` with the tag that comes next, and remembers the channel that a
+    /// first payment opens.
+    fn deliver(
+        &mut self,
+        sender: &Wallet,
+        note: Note,
+        memo: Memo,
+        to: &HybridAddress,
+        rng: &mut impl CryptoRng,
+    ) -> (JoinSplitOutput, OpaquePayload) {
+        let cmx = note.commitment().into();
+        let at = to.address.to_raw_address_bytes();
+        let is_change = at == sender.address(CHANGE).address.to_raw_address_bytes();
+        let channel = self.channels.get_mut(&at).filter(|_| !is_change);
+        let tag = match channel {
+            _ if is_change => {
+                self.change += 1;
+                sequence_tag(&sender.change_key(), self.change - 1, &cmx)
+            }
+            Some((secret, next)) => {
+                *next += 1;
+                sequence_tag(secret, *next - 1, &cmx)
+            }
+            None => first_tag(to),
+        };
+        let (output, payload, key) = deliver(note, memo, to, &sender.ovk(), tag, rng);
+        if !is_change && !self.channels.contains_key(&at) {
+            self.channels.insert(at, (channel_secret(&key), 0));
+        }
+        (output, payload)
+    }
+
+    /// Rebuilds the book of `sender` from its spending key and the blocks, by recovering what it
+    /// sent.
+    fn restore(sender: &Wallet, blocks: &[Vec<u8>]) -> Self {
+        let mut book = Self::default();
+        let change = sender.address(CHANGE).address.to_raw_address_bytes();
+        let (ovk, change_key) = (sender.ovk(), sender.change_key());
+        for transaction in blocks.iter().flat_map(|block| read_block(block)) {
+            for (_, item) in outputs(&transaction) {
+                let Some((note, _, key)) = recover(&ovk, &item) else {
+                    continue;
+                };
+                let (tag, cmx) = (split(item.payload).1, item.output.cmx());
+                let follows = |secret: &[u8; 32], next: u64| {
+                    (0..next + LOOKAHEAD).find(|counter| sequence_tag(secret, *counter, cmx) == tag)
+                };
+                let at = note.recipient().to_raw_address_bytes();
+                if at == change {
+                    if let Some(counter) = follows(&change_key, book.change) {
+                        book.change = book.change.max(counter + 1);
+                    }
+                    continue;
+                }
+                let channel = book.channels.get(&at);
+                match channel.and_then(|(secret, next)| follows(secret, *next)) {
+                    Some(counter) => {
+                        let next = &mut book.channels.get_mut(&at).unwrap().1;
+                        *next = (*next).max(counter + 1);
+                    }
+                    // Any other tag is a first payment, which opens a channel in its place.
+                    None => {
+                        book.channels.insert(at, (channel_secret(&key), 0));
+                    }
+                }
+            }
+        }
+        book
+    }
+}
+
+/// What a tag that a recipient watches for means.
+#[derive(Clone, Copy, Debug)]
+enum Expect {
+    /// A first payment to an address.
+    First((Scope, u32)),
+    /// The payment with a counter in a channel.
+    Channel(usize, u64),
+    /// The change with a counter.
+    Change(u64),
+}
+
+/// The counters of a sequence that a wallet has seen. It watches for the others, up to
+/// `LOOKAHEAD` past the highest.
+#[derive(Debug, Default)]
+struct Counters(BTreeSet<u64>);
+
+impl Counters {
+    fn watched(&self) -> impl Iterator<Item = u64> + '_ {
+        let end = self.0.last().map_or(0, |last| last + 1) + LOOKAHEAD;
+        (0..end).filter(|counter| !self.0.contains(counter))
+    }
+}
+
+/// A channel that a first payment to an address opened.
+#[derive(Debug)]
+struct Channel {
+    at: (Scope, u32),
+    secret: [u8; 32],
+    seen: Counters,
+}
+
+/// What a recipient keeps while it scans: the channels that first payments opened, and the change
+/// it has seen.
+struct Watch<'a> {
+    wallet: &'a Wallet,
+    channels: Vec<Channel>,
+    change: Counters,
+}
+
+impl<'a> Watch<'a> {
+    fn new(wallet: &'a Wallet) -> Self {
+        Self {
+            wallet,
+            channels: vec![],
+            change: Counters::default(),
+        }
+    }
+
+    /// The tags that the wallet watches for, by the part of each that it looks up.
+    fn expected(&self) -> HashMap<Lookup, Expect> {
+        let issued = self.wallet.issued.iter();
+        let firsts = issued.filter(|at| at.0 == EXTERNAL).map(|at| {
+            let tag = first_tag(&self.wallet.address(*at));
+            (lookup(&tag), Expect::First(*at))
+        });
+        let channels = self.channels.iter().enumerate().flat_map(|(n, channel)| {
+            let watched = channel.seen.watched();
+            watched.map(move |c| (sequence_lookup(&channel.secret, c), Expect::Channel(n, c)))
+        });
+        let key = self.wallet.change_key();
+        let change = self
+            .change
+            .watched()
+            .map(|c| (sequence_lookup(&key, c), Expect::Change(c)));
+        let change = change.filter(|_| self.wallet.issued.contains(&CHANGE));
+        firsts.chain(channels).chain(change).collect()
+    }
+
+    /// Reads an output whose tag the wallet watched for, and follows what it opens or continues.
+    /// A tag that does not belong to its output, or an output that does not open, changes
+    /// nothing.
+    fn accept(&mut self, expect: Expect, item: &OutputRef<'_>) -> Option<(Note, Memo)> {
+        let (tag, cmx) = (split(item.payload).1, item.output.cmx());
+        let bound = |secret: &[u8; 32], counter| sequence_tag(secret, counter, cmx) == tag;
+        let at = match expect {
+            Expect::First(at) => at,
+            Expect::Channel(n, counter) => {
+                let channel = &self.channels[n];
+                bound(&channel.secret, counter).then_some(channel.at)?
+            }
+            Expect::Change(counter) => {
+                bound(&self.wallet.change_key(), counter).then_some(CHANGE)?
+            }
+        };
+        let (note, memo, key) = receive(&self.wallet.ivk(at.0), &self.wallet.kem(at), item)?;
+        match expect {
+            Expect::First(at) => self.channels.push(Channel {
+                at,
+                secret: channel_secret(&key),
+                seen: Counters::default(),
+            }),
+            Expect::Channel(n, counter) => {
+                self.channels[n].seen.0.insert(counter);
+            }
+            Expect::Change(counter) => {
+                self.change.0.insert(counter);
+            }
+        }
+        Some((note, memo))
     }
 }
 
@@ -377,71 +607,75 @@ fn scan_today(wallet: &Wallet, blocks: &[Vec<u8>]) -> Vec<Found> {
     found
 }
 
-/// What a server can index of an output, taken from the chain as senders publish it.
-struct Indexed {
-    txid: TxId,
-    position: usize,
-    fields: Compact,
-    tag: Tag,
+/// What a wallet downloads before any payload: the tag of each output, block by block.
+fn tags(blocks: &[Vec<u8>]) -> Vec<Vec<Tag>> {
+    let tags = |transaction: &Transaction| {
+        let tags = outputs(transaction).map(|(_, item)| split(item.payload).1);
+        tags.collect::<Vec<_>>()
+    };
+    let blocks = blocks.iter().map(|block| read_block(block));
+    blocks
+        .map(|block| block.iter().flat_map(tags).collect())
+        .collect()
 }
 
-fn index(blocks: &[Vec<u8>]) -> Vec<Indexed> {
-    let mut entries = vec![];
-    for transaction in blocks.iter().flat_map(|block| read_block(block)) {
-        let txid = transaction.txid();
-        entries.extend(outputs(&transaction).map(|(position, item)| Indexed {
-            txid,
-            position,
-            fields: Compact::of(item.output),
-            tag: split(item.payload).1,
-        }));
-    }
-    entries
-}
-
-/// The scan that reads tags first. It asks `fetch` only for the transactions whose tags match,
-/// and does not trust what it gets.
-fn scan_tags(
-    wallet: &Wallet,
-    index: &[Indexed],
-    mut fetch: impl FnMut(TxId) -> Vec<u8>,
-) -> Vec<Found> {
-    let ivks = [Scope::External, Scope::Internal].map(|scope| wallet.ivk(scope));
-    let matches = index.iter().filter(|entry| {
-        let mut shared = ivks.iter().map(|ivk| entry.fields.received_ecdh(ivk));
-        shared.any(|ecdh| ecdh.is_some_and(|ecdh| entry.fields.tag(&ecdh) == entry.tag))
-    });
+/// The scan that reads tags first. It looks each one up among those it watches for, asks `fetch`
+/// only for the blocks that hold a match, and does not trust what it gets. Returns what it found
+/// and what it watched for at the end.
+fn scan_tags<'a>(
+    wallet: &'a Wallet,
+    tags: &[Vec<Tag>],
+    mut fetch: impl FnMut(usize) -> Vec<u8>,
+) -> (Vec<Found>, Watch<'a>) {
+    let mut watch = Watch::new(wallet);
+    let mut expected = watch.expected();
     let mut found = vec![];
-    for entry in matches {
-        let transaction = read_transaction(&mut &fetch(entry.txid)[..]);
-        if transaction.txid() != entry.txid {
-            continue;
-        }
-        let (_, item) = outputs(&transaction).nth(entry.position).unwrap();
-        if let Some((note, memo)) = wallet.receive(&item) {
-            let (txid, position) = (entry.txid, entry.position);
-            found.push(Found {
-                txid,
-                position,
-                note,
-                memo,
+    for (height, tags) in tags.iter().enumerate() {
+        let mut block = None;
+        for (n, tag) in tags.iter().enumerate() {
+            let Some(&expect) = expected.get(&lookup(tag)) else {
+                continue;
+            };
+            let block = block.get_or_insert_with(|| read_block(&fetch(height)));
+            let mut all = block.iter().flat_map(|transaction| {
+                let txid = transaction.txid();
+                outputs(transaction).map(move |(position, item)| (txid, position, item))
             });
+            let Some((txid, position, item)) = all.nth(n) else {
+                continue;
+            };
+            if let Some((note, memo)) = watch.accept(expect, &item) {
+                found.push(Found {
+                    txid,
+                    position,
+                    note,
+                    memo,
+                });
+                expected = watch.expected();
+            }
         }
     }
-    found
+    (found, watch)
 }
 
 /// An output to make: a hybrid one, or one that a wallet of today makes.
 #[allow(clippy::large_enum_variant)]
 enum Pay {
     Hybrid(HybridAddress, u64),
+    /// A hybrid output with a tag that its sender chose.
+    Tagged(HybridAddress, u64, Tag),
     Today(Address, u64),
 }
 
 /// A payment with one JoinSplit for each of `records`, which has as many inputs as outputs. Its
 /// inputs do not exist and bytes stand in for its proofs, which a scan does not read. The memo
-/// of an output is its position.
-fn pay(sender: &Wallet, records: Vec<Vec<Pay>>, rng: &mut StdRng) -> (Transaction, Vec<Note>) {
+/// of an output is its position. `book` tags the hybrid outputs.
+fn pay(
+    sender: &Wallet,
+    book: &mut Book,
+    records: Vec<Vec<Pay>>,
+    rng: &mut StdRng,
+) -> (Transaction, Vec<Note>) {
     let mut notes = vec![];
     let count = records.len();
     let encrypted = records.into_iter().enumerate().map(|(record, pays)| {
@@ -460,13 +694,19 @@ fn pay(sender: &Wallet, records: Vec<Vec<Pay>>, rng: &mut StdRng) -> (Transactio
                     }
                 };
                 let (Pay::Hybrid(HybridAddress { address, .. }, value)
+                | Pay::Tagged(HybridAddress { address, .. }, value, _)
                 | Pay::Today(address, value)) = &pay;
                 let value = NoteValue::from_raw(*value);
                 let note = Note::from_parts(*address, value, rho, rseed, NoteVersion::V3).unwrap();
                 let memo = [notes.len() as u8; 512];
                 notes.push(note);
                 match &pay {
-                    Pay::Hybrid(to, _) => deliver(note, memo, to, &sender.ovk(), rng),
+                    Pay::Hybrid(to, _) => book.deliver(sender, note, memo, to, rng),
+                    Pay::Tagged(to, _, tag) => {
+                        let (output, payload, _) =
+                            deliver(note, memo, to, &sender.ovk(), *tag, rng);
+                        (output, payload)
+                    }
                     Pay::Today(..) => {
                         JoinSplitOutput::encrypt(Some(&sender.ovk()), note, memo, rng).unwrap()
                     }
@@ -527,14 +767,16 @@ fn local_scans_find_every_payment() {
         empty(rng),
         empty(rng),
     ];
-    let (one, one_notes) = pay(&alice, vec![record], rng);
+    let mut book = Book::default();
+    let (one, one_notes) = pay(&alice, &mut book, vec![record], rng);
     let today = |rng: &mut StdRng, value| Pay::Today(stranger(rng).address, value);
     let unrelated = [(); 3].map(|()| {
         let record = vec![today(rng, 5), Pay::Hybrid(stranger(rng), 6)];
-        pay(&Wallet::restore(spending_key(3), &[]), vec![record], rng).0
+        let sender = Wallet::restore(spending_key(3), &[]);
+        pay(&sender, &mut Book::default(), vec![record], rng).0
     });
     let classical = Pay::Today(bob.address(first).address, 11);
-    let (old, old_notes) = pay(&alice, vec![vec![classical, today(rng, 0)]], rng);
+    let (old, old_notes) = pay(&alice, &mut book, vec![vec![classical, today(rng, 0)]], rng);
     let five = vec![
         empty(rng),
         to_bob(second, 8),
@@ -543,7 +785,7 @@ fn local_scans_find_every_payment() {
         empty(rng),
     ];
     let two = vec![change(2), to_bob(first, 10)];
-    let (last, last_notes) = pay(&alice, vec![five, two], rng);
+    let (last, last_notes) = pay(&alice, &mut book, vec![five, two], rng);
 
     let blocks = [
         block(&[unrelated[0].clone(), one.clone()]),
@@ -566,29 +808,28 @@ fn local_scans_find_every_payment() {
     let bobs = expect(&[(&one, &one_notes, &[0]), (&last, &last_notes, &[1, 3, 6])]);
     let alices = expect(&[(&one, &one_notes, &[1]), (&last, &last_notes, &[2, 5])]);
 
-    let entries = index(&blocks);
-    assert_eq!(entries.len(), 5 + 3 * 2 + 2 + 7);
+    let tags = tags(&blocks);
+    assert_eq!(tags.iter().map(Vec::len).sum::<usize>(), 5 + 3 * 2 + 2 + 7);
     for (wallet, expected) in [(&bob, &bobs), (&alice, &alices)] {
         assert_eq!(&scan(&blocks, |item| wallet.receive(item)), expected);
 
-        // Tags lead to the same payments, and to no transaction without one.
+        // Tags lead to the same payments, and the wallet downloads only the blocks that hold
+        // them.
         let mut fetched = BTreeSet::new();
-        let found = scan_tags(wallet, &entries, |txid| {
-            fetched.insert(txid);
-            let mut all = blocks.iter().flat_map(|block| read_block(block));
-            let mut bytes = vec![];
-            let transaction = all.find(|transaction| transaction.txid() == txid);
-            transaction.unwrap().write(&mut bytes).unwrap();
-            bytes
+        let (found, _) = scan_tags(wallet, &tags, |height| {
+            fetched.insert(height);
+            blocks[height].clone()
         });
         assert_eq!(&found, expected);
-        assert_eq!(fetched, BTreeSet::from([one.txid(), last.txid()]));
+        assert_eq!(fetched, BTreeSet::from([0, 2]));
 
-        // A server that sends another transaction makes the wallet miss payments, not accept it.
-        let mut bytes = vec![];
-        old.write(&mut bytes).unwrap();
-        assert!(scan_tags(wallet, &entries, |_| bytes.clone()).is_empty());
+        // A server that sends another block makes the wallet miss payments, not accept others.
+        let (found, _) = scan_tags(wallet, &tags, |_| blocks[1].clone());
+        assert!(found.is_empty());
     }
+
+    // The sender rebuilds what it keeps to tag its outputs from the blocks alone.
+    assert_eq!(Book::restore(&alice, &blocks), book);
 
     // A wallet that does not know it gave out the second address misses what that received.
     let forgetful = Wallet::restore(spending_key(2), &[first]);
@@ -605,11 +846,164 @@ fn local_scans_find_every_payment() {
     assert_eq!(scan_today(&alice, &blocks), sent);
 
     // The sender recovers each hybrid output, and nobody else does.
-    let sent = scan(&blocks, |item| recover(&alice.ovk(), item));
+    let sent = scan(&blocks, |item| recover(&alice.ovk(), item).map(without_key));
     let all: [&[usize]; 2] = [&[0, 1, 2, 3, 4], &[0, 1, 2, 3, 4, 5, 6]];
     let expected = expect(&[(&one, &one_notes, all[0]), (&last, &last_notes, all[1])]);
     assert_eq!(sent, expected);
-    assert!(scan(&blocks, |item| recover(&bob.ovk(), item)).is_empty());
+    assert!(scan(&blocks, |item| recover(&bob.ovk(), item).map(without_key)).is_empty());
+}
+
+/// A record that pays `to` and a stranger nothing.
+fn to_one(to: HybridAddress, value: u64, rng: &mut StdRng) -> Vec<Pay> {
+    vec![Pay::Hybrid(to, value), Pay::Hybrid(stranger(rng), 0)]
+}
+
+/// Payments from one sender to one address after the first follow the channel that the first
+/// opened, also out of order, and a tag copied onto another payment that is mined first does not
+/// take the place of the payment it came from.
+#[test]
+fn repeat_payments_follow_their_channel() {
+    let mut rng = StdRng::seed_from_u64(6);
+    let rng = &mut rng;
+    let at = (EXTERNAL, 0);
+    let alice = Wallet::restore(spending_key(1), &[]);
+    let bob = Wallet::restore(spending_key(2), &[at]);
+    let mut book = Book::default();
+    let payments: Vec<_> = (1..=5)
+        .map(|value| {
+            pay(
+                &alice,
+                &mut book,
+                vec![to_one(bob.address(at), value, rng)],
+                rng,
+            )
+            .0
+        })
+        .collect();
+
+    // Someone who sees the fourth payment before it is mined pays Bob with its tag.
+    let (_, item) = outputs(&payments[3]).next().unwrap();
+    let copied = split(item.payload).1;
+    let record = vec![
+        Pay::Tagged(bob.address(at), 1, copied),
+        Pay::Hybrid(stranger(rng), 0),
+    ];
+    let mallory = Wallet::restore(spending_key(3), &[]);
+    let copy = pay(&mallory, &mut Book::default(), vec![record], rng).0;
+
+    let order = [0, 2, 1, 5, 4, 3].map(|n| payments.get(n).unwrap_or(&copy));
+    let blocks = order.map(|transaction| block(slice::from_ref(transaction)));
+    let all = scan(&blocks, |item| bob.receive(item));
+    assert_eq!(all.len(), 6);
+    let (found, watch) = scan_tags(&bob, &tags(&blocks), |height| blocks[height].clone());
+    let genuine: Vec<_> = all.into_iter().filter(|f| f.txid != copy.txid()).collect();
+    assert_eq!(found, genuine);
+    assert_eq!(watch.channels.len(), 1);
+}
+
+/// A sender restored from its spending key and the blocks continues its channels and its change
+/// without using a counter twice, and the recipient finds every payment.
+#[test]
+fn restored_senders_continue_their_channels() {
+    let mut rng = StdRng::seed_from_u64(7);
+    let rng = &mut rng;
+    let at = (EXTERNAL, 0);
+    let alice = Wallet::restore(spending_key(1), &[CHANGE]);
+    let bob = Wallet::restore(spending_key(2), &[at]);
+    let record = |value| {
+        vec![
+            Pay::Hybrid(bob.address(at), value),
+            Pay::Hybrid(alice.address(CHANGE), value),
+        ]
+    };
+    let mut book = Book::default();
+    let mut blocks = vec![];
+    for value in [1, 2] {
+        let (transaction, _) = pay(&alice, &mut book, vec![record(value)], rng);
+        blocks.push(block(&[transaction]));
+    }
+    let mut restored = Book::restore(&alice, &blocks);
+    assert_eq!(restored, book);
+    let (transaction, _) = pay(&alice, &mut restored, vec![record(3)], rng);
+    blocks.push(block(&[transaction]));
+
+    let tags = tags(&blocks);
+    let all: Vec<_> = tags.iter().flatten().collect();
+    assert_eq!(BTreeSet::from_iter(&all).len(), all.len());
+    for wallet in [&bob, &alice] {
+        let (found, _) = scan_tags(wallet, &tags, |height| blocks[height].clone());
+        assert_eq!(found, scan(&blocks, |item| wallet.receive(item)));
+        assert_eq!(found.len(), 3);
+    }
+}
+
+/// Payers who each get an address of their own leave no tag on the chain twice. Only first
+/// payments to one address share a tag.
+#[test]
+fn only_first_payments_to_one_address_share_a_tag() {
+    let mut rng = StdRng::seed_from_u64(8);
+    let rng = &mut rng;
+    let published = (EXTERNAL, 0);
+    let own = [1, 2, 3].map(|index| (EXTERNAL, index));
+    let bob = Wallet::restore(spending_key(2), &[published, own[0], own[1], own[2]]);
+    let mut transactions = vec![];
+    for (byte, at) in (10..).zip(own) {
+        let payer = Wallet::restore(spending_key(byte), &[CHANGE]);
+        let mut book = Book::default();
+        for value in [1, 2] {
+            let record = vec![
+                Pay::Hybrid(bob.address(at), value),
+                Pay::Hybrid(payer.address(CHANGE), value),
+            ];
+            transactions.push(pay(&payer, &mut book, vec![record], rng).0);
+        }
+    }
+    for byte in [20, 21] {
+        let donor = Wallet::restore(spending_key(byte), &[]);
+        let record = to_one(bob.address(published), 5, rng);
+        transactions.push(pay(&donor, &mut Book::default(), vec![record], rng).0);
+    }
+    let blocks = [block(&transactions)];
+
+    let tags = tags(&blocks);
+    let mut counts = HashMap::<Tag, usize>::new();
+    for tag in tags.iter().flatten() {
+        *counts.entry(*tag).or_default() += 1;
+    }
+    let repeated: Vec<_> = counts.into_iter().filter(|(_, count)| *count > 1).collect();
+    assert_eq!(repeated, [(first_tag(&bob.address(published)), 2)]);
+    let (found, _) = scan_tags(&bob, &tags, |_| blocks[0].clone());
+    assert_eq!(found, scan(&blocks, |item| bob.receive(item)));
+    assert_eq!(found.len(), 3 * 2 + 2);
+}
+
+/// Tiny first payments open a channel each, and the wallet still finds every payment by its tags.
+#[test]
+fn dust_opens_channels_without_hiding_payments() {
+    let mut rng = StdRng::seed_from_u64(9);
+    let rng = &mut rng;
+    let at = (EXTERNAL, 0);
+    let bob = Wallet::restore(spending_key(2), &[at]);
+    let first = first_tag(&bob.address(at));
+    let dust = (0..4).map(|_| {
+        (0..5)
+            .map(|_| Pay::Tagged(bob.address(at), 1, first))
+            .collect()
+    });
+    let mallory = Wallet::restore(spending_key(3), &[]);
+    let mut transactions = vec![pay(&mallory, &mut Book::default(), dust.collect(), rng).0];
+    let alice = Wallet::restore(spending_key(1), &[]);
+    let mut book = Book::default();
+    for value in [7, 8, 9] {
+        let record = to_one(bob.address(at), value, rng);
+        transactions.push(pay(&alice, &mut book, vec![record], rng).0);
+    }
+    let blocks = [block(&transactions)];
+
+    let (found, watch) = scan_tags(&bob, &tags(&blocks), |_| blocks[0].clone());
+    assert_eq!(found, scan(&blocks, |item| bob.receive(item)));
+    assert_eq!(found.len(), 4 * 5 + 3);
+    assert_eq!(watch.channels.len(), 4 * 5 + 1);
 }
 
 /// Neither secret opens a note without the other, nor do both with any byte of the payload
@@ -623,17 +1017,17 @@ fn a_hybrid_note_needs_both_secrets() {
         Pay::Hybrid(bob.address(at), 7),
         Pay::Hybrid(stranger(&mut rng), 0),
     ];
-    let (transaction, notes) = pay(&other, vec![record], &mut rng);
+    let (transaction, notes) = pay(&other, &mut Book::default(), vec![record], &mut rng);
     let (_, item) = outputs(&transaction).next().unwrap();
 
     let right = (bob.ivk(EXTERNAL), bob.kem(at));
     let opened = Some((notes[0], [0; 512]));
-    assert_eq!(receive(&right.0, &right.1, &item), opened);
+    assert_eq!(receive(&right.0, &right.1, &item).map(without_key), opened);
     for wrong in [&other.ivk(EXTERNAL), &bob.ivk(Scope::Internal)] {
-        assert_eq!(receive(wrong, &right.1, &item), None);
+        assert!(receive(wrong, &right.1, &item).is_none());
     }
     for wrong in [&other.kem(at), &bob.kem(elsewhere)] {
-        assert_eq!(receive(&right.0, wrong, &item), None);
+        assert!(receive(&right.0, wrong, &item).is_none());
     }
     let domain = IronwoodDomain::for_rho(item.rho);
     assert!(try_note_decryption(&domain, &right.0, item.output).is_none());
@@ -642,11 +1036,9 @@ fn a_hybrid_note_needs_both_secrets() {
         let mut changed = item.payload.as_bytes().to_vec();
         changed[position] ^= 1;
         let payload = &OpaquePayload::from_bytes(changed).unwrap();
-        assert_eq!(
-            receive(&right.0, &right.1, &OutputRef { payload, ..item }),
-            None
-        );
-        assert_eq!(recover(&other.ovk(), &OutputRef { payload, ..item }), None);
+        let changed = OutputRef { payload, ..item };
+        assert!(receive(&right.0, &right.1, &changed).is_none());
+        assert!(recover(&other.ovk(), &changed).is_none());
     }
 }
 
@@ -676,7 +1068,7 @@ fn hybrid_payloads_look_like_filler() {
     let (mut popular, mut leading) = ([0; 2], [0; 2]);
     for _ in 0..COUNT {
         let record = vec![Pay::Hybrid(to.clone(), 1), Pay::Today(to.address, 1)];
-        let (transaction, _) = pay(&sender, vec![record], &mut rng);
+        let (transaction, _) = pay(&sender, &mut Book::default(), vec![record], &mut rng);
         for (kind, item) in outputs(&transaction) {
             let payload = item.payload.as_bytes();
             popular[kind] += popular_coefficients(payload);
@@ -727,36 +1119,37 @@ fn a_proved_hybrid_payment_is_received_and_spent() {
     let [alice, bob] = [1, 2].map(|byte| Wallet::restore(spending_key(byte), &[at, CHANGE]));
     let key = BonsaiJoinSplitKey::<2>::new().unwrap();
 
-    let mut prove = |sender: &Wallet, notes: [Note; 2], to: &Wallet, values: [u64; 2]| {
-        let leaves = notes.each_ref().map(LegacyLeaf::from);
-        let tree = RecoveryTree::build(leaves).unwrap();
-        let inputs = [0, 1].map(|i| (notes[i], tree.path(i as u32, leaves[i]).unwrap()));
-        let to = [to.address(at), sender.address(CHANGE)];
-        let outputs = [0, 1].map(|i| (to[i].address, NoteValue::from_raw(values[i])));
-        let anchor = tree.anchor();
-        let witness =
-            JoinSplitWitness::<2>::new(sender.fvk.clone(), anchor, inputs, outputs, &mut rng)
+    let mut prove =
+        |sender: &Wallet, book: &mut Book, notes: [Note; 2], to: &Wallet, values: [u64; 2]| {
+            let leaves = notes.each_ref().map(LegacyLeaf::from);
+            let tree = RecoveryTree::build(leaves).unwrap();
+            let inputs = [0, 1].map(|i| (notes[i], tree.path(i as u32, leaves[i]).unwrap()));
+            let to = [to.address(at), sender.address(CHANGE)];
+            let outputs = [0, 1].map(|i| (to[i].address, NoteValue::from_raw(values[i])));
+            let anchor = tree.anchor();
+            let witness =
+                JoinSplitWitness::<2>::new(sender.fvk.clone(), anchor, inputs, outputs, &mut rng)
+                    .unwrap();
+            let (outputs, payloads) = (witness.output_notes().iter().zip(&to))
+                .map(|(note, to)| book.deliver(sender, *note, [9; 512], to, &mut rng))
+                .unzip();
+            let joinsplit = JoinSplit {
+                nullifiers: witness.nullifiers().to_vec(),
+                value_balance: FEE.into(),
+                outputs,
+            };
+            let encrypted = vec![EncryptedJoinSplit::new(joinsplit, payloads).unwrap()];
+            let effects = Effects::new(header(), FEE, JoinSplitKind::Payment, encrypted).unwrap();
+            let proof = key
+                .prove_with_spending_key(&sender.sk, &witness, effects.sighash(), 0)
                 .unwrap();
-        let (outputs, payloads) = (witness.output_notes().iter().zip(&to))
-            .map(|(note, to)| deliver(*note, [9; 512], to, &sender.ovk(), &mut rng))
-            .unzip();
-        let joinsplit = JoinSplit {
-            nullifiers: witness.nullifiers().to_vec(),
-            value_balance: FEE.into(),
-            outputs,
+            let authorization = Authorization {
+                anchor: anchor.to_bytes(),
+                proofs: vec![proof],
+                key_switch: None,
+            };
+            effects.authorize(authorization).unwrap()
         };
-        let encrypted = vec![EncryptedJoinSplit::new(joinsplit, payloads).unwrap()];
-        let effects = Effects::new(header(), FEE, JoinSplitKind::Payment, encrypted).unwrap();
-        let proof = key
-            .prove_with_spending_key(&sender.sk, &witness, effects.sighash(), 0)
-            .unwrap();
-        let authorization = Authorization {
-            anchor: anchor.to_bytes(),
-            proofs: vec![proof],
-            key_switch: None,
-        };
-        effects.authorize(authorization).unwrap()
-    };
 
     let coins = [1, 2].map(|seed| {
         let rho = Rho::from_bytes(&[seed; 32]).unwrap();
@@ -764,7 +1157,7 @@ fn a_proved_hybrid_payment_is_received_and_spent() {
         let to = alice.address(at).address;
         Note::from_parts(to, NoteValue::from_raw(5000), rho, rseed, NoteVersion::V3).unwrap()
     });
-    let payment = prove(&alice, coins, &bob, [6000, 3200]);
+    let payment = prove(&alice, &mut Book::default(), coins, &bob, [6000, 3200]);
     let chain = [block(slice::from_ref(&payment))];
     let read = |wallet: &Wallet, chain: &[Vec<u8>]| {
         let found = scan(chain, |item| wallet.receive(item));
@@ -782,7 +1175,13 @@ fn a_proved_hybrid_payment_is_received_and_spent() {
         let to = bob.address(at).address;
         Note::from_parts(to, NoteValue::from_raw(800), rho, rseed, NoteVersion::V3).unwrap()
     };
-    let spend = prove(&bob, [received, other], &alice, [4000, 2000]);
+    let spend = prove(
+        &bob,
+        &mut Book::default(),
+        [received, other],
+        &alice,
+        [4000, 2000],
+    );
     let chain = [block(slice::from_ref(&spend))];
     let found = [&alice, &bob].map(|wallet| read(wallet, &chain).value().inner());
     assert_eq!(found, [4000, 2000]);
