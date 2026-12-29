@@ -440,6 +440,8 @@ impl AccountBalance {
 
     /// Returns the [`Balance`] of Ironwood funds that the account's switched key received, which
     /// ordinary transactions cannot spend. See [`WalletRead::get_switched_ironwood_keys`].
+    ///
+    /// Counts no note as uneconomic, since a small one can fill an empty slot of a payment.
     pub fn switched_ironwood_balance(&self) -> &Balance {
         &self.switched_ironwood_balance
     }
@@ -1903,8 +1905,8 @@ pub trait InputSource {
     /// `confirmations_policy` requires, except those in `exclude` and those that `lock_filter`
     /// rules out.
     ///
-    /// Leaves out a note while a later block that may spend it is unscanned. Like the other
-    /// selectors, it also leaves out notes that the balance counts as uneconomic.
+    /// Leaves out a note while a later block that may spend it is unscanned. Unlike the other
+    /// selectors, it includes notes too small for an ordinary transaction to spend.
     ///
     /// Ordinary transactions cannot spend them. A Bonsai payment does, with paths in the
     /// rehashed Ironwood note tree.

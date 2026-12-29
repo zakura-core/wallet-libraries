@@ -1,4 +1,4 @@
-//! NU9 withdrawals, key switches and payments with up to two notes. Review before providing spending keys.
+//! NU9 withdrawals, key switches and payments. Review before providing spending keys.
 //! Refresh the compact recovery paths before creation. Private head paths alone are
 //! insufficient for this transaction builder.
 //! As with ordinary sends, broadcast the stored transaction returned by
@@ -7,8 +7,8 @@ mod prove;
 
 use crate::{
     data_api::{
-        Account, InputSource, NoteCommitmentTree, SentTransaction, SentTransactionOutput,
-        SimpleNoteRetention, WalletRead, WalletWrite,
+        Account, InputSource, MaxSpendMode, NoteCommitmentTree, SentTransaction,
+        SentTransactionOutput, SimpleNoteRetention, TargetValue, WalletRead, WalletWrite,
         wallet::{
             ConfirmationsPolicy,
             input_selection::{LockFilter, LockedInputPolicy},
@@ -16,6 +16,7 @@ use crate::{
     },
     decrypt::{TransferType, decrypt_transaction_with_switched_keys},
     pq_transparent::PqTransparentReceiver,
+    proposal::{ProposalError, validate_payment_recipient},
     recovery::RecoveryTreeRead,
     wallet::{Note, NoteId, ReceivedNote, Recipient},
 };
@@ -27,17 +28,31 @@ use orchard::{
 };
 pub use pczt::v3::{Funding, IronwoodPayment};
 use sapling::zip32::ExtendedSpendingKey;
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt,
+    sync::Arc,
+};
 use transparent::address::Script;
 use zakura_recovery_tree::{Pool, TreeState};
-use zcash_keys::address::UnifiedAddress;
+use zcash_keys::address::{Address, UnifiedAddress};
+use zcash_primitives::transaction::fees::zip317::MARGINAL_FEE;
 use zcash_primitives::transaction::v7::ironwood_joinsplit::Effects;
 use zcash_primitives::transaction::v7::pq_shielded::FeeInputs;
 use zcash_protocol::{
     PoolType, ShieldedPool, TxId,
     consensus::{BlockHeight, BranchId, NetworkConstants, NetworkUpgrade, Parameters},
+    memo::MemoBytes,
     value::Zatoshis,
 };
+pub use zip321::Payment;
+
+/// How many notes the larger JoinSplit of a payment spends, and how many it makes.
+const JOINSPLIT_NOTES: usize = 5;
+
+/// The most notes that one payment spends, in three JoinSplits. A fourth can pass the size that
+/// nodes relay.
+const PAYMENT_NOTES: usize = 3 * JOINSPLIT_NOTES;
 
 /// Failure before a signed transaction has been committed to wallet storage.
 #[derive(Debug)]
@@ -129,7 +144,7 @@ impl IronwoodReceiver {
 
 /// The operation and destination reviewed before proving. A Sapling withdrawal
 /// exposes the amount and receiver commitment on chain.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Request {
     /// Withdraw to one PQ transparent receiver.
     SaplingWithdrawal(PqTransparentReceiver),
@@ -137,29 +152,40 @@ pub enum Request {
     OrchardKeySwitch,
     /// Switch legacy Ironwood notes to the account's switched key.
     IronwoodKeySwitch,
-    /// Spend notes already held under the account's switched key.
-    IronwoodPayment(IronwoodReceiver),
+    /// Pay an address that has an Ironwood receiver from notes already held under the account's
+    /// switched key, which gets the change.
+    IronwoodPayment(Payment),
+    /// Spend such notes with the coins of [`ReviewedTerms::coins`], see [`propose_mixed`].
+    MixedPayment(IronwoodReceiver),
 }
 
 impl Request {
     /// Source of the selected inputs.
-    pub fn pool(self) -> Pool {
+    pub fn pool(&self) -> Pool {
         match self {
             Self::SaplingWithdrawal(_) => Pool::Sapling,
             Self::OrchardKeySwitch => Pool::Orchard,
-            Self::IronwoodKeySwitch | Self::IronwoodPayment(_) => Pool::Ironwood,
+            Self::IronwoodKeySwitch | Self::IronwoodPayment(_) | Self::MixedPayment(_) => {
+                Pool::Ironwood
+            }
         }
     }
+}
 
-    fn fee_inputs(self) -> FeeInputs {
-        match self {
-            Self::SaplingWithdrawal(_) => FeeInputs::SaplingWithdrawal,
-            Self::OrchardKeySwitch | Self::IronwoodKeySwitch => FeeInputs::KeySwitch {
-                joinsplits: 1,
-                orchard_spends: usize::from(self.pool() == Pool::Orchard),
-            },
-            Self::IronwoodPayment(_) => FeeInputs::Payment { two: 1, five: 0 },
+/// The Ironwood receiver that `payment` pays on this network, or why it can't. Refuses the same
+/// addresses as an ordinary send.
+fn receiver(params: &impl Parameters, payment: &Payment) -> Result<orchard::Address, &'static str> {
+    const MISSING: &str = "The address has no Ironwood receiver on this network";
+    let address = payment.recipient_address().clone();
+    let address = Address::try_from_zcash_address(params, address).map_err(|_| MISSING)?;
+    match validate_payment_recipient(0, &address, PoolType::Shielded(ShieldedPool::Ironwood)) {
+        Err(ProposalError::UnsupportedAddressExpiry(_)) => {
+            Err("Addresses that expire aren't supported")
         }
+        _ => match address {
+            Address::Unified(address) => address.orchard().copied().ok_or(MISSING),
+            _ => Err(MISSING),
+        },
     }
 }
 
@@ -184,13 +210,13 @@ impl ReviewedTerms {
     pub fn coins(&self) -> Option<&IronwoodPayment> {
         self.coins.as_deref()
     }
-    /// Zero to two selected wallet notes and their commitment positions, excluding proof padding.
+    /// The selected wallet notes and their commitment positions, excluding proof padding.
     pub fn inputs(&self) -> &[(NoteId, u32)] {
         &self.inputs
     }
     /// Operation and its receiver, unless it pays the account itself. Review [Self::coins] as well.
-    pub fn request(&self) -> Request {
-        self.request
+    pub fn request(&self) -> &Request {
+        &self.request
     }
     /// Total value of the selected notes in zatoshis.
     pub fn value(&self) -> u64 {
@@ -201,7 +227,8 @@ impl ReviewedTerms {
         self.fee
     }
     /// Shielded output values in order (including zero padding), or the
-    /// withdrawal value. See [Self::coins] for mixed transparent destinations.
+    /// withdrawal value. Each JoinSplit of an Ironwood payment lists what it pays and then its
+    /// change. See [Self::coins] for mixed transparent destinations.
     pub fn outputs(&self) -> &[u64] {
         &self.outputs
     }
@@ -212,6 +239,7 @@ pub struct Proposal<A> {
     account: A,
     tip: BlockHeight,
     hash: [u8; 32],
+    confirmations: ConfirmationsPolicy,
     terms: ReviewedTerms,
 }
 
@@ -228,25 +256,89 @@ fn amounts(inputs: FeeInputs, value: u64) -> Option<(u64, Vec<u64>)> {
     let net = value.checked_sub(fee)?;
     let outputs = match inputs {
         FeeInputs::SaplingWithdrawal if net > 0 => vec![net],
-        FeeInputs::KeySwitch { .. } | FeeInputs::Payment { .. } if net >= 2 => {
-            vec![net / 2, net - net / 2]
-        }
+        FeeInputs::KeySwitch { .. } if net >= 2 => vec![net / 2, net - net / 2],
         _ => return None,
     };
     Some((fee, outputs))
 }
 
-fn terms(request: Request, coins: Option<&IronwoodPayment>, notes: u64) -> Option<(u64, Vec<u64>)> {
-    let Some(coins) = coins else {
-        return amounts(request.fee_inputs(), notes);
+/// What each JoinSplit of a payment that spends this many `notes` has to pay more than. Ordinary
+/// wallets ignore a note this small, so only a whole payment may be one.
+fn least_part(notes: usize) -> u64 {
+    if notes > JOINSPLIT_NOTES {
+        MARGINAL_FEE.into()
+    } else {
+        0
+    }
+}
+
+/// The size of each JoinSplit of a payment that spends notes with these `values`, its fee, and
+/// what is left for its outputs. Each pays its own fee, so its value balance shows only its size.
+///
+/// With `values` sorted largest first, the largest notes go to the JoinSplit that takes the fewest.
+fn joinsplits(values: &[u64]) -> Option<Vec<(usize, u64, u64)>> {
+    let joinsplit = |notes: &[u64]| {
+        let (size, inputs) = match notes.len() {
+            ..=2 => (2, FeeInputs::Payment { two: 1, five: 0 }),
+            _ => (JOINSPLIT_NOTES, FeeInputs::Payment { two: 0, five: 1 }),
+        };
+        let fee = u64::from(inputs.minimum_fee()?);
+        let left = notes.iter().sum::<u64>().checked_sub(fee)?;
+        (left > least_part(values.len())).then_some((size, fee, left))
     };
-    let Request::IronwoodPayment(to) = request else {
-        return None;
+    values.rchunks(JOINSPLIT_NOTES).map(joinsplit).collect()
+}
+
+/// The fee and the outputs of a payment of `amount` that spends notes with these `values`. The
+/// recipient gets a note from each JoinSplit, and the change is one note of the JoinSplit with
+/// the most to spare.
+fn pay(values: &[u64], amount: u64) -> Option<(u64, Vec<u64>)> {
+    let joinsplits = joinsplits(values)?;
+    let held: u64 = joinsplits.iter().map(|j| j.2).sum();
+    let change = held.checked_sub(amount)?;
+    let most = (0..joinsplits.len()).max_by_key(|&index| joinsplits[index].2)?;
+    let (mut total_fee, mut outputs) = (0, vec![]);
+    for (index, (size, fee, left)) in joinsplits.into_iter().enumerate() {
+        let change = if index == most { change } else { 0 };
+        let paid = left.checked_sub(change)?;
+        if paid <= least_part(values.len()) {
+            return None;
+        }
+        outputs.extend([paid, change]);
+        outputs.resize(outputs.len() + size - 2, 0);
+        total_fee += fee;
+    }
+    Some((total_fee, outputs))
+}
+
+/// The fee and the outputs of a transaction that spends notes with these `values`, if they
+/// cover it.
+fn terms(
+    request: &Request,
+    coins: Option<&IronwoodPayment>,
+    values: &[u64],
+) -> Option<(u64, Vec<u64>)> {
+    let notes = values.iter().sum();
+    Zatoshis::from_u64(notes).ok()?;
+    let switch = |orchard_spends| FeeInputs::KeySwitch {
+        joinsplits: 1,
+        orchard_spends,
+    };
+    let (to, coins) = match (request, coins) {
+        (Request::SaplingWithdrawal(_), None) => {
+            return amounts(FeeInputs::SaplingWithdrawal, notes);
+        }
+        (Request::OrchardKeySwitch, None) => return amounts(switch(1), notes),
+        (Request::IronwoodKeySwitch, None) => return amounts(switch(0), notes),
+        (Request::IronwoodPayment(payment), None) => {
+            return pay(values, payment.amount()?.into());
+        }
+        (Request::MixedPayment(to), Some(coins)) => (to, coins),
+        _ => return None,
     };
     if to.address() != coins.recipient() {
         return None;
     }
-    Zatoshis::from_u64(notes).ok()?;
     let available = notes.checked_add_signed(i64::from(coins.balance()))?;
     Zatoshis::from_u64(available).ok()?;
     let fee = u64::from(coins.fee_inputs().minimum_fee()?);
@@ -255,6 +347,8 @@ fn terms(request: Request, coins: Option<&IronwoodPayment>, notes: u64) -> Optio
 }
 
 type InputNote<R> = ReceivedNote<R, Note>;
+
+const INSUFFICIENT: &str = "Invalid transaction amount or insufficient funds";
 
 /// `note` as the wallet holds it, in the Ironwood pool.
 fn ironwood_note(note: orchard::Note) -> Note {
@@ -273,12 +367,39 @@ fn switched_key<D: WalletRead>(
     Ok(keys.remove(&account))
 }
 
+/// The notes that payments from `account` can spend, largest first.
+fn payment_notes<D: InputSource>(
+    db: &D,
+    account: D::AccountId,
+    tip: BlockHeight,
+    confirmations: ConfirmationsPolicy,
+) -> Result<Vec<InputNote<D::NoteRef>>, Error<D::Error>> {
+    let unlocked = LockFilter::Policy(&LockedInputPolicy::Exclude);
+    let mut notes = db
+        .select_switched_ironwood_notes(account, (tip + 1).into(), confirmations, &[], unlocked)
+        .map_err(Error::Wallet)?;
+    notes.sort_by_key(|n| {
+        let value = n.note().value().inner();
+        (std::cmp::Reverse(value), n.note_commitment_tree_position())
+    });
+    let notes = notes.into_iter().map(|n| n.map_note(ironwood_note));
+    Ok(notes.collect())
+}
+
+/// The value of each of `notes`.
+fn values<R>(notes: &[InputNote<R>]) -> Vec<u64> {
+    (notes.iter())
+        .map(|n| u64::from(n.note().value()))
+        .collect()
+}
+
 fn select<D: InputSource>(
     db: &D,
     account: D::AccountId,
-    request: Request,
+    request: &Request,
     coins: Option<&IronwoodPayment>,
     tip: BlockHeight,
+    confirmations: ConfirmationsPolicy,
 ) -> Result<Vec<InputNote<D::NoteRef>>, Error<D::Error>> {
     if coins.is_some_and(|c| c.funding() == Funding::CoinsOnly) {
         return Ok(vec![]);
@@ -289,48 +410,63 @@ fn select<D: InputSource>(
         Pool::Orchard => ShieldedPool::Orchard,
         Pool::Ironwood => ShieldedPool::Ironwood,
     };
-    let (target, unlocked) = (
-        (tip + 1).into(),
-        LockFilter::Policy(&LockedInputPolicy::Exclude),
-    );
-    let mut eligible = if matches!(request, Request::IronwoodPayment(_)) {
-        db.select_switched_ironwood_notes(account, target, ConfirmationsPolicy::MIN, &[], unlocked)
-            .map_err(Error::Wallet)?
-            .into_iter()
-            .map(|n| n.map_note(ironwood_note))
-            .collect()
+    let mut eligible = if matches!(
+        request,
+        Request::IronwoodPayment(_) | Request::MixedPayment(_)
+    ) {
+        payment_notes(db, account, tip, confirmations)?
     } else {
-        db.select_unspent_notes(account, &[source], target, &[], unlocked)
+        let all = TargetValue::AllFunds(MaxSpendMode::MaxSpendable);
+        let target = (tip + 1).into();
+        let unlocked = LockFilter::Policy(&LockedInputPolicy::Exclude);
+        let mut notes = db
+            .select_spendable_notes(
+                account,
+                all,
+                &[source],
+                target,
+                confirmations,
+                &[],
+                unlocked,
+            )
             .map_err(Error::Wallet)?
             .into_vec(&SimpleNoteRetention {
                 sapling: pool == Pool::Sapling,
                 orchard: pool == Pool::Orchard,
                 ironwood: pool == Pool::Ironwood,
-            })
+            });
+        notes.retain(|n| n.one_time_key_id().is_none());
+        notes
     };
-    eligible
-        .retain(|n| n.mined_height().is_some_and(|h| h <= tip) && n.one_time_key_id().is_none());
-    match eligible.len() {
-        0 => {
-            return Err(Error::Invalid(
-                "Transaction requires an unlocked mined note",
-            ));
-        }
-        1 => return Ok(eligible),
-        _ => {}
+    if eligible.is_empty() {
+        return Err(Error::Invalid(
+            "Transaction requires an unlocked note with enough confirmations",
+        ));
+    }
+    if matches!(request, Request::IronwoodPayment(_)) {
+        // As few as cover it, since each JoinSplit takes a fee and a proof.
+        let values = values(&eligible);
+        let count = (1..=values.len().min(PAYMENT_NOTES))
+            .find(|&count| terms(request, coins, &values[..count]).is_some())
+            .ok_or(Error::Invalid(INSUFFICIENT))?;
+        eligible.truncate(count);
+        return Ok(eligible);
+    }
+    if eligible.len() == 1 {
+        return Ok(eligible);
     }
     eligible.sort_by_key(|n| n.note_commitment_tree_position());
     let value = |n: &InputNote<_>| u64::from(n.note().value());
     // Keep the oldest pair when possible. If it falls short, the two largest
     // notes cover the fee whenever any pair can. Ties retain position order.
-    if terms(request, coins, value(&eligible[0]) + value(&eligible[1])).is_none() {
+    if terms(request, coins, &values(&eligible[..2])).is_none() {
         eligible.sort_by_key(|n| std::cmp::Reverse(value(n)));
     }
     let first = eligible.remove(0);
     // Prefer a different funding transaction only if it still funds both outputs.
     let second = if pool == Pool::Ironwood {
         eligible.iter().position(|n| {
-            n.txid() != first.txid() && terms(request, coins, value(&first) + value(n)).is_some()
+            n.txid() != first.txid() && terms(request, coins, &[value(&first), value(n)]).is_some()
         })
     } else {
         None
@@ -347,11 +483,8 @@ fn identities<R>(notes: &[InputNote<R>]) -> Option<Vec<(NoteId, u32)>> {
         ))
     };
     let inputs = notes.iter().map(id).collect::<Option<Vec<_>>>()?;
-    match inputs.as_slice() {
-        [] | [_] => Some(inputs),
-        [a, b] if a.0 != b.0 && a.1 != b.1 => Some(inputs),
-        _ => None,
-    }
+    let distinct: BTreeSet<_> = inputs.iter().map(|(_, position)| position).collect();
+    (distinct.len() == inputs.len()).then_some(inputs)
 }
 
 // A recovery path establishes inclusion, even if a block we skipped spent the note.
@@ -373,7 +506,8 @@ fn scanned_tip<D: WalletRead>(db: &D) -> Result<(BlockHeight, [u8; 32]), Error<D
     Ok((tip, scanned.block_hash().0))
 }
 
-/// Select two mined notes, or the only eligible note, paying the reviewed receiver.
+/// Review a transaction that spends notes with the confirmations that `confirmations` requires.
+/// A payment spends as few notes as cover it, largest first. The others spend up to two.
 /// The wallet must have scanned every block through its current tip.
 /// No spending keys are required for review.
 pub fn propose<D, A, E>(
@@ -381,12 +515,31 @@ pub fn propose<D, A, E>(
     params: &impl Parameters,
     account: A,
     request: Request,
+    confirmations: ConfirmationsPolicy,
 ) -> Result<Proposal<A>, Error<E>>
 where
     D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    propose_inner(db, params, account, request, None)
+    propose_inner(db, params, account, request, None, confirmations)
+}
+
+/// The largest amount that an [`Request::IronwoodPayment`] can pay now, or `None` if the
+/// account's notes don't cover a fee.
+pub fn largest_payment<D, A, E>(
+    db: &D,
+    account: A,
+    confirmations: ConfirmationsPolicy,
+) -> Result<Option<Zatoshis>, Error<E>>
+where
+    D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
+{
+    let (tip, _) = scanned_tip(db)?;
+    let values = values(&payment_notes(db, account, tip, confirmations)?);
+    let amount = |count| Some(joinsplits(&values[..count])?.iter().map(|j| j.2).sum());
+    let counts = 1..=values.len().min(PAYMENT_NOTES);
+    let largest = counts.filter_map(amount).max();
+    Ok(largest.and_then(|amount| Zatoshis::from_u64(amount).ok()))
 }
 
 /// Review one mixed Ironwood payment. Supply the independently approved receiver
@@ -395,6 +548,7 @@ where
 /// the selected coins and verifies their availability and ownership. The wallet
 /// selects notes only for [Funding::WithNotes]. Review amounts and addresses
 /// in [ReviewedTerms::coins] as well as the shielded outputs before signing.
+/// See [propose] for `confirmations`.
 pub fn propose_mixed<D, A, E>(
     db: &D,
     params: &impl Parameters,
@@ -402,6 +556,7 @@ pub fn propose_mixed<D, A, E>(
     receiver: IronwoodReceiver,
     coins: IronwoodPayment,
     funding: &[zcash_primitives::transaction::Transaction],
+    confirmations: ConfirmationsPolicy,
 ) -> Result<Proposal<A>, Error<E>>
 where
     D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
@@ -416,8 +571,9 @@ where
     if receiver.address() != coins.recipient() {
         return Err(Error::Invalid("Wrong Ironwood payment receiver"));
     }
-    let request = Request::IronwoodPayment(receiver);
-    propose_inner(db, params, account, request, Some(Arc::new(coins)))
+    let request = Request::MixedPayment(receiver);
+    let coins = Some(Arc::new(coins));
+    propose_inner(db, params, account, request, coins, confirmations)
 }
 
 fn propose_inner<D, A, E>(
@@ -426,6 +582,7 @@ fn propose_inner<D, A, E>(
     account: A,
     request: Request,
     coins: Option<Arc<IronwoodPayment>>,
+    confirmations: ConfirmationsPolicy,
 ) -> Result<Proposal<A>, Error<E>>
 where
     D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
@@ -437,7 +594,7 @@ where
     {
         return Err(Error::Invalid("Transaction requires a NU9 target height"));
     }
-    if let Request::SaplingWithdrawal(receiver) = request
+    if let Request::SaplingWithdrawal(receiver) = &request
         && receiver
             .withdrawal_output(params.network_type(), Zatoshis::ZERO)
             .is_none()
@@ -446,20 +603,24 @@ where
             "Invalid PQ transparent receiver for this network",
         ));
     }
+    if let Request::IronwoodPayment(payment) = &request {
+        receiver(params, payment).map_err(Error::Invalid)?;
+    }
     // Without it the account would lose sight of what a key switch makes.
     if request.pool() != Pool::Sapling && switched_key(db, account)?.is_none() {
         return Err(Error::Invalid("Store the account's switched key first"));
     }
-    let notes = select(db, account, request, coins.as_deref(), tip)?;
+    let notes = select(db, account, &request, coins.as_deref(), tip, confirmations)?;
     let inputs = identities(&notes).ok_or(Error::Invalid("Invalid transaction inputs"))?;
-    let value = notes.iter().map(|n| u64::from(n.note().value())).sum();
-    let (fee, outputs) = terms(request, coins.as_deref(), value).ok_or(Error::Invalid(
-        "Invalid transaction amount or insufficient funds",
-    ))?;
+    let values = values(&notes);
+    let value = values.iter().sum();
+    let (fee, outputs) =
+        terms(&request, coins.as_deref(), &values).ok_or(Error::Invalid(INSUFFICIENT))?;
     Ok(Proposal {
         account,
         tip,
         hash,
+        confirmations,
         terms: ReviewedTerms {
             request,
             coins,
@@ -561,7 +722,14 @@ where
             "Spending keys do not match the selected account",
         ));
     }
-    let notes = select(db, proposal.account, terms.request, terms.coins(), tip)?;
+    let notes = select(
+        db,
+        proposal.account,
+        &terms.request,
+        terms.coins(),
+        tip,
+        proposal.confirmations,
+    )?;
     if identities(&notes).as_deref() != Some(terms.inputs()) {
         return Err(Error::Invalid("Transaction inputs changed. Review again"));
     }
@@ -570,39 +738,46 @@ where
         return Err(Error::Invalid("Input values changed. Review again"));
     }
     let network = params.network_type();
-    let to = match terms.request {
-        Request::SaplingWithdrawal(_) => None,
-        Request::IronwoodPayment(to) => Some(to.address()),
-        // An internal address, so that the wallet trusts the notes like any other change.
-        Request::OrchardKeySwitch | Request::IronwoodKeySwitch => switched
-            .as_ref()
-            .map(|key| key.address_at(0u32, zip32::Scope::Internal)),
+    let made = match &switched {
+        Some(key) if terms.pool() != Pool::Sapling => ironwood_outputs(params, terms, key)
+            .ok_or(Error::Invalid("Invalid Ironwood recipient"))?,
+        _ => vec![],
     };
-    let (address, pool, tree) = match terms.request {
+    let (address, pool, tree) = match &terms.request {
         Request::SaplingWithdrawal(receiver) => (
             UnifiedAddress::from_pq_transparent_receiver(
                 receiver.scheme(),
                 *receiver.commitment(),
                 None,
                 None,
-            ),
+            )
+            .to_zcash_address(network),
             PoolType::Transparent,
             None,
         ),
-        _ => (
-            UnifiedAddress::from_receivers(to, None, None, None, None)
-                .ok_or(Error::Invalid("Invalid Ironwood recipient"))?,
-            PoolType::Shielded(ShieldedPool::Ironwood),
-            Some(NoteCommitmentTree::Ironwood),
-        ),
+        request => {
+            let address = match request {
+                Request::IronwoodPayment(payment) => payment.recipient_address().clone(),
+                _ => UnifiedAddress::from_receivers(
+                    made.first().map(|output| output.to),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .ok_or(Error::Invalid("Invalid Ironwood recipient"))?
+                .to_zcash_address(network),
+            };
+            let ironwood = PoolType::Shielded(ShieldedPool::Ironwood);
+            (address, ironwood, Some(NoteCommitmentTree::Ironwood))
+        }
     };
-    let address = address.to_zcash_address(network);
     let coin_outputs = terms
         .coins()
         .map(|coins| coin_outputs(params, coins))
         .transpose()?;
     let tx = prove::build(
-        db, keys, proposal, &notes, to, ironwood, source, network, sign,
+        db, keys, proposal, &notes, &made, ironwood, source, network, sign,
     )?;
     // The account's own change, which it holds from now on instead of having sent it.
     let own: HashMap<_, _> = decrypt_transaction_with_switched_keys(
@@ -640,7 +815,7 @@ where
                 index,
                 recipient,
                 Zatoshis::const_from_u64(value),
-                None,
+                made.get(index).map(|output| output.memo.clone()),
             )
         })
         .chain(coin_outputs.into_iter().flatten())
@@ -688,6 +863,57 @@ where
     db.store_transactions_to_be_sent(&[sent])
         .map_err(Error::Wallet)?;
     Ok(tx.txid())
+}
+
+/// The Ironwood notes that a transaction with these `terms` makes, one for each of its outputs.
+/// `key` is the account's switched key.
+fn ironwood_outputs(
+    params: &impl Parameters,
+    terms: &ReviewedTerms,
+    key: &FullViewingKey,
+) -> Option<Vec<prove::Output>> {
+    // An internal address, so that the wallet trusts the notes like any other change.
+    let change = key.address_at(0u32, zip32::Scope::Internal);
+    let padding = throwaway_address();
+    let output = |(index, &value): (usize, &u64)| {
+        let to = |to, scope: Option<zip32::Scope>| prove::Output {
+            to,
+            value,
+            memo: MemoBytes::empty(),
+            ovk: scope.map(|scope| key.to_ovk(scope)),
+        };
+        Some(match &terms.request {
+            Request::SaplingWithdrawal(_) => return None,
+            Request::OrchardKeySwitch | Request::IronwoodKeySwitch => to(change, None),
+            Request::MixedPayment(receiver) => to(receiver.address(), None),
+            Request::IronwoodPayment(_) if value == 0 => to(padding, None),
+            // Every JoinSplit but the last makes this many notes, in the order that `pay` lists.
+            Request::IronwoodPayment(payment) if index % JOINSPLIT_NOTES == 0 => {
+                let mut paid = to(
+                    receiver(params, payment).ok()?,
+                    Some(zip32::Scope::External),
+                );
+                if let Some(memo) = payment.memo().filter(|_| index == 0) {
+                    paid.memo = memo.clone();
+                }
+                paid
+            }
+            Request::IronwoodPayment(_) => to(change, Some(zip32::Scope::Internal)),
+        })
+    };
+    terms.outputs.iter().enumerate().map(output).collect()
+}
+
+/// An address that nobody has the keys of, for the zero-value notes that fill a payment, so that
+/// no wallet stores them.
+fn throwaway_address() -> orchard::Address {
+    loop {
+        // Almost all bytes are a key.
+        let key: Option<SpendingKey> = SpendingKey::from_bytes(rand::random()).into();
+        if let Some(key) = key {
+            return FullViewingKey::from(&key).address_at(0u32, zip32::Scope::External);
+        }
+    }
 }
 
 /// The legacy and vault coins that a mixed payment creates.
@@ -757,7 +983,6 @@ mod tests {
                 },
                 120_000,
             ),
-            (FeeInputs::Payment { two: 1, five: 0 }, 64_000),
         ] {
             let withdrawal = matches!(inputs, FeeInputs::SaplingWithdrawal);
             assert_eq!(amounts(inputs, fee), None);
@@ -771,5 +996,45 @@ mod tests {
             );
             assert_eq!(amounts(inputs, u64::MAX), None);
         }
+    }
+
+    /// The recipient gets the exact amount, the change is one note, and the JoinSplits together
+    /// pay the fee that nodes ask of the whole payment.
+    #[test]
+    fn a_payment_covers_its_amount_and_the_fee_of_its_size() {
+        for (values, amount, (two, five), outputs) in [
+            (vec![100_000], 30_000, (1, 0), vec![30_000, 6_000]),
+            (vec![100_000], 36_000, (1, 0), vec![36_000, 0]),
+            (vec![50_000; 3], 1, (0, 1), vec![1, 69_999, 0, 0, 0]),
+            (
+                [vec![70_000], vec![50_000; 5]].concat(),
+                170_001,
+                (1, 1),
+                vec![164_001, 5_999, 0, 0, 0, 6_000, 0],
+            ),
+            // The largest note takes the smaller JoinSplit, which has fewer to cover its fee.
+            (
+                [vec![100_000; 5], vec![68_000]].concat(),
+                423_000,
+                (1, 1),
+                vec![387_000, 1_000, 0, 0, 0, 36_000, 0],
+            ),
+            // The first JoinSplit has too little to make the change.
+            (
+                [vec![100_000; 5], vec![17_100; 5]].concat(),
+                425_000,
+                (0, 2),
+                vec![5_500, 0, 0, 0, 0, 419_500, 500, 0, 0, 0],
+            ),
+        ] {
+            let fee = FeeInputs::Payment { two, five }.minimum_fee().unwrap();
+            assert_eq!(pay(&values, amount), Some((fee.into(), outputs)));
+        }
+        assert_eq!(pay(&[100_000], 36_001), None);
+        assert_eq!(pay(&[64_000], 0), None);
+        // The last note doesn't cover the JoinSplit that it adds, or leaves less than a wallet
+        // counts.
+        assert_eq!(pay(&[50_000; 6], 1), None);
+        assert_eq!(pay(&[69_000; 6], 265_001), None);
     }
 }

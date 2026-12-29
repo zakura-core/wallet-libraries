@@ -498,6 +498,16 @@ pub(crate) enum NoteKeys {
     Switched,
 }
 
+/// The largest note value that the balance counts as uneconomic and that selection leaves out. A
+/// Bonsai payment's fee depends on its size, so a small switched note can fill an empty slot free.
+pub(crate) fn uneconomic_note_value(is_switched: bool) -> Zatoshis {
+    if is_switched {
+        Zatoshis::ZERO
+    } else {
+        zip317::MARGINAL_FEE
+    }
+}
+
 /// A directive that specifies how `select_unspent_notes` should filter and/or error on unspendable
 /// notes.
 #[derive(Debug, Clone, Copy)]
@@ -686,13 +696,12 @@ where
     ))
 }
 
-/// Selects all the unspent notes with value greater than [`zip317::MARGINAL_FEE`] and for the
+/// Selects all the unspent notes with value greater than [`uneconomic_note_value`] and for the
 /// specified shielded protocols from a given account, excepting any explicitly excluded note
 /// identifiers.
 ///
 /// Implementation details:
 ///
-/// - Notes with individual value *below* the ``MARGINAL_FEE`` will be ignored
 /// - Note spendability is determined using the `target_height`. If the note is mined at a height
 ///   greater than or equal to the target height, it will still be returned by this query.
 /// - The `to_received_note` function is expected to return `Ok(None)` in the case that spending
@@ -725,10 +734,10 @@ where
         switched_note,
         ..
     } = table_constants::<SqliteClientError>(protocol)?;
-    let received_with = match note_keys {
-        NoteKeys::Account => "NOT ",
+    let (received_with, is_switched) = match note_keys {
+        NoteKeys::Account => ("NOT ", false),
         #[cfg(feature = "orchard")]
-        NoteKeys::Switched => "",
+        NoteKeys::Switched => ("", true),
     };
 
     let pending_exposure = super::confirmations::load_for_account(
@@ -740,7 +749,7 @@ where
     )?;
 
     let shielding_input_cols = shielding_input_height_and_trust_sql("tt", "accounts.id", "t");
-    // Select all unspent notes belonging to the given account, ignoring dust notes.
+    // Select all unspent notes belonging to the given account, ignoring uneconomic notes.
     let mut stmt_select_notes = conn.prepare_cached(&format!(
         "SELECT
              rn.id AS id, t.txid, rn.{output_index_col},
@@ -806,7 +815,7 @@ where
 
     let account_uuid = account.0;
     let target_height_arg = u32::from(target_height);
-    let min_value = u64::from(zip317::MARGINAL_FEE);
+    let min_value = u64::from(uneconomic_note_value(is_switched));
     let overridable_owners = overridable_owners_rarray(lock_filter);
     let mut sql_params: Vec<(&str, &dyn ToSql)> = vec![
         (":account_uuid", &account_uuid),
