@@ -75,7 +75,7 @@ subtle.workspace = true
 # - Shielded protocols
 bls12_381.workspace = true
 group.workspace = true
-orchard = { workspace = true, features = ["backend-halo2"] }
+orchard.workspace = true
 sapling.workspace = true
 
 # - Transparent protocol
