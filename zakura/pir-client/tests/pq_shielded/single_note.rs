@@ -299,7 +299,7 @@ fn moving_old_notes_is_finished_only_if_none_are_waiting() {
         let locked = review(&st, pool, MIN);
         assert!(matches!(locked, Err(TransactionError::NotesWaiting)));
 
-        // The wallet keeps a note whose block is gone, but it may never come back.
+        // A note whose block is gone may never come back.
         st.truncate_to_height((ACTIVATION + 1).into());
         let blocks = [(); 3].map(|()| st.generate_empty_block().0);
         st.wallet_mut().update_chain_tip(blocks[2]).unwrap();
@@ -314,6 +314,17 @@ fn moving_old_notes_is_finished_only_if_none_are_waiting() {
             assert!(matches!(small, Err(TransactionError::NothingToMove)));
         }
     }
+
+    // One in the newest block has to wait for the next.
+    let mut st = funded(Pool::Ironwood, 20_000, 1, 1, false);
+    let key = IronwoodFvk(st.test_account_orchard().unwrap().clone());
+    let value = Zatoshis::const_from_u64(500_000);
+    let (tip, ..) = st.generate_next_block(&key, AddressType::DefaultExternal, value);
+    st.scan_cached_blocks(tip, 1);
+    let newest = review(&st, Pool::Ironwood, MIN);
+    assert!(matches!(newest, Err(TransactionError::NotesWaiting)));
+    st.generate_and_scan_empty_blocks(1);
+    assert!(review(&st, Pool::Ironwood, MIN).is_ok());
 }
 
 /// Without Ironwood notes, none of what a key switch spends shows which tree is the Ironwood one.
