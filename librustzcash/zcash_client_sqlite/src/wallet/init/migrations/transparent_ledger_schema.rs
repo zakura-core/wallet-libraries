@@ -247,6 +247,11 @@ mod tests {
         // journal for a wallet that has scanned nothing since. Discovery replaced the empty
         // restore sweep and retention tables, unless an interrupted upgrade stopped before it.
         for table in [
+            "pq_watch",
+            "pq_watch_accounts",
+            "pq_watch_keys",
+            "pq_watch_origins",
+            "pq_watch_receipts",
             "pq_transparent_key_pools",
             "pq_transparent_accounts",
             "pq_transparent_keys",
