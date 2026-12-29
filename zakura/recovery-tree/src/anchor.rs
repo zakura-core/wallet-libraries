@@ -272,6 +272,38 @@ pub struct MerklePath {
 }
 
 impl MerklePath {
+    /// Restore the nonempty siblings, lowest first, of a path in a left-filled tree.
+    /// The trusted size determines exactly which right siblings are absent. Check the
+    /// resulting path against the leaf and trusted root before using it.
+    pub fn from_stored(
+        pool: Pool,
+        position: u32,
+        notes: u64,
+        hashes: &[NodeHash],
+    ) -> Result<Self, PathError> {
+        if u64::from(position) >= notes || notes > 1u64 << pool.depth() {
+            return Err(PathError::NoteNotInTree(position));
+        }
+        let mut hashes = hashes.iter().copied();
+        let mut siblings = Vec::with_capacity(usize::from(pool.depth()));
+        for level in 0..pool.depth() {
+            let sibling = (u64::from(position) >> level) ^ 1;
+            siblings.push(if sibling <= (notes - 1) >> level {
+                Some(hashes.next().ok_or(PathError::PathMismatch(position))?)
+            } else {
+                None
+            });
+        }
+        if hashes.next().is_some() {
+            return Err(PathError::PathMismatch(position));
+        }
+        Ok(Self {
+            pool,
+            position,
+            siblings,
+        })
+    }
+
     /// The pool of the note.
     pub fn pool(&self) -> Pool {
         self.pool

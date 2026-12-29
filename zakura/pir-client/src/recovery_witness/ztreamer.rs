@@ -269,6 +269,19 @@ impl<'a> Ztreamer<'a> {
         let Some(anchor) = anchor else {
             return Ok(None);
         };
+        // Both server replies have been authenticated and agree. Recheck the
+        // scanned tip here just as after a full update. The caller also checks
+        // the closure block again before returning.
+        if matches!(target, RecoveryTarget::Frozen(_))
+            && db
+                .frozen_recovery_paths_ready(pool, &anchor)
+                .map_err(Error::Wallet)?
+        {
+            if db.get_block_hash(height).map_err(Error::Wallet)? != Some(hash) {
+                return Err(Error::Behind);
+            }
+            return Ok(Some(anchor));
+        }
         let mut roots = RecoveryRoots::stored(pool, LEVEL);
         // A finalized closure block already supplies the newest useful section file.
         let base = match u32::from(height).checked_sub(ROLLBACK_DEPTH) {

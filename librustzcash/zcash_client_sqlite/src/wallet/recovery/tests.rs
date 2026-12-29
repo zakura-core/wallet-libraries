@@ -790,6 +790,126 @@ fn frozen_pools_stop_at_the_last_block_before_closure() {
 }
 
 #[test]
+fn frozen_paths_survive_reopen_and_verify_the_exact_anchor_without_reloading_history() {
+    for pool in [Pool::Sapling, Pool::Orchard] {
+        let mut test = Test::new(&[(pool, &[OWN, NOT, OWN])]);
+        test.extend_empty(1);
+        let frozen = test.trusted(pool, test.tip());
+        let roots = RecoveryRoots::stored(pool, LEVEL);
+        test.update(&[roots.trust(frozen)]).unwrap();
+        assert!(
+            !test
+                .db()
+                .frozen_recovery_paths_ready(pool, &frozen)
+                .unwrap()
+        );
+        let expected = test
+            .db()
+            .get_recovery_paths(LEVEL, pool, &[2, 0, 2], &frozen)
+            .unwrap();
+        assert!(expected.iter().all(Option::is_some));
+        test.update(&[RecoveryRoots::stored(pool, LEVEL).freeze_at(frozen)])
+            .unwrap();
+        test.extend_empty(2);
+        let db = test.second_wallet();
+        let mut fork = frozen;
+        fork.block_hash[0] ^= 1;
+        let mut wrong_root = frozen;
+        wrong_root.root[0] ^= 1;
+        for wrong in [
+            fork,
+            wrong_root,
+            TreeState {
+                notes: frozen.notes + 1,
+                ..frozen
+            },
+            TreeState {
+                height: frozen.height - 1,
+                ..frozen
+            },
+        ] {
+            assert!(!db.frozen_recovery_paths_ready(pool, &wrong).unwrap());
+            assert!(
+                db.get_recovery_path(LEVEL, pool, 0, &wrong)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // Remove the hashes needed by the ordinary reader. A hit needs only
+        // the anchor row and the authenticated paths, even after reopening.
+        db.conn
+            .execute(
+                "DELETE FROM recovery_tail_blocks WHERE height < ?",
+                [frozen.height],
+            )
+            .unwrap();
+        assert!(db.frozen_recovery_paths_ready(pool, &frozen).unwrap());
+        assert_eq!(
+            db.get_recovery_paths(LEVEL, pool, &[2, 0, 2], &frozen)
+                .unwrap(),
+            expected
+        );
+        db.conn
+            .execute(
+                "UPDATE blocks SET hash = ? WHERE height = ?",
+                params![fork.block_hash, frozen.height],
+            )
+            .unwrap();
+        assert!(!db.frozen_recovery_paths_ready(pool, &frozen).unwrap());
+        assert!(
+            db.get_recovery_path(LEVEL, pool, 0, &frozen)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn damaged_or_missing_frozen_paths_are_rebuilt_from_compact_history() {
+    for pool in [Pool::Sapling, Pool::Orchard] {
+        let mut test = Test::new(&[(pool, &[OWN, OWN])]);
+        let trusted = test.trusted(pool, test.tip());
+        let roots = [RecoveryRoots::stored(pool, LEVEL).freeze_at(trusted)];
+        test.update(&roots).unwrap();
+        test.requests();
+        let expected = test.path(pool, 0, trusted.height).unwrap();
+        let mut damaged: Vec<u8> = test
+            .db()
+            .conn
+            .query_row(
+                "SELECT frozen_path FROM recovery_note_paths WHERE position = 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        *damaged.last_mut().unwrap() ^= 1;
+        for replacement in [None, Some(vec![0xff]), Some(damaged)] {
+            test.db()
+                .conn
+                .execute(
+                    "UPDATE recovery_note_paths SET frozen_path = ? WHERE position = 0",
+                    [replacement],
+                )
+                .unwrap();
+            assert!(
+                !test
+                    .db()
+                    .frozen_recovery_paths_ready(pool, &trusted)
+                    .unwrap()
+            );
+            assert_eq!(test.path(pool, 0, trusted.height).as_ref(), Some(&expected));
+            test.update(&roots).unwrap();
+            assert!(
+                test.db()
+                    .frozen_recovery_paths_ready(pool, &trusted)
+                    .unwrap()
+            );
+            assert!(test.requests().is_empty());
+        }
+    }
+}
+
+#[test]
 fn a_pool_without_section_roots_is_downloaded_from_its_activation() {
     let mut test = Test::new(SAPLING);
     let roots = POOLS.map(|pool| RecoveryRoots::stored(pool, LEVEL));
