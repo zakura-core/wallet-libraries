@@ -2,13 +2,14 @@
 use super::*;
 use crate::recovery::RecoveryPath as CheckedPath;
 use orchard::{
+    PreQuantumSpendLimit,
     circuit::{
         ClosedPoolPath, KeyCommitment, KeyCommitmentExtra, KeySwitchAuthKey, KeySwitchOrchardKey,
         KeySwitchOrchardWitness, KeySwitchValidityKey, LegacyLeaf, OrchardRecoveryPath,
         RecoveryAnchor, RecoveryPath, SaplingRecoveryKey, SaplingRecoveryWitness,
         ironwood_joinsplit::{BonsaiAuthorization, BonsaiJoinSplitKey, JoinSplitWitness},
     },
-    hardware_wallet::BONSAI_V2,
+    hardware_wallet::{BONSAI_V2, payment_message},
     keys::OutgoingViewingKey,
     note::{ExtractedNoteCommitment, Nullifier},
     note_encryption::CompactAction,
@@ -29,6 +30,10 @@ use zcash_primitives::transaction::{
     },
 };
 use zcash_protocol::consensus::NetworkType;
+
+/// What consensus lets a Sapling withdrawal take with a key that its proof doesn't derive. A
+/// withdrawal proves the derivation of its key, so nothing.
+const SAPLING_SPEND_LIMIT: PreQuantumSpendLimit = PreQuantumSpendLimit::from_zatoshis(0).unwrap();
 
 fn siblings<const N: usize>(path: &CheckedPath) -> Option<[Option<[u8; 32]>; N]> {
     path.path().siblings().try_into().ok()
@@ -171,7 +176,7 @@ pub(super) fn build<D: RecoveryTreeRead, A, R>(
         let effects = sapling_withdrawal::Effects::new(header, witness.effects(), output, fee)
             .map_err(|_| invalid())?;
         let proof = SaplingRecoveryKey::compile()
-            .and_then(|key| key.prove(&witness, effects.sighash()))
+            .and_then(|key| key.prove(&witness, SAPLING_SPEND_LIMIT, effects.sighash()))
             .map_err(Error::Proof)?;
         return effects.authorize(proof).map_err(|_| invalid());
     }
@@ -311,23 +316,28 @@ fn payment<E>(
         )
     };
     let sighash = effects.sighash();
+    // The position of a JoinSplit's first input in the transaction.
+    let position = |joinsplit: usize| (joinsplit * JOINSPLIT_NOTES) as u16;
+    // All of them, since this wallet made every JoinSplit.
+    let inputs = 0..position(fives.len()) + two.as_ref().map_or(0, |_| 2);
     let signature = BonsaiAuthorization {
         public_key: signer.public_key(),
         signature: signer
-            .sign(&sighash, BONSAI_V2.context)
+            .sign(&payment_message(&sighash, &inputs), BONSAI_V2.context)
             .map_err(|_| Error::Invalid("Payment signing failed"))?,
+        inputs,
     };
     let mut proofs = vec![];
     if !fives.is_empty() {
         let key = BonsaiJoinSplitKey::<JOINSPLIT_NOTES>::new().map_err(Error::Proof)?;
-        for witness in &fives {
-            let proof = key.prove(&signature, witness, sighash);
+        for (index, witness) in fives.iter().enumerate() {
+            let proof = key.prove(&signature, witness, sighash, position(index));
             proofs.push(proof.map_err(Error::Proof)?);
         }
     }
     if let Some(witness) = &two {
         let proof = BonsaiJoinSplitKey::<2>::new()
-            .and_then(|key| key.prove(&signature, witness, sighash))
+            .and_then(|key| key.prove(&signature, witness, sighash, position(fives.len())))
             .map_err(Error::Proof)?;
         proofs.push(proof);
     }
