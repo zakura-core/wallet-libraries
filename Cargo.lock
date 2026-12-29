@@ -4629,6 +4629,7 @@ dependencies = [
  "assert_matches",
  "async-trait",
  "bip32",
+ "blake2b_simd",
  "byteorder",
  "document-features",
  "flume",

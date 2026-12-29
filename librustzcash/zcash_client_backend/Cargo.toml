@@ -148,6 +148,7 @@ getset.workspace = true
 
 [dev-dependencies]
 assert_matches.workspace = true
+blake2b_simd.workspace = true
 http-body-util.workspace = true
 incrementalmerkletree = { workspace = true, features = ["test-dependencies"] }
 jubjub.workspace = true

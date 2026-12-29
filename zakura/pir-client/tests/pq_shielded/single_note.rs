@@ -15,7 +15,7 @@ use zcash_client_backend::{
     TransferType,
     data_api::OutputLockStore,
     decrypt_transaction_with_switched_keys,
-    pq_shielded::{create, prepare},
+    pq_shielded::{ViewingKeys, create, prepare},
     recovery::RecoveryTreeWrite,
     wallet::{LockOwner, OutputRef},
 };
@@ -428,10 +428,18 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
             let why = "Wrong Ironwood recovery tree";
             assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
         }
-        let proven = pays.then(|| {
-            let (viewing, tree) = (keys.viewing_keys().unwrap(), ironwood_tree.unwrap());
-            let unsigned = prepare(db, &network, &viewing, &proposal, tree, None).unwrap();
-            let approval = keys.approve(&unsigned).unwrap();
+        // The old Orchard notes and the payment belong to a Keystone here.
+        let proven = (pool == Pool::Orchard || pays).then(|| {
+            let viewing = ViewingKeys::from_keystone(&keys.keystone_keys_reply()).unwrap();
+            let tree = ironwood_tree.unwrap();
+            let unsigned = prepare(db, &network, &viewing, &proposal, tree, frozen_tree).unwrap();
+            assert!(unsigned.keystone_request().is_ok());
+            let reply = keys.keystone_approval_reply(&unsigned).unwrap();
+            // A reply that was misread doesn't stop the wallet from reading the right one.
+            let mut damaged = reply.clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            assert!(unsigned.read_keystone_approval(&damaged).is_err());
+            let approval = unsigned.read_keystone_approval(&reply).unwrap();
             unsigned.prove(&approval, vec![]).unwrap()
         });
         let id = match &proven {
