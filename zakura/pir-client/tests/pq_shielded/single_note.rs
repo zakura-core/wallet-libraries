@@ -235,18 +235,14 @@ fn check_who_reads_the_payment(st: &Wallet, tx: &Transaction, sender: &SpendingK
     };
     let paid = |transfer| {
         vec![
-            (0, 2_420_000, memo("Lunch"), transfer),
-            (5, 10_000, MemoBytes::empty(), transfer),
+            (0, 1_994_000, memo("Lunch"), transfer),
+            (5, 436_000, MemoBytes::empty(), transfer),
         ]
     };
     assert_eq!(read(&stranger(st)), paid(TransferType::Incoming));
     let mut sent = paid(TransferType::Outgoing);
-    sent.push((
-        6,
-        426_000,
-        MemoBytes::empty(),
-        TransferType::AccountInternal,
-    ));
+    let change = TransferType::AccountInternal;
+    sent.insert(1, (1, 426_000, MemoBytes::empty(), change));
     assert_eq!(read(sender), sent);
 
     let Request::IronwoodPayment(payment) = payment(st, 1) else {
@@ -269,9 +265,9 @@ fn check_who_reads_the_payment(st: &Wallet, tx: &Transaction, sender: &SpendingK
     assert_eq!(
         stored,
         [
-            (0, Some(address.clone()), 2_420_000, b"Lunch".to_vec()),
-            (5, Some(address), 10_000, empty.clone()),
-            (6, None, 426_000, empty),
+            (0, Some(address.clone()), 1_994_000, b"Lunch".to_vec()),
+            (1, None, 426_000, empty.clone()),
+            (5, Some(address), 436_000, empty),
         ]
     );
 }
@@ -371,7 +367,7 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
             }
             Operation::Payment { .. } => {
                 assert!(pays, "legacy inputs require a key switch");
-                let outputs = [2_420_000, 0, 0, 0, 0, 10_000, 426_000];
+                let outputs = [1_994_000, 426_000, 0, 0, 0, 436_000, 0];
                 assert_eq!(proposal.terms().outputs(), outputs);
                 assert!(tx.verify_pq_shielded(Verifier::IronwoodPayment {
                     two: Some(&two),

@@ -223,6 +223,59 @@ fn ironwood_prefers_a_different_transaction_only_if_it_can_pay_the_fee() {
     assert!(matches!(review(&st).terms().inputs(), [(_, 0), (_, 3)]));
 }
 
+/// Coins that had enough confirmations before the wallet shielded them still wait for those of
+/// the shielding transaction.
+#[test]
+fn a_key_switch_waits_for_a_new_shielding_transaction() {
+    use transparent::{
+        bundle::{OutPoint, TxOut},
+        keys::TransparentKeyScope,
+    };
+    use zcash_client_backend::{data_api::testing::TestFvk as _, wallet::WalletTransparentOutput};
+
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    let account = st.test_account().unwrap().clone();
+    let (first, _) = st.generate_empty_block();
+    let (address, _) = account.usk().default_transparent_address();
+    let value = Zatoshis::const_from_u64(300_000);
+    let coin = WalletTransparentOutput::from_parts(
+        OutPoint::new([1; 32], 0),
+        TxOut::new(value, address.script().into()),
+        Some(first),
+        Some(account.id()),
+        Some(TransparentKeyScope::EXTERNAL),
+        None,
+    );
+    let policy = ConfirmationsPolicy::default();
+    for _ in 1..u32::from(policy.untrusted()) {
+        st.generate_empty_block();
+    }
+    let key = account.ufvk().unwrap().orchard().unwrap().clone();
+    let (tip, _, _) = st.generate_next_block(&IronwoodFvk(key), AddressType::Internal, value);
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    st.scan_cached_blocks(first, u32::from(policy.untrusted()) as usize + 1);
+    (st.wallet_mut()
+        .put_received_transparent_utxo(&coin.unwrap()))
+    .unwrap();
+    let linked = st.wallet().conn().execute(
+        "INSERT INTO transparent_received_output_spends
+         SELECT coin.id, note.transaction_id
+         FROM transparent_received_outputs coin, ironwood_received_notes note",
+        [],
+    );
+    assert_eq!(linked.unwrap(), 1);
+
+    let review = |st: &Wallet, policy| {
+        let (db, request) = (st.wallet().db(), Request::IronwoodKeySwitch);
+        propose(db, st.network(), account.id(), request, policy).is_ok()
+    };
+    assert!(review(&st, MIN));
+    assert!(!review(&st, policy));
+    st.generate_and_scan_empty_blocks(u32::from(policy.trusted()) as usize - 1);
+    assert!(review(&st, policy));
+}
+
 /// A payment spends its largest notes first and no more than it needs, once they have the
 /// confirmations that the app asks for.
 #[test]
@@ -266,6 +319,15 @@ fn a_payment_spends_the_fewest_confirmed_notes() {
     };
     let over = review(&st, payment(&st, largest + 1), MIN);
     refused(over, "Invalid transaction amount or insufficient funds");
+
+    let to = stranger(&st).payment_viewing_key().unwrap();
+    let to = to.address_at(0u32, zip32::Scope::External);
+    let expiry = Some(st.wallet().chain_height().unwrap().unwrap() + 100);
+    let to = UnifiedAddress::from_receivers(Some(to), None, None, expiry, None).unwrap();
+    let to = to.to_zcash_address(st.network().network_type());
+    let expires = Payment::without_memo(to, Zatoshis::const_from_u64(1));
+    let expires = review(&st, Request::IronwoodPayment(expires), MIN);
+    refused(expires, "Addresses that expire aren't supported");
 
     let policy = ConfirmationsPolicy::default();
     let waits = "Transaction requires an unlocked note with enough confirmations";

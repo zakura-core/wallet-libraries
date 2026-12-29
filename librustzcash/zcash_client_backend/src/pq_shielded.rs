@@ -10,12 +10,13 @@ use crate::{
         Account, InputSource, NoteCommitmentTree, SentTransaction, SentTransactionOutput,
         SimpleNoteRetention, WalletRead, WalletWrite,
         wallet::{
-            ConfirmationsPolicy,
+            ConfirmationsPolicy, TargetHeight,
             input_selection::{LockFilter, LockedInputPolicy},
         },
     },
     decrypt::{TransferType, decrypt_transaction_with_switched_keys},
     pq_transparent::PqTransparentReceiver,
+    proposal::{ProposalError, validate_payment_recipient},
     recovery::RecoveryTreeRead,
     wallet::{Note, NoteId, ReceivedNote, Recipient},
 };
@@ -35,6 +36,7 @@ use std::{
 use transparent::address::Script;
 use zakura_recovery_tree::{Pool, TreeState};
 use zcash_keys::address::{Address, UnifiedAddress};
+use zcash_primitives::transaction::fees::zip317::MARGINAL_FEE;
 use zcash_primitives::transaction::v7::ironwood_joinsplit::Effects;
 use zcash_primitives::transaction::v7::pq_shielded::FeeInputs;
 use zcash_protocol::{
@@ -170,12 +172,20 @@ impl Request {
     }
 }
 
-/// The Ironwood receiver that `payment` pays on this network.
-fn receiver(params: &impl Parameters, payment: &Payment) -> Option<orchard::Address> {
+/// The Ironwood receiver that `payment` pays on this network, or why it can't. Refuses the same
+/// addresses as an ordinary send.
+fn receiver(params: &impl Parameters, payment: &Payment) -> Result<orchard::Address, &'static str> {
+    const MISSING: &str = "The address has no Ironwood receiver on this network";
     let address = payment.recipient_address().clone();
-    match Address::try_from_zcash_address(params, address).ok()? {
-        Address::Unified(address) => address.orchard().copied(),
-        _ => None,
+    let address = Address::try_from_zcash_address(params, address).map_err(|_| MISSING)?;
+    match validate_payment_recipient(0, &address, PoolType::Shielded(ShieldedPool::Ironwood)) {
+        Err(ProposalError::UnsupportedAddressExpiry(_)) => {
+            Err("Addresses that expire aren't supported")
+        }
+        _ => match address {
+            Address::Unified(address) => address.orchard().copied().ok_or(MISSING),
+            _ => Err(MISSING),
+        },
     }
 }
 
@@ -255,29 +265,34 @@ fn amounts(inputs: FeeInputs, value: u64) -> Option<(u64, Vec<u64>)> {
 /// The size of each JoinSplit of a payment that spends notes with these `values`, its fee, and
 /// what is left for its outputs. Each pays its own fee, so its value balance shows only its size.
 fn joinsplits(values: &[u64]) -> Option<Vec<(usize, u64, u64)>> {
-    let joinsplit = |notes: &[u64]| {
+    let joinsplit = |(index, notes): (usize, &[u64])| {
         let (size, inputs) = match notes.len() {
             ..=2 => (2, FeeInputs::Payment { two: 1, five: 0 }),
             _ => (JOINSPLIT_NOTES, FeeInputs::Payment { two: 0, five: 1 }),
         };
         let fee = u64::from(inputs.minimum_fee()?);
-        Some((size, fee, notes.iter().sum::<u64>().checked_sub(fee)?))
+        let left = notes.iter().sum::<u64>().checked_sub(fee)?;
+        // The recipient gets all that a later one has left, and wallets ignore a note this small.
+        (index == 0 || left > MARGINAL_FEE.into()).then_some((size, fee, left))
     };
-    values.chunks(JOINSPLIT_NOTES).map(joinsplit).collect()
+    let joinsplits = values.chunks(JOINSPLIT_NOTES).enumerate();
+    joinsplits.map(joinsplit).collect()
 }
 
 /// The fee and the outputs of a payment of `amount` that spends notes with these `values`. The
-/// recipient gets a note from each JoinSplit that the amount needs.
+/// recipient gets a note from each JoinSplit, and the change is one note of the first, which has
+/// the most to spare.
 fn pay(values: &[u64], amount: u64) -> Option<(u64, Vec<u64>)> {
-    let (mut total_fee, mut left, mut outputs) = (0, amount, vec![]);
-    for (size, fee, held) in joinsplits(values)? {
-        let paid = left.min(held);
-        left -= paid;
-        total_fee += fee;
-        outputs.extend([paid, held - paid]);
+    let joinsplits = joinsplits(values)?;
+    let held: u64 = joinsplits.iter().map(|j| j.2).sum();
+    let mut change = held.checked_sub(amount)?;
+    let (mut total_fee, mut outputs) = (0, vec![]);
+    for (size, fee, held) in joinsplits {
+        outputs.extend([held.checked_sub(change)?, change]);
         outputs.resize(outputs.len() + size - 2, 0);
+        (total_fee, change) = (total_fee + fee, 0);
     }
-    (amount > 0 && left == 0).then_some((total_fee, outputs))
+    (outputs.first()? > &0).then_some((total_fee, outputs))
 }
 
 /// The fee and the outputs of a transaction that spends notes with these `values`, if they
@@ -385,7 +400,9 @@ fn select<D: InputSource>(
     ) {
         payment_notes(db, account, tip, confirmations)?
     } else {
-        let target = (tip + 1).into();
+        let target = TargetHeight::from(tip + 1);
+        // The policy goes by the coins that a shielding transaction spent, not by its own height.
+        let newest = target - u32::from(confirmations.trusted());
         let unlocked = LockFilter::Policy(&LockedInputPolicy::Exclude);
         // Not `select_spendable_notes`, which wants an anchor in the pool's ordinary tree.
         let mut notes = db
@@ -407,7 +424,9 @@ fn select<D: InputSource>(
                 n.max_shielding_input_height(),
                 false,
             );
-            left == 0 && n.one_time_key_id().is_none()
+            left == 0
+                && n.mined_height().is_some_and(|mined| mined <= newest)
+                && n.one_time_key_id().is_none()
         });
         notes
     };
@@ -578,12 +597,8 @@ where
             "Invalid PQ transparent receiver for this network",
         ));
     }
-    if let Request::IronwoodPayment(payment) = &request
-        && receiver(params, payment).is_none()
-    {
-        return Err(Error::Invalid(
-            "The address has no Ironwood receiver on this network",
-        ));
+    if let Request::IronwoodPayment(payment) = &request {
+        receiver(params, payment).map_err(Error::Invalid)?;
     }
     // Without it the account would lose sight of what a key switch makes.
     if request.pool() != Pool::Sapling && switched_key(db, account)?.is_none() {
@@ -868,7 +883,10 @@ fn ironwood_outputs(
             Request::IronwoodPayment(_) if value == 0 => to(padding, None),
             // Every JoinSplit but the last makes this many notes, in the order that `pay` lists.
             Request::IronwoodPayment(payment) if index % JOINSPLIT_NOTES == 0 => {
-                let mut paid = to(receiver(params, payment)?, Some(zip32::Scope::External));
+                let mut paid = to(
+                    receiver(params, payment).ok()?,
+                    Some(zip32::Scope::External),
+                );
                 if let Some(memo) = payment.memo().filter(|_| index == 0) {
                     paid.memo = memo.clone();
                 }
@@ -986,7 +1004,7 @@ mod tests {
                 [vec![50_000; 5], vec![70_000]].concat(),
                 170_001,
                 (1, 1),
-                vec![170_000, 0, 0, 0, 0, 1, 5_999],
+                vec![164_001, 5_999, 0, 0, 0, 6_000, 0],
             ),
         ] {
             let fee = FeeInputs::Payment { two, five }.minimum_fee().unwrap();
@@ -994,7 +1012,9 @@ mod tests {
         }
         assert_eq!(pay(&[100_000], 36_001), None);
         assert_eq!(pay(&[64_000], 0), None);
-        // The last note doesn't cover the JoinSplit that it adds.
+        // The last note doesn't cover the JoinSplit that it adds, or leaves less than a wallet
+        // counts.
         assert_eq!(pay(&[50_000; 6], 1), None);
+        assert_eq!(pay(&[69_000; 6], 265_001), None);
     }
 }
