@@ -3,6 +3,7 @@ use super::*;
 use crate::recovery::RecoveryPath as CheckedPath;
 use orchard::{
     PreQuantumSpendLimit,
+    bundle::commitments::{OpaquePayloadHash, hash_ironwood_opaque_payload},
     circuit::{
         ClosedPoolPath, KeyCommitment, KeyCommitmentExtra, KeyCommitmentTrapdoor, KeySwitchAuthKey,
         KeySwitchAuthProof, KeySwitchOrchardKey, KeySwitchOrchardWitness, KeySwitchValidityKey,
@@ -67,6 +68,16 @@ pub(super) struct Output {
     pub(super) sender: Option<zip32::Scope>,
 }
 
+/// A JoinSplit with the notes behind it, for a hardware wallet to check.
+pub(super) struct OpenJoinSplit {
+    pub(super) effects: JoinSplit,
+    /// The hash of each output's opaque payload.
+    pub(super) payloads: Vec<OpaquePayloadHash>,
+    /// The notes that it spends, zero-value ones included.
+    pub(super) inputs: Vec<orchard::Note>,
+    pub(super) outputs: Vec<(orchard::Note, MemoBytes)>,
+}
+
 /// Encrypts a JoinSplit that spends the next `N` of `inputs` with `fvk`, or zero-value notes once
 /// they run out, and makes `outputs` for the account of `keys`.
 fn joinsplit<const N: usize, const M: usize>(
@@ -75,16 +86,17 @@ fn joinsplit<const N: usize, const M: usize>(
     anchor: RecoveryAnchor,
     inputs: &mut impl Iterator<Item = (orchard::Note, RecoveryPath)>,
     outputs: &[Output],
-) -> Result<(EncryptedJoinSplit, EncryptedWitness<N, M>), Error> {
+) -> Result<(EncryptedJoinSplit, OpenJoinSplit, EncryptedWitness<N, M>), Error> {
     let mut rng = rand::rng();
     let outputs: &[Output; M] = outputs
         .try_into()
         .map_err(|_| Error::Invalid("Wrong number of outputs"))?;
-    let inputs = std::array::from_fn(|_| {
+    let inputs: [_; N] = std::array::from_fn(|_| {
         inputs
             .next()
             .unwrap_or_else(|| JoinSplitWitness::<N, M>::dummy_input(fvk, &mut rng))
     });
+    let spent = inputs.iter().map(|(note, _)| *note).collect();
     let notes = outputs
         .each_ref()
         .map(|output| (output.to, NoteValue::from_raw(output.value)));
@@ -94,11 +106,21 @@ fn joinsplit<const N: usize, const M: usize>(
         .each_ref()
         .map(|output| output.sender.map(|scope| keys.switched.to_ovk(scope)));
     let sealed = std::array::from_fn(|i| (ovks[i].as_ref(), *outputs[i].memo.as_array()));
-    JoinSplit::encrypt(witness, sealed, &mut rng).map_err(failed)
+    let (js, witness) = JoinSplit::encrypt(witness, sealed, &mut rng).map_err(failed)?;
+    let memos = outputs.iter().map(|output| output.memo.clone());
+    let open = OpenJoinSplit {
+        effects: js.joinsplit().clone(),
+        payloads: (js.payloads().iter())
+            .map(hash_ironwood_opaque_payload)
+            .collect(),
+        inputs: spent,
+        outputs: witness.output_notes().iter().copied().zip(memos).collect(),
+    };
+    Ok((js, open, witness))
 }
 
 /// Common refused what it was asked to build.
-fn failed(error: impl fmt::Debug) -> Error {
+pub(super) fn failed(error: impl fmt::Debug) -> Error {
     Error::Proof(format!("{error:?}"))
 }
 
@@ -153,16 +175,18 @@ pub(super) fn withdrawal<R>(
 
 /// A key switch or payment without its approval and proofs.
 pub(super) struct Built {
-    effects: Effects,
+    pub(super) header: Header,
+    pub(super) effects: Effects,
+    pub(super) joinsplits: Vec<OpenJoinSplit>,
     /// The root of the Ironwood tree.
-    anchor: RecoveryAnchor,
+    pub(super) anchor: RecoveryAnchor,
     /// The Bonsai public key of the account.
-    public_key: [u8; PUBLIC_KEY_BYTES],
-    witnesses: Witnesses,
+    pub(super) public_key: [u8; PUBLIC_KEY_BYTES],
+    pub(super) witnesses: Witnesses,
 }
 
 /// What the proofs show.
-enum Witnesses {
+pub(super) enum Witnesses {
     /// A payment has a JoinSplit for each [`JOINSPLIT_NOTES`] of its outputs. The last may make
     /// two notes instead.
     Payment {
@@ -172,10 +196,12 @@ enum Witnesses {
     KeySwitch(Box<KeySwitch>),
 }
 
-struct KeySwitch {
+pub(super) struct KeySwitch {
     ironwood: EncryptedWitness<10, 2>,
     /// The old Orchard notes that it spends, if any, with the root of their tree.
-    orchard: Option<([u8; 32], KeySwitchOrchardWitness)>,
+    pub(super) orchard: Option<([u8; 32], KeySwitchOrchardWitness)>,
+    /// The commitment to the account's keys, and what opens it.
+    pub(super) commitment: KeyCommitment,
     extra: KeyCommitmentExtra,
     trapdoor: KeyCommitmentTrapdoor,
 }
@@ -222,6 +248,7 @@ impl Built {
             }
         }
 
+        let mut open = vec![];
         let (effects, witnesses) = if matches!(
             terms.request,
             Request::IronwoodPayment(_) | Request::MixedPayment(_)
@@ -232,12 +259,14 @@ impl Built {
             for outputs in outputs.chunks(JOINSPLIT_NOTES) {
                 let fvk = &keys.switched;
                 if outputs.len() == JOINSPLIT_NOTES {
-                    let (js, witness) = joinsplit(keys, fvk, anchor, &mut spent, outputs)?;
+                    let (js, notes, witness) = joinsplit(keys, fvk, anchor, &mut spent, outputs)?;
                     joinsplits.push(js);
+                    open.push(notes);
                     fives.push(witness);
                 } else {
-                    let (js, witness) = joinsplit(keys, fvk, anchor, &mut spent, outputs)?;
+                    let (js, notes, witness) = joinsplit(keys, fvk, anchor, &mut spent, outputs)?;
                     joinsplits.push(js);
+                    open.push(notes);
                     two = Some(Box::new(witness));
                 }
             }
@@ -252,24 +281,29 @@ impl Built {
             (effects, Witnesses::Payment { fives, two })
         } else {
             let mut spent = spent.into_iter();
-            let (js, ironwood) = joinsplit(keys, &keys.legacy, anchor, &mut spent, outputs)?;
+            let (js, notes, ironwood) = joinsplit(keys, &keys.legacy, anchor, &mut spent, outputs)?;
+            open.push(notes);
             let extra = KeyCommitmentExtra::for_key_switch(&ironwood.nullifiers()[0]);
             let trapdoor = keys.secret.trapdoor(&extra);
+            let commitment = KeyCommitment::derive(&keys.legacy, &extra, &trapdoor);
             let spends = orchard.iter().map(|(_, w)| OrchardSpend::new(w));
             let kind = JoinSplitKind::KeySwitch {
-                commitment: KeyCommitment::derive(&keys.legacy, &extra, &trapdoor).to_bytes(),
+                commitment: commitment.to_bytes(),
                 orchard: spends.collect::<Result<_, _>>().map_err(failed)?,
             };
             let witnesses = Witnesses::KeySwitch(Box::new(KeySwitch {
                 ironwood,
                 orchard,
+                commitment,
                 extra,
                 trapdoor,
             }));
             (Effects::new(header, fee, kind, vec![js]), witnesses)
         };
         Ok(Self {
+            header,
             effects: effects.map_err(failed)?,
+            joinsplits: open,
             anchor,
             public_key: keys.public_key,
             witnesses,
@@ -277,15 +311,9 @@ impl Built {
     }
 
     /// The Ironwood notes that it makes, in order.
-    pub(super) fn notes(&self) -> Vec<orchard::Note> {
-        match &self.witnesses {
-            Witnesses::Payment { fives, two } => {
-                let fives = fives.iter().flat_map(|witness| witness.output_notes());
-                let two = two.iter().flat_map(|witness| witness.output_notes());
-                fives.chain(two).copied().collect()
-            }
-            Witnesses::KeySwitch(witness) => witness.ironwood.output_notes().to_vec(),
-        }
+    pub(super) fn notes(&self) -> impl Iterator<Item = orchard::Note> {
+        let outputs = self.joinsplits.iter().flat_map(|js| &js.outputs);
+        outputs.map(|(note, _)| *note)
     }
 }
 
@@ -299,11 +327,11 @@ pub struct Unsigned<A> {
 /// The approval of one [`Unsigned`] transaction by the holder of its account's spending keys.
 pub struct Approval {
     /// The transaction.
-    sighash: [u8; 32],
-    kind: ApprovalKind,
+    pub(super) sighash: [u8; 32],
+    pub(super) kind: ApprovalKind,
 }
 
-enum ApprovalKind {
+pub(super) enum ApprovalKind {
     /// One signature for all of a payment's JoinSplits.
     Payment(Box<BonsaiAuthorization>),
     /// The proof that whoever holds the account's spending key approved a key switch.
@@ -317,7 +345,7 @@ fn first_input(index: usize) -> u16 {
 
 /// The inputs of a payment with these JoinSplits. The account approves all of them, since the
 /// wallet made every JoinSplit.
-fn payment_inputs(fives: usize, two: bool) -> Range<u16> {
+pub(super) fn payment_inputs(fives: usize, two: bool) -> Range<u16> {
     0..first_input(fives) + if two { 2 } else { 0 }
 }
 
@@ -439,7 +467,7 @@ impl<A> Unsigned<A> {
 
 /// What the wallet stores of a transaction beside the transaction.
 pub(super) struct Record<A> {
-    proposal: Proposal<A>,
+    pub(super) proposal: Proposal<A>,
     target: BlockHeight,
     /// The latest tree that the transaction refers to.
     anchor: TreeState,
@@ -660,6 +688,8 @@ mod tests {
         let digest = unsigned.effects().signature_hashes().unwrap();
         let digest = digest.pq_signature_hash(0).unwrap();
         let signature = key.sign(digest.as_ref(), SIGNING_CONTEXT).unwrap();
+        let why = "A Keystone can't approve transparent coins";
+        assert!(matches!(unsigned.keystone_request(), Err(Error::Invalid(e)) if e == why));
         let approval = keys.approve(&unsigned).unwrap();
         let coins = terms.coins().unwrap();
         assert!(coins.check_scripts(unsigned.effects(), &[]).is_err());

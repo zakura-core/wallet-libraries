@@ -32,6 +32,11 @@ and this library adheres to Rust's notion of
   `SpendingKeys::approve` signs it, `Unsigned::prove` adds the proofs and
   `Proven::store` saves it. `Proposal::locked_by` keeps the inputs for whoever
   locked them. A proposal now outlives new blocks.
+- Keystone approval of the key switches and payments in `pq_shielded`, by QR
+  code. `keystone_keys_request` and `ViewingKeys::from_keystone` get the
+  device's keys, and `Unsigned::keystone_request` and
+  `Unsigned::read_keystone_approval` its approval of a transaction. Transparent
+  coins and Sapling withdrawals still need the software keys.
 
 - Client bindings for Ztreamer recovery queries under `recovery-trees`.
   `RecoveryRoots::freeze_at` stops block downloads at a closed pool’s final tree.

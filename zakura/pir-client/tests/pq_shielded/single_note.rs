@@ -2,6 +2,10 @@
 use super::*;
 use orchard::{
     PreQuantumSpendLimit,
+    bundle::{
+        commitments::hash_ironwood_opaque_payload,
+        opaque_payloads::{OPAQUE_PAYLOAD_LEN, OpaquePayload},
+    },
     circuit::{
         KeySwitchAuthKey, KeySwitchOrchardKey, KeySwitchValidityKey, SaplingRecoveryKey,
         ironwood_joinsplit::BonsaiJoinSplitKey,
@@ -15,14 +19,17 @@ use zcash_client_backend::{
     TransferType,
     data_api::OutputLockStore,
     decrypt_transaction_with_switched_keys,
-    pq_shielded::{create, prepare},
+    pq_shielded::{ViewingKeys, create, prepare},
     recovery::RecoveryTreeWrite,
     wallet::{LockOwner, OutputRef},
 };
 use zcash_primitives::transaction::{
     Transaction,
     builder::default_tx_expiry_delta,
-    v7::pq_shielded::{Operation, Verifier},
+    v7::{
+        Envelope,
+        pq_shielded::{Operation, Verifier},
+    },
 };
 
 /// How many notes a payment spends here, one more than fit in its larger JoinSplit.
@@ -108,6 +115,27 @@ fn review_shows_only_the_funded_note_and_charges_the_full_fee() {
             }
         }
     }
+}
+
+/// Checks that `request` asked a Keystone to approve `tx`. It has the hash of each opaque
+/// payload in its place.
+fn assert_requested(request: &[u8], tx: &Transaction) {
+    // After the format, the kind and the length.
+    let asked = Envelope::read(&request[10..]).unwrap();
+    let mut sent = vec![];
+    tx.write(&mut sent).unwrap();
+    let sent = Envelope::read(&sent[..]).unwrap();
+    assert_eq!(asked.header(), sent.header());
+    assert_eq!(asked.value_pool_deltas(), sent.value_pool_deltas());
+    let mut effects = sent.effect_bundles().to_vec();
+    let joinsplits = &mut effects.last_mut().unwrap().data;
+    let outputs = tx.ironwood_joinsplits().unwrap().outputs().count();
+    let payloads = joinsplits.split_off(joinsplits.len() - outputs * OPAQUE_PAYLOAD_LEN);
+    for payload in payloads.chunks(OPAQUE_PAYLOAD_LEN) {
+        let payload = OpaquePayload::from_bytes(payload.to_vec()).unwrap();
+        joinsplits.extend(hash_ironwood_opaque_payload(&payload).as_bytes());
+    }
+    assert_eq!(asked.effect_bundles(), effects);
 }
 
 // Rebuild the tree directly from the one scanned compact block that has its notes. Only the
@@ -428,14 +456,32 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
             let why = "Wrong Ironwood recovery tree";
             assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
         }
-        let proven = pays.then(|| {
-            let (viewing, tree) = (keys.viewing_keys().unwrap(), ironwood_tree.unwrap());
-            let unsigned = prepare(db, &network, &viewing, &proposal, tree, None).unwrap();
-            let approval = keys.approve(&unsigned).unwrap();
-            unsigned.prove(&approval, vec![]).unwrap()
+        // The old Orchard notes and the payment belong to a Keystone here.
+        let proven = (pool == Pool::Orchard || pays).then(|| {
+            let viewing = ViewingKeys::from_keystone(&keys.keystone_keys_reply()).unwrap();
+            let tree = ironwood_tree.unwrap();
+            let unsigned = prepare(db, &network, &viewing, &proposal, tree, frozen_tree).unwrap();
+            let request = unsigned.keystone_request().unwrap();
+            let reply = keys.keystone_approval_reply(&unsigned).unwrap();
+            // The firmware's tests expect the same: a payment's reply has the public key, and
+            // then either has the length of the approval before it.
+            let start = if pays {
+                let public_key = &viewing.to_bytes()[128..];
+                [b"HWKS\x0d\x06", public_key].concat()
+            } else {
+                b"HWKS\x0d\x04".to_vec()
+            };
+            let (len, approval) = reply.strip_prefix(&start[..]).unwrap().split_at(4);
+            assert_eq!(len, (approval.len() as u32).to_le_bytes());
+            // A reply that was misread doesn't stop the wallet from reading the right one.
+            let mut damaged = reply.clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            assert!(unsigned.read_keystone_approval(&damaged).is_err());
+            let approval = unsigned.read_keystone_approval(&reply).unwrap();
+            (request, unsigned.prove(&approval, vec![]).unwrap())
         });
         let id = match &proven {
-            Some(proven) => {
+            Some((_, proven)) => {
                 // Another payment took one of its notes while the account approved it.
                 let (note, other) = (inputs(&proposal)[0], LockOwner::new([2; 32]));
                 let until = BlockHeight::from(ironwood_tree.unwrap().height + 100);
@@ -457,6 +503,9 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
         };
         let tx = st.wallet().db().get_transaction(id).unwrap().unwrap();
         assert_eq!(tx.txid(), id);
+        if let Some((request, _)) = &proven {
+            assert_requested(request, &tx);
+        }
         let expiry = target + default_tx_expiry_delta(&network, target);
         assert_eq!(tx.expiry_height(), expiry);
         // A hardware wallet has to recover every output, change and padding included.
@@ -540,7 +589,7 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
         assert_eq!(u64::from(balance(&st).spendable_value()), held);
 
         // The wallet doesn't store a transaction that nobody can mine any more.
-        if let Some(proven) = proven {
+        if let Some((_, proven)) = proven {
             let refused = |st: &mut Wallet, why: &str| {
                 let result = proven.store(st.wallet_mut().db_mut());
                 assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));

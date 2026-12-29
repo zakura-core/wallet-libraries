@@ -8,12 +8,14 @@
 //! first and the last use its storage:
 //!
 //! 1. [`prepare`] builds an [`Unsigned`] transaction with the account's [`ViewingKeys`].
-//! 2. [`SpendingKeys::approve`] approves it.
+//! 2. [`SpendingKeys::approve`] approves it. A Keystone does with its answer to
+//!    [`Unsigned::keystone_request`], which [`Unsigned::read_keystone_approval`] checks.
 //! 3. [`Unsigned::prove`] makes the transaction.
 //! 4. [`Proven::store`] stores it.
 //!
 //! As with ordinary sends, broadcast the stored transaction returned by
 //! [`WalletRead::get_transaction`]. A submission timeout does not require another proof.
+mod keystone;
 mod prove;
 
 use crate::{
@@ -31,6 +33,7 @@ use crate::{
     wallet::{LockOwner, Note, NoteId, ReceivedNote, Recipient},
 };
 use bonsai_reference::{KeyMode, PUBLIC_KEY_BYTES, SigningKey};
+pub use keystone::keystone_keys_request;
 use orchard::hardware_wallet::{DeviceSecrets, TrapdoorSecret, bonsai_viewing_key};
 use orchard::{
     ValuePool,
@@ -54,7 +57,7 @@ use zcash_protocol::{
     PoolType, ShieldedPool, TxId,
     consensus::{BlockHeight, BranchId, NetworkConstants, NetworkUpgrade, Parameters},
     memo::MemoBytes,
-    value::Zatoshis,
+    value::{ZatBalance, Zatoshis},
 };
 pub use zip321::Payment;
 
@@ -165,6 +168,9 @@ pub struct ViewingKeys {
 }
 
 impl ViewingKeys {
+    /// The length of their encoding.
+    pub const BYTES: usize = 96 + 32 + PUBLIC_KEY_BYTES;
+
     /// The keys of the account that `legacy` views, or `None` if it can't have this Bonsai key.
     fn new(
         legacy: FullViewingKey,
@@ -177,6 +183,27 @@ impl ViewingKeys {
             secret,
             public_key,
         })
+    }
+
+    /// The encoding of the keys, for the wallet to store those of a hardware wallet.
+    pub fn to_bytes(&self) -> [u8; Self::BYTES] {
+        let parts = [
+            &self.legacy.to_bytes()[..],
+            &self.secret.to_bytes(),
+            &self.public_key,
+        ];
+        parts.concat().try_into().expect("its length is fixed")
+    }
+
+    /// Reads what [`Self::to_bytes`] makes.
+    pub fn from_bytes(bytes: &[u8; Self::BYTES]) -> Option<Self> {
+        let (legacy, rest) = bytes.split_first_chunk()?;
+        let (secret, public_key) = rest.split_first_chunk()?;
+        Self::new(
+            FullViewingKey::from_bytes(legacy)?,
+            TrapdoorSecret::from_bytes(*secret),
+            public_key.try_into().ok()?,
+        )
     }
 
     /// Views the account's addresses from before a key switch, as its unified viewing key does.
