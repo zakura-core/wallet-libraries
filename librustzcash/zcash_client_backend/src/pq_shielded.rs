@@ -272,7 +272,8 @@ fn joinsplits(values: &[u64]) -> Option<Vec<(usize, u64, u64)>> {
         };
         let fee = u64::from(inputs.minimum_fee()?);
         let left = notes.iter().sum::<u64>().checked_sub(fee)?;
-        // The recipient gets all that a later one has left, and wallets ignore a note this small.
+        // The recipient gets all that a later one has left, and ordinary wallets ignore a note
+        // this small.
         (index == 0 || left > MARGINAL_FEE.into()).then_some((size, fee, left))
     };
     let joinsplits = values.chunks(JOINSPLIT_NOTES).enumerate();

@@ -13,8 +13,8 @@ and this library adheres to Rust's notion of
   account's addresses that commit to a Bonsai public key.
   `WalletRead::get_switched_ironwood_keys` returns the viewing key of these
   addresses, and `decrypt_transaction_with_switched_keys` takes it.
-  `AccountBalance::switched_ironwood_balance` counts these notes, and
-  `AccountBalance::ironwood_balance` leaves them out.
+  `AccountBalance::switched_ironwood_balance` counts these notes, however
+  small, and `AccountBalance::ironwood_balance` leaves them out.
   `InputSource::select_switched_ironwood_notes` lists those that a payment can
   spend.
 - `decrypt_transaction` and `read_history_transaction` read the Sapling

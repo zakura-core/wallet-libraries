@@ -132,7 +132,7 @@ use zcash_keys::{
 use zcash_primitives::{
     block::BlockHash,
     merkle_tree::read_commitment_tree,
-    transaction::{Transaction, TransactionData, fees::zip317},
+    transaction::{Transaction, TransactionData},
 };
 use zcash_protocol::{
     PoolType, ShieldedPool, TxId,
@@ -3031,7 +3031,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
                 uneconomic_value,
             ) = {
                 let zero = Zatoshis::ZERO;
-                if value <= zip317::MARGINAL_FEE {
+                if value <= common::uneconomic_note_value(is_switched) {
                     (zero, zero, zero, zero, value)
                 } else if is_spendable && is_locked {
                     // Only notes that would otherwise be spendable are counted as locked; a

@@ -223,6 +223,37 @@ fn ironwood_prefers_a_different_transaction_only_if_it_can_pay_the_fee() {
     assert!(matches!(review(&st).terms().inputs(), [(_, 0), (_, 3)]));
 }
 
+/// Change too small for an ordinary send still counts after a key switch, and pays for free from
+/// an empty slot of the next payment.
+#[test]
+fn a_payment_can_spend_small_change() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    let account = st.test_account().unwrap().id();
+    let key = IronwoodFvk(keys(&st).payment_viewing_key().unwrap());
+    st.generate_and_scan_empty_blocks(3);
+    let notes = [100_000, 1_000].map(|value| {
+        let value = Zatoshis::const_from_u64(value);
+        FakeCompactOutput::new(key.clone(), AddressType::Internal, value)
+    });
+    let (tip, _, _) = st.generate_next_block_multi(&notes);
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    st.scan_cached_blocks(tip, 1);
+    st.generate_and_scan_empty_blocks(1);
+
+    let summary = st.wallet().get_wallet_summary(MIN).unwrap().unwrap();
+    let balance = summary.account_balances()[&account].switched_ironwood_balance();
+    assert_eq!(u64::from(balance.spendable_value()), 101_000);
+    let largest = largest_payment(st.wallet().db(), account, MIN).unwrap();
+    assert_eq!(largest.map(u64::from), Some(37_000));
+    for (amount, spent) in [(35_000, 1), (37_000, 2)] {
+        let request = payment(&st, amount);
+        let proposal = propose(st.wallet().db(), st.network(), account, request, MIN).unwrap();
+        let terms = proposal.terms();
+        assert_eq!((terms.inputs().len(), terms.fee()), (spent, 64_000));
+    }
+}
+
 /// Coins that had enough confirmations before the wallet shielded them still wait for those of
 /// the shielding transaction.
 #[test]
@@ -231,7 +262,7 @@ fn a_key_switch_waits_for_a_new_shielding_transaction() {
         bundle::{OutPoint, TxOut},
         keys::TransparentKeyScope,
     };
-    use zcash_client_backend::{data_api::testing::TestFvk as _, wallet::WalletTransparentOutput};
+    use zcash_client_backend::wallet::WalletTransparentOutput;
 
     let mut st = wallet();
     store_switched_key(&mut st);
