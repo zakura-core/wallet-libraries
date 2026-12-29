@@ -748,6 +748,13 @@ where
         confirmations_policy,
     )?;
 
+    // A one-time note loses its position in a reorganization until its repair. Leave it out, but
+    // sending everything must still fail.
+    let has_position = match note_request {
+        NoteRequest::UnspentOrError { .. } => "1",
+        _ => "rn.commitment_tree_position IS NOT NULL",
+    };
+
     let shielding_input_cols = shielding_input_height_and_trust_sql("tt", "accounts.id", "t");
     // Select all unspent notes belonging to the given account, ignoring uneconomic notes.
     let mut stmt_select_notes = conn.prepare_cached(&format!(
@@ -779,6 +786,7 @@ where
          AND accounts.ufvk IS NOT NULL
          AND recipient_key_scope IS NOT NULL
          AND nf IS NOT NULL
+         AND {has_position}
          AND ({})  -- the transaction is unexpired
          AND rn.id NOT IN rarray(:exclude)  -- the note is not excluded
          AND rn.id NOT IN ({})  -- the note is unspent

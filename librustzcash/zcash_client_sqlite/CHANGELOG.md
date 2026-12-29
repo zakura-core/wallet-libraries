@@ -41,6 +41,8 @@ and this library adheres to Rust's notion of
 - Saving a payment now rejects reserved PQ transparent inputs. Pending spends
   keep their coins out of the spendable balance and coin selection until they
   expire or a mined spend takes their place.
+- Sending the maximum no longer fails with a database error while a payment to a
+  one-time address, whose block a reorganization removed, waits for its recovery.
 
 ## [0.2.0-rc.14] - 2026-12-22
 

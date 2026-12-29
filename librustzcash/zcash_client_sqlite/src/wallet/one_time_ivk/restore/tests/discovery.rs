@@ -1,9 +1,14 @@
 //! Queue behavior using an independent compact-block oracle and Merkle witness builder.
 use super::*;
-use zcash_client_backend::data_api::one_time_ivk::restore::{
-    FilterOutcome, FilterSpan, LookupCursor, LookupRecord, RecoveryStatus, RecoveryToken,
-    SegmentRef, StepShard,
+use zcash_client_backend::data_api::{
+    InputSource, MaxSpendMode, TargetValue,
+    one_time_ivk::restore::{
+        FilterOutcome, FilterSpan, LookupCursor, LookupRecord, RecoveryStatus, RecoveryToken,
+        SegmentRef, StepShard,
+    },
+    wallet::{ConfirmationsPolicy, input_selection::LockFilter},
 };
+use zcash_protocol::ShieldedPool;
 
 /// A fixture publication's whole history for one receiver: one shard of one segment,
 /// read through its final page in this step.
@@ -1043,6 +1048,17 @@ fn a_rewound_receipt_is_repaired_and_a_later_payment_found() {
     st.truncate_to_height_retaining_cache(candidate.height - 1);
     reopen(&mut st);
     st.scan_cached_blocks(candidate.height, (end - candidate.height + 1) as usize);
+    // The note has no position until its repair, which must not break other spends.
+    let notes = st.wallet().db().select_spendable_notes(
+        account,
+        TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
+        &[ShieldedPool::Ironwood],
+        (end + 1).into(),
+        ConfirmationsPolicy::MIN,
+        &[],
+        LockFilter::Unfiltered,
+    );
+    assert!(notes.unwrap().ironwood().is_empty());
     let publication = publication_at(&st, end);
     assert!(
         st.wallet_mut()
