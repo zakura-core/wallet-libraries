@@ -97,12 +97,7 @@ fn review_shows_every_funded_note_and_charges_the_full_fee() {
                 MIN,
             );
             if net == 0 {
-                assert!(matches!(
-                    result,
-                    Err(TransactionError::Invalid(
-                        "Invalid transaction amount or insufficient funds"
-                    ))
-                ));
+                assert!(matches!(result, Err(TransactionError::NothingToMove)));
                 continue;
             }
             let proposal = result.unwrap();
@@ -237,8 +232,7 @@ fn key_switches_and_payments_wait_for_the_switched_key() {
     // The note is new, and the app may ask for more confirmations.
     let (request, policy) = (Request::KeySwitch, ConfirmationsPolicy::default());
     let result = propose(st.wallet().db(), st.network(), account, request, policy);
-    let waits = "Transaction requires an unlocked note with enough confirmations";
-    assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == waits));
+    assert!(matches!(result, Err(TransactionError::NotesWaiting)));
 }
 
 #[test]
@@ -277,6 +271,41 @@ fn inputs<A>(proposal: &Proposal<A>) -> Vec<OutputRef> {
         OutputRef::new(*note.txid(), pool, note.output_index().into())
     });
     notes.collect()
+}
+
+/// An app that repeats a key switch or a withdrawal must not stop while a note is still waiting.
+#[test]
+fn moving_old_notes_is_finished_only_if_none_are_waiting() {
+    let review = |st: &Wallet, pool, policy| {
+        let account = st.test_account().unwrap().id();
+        propose(
+            st.wallet().db(),
+            st.network(),
+            account,
+            request(st, pool),
+            policy,
+        )
+    };
+    let recent = ConfirmationsPolicy::default();
+    for pool in [Pool::Sapling, Pool::Orchard, Pool::Ironwood] {
+        let mut st = funded(pool, 500_000, 1, 1, false);
+        let waits = review(&st, pool, recent);
+        assert!(matches!(waits, Err(TransactionError::NotesWaiting)));
+        let proposal = review(&st, pool, MIN).unwrap();
+        let until = st.wallet().chain_height().unwrap().unwrap() + 100;
+        let db = st.wallet_mut().db_mut();
+        db.lock_outputs(&inputs(&proposal), LockOwner::new([1; 32]), until)
+            .unwrap();
+        let locked = review(&st, pool, MIN);
+        assert!(matches!(locked, Err(TransactionError::NotesWaiting)));
+
+        // Waiting for these is no use, since they never cover their fee.
+        let st = funded(pool, 20_000, 1, 1, false);
+        for policy in [MIN, recent] {
+            let small = review(&st, pool, policy);
+            assert!(matches!(small, Err(TransactionError::NothingToMove)));
+        }
+    }
 }
 
 /// Without Ironwood notes, none of what a key switch spends shows which tree is the Ironwood one.
@@ -604,12 +633,13 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
                 check_who_reads_the_payment(&st, &tx, &keys);
             }
         }
-        assert!(matches!(
-            propose(st.wallet().db(), &network, account, recipient, MIN),
-            Err(TransactionError::Invalid(
-                "Transaction requires an unlocked note with enough confirmations"
-            ))
-        ));
+        let again = propose(st.wallet().db(), &network, account, recipient, MIN);
+        let waits = "Transaction requires an unlocked note with enough confirmations";
+        assert!(match again {
+            Err(TransactionError::NothingToMove) => !pays,
+            Err(TransactionError::Invalid(e)) => pays && e == waits,
+            _ => false,
+        });
         // The account holds what a key switch made and the change of a payment from the moment
         // it is stored, and only that.
         let held = match pool {

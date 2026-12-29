@@ -28,9 +28,11 @@ and this library adheres to Rust's notion of
   Ironwood pools, up to 30 in three proofs, and leaves those that cost more to
   move than they are worth. `ReviewedTerms::released` is the amount that it makes
   public, in one part for each Orchard proof, and is set if it needs the frozen
-  tree of an older pool. A payment sends an exact amount and a memo from up to 15
-  notes and returns the change. `pq_shielded::largest_payment` is the most that
-  one can send.
+  tree of an older pool. Repeat a key switch or a withdrawal until
+  `pq_shielded::Error::NothingToMove`. `NotesWaiting` means that notes worth
+  moving need more confirmations or are locked. A payment sends an exact amount
+  and a memo from up to 15 notes and returns the change.
+  `pq_shielded::largest_payment` is the most that one can send.
 - `pq_shielded::create` in steps, for a wallet that approves a transaction apart
   from its other keys: `prepare` builds one from the account's `ViewingKeys`,
   `SpendingKeys::approve` signs it, `Unsigned::prove` adds the proofs and
