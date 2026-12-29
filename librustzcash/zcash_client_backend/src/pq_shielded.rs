@@ -154,7 +154,7 @@ impl SpendingKeys {
 
 /// What a wallet needs of an account's keys to build its key switches and payments. It can't
 /// approve them with these, but keep them as private as any viewing key.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ViewingKeys {
     legacy: FullViewingKey,
     switched: FullViewingKey,
