@@ -475,6 +475,9 @@ impl<A: Copy> Proven<A> {
     /// of its notes since [`prepare`], the chain it was built on was replaced, or it expired.
     /// The wallet must have scanned every block through its current tip, since a new one could
     /// spend the notes too. If it hasn't, store the same transaction again once it has.
+    ///
+    /// Serialize wallet writes during this call, as for [`create`]. Two connections that store
+    /// different transactions at the same moment could otherwise both find the same note unspent.
     pub fn store<D, E>(&self, db: &mut D) -> Result<TxId, Error<E>>
     where
         D: WalletWrite
