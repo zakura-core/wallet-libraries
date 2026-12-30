@@ -106,11 +106,12 @@ fn orchard_witness(
     Ok(witness)
 }
 
-/// Encrypts a JoinSplit that spends the next `N` of `inputs` with `fvk`, or zero-value notes once
-/// they run out, and makes `outputs` for the account of `keys`.
+/// Encrypts a JoinSplit that spends the next `N` of `inputs` with `fvk`, or with its `one_time`
+/// key, or zero-value notes once they run out, and makes `outputs` for the account of `keys`.
 fn joinsplit<const N: usize, const M: usize>(
     keys: &ViewingKeys,
     fvk: &FullViewingKey,
+    one_time: Option<OneTimeKeyId>,
     anchor: RecoveryAnchor,
     inputs: &mut impl Iterator<Item = (orchard::Note, RecoveryPath)>,
     outputs: &[Output],
@@ -133,7 +134,7 @@ fn joinsplit<const N: usize, const M: usize>(
         };
         (to, NoteValue::from_raw(output.value))
     });
-    let witness = JoinSplitWitness::new(fvk.clone(), None, anchor, inputs, notes, &mut *rng)
+    let witness = JoinSplitWitness::new(fvk.clone(), one_time, anchor, inputs, notes, &mut *rng)
         .map_err(Error::Proof)?;
     let ovks = outputs
         .each_ref()
@@ -358,13 +359,13 @@ impl Built {
             for outputs in outputs.chunks(JOINSPLIT_NOTES) {
                 let fvk = &keys.switched;
                 if outputs.len() == JOINSPLIT_NOTES {
-                    let made = joinsplit(keys, fvk, anchor, &mut spent, outputs, rng)?;
+                    let made = joinsplit(keys, fvk, None, anchor, &mut spent, outputs, rng)?;
                     let (js, notes, witness) = made;
                     joinsplits.push(js);
                     open.push(notes);
                     fives.push(witness);
                 } else {
-                    let made = joinsplit(keys, fvk, anchor, &mut spent, outputs, rng)?;
+                    let made = joinsplit(keys, fvk, None, anchor, &mut spent, outputs, rng)?;
                     let (js, notes, witness) = made;
                     joinsplits.push(js);
                     open.push(notes);
@@ -383,9 +384,12 @@ impl Built {
         } else {
             let mut spent = spent.into_iter();
             let (mut joinsplits, mut ironwood) = (vec![], vec![]);
-            for outputs in outputs.chunks(KEY_SWITCH_OUTPUTS) {
-                let fvk = &keys.legacy;
-                let made = joinsplit(keys, fvk, anchor, &mut spent, outputs, rng)?;
+            for (index, outputs) in outputs.chunks(KEY_SWITCH_OUTPUTS).enumerate() {
+                // The only one of a key switch of Orchard notes spends none.
+                let joinsplit_inputs = inputs.joinsplits.get(index).copied();
+                let (count, one_time) = joinsplit_inputs.unwrap_or((0, None));
+                let (fvk, mut spent) = (&keys.legacy, spent.by_ref().take(count));
+                let made = joinsplit(keys, fvk, one_time, anchor, &mut spent, outputs, rng)?;
                 let (js, notes, witness) = made;
                 joinsplits.push(js);
                 open.push(notes);
@@ -819,7 +823,7 @@ mod tests {
         };
         let terms = proposal.terms();
         let viewing = keys.viewing_keys().unwrap();
-        let made = ironwood_outputs(&MAIN_NETWORK, terms).unwrap();
+        let made = ironwood_outputs(&MAIN_NETWORK, terms, false).unwrap();
         let inputs = Inputs {
             legacy: viewing.legacy.clone(),
             switched: Some(viewing.switched.clone()),
@@ -831,6 +835,7 @@ mod tests {
                 root: [0; 32],
             },
             notes: vec![],
+            joinsplits: vec![],
             paths: vec![],
             frozen: None,
             ironwood: Some([0; 32]),

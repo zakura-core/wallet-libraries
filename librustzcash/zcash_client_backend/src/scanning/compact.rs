@@ -695,7 +695,9 @@ where
             let wallet_tx = wallet_tx.with_ironwood_nullifiers(
                 tx.ironwood_actions
                     .iter()
-                    .map(|action| action.nf().expect("validated above"))
+                    .map(|action| &action.nullifier)
+                    .chain(&tx.ironwood_spend_nullifiers)
+                    .map(|nf| crate::proto::orchard_nullifier(nf).expect("validated above"))
                     .collect(),
             );
             wtxs.push(wallet_tx);

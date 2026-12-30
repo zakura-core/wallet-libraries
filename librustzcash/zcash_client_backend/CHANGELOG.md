@@ -49,7 +49,9 @@ and this library adheres to Rust's notion of
   `SpendingKeys::payment_viewing_key`, and saving the transaction stores that key
   with it. A payment spends the notes that the key received. One key switch takes
   up to 20 old notes of the pool that `Request::KeySwitch` names, Orchard or
-  Ironwood, and leaves those that cost more to move than they are worth.
+  Ironwood, and leaves those that cost more to move than they are worth. It has
+  up to two proofs of 10 notes, and those of a one-time address take a proof of
+  their own.
   `ReviewedTerms::released` is the amount that it makes public, in one part for
   each Orchard proof, and is set if it needs the frozen tree of an older pool.
   Repeat a key switch or a withdrawal until `pq_shielded::Error::NothingToMove`.
