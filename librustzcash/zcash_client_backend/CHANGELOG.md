@@ -14,6 +14,10 @@ and this library adheres to Rust's notion of
   Reissue experimental receiving addresses. Both receiving and change keys now use 11-byte ZIP 32 indices.
 - Hybrid receivers use provisional typecode 0x05 with the hybrid-kem feature in shielded-only Revision 2 Unified
   Addresses on Mainnet, Testnet and Regtest. Earlier prototype addresses must be reissued.
+- Experimental hybrid wallets can plan downloads and commit all accounts' notes
+  and memos together with `WalletScanner::plan_block` and `BlockScanPlan::scan_and_store`.
+  Database backends implement `AtomicBlockWrite` and `HybridAddressStore` for scanning. Back up the range saved by `issue_address`.
+  `Recipient::UnknownShielded` preserves history when the full address cannot be recovered.
 - Scans and `decrypt_and_store_transaction` find the Ironwood notes at an
   account's addresses that commit to a Bonsai public key.
   `WalletRead::get_switched_ironwood_keys` returns the viewing key of these

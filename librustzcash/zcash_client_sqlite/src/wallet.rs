@@ -3942,6 +3942,7 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
         insert_sent_output(conn, params, tx_ref, *sent_tx.funding_account(), output)?;
 
         match output.recipient() {
+            Recipient::UnknownShielded { .. } => {}
             Recipient::External {
                 recipient_address: _zaddr,
                 output_pool: _pool,
@@ -6168,6 +6169,9 @@ fn recipient_params<P: consensus::Parameters>(
 ) -> Result<(AccountRef, Option<String>, Option<AccountRef>, PoolType), SqliteClientError> {
     let from_account_id = get_account_ref(conn, from)?;
     match to {
+        Recipient::UnknownShielded { pool } => {
+            Ok((from_account_id, None, None, PoolType::Shielded(*pool)))
+        }
         Recipient::External {
             recipient_address,
             output_pool,

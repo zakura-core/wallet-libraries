@@ -305,7 +305,7 @@ impl AccountTracker {
         self.incoming.watch_addresses(count as usize);
     }
 
-    #[cfg(test)]
+    // WalletScanner persists the range before handing this address to a caller.
     pub(super) fn address(&self, index: impl Into<DiversifierIndex>) -> Option<Address> {
         self.incoming.address(index)
     }

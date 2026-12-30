@@ -21,7 +21,7 @@ use super::{
     tracker::outputs,
     *,
 };
-use crate::decrypt_transaction_with_switched_keys;
+use crate::{decrypt_transaction_with_switched_keys, proto::compact_formats::CompactBlock};
 
 use zcash_address::unified::hybrid as ua;
 mod vectors;
@@ -563,6 +563,23 @@ fn a_transaction_can_be_read_twice() {
     assert_eq!(found.iter().map(|n| n.2).collect::<Vec<_>>(), [1, 1, 2, 3]);
 }
 
+/// A tracker notices that the chain rolled back, or that a block is missing.
+#[test]
+fn blocks_must_follow_each_other() {
+    let block = |height, hash, previous| CompactBlock {
+        height,
+        hash: vec![hash; 32],
+        prev_hash: vec![previous; 32],
+        ..Default::default()
+    };
+    let last = block(11, 2, 1);
+    let follows = |b: CompactBlock| scan::follows(&b, last.height(), last.hash());
+    assert!(follows(block(12, 3, 2)));
+    for wrong in [block(11, 2, 1), block(12, 4, 3), block(13, 4, 2)] {
+        assert!(!follows(wrong));
+    }
+}
+
 /// The wallet watches 10 addresses past the last one that was paid, and may give out only those.
 #[test]
 fn the_address_window_moves_with_payments() {
@@ -843,5 +860,46 @@ fn hybrid_payloads_look_like_filler() {
         assert!((popular - 640.5).abs() < 10.0, "{kind}: {popular}");
         let leading = leading[kind] as f64 / (5 * COUNT) as f64;
         assert!((leading - 127.5).abs() < 20.0, "{kind}: {leading}");
+    }
+}
+
+/// A compact block and the full transaction must agree on each field.
+#[test]
+fn a_full_transaction_must_match_its_compact_form() {
+    let mut rng = StdRng::seed_from_u64(10);
+    let to = account(2).receiver_at(0u32, Scope::External);
+    let sender = AccountTracker::new(NETWORK, account(1));
+    let [tx, other] = [(); 2].map(|()| {
+        let record = vec![Pay::Hybrid(to.clone(), 1), Pay::Today(*to.ironwood(), 1)];
+        pay_unmined(&sender, vec![record], &mut rng)
+    });
+    let compact = CompactTx {
+        txid: tx.txid().as_ref().to_vec(),
+        ironwood_actions: outputs(&tx)
+            .map(|(_, item)| CompactOrchardAction {
+                nullifier: item.rho.to_bytes().to_vec(),
+                cmx: item.output.cmx().to_bytes().to_vec(),
+                ephemeral_key: item.output.ephemeral_key().0.to_vec(),
+                ciphertext: item.output.enc_ciphertext()[..52].to_vec(),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    assert!(is_compact_form(&compact, &tx));
+    assert!(!is_compact_form(&compact, &other));
+    let changes: [fn(&mut CompactTx); 8] = [
+        |c| c.txid[0] ^= 1,
+        |c| c.ironwood_actions[1].nullifier[0] ^= 1,
+        |c| c.ironwood_actions[1].cmx[0] ^= 1,
+        |c| c.ironwood_actions[1].ephemeral_key[0] ^= 1,
+        |c| c.ironwood_actions[1].ciphertext[51] ^= 1,
+        |c| c.ironwood_actions[1].ciphertext.truncate(51),
+        |c| drop(c.ironwood_actions.pop()),
+        |c| c.ironwood_spend_nullifiers.push(vec![0; 32]),
+    ];
+    for change in changes {
+        let mut changed = compact.clone();
+        change(&mut changed);
+        assert!(!is_compact_form(&changed, &tx));
     }
 }
