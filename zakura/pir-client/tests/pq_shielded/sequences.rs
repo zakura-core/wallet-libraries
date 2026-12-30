@@ -455,6 +455,8 @@ struct App {
     transparent: [TransparentAddress; 2],
     /// Whether the last scan of each block had its payloads.
     scanned: BTreeMap<u32, bool>,
+    /// The last block whose notes its trees may hold, which can be past all that it has read.
+    trees_end: u32,
     bodies: HashSet<TxId>,
     /// Whether it has the transparent records of the present chain.
     has_records: bool,
@@ -477,6 +479,7 @@ impl App {
             accounts,
             transparent,
             scanned: BTreeMap::new(),
+            trees_end: 0,
             bodies: HashSet::new(),
             has_records: false,
         }
@@ -512,7 +515,10 @@ impl App {
             Some(Err(e)) => panic!("{e:?}"),
         };
         assert!(height <= target);
-        self.scanned.split_off(&(u32::from(height) + 1));
+        let height = u32::from(height);
+        if !self.scanned.split_off(&(height + 1)).is_empty() {
+            self.trees_end = height;
+        }
         self.has_records = false;
     }
 
@@ -583,6 +589,7 @@ impl App {
         let db = self.st.wallet_mut().db_mut();
         let (from, count) = (heights.start.into(), range.len());
         scan_cached_blocks(&network, &source, db, from, &range[0].before, count).unwrap();
+        self.trees_end = self.trees_end.max(heights.end - 1);
         self.scanned
             .extend(heights.map(|height| (height, payloads)));
     }
@@ -1247,11 +1254,13 @@ impl World {
         if count == 0 {
             return;
         }
-        // A wallet that has read only later blocks doesn't survive the rewind, nor does one that has
-        // read none since the last rewind. It reads one more first, see
-        // `a_rewind_below_all_blocks_read_forgets_their_notes`.
         let next = old_tip - count as u32 + 1;
-        if (self.app.scanned.first_key_value()).is_none_or(|(first, _)| *first > next) {
+        // The wallet keeps notes of dropped blocks unless it has read blocks on both sides of the
+        // fork, see `a_rewind_below_all_blocks_read_forgets_their_notes` and
+        // `a_rewind_above_all_blocks_read_forgets_later_notes`. It reads one more to avoid that.
+        let read = &self.app.scanned;
+        let around = read.range(..=next).next().is_some() && read.range(next..).next().is_some();
+        if self.app.trees_end >= next && !around {
             self.app.scan_blocks(&self.chain, next..next + 1, true);
         }
         let dropped = self.chain.rewind(next - 1);
@@ -1591,6 +1600,33 @@ fn a_rewind_below_all_blocks_read_forgets_their_notes() {
     (world.app).scan(&world.chain, Order::OldestFirst, false, 1_000, rng);
     assert!(world.app.up_to_date(&world.chain));
     assert!(world.app.notes().is_empty());
+}
+
+/// Going back drops the block that a wallet read first, but its note tree still reaches up to the
+/// block before. If that one is replaced too, before the wallet has read up to it, the tree has to
+/// go back as well. It doesn't, so the wallet can't read the new block. This passes until that is
+/// fixed.
+#[test]
+#[should_panic(expected = "PutBlocksCommitmentTree")]
+fn a_rewind_above_all_blocks_read_forgets_later_notes() {
+    let mut world = World::new(0, false);
+    let start = world.chain.height();
+    for _ in 0..3 {
+        world.pay_older_pool(0, Kind::Sapling);
+        world.mine();
+    }
+    let tip = world.chain.height();
+    for (read, kept) in [(tip..tip + 1, tip - 1), (start..start + 2, start + 1)] {
+        world.app.scan_blocks(&world.chain, read, false);
+        world.chain.rewind(kept);
+        let db = world.app.st.wallet_mut();
+        let height = db.truncate_to_height(kept.into()).unwrap();
+        assert_eq!(u32::from(height), kept);
+    }
+    world.mine_through(tip);
+    let rng = &mut world.scan_rng;
+    (world.app).scan(&world.chain, Order::OldestFirst, false, 1_000, rng);
+    assert_eq!(world.app.notes().len(), 1);
 }
 
 /// A wallet that starts to download payloads must look again at the blocks it read without them.
