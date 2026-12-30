@@ -97,7 +97,15 @@ impl<C: BorrowMut<Connection>, P: consensus::Parameters, CL: Clock, R: Rng> Reco
         trusted: &TreeState,
         tree: &AnchorTree,
     ) -> Result<(), Self::Error> {
-        self.transactionally(|wdb| frozen::store(wdb.conn.0, pool, trusted, tree))
+        // Reserve the write before checking the anchor and ownership. A concurrent
+        // scan could otherwise invalidate the read snapshot before the first save.
+        let tx = self
+            .conn
+            .borrow_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        frozen::store(&tx, pool, trusted, tree)?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn replace_recovery_sections(

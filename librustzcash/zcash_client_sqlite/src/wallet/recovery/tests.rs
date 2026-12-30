@@ -790,6 +790,54 @@ fn frozen_pools_stop_at_the_last_block_before_closure() {
 }
 
 #[test]
+fn frozen_paths_reserve_the_write_before_a_concurrent_scan_can_advance() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let pool = Pool::Orchard;
+    let mut test = Test::new(&[(pool, &[OWN])]);
+    test.sql("PRAGMA journal_mode = WAL");
+    let frozen = test.trusted(pool, test.tip());
+    test.update(&[RecoveryRoots::stored(pool, LEVEL).trust(frozen)])
+        .unwrap();
+
+    // Try to advance the scan exactly when SQLite prepares the first cache write,
+    // after the closure block was read. A deferred transaction would now lose
+    // its snapshot to the scanner and fail with SQLITE_BUSY_SNAPSHOT.
+    let scanner = test.second_wallet().conn;
+    scanner.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let advance = "INSERT INTO blocks (height, hash, time, sapling_tree)
+                   SELECT height + 1, zeroblob(32), time + 1, sapling_tree
+                   FROM blocks ORDER BY height DESC LIMIT 1";
+    let (send, receive) = std::sync::mpsc::channel();
+    test.db().conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        if matches!(
+            ctx.action,
+            AuthAction::Update {
+                table_name: "recovery_note_paths",
+                column_name: "frozen_path"
+            }
+        ) {
+            let _ = send.send(scanner.execute(advance, []));
+        }
+        Authorization::Allow
+    }));
+    test.update(&[RecoveryRoots::stored(pool, LEVEL).freeze_at(frozen)])
+        .unwrap();
+    let error = receive.try_recv().unwrap().unwrap_err();
+    assert_eq!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy)
+    );
+    assert_eq!(test.second_wallet().conn.execute(advance, []).unwrap(), 1);
+    assert_eq!(test.scanned().0, frozen.height + 1);
+    assert!(
+        test.db()
+            .frozen_recovery_paths_ready(pool, &frozen)
+            .unwrap()
+    );
+}
+
+#[test]
 fn frozen_paths_survive_reopen_and_verify_the_exact_anchor_without_reloading_history() {
     for pool in [Pool::Sapling, Pool::Orchard] {
         let mut test = Test::new(&[(pool, &[OWN, NOT, OWN])]);

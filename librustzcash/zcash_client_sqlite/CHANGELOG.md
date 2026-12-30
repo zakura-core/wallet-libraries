@@ -26,12 +26,16 @@ and this library adheres to Rust's notion of
   wallet's notes (`RecoveryHeadRead` and `RecoveryHeadWrite`). A path read checks
   the stored head against the caller’s trusted tree state. Compact and private
   updates share one row per note and recheck ownership before saving. Late private
-  updates cannot replace a newer head or shorten a matching section path. The feature adds
-  two migrations, so a build without it refuses a database that was opened with it.
+  updates cannot replace a newer head or shorten a matching section path. After
+  Sapling or Orchard closes, the wallet caches complete paths and verifies them
+  against the trusted final root on each read. It reserves the database write
+  before checking ownership so a concurrent scan cannot invalidate the snapshot.
+  The feature adds three migrations, so a build without it refuses a database
+  that was opened with it.
   With the feature, `wallet::init::migrations::CURRENT_LEAF_MIGRATIONS` also has
-  `recovery_heads`.
-- `wallet::init::migrations::ids::RECOVERY_TREES` and `RECOVERY_HEADS`, the
-  migrations of the `recovery-trees` feature.
+  `frozen_recovery_paths`.
+- `wallet::init::migrations::ids::RECOVERY_TREES`, `RECOVERY_HEADS` and
+  `FROZEN_RECOVERY_PATHS`, the migrations of the `recovery-trees` feature.
 - `SqliteClientError::RecoveryTreesChanged`, behind the `recovery-trees` feature:
   a rollback or another update changed the wallet's blocks or the stored data
   during an update, which can be repeated.
