@@ -195,14 +195,16 @@ def kem_open(ek, private, ciphertext):
 
 
 def kemeleon_decode(encoded):
-    ciphertext = b""
-    for block, bits in enumerate([DU] * K + [DV]):
-        r, f = int.from_bytes(encoded[384 * block:384 * (block + 1)], "big"), []
+    """Read the compact vector in base q, then copy the last polynomial."""
+    vector = int.from_bytes(encoded[:1498], "big") & ((1 << 11981) - 1)
+    ciphertext = bytearray()
+    for _ in range(K):
+        polynomial = []
         for _ in range(N):
-            r, x = divmod(r, Q)
-            f.append(compress(bits, x))
-        ciphertext += pack(bits, f)
-    return ciphertext
+            vector, coefficient = divmod(vector, Q)
+            polynomial.append(compress(DU, coefficient))
+        ciphertext.extend(pack(DU, polynomial))
+    return bytes(ciphertext) + encoded[1498:]
 
 
 # The Pallas curve, y^2 = x^3 + 5.
@@ -375,7 +377,7 @@ class Vectors(unittest.TestCase):
     def test_kemeleon_decodes_every_string(self):
         for case in self.all["kemeleon"]:
             scale = case["scale"]
-            encoded = bytes((i * i + 7 * i + 3) * (i // 256 + scale) & 255 for i in range(1920))
+            encoded = bytes((i * i + 7 * i + 3) * (i // 256 + scale) & 255 for i in range(1658))
             self.assertEqual(sha256(kemeleon_decode(encoded)), case["ciphertext_sha256"])
 
     def test_tags(self):
@@ -389,10 +391,10 @@ class Vectors(unittest.TestCase):
     def test_a_complete_output(self):
         output = self.all["output"]
         payload, epk, cmx = output["payload"], output["epk"], output["cmx"]
-        self.assertEqual(len(payload), 1952)
-        self.assertEqual(payload[1920:], output["tag"])
+        self.assertEqual(len(payload), 1690)
+        self.assertEqual(payload[1658:], output["tag"])
         ek, private = kem_keys(output["recipient_kem_seed"])
-        ss = kem_open(ek, private, kemeleon_decode(payload[:1920]))
+        ss = kem_open(ek, private, kemeleon_decode(payload[:1658]))
         self.assertEqual(ss, output["ss"])
         self.assertEqual(output["recipient_ivk"], self.all["accounts"][1]["hybrid_ivk"][33:65])
         ivk = int.from_bytes(output["recipient_ivk"], "little")

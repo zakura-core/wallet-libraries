@@ -1,18 +1,18 @@
 //! A wallet that pays and gets change with notes encrypted under ECDH and ML-KEM-1024.
 use super::{single_note::fund_wallet, *};
 use orchard::circuit::ironwood_joinsplit::BonsaiJoinSplitKey;
-use std::collections::HashMap;
 use zakura_recovery_tree::{RecoveryFrontier, TailBlock};
 use zcash_client_backend::{
     data_api::{
         HybridAddressStore, PendingIronwoodSpends,
-        chain::{BlockSource as _, DeliveredNote},
+        chain::{self, BlockSource, DeliveredNote},
     },
     pq_shielded::hybrid_ironwood::{
-        AccountTracker, DiscoveredOutputs, Network, ScanMode, ViewingKey, WalletScanner, create,
+        AccountTracker, Address, DiscoveredOutputs, Network, ScanMode, ViewingKey, WalletScanner,
+        create,
     },
     pq_shielded::{self, Payment, Proposal, Request, propose},
-    proto::compact_formats::{CompactBlock, CompactTx},
+    proto::compact_formats::{CompactBlock, CompactSaplingOutput, CompactTx},
     recovery::{RecoveryTreeRead as _, RecoveryTreeWrite as _},
 };
 use zcash_client_sqlite::AccountUuid;
@@ -28,7 +28,9 @@ fn compact_block(st: &Wallet, height: u32) -> CompactBlock {
         Ok(())
     });
     read.unwrap();
-    found.unwrap()
+    let mut block = found.unwrap();
+    block.ironwood_opaque_payloads_included = true;
+    block
 }
 
 /// Stores the Ironwood tree of every NU9 block, as a wallet that downloads them does.
@@ -80,11 +82,7 @@ fn read_chain(st: &mut Wallet, tracker: &mut WalletScanner<AccountUuid>, chain: 
         let block = compact_block(st, height);
         let mined = |tx: &&Transaction| block.vtx.iter().any(|c| c.txid() == tx.txid());
         tracker
-            .plan_block(
-                st.wallet_mut().db_mut(),
-                &block,
-                ScanMode::Tagged(&HashMap::new()),
-            )
+            .plan_block(st.wallet_mut().db_mut(), &block, ScanMode::Compact)
             .unwrap()
             .replay(chain.iter().filter(mined))
             .unwrap();
@@ -136,7 +134,6 @@ fn malformed_blocks_do_not_advance_the_scanner() {
     let db = st.wallet_mut().db_mut();
     let mut scanner = WalletScanner::new(db, NETWORK).unwrap();
     let before = db.get_max_height_hash().unwrap();
-    let tags = HashMap::new();
     let corruptions: [fn(&mut CompactBlock); 6] = [
         |b| b.height = u64::MAX,
         |b| b.hash.clear(),
@@ -149,7 +146,7 @@ fn malformed_blocks_do_not_advance_the_scanner() {
         let mut bad = block.clone();
         bad.header.clear();
         corrupt(&mut bad);
-        for mode in [ScanMode::Full, ScanMode::Tagged(&tags)] {
+        for mode in [ScanMode::Full, ScanMode::Compact] {
             assert!(scanner.plan_block(db, &bad, mode).is_err());
             assert_eq!(scanner.last_block(), None);
             assert_eq!(db.get_max_height_hash().unwrap(), before);
@@ -269,7 +266,7 @@ fn rollback_after_planning_invalidates_the_write() {
 }
 
 #[test]
-fn tagged_lookup_reads_only_nullifiers_in_the_block() {
+fn compact_lookup_reads_only_nullifiers_in_the_block() {
     let mut st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 2, true);
     let mut block = compact_block(&st, ACTIVATION + 3);
     let conn = st.wallet().conn();
@@ -291,57 +288,78 @@ fn tagged_lookup_reads_only_nullifiers_in_the_block() {
     );
     let db = st.wallet_mut().db_mut();
     let mut scanner = WalletScanner::new(db, NETWORK).unwrap();
-    let tags = HashMap::new();
     let id = block.vtx[0].txid();
-    let plan = scanner
-        .plan_block(db, &block, ScanMode::Tagged(&tags))
-        .unwrap();
+    let plan = scanner.plan_block(db, &block, ScanMode::Compact).unwrap();
     assert!(plan.required_txids().is_empty());
+    block.vtx[0].ironwood_bundle_variant = 1;
+    block.vtx[0].ironwood_opaque_payloads =
+        vec![vec![0; 1690]; block.vtx[0].ironwood_actions.len()];
     block.vtx[0].ironwood_spend_nullifiers.push(owned.clone());
-    let plan = scanner
-        .plan_block(db, &block, ScanMode::Tagged(&tags))
-        .unwrap();
+    let plan = scanner.plan_block(db, &block, ScanMode::Compact).unwrap();
     assert_eq!(plan.required_txids(), &[id]);
     block.vtx[0].ironwood_spend_nullifiers.clear();
     block.vtx[0].ironwood_actions[0].nullifier = owned;
-    let plan = scanner
-        .plan_block(db, &block, ScanMode::Tagged(&tags))
-        .unwrap();
+    let plan = scanner.plan_block(db, &block, ScanMode::Compact).unwrap();
     assert_eq!(plan.required_txids(), &[id]);
 }
 
 #[test]
-fn mixed_delivery_stores_both_memos_and_preserves_the_issued_range() {
+fn malformed_sapling_commitment_does_not_advance_either_scan_mode() {
+    let mut st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 1, true);
+    let network = *st.network();
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (height, _) = st.generate_empty_block();
+    let mut block = compact_block(&st, height.into());
+    block.vtx.push(CompactTx {
+        txid: vec![1; 32],
+        outputs: vec![CompactSaplingOutput {
+            cmu: vec![0; 31],
+            ephemeral_key: vec![0; 32],
+            ciphertext: vec![0; 52],
+        }],
+        ..Default::default()
+    });
+    let db = st.wallet_mut().db_mut();
+    let before = db.get_max_height_hash().unwrap();
+    let mut scanner = WalletScanner::new(db, NETWORK).unwrap();
+    for mode in [ScanMode::Full, ScanMode::Compact] {
+        let plan = scanner.plan_block(db, &block, mode).unwrap();
+        assert!(matches!(
+            plan.scan_and_store(&network, &prior, []),
+            Err(TransactionError::Invalid(_))
+        ));
+        assert_eq!(scanner.last_block(), None);
+        assert_eq!(db.get_max_height_hash().unwrap(), before);
+    }
+}
+
+fn payment_pair(
+    st: &Wallet,
+    second: Option<&Address>,
+) -> (zcash_primitives::transaction::Transaction, orchard::Note) {
     use orchard::{
         Note, Proof,
         note::{NoteVersion, Nullifier, RandomSeed, Rho},
         note_encryption::JoinSplitOutput,
         value::NoteValue,
     };
-    use zcash_client_backend::wallet::NoteId;
     use zcash_primitives::transaction::v7::{
         Header,
         ironwood_joinsplit::{
             Authorization, Effects, EncryptedJoinSplit, JoinSplit, JoinSplitKind,
         },
     };
-    use zcash_protocol::ShieldedPool;
-
-    let mut st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 1, true);
-    let account = st.test_account().unwrap().id();
-    let network = *st.network();
-    let mut scanner = WalletScanner::new(st.wallet().db(), NETWORK).unwrap();
-    let view = ViewingKey::new(keys(&st).payment_viewing_key().unwrap());
+    let view = ViewingKey::new(keys(st).payment_viewing_key().unwrap());
     let to = view.receiver_at(9u32, zip32::Scope::External);
-    let ovk = stranger(&st)
+    let ovk = stranger(st)
         .payment_viewing_key()
         .unwrap()
         .to_ovk(zip32::Scope::External);
-    let note = |byte| {
+    let note = |byte, receiver: &Address| {
         let rho = Rho::from_bytes(&[byte; 32]).unwrap();
         let seed = RandomSeed::from_bytes([byte; 32], &rho).unwrap();
         Note::from_parts(
-            *to.ironwood(),
+            *receiver.ironwood(),
             NoteValue::from_raw(50_000),
             rho,
             seed,
@@ -351,24 +369,34 @@ fn mixed_delivery_stores_both_memos_and_preserves_the_issued_range() {
     };
     // Only the scan is under test. The synthetic transaction needs no real proof.
     let rng = &mut rand_10::rng();
-    let (hybrid, payload, _) = zcash_keys::hybrid::delivery::encrypt(
-        &note(1),
-        memo("hybrid").as_array(),
-        &to,
-        &ovk,
-        [0; 32],
-        rng,
-    )
-    .unwrap();
-    let (ordinary, filler) =
-        JoinSplitOutput::encrypt(Some(&ovk), note(2), *memo("ordinary").as_array(), rng).unwrap();
+    let mut encrypt = |note: &Note, text, address| {
+        let tag = zcash_keys::hybrid::delivery::tags::first_tag(&[5; 32], address);
+        let (output, payload, _) = zcash_keys::hybrid::delivery::encrypt(
+            note,
+            memo(text).as_array(),
+            address,
+            &ovk,
+            tag,
+            rng,
+        )
+        .unwrap();
+        (output, payload)
+    };
+    let first = note(1, &to);
+    let (hybrid, payload) = encrypt(&first, "hybrid", &to);
+    let (other, other_payload) = if let Some(address) = second {
+        encrypt(&note(2, address), "second", address)
+    } else {
+        JoinSplitOutput::encrypt(Some(&ovk), note(2, &to), *memo("ordinary").as_array(), rng)
+            .unwrap()
+    };
     let fee = Zatoshis::const_from_u64(800);
     let record = JoinSplit {
         nullifiers: [1, 2]
             .map(|b| Nullifier::from_bytes(&[b; 32]).unwrap())
             .to_vec(),
         value_balance: fee.into(),
-        outputs: vec![hybrid, ordinary],
+        outputs: vec![hybrid, other],
     };
     let header = Header {
         consensus_branch_id: BranchId::Nu9.into(),
@@ -378,7 +406,7 @@ fn mixed_delivery_stores_both_memos_and_preserves_the_issued_range() {
         header,
         fee,
         JoinSplitKind::Payment,
-        vec![EncryptedJoinSplit::new(record, vec![payload, filler]).unwrap()],
+        vec![EncryptedJoinSplit::new(record, vec![payload, other_payload]).unwrap()],
     )
     .unwrap();
     let tx = effects
@@ -388,9 +416,118 @@ fn mixed_delivery_stores_both_memos_and_preserves_the_issued_range() {
             key_switch: None,
         })
         .unwrap();
+    (tx, first)
+}
+
+#[test]
+fn delivered_note_must_match_the_output_used_for_the_tree() {
+    use std::{cell::Cell, convert::Infallible};
+
+    struct ChangingSource {
+        block: CompactBlock,
+        reads: Cell<usize>,
+        change_on: usize,
+    }
+    impl BlockSource for ChangingSource {
+        type Error = Infallible;
+
+        fn with_blocks<F, E>(
+            &self,
+            _: Option<BlockHeight>,
+            _: Option<usize>,
+            mut read: F,
+        ) -> Result<(), chain::error::Error<E, Self::Error>>
+        where
+            F: FnMut(&CompactBlock) -> Result<(), chain::error::Error<E, Self::Error>>,
+        {
+            self.reads.set(self.reads.get() + 1);
+            let mut block = self.block.clone();
+            if self.reads.get() >= self.change_on {
+                let actions = &mut block.vtx[0].ironwood_actions;
+                actions[0].cmx = actions[1].cmx.clone();
+            }
+            read(&block)
+        }
+    }
+    let mut st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 1, true);
+    let network = *st.network();
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (tx, note) = payment_pair(&st, None);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    let mut source = ChangingSource {
+        block: compact_block(&st, height.into()),
+        reads: Cell::new(0),
+        change_on: 2,
+    };
+    let delivered = DeliveredNote {
+        account: st.test_account().unwrap().id(),
+        txid: tx.txid(),
+        index: 0,
+        scope: zip32::Scope::External,
+        note,
+    };
+    let db = st.wallet_mut().db_mut();
+    let before = db.get_max_height_hash().unwrap();
+    let scan = |source: &ChangingSource, db: &mut _| {
+        chain::scan_delivered_blocks(
+            &network,
+            source,
+            db,
+            &prior,
+            1,
+            std::slice::from_ref(&delivered),
+        )
+        .unwrap()
+    };
+    assert!(scan(&source, db).is_none());
+    assert_eq!(db.get_max_height_hash().unwrap(), before);
+    // The scan must use the checked block without fetching it a third time.
+    source.reads.set(0);
+    source.change_on = 3;
+    assert!(scan(&source, db).is_some());
+    assert_eq!(source.reads.get(), 2);
+}
+
+#[test]
+fn mixed_delivery_retries_a_failed_memo_write_and_preserves_the_issued_range() {
+    use zcash_client_backend::wallet::NoteId;
+    use zcash_protocol::ShieldedPool;
+
+    let mut st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 1, true);
+    let account = st.test_account().unwrap().id();
+    let network = *st.network();
+    let mut scanner = WalletScanner::new(st.wallet().db(), NETWORK).unwrap();
+    let (tx, _) = payment_pair(&st, None);
     let prior = st.latest_cached_block().unwrap().chain_state().clone();
     let (height, _) = st.generate_next_block_from_tx(1, &tx);
     let block = compact_block(&st, height.into());
+    let before = st.wallet().db().get_max_height_hash().unwrap();
+    st.wallet()
+        .conn()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_memo BEFORE UPDATE OF memo ON ironwood_received_notes
+         WHEN NEW.memo IS NOT NULL AND NEW.action_index = 0
+         BEGIN SELECT RAISE(ABORT, 'injected memo failure'); END;",
+        )
+        .unwrap();
+    let db = st.wallet_mut().db_mut();
+    let plan = scanner.plan_block(db, &block, ScanMode::Full).unwrap();
+    let Err(TransactionError::Wallet(error)) = plan.scan_and_store(&network, &prior, [&tx]) else {
+        panic!("expected the memo write to fail");
+    };
+    assert!(format!("{error:?}").contains("injected memo failure"));
+    assert_eq!(scanner.last_block(), None);
+    assert_eq!(db.get_max_height_hash().unwrap(), before);
+    let conn = st.wallet().conn();
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM transactions WHERE txid = ?1",
+            [tx.txid().as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+    conn.execute_batch("DROP TRIGGER fail_memo").unwrap();
     let db = st.wallet_mut().db_mut();
     assert!(scanner.issue_address(db, account, 10).is_err());
     assert_eq!(db.hybrid_address_count(account).unwrap(), 0);
@@ -399,6 +536,7 @@ fn mixed_delivery_stores_both_memos_and_preserves_the_issued_range() {
         .unwrap()
         .scan_and_store(&network, &prior, [&tx])
         .unwrap();
+    assert_eq!(scanner.last_block(), Some((height, block.hash())));
     for (index, text) in [(0, "hybrid"), (1, "ordinary")] {
         let id = NoteId::new(tx.txid(), ShieldedPool::Ironwood, index);
         assert_eq!(
@@ -416,8 +554,102 @@ fn mixed_delivery_stores_both_memos_and_preserves_the_issued_range() {
     assert!(restored.issue_address(db, account, 11).is_err());
 }
 
-/// The wallet pays another one twice, the second time from the change of the first. Both read
-/// the chain with the tags alone and with a full scan.
+#[test]
+fn registering_a_key_during_download_requires_retry_for_both_accounts() {
+    use zcash_client_backend::wallet::NoteId;
+    use zcash_client_sqlite::{WalletDb, util::SystemClock};
+    use zcash_protocol::ShieldedPool;
+
+    let mut st = wallet_with_factory(TestDbFactory::file_backed());
+    let first = st.test_account().unwrap().id();
+    let (second, _) = st.create_account_from_test_seed("second");
+    let network = *st.network();
+    let key = SpendingKeys::from_seed(
+        &network,
+        st.test_seed().unwrap().expose_secret(),
+        zip32::AccountId::try_from(1u32).unwrap(),
+    )
+    .unwrap()
+    .payment_viewing_key()
+    .unwrap();
+    let to = ViewingKey::new(key.clone()).receiver_at(0u32, zip32::Scope::External);
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (tx, _) = payment_pair(&st, Some(&to));
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    let block = compact_block(&st, height.into());
+    let path = st.wallet().conn().path().unwrap().to_owned();
+    let open = || WalletDb::for_path(&path, network, SystemClock, rand_10::rng()).unwrap();
+    let mut other = open();
+    let db = st.wallet_mut().db_mut();
+    let before = db.get_max_height_hash().unwrap();
+    let mut scanner = WalletScanner::new(db, NETWORK).unwrap();
+    let plan = scanner.plan_block(db, &block, ScanMode::Full).unwrap();
+    assert_eq!(plan.required_txids(), &[tx.txid()]);
+    other.set_switched_ironwood_key(second, &key).unwrap();
+    assert_eq!(other.get_max_height_hash().unwrap(), before);
+    assert!(matches!(
+        plan.scan_and_store(&network, &prior, [&tx]),
+        Err(TransactionError::Wallet(_))
+    ));
+    assert_eq!(scanner.last_block(), None);
+    assert_eq!(other.get_max_height_hash().unwrap(), before);
+    assert!(other.get_transaction(tx.txid()).unwrap().is_none());
+
+    // This is the first NU9 block. Both accounts start watching here.
+    let mut retry = WalletScanner::new(db, NETWORK).unwrap();
+    let found = retry
+        .plan_block(db, &block, ScanMode::Full)
+        .unwrap()
+        .scan_and_store(&network, &prior, [&tx])
+        .unwrap();
+    assert_eq!(found.len(), 2);
+    assert_eq!(retry.last_block(), Some((height, block.hash())));
+
+    let mut reopened = open();
+    let mut block = block;
+    let compact = block
+        .vtx
+        .iter_mut()
+        .find(|t| t.txid() == tx.txid())
+        .unwrap();
+    compact.ironwood_bundle_variant = 1;
+    compact.ironwood_opaque_payloads = tx
+        .ironwood_joinsplits()
+        .unwrap()
+        .outputs()
+        .map(|o| o.payload.as_bytes().to_vec())
+        .collect();
+    let mut restored = WalletScanner::new(&reopened, NETWORK).unwrap();
+    let replay = restored
+        .plan_block(&mut reopened, &block, ScanMode::Compact)
+        .unwrap();
+    assert_eq!(replay.required_txids(), &[tx.txid()]);
+    let replayed = replay.replay([&tx]).unwrap();
+    assert_eq!(replayed.len(), 2);
+    let summary = reopened.get_wallet_summary(MIN).unwrap().unwrap();
+    for (index, account, text) in [(0, first, "hybrid"), (1, second, "second")] {
+        for discoveries in [&found, &replayed] {
+            let received = &discoveries
+                .iter()
+                .find(|d| d.account == account)
+                .unwrap()
+                .found
+                .received;
+            assert_eq!(received.len(), 1);
+            assert_eq!(received[0].index, index);
+        }
+        let balance = summary.account_balances()[&account].switched_ironwood_balance();
+        assert_eq!(u64::from(balance.total()), 50_000);
+        let id = NoteId::new(tx.txid(), ShieldedPool::Ironwood, index.try_into().unwrap());
+        assert_eq!(
+            reopened.get_memo(id).unwrap(),
+            Some(text.parse::<Memo>().unwrap())
+        );
+    }
+}
+
 #[test]
 fn a_wallet_spends_its_hybrid_change() {
     let mut st = wallet();
@@ -437,7 +669,8 @@ fn a_wallet_spends_its_hybrid_change() {
     let account = st.test_account().unwrap().id();
     let spending = keys(&st);
     let view = |keys: &SpendingKeys| ViewingKey::new(keys.payment_viewing_key().unwrap());
-    let mut sender = WalletScanner::new(st.wallet().db(), NETWORK).unwrap();
+    let mut sender =
+        WalletScanner::new_from_birthday(st.wallet().db(), NETWORK, ACTIVATION.into()).unwrap();
     read_empty(&mut st, &mut sender);
     let bob = view(&bob_keys);
     let to = bob
@@ -516,7 +749,7 @@ fn a_wallet_spends_its_hybrid_change() {
         let tip = st.wallet().chain_height().unwrap().unwrap();
         let last = compact_block(&st, tip.into());
         let db = st.wallet_mut().db_mut();
-        late.plan_block(db, &last, ScanMode::Tagged(&HashMap::new()))
+        late.plan_block(db, &last, ScanMode::Compact)
             .unwrap()
             .replay([])
             .unwrap();
@@ -524,14 +757,29 @@ fn a_wallet_spends_its_hybrid_change() {
         assert!(matches!(
             refused,
             Err(TransactionError::Invalid(
-                "Restore with a full scan before sending"
+                "Restore the issued addresses and replay from a safe height before sending"
+            ))
+        ));
+        // A full replay that also starts too late cannot authorize a send.
+        let mut incomplete =
+            WalletScanner::new_from_birthday(db, NETWORK, ACTIVATION.into()).unwrap();
+        incomplete
+            .plan_block(db, &last, ScanMode::Full)
+            .unwrap()
+            .replay([])
+            .unwrap();
+        assert!(matches!(
+            create(db, &network, &spending, &proposal, &tree, &incomplete),
+            Err(TransactionError::Invalid(
+                "Restore the issued addresses and replay from a safe height before sending"
             ))
         ));
         let id = create(db, &network, &spending, &proposal, &tree, &sender).unwrap();
         assert_eq!(db.get_unmined_ironwood_spends(account).unwrap(), [id]);
         assert!(db.get_unmined_ironwood_spends(other).unwrap().is_empty());
         // It makes no other one before this one is mined, also after a restart.
-        let mut restarted = WalletScanner::new(db, NETWORK).unwrap();
+        let mut restarted =
+            WalletScanner::new_from_birthday(db, NETWORK, ACTIVATION.into()).unwrap();
         let behind = create(db, &network, &spending, &proposal, &tree, &restarted);
         let why = "The scanner is not at the wallet's last block";
         assert!(matches!(behind, Err(TransactionError::Invalid(e)) if e == why));
@@ -574,34 +822,21 @@ fn a_wallet_spends_its_hybrid_change() {
         }
         let late = delivered;
         let before = sender.last_block();
-        // Isolate the recipient lookup by removing every owned spend from the
-        // compact transaction. A watched tag alone must require the download.
-        let mut incoming = block.clone();
-        for compact in &mut incoming.vtx {
-            compact.ironwood_spend_nullifiers.clear();
-            for action in &mut compact.ironwood_actions {
-                action.nullifier = vec![0; 32];
-            }
-        }
-        let tails = tx
-            .ironwood_opaque_payloads()
-            .map(|payload| *payload.last_chunk::<32>().unwrap())
-            .collect();
-        let watched = HashMap::from([(id, tails)]);
+        // Alter a payload without changing a known spend. Selecting the
+        // transaction still works, but it must fail the full comparison.
+        let mut mismatched = block.clone();
+        let compact = mismatched.vtx.iter_mut().find(|c| c.txid() == id).unwrap();
+        compact.ironwood_opaque_payloads[0][0] ^= 1;
         let plan = sender
-            .plan_block(
-                st.wallet_mut().db_mut(),
-                &incoming,
-                ScanMode::Tagged(&watched),
-            )
+            .plan_block(st.wallet_mut().db_mut(), &mismatched, ScanMode::Compact)
             .unwrap();
         assert_eq!(plan.required_txids(), &[id]);
-        assert!(plan.scan_and_store(&network, &prior, []).is_err());
-        let tags = HashMap::new();
+        assert!(plan.scan_and_store(&network, &prior, [&tx]).is_err());
+        assert_eq!(sender.last_block(), before);
         let plan = sender
-            .plan_block(st.wallet_mut().db_mut(), &block, ScanMode::Tagged(&tags))
+            .plan_block(st.wallet_mut().db_mut(), &block, ScanMode::Compact)
             .unwrap();
-        // Even without matching tags, this transaction spends a wallet note.
+        // The receipt and spend together still need a single download.
         assert_eq!(plan.required_txids(), &[id]);
         assert!(plan.scan_and_store(&network, &prior, []).is_err());
         assert_eq!(sender.last_block(), before);
@@ -674,7 +909,7 @@ fn a_wallet_spends_its_hybrid_change() {
         // During replay both inputs may already be marked spent in SQLite.
         let mut replay = WalletScanner::new(st.wallet().db(), NETWORK).unwrap();
         let plan = replay
-            .plan_block(st.wallet_mut().db_mut(), &block, ScanMode::Tagged(&tags))
+            .plan_block(st.wallet_mut().db_mut(), &block, ScanMode::Compact)
             .unwrap();
         assert_eq!(plan.required_txids(), &[id]);
         assert!(plan.replay([]).is_err());

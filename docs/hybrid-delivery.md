@@ -12,23 +12,20 @@ It starts from the drafts
 and
 [payment discovery](https://github.com/zcashlabs/ironwood-pki-pir/blob/main/docs/zips/draft-ford-ironwood-mlkem-payment-discovery-pir.md),
 which were written for Actions with payloads of 1,600 bytes. NU9 has JoinSplits with payloads of
-1,952 bytes. [Differences from the drafts](#differences-from-the-drafts) lists what changed.
+1,690 bytes. [Differences from the drafts](#differences-from-the-drafts) lists what changed.
 
 "Must" marks what the other wallet, or the safety of funds, depends on.
 
 ## The idea
 
 An attacker who records the chain today and has a quantum computer later can break ECDH and read
-the notes. Each Ironwood output has 1,952 bytes that consensus stores but does not interpret. The
+the notes. Each Ironwood output has 1,690 bytes that consensus stores but does not interpret. The
 sender puts an ML-KEM ciphertext there. The key of the note's ciphertext then comes from both the
 ECDH secret and the ML-KEM secret, so an attacker must break both.
 
-The last 32 bytes of the payload are a tag. A recipient knows which tags to expect, so it can
-compare tags instead of trying to decrypt every output.
-
-A wallet can always ignore tags and try every output. That is the **full scan**, and it is the
-reference: a **tag scan** must find the same payments, except in the cases under
-[Known limits](#known-limits).
+The last 32 bytes are a discovery tag for private information retrieval (PIR). Normal sync
+tries the encrypted prefix with the complete payload locally. A possible match needs full
+transaction authentication. Explicit recovery can read every Ironwood transaction.
 
 ## Notation
 
@@ -46,8 +43,8 @@ reference: a **tag scan** must find the same payments, except in the cases under
 
 | Length | Bytes |
 | --- | ---: |
-| Payload | 1,952 |
-| Encoded ML-KEM ciphertext | 1,920 |
+| Payload | 1,690 |
+| Encoded ML-KEM ciphertext | 1,658 |
 | Tag | 32 |
 | ML-KEM-1024 public key `ek` | 1,568 |
 | ML-KEM-1024 ciphertext | 1,568 |
@@ -203,32 +200,23 @@ in applications.
 ## Payload
 
 ```text
-payload = Kemeleon(kem_ciphertext) (1,920) || tag (32)
+payload = Kemeleon(kem_ciphertext) (1,658) || tag (32)
 ```
 
-A raw ML-KEM ciphertext does not look random, because compression makes some coefficients more
-likely than others. Wallets fill the payloads of other outputs with random bytes, so a raw
-ciphertext would show which outputs are hybrid. Kemeleon removes that difference. This follows
-sections 4.1 and 4.3 of
-[draft-irtf-cfrg-kemeleon-02](https://datatracker.ietf.org/doc/draft-irtf-cfrg-kemeleon/02/), with
-the byte order below, which that section leaves open.
+Use the compact format in section 5.1 of
+[draft-irtf-cfrg-kemeleon-02](https://datatracker.ietf.org/doc/draft-irtf-cfrg-kemeleon/02/).
+The first 1,498 bytes encode the first four polynomials together. The remaining
+160 bytes carry the last polynomial unchanged. No padding precedes the tag.
 
-An ML-KEM-1024 ciphertext is five polynomials of 256 coefficients: four with 11 bits per
-coefficient (352 bytes each), then one with 5 bits (160 bytes). Coefficients are packed with the
-lowest bit first, as in `ByteEncode` of FIPS 203. Each polynomial becomes one block of 384 bytes,
-in the same order. Let `q = 3329`.
+For each encoding attempt, use a fresh ML-KEM encapsulation. If compact encoding
+rejects, discard the ciphertext and shared secret together. Stop with an error
+after 64 unsuccessful attempts. A failed send must leave discovery state unchanged.
 
-**Encode** a polynomial with coefficients `y_0` to `y_255` of `d` bits:
-
-1. For each `i`, choose `x_i` uniformly among the integers from 0 to `q-1` with
-   `Compress_d(x_i) = y_i`.
-2. Choose `m` uniformly among the integers `m >= 0` with
-   `r = x_0 + x_1 q + ... + x_255 q^255 + m q^256 < 2^3072`.
-3. The block is `r` as a **big-endian** integer of 384 bytes.
-
-**Decode** a block: read `r`, let `x_i` be digit `i` of `r mod q^256` in base `q`, lowest first, and
-return `Compress_d(x_i)`. Every string of 1,920 bytes decodes to a ciphertext, so decoding never
-fails and does not tell whether an output is hybrid.
+To decode, read the first 1,498 bytes as a big-endian integer and ignore the
+three highest bits. Take its first 1,024 base-3329 digits, least significant first.
+Apply ML-KEM compression to 11 bits to each digit, then pack the coefficients in
+ML-KEM order. Append the last 160 bytes. Every input of the prescribed width
+decodes, so successful decoding alone cannot confirm a payment.
 
 One ciphertext has many encodings. The hashes below cover the bytes of the payload itself, so an
 attacker can't replace one encoding with another.
@@ -281,7 +269,7 @@ hybrid: it is an ordinary output to an address that nobody can view, with a rand
 
 To try an output with the address `(s, j)`:
 
-1. `ss = ML-KEM.Decaps(dk, Decode(payload[0..1920]))`.
+1. `ss = ML-KEM.Decaps(dk, Decode(payload[0..1658]))`.
 2. `native_key` from the incoming viewing key of scope `s` and `epk`.
 3. Derive `note_key` and decrypt `enc_ciphertext`. Stop if its authentication fails.
 4. Parse the note plaintext with `rho`. Recompute `cmx` and `epk` from the note, and compare them
@@ -394,15 +382,10 @@ rollback can make an older transaction wait again. This holds after a restart to
 each transaction, or at least its ID and expiry height, before it sends it. An account that sends
 from two devices at the same time breaks the first rule.
 
-A wallet that starts at a height after some of its payments must do a full scan from there before it
-sends. A tag scan can miss what it sent since then: it knows neither the older notes, so it does not
-see that they were spent, nor how far its change counters went. It could then use a counter of a
-channel again, and the recipient would find only one of the two payments by its tag. Even after a
-full scan it does not know the change counters that it used before that height, and can use them
-again. The rule for what a wallet sent to itself, under [What the recipient
-watches](#what-the-recipient-watches), makes sure that a scan which sees the spend still finds that
-change. It also can't know of a transaction that the seed made elsewhere and that is not mined yet,
-so whoever restores it must wait for that one.
+A wallet starting after an earlier receipt may miss the spend of that note, particularly a
+payment without change. Restore the issued address range and start before the first receipt.
+Use explicit full replay from a safe height if compact history cannot establish the sender's
+counters. Wait for outstanding payments from any other device to settle or expire.
 
 ### What the recipient watches
 
@@ -437,7 +420,7 @@ A full scan tries to open each output first, whatever its tag. Then it looks at 
 the whole tag is right and belongs to the address that opened the output, it opens a channel or
 marks a counter. Otherwise the payment counts, and the tag changes nothing.
 
-Tags do not find what the wallet sent. A tag scan must therefore also fetch each transaction that
+Tags do not find what the wallet sent. Compact scanning must therefore also fetch each transaction that
 spends one of the wallet's notes, which the compact block shows. It must try to recover all outputs
 of every transaction that it fetches, for whatever reason it did. If an output that it recovers went
 to one of the addresses in the table, change included, the wallet has received it, whatever its tag
@@ -454,10 +437,17 @@ must drop what they learned from the blocks that are gone. The simple way is to 
 again from the wallet's start. A sender must not build a payment before it has read the chain up to
 its last block.
 
-A scan that starts at a height sees only what comes after it. A sender that restores from a later
-height than its first payment opens a new channel. A recipient that does so misses the later
-payments of channels that it did not see open, and change with a counter above 19 whose spend it
-does not recognize. A full scan finds both.
+For normal sync, check JoinSplit payload and unpaired spend support before requesting the
+range. Request Ironwood actions and complete payloads, wait for successful stream completion,
+then validate coverage and parent hashes before writing. Try each encrypted prefix with the
+full payload against the wallet's receiving and change keys, regardless of discovery tag.
+Fetch each possible match and known spend once. These lookups reveal transaction IDs to
+the service. Authenticate full notes before saving them. Discovery tags remain useful for PIR.
+
+On restart, restore the issued address count before creating the scanner. Replay stored
+blocks from a trusted start to rebuild sending history. If earlier receipts are missing,
+explicitly rescan from before those receipts in full mode. A server missing compact
+support must report an error during normal sync.
 
 ## Test vectors
 
@@ -476,23 +466,20 @@ Rust code.
   the identifier with `scheme` and retain the first `data_len` key bytes.
   Both cases must round-trip with the given hashes and fail payment selection.
   These example bytes do not assign any new scheme.
-- `kemeleon` decodes the 1,920 bytes whose byte `i` is
+- `kemeleon` decodes the 1,658 bytes whose byte `i` is
   `(i * i + 7 * i + 3) * (floor(i / 256) + scale) mod 256`, and has the hash of the ciphertext.
 - `output` is a first payment from the first account to external address 0 of the second. It was
   made with random values, so a wallet can open it but not make it again.
 
 ## Known limits
 
-- A server can hide a payment by withholding its tag or changing it. Only a full scan finds it.
-- A wallet that fetches only the blocks with a matching tag tells the server which blocks hold its
-  payments.
+- A malicious server can omit or substitute data. A complete, well-formed response alone
+  cannot prove that a server reported every payment.
+- Ordinary full transaction requests tell the server which IDs matched.
 - The first payments to one published address all have the same tag. Anyone with the address can
   count them.
-- A later payment that is mined before the first one needs a full scan, since its recipient did not
-  know the channel yet. A full scan also finds late payments whose skipped counters were dropped,
-  and payments that used a counter twice or too far ahead.
-- A tag scan that starts at a height can miss payments in older channels and change with a high
-  counter. A wallet needs a full scan from there.
+- A PIR lookup using tags can miss out-of-order payments and dropped counters. Local
+  compact decryption does not filter by those counters.
 - This scheme shares its viewing key with ordinary payments. If a careless sender encrypts to a
   hybrid address with ECDH alone, the wallet receives the payment and can't warn that the note
   lacks the second secret, unless it remembers which addresses it gave out as hybrid.
@@ -504,7 +491,7 @@ Rust code.
 
 | Topic | Drafts | Here |
 | --- | --- | --- |
-| Payload | 1,600 bytes with a raw ML-KEM ciphertext | 1,952 bytes with a Kemeleon encoding |
+| Payload | 1,600 bytes with a raw ML-KEM ciphertext | 1,690 bytes with a Kemeleon encoding |
 | Account | A separate hybrid account | The account's NU9 payment key, with one balance |
 | ML-KEM keys | One per account, or optionally one per address | One per address |
 | Root of the hybrid keys | A registered ZIP 32 key | A hash of the payment viewing key |
@@ -519,7 +506,7 @@ Still open, and to be settled with the author of the drafts:
 
 1. **The channel secret.** A sender restored from its seed can recover the note key but not the
    ML-KEM secret, so with the draft's rule it could not continue its channels.
-2. **Tags bound to outputs.** Without this a copied tag can hide a payment from a tag scan.
+2. **Tags bound to outputs.** Without this a copied tag can hide a payment from a PIR lookup.
 3. **One ML-KEM key per address.** It keeps addresses unlinkable but costs the full scan one
    decapsulation for each address.
 4. **A shared account.** It keeps one balance but loses the drafts' property that a wallet restored

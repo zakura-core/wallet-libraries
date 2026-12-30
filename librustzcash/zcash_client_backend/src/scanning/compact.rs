@@ -163,6 +163,26 @@ where
         }
     }
 
+    /// Check delivered notes before this block consumes them. Notes for later
+    /// transactions stay queued until their block is scanned.
+    #[cfg(feature = "hybrid-kem")]
+    pub(crate) fn delivered_notes_match(&self, block: &CompactBlock) -> bool {
+        use orchard::note::ExtractedNoteCommitment;
+
+        self.delivered.is_empty()
+            || block.vtx.iter().all(|tx| {
+                let Some(notes) = self.delivered.get(&tx.txid()) else {
+                    return true;
+                };
+                notes.iter().all(|(index, found)| {
+                    tx.ironwood_actions.get(*index).is_some_and(|action| {
+                        let cmx = ExtractedNoteCommitment::from(found.note.commitment());
+                        action.cmx == cmx.to_bytes()
+                    })
+                })
+            })
+    }
+
     pub(crate) fn flush(&mut self) {
         self.sapling.flush();
         #[cfg(feature = "orchard")]

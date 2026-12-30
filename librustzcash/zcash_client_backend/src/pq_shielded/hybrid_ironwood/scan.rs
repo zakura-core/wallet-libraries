@@ -11,14 +11,70 @@ use std::collections::{HashMap, HashSet};
 use subtle::ConditionallySelectable;
 use zcash_primitives::block::BlockHash;
 
-/// The payload information available before downloading full transactions.
-#[derive(Clone, Copy)]
-pub enum ScanMode<'a> {
-    /// Download every transaction with Ironwood outputs.
+/// How to select full transactions for authentication.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ScanMode {
+    /// Try complete variant 1 payloads locally and fetch matches and known spends.
+    Compact,
+    /// Explicit recovery by downloading every Ironwood transaction.
     Full,
-    /// Fetch watched tags and wallet spends. Supply the tags for the whole block.
-    /// An incomplete or untrusted tag source requires a full scan for recovery.
-    Tagged(&'a HashMap<TxId, Vec<Tag>>),
+}
+
+/// Check a fully received, successfully terminated range before writing any block.
+/// The caller checks server support before requesting both Ironwood and its payloads.
+pub fn validate_compact_range(
+    blocks: &[CompactBlock],
+    start: BlockHeight,
+    end: BlockHeight,
+) -> Result<(), &'static str> {
+    if start > end
+        || blocks.first().map(|b| b.height) != Some(u64::from(u32::from(start)))
+        || blocks.last().map(|b| b.height) != Some(u64::from(u32::from(end)))
+    {
+        return Err("Incomplete compact Ironwood range");
+    }
+    let mut prior = None;
+    for block in blocks {
+        validate_block(block)?;
+        validate_payloads(block)?;
+        if prior.is_some_and(|(height, hash)| !follows(block, height, hash)) {
+            return Err("Discontinuous compact Ironwood range");
+        }
+        prior = Some((block.height(), block.hash()));
+    }
+    Ok(())
+}
+
+fn validate_payloads(block: &CompactBlock) -> Result<(), &'static str> {
+    use orchard::bundle::opaque_payloads::OPAQUE_PAYLOAD_LEN;
+    if !block.ironwood_opaque_payloads_included {
+        return Err("Server did not include Ironwood JoinSplit payloads");
+    }
+    for tx in &block.vtx {
+        let payloads = &tx.ironwood_opaque_payloads;
+        match tx.ironwood_bundle_variant {
+            0 if payloads.is_empty() && tx.ironwood_spend_nullifiers.is_empty() => (),
+            1 if !tx.ironwood_actions.is_empty()
+                && payloads.len() == tx.ironwood_actions.len()
+                && payloads.iter().all(|p| p.len() == OPAQUE_PAYLOAD_LEN) =>
+            {
+                ()
+            }
+            _ => return Err("Invalid Ironwood variant or incomplete payloads"),
+        }
+        for action in &tx.ironwood_actions {
+            orchard::note_encryption::CompactAction::try_from(action)
+                .map_err(|_| "Malformed compact Ironwood output")?;
+        }
+        for nf in tx
+            .ironwood_spend_nullifiers
+            .iter()
+            .chain(&tx.orchard_spend_nullifiers)
+        {
+            crate::proto::orchard_nullifier(nf).map_err(|_| "Malformed unpaired spend")?;
+        }
+    }
+    Ok(())
 }
 
 /// Chain progress shared by all accounts. Rebuild from the surviving chain after
@@ -26,12 +82,13 @@ pub enum ScanMode<'a> {
 pub struct WalletScanner<A> {
     accounts: Vec<(A, AccountTracker)>,
     first: Option<BlockHeight>,
+    trusted_start: Option<BlockHeight>,
     last: Option<(BlockHeight, BlockHash)>,
-    tagged: bool,
 }
 
 impl<A: Copy + Eq> WalletScanner<A> {
-    /// Start a replay for every switched account in the wallet.
+    /// Start a read-only replay for every switched account in the wallet.
+    /// Use Self::new_from_birthday after restoring the issued range to enable sending.
     pub fn new<D: HybridAddressStore<AccountId = A>>(
         db: &D,
         network: Network,
@@ -46,9 +103,29 @@ impl<A: Copy + Eq> WalletScanner<A> {
         Ok(Self {
             accounts,
             first: None,
+            trusted_start: None,
             last: None,
-            tagged: false,
         })
+    }
+
+    /// Start with a verified wallet birthday and a complete issued address range.
+    /// Restore the saved range in the database first. Use the earliest birthday
+    /// across all accounts. Never infer this height from the first available block.
+    pub fn new_from_birthday<D: HybridAddressStore<AccountId = A>>(
+        db: &D,
+        network: Network,
+        birthday: BlockHeight,
+    ) -> Result<Self, D::Error> {
+        let mut scanner = Self::new(db, network)?;
+        scanner.trusted_start = Some(birthday);
+        Ok(scanner)
+    }
+
+    pub(super) fn can_send(&self) -> bool {
+        let start = self.trusted_start;
+        self.first
+            .zip(start)
+            .is_some_and(|(first, start)| first <= start)
     }
 
     /// Save the issued range before returning a receive address. Rollbacks can
@@ -97,27 +174,21 @@ impl<A: Copy + Eq> WalletScanner<A> {
         self.last
     }
 
-    pub(super) fn can_send(&self, params: &impl Parameters) -> bool {
-        self.last.is_some()
-            && (!self.tagged
-                || self
-                    .first
-                    .zip(params.activation_height(NetworkUpgrade::Nu9))
-                    .is_some_and(|(first, activation)| first <= activation))
-    }
-
     /// Select transactions in chain order. Keep the plan while fetching the IDs.
     /// A gap, rollback or change of accounts requires a fresh replay.
     pub fn plan_block<'a, D: IronwoodSpendLookup<AccountId = A>>(
         &'a mut self,
         db: &'a mut D,
         block: &'a CompactBlock,
-        mode: ScanMode<'a>,
+        mode: ScanMode,
     ) -> Result<BlockScanPlan<'a, D>, Error<D::Error>>
     where
         A: std::hash::Hash,
     {
         validate_block(block).map_err(Error::Invalid)?;
+        if mode == ScanMode::Compact {
+            validate_payloads(block).map_err(Error::Invalid)?;
+        }
         if self
             .last
             .is_some_and(|(height, hash)| !follows(block, height, hash))
@@ -138,28 +209,39 @@ impl<A: Copy + Eq> WalletScanner<A> {
             ));
         }
         let mut required = Vec::new();
-        let owned = if matches!(mode, ScanMode::Tagged(_)) {
+        let owned = if mode == ScanMode::Compact {
             db.matching_ironwood_nullifiers(block.vtx.iter().flat_map(ironwood_spends))
                 .map_err(Error::Wallet)?
         } else {
             HashSet::new()
         };
+        // Grow only a temporary address window. An unauthenticated prefix cannot
+        // change saved account state or advance a sender's discovery counters.
+        let mut windows: Vec<_> = self
+            .accounts
+            .iter()
+            .map(|(_, account)| account.trial_window())
+            .collect();
         for tx in &block.vtx {
             let wanted = match mode {
-                ScanMode::Full => !tx.ironwood_actions.is_empty(),
-                ScanMode::Tagged(tags) => {
-                    ironwood_spends(tx).any(|nf| owned.contains(nf))
-                        || watches(&self.accounts, tags, tx.txid())
+                ScanMode::Full => {
+                    !tx.ironwood_actions.is_empty() || !tx.ironwood_spend_nullifiers.is_empty()
+                }
+                ScanMode::Compact => {
+                    let receipt = trial_transaction(&mut windows, tx).map_err(Error::Invalid)?;
+                    receipt || ironwood_spends(tx).any(|nf| owned.contains(nf))
                 }
             };
             if wanted {
                 required.push(tx.txid());
             }
         }
+        drop(windows);
         Ok(BlockScanPlan {
             scanner: self,
             db,
             expected_tip,
+            expected_keys: keys,
             block,
             mode,
             required,
@@ -207,12 +289,33 @@ pub(super) fn follows(block: &CompactBlock, height: BlockHeight, hash: BlockHash
     u32::from(height).checked_add(1) == Some(u32::from(block.height())) && block.prev_hash() == hash
 }
 
-fn watches<A>(accounts: &[(A, AccountTracker)], tags: &HashMap<TxId, Vec<Tag>>, id: TxId) -> bool {
-    tags.get(&id).is_some_and(|tails| {
-        tails
-            .iter()
-            .any(|tag| accounts.iter().any(|(_, t)| t.watches(tag)))
-    })
+pub(super) fn trial_transaction(
+    windows: &mut [tracker::TrialWindow<'_>],
+    tx: &CompactTx,
+) -> Result<bool, &'static str> {
+    use orchard::{bundle::opaque_payloads::OpaquePayload, note::Rho};
+    let mut found = false;
+    for (action, bytes) in tx.ironwood_actions.iter().zip(&tx.ironwood_opaque_payloads) {
+        let payload = OpaquePayload::from_bytes(bytes.clone())
+            .map_err(|_| "Invalid Ironwood payload length")?;
+        let candidate = delivery::CompactCandidate::new(
+            action.cmx().map_err(|_| "Invalid Ironwood commitment")?,
+            &action
+                .ephemeral_key()
+                .map_err(|_| "Invalid Ironwood ephemeral key")?,
+            Rho::from_nf_old(action.nf().map_err(|_| "Invalid Ironwood nullifier")?),
+            &payload,
+        );
+        let prefix = action
+            .ciphertext
+            .as_slice()
+            .try_into()
+            .map_err(|_| "Invalid Ironwood ciphertext")?;
+        for window in &mut *windows {
+            found |= window.matches(&candidate, prefix);
+        }
+    }
+    Ok(found)
 }
 
 /// One block bound to the wallet and scanner that selected its transactions.
@@ -221,8 +324,9 @@ pub struct BlockScanPlan<'a, D: WalletRead> {
     scanner: &'a mut WalletScanner<D::AccountId>,
     db: &'a mut D,
     expected_tip: Option<(BlockHeight, BlockHash)>,
+    expected_keys: HashMap<D::AccountId, orchard::keys::FullViewingKey>,
     block: &'a CompactBlock,
-    mode: ScanMode<'a>,
+    mode: ScanMode,
     required: Vec<TxId>,
 }
 
@@ -256,11 +360,11 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
                 "Cannot replay a block missing from the wallet",
             ));
         }
-        self.apply(transactions, |_, _, _| Ok(()))
+        self.apply(transactions, |_, _, _, _| Ok(()))
     }
 
     /// Commit all accounts and memos in one write. On failure, retry with a fresh plan.
-    /// If the stored chain changed, first replay it with a new scanner.
+    /// If the stored chain or account keys changed, first replay with a new scanner.
     pub fn scan_and_store<'t>(
         self,
         params: &(impl Parameters + Send + 'static),
@@ -283,7 +387,7 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
                 "The block does not follow the supplied chain state",
             ));
         }
-        self.apply(transactions, |db, full, discoveries| {
+        self.apply(transactions, |db, switched, full, discoveries| {
             let mut delivered = vec![];
             let mut memos = HashMap::new();
             for AccountDiscovery {
@@ -308,7 +412,6 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
             let mut txs = Vec::with_capacity(memos.len());
             if !memos.is_empty() {
                 let keys = db.get_unified_full_viewing_keys().map_err(Error::Wallet)?;
-                let switched = db.get_switched_ironwood_keys().map_err(Error::Wallet)?;
                 for compact in &block.vtx {
                     let id = compact.txid();
                     if let Some(outputs) = memos.remove(&id) {
@@ -318,7 +421,7 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
                             None,
                             full[&id],
                             &keys,
-                            &switched,
+                            switched,
                         );
                         decrypted.extend_ironwood_outputs(outputs);
                         txs.push(decrypted);
@@ -335,7 +438,7 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
             let scanned = staged
                 .and_then(|(_, mut blocks)| blocks.pop())
                 .ok_or(Error::Invalid("The wallet rejected the delivered notes"))?;
-            db.put_block_with_transactions(expected_tip, prior, scanned, txs)
+            db.put_block_with_transactions(expected_tip, switched, prior, scanned, txs)
                 .map_err(Error::Wallet)
         })
     }
@@ -345,6 +448,7 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
         transactions: impl IntoIterator<Item = &'t Transaction>,
         commit: impl FnOnce(
             &mut D,
+            &HashMap<D::AccountId, orchard::keys::FullViewingKey>,
             &HashMap<TxId, &'t Transaction>,
             &[AccountDiscovery<D::AccountId>],
         ) -> Result<(), Error<D::Error>>,
@@ -364,18 +468,17 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
         for compact in &self.block.vtx {
             let id = compact.txid();
             let Some(&tx) = full.get(&id) else {
-                // A previous transaction in this block may have opened a channel.
-                if let (Some(accounts), ScanMode::Tagged(tags)) = (&staged, self.mode)
-                    && watches(accounts, tags, id)
-                {
-                    return Err(Error::Invalid(
-                        "A new tag needs another transaction. Retry the full block",
-                    ));
-                }
                 continue;
             };
             matched += 1;
-            if !is_compact_form(compact, tx) {
+            if !is_compact_form(compact, tx)
+                || (self.mode == ScanMode::Compact
+                    && (tx.ironwood_joinsplits().is_some()
+                        != (compact.ironwood_bundle_variant == 1)
+                        || !tracker::outputs(tx)
+                            .map(|(_, item)| item.payload.as_bytes())
+                            .eq(compact.ironwood_opaque_payloads.iter().map(Vec::as_slice))))
+            {
                 return Err(Error::Invalid("The transaction does not match its block"));
             }
             if tx.ironwood_joinsplits().is_none() {
@@ -383,10 +486,7 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
             }
             let accounts = staged.get_or_insert_with(|| self.scanner.accounts.clone());
             for (account, tracker) in accounts {
-                let found = match self.mode {
-                    ScanMode::Full => tracker.read(tx),
-                    ScanMode::Tagged(_) => tracker.read_tagged(tx),
-                };
+                let found = tracker.read(tx);
                 if !found.received.is_empty() || !found.sent.is_empty() {
                     results.push(AccountDiscovery {
                         account: *account,
@@ -399,13 +499,12 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
         if full.len() != matched {
             return Err(Error::Invalid("A transaction is not in the block"));
         }
-        commit(self.db, &full, &results)?;
+        commit(self.db, &self.expected_keys, &full, &results)?;
         if let Some(accounts) = staged {
             self.scanner.accounts = accounts;
         }
         self.scanner.first.get_or_insert(self.block.height());
         self.scanner.last = Some((self.block.height(), self.block.hash()));
-        self.scanner.tagged |= matches!(self.mode, ScanMode::Tagged(_));
         Ok(results)
     }
 }
