@@ -28,16 +28,37 @@ fn pq_shielded_requires_an_explicit_nu9_reader() {
         assert!(TransactionView::parse_prefix_with_pq_shielded(&bytes[..bytes.len() - 1]).is_err());
     }
     for old in [
-        include_bytes!("fixtures/v7/retired-1600-mixed-payment.bin").as_slice(),
-        include_bytes!("fixtures/v7/retired-1600-ironwood-key-switch.bin").as_slice(),
-        include_bytes!("fixtures/v7/retired-1600-orchard-key-switch.bin").as_slice(),
-        include_bytes!("fixtures/v7/retired-1952-mixed-payment.bin").as_slice(),
-        include_bytes!("fixtures/v7/retired-1952-ironwood-key-switch.bin").as_slice(),
-        include_bytes!("fixtures/v7/retired-1952-orchard-key-switch.bin").as_slice(),
         include_bytes!("fixtures/v7/retired-2x2.bin").as_slice(),
         include_bytes!("fixtures/v7/retired-5x5.bin").as_slice(),
     ] {
         assert!(TransactionView::parse_prefix_with_pq_shielded(old).is_err());
+    }
+}
+
+#[test]
+fn joinsplit_payloads_must_fill_the_effect_bundle_exactly() {
+    use zcash_primitives::transaction::v7::{BundleId, Envelope};
+
+    for bytes in [MIXED, IRONWOOD, ORCHARD] {
+        for extra_byte in [false, true] {
+            let (header, deltas, mut effects, auth) = Envelope::read(bytes).unwrap().into_parts();
+            let ironwood = effects
+                .iter_mut()
+                .find(|entry| entry.bundle == BundleId::IRONWOOD_JOINSPLIT)
+                .unwrap();
+            if extra_byte {
+                ironwood.data.push(0);
+            } else {
+                ironwood.data.pop();
+            }
+            // Keep the outer length correct while changing the last payload.
+            let mut wire = Vec::new();
+            Envelope::new(header, deltas, effects, auth)
+                .unwrap()
+                .write(&mut wire)
+                .unwrap();
+            assert!(TransactionView::parse_prefix_with_pq_shielded(&wire).is_err());
+        }
     }
 }
 
