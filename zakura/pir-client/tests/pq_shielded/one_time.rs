@@ -96,7 +96,7 @@ fn find_one_time_notes(st: &mut Wallet, account: AccountUuid, paid: &[Paid]) {
                 page,
                 total,
                 payment: payment.clone(),
-                ordinal: page.into(),
+                ordinal: page,
             },
         });
         let page = LookupPage {
