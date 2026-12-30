@@ -1,5 +1,5 @@
 //! A second wallet for the experimental hybrid note delivery of `docs/hybrid-delivery.md`, written
-//! from that document alone. It shares the Unified Address codec and ordinary wallet infrastructure.
+//! independently of the main wallet. It shares the Unified Address codec and ordinary wallet infrastructure.
 //! It uses RustCrypto ML-KEM and its own Kemeleon, key derivation, encryption, tags and scanning.
 //!
 //! **Experimental.** It keeps everything in memory and does not handle a reorganization.
@@ -8,10 +8,10 @@
 //!
 //! 1. Create the wallet with [`MiniWallet::new`]. Save the issued count before sharing an
 //!    address and call [`MiniWallet::restore_addresses`] with that count before replay.
-//! 2. For each new block, fetch the full transactions that it needs and call [`MiniWallet::scan`].
-//!    A full scan needs every transaction with Ironwood outputs. A tag scan needs those with a tag
-//!    that it [`wants`](MiniWallet::wants) or a nullifier that it [`owns`](MiniWallet::owns).
-//!    Both answers can change with each block, so ask again after each.
+//! 2. Verify JoinSplit payload and unpaired spend support, then request Ironwood data and payloads.
+//!    After checking the range completed successfully, process one block at a time. Fetch
+//!    [`MiniWallet::transactions_to_fetch`] and call [`MiniWallet::scan`] before the next block.
+//!    Use [`Scan::Full`] only for explicit replay.
 //! 3. To [`pay`](MiniWallet::pay), scan up to the tip, store an Ironwood recovery tree through
 //!    [`db_mut`](MiniWallet::db_mut), and broadcast the transaction that it returns. The next
 //!    payment has to wait until that one is mined or expires.

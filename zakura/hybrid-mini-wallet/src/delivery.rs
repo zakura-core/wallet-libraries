@@ -5,6 +5,10 @@ use crate::{
     kem::{self, ENCODED_BYTES},
     keys::{HybridAddress, OwnAddress},
 };
+use chacha20::{
+    ChaCha20,
+    cipher::{KeyIvInit, StreamCipher, StreamCipherSeek},
+};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _, aead::Aead as _};
 use orchard::{
     Address, Note, NoteVersion,
@@ -14,14 +18,14 @@ use orchard::{
     note_encryption::{IronwoodDomain, JoinSplitOutput},
     value::NoteValue,
 };
-use rand::Rng;
+use rand::CryptoRng;
 use zcash_note_encryption::{Domain, EphemeralKeyBytes};
 
 const CONTEXT: &[u8] = b"ironwood-joinsplit-hybrid-mlkem1024-kemeleon-poc1";
 /// The first byte of the plaintext of an Ironwood note.
 const LEAD_BYTE: u8 = 3;
 /// The plaintext of a note without its memo.
-const NOTE_BYTES: usize = 52;
+pub(crate) const NOTE_BYTES: usize = 52;
 
 /// An output as a transaction has it.
 #[derive(Clone, Copy)]
@@ -118,18 +122,28 @@ pub fn seal(
     to: &HybridAddress,
     tag: &[u8; 32],
     ovk: &OutgoingViewingKey,
-    rng: &mut impl Rng,
+    rng: &mut impl CryptoRng,
 ) -> Result<(JoinSplitOutput, OpaquePayload, [u8; 32]), Error> {
     if note.version() != NoteVersion::V3 || &note.recipient() != to.ironwood() {
         return Err(Error::Invalid("The note is not for this address"));
     }
-    let (ss, ciphertext) = kem::encapsulate(to.ek(), rng)
-        .ok_or(Error::Invalid("The address has no valid ML-KEM key"))?;
-    let payload = [&kem::encode(&ciphertext, rng)[..], tag].concat();
-    let payload: [u8; OPAQUE_PAYLOAD_LEN] = payload.try_into().expect("its length is fixed");
-    let (output, note_key) = seal_with(note, memo, &ss, &payload, ovk);
-    let payload = OpaquePayload::from_bytes(payload.to_vec()).expect("its length is fixed");
-    Ok((output, payload, note_key))
+    let mut payload = [0; OPAQUE_PAYLOAD_LEN];
+    payload[ENCODED_BYTES..].copy_from_slice(tag);
+    // A rejected encoding discards both the ciphertext and the shared secret.
+    for _ in 0..64 {
+        let (ss, ciphertext) = kem::encapsulate(to.ek(), rng)
+            .ok_or(Error::Invalid("The address has no valid ML-KEM key"))?;
+        let Some(encoded) = kem::encode(&ciphertext, rng) else {
+            continue;
+        };
+        payload[..ENCODED_BYTES].copy_from_slice(&encoded);
+        let (output, note_key) = seal_with(note, memo, &ss, &payload, ovk);
+        let payload = OpaquePayload::from_bytes(payload.to_vec()).expect("its length is fixed");
+        return Ok((output, payload, note_key));
+    }
+    Err(Error::Invalid(
+        "No compact encoding succeeded in 64 attempts",
+    ))
 }
 
 /// The rest of [`seal`], once the ML-KEM secret and the payload are fixed. Also returns the note
@@ -183,34 +197,89 @@ fn sender_secrets(note: &Note) -> ([u8; 32], [u8; 32]) {
 /// An output that the wallet tries with its addresses. It does the work that they share once.
 pub struct Attempt<'a> {
     output: Output<'a>,
+    trial: Trial,
+}
+
+/// Inputs shared by compact trials and authenticated decryption.
+pub(crate) struct Trial {
+    epk: [u8; 32],
+    cmx: [u8; 32],
     /// The ECDH half for the external and the internal scope.
     native: [Option<[u8; 32]>; 2],
     ciphertext: [u8; kem::CIPHERTEXT_BYTES],
     payload_hash: [u8; 32],
 }
 
-impl<'a> Attempt<'a> {
-    pub fn new(ivks: &[PreparedIncomingViewingKey; 2], output: Output<'a>) -> Self {
-        let epk = output.ciphertexts.ephemeral_key().0;
-        let encoded: &[u8; ENCODED_BYTES] = output.payload.first_chunk().expect("it is longer");
+impl Trial {
+    pub(crate) fn new(
+        ivks: &[PreparedIncomingViewingKey; 2],
+        epk: [u8; 32],
+        cmx: [u8; 32],
+        payload: &[u8; OPAQUE_PAYLOAD_LEN],
+    ) -> Self {
+        let encoded: &[u8; ENCODED_BYTES] = payload.first_chunk().expect("it is longer");
         Self {
-            output,
+            epk,
+            cmx,
             native: ivks.each_ref().map(|ivk| native_key(ivk, &epk)),
             ciphertext: kem::decode(encoded),
-            payload_hash: payload_hash(output.payload),
+            payload_hash: payload_hash(payload),
         }
+    }
+
+    fn key(&self, address: &OwnAddress) -> Option<[u8; 32]> {
+        let native = self.native[usize::from(address.scope == Scope::Internal)]?;
+        let ss = address.kem.decapsulate(&self.ciphertext);
+        Some(note_key(
+            &native,
+            &self.epk,
+            &ss,
+            &self.cmx,
+            &self.payload_hash,
+        ))
+    }
+
+    /// A prefix has no authentication tag. This can only trigger a full transaction fetch.
+    pub(crate) fn matches(
+        &self,
+        address: &OwnAddress,
+        rho: Rho,
+        mut prefix: [u8; NOTE_BYTES],
+    ) -> bool {
+        let Some(key) = self.key(address) else {
+            return false;
+        };
+        let mut stream = ChaCha20::new(&key.into(), &[0; 12].into());
+        // RFC 8439 §2.8 starts the plaintext at block counter 1.
+        stream.seek(64u64);
+        stream.apply_keystream(&mut prefix);
+        let to = address.address.ironwood();
+        let raw = to.to_raw_address_bytes();
+        if prefix[1..12] != raw[..11] {
+            return false;
+        }
+        parse_note(&prefix, &raw[11..], rho, self.cmx, self.epk).is_some()
+    }
+}
+
+impl<'a> Attempt<'a> {
+    pub fn new(ivks: &[PreparedIncomingViewingKey; 2], output: Output<'a>) -> Self {
+        let trial = Trial::new(
+            ivks,
+            output.ciphertexts.ephemeral_key().0,
+            output.cmx(),
+            output.payload,
+        );
+        Self { output, trial }
     }
 
     /// Opens the output if it was sent to exactly this address.
     pub fn open(&self, address: &OwnAddress) -> Option<Opened> {
-        let native = self.native[usize::from(address.scope == Scope::Internal)]?;
-        let ss = address.kem.decapsulate(&self.ciphertext);
-        let (output, epk) = (&self.output, self.output.ciphertexts.ephemeral_key().0);
-        let key = note_key(&native, &epk, &ss, &output.cmx(), &self.payload_hash);
+        let key = self.trial.key(address)?;
         // The note has to be the one that the address makes of its diversifier. With another
         // diversifier or `pk_d`, someone mixed the keys of two addresses.
         let to = address.address.ironwood().to_raw_address_bytes();
-        open_note(output, &key, to[11..].try_into().expect("32 bytes"))
+        open_note(&self.output, &key, to[11..].try_into().expect("32 bytes"))
             .filter(|opened| &opened.note.recipient() == address.address.ironwood())
     }
 }
@@ -233,6 +302,27 @@ pub fn recover(ovk: &OutgoingViewingKey, output: &Output) -> Option<Opened> {
 fn open_note(output: &Output, note_key: &[u8; 32], pk_d: &[u8; 32]) -> Option<Opened> {
     let plaintext = decrypt(note_key, output.ciphertexts.enc_ciphertext())?;
     let (fields, memo) = plaintext.split_at_checked(NOTE_BYTES)?;
+    let note = parse_note(
+        fields.try_into().ok()?,
+        pk_d,
+        output.rho,
+        output.cmx(),
+        output.ciphertexts.ephemeral_key().0,
+    )?;
+    Some(Opened {
+        note,
+        memo: memo.try_into().ok()?,
+        note_key: *note_key,
+    })
+}
+
+fn parse_note(
+    fields: &[u8; NOTE_BYTES],
+    pk_d: &[u8],
+    rho: Rho,
+    cmx: [u8; 32],
+    epk: [u8; 32],
+) -> Option<Note> {
     if fields[0] != LEAD_BYTE {
         return None;
     }
@@ -240,16 +330,10 @@ fn open_note(output: &Output, note_key: &[u8; 32], pk_d: &[u8; 32]) -> Option<Op
     let to: Option<Address> = Address::from_raw_address_bytes(&to.try_into().ok()?).into();
     let value = NoteValue::from_raw(u64::from_le_bytes(fields[12..20].try_into().ok()?));
     let rseed: Option<RandomSeed> =
-        RandomSeed::from_bytes(fields[20..].try_into().ok()?, &output.rho).into();
-    let note: Option<Note> =
-        Note::from_parts(to?, value, output.rho, rseed?, NoteVersion::V3).into();
+        RandomSeed::from_bytes(fields[20..].try_into().ok()?, &rho).into();
+    let note: Option<Note> = Note::from_parts(to?, value, rho, rseed?, NoteVersion::V3).into();
     let note = note?;
-    let cmx = ExtractedNoteCommitment::from(note.commitment());
-    let same = &cmx == output.ciphertexts.cmx()
-        && sender_secrets(&note).0 == output.ciphertexts.ephemeral_key().0;
-    same.then_some(Opened {
-        note,
-        memo: memo.try_into().ok()?,
-        note_key: *note_key,
-    })
+    let same = ExtractedNoteCommitment::from(note.commitment()).to_bytes() == cmx
+        && sender_secrets(&note).0 == epk;
+    same.then_some(note)
 }

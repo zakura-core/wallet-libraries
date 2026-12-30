@@ -31,6 +31,9 @@ fn pq_shielded_requires_an_explicit_nu9_reader() {
         include_bytes!("fixtures/v7/retired-1600-mixed-payment.bin").as_slice(),
         include_bytes!("fixtures/v7/retired-1600-ironwood-key-switch.bin").as_slice(),
         include_bytes!("fixtures/v7/retired-1600-orchard-key-switch.bin").as_slice(),
+        include_bytes!("fixtures/v7/retired-1952-mixed-payment.bin").as_slice(),
+        include_bytes!("fixtures/v7/retired-1952-ironwood-key-switch.bin").as_slice(),
+        include_bytes!("fixtures/v7/retired-1952-orchard-key-switch.bin").as_slice(),
         include_bytes!("fixtures/v7/retired-2x2.bin").as_slice(),
         include_bytes!("fixtures/v7/retired-5x5.bin").as_slice(),
     ] {

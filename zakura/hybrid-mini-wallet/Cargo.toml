@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 blake2b_simd = { version = "1", default-features = false }
+chacha20 = "0.9"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 incrementalmerkletree = "0.8.2"
 ml-kem = "0.3.8"
@@ -19,22 +20,22 @@ rand = { version = "0.10", features = ["thread_rng"] }
 rusqlite = { version = "0.37", features = ["bundled", "array"] }
 secrecy = "0.8"
 zip32 = "0.2"
-orchard = { version = "8.0.0-alpha.10", package = "zakura-orchard", git = "https://github.com/zakura-core/common.git", rev = "3422ce17d9e0c26cebeafb89da7e7b92e69e15c2", features = ["zip32-addresses"] }
-sapling = { version = "8.0.0-alpha.10", package = "zakura-sapling-crypto", git = "https://github.com/zakura-core/common.git", rev = "3422ce17d9e0c26cebeafb89da7e7b92e69e15c2" }
+orchard = { version = "8.0.0-alpha.10", package = "zakura-orchard", git = "https://github.com/zakura-core/common.git", rev = "352d8a687aa320fdcb1f11c662520e5a9ef28dc5", features = ["zip32-addresses"] }
+sapling = { version = "8.0.0-alpha.10", package = "zakura-sapling-crypto", git = "https://github.com/zakura-core/common.git", rev = "352d8a687aa320fdcb1f11c662520e5a9ef28dc5" }
 zakura-recovery-tree = { path = "../recovery-tree" }
 zcash_client_backend = { path = "../../librustzcash/zcash_client_backend", package = "zakura-client-backend", features = ["hybrid-interop-tests", "orchard", "transparent-inputs"] }
 zcash_client_sqlite = { path = "../../librustzcash/zcash_client_sqlite", package = "zakura-client-sqlite", features = ["orchard", "recovery-trees", "transparent-inputs"] }
-zcash_address = { features = ["hybrid-kem"], version = "8.0.0-alpha.10", default-features = false, package = "zakura-address", git = "https://github.com/zakura-core/common.git", rev = "3422ce17d9e0c26cebeafb89da7e7b92e69e15c2" }
-zcash_keys = { version = "8.0.0-alpha.10", package = "zakura-keys", git = "https://github.com/zakura-core/common.git", rev = "3422ce17d9e0c26cebeafb89da7e7b92e69e15c2", features = ["orchard"] }
-zcash_note_encryption = { version = "8.0.0-alpha.10", package = "zakura-note-encryption", git = "https://github.com/zakura-core/common.git", rev = "3422ce17d9e0c26cebeafb89da7e7b92e69e15c2" }
-zcash_primitives = { version = "8.0.0-alpha.10", package = "zakura-primitives", git = "https://github.com/zakura-core/common.git", rev = "3422ce17d9e0c26cebeafb89da7e7b92e69e15c2" }
-zcash_protocol = { version = "8.0.0-alpha.10", package = "zakura-protocol", git = "https://github.com/zakura-core/common.git", rev = "3422ce17d9e0c26cebeafb89da7e7b92e69e15c2" }
+zcash_address = { features = ["hybrid-kem"], version = "8.0.0-alpha.10", default-features = false, package = "zakura-address", git = "https://github.com/zakura-core/common.git", rev = "352d8a687aa320fdcb1f11c662520e5a9ef28dc5" }
+zcash_keys = { version = "8.0.0-alpha.10", package = "zakura-keys", git = "https://github.com/zakura-core/common.git", rev = "352d8a687aa320fdcb1f11c662520e5a9ef28dc5", features = ["orchard"] }
+zcash_note_encryption = { version = "8.0.0-alpha.10", package = "zakura-note-encryption", git = "https://github.com/zakura-core/common.git", rev = "352d8a687aa320fdcb1f11c662520e5a9ef28dc5" }
+zcash_primitives = { version = "8.0.0-alpha.10", package = "zakura-primitives", git = "https://github.com/zakura-core/common.git", rev = "352d8a687aa320fdcb1f11c662520e5a9ef28dc5" }
+zcash_protocol = { version = "8.0.0-alpha.10", package = "zakura-protocol", git = "https://github.com/zakura-core/common.git", rev = "352d8a687aa320fdcb1f11c662520e5a9ef28dc5" }
 
 [dev-dependencies]
 sha2 = "0.10"
 hex = "0.4"
 serde_json = "1"
-zcash_protocol = { version = "8.0.0-alpha.10", package = "zakura-protocol", git = "https://github.com/zakura-core/common.git", rev = "3422ce17d9e0c26cebeafb89da7e7b92e69e15c2", features = ["local-consensus"] }
+zcash_protocol = { version = "8.0.0-alpha.10", package = "zakura-protocol", git = "https://github.com/zakura-core/common.git", rev = "352d8a687aa320fdcb1f11c662520e5a9ef28dc5", features = ["local-consensus"] }
 
 # The proofs of the tests take far too long without optimization.
 [profile.test]

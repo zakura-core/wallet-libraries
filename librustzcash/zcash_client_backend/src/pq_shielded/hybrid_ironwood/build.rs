@@ -38,8 +38,9 @@ impl NoteDelivery for HybridDelivery<'_> {
 /// account learns from the chain which counters it has used. For the same reason this refuses to
 /// make a payment while an earlier one can still be mined, or while an unmined transaction of the
 /// account is missing from storage. [`BlockScanPlan::scan_and_store`] stores discoveries
-/// during sync. Send from one database only. A scan starting after NU9 activation
-/// must replay full blocks.
+/// during sync. Send from one database only. Scan from activation or the wallet's
+/// trusted birthday after restoring the issued address range. A late full replay
+/// alone cannot reconstruct earlier spending history.
 pub fn create<D, A, E>(
     db: &mut D,
     params: &impl Parameters,
@@ -69,8 +70,10 @@ where
             "The scanner is not at the wallet's last block",
         ));
     }
-    if !scanner.can_send(params) {
-        return Err(Error::Invalid("Restore with a full scan before sending"));
+    if !scanner.can_send() {
+        return Err(Error::Invalid(
+            "Restore the issued addresses and replay from a safe height before sending",
+        ));
     }
     for txid in db
         .get_unmined_ironwood_spends(proposal.account)

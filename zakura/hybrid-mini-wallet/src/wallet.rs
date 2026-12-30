@@ -4,11 +4,13 @@ use crate::{
     delivery::{self, Output},
     keys::{AccountKeys, HybridAddress},
     scan::Account,
-    tags::Tag,
 };
 use orchard::{
-    bundle::opaque_payloads::OpaquePayload, keys::Scope, note::ExtractedNoteCommitment,
-    note_encryption::JoinSplitOutput, tree::MerkleHashOrchard,
+    bundle::opaque_payloads::{OPAQUE_PAYLOAD_LEN, OpaquePayload},
+    keys::Scope,
+    note::{ExtractedNoteCommitment, Rho},
+    note_encryption::JoinSplitOutput,
+    tree::MerkleHashOrchard,
 };
 use rusqlite::Connection;
 use secrecy::{ExposeSecret as _, SecretVec};
@@ -42,8 +44,7 @@ use zcash_protocol::{
 /// The database of a wallet.
 pub type Db<P> = WalletDb<Connection, P, SystemClock, rand::rngs::ThreadRng>;
 
-/// The start of a note's ciphertext that a compact block has.
-const COMPACT_BYTES: usize = 52;
+use delivery::NOTE_BYTES;
 
 /// One mined block: its compact form, and the full transactions that were fetched for it. Read
 /// those with [`read_transaction`](zcash_client_backend::data_api::read_transaction), since the
@@ -168,10 +169,62 @@ impl<P: Parameters + Clone + Send + Sync + 'static> MiniWallet<P> {
         Ok(watched.address.to_text(self.params.network_type()))
     }
 
-    /// Whether an output with this tag may be a payment to the wallet. Only its first half counts
-    /// for later payments and change, since the rest depends on the output.
-    pub fn wants(&self, tag: &Tag) -> bool {
-        self.account.watch.wants(tag)
+    /// Selects full transactions from the next compact block, without changing wallet state.
+    /// Call after scanning all earlier blocks, so that known spends include earlier receipts.
+    pub fn transactions_to_fetch(&self, block: &CompactBlock, how: Scan) -> Result<Vec<TxId>> {
+        check_block(block, how)?;
+        if u32::from(self.chain.block_height()).checked_add(1) != Some(u32::from(block.height()))
+            || block.prev_hash() != self.chain.block_hash()
+        {
+            return Err(Error::Invalid("The block is not the next one"));
+        }
+        let own = self.nullifiers()?;
+        // Trial matches may extend the search window for later outputs in this block.
+        // Only authenticated receipts update the real account.
+        let mut trial = self.account.clone();
+        let mut ids = vec![];
+        for tx in &block.vtx {
+            let mut needed = false;
+            for nf in tx
+                .ironwood_actions
+                .iter()
+                .map(|a| &a.nullifier)
+                .chain(&tx.ironwood_spend_nullifiers)
+            {
+                let nf: [u8; 32] = nf
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Invalid("Invalid nullifier"))?;
+                needed |= how == Scan::Full || own.contains(&nf);
+            }
+            if how == Scan::Compact {
+                for (action, payload) in
+                    tx.ironwood_actions.iter().zip(&tx.ironwood_opaque_payloads)
+                {
+                    let rho = Rho::from_bytes(field(&action.nullifier)?)
+                        .into_option()
+                        .ok_or(Error::Invalid("Invalid Ironwood nullifier"))?;
+                    let candidate = trial.candidate(
+                        *field(&action.ephemeral_key)?,
+                        *field(&action.cmx)?,
+                        rho,
+                        *field(&action.ciphertext)?,
+                        field(payload)?,
+                    );
+                    if let Some(address) = candidate {
+                        needed = true;
+                        if address.scope == Scope::External {
+                            let index = address.index;
+                            trial.watch.paid(index);
+                        }
+                    }
+                }
+            }
+            if needed {
+                ids.push(tx.txid());
+            }
+        }
+        Ok(ids)
     }
 
     /// Whether this Ironwood nullifier spends a note of the wallet.
@@ -185,70 +238,78 @@ impl<P: Parameters + Clone + Send + Sync + 'static> MiniWallet<P> {
         Ok(known.into_iter().map(|(_, nf)| nf.to_bytes()).collect())
     }
 
-    /// Scans the next blocks. If it fails, the blocks before the bad one stay scanned.
-    ///
-    /// It checks each full transaction against its compact form. What it learns from an output
-    /// holds from the next output on. A full scan refuses a block without all of the transactions
-    /// that have Ironwood outputs, and a tag scan one without a transaction that spends a note of
-    /// the wallet. A tag scan can't notice that a transaction with a wanted tag is missing.
+    /// Preflight the range before updating the tip. Each block's full transactions are
+    /// checked against the compact data before recording any of that block's receipts.
     pub fn scan(&mut self, blocks: &[Block], how: Scan) -> Result<()> {
         let Some(last) = blocks.last() else {
             return Ok(());
         };
+        let mut previous = self.chain.block_hash();
+        let mut height = u32::from(self.chain.block_height());
+        let mut checked = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let compact = &block.compact;
+            check_block(compact, how)?;
+            if height.checked_add(1) != Some(u32::from(compact.height()))
+                || compact.prev_hash() != previous
+            {
+                return Err(Error::Invalid("The block is not the next one"));
+            }
+            let compact_by_id: HashMap<_, _> =
+                compact.vtx.iter().map(|tx| (tx.txid(), tx)).collect();
+            let mut full = HashMap::new();
+            for tx in &block.transactions {
+                if full.insert(tx.txid(), tx).is_some() {
+                    return Err(Error::Invalid("A transaction was supplied twice"));
+                }
+                let claimed = compact_by_id
+                    .get(&tx.txid())
+                    .ok_or(Error::Invalid("A transaction is not in its block"))?;
+                if let Some(bundle) = tx.ironwood_joinsplits() {
+                    check_compact(claimed, bundle)?;
+                } else if claimed.ironwood_bundle_variant == 1 {
+                    return Err(Error::Invalid(
+                        "A transaction differs from its compact form",
+                    ));
+                }
+            }
+            checked.push((compact, full));
+            previous = compact.hash();
+            height = compact.height().into();
+        }
         let tip = last.compact.height();
         self.db.update_chain_tip(tip).map_err(failed)?;
-        for block in blocks {
-            self.scan_block(block, how)?;
+        for (compact, full) in checked {
+            self.scan_block(compact, &full, how)?;
         }
         Ok(())
     }
 
-    fn scan_block(&mut self, block: &Block, how: Scan) -> Result<()> {
-        let compact = &block.compact;
-        if compact.height() != self.chain.block_height() + 1
-            || compact.prev_hash() != self.chain.block_hash()
-        {
-            return Err(Error::Invalid("The block is not the next one"));
+    fn scan_block(
+        &mut self,
+        compact: &CompactBlock,
+        full: &HashMap<TxId, &Transaction>,
+        how: Scan,
+    ) -> Result<()> {
+        let needed = self.transactions_to_fetch(compact, how)?;
+        if needed.iter().any(|id| !full.contains_key(id)) {
+            return Err(Error::Invalid("The block lacks a transaction to read"));
         }
         let height = u32::from(compact.height());
-        let own = self.nullifiers()?;
-        let mut full = HashMap::new();
-        for tx in &block.transactions {
-            if full.insert(tx.txid(), tx).is_some() {
-                return Err(Error::Invalid("A transaction was supplied twice"));
-            }
-        }
-
         let mut account = self.account.clone();
         let (mut payments, mut delivered) = (vec![], vec![]);
         for tx in &compact.vtx {
-            // No transaction spends a note of its own block, since its anchor is an earlier tree.
-            let spends = (tx.ironwood_actions.iter().map(|action| &action.nullifier))
-                .chain(&tx.ironwood_spend_nullifiers)
-                .any(|nf| <[u8; 32]>::try_from(&nf[..]).is_ok_and(|nf| own.contains(&nf)));
-            let needed = match how {
-                Scan::Full => !tx.ironwood_actions.is_empty(),
-                Scan::Tags => spends,
-            };
             let txid = tx.txid();
-            let Some(full) = full.remove(&txid) else {
-                if needed {
-                    return Err(Error::Invalid("The block lacks a transaction to read"));
-                }
+            let Some(bundle) = full.get(&txid).and_then(|tx| tx.ironwood_joinsplits()) else {
                 continue;
             };
-            // Only a JoinSplit has payloads.
-            let Some(bundle) = full.ironwood_joinsplits() else {
-                continue;
-            };
-            check_compact(tx, bundle)?;
             for (index, output) in bundle.outputs().enumerate() {
                 let output = Output {
                     ciphertexts: output.output,
                     rho: output.rho,
                     payload: output.payload.as_bytes().try_into().expect("its length"),
                 };
-                for found in account.read(&output, how) {
+                for found in account.read(&output) {
                     let note = found.opened.note;
                     let scope = match found.kind {
                         Kind::Received { .. } => Some(Scope::External),
@@ -273,9 +334,6 @@ impl<P: Parameters + Clone + Send + Sync + 'static> MiniWallet<P> {
                     });
                 }
             }
-        }
-        if !full.is_empty() {
-            return Err(Error::Invalid("A transaction is not in its block"));
         }
 
         let next = after(&self.chain, compact)?;
@@ -464,11 +522,80 @@ impl NoteDelivery for Sealer {
     }
 }
 
+fn field<const N: usize>(bytes: &[u8]) -> Result<&[u8; N]> {
+    bytes
+        .try_into()
+        .map_err(|_| Error::Invalid("Invalid compact Ironwood field length"))
+}
+
+fn check_block(block: &CompactBlock, how: Scan) -> Result<()> {
+    let header_ok = if block.header.is_empty() {
+        block.hash.len() == 32 && block.prev_hash.len() == 32
+    } else {
+        block.header().is_some()
+    };
+    if block.height >= u64::from(u32::MAX) || !header_ok {
+        return Err(Error::Invalid("Invalid compact block header"));
+    }
+    if how == Scan::Compact && !block.ironwood_opaque_payloads_included {
+        return Err(Error::Invalid("Missing Ironwood payload coverage"));
+    }
+    let mut ids = HashSet::new();
+    let mut previous = None;
+    for tx in &block.vtx {
+        if zcash_protocol::consensus::TxIndex::try_from(tx.index).is_err()
+            || previous.is_some_and(|i| i >= tx.index)
+        {
+            return Err(Error::Invalid("Invalid compact transaction order"));
+        }
+        previous = Some(tx.index);
+        if tx.txid.len() != 32 || !ids.insert(&tx.txid) {
+            return Err(Error::Invalid("Invalid or duplicate transaction ID"));
+        }
+        for nf in &tx.ironwood_spend_nullifiers {
+            if Rho::from_bytes(field(nf)?).into_option().is_none() {
+                return Err(Error::Invalid("Invalid unpaired Ironwood nullifier"));
+            }
+        }
+        for action in &tx.ironwood_actions {
+            let _: &[u8; 32] = field(&action.ephemeral_key)?;
+            let _: &[u8; NOTE_BYTES] = field(&action.ciphertext)?;
+            if Rho::from_bytes(field(&action.nullifier)?)
+                .into_option()
+                .is_none()
+                || ExtractedNoteCommitment::from_bytes(field(&action.cmx)?)
+                    .into_option()
+                    .is_none()
+            {
+                return Err(Error::Invalid("Invalid compact Ironwood output"));
+            }
+        }
+        let payloads = &tx.ironwood_opaque_payloads;
+        let outputs = tx.ironwood_actions.len();
+        let expected = match tx.ironwood_bundle_variant {
+            1 if block.ironwood_opaque_payloads_included && outputs > 0 => outputs,
+            0 if how == Scan::Full || (outputs == 0 && tx.ironwood_spend_nullifiers.is_empty()) => {
+                0
+            }
+            1 if how == Scan::Full && !block.ironwood_opaque_payloads_included => 0,
+            _ => return Err(Error::Invalid("Unsupported Ironwood bundle variant")),
+        };
+        if payloads.len() != expected || payloads.iter().any(|p| p.len() != OPAQUE_PAYLOAD_LEN) {
+            return Err(Error::Invalid("Invalid Ironwood payload count or length"));
+        }
+    }
+    Ok(())
+}
+
 /// Checks that the full transaction has what its compact form shows. Its ID was compared already.
 fn check_compact(compact: &CompactTx, bundle: &IronwoodJoinSplits) -> Result<()> {
     let mut actions = compact.ironwood_actions.iter();
     let mut spends = compact.ironwood_spend_nullifiers.iter();
-    let mut same = true;
+    let mut same = compact.ironwood_opaque_payloads.is_empty()
+        || bundle
+            .outputs()
+            .map(|o| o.payload.as_bytes())
+            .eq(compact.ironwood_opaque_payloads.iter().map(Vec::as_slice));
     for joinsplit in bundle.joinsplits() {
         let (paired, others) = joinsplit.nullifiers.split_at(joinsplit.outputs.len());
         for (nf, output) in paired.iter().zip(&joinsplit.outputs) {
@@ -476,7 +603,7 @@ fn check_compact(compact: &CompactTx, bundle: &IronwoodJoinSplits) -> Result<()>
                 action.nullifier == nf.to_bytes()
                     && action.cmx == output.cmx().to_bytes()
                     && action.ephemeral_key == output.ephemeral_key().0
-                    && action.ciphertext == output.enc_ciphertext()[..COMPACT_BYTES]
+                    && action.ciphertext == output.enc_ciphertext()[..NOTE_BYTES]
             });
         }
         for nf in others {

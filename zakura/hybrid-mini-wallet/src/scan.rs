@@ -1,19 +1,23 @@
-//! Goes through outputs in chain order, and keeps what the account expects and what it sent.
+//! Finds candidate outputs, then records authenticated receipts and sent payments in chain order.
 use crate::{
-    delivery::{Attempt, Opened, Output, recover},
+    delivery::{Attempt, NOTE_BYTES, Opened, Output, Trial, recover},
     keys::{AccountKeys, OwnAddress},
     tags::{Expected, Ledger, TagUse, Watch},
 };
-use orchard::keys::{OutgoingViewingKey, PreparedIncomingViewingKey, Scope};
+use orchard::{
+    bundle::opaque_payloads::OPAQUE_PAYLOAD_LEN,
+    keys::{OutgoingViewingKey, PreparedIncomingViewingKey, Scope},
+    note::Rho,
+};
 use std::sync::Arc;
 
 /// How a wallet looks for its payments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scan {
-    /// Try every output with every address.
+    /// Fetch every transaction with Ironwood outputs or spends.
     Full,
-    /// Try only outputs with a tag that the wallet expects.
-    Tags,
+    /// Fetch candidates found by local trial decryption and transactions spending known notes.
+    Compact,
 }
 
 /// Whose payment it is.
@@ -61,22 +65,29 @@ impl Account {
         &self.ovk
     }
 
-    /// Reads the next output of a transaction that was fetched. Both scans look for what the
-    /// account sent.
-    pub fn read(&mut self, output: &Output, how: Scan) -> Vec<Found> {
+    /// A compact match only identifies a candidate. The caller must authenticate the full output.
+    pub fn candidate(
+        &self,
+        epk: [u8; 32],
+        cmx: [u8; 32],
+        rho: Rho,
+        prefix: [u8; NOTE_BYTES],
+        payload: &[u8; OPAQUE_PAYLOAD_LEN],
+    ) -> Option<&OwnAddress> {
+        let trial = Trial::new(&self.ivks, epk, cmx, payload);
+        self.addresses()
+            .find(|address| trial.matches(address, rho, prefix))
+            .map(Arc::as_ref)
+    }
+
+    /// Reads the next output of a fetched transaction. Tags only classify authenticated payments.
+    pub fn read(&mut self, output: &Output) -> Vec<Found> {
         let sent = recover(&self.ovk, output);
         let expected = self.watch.find(&output.tag(), &output.cmx());
-        let mut received = match how {
-            Scan::Tags => expected.and_then(|(_, address)| {
-                let opened = Attempt::new(&self.ivks, *output).open(address)?;
-                Some((address.clone(), opened))
-            }),
-            Scan::Full => {
-                let attempt = Attempt::new(&self.ivks, *output);
-                (self.addresses())
-                    .find_map(|address| Some((address.clone(), attempt.open(address)?)))
-            }
-        };
+        let attempt = Attempt::new(&self.ivks, *output);
+        let mut received = self
+            .addresses()
+            .find_map(|address| Some((address.clone(), attempt.open(address)?)));
         // The account's own output to itself is a payment to it whatever its tag is.
         if let (None, Some(opened)) = (&received, &sent) {
             let to = opened.note.recipient();

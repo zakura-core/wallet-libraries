@@ -13,8 +13,8 @@
 //! Issue addresses through [`WalletScanner::issue_address`]. Back up the issued count.
 //! Restore it with [`crate::data_api::HybridAddressStore::retain_hybrid_addresses`]
 //! before replay. Even a full scan tries only watched addresses.
-//! When restoring from a height after NU9 activation, use [`ScanMode::Full`] for
-//! every block before sending. A tagged scan relies on complete tag data.
+//! Use [`WalletScanner::new_from_birthday`] with a trusted start before sending.
+//! A late replay can miss payments that have no change.
 use libcrux_ml_kem::mlkem1024::MlKem1024KeyPair;
 use orchard::{
     keys::{OutgoingViewingKey, PreparedIncomingViewingKey, Scope},
@@ -42,7 +42,7 @@ mod tests;
 mod tracker;
 
 pub use build::create;
-pub use scan::{AccountDiscovery, BlockScanPlan, ScanMode, WalletScanner};
+pub use scan::{AccountDiscovery, BlockScanPlan, ScanMode, WalletScanner, validate_compact_range};
 pub use tags::{TAG_LEN, Tag, tag};
 pub use tracker::{AccountTracker, DiscoveredOutputs, IncomingTracker, ReceivedOutput, SentOutput};
 

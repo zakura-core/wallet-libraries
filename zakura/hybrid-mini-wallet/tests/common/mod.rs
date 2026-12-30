@@ -54,7 +54,7 @@ pub fn cmx(note: &Note) -> [u8; 32] {
 pub struct Made {
     pub ciphertexts: JoinSplitOutput,
     pub rho: Rho,
-    pub payload: [u8; 1952],
+    pub payload: [u8; 1690],
 }
 
 impl Made {
