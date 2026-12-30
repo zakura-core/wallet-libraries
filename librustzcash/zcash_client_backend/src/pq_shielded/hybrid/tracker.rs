@@ -6,14 +6,11 @@ use orchard::bundle::opaque_payloads::OpaquePayload;
 use rand::CryptoRng;
 use zcash_primitives::transaction::{Transaction, v7::ironwood_joinsplit::OutputRef};
 
-use zcash_primitives::block::BlockHash;
-
 use super::{
     encryption::{Candidate, Memo, NoteKey, encrypt},
     tags::{Lookup, Sequence, Tag, channel_secret, first_tag, lookup},
     *,
 };
-use crate::proto::compact_formats::CompactBlock;
 
 /// How many addresses past the last one that was paid, and how many counters past the highest
 /// one that was mined, a wallet watches for.
@@ -114,8 +111,21 @@ impl Sending {
         Some(channel)
     }
 
-    /// Encrypts `note` to `to`, which can be the account's own change address, with the tag that
-    /// comes next.
+    /// Resolve history once for all outputs going to this address in a proposal.
+    pub(super) fn tags_for(&self, key: &ViewingKey, to: &HybridAddress) -> OutputTags {
+        let counters = if to.ironwood == key.payment.address_at(CHANGE.1, CHANGE.0) {
+            Some(self.change.clone())
+        } else {
+            self.channel(to)
+        };
+        OutputTags(counters)
+    }
+}
+
+/// Temporary counters for one destination. Only a mined transaction updates history.
+pub(super) struct OutputTags(Option<Counters>);
+
+impl OutputTags {
     pub(super) fn encrypt(
         &mut self,
         key: &ViewingKey,
@@ -124,19 +134,15 @@ impl Sending {
         to: &HybridAddress,
         rng: &mut impl CryptoRng,
     ) -> Option<(JoinSplitOutput, OpaquePayload)> {
-        let is_change = to.ironwood == key.payment.address_at(CHANGE.1, CHANGE.0);
-        let counters = if is_change {
-            Some(self.change.clone())
-        } else {
-            self.channel(to)
-        };
-        let tag = match counters {
+        let tag = match &self.0 {
             Some(counters) => counters.tag(&key.network, counters.next, &commitment(note)),
             None => first_tag(to),
         };
         let (output, payload, note_key) = encrypt(note, memo, to, &key.ovk(), tag, rng)?;
-        // The next output of the transaction follows this one.
-        self.read(key, note, &note_key, tag);
+        match &mut self.0 {
+            Some(counters) => counters.advance(counters.next),
+            None => self.0 = Some(Counters::new(Sequence::Channel, channel_secret(&note_key))),
+        }
         Some((output, payload))
     }
 }
@@ -188,11 +194,12 @@ struct Receiver {
 
 impl Receiver {
     fn new(key: &ViewingKey, at: AddressIndex) -> Self {
-        let address = key.address_at(at);
+        let kem = key.kem(at);
+        let address = key.address_with_key(at, &kem);
         Self {
             at,
             ironwood: address.ironwood,
-            kem: key.kem(at),
+            kem,
             first_tag: first_tag(&address),
         }
     }
@@ -227,31 +234,12 @@ struct Receiving {
     expected: HashMap<Lookup, Expect>,
 }
 
-#[derive(Clone, Default)]
-struct ScanState {
-    first: Option<BlockHeight>,
-    last: Option<(BlockHeight, BlockHash)>,
-    tagged: bool,
-    detached: bool,
-}
-
-/// How to discover payments in a block.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ScanMode {
-    /// Supply every transaction with Ironwood outputs.
-    Full,
-    /// Supply transactions with watched tags and all spends of this account.
-    Tagged,
-}
-
-/// Reads blocks in chain order for one account. Scan even empty blocks. After a
-/// rollback, replay the surviving chain with a new tracker. A restore starting
-/// after NU9 activation must use full blocks to resume sending.
+/// Standalone discovery for one account. Only a wallet scanner can authorize a
+/// send, so reading an individual transaction never proves scan progress.
 #[derive(Clone)]
 pub struct Tracker {
     receiving: Receiving,
     pub(super) sending: Sending,
-    scan: ScanState,
 }
 
 impl Tracker {
@@ -274,10 +262,9 @@ impl Tracker {
                 payments: HashMap::new(),
                 change,
             },
-            scan: ScanState::default(),
         };
         tracker.receiving.watch_addresses(WINDOW);
-        tracker.receiving.expect(Expect::Change, |r| &r.change, 0);
+        tracker.receiving.expect(None, 0);
         tracker
     }
 
@@ -286,95 +273,19 @@ impl Tracker {
         &self.receiving.key
     }
 
-    /// Whether a restored wallet would find a payment to the external address at `index`.
-    pub fn may_give_out(&self, index: u32) -> bool {
-        (index as usize) < self.receiving.external.len()
+    /// Returns a receive address only inside the window a restored wallet watches.
+    pub fn address(&self, index: u32) -> Option<HybridAddress> {
+        let receiver = self.receiving.external.get(index as usize)?;
+        Some(
+            self.receiving
+                .key
+                .address_with_key(receiver.at, &receiver.kem),
+        )
     }
 
-    /// Whether an output with this tag may be for the account. Read its transaction with
-    /// [`Self::scan_block`] in tagged mode.
+    /// Whether a tagged scan should fetch this transaction.
     pub fn watches(&self, tag: &Tag) -> bool {
         self.receiving.expected.contains_key(&lookup(tag))
-    }
-
-    /// The last block committed by the scan.
-    pub fn last_block(&self) -> Option<(BlockHeight, BlockHash)> {
-        self.scan.last
-    }
-
-    pub(super) fn can_send(&self, params: &impl Parameters) -> bool {
-        !self.scan.detached
-            && self.scan.last.is_some()
-            && (!self.scan.tagged
-                || self
-                    .scan
-                    .first
-                    .zip(params.activation_height(NetworkUpgrade::Nu9))
-                    .is_some_and(|(first, activation)| first <= activation))
-    }
-
-    /// Reads transactions in block order. For wallet sync call [`BlockScan::store`]
-    /// inside a database transaction in the callback. For replay of already stored
-    /// history the callback may simply return Ok. Missing full-scan inputs, mismatches
-    /// and storage failures leave the tracker unchanged.
-    pub fn scan_block<'a, E>(
-        &mut self,
-        block: &'a CompactBlock,
-        transactions: impl IntoIterator<Item = &'a Transaction>,
-        mode: ScanMode,
-        commit: impl FnOnce(&BlockScan<'a>) -> Result<(), E>,
-    ) -> Result<Vec<(TxId, Found)>, Error<E>> {
-        if self.scan.last.is_some_and(|(height, hash)| {
-            u32::from(height).checked_add(1) != Some(u32::from(block.height()))
-                || block.prev_hash() != hash
-        }) {
-            return Err(Error::Invalid("The block does not follow the last one"));
-        }
-        let mut full = HashMap::new();
-        for tx in transactions {
-            if full.insert(tx.txid(), tx).is_some() {
-                return Err(Error::Invalid("A transaction was supplied twice"));
-            }
-        }
-        let mut staged = None;
-        let mut scan = BlockScan {
-            block,
-            transactions: vec![],
-        };
-        for compact in &block.vtx {
-            let Some(tx) = full.remove(&compact.txid()) else {
-                if mode == ScanMode::Full && !compact.ironwood_actions.is_empty() {
-                    return Err(Error::Invalid("Missing an Ironwood transaction"));
-                }
-                continue;
-            };
-            if tx.ironwood_joinsplits().is_none() {
-                continue;
-            }
-            if !super::is_compact_form(compact, tx) {
-                return Err(Error::Invalid("The transaction does not match its block"));
-            }
-            let tracker = staged.get_or_insert_with(|| self.clone());
-            let found = tracker.read_transaction(tx, mode);
-            if !found.sent.is_empty() || !found.received.is_empty() {
-                scan.transactions.push((tx, found));
-            }
-        }
-        if !full.is_empty() {
-            return Err(Error::Invalid("A transaction is not in the block"));
-        }
-        commit(&scan).map_err(Error::Wallet)?;
-        if let Some(staged) = staged {
-            *self = staged;
-        }
-        self.scan.first.get_or_insert(block.height());
-        self.scan.last = Some((block.height(), block.hash()));
-        self.scan.tagged |= mode == ScanMode::Tagged;
-        Ok(scan
-            .transactions
-            .into_iter()
-            .map(|(tx, found)| (tx.txid(), found))
-            .collect())
     }
 
     /// Whether the account sent an output of `transaction` in this scheme.
@@ -384,26 +295,24 @@ impl Tracker {
     }
 
     /// Reads a transaction in full: tries each of its outputs with every address that the account
-    /// watches, whatever its tag. Standalone reads disable sending. Use scan_block for sync.
+    /// watches, whatever its tag.
     pub fn read(&mut self, transaction: &Transaction) -> Found {
-        self.scan.detached = true;
-        self.read_transaction(transaction, ScanMode::Full)
+        self.read_transaction(transaction, false)
     }
 
     /// Reads only those outputs of a transaction whose tags the account watches for, and what it
-    /// sent. Standalone reads disable sending. Use scan_block for sync.
+    /// sent.
     /// This finds the same as [`Self::read`] if it began before the account's first payment,
     /// every sender follows the scheme and no payment is mined before the first one of its channel.
     pub fn read_tagged(&mut self, transaction: &Transaction) -> Found {
-        self.scan.detached = true;
-        self.read_transaction(transaction, ScanMode::Tagged)
+        self.read_transaction(transaction, true)
     }
 
-    fn read_transaction(&mut self, transaction: &Transaction, mode: ScanMode) -> Found {
+    fn read_transaction(&mut self, transaction: &Transaction, tagged: bool) -> Found {
         let mut found = Found::default();
         for (index, item) in outputs(transaction) {
             let candidate = Candidate::new(item);
-            if let Some(mut received) = self.receiving.receive(&candidate, mode) {
+            if let Some(mut received) = self.receiving.receive(&candidate, tagged) {
                 received.index = index;
                 self.receiving.move_window(received.at);
                 found.received.push(received);
@@ -433,11 +342,12 @@ impl Tracker {
 }
 
 impl Receiving {
-    fn receive(&mut self, candidate: &Candidate<'_>, mode: ScanMode) -> Option<Received> {
+    fn receive(&mut self, candidate: &Candidate<'_>, tagged: bool) -> Option<Received> {
         let expected = self.meaning(candidate);
-        let (received, key) = match mode {
-            ScanMode::Full => self.try_all(candidate)?,
-            ScanMode::Tagged => self.try_one(candidate, self.at(expected?))?,
+        let (received, key) = if tagged {
+            self.try_one(candidate, self.at(expected?))?
+        } else {
+            self.try_all(candidate)?
         };
         // Only advance a channel if its tag belongs to the address that decrypted the note.
         if let Some(expect) = expected.filter(|e| self.at(*e) == received.at) {
@@ -461,18 +371,19 @@ impl Receiving {
         }
     }
 
-    /// Watches for the counters of a sequence from `first` to the end of its window.
-    fn expect(
-        &mut self,
-        meaning: impl Fn(u64) -> Expect,
-        sequence: impl Fn(&Self) -> &Counters,
-        first: u64,
-    ) {
-        let counters = sequence(self);
-        let tags = (first..counters.window_end())
-            .map(|c| (counters.lookup(&self.key.network, c), meaning(c)))
-            .collect::<Vec<_>>();
-        self.expected.extend(tags);
+    fn expect(&mut self, channel: Option<usize>, first: u64) {
+        let counters = match channel {
+            Some(n) => &self.channels[n].1,
+            None => &self.change,
+        };
+        for counter in first..counters.window_end() {
+            let meaning = match channel {
+                Some(n) => Expect::Channel(n, counter),
+                None => Expect::Change(counter),
+            };
+            self.expected
+                .insert(counters.lookup(&self.key.network, counter), meaning);
+        }
     }
 
     /// The watched address that `to` is.
@@ -515,7 +426,7 @@ impl Receiving {
                     let opened = Counters::new(Sequence::Channel, secret);
                     let first = opened.next;
                     self.channels.push((index, opened));
-                    self.expect(|c| Expect::Channel(n, c), |t| &t.channels[n].1, first);
+                    self.expect(Some(n), first);
                 }
             }
             Expect::Channel(n, counter) => {
@@ -524,14 +435,14 @@ impl Receiving {
                 let next = channel.window_end();
                 channel.advance(counter);
                 self.expected.remove(&seen);
-                self.expect(|c| Expect::Channel(n, c), |t| &t.channels[n].1, next);
+                self.expect(Some(n), next);
             }
             Expect::Change(counter) => {
                 let seen = self.change.lookup(&self.key.network, counter);
                 let next = self.change.window_end();
                 self.change.advance(counter);
                 self.expected.remove(&seen);
-                self.expect(Expect::Change, |t| &t.change, next);
+                self.expect(None, next);
             }
         }
     }
@@ -573,6 +484,41 @@ pub(super) fn outputs(transaction: &Transaction) -> impl Iterator<Item = (usize,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_history_recovers_the_next_counter() {
+        let sk = SpendingKey::from_bytes([1; 32]).unwrap();
+        let key = ViewingKey::new(Network::TESTNET, FullViewingKey::from(&sk));
+        let to = key.address(0);
+        let mut sender = Tracker::new(key).sending;
+        let sequence = Counters::new(Sequence::Channel, channel_secret(&[3; 32]));
+        let mut history = vec![Payment {
+            tag: first_tag(&to),
+            cmx: [0; 32],
+            note_key: [3; 32],
+        }];
+        for count in [100, 1000, 10000] {
+            while history.len() < count {
+                let n = history.len() as u64;
+                let mut cmx = [0; 32];
+                cmx[..8].copy_from_slice(&n.to_le_bytes());
+                let tag = sequence.tag(&to.network, sequence.next + n - 1, &cmx);
+                history.push(Payment {
+                    tag,
+                    cmx,
+                    note_key: [4; 32],
+                });
+            }
+            sender.payments.insert(
+                to.ironwood.to_raw_address_bytes(),
+                Arc::new(history.clone()),
+            );
+            assert_eq!(
+                sender.channel(&to).unwrap().next,
+                sequence.next + count as u64 - 1
+            );
+        }
+    }
 
     #[test]
     fn delayed_payments_never_move_the_sender_backwards() {

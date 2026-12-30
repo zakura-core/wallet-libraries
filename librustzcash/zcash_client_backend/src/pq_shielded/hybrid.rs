@@ -4,9 +4,14 @@
 //! scheme has been chosen, so this one must not be used on Mainnet, and nothing here is stable.
 //!
 //! A [`ViewingKey`] derives the account's [`HybridAddress`]es. [`propose`] and [`create`] pay
-//! one. A [`Tracker`] reads transactions in chain order, finds what the account received and
-//! keeps what it needs to tag its next outputs. Use [`Tracker::scan_block`] with
-//! [`BlockScan::store`] to commit a block and its memos together.
+//! one. [`Scanner::plan_block`] selects the transactions to download for all accounts.
+//! Fetch [`BlockPlan::required_txids`], then use [`BlockPlan::scan_and_store`] for sync
+//! or [`BlockPlan::replay`] for stored history. Retry the same block after a failed
+//! write. Start a new scanner after a rollback or a change of account keys.
+//!
+//! Issue receive addresses through [`Scanner::tracker`] and [`Tracker::address`].
+//! When restoring from a height after NU9 activation, use [`ScanMode::Full`] for
+//! every block before sending. A tagged scan relies on complete tag data.
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use blake2b_simd::Params;
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
@@ -36,9 +41,9 @@ mod tests;
 mod tracker;
 
 pub use build::{HybridProposal, create, propose};
-pub use scan::BlockScan;
+pub use scan::{BlockPlan, Discovery, ScanMode, Scanner};
 pub use tags::{TAG_LEN, Tag, tag};
-pub use tracker::{Found, Received, ScanMode, Sent, Tracker};
+pub use tracker::{Found, Received, Sent, Tracker};
 
 /// The length of an ML-KEM-1024 public key.
 const EK_LEN: usize = 1568;
@@ -209,8 +214,8 @@ impl ViewingKey {
         &self.payment
     }
 
-    /// The external address at `index`. Give out only indices that [`Tracker::may_give_out`]
-    /// allows, so that a restored wallet finds the payments to them.
+    /// Derive an address at any index for inspection. Issue addresses through
+    /// [`Tracker::address`] so a restored wallet can discover their payments.
     pub fn address(&self, index: u32) -> HybridAddress {
         self.address_at((Scope::External, index))
     }
@@ -221,10 +226,14 @@ impl ViewingKey {
     }
 
     fn address_at(&self, at: AddressIndex) -> HybridAddress {
+        self.address_with_key(at, &self.kem(at))
+    }
+
+    fn address_with_key(&self, at: AddressIndex, pair: &MlKem1024KeyPair) -> HybridAddress {
         HybridAddress {
             network: self.network,
             ironwood: self.payment.address_at(at.1, at.0),
-            ek: *self.kem(at).pk(),
+            ek: *pair.pk(),
         }
     }
 
@@ -264,7 +273,7 @@ impl ViewingKey {
 
 /// Whether `transaction` is the one that `compact` summarizes, with the same Ironwood outputs and
 /// spends. The ID of a transaction covers all that this scheme reads.
-pub fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
+fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
     let outputs = || {
         let bundle = transaction.ironwood_joinsplits().into_iter();
         bundle.flat_map(|bundle| bundle.outputs())
@@ -292,18 +301,11 @@ pub fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
         && outputs().zip(&compact.ironwood_actions).all(same)
 }
 
-/// Stores the memos of what `account` received and sent with a mined transaction. Scan its block
-/// with [`scan_delivered_blocks`] first.
-///
-/// [`scan_delivered_blocks`]: crate::data_api::chain::scan_delivered_blocks
-pub fn store_memos<D: WalletWrite>(
-    db: &mut D,
-    account: <D as WalletRead>::AccountId,
-    height: BlockHeight,
-    transaction: &Transaction,
+fn memo_outputs<A: Copy>(
+    account: A,
     found: &Found,
-) -> Result<(), <D as WalletRead>::Error> {
-    let output = |index, note, memo: &[u8; 512], kind| {
+) -> impl Iterator<Item = DecryptedOutput<(orchard::Note, orchard::ValuePool), A>> {
+    let output = move |index, note, memo: &[u8; 512], kind| {
         DecryptedOutput::new(
             index,
             (note, orchard::ValuePool::Ironwood),
@@ -313,7 +315,7 @@ pub fn store_memos<D: WalletWrite>(
             kind,
         )
     };
-    let received = found.received.iter().map(|r| {
+    let received = found.received.iter().map(move |r| {
         let kind = match r.at.0 {
             Scope::External => TransferType::Incoming,
             Scope::Internal => TransferType::AccountInternal,
@@ -321,13 +323,6 @@ pub fn store_memos<D: WalletWrite>(
         output(r.index, r.note, &r.memo, kind)
     });
     let sent =
-        (found.sent.iter()).map(|s| output(s.index, s.note, &s.memo, TransferType::Outgoing));
-    let outputs = received.chain(sent).collect();
-    db.store_decrypted_tx(DecryptedTransaction::new(
-        Some(height),
-        transaction,
-        vec![],
-        vec![],
-        outputs,
-    ))
+        (found.sent.iter()).map(move |s| output(s.index, s.note, &s.memo, TransferType::Outgoing));
+    received.chain(sent)
 }

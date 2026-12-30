@@ -2,7 +2,7 @@
 use orchard::bundle::opaque_payloads::OpaquePayload;
 use zcash_protocol::memo::MemoBytes;
 
-use super::{tracker::Sending, *};
+use super::{tracker::OutputTags, *};
 use crate::pq_shielded::prove::Delivery;
 
 /// A reviewed payment to a [`HybridAddress`], which only [`create`] can make.
@@ -61,7 +61,8 @@ struct Hybrid<'a> {
     key: &'a ViewingKey,
     to: &'a HybridAddress,
     change: HybridAddress,
-    sending: Sending,
+    payment_tags: OutputTags,
+    change_tags: OutputTags,
 }
 
 impl Delivery for Hybrid<'_> {
@@ -72,16 +73,16 @@ impl Delivery for Hybrid<'_> {
         let DeliveryContext {
             note, memo, role, ..
         } = output;
-        let to = match role {
+        let (to, tags) = match role {
             OutputRole::Padding => return Ok(None),
-            OutputRole::Payment => self.to,
-            OutputRole::Change => &self.change,
+            OutputRole::Payment => (self.to, &mut self.payment_tags),
+            OutputRole::Change => (&self.change, &mut self.change_tags),
         };
         if note.recipient() != to.ironwood {
             return Err(Error::Invalid("An output has no hybrid address"));
         }
         let mut rng = rand::rng();
-        let made = self.sending.encrypt(self.key, note, memo, to, &mut rng);
+        let made = tags.encrypt(self.key, note, memo, to, &mut rng);
         made.map(Some)
             .ok_or(Error::Invalid("Hybrid encryption failed"))
     }
@@ -90,19 +91,19 @@ impl Delivery for Hybrid<'_> {
 /// Proves and stores a payment as [`create`](crate::pq_shielded::create) does, with its payment
 /// and its change encrypted under both secrets.
 ///
-/// `tracker` must have read the chain up to the last block that the wallet scanned, since the
+/// `scanner` must have read the chain up to the last block that the wallet scanned, since the
 /// account learns from the chain which counters it has used. For the same reason this refuses to
 /// make a payment while an earlier one can still be mined, or while an unmined transaction of the
-/// account is not stored. [`BlockScan::store`] stores transactions found during sync. An account
-/// must therefore send from one wallet database only. A scan starting after NU9 activation
-/// must replay full blocks. Standalone transaction reads do not establish a sendable history.
+/// account is missing from storage. [`BlockPlan::scan_and_store`] stores discoveries
+/// during sync. Send from one database only. A scan starting after NU9 activation
+/// must replay full blocks.
 pub fn create<D, A, E>(
     db: &mut D,
     params: &impl Parameters,
     keys: &SpendingKeys,
     proposal: &HybridProposal<A>,
     ironwood: &TreeState,
-    tracker: &Tracker,
+    scanner: &Scanner<A>,
 ) -> Result<TxId, Error<E>>
 where
     D: RecoveryTreeRead
@@ -111,15 +112,18 @@ where
         + crate::data_api::PendingIronwoodSpends
         + WalletRead<AccountId = A, Error = E>
         + InputSource<AccountId = A, Error = E>,
-    A: Copy,
+    A: Copy + Eq,
 {
+    let tracker = scanner
+        .tracker(proposal.proposal.account)
+        .ok_or(Error::Invalid("Account is missing from the scanner"))?;
     let last = db.get_max_height_hash().map_err(Error::Wallet)?;
-    if last.is_none() || tracker.last_block() != last {
+    if last.is_none() || scanner.last_block() != last {
         return Err(Error::Invalid(
-            "The tracker is not at the wallet's last block",
+            "The scanner is not at the wallet's last block",
         ));
     }
-    if !tracker.can_send(params) {
+    if !scanner.can_send(params) {
         return Err(Error::Invalid("Restore with a full scan before sending"));
     }
     for txid in db
@@ -137,7 +141,8 @@ where
         }
     }
     let key = tracker.viewing_key();
-    if proposal.to.ironwood == key.change_address().ironwood {
+    let change = key.change_address();
+    if proposal.to.ironwood == change.ironwood {
         return Err(Error::Invalid("This is the account's change address"));
     }
     let viewing = keys.viewing_keys().ok_or(Error::Invalid(WRONG_KEYS))?;
@@ -150,8 +155,9 @@ where
     let mut delivery = Hybrid {
         key,
         to: &proposal.to,
-        change: key.change_address(),
-        sending: tracker.sending.clone(),
+        payment_tags: tracker.sending.tags_for(key, &proposal.to),
+        change_tags: tracker.sending.tags_for(key, &change),
+        change,
     };
     let unsigned = prepare_with(
         db,

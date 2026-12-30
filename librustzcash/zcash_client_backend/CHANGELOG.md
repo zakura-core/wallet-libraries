@@ -9,11 +9,10 @@ and this library adheres to Rust's notion of
 
 ### Added
 
-- Experimental hybrid wallets can stage a block with `Tracker::scan_block` and
-  store its notes and memos inside one database transaction. Hybrid sends require
-  account-scoped `PendingIronwoodSpends` support and full replay for late restores.
-  Custom delivery receives the output role and transaction-wide index.
-
+- Experimental hybrid wallets can plan downloads and commit all accounts' notes
+  and memos together with `Scanner::plan_block` and `BlockPlan::scan_and_store`.
+  Database backends implement `AtomicBlockWrite` for scanning and `PendingIronwoodSpends`
+  for sending. Custom delivery receives the output role and transaction-wide index.
 - Scans and `decrypt_and_store_transaction` find the Ironwood notes at an
   account's addresses that commit to a Bonsai public key.
   `WalletRead::get_switched_ironwood_keys` returns the viewing key of these

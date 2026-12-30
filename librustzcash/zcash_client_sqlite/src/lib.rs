@@ -3180,6 +3180,38 @@ where
     }
 }
 
+#[cfg(feature = "orchard")]
+impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R: Rng>
+    data_api::AtomicBlockWrite for WalletDb<C, P, CL, R>
+{
+    fn put_block_with_transactions(
+        &mut self,
+        prior: &ChainState,
+        block: ScannedBlock<AccountUuid>,
+        transactions: Vec<DecryptedTransaction<'_, Transaction, AccountUuid>>,
+    ) -> Result<(), SqliteClientError> {
+        self.transactionally(|db| {
+            if u32::from(prior.block_height()).checked_add(1) != Some(u32::from(block.height()))
+                || db
+                    .block_max_scanned()?
+                    .is_some_and(|last| last.block_height() >= block.height())
+            {
+                return Err(SqliteClientError::CorruptedData(
+                    "Block no longer follows the wallet scan".into(),
+                ));
+            }
+            if db.chain_height()?.is_none_or(|tip| tip < block.height()) {
+                db.update_chain_tip(block.height())?;
+            }
+            db.put_blocks(prior, vec![block])?;
+            for transaction in transactions {
+                db.store_decrypted_tx(transaction)?;
+            }
+            Ok(())
+        })
+    }
+}
+
 impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
     for WalletDb<C, P, CL, R>
 {

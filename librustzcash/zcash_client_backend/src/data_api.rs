@@ -2096,6 +2096,19 @@ pub trait InputSource {
     }
 }
 
+/// A wallet that can commit one scanned block and all its full transactions atomically.
+/// On error, neither scan progress nor any transaction may remain written.
+#[cfg(feature = "orchard")]
+pub trait AtomicBlockWrite: WalletRead {
+    /// Commit only if the block follows the supplied prior state. All accounts share the write.
+    fn put_block_with_transactions(
+        &mut self,
+        prior: &chain::ChainState,
+        block: ScannedBlock<Self::AccountId>,
+        transactions: Vec<DecryptedTransaction<'_, Transaction, Self::AccountId>>,
+    ) -> Result<(), Self::Error>;
+}
+
 /// Storage required to check for a pending payment before a hybrid send.
 #[cfg(feature = "orchard")]
 pub trait PendingIronwoodSpends: WalletRead {

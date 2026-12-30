@@ -4,19 +4,19 @@ use hybrid_mini_wallet::{self as mini, MiniWallet};
 use rand::rngs::ThreadRng;
 use secrecy::{ExposeSecret, SecretVec};
 use serde::Serialize;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use transparent::pq::{ParameterSet, output::SIGNING_CONTEXT, single_key};
 use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqSignRequest, PqSignature, PqSigner, SeedPqSigner};
 use zakura_recovery_tree::TreeState;
 use zcash_client_backend::{
     data_api::{
-        Account, AccountBirthday, InputSource, NullifierQuery, WalletRead, WalletWrite,
+        Account, AccountBirthday, InputSource, WalletRead, WalletWrite,
         chain::{self, BlockSource, ChainState, scan_cached_blocks},
         wallet::{ConfirmationsPolicy, input_selection::LockFilter},
     },
     pq_shielded::{
         self, Funding, IronwoodPayment, IronwoodReceiver, Payment, Request, SpendingKeys,
-        hybrid::{self, HybridAddress, Tracker, ViewingKey},
+        hybrid::{self, HybridAddress, Scanner},
     },
     pq_transparent::{PqExportedReceiver, export_pq_receivers},
     proto::compact_formats::{CompactBlock, CompactTx},
@@ -71,8 +71,8 @@ pub type Coin = (String, usize, u64);
 /// A wallet that pays with this scheme. Everything it knows comes from its seed and the blocks.
 pub trait Wallet {
     fn address(&self, index: u32) -> Result<String>;
-    /// Whether a scan of tags fetches this transaction, whose payloads end in `tails`.
-    fn needs(&self, tx: &CompactTx, tails: &[Tail]) -> Result<bool>;
+    /// Filter the block down to the full transactions requested by this wallet.
+    fn selected(&mut self, block: &Block) -> Result<Block>;
     fn scan(&mut self, blocks: &[Block], how: Scan) -> Result<()>;
     fn history(&self) -> BTreeSet<Entry>;
     fn pay(&mut self, to: &str, value: u64, memo: &str, tree: &TreeState) -> Result<Transaction>;
@@ -142,7 +142,7 @@ pub struct Library {
     db: Db,
     account: AccountUuid,
     keys: SpendingKeys,
-    tracker: Tracker,
+    scanner: Scanner<AccountUuid>,
     history: BTreeSet<Entry>,
 }
 
@@ -150,66 +150,56 @@ impl Library {
     pub fn restore(seed: &Seed, start: &ChainState) -> Result<Self> {
         let (db, account) = open(seed, start)?;
         let keys = keys(seed)?;
-        let payment = keys.payment_viewing_key().context("No payment key")?;
-        let view = ViewingKey::new(hybrid::Network::TESTNET, payment);
+        let scanner = Scanner::new(&db, hybrid::Network::TESTNET)?;
         Ok(Self {
             db,
             account,
             keys,
-            tracker: Tracker::new(view),
+            scanner,
             history: BTreeSet::new(),
         })
-    }
-
-    /// Whether the account spends one of its notes in `tx`.
-    fn spends(&self, tx: &CompactTx) -> Result<bool> {
-        let own = self.db.get_ironwood_nullifiers(NullifierQuery::Unspent)?;
-        let own: HashSet<_> = own
-            .iter()
-            .map(|(_, nullifier)| nullifier.to_bytes())
-            .collect();
-        let paired = tx.ironwood_actions.iter().map(|action| &action.nullifier);
-        let mut spent = paired.chain(&tx.ironwood_spend_nullifiers);
-        Ok(spent.any(|nullifier| own.iter().any(|own| nullifier == own)))
     }
 }
 
 impl Wallet for Library {
     fn address(&self, index: u32) -> Result<String> {
-        ensure!(
-            self.tracker.may_give_out(index),
-            "Too many unused addresses"
-        );
-        Ok(self.tracker.viewing_key().address(index).encode())
+        let tracker = self
+            .scanner
+            .tracker(self.account)
+            .context("Missing account")?;
+        Ok(tracker
+            .address(index)
+            .context("Too many unused addresses")?
+            .encode())
     }
 
-    fn needs(&self, tx: &CompactTx, tails: &[Tail]) -> Result<bool> {
-        Ok(tails.iter().any(|tail| self.tracker.watches(tail)) || self.spends(tx)?)
+    fn selected(&mut self, block: &Block) -> Result<Block> {
+        let plan = self.scanner.plan_block(
+            &mut self.db,
+            &block.compact,
+            hybrid::ScanMode::Tagged(&block.tails),
+        )?;
+        block.only(|tx, _| Ok(plan.required_txids().contains(&tx.txid())))
     }
 
     fn scan(&mut self, blocks: &[Block], how: Scan) -> Result<()> {
         for block in blocks {
-            let height = BlockHeight::from_u32(block.compact.height.try_into()?);
             let mode = match how {
                 Scan::Full => hybrid::ScanMode::Full,
-                Scan::Tags => hybrid::ScanMode::Tagged,
+                Scan::Tags => hybrid::ScanMode::Tagged(&block.tails),
             };
             let results = self
-                .tracker
-                .scan_block(
-                    &block.compact,
+                .scanner
+                .plan_block(&mut self.db, &block.compact, mode)?
+                .scan_and_store(
+                    &Fork,
+                    &block.prior,
                     block.transactions.iter().map(AsRef::as_ref),
-                    mode,
-                    |scan| {
-                        self.db.transactionally(|db| -> Result<()> {
-                            db.update_chain_tip(height)?;
-                            scan.store(&Fork, db, self.account, &block.prior)
-                                .map_err(failed)
-                        })
-                    },
-                )
-                .map_err(failed)?;
-            for (id, found) in results {
+                )?;
+            for hybrid::Discovery {
+                txid: id, found, ..
+            } in results
+            {
                 let entry = |index, kind: String, note: &orchard::Note, memo: &[u8; 512]| Entry {
                     txid: id.to_string(),
                     index,
@@ -243,7 +233,7 @@ impl Wallet for Library {
         let value = Zatoshis::from_u64(value)?;
         let db = &mut self.db;
         let proposal = hybrid::propose(db, &Fork, self.account, &to, value, Some(memo), ONE)?;
-        let id = hybrid::create(db, &Fork, &self.keys, &proposal, tree, &self.tracker)?;
+        let id = hybrid::create(db, &Fork, &self.keys, &proposal, tree, &self.scanner)?;
         stored(db, id)
     }
 
@@ -271,11 +261,7 @@ impl Mini {
     }
 }
 
-impl Wallet for Mini {
-    fn address(&self, index: u32) -> Result<String> {
-        Ok(self.0.address(index)?)
-    }
-
+impl Mini {
     fn needs(&self, tx: &CompactTx, tails: &[Tail]) -> Result<bool> {
         if tails.iter().any(|tail| self.0.wants(tail)) {
             return Ok(true);
@@ -287,6 +273,16 @@ impl Wallet for Mini {
             }
         }
         Ok(false)
+    }
+}
+
+impl Wallet for Mini {
+    fn address(&self, index: u32) -> Result<String> {
+        Ok(self.0.address(index)?)
+    }
+
+    fn selected(&mut self, block: &Block) -> Result<Block> {
+        block.only(|tx, tails| self.needs(tx, tails))
     }
 
     fn scan(&mut self, blocks: &[Block], how: Scan) -> Result<()> {

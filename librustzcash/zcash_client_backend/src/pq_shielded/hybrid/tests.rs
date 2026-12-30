@@ -77,7 +77,8 @@ fn pay(sender: &mut Tracker, records: Vec<Vec<Pay>>, rng: &mut StdRng) -> Transa
 }
 
 fn pay_unmined(sender: &Tracker, records: Vec<Vec<Pay>>, rng: &mut StdRng) -> Transaction {
-    let (key, mut sending) = (sender.viewing_key(), sender.sending.clone());
+    let key = sender.viewing_key();
+    let mut tags = HashMap::new();
     let count = records.len();
     let mut position = 0;
     let encrypted = records.into_iter().enumerate().map(|(record, pays)| {
@@ -92,7 +93,11 @@ fn pay_unmined(sender: &Tracker, records: Vec<Vec<Pay>>, rng: &mut StdRng) -> Tr
                 let memo = [position; 512];
                 position += 1;
                 match &pay {
-                    Pay::Hybrid(to, _) => sending.encrypt(key, &note, &memo, to, rng).unwrap(),
+                    Pay::Hybrid(to, _) => tags
+                        .entry(to.to_bytes())
+                        .or_insert_with(|| sender.sending.tags_for(key, to))
+                        .encrypt(key, &note, &memo, to, rng)
+                        .unwrap(),
                     Pay::Tagged(to, _, tag) => {
                         let made = encrypt(&note, &memo, to, &key.ovk(), *tag, rng).unwrap();
                         (made.0, made.1)
@@ -396,7 +401,7 @@ fn a_payment_to_itself_moves_the_address_window() {
     let mut sender = Tracker::new(alice.clone());
     pay(&mut sender, own(1), rng);
     let mut chain = vec![pay(&mut sender, own(2), rng)];
-    assert!(sender.may_give_out(30));
+    assert!(sender.address(30).is_some());
     let change = Pay::Hybrid(carol.change_address(), 1);
     let to_30 = vec![vec![Pay::Hybrid(alice.address(30), 7), change]];
     chain.push(pay(&mut Tracker::new(carol), to_30, rng));
@@ -460,20 +465,12 @@ fn blocks_must_follow_each_other() {
         prev_hash: vec![previous; 32],
         ..Default::default()
     };
-    let mut tracker = Tracker::new(account(1));
-    let advance = |tracker: &mut Tracker, block: CompactBlock| {
-        tracker
-            .scan_block(&block, [], ScanMode::Full, |_| Ok::<_, ()>(()))
-            .is_ok()
-    };
-    assert!(advance(&mut tracker, block(10, 1, 0)));
-    assert!(advance(&mut tracker, block(11, 2, 1)));
-    let last = tracker.last_block();
-    assert_eq!(last.map(|(height, _)| height), Some(11.into()));
+    let last = block(11, 2, 1);
+    let follows = |b: CompactBlock| scan::follows(&b, last.height(), last.hash());
+    assert!(follows(block(12, 3, 2)));
     for wrong in [block(11, 2, 1), block(12, 4, 3), block(13, 4, 2)] {
-        assert!(!advance(&mut tracker, wrong));
+        assert!(!follows(wrong));
     }
-    assert_eq!(tracker.last_block(), last);
 }
 
 /// The wallet watches 20 addresses past the last one that was paid, and may give out only those.
@@ -493,7 +490,8 @@ fn the_address_window_moves_with_payments() {
     assert_eq!(scan_tags(&bob, &chain).0, found);
     let ids: Vec<_> = found.iter().map(|note| note.0).collect();
     assert_eq!(ids, [chain[1].txid(), chain[2].txid()]);
-    assert!(tracker.may_give_out(59) && !tracker.may_give_out(60));
+    assert_eq!(tracker.address(59), Some(bob.address(59)));
+    assert!(tracker.address(60).is_none());
 }
 
 /// Tiny first payments open a channel each, and the wallet still finds every payment by its tags.
@@ -720,44 +718,6 @@ fn a_full_transaction_must_match_its_compact_form() {
     };
     assert!(is_compact_form(&compact, &tx));
     assert!(!is_compact_form(&compact, &other));
-    let block = CompactBlock {
-        height: u64::from(u32::MAX),
-        hash: vec![1; 32],
-        vtx: vec![compact.clone()],
-        ..Default::default()
-    };
-    let mut tracker = Tracker::new(account(2));
-    let commit = |_: &BlockScan<'_>| Ok::<_, ()>(());
-    assert!(
-        tracker
-            .scan_block(&block, [], ScanMode::Full, commit)
-            .is_err()
-    );
-    assert!(
-        tracker
-            .scan_block(&block, [&other], ScanMode::Full, commit)
-            .is_err()
-    );
-    assert!(
-        tracker
-            .scan_block(&block, [&tx], ScanMode::Tagged, |_| Err(()))
-            .is_err()
-    );
-    assert_eq!(tracker.last_block(), None);
-    let mut full = tracker.clone();
-    let found = tracker
-        .scan_block(&block, [&tx], ScanMode::Tagged, commit)
-        .unwrap();
-    assert_eq!(found[0].1.received.len(), 1);
-    assert!(!tracker.can_send(&MAIN_NETWORK));
-    assert_eq!(
-        full.scan_block(&block, [&tx], ScanMode::Full, commit)
-            .unwrap(),
-        found
-    );
-    assert!(full.can_send(&MAIN_NETWORK));
-    full.read(&tx);
-    assert!(!full.can_send(&MAIN_NETWORK));
     let changes: [fn(&mut CompactTx); 8] = [
         |c| c.txid[0] ^= 1,
         |c| c.ironwood_actions[1].nullifier[0] ^= 1,

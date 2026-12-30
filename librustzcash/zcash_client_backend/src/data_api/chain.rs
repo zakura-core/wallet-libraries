@@ -686,9 +686,12 @@ pub struct DeliveredNote<AccountId> {
 /// Returns `None`, and stores nothing, unless each delivered note is that of a different output
 /// in these blocks and its account has a switched key that views it. It also refuses notes in
 /// blocks at or below the highest one that the wallet scanned: it would not notice that a later
-/// block spends them. Roll the wallet back first to scan such blocks again. Check each full transaction
-/// against its compact form before reading it, see
-/// [`hybrid::is_compact_form`](crate::pq_shielded::hybrid::is_compact_form).
+/// block spends them. Roll the wallet back first to scan such blocks again. Independent
+/// implementations must check full transactions against their compact forms before
+/// supplying notes. Hybrid wallets can use [`BlockPlan::scan_and_store`] to do this
+/// and commit every account's notes and memos together.
+///
+/// [`BlockPlan::scan_and_store`]: crate::pq_shielded::hybrid::BlockPlan::scan_and_store
 ///
 /// ## Panics
 ///
@@ -710,6 +713,36 @@ where
     DbT: WalletWrite,
     <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
 {
+    let Some((summary, blocks)) =
+        stage_delivered_blocks(params, block_source, data_db, from_state, limit, delivered)?
+    else {
+        return Ok(None);
+    };
+    data_db
+        .put_blocks(from_state, blocks)
+        .map_err(Error::Wallet)?;
+    Ok(Some(summary))
+}
+
+#[cfg(feature = "hybrid-delivery")]
+#[allow(clippy::type_complexity)]
+pub(crate) fn stage_delivered_blocks<ParamsT, DbT, BlockSourceT>(
+    params: &ParamsT,
+    block_source: &BlockSourceT,
+    data_db: &DbT,
+    from_state: &ChainState,
+    limit: usize,
+    delivered: &[DeliveredNote<<DbT as WalletRead>::AccountId>],
+) -> Result<
+    Option<(ScanSummary, Vec<ScannedBlock<DbT::AccountId>>)>,
+    Error<<DbT as WalletRead>::Error, BlockSourceT::Error>,
+>
+where
+    ParamsT: consensus::Parameters + Send + 'static,
+    BlockSourceT: BlockSource,
+    DbT: WalletRead,
+    <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
+{
     use crate::scan::DecryptedOutput;
     use orchard::note::ExtractedNoteCommitment;
 
@@ -718,7 +751,7 @@ where
     if !delivered.is_empty() && highest.is_some_and(|block| block.block_height() >= from_height) {
         return Ok(None);
     }
-    let mut pass = decrypt_cached_blocks(params, block_source, &*data_db, from_height, limit)?;
+    let mut pass = decrypt_cached_blocks(params, block_source, data_db, from_height, limit)?;
     let switched = (data_db.get_switched_ironwood_keys()).map_err(Error::Wallet)?;
     let mut commitments = HashMap::new();
     block_source.with_blocks::<_, <DbT as WalletRead>::Error>(
@@ -759,7 +792,7 @@ where
     let scanned = scan_with_runners(
         params,
         block_source,
-        &*data_db,
+        data_db,
         from_height,
         limit,
         &pass.scanning_keys,
@@ -777,10 +810,7 @@ where
     if !(delivered.iter()).all(|found| stored.contains(&(found.txid, found.index))) {
         return Ok(None);
     }
-    data_db
-        .put_blocks(from_state, blocks)
-        .map_err(Error::Wallet)?;
-    Ok(Some(summary))
+    Ok(Some((summary, blocks)))
 }
 
 /// Trial decryption of a range of cached blocks, started by [`decrypt_cached_blocks`]

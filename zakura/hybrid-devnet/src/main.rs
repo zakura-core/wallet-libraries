@@ -362,7 +362,7 @@ impl Run {
                 let mut wallet = restore(kind, &self.seeds[who], &self.blocks[0].prior)?;
                 let (mut count, mut bytes) = (0, 0);
                 for block in &self.blocks {
-                    let block = block.only(|tx, tails| wallet.needs(tx, tails))?;
+                    let block = wallet.selected(block)?;
                     count += block.lengths.len();
                     bytes += block.lengths.values().sum::<usize>();
                     wallet.scan(&[block], Scan::Tags)?;
