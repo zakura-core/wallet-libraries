@@ -4,7 +4,7 @@ use zcash_client_backend::pq_shielded::hybrid_ironwood::{Address, ViewingKey};
 
 fn payment_pair(
     st: &Wallet,
-    second: Option<&Address>,
+    index: u8,
 ) -> (zcash_primitives::transaction::Transaction, orchard::Note) {
     use orchard::{
         Note, Proof,
@@ -19,7 +19,7 @@ fn payment_pair(
         },
     };
     let view = ViewingKey::new(keys(st).payment_viewing_key().unwrap());
-    let to = view.receiver_at(9u32, zip32::Scope::External);
+    let to = view.receiver_at(u32::from(index), zip32::Scope::External);
     let ovk = stranger(st)
         .payment_viewing_key()
         .unwrap()
@@ -51,17 +51,19 @@ fn payment_pair(
         .unwrap();
         (output, payload)
     };
-    let first = note(1, &to);
+    let pair = [2 * index + 1, 2 * index + 2];
+    let first = note(pair[0], &to);
     let (hybrid, payload) = encrypt(&first, "hybrid", &to);
-    let (other, other_payload) = if let Some(address) = second {
-        encrypt(&note(2, address), "second", address)
-    } else {
-        JoinSplitOutput::encrypt(Some(&ovk), note(2, &to), *memo("ordinary").as_array(), rng)
-            .unwrap()
-    };
+    let (other, other_payload) = JoinSplitOutput::encrypt(
+        Some(&ovk),
+        note(pair[1], &to),
+        *memo("ordinary").as_array(),
+        rng,
+    )
+    .unwrap();
     let fee = Zatoshis::const_from_u64(800);
     let record = JoinSplit {
-        nullifiers: [1, 2]
+        nullifiers: pair
             .map(|b| Nullifier::from_bytes(&[b; 32]).unwrap())
             .to_vec(),
         value_balance: fee.into(),
@@ -93,8 +95,8 @@ use zcash_client_backend::{
     proto::compact_formats::{CompactBlock, CompactTx},
 };
 
-struct Blocks(Vec<CompactBlock>);
-impl BlockSource for Blocks {
+struct Blocks<F = fn()>(Vec<CompactBlock>, F);
+impl<C: Fn()> BlockSource for Blocks<C> {
     type Error = std::convert::Infallible;
     fn with_blocks<F, E>(
         &self,
@@ -105,6 +107,7 @@ impl BlockSource for Blocks {
     where
         F: FnMut(&CompactBlock) -> Result<(), chain::error::Error<E, Self::Error>>,
     {
+        (self.1)();
         self.0.iter().try_for_each(&mut read)
     }
 }
@@ -117,7 +120,7 @@ fn blocks(st: &Wallet, height: BlockHeight, limit: usize) -> Blocks {
             Ok(())
         })
         .unwrap();
-    Blocks(blocks)
+    Blocks(blocks, || {})
 }
 
 #[test]
@@ -125,7 +128,7 @@ fn compact_receipt_and_next_block_spend_need_no_full_transaction() {
     let mut st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 1, true);
     let network = *st.network();
     let prior = st.latest_cached_block().unwrap().chain_state().clone();
-    let (tx, note) = payment_pair(&st, None);
+    let (tx, note) = payment_pair(&st, 9);
     let nf = note.nullifier(&keys(&st).payment_viewing_key().unwrap());
     let (height, _) = st.generate_next_block_from_tx(1, &tx);
     let (tip, _) = st.generate_empty_block();
@@ -169,7 +172,7 @@ fn failed_compact_write_does_not_advance_addresses_or_scan_progress() {
     let mut st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 1, true);
     let network = *st.network();
     let prior = st.latest_cached_block().unwrap().chain_state().clone();
-    let (tx, _) = payment_pair(&st, None);
+    let (tx, _) = payment_pair(&st, 9);
     let (height, _) = st.generate_next_block_from_tx(1, &tx);
     let source = blocks(&st, height, 1);
     st.wallet_mut().update_chain_tip(height).unwrap();
@@ -201,4 +204,83 @@ fn failed_compact_write_does_not_advance_addresses_or_scan_progress() {
             .max(),
         Some(10)
     );
+}
+
+fn receipt_count(st: &Wallet, tx: &zcash_primitives::transaction::Transaction) -> usize {
+    st.wallet().conn().query_row(
+        "SELECT COUNT(*) FROM ironwood_received_notes n JOIN transactions t ON t.id_tx=n.transaction_id WHERE t.txid=?1",
+        [tx.txid().as_ref()], |row| row.get(0),
+    ).unwrap()
+}
+
+#[test]
+fn hybrid_recovery_finds_the_same_notes_when_the_tip_is_scanned_first() {
+    for newest_first in [true, false] {
+        let mut st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 1, true);
+        let (older, _) = payment_pair(&st, 9);
+        let (later, _) = payment_pair(&st, 10);
+        let (start, _) = st.generate_next_block_from_tx(1, &older);
+        let (tip, _) = st.generate_next_block_from_tx(1, &later);
+        st.wallet_mut().update_chain_tip(tip).unwrap();
+        let tip_pending = |st: &Wallet| {
+            st.wallet()
+                .suggest_scan_ranges()
+                .unwrap()
+                .iter()
+                .any(|range| range.block_range().contains(&tip))
+        };
+        if newest_first {
+            st.scan_cached_blocks(tip, 1);
+            // Only the ordinary output is visible until address 9 is found.
+            assert_eq!(receipt_count(&st, &later), 1);
+            assert!(!tip_pending(&st));
+        }
+        st.scan_cached_blocks(start, 1);
+        assert!(
+            tip_pending(&st),
+            "address discovery must cover the later block"
+        );
+        st.scan_cached_blocks(tip, 1);
+        assert_eq!(receipt_count(&st, &older), 2);
+        assert_eq!(receipt_count(&st, &later), 2);
+        assert!(!tip_pending(&st));
+    }
+}
+
+#[test]
+fn hybrid_scan_rejects_a_key_registered_during_the_first_read() {
+    use zcash_client_sqlite::{WalletDb, util::SystemClock};
+    let mut st = wallet_with_factory(TestDbFactory::file_backed());
+    st.generate_and_scan_empty_blocks(4);
+    let network = *st.network();
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (tx, _) = payment_pair(&st, 9);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    let account = st.test_account().unwrap().id();
+    let key = keys(&st).payment_viewing_key().unwrap();
+    let path = st.wallet().conn().path().unwrap().to_owned();
+    let first = std::cell::Cell::new(true);
+    let source = Blocks(blocks(&st, height, 1).0, || {
+        if first.replace(false) {
+            let mut writer =
+                WalletDb::for_path(&path, network, SystemClock, rand_10::rng()).unwrap();
+            writer.set_switched_ironwood_key(account, &key).unwrap();
+        }
+    });
+    let before = st.wallet().get_max_height_hash().unwrap();
+    let err = chain::scan_cached_blocks(
+        &network,
+        &source,
+        st.wallet_mut().db_mut(),
+        height,
+        &prior,
+        1,
+    )
+    .unwrap_err();
+    assert!(format!("{err:?}").contains("Retry the range"));
+    assert_eq!(st.wallet().get_max_height_hash().unwrap(), before);
+    assert_eq!(receipt_count(&st, &tx), 0);
+    st.scan_cached_blocks(height, 1);
+    assert_eq!(receipt_count(&st, &tx), 2);
 }

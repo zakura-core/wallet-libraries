@@ -7,6 +7,10 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Fixed
+
+- Hybrid scans reject key changes during decryption and finish queued rescans before returning.
+
 ### Added
 
 - Compact scans with hybrid support track validated receipts and change alongside other Ironwood notes.

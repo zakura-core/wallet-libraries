@@ -7,6 +7,10 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Fixed
+
+- When hybrid address discovery advances, rescan later blocks checked with the smaller address range.
+
 ### Added
 
 - Save compact Ironwood data and hybrid address progress with the scanned range.
