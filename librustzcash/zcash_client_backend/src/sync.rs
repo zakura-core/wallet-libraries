@@ -64,6 +64,18 @@ pub trait SyncWallet: WalletWrite {}
 #[cfg(feature = "sync")]
 impl<T: WalletWrite> SyncWallet for T {}
 
+#[cfg(feature = "sync")]
+mod payloads;
+
+/// Options for one wallet's compact sync. Defaults retain the standard shielded request.
+#[cfg(feature = "sync")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SyncOptions {
+    /// Include Ironwood JoinSplit payloads when built with `hybrid-kem`.
+    /// Builds without that feature always use the standard request.
+    pub ironwood_payloads: bool,
+}
+
 /// Scans the chain until the wallet is up-to-date.
 #[cfg(feature = "sync")]
 pub async fn run<P, ChT, CaT, DbT>(
@@ -86,11 +98,45 @@ where
     <DbT as WalletRead>::Error: std::error::Error + Send + Sync + 'static,
     <DbT as WalletCommitmentTrees>::Error: std::error::Error + Send + Sync + 'static,
 {
+    run_with_options(
+        client,
+        params,
+        db_cache,
+        db_data,
+        batch_size,
+        SyncOptions::default(),
+    )
+    .await
+}
+
+/// Scans the chain with this wallet's download settings.
+#[cfg(feature = "sync")]
+pub async fn run_with_options<P, ChT, CaT, DbT>(
+    client: &mut CompactTxStreamerClient<ChT>,
+    params: &P,
+    db_cache: &CaT,
+    db_data: &mut DbT,
+    batch_size: u32,
+    options: SyncOptions,
+) -> Result<(), Error<CaT::Error, <DbT as WalletRead>::Error, <DbT as WalletCommitmentTrees>::Error>>
+where
+    P: Parameters + Send + 'static,
+    ChT: GrpcService<TonicBody>,
+    ChT::Error: Into<StdError>,
+    ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
+    CaT: BlockCache,
+    CaT::Error: std::error::Error + Send + Sync + 'static,
+    DbT: WalletWrite + WalletCommitmentTrees + TransparentLedgerRead,
+    <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
+    <DbT as WalletRead>::Error: std::error::Error + Send + Sync + 'static,
+    <DbT as WalletCommitmentTrees>::Error: std::error::Error + Send + Sync + 'static,
+{
     // 1) Download note commitment tree data from lightwalletd
     // 2) Pass the commitment tree data to the database.
     update_subtree_roots(client, db_data).await?;
 
-    while running(client, params, db_cache, db_data, batch_size).await? {}
+    while running(client, params, db_cache, db_data, batch_size, options).await? {}
 
     Ok(())
 }
@@ -102,6 +148,7 @@ async fn running<P, ChT, CaT, DbT, TrErr>(
     db_cache: &CaT,
     db_data: &mut DbT,
     batch_size: u32,
+    options: SyncOptions,
 ) -> Result<bool, Error<CaT::Error, <DbT as WalletRead>::Error, TrErr>>
 where
     P: Parameters + Send + 'static,
@@ -177,7 +224,7 @@ where
             Some(scan_range) if scan_range.priority() == ScanPriority::Verify => {
                 // Download the blocks in `scan_range` into the block source,
                 // overwriting any existing blocks in this range.
-                download_blocks(client, db_cache, scan_range).await?;
+                download_blocks(client, db_cache, scan_range, options).await?;
 
                 let chain_state =
                     download_chain_state(client, scan_range.block_range().start - 1).await?;
@@ -232,7 +279,7 @@ where
         })
     }) {
         // Download the blocks in `scan_range` into the block source.
-        download_blocks(client, db_cache, &scan_range).await?;
+        download_blocks(client, db_cache, &scan_range, options).await?;
 
         let chain_state = download_chain_state(client, scan_range.block_range().start - 1).await?;
 
@@ -368,6 +415,7 @@ async fn download_blocks<ChT, CaT, DbErr, TrErr>(
     client: &mut CompactTxStreamerClient<ChT>,
     db_cache: &CaT,
     scan_range: &ScanRange,
+    options: SyncOptions,
 ) -> Result<(), Error<CaT::Error, DbErr, TrErr>>
 where
     ChT: GrpcService<TonicBody>,
@@ -378,21 +426,30 @@ where
     CaT::Error: std::error::Error + Send + Sync + 'static,
 {
     info!("Fetching {}", scan_range);
-    let mut start = service::BlockId::default();
-    start.height = scan_range.block_range().start.into();
-    let mut end = service::BlockId::default();
-    end.height = (scan_range.block_range().end - 1).into();
-    let range = service::BlockRange {
-        start: Some(start),
-        end: Some(end),
-        pool_types: vec![],
+    let heights = scan_range.block_range();
+    let payloads = options.fetch_payloads();
+    let pools = if payloads {
+        let info = client
+            .get_lightd_info(service::Empty {})
+            .await?
+            .into_inner();
+        payloads::pools(&info)?
+    } else {
+        vec![]
     };
-    let compact_blocks = client
-        .get_block_range(range)
-        .await?
-        .into_inner()
-        .try_collect::<Vec<_>>()
-        .await?;
+    let at = |height: BlockHeight| {
+        Some(BlockId {
+            height: height.into(),
+            hash: vec![],
+        })
+    };
+    let range = service::BlockRange {
+        start: at(heights.start),
+        end: at(heights.end - 1),
+        pool_types: pools,
+    };
+    let stream = client.get_block_range(range).await?.into_inner();
+    let compact_blocks = payloads::receive(stream, heights, payloads).await?;
 
     db_cache
         .insert(compact_blocks)
