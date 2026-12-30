@@ -30,7 +30,7 @@ const TAZ: u64 = 100_000_000;
 #[derive(Serialize, Deserialize)]
 struct State {
     generation: String,
-    /// The first block that the wallets scan.
+    /// First height after fresh seed creation. Never substitute the current tip on resume.
     start: u32,
     seeds: [String; 2],
     claims: [String; 2],
@@ -63,7 +63,10 @@ impl Journal {
             );
             return Ok(Self { path, state });
         }
-        let start = tip.context("There is no run in this directory")? + 1;
+        let start = tip
+            .context("There is no run in this directory")?
+            .checked_add(1)
+            .context("Invalid starting height")?;
         fs::create_dir_all(dir)?;
         let secret = || hex::encode(random::<32>());
         let state = State {
@@ -213,13 +216,25 @@ fn say(text: impl std::fmt::Display) {
 impl Run {
     /// Fetches the new blocks. `scan` lets the two wallets read them.
     async fn sync(&mut self, scan: bool) -> Result<()> {
-        let next = self.journal.state.start + self.blocks.len() as u32;
+        let next = self
+            .journal
+            .state
+            .start
+            .checked_add(self.blocks.len().try_into()?)
+            .context("Invalid next height")?;
         let tip = self.net.tip().await?;
         // Long gaps come in parts, so that one lost connection does not lose all of it.
         for first in (next..=tip).step_by(20) {
             let previous = self.blocks.last().map(|b| b.compact.hash.clone());
-            let last = tip.min(first + 19);
+            let last = tip.min(first.saturating_add(19));
             let new = self.net.blocks(first, last, previous).await?;
+            if self.blocks.is_empty() {
+                ensure!(
+                    u32::from(new[0].prior.block_height()).checked_add(1)
+                        == Some(self.journal.state.start),
+                    "The first block does not match the saved wallet birthday"
+                );
+            }
             if scan {
                 if self.wallets.is_empty() {
                     self.wallets = self.fresh(USED, &new[0].prior)?;
@@ -604,6 +619,11 @@ async fn main() -> Result<()> {
     let mut net = Net::open().await?;
     let tip = net.tip().await?;
     let journal = Journal::open(dir, &net.generation, (!verify_only).then_some(tip))?;
+    // Existing journals keep the original pre-use height. Never reset it to today's tip.
+    ensure!(
+        (net::ACTIVATION..=tip.saturating_add(1)).contains(&journal.state.start),
+        "Invalid saved wallet birthday"
+    );
     let seeds = journal.seeds()?;
     let mut run = Run {
         net,

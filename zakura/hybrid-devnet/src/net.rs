@@ -12,7 +12,7 @@ use zcash_client_backend::{
     proto::{
         compact_formats::CompactBlock,
         service::{
-            BlockId, BlockRange, ChainSpec, Empty, PoolType, RawTransaction, TxFilter,
+            BlockId, ChainSpec, Empty, LightdInfo, RawTransaction, TxFilter,
             compact_tx_streamer_client::CompactTxStreamerClient,
         },
     },
@@ -24,10 +24,10 @@ use zcash_protocol::{
 };
 
 use crate::wallet::Db;
-use zcash_client_backend::pq_shielded::hybrid_ironwood::validate_compact_range;
+use zcash_client_backend::pq_shielded::hybrid_ironwood::{compact_request, validate_compact_range};
 
 const HOST: &str = "https://nu9-devnet.valargroup.dev";
-const ACTIVATION: u32 = 4_795_153;
+pub const ACTIVATION: u32 = 4_795_153;
 const BRANCH: &str = "3d9f4c21";
 
 /// The proxy before the server fails now and then. Reads are tried again.
@@ -88,6 +88,7 @@ pub struct Payout {
 pub struct Net {
     channel: Channel,
     client: CompactTxStreamerClient<Channel>,
+    info: LightdInfo,
     /// Changes when the devnet is reset.
     pub generation: String,
 }
@@ -166,6 +167,7 @@ impl Net {
         Ok(Self {
             channel,
             client,
+            info,
             generation,
         })
     }
@@ -194,29 +196,17 @@ impl Net {
             first >= ACTIVATION && first <= last,
             "Invalid NU9 block range"
         );
-        let range = BlockRange {
-            start: Some(at(first)),
-            end: Some(at(last)),
-            pool_types: [
-                PoolType::Sapling,
-                PoolType::Orchard,
-                PoolType::Ironwood,
-                PoolType::IronwoodOpaquePayloads,
-            ]
-            .map(|pool| pool as i32)
-            .into(),
-        };
-        let client = &self.client;
-        let read = retry(|| async {
-            let stream = client.clone().get_block_range(range.clone()).await?;
-            stream.into_inner().try_collect().await
-        });
-        let compact: Vec<CompactBlock> = read.await.map_err(|e: tonic::Status| e)?;
+        let range =
+            compact_request(&self.info, first.into(), last.into()).map_err(anyhow::Error::msg)?;
+        // A failed terminal status invalidates all preceding messages, even at the last height.
+        let stream = self.client.get_block_range(range).await?.into_inner();
+        let compact: Vec<CompactBlock> = stream.try_collect().await?;
         validate_compact_range(&compact, first.into(), last.into()).map_err(anyhow::Error::msg)?;
         let start = compact.first().context("Missing first block")?;
         if previous.is_some_and(|hash| hash != start.prev_hash) {
             bail!("The chain changed at block {first}. Run this again");
         }
+        let client = &self.client;
         let read = stream::iter(compact).map(|compact| async move {
             let before = at(compact.height as u32 - 1);
             let state = retry(|| async { client.clone().get_tree_state(before.clone()).await });
