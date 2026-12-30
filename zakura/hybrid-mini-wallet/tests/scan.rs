@@ -145,11 +145,23 @@ fn a_copied_tag_changes_nothing() {
         let found = wallets[1].read(&copy, how);
         let expected = match how {
             Scan::Tags => vec![],
-            Scan::Full => vec![(Kind::Received { address: 0 }, TagUse::Unknown, 3)],
+            Scan::Full => vec![(
+                Kind::Received {
+                    address: 0u32.into(),
+                },
+                TagUse::Unknown,
+                3,
+            )],
         };
         assert_eq!(summary(&found), expected);
         let found = wallets[1].read(&second, how);
-        let paid = (Kind::Received { address: 0 }, TagUse::Channel(1), 2);
+        let paid = (
+            Kind::Received {
+                address: 0u32.into(),
+            },
+            TagUse::Channel(1),
+            2,
+        );
         assert_eq!(summary(&found), [paid]);
 
         // The tag of a first payment on an output that its address can't read opens no channel.
@@ -200,7 +212,7 @@ fn the_windows_end_where_the_document_says() {
     // An address at the end of the first row moves it.
     let mut wallet = Wallet::new(2);
     assert_eq!(wallet.account.watch.external().len(), 20);
-    let to = account(2).address(Scope::External, 20).address;
+    let to = account(2).address(Scope::External, 20u32).address;
     let pay = |to: &HybridAddress| {
         let note = note(to.ironwood(), 1);
         Made::hybrid(&alice, to, &note, &to.first_tag(&GENESIS))

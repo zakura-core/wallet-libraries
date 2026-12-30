@@ -20,7 +20,7 @@ fn refused(text: &str, why: &'static str) {
 
 #[test]
 fn the_parser_refuses_each_kind_of_bad_address() {
-    let address = account(1).address(Scope::External, 0).address;
+    let address = account(1).address(Scope::External, 0u32).address;
     let good = address.to_text(NetworkType::Test);
     let raw = address.to_raw();
     assert!(good.starts_with("zutest1"));
@@ -83,7 +83,7 @@ fn open(keys: &AccountKeys, address: &OwnAddress, made: &Made) -> bool {
 #[test]
 fn only_the_right_keys_open_an_unaltered_output() {
     let (alice, bob, eve) = (account(1), account(2), account(3));
-    let to = bob.address(Scope::External, 4);
+    let to = bob.address(Scope::External, 4u32);
     let note = note(to.address.ironwood(), 1_000);
     let made = Made::hybrid(&alice, &to.address, &note, &[5; 32]);
     assert!(open(&bob, &to, &made));
@@ -92,11 +92,11 @@ fn only_the_right_keys_open_an_unaltered_output() {
     assert!(recover(&bob.ovk(), &made.output()).is_none());
 
     // The wrong half of the secret, of another account or of another address.
-    let mut wrong_kem = bob.address(Scope::External, 4);
-    wrong_kem.kem = bob.address(Scope::External, 5).kem;
+    let mut wrong_kem = bob.address(Scope::External, 4u32);
+    wrong_kem.kem = bob.address(Scope::External, 5u32).kem;
     assert!(!open(&bob, &wrong_kem, &made));
     assert!(!open(&eve, &to, &made));
-    assert!(!open(&bob, &bob.address(Scope::External, 5), &made));
+    assert!(!open(&bob, &bob.address(Scope::External, 5u32), &made));
 
     // Any part of the payload, the tag included. An encoding of the same ciphertext is no better.
     for at in [0, 383, 384, 1_919, 1_920, 1_951] {
@@ -129,7 +129,7 @@ fn only_the_right_keys_open_an_unaltered_output() {
 #[test]
 fn an_address_with_the_keys_of_two_is_not_paid() {
     let (alice, bob) = (account(1), account(2));
-    let [first, second] = [0, 1].map(|index| bob.address(Scope::External, index));
+    let [first, second] = [0u32, 1].map(|index| bob.address(Scope::External, index));
     let mut raw = first.address.to_raw();
     raw[ua::DATA_OFFSET..].copy_from_slice(second.address.ek());
     let mixed = parse(&ua::encode(NetworkType::Test, &raw).unwrap()).unwrap();

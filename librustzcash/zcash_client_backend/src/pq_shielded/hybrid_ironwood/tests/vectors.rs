@@ -12,6 +12,15 @@ use crate::pq_shielded::hybrid_ironwood::{
 
 const VECTORS: &str = include_str!("../../../../../../docs/hybrid-delivery-vectors.json");
 
+fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut state = Sha256::new();
+    for part in parts {
+        state.update(part);
+    }
+    state.finalize().into()
+}
+
 fn text(bytes: impl AsRef<[u8]>) -> Value {
     hex::encode(bytes).into()
 }
@@ -26,16 +35,26 @@ fn derived(byte: u8) -> ViewingKey {
 fn vectors() -> Value {
     let mut rng = StdRng::seed_from_u64(0);
     let rng = &mut rng;
-    let accounts = [1, 2].map(|byte| {
-        let key = derived(byte);
-        let incoming = key.key.to_incoming_viewing_key().to_bytes();
-        let encoded = key.to_uivk().encode(&TEST_NETWORK).unwrap();
-        let at = [(Scope::External, 0), (Scope::External, 300), CHANGE];
-        let addresses = at.map(|at| {
+    let accounts =
+        [1, 2].map(|byte| {
+            let key = derived(byte);
+            let incoming = key.key.to_incoming_viewing_key().to_bytes();
+            let encoded = key.to_uivk().encode(&TEST_NETWORK).unwrap();
+            let at = [
+                0u128,
+                1,
+                300,
+                (1 << 32) - 1,
+                1 << 32,
+                1 << 64,
+                (1 << 88) - 1,
+            ]
+            .map(|n| (Scope::External, DiversifierIndex::try_from(n).unwrap()));
+            let addresses: Vec<_> = at.into_iter().chain([change_index()]).map(|at| {
             let address = key.address_at(at);
             json!({
                 "scope": u8::from(at.0 == Scope::Internal),
-                "index": at.1,
+                "index_le": text(at.1.as_bytes()),
                 "ironwood": text(address.ironwood().to_raw_address_bytes()),
                 "kem_seed": text(key.key.test_seed(at)),
                 "scheme": address.to_bytes()[ua::SCHEME_OFFSET],
@@ -44,19 +63,19 @@ fn vectors() -> Value {
                 "ek_digest": text(key_digest(&NETWORK, address.receiver.encapsulation_key())),
                 "first_tag": text(first_tag(&address)),
             })
+        }).collect();
+            json!({
+                "seed": text([byte; 32]),
+                "payment_viewing_key": text(key.payment_viewing_key().to_bytes()),
+                "root": text(key.key.test_root()),
+                "external_root": text(&incoming[65..]),
+                "hybrid_ivk": text(incoming),
+                "uivk_text_sha256": text(sha256(&[encoded.as_bytes()])) ,
+                "change_key": text(key.change_key()),
+                "addresses": addresses,
+            })
         });
-        json!({
-            "seed": text([byte; 32]),
-            "payment_viewing_key": text(key.payment_viewing_key().to_bytes()),
-            "root": text(key.key.test_root()),
-            "external_root": text(&incoming[65..]),
-            "hybrid_ivk": text(incoming),
-            "uivk_text_sha256": text(sha256(&[encoded.as_bytes()])) ,
-            "change_key": text(key.change_key()),
-            "addresses": addresses,
-        })
-    });
-    let first = derived(1).address(0).to_bytes();
+    let first = derived(1).address(0u32).to_bytes();
     let unknown_schemes = [(0xfe, 32), (0xff, 1568)].map(|(scheme, data_len)| {
         let mut raw = first[..ua::DATA_OFFSET + data_len].to_vec();
         raw[ua::SCHEME_OFFSET] = scheme;
@@ -94,7 +113,10 @@ fn vectors() -> Value {
     };
 
     let [alice, bob] = [1, 2].map(derived);
-    let (at, to) = ((Scope::External, 0), bob.address(0));
+    let (at, to) = (
+        (Scope::External, DiversifierIndex::from(0u32)),
+        bob.address(0u32),
+    );
     let note = random_note(*to.ironwood(), 123_456, rng);
     let tag = first_tag(&to);
     let memo = core::array::from_fn(|i| i as u8);

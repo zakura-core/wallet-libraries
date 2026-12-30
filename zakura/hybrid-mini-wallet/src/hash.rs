@@ -1,5 +1,4 @@
-//! The two hash functions of the scheme, over joined byte strings.
-use sha2::{Digest as _, Sha256};
+//! Hashes over joined byte strings.
 
 /// BLAKE2b with an output of `N` bytes and this personalization.
 pub fn blake2b<const N: usize>(personal: &[u8; 16], parts: &[&[u8]]) -> [u8; N] {
@@ -11,11 +10,7 @@ pub fn blake2b<const N: usize>(personal: &[u8; 16], parts: &[&[u8]]) -> [u8; N] 
     state.finalize().as_bytes().try_into().expect("N bytes")
 }
 
-/// SHA-256.
-pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
-    let mut state = Sha256::new();
-    for part in parts {
-        state.update(part);
-    }
-    state.finalize().into()
+/// Hash an already domain-separated discovery message.
+pub fn discovery_hash(parts: &[&[u8]]) -> [u8; 32] {
+    blake2b(b"ZakuraIwDiscTag1", parts)
 }

@@ -34,7 +34,7 @@ reference: a **tag scan** must find the same payments, except in the cases under
 
 - `||` joins byte strings. `x[a..b]` is bytes `a` up to but not including `b`. A range of
   integers such as "0 to 19" includes both ends.
-- `u8(x)`, `u32(x)` and `u64(x)` are little-endian integers of that many bits.
+- `u8(x)`, `u88(x)` and `u64(x)` are little-endian integers of that many bits.
 - `BLAKE2b-n(p, x)` is unkeyed BLAKE2b of `x`, with an output of `n` bits and the 16-byte
   personalization `p`.
 - `SHA-256(x)` is the usual hash. `\0` in a string is one zero byte.
@@ -70,13 +70,15 @@ have two.
 ```text
 root           = BLAKE2b-256("ZakuraIwHybRoot1", fvk)
 external_root  = BLAKE2b-256("ZakuraIwHybExt01", root)
-kem_seed(0, j) = BLAKE2b-512("ZakuraIwDivKemSd", external_root || u8(0) || u32(j))
-kem_seed(1, j) = BLAKE2b-512("ZakuraIwDivKemSd", root || u8(1) || u32(j))
+kem_seed(0, j) = BLAKE2b-512("ZakuraIwDivKemSd", external_root || u8(0) || u88(j))
+kem_seed(1, j) = BLAKE2b-512("ZakuraIwDivKemSd", root || u8(1) || u88(j))
 change_key     = BLAKE2b-256("ZakuraIwChgTagKy", root)
 ```
 
 `s` is the scope: 0 for external, 1 for internal. `j` is the diversifier index of an address, below
-2^32. The ML-KEM key pair of the address is
+2^88. Both scopes encode it as exactly 11 little-endian bytes, including all leading
+zeroes. Use the same ZIP 32 index for the Ironwood address and the ML-KEM seed.
+The ML-KEM key pair of the address is
 
 ```text
 (ek, dk) = ML-KEM.KeyGen_internal(d = kem_seed[0..32], z = kem_seed[32..64])
@@ -121,10 +123,22 @@ A watcher derives external addresses with the same indices and discovery window
 as the full wallet. Coordinate address issuance with the owner to avoid gaps.
 Scan only external first-payment and channel tags, never change or sent history.
 Rebuild the watcher by replaying the canonical chain after a rollback.
-Changing the external root changes the experimental receiving addresses and
-their discovery tags. Reissue previous addresses. Internal derivation is unchanged.
+The 11-byte index changes the experimental ML-KEM keys in both scopes, even at
+index zero. Reissue previous addresses. Discovery tags also change with the switch
+to BLAKE2b-256. The UFVK and UIVK encodings stay the same.
 
 ## Addresses
+
+To recover an index, use the scoped Ironwood incoming viewing key to recover the ZIP 32
+index from the Ironwood receiver. The diversifier bytes are distinct from the index.
+Derive the whole hybrid receiver at that index and accept only an exact match, including
+the encapsulation key. A full viewing key checks both scopes and reports the matching
+scope and index. The delegated incoming key checks only the external scope.
+
+Recovery from an address works across the full index range. Seed restoration watches a
+sequential window of 20 unused addresses. Arbitrary sparse indices outside that window
+are not automatically discovered. Watch-list positions are local to a wallet and never
+enter the key schedule. Channel and change counters remain 64-bit integers.
 
 The address at `(s, j)` is the Ironwood address of the payment viewing key at diversifier index
 `j` in scope `s`, with the ML-KEM key of `(s, j)`:
@@ -164,8 +178,8 @@ untagged encoding is payable. Its first key byte may now look like an unknown
 identifier, so it may survive as opaque data. Reissue those addresses.
 
 Reject a different network, prefix family, revision or typecode. Reject metadata
-and companion receivers, including an ordinary Orchard receiver. Key derivation,
-discovery tags and note encryption are unchanged.
+and companion receivers, including an ordinary Orchard receiver. The scheme identifier selects the derivation,
+discovery and note encryption rules described here.
 
 A sender that can't pay an address in this scheme must refuse. It must never encrypt a payment to
 a hybrid address with ECDH alone. It must also refuse to pay its own internal address, which is
@@ -273,14 +287,17 @@ This is why a sender can be restored from its seed: `ss` itself is lost.
 
 ## Tags
 
+For all discovery formulas, `H(x) = BLAKE2b-256("ZakuraIwDiscTag1", x)`.
+SHA-256 is used only for test-vector checksums.
+
 A tag has two halves of 16 bytes. The first is what a wallet looks up. The second must also be
 right for the wallet to accept the tag.
 
 ### First payment to an address
 
 ```text
-D         = SHA-256("zcash/ironwood/registry/v1/ek\0" || genesis_hash || ek)
-first_tag = SHA-256("zcash/ironwood/discovery/v1/first-contact\0"
+D         = H("zcash/ironwood/registry/v1/ek\0" || genesis_hash || ek)
+first_tag = H("zcash/ironwood/discovery/v1/first-contact\0"
                     || genesis_hash || diversifier || pk_d || D)
 ```
 
@@ -298,8 +315,8 @@ channel_secret = BLAKE2b-256("ZakuraIwChanSec1", note_key of the first payment)
 The payment with counter `c`, from 1, has the tag
 
 ```text
-lookup = SHA-256("zcash/ironwood/discovery/v1/channel\0" || genesis_hash || channel_secret || u64(c))
-bind   = SHA-256("zcash/ironwood/discovery/v1/channel-bind\0"
+lookup = H("zcash/ironwood/discovery/v1/channel\0" || genesis_hash || channel_secret || u64(c))
+bind   = H("zcash/ironwood/discovery/v1/channel-bind\0"
                  || genesis_hash || channel_secret || u64(c) || cmx)
 tag    = lookup[0..16] || bind[0..16]
 ```
@@ -313,8 +330,8 @@ looking for the real one.
 Change to the internal address at index 0 has a counter `k`, from 0, for the whole account:
 
 ```text
-lookup = SHA-256("zcash/ironwood/discovery/v1/change\0" || genesis_hash || change_key || u64(k))
-bind   = SHA-256("zcash/ironwood/discovery/v1/change-bind\0"
+lookup = H("zcash/ironwood/discovery/v1/change\0" || genesis_hash || change_key || u64(k))
+bind   = H("zcash/ironwood/discovery/v1/change-bind\0"
                  || genesis_hash || change_key || u64(k) || cmx)
 tag    = lookup[0..16] || bind[0..16]
 ```
@@ -426,6 +443,7 @@ Rust code.
 - `accounts` are the first Testnet accounts of two 32-byte seeds. `payment_viewing_key` is `ak`,
   `nk` and `rivk`. `external_root` is the delegated branch. `hybrid_ivk` is the
   97-byte item payload and `uivk_text_sha256` hashes the canonical Testnet UIVK.
+  `index_le` is the 11-byte ZIP 32 index in little-endian hexadecimal.
   `scheme` is the numeric identifier in `raw`. `raw_sha256` and `text_sha256` are the hashes of `raw` and of the address text,
   and `ek_digest` is `D`.
 - `unknown_schemes` uses the first account's first external receiver. Replace

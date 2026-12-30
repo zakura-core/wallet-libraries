@@ -120,7 +120,7 @@ fn a_wallet_spends_its_hybrid_change() {
     let mut sender = WalletScanner::new(st.wallet().db(), NETWORK).unwrap();
     read_empty(&mut st, &mut sender);
     let bob = view(&bob_keys);
-    let to = bob.address(0).encode();
+    let to = bob.address(0u32).encode();
     let verifier = BonsaiJoinSplitKey::<2>::new().unwrap().into_verifier();
     let review = |st: &Wallet, amount, text| -> Proposal<_> {
         let amount = Zatoshis::const_from_u64(amount);

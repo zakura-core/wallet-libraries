@@ -14,7 +14,7 @@ use super::{
 
 /// How many addresses past the last one that was paid, and how many counters past the highest
 /// one that was mined, a wallet watches for.
-const WINDOW: u32 = 20;
+const WINDOW: usize = 20;
 
 /// One past the highest observed counter. The receiving index retains gaps separately.
 #[derive(Clone, PartialEq)]
@@ -38,7 +38,7 @@ impl Counters {
     }
 
     fn window_end(&self) -> u64 {
-        self.next + u64::from(WINDOW)
+        self.next + WINDOW as u64
     }
 
     fn tag(&self, network: &Network, counter: u64, cmx: &[u8; 32]) -> Tag {
@@ -83,7 +83,11 @@ impl Sending {
     fn read(&mut self, key: &ViewingKey, note: &orchard::Note, note_key: &NoteKey, tag: Tag) {
         let cmx = commitment(note);
         let to = note.recipient();
-        if to == key.payment_viewing_key().address_at(CHANGE.1, CHANGE.0) {
+        if to
+            == key
+                .payment_viewing_key()
+                .address_at(change_index().1, change_index().0)
+        {
             self.change.follow(&key.network, &tag, &cmx);
         } else {
             let payments = self.payments.entry(to.to_raw_address_bytes()).or_default();
@@ -113,7 +117,10 @@ impl Sending {
 
     /// Resolve history once for all outputs going to this address in a proposal.
     pub(super) fn tags_for(&self, key: &ViewingKey, to: &Address) -> OutputTags {
-        let counters = if *to.ironwood() == key.payment_viewing_key().address_at(CHANGE.1, CHANGE.0)
+        let counters = if *to.ironwood()
+            == key
+                .payment_viewing_key()
+                .address_at(change_index().1, change_index().0)
         {
             Some(self.change.clone())
         } else {
@@ -213,7 +220,7 @@ impl Receiver {
 #[derive(Clone, Copy, Debug)]
 enum Expect {
     /// A first payment to an external address.
-    First(u32),
+    First(usize),
     /// The payment with a counter in a channel.
     Channel(usize, u64),
     /// The change with a counter.
@@ -229,7 +236,7 @@ struct Receiving {
     /// The external addresses that it watches, by index.
     external: Vec<Arc<Receiver>>,
     /// The channels that senders opened, each with the address it is for.
-    channels: Vec<(u32, Counters)>,
+    channels: Vec<(usize, Counters)>,
     /// The secrets of these channels.
     opened: HashSet<[u8; 32]>,
     change: Option<Change>,
@@ -266,11 +273,8 @@ impl IncomingTracker {
     }
 
     /// Issue only within the owner's recovery window.
-    pub fn address(&self, index: u32) -> Option<Address> {
-        self.0
-            .external
-            .get(index as usize)
-            .map(|r| r.address.clone())
+    pub fn address(&self, index: impl Into<DiversifierIndex>) -> Option<Address> {
+        self.0.watched(index.into()).map(|r| r.address.clone())
     }
 
     /// Whether a tagged scan should fetch this transaction.
@@ -311,7 +315,11 @@ impl AccountTracker {
         let change = Counters::new(Sequence::Change, key.change_key());
         let internal = Change {
             ivk: key.ivk(Scope::Internal),
-            address: Arc::new(Receiver::new(key.network, CHANGE, key.key.derive(CHANGE))),
+            address: Arc::new(Receiver::new(
+                key.network,
+                change_index(),
+                key.key.derive(change_index()),
+            )),
             counters: change.clone(),
         };
         Self {
@@ -335,8 +343,8 @@ impl AccountTracker {
     }
 
     /// Returns a receive address only inside the window a restored wallet watches.
-    pub fn address(&self, index: u32) -> Option<Address> {
-        let receiver = self.receiving.external.get(index as usize)?;
+    pub fn address(&self, index: impl Into<DiversifierIndex>) -> Option<Address> {
+        let receiver = self.receiving.watched(index.into())?;
         Some(receiver.address.clone())
     }
 
@@ -434,32 +442,46 @@ impl Receiving {
     fn receive(&mut self, candidate: &Candidate<'_>, tagged: bool) -> Option<ReceivedOutput> {
         let expected = self.meaning(candidate);
         let (received, key) = if tagged {
-            self.try_one(candidate, self.at(expected?))?
+            self.try_one(candidate, self.expected_receiver(expected?)?)?
         } else {
             self.try_all(candidate)?
         };
         // Only advance a channel if its tag belongs to the address that decrypted the note.
-        if let Some(expect) = expected.filter(|e| self.at(*e) == received.at) {
+        if let Some(expect) = expected.filter(|e| {
+            self.expected_receiver(*e)
+                .is_some_and(|r| r.at == received.at)
+        }) {
             self.follow(expect, &key);
         }
         Some(received)
     }
 
     /// Watches for more addresses once the one at `at` was paid.
+    fn position(&self, index: DiversifierIndex) -> Option<usize> {
+        self.external.binary_search_by_key(&index, |r| r.at.1).ok()
+    }
+
+    fn watched(&self, index: DiversifierIndex) -> Option<&Receiver> {
+        Some(&self.external[self.position(index)?])
+    }
+
     fn move_window(&mut self, at: AddressIndex) {
         if at.0 == Scope::External {
-            self.watch_addresses(at.1.saturating_add(1).saturating_add(WINDOW));
+            if let Some(slot) = self.position(at.1) {
+                self.watch_addresses(slot + 1 + WINDOW);
+            }
         }
     }
 
-    fn watch_addresses(&mut self, count: u32) {
-        for index in self.external.len() as u32..count {
+    fn watch_addresses(&mut self, count: usize) {
+        for slot in self.external.len()..count {
+            let index = DiversifierIndex::from(slot);
             let receiver = Receiver::new(
                 self.network,
                 (Scope::External, index),
                 self.key.derive(index),
             );
-            (self.expected).insert(lookup(&receiver.first_tag), Expect::First(index));
+            (self.expected).insert(lookup(&receiver.first_tag), Expect::First(slot));
             self.external.push(Arc::new(receiver));
         }
     }
@@ -498,7 +520,7 @@ impl Receiving {
         let (tag, cmx) = (candidate.tag(), candidate.cmx());
         let expect = *self.expected.get(&lookup(&tag))?;
         let whole = match expect {
-            Expect::First(index) => self.external.get(index as usize)?.first_tag,
+            Expect::First(index) => self.external.get(index)?.first_tag,
             Expect::Channel(n, counter) => (self.channels[n].1).tag(&self.network, counter, &cmx),
             Expect::Change(counter) => {
                 self.change
@@ -511,12 +533,13 @@ impl Receiving {
     }
 
     /// The address that an expected output pays.
-    fn at(&self, expect: Expect) -> AddressIndex {
-        match expect {
-            Expect::First(index) => (Scope::External, index),
-            Expect::Channel(n, _) => (Scope::External, self.channels[n].0),
-            Expect::Change(_) => CHANGE,
-        }
+    fn expected_receiver(&self, expect: Expect) -> Option<&Receiver> {
+        let slot = match expect {
+            Expect::First(slot) => slot,
+            Expect::Channel(n, _) => self.channels[n].0,
+            Expect::Change(_) => return Some(&self.change.as_ref()?.address),
+        };
+        self.external.get(slot).map(AsRef::as_ref)
     }
 
     /// Follows the channel that an output opens or continues, or the change.
@@ -556,22 +579,22 @@ impl Receiving {
     }
 
     fn try_all(&self, candidate: &Candidate<'_>) -> Option<(ReceivedOutput, NoteKey)> {
-        let mut external = self.external.iter().map(|receiver| receiver.at);
-        (self.try_one(candidate, CHANGE))
-            .or_else(|| external.find_map(|at| self.try_one(candidate, at)))
+        self.change
+            .iter()
+            .map(|c| &c.address)
+            .chain(&self.external)
+            .find_map(|receiver| self.try_one(candidate, receiver))
     }
 
     fn try_one(
         &self,
         candidate: &Candidate<'_>,
-        at: AddressIndex,
+        receiver: &Receiver,
     ) -> Option<(ReceivedOutput, NoteKey)> {
-        let (ivk, receiver) = match at.0 {
-            Scope::External => (&self.ivk, self.external.get(at.1 as usize)?),
-            Scope::Internal => {
-                let change = self.change.as_ref()?;
-                (&change.ivk, &change.address)
-            }
+        let at = receiver.at;
+        let ivk = match at.0 {
+            Scope::External => &self.ivk,
+            Scope::Internal => &self.change.as_ref()?.ivk,
         };
         let (note, memo, key) =
             candidate.receive(ivk, &receiver.kem, receiver.address.ironwood())?;
@@ -605,7 +628,7 @@ mod tests {
     fn a_long_history_recovers_the_next_counter() {
         let sk = SpendingKey::from_bytes([1; 32]).unwrap();
         let key = ViewingKey::new(Network::TESTNET, FullViewingKey::from(&sk));
-        let to = key.address(0);
+        let to = key.address(0u32);
         let mut sender = AccountTracker::new(key).sending;
         let sequence = Counters::new(Sequence::Channel, channel_secret(&[3; 32]));
         let mut history = vec![Payment {

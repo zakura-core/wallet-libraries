@@ -192,9 +192,9 @@ fn summary(payments: &[Payment]) -> Vec<(Kind, TagUse, u64, String)> {
 fn two_wallets_pay_each_other() {
     let mut chain = Chain::default();
     let (mut alice, mut bob) = (wallet(1), wallet(2));
-    let to_alice = alice.address(5).unwrap();
-    let to_bob = bob.address(0).unwrap();
-    assert!(bob.address(19).is_ok() && bob.address(20).is_err());
+    let to_alice = alice.address(5u32).unwrap();
+    let to_bob = bob.address(0u32).unwrap();
+    assert!(bob.address(19u32).is_ok() && bob.address(20u32).is_err());
 
     // An ordinary payment to a hybrid address reaches the balance.
     chain.mine(vec![faucet(&to_alice, 1_000_000)], &[]);
@@ -259,7 +259,9 @@ fn two_wallets_pay_each_other() {
     let fees = 2 * u64::from(fee.unwrap());
     assert_eq!(change, 1_000_000 - 200_001 - fees);
     assert_eq!(bob.balance(), Ok(200_001));
-    let received = Kind::Received { address: 0 };
+    let received = Kind::Received {
+        address: 0u32.into(),
+    };
     let expected = [
         (received, TagUse::First, 100_000, "Lunch".into()),
         (received, TagUse::Channel(1), 100_001, "Lunch".into()),
@@ -339,8 +341,8 @@ fn two_wallets_pay_each_other() {
 fn a_large_payment_takes_a_tag_for_each_output() {
     let mut chain = Chain::default();
     let (mut alice, mut bob) = (wallet(1), wallet(2));
-    let to_alice = alice.address(0).unwrap();
-    let to_bob = bob.address(19).unwrap();
+    let to_alice = alice.address(0u32).unwrap();
+    let to_bob = bob.address(19u32).unwrap();
     let notes = [(); 6].map(|()| faucet(&to_alice, 500_000));
     chain.mine(notes.to_vec(), &[]);
     chain.mine(vec![], &[]);
@@ -383,7 +385,7 @@ fn a_large_payment_takes_a_tag_for_each_output() {
         assert_eq!(found, [used[0], used[2]]);
         let paid = wallet.payments().iter().map(|p| p.value).sum::<u64>();
         assert_eq!(paid, 2_530_000);
-        assert!(wallet.address(39).is_ok() && wallet.address(40).is_err());
+        assert!(wallet.address(39u32).is_ok() && wallet.address(40u32).is_err());
     }
     alice.scan(&new, Scan::Tags).unwrap();
     let counters = Counters {

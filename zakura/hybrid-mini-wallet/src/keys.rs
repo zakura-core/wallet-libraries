@@ -1,7 +1,7 @@
 //! The keys of a hybrid account, and its addresses.
 use crate::{
     Error,
-    hash::{blake2b, sha256},
+    hash::{blake2b, discovery_hash},
     kem::{EK_BYTES, KeyPair, is_valid_ek},
 };
 use orchard::{
@@ -46,7 +46,7 @@ impl AccountKeys {
     }
 
     /// The seed of the ML-KEM key pair of an address.
-    pub fn kem_seed(&self, scope: Scope, index: u32) -> [u8; 64] {
+    pub fn kem_seed(&self, scope: Scope, index: impl Into<zip32::DiversifierIndex>) -> [u8; 64] {
         let branch = match scope {
             Scope::External => self.external_root(),
             Scope::Internal => self.root,
@@ -57,7 +57,7 @@ impl AccountKeys {
         }];
         blake2b(
             b"ZakuraIwDivKemSd",
-            &[&branch, &scope, &index.to_le_bytes()],
+            &[&branch, &scope, index.into().as_bytes()],
         )
     }
 
@@ -77,7 +77,8 @@ impl AccountKeys {
     }
 
     /// The address at `index`, with the keys that read what is sent to it.
-    pub fn address(&self, scope: Scope, index: u32) -> OwnAddress {
+    pub fn address(&self, scope: Scope, index: impl Into<zip32::DiversifierIndex>) -> OwnAddress {
+        let index = index.into();
         let kem = KeyPair::from_seed(&self.kem_seed(scope, index));
         OwnAddress {
             scope,
@@ -94,7 +95,7 @@ impl AccountKeys {
 /// An address of the wallet's own account.
 pub struct OwnAddress {
     pub scope: Scope,
-    pub index: u32,
+    pub index: zip32::DiversifierIndex,
     pub address: HybridAddress,
     pub kem: KeyPair,
 }
@@ -148,12 +149,12 @@ impl HybridAddress {
 
     /// The hash of the ML-KEM key in the tag of a first payment.
     pub fn ek_digest(&self, genesis: &[u8; 32]) -> [u8; 32] {
-        sha256(&[b"zcash/ironwood/registry/v1/ek\0", genesis, &self.ek])
+        discovery_hash(&[b"zcash/ironwood/registry/v1/ek\0", genesis, &self.ek])
     }
 
     /// The tag of every first payment to this address.
     pub fn first_tag(&self, genesis: &[u8; 32]) -> [u8; 32] {
-        sha256(&[
+        discovery_hash(&[
             b"zcash/ironwood/discovery/v1/first-contact\0",
             genesis,
             &self.ironwood.to_raw_address_bytes(),

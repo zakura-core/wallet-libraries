@@ -1,6 +1,6 @@
 //! The tags of payments and change, what the recipient watches and what the sender keeps.
 use crate::{
-    hash::{blake2b, sha256},
+    hash::{blake2b, discovery_hash},
     keys::{AccountKeys, HybridAddress, OwnAddress},
 };
 use orchard::keys::Scope;
@@ -89,7 +89,7 @@ impl Series {
     fn hash(&self, domain: usize, counter: u64, end: &[u8]) -> [u8; 32] {
         let counter = counter.to_le_bytes();
         let domain = self.domains[domain];
-        sha256(&[domain, &self.genesis, &self.secret, &counter, end])
+        discovery_hash(&[domain, &self.genesis, &self.secret, &counter, end])
     }
 
     /// The counters that can come next if `highest` is the highest one so far.
@@ -105,8 +105,8 @@ fn half(hash: [u8; 32]) -> [u8; 16] {
 /// What the recipient expects behind a tag.
 #[derive(Clone, Copy, Debug)]
 pub enum Expected {
-    /// A first payment to the external address with this index.
-    First(u32),
+    /// A first payment to the external address at this position in the watch list.
+    First(usize),
     /// A payment in the channel at this position of the list.
     Channel(usize, u64),
     Change(u64),
@@ -127,12 +127,12 @@ impl Expected {
 struct Watched {
     series: Series,
     /// The external address of a channel.
-    address: u32,
+    address: usize,
     seen: BTreeSet<u64>,
 }
 
 impl Watched {
-    fn new(series: Series, address: u32) -> Self {
+    fn new(series: Series, address: usize) -> Self {
         let seen = BTreeSet::new();
         Self {
             series,
@@ -166,7 +166,7 @@ impl Watch {
         let mut watch = Self {
             genesis,
             external: vec![],
-            internal: Arc::new(keys.address(Scope::Internal, 0)),
+            internal: Arc::new(keys.address(Scope::Internal, 0u32)),
             channels: vec![],
             change: Watched::new(Series::change(&genesis, &keys.change_key()), 0),
             expected: HashMap::new(),
@@ -201,10 +201,10 @@ impl Watch {
     pub fn find(&self, tag: &Tag, cmx: &[u8; 32]) -> Option<(Expected, &Arc<OwnAddress>)> {
         let expected = *self.expected.get(&half(*tag))?;
         let (right, address) = match expected {
-            Expected::First(index) => (self.first_tag(index), &self.external[index as usize]),
+            Expected::First(index) => (self.first_tag(index), &self.external[index]),
             Expected::Channel(channel, counter) => {
                 let channel = &self.channels[channel];
-                let address = &self.external[channel.address as usize];
+                let address = &self.external[channel.address];
                 (channel.series.tag(counter, cmx), address)
             }
             Expected::Change(counter) => (self.change.series.tag(counter, cmx), &self.internal),
@@ -213,8 +213,13 @@ impl Watch {
     }
 
     /// Notes that the external address with this index received a payment.
-    pub fn paid(&mut self, index: u32) {
-        self.watch_addresses(index + 1);
+    pub fn paid(&mut self, index: zip32::DiversifierIndex) {
+        if let Ok(slot) = self
+            .external
+            .binary_search_by_key(&index, |address| address.index)
+        {
+            self.watch_addresses(slot + 1);
+        }
     }
 
     /// Notes that the payment behind a tag was read, with its note key.
@@ -240,15 +245,13 @@ impl Watch {
         }
     }
 
-    fn first_tag(&self, index: u32) -> Tag {
-        self.external[index as usize]
-            .address
-            .first_tag(&self.genesis)
+    fn first_tag(&self, index: usize) -> Tag {
+        self.external[index].address.first_tag(&self.genesis)
     }
 
     /// Watches the external addresses up to 19 past `next`, one more than the highest paid index.
-    fn watch_addresses(&mut self, next: u32) {
-        for index in self.external.len() as u32..next + GAP as u32 {
+    fn watch_addresses(&mut self, next: usize) {
+        for index in self.external.len()..next + GAP as usize {
             let address = Arc::new(self.keys.address(Scope::External, index));
             self.external.push(address);
             let lookup = half(self.first_tag(index));

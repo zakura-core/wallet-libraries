@@ -151,8 +151,12 @@ impl<P: Parameters + Clone + Send + Sync + 'static> MiniWallet<P> {
 
     /// The text of the hybrid address with this index. Refuses an index that a wallet restored from
     /// the seed would not watch: one more than 19 past the first index after the highest paid one.
-    pub fn address(&self, index: u32) -> Result<String> {
-        let watched = self.account.watch.external().get(index as usize);
+    pub fn address(&self, index: impl Into<zip32::DiversifierIndex>) -> Result<String> {
+        let external = self.account.watch.external();
+        let watched = external
+            .binary_search_by_key(&index.into(), |address| address.index)
+            .ok()
+            .map(|slot| &external[slot]);
         let watched = watched.ok_or(Error::Invalid(
             "A restored wallet would not watch this address",
         ))?;

@@ -22,6 +22,10 @@ def blake2b(size, personal, *parts):
     return hashlib.blake2b(b"".join(parts), digest_size=size, person=personal).digest()
 
 
+def discovery_hash(*parts):
+    return blake2b(32, b"ZakuraIwDiscTag1", *parts)
+
+
 def sha256(*parts):
     return hashlib.sha256(b"".join(parts)).digest()
 
@@ -302,8 +306,8 @@ DISCOVERY = b"zcash/ironwood/discovery/v1/"
 
 def sequence_tag(name, genesis, secret, counter, cmx):
     parts = genesis, secret, struct.pack("<Q", counter)
-    lookup = sha256(DISCOVERY + name + b"\0", *parts)
-    bind = sha256(DISCOVERY + name + b"-bind\0", *parts, cmx)
+    lookup = discovery_hash(DISCOVERY + name + b"\0", *parts)
+    bind = discovery_hash(DISCOVERY + name + b"-bind\0", *parts, cmx)
     return lookup[:16] + bind[:16]
 
 
@@ -343,9 +347,14 @@ class Vectors(unittest.TestCase):
             encoded = unified_item(b"uvitest", incoming)
             self.assertEqual(sha256(encoded), account["uivk_text_sha256"])
             self.assertEqual(blake2b(32, b"ZakuraIwChgTagKy", root), account["change_key"])
+            indices = [(a["scope"], int.from_bytes(a["index_le"], "little"))
+                       for a in account["addresses"]]
+            external_indices = [0, 1, 300, 2**32 - 1, 2**32, 2**64, 2**88 - 1]
+            self.assertEqual(indices, [(0, j) for j in external_indices] + [(1, 0)])
             for address in account["addresses"]:
-                with self.subTest(scope=address["scope"], index=address["index"]):
-                    at = struct.pack("<BI", address["scope"], address["index"])
+                with self.subTest(scope=address["scope"], index=address["index_le"]):
+                    self.assertEqual(len(address["index_le"]), 11)
+                    at = bytes([address["scope"]]) + address["index_le"]
                     branch = external if address["scope"] == 0 else root
                     seed = blake2b(64, b"ZakuraIwDivKemSd", branch, at)
                     self.assertEqual(seed, address["kem_seed"])
@@ -357,9 +366,9 @@ class Vectors(unittest.TestCase):
                     text = unified_address(raw)
                     self.assertEqual(sha256(text), address["text_sha256"])
                     genesis = self.all["genesis_hash"]
-                    digest = sha256(b"zcash/ironwood/registry/v1/ek\0", genesis, ek)
+                    digest = discovery_hash(b"zcash/ironwood/registry/v1/ek\0", genesis, ek)
                     self.assertEqual(digest, address["ek_digest"])
-                    first = sha256(
+                    first = discovery_hash(
                         DISCOVERY + b"first-contact\0", genesis, address["ironwood"], digest)
                     self.assertEqual(first, address["first_tag"])
 

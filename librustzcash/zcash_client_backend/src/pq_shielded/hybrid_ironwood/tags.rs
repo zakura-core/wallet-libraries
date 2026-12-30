@@ -3,6 +3,10 @@ use orchard::bundle::opaque_payloads::OpaquePayload;
 
 use super::*;
 
+fn discovery_hash(parts: &[&[u8]]) -> [u8; 32] {
+    blake2b(b"ZakuraIwDiscTag1", parts)
+}
+
 /// The length of a tag, which ends each payload.
 pub const TAG_LEN: usize = 32;
 /// The part of a tag that a wallet looks up. In a tag with a counter, the rest binds it to its
@@ -30,12 +34,12 @@ pub(super) fn lookup(tag: &Tag) -> Lookup {
 /// The digest of an ML-KEM public key.
 pub(super) fn key_digest(network: &Network, ek: &[u8; EK_LEN]) -> [u8; 32] {
     let domain = b"zcash/ironwood/registry/v1/ek\0";
-    sha256(&[domain, &network.genesis, ek])
+    discovery_hash(&[domain, &network.genesis, ek])
 }
 
 /// The tag of a first payment to `to`, which anyone who has the address can compute.
 pub(super) fn first_tag(to: &Address) -> Tag {
-    sha256(&[
+    discovery_hash(&[
         b"zcash/ironwood/discovery/v1/first-contact\0",
         &to.network.genesis,
         &to.ironwood().to_raw_address_bytes(),
@@ -82,7 +86,7 @@ impl Sequence {
 
     pub(super) fn lookup(self, network: &Network, secret: &[u8; 32], counter: u64) -> Lookup {
         let [domain, _] = self.domains();
-        lookup(&sha256(&[
+        lookup(&discovery_hash(&[
             domain,
             &network.genesis,
             secret,
@@ -102,7 +106,7 @@ impl Sequence {
     ) -> Tag {
         let [_, domain] = self.domains();
         let count = counter.to_le_bytes();
-        let bind = sha256(&[domain, &network.genesis, secret, &count, cmx]);
+        let bind = discovery_hash(&[domain, &network.genesis, secret, &count, cmx]);
         let mut tag = [0; TAG_LEN];
         tag[..LOOKUP_LEN].copy_from_slice(&self.lookup(network, secret, counter));
         tag[LOOKUP_LEN..].copy_from_slice(&bind[..TAG_LEN - LOOKUP_LEN]);

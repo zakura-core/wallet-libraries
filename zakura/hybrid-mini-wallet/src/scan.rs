@@ -20,7 +20,7 @@ pub enum Scan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Received at the external address with this index.
-    Received { address: u32 },
+    Received { address: zip32::DiversifierIndex },
     /// Received at the account's change address.
     Change,
     /// Sent to this Ironwood address, a diversifier and then `pk_d`.

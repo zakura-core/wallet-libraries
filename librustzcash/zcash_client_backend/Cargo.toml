@@ -56,7 +56,6 @@ rand_core.workspace = true
 blake2b_simd = { workspace = true, optional = true }
 chacha20poly1305 = { version = "0.11", default-features = false, optional = true }
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"], optional = true }
-sha2 = { workspace = true, optional = true }
 
 # - Encodings
 postcard = { workspace = true, optional = true }
@@ -153,6 +152,7 @@ webpki-roots = { workspace = true, optional = true }
 getset.workspace = true
 
 [dev-dependencies]
+sha2.workspace = true
 assert_matches.workspace = true
 blake2b_simd.workspace = true
 http-body-util.workspace = true
@@ -279,7 +279,6 @@ hybrid-kem = [
     "dep:blake2b_simd",
     "dep:chacha20poly1305",
     "dep:libcrux-ml-kem",
-    "dep:sha2",
 ]
 
 ## Exposes a Tor client for hiding a wallet's IP address while performing certain wallet

@@ -3,7 +3,6 @@ use hybrid_mini_wallet::{
     delivery::{
         Attempt, Output, hybrid_ock, native_key, note_key, payload_hash, recover, seal_with,
     },
-    hash::sha256,
     kem::{self, KeyPair},
     keys::{AccountKeys, HybridAddress},
     tags::Series,
@@ -16,12 +15,22 @@ use orchard::{
     value::NoteValue,
 };
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use zcash_client_backend::pq_shielded::SpendingKeys;
 use zcash_note_encryption::EphemeralKeyBytes;
 use zcash_protocol::consensus::{NetworkType, TEST_NETWORK};
 
 fn vectors() -> Value {
     serde_json::from_str(include_str!("../../../docs/hybrid-delivery-vectors.json")).unwrap()
+}
+
+/// SHA-256.
+fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    let mut state = Sha256::new();
+    for part in parts {
+        state.update(part);
+    }
+    state.finalize().into()
 }
 
 fn bytes<const N: usize>(value: &Value, key: &str) -> [u8; N] {
@@ -61,7 +70,7 @@ fn accounts_and_addresses() {
         for vector in vector["addresses"].as_array().unwrap() {
             let scope =
                 [Scope::External, Scope::Internal][vector["scope"].as_u64().unwrap() as usize];
-            let index = vector["index"].as_u64().unwrap() as u32;
+            let index = zip32::DiversifierIndex::from(bytes::<11>(vector, "index_le"));
             assert_eq!(keys.kem_seed(scope, index), bytes(vector, "kem_seed"));
             let address = keys.address(scope, index).address;
             if scope == Scope::External {
@@ -86,7 +95,7 @@ fn unknown_schemes_survive_decoding_but_cannot_be_paid() {
     use zcash_address::unified::hybrid as ua;
     let cases = vectors();
     let first = account(&cases["accounts"][0])
-        .address(Scope::External, 0)
+        .address(Scope::External, 0u32)
         .address
         .to_raw();
     for case in cases["unknown_schemes"].as_array().unwrap() {
@@ -183,7 +192,7 @@ fn a_whole_output() {
     };
     let [sender, recipient] = [0, 1].map(|i| account(&vectors["accounts"][i]));
     let ivks = [Scope::External, Scope::Internal].map(|scope| recipient.ivk(scope));
-    let received = Attempt::new(&ivks, output).open(&recipient.address(Scope::External, 0));
+    let received = Attempt::new(&ivks, output).open(&recipient.address(Scope::External, 0u32));
     assert_eq!(sender.ovk().as_ref(), &ovk);
     let plaintext: [u8; 564] = bytes(vector, "note_plaintext");
     let to: [u8; 43] = bytes(vector, "recipient");

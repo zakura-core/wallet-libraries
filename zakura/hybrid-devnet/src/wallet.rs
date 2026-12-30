@@ -209,7 +209,7 @@ impl Wallet for Library {
                 };
                 for r in &found.received {
                     let kind = match r.at {
-                        (Scope::External, index) => format!("received at {index}"),
+                        (Scope::External, index) => format!("received at {}", u128::from(index)),
                         (Scope::Internal, _) => "change".into(),
                     };
                     self.history.insert(entry(r.index, kind, &r.note, &r.memo));
@@ -330,7 +330,7 @@ impl Wallet for Mini {
             txid: payment.txid.to_string(),
             index: payment.index,
             kind: match payment.kind {
-                mini::Kind::Received { address } => format!("received at {address}"),
+                mini::Kind::Received { address } => format!("received at {}", u128::from(address)),
                 mini::Kind::Change => "change".into(),
                 mini::Kind::Sent { .. } => "sent".into(),
             },

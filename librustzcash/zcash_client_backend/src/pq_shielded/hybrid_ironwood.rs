@@ -19,13 +19,13 @@ use orchard::{
     keys::{OutgoingViewingKey, PreparedIncomingViewingKey, Scope},
     note_encryption::JoinSplitOutput,
 };
-use sha2::{Digest, Sha256};
 use zcash_address::unified::hybrid as ua;
 pub use zcash_keys::hybrid::AddressIndex;
 use zcash_keys::hybrid::{HybridIncomingViewingKey, HybridViewingKey, PQHybridIronwood};
 use zcash_note_encryption::COMPACT_NOTE_SIZE;
 use zcash_primitives::transaction::{Transaction, v7::ironwood_joinsplit::OutputRef};
 use zcash_protocol::{consensus::NetworkType, memo::MemoBytes};
+use zip32::DiversifierIndex;
 
 use super::*;
 use crate::{
@@ -68,14 +68,6 @@ fn blake2b<const L: usize>(personal: &[u8; 16], parts: &[&[u8]]) -> [u8; L] {
     hash.as_bytes().try_into().expect("the length is L")
 }
 
-fn sha256(parts: &[&[u8]]) -> [u8; 32] {
-    let mut state = Sha256::new();
-    for part in parts {
-        state.update(part);
-    }
-    state.finalize().into()
-}
-
 /// The network and genesis hash used to derive discovery tags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Network {
@@ -110,7 +102,9 @@ impl Network {
 }
 
 /// Where an account's change goes.
-const CHANGE: AddressIndex = (Scope::Internal, 0);
+fn change_index() -> AddressIndex {
+    (Scope::Internal, DiversifierIndex::new())
+}
 
 /// What a sender needs to pay a wallet: an Ironwood address and an ML-KEM-1024 public key.
 #[derive(Clone, PartialEq, Eq)]
@@ -198,24 +192,32 @@ impl ViewingKey {
     /// Export external viewing authority. Encode with the account network and
     /// keep the resulting UIVK private. It also reveals ordinary external receipts.
     pub fn to_uivk(&self) -> zcash_keys::keys::UnifiedIncomingViewingKey {
-        self.key.to_incoming_viewing_key().to_uivk()
+        self.key.to_uivk()
     }
 
     /// Derive an address at any index for inspection. Issue addresses through
     /// [`AccountTracker::address`] so a restored wallet can discover their payments.
-    pub fn address(&self, index: u32) -> Address {
-        self.address_at((Scope::External, index))
+    pub fn address(&self, index: impl Into<DiversifierIndex>) -> Address {
+        self.address_at((Scope::External, index.into()))
+    }
+
+    /// Recover the scope and index of a complete address on this network.
+    pub fn diversifier_index(&self, address: &Address) -> Option<AddressIndex> {
+        if self.network != address.network {
+            return None;
+        }
+        self.key.diversifier_index(&address.receiver)
     }
 
     /// The address that gets the account's change.
     pub fn change_address(&self) -> Address {
-        self.address_at(CHANGE)
+        self.address_at(change_index())
     }
 
     fn address_at(&self, at: AddressIndex) -> Address {
         Address {
             network: self.network,
-            receiver: self.key.receiver_at(at),
+            receiver: self.key.receiver_at(at.1, at.0),
         }
     }
 
