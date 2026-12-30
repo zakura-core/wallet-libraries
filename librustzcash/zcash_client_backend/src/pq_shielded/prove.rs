@@ -765,6 +765,8 @@ mod tests {
         let request = Request::MixedPayment(to);
         let (fee, outputs) = terms(&request, Some(&coins), &[], &[]).unwrap();
         let proposal = Proposal {
+            network: MAIN_NETWORK.network_type(),
+            recipient: None,
             account: (),
             confirmations: ConfirmationsPolicy::MIN,
             locks: LockedInputPolicy::Exclude,
@@ -780,7 +782,7 @@ mod tests {
         };
         let terms = proposal.terms();
         let viewing = keys.viewing_keys().unwrap();
-        let made = ironwood_outputs(&MAIN_NETWORK, terms, &viewing.switched).unwrap();
+        let made = ironwood_outputs(&proposal, &viewing.switched).unwrap();
         let inputs = Inputs::<()> {
             target: 1.into(),
             anchor: TreeState {

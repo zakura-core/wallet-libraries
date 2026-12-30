@@ -170,7 +170,7 @@ impl Wallet for Library {
         Ok(tracker
             .address(index)
             .context("Too many unused addresses")?
-            .encode())
+            .encode(NetworkType::Test))
     }
 
     fn selected(&mut self, block: &Block) -> Result<Block> {

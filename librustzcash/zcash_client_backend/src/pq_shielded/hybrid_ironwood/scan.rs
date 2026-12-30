@@ -36,7 +36,7 @@ impl<A: Copy + Eq> WalletScanner<A> {
         let keys = db.get_switched_ironwood_keys()?;
         let accounts = keys
             .into_iter()
-            .map(|(id, key)| (id, AccountTracker::new(ViewingKey::new(network, key))))
+            .map(|(id, key)| (id, AccountTracker::new(network, ViewingKey::new(key))))
             .collect();
         Ok(Self {
             accounts,

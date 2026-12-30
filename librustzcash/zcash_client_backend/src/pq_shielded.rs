@@ -65,7 +65,7 @@ use zcash_primitives::transaction::{
 };
 use zcash_protocol::{
     PoolType, ShieldedPool, TxId,
-    consensus::{BlockHeight, BranchId, NetworkConstants, NetworkUpgrade, Parameters},
+    consensus::{BlockHeight, BranchId, NetworkConstants, NetworkType, NetworkUpgrade, Parameters},
     memo::MemoBytes,
     value::{ZatBalance, Zatoshis},
 };
@@ -291,35 +291,58 @@ pub enum Request {
     MixedPayment(IronwoodReceiver),
 }
 
+/// The validated destination for all payment outputs. The request keeps the
+/// complete Unified Address for review and storage.
+#[derive(Clone)]
+enum IronwoodRecipient {
+    Standard(orchard::Address),
+    #[cfg(feature = "hybrid-kem")]
+    Hybrid(Box<zcash_keys::hybrid::PQHybridIronwood>),
+}
+
+impl IronwoodRecipient {
+    fn address(&self) -> orchard::Address {
+        match self {
+            Self::Standard(to) => *to,
+            #[cfg(feature = "hybrid-kem")]
+            Self::Hybrid(to) => *to.ironwood(),
+        }
+    }
+}
+
 /// The Ironwood receiver that `payment` pays on this network, or why it can't. Refuses the same
 /// addresses as an ordinary send.
 fn receiver(
     params: &impl Parameters,
     payment: &Payment,
-) -> Result<Box<UnifiedAddress>, &'static str> {
+) -> Result<IronwoodRecipient, &'static str> {
     const MISSING: &str = "The address has no Ironwood receiver on this network";
     let address = payment.recipient_address().clone();
     let address = Address::try_from_zcash_address(params, address).map_err(|_| MISSING)?;
-    match validate_payment_recipient(0, &address, PoolType::Shielded(ShieldedPool::Ironwood)) {
-        Err(ProposalError::UnsupportedAddressExpiry(_)) => {
-            Err("Addresses that expire aren't supported")
-        }
-        _ => match address {
-            #[cfg(feature = "hybrid-kem")]
-            Address::Unified(address) if address.pq_hybrid_ironwood().is_some() => Ok(address),
-            #[cfg(feature = "hybrid-kem")]
-            Address::Unified(address)
-                if address
-                    .unknown()
-                    .iter()
-                    .any(|(tc, _)| *tc == zcash_address::unified::hybrid::TYPECODE) =>
-            {
-                Err("Unsupported PQHybridIronwood delivery scheme")
-            }
-            Address::Unified(address) if address.has_orchard() => Ok(address),
-            _ => Err(MISSING),
-        },
+    let valid = validate_payment_recipient(0, &address, PoolType::Shielded(ShieldedPool::Ironwood));
+    if matches!(valid, Err(ProposalError::UnsupportedAddressExpiry(_))) {
+        return Err("Addresses that expire aren't supported");
     }
+    let Address::Unified(ua) = address else {
+        return Err(MISSING);
+    };
+    #[cfg(feature = "hybrid-kem")]
+    {
+        use zcash_keys::hybrid::HybridReceiver;
+        match ua.hybrid_receiver() {
+            HybridReceiver::Unsupported => {
+                return Err("Unsupported PQHybridIronwood delivery scheme");
+            }
+            HybridReceiver::Supported(to) => {
+                return Ok(IronwoodRecipient::Hybrid(Box::new(to.clone())));
+            }
+            HybridReceiver::Absent => {}
+        }
+    }
+    ua.orchard()
+        .copied()
+        .map(IronwoodRecipient::Standard)
+        .ok_or(MISSING)
 }
 
 /// Reviewed terms, independent of the database's local account identifier.
@@ -376,6 +399,8 @@ impl ReviewedTerms {
 /// whatever blocks come after the review.
 #[derive(Clone)]
 pub struct Proposal<A> {
+    network: NetworkType,
+    recipient: Option<IronwoodRecipient>,
     account: A,
     confirmations: ConfirmationsPolicy,
     locks: LockedInputPolicy,
@@ -917,9 +942,12 @@ where
             "Invalid PQ transparent receiver for this network",
         ));
     }
-    if let Request::IronwoodPayment(payment) = &request {
-        receiver(params, payment).map_err(Error::Invalid)?;
-    }
+    let recipient = match &request {
+        Request::IronwoodPayment(payment) => {
+            Some(receiver(params, payment).map_err(Error::Invalid)?)
+        }
+        _ => None,
+    };
     // Without it the account would lose sight of what a key switch makes.
     let withdraws = matches!(request, Request::SaplingWithdrawal(_));
     if !withdraws && switched_key(db, account)?.is_none() {
@@ -927,6 +955,8 @@ where
     }
     let notes = select(db, account, &request, coins.as_deref(), tip, confirmations)?;
     Ok(Proposal {
+        network: params.network_type(),
+        recipient,
         account,
         confirmations,
         locks: LockedInputPolicy::Exclude,
@@ -1115,20 +1145,22 @@ where
     A: Copy,
 {
     let terms = proposal.terms();
+    if proposal.network != params.network_type() {
+        return Err(Error::Invalid("The proposal is for another network"));
+    }
     #[cfg(feature = "hybrid-kem")]
-    if let Request::IronwoodPayment(payment) = &terms.request {
-        let ua = receiver(params, payment).map_err(Error::Invalid)?;
-        if ua.pq_hybrid_ironwood().is_some() != delivery.is_some() {
-            return Err(Error::Invalid(
-                "Delivery must match the reviewed Ironwood receiver",
-            ));
-        }
+    if let Some(to) = proposal.recipient.as_ref()
+        && matches!(to, IronwoodRecipient::Hybrid(_)) != delivery.is_some()
+    {
+        return Err(Error::Invalid(
+            "Delivery must match the reviewed Ironwood receiver",
+        ));
     }
     let (legacy, switched) = (&keys.legacy, Some(&keys.switched));
     let ironwood = Some(ironwood);
     let inputs = read_inputs(db, params, legacy, switched, proposal, ironwood, frozen)?;
     let bad_recipient = || Error::Invalid("Invalid Ironwood recipient");
-    let made = ironwood_outputs(params, terms, &keys.switched).ok_or_else(bad_recipient)?;
+    let made = ironwood_outputs(proposal, &keys.switched).ok_or_else(bad_recipient)?;
     let built = Built::new(params, keys, terms, &inputs, &made, delivery).map_err(Error::widen)?;
 
     let address = match &terms.request {
@@ -1337,11 +1369,8 @@ where
 /// The Ironwood notes that a transaction with these `terms` makes, one for each of its outputs.
 /// `key` is the account's switched key. A hardware wallet rebuilds each of them, so change and
 /// padding have a key that recovers them as payments do.
-fn ironwood_outputs(
-    params: &impl Parameters,
-    terms: &ReviewedTerms,
-    key: &FullViewingKey,
-) -> Option<Vec<prove::Output>> {
+fn ironwood_outputs<A>(proposal: &Proposal<A>, key: &FullViewingKey) -> Option<Vec<prove::Output>> {
+    let terms = proposal.terms();
     // An internal address, so that the wallet trusts the notes like any other change.
     let change = key.address_at(0u32, zip32::Scope::Internal);
     let padding = throwaway_address();
@@ -1367,13 +1396,7 @@ fn ironwood_outputs(
             // Every JoinSplit but the last makes this many notes, in the order that `pay` lists.
             Request::IronwoodPayment(payment) if index % JOINSPLIT_NOTES == 0 => {
                 let mut paid = to(
-                    {
-                        let ua = receiver(params, payment).ok()?;
-                        let to = ua.orchard();
-                        #[cfg(feature = "hybrid-kem")]
-                        let to = to.or_else(|| ua.pq_hybrid_ironwood().map(|r| r.ironwood()));
-                        *to?
-                    },
+                    proposal.recipient.as_ref()?.address(),
                     Some(zip32::Scope::External),
                     prove::OutputRole::Payment,
                 );

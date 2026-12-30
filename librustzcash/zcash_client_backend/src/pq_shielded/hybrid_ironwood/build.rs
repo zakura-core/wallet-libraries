@@ -61,13 +61,9 @@ where
         + InputSource<AccountId = A, Error = E>,
     A: Copy + Eq,
 {
-    let Request::IronwoodPayment(payment) = proposal.terms().request() else {
+    let Some(IronwoodRecipient::Hybrid(to)) = proposal.recipient.as_ref() else {
         return Err(Error::Invalid("Expected a hybrid Ironwood payment"));
     };
-    let ua = receiver(params, payment).map_err(Error::Invalid)?;
-    let receiver = ua
-        .pq_hybrid_ironwood()
-        .ok_or(Error::Invalid("Missing hybrid Ironwood receiver"))?;
     let tracker = scanner
         .tracker(proposal.account)
         .ok_or(Error::Invalid("Account is missing from the scanner"))?;
@@ -95,14 +91,10 @@ where
         }
     }
     let key = tracker.viewing_key();
-    if key.network.kind != params.network_type() {
+    if tracker.network().kind != params.network_type() {
         return Err(Error::Invalid("The scanner is for another network"));
     }
-    let to = Address {
-        network: key.network,
-        receiver: receiver.clone(),
-    };
-    let change = key.change_address();
+    let change = key.receiver_at(0u32, Scope::Internal);
     if to.ironwood() == change.ironwood() {
         return Err(Error::Invalid("This is the account's change address"));
     }
@@ -112,8 +104,8 @@ where
     }
     let mut delivery = HybridDelivery {
         key,
-        to: &to,
-        payment_tags: tracker.sending.tags_for(key, &to),
+        to,
+        payment_tags: tracker.sending.tags_for(key, to),
         change_tags: tracker.sending.tags_for(key, &change),
         change,
     };

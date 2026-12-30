@@ -116,11 +116,13 @@ fn a_wallet_spends_its_hybrid_change() {
     let network = *st.network();
     let account = st.test_account().unwrap().id();
     let spending = keys(&st);
-    let view = |keys: &SpendingKeys| ViewingKey::new(NETWORK, keys.payment_viewing_key().unwrap());
+    let view = |keys: &SpendingKeys| ViewingKey::new(keys.payment_viewing_key().unwrap());
     let mut sender = WalletScanner::new(st.wallet().db(), NETWORK).unwrap();
     read_empty(&mut st, &mut sender);
     let bob = view(&bob_keys);
-    let to = bob.address(0u32).encode();
+    let to = bob
+        .receiver_at(0u32, zip32::Scope::External)
+        .encode(zcash_protocol::consensus::NetworkType::Regtest);
     let verifier = BonsaiJoinSplitKey::<2>::new().unwrap().into_verifier();
     let review = |st: &Wallet, amount, text| -> Proposal<_> {
         let amount = Zatoshis::const_from_u64(amount);
@@ -175,6 +177,19 @@ fn a_wallet_spends_its_hybrid_change() {
             ),
             Err(pq_shielded::Error::Invalid(
                 "Delivery must match the reviewed Ironwood receiver"
+            ))
+        ));
+        assert!(matches!(
+            pq_shielded::prepare(
+                st.wallet().db(),
+                &zcash_protocol::consensus::MAIN_NETWORK,
+                &spending.viewing_keys().unwrap(),
+                &proposal,
+                &tree,
+                None
+            ),
+            Err(pq_shielded::Error::Invalid(
+                "The proposal is for another network"
             ))
         ));
         let mut late = WalletScanner::new(st.wallet().db(), NETWORK).unwrap();
@@ -356,7 +371,7 @@ fn a_wallet_spends_its_hybrid_change() {
     // Bob restores from his seed, and so does the sender. The seed and the chain are enough.
     type Read = fn(&mut AccountTracker, &Transaction) -> DiscoveredOutputs;
     for read in [AccountTracker::read as Read, AccountTracker::read_tagged] {
-        let mut restored = AccountTracker::new(bob.clone());
+        let mut restored = AccountTracker::new(NETWORK, bob.clone());
         let found = chain.iter().flat_map(|tx| read(&mut restored, tx).received);
         let found: Vec<_> = found
             .map(|r| {
@@ -367,7 +382,7 @@ fn a_wallet_spends_its_hybrid_change() {
             })
             .collect();
         assert_eq!(found, [(200_000, memo("Lunch")), (700_000, memo("Dinner"))]);
-        let mut restored = AccountTracker::new(view(&spending));
+        let mut restored = AccountTracker::new(NETWORK, view(&spending));
         let change = chain.iter().flat_map(|tx| read(&mut restored, tx).received);
         let change: Vec<_> = change.map(|r| r.note.value().inner()).collect();
         assert_eq!(change.last(), Some(&held));

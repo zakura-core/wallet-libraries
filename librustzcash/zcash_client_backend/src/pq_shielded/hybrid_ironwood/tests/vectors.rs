@@ -1,12 +1,13 @@
 //! The vectors of `docs/hybrid-delivery.md`. `scripts/tests/test_hybrid_vectors.py` checks them
 //! with an implementation of its own.
+use libcrux_ml_kem::mlkem1024;
 use serde_json::{Value, json};
 use zcash_note_encryption::Domain;
 use zcash_protocol::consensus::TEST_NETWORK;
 
 use super::*;
 use crate::pq_shielded::hybrid_ironwood::{
-    encryption::Fields,
+    delivery::{test_decode, test_outgoing_key},
     tags::{Sequence, channel_secret, key_digest},
 };
 
@@ -29,7 +30,7 @@ fn text(bytes: impl AsRef<[u8]>) -> Value {
 fn derived(byte: u8) -> ViewingKey {
     let (seed, first) = ([byte; 32], zip32::AccountId::ZERO);
     let keys = SpendingKeys::from_seed(&TEST_NETWORK, &seed, first).unwrap();
-    ViewingKey::new(NETWORK, keys.payment_viewing_key().unwrap())
+    ViewingKey::new(keys.payment_viewing_key().unwrap())
 }
 
 fn vectors() -> Value {
@@ -38,7 +39,7 @@ fn vectors() -> Value {
     let accounts =
         [1, 2].map(|byte| {
             let key = derived(byte);
-            let incoming = key.key.to_incoming_viewing_key().to_bytes();
+            let incoming = key.to_incoming_viewing_key().to_bytes();
             let encoded = key.to_uivk().encode(&TEST_NETWORK).unwrap();
             let at = [
                 0u128,
@@ -51,23 +52,23 @@ fn vectors() -> Value {
             ]
             .map(|n| (Scope::External, DiversifierIndex::try_from(n).unwrap()));
             let addresses: Vec<_> = at.into_iter().chain([change_index()]).map(|at| {
-            let address = key.address_at(at);
+            let address = key.receiver_at(at.1,at.0);
             json!({
                 "scope": u8::from(at.0 == Scope::Internal),
                 "index_le": text(at.1.as_bytes()),
                 "ironwood": text(address.ironwood().to_raw_address_bytes()),
-                "kem_seed": text(key.key.test_seed(at)),
+                "kem_seed": text(key.test_seed(at)),
                 "scheme": address.to_bytes()[ua::SCHEME_OFFSET],
                 "raw_sha256": text(sha256(&[&address.to_bytes()])),
-                "text_sha256": text(sha256(&[address.encode().as_bytes()])),
-                "ek_digest": text(key_digest(&NETWORK, address.receiver.encapsulation_key())),
-                "first_tag": text(first_tag(&address)),
+                "text_sha256": text(sha256(&[address.encode(NETWORK.kind).as_bytes()])),
+                "ek_digest": text(key_digest(&NETWORK.genesis, address.encapsulation_key())),
+                "first_tag": text(first_tag(&NETWORK.genesis,&address)),
             })
         }).collect();
             json!({
                 "seed": text([byte; 32]),
                 "payment_viewing_key": text(key.payment_viewing_key().to_bytes()),
-                "root": text(key.key.test_root()),
+                "root": text(key.test_root()),
                 "external_root": text(&incoming[65..]),
                 "hybrid_ivk": text(incoming),
                 "uivk_text_sha256": text(sha256(&[encoded.as_bytes()])) ,
@@ -75,14 +76,14 @@ fn vectors() -> Value {
                 "addresses": addresses,
             })
         });
-    let first = derived(1).address(0u32).to_bytes();
+    let first = derived(1).receiver_at(0u32, Scope::External).to_bytes();
     let unknown_schemes = [(0xfe, 32), (0xff, 1568)].map(|(scheme, data_len)| {
         let mut raw = first[..ua::DATA_OFFSET + data_len].to_vec();
         raw[ua::SCHEME_OFFSET] = scheme;
         let encoded = ua::encode(NETWORK.kind, &raw).unwrap();
         let parsed = UnifiedAddress::decode(&TEST_NETWORK, &encoded).unwrap();
         assert_eq!(parsed.encode(&TEST_NETWORK), encoded);
-        assert!(Address::parse(NETWORK, &encoded).is_none());
+        assert!(Address::parse(NETWORK.kind, &encoded).is_none());
         let payment = Payment::without_memo(encoded.parse().unwrap(), Zatoshis::const_from_u64(1));
         assert!(matches!(
             receiver(&TEST_NETWORK, &payment),
@@ -97,7 +98,7 @@ fn vectors() -> Value {
     });
     let kemeleon = [1, 2].map(|scale| {
         let encoded = core::array::from_fn(|i| ((i * i + 7 * i + 3) * (i / 256 + scale)) as u8);
-        let ciphertext = kemeleon::decode(&encoded);
+        let ciphertext = test_decode(&encoded);
         json!({ "scale": scale, "ciphertext_sha256": text(sha256(&[&ciphertext])) })
     });
     let tags = |sequence: Sequence| {
@@ -107,7 +108,7 @@ fn vectors() -> Value {
                 "secret": text(secret),
                 "counter": counter,
                 "cmx": text(cmx),
-                "tag": text(sequence.tag(&NETWORK, &secret, counter, &cmx)),
+                "tag": text(sequence.tag(&NETWORK.genesis, &secret, counter, &cmx)),
             })
         })
     };
@@ -115,24 +116,26 @@ fn vectors() -> Value {
     let [alice, bob] = [1, 2].map(derived);
     let (at, to) = (
         (Scope::External, DiversifierIndex::from(0u32)),
-        bob.address(0u32),
+        bob.receiver_at(0u32, Scope::External),
     );
     let note = random_note(*to.ironwood(), 123_456, rng);
-    let tag = first_tag(&to);
+    let tag = first_tag(&NETWORK.genesis, &to);
     let memo = core::array::from_fn(|i| i as u8);
-    let (output, payload, note_key) = encrypt(&note, &memo, &to, &alice.ovk(), tag, rng).unwrap();
+    let (output, payload, note_key) = encrypt(
+        &note,
+        &memo,
+        &to,
+        &alice.payment_viewing_key().to_ovk(Scope::External),
+        tag,
+        rng,
+    )
+    .unwrap();
     let epk = output.ephemeral_key();
-    let ciphertext = kemeleon::decode(split(&payload).0).into();
+    let ciphertext = test_decode(split(&payload).0).into();
     let ss = mlkem1024::decapsulate(bob.kem(at).private_key(), &ciphertext);
     let point = IronwoodDomain::prepare_epk(IronwoodDomain::epk(&epk).unwrap());
-    let shared = IronwoodDomain::ka_agree_dec(&bob.ivk(at.0), &point);
+    let shared = IronwoodDomain::ka_agree_dec(&bob.prepare(at.0), &point);
     let native = IronwoodDomain::kdf(shared, &epk);
-    let hash = orchard::bundle::commitments::hash_ironwood_opaque_payload(&payload);
-    let fields = Fields {
-        cmx: *output.cmx(),
-        epk: epk.0,
-        payload_hash: *hash.as_bytes(),
-    };
     let rho = note.rho().to_bytes();
     let plaintext = IronwoodDomain::note_plaintext_bytes(&note, &memo);
     // An incoming viewing key is the diversifier key and then the scalar.
@@ -146,8 +149,8 @@ fn vectors() -> Value {
         "output": {
             "recipient": text(to.ironwood().to_raw_address_bytes()),
             "recipient_ivk": text(&ivk[32..]),
-            "recipient_kem_seed": text(bob.key.test_seed(at)),
-            "sender_ovk": text(alice.ovk().as_ref()),
+            "recipient_kem_seed": text(bob.test_seed(at)),
+            "sender_ovk": text(alice.payment_viewing_key().to_ovk(Scope::External).as_ref()),
             "rho": text(rho),
             "note_plaintext": text(plaintext.0),
             "tag": text(tag),
@@ -159,7 +162,7 @@ fn vectors() -> Value {
             "ss": text(ss),
             "native_key": text(native.as_bytes()),
             "note_key": text(note_key),
-            "hybrid_ock": text(fields.outgoing_key(&alice.ovk(), &rho)),
+            "hybrid_ock": text(test_outgoing_key(&output,&payload,&alice.payment_viewing_key().to_ovk(Scope::External), &rho)),
             "channel_secret": text(channel_secret(&note_key)),
         },
     })

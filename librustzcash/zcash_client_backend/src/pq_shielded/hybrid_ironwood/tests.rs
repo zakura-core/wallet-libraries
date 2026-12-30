@@ -15,13 +15,14 @@ use zcash_primitives::transaction::v7::ironwood_joinsplit::{
 use zcash_protocol::consensus::MAIN_NETWORK;
 
 use super::{
-    encryption::{Candidate, encrypt},
+    delivery::{Candidate, encrypt},
     tags::{first_tag, split},
     tracker::outputs,
     *,
 };
 use crate::{decrypt_transaction_with_switched_keys, proto::compact_formats::CompactBlock};
 
+use zcash_address::unified::hybrid as ua;
 mod vectors;
 
 const FEE: Zatoshis = Zatoshis::const_from_u64(800);
@@ -34,13 +35,13 @@ fn account(byte: u8) -> ViewingKey {
 }
 
 fn account_of(sk: SpendingKey) -> ViewingKey {
-    ViewingKey::new(NETWORK, FullViewingKey::from(&sk))
+    ViewingKey::new(FullViewingKey::from(&sk))
 }
 
 fn stranger(rng: &mut StdRng) -> Address {
     loop {
         if let Some(sk) = SpendingKey::from_bytes(rng.random()).into_option() {
-            return account_of(sk).address(0u32);
+            return account_of(sk).receiver_at(0u32, Scope::External);
         }
     }
 }
@@ -100,12 +101,24 @@ fn pay_unmined(sender: &AccountTracker, records: Vec<Vec<Pay>>, rng: &mut StdRng
                         .encrypt(key, &note, &memo, to, rng)
                         .unwrap(),
                     Pay::Tagged(to, _, tag) => {
-                        let made = encrypt(&note, &memo, to, &key.ovk(), *tag, rng).unwrap();
+                        let made = encrypt(
+                            &note,
+                            &memo,
+                            to,
+                            &key.payment_viewing_key().to_ovk(Scope::External),
+                            *tag,
+                            rng,
+                        )
+                        .unwrap();
                         (made.0, made.1)
                     }
-                    Pay::Today(..) => {
-                        JoinSplitOutput::encrypt(Some(&key.ovk()), note, memo, rng).unwrap()
-                    }
+                    Pay::Today(..) => JoinSplitOutput::encrypt(
+                        Some(&key.payment_viewing_key().to_ovk(Scope::External)),
+                        note,
+                        memo,
+                        rng,
+                    )
+                    .unwrap(),
                 }
             })
             .unzip();
@@ -148,7 +161,7 @@ fn notes(txid: TxId, found: &DiscoveredOutputs) -> Notes {
 
 /// Tries every output of the chain.
 fn scan(key: &ViewingKey, chain: &[Transaction]) -> (Notes, AccountTracker) {
-    let mut tracker = AccountTracker::new(key.clone());
+    let mut tracker = AccountTracker::new(NETWORK, key.clone());
     let read = chain
         .iter()
         .flat_map(|tx| notes(tx.txid(), &tracker.read(tx)));
@@ -157,7 +170,7 @@ fn scan(key: &ViewingKey, chain: &[Transaction]) -> (Notes, AccountTracker) {
 
 /// Reads only the transactions with a tag that the wallet watches for, and says how many.
 fn scan_tags(key: &ViewingKey, chain: &[Transaction]) -> (Notes, AccountTracker, usize) {
-    let mut tracker = AccountTracker::new(key.clone());
+    let mut tracker = AccountTracker::new(NETWORK, key.clone());
     let (mut found, mut fetched) = (vec![], 0);
     for tx in chain {
         // What a wallet downloads before any payload.
@@ -194,9 +207,9 @@ fn both_scans_find_every_payment_and_restore_the_sender() {
     let mut rng = StdRng::seed_from_u64(1);
     let rng = &mut rng;
     let [alice, bob, carol] = [1, 2, 3].map(account);
-    let mut sender = AccountTracker::new(alice.clone());
-    let to_bob = |index: u32, value| Pay::Hybrid(bob.address(index), value);
-    let change = |value| Pay::Hybrid(alice.change_address(), value);
+    let mut sender = AccountTracker::new(NETWORK, alice.clone());
+    let to_bob = |index: u32, value| Pay::Hybrid(bob.receiver_at(index, Scope::External), value);
+    let change = |value| Pay::Hybrid(alice.receiver_at(0u32, Scope::Internal), value);
     let today = |rng: &mut StdRng, value| Pay::Today(*stranger(rng).ironwood(), value);
 
     // A payment with change and outputs without value, then one with two JoinSplits that pays the
@@ -210,12 +223,12 @@ fn both_scans_find_every_payment_and_restore_the_sender() {
         today(rng, 0),
     ];
     let one = pay(&mut sender, vec![record], rng);
-    let mut other = AccountTracker::new(carol.clone());
+    let mut other = AccountTracker::new(NETWORK, carol.clone());
     let unrelated = [(); 2].map(|()| {
         let record = vec![today(rng, 5), Pay::Hybrid(stranger(rng), 6)];
         pay(&mut other, vec![record], rng)
     });
-    let classical = Pay::Today(*bob.address(0u32).ironwood(), 11);
+    let classical = Pay::Today(*bob.receiver_at(0u32, Scope::External).ironwood(), 11);
     let old = pay(&mut sender, vec![vec![classical, today(rng, 0)]], rng);
     let five = vec![
         today(rng, 0),
@@ -250,7 +263,10 @@ fn both_scans_find_every_payment_and_restore_the_sender() {
         assert!(IncomingTracker::from_uivk(&MAIN_NETWORK, Network::MAINNET, &exported).is_none());
         let mut full = IncomingTracker::from_uivk(&params, NETWORK, &exported).unwrap();
         let mut tagged = full.clone();
-        assert_eq!(full.address(0u32), Some(key.address(0u32)));
+        assert_eq!(
+            full.address(0u32),
+            Some(key.receiver_at(0u32, Scope::External))
+        );
         assert_eq!(full.address(20u32), None);
         let mut actual = vec![];
         for tx in &chain {
@@ -273,12 +289,12 @@ fn both_scans_find_every_payment_and_restore_the_sender() {
     // The sender's keys and the chain give back what it needs to continue, and what it sent.
     let restored = scan(&alice, &chain).1;
     assert!(restored.sending == sender.sending);
-    let mut again = AccountTracker::new(alice.clone());
+    let mut again = AccountTracker::new(NETWORK, alice.clone());
     let sent: Vec<_> = (chain.iter())
         .flat_map(|tx| again.read(tx).sent)
         .map(|sent| (sent.note.recipient(), sent.note.value().inner(), sent.memo))
         .collect();
-    let [zero, one] = [0u32, 1].map(|index| *bob.address(index).ironwood());
+    let [zero, one] = [0u32, 1].map(|index| *bob.receiver_at(index, Scope::External).ironwood());
     let expected = [(zero, 70, 0), (one, 8, 1), (one, 9, 3), (zero, 10, 6)];
     assert_eq!(sent, expected.map(|(to, value, at)| (to, value, [at; 512])));
 }
@@ -290,11 +306,14 @@ fn a_channel_survives_reordering_and_copied_tags() {
     let mut rng = StdRng::seed_from_u64(2);
     let rng = &mut rng;
     let [alice, bob, mallory] = [1, 2, 3].map(account);
-    let mut sender = AccountTracker::new(alice);
+    let mut sender = AccountTracker::new(NETWORK, alice);
     let payments: Vec<_> = (1..=5)
         .map(|value| {
             let zero = Pay::Today(*stranger(rng).ironwood(), 0);
-            let record = vec![Pay::Hybrid(bob.address(0u32), value), zero];
+            let record = vec![
+                Pay::Hybrid(bob.receiver_at(0u32, Scope::External), value),
+                zero,
+            ];
             pay(&mut sender, vec![record], rng)
         })
         .collect();
@@ -302,10 +321,21 @@ fn a_channel_survives_reordering_and_copied_tags() {
     let tags: BTreeSet<_> = payments.iter().map(copied).collect();
     assert_eq!(tags.len(), payments.len());
 
-    let record = vec![Pay::Tagged(bob.address(0u32), 99, copied(&payments[3])); 1];
+    let record = vec![
+        Pay::Tagged(
+            bob.receiver_at(0u32, Scope::External),
+            99,
+            copied(&payments[3])
+        );
+        1
+    ];
     let zero = Pay::Today(*stranger(rng).ironwood(), 0);
     let record = record.into_iter().chain([zero]).collect();
-    let copy = pay(&mut AccountTracker::new(mallory), vec![record], rng);
+    let copy = pay(
+        &mut AccountTracker::new(NETWORK, mallory),
+        vec![record],
+        rng,
+    );
 
     let chain = [0, 2, 1, 5, 4, 3].map(|n| payments.get(n).unwrap_or(&copy).clone());
     let values = |found: Notes| found.into_iter().map(|n| n.2).collect::<Vec<_>>();
@@ -321,8 +351,8 @@ fn a_restored_sender_continues() {
     let [alice, bob] = [1, 2].map(account);
     let record = |value| {
         vec![vec![
-            Pay::Hybrid(bob.address(0u32), value),
-            Pay::Hybrid(alice.change_address(), value),
+            Pay::Hybrid(bob.receiver_at(0u32, Scope::External), value),
+            Pay::Hybrid(alice.receiver_at(0u32, Scope::Internal), value),
         ]]
     };
     let mut chain: Vec<Transaction> = vec![];
@@ -338,7 +368,7 @@ fn a_restored_sender_continues() {
             .flat_map(|tx| outputs(tx).map(|(_, item)| tag(item.payload)))
     };
     // Only the first payments of the two channels share a tag.
-    let first = first_tag(&bob.address(0u32));
+    let first = first_tag(&NETWORK.genesis, &bob.receiver_at(0u32, Scope::External));
     assert_eq!(all().filter(|tag| *tag == first).count(), 2);
     assert_eq!(all().collect::<BTreeSet<_>>().len(), all().count() - 1);
     for key in [&alice, &bob] {
@@ -350,8 +380,11 @@ fn a_restored_sender_continues() {
 
 /// Pays `value` to the first address of `to`, with change.
 fn payment(from: &ViewingKey, to: &ViewingKey, value: u64) -> Vec<Vec<Pay>> {
-    let change = Pay::Hybrid(from.change_address(), 10 * value);
-    vec![vec![Pay::Hybrid(to.address(0u32), value), change]]
+    let change = Pay::Hybrid(from.receiver_at(0u32, Scope::Internal), 10 * value);
+    vec![vec![
+        Pay::Hybrid(to.receiver_at(0u32, Scope::External), value),
+        change,
+    ]]
 }
 
 /// The full viewing key alone gives out the same addresses, finds what the account received and
@@ -362,12 +395,16 @@ fn a_full_viewing_key_sees_both_directions() {
     let rng = &mut rng;
     let [alice, bob] = [1, 2].map(account);
     let bytes = alice.payment_viewing_key().to_bytes();
-    let watching = ViewingKey::new(NETWORK, FullViewingKey::from_bytes(&bytes).unwrap());
+    let watching = ViewingKey::new(FullViewingKey::from_bytes(&bytes).unwrap());
     assert_eq!(
-        watching.address(7u32).encode(),
-        alice.address(7u32).encode()
+        watching
+            .receiver_at(7u32, Scope::External)
+            .encode(NETWORK.kind),
+        alice
+            .receiver_at(7u32, Scope::External)
+            .encode(NETWORK.kind)
     );
-    let mut senders = [&alice, &bob].map(|key| AccountTracker::new(key.clone()));
+    let mut senders = [&alice, &bob].map(|key| AccountTracker::new(NETWORK, key.clone()));
     let chain = [
         pay(&mut senders[1], payment(&bob, &alice, 3), rng),
         pay(&mut senders[0], payment(&alice, &bob, 5), rng),
@@ -377,7 +414,7 @@ fn a_full_viewing_key_sees_both_directions() {
     let values: Vec<_> = found.iter().map(|note| note.2).collect();
     assert_eq!(values, [3, 50, 70]);
     assert_eq!(scan_tags(&watching, &chain).0, found);
-    let mut reader = AccountTracker::new(watching);
+    let mut reader = AccountTracker::new(NETWORK, watching);
     // Change counts as received only.
     let sent = chain.iter().flat_map(|tx| reader.read(tx).sent);
     let sent: Vec<_> = sent.map(|sent| sent.note.value().inner()).collect();
@@ -398,14 +435,14 @@ fn a_full_viewing_key_sees_both_directions() {
 fn change_with_a_counter_used_twice_is_found() {
     let rng = &mut StdRng::seed_from_u64(31);
     let [alice, bob] = [1, 2].map(account);
-    let mut sender = AccountTracker::new(alice.clone());
+    let mut sender = AccountTracker::new(NETWORK, alice.clone());
     let mut chain: Vec<_> = (1..=2)
         .map(|value| pay(&mut sender, payment(&alice, &bob, value), rng))
         .collect();
-    let late = AccountTracker::new(alice.clone());
+    let late = AccountTracker::new(NETWORK, alice.clone());
     chain.push(pay_unmined(&late, payment(&alice, &bob, 3), rng));
 
-    let mut tagged = AccountTracker::new(alice.clone());
+    let mut tagged = AccountTracker::new(NETWORK, alice.clone());
     let found = |tx: &Transaction| notes(tx.txid(), &tagged.read_tagged(tx));
     let found: Notes = chain.iter().flat_map(found).collect();
     assert_eq!(found, scan(&alice, &chain).0);
@@ -421,18 +458,24 @@ fn a_payment_to_itself_moves_the_address_window() {
     let rng = &mut StdRng::seed_from_u64(41);
     let [alice, carol] = [1, 3].map(account);
     let own = |value| {
-        let change = Pay::Hybrid(alice.change_address(), 10 * value);
-        vec![vec![Pay::Hybrid(alice.address(15u32), value), change]]
+        let change = Pay::Hybrid(alice.receiver_at(0u32, Scope::Internal), 10 * value);
+        vec![vec![
+            Pay::Hybrid(alice.receiver_at(15u32, Scope::External), value),
+            change,
+        ]]
     };
-    let mut sender = AccountTracker::new(alice.clone());
+    let mut sender = AccountTracker::new(NETWORK, alice.clone());
     pay(&mut sender, own(1), rng);
     let mut chain = vec![pay(&mut sender, own(2), rng)];
     assert!(sender.address(30u32).is_some());
-    let change = Pay::Hybrid(carol.change_address(), 1);
-    let to_30 = vec![vec![Pay::Hybrid(alice.address(30u32), 7), change]];
-    chain.push(pay(&mut AccountTracker::new(carol), to_30, rng));
+    let change = Pay::Hybrid(carol.receiver_at(0u32, Scope::Internal), 1);
+    let to_30 = vec![vec![
+        Pay::Hybrid(alice.receiver_at(30u32, Scope::External), 7),
+        change,
+    ]];
+    chain.push(pay(&mut AccountTracker::new(NETWORK, carol), to_30, rng));
 
-    let mut tagged = AccountTracker::new(alice.clone());
+    let mut tagged = AccountTracker::new(NETWORK, alice.clone());
     let found = |tx: &Transaction| notes(tx.txid(), &tagged.read_tagged(tx));
     let found: Notes = chain.iter().flat_map(found).collect();
     assert_eq!(found.iter().map(|n| n.2).collect::<Vec<_>>(), [2, 20, 7]);
@@ -445,14 +488,14 @@ fn a_payment_to_itself_moves_the_address_window() {
 fn a_sender_restored_from_a_height_needs_a_full_scan() {
     let rng = &mut StdRng::seed_from_u64(44);
     let [alice, bob, carol] = [1, 2, 3].map(account);
-    let mut sender = AccountTracker::new(alice.clone());
+    let mut sender = AccountTracker::new(NETWORK, alice.clone());
     for value in 0..20 {
         pay(&mut sender, payment(&alice, &carol, value + 1), rng);
     }
     let mut chain: Vec<_> = (1..=2)
         .map(|value| pay(&mut sender, payment(&alice, &bob, value), rng))
         .collect();
-    let mut restored = AccountTracker::new(alice.clone());
+    let mut restored = AccountTracker::new(NETWORK, alice.clone());
     // No tag shows the second payment to a scan from here.
     let watched = outputs(&chain[1]).any(|(_, item)| restored.watches(&tag(item.payload)));
     assert!(!watched);
@@ -470,7 +513,7 @@ fn a_sender_restored_from_a_height_needs_a_full_scan() {
 fn a_transaction_can_be_read_twice() {
     let rng = &mut StdRng::seed_from_u64(33);
     let [alice, bob] = [1, 2].map(account);
-    let mut sender = AccountTracker::new(alice.clone());
+    let mut sender = AccountTracker::new(NETWORK, alice.clone());
     let mut chain: Vec<_> = (1..=2)
         .map(|value| pay(&mut sender, payment(&alice, &bob, value), rng))
         .collect();
@@ -505,10 +548,13 @@ fn the_address_window_moves_with_payments() {
     let mut rng = StdRng::seed_from_u64(4);
     let rng = &mut rng;
     let [alice, bob] = [1, 2].map(account);
-    let mut sender = AccountTracker::new(alice);
+    let mut sender = AccountTracker::new(NETWORK, alice);
     let mut to = |index: u32| {
         let zero = Pay::Today(*stranger(rng).ironwood(), 0);
-        let record = vec![Pay::Hybrid(bob.address(index), 1), zero];
+        let record = vec![
+            Pay::Hybrid(bob.receiver_at(index, Scope::External), 1),
+            zero,
+        ];
         pay(&mut sender, vec![record], rng)
     };
     let chain = [to(20), to(19), to(39), to(60)];
@@ -516,11 +562,14 @@ fn the_address_window_moves_with_payments() {
     assert_eq!(scan_tags(&bob, &chain).0, found);
     let ids: Vec<_> = found.iter().map(|note| note.0).collect();
     assert_eq!(ids, [chain[1].txid(), chain[2].txid()]);
-    assert_eq!(tracker.address(59u32), Some(bob.address(59u32)));
+    assert_eq!(
+        tracker.address(59u32),
+        Some(bob.receiver_at(59u32, Scope::External))
+    );
     assert!(tracker.address(60u32).is_none());
     let high = DiversifierIndex::from([0xff; 11]);
     assert_eq!(
-        bob.diversifier_index(&bob.address(high)),
+        bob.diversifier_index(&bob.receiver_at(high, Scope::External)),
         Some((Scope::External, high))
     );
     assert!(tracker.address(high).is_none());
@@ -532,13 +581,21 @@ fn dust_opens_channels_without_hiding_payments() {
     let mut rng = StdRng::seed_from_u64(5);
     let rng = &mut rng;
     let [alice, bob, mallory] = [1, 2, 3].map(account);
-    let first = first_tag(&bob.address(0u32));
-    let dust = (0..4).map(|_| vec![Pay::Tagged(bob.address(0u32), 1, first); 5]);
-    let mut chain = vec![pay(&mut AccountTracker::new(mallory), dust.collect(), rng)];
-    let mut sender = AccountTracker::new(alice);
+    let first = first_tag(&NETWORK.genesis, &bob.receiver_at(0u32, Scope::External));
+    let dust =
+        (0..4).map(|_| vec![Pay::Tagged(bob.receiver_at(0u32, Scope::External), 1, first); 5]);
+    let mut chain = vec![pay(
+        &mut AccountTracker::new(NETWORK, mallory),
+        dust.collect(),
+        rng,
+    )];
+    let mut sender = AccountTracker::new(NETWORK, alice);
     for value in [7, 8, 9] {
         let zero = Pay::Today(*stranger(rng).ironwood(), 0);
-        let record = vec![Pay::Hybrid(bob.address(0u32), value), zero];
+        let record = vec![
+            Pay::Hybrid(bob.receiver_at(0u32, Scope::External), value),
+            zero,
+        ];
         chain.push(pay(&mut sender, vec![record], rng));
     }
     let found = scan_tags(&bob, &chain).0;
@@ -554,36 +611,45 @@ fn a_note_needs_both_secrets_and_all_of_the_payload() {
     let rng = &mut rng;
     let [alice, bob] = [1, 2].map(account);
     let zero = Pay::Today(*stranger(rng).ironwood(), 0);
-    let record = vec![Pay::Hybrid(bob.address(0u32), 7), zero];
-    let tx = pay(&mut AccountTracker::new(alice.clone()), vec![record], rng);
+    let record = vec![Pay::Hybrid(bob.receiver_at(0u32, Scope::External), 7), zero];
+    let tx = pay(
+        &mut AccountTracker::new(NETWORK, alice.clone()),
+        vec![record],
+        rng,
+    );
     let item = outputs(&tx).next().unwrap().1;
-    let here = (Scope::External, DiversifierIndex::from(0u32));
-    let to = *bob.address(0u32).ironwood();
-    let (ivk, kem) = (bob.ivk(Scope::External), bob.kem(here));
+    let here = (Scope::External, 0u32.into());
+    let to = *bob.receiver_at(0u32, Scope::External).ironwood();
+    let (ivk, kem) = (bob.prepare(Scope::External), bob.kem(here));
 
-    let candidate = Candidate::new(item);
+    let candidate = Candidate::new(item.output, item.rho, item.payload);
     let (note, memo, _) = candidate.receive(&ivk, &kem, &to).unwrap();
     assert_eq!((note.value().inner(), memo), (7, [0; 512]));
-    for wrong in [alice.ivk(Scope::External), bob.ivk(Scope::Internal)] {
+    for wrong in [alice.prepare(Scope::External), bob.prepare(Scope::Internal)] {
         assert!(candidate.receive(&wrong, &kem, &to).is_none());
     }
-    for wrong in [
-        alice.kem(here),
-        bob.kem((Scope::External, DiversifierIndex::from(1u32))),
-    ] {
+    for wrong in [alice.kem(here), bob.kem((Scope::External, 1u32.into()))] {
         assert!(candidate.receive(&ivk, &wrong, &to).is_none());
     }
     let domain = IronwoodDomain::for_rho(item.rho);
     assert!(try_note_decryption(&domain, &ivk, item.output).is_none());
-    assert!(candidate.recover(&bob.ovk()).is_none());
+    assert!(
+        candidate
+            .recover(&bob.payment_viewing_key().to_ovk(Scope::External))
+            .is_none()
+    );
 
     for position in [0, 383, 384, 1919, 1920, OPAQUE_PAYLOAD_LEN - 1] {
         let mut changed = item.payload.as_bytes().to_vec();
         changed[position] ^= 1;
         let payload = &OpaquePayload::from_bytes(changed).unwrap();
-        let changed = Candidate::new(OutputRef { payload, ..item });
+        let changed = Candidate::new(item.output, item.rho, payload);
         assert!(changed.receive(&ivk, &kem, &to).is_none());
-        assert!(changed.recover(&alice.ovk()).is_none());
+        assert!(
+            changed
+                .recover(&alice.payment_viewing_key().to_ovk(Scope::External))
+                .is_none()
+        );
     }
 }
 
@@ -594,16 +660,17 @@ fn an_address_mixed_from_two_receives_nothing() {
     let rng = &mut rng;
     let [alice, bob] = [1, 2].map(account);
     let mixed = {
-        let mut raw = bob.address(0u32).to_bytes();
-        raw[ua::DATA_OFFSET..].copy_from_slice(bob.address(1u32).receiver.encapsulation_key());
-        Address::from_bytes(bob.network(), &raw).unwrap()
+        let mut raw = bob.receiver_at(0u32, Scope::External).to_bytes();
+        raw[ua::DATA_OFFSET..]
+            .copy_from_slice(bob.receiver_at(1u32, Scope::External).encapsulation_key());
+        Address::from_bytes(&raw).unwrap()
     };
     let record = [0u32, 1].map(|index| {
-        let tag = first_tag(&bob.address(index));
+        let tag = first_tag(&NETWORK.genesis, &bob.receiver_at(index, Scope::External));
         Pay::Tagged(mixed.clone(), 5, tag)
     });
     let chain = [pay(
-        &mut AccountTracker::new(alice),
+        &mut AccountTracker::new(NETWORK, alice),
         vec![record.into()],
         rng,
     )];
@@ -619,12 +686,21 @@ fn a_forged_address_does_not_take_over_a_channel() {
     let rng = &mut rng;
     let [alice, bob, mallory] = [1, 2, 3].map(account);
     let forged = {
-        let mut raw = bob.address(0u32).to_bytes();
-        raw[ua::DATA_OFFSET..].copy_from_slice(mallory.address(0u32).receiver.encapsulation_key());
-        Address::from_bytes(bob.network(), &raw).unwrap()
+        let mut raw = bob.receiver_at(0u32, Scope::External).to_bytes();
+        raw[ua::DATA_OFFSET..].copy_from_slice(
+            mallory
+                .receiver_at(0u32, Scope::External)
+                .encapsulation_key(),
+        );
+        Address::from_bytes(&raw).unwrap()
     };
-    let mut sender = AccountTracker::new(alice);
-    let chain = [forged, bob.address(0u32), bob.address(0u32)].map(|to| {
+    let mut sender = AccountTracker::new(NETWORK, alice);
+    let chain = [
+        forged,
+        bob.receiver_at(0u32, Scope::External),
+        bob.receiver_at(0u32, Scope::External),
+    ]
+    .map(|to| {
         let zero = Pay::Today(*stranger(rng).ironwood(), 0);
         pay(&mut sender, vec![vec![Pay::Hybrid(to, 5), zero]], rng)
     });
@@ -635,25 +711,25 @@ fn a_forged_address_does_not_take_over_a_channel() {
 
 #[test]
 fn an_address_survives_only_its_own_encoding() {
-    let address = account(1).address(3u32);
-    let text = address.encode();
-    assert_eq!(Address::parse(NETWORK, &text), Some(address.clone()));
+    let address = account(1).receiver_at(3u32, Scope::External);
+    let text = address.encode(NETWORK.kind);
+    assert_eq!(Address::parse(NETWORK.kind, &text), Some(address.clone()));
     let regtest = Network::regtest([0; 32]);
-    assert_eq!(Address::parse(regtest, &text), None);
+    assert_eq!(Address::parse(regtest.kind, &text), None);
 
-    let main = Address {
-        network: Network::MAINNET,
-        ..address.clone()
-    };
-    assert!(main.encode().starts_with("zu1"));
+    let main = address.encode(NetworkType::Main);
+    assert!(main.starts_with("zu1"));
     assert_eq!(
-        Address::parse(Network::MAINNET, &main.encode()),
-        Some(main.clone())
+        Address::parse(NetworkType::Main, &main),
+        Some(address.clone())
     );
-    assert_eq!(Address::parse(NETWORK, &main.encode()), None);
-    assert_ne!(first_tag(&address), first_tag(&main));
+    assert!(Address::parse(NetworkType::Test, &main).is_none());
+    assert_ne!(
+        tags::first_tag(&NETWORK.genesis, &address),
+        tags::first_tag(&Network::MAINNET.genesis, &address)
+    );
     let raw = address.to_bytes();
-    let with = |raw: [u8; ADDRESS_LEN]| Address::from_bytes(NETWORK, &raw);
+    let with = |raw: [u8; ua::RECEIVER_LEN]| Address::from_bytes(&raw);
     assert!(with(raw).is_some());
     let mut unsupported = raw;
     unsupported[ua::SCHEME_OFFSET] = 1;
@@ -661,7 +737,10 @@ fn an_address_survives_only_its_own_encoding() {
     let mut wrong = raw;
     wrong[11..43].fill(0xff);
     assert!(with(wrong).is_none());
-    assert_eq!(Address::parse(NETWORK, &text.to_uppercase()), Some(address));
+    assert_eq!(
+        Address::parse(NETWORK.kind, &text.to_uppercase()),
+        Some(address)
+    );
     // The first coefficient of the ML-KEM key becomes 3329.
     let mut large = raw;
     large[ua::DATA_OFFSET] = 0x01;
@@ -684,7 +763,7 @@ fn an_address_survives_only_its_own_encoding() {
         format!("{text}A"),
     ];
     for text in bad {
-        assert_eq!(Address::parse(NETWORK, &text), None);
+        assert_eq!(Address::parse(NETWORK.kind, &text), None);
     }
 }
 
@@ -709,8 +788,8 @@ fn popular_coefficients(payload: &[u8]) -> usize {
 fn hybrid_payloads_look_like_filler() {
     const COUNT: usize = 64;
     let mut rng = StdRng::seed_from_u64(8);
-    let sender = AccountTracker::new(account(1));
-    let to = account(2).address(0u32);
+    let sender = AccountTracker::new(NETWORK, account(1));
+    let to = account(2).receiver_at(0u32, Scope::External);
     let (mut popular, mut leading) = ([0; 2], [0; 2]);
     for _ in 0..COUNT {
         let record = vec![Pay::Hybrid(to.clone(), 1), Pay::Today(*to.ironwood(), 1)];
@@ -731,27 +810,12 @@ fn hybrid_payloads_look_like_filler() {
     }
 }
 
-#[test]
-fn kemeleon_round_trips() {
-    let mut rng = StdRng::seed_from_u64(9);
-    let kem = account(2).kem((Scope::External, DiversifierIndex::from(0u32)));
-    for _ in 0..16 {
-        let (ciphertext, _) = mlkem1024::encapsulate(kem.public_key(), rng.random());
-        let [one, two] = [(); 2].map(|()| kemeleon::encode(ciphertext.as_slice(), &mut rng));
-        assert_ne!(one, two);
-        for encoded in [one, two] {
-            let decoded = kemeleon::decode(&encoded.try_into().unwrap());
-            assert_eq!(&decoded, ciphertext.as_slice());
-        }
-    }
-}
-
 /// A compact block and the full transaction must agree on each field.
 #[test]
 fn a_full_transaction_must_match_its_compact_form() {
     let mut rng = StdRng::seed_from_u64(10);
-    let to = account(2).address(0u32);
-    let sender = AccountTracker::new(account(1));
+    let to = account(2).receiver_at(0u32, Scope::External);
+    let sender = AccountTracker::new(NETWORK, account(1));
     let [tx, other] = [(); 2].map(|()| {
         let record = vec![Pay::Hybrid(to.clone(), 1), Pay::Today(*to.ironwood(), 1)];
         pay_unmined(&sender, vec![record], &mut rng)
