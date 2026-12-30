@@ -15,8 +15,9 @@
 //!
 //! As with ordinary sends, broadcast the stored transaction returned by
 //! [`WalletRead::get_transaction`]. A submission timeout does not require another proof.
-#[cfg(test)]
-mod hybrid_delivery;
+#[cfg(feature = "hybrid-kem")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
+pub mod hybrid_ironwood;
 mod keystone;
 mod prove;
 

@@ -9,6 +9,11 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- Hybrid watchers request a standalone receiver when importing an incoming key.
+- Hybrid wallets use Common's shared note delivery and delegated external viewing key derivation.
+  Reissue experimental receiving addresses. Both receiving and change keys now use 11-byte ZIP 32 indices.
+- Hybrid receivers use provisional typecode 0x05 with the hybrid-kem feature in shielded-only Revision 2 Unified
+  Addresses on Mainnet, Testnet and Regtest. Earlier prototype addresses must be reissued.
 - Scans and `decrypt_and_store_transaction` find the Ironwood notes at an
   account's addresses that commit to a Bonsai public key.
   `WalletRead::get_switched_ironwood_keys` returns the viewing key of these
