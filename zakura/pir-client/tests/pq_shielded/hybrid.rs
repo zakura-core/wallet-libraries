@@ -273,18 +273,31 @@ fn hybrid_recovery_finds_the_same_notes_when_the_tip_is_scanned_first() {
                 .iter()
                 .any(|range| range.block_range().contains(&tip))
         };
+        let tip_covered = |st: &Wallet| {
+            st.wallet()
+                .conn()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM hybrid_scanned_blocks WHERE height = ?1)",
+                    [u32::from(tip)],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        };
         if newest_first {
             st.scan_cached_blocks(tip, 1);
             // Only the ordinary output is visible until address 9 is found.
             assert_eq!(receipt_count(&st, &later), 1);
             assert!(!tip_pending(&st));
+            assert!(tip_covered(&st));
         }
         st.scan_cached_blocks(start, 1);
         assert!(
             tip_pending(&st),
             "address discovery must cover the later block"
         );
+        assert!(!tip_covered(&st));
         st.scan_cached_blocks(tip, 1);
+        assert!(tip_covered(&st));
         assert_eq!(receipt_count(&st, &older), 2);
         assert_eq!(receipt_count(&st, &later), 2);
         assert!(!tip_pending(&st));
@@ -383,6 +396,39 @@ async fn mixed_receipt_uses_one_public_download_and_keeps_both_notes() {
     let count:u32=st.wallet().conn().query_row("SELECT COUNT(*) FROM ironwood_received_notes n JOIN transactions t ON n.transaction_id=t.id_tx WHERE t.txid=?1",
         [id.as_ref()],|row|row.get(0)).unwrap();
     assert_eq!(count, 2);
+}
+
+#[test]
+fn a_single_public_response_checks_the_transaction_and_current_route() {
+    use zcash_client_backend::pq_shielded::hybrid_ironwood::{
+        EnhancementError, apply_public_transaction,
+    };
+    let mut st = ready_wallet();
+    let params = *st.network();
+    let (tx, _) = payment_pair(&st, 9);
+    let (other, _) = payment_pair(&st, 2);
+    let id = tx.txid();
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    let context = db.public_context(id).unwrap().unwrap();
+    assert!(matches!(
+        apply_public_transaction(&params, NETWORK, db, id, &context, &other),
+        Err(EnhancementError::Mismatch(_))
+    ));
+    db.set_enhancement_mode(EnhancementMode::PrivateIronwood);
+    assert!(!apply_public_transaction(&params, NETWORK, db, id, &context, &tx).unwrap());
+    assert!(db.get_transaction(id).unwrap().is_none());
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    assert!(apply_public_transaction(&params, NETWORK, db, id, &context, &tx).unwrap());
+    assert_eq!(
+        db.get_memo(NoteId::new(id, ShieldedPool::Ironwood, 0))
+            .unwrap(),
+        Some("hybrid".parse::<Memo>().unwrap())
+    );
 }
 
 #[tokio::test]

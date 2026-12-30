@@ -133,7 +133,7 @@ use crate::{
     DecryptedOutput, TransferType,
     proto::compact_formats::{CompactOrchardAction, CompactTx},
 };
-pub use enhance::{EnhancementError, enhance_public};
+pub use enhance::{EnhancementError, apply_public_transaction, enhance_public};
 use zcash_note_encryption::COMPACT_NOTE_SIZE;
 use zcash_primitives::transaction::v7::ironwood_joinsplit::OutputRef;
 /// Whether `transaction` is the one that `compact` summarizes, with the same Ironwood outputs and
