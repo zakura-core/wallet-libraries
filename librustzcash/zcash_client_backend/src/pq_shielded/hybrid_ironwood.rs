@@ -174,28 +174,23 @@ fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
         && outputs().zip(actions).all(same)
 }
 
-fn memo_outputs<A: Copy>(
+fn memo_output<A>(
     account: A,
-    found: &DiscoveredOutputs,
-) -> impl Iterator<Item = DecryptedOutput<(orchard::Note, orchard::ValuePool), A>> {
-    let output = move |index, note, memo: &[u8; 512], kind| {
-        let mut output = DecryptedOutput::new(
-            index,
-            (note, orchard::ValuePool::Ironwood),
-            ShieldedPool::Ironwood,
-            account,
-            MemoBytes::from_bytes(memo).expect("its length is right"),
-            kind,
-        );
-        // Recovery yields the Ironwood receiver but lacks the encapsulation key.
-        output.incomplete_address = true;
-        output
+    received: ReceivedOutput,
+) -> DecryptedOutput<(orchard::Note, orchard::ValuePool), A> {
+    let kind = match received.at.0 {
+        Scope::External => TransferType::Incoming,
+        Scope::Internal => TransferType::AccountInternal,
     };
-    found.received.iter().map(move |r| {
-        let kind = match r.at.0 {
-            Scope::External => TransferType::Incoming,
-            Scope::Internal => TransferType::AccountInternal,
-        };
-        output(r.index, r.note, &r.memo, kind)
-    })
+    let mut output = DecryptedOutput::new(
+        received.index,
+        (received.note, orchard::ValuePool::Ironwood),
+        ShieldedPool::Ironwood,
+        account,
+        MemoBytes::from_bytes(&received.memo).expect("a memo has 512 bytes"),
+        kind,
+    );
+    // Recovery yields the Ironwood receiver but lacks the encapsulation key.
+    output.incomplete_address = true;
+    output
 }

@@ -434,7 +434,7 @@ async fn pre_nu9_public_enhancement_matches_ordinary_wallet_history() {
     use zcash_primitives::transaction::TransactionData;
     use zcash_protocol::value::ZatBalance;
 
-    for shared in [false, true] {
+    for (shared, after_activation) in [(false, false), (true, false), (true, true)] {
         let mut st = wallet();
         store_switched_key(&mut st);
         st.generate_and_scan_empty_blocks(2);
@@ -505,6 +505,10 @@ async fn pre_nu9_public_enhancement_matches_ordinary_wallet_history() {
         assert_eq!(BranchId::for_height(&params, height + 1), BranchId::Nu9);
         st.wallet_mut().update_chain_tip(height).unwrap();
         st.scan_cached_blocks(height, 1);
+        if after_activation {
+            // A restored wallet can catch up to NU9 before it retrieves the old payment.
+            assert_eq!(st.generate_and_scan_empty_blocks(1), height + 1);
+        }
         let db = st.wallet_mut().db_mut();
         db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
         db.set_enhancement_mode(EnhancementMode::Standard);

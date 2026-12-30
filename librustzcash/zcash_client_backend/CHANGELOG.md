@@ -94,6 +94,8 @@ and this library adheres to Rust's notion of
 
 ### Changed
 
+- Public enhancement now tries hybrid recovery only when an account cannot read an Ironwood JoinSplit output with its ordinary keys.
+
 - `data_api::ll::TxMeta` returns the nullifiers of spent notes by value.
 - Use Common 8.0.0-alpha.6. The standard fee rule now takes `IronwoodFeeInputs`
   so fees account for opaque payloads as well as the number of actions.

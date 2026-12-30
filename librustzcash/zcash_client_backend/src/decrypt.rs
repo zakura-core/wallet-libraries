@@ -25,6 +25,7 @@ use {
         },
     },
     zcash_note_encryption::{ENC_CIPHERTEXT_SIZE, ShieldedOutput},
+    zcash_primitives::transaction::v7::ironwood_joinsplit::OutputRef,
     zcash_protocol::value::ZatBalance,
 };
 
@@ -177,6 +178,41 @@ pub fn decrypt_transaction_with_switched_keys<
     ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
     #[cfg(feature = "orchard")] switched: &HashMap<AccountId, FullViewingKey>,
 ) -> DecryptedTransaction<'a, Transaction, AccountId> {
+    decrypt_transaction_with_fallback(
+        params,
+        mined_height,
+        chain_tip_height,
+        tx,
+        ufvks,
+        #[cfg(feature = "orchard")]
+        switched,
+        #[cfg(feature = "orchard")]
+        |_, _, _| None,
+    )
+}
+
+#[cfg(feature = "orchard")]
+type OrchardOutput<A> = DecryptedOutput<(orchard::Note, orchard::ValuePool), A>;
+
+/// Try the alternate delivery scheme only for JoinSplit outputs that none of
+/// this account's ordinary incoming or outgoing keys could open.
+pub(crate) fn decrypt_transaction_with_fallback<
+    'a,
+    P: consensus::Parameters,
+    AccountId: Copy + Eq,
+>(
+    params: &P,
+    mined_height: Option<BlockHeight>,
+    chain_tip_height: Option<BlockHeight>,
+    tx: &'a Transaction,
+    ufvks: &HashMap<AccountId, UnifiedFullViewingKey>,
+    #[cfg(feature = "orchard")] switched: &HashMap<AccountId, FullViewingKey>,
+    #[cfg(feature = "orchard")] fallback: impl FnMut(
+        AccountId,
+        usize,
+        OutputRef<'_>,
+    ) -> Option<OrchardOutput<AccountId>>,
+) -> DecryptedTransaction<'a, Transaction, AccountId> {
     let zip212_enforcement = zip212_enforcement(
         params,
         // Height is block height for mined transactions, and the "mempool height" (chain height + 1)
@@ -267,7 +303,7 @@ pub fn decrypt_transaction_with_switched_keys<
         }
         let pool = orchard::ValuePool::Ironwood;
         let mut outputs = decrypt_actions::<IronwoodVersion, _>(&keys, pool, tx.ironwood_bundle());
-        outputs.extend(decrypt_joinsplits(&keys, pool, tx));
+        outputs.extend(decrypt_joinsplits(&keys, pool, tx, fallback));
         outputs
     };
 
@@ -288,16 +324,22 @@ fn decrypt_actions<V: DomainVersion, AccountId: Copy>(
     keys: &[(AccountId, Vec<&FullViewingKey>)],
     pool: orchard::ValuePool,
     bundle: Option<&orchard::Bundle<orchard::bundle::Authorized, ZatBalance>>,
-) -> Vec<DecryptedOutput<(orchard::Note, orchard::ValuePool), AccountId>> {
+) -> Vec<OrchardOutput<AccountId>> {
     let outputs = (bundle.into_iter())
         .flat_map(|bundle| bundle.actions())
         .map(|action| (NoteEncryptionDomain::<V>::for_action(action), action))
         .collect::<Vec<_>>();
-    decrypt_orchard_outputs(keys, pool, &outputs, |index, ovk| {
-        let (domain, action) = &outputs[index];
-        let out_ciphertext = &action.encrypted_note().out_ciphertext;
-        try_output_recovery_with_ovk(domain, ovk, *action, action.cv_net(), out_ciphertext)
-    })
+    decrypt_orchard_outputs(
+        keys,
+        pool,
+        &outputs,
+        |index, ovk| {
+            let (domain, action) = &outputs[index];
+            let out_ciphertext = &action.encrypted_note().out_ciphertext;
+            try_output_recovery_with_ovk(domain, ovk, *action, action.cv_net(), out_ciphertext)
+        },
+        |_, _| None,
+    )
 }
 
 /// Decrypts the Ironwood outputs of a key switch or an Ironwood payment, see
@@ -308,20 +350,27 @@ fn decrypt_joinsplits<AccountId: Copy>(
     keys: &[(AccountId, Vec<&FullViewingKey>)],
     pool: orchard::ValuePool,
     tx: &Transaction,
-) -> Vec<DecryptedOutput<(orchard::Note, orchard::ValuePool), AccountId>> {
-    let (rhos, outputs): (Vec<_>, Vec<_>) = (tx.ironwood_joinsplits().into_iter())
+    mut fallback: impl FnMut(AccountId, usize, OutputRef<'_>) -> Option<OrchardOutput<AccountId>>,
+) -> Vec<OrchardOutput<AccountId>> {
+    let (items, outputs): (Vec<_>, Vec<_>) = (tx.ironwood_joinsplits().into_iter())
         .flat_map(|bundle| bundle.outputs())
         .map(|output| {
             let domain = IronwoodDomain::for_rho(output.rho);
-            (output.rho, (domain, output.output))
+            (output, (domain, output.output))
         })
         .unzip();
-    decrypt_orchard_outputs(keys, pool, &outputs, |index, ovk| {
-        let sent = outputs[index].1.recover(ovk, rhos[index]);
-        sent.filter(|(note, _, memo)| {
-            note.value().inner() != 0 || memo != MemoBytes::empty().as_array()
-        })
-    })
+    decrypt_orchard_outputs(
+        keys,
+        pool,
+        &outputs,
+        |index, ovk| {
+            let sent = outputs[index].1.recover(ovk, items[index].rho);
+            sent.filter(|(note, _, memo)| {
+                note.value().inner() != 0 || memo != MemoBytes::empty().as_array()
+            })
+        },
+        |account, index| fallback(account, index, items[index]),
+    )
 }
 
 /// Decrypts each output with the first of an account's keys that received it, or else with the
@@ -332,7 +381,8 @@ fn decrypt_orchard_outputs<V: DomainVersion, Output, AccountId: Copy>(
     pool: orchard::ValuePool,
     outputs: &[(NoteEncryptionDomain<V>, &Output)],
     recover: impl Fn(usize, &OutgoingViewingKey) -> Option<(orchard::Note, orchard::Address, [u8; 512])>,
-) -> Vec<DecryptedOutput<(orchard::Note, orchard::ValuePool), AccountId>>
+    mut fallback: impl FnMut(AccountId, usize) -> Option<OrchardOutput<AccountId>>,
+) -> Vec<OrchardOutput<AccountId>>
 where
     Output: ShieldedOutput<NoteEncryptionDomain<V>, ENC_CIPHERTEXT_SIZE>,
 {
@@ -374,6 +424,8 @@ where
                     MemoBytes::from_bytes(&memo).expect("correct length"),
                     transfer_type,
                 ));
+            } else if let Some(output) = fallback(*account, index) {
+                decrypted.push(output);
             }
         }
     }
