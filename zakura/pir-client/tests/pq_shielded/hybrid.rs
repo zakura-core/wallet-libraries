@@ -1,6 +1,13 @@
 //! Hybrid receipts in the ordinary block scanner.
 use super::{single_note::fund_wallet, *};
 use zcash_client_backend::pq_shielded::hybrid_ironwood::{Address, ViewingKey};
+use zcash_primitives::transaction::Transaction;
+
+#[derive(Clone, Copy)]
+enum Delivery {
+    Regular,
+    Hybrid,
+}
 
 fn payment_pair(
     st: &Wallet,
@@ -13,6 +20,7 @@ enum Payment<'a> {
     TwoAccounts(&'a Address),
     Incoming,
     SentWithReceipt,
+    SentWithChange(&'a [orchard::Note; 2]),
     SentWithoutChange(orchard::note::Nullifier),
 }
 
@@ -22,6 +30,17 @@ fn mixed_payment(
     payment: Payment<'_>,
     damage: bool,
 ) -> (zcash_primitives::transaction::Transaction, orchard::Note) {
+    let (tx, [first, _]) = ironwood_pair(st, index, Delivery::Hybrid, payment, damage);
+    (tx, first)
+}
+
+fn ironwood_pair(
+    st: &Wallet,
+    index: u8,
+    delivery: Delivery,
+    payment: Payment<'_>,
+    damage: bool,
+) -> (Transaction, [orchard::Note; 2]) {
     use orchard::{
         Note, Proof,
         note::{NoteVersion, Nullifier, RandomSeed, Rho},
@@ -35,11 +54,17 @@ fn mixed_payment(
         },
     };
     let view = ViewingKey::new(keys(st).payment_viewing_key().unwrap());
-    let to = view.receiver_at(u32::from(index), zip32::Scope::External);
+    let change = matches!(payment, Payment::SentWithChange(_));
+    let scope = if change {
+        zip32::Scope::Internal
+    } else {
+        zip32::Scope::External
+    };
+    let to = view.receiver_at(u32::from(index), scope);
     let other = ViewingKey::new(stranger(st).payment_viewing_key().unwrap());
     let sent_by_wallet = matches!(
         payment,
-        Payment::SentWithReceipt | Payment::SentWithoutChange(_)
+        Payment::SentWithChange(_) | Payment::SentWithReceipt | Payment::SentWithoutChange(_)
     );
     let hybrid_to = if sent_by_wallet {
         other.receiver_at(0u32, zip32::Scope::External)
@@ -56,6 +81,10 @@ fn mixed_payment(
     .to_ovk(zip32::Scope::External);
     let mut nullifiers =
         [2 * index + 1, 2 * index + 2].map(|b| Nullifier::from_bytes(&[b; 32]).unwrap());
+    if let Payment::SentWithChange(notes) = payment {
+        let key = keys(st).payment_viewing_key().unwrap();
+        nullifiers = notes.map(|note| note.nullifier(&key));
+    }
     let ordinary_to = if let Payment::SentWithoutChange(nf) = payment {
         nullifiers[0] = nf;
         &hybrid_to
@@ -68,7 +97,7 @@ fn mixed_payment(
         let seed = RandomSeed::from_bytes([byte; 32], &rho).unwrap();
         Note::from_parts(
             *receiver.ironwood(),
-            NoteValue::from_raw(50_000),
+            NoteValue::from_raw(if change && i == 1 { 49_200 } else { 50_000 }),
             rho,
             seed,
             NoteVersion::V3,
@@ -78,6 +107,11 @@ fn mixed_payment(
     // Only the scan is under test. The synthetic transaction needs no real proof.
     let rng = &mut rand_10::rng();
     let mut encrypt = |note: &Note, text, address| {
+        // Keep the memo fixed so only delivery changes between the two runs.
+        if matches!(delivery, Delivery::Regular) {
+            return JoinSplitOutput::encrypt(Some(&ovk), *note, *memo(text).as_array(), rng)
+                .unwrap();
+        }
         let tag = zcash_keys::hybrid::delivery::tags::first_tag(&[5; 32], address);
         let (output, payload, _) = zcash_keys::hybrid::delivery::encrypt(
             note,
@@ -104,15 +138,18 @@ fn mixed_payment(
     } else {
         hybrid
     };
+    let second = note(
+        1,
+        match payment {
+            Payment::TwoAccounts(address) => address,
+            _ => ordinary_to,
+        },
+    );
     let (other, other_payload) = match payment {
-        Payment::TwoAccounts(address) => encrypt(&note(1, address), "second account", address),
-        _ => JoinSplitOutput::encrypt(
-            Some(&ovk),
-            note(1, ordinary_to),
-            *memo("ordinary").as_array(),
-            rng,
-        )
-        .unwrap(),
+        Payment::TwoAccounts(address) => encrypt(&second, "second account", address),
+        _ => {
+            JoinSplitOutput::encrypt(Some(&ovk), second, *memo("ordinary").as_array(), rng).unwrap()
+        }
     };
     let fee = Zatoshis::const_from_u64(800);
     let record = JoinSplit {
@@ -138,7 +175,7 @@ fn mixed_payment(
             key_switch: None,
         })
         .unwrap();
-    (tx, first)
+    (tx, [first, second])
 }
 
 use zcash_client_backend::{
@@ -531,8 +568,10 @@ async fn a_recovered_send_does_not_invent_a_payment_address() {
     assert_eq!(sent, (50_000, None, None));
 }
 
-#[tokio::test]
-async fn pre_nu9_public_enhancement_matches_ordinary_wallet_history() {
+fn ordinary_mixed_payment(
+    st: &Wallet,
+    input: transparent::bundle::OutPoint,
+) -> (Transaction, u16, u16) {
     use orchard::{
         Anchor, Proof,
         builder::{Builder, BundleType},
@@ -542,77 +581,80 @@ async fn pre_nu9_public_enhancement_matches_ordinary_wallet_history() {
     };
     use transparent::{
         address::Script,
-        bundle::{self, OutPoint, TxIn},
+        bundle::{self, TxIn},
     };
-    use zcash_client_backend::data_api::wallet::decrypt_and_store_transaction;
     use zcash_primitives::transaction::TransactionData;
     use zcash_protocol::value::ZatBalance;
 
+    let key = st.test_account_orchard().unwrap();
+    // The transaction contains both ordinary pools. Only the note
+    // encryption is under test, so the proof and signatures are placeholders.
+    let bundle = |version: BundleVersion, text| {
+        let mut builder = Builder::new(
+            BundleType::DEFAULT,
+            version,
+            version.default_flags(),
+            Anchor::empty_tree(),
+        )
+        .unwrap();
+        let amount = NoteValue::from_raw(50_000);
+        let message = *memo(text).as_array();
+        if version == BundleVersion::orchard_v3() {
+            // NU8 permits Orchard change but disables cross-address Orchard payments.
+            let change = key.address_at(0u32, zip32::Scope::Internal);
+            builder
+                .add_change_output(key.clone(), None, change, amount, message)
+                .unwrap();
+        } else {
+            let to = key.address_at(0u32, zip32::Scope::External);
+            builder.add_output(None, to, amount, message).unwrap();
+        }
+        let (bundle, positions) = builder
+            .build::<ZatBalance>(rand_10::rng())
+            .unwrap()
+            .unwrap();
+        let index = u16::try_from(positions.output_action_index(0).unwrap()).unwrap();
+        (
+            bundle.map_authorization(
+                &mut (),
+                |_, _, _| Signature::from([0; 64]),
+                |_, _| Authorized::from_parts(Proof::new(vec![]), Signature::from([0; 64])),
+            ),
+            index,
+        )
+    };
+    let (orchard, oi) = bundle(BundleVersion::orchard_v3(), "Orchard");
+    let (ironwood, ii) = bundle(BundleVersion::ironwood_v3(), "Ironwood");
+    let tx = TransactionData::from_parts_v6(
+        BranchId::Nu8,
+        0,
+        (ACTIVATION + 2).into(),
+        Some(bundle::Bundle {
+            vin: vec![TxIn::from_parts(input, Script::default(), u32::MAX)],
+            vout: vec![],
+            authorization: bundle::Authorized,
+        }),
+        None,
+        Some(orchard),
+        Some(ironwood),
+    )
+    .unwrap()
+    .freeze()
+    .unwrap();
+    (tx, oi, ii)
+}
+
+#[tokio::test]
+async fn pre_nu9_public_enhancement_matches_ordinary_wallet_history() {
+    use zcash_client_backend::data_api::wallet::decrypt_and_store_transaction;
     for (shared, after_activation) in [(false, false), (true, false), (true, true)] {
         let mut st = wallet();
         store_switched_key(&mut st);
         st.generate_and_scan_empty_blocks(2);
         let params = *st.network();
         let account = st.test_account().unwrap().id();
-        let key = st.test_account_orchard().unwrap();
-        // The last block before NU9 contains both ordinary pools. Only the note
-        // encryption is under test, so the proof and signatures are placeholders.
-        let bundle = |version: BundleVersion, text| {
-            let mut builder = Builder::new(
-                BundleType::DEFAULT,
-                version,
-                version.default_flags(),
-                Anchor::empty_tree(),
-            )
-            .unwrap();
-            let amount = NoteValue::from_raw(50_000);
-            let message = *memo(text).as_array();
-            if version == BundleVersion::orchard_v3() {
-                // NU8 permits Orchard change but disables cross-address Orchard payments.
-                let change = key.address_at(0u32, zip32::Scope::Internal);
-                builder
-                    .add_change_output(key.clone(), None, change, amount, message)
-                    .unwrap();
-            } else {
-                let to = key.address_at(0u32, zip32::Scope::External);
-                builder.add_output(None, to, amount, message).unwrap();
-            }
-            let (bundle, positions) = builder
-                .build::<ZatBalance>(rand_10::rng())
-                .unwrap()
-                .unwrap();
-            let index = u16::try_from(positions.output_action_index(0).unwrap()).unwrap();
-            (
-                bundle.map_authorization(
-                    &mut (),
-                    |_, _, _| Signature::from([0; 64]),
-                    |_, _| Authorized::from_parts(Proof::new(vec![]), Signature::from([0; 64])),
-                ),
-                index,
-            )
-        };
-        let (orchard, oi) = bundle(BundleVersion::orchard_v3(), "Orchard");
-        let (ironwood, ii) = bundle(BundleVersion::ironwood_v3(), "Ironwood");
-        let tx = TransactionData::from_parts_v6(
-            BranchId::Nu8,
-            0,
-            (ACTIVATION + 2).into(),
-            Some(bundle::Bundle {
-                vin: vec![TxIn::from_parts(
-                    OutPoint::new([1; 32], 0),
-                    Script::default(),
-                    u32::MAX,
-                )],
-                vout: vec![],
-                authorization: bundle::Authorized,
-            }),
-            None,
-            Some(orchard),
-            Some(ironwood),
-        )
-        .unwrap()
-        .freeze()
-        .unwrap();
+        let (tx, oi, ii) =
+            ordinary_mixed_payment(&st, transparent::bundle::OutPoint::new([1; 32], 0));
         let id = tx.txid();
         let (height, _) = st.generate_next_block_from_tx(1, &tx);
         assert_eq!(BranchId::for_height(&params, height), BranchId::Nu8);
@@ -863,4 +905,142 @@ fn a_new_switched_key_needs_a_fresh_scan_with_payloads() {
             .unwrap()
             .sender_ready(account)
     );
+}
+
+#[tokio::test]
+async fn mixed_history_and_balance_survive_regular_and_hybrid_ironwood_replay() {
+    use transparent::{
+        address::Script,
+        bundle::{self, OutPoint, TxIn, TxOut},
+    };
+    // A single transparent transaction funds the two pre-NU9 mixed receipts.
+    let funding = zcash_primitives::transaction::TransactionData::from_parts_v6(
+        BranchId::Nu8,
+        0,
+        ACTIVATION.into(),
+        Some(bundle::Bundle {
+            vin: vec![TxIn::from_parts(
+                OutPoint::new([0; 32], u32::MAX),
+                Script::default(),
+                u32::MAX,
+            )],
+            vout: vec![
+                TxOut::new(
+                    Zatoshis::const_from_u64(110_000),
+                    TransparentAddress::PublicKeyHash([5; 20]).script().into()
+                );
+                2
+            ],
+            authorization: bundle::Authorized,
+        }),
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+    .freeze()
+    .unwrap();
+    let mut reference = None;
+    for delivery in [Delivery::Regular, Delivery::Hybrid] {
+        let mut live = wallet();
+        store_switched_key(&mut live);
+        let params = *live.network();
+        let start = BlockHeight::from_u32(ACTIVATION);
+        live.generate_and_scan_empty_blocks(1);
+        // Two mixed receipts before NU9, then two Ironwood receipts, each spent in the next block.
+        let mut payments = (0..2)
+            .map(|i| ordinary_mixed_payment(&live, OutPoint::new(*funding.txid().as_ref(), i)).0)
+            .collect::<Vec<_>>();
+        for index in [1, 3] {
+            let (receipt, notes) = ironwood_pair(&live, index, delivery, Payment::Incoming, false);
+            let (send, _) = ironwood_pair(
+                &live,
+                index + 1,
+                delivery,
+                Payment::SentWithChange(&notes),
+                false,
+            );
+            payments.extend([receipt, send]);
+        }
+        for tx in &payments {
+            let (height, _) = live.generate_next_block_from_tx(1, tx);
+            live.wallet_mut().update_chain_tip(height).unwrap();
+            live.scan_cached_blocks(height, 1);
+            enhance(&mut live, &payments, &funding).await;
+        }
+
+        // Rebuild from the birthday with only the same keys and blocks. Fetch
+        // full transactions only after the entire compact range has been scanned.
+        let mut restored = wallet();
+        store_switched_key(&mut restored);
+        let count = payments.len() + 1;
+        let source = blocks(&live, start, count);
+        restored
+            .wallet_mut()
+            .update_chain_tip(start + payments.len() as u32)
+            .unwrap();
+        let prior = chain::ChainState::empty(start - 1, BlockHash([0; 32]));
+        chain::scan_cached_blocks(
+            &params,
+            &source,
+            restored.wallet_mut().db_mut(),
+            start,
+            &prior,
+            count,
+        )
+        .unwrap();
+        enhance(&mut restored, &payments, &funding).await;
+
+        let snapshot = |st: &Wallet| {
+            let account = st.test_account().unwrap().id();
+            let mut history = st
+                .wallet()
+                .db()
+                .transaction_history_summaries(account)
+                .unwrap();
+            history.sort_by_key(|row| row.mined_height);
+            assert_eq!(history.len(), payments.len());
+            for (index, (row, tx)) in history.iter_mut().zip(&payments).enumerate() {
+                assert_eq!(row.txid, tx.txid());
+                assert_eq!(row.mined_height, Some(start + 1 + index as u32));
+                // SQLite row IDs are local, and changing encryption changes the txid.
+                row.transaction_id = 0;
+                row.txid = zcash_primitives::transaction::TxId::from_bytes([0; 32]);
+            }
+            let balance = st.get_total_balance(account);
+            assert_eq!(u64::from(balance), 298_400);
+            assert_eq!(
+                history
+                    .iter()
+                    .map(|row| row.account_balance_delta)
+                    .collect::<Vec<_>>(),
+                [100_000, 100_000, 100_000, -50_800, 100_000, -50_800]
+            );
+            (history, balance, st.get_spendable_balance(account, MIN))
+        };
+        let expected = snapshot(&live);
+        assert_eq!(snapshot(&restored), expected);
+        if let Some(regular) = &reference {
+            assert_eq!(&expected, regular);
+        }
+        reference = Some(expected);
+    }
+
+    async fn enhance(st: &mut Wallet, payments: &[Transaction], funding: &Transaction) {
+        let params = *st.network();
+        let db = st.wallet_mut().db_mut();
+        db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+        db.set_enhancement_mode(EnhancementMode::Standard);
+        enhance_public(&params, NETWORK, db, async |id, mined| {
+            if id == funding.txid() {
+                return Ok(funding.clone());
+            }
+            let index = u32::from(mined.unwrap()) - ACTIVATION - 1;
+            let tx = &payments[index as usize];
+            assert_eq!(tx.txid(), id);
+            Ok::<_, ()>(tx.clone())
+        })
+        .await
+        .unwrap();
+    }
 }
