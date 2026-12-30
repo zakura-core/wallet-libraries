@@ -52,41 +52,48 @@ pub async fn enhance_public<D: EnhancementStore, T>(
         }
         let keys = db.get_unified_full_viewing_keys().map_err(Wallet)?;
         let switched = db.get_switched_ironwood_keys().map_err(Wallet)?;
-        let mut decrypted = crate::decrypt_transaction_with_switched_keys(
+        let counts = if context.compact.is_some()
+            && height.is_some_and(|h| {
+                params.is_nu_active(zcash_protocol::consensus::NetworkUpgrade::Nu9, h)
+            }) {
+            Some(db.hybrid_address_counts().map_err(Wallet)?)
+        } else {
+            None
+        };
+        let mut recovered_sends = vec![];
+        // The decrypter visits all outputs of one account in order. Keep only
+        // that account's address keys, and derive them only on an ordinary miss.
+        let mut current: Option<(D::AccountId, AccountTracker)> = None;
+        let decrypted = crate::decrypt::decrypt_transaction_with_fallback(
             params,
             height,
             db.chain_height().map_err(Wallet)?,
             &tx,
             &keys,
             &switched,
-        );
-        let mut recovered_sends = vec![];
-        if context.compact.is_some()
-            && height.is_some_and(|h| {
-                params.is_nu_active(zcash_protocol::consensus::NetworkUpgrade::Nu9, h)
-            })
-        {
-            let counts = db.hybrid_address_counts().map_err(Wallet)?;
-            let mut outputs = vec![];
-            for (account, fvk) in switched {
-                let mut tracker = AccountTracker::new(network, ViewingKey::new(fvk));
-                tracker.watch_addresses(counts.get(&account).copied().unwrap_or_default());
-                let found = tracker.read(&tx);
-                outputs.extend(memo_outputs(account, &found));
-                // An outgoing viewing key recovers the note, but not the full hybrid address.
-                recovered_sends.extend(found.sent.into_iter().map(|sent| {
-                    DecryptedOutput::new(
+            |account, index, item| {
+                let counts = counts.as_ref()?;
+                let fvk = switched.get(&account)?;
+                if current.as_ref().is_none_or(|(id, _)| *id != account) {
+                    let mut tracker = AccountTracker::new(network, ViewingKey::new(fvk.clone()));
+                    tracker.watch_addresses(counts.get(&account).copied().unwrap_or_default());
+                    current = Some((account, tracker));
+                }
+                let (_, tracker) = current.as_mut()?;
+                let (received, sent) = tracker.read_output(index, item, false);
+                if let Some(sent) = sent {
+                    recovered_sends.push(DecryptedOutput::new(
                         sent.index,
                         sent.note,
                         ShieldedPool::Ironwood,
                         account,
                         MemoBytes::from_bytes(&sent.memo).expect("a memo has 512 bytes"),
                         TransferType::Outgoing,
-                    )
-                }));
-            }
-            decrypted.extend_ironwood_outputs(outputs);
-        }
+                    ));
+                }
+                received.map(|r| memo_output(account, r))
+            },
+        );
         if db
             .apply_public(&context, decrypted, &recovered_sends)
             .map_err(Wallet)?
