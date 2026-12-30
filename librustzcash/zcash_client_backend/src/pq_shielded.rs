@@ -367,9 +367,9 @@ impl ReviewedTerms {
         self.fee
     }
     /// Shielded output values in order (including zero padding), or the
-    /// withdrawal value. Each JoinSplit of an Ironwood payment lists what it pays and then its
-    /// change, and each of a key switch its only note. See [Self::coins] for mixed transparent
-    /// destinations.
+    /// withdrawal value. Each JoinSplit of a payment lists what it pays and then its change, also
+    /// in a key switch that pays. One that only moves notes lists its only note. See
+    /// [Self::coins] for mixed transparent destinations.
     pub fn outputs(&self) -> &[u64] {
         &self.outputs
     }
