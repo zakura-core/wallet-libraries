@@ -194,7 +194,7 @@ fn two_wallets_pay_each_other() {
     let (mut alice, mut bob) = (wallet(1), wallet(2));
     let to_alice = alice.address(5u32).unwrap();
     let to_bob = bob.address(0u32).unwrap();
-    assert!(bob.address(19u32).is_ok() && bob.address(20u32).is_err());
+    assert!(bob.address(9u32).is_ok() && bob.address(10u32).is_err());
 
     // An ordinary payment to a hybrid address reaches the balance.
     chain.mine(vec![faucet(&to_alice, 1_000_000)], &[]);
@@ -342,7 +342,7 @@ fn a_large_payment_takes_a_tag_for_each_output() {
     let mut chain = Chain::default();
     let (mut alice, mut bob) = (wallet(1), wallet(2));
     let to_alice = alice.address(0u32).unwrap();
-    let to_bob = bob.address(19u32).unwrap();
+    let to_bob = bob.address(9u32).unwrap();
     let notes = [(); 6].map(|()| faucet(&to_alice, 500_000));
     chain.mine(notes.to_vec(), &[]);
     chain.mine(vec![], &[]);
@@ -385,7 +385,7 @@ fn a_large_payment_takes_a_tag_for_each_output() {
         assert_eq!(found, [used[0], used[2]]);
         let paid = wallet.payments().iter().map(|p| p.value).sum::<u64>();
         assert_eq!(paid, 2_530_000);
-        assert!(wallet.address(39u32).is_ok() && wallet.address(40u32).is_err());
+        assert!(wallet.address(19u32).is_ok() && wallet.address(20u32).is_err());
     }
     alice.scan(&new, Scan::Tags).unwrap();
     let counters = Counters {

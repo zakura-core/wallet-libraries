@@ -62,7 +62,7 @@ fn mine(wallets: &mut [Wallet], made: &Made) {
 #[test]
 fn a_tag_scan_finds_what_a_full_scan_finds_and_a_restored_sender_goes_on() {
     let mut wallets = [Wallet::new(1), Wallet::new(2), Wallet::new(3)];
-    let (near, far) = (wallets[1].address(0), wallets[1].address(19));
+    let (near, far) = (wallets[1].address(0), wallets[1].address(9));
     let own = wallets[0].address(3);
     let mut chain = vec![];
     let mut used = vec![];
@@ -125,7 +125,7 @@ fn a_tag_scan_finds_what_a_full_scan_finds_and_a_restored_sender_goes_on() {
             let next = restored.account.ledger.next_change();
             assert_eq!(next, if index == 1 { 0 } else { 4 });
             let watched = restored.account.watch.external().len();
-            assert_eq!(watched, [24, 40, 20][index]);
+            assert_eq!(watched, [14, 20, 10][index]);
         }
     }
 }
@@ -211,8 +211,8 @@ fn the_windows_end_where_the_document_says() {
 
     // An address at the end of the first row moves it.
     let mut wallet = Wallet::new(2);
-    assert_eq!(wallet.account.watch.external().len(), 20);
-    let to = account(2).address(Scope::External, 20u32).address;
+    assert_eq!(wallet.account.watch.external().len(), 10);
+    let to = account(2).address(Scope::External, 10u32).address;
     let pay = |to: &HybridAddress| {
         let note = note(to.ironwood(), 1);
         Made::hybrid(&alice, to, &note, &to.first_tag(&GENESIS))
@@ -221,10 +221,10 @@ fn the_windows_end_where_the_document_says() {
     for how in [Scan::Tags, Scan::Full] {
         assert_eq!(wallet.read(&late, how).len(), 0);
     }
-    let last = pay(&wallet.address(19));
+    let last = pay(&wallet.address(9));
     assert_eq!(wallet.read(&last, Scan::Tags).len(), 1);
     assert_eq!(wallet.read(&late, Scan::Tags).len(), 1);
-    assert_eq!(wallet.account.watch.external().len(), 41);
+    assert_eq!(wallet.account.watch.external().len(), 21);
 }
 
 /// A sender that was restored after its first payment opens another channel, and the recipient

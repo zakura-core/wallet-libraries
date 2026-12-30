@@ -136,7 +136,8 @@ the encapsulation key. A full viewing key checks both scopes and reports the mat
 scope and index. The delegated incoming key checks only the external scope.
 
 Recovery from an address works across the full index range. Seed restoration watches a
-sequential window of 20 unused addresses. Arbitrary sparse indices outside that window
+sequential window of 10 unused addresses. Each additional address needs its own
+ML-KEM key pair. Arbitrary sparse indices outside that window
 are not automatically discovered. Watch-list positions are local to a wallet and never
 enter the key schedule. Channel and change counters remain 64-bit integers.
 
@@ -387,7 +388,7 @@ so whoever restores it must wait for that one.
 
 | Tags | Which |
 | --- | --- |
-| First payments | The external addresses with index 0 to `n + 19`, where `n` is one more than the highest index that has received a hybrid payment, with any tag, or 0 if none has |
+| First payments | The external addresses with index 0 to `n + 9`, where `n` is one more than the highest index that has received a hybrid payment, with any tag, or 0 if none has |
 | Each channel | The counters from 1 to the highest one seen plus 20 that it has not seen yet |
 | Change | The counters from 0 to the highest one seen plus 20 that it has not seen yet |
 

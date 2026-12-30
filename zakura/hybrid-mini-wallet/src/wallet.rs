@@ -150,7 +150,7 @@ impl<P: Parameters + Clone + Send + Sync + 'static> MiniWallet<P> {
     }
 
     /// The text of the hybrid address with this index. Refuses an index that a wallet restored from
-    /// the seed would not watch: one more than 19 past the first index after the highest paid one.
+    /// the seed would not watch. The wallet watches ten unused addresses ahead.
     pub fn address(&self, index: impl Into<zip32::DiversifierIndex>) -> Result<String> {
         let external = self.account.watch.external();
         let watched = external

@@ -267,7 +267,7 @@ fn both_scans_find_every_payment_and_restore_the_sender() {
             full.address(0u32),
             Some(key.receiver_at(0u32, Scope::External))
         );
-        assert_eq!(full.address(20u32), None);
+        assert_eq!(full.address(10u32), None);
         let mut actual = vec![];
         for tx in &chain {
             let received = full.read(tx);
@@ -460,20 +460,20 @@ fn a_payment_to_itself_moves_the_address_window() {
     let own = |value| {
         let change = Pay::Hybrid(alice.receiver_at(0u32, Scope::Internal), 10 * value);
         vec![vec![
-            Pay::Hybrid(alice.receiver_at(15u32, Scope::External), value),
+            Pay::Hybrid(alice.receiver_at(9u32, Scope::External), value),
             change,
         ]]
     };
     let mut sender = AccountTracker::new(NETWORK, alice.clone());
     pay(&mut sender, own(1), rng);
     let mut chain = vec![pay(&mut sender, own(2), rng)];
-    assert!(sender.address(30u32).is_some());
+    assert!(sender.address(19u32).is_some());
     let change = Pay::Hybrid(carol.receiver_at(0u32, Scope::Internal), 1);
-    let to_30 = vec![vec![
-        Pay::Hybrid(alice.receiver_at(30u32, Scope::External), 7),
+    let to_19 = vec![vec![
+        Pay::Hybrid(alice.receiver_at(19u32, Scope::External), 7),
         change,
     ]];
-    chain.push(pay(&mut AccountTracker::new(NETWORK, carol), to_30, rng));
+    chain.push(pay(&mut AccountTracker::new(NETWORK, carol), to_19, rng));
 
     let mut tagged = AccountTracker::new(NETWORK, alice.clone());
     let found = |tx: &Transaction| notes(tx.txid(), &tagged.read_tagged(tx));
@@ -542,7 +542,7 @@ fn blocks_must_follow_each_other() {
     }
 }
 
-/// The wallet watches 20 addresses past the last one that was paid, and may give out only those.
+/// The wallet watches 10 addresses past the last one that was paid, and may give out only those.
 #[test]
 fn the_address_window_moves_with_payments() {
     let mut rng = StdRng::seed_from_u64(4);
@@ -557,16 +557,16 @@ fn the_address_window_moves_with_payments() {
         ];
         pay(&mut sender, vec![record], rng)
     };
-    let chain = [to(20), to(19), to(39), to(60)];
+    let chain = [to(10), to(9), to(19), to(30)];
     let (found, tracker) = scan(&bob, &chain);
     assert_eq!(scan_tags(&bob, &chain).0, found);
     let ids: Vec<_> = found.iter().map(|note| note.0).collect();
     assert_eq!(ids, [chain[1].txid(), chain[2].txid()]);
     assert_eq!(
-        tracker.address(59u32),
-        Some(bob.receiver_at(59u32, Scope::External))
+        tracker.address(29u32),
+        Some(bob.receiver_at(29u32, Scope::External))
     );
-    assert!(tracker.address(60u32).is_none());
+    assert!(tracker.address(30u32).is_none());
     let high = DiversifierIndex::from([0xff; 11]);
     assert_eq!(
         bob.diversifier_index(&bob.receiver_at(high, Scope::External)),

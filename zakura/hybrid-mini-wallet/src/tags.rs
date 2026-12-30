@@ -13,8 +13,9 @@ use std::{
 /// The last 32 bytes of a payload.
 pub type Tag = [u8; 32];
 
-/// How many counters or addresses in a row the recipient watches without having seen one.
-const GAP: u64 = 20;
+/// Limit the number of unused ML-KEM key pairs kept for discovery.
+const ADDRESS_WINDOW: usize = 10;
+const COUNTER_WINDOW: u64 = 20;
 
 /// What a tag says of its payment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,7 +95,9 @@ impl Series {
 
     /// The counters that can come next if `highest` is the highest one so far.
     fn window(&self, highest: Option<u64>) -> RangeInclusive<u64> {
-        self.first..=highest.map_or(self.first + GAP - 1, |highest| highest + GAP)
+        self.first..=highest.map_or(self.first + COUNTER_WINDOW - 1, |highest| {
+            highest + COUNTER_WINDOW
+        })
     }
 }
 
@@ -249,9 +252,9 @@ impl Watch {
         self.external[index].address.first_tag(&self.genesis)
     }
 
-    /// Watches the external addresses up to 19 past `next`, one more than the highest paid index.
+    /// Watches the external addresses up to 9 past `next`, one more than the highest paid index.
     fn watch_addresses(&mut self, next: usize) {
-        for index in self.external.len()..next + GAP as usize {
+        for index in self.external.len()..next + ADDRESS_WINDOW {
             let address = Arc::new(self.keys.address(Scope::External, index));
             self.external.push(address);
             let lookup = half(self.first_tag(index));

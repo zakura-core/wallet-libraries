@@ -13,9 +13,10 @@ use super::{
     *,
 };
 
-/// How many addresses past the last one that was paid, and how many counters past the highest
-/// one that was mined, a wallet watches for.
-const WINDOW: usize = 20;
+/// Each additional external address requires a separate ML-KEM key pair.
+const ADDRESS_WINDOW: usize = 10;
+/// Channel and change counters only require additional tag lookups.
+const COUNTER_WINDOW: u64 = 20;
 
 /// One past the highest observed counter. The receiving index retains gaps separately.
 #[derive(Clone, PartialEq)]
@@ -39,7 +40,7 @@ impl Counters {
     }
 
     fn window_end(&self) -> u64 {
-        self.next + WINDOW as u64
+        self.next + COUNTER_WINDOW
     }
 
     fn tag(&self, network: &Network, counter: u64, cmx: &[u8; 32]) -> Tag {
@@ -55,7 +56,7 @@ impl Counters {
     /// Marks the counter that a sent output has, if `tag` is that of one in the window.
     fn follow(&mut self, network: &Network, tag: &Tag, cmx: &[u8; 32]) {
         // Older counters cannot advance the sender, even after a reordering.
-        // This bounds the work per payment to WINDOW regardless of history length.
+        // This bounds the work per payment to COUNTER_WINDOW regardless of history length.
         if let Some(counter) =
             (self.next..self.window_end()).find(|counter| self.tag(network, *counter, cmx) == *tag)
         {
@@ -455,7 +456,7 @@ impl IncomingTracker {
             opened: HashSet::new(),
             expected: HashMap::new(),
         };
-        tracker.watch_addresses(WINDOW);
+        tracker.watch_addresses(ADDRESS_WINDOW);
         tracker
     }
 
@@ -530,7 +531,7 @@ impl IncomingTracker {
         if at.0 == Scope::External
             && let Ok(slot) = usize::try_from(at.1)
         {
-            self.watch_addresses(slot + 1 + WINDOW);
+            self.watch_addresses(slot + 1 + ADDRESS_WINDOW);
         }
     }
 
