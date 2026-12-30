@@ -1,9 +1,11 @@
 //! Two wallets pay each other on the shared NU9 devnet with notes encrypted under ECDH and
 //! ML-KEM-1024, restore from their seeds, and spend what they received. See the README.
 mod net;
+mod tails;
 mod wallet;
 
 use anyhow::{Context, Result, bail, ensure};
+use prost::Message;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -323,6 +325,35 @@ impl Run {
                 }
             }
         }
+        // What a wallet downloads if it fetches only the transactions that it needs.
+        let mut fetching = vec![];
+        let mut fetching_is_enough = true;
+        for who in 0..2 {
+            for kind in KINDS {
+                let mut wallet = restore(kind, &self.seeds[who], &self.blocks[0].prior)?;
+                let (mut count, mut bytes) = (0, 0);
+                for block in &self.blocks {
+                    let block = block.only(|tx, tails| wallet.needs(tx, tails))?;
+                    count += block.lengths.len();
+                    bytes += block.lengths.values().sum::<usize>();
+                    wallet.scan(&[block], Scan::Tags)?;
+                }
+                let found = (wallet.history(), coins(wallet.db())?);
+                fetching_is_enough &= found == all[&(who, KINDS[0], Scan::Full)];
+                fetching.push(json!({ "account": NAMES[who], "wallet": kind,
+                    "transactions": count, "transaction_bytes": bytes }));
+            }
+        }
+        let sum = |of: fn(&Block) -> usize| self.blocks.iter().map(of).sum::<usize>();
+        let download = json!({
+            "tags_from": if self.net.serves_tails { "the server" } else { "the full transactions" },
+            "compact_bytes": sum(|block| block.compact.encoded_len()),
+            // Each has a field number and a length.
+            "tag_bytes": sum(|block| block.tails.values().map(|tails| tails.len() * 34).sum()),
+            "all_transactions": sum(|block| block.lengths.len()),
+            "all_transaction_bytes": sum(|block| block.lengths.values().sum()),
+            "only_needed": fetching,
+        });
         let mut checks: Vec<(String, bool)> = vec![];
         let mut check = |name: &str, passed| checks.push((name.into(), passed));
         let of = |who, how| &all[&(who, KINDS[0], how)];
@@ -421,6 +452,14 @@ impl Run {
             "7. Scans of tags and of all outputs find the same",
             KINDS.iter().all(|&kind| same(Scan::Tags, kind)),
         );
+        check(
+            if self.net.serves_tails {
+                "8. Fetching only the transactions that the server's tags show finds the same"
+            } else {
+                "8. (partly) Fetching only transactions with a matching tag finds the same. The server has no tags yet, so they come from the full transactions"
+            },
+            fetching_is_enough,
+        );
         let passed = checks.iter().all(|(_, passed)| *passed);
         let found = |who| {
             let (history, coins) = of(who, Scan::Full);
@@ -435,6 +474,7 @@ impl Run {
             "generation": self.net.generation,
             "blocks": [self.journal.state.start, self.journal.state.start + self.blocks.len() as u32 - 1],
             "fetched_bytes": self.net.fetched,
+            "download": download,
             "implementations": KINDS,
             "checks": checks.iter().map(|(name, passed)| json!({"check": name, "passed": passed})).collect::<Vec<_>>(),
             "passed": passed,

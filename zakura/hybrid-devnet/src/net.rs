@@ -3,14 +3,18 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::time::Duration;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use zakura_pir_client::recovery_witness::ztreamer::{Error, RootTrust, Ztreamer};
 use zakura_recovery_tree::{Pool, TreeState};
 use zcash_client_backend::{
     data_api::chain::ChainState,
     proto::{
-        compact_formats::CompactBlock,
+        compact_formats::{CompactBlock, CompactTx},
         service::{
             BlockId, BlockRange, ChainSpec, Empty, PoolType, RawTransaction, TxFilter,
             compact_tx_streamer_client::CompactTxStreamerClient,
@@ -18,11 +22,15 @@ use zcash_client_backend::{
     },
 };
 use zcash_primitives::transaction::{Transaction, v7::Envelope};
-use zcash_protocol::consensus::{
-    BlockHeight, BranchId, NetworkType, NetworkUpgrade, Parameters, TEST_NETWORK,
+use zcash_protocol::{
+    TxId,
+    consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade, Parameters, TEST_NETWORK},
 };
 
-use crate::wallet::Db;
+use crate::{
+    tails::{self, Tail, Tails},
+    wallet::Db,
+};
 
 const HOST: &str = "https://nu9-devnet.valargroup.dev";
 const ACTIVATION: u32 = 4_795_153;
@@ -52,7 +60,41 @@ impl Parameters for Fork {
 pub struct Block {
     pub compact: CompactBlock,
     pub prior: ChainState,
-    pub transactions: Vec<Transaction>,
+    pub transactions: Vec<Arc<Transaction>>,
+    /// From the server if it has them, else from the full transactions.
+    pub tails: Tails,
+    /// How long the full transactions are.
+    pub lengths: HashMap<TxId, usize>,
+}
+
+impl Block {
+    /// This block with only those full transactions that a wallet asks for once it has the compact
+    /// block and the tails.
+    pub fn only(&self, needs: impl Fn(&CompactTx, &[Tail]) -> Result<bool>) -> Result<Self> {
+        let mut wanted = HashSet::new();
+        for tx in &self.compact.vtx {
+            let tails = self.tails.get(&tx.txid());
+            if needs(tx, tails.map_or(&[], |tails| tails))? {
+                wanted.insert(tx.txid());
+            }
+        }
+        let fetched = |id: &TxId| wanted.contains(id);
+        let transactions = self.transactions.iter().filter(|tx| fetched(&tx.txid()));
+        let lengths = self.lengths.iter().filter(|(id, _)| fetched(id));
+        Ok(Self {
+            compact: self.compact.clone(),
+            prior: self.prior.clone(),
+            transactions: transactions.cloned().collect(),
+            tails: self.tails.clone(),
+            lengths: lengths.map(|(id, length)| (*id, *length)).collect(),
+        })
+    }
+}
+
+/// The ends of the Ironwood payloads of a transaction.
+fn tails_of(tx: &Transaction) -> Vec<Tail> {
+    let end = |payload: &[u8]| *payload.last_chunk().expect("a payload is longer");
+    tx.ironwood_opaque_payloads().map(|p| end(p)).collect()
 }
 
 /// What a faucet claim paid.
@@ -68,6 +110,8 @@ pub struct Net {
     pub generation: String,
     /// The bytes of the full transactions that it fetched.
     pub fetched: usize,
+    /// Whether the server sends the tails with its compact blocks.
+    pub serves_tails: bool,
 }
 
 fn status() -> Result<serde_json::Value> {
@@ -133,7 +177,9 @@ impl Net {
             info.chain_name == "test" && info.consensus_branch_id == BRANCH,
             "The server is not on the devnet"
         );
+        let serves_tails = retry(|| tails::are_served(&channel)).await?;
         Ok(Self {
+            serves_tails,
             channel,
             client,
             generation: generation.into(),
@@ -175,6 +221,15 @@ impl Net {
         });
         let compact: Vec<CompactBlock> = read.await.map_err(|e: tonic::Status| e)?;
         ensure!(compact.len() as u32 == last + 1 - first, "Missing blocks");
+        let served = if self.serves_tails {
+            let (channel, pools) = (&self.channel, &range.pool_types);
+            let served =
+                retry(|| tails::fetch(channel, at(first), at(last), pools.clone())).await?;
+            ensure!(served.len() == compact.len(), "Missing tails");
+            served.into_iter().map(Some).collect()
+        } else {
+            vec![None; compact.len()]
+        };
         let mut previous = previous;
         for (height, block) in (first..).zip(&compact) {
             ensure!(block.height == u64::from(height), "Wrong block height");
@@ -183,39 +238,49 @@ impl Net {
             }
             previous = Some(block.hash.clone());
         }
-        let read = stream::iter(compact).map(|compact| async move {
-            let before = at(compact.height as u32 - 1);
-            let state = retry(|| async { client.clone().get_tree_state(before.clone()).await });
-            let state = state.await?;
-            let prior = state.into_inner().to_chain_state()?;
-            ensure!(
-                prior.block_hash().0[..] == compact.prev_hash[..],
-                "The chain changed. Run this again"
-            );
-            let wanted = compact
-                .vtx
-                .iter()
-                .filter(|tx| !tx.ironwood_actions.is_empty());
-            let ids: Vec<_> = wanted.map(|tx| tx.txid.clone()).collect();
-            let read = stream::iter(ids).map(|hash| async move {
-                let filter = TxFilter {
-                    hash,
-                    ..Default::default()
+        let read =
+            stream::iter(compact.into_iter().zip(served)).map(|(compact, served)| async move {
+                let before = at(compact.height as u32 - 1);
+                let state = retry(|| async { client.clone().get_tree_state(before.clone()).await });
+                let state = state.await?;
+                let prior = state.into_inner().to_chain_state()?;
+                ensure!(
+                    prior.block_hash().0[..] == compact.prev_hash[..],
+                    "The chain changed. Run this again"
+                );
+                let wanted = compact
+                    .vtx
+                    .iter()
+                    .filter(|tx| !tx.ironwood_actions.is_empty());
+                let ids: Vec<_> = wanted.map(|tx| tx.txid.clone()).collect();
+                let read = stream::iter(ids).map(|hash| async move {
+                    let filter = TxFilter {
+                        hash,
+                        ..Default::default()
+                    };
+                    let raw =
+                        retry(|| async { client.clone().get_transaction(filter.clone()).await });
+                    let raw = raw.await?.into_inner();
+                    anyhow::Ok((raw.data.len(), decode(&raw.data)?))
+                });
+                let full: Vec<_> = read.buffered(4).try_collect().await?;
+                let bytes = full.iter().map(|(len, _)| len).sum::<usize>();
+                let lengths = full.iter().map(|(len, tx)| (tx.txid(), *len)).collect();
+                let known = full.iter().map(|(_, tx)| (tx.txid(), tails_of(tx)));
+                let known: Tails = known.filter(|(_, tails)| !tails.is_empty()).collect();
+                ensure!(
+                    served.is_none_or(|served| served == known),
+                    "The server sent other tails than those of the transactions"
+                );
+                let block = Block {
+                    compact,
+                    prior,
+                    transactions: full.into_iter().map(|(_, tx)| Arc::new(tx)).collect(),
+                    tails: known,
+                    lengths,
                 };
-                let raw = retry(|| async { client.clone().get_transaction(filter.clone()).await });
-                let raw = raw.await?.into_inner();
-                anyhow::Ok((raw.data.len(), decode(&raw.data)?))
+                anyhow::Ok((bytes, block))
             });
-            let full: Vec<_> = read.buffered(4).try_collect().await?;
-            let bytes = full.iter().map(|(len, _)| len).sum::<usize>();
-            let transactions = full.into_iter().map(|(_, tx)| tx).collect();
-            let block = Block {
-                compact,
-                prior,
-                transactions,
-            };
-            anyhow::Ok((bytes, block))
-        });
         let read: Vec<_> = read.buffered(2).try_collect().await?;
         self.fetched += read.iter().map(|(bytes, _)| bytes).sum::<usize>();
         Ok(read.into_iter().map(|(_, block)| block).collect())

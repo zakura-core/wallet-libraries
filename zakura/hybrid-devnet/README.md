@@ -27,7 +27,11 @@ A run takes 10 to 30 minutes, depending on how full the blocks are. It
 4. makes an ordinary NU9 payment in each direction,
 5. drops both wallets, restores them from their seeds, and lets them pay once more,
 6. restores each account with each implementation, once from tags and once by trying every output,
-   and compares what they find.
+   and compares what they find,
+7. restores them once more with only the transactions that their tags and nullifiers ask for, and
+   adds up what that downloads. The tags come from the server if it can send them with its compact
+   blocks. Ztreamer has no such release yet. Until then they come from the full transactions, so
+   this shows that the tags are enough, but not that a server delivers them.
 
 `report.json` in the directory lists each check, the transactions and what both wallets found.
 

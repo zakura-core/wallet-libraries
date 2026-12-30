@@ -38,7 +38,10 @@ use zcash_protocol::{
 };
 use zip32::{AccountId, Scope};
 
-use crate::net::{Block, Fork, decode};
+use crate::{
+    net::{Block, Fork, decode},
+    tails::Tail,
+};
 
 pub type Db = WalletDb<rusqlite::Connection, Fork, SystemClock, ThreadRng>;
 pub type Seed = SecretVec<u8>;
@@ -70,6 +73,8 @@ pub type Coin = (String, usize, u64);
 /// A wallet that pays with this scheme. Everything it knows comes from its seed and the blocks.
 pub trait Wallet {
     fn address(&self, index: u32) -> Result<String>;
+    /// Whether a scan of tags fetches this transaction, whose payloads end in `tails`.
+    fn needs(&self, tx: &CompactTx, tails: &[Tail]) -> Result<bool>;
     fn scan(&mut self, blocks: &[Block], how: Scan) -> Result<()>;
     fn history(&self) -> BTreeSet<Entry>;
     fn pay(&mut self, to: &str, value: u64, memo: &str, tree: &TreeState) -> Result<Transaction>;
@@ -179,6 +184,10 @@ impl Wallet for Library {
         Ok(self.tracker.viewing_key().address(index).encode())
     }
 
+    fn needs(&self, tx: &CompactTx, tails: &[Tail]) -> Result<bool> {
+        Ok(tails.iter().any(|tail| self.tracker.watches(tail)) || self.spends(tx)?)
+    }
+
     fn scan(&mut self, blocks: &[Block], how: Scan) -> Result<()> {
         for block in blocks {
             let height = BlockHeight::from_u32(block.compact.height.try_into()?);
@@ -198,10 +207,7 @@ impl Wallet for Library {
                 let found = match how {
                     Scan::Full => self.tracker.read(tx),
                     Scan::Tags => {
-                        let mut tags = tx.ironwood_opaque_payloads().map(|p| &p[p.len() - 32..]);
-                        let watched =
-                            tags.any(|t| self.tracker.watches(t.try_into().expect("32 bytes")));
-                        if !watched && !self.spends(compact)? {
+                        if !self.needs(compact, block.tails.get(&id).map_or(&[], |t| t))? {
                             continue;
                         }
                         self.tracker.read_tagged(tx)
@@ -285,26 +291,24 @@ impl Mini {
             start.clone(),
         )?))
     }
-
-    /// Whether a scan of tags fetches this transaction.
-    fn needs(&self, compact: &CompactTx, tx: &Transaction) -> Result<bool> {
-        let mut tags = tx.ironwood_opaque_payloads().map(|p| &p[p.len() - 32..]);
-        if tags.any(|tag| self.0.wants(tag.try_into().expect("32 bytes"))) {
-            return Ok(true);
-        }
-        let paired = compact.ironwood_actions.iter().map(|a| &a.nullifier);
-        for nullifier in paired.chain(&compact.ironwood_spend_nullifiers) {
-            if self.0.owns(nullifier[..].try_into()?)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
 }
 
 impl Wallet for Mini {
     fn address(&self, index: u32) -> Result<String> {
         Ok(self.0.address(index)?)
+    }
+
+    fn needs(&self, tx: &CompactTx, tails: &[Tail]) -> Result<bool> {
+        if tails.iter().any(|tail| self.0.wants(tail)) {
+            return Ok(true);
+        }
+        let paired = tx.ironwood_actions.iter().map(|action| &action.nullifier);
+        for nullifier in paired.chain(&tx.ironwood_spend_nullifiers) {
+            if self.0.owns(nullifier[..].try_into()?)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn scan(&mut self, blocks: &[Block], how: Scan) -> Result<()> {
@@ -319,7 +323,8 @@ impl Wallet for Mini {
                 let Some(tx) = block.transactions.iter().find(|tx| tx.txid() == id) else {
                     continue;
                 };
-                if how == Scan::Full || self.needs(compact, tx)? {
+                let tails = block.tails.get(&id).map_or(&[][..], |tails| tails);
+                if how == Scan::Full || self.needs(compact, tails)? {
                     // It takes transactions of its own, and they can't be cloned.
                     let mut raw = vec![];
                     tx.write(&mut raw)?;
