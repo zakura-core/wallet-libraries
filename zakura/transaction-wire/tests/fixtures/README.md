@@ -25,18 +25,13 @@ The v7 encodings come from the ZIP 248 transaction vectors and PQ transparent ve
 [Common](https://github.com/zakura-core/common/tree/eb96225c88a9bb1d4315c07f97baa9277d0aeca9/crates/zcash_primitives/src/transaction/v7/tests).
 Their expected transaction IDs were checked with Common's independent Python oracle.
 
-The two Ironwood JoinSplit binary fixtures and their expected transaction IDs come from
+The two unsupported Ironwood JoinSplit examples come from
 [Common’s independent vectors](https://github.com/zakura-core/common/blob/797ac95595adf0aac9353f146a2a7053f5f610c6/crates/zcash_primitives/src/transaction/v7/tests/ironwood_joinsplit.rs).
-They use short placeholder proofs for framing tests.
-The three `opaque_payload_*.hex` vectors and `signed_ironwood.hex` retain the retired
-action payload encoding as negative cases.
+The three `opaque_payload_*.hex` examples and `signed_ironwood.hex` check that the
+reader rejects Action payloads in bundle variant 2.
 
-The original pair encodings above are now rejection cases. The withdrawal,
-two switches and mixed payment come from [Zakura’s NU9 fixtures](https://github.com/zakura-core/zakura/tree/24c2de577/crates/zakura-chain/src/transaction/v7/tests).
-Each proof is replaced with one byte and its lengths adjusted. The original
-effects and anchors are unchanged. These fixtures exercise parsing only.
-
-The `retired-1600-*.bin` and `retired-1952-*.bin` files preserve the previous
-JoinSplit widths as rejection cases. Current examples use 1,690 bytes per
-output and retain the effects and anchors of the signed Zakura examples.
-The one-byte proof placeholders exercise parsing only.
+The withdrawal, two key switches and mixed payment use
+[Zakura’s NU9 fixtures](https://github.com/zakura-core/zakura/tree/899b8159ac1d863772d118c6b64934a1b3a6c083/crates/zakura-chain/src/transaction/v7/tests).
+Each JoinSplit output carries a 1,690-byte payload. The reader fixtures preserve
+the effects and anchors, replacing each proof with one byte for parsing tests.
+The tests construct incomplete and oversized payloads from these fixtures.
