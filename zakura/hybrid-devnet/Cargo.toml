@@ -1,0 +1,44 @@
+# Pays on the shared NU9 devnet, so it is no member of the workspace and CI does not run it.
+[package]
+name = "hybrid-devnet"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+futures-util = "0.3"
+hex = "0.4"
+prost = "0.14"
+rand = "0.10"
+rusqlite = "0.37"
+secrecy = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tonic = { version = "0.14", default-features = false, features = ["channel", "tls-ring", "tls-webpki-roots"] }
+ureq = { version = "3", features = ["json"] }
+zip32 = "0.2"
+
+orchard = { package = "zakura-orchard", git = "https://github.com/zakura-core/common.git", rev = "083e57e692feafe8e07011faf296d0e7ba94ece2", features = ["zip32-addresses"] }
+transparent = { package = "zakura-transparent", git = "https://github.com/zakura-core/common.git", rev = "083e57e692feafe8e07011faf296d0e7ba94ece2" }
+zcash_keys = { package = "zakura-keys", git = "https://github.com/zakura-core/common.git", rev = "083e57e692feafe8e07011faf296d0e7ba94ece2" }
+zcash_primitives = { package = "zakura-primitives", git = "https://github.com/zakura-core/common.git", rev = "083e57e692feafe8e07011faf296d0e7ba94ece2" }
+zcash_protocol = { package = "zakura-protocol", git = "https://github.com/zakura-core/common.git", rev = "083e57e692feafe8e07011faf296d0e7ba94ece2", features = ["local-consensus"] }
+
+hybrid-mini-wallet = { path = "../hybrid-mini-wallet" }
+zakura-pq-keys = { path = "../pq-keys" }
+zakura-recovery-tree = { path = "../recovery-tree" }
+zakura-pir-client = { path = "../pir-client", default-features = false, features = ["recovery-witness-wallet", "sqlite", "lightwalletd"] }
+zcash_client_backend = { package = "zakura-client-backend", path = "../../librustzcash/zcash_client_backend", features = ["orchard", "hybrid-kem", "sync"] }
+zcash_client_sqlite = { package = "zakura-client-sqlite", path = "../../librustzcash/zcash_client_sqlite", features = ["orchard", "transparent-inputs", "unstable", "recovery-trees"] }
+
+[dev-dependencies]
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.14", default-features = false, features = ["router", "server"] }
+tonic-prost = "0.14"
+
+[workspace]
+
+[profile.release]
+debug = false

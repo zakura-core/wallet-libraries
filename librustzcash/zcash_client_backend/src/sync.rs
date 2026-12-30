@@ -435,6 +435,35 @@ where
 {
     info!("Fetching {}", scan_range);
     let heights = scan_range.block_range();
+    let compact_blocks = fetch_block_range(client, params, heights, options).await?;
+
+    db_cache
+        .insert(compact_blocks)
+        .await
+        .map_err(Error::Cache)?;
+
+    Ok(())
+}
+
+/// Download the requested half-open range without writing a block cache.
+/// As in wallet sync, check NU9 spend coverage and wait for successful stream
+/// termination before returning any blocks.
+#[cfg(feature = "sync")]
+pub async fn fetch_block_range<ChT>(
+    client: &mut CompactTxStreamerClient<ChT>,
+    params: &impl Parameters,
+    heights: &std::ops::Range<BlockHeight>,
+    options: SyncOptions,
+) -> Result<Vec<crate::proto::compact_formats::CompactBlock>, tonic::Status>
+where
+    ChT: GrpcService<TonicBody>,
+    ChT::Error: Into<StdError>,
+    ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    if heights.is_empty() {
+        return Ok(vec![]);
+    }
     let nu9 = params.activation_height(zcash_protocol::consensus::NetworkUpgrade::Nu9);
     let requires_spends = payloads::includes_nu9(heights, nu9);
     let payloads = requires_spends && options.fetch_payloads();
@@ -459,14 +488,7 @@ where
         pool_types: pools,
     };
     let stream = client.get_block_range(range).await?.into_inner();
-    let compact_blocks = payloads::receive(stream, heights, payloads).await?;
-
-    db_cache
-        .insert(compact_blocks)
-        .await
-        .map_err(Error::Cache)?;
-
-    Ok(())
+    payloads::receive(stream, heights, payloads).await
 }
 
 #[cfg(feature = "sync")]
