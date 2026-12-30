@@ -335,6 +335,24 @@ fn a_payment_needs_the_keys_behind_the_switched_key_that_the_account_stores() {
     ));
 }
 
+/// Storing a key switch records the keys that built it, so they have to be the signer's own.
+#[test]
+fn a_signer_approves_only_what_its_own_keys_built() {
+    let mut st = fund(wallet(), Pool::Ironwood, 500_000, 0, 1, false);
+    let network = *st.network();
+    let account = st.test_account().unwrap().id();
+    let request = Request::KeySwitch(OldPool::Ironwood);
+    let proposal = propose(st.wallet().db(), &network, account, request, MIN).unwrap();
+    let tree = store_head(&mut st);
+    // The account's viewing key with the Bonsai key of another wallet, which approves.
+    let legacy = st.test_account_orchard().unwrap().clone();
+    let other = stranger(&st);
+    let mixed = ViewingKeys::from_keystone(&legacy, &other.keystone_shares()).unwrap();
+    let unsigned = prepare(st.wallet().db(), &network, &mixed, &proposal, &tree, None).unwrap();
+    let why = "The keys do not match the selected account";
+    assert!(matches!(other.approve(&unsigned), Err(TransactionError::Invalid(e)) if e == why));
+}
+
 /// The notes that `proposal` spends.
 fn inputs<A>(proposal: &Proposal<A>) -> Vec<OutputRef> {
     let notes = proposal.terms().inputs().iter().map(|(note, _)| {

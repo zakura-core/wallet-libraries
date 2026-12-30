@@ -469,9 +469,12 @@ pub(super) fn payment_inputs(fives: usize, two: bool) -> Range<u16> {
 impl SpendingKeys {
     /// Approves `unsigned`, which spends the inputs and pays the outputs that were reviewed.
     pub fn approve<A>(&self, unsigned: &Unsigned<A>) -> Result<Approval, Error> {
-        let built = &unsigned.built;
-        let signer = self.signer();
-        if signer.public_key() != built.keys.public_key {
+        let (built, signer) = (&unsigned.built, self.signer());
+        // A key switch proves the old key, and storing it records the new one, made from both.
+        let keys = &built.keys;
+        if signer.public_key() != keys.public_key
+            || FullViewingKey::from(&self.orchard) != keys.legacy
+        {
             return Err(Error::Invalid(WRONG_KEYS));
         }
         let sighash = built.effects.sighash();
