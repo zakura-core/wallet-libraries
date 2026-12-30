@@ -13,6 +13,8 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- Store recovered Ironwood sends without inventing a destination or replacing an address saved when the payment was created.
+
 - Save compact Ironwood data and hybrid address progress with the scanned range.
 
 - `WalletDb::set_switched_ironwood_key` records the viewing key of an account's

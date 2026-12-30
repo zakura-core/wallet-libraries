@@ -6317,6 +6317,42 @@ pub(crate) fn put_sent_output<P: consensus::Parameters>(
     value: Zatoshis,
     memo: Option<&MemoBytes>,
 ) -> Result<(), SqliteClientError> {
+    let destination = recipient_params(conn, params, from_account_uuid, recipient)?;
+    upsert_sent_output(conn, tx_ref, output_index, destination, value, memo)
+}
+
+/// A recovered Ironwood note does not contain the full hybrid destination.
+/// The upsert preserves any address the wallet recorded when it sent the payment.
+#[cfg(feature = "orchard")]
+pub(crate) fn put_recovered_ironwood_send(
+    conn: &rusqlite::Transaction,
+    tx_ref: TxRef,
+    sent: &zcash_client_backend::DecryptedOutput<::orchard::Note, AccountUuid>,
+) -> Result<(), SqliteClientError> {
+    let from = get_account_ref(conn, *sent.account())?;
+    upsert_sent_output(
+        conn,
+        tx_ref,
+        sent.index(),
+        (from, None, None, PoolType::Shielded(ShieldedPool::Ironwood)),
+        sent.note_value(),
+        Some(sent.memo()),
+    )
+}
+
+fn upsert_sent_output(
+    conn: &rusqlite::Transaction,
+    tx_ref: TxRef,
+    output_index: usize,
+    (from_account_id, to_address, to_account_id, pool_type): (
+        AccountRef,
+        Option<String>,
+        Option<AccountRef>,
+        PoolType,
+    ),
+    value: Zatoshis,
+    memo: Option<&MemoBytes>,
+) -> Result<(), SqliteClientError> {
     let mut stmt_upsert_sent_output = conn.prepare_cached(
         "INSERT INTO sent_notes (
             transaction_id, output_pool, output_index, from_account_id,
@@ -6332,8 +6368,6 @@ pub(crate) fn put_sent_output<P: consensus::Parameters>(
             memo = IFNULL(:memo, memo)",
     )?;
 
-    let (from_account_id, to_address, to_account_id, pool_type) =
-        recipient_params(conn, params, from_account_uuid, recipient)?;
     let sql_args = named_params![
         ":transaction_id": tx_ref.0,
         ":output_pool": &pool_code(pool_type),

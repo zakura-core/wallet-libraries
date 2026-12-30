@@ -747,6 +747,69 @@ impl<CaErr, DbErr, TrErr> From<tonic::Status> for Error<CaErr, DbErr, TrErr> {
     }
 }
 
+#[cfg(all(
+    feature = "sync",
+    any(feature = "hybrid-kem", all(test, feature = "orchard"))
+))]
+fn read_enhancement_transaction(
+    params: &impl Parameters,
+    bytes: &[u8],
+    mined: Option<BlockHeight>,
+) -> Result<zcash_primitives::transaction::Transaction, tonic::Status> {
+    use zcash_protocol::consensus::BranchId;
+    let read = |branch| {
+        crate::data_api::read_history_transaction(bytes, branch)
+            .map_err(|_| tonic::Status::data_loss("Invalid transaction"))
+    };
+    if let Some(height) = mined {
+        return read(BranchId::for_height(params, height));
+    }
+
+    // V5 and later carry their own branch. For older transactions use the
+    // same expiry-height rule as SQLite, never a guessed network upgrade.
+    let tx = read(BranchId::Sprout)?;
+    if tx.version().has_orchard() {
+        Ok(tx)
+    } else if tx.expiry_height() > BlockHeight::from(0) {
+        read(BranchId::for_height(params, tx.expiry_height()))
+    } else {
+        Err(tonic::Status::failed_precondition(
+            "Legacy transaction needs a mined height or a nonzero expiry height",
+        ))
+    }
+}
+
+/// Fetch only public enhancement work with GetTransaction, separately from range scanning.
+/// Call this only on a connection authorized to see the public transaction IDs.
+#[cfg(all(feature = "sync", feature = "hybrid-kem"))]
+pub async fn enhance_public<P: Parameters, ChT, D: crate::data_api::enhance_pir::EnhancementStore>(
+    client: &mut CompactTxStreamerClient<ChT>,
+    params: &P,
+    network: crate::pq_shielded::hybrid_ironwood::Network,
+    db: &mut D,
+) -> Result<usize, crate::pq_shielded::hybrid_ironwood::EnhancementError<D::Error, tonic::Status>>
+where
+    ChT: GrpcService<TonicBody>,
+    ChT::Error: Into<StdError>,
+    ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    crate::pq_shielded::hybrid_ironwood::enhance_public(params, network, db, async |id, height| {
+        let reply = client
+            .get_transaction(service::TxFilter {
+                hash: id.as_ref().to_vec(),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        if height.is_some_and(|h| u64::from(h) != reply.height) {
+            return Err(tonic::Status::data_loss("Unexpected mined height"));
+        }
+        read_enhancement_transaction(params, &reply.data, height)
+    })
+    .await
+}
+
 #[cfg(all(test, feature = "sync", feature = "orchard"))]
 mod tests {
     use std::{
@@ -771,6 +834,44 @@ mod tests {
     };
 
     use super::update_subtree_roots;
+
+    #[test]
+    fn enhancement_uses_the_mined_height_or_transaction_evidence_for_the_branch() {
+        use super::read_enhancement_transaction;
+        use zcash_primitives::transaction::{Authorized, TransactionData, TxVersion};
+        use zcash_protocol::consensus::{
+            BlockHeight, BranchId, NetworkUpgrade, Parameters, TEST_NETWORK,
+        };
+        let height = TEST_NETWORK
+            .activation_height(NetworkUpgrade::Sapling)
+            .unwrap();
+        let encode = |version, branch, expiry| {
+            let tx = TransactionData::<Authorized>::from_parts(
+                version, branch, 0, expiry, None, None, None, None,
+            )
+            .freeze()
+            .unwrap();
+            let mut bytes = vec![];
+            tx.write(&mut bytes).unwrap();
+            bytes
+        };
+        let read = |bytes: &[u8], mined| {
+            read_enhancement_transaction(&TEST_NETWORK, bytes, mined)
+                .map(|tx| tx.consensus_branch_id())
+        };
+        let zero = BlockHeight::from(0);
+        let legacy = encode(TxVersion::V4, BranchId::Sapling, zero);
+        assert_eq!(read(&legacy, Some(height)).unwrap(), BranchId::Sapling);
+        assert_eq!(
+            read(&legacy, None).unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        let expiring = encode(TxVersion::V4, BranchId::Sapling, height + 10);
+        assert_eq!(read(&expiring, None).unwrap(), BranchId::Sapling);
+        let modern = encode(TxVersion::V5, BranchId::Nu5, zero);
+        assert_eq!(read(&modern, None).unwrap(), BranchId::Nu5);
+        assert_eq!(read(&[], None).unwrap_err().code(), tonic::Code::DataLoss);
+    }
 
     #[derive(Clone)]
     struct CountingGrpcService(Arc<AtomicUsize>);

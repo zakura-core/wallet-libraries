@@ -2750,6 +2750,93 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R: Rng> Tran
     }
 }
 
+#[cfg(feature = "orchard")]
+use zcash_client_backend::data_api::enhance_pir::{EnhancementContext, EnhancementStore};
+
+#[cfg(feature = "orchard")]
+fn public_context<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R>(
+    db: &WalletDb<C, P, CL, R>,
+    id: TxId,
+) -> Result<Option<EnhancementContext>, SqliteClientError> {
+    use prost::Message;
+    use rusqlite::OptionalExtension;
+    if !db
+        .transaction_enhancement_work()?
+        .iter()
+        .any(|work| matches!(work,TransactionEnhancementWork::Public(req) if req.txid()==id))
+    {
+        return Ok(None);
+    }
+    let mined = match db.get_tx_height(id)? {
+        Some(height) => match db.get_block_hash(height)? {
+            Some(hash) => Some((height, hash)),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    let stored = db
+        .conn
+        .borrow()
+        .query_row(
+            "SELECT height,block_hash,compact FROM hybrid_compact_transactions WHERE txid=?1",
+            [id.as_ref()],
+            |r| {
+                Ok((
+                    r.get::<_, u32>(0)?,
+                    r.get::<_, [u8; 32]>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let compact = if let Some((height, hash, bytes)) = stored {
+        if mined != Some((height.into(), BlockHash(hash))) {
+            return Ok(None);
+        }
+        Some(
+            zcash_client_backend::proto::compact_formats::CompactTx::decode(&*bytes)
+                .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+    Ok(Some(EnhancementContext { mined, compact }))
+}
+
+#[cfg(feature = "orchard")]
+impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R: Rng>
+    EnhancementStore for WalletDb<C, P, CL, R>
+{
+    fn public_context(&self, id: TxId) -> Result<Option<EnhancementContext>, Self::Error> {
+        public_context(self, id)
+    }
+    fn apply_public(
+        &mut self,
+        expected: &EnhancementContext,
+        tx: DecryptedTransaction<'_, Transaction, AccountUuid>,
+        recovered_sends: &[zcash_client_backend::DecryptedOutput<orchard::Note, AccountUuid>],
+    ) -> Result<bool, Self::Error> {
+        self.transactionally(|db| {
+            if public_context(db, tx.tx().txid())?.as_ref() != Some(expected) {
+                return Ok(false);
+            }
+            let id = tx.tx().txid();
+            db.store_decrypted_tx(tx)?;
+            if !recovered_sends.is_empty() {
+                let tx_ref = db.conn.0.query_row(
+                    "SELECT id_tx FROM transactions WHERE txid = ?1",
+                    [id.as_ref()],
+                    |row| row.get(0).map(TxRef),
+                )?;
+                for sent in recovered_sends {
+                    wallet::put_recovered_ironwood_send(db.conn.0, tx_ref, sent)?;
+                }
+            }
+            Ok(true)
+        })
+    }
+}
+
 /// Without Orchard support, only public payload work exists: no transaction can be privately
 /// protected, and no Enhance PIR snapshot can be accepted.
 impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> EnhancePirRead

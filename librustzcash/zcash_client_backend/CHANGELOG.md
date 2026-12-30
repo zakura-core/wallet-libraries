@@ -13,6 +13,8 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- Public enhancement uses the mined height or transaction evidence to read older payments. Legacy payments with neither a height nor an expiry stay pending.
+
 - Compact scans with hybrid support track validated receipts and change alongside other Ironwood notes.
 
 - `sync::run_with_options` can request complete Ironwood JoinSplit payloads

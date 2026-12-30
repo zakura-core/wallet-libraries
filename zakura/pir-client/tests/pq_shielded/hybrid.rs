@@ -6,6 +6,14 @@ fn payment_pair(
     st: &Wallet,
     index: u8,
 ) -> (zcash_primitives::transaction::Transaction, orchard::Note) {
+    mixed_payment(st, index, false)
+}
+
+fn mixed_payment(
+    st: &Wallet,
+    index: u8,
+    sent_by_wallet: bool,
+) -> (zcash_primitives::transaction::Transaction, orchard::Note) {
     use orchard::{
         Note, Proof,
         note::{NoteVersion, Nullifier, RandomSeed, Rho},
@@ -20,10 +28,20 @@ fn payment_pair(
     };
     let view = ViewingKey::new(keys(st).payment_viewing_key().unwrap());
     let to = view.receiver_at(u32::from(index), zip32::Scope::External);
-    let ovk = stranger(st)
-        .payment_viewing_key()
-        .unwrap()
-        .to_ovk(zip32::Scope::External);
+    let other = ViewingKey::new(stranger(st).payment_viewing_key().unwrap());
+    let hybrid_to = if sent_by_wallet {
+        other.receiver_at(0u32, zip32::Scope::External)
+    } else {
+        to.clone()
+    };
+    let ovk = (if sent_by_wallet {
+        keys(st)
+    } else {
+        stranger(st)
+    })
+    .payment_viewing_key()
+    .unwrap()
+    .to_ovk(zip32::Scope::External);
     let note = |byte, receiver: &Address| {
         let rho = Rho::from_bytes(&[byte; 32]).unwrap();
         let seed = RandomSeed::from_bytes([byte; 32], &rho).unwrap();
@@ -52,8 +70,8 @@ fn payment_pair(
         (output, payload)
     };
     let pair = [2 * index + 1, 2 * index + 2];
-    let first = note(pair[0], &to);
-    let (hybrid, payload) = encrypt(&first, "hybrid", &to);
+    let first = note(pair[0], &hybrid_to);
+    let (hybrid, payload) = encrypt(&first, "hybrid", &hybrid_to);
     let (other, other_payload) = JoinSplitOutput::encrypt(
         Some(&ovk),
         note(pair[1], &to),
@@ -283,4 +301,250 @@ fn hybrid_scan_rejects_a_key_registered_during_the_first_read() {
     assert_eq!(receipt_count(&st, &tx), 0);
     st.scan_cached_blocks(height, 1);
     assert_eq!(receipt_count(&st, &tx), 2);
+}
+
+use zcash_client_backend::{
+    data_api::{
+        enhance_pir::{EnhancePirRead, EnhancementMode, TransactionEnhancementWork},
+        transparent_ledger::TransparentLedgerMode,
+    },
+    pq_shielded::hybrid_ironwood::{Network, enhance_public},
+    wallet::NoteId,
+};
+use zcash_protocol::ShieldedPool;
+
+const NETWORK: Network = Network::regtest([5; 32]);
+
+fn ready_wallet() -> Wallet {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(5);
+    st
+}
+
+#[tokio::test]
+async fn mixed_receipt_uses_one_public_download_and_keeps_both_notes() {
+    let mut st = ready_wallet();
+    let params = *st.network();
+    let (tx, _) = payment_pair(&st, 9);
+    let id = tx.txid();
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    let mut body = Some(tx);
+    let mut calls = 0;
+    let result = enhance_public(&params, NETWORK, db, async |req, at| {
+        if req != id {
+            return Err("unexpected funding request");
+        }
+        assert_eq!(at, Some(height));
+        calls += 1;
+        Ok(body.take().unwrap())
+    })
+    .await;
+    assert_eq!(result.unwrap(), 1);
+    assert_eq!(calls, 1);
+    for (index, text) in [(0, "hybrid"), (1, "ordinary")] {
+        let note = NoteId::new(id, ShieldedPool::Ironwood, index);
+        assert_eq!(
+            db.get_memo(note).unwrap(),
+            Some(text.parse::<Memo>().unwrap())
+        );
+    }
+    let count:u32=st.wallet().conn().query_row("SELECT COUNT(*) FROM ironwood_received_notes n JOIN transactions t ON n.transaction_id=t.id_tx WHERE t.txid=?1",
+        [id.as_ref()],|row|row.get(0)).unwrap();
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
+async fn private_enhancement_never_falls_back_to_public_transport() {
+    let mut st = ready_wallet();
+    let params = *st.network();
+    let (tx, _) = payment_pair(&st, 9);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::PrivateIronwood);
+    let before = db.transaction_enhancement_work().unwrap();
+    assert!(
+        before
+            .iter()
+            .any(|work| matches!(work, TransactionEnhancementWork::Private(_)))
+    );
+    let applied = enhance_public(&params, NETWORK, db, async |_, _| -> Result<_, ()> {
+        panic!("private lookup")
+    })
+    .await
+    .unwrap();
+    assert_eq!(applied, 0);
+    assert_eq!(before, db.transaction_enhancement_work().unwrap());
+}
+
+#[tokio::test]
+async fn a_recovered_send_does_not_invent_a_payment_address() {
+    let mut st = ready_wallet();
+    let params = *st.network();
+    let (tx, _) = mixed_payment(&st, 9, true);
+    let id = tx.txid();
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    let mut body = Some(tx);
+    enhance_public(&params, NETWORK, db, async |_, _| {
+        Ok::<_, ()>(body.take().unwrap())
+    })
+    .await
+    .unwrap();
+    let sent: (u64, Option<String>, Option<i64>) = st
+        .wallet()
+        .conn()
+        .query_row(
+            "SELECT s.value, s.to_address, s.to_account_id FROM sent_notes s
+         JOIN transactions t ON t.id_tx = s.transaction_id
+         WHERE t.txid = ?1 AND s.output_index = 0",
+            [id.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(sent, (50_000, None, None));
+}
+
+#[tokio::test]
+async fn pre_nu9_public_enhancement_matches_ordinary_wallet_history() {
+    use orchard::{
+        Anchor, Proof,
+        builder::{Builder, BundleType},
+        bundle::{Authorized, BundleVersion},
+        primitives::redpallas::Signature,
+        value::NoteValue,
+    };
+    use transparent::{
+        address::Script,
+        bundle::{self, OutPoint, TxIn},
+    };
+    use zcash_client_backend::data_api::wallet::decrypt_and_store_transaction;
+    use zcash_primitives::transaction::TransactionData;
+    use zcash_protocol::value::ZatBalance;
+
+    for shared in [false, true] {
+        let mut st = wallet();
+        store_switched_key(&mut st);
+        st.generate_and_scan_empty_blocks(2);
+        let params = *st.network();
+        let account = st.test_account().unwrap().id();
+        let key = st.test_account_orchard().unwrap();
+        // The last block before NU9 contains both ordinary pools. Only the note
+        // encryption is under test, so the proof and signatures are placeholders.
+        let bundle = |version: BundleVersion, text| {
+            let mut builder = Builder::new(
+                BundleType::DEFAULT,
+                version,
+                version.default_flags(),
+                Anchor::empty_tree(),
+            )
+            .unwrap();
+            let amount = NoteValue::from_raw(50_000);
+            let message = *memo(text).as_array();
+            if version == BundleVersion::orchard_v3() {
+                // NU8 permits Orchard change but disables cross-address Orchard payments.
+                let change = key.address_at(0u32, zip32::Scope::Internal);
+                builder
+                    .add_change_output(key.clone(), None, change, amount, message)
+                    .unwrap();
+            } else {
+                let to = key.address_at(0u32, zip32::Scope::External);
+                builder.add_output(None, to, amount, message).unwrap();
+            }
+            let (bundle, positions) = builder
+                .build::<ZatBalance>(rand_10::rng())
+                .unwrap()
+                .unwrap();
+            let index = u16::try_from(positions.output_action_index(0).unwrap()).unwrap();
+            (
+                bundle.map_authorization(
+                    &mut (),
+                    |_, _, _| Signature::from([0; 64]),
+                    |_, _| Authorized::from_parts(Proof::new(vec![]), Signature::from([0; 64])),
+                ),
+                index,
+            )
+        };
+        let (orchard, oi) = bundle(BundleVersion::orchard_v3(), "Orchard");
+        let (ironwood, ii) = bundle(BundleVersion::ironwood_v3(), "Ironwood");
+        let tx = TransactionData::from_parts_v6(
+            BranchId::Nu8,
+            0,
+            (ACTIVATION + 2).into(),
+            Some(bundle::Bundle {
+                vin: vec![TxIn::from_parts(
+                    OutPoint::new([1; 32], 0),
+                    Script::default(),
+                    u32::MAX,
+                )],
+                vout: vec![],
+                authorization: bundle::Authorized,
+            }),
+            None,
+            Some(orchard),
+            Some(ironwood),
+        )
+        .unwrap()
+        .freeze()
+        .unwrap();
+        let id = tx.txid();
+        let (height, _) = st.generate_next_block_from_tx(1, &tx);
+        assert_eq!(BranchId::for_height(&params, height), BranchId::Nu8);
+        assert_eq!(BranchId::for_height(&params, height + 1), BranchId::Nu9);
+        st.wallet_mut().update_chain_tip(height).unwrap();
+        st.scan_cached_blocks(height, 1);
+        let db = st.wallet_mut().db_mut();
+        db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+        db.set_enhancement_mode(EnhancementMode::Standard);
+        let counts = db.hybrid_address_counts().unwrap();
+        if shared {
+            let mut body = Some(tx);
+            let applied = enhance_public(&params, NETWORK, db, async |requested, mined| {
+                assert_eq!((requested, mined), (id, Some(height)));
+                Ok::<_, ()>(body.take().unwrap())
+            })
+            .await
+            .unwrap();
+            assert_eq!(applied, 1);
+        } else {
+            decrypt_and_store_transaction(&params, db, &tx, Some(height)).unwrap();
+        }
+        for (pool, index, text) in [
+            (ShieldedPool::Orchard, oi, "Orchard"),
+            (ShieldedPool::Ironwood, ii, "Ironwood"),
+        ] {
+            assert_eq!(
+                db.get_memo(NoteId::new(id, pool, index)).unwrap(),
+                Some(text.parse::<Memo>().unwrap())
+            );
+        }
+        assert_eq!(db.hybrid_address_counts().unwrap(), counts);
+        assert_eq!(
+            st.get_total_balance(account),
+            Zatoshis::const_from_u64(100_000)
+        );
+        let history: (u32, i64, u32) = st
+            .wallet()
+            .conn()
+            .query_row(
+                "SELECT COUNT(*), SUM(account_balance_delta), mined_height
+             FROM v_transactions WHERE txid = ?1",
+                [id.as_ref()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(history, (1, 100_000, u32::from(height)));
+    }
 }
