@@ -1,7 +1,7 @@
 //! Payments whose notes are encrypted under both an ECDH and an ML-KEM-1024 secret.
 //!
-//! Every build with `orchard` reads these payments. The experimental `hybrid-kem` feature adds
-//! what a wallet needs to give out hybrid addresses.
+//! Every build with `orchard` reads these payments. The experimental `hybrid-kem` feature is for
+//! wallets that issue hybrid addresses or pay them.
 //! See `docs/hybrid-delivery.md` for the provisional address format.
 //!
 //! Use [`AccountTracker`] for both directions or [`IncomingTracker`] for external receipts.
@@ -10,7 +10,7 @@ use std::{fmt, sync::Arc};
 
 use libcrux_ml_kem::mlkem1024::MlKem1024KeyPair;
 use orchard::keys::{OutgoingViewingKey, PreparedIncomingViewingKey, Scope};
-#[cfg(test)]
+#[cfg(any(test, feature = "hybrid-kem"))]
 use orchard::note_encryption::JoinSplitOutput;
 use zcash_keys::hybrid::delivery::{self, tags};
 pub use zcash_keys::hybrid::{
@@ -135,6 +135,13 @@ mod history;
 #[cfg(feature = "hybrid-kem")]
 #[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
 pub use history::{WalletHistory, replay_block};
+#[cfg(feature = "hybrid-kem")]
+mod build;
+#[cfg(feature = "hybrid-kem")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
+pub use build::create;
+#[cfg(all(feature = "hybrid-kem", feature = "test-dependencies"))]
+pub use build::create_with_before_store;
 mod enhance;
 use crate::{
     DecryptedOutput, TransferType,

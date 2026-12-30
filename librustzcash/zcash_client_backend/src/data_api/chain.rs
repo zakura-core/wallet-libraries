@@ -1056,8 +1056,8 @@ where
         issued: data_db.hybrid_address_counts().map_err(Error::Wallet)?,
         discovered: HashMap::new(),
     };
-    // A late spend link removes the note from the unspent set. Recover its
-    // transaction by ID on the repeat scan without loading all spent notes.
+    // A previous scan may have seen the spend without the hybrid payloads.
+    // Recover it by ID on a repeat scan even if we no longer track the input.
     #[cfg(feature = "orchard")]
     let mut known_spends = match hybrid.tip {
         Some((tip, _)) if tip >= from_height && !hybrid.keys.is_empty() => {

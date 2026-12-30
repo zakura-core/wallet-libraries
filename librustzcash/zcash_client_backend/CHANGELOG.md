@@ -9,6 +9,10 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- Hybrid payment creation rechecks sender history and inputs in the same write transaction that saves the payment. Custom stores must implement `HybridPaymentStore`.
+
+- Compact scans include Ironwood spends without a paired output in the wallet's spend journal.
+
 - Hybrid scans reject key changes during decryption and finish queued rescans before returning.
 
 ### Added
@@ -19,8 +23,8 @@ and this library adheres to Rust's notion of
 
 - Compact scans with hybrid support track validated receipts and change alongside other Ironwood notes.
 
-- Every wallet built with `orchard` finds hybrid Ironwood payments. The `hybrid-kem` feature is
-  only needed to issue hybrid addresses and to replay a wallet's hybrid history.
+- Every wallet built with `orchard` finds hybrid Ironwood payments. Only wallets that
+  issue hybrid addresses or pay them need the `hybrid-kem` feature. Others refuse to pay one.
 - From NU9, `sync::run` downloads Ironwood JoinSplit payloads (1,690 bytes per output) and
   requires a server that serves them and unpaired shielded spends. Set
   `SyncOptions::ironwood_payloads` to false in `sync::run_with_options` to skip the payloads

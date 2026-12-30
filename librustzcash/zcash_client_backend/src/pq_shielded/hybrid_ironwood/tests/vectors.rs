@@ -8,11 +8,12 @@ use zcash_protocol::consensus::TEST_NETWORK;
 
 use super::*;
 use crate::pq_shielded::{
-    SpendingKeys,
+    Payment, SpendingKeys,
     hybrid_ironwood::{
         delivery::{test_decode, test_outgoing_key},
         tags::{Sequence, channel_secret, key_digest},
     },
+    receiver,
 };
 
 const VECTORS: &str = include_str!("../../../../../../docs/hybrid-delivery-vectors.json");
@@ -88,6 +89,11 @@ fn vectors() -> Value {
         let parsed = UnifiedAddress::decode(&TEST_NETWORK, &encoded).unwrap();
         assert_eq!(parsed.encode(&TEST_NETWORK), encoded);
         assert!(Address::parse(NETWORK.kind, &encoded).is_none());
+        let payment = Payment::without_memo(encoded.parse().unwrap(), Zatoshis::const_from_u64(1));
+        assert!(matches!(
+            receiver(&TEST_NETWORK, &payment),
+            Err("Unsupported PQHybridIronwood delivery scheme")
+        ));
         json!({
             "scheme": scheme,
             "data_len": data_len,

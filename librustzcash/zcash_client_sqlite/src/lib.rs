@@ -937,7 +937,16 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
     where
         F: FnOnce(&mut WalletDb<SqlTransaction<'_>, &P, &CL, &mut R>) -> Result<A, E>,
     {
-        let tx = self.conn.borrow_mut().transaction()?;
+        self.write_transaction(rusqlite::Connection::transaction, E::from, f)
+    }
+
+    fn write_transaction<A, E>(
+        &mut self,
+        begin: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<rusqlite::Transaction<'_>>,
+        map_error: impl Fn(rusqlite::Error) -> E,
+        f: impl FnOnce(&mut WalletDb<SqlTransaction<'_>, &P, &CL, &mut R>) -> Result<A, E>,
+    ) -> Result<A, E> {
+        let tx = begin(self.conn.borrow_mut()).map_err(&map_error)?;
         #[cfg(feature = "orchard")]
         let session = self.enhance_pir_session.transaction();
         let transparent_session = self.transparent_pir_session.transaction();
@@ -961,7 +970,7 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             defer_bulk_nullifier_prune: false,
         };
         let result = f(&mut wdb)?;
-        tx.commit()?;
+        tx.commit().map_err(map_error)?;
         #[cfg(feature = "orchard")]
         session.commit();
         transparent_session.commit();
@@ -1753,6 +1762,36 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
             },
         )?;
         rows.collect()
+    }
+}
+
+#[cfg(feature = "orchard")]
+impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R: Rng>
+    zcash_client_backend::data_api::HybridPaymentStore for WalletDb<C, P, CL, R>
+{
+    fn store_hybrid_payment<
+        T: zcash_client_backend::data_api::HybridPayment<Self::AccountId, Self::Error>,
+    >(
+        &mut self,
+        payment: T,
+    ) -> Result<TxId, T::Error> {
+        self.write_transaction(
+            |conn| conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
+            |error| T::wallet_error(error.into()),
+            |writer| payment.store(writer),
+        )
+    }
+}
+
+#[cfg(feature = "orchard")]
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R>
+    zcash_client_backend::data_api::PendingIronwoodSpends for WalletDb<C, P, CL, R>
+{
+    fn get_unmined_ironwood_spends(
+        &self,
+        account: Self::AccountId,
+    ) -> Result<Vec<TxId>, Self::Error> {
+        wallet::orchard::get_unmined_ironwood_spends(self.conn.borrow(), account)
     }
 }
 
