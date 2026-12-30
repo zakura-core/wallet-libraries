@@ -8,8 +8,8 @@ use zcash_client_backend::{
         wallet::{ConfirmationsPolicy, input_selection::LockFilter},
     },
     pq_shielded::{
-        Error as TransactionError, IronwoodReceiver, Payment, Request, SpendingKeys, create,
-        propose,
+        Error as TransactionError, IronwoodReceiver, OldPool, Payment, Request, SpendingKeys,
+        create, propose,
     },
     pq_transparent::export_pq_receivers,
     proto::{compact_formats::CompactBlock, service::RawTransaction},
@@ -96,8 +96,8 @@ pub(super) async fn run(
         // The notes take two key switches.
         Phase::WithdrawAndSwitch => vec![
             withdrawal(&network, iw.height),
-            Request::KeySwitch,
-            Request::KeySwitch,
+            Request::KeySwitch(OldPool::Orchard),
+            Request::KeySwitch(OldPool::Orchard),
         ],
         Phase::Split => {
             let half = (smallest - TWO_NOTE_PAYMENT_FEE) / 2;

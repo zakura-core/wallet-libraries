@@ -3143,6 +3143,8 @@ pub struct SentTransaction<'a, AccountId> {
     fee_amount: Zatoshis,
     #[cfg(feature = "transparent-inputs")]
     utxos_spent: &'a [OutPoint],
+    #[cfg(feature = "orchard")]
+    switched_key: Option<&'a orchard::keys::FullViewingKey>,
 }
 
 impl<'a, AccountId> SentTransaction<'a, AccountId> {
@@ -3175,7 +3177,26 @@ impl<'a, AccountId> SentTransaction<'a, AccountId> {
             fee_amount,
             #[cfg(feature = "transparent-inputs")]
             utxos_spent,
+            #[cfg(feature = "orchard")]
+            switched_key: None,
         }
+    }
+
+    /// Records `key` as the funding account's switched Ironwood key together with the
+    /// transaction, which pays its change to that key. See
+    /// [`WalletRead::get_switched_ironwood_keys`].
+    #[cfg(feature = "orchard")]
+    pub fn with_switched_key(self, key: &'a orchard::keys::FullViewingKey) -> Self {
+        Self {
+            switched_key: Some(key),
+            ..self
+        }
+    }
+
+    /// Returns the switched Ironwood key to record for the funding account, if any.
+    #[cfg(feature = "orchard")]
+    pub fn switched_key(&self) -> Option<&orchard::keys::FullViewingKey> {
+        self.switched_key
     }
 
     /// Returns the transaction that was sent.

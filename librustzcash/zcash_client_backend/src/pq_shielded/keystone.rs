@@ -1,12 +1,11 @@
-//! What a wallet and a Keystone tell each other by QR code: the device's keys once, and then the
-//! approval of each transaction.
+//! What a wallet and a Keystone tell each other by QR code to approve a transaction.
 //!
-//! No PCZT describes a JoinSplit yet, so a request has the unsigned transaction with the full
-//! notes that it spends and makes. The device rebuilds the transaction from the notes, shows it,
-//! and approves the `SigHash` that it computes itself. The encoding is the device's `HWKS`, and
-//! only this version of it.
+//! No PCZT describes a JoinSplit yet, so a request has the full notes that the transaction spends
+//! and, for each note that it makes, everything but what the device fills in itself. It derives the
+//! change address and all other keys, builds the transaction, shows it, and approves the `SigHash`
+//! that it computes. The encoding is the device's `HWKS`, and only this version of it.
 use super::{
-    prove::{ApprovalKind, OpenJoinSplit, Witnesses, failed, payment_inputs},
+    prove::{ApprovalKind, OpenJoinSplit, Witnesses, payment_inputs},
     *,
 };
 use bonsai_reference::SIGNATURE_BYTES;
@@ -14,25 +13,23 @@ use orchard::{
     circuit::{KeySwitchAuthKey, KeySwitchAuthProof, ironwood_joinsplit::BonsaiAuthorization},
     hardware_wallet::{BONSAI_V2, payment_message},
 };
-use std::num::NonZeroI64;
-use zcash_primitives::transaction::v7::{
-    BundleData, BundleId, Envelope, ValuePoolDelta, orchard_key_switch::OrchardSpend,
-};
 
 const MAGIC: &[u8; 4] = b"HWKS";
-const VERSION: u8 = 14;
+const VERSION: u8 = 15;
 
-const KEYS_REQUEST: u8 = 1;
-const KEYS_REPLY: u8 = 2;
-const KEY_SWITCH_REQUEST: u8 = 3;
-const KEY_SWITCH_REPLY: u8 = 4;
-const PAYMENT_REQUEST: u8 = 5;
-const PAYMENT_REPLY: u8 = 6;
+const KEY_SWITCH_REQUEST: u8 = 1;
+const KEY_SWITCH_REPLY: u8 = 2;
+const PAYMENT_REQUEST: u8 = 3;
+const PAYMENT_REPLY: u8 = 4;
 
-/// The tag byte of a payment's JoinSplits.
-const PAYMENT_TAG: u8 = 1;
-/// The tag byte of a key switch's JoinSplits, which the commitment to the keys follows.
-const KEY_SWITCH_TAG: u8 = 3;
+/// The device makes the change address itself.
+const TO_CHANGE: u8 = 0;
+/// The text of an address follows, which the device shows and takes the receiver from.
+const TO_ADDRESS: u8 = 1;
+/// The receiver of a zero-value note follows.
+const TO_PADDING: u8 = 2;
+
+const BAD_REPLY: Error = Error::Invalid("The Keystone's answer isn't for this transaction");
 
 /// Starts a request or reply of this `kind`.
 fn start(kind: u8) -> Vec<u8> {
@@ -46,131 +43,176 @@ fn body(reply: &[u8], kind: u8) -> Result<&[u8], Error> {
         .ok_or(Error::Invalid("The Keystone answered another request"))
 }
 
-/// Asks a Keystone for the keys that [`ViewingKeys::from_keystone`] reads from its reply.
-pub fn keystone_keys_request() -> Vec<u8> {
-    start(KEYS_REQUEST)
-}
-
 impl ViewingKeys {
-    /// The keys in a Keystone's `reply` to [`keystone_keys_request`]. Check that
-    /// [`legacy_viewing_key`](Self::legacy_viewing_key) is that of the account. The reply isn't
-    /// signed, so one from somebody else could have their Bonsai key, which can spend what the new
-    /// addresses receive. Have the user check the first address of
+    /// The length of what a Keystone shares of each account.
+    pub const SHARED_BYTES: usize = PUBLIC_KEY_BYTES + 32;
+
+    /// The keys of the account that `legacy` views, from what a Keystone `shared` of it in the QR
+    /// code that connects a wallet.
+    ///
+    /// Nothing there proves that the two belong together. Somebody else's Bonsai key could spend
+    /// what the new addresses receive, so have the user check the first address of
     /// [`payment_viewing_key`](Self::payment_viewing_key) on the device before it is shared.
-    pub fn from_keystone(reply: &[u8]) -> Result<Self, Error> {
-        let keys = body(reply, KEYS_REPLY)?;
-        (keys.try_into().ok().and_then(Self::from_bytes))
-            .ok_or(Error::Invalid("The Keystone sent invalid keys"))
+    pub fn from_keystone(
+        legacy: &FullViewingKey,
+        shared: &[u8; Self::SHARED_BYTES],
+    ) -> Option<Self> {
+        let (public_key, secret) = shared.split_first_chunk()?;
+        let secret = TrapdoorSecret::from_bytes(secret.try_into().ok()?);
+        Self::new(legacy.clone(), secret, *public_key)
     }
 }
 
-impl<A> Unsigned<A> {
+impl<A: Copy> Draft<A> {
     /// Asks a Keystone to approve the transaction. It has to show everything that it approves, so
-    /// it takes no transparent coins, and no memo with more than printable ASCII and line feeds.
-    /// It shows the recipient's address as the [`Payment`] has it, so give that the one that the
-    /// user entered.
+    /// it takes no memo with more than printable ASCII and line feeds. It shows the recipient's
+    /// address as the [`Payment`] has it, so give that the one that the user entered.
+    ///
+    /// The device needs almost two minutes to approve a key switch.
     pub fn keystone_request(&self) -> Result<Vec<u8>, Error> {
-        if self.coins.is_some() {
-            return Err(Error::Invalid("A Keystone can't approve transparent coins"));
-        }
-        let built = &self.built;
-        let mut outputs = built.joinsplits.iter().flat_map(|js| &js.outputs);
-        if !outputs.all(|(_, memo)| shows(memo)) {
+        if !self.outputs.iter().all(|output| shows(&output.memo)) {
             return Err(Error::Invalid("A Keystone can't show this memo"));
         }
-        let key_switch = match &built.witnesses {
+        let (built, sighash) = match &self.keys {
+            Some(keys) => {
+                let built = self.built(keys)?;
+                let sighash = built.effects.sighash();
+                (built, Some(sighash))
+            }
+            None => {
+                // The request has nothing that depends on the keys, so any others do.
+                let secret = TrapdoorSecret::from_bytes([0; 32]);
+                let legacy = self.inputs.legacy.clone();
+                let keys = ViewingKeys::new(legacy, secret, [0; PUBLIC_KEY_BYTES]);
+                (self.built(&keys.ok_or(Error::Invalid(WRONG_KEYS))?)?, None)
+            }
+        };
+        let orchard = match &built.witnesses {
             Witnesses::Payment { .. } => None,
-            Witnesses::KeySwitch(w) => Some(KeySwitchRequest {
-                commitment: w.commitment.to_bytes(),
-                orchard: (w.orchard.as_ref())
-                    .map(|(root, witnesses)| {
-                        let spends = (witnesses.iter())
-                            .map(|w| Ok((OrchardSpend::new(w).map_err(failed)?, w.notes())));
-                        Ok::<_, Error>((*root, spends.collect::<Result<_, Error>>()?))
-                    })
-                    .transpose()?,
-            }),
+            Witnesses::KeySwitch(w) => {
+                let witnesses = w.orchard.iter().flat_map(|(_, witnesses)| witnesses);
+                Some(witnesses.map(|w| w.notes()).collect::<Vec<_>>())
+            }
         };
-        let terms = &self.record.proposal.terms;
-        let to = match &terms.request {
-            Request::IronwoodPayment(payment) => payment.recipient_address().encode(),
-            _ => String::new(),
-        };
-        let fee = Zatoshis::const_from_u64(terms.fee);
-        let anchor = built.anchor.to_bytes();
-        request(
-            built.header,
+        let fee = Zatoshis::const_from_u64(self.proposal.terms.fee);
+        let (joinsplits, orchard) = (&built.joinsplits, orchard.as_deref());
+        Ok(request(
+            self.header,
             fee,
-            &built.joinsplits,
-            &to,
-            anchor,
-            key_switch,
-        )
+            sighash,
+            joinsplits,
+            &self.outputs,
+            orchard,
+        ))
     }
 
-    /// Checks a Keystone's `reply` to [`Self::keystone_request`]. The request can be shown again
-    /// if the reply is wrong.
-    pub fn read_keystone_approval(&self, reply: &[u8]) -> Result<Approval, Error> {
-        let built = &self.built;
-        let sighash = built.effects.sighash();
-        let kind = match &built.witnesses {
-            Witnesses::Payment { fives, two } => {
-                let body = body(reply, PAYMENT_REPLY)?;
-                let inputs = payment_inputs(fives.len(), two.is_some());
-                let message = payment_message(&sighash, &inputs);
-                let signature = body
-                    .strip_prefix(&built.public_key)
-                    .and_then(unprefixed)
-                    .and_then(|bytes| <[u8; SIGNATURE_BYTES]>::try_from(bytes).ok())
-                    .filter(|signature| {
-                        let (key, context) = (&built.public_key, BONSAI_V2.context);
-                        bonsai_reference::verify(key, &message, context, signature)
-                    });
-                signature.map(|signature| {
-                    ApprovalKind::Payment(Box::new(BonsaiAuthorization {
-                        public_key: built.public_key,
-                        inputs,
-                        signature,
-                    }))
-                })
-            }
-            Witnesses::KeySwitch(w) => {
-                let proof = unprefixed(body(reply, KEY_SWITCH_REPLY)?);
-                let proof = proof.map(|proof| KeySwitchAuthProof::from_bytes(proof.to_vec()));
-                let key = KeySwitchAuthKey::new().map_err(Error::Proof)?;
-                proof
-                    .filter(|proof| key.verify(&w.commitment, &sighash, proof))
-                    .map(ApprovalKind::KeySwitch)
-            }
+    /// The transaction that a Keystone approved with its `reply` to [`Self::keystone_request`],
+    /// and its approval. If the reply is wrong, the device can still answer the same request.
+    ///
+    /// The approval of a key switch proves that its [`ViewingKeys`] are the account's.
+    pub fn read_keystone_approval(&self, reply: &[u8]) -> Result<(Unsigned<A>, Approval), Error> {
+        if matches!(self.proposal.terms.request, Request::IronwoodPayment(_)) {
+            return self.read_signature(body(reply, PAYMENT_REPLY)?);
+        }
+        let reply = KeySwitchReply::read(body(reply, KEY_SWITCH_REPLY)?).ok_or(BAD_REPLY)?;
+        let secret = TrapdoorSecret::from_bytes(reply.secret);
+        let keys = ViewingKeys::new(self.inputs.legacy.clone(), secret, reply.public_key);
+        let unsigned = self.build(&keys.ok_or(BAD_REPLY)?)?;
+        let sighash = unsigned.built.effects.sighash();
+        if reply.sighash != sighash {
+            return Err(Error::Invalid("The Keystone built another transaction"));
+        }
+        let Witnesses::KeySwitch(w) = &unsigned.built.witnesses else {
+            return Err(BAD_REPLY);
         };
-        let kind = kind.ok_or(Error::Invalid(
-            "The Keystone's answer isn't for this transaction",
-        ))?;
-        Ok(Approval { sighash, kind })
+        // The proof is of the account's old keys and for this `SigHash`. That covers the notes that
+        // the keys from the reply made, and `ironwood_outputs` gives every transaction some.
+        let proof = KeySwitchAuthProof::from_bytes(reply.proof);
+        let key = KeySwitchAuthKey::new().map_err(Error::Proof)?;
+        if !key.verify(&w.commitment, &sighash, &proof) {
+            return Err(BAD_REPLY);
+        }
+        let kind = ApprovalKind::KeySwitch(proof);
+        Ok((unsigned, Approval { sighash, kind }))
+    }
+
+    /// The payment, and its approval in the `body` of the device's reply.
+    fn read_signature(&self, body: &[u8]) -> Result<(Unsigned<A>, Approval), Error> {
+        let keys = self.keys.as_ref().ok_or(Error::Invalid(WRONG_KEYS))?;
+        let unsigned = self.build(keys)?;
+        let sighash = unsigned.built.effects.sighash();
+        let Witnesses::Payment { fives, two } = &unsigned.built.witnesses else {
+            return Err(BAD_REPLY);
+        };
+        let public_key = keys.public_key;
+        let inputs = payment_inputs(fives.len(), two.is_some());
+        let message = payment_message(&sighash, &inputs);
+        let signature = (body.strip_prefix(&public_key))
+            .and_then(unprefixed)
+            .and_then(|bytes| <[u8; SIGNATURE_BYTES]>::try_from(bytes).ok())
+            .filter(|signature| {
+                bonsai_reference::verify(&public_key, &message, BONSAI_V2.context, signature)
+            })
+            .ok_or(BAD_REPLY)?;
+        let kind = ApprovalKind::Payment(Box::new(BonsaiAuthorization {
+            public_key,
+            inputs,
+            signature,
+        }));
+        Ok((unsigned, Approval { sighash, kind }))
+    }
+}
+
+/// A Keystone's reply to the request for a key switch.
+struct KeySwitchReply {
+    public_key: [u8; PUBLIC_KEY_BYTES],
+    /// See [`ViewingKeys`].
+    secret: [u8; 32],
+    /// That of the transaction that the device built.
+    sighash: [u8; 32],
+    proof: Vec<u8>,
+}
+
+impl KeySwitchReply {
+    /// Reads what follows the start of a reply.
+    fn read(body: &[u8]) -> Option<Self> {
+        let (public_key, body) = body.split_first_chunk()?;
+        let (secret, body) = body.split_first_chunk()?;
+        let (sighash, proof) = body.split_first_chunk()?;
+        Some(Self {
+            public_key: *public_key,
+            secret: *secret,
+            sighash: *sighash,
+            proof: unprefixed(proof)?.to_vec(),
+        })
     }
 }
 
 /// What a Keystone with these keys answers.
 #[cfg(any(test, feature = "test-dependencies"))]
 impl SpendingKeys {
-    /// Its reply to [`keystone_keys_request`].
-    pub fn keystone_keys_reply(&self) -> Vec<u8> {
-        let mut reply = start(KEYS_REPLY);
-        reply.extend(self.viewing_keys().expect("they are valid").to_bytes());
-        reply
+    /// What it shares of the account when a wallet connects.
+    pub fn keystone_shares(&self) -> [u8; ViewingKeys::SHARED_BYTES] {
+        let keys = self.viewing_keys().expect("they are valid");
+        let shared = [&keys.public_key[..], &keys.secret.to_bytes()].concat();
+        shared.try_into().expect("its length is fixed")
     }
 
-    /// Its reply to the [`Unsigned::keystone_request`] of `unsigned`.
-    pub fn keystone_approval_reply<A>(&self, unsigned: &Unsigned<A>) -> Result<Vec<u8>, Error> {
-        Ok(match self.approve(unsigned)?.kind {
-            ApprovalKind::Payment(approval) => {
+    /// Its reply to the [`Draft::keystone_request`] of `draft`.
+    pub fn keystone_approval_reply<A: Copy>(&self, draft: &Draft<A>) -> Result<Vec<u8>, Error> {
+        let keys = self.viewing_keys().ok_or(Error::Invalid(WRONG_KEYS))?;
+        let approval = self.approve(&draft.build(&keys)?)?;
+        Ok(match approval.kind {
+            ApprovalKind::Payment(payment) => {
                 let mut reply = start(PAYMENT_REPLY);
-                reply.extend(approval.public_key);
-                prefixed(&mut reply, &approval.signature);
+                reply.extend(payment.public_key);
+                prefixed(&mut reply, &payment.signature);
                 reply
             }
             ApprovalKind::KeySwitch(proof) => {
                 let mut reply = start(KEY_SWITCH_REPLY);
+                reply.extend(self.keystone_shares());
+                reply.extend(approval.sighash);
                 prefixed(&mut reply, proof.as_bytes());
                 reply
             }
@@ -185,131 +227,60 @@ fn shows(memo: &MemoBytes) -> bool {
         || (!text.is_empty() && text.iter().all(|c| matches!(c, b'\n' | b' '..=b'~')))
 }
 
-/// What a request has only for a key switch.
-struct KeySwitchRequest {
-    /// The commitment to the account's keys.
-    commitment: [u8; 64],
-    /// The root of the old Orchard tree, with what each proof under it spends and the notes of that.
-    orchard: Option<([u8; 32], Vec<OldNotes>)>,
-}
-
-/// What one proof spends from the old Orchard tree, and its notes.
-type OldNotes = (OrchardSpend, [orchard::Note; KEY_SWITCH_ORCHARD_INPUTS]);
-
-/// The request for a transaction with these `joinsplits` under the `anchor` of the Ironwood tree.
-/// The first output of each JoinSplit of a payment pays the address `to`, which is empty for a key
-/// switch.
+/// The request for a transaction whose `joinsplits` make `outputs`. It has a `sighash` if the
+/// wallet knows what the device should compute. A key switch has the notes of each proof that
+/// spends old `orchard` notes, if any, and a payment has `None`.
 fn request(
     header: Header,
     fee: Zatoshis,
+    sighash: Option<[u8; 32]>,
     joinsplits: &[OpenJoinSplit],
-    to: &str,
-    anchor: [u8; 32],
-    key_switch: Option<KeySwitchRequest>,
-) -> Result<Vec<u8>, Error> {
-    let mut transaction = vec![];
-    unsigned_transaction(header, fee, joinsplits, anchor, key_switch.as_ref())?
-        .write(&mut transaction)
-        .map_err(failed)?;
-    let kind = match key_switch {
+    outputs: &[Output],
+    orchard: Option<&[[orchard::Note; KEY_SWITCH_ORCHARD_INPUTS]]>,
+) -> Vec<u8> {
+    let mut out = start(match orchard {
         Some(_) => KEY_SWITCH_REQUEST,
         None => PAYMENT_REQUEST,
-    };
-    let mut out = start(kind);
-    prefixed(&mut out, &transaction);
+    });
+    out.extend(header.consensus_branch_id.to_le_bytes());
+    out.extend(header.expiry_height.to_le_bytes());
+    out.extend(u64::from(fee).to_le_bytes());
+    out.push(sighash.is_some().into());
+    out.extend(sighash.iter().flatten());
     out.push(joinsplits.len() as u8);
+    let mut outputs = outputs.iter();
     for js in joinsplits {
         out.extend([js.inputs.len() as u8, js.outputs.len() as u8]);
         for input in &js.inputs {
             note(&mut out, input);
         }
-        for (index, (output, memo)) in js.outputs.iter().enumerate() {
-            out.extend(output.recipient().to_raw_address_bytes());
-            out.extend(output.value().inner().to_le_bytes());
-            // The device takes its `rho` from the inputs.
-            out.extend(output.rseed().as_bytes());
-            prefixed(&mut out, memo.as_slice());
-            prefixed(&mut out, if index == 0 { to.as_bytes() } else { &[] });
+        // The device takes the `rho` of each output from the inputs.
+        let made = js.outputs.iter().zip(&js.payloads).zip(&mut outputs);
+        for ((made, payload), output) in made {
+            out.extend(output.value.to_le_bytes());
+            out.extend(made.rseed().as_bytes());
+            out.extend(payload.as_bytes());
+            prefixed(&mut out, output.memo.as_slice());
+            match &output.to {
+                To::Change => out.push(TO_CHANGE),
+                To::Address(_, address) => {
+                    out.push(TO_ADDRESS);
+                    prefixed(&mut out, address.encode().as_bytes());
+                }
+                To::Padding(receiver) => {
+                    out.push(TO_PADDING);
+                    out.extend(receiver.to_raw_address_bytes());
+                }
+            }
         }
     }
-    if let Some(KeySwitchRequest { orchard, .. }) = &key_switch {
-        let spends = orchard.as_ref().map_or(&[][..], |(_, spends)| spends);
-        out.push(spends.len() as u8);
-        for input in spends.iter().flat_map(|(_, notes)| notes) {
+    if let Some(proofs) = orchard {
+        out.push(proofs.len() as u8);
+        for input in proofs.as_flattened() {
             note(&mut out, input);
         }
     }
-    Ok(out)
-}
-
-/// The transaction without its proofs, and with the hash of each opaque payload in its place. That
-/// is enough for its `SigHash`.
-fn unsigned_transaction(
-    header: Header,
-    fee: Zatoshis,
-    joinsplits: &[OpenJoinSplit],
-    anchor: [u8; 32],
-    key_switch: Option<&KeySwitchRequest>,
-) -> Result<Envelope, Error> {
-    // Each count of a bundle's parts below is a compactSize of one byte.
-    let mut balances = vec![];
-    let mut effects = vec![];
-    let mut authorization = vec![];
-    if let Some((root, spends)) = key_switch.and_then(|k| k.orchard.as_ref()) {
-        let bundle = BundleId::ORCHARD_KEY_SWITCH;
-        let mut data = vec![spends.len() as u8];
-        let mut total = 0;
-        for (spend, _) in spends {
-            let balance = i64::from(ZatBalance::from(spend.value_balance));
-            total += balance;
-            data.extend(spend.nullifiers.iter().flat_map(|nf| nf.to_bytes()));
-            data.extend(balance.to_le_bytes());
-        }
-        balances.push((bundle, total));
-        effects.push(BundleData { bundle, data });
-        let data = root.to_vec();
-        authorization.push(BundleData { bundle, data });
-    }
-
-    let bundle = BundleId::IRONWOOD_JOINSPLIT;
-    let mut data = vec![joinsplits.len() as u8];
-    let mut total = 0;
-    for OpenJoinSplit { effects, .. } in joinsplits {
-        let balance = i64::from(effects.value_balance);
-        total += balance;
-        data.extend([effects.nullifiers.len() as u8, effects.outputs.len() as u8]);
-        data.extend(effects.nullifiers.iter().flat_map(|nf| nf.to_bytes()));
-        data.extend(balance.to_le_bytes());
-        for output in &effects.outputs {
-            data.extend(output.cmx().to_bytes());
-            data.extend(output.ephemeral_key().0);
-            data.extend(output.enc_ciphertext());
-            data.extend(output.out_ciphertext());
-        }
-    }
-    let mut anchor = anchor.to_vec();
-    match key_switch {
-        None => data.push(PAYMENT_TAG),
-        Some(KeySwitchRequest { commitment, .. }) => {
-            data.push(KEY_SWITCH_TAG);
-            data.extend(commitment);
-            // The length of the approval that is missing.
-            anchor.push(0);
-        }
-    }
-    let payloads = joinsplits.iter().flat_map(|js| &js.payloads);
-    data.extend(payloads.flat_map(|hash| hash.as_bytes()));
-    balances.push((bundle, total));
-    effects.push(BundleData { bundle, data });
-    let data = anchor;
-    authorization.push(BundleData { bundle, data });
-
-    balances.push((BundleId::FEE, -i64::from(ZatBalance::from(fee))));
-    let balances = balances.into_iter().filter_map(|(bundle, value)| {
-        let value = NonZeroI64::new(value)?;
-        Some(ValuePoolDelta { bundle, value })
-    });
-    Envelope::new(header, balances.collect(), effects, authorization).map_err(failed)
+    out
 }
 
 /// Writes a full note.
@@ -337,7 +308,10 @@ mod tests {
     use super::*;
     use orchard::{
         NoteVersion,
-        bundle::commitments::OpaquePayloadHash,
+        bundle::{
+            commitments::hash_ironwood_opaque_payload,
+            opaque_payloads::{OPAQUE_PAYLOAD_LEN, OpaquePayload},
+        },
         circuit::{KeyCommitment, KeyCommitmentExtra},
         hardware_wallet::{JoinSplitNotes, OrchardRecoveryNotes},
         note::{RandomSeed, Rho},
@@ -345,8 +319,15 @@ mod tests {
         value::NoteValue,
     };
     use transparent::address::TransparentAddress;
-    use zcash_primitives::transaction::v7::ironwood_joinsplit::JoinSplit;
-    use zcash_protocol::consensus::{MAIN_NETWORK, NetworkType};
+    use zcash_address::ZcashAddress;
+    use zcash_primitives::transaction::v7::{
+        ironwood_joinsplit::{EncryptedJoinSplit, JoinSplit, JoinSplitKind},
+        orchard_key_switch::OrchardSpend,
+    };
+    use zcash_protocol::{
+        consensus::{MAIN_NETWORK, NetworkType},
+        value::ZatBalance,
+    };
     use zip32::Scope;
 
     /// The keys of the wallet whose seed repeats `seed`.
@@ -360,23 +341,18 @@ mod tests {
         hex::encode(hash.hash_length(32).hash(bytes))
     }
 
-    /// The hash is of the bytes that the firmware sent for the same seed.
+    /// The hash is of the bytes that the firmware shares for the same seed.
     #[test]
     fn the_keys_match_the_firmware() {
-        assert_eq!(keystone_keys_request(), b"HWKS\x0e\x01");
-        let reply = keys(7).keystone_keys_reply();
+        let ours = keys(7).viewing_keys().unwrap();
+        let shared = keys(7).keystone_shares();
         assert_eq!(
-            digest(&reply),
-            "e44a2412f1c005f326c3ce1f0e36e49d3bcecb52dea6a15e586ec40fa65d745b"
+            digest(&shared),
+            "4c7d9629b48fc2ad7a3b032af67972aa40aafd74b94ee41aeb4ed8a0049d6d5f"
         );
-        let (read, ours) = (
-            ViewingKeys::from_keystone(&reply).unwrap(),
-            keys(7).viewing_keys().unwrap(),
-        );
+        let read = ViewingKeys::from_keystone(&ours.legacy, &shared).unwrap();
+        assert_eq!(read.to_bytes(), ours.to_bytes());
         assert_eq!(read.payment_viewing_key(), ours.payment_viewing_key());
-        assert_eq!(read.public_key, ours.public_key);
-        assert_eq!(read.secret.to_bytes(), ours.secret.to_bytes());
-        assert!(ViewingKeys::from_keystone(&reply[..reply.len() - 1]).is_err());
     }
 
     /// Notes of these values at the first address of `fvk`. The first takes its randomness from
@@ -399,85 +375,101 @@ mod tests {
         })
     }
 
-    /// The JoinSplit that spends `inputs` of `fvk` into `outputs`, of which the wallet of `keys`
-    /// keeps those to `change`.
+    /// The JoinSplit in which the wallet of `keys` spends `inputs` of `fvk` into `outputs`.
     fn joinsplit<const N: usize, const M: usize>(
         keys: &ViewingKeys,
         fvk: &FullViewingKey,
-        change: orchard::Address,
         inputs: [orchard::Note; N],
-        outputs: [(orchard::Address, u64, &[u8]); M],
-    ) -> OpenJoinSplit {
+        outputs: &[Output; M],
+    ) -> (OpenJoinSplit, EncryptedJoinSplit) {
         let mut salts = 3..;
-        let made = outputs.map(|(to, value, _)| {
+        let made = outputs.each_ref().map(|output| {
+            let to = match output.to {
+                To::Change => keys.switched.address_at(0u32, Scope::Internal),
+                To::Address(receiver, _) | To::Padding(receiver) => receiver,
+            };
             let rseed = [salts.next().unwrap(); 32];
-            (to, NoteValue::from_raw(value), rseed)
+            (to, NoteValue::from_raw(output.value), rseed)
         });
         let split = JoinSplitNotes::new(fvk, inputs, made).unwrap();
-        let outputs = split.outputs().iter().zip(outputs);
-        let outputs =
-            outputs.map(|(note, (.., memo))| (*note, MemoBytes::from_bytes(memo).unwrap()));
-        let outputs: Vec<_> = outputs.collect();
-        let sealed = outputs.iter().map(|(note, memo)| {
-            let scope = match note.recipient() == change {
-                true => Scope::Internal,
-                false => Scope::External,
-            };
-            JoinSplitOutput::rebuild(&keys.switched.to_ovk(scope), *note, *memo.as_array()).unwrap()
+        let sealed = split.outputs().iter().zip(outputs).map(|(note, output)| {
+            let ovk = keys.switched.to_ovk(output.sender.unwrap());
+            JoinSplitOutput::rebuild(&ovk, *note, *output.memo.as_array()).unwrap()
         });
-        OpenJoinSplit {
-            effects: JoinSplit {
-                nullifiers: split.nullifiers().to_vec(),
-                value_balance: ZatBalance::from_i64(split.value_balance()).unwrap(),
-                outputs: sealed.collect(),
-            },
-            payloads: (11..11 + M as u8)
-                .map(|byte| OpaquePayloadHash::from_bytes(&[byte; 32]).unwrap())
-                .collect(),
+        let effects = JoinSplit {
+            nullifiers: split.nullifiers().to_vec(),
+            value_balance: ZatBalance::from_i64(split.value_balance()).unwrap(),
+            outputs: sealed.collect(),
+        };
+        let payloads: Vec<_> = (11..11 + M as u8)
+            .map(|byte| OpaquePayload::from_bytes(vec![byte; OPAQUE_PAYLOAD_LEN]).unwrap())
+            .collect();
+        let open = OpenJoinSplit {
             inputs: inputs.to_vec(),
-            outputs,
-        }
+            outputs: split.outputs().to_vec(),
+            payloads: payloads.iter().map(hash_ironwood_opaque_payload).collect(),
+        };
+        (open, EncryptedJoinSplit::new(effects, payloads).unwrap())
     }
 
-    /// The device's own tests have the same samples, and check and approve these bytes.
+    /// The device's own tests have the same samples. They read these bytes, and build a
+    /// transaction with the same `SigHash` from them.
     #[test]
     fn requests_match_the_firmware() {
         let ours = keys(7).viewing_keys().unwrap();
-        let new = &ours.switched;
+        let (old, new) = (&ours.legacy, &ours.switched);
         let theirs = keys(9).viewing_keys().unwrap();
         let theirs = theirs.legacy.address_at(0u32, Scope::External);
         let mine = new.address_at(0u32, Scope::External);
-        let change = new.address_at(0u32, Scope::Internal);
         let header = Header {
             consensus_branch_id: BranchId::Nu9.into(),
             expiry_height: 1_000,
         };
         let fee = Zatoshis::const_from_u64(10_000);
-        let request = |joinsplit, to: &str, key_switch| {
-            digest(&super::request(header, fee, &[joinsplit], to, [1; 32], key_switch).unwrap())
+
+        let empty = &b"\xf6"[..];
+        let output = |to, value, memo: &[u8]| Output {
+            sender: Some(match to {
+                To::Change => Scope::Internal,
+                _ => Scope::External,
+            }),
+            to,
+            value,
+            memo: MemoBytes::from_bytes(memo).unwrap(),
+        };
+        let address = |receiver, transparent| {
+            let address =
+                UnifiedAddress::from_receivers(Some(receiver), None, transparent, None, None);
+            let address: ZcashAddress = address.unwrap().to_zcash_address(NetworkType::Main);
+            To::Address(receiver, address)
+        };
+        // The user entered an address that can also receive transparent coins.
+        let entered = || {
+            let transparent = TransparentAddress::PublicKeyHash([5; 20]);
+            address(theirs, Some(transparent))
         };
 
         let inputs = notes(new, NoteVersion::V3, 1, [70_000, 40_000, 0, 0, 0]);
-        let empty = &b"\xf6"[..];
         let outputs = [
-            (theirs, 50_000, &b"Invoice 42\nThanks, Bob!"[..]),
-            (theirs, 10_000, empty),
-            (mine, 20_000, &[b'~'; 512]),
-            (change, 20_000, empty),
-            (theirs, 0, b"No value, only a memo"),
+            output(entered(), 50_000, b"Invoice 42\nThanks, Bob!"),
+            output(address(theirs, None), 10_000, empty),
+            output(address(mine, None), 20_000, &[b'~'; 512]),
+            output(To::Change, 20_000, empty),
+            output(To::Padding(theirs), 0, empty),
         ];
-        let payment = joinsplit(&ours, new, change, inputs, outputs);
-        assert!(payment.outputs.iter().all(|(_, memo)| shows(memo)));
-        // The user entered an address that can also receive transparent coins.
-        let transparent = TransparentAddress::PublicKeyHash([5; 20]);
-        let to = UnifiedAddress::from_receivers(Some(theirs), None, Some(transparent), None, None);
-        let to = to.unwrap().to_zcash_address(NetworkType::Main).encode();
+        assert!(outputs.iter().all(|output| shows(&output.memo)));
+        let (open, sealed) = joinsplit(&ours, new, inputs, &outputs);
+        let effects = Effects::new(header, fee, JoinSplitKind::Payment, vec![sealed]);
+        let sighash = effects.unwrap().sighash();
+        let request = super::request(header, fee, Some(sighash), &[open], &outputs, None);
         assert_eq!(
-            request(payment, &to, None),
-            "1c353ca7788baaa342a0234bc4f324dd70ecdb6e0760abfb852b5371779b7d99"
+            [digest(&request), hex::encode(sighash)],
+            [
+                "2daf3fc1d8e6689eb2bbb91ec458da19ea51447813b9284a402b9978323f5378",
+                "fa62f3c3ccdcb6795364a33340e70fcd1cb424df3a2dde18614081d53070578c"
+            ]
         );
 
-        let old = &ours.legacy;
         let inputs = notes(
             old,
             NoteVersion::V3,
@@ -486,37 +478,48 @@ mod tests {
         );
         let extra = KeyCommitmentExtra::for_key_switch(&inputs[0].nullifier(old));
         let commitment = KeyCommitment::derive(old, &extra, &ours.secret.trapdoor(&extra));
-        let key_switch = |value, orchard| {
-            let outputs = [(change, value, empty), (change, 0, empty)];
-            let switch = joinsplit(&ours, old, change, inputs, outputs);
-            let commitment = commitment.to_bytes();
-            request(
-                switch,
-                "",
-                Some(KeySwitchRequest {
-                    commitment,
-                    orchard,
-                }),
-            )
+        // What the device should compute isn't known before it shares its keys.
+        let key_switch = |outputs: [Output; 2], proofs: &[[orchard::Note; 10]]| {
+            let (open, sealed) = joinsplit(&ours, old, inputs, &outputs);
+            let spends = proofs.iter().map(|notes| {
+                let spent = OrchardRecoveryNotes::new(old, *notes).unwrap();
+                let value = u64::try_from(spent.value_balance()).unwrap();
+                OrchardSpend {
+                    nullifiers: spent.nullifiers(),
+                    value_balance: Zatoshis::const_from_u64(value),
+                }
+            });
+            let kind = JoinSplitKind::KeySwitch {
+                commitment: commitment.to_bytes(),
+                orchard: spends.collect(),
+            };
+            let effects = Effects::new(header, fee, kind, vec![sealed]).unwrap();
+            let request = super::request(header, fee, None, &[open], &outputs, Some(proofs));
+            [digest(&request), hex::encode(effects.sighash())]
         };
+        let pays = [
+            output(entered(), 60_000, b"Lunch"),
+            output(To::Change, 40_000, empty),
+        ];
         assert_eq!(
-            key_switch(100_000, None),
-            "112f10b605bd39eb7f43e06e4a43bd38bf0d838e269e68d98377dff01902c1f2"
+            key_switch(pays, &[]),
+            [
+                "319fa613bdd94d7fc40fbabb78961efcfc5e35c5fda9b8f2f69d9b18adec4082",
+                "c4fd8e906bc96ffe7750dfd8672b2f1d6e9fec8d31920c19381d0f7bfa68dc7d"
+            ]
         );
-        let notes = notes(
-            old,
-            NoteVersion::V2,
-            21,
-            [60_000, 30_000, 0, 0, 0, 0, 0, 0, 0, 0],
-        );
-        let spent = OrchardRecoveryNotes::new(old, notes).unwrap();
-        let spend = OrchardSpend {
-            nullifiers: spent.nullifiers(),
-            value_balance: Zatoshis::const_from_u64(90_000),
-        };
+        let orchard = [60_000, 30_000, 0, 0, 0, 0, 0, 0, 0, 0];
+        let orchard = notes(old, NoteVersion::V2, 21, orchard);
+        let keeps = [
+            output(To::Change, 190_000, empty),
+            output(To::Padding(theirs), 0, empty),
+        ];
         assert_eq!(
-            key_switch(190_000, Some(([2; 32], vec![(spend, notes)]))),
-            "9dc91dd3021df8bfed979bffaa5a85132b36c7df507da53b6fe531e5fcb5bd67"
+            key_switch(keeps, &[orchard]),
+            [
+                "087cd7d4944f483bfe09255c457d977542b66d2fdd9af5edf42d29365f2d801c",
+                "dc56f3f63a0986493a0b0ccf63b3678da5cca0f70413d3a310c1c4b9f48fa451"
+            ]
         );
     }
 

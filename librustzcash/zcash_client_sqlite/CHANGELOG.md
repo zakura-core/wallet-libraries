@@ -12,7 +12,8 @@ and this library adheres to Rust's notion of
 - `WalletDb::set_switched_ironwood_key` records the viewing key of an account's
   Ironwood addresses that commit to a Bonsai public key. The account's balance
   and history include the notes they received. Ordinary input selection leaves
-  them out, since only a Bonsai payment can spend them.
+  them out, since only a Bonsai payment can spend them. Storing a transaction
+  that has a `SentTransaction::switched_key` records that key too.
 - `wallet::init::migrations::ids::SWITCHED_IRONWOOD_KEYS`, the migration that
   stores them.
 
