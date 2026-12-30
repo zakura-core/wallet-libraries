@@ -1,6 +1,8 @@
 //! Exercise NU9 proposals on scanned SQLite wallets without a node.
 #[path = "hybrid.rs"]
 mod hybrid;
+#[path = "sequences.rs"]
+mod sequences;
 #[path = "single_note.rs"]
 mod single_note;
 use secrecy::ExposeSecret;
@@ -98,12 +100,17 @@ fn wallet() -> Wallet {
 }
 
 fn wallet_with_factory(factory: TestDbFactory) -> Wallet {
+    wallet_before_nu9(factory, 3)
+}
+
+/// A wallet that starts this many blocks before NU9.
+fn wallet_before_nu9(factory: TestDbFactory, blocks: u32) -> Wallet {
     let activation = Some(BlockHeight::from_u32(ACTIVATION));
     TestBuilder::new()
         .with_network(LocalNetwork {
             nu7: activation,
             nu8: activation,
-            nu9: Some((ACTIVATION + 3).into()),
+            nu9: Some((ACTIVATION + blocks).into()),
             ..TestBuilder::<(), ()>::DEFAULT_NETWORK
         })
         .with_data_store_factory(factory)
