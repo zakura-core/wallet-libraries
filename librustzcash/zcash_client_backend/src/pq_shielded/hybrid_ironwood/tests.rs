@@ -199,19 +199,77 @@ fn scan(key: &ViewingKey, chain: &[Transaction]) -> (Notes, AccountTracker) {
     (read.collect(), tracker)
 }
 
-/// Reads only the transactions with a tag that the wallet watches for, and says how many.
+/// Model the tags and spent note identifiers available before fetching a full transaction.
+fn fetch_tagged(
+    tracker: &mut AccountTracker,
+    tx: &Transaction,
+    owned: &[Nullifier],
+) -> Option<DiscoveredOutputs> {
+    let spends = tx
+        .ironwood_joinsplits()?
+        .nullifiers()
+        .any(|nf| owned.contains(nf));
+    let matched = outputs(tx).any(|(_, item)| tracker.watches(&tag(item.payload)));
+    (spends || matched).then(|| tracker.read_tagged(tx))
+}
+
+/// Compare receipts and download counts on fixture chains with no known inputs.
 fn scan_tags(key: &ViewingKey, chain: &[Transaction]) -> (Notes, AccountTracker, usize) {
     let mut tracker = AccountTracker::new(NETWORK, key.clone());
     let (mut found, mut fetched) = (vec![], 0);
     for tx in chain {
-        // What a wallet downloads before any payload.
-        let tags: Vec<_> = outputs(tx).map(|(_, item)| tag(item.payload)).collect();
-        if tags.iter().any(|tag| tracker.watches(tag)) {
+        if let Some(outputs) = fetch_tagged(&mut tracker, tx, &[]) {
             fetched += 1;
-            found.extend(notes(tx.txid(), &tracker.read_tagged(tx)));
+            found.extend(notes(tx.txid(), &outputs));
         }
     }
     (found, tracker, fetched)
+}
+
+#[test]
+fn a_spend_without_change_recovers_sent_history_even_without_a_tag_match() {
+    let rng = &mut StdRng::seed_from_u64(72);
+    let [alice, bob] = [1, 2].map(account);
+    let mut full = AccountTracker::new(NETWORK, alice);
+    let mut tagged = full.clone();
+    let payment = Pay::Hybrid(bob.receiver_at(0u32, Scope::External), 7);
+    let padding = Pay::Today(*stranger(rng).ironwood(), 0);
+    let tx = pay_unmined(&full, vec![vec![payment, padding]], rng);
+    assert!(fetch_tagged(&mut tagged, &tx, &[]).is_none());
+
+    // The wallet recognizes the spend from the compact block.
+    let spent = *tx
+        .ironwood_joinsplits()
+        .unwrap()
+        .nullifiers()
+        .next()
+        .unwrap();
+    let found = fetch_tagged(&mut tagged, &tx, &[spent]).unwrap();
+    assert!(found.received.is_empty());
+    assert_eq!(found.sent.len(), 1);
+    assert_eq!(found.sent[0].note.value().inner(), 7);
+    assert_eq!(found, full.read(&tx));
+    assert!(tagged.sending == full.sending);
+}
+
+#[test]
+fn debug_output_omits_notes_addresses_and_memos() {
+    let [alice, bob] = [1, 2].map(account);
+    let mut tracker = AccountTracker::new(NETWORK, alice.clone());
+    let tx = pay_unmined(
+        &tracker,
+        payment(&alice, &bob, 7),
+        &mut StdRng::seed_from_u64(73),
+    );
+    let found = tracker.read(&tx);
+    assert_eq!(
+        format!("{:?}", found.received[0]),
+        "ReceivedOutput { index: 1, .. }"
+    );
+    assert_eq!(
+        format!("{:?}", found.sent[0]),
+        "SentOutput { index: 0, .. }"
+    );
 }
 
 /// What this library finds with the account's payment key alone.
