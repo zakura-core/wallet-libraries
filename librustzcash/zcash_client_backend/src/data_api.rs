@@ -2123,6 +2123,17 @@ pub trait HybridHistory: HybridAddressStore {
     ) -> Result<Vec<(crate::proto::compact_formats::CompactTx, bool)>, Self::Error>;
 }
 
+/// Storage required to check for a pending payment before a hybrid send.
+#[cfg(feature = "orchard")]
+pub trait PendingIronwoodSpends: WalletRead {
+    /// Returns unmined transactions spending this account's Ironwood notes, including
+    /// expired transactions. A rollback can make an expired transaction valid again.
+    fn get_unmined_ironwood_spends(
+        &self,
+        account: Self::AccountId,
+    ) -> Result<Vec<TxId>, Self::Error>;
+}
+
 /// Read-only operations required for light wallet functions.
 ///
 /// This trait defines the read-only portion of the storage interface atop which
