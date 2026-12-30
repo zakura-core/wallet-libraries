@@ -1,7 +1,6 @@
 //! Two wallets pay each other on the shared NU9 devnet with notes encrypted under ECDH and
 //! ML-KEM-1024, restore from their seeds, and spend what they received. See the README.
 mod net;
-mod tails;
 mod wallet;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -20,7 +19,7 @@ use std::{
 use zcash_client_backend::data_api::chain::ChainState;
 use zcash_primitives::transaction::Transaction;
 
-use net::{Block, Net, Payout};
+use net::{Block, Download, Net, Payout};
 use wallet::{Coin, Entry, Library, Mini, Scan, Seed, Wallet, coins, ordinary_coins};
 
 const NAMES: [&str; 2] = ["Alice", "Bob"];
@@ -162,7 +161,7 @@ impl Round {
 enum Kind {
     /// The one in `zakura-client-backend`.
     Library,
-    /// `hybrid-mini-wallet`, which was written from the document alone.
+    /// The independent implementation in `hybrid-mini-wallet`.
     Mini,
 }
 const KINDS: [Kind; 2] = [Kind::Library, Kind::Mini];
@@ -183,7 +182,23 @@ fn found(wallet: &mut dyn Wallet) -> Result<Known> {
     Ok((wallet.history(), coins(wallet.db())?))
 }
 
+/// Plan one block at a time, after earlier receipts and spends have been recorded.
+async fn compact_scan(
+    net: &Net,
+    wallet: &mut dyn Wallet,
+    blocks: &[Block],
+    download: &mut Download,
+) -> Result<()> {
+    for block in blocks {
+        let ids = wallet.selected(block)?;
+        let selected = net.fetch(block, ids, download).await?;
+        wallet.scan(&[selected], Scan::Compact)?;
+    }
+    Ok(())
+}
+
 struct Run {
+    live_download: Download,
     net: Net,
     journal: Journal,
     seeds: [Seed; 2],
@@ -210,7 +225,7 @@ impl Run {
                     self.wallets = self.fresh(USED, &new[0].prior)?;
                 }
                 for wallet in &mut self.wallets {
-                    wallet.scan(&new, Scan::Full)?;
+                    compact_scan(&self.net, wallet.as_mut(), &new, &mut self.live_download).await?;
                 }
             }
             self.blocks.extend(new);
@@ -233,8 +248,14 @@ impl Run {
             if round == Round::Restored {
                 let mut restored = self.fresh(USED, &self.blocks[0].prior)?;
                 for (new, old) in restored.iter_mut().zip(&mut self.wallets) {
-                    // The run starts after activation, so replay in full before sending.
-                    new.scan(&self.blocks, Scan::Full)?;
+                    // The journal starts before either new seed was used.
+                    compact_scan(
+                        &self.net,
+                        new.as_mut(),
+                        &self.blocks,
+                        &mut self.live_download,
+                    )
+                    .await?;
                     ensure!(
                         found(new.as_mut())? == found(old.as_mut())?,
                         "A restored wallet found something else than it knew before"
@@ -338,50 +359,52 @@ impl Run {
 
     /// Restores every wallet from its seed with each implementation and each scan, compares what
     /// they find, and checks what the run was for.
-    fn verify(&mut self) -> Result<serde_json::Value> {
+    async fn verify(&mut self) -> Result<serde_json::Value> {
         // What the wallets that made the payments know. There are none if this run sends nothing.
         let mut live = vec![];
         for wallet in &mut self.wallets {
             live.push(found(wallet.as_mut())?);
         }
+        ensure!(!self.blocks.is_empty(), "No blocks to verify");
         let mut all: BTreeMap<(usize, Kind, Scan), Known> = BTreeMap::new();
-        for who in 0..2 {
-            for kind in KINDS {
-                for how in [Scan::Full, Scan::Tags] {
-                    let mut wallet = restore(kind, &self.seeds[who], &self.blocks[0].prior)?;
-                    wallet.scan(&self.blocks, how)?;
-                    all.insert((who, kind, how), found(wallet.as_mut())?);
-                }
-            }
-        }
-        // What a wallet downloads if it fetches only the transactions that it needs.
-        let mut fetching = vec![];
-        let mut fetching_is_enough = true;
+        // Measure real requests. No full transaction is available to the selective path yet.
+        let mut selective = vec![];
         for who in 0..2 {
             for kind in KINDS {
                 let mut wallet = restore(kind, &self.seeds[who], &self.blocks[0].prior)?;
-                let (mut count, mut bytes) = (0, 0);
-                for block in &self.blocks {
-                    let block = wallet.selected(block)?;
-                    count += block.lengths.len();
-                    bytes += block.lengths.values().sum::<usize>();
-                    wallet.scan(&[block], Scan::Tags)?;
-                }
-                let found = found(wallet.as_mut())?;
-                fetching_is_enough &= found == all[&(who, KINDS[0], Scan::Full)];
-                fetching.push(json!({ "account": NAMES[who], "wallet": kind,
-                    "transactions": count, "transaction_bytes": bytes }));
+                let mut download = Download::default();
+                compact_scan(&self.net, wallet.as_mut(), &self.blocks, &mut download).await?;
+                all.insert((who, kind, Scan::Compact), found(wallet.as_mut())?);
+                selective.push((who, kind, download));
             }
         }
-        let sum = |of: fn(&Block) -> usize| self.blocks.iter().map(of).sum::<usize>();
+        // One separate full download supplies the comparison for both implementations.
+        let mut replay = Download::default();
+        let mut full = Vec::with_capacity(self.blocks.len());
+        for block in &self.blocks {
+            full.push(
+                self.net
+                    .fetch(block, block.all_ironwood(), &mut replay)
+                    .await?,
+            );
+        }
+        for who in 0..2 {
+            for kind in KINDS {
+                let mut wallet = restore(kind, &self.seeds[who], &full[0].prior)?;
+                wallet.scan(&full, Scan::Full)?;
+                all.insert((who, kind, Scan::Full), found(wallet.as_mut())?);
+            }
+        }
+        let skipped = selective
+            .iter()
+            .all(|(_, _, download)| download.transactions < replay.transactions);
         let download = json!({
-            "tags_from": if self.net.serves_tails { "the server" } else { "the full transactions" },
-            "compact_bytes": sum(|block| block.compact.encoded_len()),
-            // Each has a field number and a length.
-            "tag_bytes": sum(|block| block.tails.values().map(|tails| tails.len() * 34).sum()),
-            "all_transactions": sum(|block| block.lengths.len()),
-            "all_transaction_bytes": sum(|block| block.lengths.values().sum()),
-            "only_needed": fetching,
+            "compact_bytes": self.blocks.iter().map(|b| b.compact.encoded_len()).sum::<usize>(),
+            "live": self.live_download,
+            "full_replay": replay,
+            "selective": selective.iter().map(|(who,kind,stats)| json!({
+                "account": NAMES[*who], "wallet": kind, "download": stats
+            })).collect::<Vec<_>>(),
         });
         let mut checks: Vec<(String, bool)> = vec![];
         let mut check = |name: &str, passed| checks.push((name.into(), passed));
@@ -415,15 +438,16 @@ impl Run {
             delivered(Round::First, Scan::Full),
         );
         check(
-            "2. Repeat payments are found by their channel tags",
-            delivered(Round::Again, Scan::Tags) && delivered(Round::SpendReceived, Scan::Tags),
+            "2. Compact trial decryption finds repeat payments",
+            delivered(Round::Again, Scan::Compact)
+                && delivered(Round::SpendReceived, Scan::Compact),
         );
         // What each wallet could spend when both had spent a received note.
         let end = self.end_of(Round::SpendReceived);
         let mut after = vec![];
         for seed in &self.seeds {
             let mut wallet = restore(KINDS[0], seed, &self.blocks[0].prior)?;
-            wallet.scan(&self.blocks[..end], Scan::Full)?;
+            wallet.scan(&full[..end], Scan::Full)?;
             after.push(coins(wallet.db())?);
         }
         check(
@@ -446,7 +470,7 @@ impl Run {
         check(
             "4. Restored from their seeds, both wallets find the same and pay again",
             same(Scan::Full, USED[1])
-                && delivered(Round::Restored, Scan::Tags)
+                && delivered(Round::Restored, Scan::Compact)
                 && (live.iter().enumerate()).all(|(who, live)| live == of(who, Scan::Full)),
         );
         check(
@@ -484,16 +508,12 @@ impl Run {
             plain,
         );
         check(
-            "7. Scans of tags and of all outputs find the same",
-            KINDS.iter().all(|&kind| same(Scan::Tags, kind)),
+            "7. Compact scanning and full replay agree",
+            KINDS.iter().all(|&kind| same(Scan::Compact, kind)),
         );
         check(
-            if self.net.serves_tails {
-                "8. Fetching only the transactions that the server's tags show finds the same"
-            } else {
-                "8. (partly) Fetching only transactions with a matching tag finds the same. The server has no tags yet, so they come from the full transactions"
-            },
-            fetching_is_enough,
+            "8. Each wallet skipped at least one unrelated full transaction",
+            skipped,
         );
         let passed = checks.iter().all(|(_, passed)| *passed);
         let found = |who| {
@@ -508,7 +528,6 @@ impl Run {
         Ok(json!({
             "generation": self.net.generation,
             "blocks": [self.journal.state.start, self.journal.state.start + self.blocks.len() as u32 - 1],
-            "fetched_bytes": self.net.fetched,
             "download": download,
             "implementations": KINDS,
             "checks": checks.iter().map(|(name, passed)| json!({"check": name, "passed": passed})).collect::<Vec<_>>(),
@@ -537,11 +556,11 @@ impl Run {
     /// Whether all hybrid outputs of both wallets have tags with different first halves.
     fn tags_are_unique(&self, a: &BTreeSet<Entry>, b: &BTreeSet<Entry>) -> bool {
         let outputs: BTreeSet<_> = a.iter().chain(b).map(|e| (&e.txid, e.index)).collect();
-        let transactions = || self.blocks.iter().flat_map(|block| &block.transactions);
+        let transactions = || self.blocks.iter().flat_map(|block| &block.compact.vtx);
         let tags: BTreeSet<_> = (outputs.iter())
             .filter_map(|(txid, index)| {
                 let tx = transactions().find(|tx| tx.txid().to_string() == **txid)?;
-                let payload = tx.ironwood_opaque_payloads().nth(*index)?;
+                let payload = tx.ironwood_opaque_payloads.get(*index)?;
                 Some(payload[payload.len() - 32..payload.len() - 16].to_vec())
             })
             .collect();
@@ -588,6 +607,7 @@ async fn main() -> Result<()> {
     let seeds = journal.seeds()?;
     let mut run = Run {
         net,
+        live_download: Download::default(),
         journal,
         seeds,
         blocks: vec![],
@@ -616,7 +636,7 @@ async fn main() -> Result<()> {
     } else {
         run.sync(false).await?;
     }
-    let report = run.verify()?;
+    let report = run.verify().await?;
     let name = if verify_only {
         "verify.json"
     } else {

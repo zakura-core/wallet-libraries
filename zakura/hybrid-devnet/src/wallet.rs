@@ -19,7 +19,7 @@ use zcash_client_backend::{
         hybrid_ironwood::{self, WalletScanner},
     },
     pq_transparent::{PqExportedReceiver, export_pq_receivers},
-    proto::compact_formats::{CompactBlock, CompactTx},
+    proto::compact_formats::CompactBlock,
     wallet::ReceivedNote,
 };
 use zcash_client_sqlite::{AccountUuid, WalletDb, util::SystemClock, wallet::init::init_wallet_db};
@@ -36,10 +36,7 @@ use zcash_protocol::{
 };
 use zip32::{AccountId, Scope};
 
-use crate::{
-    net::{Block, Fork, decode},
-    tails::Tail,
-};
+use crate::net::{Block, Fork, decode};
 
 pub type Db = WalletDb<rusqlite::Connection, Fork, SystemClock, ThreadRng>;
 pub type Seed = SecretVec<u8>;
@@ -50,8 +47,8 @@ const ONE: ConfirmationsPolicy = ConfirmationsPolicy::MIN;
 pub enum Scan {
     /// It tries every output.
     Full,
-    /// It reads only outputs with a tag that it expects, and transactions that spend its notes.
-    Tags,
+    /// It tries compact prefixes with complete payloads and follows known spends.
+    Compact,
 }
 
 /// One hybrid output of a wallet's history.
@@ -71,8 +68,8 @@ pub type Coin = (String, usize, u64);
 /// A wallet that pays with this scheme. Everything it knows comes from its seed and the blocks.
 pub trait Wallet {
     fn address(&mut self, index: u32) -> Result<String>;
-    /// Filter the block down to the full transactions requested by this wallet.
-    fn selected(&mut self, block: &Block) -> Result<Block>;
+    /// Plan the transaction requests before fetching any full transactions.
+    fn selected(&mut self, block: &Block) -> Result<Vec<TxId>>;
     fn scan(&mut self, blocks: &[Block], how: Scan) -> Result<()>;
     fn history(&self) -> BTreeSet<Entry>;
     fn pay(&mut self, to: &str, value: u64, memo: &str, tree: &TreeState) -> Result<Transaction>;
@@ -148,9 +145,16 @@ pub struct Library {
 
 impl Library {
     pub fn restore(seed: &Seed, start: &ChainState) -> Result<Self> {
-        let (db, account) = open(seed, start)?;
+        let (mut db, account) = open(seed, start)?;
         let keys = keys(seed)?;
-        let scanner = WalletScanner::new(&db, hybrid_ironwood::Network::TESTNET)?;
+        // The journal creates both seeds immediately before the first scanned height.
+        // This runner only ever issues address zero. Restore that range before replay.
+        let scanner = WalletScanner::new_from_birthday(
+            &db,
+            hybrid_ironwood::Network::TESTNET,
+            start.block_height() + 1,
+        )?;
+        scanner.issue_address(&mut db, account, 0)?;
         Ok(Self {
             db,
             account,
@@ -169,20 +173,20 @@ impl Wallet for Library {
             .encode(NetworkType::Test))
     }
 
-    fn selected(&mut self, block: &Block) -> Result<Block> {
+    fn selected(&mut self, block: &Block) -> Result<Vec<TxId>> {
         let plan = self.scanner.plan_block(
             &mut self.db,
             &block.compact,
-            hybrid_ironwood::ScanMode::Tagged(&block.tails),
+            hybrid_ironwood::ScanMode::Compact,
         )?;
-        block.only(|tx, _| Ok(plan.required_txids().contains(&tx.txid())))
+        Ok(plan.required_txids().to_vec())
     }
 
     fn scan(&mut self, blocks: &[Block], how: Scan) -> Result<()> {
         for block in blocks {
             let mode = match how {
                 Scan::Full => hybrid_ironwood::ScanMode::Full,
-                Scan::Tags => hybrid_ironwood::ScanMode::Tagged(&block.tails),
+                Scan::Compact => hybrid_ironwood::ScanMode::Compact,
             };
             let results = self
                 .scanner
@@ -248,7 +252,7 @@ impl Wallet for Library {
     }
 }
 
-/// The wallet that was written from the document alone.
+/// The independent implementation of hybrid delivery.
 pub struct Mini(MiniWallet<Fork>);
 
 /// The hash of Testnet's genesis block, which its forks share.
@@ -257,28 +261,9 @@ const GENESIS: &str = "382c4a332661c7ed0671f32a34d724619f086c61873bce7c99859dd99
 impl Mini {
     pub fn restore(seed: &Seed, start: &ChainState) -> Result<Self> {
         let genesis = hex::decode(GENESIS)?.try_into().expect("32 bytes");
-        Ok(Self(MiniWallet::new(
-            Fork,
-            genesis,
-            seed,
-            0,
-            start.clone(),
-        )?))
-    }
-}
-
-impl Mini {
-    fn needs(&self, tx: &CompactTx, tails: &[Tail]) -> Result<bool> {
-        if tails.iter().any(|tail| self.0.wants(tail)) {
-            return Ok(true);
-        }
-        let paired = tx.ironwood_actions.iter().map(|action| &action.nullifier);
-        for nullifier in paired.chain(&tx.ironwood_spend_nullifiers) {
-            if self.0.owns(nullifier[..].try_into()?)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let mut wallet = MiniWallet::new(Fork, genesis, seed, 0, start.clone())?;
+        wallet.restore_addresses(1);
+        Ok(Self(wallet))
     }
 }
 
@@ -287,29 +272,24 @@ impl Wallet for Mini {
         Ok(self.0.address(index)?)
     }
 
-    fn selected(&mut self, block: &Block) -> Result<Block> {
-        block.only(|tx, tails| self.needs(tx, tails))
+    fn selected(&mut self, block: &Block) -> Result<Vec<TxId>> {
+        Ok(self
+            .0
+            .transactions_to_fetch(&block.compact, mini::Scan::Compact)?)
     }
 
     fn scan(&mut self, blocks: &[Block], how: Scan) -> Result<()> {
         let mode = match how {
             Scan::Full => mini::Scan::Full,
-            Scan::Tags => mini::Scan::Tags,
+            Scan::Compact => mini::Scan::Compact,
         };
         for block in blocks {
             let mut transactions = vec![];
-            for compact in &block.compact.vtx {
-                let id = compact.txid();
-                let Some(tx) = block.transactions.iter().find(|tx| tx.txid() == id) else {
-                    continue;
-                };
-                let tails = block.tails.get(&id).map_or(&[][..], |tails| tails);
-                if how == Scan::Full || self.needs(compact, tails)? {
-                    // It takes transactions of its own, and they can't be cloned.
-                    let mut raw = vec![];
-                    tx.write(&mut raw)?;
-                    transactions.push(decode(&raw)?);
-                }
+            for tx in &block.transactions {
+                // Transactions have no Clone implementation.
+                let mut raw = vec![];
+                tx.write(&mut raw)?;
+                transactions.push(decode(&raw)?);
             }
             let compact = block.compact.clone();
             let block = mini::Block {

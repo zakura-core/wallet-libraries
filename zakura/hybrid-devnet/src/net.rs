@@ -3,18 +3,14 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use zakura_pir_client::recovery_witness::ztreamer::{Error, RootTrust, Ztreamer};
 use zakura_recovery_tree::{Pool, TreeState};
 use zcash_client_backend::{
     data_api::chain::ChainState,
     proto::{
-        compact_formats::{CompactBlock, CompactTx},
+        compact_formats::CompactBlock,
         service::{
             BlockId, BlockRange, ChainSpec, Empty, PoolType, RawTransaction, TxFilter,
             compact_tx_streamer_client::CompactTxStreamerClient,
@@ -27,10 +23,8 @@ use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade, Parameters, TEST_NETWORK},
 };
 
-use crate::{
-    tails::{self, Tail, Tails},
-    wallet::Db,
-};
+use crate::wallet::Db;
+use zcash_client_backend::pq_shielded::hybrid_ironwood::validate_compact_range;
 
 const HOST: &str = "https://nu9-devnet.valargroup.dev";
 const ACTIVATION: u32 = 4_795_153;
@@ -55,46 +49,34 @@ impl Parameters for Fork {
     }
 }
 
-/// A block, the state of the note trees before it, and in full those of its transactions that
-/// have Ironwood outputs.
+/// Compact data and the tree state preceding this block. Full transactions are
+/// filled only after the wallet has selected which IDs to request.
+#[derive(Clone)]
 pub struct Block {
     pub compact: CompactBlock,
     pub prior: ChainState,
     pub transactions: Vec<Arc<Transaction>>,
-    /// From the server if it has them, else from the full transactions.
-    pub tails: Tails,
-    /// How long the full transactions are.
-    pub lengths: HashMap<TxId, usize>,
 }
 
 impl Block {
-    /// This block with only those full transactions that a wallet asks for once it has the compact
-    /// block and the tails.
-    pub fn only(&self, needs: impl Fn(&CompactTx, &[Tail]) -> Result<bool>) -> Result<Self> {
-        let mut wanted = HashSet::new();
-        for tx in &self.compact.vtx {
-            let tails = self.tails.get(&tx.txid());
-            if needs(tx, tails.map_or(&[], |tails| tails))? {
-                wanted.insert(tx.txid());
-            }
-        }
-        let fetched = |id: &TxId| wanted.contains(id);
-        let transactions = self.transactions.iter().filter(|tx| fetched(&tx.txid()));
-        let lengths = self.lengths.iter().filter(|(id, _)| fetched(id));
-        Ok(Self {
-            compact: self.compact.clone(),
-            prior: self.prior.clone(),
-            transactions: transactions.cloned().collect(),
-            tails: self.tails.clone(),
-            lengths: lengths.map(|(id, length)| (*id, *length)).collect(),
-        })
+    pub fn all_ironwood(&self) -> Vec<TxId> {
+        self.compact
+            .vtx
+            .iter()
+            .filter(|tx| {
+                !tx.ironwood_actions.is_empty() || !tx.ironwood_spend_nullifiers.is_empty()
+            })
+            .map(|tx| tx.txid())
+            .collect()
     }
 }
 
-/// The ends of the Ironwood payloads of a transaction.
-fn tails_of(tx: &Transaction) -> Vec<Tail> {
-    let end = |payload: &[u8]| *payload.last_chunk().expect("a payload is longer");
-    tx.ironwood_opaque_payloads().map(end).collect()
+/// Logical transactions and actual RPC calls, including retries.
+#[derive(Default, Serialize)]
+pub struct Download {
+    pub requests: usize,
+    pub transactions: usize,
+    pub transaction_bytes: usize,
 }
 
 /// What a faucet claim paid.
@@ -108,10 +90,6 @@ pub struct Net {
     client: CompactTxStreamerClient<Channel>,
     /// Changes when the devnet is reset.
     pub generation: String,
-    /// The bytes of the full transactions that it fetched.
-    pub fetched: usize,
-    /// Whether the server sends the tails with its compact blocks.
-    pub serves_tails: bool,
 }
 
 fn status() -> Result<serde_json::Value> {
@@ -170,6 +148,10 @@ impl Net {
             .timeout(Duration::from_secs(90))
             .connect()
             .await?;
+        Self::connect(channel, generation.to_owned()).await
+    }
+
+    async fn connect(channel: Channel, generation: String) -> Result<Self> {
         let mut client = CompactTxStreamerClient::new(channel.clone())
             .max_decoding_message_size(16 * 1024 * 1024);
         let info = client.get_lightd_info(Empty {}).await?.into_inner();
@@ -177,13 +159,14 @@ impl Net {
             info.chain_name == "test" && info.consensus_branch_id == BRANCH,
             "The server is not on the devnet"
         );
-        let serves_tails = retry(|| tails::are_served(&channel)).await?;
+        ensure!(
+            info.pq_shielded_support && info.ironwood_join_split_payload_support,
+            "The server cannot provide complete variant 1 Ironwood JoinSplit payloads and spends"
+        );
         Ok(Self {
-            serves_tails,
             channel,
             client,
-            generation: generation.into(),
-            fetched: 0,
+            generation,
         })
     }
 
@@ -207,12 +190,21 @@ impl Net {
         last: u32,
         previous: Option<Vec<u8>>,
     ) -> Result<Vec<Block>> {
+        ensure!(
+            first >= ACTIVATION && first <= last,
+            "Invalid NU9 block range"
+        );
         let range = BlockRange {
             start: Some(at(first)),
             end: Some(at(last)),
-            pool_types: [PoolType::Sapling, PoolType::Orchard, PoolType::Ironwood]
-                .map(|pool| pool as i32)
-                .into(),
+            pool_types: [
+                PoolType::Sapling,
+                PoolType::Orchard,
+                PoolType::Ironwood,
+                PoolType::IronwoodOpaquePayloads,
+            ]
+            .map(|pool| pool as i32)
+            .into(),
         };
         let client = &self.client;
         let read = retry(|| async {
@@ -220,70 +212,68 @@ impl Net {
             stream.into_inner().try_collect().await
         });
         let compact: Vec<CompactBlock> = read.await.map_err(|e: tonic::Status| e)?;
-        ensure!(compact.len() as u32 == last + 1 - first, "Missing blocks");
-        let served = if self.serves_tails {
-            let (channel, pools) = (&self.channel, &range.pool_types);
-            let served =
-                retry(|| tails::fetch(channel, at(first), at(last), pools.clone())).await?;
-            ensure!(served.len() == compact.len(), "Missing tails");
-            served.into_iter().map(Some).collect()
-        } else {
-            vec![None; compact.len()]
-        };
-        let mut previous = previous;
-        for (height, block) in (first..).zip(&compact) {
-            ensure!(block.height == u64::from(height), "Wrong block height");
-            if previous.is_some_and(|hash| hash != block.prev_hash) {
-                bail!("The chain changed at block {height}. Run this again");
-            }
-            previous = Some(block.hash.clone());
+        validate_compact_range(&compact, first.into(), last.into()).map_err(anyhow::Error::msg)?;
+        let start = compact.first().context("Missing first block")?;
+        if previous.is_some_and(|hash| hash != start.prev_hash) {
+            bail!("The chain changed at block {first}. Run this again");
         }
-        let read =
-            stream::iter(compact.into_iter().zip(served)).map(|(compact, served)| async move {
-                let before = at(compact.height as u32 - 1);
-                let state = retry(|| async { client.clone().get_tree_state(before.clone()).await });
-                let state = state.await?;
-                let prior = state.into_inner().to_chain_state()?;
-                ensure!(
-                    prior.block_hash().0[..] == compact.prev_hash[..],
-                    "The chain changed. Run this again"
-                );
-                let wanted = compact
-                    .vtx
-                    .iter()
-                    .filter(|tx| !tx.ironwood_actions.is_empty());
-                let ids: Vec<_> = wanted.map(|tx| tx.txid.clone()).collect();
-                let read = stream::iter(ids).map(|hash| async move {
-                    let filter = TxFilter {
-                        hash,
-                        ..Default::default()
-                    };
-                    let raw =
-                        retry(|| async { client.clone().get_transaction(filter.clone()).await });
-                    let raw = raw.await?.into_inner();
-                    anyhow::Ok((raw.data.len(), decode(&raw.data)?))
-                });
-                let full: Vec<_> = read.buffered(4).try_collect().await?;
-                let bytes = full.iter().map(|(len, _)| len).sum::<usize>();
-                let lengths = full.iter().map(|(len, tx)| (tx.txid(), *len)).collect();
-                let known = full.iter().map(|(_, tx)| (tx.txid(), tails_of(tx)));
-                let known: Tails = known.filter(|(_, tails)| !tails.is_empty()).collect();
-                ensure!(
-                    served.is_none_or(|served| served == known),
-                    "The server sent other tails than those of the transactions"
-                );
-                let block = Block {
-                    compact,
-                    prior,
-                    transactions: full.into_iter().map(|(_, tx)| Arc::new(tx)).collect(),
-                    tails: known,
-                    lengths,
-                };
-                anyhow::Ok((bytes, block))
-            });
-        let read: Vec<_> = read.buffered(2).try_collect().await?;
-        self.fetched += read.iter().map(|(bytes, _)| bytes).sum::<usize>();
-        Ok(read.into_iter().map(|(_, block)| block).collect())
+        let read = stream::iter(compact).map(|compact| async move {
+            let before = at(compact.height as u32 - 1);
+            let state = retry(|| async { client.clone().get_tree_state(before.clone()).await });
+            let state = state.await?;
+            let prior = state.into_inner().to_chain_state()?;
+            ensure!(
+                u64::from(u32::from(prior.block_height())) + 1 == compact.height
+                    && prior.block_hash().0[..] == compact.prev_hash[..],
+                "The chain changed. Run this again"
+            );
+            anyhow::Ok(Block {
+                compact,
+                prior,
+                transactions: vec![],
+            })
+        });
+        read.buffered(2).try_collect().await
+    }
+
+    /// Requests are made after selection, independently for every wallet and replay.
+    pub async fn fetch(
+        &self,
+        block: &Block,
+        ids: Vec<TxId>,
+        download: &mut Download,
+    ) -> Result<Block> {
+        let mut fetched = Block {
+            compact: block.compact.clone(),
+            prior: block.prior.clone(),
+            transactions: Vec::with_capacity(ids.len()),
+        };
+        let mut seen = HashSet::new();
+        for id in ids {
+            ensure!(seen.insert(id), "Repeated transaction request");
+            let filter = TxFilter {
+                hash: id.as_ref().to_vec(),
+                ..Default::default()
+            };
+            let raw = retry(|| {
+                download.requests += 1;
+                let mut client = self.client.clone();
+                let filter = filter.clone();
+                async move { client.get_transaction(filter).await }
+            })
+            .await?
+            .into_inner();
+            ensure!(
+                raw.height == block.compact.height,
+                "Transaction is not mined at the requested height"
+            );
+            let tx = decode(&raw.data)?;
+            ensure!(tx.txid() == id, "Wrong transaction");
+            download.transactions += 1;
+            download.transaction_bytes += raw.data.len();
+            fetched.transactions.push(Arc::new(tx));
+        }
+        Ok(fetched)
     }
 
     /// Asks the faucet for test coins. The same `id` never pays twice.
@@ -354,3 +344,6 @@ impl Net {
         unreachable!()
     }
 }
+
+#[cfg(test)]
+mod tests;

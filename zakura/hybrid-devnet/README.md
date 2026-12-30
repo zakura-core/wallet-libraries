@@ -1,14 +1,15 @@
 # Hybrid payments on the NU9 devnet
 
-This program shows that two wallets can pay each other on the shared
-[NU9 devnet](https://nu9-devnet.valargroup.dev) with notes encrypted under both ECDH and
-ML-KEM-1024, as [the specification](../../docs/hybrid-delivery.md) says, against the node as it
-is. The coins are worthless.
+This program checks hybrid payments between two wallets on the shared
+[NU9 devnet](https://nu9-devnet.valargroup.dev). Alice uses `zakura-client-backend`.
+Bob uses [an independent wallet](../hybrid-mini-wallet) with a separate implementation
+of hybrid note delivery, including the compact Kemeleon codec. The two wallets share
+the Unified Address codec, storage, note selection, proofs and transaction code.
 
-The two wallets share the Unified Address codec. Alice uses the one in `zakura-client-backend`. Bob
-uses [`hybrid-mini-wallet`](../hybrid-mini-wallet), whose author had only the specification, and
-which has another ML-KEM library and its own key derivation, encryption, tags and scanning. Both use the
-same code for ordinary wallet work: storage, note selection, proofs and transactions.
+The server must advertise support for unpaired spends and full Ironwood variant 1
+JoinSplit payloads. The runner stops before requesting coins when either is missing.
+Each compact range must finish successfully and cover every requested height, even
+when no payments match. Each encrypted output carries one 1,690-byte payload.
 
 ```sh
 cargo run --release -- <directory>                 # pays, then checks
@@ -26,15 +27,19 @@ A run takes 10 to 30 minutes, depending on how full the blocks are. It
 3. makes each spend a hybrid note that it received,
 4. makes an ordinary NU9 payment in each direction,
 5. drops both wallets, restores them from their seeds, and lets them pay once more,
-6. restores each account with each implementation, once from tags and once by trying every output,
-   and compares what they find,
-7. restores them once more with only the transactions that their tags and nullifiers ask for, and
-   adds up what that downloads. The tags come from the server if it can send them with its compact
-   blocks. Ztreamer has no such release yet. Until then they come from the full transactions, so
-   this shows that the tags are enough, but not that a server delivers them.
+6. restores each account with each implementation, requesting full transactions for
+   likely receipts, change and known spends after trying the compact outputs locally,
+7. downloads every Ironwood transaction in a separate comparison pass and checks that
+   both implementations recover the same payments, memos and spendable notes.
 
-`report.json` in the directory lists each check, the transactions and what both wallets found.
+The journal records a starting height before either newly generated seed was used.
+Do not use this starting point to recover an existing wallet.
 
-The program downloads every transaction with Ironwood outputs since its first block, up to 2 MB
-for each block. It asks the server for single transactions, and trusts it for the root of the note
-tree. Do not take it as an example for a real wallet.
+`report.json` (or `verify.json` with `--verify-only`) reports live downloads, each
+wallet's selective requests and the shared full replay separately. Request counts
+include retries. Byte counts cover successful transaction replies. A run only passes
+if every selective scan skips at least one full transaction and agrees with replay.
+The server sees requested transaction IDs and supplies the recovery tree root.
+
+`cargo test` runs a loopback gRPC fixture without contacting the devnet or spending
+coins. Its transaction uses a placeholder proof to exercise parsing and fetching.
