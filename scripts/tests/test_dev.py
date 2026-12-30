@@ -81,8 +81,8 @@ class WorkflowTests(unittest.TestCase):
             with dev.Lease(Path(root), "test") as reused:
                 self.assertEqual(first, reused.path)
 
-    def run_filtered(self, listing, states=None, ignored=False):
-        args = argparse.Namespace(command="test", config="transparent", package=["zakura-client-sqlite"], profile=None, only=None, filter="ledger", exact=False, ignored=ignored, doc=False)
+    def run_filtered(self, listing, states=None, ignored=False, cases=None):
+        args = argparse.Namespace(command="test", config="transparent", package=["zakura-client-sqlite"], profile=None, only=None, filter="ledger", exact=False, ignored=ignored, doc=False, cases=cases)
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"WALLET_LIB_BUILD_ROOT": root, "WALLET_LIB_TARGET_DIR": ""}), patch.object(dev, "build_identity", return_value="test"), patch.object(dev, "source_state", side_effect=states or [{"sha": "a", "inputs": "b"}] * 3), patch.object(dev, "run", side_effect=[subprocess.CompletedProcess([], 0, listing), subprocess.CompletedProcess([], 0)]) as run:
             code = dev.execute(args)
             result = json.loads(next(Path(root).glob("**/last-result.json")).read_text())
@@ -112,6 +112,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result["status"], "pass")
         with self.assertRaises(SystemExit):
             dev.main(["test", "--ignored"])
+
+    def test_case_count_reaches_the_property_tests(self):
+        _, _, calls = self.run_filtered("wallet::ledger: test\n", cases=500)
+        self.assertEqual(calls[1].args[1]["PROPTEST_CASES"], "500")
+        for argv in (["test", "--cases", "0"], ["check", "--cases", "5"]):
+            with self.assertRaises(SystemExit):
+                dev.main(argv)
 
     def test_changed_inputs_invalidate_success(self):
         old, new = {"sha": "a", "inputs": "b"}, {"sha": "a", "inputs": "c"}
@@ -156,6 +163,7 @@ class WorkflowTests(unittest.TestCase):
             exact=False,
             ignored=False,
             doc=True,
+            cases=None,
         )
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"WALLET_LIB_TARGET_DIR": root}), patch.object(dev, "source_state", return_value={"sha": "a", "inputs": "b"}), patch.object(dev, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
             code = dev.execute(args)
@@ -194,6 +202,7 @@ class WorkflowTests(unittest.TestCase):
             exact=False,
             ignored=False,
             doc=False,
+            cases=None,
         )
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"WALLET_LIB_TARGET_DIR": root}):
             with self.assertRaisesRegex(ValueError, "WALLET_LIB_TARGET_DIR"):

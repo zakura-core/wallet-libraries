@@ -24,6 +24,7 @@ use super::{
 use crate::decrypt_transaction_with_switched_keys;
 
 use zcash_address::unified::hybrid as ua;
+mod sequences;
 mod vectors;
 
 const FEE: Zatoshis = Zatoshis::const_from_u64(800);

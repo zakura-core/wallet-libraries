@@ -87,6 +87,22 @@ when needed. `cargo fmt --all -- --check` remains the read-only formatting check
 A runtime/sandbox rejection is an environment issue; formatting does not need
 broader permissions, Cargo compilation, or a shared build lock.
 
+### Random payment histories
+
+`hybrid_ironwood::tests::sequences` makes random histories in which wallets
+switch between hybrid and ordinary Ironwood payments, are restored and rewind.
+`--cases` sets how many each property tries (a test that fixes its own count
+ignores it):
+
+```sh
+python3 scripts/dev.py test --config hybrid-kem -p zakura-client-backend \
+  hybrid_ironwood::tests::sequences --cases 5000
+```
+
+A failure prints the smallest history that still fails and a `cc` line. Proptest
+saves that line under `proptest-regressions/` and replays it first on the next run.
+Turn a real bug into a short named test and don't commit the saved file.
+
 ## Feature documentation
 
 The backend, SQLite, and PCZT crates keep their generated feature tables behind
@@ -210,7 +226,9 @@ preserves those APIs or cryptographic behavior.
 CI covers every configuration, retains doctests and repository checks, and
 publishes a final `tests` result. The exception is `one-time-ivk-scenarios`,
 which takes about 45 minutes on a hosted runner, so the **One-time IVK
-scenarios** workflow runs it nightly and on demand instead of on PRs.
+scenarios** workflow runs it nightly and on demand instead of on PRs. The
+**Hybrid payment sequences** workflow runs those tests with many more cases,
+also nightly and on demand.
 Documentation/guidance-only PRs run lightweight checks. Unknown file types
 conservatively trigger full checks. Older runs of the same PR or branch cancel,
 including superseded main pushes. Nightly/manual checks also supersede older
