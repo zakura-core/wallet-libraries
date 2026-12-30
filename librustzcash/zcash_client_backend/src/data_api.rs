@@ -3189,11 +3189,6 @@ impl<'a, Tx: DecryptableTransaction<AccountId>, AccountId> DecryptedTransaction<
         }
     }
 
-    #[cfg(feature = "hybrid-kem")]
-    pub(crate) fn extend_ironwood_outputs(&mut self, outputs: Vec<Tx::DecryptedOrchardOutput>) {
-        self.ironwood_outputs.extend(outputs);
-    }
-
     /// Returns the height at which the transaction was mined, if known.
     pub fn mined_height(&self) -> Option<BlockHeight> {
         self.mined_height

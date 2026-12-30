@@ -437,35 +437,44 @@ impl AccountTracker {
     fn read_transaction(&mut self, transaction: &Transaction, tagged: bool) -> DiscoveredOutputs {
         let mut found = DiscoveredOutputs::default();
         for (index, item) in outputs(transaction) {
-            let candidate = Candidate::new(item.output, item.rho, item.payload);
-            if let Some(received) = self
-                .change
-                .receive(&candidate, tagged, index)
-                .or_else(|| self.incoming.receive(&candidate, tagged, index))
-            {
-                found.received.push(received);
-            }
-            if let Some((note, memo, note_key)) = candidate.recover(&self.ovk) {
+            let (received, sent) = self.read_output(index, item, tagged);
+            found.received.extend(received);
+            found.sent.extend(sent);
+        }
+        found
+    }
+
+    pub(super) fn read_output(
+        &mut self,
+        index: usize,
+        item: OutputRef<'_>,
+        tagged: bool,
+    ) -> (Option<ReceivedOutput>, Option<SentOutput>) {
+        let candidate = Candidate::new(item.output, item.rho, item.payload);
+        let mut received = self
+            .change
+            .receive(&candidate, tagged, index)
+            .or_else(|| self.incoming.receive(&candidate, tagged, index));
+        let sent = candidate
+            .recover(&self.ovk)
+            .and_then(|(note, memo, note_key)| {
                 self.sending
                     .read(&self.key, &note, &note_key, candidate.tag());
                 // What it sent to itself is its own whatever the tag. A wallet that was restored
                 // from a later height can have used a counter again.
-                let known = found.received.last().is_some_and(|r| r.index == index);
-                if let Some(at) = self.own(&note.recipient()).filter(|_| !known) {
+                if let Some(at) = self.own(&note.recipient()).filter(|_| received.is_none()) {
                     self.incoming.move_window(at);
-                    found.received.push(ReceivedOutput {
+                    received = Some(ReceivedOutput {
                         index,
                         at,
                         note,
                         memo,
                     });
                 }
-                if note.recipient() != *self.change.receiver.address.ironwood() {
-                    found.sent.push(SentOutput { index, note, memo });
-                }
-            }
-        }
-        found
+                (note.recipient() != *self.change.receiver.address.ironwood())
+                    .then_some(SentOutput { index, note, memo })
+            });
+        (received, sent)
     }
 }
 

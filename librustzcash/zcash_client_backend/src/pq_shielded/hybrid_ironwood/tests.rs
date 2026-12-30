@@ -292,6 +292,59 @@ fn scan_today(key: &ViewingKey, chain: &[Transaction]) -> Notes {
 }
 
 #[test]
+fn ordinary_receipts_and_sends_skip_hybrid_trials_for_that_account() {
+    let [alice, bob] = [1, 2].map(account);
+    let to = bob.receiver_at(0u32, Scope::External);
+    let switched = HashMap::from([
+        (1, alice.payment_viewing_key().clone()),
+        (2, bob.payment_viewing_key().clone()),
+    ]);
+    let sender = AccountTracker::new(NETWORK, alice);
+    let tx = pay_unmined(
+        &sender,
+        vec![
+            vec![Pay::Today(*to.ironwood(), 7), Pay::Hybrid(to.clone(), 8)],
+            vec![Pay::Hybrid(to.clone(), 9), Pay::Today(*to.ironwood(), 10)],
+        ],
+        &mut StdRng::seed_from_u64(81),
+    );
+
+    let mut trials = vec![];
+    let mut receiver = AccountTracker::new(NETWORK, bob);
+    let read = crate::decrypt::decrypt_transaction_with_fallback(
+        &MAIN_NETWORK,
+        None,
+        None,
+        &tx,
+        &HashMap::new(),
+        &switched,
+        |account, index, item| {
+            trials.push((account, index));
+            if account != 2 {
+                return None;
+            }
+            let (received, _) = receiver.read_output(index, item, false);
+            Some(memo_output(account, received.unwrap()))
+        },
+    );
+    trials.sort_unstable();
+    assert_eq!(trials, [(1, 1), (1, 2), (2, 1), (2, 2)]);
+    let outputs = read.ironwood_outputs();
+    let indices = |id| {
+        outputs
+            .iter()
+            .filter(|o| *o.account() == id)
+            .map(|o| o.index())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(indices(1), [0, 3]);
+    assert_eq!(indices(2), [0, 1, 2, 3]);
+    for output in outputs {
+        assert_eq!(output.memo().as_array(), &[output.index() as u8; 512]);
+    }
+}
+
+#[test]
 fn both_scans_find_every_payment_and_restore_the_sender() {
     let mut rng = StdRng::seed_from_u64(1);
     let rng = &mut rng;
