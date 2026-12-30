@@ -1137,6 +1137,53 @@ fn internal_receivers_are_reserved_at_every_index() {
 }
 
 #[test]
+fn hybrid_payments_require_a_nu9_target_height() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let (receipt, _) = payment_pair(&st, 0);
+    let (tip, _) = st.generate_next_block_from_tx(1, &receipt);
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    st.scan_cached_blocks(tip, 1);
+
+    let account = st.test_account().unwrap().id();
+    let spending = keys(&st);
+    let to = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap())
+        .receiver_at(0u32, zip32::Scope::External)
+        .encode(st.network().network_type());
+    let request = Request::IronwoodPayment(pq_shielded::Payment::without_memo(
+        to.parse().unwrap(),
+        Zatoshis::const_from_u64(36_000),
+    ));
+    // Keep the wallet and target block fixed. Only the activation height changes.
+    let at_activation = LocalNetwork {
+        nu9: Some(tip + 1),
+        ..*st.network()
+    };
+    let before_activation = LocalNetwork {
+        nu9: Some(tip + 2),
+        ..at_activation
+    };
+    let tree = store_tree(&mut st);
+    let db = st.wallet_mut().db_mut();
+    let birthday = db.get_account_birthday(account).unwrap();
+    let history = WalletHistory::restore(db, NETWORK, birthday).unwrap();
+    assert!(history.sender_ready(account));
+    let why = "Transaction requires a NU9 target height";
+    assert!(matches!(
+        propose(db, &before_activation, account, request.clone(), MIN),
+        Err(TransactionError::Invalid(reason)) if reason == why
+    ));
+    let proposal = propose(db, &at_activation, account, request, MIN).unwrap();
+    // Creation must recheck the target even for an already reviewed proposal.
+    assert!(matches!(
+        create(db, &before_activation, &spending, &proposal, &tree, &history),
+        Err(TransactionError::Invalid(reason)) if reason == why
+    ));
+    create(db, &at_activation, &spending, &proposal, &tree, &history).unwrap();
+}
+
+#[test]
 fn hybrid_creation_requires_known_sender_history_only_for_hybrid_outputs() {
     let mut st = wallet();
     store_switched_key(&mut st);
