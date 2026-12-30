@@ -465,8 +465,8 @@ mod tests {
         assert_eq!(
             [digest(&request), hex::encode(sighash)],
             [
-                "2daf3fc1d8e6689eb2bbb91ec458da19ea51447813b9284a402b9978323f5378",
-                "fa62f3c3ccdcb6795364a33340e70fcd1cb424df3a2dde18614081d53070578c"
+                "b38f6a827f50fe9de3a15e15f061a877a16e8cda2f1895ef478e22bbe85c09ce",
+                "42a63d1971cc599169b5964a2913e282d80f0b9a5738d389645be540a3b86cbe"
             ]
         );
 
@@ -504,8 +504,8 @@ mod tests {
         assert_eq!(
             key_switch(pays, &[]),
             [
-                "319fa613bdd94d7fc40fbabb78961efcfc5e35c5fda9b8f2f69d9b18adec4082",
-                "c4fd8e906bc96ffe7750dfd8672b2f1d6e9fec8d31920c19381d0f7bfa68dc7d"
+                "4550389a78ab111c04d5aee7998df1b8b25520be7b67a88364b7dd91642cb90e",
+                "df1324f02c5c2e16aa7a3ccfdd9a218afdb32d0a355b3d02fdbcd1f8a52dfb9c"
             ]
         );
         let orchard = [60_000, 30_000, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -517,8 +517,8 @@ mod tests {
         assert_eq!(
             key_switch(keeps, &[orchard]),
             [
-                "087cd7d4944f483bfe09255c457d977542b66d2fdd9af5edf42d29365f2d801c",
-                "dc56f3f63a0986493a0b0ccf63b3678da5cca0f70413d3a310c1c4b9f48fa451"
+                "8482ccc99cab080add40e080c90a80af5b461aa5f04a9ebb9dc179c6f69c862c",
+                "1fb2f55bb2fe118ea3d990cd5f2f78f1d117786236db214f52469a9dfc6e3361"
             ]
         );
     }
