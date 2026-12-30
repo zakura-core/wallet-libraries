@@ -6,6 +6,14 @@ fn payment_pair(
     st: &Wallet,
     index: u8,
 ) -> (zcash_primitives::transaction::Transaction, orchard::Note) {
+    payment_with_suffix(st, index, false)
+}
+
+fn payment_with_suffix(
+    st: &Wallet,
+    index: u8,
+    damage: bool,
+) -> (zcash_primitives::transaction::Transaction, orchard::Note) {
     use orchard::{
         Note, Proof,
         note::{NoteVersion, Nullifier, RandomSeed, Rho},
@@ -54,6 +62,18 @@ fn payment_pair(
     let pair = [2 * index + 1, 2 * index + 2];
     let first = note(pair[0], &to);
     let (hybrid, payload) = encrypt(&first, "hybrid", &to);
+    let hybrid = if damage {
+        let mut bytes = *hybrid.enc_ciphertext();
+        bytes[100] ^= 1;
+        JoinSplitOutput::from_parts(
+            *hybrid.cmx(),
+            hybrid.ephemeral_key(),
+            bytes,
+            *hybrid.out_ciphertext(),
+        )
+    } else {
+        hybrid
+    };
     let (other, other_payload) = JoinSplitOutput::encrypt(
         Some(&ovk),
         note(pair[1], &to),
@@ -365,4 +385,88 @@ async fn private_enhancement_never_falls_back_to_public_transport() {
     .unwrap();
     assert_eq!(applied, 0);
     assert_eq!(before, db.transaction_enhancement_work().unwrap());
+}
+
+use zcash_client_backend::{
+    data_api::{HybridAddressStore, enhance_pir::EnhancementStore},
+    pq_shielded::hybrid_ironwood::{WalletHistory, replay_block},
+};
+
+#[tokio::test]
+async fn damaged_suffix_preserves_compact_and_replayed_notes() {
+    let mut st = ready_wallet();
+    let network = *st.network();
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (tx, _) = payment_with_suffix(&st, 9, true);
+    let id = tx.txid();
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    let mut stripped = blocks(&st, height, 1).0.remove(0);
+    stripped.ironwood_opaque_payloads_included = false;
+    stripped.vtx[0].ironwood_opaque_payloads.clear();
+    assert!(replay_block(&stripped, []).is_err());
+    let full = replay_block(&stripped, [&tx]).unwrap();
+    let notes = |st: &Wallet| {
+        st.wallet().conn().prepare("SELECT value,nf,commitment_tree_position FROM ironwood_received_notes ORDER BY action_index").unwrap()
+            .query_map([],|r|Ok((r.get::<_,u64>(0)?,r.get::<_,[u8;32]>(1)?,r.get::<_,u64>(2)?))).unwrap()
+            .collect::<Result<Vec<_>,_>>().unwrap()
+    };
+    st.scan_cached_blocks(height, 1);
+    let compact = notes(&st);
+    assert_eq!(compact.len(), 2);
+    st.truncate_to_height(prior.block_height());
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    chain::scan_cached_blocks(
+        &network,
+        &Blocks(vec![full], || {}),
+        st.wallet_mut().db_mut(),
+        height,
+        &prior,
+        1,
+    )
+    .unwrap();
+    assert_eq!(notes(&st), compact);
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    let mut body = Some(tx);
+    enhance_public(&network, NETWORK, db, async |_, _| {
+        Ok::<_, ()>(body.take().unwrap())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        db.get_memo(NoteId::new(id, ShieldedPool::Ironwood, 0))
+            .unwrap(),
+        None
+    );
+    assert_eq!(notes(&st), compact);
+}
+
+#[test]
+fn restoring_issued_addresses_survives_a_rewind_and_discards_late_work() {
+    let mut st = ready_wallet();
+    let account = st.test_account().unwrap().id();
+    let db = st.wallet_mut().db_mut();
+    let birthday = db.get_account_birthday(account).unwrap();
+    assert!(WalletHistory::restore(db, NETWORK, birthday + 1).is_err());
+    db.retain_hybrid_addresses(account, 14).unwrap();
+    let original = WalletHistory::restore(db, NETWORK, birthday)
+        .unwrap()
+        .issue_address(db, account, 13)
+        .unwrap();
+    let (tx, _) = payment_pair(&st, 9);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    let old = db.public_context(tx.txid()).unwrap().unwrap();
+    st.truncate_to_height(height - 1);
+    let db = st.wallet_mut().db_mut();
+    assert_ne!(db.public_context(tx.txid()).unwrap().as_ref(), Some(&old));
+    let restored = WalletHistory::restore(db, NETWORK, birthday).unwrap();
+    assert_eq!(restored.issue_address(db, account, 13).unwrap(), original);
+    assert_eq!(db.hybrid_address_count(account).unwrap(), 14);
 }

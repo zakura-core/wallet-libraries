@@ -1662,6 +1662,100 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
     }
 }
 
+#[cfg(feature = "orchard")]
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api::HybridAddressStore
+    for WalletDb<C, P, CL, R>
+{
+    fn hybrid_address_count(&self, account: AccountUuid) -> Result<u32, Self::Error> {
+        Ok(self.conn.borrow().query_row(
+            "SELECT hybrid_address_count FROM switched_ironwood_keys
+             WHERE account_id = (SELECT id FROM accounts WHERE uuid = ?1)",
+            [account.0],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn retain_hybrid_addresses(
+        &mut self,
+        account: AccountUuid,
+        count: u32,
+    ) -> Result<(), Self::Error> {
+        let changed = self.conn.borrow().execute(
+            "UPDATE switched_ironwood_keys SET hybrid_address_count = MAX(hybrid_address_count, ?2)
+             WHERE account_id = (SELECT id FROM accounts WHERE uuid = ?1)",
+            rusqlite::params![account.0, count],
+        )?;
+        if changed != 1 {
+            return Err(SqliteClientError::CorruptedData(
+                "Missing switched account".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "orchard")]
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api::HybridHistory
+    for WalletDb<C, P, CL, R>
+{
+    fn hybrid_coverage(&self, id: AccountUuid) -> Result<bool, Self::Error> {
+        let Some(tip) = self.chain_height()? else {
+            return Ok(false);
+        };
+        if self
+            .block_fully_scanned()?
+            .is_none_or(|block| block.block_height() != tip)
+        {
+            return Ok(false);
+        }
+        let Some(nu9) = self
+            .params
+            .activation_height(consensus::NetworkUpgrade::Nu9)
+        else {
+            return Ok(false);
+        };
+        let first = self.get_account_birthday(id)?.max(nu9);
+        if first > tip {
+            return Ok(true);
+        }
+        let count:u64=self.conn.borrow().query_row(
+            "SELECT COUNT(*) FROM hybrid_scanned_blocks h JOIN blocks b ON b.height=h.height AND b.hash=h.block_hash
+             WHERE h.height BETWEEN ?1 AND ?2",rusqlite::params![u32::from(first),u32::from(tip)],|r|r.get(0))?;
+        Ok(count == u64::from(tip) - u64::from(first) + 1)
+    }
+
+    fn hybrid_transactions(
+        &self,
+        id: AccountUuid,
+    ) -> Result<
+        Vec<(
+            zcash_client_backend::proto::compact_formats::CompactTx,
+            bool,
+        )>,
+        Self::Error,
+    > {
+        use prost::Message;
+        let mut stmt=self.conn.borrow().prepare_cached(
+            "SELECT h.compact,EXISTS(SELECT 1 FROM ironwood_received_note_spends s
+                 JOIN ironwood_received_notes n ON n.id=s.ironwood_received_note_id
+                 JOIN accounts a ON n.account_id=a.id
+                 WHERE a.uuid=?1 AND s.transaction_id=t.id_tx)
+             FROM hybrid_compact_transactions h JOIN blocks b ON b.height=h.height AND b.hash=h.block_hash
+             JOIN transactions t ON t.txid=h.txid AND t.block=h.height
+             WHERE h.height>=?2 ORDER BY h.height,t.tx_index")?;
+        let rows = stmt.query_and_then(
+            rusqlite::params![id.0, u32::from(self.get_account_birthday(id)?)],
+            |r| {
+                let bytes: Vec<u8> = r.get(0)?;
+                let tx = zcash_client_backend::proto::compact_formats::CompactTx::decode(&*bytes)
+                    .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?;
+                Ok::<_, SqliteClientError>((tx, r.get(1)?))
+            },
+        )?;
+        rows.collect()
+    }
+}
+
 impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRead
     for WalletDb<C, P, CL, R>
 {
@@ -3758,6 +3852,12 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
                 })
             })
             .collect();
+        #[cfg(feature = "orchard")]
+        let covered: Vec<_> = blocks
+            .iter()
+            .filter(|block| block.payloads_covered())
+            .map(|block| (block.height(), block.block_hash()))
+            .collect();
         let scanned_block_identities: Vec<_> = blocks
             .iter()
             .map(|block| (block.height(), block.block_hash()))
@@ -3782,6 +3882,14 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
         )
         .map_err(SqliteClientError::from)?;
 
+        #[cfg(feature = "orchard")]
+        for (height, hash) in covered {
+            self.conn.0.execute(
+                "INSERT INTO hybrid_scanned_blocks (height,block_hash) VALUES (?1,?2)
+                ON CONFLICT(height) DO UPDATE SET block_hash=excluded.block_hash",
+                rusqlite::params![u32::from(height), hash.0],
+            )?;
+        }
         #[cfg(feature = "orchard")]
         for (txid, height, hash, bytes) in compact {
             self.conn.0.execute("INSERT INTO hybrid_compact_transactions (txid, height, block_hash, compact)

@@ -125,6 +125,8 @@ impl Trials {
     }
 }
 
+mod history;
+pub use history::{WalletHistory, replay_block};
 mod enhance;
 use crate::{
     DecryptedOutput, TransferType,
