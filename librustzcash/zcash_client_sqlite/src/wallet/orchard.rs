@@ -682,9 +682,7 @@ pub(crate) fn get_orchard_nullifiers(
     })
 }
 
-/// Retrieves the set of nullifiers for "potentially spendable" Ironwood notes that the wallet is
-/// tracking. Ironwood nullifiers are Orchard-shaped; see [`get_orchard_nullifiers`] for the
-/// meaning of "potentially spendable".
+/// For an unspent query, track mined Ironwood notes until the scanner records their spend.
 pub(crate) fn get_ironwood_nullifiers(
     conn: &Connection,
     query: NullifierQuery,

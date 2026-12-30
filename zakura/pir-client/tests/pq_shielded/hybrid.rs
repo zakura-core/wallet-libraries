@@ -252,6 +252,14 @@ fn compact_receipt_and_next_block_spend_need_no_full_transaction() {
         )
         .unwrap();
     assert_eq!(totals, (2, 100_000, 1, 0));
+    let account = st.test_account().unwrap().id();
+    assert!(
+        st.wallet()
+            .db()
+            .get_unmined_ironwood_spends(account)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(st.wallet().get_max_height_hash().unwrap().unwrap().0, tip);
 }
 
@@ -850,6 +858,7 @@ fn tip_first_spend_without_change_needs_replay_before_sending() {
 
     // The incoming body can stay missing. Only the outgoing body is needed for sending.
     decrypt_and_store_transaction(&params, db, &spend, Some(tip)).unwrap();
+    assert!(db.get_unmined_ironwood_spends(account).unwrap().is_empty());
     assert!(
         WalletHistory::restore(db, NETWORK, birthday)
             .unwrap()
@@ -1294,4 +1303,96 @@ fn pending_spend_waits_again_when_a_conflicting_spend_is_rewound() {
         .unwrap();
     assert!(pending.contains(&id));
     assert!(pending.contains(&other.txid()));
+}
+
+#[test]
+fn a_mining_report_before_scan_preserves_the_next_no_change_payment_tag() {
+    use zcash_client_backend::{
+        data_api::TransactionStatus, pq_shielded::hybrid_ironwood::AccountTracker,
+    };
+
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let account = st.test_account().unwrap().id();
+    let network = *st.network();
+    let spending = keys(&st);
+    let recipient = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap());
+    let to = recipient
+        .receiver_at(0u32, zip32::Scope::External)
+        .encode(network.network_type());
+    let mut receiver = AccountTracker::new(NETWORK, recipient);
+    // Each pair covers exactly one payment of 36,000 and the fee of 64,000.
+    st.wallet_mut()
+        .db_mut()
+        .retain_hybrid_addresses(account, 3)
+        .unwrap();
+    for index in 0..3 {
+        let (receipt, _) = payment_pair(&st, index);
+        let (height, _) = st.generate_next_block_from_tx(1, &receipt);
+        st.wallet_mut().update_chain_tip(height).unwrap();
+        st.scan_cached_blocks(height, 1);
+    }
+    let tree = store_tree(&mut st);
+    let birthday = st.wallet().db().get_account_birthday(account).unwrap();
+    let send = |st: &mut Wallet| {
+        let db = st.wallet_mut().db_mut();
+        let history = WalletHistory::restore(db, NETWORK, birthday).unwrap();
+        let payment = pq_shielded::Payment::without_memo(
+            to.parse().unwrap(),
+            Zatoshis::const_from_u64(36_000),
+        );
+        let proposal = propose(
+            db,
+            &network,
+            account,
+            Request::IronwoodPayment(payment),
+            MIN,
+        )
+        .unwrap();
+        assert_eq!(proposal.terms().outputs(), &[36_000, 0]);
+        let id = create(db, &network, &spending, &proposal, &tree, &history).unwrap();
+        db.get_transaction(id).unwrap().unwrap()
+    };
+
+    // Open a channel, then learn that the second payment mined before its block arrives.
+    let first = send(&mut st);
+    assert_eq!(receiver.read_tagged(&first).received.len(), 1);
+    let (height, _) = st.generate_next_block_from_tx(1, &first);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let second = send(&mut st);
+    assert_eq!(receiver.read_tagged(&second).received.len(), 1);
+    let (height, _) = st.generate_next_block_from_tx(1, &second);
+    let db = st.wallet_mut().db_mut();
+    db.set_transaction_status(second.txid(), TransactionStatus::Mined(height))
+        .unwrap();
+    assert_eq!(
+        db.get_unmined_ironwood_spends(account).unwrap(),
+        [second.txid()]
+    );
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let pending = st
+        .wallet()
+        .db()
+        .get_unmined_ironwood_spends(account)
+        .unwrap();
+
+    // A restored sender must remember the second counter even after the expiry check stops applying.
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let count = (u32::from(second.expiry_height()) - u32::from(height)) as usize;
+    for _ in 0..count {
+        st.generate_empty_block();
+    }
+    let mut empty = blocks(&st, height + 1, count);
+    for block in &mut empty.0 {
+        block.ironwood_opaque_payloads_included = true;
+    }
+    let db = st.wallet_mut().db_mut();
+    db.update_chain_tip(second.expiry_height()).unwrap();
+    chain::scan_cached_blocks(&network, &empty, db, height + 1, &prior, count).unwrap();
+    let third = send(&mut st);
+    assert_eq!(receiver.read_tagged(&third).received.len(), 1);
+    assert!(pending.is_empty());
 }

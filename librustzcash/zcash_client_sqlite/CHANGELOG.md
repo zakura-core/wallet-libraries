@@ -9,6 +9,9 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- Scans recognize Ironwood payments without change even when a mining report or
+  an out-of-order scan has already linked the payment to its inputs.
+
 - Hybrid sends wait for the scanner to confirm a payment or a conflicting spend.
   Rewinding the confirming block makes the wallet check the payment again.
 

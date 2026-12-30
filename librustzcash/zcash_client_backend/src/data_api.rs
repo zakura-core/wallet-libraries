@@ -2449,6 +2449,8 @@ pub trait WalletRead {
 
     /// Returns the nullifiers for Ironwood notes that the wallet is tracking, along with their
     /// associated account IDs, that are either unspent or have not yet been confirmed as spent.
+    /// For an unspent query, keep tracking a note until the scanner sees its spend.
+    /// A mining report alone can otherwise hide a payment that returns no change.
     /// Ironwood nullifiers are Orchard-shaped but are tracked as a separate pool.
     ///
     /// This is a required method (like [`WalletRead::get_sapling_nullifiers`]) rather than

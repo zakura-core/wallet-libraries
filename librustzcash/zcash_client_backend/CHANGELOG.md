@@ -9,6 +9,8 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- Compact scans include Ironwood spends without a paired output in the wallet's spend journal.
+
 - Hybrid scans reject key changes during decryption and finish queued rescans before returning.
 
 ### Added
