@@ -1,6 +1,7 @@
 //! The wallets that take part, and what they share: storage, coins and ordinary payments.
 use anyhow::{Context, Result, ensure};
-use rand::{rand_core::UnwrapErr, rngs::SysRng};
+use hybrid_mini_wallet::{self as mini, MiniWallet};
+use rand::rngs::ThreadRng;
 use secrecy::{ExposeSecret, SecretVec};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashSet};
@@ -37,9 +38,9 @@ use zcash_protocol::{
 };
 use zip32::{AccountId, Scope};
 
-use crate::net::{Block, Fork};
+use crate::net::{Block, Fork, decode};
 
-pub type Db = WalletDb<rusqlite::Connection, Fork, SystemClock, UnwrapErr<SysRng>>;
+pub type Db = WalletDb<rusqlite::Connection, Fork, SystemClock, ThreadRng>;
 pub type Seed = SecretVec<u8>;
 const ONE: ConfirmationsPolicy = ConfirmationsPolicy::MIN;
 
@@ -85,7 +86,7 @@ pub fn keys(seed: &Seed) -> Result<SpendingKeys> {
 
 /// An empty wallet for the first account of a seed.
 fn open(seed: &Seed, start: &ChainState) -> Result<(Db, AccountUuid)> {
-    let mut db = WalletDb::for_path(":memory:", Fork, SystemClock, UnwrapErr(SysRng))?;
+    let mut db = WalletDb::for_path(":memory:", Fork, SystemClock, rand::rng())?;
     init_wallet_db(&mut db, None).map_err(failed)?;
     let birthday = AccountBirthday::from_parts(start.clone(), None);
     let account = db.import_account_hd("Devnet", seed, AccountId::ZERO, &birthday, None)?;
@@ -163,8 +164,9 @@ impl Library {
             .iter()
             .map(|(_, nullifier)| nullifier.to_bytes())
             .collect();
-        let mut spent = tx.ironwood_actions.iter();
-        Ok(spent.any(|action| own.iter().any(|own| action.nullifier == own)))
+        let paired = tx.ironwood_actions.iter().map(|action| &action.nullifier);
+        let mut spent = paired.chain(&tx.ironwood_spend_nullifiers);
+        Ok(spent.any(|nullifier| own.iter().any(|own| nullifier == own)))
     }
 }
 
@@ -242,6 +244,7 @@ impl Wallet for Library {
             for (tx, found) in memos {
                 hybrid::store_memos(&mut self.db, self.account, height, tx, &found)?;
             }
+            ensure!(self.tracker.end_block(&block.compact), "A block is missing");
         }
         Ok(())
     }
@@ -256,12 +259,104 @@ impl Wallet for Library {
         let value = Zatoshis::from_u64(value)?;
         let db = &mut self.db;
         let proposal = hybrid::propose(db, &Fork, self.account, &to, value, Some(memo), ONE)?;
-        let id = hybrid::create(db, &Fork, &self.keys, &proposal, tree, &mut self.tracker)?;
+        let id = hybrid::create(db, &Fork, &self.keys, &proposal, tree, &self.tracker)?;
         stored(db, id)
     }
 
     fn db(&mut self) -> &mut Db {
         &mut self.db
+    }
+}
+
+/// The wallet that was written from the document alone.
+pub struct Mini(MiniWallet<Fork>);
+
+/// The hash of Testnet's genesis block, which its forks share.
+const GENESIS: &str = "382c4a332661c7ed0671f32a34d724619f086c61873bce7c99859dd9920aa605";
+
+impl Mini {
+    pub fn restore(seed: &Seed, start: &ChainState) -> Result<Self> {
+        let genesis = hex::decode(GENESIS)?.try_into().expect("32 bytes");
+        Ok(Self(MiniWallet::new(
+            Fork,
+            genesis,
+            seed,
+            0,
+            start.clone(),
+        )?))
+    }
+
+    /// Whether a scan of tags fetches this transaction.
+    fn needs(&self, compact: &CompactTx, tx: &Transaction) -> Result<bool> {
+        let mut tags = tx.ironwood_opaque_payloads().map(|p| &p[p.len() - 32..]);
+        if tags.any(|tag| self.0.wants(tag.try_into().expect("32 bytes"))) {
+            return Ok(true);
+        }
+        let paired = compact.ironwood_actions.iter().map(|a| &a.nullifier);
+        for nullifier in paired.chain(&compact.ironwood_spend_nullifiers) {
+            if self.0.owns(nullifier[..].try_into()?)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl Wallet for Mini {
+    fn address(&self, index: u32) -> Result<String> {
+        Ok(self.0.address(index)?)
+    }
+
+    fn scan(&mut self, blocks: &[Block], how: Scan) -> Result<()> {
+        let mode = match how {
+            Scan::Full => mini::Scan::Full,
+            Scan::Tags => mini::Scan::Tags,
+        };
+        for block in blocks {
+            let mut transactions = vec![];
+            for compact in &block.compact.vtx {
+                let id = compact.txid();
+                let Some(tx) = block.transactions.iter().find(|tx| tx.txid() == id) else {
+                    continue;
+                };
+                if how == Scan::Full || self.needs(compact, tx)? {
+                    // It takes transactions of its own, and they can't be cloned.
+                    let mut raw = vec![];
+                    tx.write(&mut raw)?;
+                    transactions.push(decode(&raw)?);
+                }
+            }
+            let compact = block.compact.clone();
+            let block = mini::Block {
+                compact,
+                transactions,
+            };
+            self.0.scan(&[block], mode)?;
+        }
+        Ok(())
+    }
+
+    fn history(&self) -> BTreeSet<Entry> {
+        let entry = |payment: &mini::Payment| Entry {
+            txid: payment.txid.to_string(),
+            index: payment.index,
+            kind: match payment.kind {
+                mini::Kind::Received { address } => format!("received at {address}"),
+                mini::Kind::Change => "change".into(),
+                mini::Kind::Sent { .. } => "sent".into(),
+            },
+            value: payment.value,
+            memo: memo_text(&payment.memo),
+        };
+        self.0.payments().iter().map(entry).collect()
+    }
+
+    fn pay(&mut self, to: &str, value: u64, memo: &str, tree: &TreeState) -> Result<Transaction> {
+        Ok(self.0.pay(to, value, memo, tree)?)
+    }
+
+    fn db(&mut self) -> &mut Db {
+        self.0.db_mut()
     }
 }
 

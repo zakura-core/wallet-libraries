@@ -19,7 +19,7 @@ use zcash_client_backend::data_api::chain::ChainState;
 use zcash_primitives::transaction::Transaction;
 
 use net::{Block, Net, Payout};
-use wallet::{Coin, Entry, Library, Scan, Seed, Wallet, coins, ordinary_coins};
+use wallet::{Coin, Entry, Library, Mini, Scan, Seed, Wallet, coins, ordinary_coins};
 
 const NAMES: [&str; 2] = ["Alice", "Bob"];
 const TAZ: u64 = 100_000_000;
@@ -147,15 +147,19 @@ impl Round {
 /// Which implementation a wallet uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 enum Kind {
+    /// The one in `zakura-client-backend`.
     Library,
+    /// `hybrid-mini-wallet`, which was written from the document alone.
+    Mini,
 }
-const KINDS: &[Kind] = &[Kind::Library];
+const KINDS: [Kind; 2] = [Kind::Library, Kind::Mini];
 /// Alice uses this repository's wallet, Bob the other one.
-const USED: [Kind; 2] = [KINDS[0], KINDS[KINDS.len() - 1]];
+const USED: [Kind; 2] = KINDS;
 
 fn restore(kind: Kind, seed: &Seed, start: &ChainState) -> Result<Box<dyn Wallet>> {
     Ok(match kind {
         Kind::Library => Box::new(Library::restore(seed, start)?),
+        Kind::Mini => Box::new(Mini::restore(seed, start)?),
     })
 }
 
@@ -310,7 +314,7 @@ impl Run {
         type Restored = (BTreeSet<Entry>, BTreeSet<Coin>);
         let mut all: BTreeMap<(usize, Kind, Scan), Restored> = BTreeMap::new();
         for who in 0..2 {
-            for &kind in KINDS {
+            for kind in KINDS {
                 for how in [Scan::Full, Scan::Tags] {
                     let mut wallet = restore(kind, &self.seeds[who], &self.blocks[0].prior)?;
                     wallet.scan(&self.blocks, how)?;
@@ -382,7 +386,7 @@ impl Run {
         );
         check(
             "5. Each implementation restores the other's account",
-            KINDS.len() > 1 && KINDS.iter().all(|&kind| same(Scan::Full, kind)),
+            KINDS.iter().all(|&kind| same(Scan::Full, kind)),
         );
         let ordinary = self.journal.txids(Round::Ordinary);
         let until = self.blocks.iter().position(|block| {
@@ -484,7 +488,10 @@ async fn main() -> Result<()> {
         for (who, name) in NAMES.iter().enumerate() {
             if run.journal.state.payouts[who].is_none() {
                 let address = wallet::faucet_address(&run.seeds[who], tip)?;
-                let payout = run.net.claim(&run.journal.state.claims[who], &address)?;
+                let payout = run
+                    .net
+                    .claim(&run.journal.state.claims[who], &address)
+                    .await?;
                 say(format!("The faucet pays {name} with {:?}", payout.txids));
                 run.journal.state.payouts[who] = Some(payout);
                 run.journal.save()?;

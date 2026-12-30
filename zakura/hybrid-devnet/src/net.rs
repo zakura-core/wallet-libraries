@@ -103,6 +103,17 @@ pub fn decode(bytes: &[u8]) -> Result<Transaction> {
     Ok(tx)
 }
 
+/// Asks again after a failure, since the proxy of the devnet drops a request now and then.
+async fn retry<T, E, F: Future<Output = Result<T, E>>>(mut ask: impl FnMut() -> F) -> Result<T, E> {
+    for _ in 1..TRIES {
+        if let Ok(reply) = ask().await {
+            return Ok(reply);
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+    ask().await
+}
+
 impl Net {
     pub async fn open() -> Result<Self> {
         let status = status()?;
@@ -138,32 +149,13 @@ impl Net {
     }
 
     pub async fn tip(&mut self) -> Result<u32> {
-        for attempt in 1.. {
-            match self.client.get_latest_block(ChainSpec {}).await {
-                Err(_) if attempt < TRIES => tokio::time::sleep(PAUSE).await,
-                tip => return Ok(tip?.into_inner().height.try_into()?),
-            }
-        }
-        unreachable!()
+        let client = &self.client;
+        let tip = retry(|| async { client.clone().get_latest_block(ChainSpec {}).await });
+        Ok(tip.await?.into_inner().height.try_into()?)
     }
 
     /// The blocks from `first` to `last`, which follow the block with the hash `previous`.
     pub async fn blocks(
-        &mut self,
-        first: u32,
-        last: u32,
-        previous: Option<Vec<u8>>,
-    ) -> Result<Vec<Block>> {
-        for attempt in 1.. {
-            match self.read_blocks(first, last, previous.clone()).await {
-                Err(_) if attempt < TRIES => tokio::time::sleep(PAUSE).await,
-                blocks => return blocks,
-            }
-        }
-        unreachable!()
-    }
-
-    async fn read_blocks(
         &mut self,
         first: u32,
         last: u32,
@@ -176,8 +168,12 @@ impl Net {
                 .map(|pool| pool as i32)
                 .into(),
         };
-        let stream = self.client.get_block_range(range).await?.into_inner();
-        let compact: Vec<CompactBlock> = stream.try_collect().await?;
+        let client = &self.client;
+        let read = retry(|| async {
+            let stream = client.clone().get_block_range(range.clone()).await?;
+            stream.into_inner().try_collect().await
+        });
+        let compact: Vec<CompactBlock> = read.await.map_err(|e: tonic::Status| e)?;
         ensure!(compact.len() as u32 == last + 1 - first, "Missing blocks");
         let mut previous = previous;
         for (height, block) in (first..).zip(&compact) {
@@ -187,10 +183,10 @@ impl Net {
             }
             previous = Some(block.hash.clone());
         }
-        let client = &self.client;
         let read = stream::iter(compact).map(|compact| async move {
-            let mut states = client.clone();
-            let state = states.get_tree_state(at(compact.height as u32 - 1)).await?;
+            let before = at(compact.height as u32 - 1);
+            let state = retry(|| async { client.clone().get_tree_state(before.clone()).await });
+            let state = state.await?;
             let prior = state.into_inner().to_chain_state()?;
             ensure!(
                 prior.block_hash().0[..] == compact.prev_hash[..],
@@ -206,7 +202,8 @@ impl Net {
                     hash,
                     ..Default::default()
                 };
-                let raw = client.clone().get_transaction(filter).await?.into_inner();
+                let raw = retry(|| async { client.clone().get_transaction(filter.clone()).await });
+                let raw = raw.await?.into_inner();
                 anyhow::Ok((raw.data.len(), decode(&raw.data)?))
             });
             let full: Vec<_> = read.buffered(4).try_collect().await?;
@@ -225,19 +222,22 @@ impl Net {
     }
 
     /// Asks the faucet for test coins. The same `id` never pays twice.
-    pub fn claim(&self, id: &str, address: &str) -> Result<Payout> {
+    pub async fn claim(&self, id: &str, address: &str) -> Result<Payout> {
         let request = json!({
             "generation": self.generation, "address": address, "amount": 10, "id": id,
         });
-        let mut reply = ureq::post(format!("{HOST}/api/faucet"))
-            .config()
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(60)))
-            .build()
-            .send_json(request)?;
-        let text = reply.body_mut().read_to_string()?;
-        ensure!(reply.status().is_success(), "The faucet refused: {text}");
-        Ok(serde_json::from_str(&text)?)
+        let ask = || async {
+            let mut reply = ureq::post(format!("{HOST}/api/faucet"))
+                .config()
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(60)))
+                .build()
+                .send_json(&request)?;
+            let text = reply.body_mut().read_to_string()?;
+            ensure!(reply.status().is_success(), "The faucet refused: {text}");
+            Ok(serde_json::from_str(&text)?)
+        };
+        retry(ask).await
     }
 
     /// A mined transaction, once it is mined.
@@ -262,7 +262,9 @@ impl Net {
 
     pub async fn send(&mut self, data: Vec<u8>) -> Result<()> {
         let raw = RawTransaction { data, height: 0 };
-        let reply = self.client.send_transaction(raw).await?.into_inner();
+        let client = &self.client;
+        let sent = retry(|| async { client.clone().send_transaction(raw.clone()).await });
+        let reply = sent.await?.into_inner();
         ensure!(
             reply.error_code == 0,
             "The node refused the transaction ({}): {}",

@@ -25,6 +25,7 @@ zcash_keys = { package = "zakura-keys", git = "https://github.com/zakura-core/co
 zcash_primitives = { package = "zakura-primitives", git = "https://github.com/zakura-core/common.git", rev = "b0631d3bf4192176595a420bff1d8daa218bc4c7" }
 zcash_protocol = { package = "zakura-protocol", git = "https://github.com/zakura-core/common.git", rev = "b0631d3bf4192176595a420bff1d8daa218bc4c7", features = ["local-consensus"] }
 
+hybrid-mini-wallet = { path = "../hybrid-mini-wallet" }
 zakura-pq-keys = { path = "../pq-keys" }
 zakura-recovery-tree = { path = "../recovery-tree" }
 zakura-pir-client = { path = "../pir-client", default-features = false, features = ["recovery-witness-wallet", "sqlite", "lightwalletd"] }
