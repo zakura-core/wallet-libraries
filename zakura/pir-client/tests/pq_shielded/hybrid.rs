@@ -9,7 +9,8 @@ fn payment_pair(
     mixed_payment(st, index, Payment::Incoming, false)
 }
 
-enum Payment {
+enum Payment<'a> {
+    TwoAccounts(&'a Address),
     Incoming,
     SentWithReceipt,
     SentWithoutChange(orchard::note::Nullifier),
@@ -18,7 +19,7 @@ enum Payment {
 fn mixed_payment(
     st: &Wallet,
     index: u8,
-    payment: Payment,
+    payment: Payment<'_>,
     damage: bool,
 ) -> (zcash_primitives::transaction::Transaction, orchard::Note) {
     use orchard::{
@@ -36,7 +37,10 @@ fn mixed_payment(
     let view = ViewingKey::new(keys(st).payment_viewing_key().unwrap());
     let to = view.receiver_at(u32::from(index), zip32::Scope::External);
     let other = ViewingKey::new(stranger(st).payment_viewing_key().unwrap());
-    let sent_by_wallet = !matches!(payment, Payment::Incoming);
+    let sent_by_wallet = matches!(
+        payment,
+        Payment::SentWithReceipt | Payment::SentWithoutChange(_)
+    );
     let hybrid_to = if sent_by_wallet {
         other.receiver_at(0u32, zip32::Scope::External)
     } else {
@@ -100,13 +104,16 @@ fn mixed_payment(
     } else {
         hybrid
     };
-    let (other, other_payload) = JoinSplitOutput::encrypt(
-        Some(&ovk),
-        note(1, ordinary_to),
-        *memo("ordinary").as_array(),
-        rng,
-    )
-    .unwrap();
+    let (other, other_payload) = match payment {
+        Payment::TwoAccounts(address) => encrypt(&note(1, address), "second account", address),
+        _ => JoinSplitOutput::encrypt(
+            Some(&ovk),
+            note(1, ordinary_to),
+            *memo("ordinary").as_array(),
+            rng,
+        )
+        .unwrap(),
+    };
     let fee = Zatoshis::const_from_u64(800);
     let record = JoinSplit {
         nullifiers: nullifiers.to_vec(),
@@ -359,6 +366,74 @@ fn ready_wallet() -> Wallet {
     store_switched_key(&mut st);
     st.generate_and_scan_empty_blocks(5);
     st
+}
+
+#[tokio::test]
+async fn public_enhancement_uses_each_accounts_switched_key() {
+    let mut st = wallet();
+    let params = *st.network();
+    let first = st.test_account().unwrap().id();
+    let (second, _) = st.create_account_from_test_seed("second");
+    store_switched_key(&mut st);
+    let key = SpendingKeys::from_seed(
+        &params,
+        st.test_seed().unwrap().expose_secret(),
+        zip32::AccountId::try_from(1u32).unwrap(),
+    )
+    .unwrap()
+    .payment_viewing_key()
+    .unwrap();
+    st.wallet_mut()
+        .db_mut()
+        .set_switched_ironwood_key(second, &key)
+        .unwrap();
+    st.generate_and_scan_empty_blocks(5);
+
+    let address = ViewingKey::new(key).receiver_at(0u32, zip32::Scope::External);
+    let (tx, _) = mixed_payment(&st, 9, Payment::TwoAccounts(&address), false);
+    let id = tx.txid();
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    assert_eq!(receipt_count(&st, &tx), 2);
+
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    let mut body = Some(tx);
+    let applied = enhance_public(&params, NETWORK, db, async |requested, mined| {
+        assert_eq!((requested, mined), (id, Some(height)));
+        body.take().ok_or("duplicate download")
+    })
+    .await
+    .unwrap();
+    assert_eq!(applied, 1);
+    assert!(body.is_none());
+
+    for (index, account, text) in [(0, first, "hybrid"), (1, second, "second account")] {
+        let owner: bool = st
+            .wallet()
+            .conn()
+            .query_row(
+                "SELECT a.uuid = ?1 FROM ironwood_received_notes n
+             JOIN accounts a ON a.id = n.account_id
+             JOIN transactions t ON t.id_tx = n.transaction_id
+             WHERE t.txid = ?2 AND n.action_index = ?3",
+                (account.expose_uuid(), id.as_ref(), index),
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(owner);
+        let note = NoteId::new(id, ShieldedPool::Ironwood, index);
+        assert_eq!(
+            st.wallet().get_memo(note).unwrap(),
+            Some(text.parse::<Memo>().unwrap())
+        );
+        assert_eq!(
+            st.get_total_balance(account),
+            Zatoshis::const_from_u64(50_000)
+        );
+    }
 }
 
 #[tokio::test]
