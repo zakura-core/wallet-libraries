@@ -23,6 +23,8 @@ and this library adheres to Rust's notion of
   Scans reject duplicate or out-of-order transactions and check every downloaded
   transaction's Ironwood data against the compact block. Backends implement
   `IronwoodSpendLookup`, `AtomicBlockWrite` and `HybridAddressStore` for scanning.
+  Delivered notes are checked against the compact outputs used to build the tree.
+  Malformed Sapling commitment lengths return a decoding error.
   Back up the range saved by `issue_address`.
   `Recipient::UnknownShielded` preserves history when the full address cannot be recovered.
 - Scans and `decrypt_and_store_transaction` find the Ironwood notes at an

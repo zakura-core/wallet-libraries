@@ -2,9 +2,12 @@
 use super::{single_note::fund_wallet, *};
 use std::collections::HashMap;
 use zcash_client_backend::{
-    data_api::{HybridAddressStore, chain::BlockSource as _},
+    data_api::{
+        HybridAddressStore,
+        chain::{self, BlockSource, DeliveredNote},
+    },
     pq_shielded::hybrid_ironwood::{Network, ScanMode, ViewingKey, WalletScanner},
-    proto::compact_formats::{CompactBlock, CompactTx},
+    proto::compact_formats::{CompactBlock, CompactSaplingOutput, CompactTx},
 };
 
 const NETWORK: Network = Network::regtest([5; 32]);
@@ -202,29 +205,52 @@ fn tagged_lookup_reads_only_nullifiers_in_the_block() {
 }
 
 #[test]
-fn mixed_delivery_stores_both_memos_and_preserves_the_issued_range() {
+fn malformed_sapling_commitment_does_not_advance_either_scan_mode() {
+    let mut st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 1, true);
+    let network = *st.network();
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (height, _) = st.generate_empty_block();
+    let mut block = compact_block(&st, height.into());
+    block.vtx.push(CompactTx {
+        txid: vec![1; 32],
+        outputs: vec![CompactSaplingOutput {
+            cmu: vec![0; 31],
+            ephemeral_key: vec![0; 32],
+            ciphertext: vec![0; 52],
+        }],
+        ..Default::default()
+    });
+    let db = st.wallet_mut().db_mut();
+    let before = db.get_max_height_hash().unwrap();
+    let mut scanner = WalletScanner::new(db, NETWORK).unwrap();
+    let tags = HashMap::new();
+    for mode in [ScanMode::Full, ScanMode::Tagged(&tags)] {
+        let plan = scanner.plan_block(db, &block, mode).unwrap();
+        assert!(matches!(
+            plan.scan_and_store(&network, &prior, []),
+            Err(TransactionError::Invalid(_))
+        ));
+        assert_eq!(scanner.last_block(), None);
+        assert_eq!(db.get_max_height_hash().unwrap(), before);
+    }
+}
+
+fn mixed_payment(st: &Wallet) -> (zcash_primitives::transaction::Transaction, orchard::Note) {
     use orchard::{
         Note, Proof,
         note::{NoteVersion, Nullifier, RandomSeed, Rho},
         note_encryption::JoinSplitOutput,
         value::NoteValue,
     };
-    use zcash_client_backend::wallet::NoteId;
     use zcash_primitives::transaction::v7::{
         Header,
         ironwood_joinsplit::{
             Authorization, Effects, EncryptedJoinSplit, JoinSplit, JoinSplitKind,
         },
     };
-    use zcash_protocol::ShieldedPool;
-
-    let mut st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 1, true);
-    let account = st.test_account().unwrap().id();
-    let network = *st.network();
-    let mut scanner = WalletScanner::new(st.wallet().db(), NETWORK).unwrap();
-    let view = ViewingKey::new(keys(&st).payment_viewing_key().unwrap());
+    let view = ViewingKey::new(keys(st).payment_viewing_key().unwrap());
     let to = view.receiver_at(9u32, zip32::Scope::External);
-    let ovk = stranger(&st)
+    let ovk = stranger(st)
         .payment_viewing_key()
         .unwrap()
         .to_ovk(zip32::Scope::External);
@@ -279,9 +305,118 @@ fn mixed_delivery_stores_both_memos_and_preserves_the_issued_range() {
             key_switch: None,
         })
         .unwrap();
+    (tx, note(1))
+}
+
+#[test]
+fn delivered_note_must_match_the_output_used_for_the_tree() {
+    use std::{cell::Cell, convert::Infallible};
+
+    struct ChangingSource {
+        block: CompactBlock,
+        reads: Cell<usize>,
+        change_on: usize,
+    }
+    impl BlockSource for ChangingSource {
+        type Error = Infallible;
+
+        fn with_blocks<F, E>(
+            &self,
+            _: Option<BlockHeight>,
+            _: Option<usize>,
+            mut read: F,
+        ) -> Result<(), chain::error::Error<E, Self::Error>>
+        where
+            F: FnMut(&CompactBlock) -> Result<(), chain::error::Error<E, Self::Error>>,
+        {
+            self.reads.set(self.reads.get() + 1);
+            let mut block = self.block.clone();
+            if self.reads.get() >= self.change_on {
+                let actions = &mut block.vtx[0].ironwood_actions;
+                actions[0].cmx = actions[1].cmx.clone();
+            }
+            read(&block)
+        }
+    }
+    let mut st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 1, true);
+    let network = *st.network();
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (tx, note) = mixed_payment(&st);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    let mut source = ChangingSource {
+        block: compact_block(&st, height.into()),
+        reads: Cell::new(0),
+        change_on: 2,
+    };
+    let delivered = DeliveredNote {
+        account: st.test_account().unwrap().id(),
+        txid: tx.txid(),
+        index: 0,
+        scope: zip32::Scope::External,
+        note,
+    };
+    let db = st.wallet_mut().db_mut();
+    let before = db.get_max_height_hash().unwrap();
+    let scan = |source: &ChangingSource, db: &mut _| {
+        chain::scan_delivered_blocks(
+            &network,
+            source,
+            db,
+            &prior,
+            1,
+            std::slice::from_ref(&delivered),
+        )
+        .unwrap()
+    };
+    assert!(scan(&source, db).is_none());
+    assert_eq!(db.get_max_height_hash().unwrap(), before);
+    // The scan must use the checked block without fetching it a third time.
+    source.reads.set(0);
+    source.change_on = 3;
+    assert!(scan(&source, db).is_some());
+    assert_eq!(source.reads.get(), 2);
+}
+
+#[test]
+fn mixed_delivery_retries_a_failed_memo_write_and_preserves_the_issued_range() {
+    use zcash_client_backend::wallet::NoteId;
+    use zcash_protocol::ShieldedPool;
+
+    let mut st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 1, true);
+    let account = st.test_account().unwrap().id();
+    let network = *st.network();
+    let mut scanner = WalletScanner::new(st.wallet().db(), NETWORK).unwrap();
+    let (tx, _) = mixed_payment(&st);
     let prior = st.latest_cached_block().unwrap().chain_state().clone();
     let (height, _) = st.generate_next_block_from_tx(1, &tx);
     let block = compact_block(&st, height.into());
+    let before = st.wallet().db().get_max_height_hash().unwrap();
+    st.wallet()
+        .conn()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_memo BEFORE UPDATE OF memo ON ironwood_received_notes
+         WHEN NEW.memo IS NOT NULL AND NEW.action_index = 0
+         BEGIN SELECT RAISE(ABORT, 'injected memo failure'); END;",
+        )
+        .unwrap();
+    let db = st.wallet_mut().db_mut();
+    let plan = scanner.plan_block(db, &block, ScanMode::Full).unwrap();
+    let Err(TransactionError::Wallet(error)) = plan.scan_and_store(&network, &prior, [&tx]) else {
+        panic!("expected the memo write to fail");
+    };
+    assert!(format!("{error:?}").contains("injected memo failure"));
+    assert_eq!(scanner.last_block(), None);
+    assert_eq!(db.get_max_height_hash().unwrap(), before);
+    let conn = st.wallet().conn();
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM transactions WHERE txid = ?1",
+            [tx.txid().as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+    conn.execute_batch("DROP TRIGGER fail_memo").unwrap();
     let db = st.wallet_mut().db_mut();
     assert!(scanner.issue_address(db, account, 10).is_err());
     assert_eq!(db.hybrid_address_count(account).unwrap(), 0);
@@ -290,6 +425,7 @@ fn mixed_delivery_stores_both_memos_and_preserves_the_issued_range() {
         .unwrap()
         .scan_and_store(&network, &prior, [&tx])
         .unwrap();
+    assert_eq!(scanner.last_block(), Some((height, block.hash())));
     for (index, text) in [(0, "hybrid"), (1, "ordinary")] {
         let id = NoteId::new(tx.txid(), ShieldedPool::Ironwood, index);
         assert_eq!(

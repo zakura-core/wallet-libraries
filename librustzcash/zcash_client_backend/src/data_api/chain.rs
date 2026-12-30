@@ -744,7 +744,6 @@ where
     <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
 {
     use crate::scan::DecryptedOutput;
-    use orchard::note::ExtractedNoteCommitment;
 
     let from_height = from_state.block_height + 1;
     let highest = data_db.block_max_scanned().map_err(Error::Wallet)?;
@@ -753,32 +752,16 @@ where
     }
     let mut pass = decrypt_cached_blocks(params, block_source, data_db, from_height, limit)?;
     let switched = (data_db.get_switched_ironwood_keys()).map_err(Error::Wallet)?;
-    let mut commitments = HashMap::new();
-    block_source.with_blocks::<_, <DbT as WalletRead>::Error>(
-        Some(from_height),
-        Some(limit),
-        |block| {
-            for tx in &block.vtx {
-                for (index, action) in tx.ironwood_actions.iter().enumerate() {
-                    commitments.insert((tx.txid(), index), action.cmx.clone());
-                }
-            }
-            Ok(())
-        },
-    )?;
     for found in delivered {
         let tag = (found.account, found.scope, true);
-        let cmx = ExtractedNoteCommitment::from(found.note.commitment()).to_bytes();
         let to = found.note.recipient();
         let ours = pass.scanning_keys.ironwood().contains_key(&tag)
             && (switched.get(&found.account))
                 .is_some_and(|key| key.scope_for_address(&to) == Some(found.scope));
-        // Removing it refuses a second note for the same output.
-        let output = commitments.remove(&(found.txid, found.index));
-        if !ours || output.is_none_or(|commitment| commitment != cmx) {
+        let notes = pass.runners.delivered.entry(found.txid).or_default();
+        if !ours || notes.contains_key(&found.index) {
             return Ok(None);
         }
-        let notes = pass.runners.delivered.entry(found.txid).or_default();
         notes.insert(
             found.index,
             DecryptedOutput {
@@ -1198,6 +1181,16 @@ where
             if decrypted_blocks.is_some_and(|decrypted| {
                 decrypted.get(scanned_blocks.len()) != Some(&DecryptedBlock::new(params, block))
             }) {
+                return Err(Error::Wallet(StaleDecryption));
+            }
+
+            // Check the exact outputs used to build the tree. A block source can
+            // return different compact data on another read of the same header.
+            #[cfg(feature = "hybrid-kem")]
+            if runners
+                .as_ref()
+                .is_some_and(|r| !r.delivered_notes_match(block))
+            {
                 return Err(Error::Wallet(StaleDecryption));
             }
 
