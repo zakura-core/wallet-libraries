@@ -23,20 +23,20 @@ pub enum ScanMode<'a> {
 
 /// Chain progress shared by all accounts. Rebuild from the surviving chain after
 /// rollback or a change to the set of switched account keys.
-pub struct Scanner<A> {
-    accounts: Vec<(A, Tracker)>,
+pub struct WalletScanner<A> {
+    accounts: Vec<(A, AccountTracker)>,
     first: Option<BlockHeight>,
     last: Option<(BlockHeight, BlockHash)>,
     tagged: bool,
 }
 
-impl<A: Copy + Eq> Scanner<A> {
+impl<A: Copy + Eq> WalletScanner<A> {
     /// Start a replay for every switched account in the wallet.
     pub fn new<D: WalletRead<AccountId = A>>(db: &D, network: Network) -> Result<Self, D::Error> {
         let keys = db.get_switched_ironwood_keys()?;
         let accounts = keys
             .into_iter()
-            .map(|(id, key)| (id, Tracker::new(ViewingKey::new(network, key))))
+            .map(|(id, key)| (id, AccountTracker::new(ViewingKey::new(network, key))))
             .collect();
         Ok(Self {
             accounts,
@@ -47,7 +47,7 @@ impl<A: Copy + Eq> Scanner<A> {
     }
 
     /// Inspect one account without changing wallet scan progress.
-    pub fn tracker(&self, account: A) -> Option<&Tracker> {
+    pub fn tracker(&self, account: A) -> Option<&AccountTracker> {
         self.accounts
             .iter()
             .find(|(id, _)| *id == account)
@@ -75,7 +75,7 @@ impl<A: Copy + Eq> Scanner<A> {
         db: &'a mut D,
         block: &'a CompactBlock,
         mode: ScanMode<'a>,
-    ) -> Result<BlockPlan<'a, D>, Error<D::Error>>
+    ) -> Result<BlockScanPlan<'a, D>, Error<D::Error>>
     where
         A: std::hash::Hash,
     {
@@ -124,7 +124,7 @@ impl<A: Copy + Eq> Scanner<A> {
                 required.push(tx.txid());
             }
         }
-        Ok(BlockPlan {
+        Ok(BlockScanPlan {
             scanner: self,
             db,
             block,
@@ -138,7 +138,7 @@ pub(super) fn follows(block: &CompactBlock, height: BlockHeight, hash: BlockHash
     u32::from(height).checked_add(1) == Some(u32::from(block.height())) && block.prev_hash() == hash
 }
 
-fn watches<A>(accounts: &[(A, Tracker)], tags: &HashMap<TxId, Vec<Tag>>, id: TxId) -> bool {
+fn watches<A>(accounts: &[(A, AccountTracker)], tags: &HashMap<TxId, Vec<Tag>>, id: TxId) -> bool {
     tags.get(&id).is_some_and(|tails| {
         tails
             .iter()
@@ -148,8 +148,8 @@ fn watches<A>(accounts: &[(A, Tracker)], tags: &HashMap<TxId, Vec<Tag>>, id: TxI
 
 /// One block bound to the wallet and scanner that selected its transactions.
 /// Dropping a plan, or any error applying it, leaves the scanner unchanged.
-pub struct BlockPlan<'a, D: WalletRead> {
-    scanner: &'a mut Scanner<D::AccountId>,
+pub struct BlockScanPlan<'a, D: WalletRead> {
+    scanner: &'a mut WalletScanner<D::AccountId>,
     db: &'a mut D,
     block: &'a CompactBlock,
     mode: ScanMode<'a>,
@@ -157,16 +157,16 @@ pub struct BlockPlan<'a, D: WalletRead> {
 }
 
 /// Discoveries in one transaction for one wallet account.
-pub struct Discovery<A> {
+pub struct AccountDiscovery<A> {
     /// The account whose keys found the outputs.
     pub account: A,
     /// The transaction in the scanned block.
     pub txid: TxId,
     /// Payments and change for this account.
-    pub found: Found,
+    pub found: DiscoveredOutputs,
 }
 
-impl<D: WalletRead> BlockPlan<'_, D> {
+impl<D: WalletRead> BlockScanPlan<'_, D> {
     /// Download all these transactions before applying the plan.
     pub fn required_txids(&self) -> &[TxId] {
         &self.required
@@ -176,7 +176,7 @@ impl<D: WalletRead> BlockPlan<'_, D> {
     pub fn replay<'t>(
         self,
         transactions: impl IntoIterator<Item = &'t Transaction>,
-    ) -> Result<Vec<Discovery<D::AccountId>>, Error<D::Error>> {
+    ) -> Result<Vec<AccountDiscovery<D::AccountId>>, Error<D::Error>> {
         let stored = self
             .db
             .block_metadata(self.block.height())
@@ -195,7 +195,7 @@ impl<D: WalletRead> BlockPlan<'_, D> {
         params: &(impl Parameters + Send + 'static),
         prior: &ChainState,
         transactions: impl IntoIterator<Item = &'t Transaction>,
-    ) -> Result<Vec<Discovery<D::AccountId>>, Error<D::Error>>
+    ) -> Result<Vec<AccountDiscovery<D::AccountId>>, Error<D::Error>>
     where
         D: AtomicBlockWrite,
         D::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
@@ -209,7 +209,7 @@ impl<D: WalletRead> BlockPlan<'_, D> {
         self.apply(transactions, |db, full, discoveries| {
             let mut delivered = vec![];
             let mut memos = HashMap::new();
-            for Discovery {
+            for AccountDiscovery {
                 account,
                 txid,
                 found,
@@ -262,9 +262,9 @@ impl<D: WalletRead> BlockPlan<'_, D> {
         commit: impl FnOnce(
             &mut D,
             &HashMap<TxId, &'t Transaction>,
-            &[Discovery<D::AccountId>],
+            &[AccountDiscovery<D::AccountId>],
         ) -> Result<(), Error<D::Error>>,
-    ) -> Result<Vec<Discovery<D::AccountId>>, Error<D::Error>> {
+    ) -> Result<Vec<AccountDiscovery<D::AccountId>>, Error<D::Error>> {
         let mut full = HashMap::new();
         for tx in transactions {
             if full.insert(tx.txid(), tx).is_some() {
@@ -274,7 +274,7 @@ impl<D: WalletRead> BlockPlan<'_, D> {
         if self.required.iter().any(|id| !full.contains_key(id)) {
             return Err(Error::Invalid("Missing a required Ironwood transaction"));
         }
-        let mut staged: Option<Vec<(D::AccountId, Tracker)>> = None;
+        let mut staged: Option<Vec<(D::AccountId, AccountTracker)>> = None;
         let mut results = vec![];
         let mut matched = 0;
         for compact in &self.block.vtx {
@@ -304,7 +304,7 @@ impl<D: WalletRead> BlockPlan<'_, D> {
                     ScanMode::Tagged(_) => tracker.read_tagged(tx),
                 };
                 if !found.received.is_empty() || !found.sent.is_empty() {
-                    results.push(Discovery {
+                    results.push(AccountDiscovery {
                         account: *account,
                         txid: id,
                         found,

@@ -5,7 +5,7 @@ use zcash_note_encryption::Domain;
 use zcash_protocol::consensus::TEST_NETWORK;
 
 use super::*;
-use crate::pq_shielded::hybrid::{
+use crate::pq_shielded::hybrid_ironwood::{
     encryption::Fields,
     tags::{Sequence, channel_secret, key_digest},
 };
@@ -58,7 +58,7 @@ fn vectors() -> Value {
         let encoded = ua::encode(NETWORK.kind, &raw).unwrap();
         let parsed = UnifiedAddress::decode(&TEST_NETWORK, &encoded).unwrap();
         assert_eq!(parsed.encode(&TEST_NETWORK), encoded);
-        assert!(HybridAddress::parse(NETWORK, &encoded).is_none());
+        assert!(Address::parse(NETWORK, &encoded).is_none());
         let payment = Payment::without_memo(encoded.parse().unwrap(), Zatoshis::const_from_u64(1));
         assert!(matches!(
             receiver(&TEST_NETWORK, &payment),

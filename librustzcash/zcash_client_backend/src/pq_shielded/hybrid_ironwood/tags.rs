@@ -34,7 +34,7 @@ pub(super) fn key_digest(network: &Network, ek: &[u8; EK_LEN]) -> [u8; 32] {
 }
 
 /// The tag of a first payment to `to`, which anyone who has the address can compute.
-pub(super) fn first_tag(to: &HybridAddress) -> Tag {
+pub(super) fn first_tag(to: &Address) -> Tag {
     sha256(&[
         b"zcash/ironwood/discovery/v1/first-contact\0",
         &to.network.genesis,

@@ -99,7 +99,7 @@ impl Sending {
     }
 
     /// The channel that the last first payment to `to` opened, with its counters so far.
-    fn channel(&self, to: &HybridAddress) -> Option<Counters> {
+    fn channel(&self, to: &Address) -> Option<Counters> {
         let payments = self.payments.get(&to.ironwood().to_raw_address_bytes())?;
         let first = first_tag(to);
         let opened = payments.iter().rposition(|payment| payment.tag == first)?;
@@ -112,7 +112,7 @@ impl Sending {
     }
 
     /// Resolve history once for all outputs going to this address in a proposal.
-    pub(super) fn tags_for(&self, key: &ViewingKey, to: &HybridAddress) -> OutputTags {
+    pub(super) fn tags_for(&self, key: &ViewingKey, to: &Address) -> OutputTags {
         let counters = if *to.ironwood() == key.payment_viewing_key().address_at(CHANGE.1, CHANGE.0)
         {
             Some(self.change.clone())
@@ -132,7 +132,7 @@ impl OutputTags {
         key: &ViewingKey,
         note: &orchard::Note,
         memo: &Memo,
-        to: &HybridAddress,
+        to: &Address,
         rng: &mut impl CryptoRng,
     ) -> Option<(JoinSplitOutput, OpaquePayload)> {
         let tag = match &self.0 {
@@ -154,7 +154,7 @@ fn commitment(note: &orchard::Note) -> [u8; 32] {
 
 /// A payment that the account received, or its change.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Received {
+pub struct ReceivedOutput {
     /// The position among the Ironwood outputs of the transaction.
     pub index: usize,
     /// The address that it was sent to.
@@ -167,7 +167,7 @@ pub struct Received {
 
 /// A payment that the account sent to an address other than that of its change.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Sent {
+pub struct SentOutput {
     /// The position among the Ironwood outputs of the transaction.
     pub index: usize,
     /// The note, with the Ironwood address that it went to.
@@ -178,17 +178,17 @@ pub struct Sent {
 
 /// What an account received and sent with one transaction.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Found {
+pub struct DiscoveredOutputs {
     /// What it received.
-    pub received: Vec<Received>,
+    pub received: Vec<ReceivedOutput>,
     /// What it sent.
-    pub sent: Vec<Sent>,
+    pub sent: Vec<SentOutput>,
 }
 
 /// An address with the keys that read what it receives.
 struct Receiver {
     at: AddressIndex,
-    address: HybridAddress,
+    address: Address,
     kem: MlKem1024KeyPair,
     first_tag: Tag,
 }
@@ -196,7 +196,7 @@ struct Receiver {
 impl Receiver {
     fn new(key: &ViewingKey, at: AddressIndex) -> Self {
         let (receiver, kem) = key.key.derive(at);
-        let address = HybridAddress {
+        let address = Address {
             network: key.network,
             receiver,
         };
@@ -241,12 +241,12 @@ struct Receiving {
 /// Standalone discovery for one account. Only a wallet scanner can authorize a
 /// send, so reading an individual transaction never proves scan progress.
 #[derive(Clone)]
-pub struct Tracker {
+pub struct AccountTracker {
     receiving: Receiving,
     pub(super) sending: Sending,
 }
 
-impl Tracker {
+impl AccountTracker {
     /// A tracker for the account of `key` that has read nothing.
     pub fn new(key: ViewingKey) -> Self {
         let change = Counters::new(Sequence::Change, key.change_key());
@@ -278,7 +278,7 @@ impl Tracker {
     }
 
     /// Returns a receive address only inside the window a restored wallet watches.
-    pub fn address(&self, index: u32) -> Option<HybridAddress> {
+    pub fn address(&self, index: u32) -> Option<Address> {
         let receiver = self.receiving.external.get(index as usize)?;
         Some(receiver.address.clone())
     }
@@ -296,7 +296,7 @@ impl Tracker {
 
     /// Reads a transaction in full: tries each of its outputs with every address that the account
     /// watches, whatever its tag.
-    pub fn read(&mut self, transaction: &Transaction) -> Found {
+    pub fn read(&mut self, transaction: &Transaction) -> DiscoveredOutputs {
         self.read_transaction(transaction, false)
     }
 
@@ -304,12 +304,12 @@ impl Tracker {
     /// sent.
     /// This finds the same as [`Self::read`] if it began before the account's first payment,
     /// every sender follows the scheme and no payment is mined before the first one of its channel.
-    pub fn read_tagged(&mut self, transaction: &Transaction) -> Found {
+    pub fn read_tagged(&mut self, transaction: &Transaction) -> DiscoveredOutputs {
         self.read_transaction(transaction, true)
     }
 
-    fn read_transaction(&mut self, transaction: &Transaction, tagged: bool) -> Found {
-        let mut found = Found::default();
+    fn read_transaction(&mut self, transaction: &Transaction, tagged: bool) -> DiscoveredOutputs {
+        let mut found = DiscoveredOutputs::default();
         for (index, item) in outputs(transaction) {
             let candidate = Candidate::new(item);
             if let Some(mut received) = self.receiving.receive(&candidate, tagged) {
@@ -325,7 +325,7 @@ impl Tracker {
                 let known = found.received.last().is_some_and(|r| r.index == index);
                 if let Some(at) = self.receiving.own(&note.recipient()).filter(|_| !known) {
                     self.receiving.move_window(at);
-                    found.received.push(Received {
+                    found.received.push(ReceivedOutput {
                         index,
                         at,
                         note,
@@ -333,7 +333,7 @@ impl Tracker {
                     });
                 }
                 if note.recipient() != *self.receiving.change_address.address.ironwood() {
-                    found.sent.push(Sent { index, note, memo });
+                    found.sent.push(SentOutput { index, note, memo });
                 }
             }
         }
@@ -342,7 +342,7 @@ impl Tracker {
 }
 
 impl Receiving {
-    fn receive(&mut self, candidate: &Candidate<'_>, tagged: bool) -> Option<Received> {
+    fn receive(&mut self, candidate: &Candidate<'_>, tagged: bool) -> Option<ReceivedOutput> {
         let expected = self.meaning(candidate);
         let (received, key) = if tagged {
             self.try_one(candidate, self.at(expected?))?
@@ -448,13 +448,17 @@ impl Receiving {
         }
     }
 
-    fn try_all(&self, candidate: &Candidate<'_>) -> Option<(Received, NoteKey)> {
+    fn try_all(&self, candidate: &Candidate<'_>) -> Option<(ReceivedOutput, NoteKey)> {
         let mut external = self.external.iter().map(|receiver| receiver.at);
         (self.try_one(candidate, CHANGE))
             .or_else(|| external.find_map(|at| self.try_one(candidate, at)))
     }
 
-    fn try_one(&self, candidate: &Candidate<'_>, at: AddressIndex) -> Option<(Received, NoteKey)> {
+    fn try_one(
+        &self,
+        candidate: &Candidate<'_>,
+        at: AddressIndex,
+    ) -> Option<(ReceivedOutput, NoteKey)> {
         let (ivk, receiver) = match at.0 {
             Scope::External => (&self.ivks[0], self.external.get(at.1 as usize)?),
             Scope::Internal => (&self.ivks[1], &self.change_address),
@@ -463,7 +467,7 @@ impl Receiving {
             candidate.receive(ivk, &receiver.kem, receiver.address.ironwood())?;
         let index = 0;
         Some((
-            Received {
+            ReceivedOutput {
                 index,
                 at,
                 note,
@@ -492,7 +496,7 @@ mod tests {
         let sk = SpendingKey::from_bytes([1; 32]).unwrap();
         let key = ViewingKey::new(Network::TESTNET, FullViewingKey::from(&sk));
         let to = key.address(0);
-        let mut sender = Tracker::new(key).sending;
+        let mut sender = AccountTracker::new(key).sending;
         let sequence = Counters::new(Sequence::Channel, channel_secret(&[3; 32]));
         let mut history = vec![Payment {
             tag: first_tag(&to),

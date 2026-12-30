@@ -17,7 +17,7 @@
 //! [`WalletRead::get_transaction`]. A submission timeout does not require another proof.
 #[cfg(feature = "hybrid-kem")]
 #[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
-pub mod hybrid;
+pub mod hybrid_ironwood;
 mod keystone;
 mod prove;
 
@@ -47,11 +47,11 @@ use orchard::{
 };
 pub use pczt::v3::{Funding, IronwoodPayment};
 #[cfg(not(feature = "hybrid-kem"))]
-use prove::Delivery;
+use prove::NoteDelivery;
 pub use prove::{Approval, Proven, Unsigned};
 use prove::{Built, Record};
 #[cfg(feature = "hybrid-kem")]
-pub use prove::{Delivery, DeliveryContext, OutputRole};
+pub use prove::{NoteDelivery, NoteDeliveryContext, OutputRole};
 use sapling::zip32::ExtendedSpendingKey;
 use std::{cmp::Reverse, collections::BTreeSet, convert::Infallible, fmt, sync::Arc};
 use transparent::address::Script;
@@ -1086,7 +1086,7 @@ pub fn prepare_with<D, A, E>(
     proposal: &Proposal<A>,
     ironwood: &TreeState,
     frozen: Option<&TreeState>,
-    delivery: &mut dyn Delivery,
+    delivery: &mut dyn NoteDelivery,
 ) -> Result<Unsigned<A>, Error<E>>
 where
     D: RecoveryTreeRead
@@ -1105,7 +1105,7 @@ fn prepare_inner<D, A, E>(
     proposal: &Proposal<A>,
     ironwood: &TreeState,
     frozen: Option<&TreeState>,
-    delivery: Option<&mut dyn Delivery>,
+    delivery: Option<&mut dyn NoteDelivery>,
 ) -> Result<Unsigned<A>, Error<E>>
 where
     D: RecoveryTreeRead

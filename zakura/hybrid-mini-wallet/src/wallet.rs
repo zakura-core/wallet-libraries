@@ -25,7 +25,7 @@ use zcash_client_backend::{
         wallet::ConfirmationsPolicy,
     },
     pq_shielded::{
-        self, Delivery, Payment as PaymentRequest, Request, SpendingKeys, prepare_with, propose,
+        self, NoteDelivery, Payment as PaymentRequest, Request, SpendingKeys, prepare_with, propose,
     },
     proto::compact_formats::{CompactBlock, CompactTx},
 };
@@ -412,13 +412,13 @@ struct Sealer {
     tags: Vec<(usize, TagUse)>,
 }
 
-impl Delivery for Sealer {
+impl NoteDelivery for Sealer {
     fn deliver(
         &mut self,
-        output: pq_shielded::DeliveryContext<'_>,
+        output: pq_shielded::NoteDeliveryContext<'_>,
     ) -> std::result::Result<Option<(JoinSplitOutput, OpaquePayload)>, pq_shielded::Error> {
         use pq_shielded::OutputRole;
-        let pq_shielded::DeliveryContext {
+        let pq_shielded::NoteDeliveryContext {
             index,
             role,
             note,

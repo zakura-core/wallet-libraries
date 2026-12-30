@@ -8,7 +8,9 @@ use zcash_client_backend::{
         PendingIronwoodSpends,
         chain::{BlockSource as _, DeliveredNote},
     },
-    pq_shielded::hybrid::{Found, Network, ScanMode, Scanner, Tracker, ViewingKey, create},
+    pq_shielded::hybrid_ironwood::{
+        AccountTracker, DiscoveredOutputs, Network, ScanMode, ViewingKey, WalletScanner, create,
+    },
     pq_shielded::{self, Payment, Proposal, Request, propose},
     proto::compact_formats::CompactBlock,
     recovery::{RecoveryTreeRead as _, RecoveryTreeWrite as _},
@@ -71,7 +73,7 @@ fn store_tree(st: &mut Wallet) -> TreeState {
 }
 
 /// Reads the blocks of the wallet, which have the transactions `chain`.
-fn read_chain(st: &mut Wallet, tracker: &mut Scanner<AccountUuid>, chain: &[Transaction]) {
+fn read_chain(st: &mut Wallet, tracker: &mut WalletScanner<AccountUuid>, chain: &[Transaction]) {
     let next = tracker.last_block().map(|(height, _)| height + 1);
     let tip = st.wallet().chain_height().unwrap().unwrap();
     for height in u32::from(next.unwrap_or(ACTIVATION.into()))..=tip.into() {
@@ -90,7 +92,7 @@ fn read_chain(st: &mut Wallet, tracker: &mut Scanner<AccountUuid>, chain: &[Tran
 }
 
 /// Reads blocks that have no hybrid payment.
-fn read_empty(st: &mut Wallet, tracker: &mut Scanner<AccountUuid>) {
+fn read_empty(st: &mut Wallet, tracker: &mut WalletScanner<AccountUuid>) {
     read_chain(st, tracker, &[]);
 }
 
@@ -115,7 +117,7 @@ fn a_wallet_spends_its_hybrid_change() {
     let account = st.test_account().unwrap().id();
     let spending = keys(&st);
     let view = |keys: &SpendingKeys| ViewingKey::new(NETWORK, keys.payment_viewing_key().unwrap());
-    let mut sender = Scanner::new(st.wallet().db(), NETWORK).unwrap();
+    let mut sender = WalletScanner::new(st.wallet().db(), NETWORK).unwrap();
     read_empty(&mut st, &mut sender);
     let bob = view(&bob_keys);
     let to = bob.address(0).encode();
@@ -175,7 +177,7 @@ fn a_wallet_spends_its_hybrid_change() {
                 "Delivery must match the reviewed Ironwood receiver"
             ))
         ));
-        let mut late = Scanner::new(st.wallet().db(), NETWORK).unwrap();
+        let mut late = WalletScanner::new(st.wallet().db(), NETWORK).unwrap();
         let tip = st.wallet().chain_height().unwrap().unwrap();
         let last = compact_block(&st, tip.into());
         let db = st.wallet_mut().db_mut();
@@ -194,7 +196,7 @@ fn a_wallet_spends_its_hybrid_change() {
         assert_eq!(db.get_unmined_ironwood_spends(account).unwrap(), [id]);
         assert!(db.get_unmined_ironwood_spends(other).unwrap().is_empty());
         // It makes no other one before this one is mined, also after a restart.
-        let mut restarted = Scanner::new(db, NETWORK).unwrap();
+        let mut restarted = WalletScanner::new(db, NETWORK).unwrap();
         let behind = create(db, &network, &spending, &proposal, &tree, &restarted);
         let why = "The scanner is not at the wallet's last block";
         assert!(matches!(behind, Err(TransactionError::Invalid(e)) if e == why));
@@ -297,7 +299,7 @@ fn a_wallet_spends_its_hybrid_change() {
              WHEN NEW.memo IS NOT NULL BEGIN SELECT RAISE(ABORT, 'injected memo failure'); END;",
             )
             .unwrap();
-        let apply = |st: &mut Wallet, scanner: &mut Scanner<AccountUuid>| {
+        let apply = |st: &mut Wallet, scanner: &mut WalletScanner<AccountUuid>| {
             scanner
                 .plan_block(st.wallet_mut().db_mut(), &block, ScanMode::Full)
                 .unwrap()
@@ -317,7 +319,7 @@ fn a_wallet_spends_its_hybrid_change() {
         let results = apply(&mut st, &mut sender).unwrap();
         assert_eq!(results.len(), 2);
         // During replay both inputs may already be marked spent in SQLite.
-        let mut replay = Scanner::new(st.wallet().db(), NETWORK).unwrap();
+        let mut replay = WalletScanner::new(st.wallet().db(), NETWORK).unwrap();
         let plan = replay
             .plan_block(st.wallet_mut().db_mut(), &block, ScanMode::Tagged(&tags))
             .unwrap();
@@ -352,9 +354,9 @@ fn a_wallet_spends_its_hybrid_change() {
     }
 
     // Bob restores from his seed, and so does the sender. The seed and the chain are enough.
-    type Read = fn(&mut Tracker, &Transaction) -> Found;
-    for read in [Tracker::read as Read, Tracker::read_tagged] {
-        let mut restored = Tracker::new(bob.clone());
+    type Read = fn(&mut AccountTracker, &Transaction) -> DiscoveredOutputs;
+    for read in [AccountTracker::read as Read, AccountTracker::read_tagged] {
+        let mut restored = AccountTracker::new(bob.clone());
         let found = chain.iter().flat_map(|tx| read(&mut restored, tx).received);
         let found: Vec<_> = found
             .map(|r| {
@@ -365,7 +367,7 @@ fn a_wallet_spends_its_hybrid_change() {
             })
             .collect();
         assert_eq!(found, [(200_000, memo("Lunch")), (700_000, memo("Dinner"))]);
-        let mut restored = Tracker::new(view(&spending));
+        let mut restored = AccountTracker::new(view(&spending));
         let change = chain.iter().flat_map(|tx| read(&mut restored, tx).received);
         let change: Vec<_> = change.map(|r| r.note.value().inner()).collect();
         assert_eq!(change.last(), Some(&held));

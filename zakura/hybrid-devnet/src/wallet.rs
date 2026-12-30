@@ -16,7 +16,7 @@ use zcash_client_backend::{
     },
     pq_shielded::{
         self, Funding, IronwoodPayment, IronwoodReceiver, Payment, Request, SpendingKeys,
-        hybrid::{self, Scanner},
+        hybrid_ironwood::{self, WalletScanner},
     },
     pq_transparent::{PqExportedReceiver, export_pq_receivers},
     proto::compact_formats::{CompactBlock, CompactTx},
@@ -142,7 +142,7 @@ pub struct Library {
     db: Db,
     account: AccountUuid,
     keys: SpendingKeys,
-    scanner: Scanner<AccountUuid>,
+    scanner: WalletScanner<AccountUuid>,
     history: BTreeSet<Entry>,
 }
 
@@ -150,7 +150,7 @@ impl Library {
     pub fn restore(seed: &Seed, start: &ChainState) -> Result<Self> {
         let (db, account) = open(seed, start)?;
         let keys = keys(seed)?;
-        let scanner = Scanner::new(&db, hybrid::Network::TESTNET)?;
+        let scanner = WalletScanner::new(&db, hybrid_ironwood::Network::TESTNET)?;
         Ok(Self {
             db,
             account,
@@ -177,7 +177,7 @@ impl Wallet for Library {
         let plan = self.scanner.plan_block(
             &mut self.db,
             &block.compact,
-            hybrid::ScanMode::Tagged(&block.tails),
+            hybrid_ironwood::ScanMode::Tagged(&block.tails),
         )?;
         block.only(|tx, _| Ok(plan.required_txids().contains(&tx.txid())))
     }
@@ -185,8 +185,8 @@ impl Wallet for Library {
     fn scan(&mut self, blocks: &[Block], how: Scan) -> Result<()> {
         for block in blocks {
             let mode = match how {
-                Scan::Full => hybrid::ScanMode::Full,
-                Scan::Tags => hybrid::ScanMode::Tagged(&block.tails),
+                Scan::Full => hybrid_ironwood::ScanMode::Full,
+                Scan::Tags => hybrid_ironwood::ScanMode::Tagged(&block.tails),
             };
             let results = self
                 .scanner
@@ -196,7 +196,7 @@ impl Wallet for Library {
                     &block.prior,
                     block.transactions.iter().map(AsRef::as_ref),
                 )?;
-            for hybrid::Discovery {
+            for hybrid_ironwood::AccountDiscovery {
                 txid: id, found, ..
             } in results
             {
@@ -243,7 +243,7 @@ impl Wallet for Library {
             Request::IronwoodPayment(payment),
             ONE,
         )?;
-        let id = hybrid::create(db, &Fork, &self.keys, &proposal, tree, &self.scanner)?;
+        let id = hybrid_ironwood::create(db, &Fork, &self.keys, &proposal, tree, &self.scanner)?;
         stored(db, id)
     }
 

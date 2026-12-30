@@ -1,23 +1,23 @@
 //! Payments to hybrid addresses.
 use super::{tracker::OutputTags, *};
-use crate::pq_shielded::prove::Delivery;
+use crate::pq_shielded::prove::NoteDelivery;
 use orchard::bundle::opaque_payloads::OpaquePayload;
 
 /// Encrypts the payment and the change of one transaction.
-struct Hybrid<'a> {
+struct HybridDelivery<'a> {
     key: &'a ViewingKey,
-    to: &'a HybridAddress,
-    change: HybridAddress,
+    to: &'a Address,
+    change: Address,
     payment_tags: OutputTags,
     change_tags: OutputTags,
 }
 
-impl Delivery for Hybrid<'_> {
+impl NoteDelivery for HybridDelivery<'_> {
     fn deliver(
         &mut self,
-        output: DeliveryContext<'_>,
+        output: NoteDeliveryContext<'_>,
     ) -> Result<Option<(JoinSplitOutput, OpaquePayload)>, Error> {
-        let DeliveryContext {
+        let NoteDeliveryContext {
             note, memo, role, ..
         } = output;
         let (to, tags) = match role {
@@ -41,7 +41,7 @@ impl Delivery for Hybrid<'_> {
 /// `scanner` must have read the chain up to the last block that the wallet scanned, since the
 /// account learns from the chain which counters it has used. For the same reason this refuses to
 /// make a payment while an earlier one can still be mined, or while an unmined transaction of the
-/// account is missing from storage. [`BlockPlan::scan_and_store`] stores discoveries
+/// account is missing from storage. [`BlockScanPlan::scan_and_store`] stores discoveries
 /// during sync. Send from one database only. A scan starting after NU9 activation
 /// must replay full blocks.
 pub fn create<D, A, E>(
@@ -50,7 +50,7 @@ pub fn create<D, A, E>(
     keys: &SpendingKeys,
     proposal: &Proposal<A>,
     ironwood: &TreeState,
-    scanner: &Scanner<A>,
+    scanner: &WalletScanner<A>,
 ) -> Result<TxId, Error<E>>
 where
     D: RecoveryTreeRead
@@ -98,7 +98,7 @@ where
     if key.network.kind != params.network_type() {
         return Err(Error::Invalid("The scanner is for another network"));
     }
-    let to = HybridAddress {
+    let to = Address {
         network: key.network,
         receiver: receiver.clone(),
     };
@@ -110,7 +110,7 @@ where
     if &viewing.switched != key.payment_viewing_key() {
         return Err(Error::Invalid(WRONG_KEYS));
     }
-    let mut delivery = Hybrid {
+    let mut delivery = HybridDelivery {
         key,
         to: &to,
         payment_tags: tracker.sending.tags_for(key, &to),

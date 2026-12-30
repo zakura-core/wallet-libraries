@@ -688,10 +688,10 @@ pub struct DeliveredNote<AccountId> {
 /// blocks at or below the highest one that the wallet scanned: it would not notice that a later
 /// block spends them. Roll the wallet back first to scan such blocks again. Independent
 /// implementations must check full transactions against their compact forms before
-/// supplying notes. Hybrid wallets can use [`BlockPlan::scan_and_store`] to do this
+/// supplying notes. Hybrid wallets can use [`BlockScanPlan::scan_and_store`] to do this
 /// and commit every account's notes and memos together.
 ///
-/// [`BlockPlan::scan_and_store`]: crate::pq_shielded::hybrid::BlockPlan::scan_and_store
+/// [`BlockScanPlan::scan_and_store`]: crate::pq_shielded::hybrid_ironwood::BlockScanPlan::scan_and_store
 ///
 /// ## Panics
 ///

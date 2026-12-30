@@ -3,13 +3,14 @@
 //! The `hybrid-kem` feature enables this experimental scheme on all networks.
 //! See `docs/hybrid-delivery.md` for the provisional address format.
 //!
-//! A [`ViewingKey`] derives the account's [`HybridAddress`]es. [`propose`](crate::pq_shielded::propose) and [`create`] pay
-//! one. [`Scanner::plan_block`] selects the transactions to download for all accounts.
-//! Fetch [`BlockPlan::required_txids`], then use [`BlockPlan::scan_and_store`] for sync
-//! or [`BlockPlan::replay`] for stored history. Retry the same block after a failed
+//! A [`ViewingKey`] derives an [`Address`] for each index. To pay one, use
+//! [`propose`](crate::pq_shielded::propose) and [`create`].
+//! [`WalletScanner::plan_block`] selects the transactions to download for all accounts.
+//! Fetch [`BlockScanPlan::required_txids`], then use [`BlockScanPlan::scan_and_store`] for sync
+//! or [`BlockScanPlan::replay`] for stored history. Retry the same block after a failed
 //! write. Start a new scanner after a rollback or a change of account keys.
 //!
-//! Issue receive addresses through [`Scanner::tracker`] and [`Tracker::address`].
+//! Issue receive addresses through [`WalletScanner::tracker`] and [`AccountTracker::address`].
 //! When restoring from a height after NU9 activation, use [`ScanMode::Full`] for
 //! every block before sending. A tagged scan relies on complete tag data.
 use blake2b_simd::Params;
@@ -43,13 +44,13 @@ mod tests;
 mod tracker;
 
 pub use build::create;
-pub use scan::{BlockPlan, Discovery, ScanMode, Scanner};
+pub use scan::{AccountDiscovery, BlockScanPlan, ScanMode, WalletScanner};
 pub use tags::{TAG_LEN, Tag, tag};
-pub use tracker::{Found, Received, Sent, Tracker};
+pub use tracker::{AccountTracker, DiscoveredOutputs, ReceivedOutput, SentOutput};
 
 /// The length of an ML-KEM-1024 public key.
 const EK_LEN: usize = 1568;
-/// The length of a [`HybridAddress`] in bytes.
+/// The length of the receiver returned by [`Address::to_bytes`].
 pub const ADDRESS_LEN: usize = ua::RECEIVER_LEN;
 
 /// The hash of Testnet's genesis block, in the byte order of block headers. Its forks have it too.
@@ -113,18 +114,18 @@ const CHANGE: AddressIndex = (Scope::Internal, 0);
 
 /// What a sender needs to pay a wallet: an Ironwood address and an ML-KEM-1024 public key.
 #[derive(Clone, PartialEq, Eq)]
-pub struct HybridAddress {
+pub struct Address {
     network: Network,
     receiver: PQHybridIronwood,
 }
 
-impl fmt::Debug for HybridAddress {
+impl fmt::Debug for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "HybridAddress({:?}..)", self.network.kind)
+        write!(f, "Address({:?}..)", self.network.kind)
     }
 }
 
-impl HybridAddress {
+impl Address {
     /// The network it is for.
     pub fn network(&self) -> Network {
         self.network
@@ -195,18 +196,18 @@ impl ViewingKey {
     }
 
     /// Derive an address at any index for inspection. Issue addresses through
-    /// [`Tracker::address`] so a restored wallet can discover their payments.
-    pub fn address(&self, index: u32) -> HybridAddress {
+    /// [`AccountTracker::address`] so a restored wallet can discover their payments.
+    pub fn address(&self, index: u32) -> Address {
         self.address_at((Scope::External, index))
     }
 
     /// The address that gets the account's change.
-    pub fn change_address(&self) -> HybridAddress {
+    pub fn change_address(&self) -> Address {
         self.address_at(CHANGE)
     }
 
-    fn address_at(&self, at: AddressIndex) -> HybridAddress {
-        HybridAddress {
+    fn address_at(&self, at: AddressIndex) -> Address {
+        Address {
             network: self.network,
             receiver: self.key.receiver_at(at),
         }
@@ -264,7 +265,7 @@ fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
 
 fn memo_outputs<A: Copy>(
     account: A,
-    found: &Found,
+    found: &DiscoveredOutputs,
 ) -> impl Iterator<Item = DecryptedOutput<(orchard::Note, orchard::ValuePool), A>> {
     let output = move |index, note, memo: &[u8; 512], kind| {
         DecryptedOutput::new(

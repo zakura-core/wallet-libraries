@@ -75,7 +75,7 @@ pub enum OutputRole {
 
 /// A single output as reviewed, before custom encryption.
 #[cfg_attr(not(feature = "hybrid-kem"), allow(dead_code))]
-pub struct DeliveryContext<'a> {
+pub struct NoteDeliveryContext<'a> {
     /// Zero-based position across all Ironwood JoinSplits.
     pub index: usize,
     /// The purpose of this output.
@@ -124,7 +124,7 @@ fn orchard_witness(
 }
 
 /// How a transaction encrypts its Ironwood notes.
-pub trait Delivery {
+pub trait NoteDelivery {
     /// Encrypts `note` and `memo`, and makes the payload that goes with them. Only padding
     /// may return `None` to keep ordinary encryption and a random payload.
     ///
@@ -133,7 +133,7 @@ pub trait Delivery {
     /// the order of the outputs.
     fn deliver(
         &mut self,
-        output: DeliveryContext<'_>,
+        output: NoteDeliveryContext<'_>,
     ) -> Result<Option<(JoinSplitOutput, OpaquePayload)>, Error>;
 }
 
@@ -142,7 +142,7 @@ fn redeliver<const N: usize, const M: usize>(
     js: EncryptedJoinSplit,
     witness: &EncryptedWitness<N, M>,
     outputs: &[Output; M],
-    delivery: &mut dyn Delivery,
+    delivery: &mut dyn NoteDelivery,
 ) -> Result<EncryptedJoinSplit, Error> {
     let mut joinsplit = js.joinsplit().clone();
     let mut payloads = js.payloads().to_vec();
@@ -150,7 +150,7 @@ fn redeliver<const N: usize, const M: usize>(
     for ((note, output), (ciphertexts, payload)) in
         witness.output_notes().iter().zip(outputs).zip(made)
     {
-        if let Some(delivered) = delivery.deliver(DeliveryContext {
+        if let Some(delivered) = delivery.deliver(NoteDeliveryContext {
             index: output.index,
             role: output.role,
             note,
@@ -177,7 +177,7 @@ fn joinsplit<const N: usize, const M: usize>(
     anchor: RecoveryAnchor,
     inputs: &mut impl Iterator<Item = (orchard::Note, RecoveryPath)>,
     outputs: &[Output],
-    delivery: &mut Option<&mut dyn Delivery>,
+    delivery: &mut Option<&mut dyn NoteDelivery>,
 ) -> Result<(EncryptedJoinSplit, OpenJoinSplit, EncryptedWitness<N, M>), Error> {
     let mut rng = rand::rng();
     let outputs: &[Output; M] = outputs
@@ -311,7 +311,7 @@ impl Built {
         terms: &ReviewedTerms,
         inputs: &Inputs<R>,
         outputs: &[Output],
-        mut delivery: Option<&mut dyn Delivery>,
+        mut delivery: Option<&mut dyn NoteDelivery>,
     ) -> Result<Self, Error> {
         let header = header(params, inputs.target);
         let fee = Zatoshis::const_from_u64(terms.fee);

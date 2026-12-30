@@ -115,7 +115,7 @@ fn native_key(
 pub(super) fn encrypt(
     note: &orchard::Note,
     memo: &Memo,
-    to: &HybridAddress,
+    to: &Address,
     ovk: &OutgoingViewingKey,
     tag: Tag,
     rng: &mut impl CryptoRng,
