@@ -69,6 +69,29 @@ fn accounts_and_addresses() {
 }
 
 #[test]
+fn unknown_schemes_survive_decoding_but_cannot_be_paid() {
+    use zcash_address::unified::hybrid as ua;
+    let cases = vectors();
+    let first = account(&cases["accounts"][0])
+        .address(Scope::External, 0)
+        .address
+        .to_raw();
+    for case in cases["unknown_schemes"].as_array().unwrap() {
+        let size = case["data_len"].as_u64().unwrap() as usize;
+        let mut raw = first[..ua::DATA_OFFSET + size].to_vec();
+        raw[ua::SCHEME_OFFSET] = case["scheme"].as_u64().unwrap() as u8;
+        let text = ua::encode(NetworkType::Test, &raw).unwrap();
+        assert_eq!(sha256(&[&raw]), bytes(case, "raw_sha256"));
+        assert_eq!(sha256(&[text.as_bytes()]), bytes(case, "text_sha256"));
+        assert_eq!(
+            ua::decode(NetworkType::Test, &text).unwrap().as_bytes(),
+            raw.as_slice()
+        );
+        assert!(HybridAddress::from_text(NetworkType::Test, &text).is_err());
+    }
+}
+
+#[test]
 fn kemeleon_decoding() {
     for vector in vectors()["kemeleon"].as_array().unwrap() {
         let scale = vector["scale"].as_u64().unwrap() as usize;

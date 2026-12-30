@@ -306,7 +306,16 @@ fn receiver(
         }
         _ => match address {
             #[cfg(feature = "hybrid-kem")]
-            Address::Unified(address) if address.hybrid_ironwood().is_some() => Ok(address),
+            Address::Unified(address) if address.pq_hybrid_ironwood().is_some() => Ok(address),
+            #[cfg(feature = "hybrid-kem")]
+            Address::Unified(address)
+                if address
+                    .unknown()
+                    .iter()
+                    .any(|(tc, _)| *tc == zcash_address::unified::hybrid::TYPECODE) =>
+            {
+                Err("Unsupported PQHybridIronwood delivery scheme")
+            }
             Address::Unified(address) if address.has_orchard() => Ok(address),
             _ => Err(MISSING),
         },
@@ -1109,7 +1118,7 @@ where
     #[cfg(feature = "hybrid-kem")]
     if let Request::IronwoodPayment(payment) = &terms.request {
         let ua = receiver(params, payment).map_err(Error::Invalid)?;
-        if ua.hybrid_ironwood().is_some() != delivery.is_some() {
+        if ua.pq_hybrid_ironwood().is_some() != delivery.is_some() {
             return Err(Error::Invalid(
                 "Delivery must match the reviewed Ironwood receiver",
             ));
@@ -1362,7 +1371,7 @@ fn ironwood_outputs(
                         let ua = receiver(params, payment).ok()?;
                         let to = ua.orchard();
                         #[cfg(feature = "hybrid-kem")]
-                        let to = to.or_else(|| ua.hybrid_ironwood().map(|r| r.ironwood()));
+                        let to = to.or_else(|| ua.pq_hybrid_ironwood().map(|r| r.ironwood()));
                         *to?
                     },
                     Some(zip32::Scope::External),

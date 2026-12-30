@@ -66,7 +66,7 @@ where
     };
     let ua = receiver(params, payment).map_err(Error::Invalid)?;
     let receiver = ua
-        .hybrid_ironwood()
+        .pq_hybrid_ironwood()
         .ok_or(Error::Invalid("Missing hybrid Ironwood receiver"))?;
     let tracker = scanner
         .tracker(proposal.account)

@@ -105,22 +105,32 @@ Payers get addresses of the external scope. Change goes to the internal address 
 
 Use a shielded-only Revision 2 [Unified Address](https://zips.z.cash/zip-0316) with
 one receiver and no metadata. Both wallets must opt into the `hybrid-kem` feature
-(provisional receiver typecode 0x05). This assignment is temporary. The receiver data is exactly the raw bytes
-above. The typecode and length use CompactSize, so the item starts with
+(`PQHybridIronwood`, provisional receiver typecode `0x05`). This assignment is temporary. The receiver data is exactly the raw bytes
+above. The typecode and length use CompactSize, so the inline item starts with
 `05 FD 4C 06`. Use ZIP 316 padding, F4Jumble and Bech32m with the network's
 shielded-only prefix (`zu`, `zutest` or `zuregtest`).
 
 The byte at offset 43 selects how the sender obtains the encapsulation key.
 Only `0x00` is defined. It carries the complete ML-KEM-1024 public key starting
 at offset 44. The outer length determines the scheme data length. There is no
-inner length field. Reject all other scheme identifiers, even if the length
-matches. Reject earlier encodings that omit this byte. Key derivation, discovery
-tags and note encryption are unchanged.
+inner length field.
 
-Reject a different network, prefix family, revision, typecode or length. Reject
-companion receivers, including an ordinary Orchard receiver, to prevent fallback.
-Check that the first 43 bytes encode a valid Ironwood address and that the ML-KEM
-key passes FIPS 203 section 7.2 (all 1,024 coefficients are below 3,329).
+A reader must require at least the 43-byte Ironwood component and one scheme
+byte. For any unknown scheme, preserve the entire receiver verbatim, including
+the identifier and all remaining bytes, even when there are none. Re-encoding
+must reproduce the canonical address. A sender must refuse that receiver,
+even when the remaining bytes form a valid ML-KEM key. Never infer a scheme
+from the length or use the Ironwood component as a fallback.
+
+For scheme `0x00` require exactly 1,612 bytes. Check the Ironwood address and
+validate the ML-KEM key under FIPS 203 section 7.2 (all 1,024 coefficients are
+below 3,329). A malformed known scheme must fail validation. No earlier
+untagged encoding is payable. Its first key byte may now look like an unknown
+identifier, so it may survive as opaque data. Reissue those addresses.
+
+Reject a different network, prefix family, revision or typecode. Reject metadata
+and companion receivers, including an ordinary Orchard receiver. Key derivation,
+discovery tags and note encryption are unchanged.
 
 A sender that can't pay an address in this scheme must refuse. It must never encrypt a payment to
 a hybrid address with ECDH alone. It must also refuse to pay its own internal address, which is
@@ -381,6 +391,10 @@ Rust code.
 - `accounts` are the first Testnet accounts of two 32-byte seeds. `payment_viewing_key` is `ak`,
   `nk` and `rivk`. `scheme` is the numeric identifier in `raw`. `raw_sha256` and `text_sha256` are the hashes of `raw` and of the address text,
   and `ek_digest` is `D`.
+- `unknown_schemes` uses the first account's first external receiver. Replace
+  the identifier with `scheme` and retain the first `data_len` key bytes.
+  Both cases must round-trip with the given hashes and fail payment selection.
+  These example bytes do not assign any new scheme.
 - `kemeleon` decodes the 1,920 bytes whose byte `i` is
   `(i * i + 7 * i + 3) * (floor(i / 256) + scale) mod 256`, and has the hash of the ciphertext.
 - `output` is a first payment from the first account to external address 0 of the second. It was

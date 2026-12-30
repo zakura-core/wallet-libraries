@@ -21,7 +21,7 @@ use orchard::{
 use sha2::{Digest, Sha256};
 use zcash_address::unified::hybrid as ua;
 pub use zcash_keys::hybrid::AddressIndex;
-use zcash_keys::hybrid::{HybridReceiver, HybridViewingKey};
+use zcash_keys::hybrid::{HybridViewingKey, PQHybridIronwood};
 use zcash_note_encryption::COMPACT_NOTE_SIZE;
 use zcash_primitives::transaction::{Transaction, v7::ironwood_joinsplit::OutputRef};
 use zcash_protocol::{consensus::NetworkType, memo::MemoBytes};
@@ -115,7 +115,7 @@ const CHANGE: AddressIndex = (Scope::Internal, 0);
 #[derive(Clone, PartialEq, Eq)]
 pub struct HybridAddress {
     network: Network,
-    receiver: HybridReceiver,
+    receiver: PQHybridIronwood,
 }
 
 impl fmt::Debug for HybridAddress {
@@ -145,20 +145,20 @@ impl HybridAddress {
     pub fn from_bytes(network: Network, raw: &[u8; ADDRESS_LEN]) -> Option<Self> {
         Some(Self {
             network,
-            receiver: HybridReceiver::from_bytes(raw)?,
+            receiver: PQHybridIronwood::from_bytes(raw)?,
         })
     }
 
     /// A shielded-only Revision 2 Unified Address for this experiment.
     pub fn encode(&self) -> String {
-        UnifiedAddress::from_hybrid_ironwood_receiver(self.receiver.clone())
+        UnifiedAddress::from_pq_hybrid_ironwood_receiver(self.receiver.clone())
             .to_zcash_address(self.network.kind)
             .to_string()
     }
 
     /// Require the hybrid receiver alone and validate both keys before paying.
     pub fn parse(network: Network, text: &str) -> Option<Self> {
-        Self::from_bytes(network, &ua::decode(network.kind, text)?)
+        Self::from_bytes(network, ua::decode(network.kind, text)?.inline_bytes()?)
     }
 
     fn kem(&self) -> MlKem1024PublicKey {

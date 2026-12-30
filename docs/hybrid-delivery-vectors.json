@@ -142,5 +142,19 @@
         "tag": "2f458828bb0017cebd33f44da6e0a0ec9a9da832c89eb2365d6c5410883aa1c2"
       }
     ]
-  }
+  },
+  "unknown_schemes": [
+    {
+      "data_len": 32,
+      "raw_sha256": "92a009df109a4b316e14d3bdd516d4f6b3322aee07755a4d999e7d1610ed43bf",
+      "scheme": 254,
+      "text_sha256": "9de5396961d23b020fa9faf17f36bdb33e0f722a328336bbeeb4fa57eec676ab"
+    },
+    {
+      "data_len": 1568,
+      "raw_sha256": "777fe09775a9fbefd7bdd4520bdbe7eaae0d77ffe4b1a323e2da0f33e488e310",
+      "scheme": 255,
+      "text_sha256": "ef4e4bf4d471190343a45159c9de814bcd5697169043a1bcba4614f4edc6d992"
+    }
+  ]
 }

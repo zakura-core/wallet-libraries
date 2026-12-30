@@ -51,6 +51,26 @@ fn vectors() -> Value {
             "addresses": addresses,
         })
     });
+    let first = derived(1).address(0).to_bytes();
+    let unknown_schemes = [(0xfe, 32), (0xff, 1568)].map(|(scheme, data_len)| {
+        let mut raw = first[..ua::DATA_OFFSET + data_len].to_vec();
+        raw[ua::SCHEME_OFFSET] = scheme;
+        let encoded = ua::encode(NETWORK.kind, &raw).unwrap();
+        let parsed = UnifiedAddress::decode(&TEST_NETWORK, &encoded).unwrap();
+        assert_eq!(parsed.encode(&TEST_NETWORK), encoded);
+        assert!(HybridAddress::parse(NETWORK, &encoded).is_none());
+        let payment = Payment::without_memo(encoded.parse().unwrap(), Zatoshis::const_from_u64(1));
+        assert!(matches!(
+            receiver(&TEST_NETWORK, &payment),
+            Err("Unsupported PQHybridIronwood delivery scheme")
+        ));
+        json!({
+            "scheme": scheme,
+            "data_len": data_len,
+            "raw_sha256": text(sha256(&[&raw])),
+            "text_sha256": text(sha256(&[encoded.as_bytes()])),
+        })
+    });
     let kemeleon = [1, 2].map(|scale| {
         let encoded = core::array::from_fn(|i| ((i * i + 7 * i + 3) * (i / 256 + scale)) as u8);
         let ciphertext = kemeleon::decode(&encoded);
@@ -93,6 +113,7 @@ fn vectors() -> Value {
     json!({
         "genesis_hash": text(NETWORK.genesis),
         "accounts": accounts,
+        "unknown_schemes": unknown_schemes,
         "kemeleon": kemeleon,
         "tags": { "channel": tags(Sequence::Channel), "change": tags(Sequence::Change) },
         "output": {

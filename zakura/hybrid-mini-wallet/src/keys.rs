@@ -112,8 +112,11 @@ impl HybridAddress {
 
     /// Check the network and receiver before validating the keys.
     pub fn from_text(network: NetworkType, text: &str) -> Result<Self, Error> {
-        let raw =
+        let receiver =
             ua::decode(network, text).ok_or(Error::Invalid("Invalid hybrid Unified Address"))?;
+        let raw = receiver.inline_bytes().ok_or(Error::Invalid(
+            "Unsupported PQHybridIronwood delivery scheme",
+        ))?;
         let ironwood = raw[..43].try_into().expect("43 bytes");
         let ironwood = Option::from(Address::from_raw_address_bytes(ironwood))
             .ok_or(Error::Invalid("The address has no valid Ironwood address"))?;

@@ -29,18 +29,21 @@ def sha256(*parts):
 def unified_address(receiver):
     """Encode the single Testnet item independently of the wallets' shared ZIP 316 codec."""
     prefix = b"zutest"
-    item = b"\x05\xfd" + struct.pack("<H", len(receiver)) + receiver
+    size = len(receiver)
+    length = bytes([size]) if size < 253 else b"\xfd" + struct.pack("<H", size)
+    item = b"\x05" + length + receiver
     padded = item + prefix.ljust(16, b"\0")
 
-    # F4Jumble for a message with a 64-byte left side.
-    left, right = padded[:64], padded[64:]
+    # F4Jumble splits short messages in half, with at most 64 bytes on the left.
+    left_size = min(64, len(padded) // 2)
+    left, right = padded[:left_size], padded[left_size:]
     for turn in range(2):
         mask = bytearray()
         for block in range((len(right) + 63) // 64):
             domain = b"UA_F4Jumble_G" + struct.pack("<BH", turn, block)
             mask.extend(blake2b(64, domain, left))
         right = bytes(a ^ b for a, b in zip(right, mask))
-        mask = blake2b(64, b"UA_F4Jumble_H" + bytes([turn]), right)
+        mask = blake2b(left_size, b"UA_F4Jumble_H" + bytes([turn]), right)
         left = bytes(a ^ b for a, b in zip(left, mask))
 
     # Bech32m, with the final group padded with zero bits.
@@ -313,6 +316,16 @@ class Vectors(unittest.TestCase):
             return bytes.fromhex(value) if is_text else value
 
         cls.all = decode(json.loads(VECTORS.read_text()))
+
+    def test_unknown_scheme_addresses(self):
+        first = self.all["accounts"][0]["addresses"][0]
+        ek, _ = kem_keys(first["kem_seed"])
+        for case in self.all["unknown_schemes"]:
+            with self.subTest(scheme=case["scheme"]):
+                self.assertNotEqual(case["scheme"], 0)
+                raw = first["ironwood"] + bytes([case["scheme"]]) + ek[:case["data_len"]]
+                self.assertEqual(sha256(raw), case["raw_sha256"])
+                self.assertEqual(sha256(unified_address(raw)), case["text_sha256"])
 
     def test_key_schedule_and_addresses(self):
         for account in self.all["accounts"]:
