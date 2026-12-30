@@ -244,12 +244,30 @@ fn a_spend_without_change_recovers_sent_history_even_without_a_tag_match() {
         .nullifiers()
         .next()
         .unwrap();
-    let found = fetch_tagged(&mut tagged, &tx, &[spent]).unwrap();
+    let compact = compact_payment(&tx);
+    let mut restored = full.clone();
+    assert!(
+        !scan::trial_transaction(
+            &mut [restored.trial_window()],
+            &compact,
+            &Default::default()
+        )
+        .unwrap()
+    );
+    assert!(
+        scan::trial_transaction(
+            &mut [restored.trial_window()],
+            &compact,
+            &[spent.to_bytes()].into()
+        )
+        .unwrap()
+    );
+    let found = restored.read(&tx);
     assert!(found.received.is_empty());
     assert_eq!(found.sent.len(), 1);
     assert_eq!(found.sent[0].note.value().inner(), 7);
     assert_eq!(found, full.read(&tx));
-    assert!(tagged.sending == full.sending);
+    assert!(restored.sending == full.sending);
 }
 
 #[test]
@@ -1021,24 +1039,16 @@ fn compact_trials_discover_unexpected_tags_and_expand_the_window() {
             ]],
             &mut rng,
         );
-        let compact = CompactTx {
-            txid: tx.txid().as_ref().to_vec(),
-            ironwood_bundle_variant: 1,
-            ironwood_opaque_payloads: outputs(&tx)
-                .map(|(_, item)| item.payload.as_bytes().to_vec())
-                .collect(),
-            ironwood_actions: outputs(&tx)
-                .map(|(_, item)| CompactOrchardAction {
-                    nullifier: item.rho.to_bytes().to_vec(),
-                    cmx: item.output.cmx().to_bytes().to_vec(),
-                    ephemeral_key: item.output.ephemeral_key().0.to_vec(),
-                    ciphertext: item.output.enc_ciphertext()[..52].to_vec(),
-                })
-                .collect(),
-            ..Default::default()
-        };
-        assert!(scan::trial_transaction(&mut windows, &compact).unwrap());
-        assert!(!scan::trial_transaction(&mut [unrelated.trial_window()], &compact).unwrap());
+        let compact = compact_payment(&tx);
+        assert!(scan::trial_transaction(&mut windows, &compact, &Default::default()).unwrap());
+        assert!(
+            !scan::trial_transaction(
+                &mut [unrelated.trial_window()],
+                &compact,
+                &Default::default()
+            )
+            .unwrap()
+        );
         let block = CompactBlock {
             height: 1,
             hash: vec![1; 32],
@@ -1047,10 +1057,16 @@ fn compact_trials_discover_unexpected_tags_and_expand_the_window() {
             vtx: vec![compact],
             ..Default::default()
         };
-        let valid = |b| validate_compact_range(std::slice::from_ref(b), 1.into(), 1.into()).is_ok();
+        let valid = |b: &CompactBlock| {
+            validate_compact_range(std::slice::from_ref(b), 1.into(), 1.into()).is_ok()
+        };
         assert!(valid(&block));
         for change in [
             |tx: &mut CompactTx| tx.ironwood_bundle_variant = 2,
+            |tx: &mut CompactTx| {
+                tx.ironwood_bundle_variant = 0;
+                tx.ironwood_opaque_payloads.clear();
+            },
             |tx: &mut CompactTx| drop(tx.ironwood_opaque_payloads.pop()),
             |tx: &mut CompactTx| tx.ironwood_opaque_payloads[0].truncate(1689),
             |tx: &mut CompactTx| tx.ironwood_opaque_payloads[0].resize(1952, 0),
@@ -1084,4 +1100,47 @@ fn require_complete_linked_ranges_even_without_payments() {
     fork.prev_hash[0] ^= 1;
     assert!(!valid(&[block(1), fork, block(3)]));
     assert!(valid(&[block(1), block(2), block(3)]));
+}
+
+fn compact_payment(tx: &Transaction) -> CompactTx {
+    CompactTx {
+        txid: tx.txid().as_ref().to_vec(),
+        ironwood_bundle_variant: 1,
+        ironwood_opaque_payloads: outputs(tx)
+            .map(|(_, item)| item.payload.as_bytes().to_vec())
+            .collect(),
+        ironwood_actions: outputs(tx)
+            .map(|(_, item)| CompactOrchardAction {
+                nullifier: item.rho.to_bytes().to_vec(),
+                cmx: item.output.cmx().to_bytes().to_vec(),
+                ephemeral_key: item.output.ephemeral_key().0.to_vec(),
+                ciphertext: item.output.enc_ciphertext()[..52].to_vec(),
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn normal_sync_requires_both_capabilities_before_any_request() {
+    use crate::proto::service::{LightdInfo, PoolType};
+    for spends in [false, true] {
+        for payloads in [false, true] {
+            let info = LightdInfo {
+                pq_shielded_support: spends,
+                ironwood_join_split_payload_support: payloads,
+                ..Default::default()
+            };
+            let request = compact_request(&info, 1.into(), 2.into());
+            assert_eq!(request.is_ok(), spends && payloads);
+            if let Ok(range) = request {
+                assert!(range.pool_types.contains(&(PoolType::Ironwood as i32)));
+                assert!(
+                    range
+                        .pool_types
+                        .contains(&(PoolType::IronwoodOpaquePayloads as i32))
+                );
+            }
+        }
+    }
 }
