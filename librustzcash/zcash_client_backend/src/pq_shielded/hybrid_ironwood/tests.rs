@@ -439,6 +439,47 @@ fn a_channel_survives_reordering_and_copied_tags() {
     assert_eq!(values(scan_tags(&bob, &chain).0), [1, 3, 2, 5, 4]);
 }
 
+#[test]
+fn channel_and_change_keep_only_twenty_skipped_counters() {
+    let rng = &mut StdRng::seed_from_u64(74);
+    let [alice, bob] = [1, 2].map(account);
+    let mut sender = AccountTracker::new(NETWORK, alice.clone());
+    let mut change = sender.clone();
+    let mut incoming = IncomingTracker::new(NETWORK, bob.to_incoming_viewing_key());
+    // The first payment opens Bob's channel and uses Alice's change counter zero.
+    // Thereafter the payment and change counters both match the transaction index.
+    let chain: Vec<_> = (0..=66)
+        .map(|n| pay(&mut sender, payment(&alice, &bob, n + 1), rng))
+        .collect();
+    let watched = |n: usize, incoming: &IncomingTracker, change: &AccountTracker| {
+        let mut tags = outputs(&chain[n]).map(|(_, item)| tag(item.payload));
+        let receipt = incoming.watches(&tags.next().unwrap());
+        let internal = change.watches(&tags.next().unwrap());
+        assert_eq!(receipt, internal);
+        receipt
+    };
+    for n in [0, 20, 22, 24, 2, 26, 46, 66] {
+        assert!(watched(n, &incoming, &change));
+        assert_eq!(incoming.read_tagged(&chain[n]).len(), 1);
+        assert_eq!(change.read_tagged(&chain[n]).received.len(), 1);
+        if n != 0 {
+            assert!(!watched(n, &incoming, &change));
+        }
+        match n {
+            22 => assert!(watched(1, &incoming, &change)),
+            24 => assert!(!watched(1, &incoming, &change)),
+            // Filling gap 2 made room for gap 25 without evicting 3.
+            26 => assert!(watched(3, &incoming, &change)),
+            _ => {}
+        }
+    }
+    assert!(!watched(44, &incoming, &change));
+    assert!(watched(45, &incoming, &change));
+    assert!(incoming.read_tagged(&chain[44]).is_empty());
+    assert_eq!(incoming.read(&chain[44])[0].note.value().inner(), 45);
+    assert_eq!(incoming.read_tagged(&chain[45])[0].note.value().inner(), 46);
+}
+
 /// Payments continue through a restore from any height without using a counter twice.
 #[test]
 fn a_restored_sender_continues() {
