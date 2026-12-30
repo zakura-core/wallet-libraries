@@ -28,7 +28,7 @@ pub fn compact_request(
     start: BlockHeight,
     end: BlockHeight,
 ) -> Result<BlockRange, &'static str> {
-    if !info.ironwood_opaque_payload_support || !info.pq_shielded_support {
+    if !info.ironwood_join_split_payload_support || !info.pq_shielded_support {
         return Err("Normal sync requires Ironwood JoinSplit payloads and unpaired spends");
     }
     if start > end {

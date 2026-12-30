@@ -47,10 +47,10 @@ pub struct CompactBlock {
     /// information about the state of the chain as of this block
     #[prost(message, optional, tag = "8")]
     pub chain_metadata: ::core::option::Option<ChainMetadata>,
-    /// True only in `GetBlockRange` responses when the request selected
-    /// `PoolType.IRONWOOD_OPAQUE_PAYLOADS` and the server had complete opaque-payload
-    /// coverage for this height. False on unary `GetBlock`, `GetBlockRangeNullifiers`,
-    /// legacy replicas, or when opaque payloads were not selected.
+    /// MUST be true on every block returned by `GetBlockRange` with
+    /// `PoolType.IRONWOOD_OPAQUE_PAYLOADS`, including heights with no matching
+    /// outputs. Servers MUST fail the request if coverage is incomplete.
+    /// False for all other requests, including nullifier streams.
     #[prost(bool, tag = "9")]
     pub ironwood_opaque_payloads_included: bool,
 }
@@ -98,6 +98,10 @@ pub struct CompactTx {
     pub outputs: ::prost::alloc::vec::Vec<CompactSaplingOutput>,
     #[prost(message, repeated, tag = "6")]
     pub actions: ::prost::alloc::vec::Vec<CompactOrchardAction>,
+    /// For v7 Ironwood variant 1 (Hinoki), one entry per encrypted output
+    /// in JoinSplit order, then output order within each JoinSplit. The
+    /// nullifier is the input nullifier at the same index in that JoinSplit.
+    /// Pairing starts over at each JoinSplit, even for unequal counts.
     #[prost(message, repeated, tag = "9")]
     pub ironwood_actions: ::prost::alloc::vec::Vec<CompactOrchardAction>,
     /// `CompactTxIn` values corresponding to the `vin` entries of the full transaction.
@@ -164,24 +168,20 @@ pub struct CompactTx {
     pub ironwood_spend_nullifiers: ::prost::alloc::vec::Vec<
         ::prost::alloc::vec::Vec<u8>,
     >,
-    /// Opaque per-output payloads of a v7 Ironwood JoinSplit (variant-1, bundle
-    /// `(4, 1)`) transaction, aligned 1:1 with `ironwoodActions`.
-    /// Each entry MUST match the active consensus payload width (1,690 bytes:
-    /// 1,658-byte compact Kemeleon ciphertext plus 32-byte discovery tag;
-    /// variant-1 Ironwood JoinSplit bundles carry one payload per output).
-    /// Empty (`len == 0`) for variant-0 bundles, absent Ironwood bundles, or
-    /// when omitted.
-    /// Populated only when the request selects
-    /// `PoolType.IRONWOOD_OPAQUE_PAYLOADS` and
-    /// `LightdInfo.ironwoodOpaquePayloadSupport` is true.
+    /// When `PoolType.IRONWOOD_OPAQUE_PAYLOADS` is selected, servers MUST
+    /// copy one complete payload per v7 Ironwood variant-1 encrypted output
+    /// in the order defined for `ironwoodActions`, even when that field is
+    /// filtered out. Unpaired spends have no payload. Each entry MUST be
+    /// exactly 1,690 bytes. Hybrid payments use a 1,658-byte compact Kemeleon
+    /// ciphertext followed by a 32-byte discovery tag.
+    /// Empty for all other bundles and when payloads are not selected.
     #[prost(bytes = "vec", repeated, tag = "14")]
     pub ironwood_opaque_payloads: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
-    /// ZIP 248 bundle variant of this transaction's Ironwood bundle. When
-    /// `LightdInfo.ironwoodOpaquePayloadSupport` is true, reports `1` for
-    /// variant-1 (`IronwoodJoinSplit`) opaque-payload bundles and `0` for
-    /// variant-0, absent Ironwood bundles, or nullifier streams on unary
-    /// `GetBlock`, `GetBlockRange` (including empty-filter shielded requests),
-    /// and `GetMempoolTx`.
+    /// When `LightdInfo.ironwoodJoinSplitPayloadSupport` is true, report 1
+    /// for Hinoki JoinSplit bundles on `GetBlock` and on `GetBlockRange` or
+    /// `GetMempoolTx` requests selecting `IRONWOOD` (including the default
+    /// shielded selection) or `IRONWOOD_OPAQUE_PAYLOADS` or both. Zero for
+    /// variant 0, absent Ironwood bundles, other selections and nullifier streams.
     #[prost(uint32, tag = "15")]
     pub ironwood_bundle_variant: u32,
 }
