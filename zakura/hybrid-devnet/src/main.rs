@@ -549,15 +549,39 @@ impl Run {
     }
 }
 
+fn parse_args(args: &[String]) -> Result<(&Path, bool)> {
+    let valid = |dir: &str| !dir.is_empty() && !dir.starts_with('-');
+    match args {
+        [dir] if valid(dir) => Ok((Path::new(dir), false)),
+        [flag, dir] if flag == "--verify-only" && valid(dir) => Ok((Path::new(dir), true)),
+        _ => bail!("Usage: hybrid-devnet [--verify-only] <directory for this run>"),
+    }
+}
+
+#[test]
+fn verification_requires_a_directory_and_never_falls_back_to_sending() {
+    let parse = |args: &[&str]| {
+        let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        parse_args(&args).map(|(_, verify)| verify)
+    };
+    for args in [
+        &[][..],
+        &[""],
+        &["--verify-only"],
+        &["--typo"],
+        &["--verify-only", "--typo"],
+        &["--typo", "run"],
+    ] {
+        assert!(parse(args).is_err());
+    }
+    assert!(parse(&["--verify-only", "run"]).unwrap());
+    assert!(!parse(&["run"]).unwrap());
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (dir, verify_only) = match &args[..] {
-        [dir] => (dir, false),
-        [flag, dir] if flag == "--verify-only" => (dir, true),
-        _ => bail!("Usage: hybrid-devnet [--verify-only] <directory for this run>"),
-    };
-    let dir = Path::new(dir);
+    let (dir, verify_only) = parse_args(&args)?;
     let mut net = Net::open().await?;
     let tip = net.tip().await?;
     let journal = Journal::open(dir, &net.generation, (!verify_only).then_some(tip))?;
