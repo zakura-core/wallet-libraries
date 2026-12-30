@@ -252,9 +252,10 @@ fn without_key((note, memo, _): (Note, Memo, NoteKey)) -> (Note, Memo) {
     (note, memo)
 }
 
-/// A wallet, which its spending key and the addresses it has given out restore.
+/// A wallet, which its spending key and the addresses it has given out restore. A wallet that
+/// only watches has the full viewing key instead, and finds and reads the same payments.
 struct Wallet {
-    sk: SpendingKey,
+    sk: Option<SpendingKey>,
     fvk: FullViewingKey,
     issued: Vec<(Scope, u32)>,
 }
@@ -265,16 +266,32 @@ const CHANGE: (Scope, u32) = (Scope::Internal, 0);
 impl Wallet {
     fn restore(sk: SpendingKey, issued: &[(Scope, u32)]) -> Self {
         Self {
-            sk,
+            sk: Some(sk),
             fvk: FullViewingKey::from(&sk),
             issued: issued.to_vec(),
         }
     }
 
+    fn watch(fvk: FullViewingKey, issued: &[(Scope, u32)]) -> Self {
+        Self {
+            sk: None,
+            fvk,
+            issued: issued.to_vec(),
+        }
+    }
+
+    /// The secret that the hybrid keys of the wallet come from. It comes from the full viewing
+    /// key, so that whoever holds that sees what the wallet receives as well as what it sends,
+    /// as with the payments of today. It takes all of the key, because an address tells a
+    /// quantum attacker the incoming viewing key, but not the rest.
+    fn hybrid_seed(&self) -> [u8; 32] {
+        hash(b"HybridTestFvkSd_", &[&self.fvk.to_bytes()])
+    }
+
     /// The ML-KEM keys of an address have nothing in common with those of another.
     fn kem(&self, (scope, index): (Scope, u32)) -> MlKem1024KeyPair {
         let scope = [u8::from(scope == EXTERNAL)];
-        let parts: [&[u8]; 3] = [self.sk.to_bytes(), &scope, &index.to_le_bytes()];
+        let parts: [&[u8]; 3] = [&self.hybrid_seed(), &scope, &index.to_le_bytes()];
         mlkem1024::generate_key_pair(hash(b"HybridTestKemKey", &parts))
     }
 
@@ -301,7 +318,7 @@ impl Wallet {
 
     /// The secret of the counter that tags the wallet's change.
     fn change_key(&self) -> [u8; 32] {
-        hash(b"HybridTestChgKey", &[self.sk.to_bytes()])
+        hash(b"HybridTestChgKey", &[&self.hybrid_seed()])
     }
 }
 
@@ -977,6 +994,51 @@ fn only_first_payments_to_one_address_share_a_tag() {
     assert_eq!(found.len(), 3 * 2 + 2);
 }
 
+/// A wallet made from the full viewing key alone gives out the same addresses, finds the same
+/// payments that it received and the same change, and recovers the same payments that it sent,
+/// as the wallet with the spending key.
+#[test]
+fn a_full_viewing_key_sees_both_directions() {
+    let mut rng = StdRng::seed_from_u64(10);
+    let rng = &mut rng;
+    let at = (EXTERNAL, 0);
+    let alice = Wallet::restore(spending_key(1), &[at, CHANGE]);
+    let [bob, carol] = [2, 3].map(|byte| Wallet::restore(spending_key(byte), &[at]));
+    let record = to_one(alice.address(at), 9, rng);
+    let (received, _) = pay(&carol, &mut Book::default(), vec![record], rng);
+    let record = vec![
+        Pay::Hybrid(bob.address(at), 5),
+        Pay::Hybrid(alice.address(CHANGE), 3),
+    ];
+    let mut book = Book::default();
+    let (sent, _) = pay(&alice, &mut book, vec![record], rng);
+    let blocks = [block(&[received]), block(&[sent])];
+
+    let watching = Wallet::watch(alice.fvk.clone(), &alice.issued);
+    for address in [at, CHANGE] {
+        let [own, watched] = [&alice, &watching].map(|wallet| wallet.address(address));
+        let raw = |to: &HybridAddress| to.address.to_raw_address_bytes();
+        assert_eq!(raw(&watched), raw(&own));
+        assert_eq!(watched.kem.as_slice(), own.kem.as_slice());
+    }
+    let tags = tags(&blocks);
+    let [found, seen] = [&alice, &watching].map(|wallet| {
+        let (found, _) = scan_tags(wallet, &tags, |height| blocks[height].clone());
+        assert_eq!(found, scan(&blocks, |item| wallet.receive(item)));
+        found
+    });
+    assert_eq!(found.len(), 2);
+    assert_eq!(seen, found);
+    let [recovered, watched] = [&alice, &watching].map(|wallet| {
+        scan(&blocks, |item| {
+            recover(&wallet.ovk(), item).map(without_key)
+        })
+    });
+    assert_eq!(recovered.len(), 2);
+    assert_eq!(watched, recovered);
+    assert_eq!(Book::restore(&watching, &blocks), book);
+}
+
 /// Tiny first payments open a channel each, and the wallet still finds every payment by its tags.
 #[test]
 fn dust_opens_channels_without_hiding_payments() {
@@ -1119,37 +1181,40 @@ fn a_proved_hybrid_payment_is_received_and_spent() {
     let [alice, bob] = [1, 2].map(|byte| Wallet::restore(spending_key(byte), &[at, CHANGE]));
     let key = BonsaiJoinSplitKey::<2>::new().unwrap();
 
-    let mut prove =
-        |sender: &Wallet, book: &mut Book, notes: [Note; 2], to: &Wallet, values: [u64; 2]| {
-            let leaves = notes.each_ref().map(LegacyLeaf::from);
-            let tree = RecoveryTree::build(leaves).unwrap();
-            let inputs = [0, 1].map(|i| (notes[i], tree.path(i as u32, leaves[i]).unwrap()));
-            let to = [to.address(at), sender.address(CHANGE)];
-            let outputs = [0, 1].map(|i| (to[i].address, NoteValue::from_raw(values[i])));
-            let anchor = tree.anchor();
-            let witness =
-                JoinSplitWitness::<2>::new(sender.fvk.clone(), anchor, inputs, outputs, &mut rng)
-                    .unwrap();
-            let (outputs, payloads) = (witness.output_notes().iter().zip(&to))
-                .map(|(note, to)| book.deliver(sender, *note, [9; 512], to, &mut rng))
-                .unzip();
-            let joinsplit = JoinSplit {
-                nullifiers: witness.nullifiers().to_vec(),
-                value_balance: FEE.into(),
-                outputs,
-            };
-            let encrypted = vec![EncryptedJoinSplit::new(joinsplit, payloads).unwrap()];
-            let effects = Effects::new(header(), FEE, JoinSplitKind::Payment, encrypted).unwrap();
-            let proof = key
-                .prove_with_spending_key(&sender.sk, &witness, effects.sighash(), 0)
+    let mut prove = |sender: &Wallet,
+                     book: &mut Book,
+                     notes: [Note; 2],
+                     to: &Wallet,
+                     values: [u64; 2]| {
+        let leaves = notes.each_ref().map(LegacyLeaf::from);
+        let tree = RecoveryTree::build(leaves).unwrap();
+        let inputs = [0, 1].map(|i| (notes[i], tree.path(i as u32, leaves[i]).unwrap()));
+        let to = [to.address(at), sender.address(CHANGE)];
+        let outputs = [0, 1].map(|i| (to[i].address, NoteValue::from_raw(values[i])));
+        let anchor = tree.anchor();
+        let witness =
+            JoinSplitWitness::<2>::new(sender.fvk.clone(), anchor, inputs, outputs, &mut rng)
                 .unwrap();
-            let authorization = Authorization {
-                anchor: anchor.to_bytes(),
-                proofs: vec![proof],
-                key_switch: None,
-            };
-            effects.authorize(authorization).unwrap()
+        let (outputs, payloads) = (witness.output_notes().iter().zip(&to))
+            .map(|(note, to)| book.deliver(sender, *note, [9; 512], to, &mut rng))
+            .unzip();
+        let joinsplit = JoinSplit {
+            nullifiers: witness.nullifiers().to_vec(),
+            value_balance: FEE.into(),
+            outputs,
         };
+        let encrypted = vec![EncryptedJoinSplit::new(joinsplit, payloads).unwrap()];
+        let effects = Effects::new(header(), FEE, JoinSplitKind::Payment, encrypted).unwrap();
+        let proof = key
+            .prove_with_spending_key(sender.sk.as_ref().unwrap(), &witness, effects.sighash(), 0)
+            .unwrap();
+        let authorization = Authorization {
+            anchor: anchor.to_bytes(),
+            proofs: vec![proof],
+            key_switch: None,
+        };
+        effects.authorize(authorization).unwrap()
+    };
 
     let coins = [1, 2].map(|seed| {
         let rho = Rho::from_bytes(&[seed; 32]).unwrap();
