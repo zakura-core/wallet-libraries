@@ -1,6 +1,6 @@
 //! What an account learns from the chain: the payments it received, and the counters that tag the
 //! next outputs of both sides.
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use orchard::bundle::opaque_payloads::OpaquePayload;
 use rand::CryptoRng;
@@ -19,7 +19,7 @@ const ADDRESS_WINDOW: usize = 10;
 /// Channel and change counters only require additional tag lookups.
 const COUNTER_WINDOW: u64 = 20;
 
-/// One past the highest observed counter. The receiving index retains gaps separately.
+/// Tracks the next counter after the highest one observed.
 #[derive(Clone, PartialEq)]
 struct Counters {
     sequence: Sequence,
@@ -62,6 +62,60 @@ impl Counters {
             (self.next..self.window_end()).find(|counter| self.tag(network, *counter, cmx) == *tag)
         {
             self.advance(counter);
+        }
+    }
+}
+
+/// A receiver watches the next 20 counters and up to 20 skipped ones per sequence.
+#[derive(Clone)]
+struct WatchedCounters {
+    counters: Counters,
+    gaps: VecDeque<u64>,
+}
+
+impl WatchedCounters {
+    fn new<T>(
+        counters: Counters,
+        network: &Network,
+        expected: &mut HashMap<Lookup, T>,
+        entry: impl Fn(u64) -> T,
+    ) -> Self {
+        for n in counters.next..counters.window_end() {
+            expected.insert(counters.lookup(network, n), entry(n));
+        }
+        Self {
+            counters,
+            gaps: VecDeque::new(),
+        }
+    }
+
+    /// Consume a watched counter only after checking the tag and opening the note.
+    fn consume<T>(
+        &mut self,
+        network: &Network,
+        counter: u64,
+        expected: &mut HashMap<Lookup, T>,
+        entry: impl Fn(u64) -> T,
+    ) {
+        let counters = &mut self.counters;
+        expected.remove(&counters.lookup(network, counter));
+        if counter < counters.next {
+            self.gaps.retain(|&gap| gap != counter);
+            return;
+        }
+
+        // Repeated jumps to the end of the window must not grow the index forever.
+        for gap in counters.next..counter {
+            if self.gaps.len() == COUNTER_WINDOW as usize {
+                let oldest = self.gaps.pop_front().expect("the gap queue is full");
+                expected.remove(&counters.lookup(network, oldest));
+            }
+            self.gaps.push_back(gap);
+        }
+        let first = counters.window_end();
+        counters.advance(counter);
+        for n in first..counters.window_end() {
+            expected.insert(counters.lookup(network, n), entry(n));
         }
     }
 }
@@ -283,7 +337,7 @@ pub struct IncomingTracker {
     /// The external addresses that it watches, by index.
     external: Vec<Arc<WatchedReceiver>>,
     /// The channels that senders opened, each with the address it is for.
-    channels: Vec<(usize, Counters)>,
+    channels: Vec<(usize, WatchedCounters)>,
     /// The secrets of these channels.
     opened: HashSet<[u8; 32]>,
     /// The tags that the account watches for.
@@ -343,6 +397,7 @@ impl AccountTracker {
     /// Also fetch every transaction whose nullifiers spend a note of this account.
     /// A payment without change can have no matching tag. Pass transactions selected
     /// by either rule to [`Self::read_tagged`] in chain order.
+    /// Each channel and the change sequence retain at most 20 skipped counters.
     pub fn watches(&self, tag: &Tag) -> bool {
         self.incoming.watches(tag) || self.change.expected.contains_key(&lookup(tag))
     }
@@ -373,7 +428,8 @@ impl AccountTracker {
     /// sent.
     /// Fetch both tag matches and spends as described in [`Self::watches`].
     /// This finds the same as [`Self::read`] if scanning began before the account's first payment,
-    /// every sender follows the scheme and no payment is mined before the first one of its channel.
+    /// every sender follows the scheme and payments are mined after their channel opens
+    /// and before their counters drop out of the watched set.
     pub fn read_tagged(&mut self, transaction: &Transaction) -> DiscoveredOutputs {
         self.read_transaction(transaction, true)
     }
@@ -419,13 +475,14 @@ struct ChangeTracker {
     network: Network,
     receiver: Arc<WatchedReceiver>,
     ivk: PreparedIncomingViewingKey,
-    counters: Counters,
+    watched: WatchedCounters,
     expected: HashMap<Lookup, u64>,
 }
 
 impl ChangeTracker {
     fn new(network: Network, key: &ViewingKey, counters: Counters) -> Self {
-        let mut tracker = Self {
+        let mut expected = HashMap::new();
+        Self {
             network,
             receiver: Arc::new(WatchedReceiver::new(
                 network,
@@ -433,17 +490,8 @@ impl ChangeTracker {
                 key.derive(change_index()),
             )),
             ivk: key.prepare(Scope::Internal),
-            counters,
-            expected: HashMap::new(),
-        };
-        tracker.expect(tracker.counters.next);
-        tracker
-    }
-
-    fn expect(&mut self, first: u64) {
-        for counter in first..self.counters.window_end() {
-            self.expected
-                .insert(self.counters.lookup(&self.network, counter), counter);
+            watched: WatchedCounters::new(counters, &network, &mut expected, |n| n),
+            expected,
         }
     }
 
@@ -455,10 +503,12 @@ impl ChangeTracker {
     ) -> Option<ReceivedOutput> {
         let tag = candidate.tag();
         let id = lookup(&tag);
-        let expected =
-            self.expected.get(&id).copied().filter(|&counter| {
-                self.counters.tag(&self.network, counter, &candidate.cmx()) == tag
-            });
+        let expected = self.expected.get(&id).copied().filter(|&counter| {
+            self.watched
+                .counters
+                .tag(&self.network, counter, &candidate.cmx())
+                == tag
+        });
         if tagged && expected.is_none() {
             return None;
         }
@@ -468,10 +518,8 @@ impl ChangeTracker {
             self.receiver.address.ironwood(),
         )?;
         if let Some(counter) = expected {
-            let first = self.counters.window_end();
-            self.counters.advance(counter);
-            self.expected.remove(&id);
-            self.expect(first);
+            self.watched
+                .consume(&self.network, counter, &mut self.expected, |n| n);
         }
         Some(ReceivedOutput {
             index,
@@ -520,6 +568,8 @@ impl IncomingTracker {
     }
 
     /// Whether to download a transaction for this external tag.
+    /// Each channel retains up to 20 skipped counters. Use [`Self::read`] on all
+    /// transactions to recover payments whose counters have been dropped.
     pub fn watches(&self, tag: &Tag) -> bool {
         self.expected.contains_key(&lookup(tag))
     }
@@ -600,16 +650,6 @@ impl IncomingTracker {
         }
     }
 
-    fn expect(&mut self, channel: usize, first: u64) {
-        let counters = &self.channels[channel].1;
-        for counter in first..counters.window_end() {
-            self.expected.insert(
-                counters.lookup(&self.network, counter),
-                Expect::Channel(channel, counter),
-            );
-        }
-    }
-
     /// What the whole tag of an output means, if the account watches for it and it belongs to the
     /// output.
     fn meaning(&self, candidate: &Candidate<'_>) -> Option<Expect> {
@@ -617,7 +657,12 @@ impl IncomingTracker {
         let expect = *self.expected.get(&lookup(&tag))?;
         let whole = match expect {
             Expect::First(index) => self.external.get(index)?.first_tag,
-            Expect::Channel(n, counter) => (self.channels[n].1).tag(&self.network, counter, &cmx),
+            Expect::Channel(n, counter) => {
+                self.channels[n]
+                    .1
+                    .counters
+                    .tag(&self.network, counter, &cmx)
+            }
         };
         (whole == tag).then_some(expect)
     }
@@ -637,19 +682,21 @@ impl IncomingTracker {
                 let secret = channel_secret(note_key);
                 if self.opened.insert(secret) {
                     let n = self.channels.len();
-                    let opened = Counters::new(Sequence::Channel, secret);
-                    let first = opened.next;
+                    let opened = WatchedCounters::new(
+                        Counters::new(Sequence::Channel, secret),
+                        &self.network,
+                        &mut self.expected,
+                        |counter| Expect::Channel(n, counter),
+                    );
                     self.channels.push((index, opened));
-                    self.expect(n, first);
                 }
             }
             Expect::Channel(n, counter) => {
-                let channel = &mut self.channels[n].1;
-                let seen = channel.lookup(&self.network, counter);
-                let next = channel.window_end();
-                channel.advance(counter);
-                self.expected.remove(&seen);
-                self.expect(n, next);
+                self.channels[n]
+                    .1
+                    .consume(&self.network, counter, &mut self.expected, |c| {
+                        Expect::Channel(n, c)
+                    });
             }
         }
     }
@@ -667,6 +714,25 @@ pub(super) fn outputs(transaction: &Transaction) -> impl Iterator<Item = (usize,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_jumps_keep_the_lookup_table_bounded() {
+        let network = Network::TESTNET;
+        for sequence in [Sequence::Channel, Sequence::Change] {
+            let mut expected = HashMap::new();
+            let mut watched = WatchedCounters::new(
+                Counters::new(sequence, [7; 32]),
+                &network,
+                &mut expected,
+                |n| n,
+            );
+            for step in 1..=100 {
+                let last = watched.counters.window_end() - 1;
+                watched.consume(&network, last, &mut expected, |n| n);
+                assert_eq!(expected.len(), if step == 1 { 39 } else { 40 });
+            }
+        }
+    }
 
     #[test]
     fn a_long_history_recovers_the_next_counter() {
