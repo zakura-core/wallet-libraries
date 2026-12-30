@@ -128,6 +128,8 @@ mod history;
 pub use history::{WalletHistory, replay_block};
 mod build;
 pub use build::create;
+#[cfg(feature = "test-dependencies")]
+pub use build::create_with_before_store;
 mod enhance;
 use crate::{
     DecryptedOutput, TransferType,

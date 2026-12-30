@@ -406,6 +406,16 @@ impl InputSource for TestDb {
 }
 
 #[cfg(feature = "orchard")]
+impl HybridPaymentStore for TestDb {
+    fn store_hybrid_payment<T: HybridPayment<Self::AccountId, Self::Error>>(
+        &mut self,
+        payment: T,
+    ) -> Result<TxId, T::Error> {
+        self.wallet_db.store_hybrid_payment(payment)
+    }
+}
+
+#[cfg(feature = "orchard")]
 impl zcash_client_backend::data_api::PendingIronwoodSpends for TestDb {
     fn get_unmined_ironwood_spends(
         &self,

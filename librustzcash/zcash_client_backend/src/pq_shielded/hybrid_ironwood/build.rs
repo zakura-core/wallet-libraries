@@ -1,5 +1,6 @@
 //! Payments to hybrid addresses.
 use super::{tracker::OutputTags, *};
+use crate::data_api::{HybridPayment, PendingIronwoodSpends};
 use crate::pq_shielded::prove::{NoteDelivery, NoteDeliveryContext, OutputRole};
 use orchard::bundle::opaque_payloads::OpaquePayload;
 
@@ -35,6 +36,7 @@ impl NoteDelivery for HybridDelivery<'_> {
 /// and its change encrypted under both secrets.
 ///
 /// Pass the history updated by sync. A pending or uncertain counter is retryable.
+/// A concurrent send or scan can also require a retry after proving.
 /// All inputs, paths, messages and counters come from local storage.
 pub fn create<D, A, E>(
     db: &mut D,
@@ -47,8 +49,28 @@ pub fn create<D, A, E>(
 where
     D: RecoveryTreeRead
         + RecoveryHeadRead
-        + WalletWrite
-        + crate::data_api::PendingIronwoodSpends
+        + crate::data_api::HybridPaymentStore
+        + WalletRead<AccountId = A, Error = E>
+        + InputSource<AccountId = A, Error = E>,
+    A: Copy + Eq + std::hash::Hash,
+{
+    create_with_before_store(db, params, keys, proposal, ironwood, history, || {})
+}
+
+/// Pause after proving to exercise concurrent wallet writes in integration tests.
+pub fn create_with_before_store<D, A, E>(
+    db: &mut D,
+    params: &impl Parameters,
+    keys: &SpendingKeys,
+    proposal: &Proposal<A>,
+    ironwood: &TreeState,
+    history: &WalletHistory<A>,
+    before_store: impl FnOnce(),
+) -> Result<TxId, Error<E>>
+where
+    D: RecoveryTreeRead
+        + RecoveryHeadRead
+        + crate::data_api::HybridPaymentStore
         + WalletRead<AccountId = A, Error = E>
         + InputSource<AccountId = A, Error = E>,
     A: Copy + Eq + std::hash::Hash,
@@ -56,27 +78,7 @@ where
     let Some(IronwoodRecipient::Hybrid(to)) = proposal.recipient.as_ref() else {
         return Err(Error::Invalid("Expected a hybrid Ironwood payment"));
     };
-    let last = db.get_max_height_hash().map_err(Error::Wallet)?;
-    if last.is_none() || history.last_block() != last || !history.sender_ready(proposal.account) {
-        return Err(Error::SenderHistoryPending);
-    }
-    let tracker = history
-        .tracker(proposal.account)
-        .ok_or(Error::SenderHistoryPending)?;
-    for txid in db
-        .get_unmined_ironwood_spends(proposal.account)
-        .map_err(Error::Wallet)?
-    {
-        let stored = db.get_transaction(txid).map_err(Error::Wallet)?;
-        let can_be_mined = |tx: &Transaction| {
-            let expiry = u32::from(tx.expiry_height());
-            expiry == 0 || last.is_some_and(|(height, _)| expiry > u32::from(height))
-        };
-        // Nothing tells when a transaction that is not stored expires, or whether it is hybrid.
-        if stored.is_none_or(|tx| can_be_mined(&tx) && tracker.sent(&tx)) {
-            return Err(Error::SenderHistoryPending);
-        }
-    }
+    let tracker = check_sender(db, proposal.account, history)?;
     let key = tracker.viewing_key();
     if tracker.network().kind != params.network_type() {
         return Err(Error::Invalid("The scanner is for another network"));
@@ -106,5 +108,61 @@ where
         .approve(&unsigned)
         .and_then(|approval| unsigned.prove(&approval, vec![]))
         .map_err(Error::widen)?;
-    proven.store(db)
+    before_store();
+    // Sync may have advanced the tip or another sender may have used these
+    // counters while we proved. Neither may write between this check and storage.
+    db.store_hybrid_payment(PaymentToStore { proven, history })
+}
+
+struct PaymentToStore<'a, A> {
+    proven: Proven<A>,
+    history: &'a WalletHistory<A>,
+}
+
+impl<A: Copy + Eq + std::hash::Hash, E> HybridPayment<A, E> for PaymentToStore<'_, A> {
+    type Error = Error<E>;
+
+    fn wallet_error(error: E) -> Self::Error {
+        Error::Wallet(error)
+    }
+
+    fn store<D>(self, db: &mut D) -> Result<TxId, Self::Error>
+    where
+        D: PendingIronwoodSpends
+            + WalletWrite
+            + WalletRead<AccountId = A, Error = E>
+            + InputSource<AccountId = A, Error = E>,
+    {
+        check_sender(db, self.proven.record.proposal.account, self.history)?;
+        self.proven.store(db)
+    }
+}
+
+fn check_sender<'a, D: PendingIronwoodSpends>(
+    db: &D,
+    account: D::AccountId,
+    history: &'a WalletHistory<D::AccountId>,
+) -> Result<&'a AccountTracker, Error<D::Error>> {
+    let last = db.get_max_height_hash().map_err(Error::Wallet)?;
+    if last.is_none() || history.last_block() != last || !history.sender_ready(account) {
+        return Err(Error::SenderHistoryPending);
+    }
+    let tracker = history
+        .tracker(account)
+        .ok_or(Error::SenderHistoryPending)?;
+    for txid in db
+        .get_unmined_ironwood_spends(account)
+        .map_err(Error::Wallet)?
+    {
+        let stored = db.get_transaction(txid).map_err(Error::Wallet)?;
+        let can_be_mined = |tx: &Transaction| {
+            let expiry = u32::from(tx.expiry_height());
+            expiry == 0 || last.is_some_and(|(height, _)| expiry > u32::from(height))
+        };
+        // Nothing tells when a transaction that is not stored expires, or whether it is hybrid.
+        if stored.is_none_or(|tx| can_be_mined(&tx) && tracker.sent(&tx)) {
+            return Err(Error::SenderHistoryPending);
+        }
+    }
+    Ok(tracker)
 }

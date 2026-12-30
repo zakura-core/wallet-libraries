@@ -1396,3 +1396,99 @@ fn a_mining_report_before_scan_preserves_the_next_no_change_payment_tag() {
     assert_eq!(receiver.read_tagged(&third).received.len(), 1);
     assert!(pending.is_empty());
 }
+
+#[test]
+fn concurrent_send_cannot_reuse_change_counter() {
+    concurrent_payment(false);
+}
+
+#[test]
+fn concurrent_sync_cannot_settle_a_send_under_stale_history() {
+    concurrent_payment(true);
+}
+
+// Pause one sender after proving. Another connection saves a payment, and
+// optionally scans it, before the first sender tries to commit.
+fn concurrent_payment(mine: bool) {
+    use zcash_client_backend::pq_shielded::hybrid_ironwood::create_with_before_store;
+    use zcash_client_sqlite::{WalletDb, util::SystemClock};
+
+    let mut st = wallet_with_factory(TestDbFactory::file_backed());
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let account = st.test_account().unwrap().id();
+    let network = *st.network();
+    let spending = keys(&st);
+    let fvk = IronwoodFvk(spending.payment_viewing_key().unwrap());
+    let recipient = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap())
+        .receiver_at(0u32, zip32::Scope::External)
+        .encode(network.network_type());
+    let fund_and_propose = |st: &mut Wallet, amount| {
+        let prior = st.latest_cached_block().unwrap().chain_state().clone();
+        let (height, _, _) = st.generate_next_block(
+            &fvk,
+            AddressType::DefaultExternal,
+            Zatoshis::from_u64(amount).unwrap(),
+        );
+        let mut block = blocks(st, height, 1);
+        block.0[0].ironwood_opaque_payloads_included = true;
+        let db = st.wallet_mut().db_mut();
+        db.update_chain_tip(height).unwrap();
+        chain::scan_cached_blocks(&network, &block, db, height, &prior, 1).unwrap();
+        let payment = pq_shielded::Payment::without_memo(
+            recipient.parse().unwrap(),
+            Zatoshis::const_from_u64(100_000),
+        );
+        propose(
+            db,
+            &network,
+            account,
+            Request::IronwoodPayment(payment),
+            MIN,
+        )
+        .unwrap()
+    };
+    // The second proposal picks the larger note. Both inputs remain eligible
+    // independently, so ordinary input revalidation cannot catch counter reuse.
+    let first = fund_and_propose(&mut st, 500_000);
+    let second = fund_and_propose(&mut st, 600_000);
+    assert_ne!(first.terms().inputs()[0], second.terms().inputs()[0]);
+    let tree = store_tree(&mut st);
+    let birthday = st.wallet().get_account_birthday(account).unwrap();
+    let history = WalletHistory::restore(st.wallet().db(), NETWORK, birthday).unwrap();
+    let path = st.wallet().conn().path().unwrap().to_owned();
+    let mut sender = WalletDb::for_path(path, network, SystemClock, rand_10::rng()).unwrap();
+    let mut winner = None;
+    let result = create_with_before_store(
+        &mut sender,
+        &network,
+        &spending,
+        &first,
+        &tree,
+        &history,
+        || {
+            let db = st.wallet_mut().db_mut();
+            let id = create(db, &network, &spending, &second, &tree, &history).unwrap();
+            winner = Some(id);
+            if mine {
+                let tx = db.get_transaction(id).unwrap().unwrap();
+                let (height, _) = st.generate_next_block_from_tx(1, &tx);
+                st.wallet_mut().update_chain_tip(height).unwrap();
+                st.scan_cached_blocks(height, 1);
+            }
+        },
+    );
+    let id = winner.unwrap();
+    assert!(
+        matches!(result, Err(TransactionError::SenderHistoryPending)),
+        "{result:?}"
+    );
+    let pending = sender.get_unmined_ironwood_spends(account).unwrap();
+    if mine {
+        assert!(pending.is_empty());
+        let fresh = WalletHistory::restore(&sender, NETWORK, birthday).unwrap();
+        create(&mut sender, &network, &spending, &first, &tree, &fresh).unwrap();
+    } else {
+        assert_eq!(pending, [id]);
+    }
+}

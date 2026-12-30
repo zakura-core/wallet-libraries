@@ -9,6 +9,8 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- Hybrid payments reserve the SQLite writer while checking for concurrent scans and sends and saving the transaction.
+
 - Scans recognize Ironwood payments without change even when a mining report or
   an out-of-order scan has already linked the payment to its inputs.
 

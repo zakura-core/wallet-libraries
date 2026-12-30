@@ -2136,6 +2136,35 @@ pub trait PendingIronwoodSpends: WalletRead {
     ) -> Result<Vec<TxId>, Self::Error>;
 }
 
+/// A proven payment whose sender history and inputs still need final validation.
+#[cfg(feature = "orchard")]
+pub trait HybridPayment<A, E> {
+    /// Validation or storage failure.
+    type Error;
+
+    /// Wrap a failure to start or commit the write transaction.
+    fn wallet_error(error: E) -> Self::Error;
+
+    /// Recheck the sender and inputs, then save the payment in the same transaction.
+    fn store<D>(self, db: &mut D) -> Result<TxId, Self::Error>
+    where
+        D: PendingIronwoodSpends
+            + WalletWrite
+            + WalletRead<AccountId = A, Error = E>
+            + InputSource<AccountId = A, Error = E>;
+}
+
+/// Serialize the final sender history and input checks with saving a hybrid payment.
+#[cfg(feature = "orchard")]
+pub trait HybridPaymentStore: PendingIronwoodSpends {
+    /// Exclude other writers before calling [`HybridPayment::store`] and until
+    /// commit. Roll back on failure and return the transaction ID only on success.
+    fn store_hybrid_payment<P: HybridPayment<Self::AccountId, Self::Error>>(
+        &mut self,
+        payment: P,
+    ) -> Result<TxId, P::Error>;
+}
+
 /// Read-only operations required for light wallet functions.
 ///
 /// This trait defines the read-only portion of the storage interface atop which
