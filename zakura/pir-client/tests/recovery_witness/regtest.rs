@@ -292,7 +292,6 @@ async fn recover(mode: Mode) {
         });
         let witness = JoinSplitWitness::<10, 2>::new(
             fvk,
-            None,
             RecoveryAnchor::from_bytes(trusted.root),
             inputs,
             outputs,
