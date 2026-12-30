@@ -1,0 +1,526 @@
+//! Two wallets pay each other on the shared NU9 devnet with notes encrypted under ECDH and
+//! ML-KEM-1024, restore from their seeds, and spend what they received. See the README.
+mod net;
+mod wallet;
+
+use anyhow::{Context, Result, bail, ensure};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use zcash_client_backend::data_api::chain::ChainState;
+use zcash_primitives::transaction::Transaction;
+
+use net::{Block, Net, Payout};
+use wallet::{Coin, Entry, Library, Scan, Seed, Wallet, coins, ordinary_coins};
+
+const NAMES: [&str; 2] = ["Alice", "Bob"];
+const TAZ: u64 = 100_000_000;
+
+/// What this program keeps between runs. The seeds hold worthless coins, of a network that is
+/// reset now and then.
+#[derive(Serialize, Deserialize)]
+struct State {
+    generation: String,
+    /// The first block that the wallets scan.
+    start: u32,
+    seeds: [String; 2],
+    claims: [String; 2],
+    payouts: [Option<Payout>; 2],
+    /// The transactions of each round. They are saved before they are sent, so that a second run
+    /// sends the same ones again, not others.
+    sent: BTreeMap<String, Vec<Sent>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Sent {
+    from: usize,
+    txid: String,
+    raw: String,
+}
+
+struct Journal {
+    path: PathBuf,
+    state: State,
+}
+
+impl Journal {
+    fn open(dir: &Path, generation: &str, tip: Option<u32>) -> Result<Self> {
+        let path = dir.join("state.json");
+        if path.exists() {
+            let state: State = serde_json::from_slice(&fs::read(&path)?)?;
+            ensure!(
+                state.generation == generation,
+                "The devnet was reset since this run began. Start again in another directory"
+            );
+            return Ok(Self { path, state });
+        }
+        let start = tip.context("There is no run in this directory")? + 1;
+        fs::create_dir_all(dir)?;
+        let secret = || hex::encode(random::<32>());
+        let state = State {
+            generation: generation.into(),
+            start,
+            seeds: [secret(), secret()],
+            claims: [(); 2].map(|_| hex::encode(random::<16>())),
+            payouts: [None, None],
+            sent: BTreeMap::new(),
+        };
+        let journal = Self { path, state };
+        journal.save()?;
+        Ok(journal)
+    }
+
+    fn save(&self) -> Result<()> {
+        let new = self.path.with_extension("new");
+        let mut options = fs::OpenOptions::new();
+        let options = options.write(true).create(true).truncate(true).mode(0o600);
+        let mut file = options.open(&new)?;
+        file.write_all(&serde_json::to_vec_pretty(&self.state)?)?;
+        file.sync_all()?;
+        Ok(fs::rename(new, &self.path)?)
+    }
+
+    fn seeds(&self) -> Result<[Seed; 2]> {
+        let seed = |i: usize| anyhow::Ok(Seed::new(hex::decode(&self.state.seeds[i])?));
+        Ok([seed(0)?, seed(1)?])
+    }
+
+    fn txids(&self, round: Round) -> BTreeSet<String> {
+        let sent = self.state.sent.get(round.name());
+        sent.into_iter().flatten().map(|s| s.txid.clone()).collect()
+    }
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    rand::rng().fill_bytes(&mut bytes);
+    bytes
+}
+
+/// What both wallets do at the same time. The next round starts when both transactions are mined.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Round {
+    /// They move the faucet's coins to ordinary notes of their own.
+    Shield,
+    /// They pay each other for the first time.
+    First,
+    /// They pay the same addresses again.
+    Again,
+    /// They pay so much that they must spend a hybrid note that they received.
+    SpendReceived,
+    /// They pay each other without the hybrid scheme.
+    Ordinary,
+    /// Both are restored from their seeds first, and pay the same addresses once more.
+    Restored,
+}
+
+const ROUNDS: [Round; 6] = [
+    Round::Shield,
+    Round::First,
+    Round::Again,
+    Round::SpendReceived,
+    Round::Ordinary,
+    Round::Restored,
+];
+
+impl Round {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Shield => "shield",
+            Self::First => "first payment",
+            Self::Again => "second payment",
+            Self::SpendReceived => "spend a received note",
+            Self::Ordinary => "ordinary payment",
+            Self::Restored => "payment after a restore",
+        }
+    }
+}
+
+/// Which implementation a wallet uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+enum Kind {
+    Library,
+}
+const KINDS: &[Kind] = &[Kind::Library];
+/// Alice uses this repository's wallet, Bob the other one.
+const USED: [Kind; 2] = [KINDS[0], KINDS[KINDS.len() - 1]];
+
+fn restore(kind: Kind, seed: &Seed, start: &ChainState) -> Result<Box<dyn Wallet>> {
+    Ok(match kind {
+        Kind::Library => Box::new(Library::restore(seed, start)?),
+    })
+}
+
+struct Run {
+    net: Net,
+    journal: Journal,
+    seeds: [Seed; 2],
+    blocks: Vec<Block>,
+    wallets: Vec<Box<dyn Wallet>>,
+}
+
+fn say(text: impl std::fmt::Display) {
+    println!("{text}");
+}
+
+impl Run {
+    /// Fetches the new blocks. `scan` lets the two wallets read them.
+    async fn sync(&mut self, scan: bool) -> Result<()> {
+        let next = self.journal.state.start + self.blocks.len() as u32;
+        let tip = self.net.tip().await?;
+        // Long gaps come in parts, so that one lost connection does not lose all of it.
+        for first in (next..=tip).step_by(20) {
+            let previous = self.blocks.last().map(|b| b.compact.hash.clone());
+            let last = tip.min(first + 19);
+            let new = self.net.blocks(first, last, previous).await?;
+            if scan {
+                if self.wallets.is_empty() {
+                    self.wallets = self.fresh(USED, &new[0].prior)?;
+                }
+                for wallet in &mut self.wallets {
+                    wallet.scan(&new, Scan::Full)?;
+                }
+            }
+            self.blocks.extend(new);
+        }
+        Ok(())
+    }
+
+    fn fresh(&self, kinds: [Kind; 2], start: &ChainState) -> Result<Vec<Box<dyn Wallet>>> {
+        let restored = (0..2).map(|who| restore(kinds[who], &self.seeds[who], start));
+        restored.collect()
+    }
+
+    fn is_mined(&self, txid: &str) -> bool {
+        let mut mined = self.blocks.iter().flat_map(|block| &block.compact.vtx);
+        mined.any(|tx| tx.txid().to_string() == txid)
+    }
+
+    async fn round(&mut self, round: Round) -> Result<()> {
+        if !self.journal.state.sent.contains_key(round.name()) {
+            if round == Round::Restored {
+                self.wallets = self.fresh(USED, &self.blocks[0].prior)?;
+                for wallet in &mut self.wallets {
+                    wallet.scan(&self.blocks, Scan::Tags)?;
+                }
+            }
+            let mut sent = vec![];
+            for from in 0..2 {
+                let tx = self.make(round, from).await?;
+                let mut raw = vec![];
+                tx.write(&mut raw)?;
+                sent.push(Sent {
+                    from,
+                    txid: tx.txid().to_string(),
+                    raw: hex::encode(raw),
+                });
+            }
+            self.net.check_generation()?;
+            self.journal.state.sent.insert(round.name().into(), sent);
+            self.journal.save()?;
+        }
+        let sent = self.journal.state.sent[round.name()].clone();
+        for tx in &sent {
+            if self.is_mined(&tx.txid) {
+                continue;
+            }
+            let sending = self.net.send(hex::decode(&tx.raw)?).await;
+            say(format!(
+                "{}: {} sent {}",
+                round.name(),
+                NAMES[tx.from],
+                tx.txid
+            ));
+            if let Err(refused) = sending {
+                // After a restart the node may have it already. It must still be mined.
+                say(format!("  {refused}"));
+            }
+        }
+        for _ in 0..180 {
+            if sent.iter().all(|tx| self.is_mined(&tx.txid)) {
+                say(format!("{}: mined", round.name()));
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            self.sync(true).await?;
+        }
+        bail!(
+            "The transactions of \"{}\" are not mined after 15 minutes",
+            round.name()
+        )
+    }
+
+    /// Builds what one wallet sends in a round.
+    async fn make(&mut self, round: Round, from: usize) -> Result<Transaction> {
+        let to = 1 - from;
+        let address = self.wallets[to].address(0)?;
+        let mut funding = vec![];
+        if round == Round::Shield {
+            let paid = self.journal.state.payouts[from]
+                .clone()
+                .context("No payout")?;
+            for txid in &paid.txids {
+                funding.push(self.net.mined(txid).await?);
+            }
+        }
+        let paid = self.received(from);
+        let wallet = &mut self.wallets[from];
+        let tree = self.net.tree(wallet.db()).await?;
+        let memo = format!("{}: {}", NAMES[from], round.name());
+        match round {
+            Round::Shield => wallet::shield(wallet.db(), &self.seeds[from], &funding, &tree),
+            Round::First => wallet.pay(&address, TAZ / 2, &memo, &tree),
+            Round::Again => wallet.pay(&address, TAZ / 4, &memo, &tree),
+            Round::Restored => wallet.pay(&address, TAZ / 8, &memo, &tree),
+            Round::SpendReceived => {
+                let coins = coins(wallet.db())?;
+                let sum = |hybrid| -> u64 {
+                    let of =
+                        |(id, index, _): &&Coin| paid.contains(&(id.clone(), *index)) == hybrid;
+                    coins.iter().filter(of).map(|coin| coin.2).sum()
+                };
+                // All its other notes together do not pay this.
+                wallet.pay(&address, sum(false) + sum(true) / 2, &memo, &tree)
+            }
+            Round::Ordinary => {
+                let (seed, to) = (&self.seeds[from], &self.seeds[to]);
+                wallet::pay_ordinary(wallet.db(), seed, to, TAZ / 16, &tree)
+            }
+        }
+    }
+
+    /// The outputs with which the other wallet paid this one.
+    fn received(&self, who: usize) -> BTreeSet<(String, usize)> {
+        let history = self.wallets[who].history().into_iter();
+        let received = history.filter(|entry| entry.kind.starts_with("received"));
+        received.map(|entry| (entry.txid, entry.index)).collect()
+    }
+
+    /// Restores every wallet from its seed with each implementation and each scan, compares what
+    /// they find, and checks what the run was for.
+    fn verify(&self) -> Result<serde_json::Value> {
+        type Restored = (BTreeSet<Entry>, BTreeSet<Coin>);
+        let mut all: BTreeMap<(usize, Kind, Scan), Restored> = BTreeMap::new();
+        for who in 0..2 {
+            for &kind in KINDS {
+                for how in [Scan::Full, Scan::Tags] {
+                    let mut wallet = restore(kind, &self.seeds[who], &self.blocks[0].prior)?;
+                    wallet.scan(&self.blocks, how)?;
+                    let found = (wallet.history(), coins(wallet.db())?);
+                    all.insert((who, kind, how), found);
+                }
+            }
+        }
+        let mut checks: Vec<(String, bool)> = vec![];
+        let mut check = |name: &str, passed| checks.push((name.into(), passed));
+        let of = |who, how| &all[&(who, KINDS[0], how)];
+        let same =
+            |a: Scan, kind: Kind| (0..2).all(|who| all[&(who, kind, a)] == *of(who, Scan::Full));
+
+        // What each round sent, as the sender and the recipient see it.
+        let delivered = |round: Round, how: Scan| {
+            let sent = self.journal.state.sent.get(round.name());
+            sent.is_some_and(|sent| {
+                sent.len() == 2
+                    && sent.iter().all(|tx| {
+                        let memo = format!("{}: {}", NAMES[tx.from], round.name());
+                        let one = |who, kind: &str| {
+                            let entries = of(who, how).0.iter();
+                            let mut found = entries
+                                .filter(|e| e.txid == tx.txid && e.kind == kind && e.memo == memo);
+                            let value = found.next().map(|e| (e.index, e.value));
+                            value.filter(|_| found.next().is_none())
+                        };
+                        let sent = one(tx.from, "sent");
+                        sent.is_some() && sent == one(1 - tx.from, "received at 0")
+                    })
+            })
+        };
+        check(
+            "1. Each wallet receives the other's payment, with its memo",
+            delivered(Round::First, Scan::Full),
+        );
+        check(
+            "2. Repeat payments are found by their channel tags",
+            delivered(Round::Again, Scan::Tags) && delivered(Round::SpendReceived, Scan::Tags),
+        );
+        check(
+            "3. Each wallet spends a hybrid note that it received, and gets hybrid change",
+            (0..2).all(|who| {
+                let (history, coins) = of(who, Scan::Full);
+                let spends = self.txids_of(Round::SpendReceived, who);
+                let early = [Round::First, Round::Again].map(|r| self.journal.txids(r));
+                let mut received = history.iter().filter(|e| {
+                    e.kind.starts_with("received") && early.iter().any(|ids| ids.contains(&e.txid))
+                });
+                // The round pays more than the other notes hold, so it spent one of these.
+                let spent = received.any(|e| !coins.contains(&(e.txid.clone(), e.index, e.value)));
+                spent
+                    && history
+                        .iter()
+                        .any(|e| spends.contains(&e.txid) && e.kind == "change")
+            }),
+        );
+        check(
+            "4. Restored from their seeds, both wallets find the same and pay again",
+            same(Scan::Full, USED[1]) && delivered(Round::Restored, Scan::Tags),
+        );
+        check(
+            "4. No tag is used twice",
+            self.tags_are_unique(
+                &all[&(0, KINDS[0], Scan::Full)].0,
+                &all[&(1, KINDS[0], Scan::Full)].0,
+            ),
+        );
+        check(
+            "5. Each implementation restores the other's account",
+            KINDS.len() > 1 && KINDS.iter().all(|&kind| same(Scan::Full, kind)),
+        );
+        let ordinary = self.journal.txids(Round::Ordinary);
+        let until = self.blocks.iter().position(|block| {
+            let mined = block.compact.vtx.iter().map(|tx| tx.txid().to_string());
+            mined.filter(|id| ordinary.contains(id)).count() > 0
+        });
+        let hybrid: BTreeSet<_> = [
+            Round::First,
+            Round::Again,
+            Round::SpendReceived,
+            Round::Restored,
+        ]
+        .iter()
+        .flat_map(|round| self.journal.txids(*round))
+        .collect();
+        let mut plain = until.is_some();
+        for who in 0..2 {
+            // The payments of this round can be in two blocks.
+            let end = until.map_or(0, |at| (at + 3).min(self.blocks.len()));
+            let found = ordinary_coins(&self.seeds[who], &self.blocks[..end])?;
+            let other = self.txids_of(Round::Ordinary, 1 - who);
+            plain &= found
+                .iter()
+                .any(|coin| other.contains(&coin.0) && coin.2 == TAZ / 16);
+            plain &= !found.iter().any(|coin| hybrid.contains(&coin.0));
+        }
+        check(
+            "6. Ordinary payments are found, and ordinary scans ignore hybrid ones",
+            plain,
+        );
+        check(
+            "7. Scans of tags and of all outputs find the same",
+            KINDS.iter().all(|&kind| same(Scan::Tags, kind)),
+        );
+        let passed = checks.iter().all(|(_, passed)| *passed);
+        let found = |who| {
+            let (history, coins) = of(who, Scan::Full);
+            json!({ "name": NAMES[who], "wallet": USED[who], "history": history,
+                "balance": coins.iter().map(|coin| coin.2).sum::<u64>() })
+        };
+        let sent = self.journal.state.sent.iter().map(|(round, sent)| {
+            let ids: Vec<_> = sent.iter().map(|tx| &tx.txid).collect();
+            (round.clone(), json!(ids))
+        });
+        Ok(json!({
+            "generation": self.net.generation,
+            "blocks": [self.journal.state.start, self.journal.state.start + self.blocks.len() as u32 - 1],
+            "fetched_bytes": self.net.fetched,
+            "implementations": KINDS,
+            "checks": checks.iter().map(|(name, passed)| json!({"check": name, "passed": passed})).collect::<Vec<_>>(),
+            "passed": passed,
+            "transactions": sent.collect::<serde_json::Map<_, _>>(),
+            "wallets": [found(0), found(1)],
+        }))
+    }
+
+    fn txids_of(&self, round: Round, from: usize) -> BTreeSet<String> {
+        let sent = self.journal.state.sent.get(round.name());
+        let own = sent.into_iter().flatten().filter(|tx| tx.from == from);
+        own.map(|tx| tx.txid.clone()).collect()
+    }
+
+    /// Whether all hybrid outputs of both wallets have tags with different first halves.
+    fn tags_are_unique(&self, a: &BTreeSet<Entry>, b: &BTreeSet<Entry>) -> bool {
+        let outputs: BTreeSet<_> = a.iter().chain(b).map(|e| (&e.txid, e.index)).collect();
+        let transactions = || self.blocks.iter().flat_map(|block| &block.transactions);
+        let tags: BTreeSet<_> = (outputs.iter())
+            .filter_map(|(txid, index)| {
+                let tx = transactions().find(|tx| tx.txid().to_string() == **txid)?;
+                let payload = tx.ironwood_opaque_payloads().nth(*index)?;
+                Some(payload[payload.len() - 32..payload.len() - 16].to_vec())
+            })
+            .collect();
+        !outputs.is_empty() && tags.len() == outputs.len()
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (dir, verify_only) = match &args[..] {
+        [dir] => (dir, false),
+        [flag, dir] if flag == "--verify-only" => (dir, true),
+        _ => bail!("Usage: hybrid-devnet [--verify-only] <directory for this run>"),
+    };
+    let dir = Path::new(dir);
+    let mut net = Net::open().await?;
+    let tip = net.tip().await?;
+    let journal = Journal::open(dir, &net.generation, (!verify_only).then_some(tip))?;
+    let seeds = journal.seeds()?;
+    let mut run = Run {
+        net,
+        journal,
+        seeds,
+        blocks: vec![],
+        wallets: vec![],
+    };
+    if !verify_only {
+        for (who, name) in NAMES.iter().enumerate() {
+            if run.journal.state.payouts[who].is_none() {
+                let address = wallet::faucet_address(&run.seeds[who], tip)?;
+                let payout = run.net.claim(&run.journal.state.claims[who], &address)?;
+                say(format!("The faucet pays {name} with {:?}", payout.txids));
+                run.journal.state.payouts[who] = Some(payout);
+                run.journal.save()?;
+            }
+        }
+        while run.wallets.is_empty() {
+            run.sync(true).await?;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        for round in ROUNDS {
+            run.round(round).await?;
+        }
+    } else {
+        run.sync(false).await?;
+    }
+    let report = run.verify()?;
+    let name = if verify_only {
+        "verify.json"
+    } else {
+        "report.json"
+    };
+    fs::write(dir.join(name), serde_json::to_vec_pretty(&report)?)?;
+    for check in report["checks"].as_array().into_iter().flatten() {
+        let passed = if check["passed"] == true {
+            "ok    "
+        } else {
+            "FAILED"
+        };
+        say(format!(
+            "{passed} {}",
+            check["check"].as_str().unwrap_or_default()
+        ));
+    }
+    ensure!(
+        report["passed"] == true,
+        "Not all checks passed. See {name}"
+    );
+    Ok(())
+}
