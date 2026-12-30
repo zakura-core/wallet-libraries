@@ -260,8 +260,8 @@ impl ViewingKey {
     }
 }
 
-/// Whether `transaction` is the one that `compact` summarizes, with the same Ironwood outputs. The
-/// ID of a transaction covers all that this scheme reads.
+/// Whether `transaction` is the one that `compact` summarizes, with the same Ironwood outputs and
+/// spends. The ID of a transaction covers all that this scheme reads.
 pub fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
     let outputs = || {
         let bundle = transaction.ironwood_joinsplits().into_iter();
@@ -275,7 +275,17 @@ pub fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
             && output.enc_ciphertext().starts_with(&action.ciphertext)
             && action.ciphertext.len() == COMPACT_NOTE_SIZE
     };
+    // The nullifiers that no output is paired with.
+    let spends = || {
+        let bundle = transaction.ironwood_joinsplits().into_iter();
+        let joinsplits = bundle.flat_map(|bundle| bundle.joinsplits());
+        joinsplits.flat_map(|j| j.nullifiers.iter().skip(j.outputs.len()))
+    };
+    let listed = compact.ironwood_spend_nullifiers.iter();
     compact.txid == transaction.txid().as_ref()
+        && spends()
+            .map(|nf| nf.to_bytes().to_vec())
+            .eq(listed.cloned())
         && outputs().count() == compact.ironwood_actions.len()
         && outputs().zip(&compact.ironwood_actions).all(same)
 }

@@ -1,23 +1,26 @@
 //! What an account learns from the chain: the payments it received, and the counters that tag the
 //! next outputs of both sides.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use orchard::bundle::opaque_payloads::OpaquePayload;
 use rand::CryptoRng;
 use zcash_primitives::transaction::{Transaction, v7::ironwood_joinsplit::OutputRef};
+
+use zcash_primitives::block::BlockHash;
 
 use super::{
     encryption::{Candidate, Memo, NoteKey, encrypt},
     tags::{Lookup, Sequence, Tag, channel_secret, first_tag, lookup},
     *,
 };
+use crate::proto::compact_formats::CompactBlock;
 
 /// How many addresses past the last one that was paid, and how many counters past the highest
 /// one that was mined, a wallet watches for.
 const WINDOW: u32 = 20;
 
 /// The counters of a sequence that were mined.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Counters {
     sequence: Sequence,
     secret: [u8; 32],
@@ -43,10 +46,6 @@ impl Counters {
         self.sequence.start()..self.next() + u64::from(WINDOW)
     }
 
-    fn watched(&self) -> impl Iterator<Item = u64> + '_ {
-        (self.window()).filter(|counter| !self.mined.contains(counter))
-    }
-
     fn tag(&self, network: &Network, counter: u64, cmx: &[u8; 32]) -> Tag {
         (self.sequence).tag(network, &self.secret, counter, cmx)
     }
@@ -63,7 +62,7 @@ impl Counters {
 }
 
 /// A payment that the account sent, as far as the tags of later ones depend on it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Payment {
     tag: Tag,
     cmx: [u8; 32],
@@ -71,7 +70,7 @@ struct Payment {
 }
 
 /// What a sender keeps to tag its outputs.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Sending {
     /// The payments to each Ironwood address, in order. Which of them opened a channel depends
     /// on the ML-KEM key of the address too, and that is not on the chain.
@@ -87,12 +86,15 @@ impl Sending {
         if to == key.payment.address_at(CHANGE.1, CHANGE.0) {
             self.change.follow(&key.network, &tag, &cmx);
         } else {
-            let payments = self.payments.entry(to.to_raw_address_bytes());
-            payments.or_default().push(Payment {
-                tag,
-                cmx,
-                note_key: *note_key,
-            });
+            let payments = self.payments.entry(to.to_raw_address_bytes()).or_default();
+            // Reading a transaction again must not change which counters follow which payment.
+            if payments.iter().all(|payment| payment.cmx != cmx) {
+                payments.push(Payment {
+                    tag,
+                    cmx,
+                    note_key: *note_key,
+                });
+            }
         }
     }
 
@@ -206,6 +208,10 @@ enum Expect {
 
 /// Reads the transactions of the chain in order for one account. It keeps nothing that its key
 /// and the chain do not give again.
+///
+/// Read the transactions of a block, then call [`Self::end_block`], also for a block without any.
+/// When the chain rolls back, drop the tracker and read the chain again with a new one: payments
+/// that are gone may have opened channels that their recipients no longer know.
 pub struct Tracker {
     key: ViewingKey,
     ivks: [PreparedIncomingViewingKey; 2],
@@ -215,11 +221,14 @@ pub struct Tracker {
     change_address: Receiver,
     /// The channels that senders opened, each with the address it is for.
     channels: Vec<(u32, Counters)>,
+    /// The secrets of these channels.
+    opened: HashSet<[u8; 32]>,
     change: Counters,
+    /// The tags that the account watches for.
     expected: HashMap<Lookup, Expect>,
     pub(super) sending: Sending,
-    /// The last transaction that it tagged, until it is read.
-    pub(super) pending: Option<TxId>,
+    /// The last block that was read.
+    last: Option<(BlockHeight, BlockHash)>,
 }
 
 impl Tracker {
@@ -232,17 +241,18 @@ impl Tracker {
             external: vec![],
             change_address: Receiver::new(&key, CHANGE),
             channels: vec![],
+            opened: HashSet::new(),
             change: change.clone(),
             expected: HashMap::new(),
             sending: Sending {
                 payments: HashMap::new(),
                 change,
             },
-            pending: None,
+            last: None,
             key,
         };
         tracker.watch_addresses(WINDOW);
-        tracker.expect();
+        tracker.expect(Expect::Change, |tracker| &tracker.change, 0);
         tracker
     }
 
@@ -262,15 +272,26 @@ impl Tracker {
         self.expected.contains_key(&lookup(tag))
     }
 
-    /// The transaction that [`create`] made last, until it is read. The account can't pay again
-    /// until then, since it learns the counters it has used from the chain.
-    pub fn pending(&self) -> Option<TxId> {
-        self.pending
+    /// Records that all transactions of `block` were read. Returns `false`, and does nothing, if
+    /// the block does not follow the last one. Then the chain rolled back, or a block is missing.
+    #[must_use]
+    pub fn end_block(&mut self, block: &CompactBlock) -> bool {
+        let follows = |(height, hash)| block.height() == height + 1 && block.prev_hash() == hash;
+        let next = self.last.is_none_or(follows);
+        if next {
+            self.last = Some((block.height(), block.hash()));
+        }
+        next
     }
 
-    /// Forgets [`Self::pending`]. Do this only once that transaction can no longer be mined.
-    pub fn abandon_pending(&mut self) {
-        self.pending = None;
+    /// The last block that was read.
+    pub fn last_block(&self) -> Option<(BlockHeight, BlockHash)> {
+        self.last
+    }
+
+    /// Whether the account sent an output of `transaction` in this scheme.
+    pub(super) fn sent(&self, transaction: &Transaction) -> bool {
+        outputs(transaction).any(|(_, item)| Candidate::new(item).recover(&self.ovk).is_some())
     }
 
     /// Reads a transaction in full: tries each of its outputs with every address that the account
@@ -313,18 +334,25 @@ impl Tracker {
                     let used = received.at.1.saturating_add(1);
                     self.watch_addresses(used.saturating_add(WINDOW));
                 }
-                self.expect();
                 found.received.push(received);
             }
             if let Some((note, memo, note_key)) = candidate.recover(&self.ovk) {
                 (self.sending).read(&self.key, &note, &note_key, candidate.tag());
+                // What it sent to itself is its own whatever the tag. A wallet that was restored
+                // from a later height can have used a counter again.
+                let known = found.received.last().is_some_and(|r| r.index == index);
+                if let Some(at) = self.own(&note.recipient()).filter(|_| !known) {
+                    found.received.push(Received {
+                        index,
+                        at,
+                        note,
+                        memo,
+                    });
+                }
                 if note.recipient() != self.change_address.ironwood {
                     found.sent.push(Sent { index, note, memo });
                 }
             }
-        }
-        if self.pending == Some(transaction.txid()) {
-            self.pending = None;
         }
         found
     }
@@ -332,20 +360,29 @@ impl Tracker {
     fn watch_addresses(&mut self, count: u32) {
         for index in self.external.len() as u32..count {
             let receiver = Receiver::new(&self.key, (Scope::External, index));
+            (self.expected).insert(lookup(&receiver.first_tag), Expect::First(index));
             self.external.push(receiver);
         }
     }
 
-    /// Updates the tags that the account watches for.
-    fn expect(&mut self) {
-        let network = &self.key.network;
-        let firsts = (self.external.iter()).map(|r| (lookup(&r.first_tag), Expect::First(r.at.1)));
-        let channels = self.channels.iter().enumerate().flat_map(|(n, (_, seen))| {
-            (seen.watched()).map(move |c| (seen.lookup(network, c), Expect::Channel(n, c)))
-        });
-        let change = &self.change;
-        let changes = (change.watched()).map(|c| (change.lookup(network, c), Expect::Change(c)));
-        self.expected = firsts.chain(channels).chain(changes).collect();
+    /// Watches for the counters of a sequence from `first` to the end of its window.
+    fn expect(
+        &mut self,
+        meaning: impl Fn(u64) -> Expect,
+        sequence: impl Fn(&Self) -> &Counters,
+        first: u64,
+    ) {
+        let counters = sequence(self);
+        let tags = (first..counters.window().end)
+            .map(|c| (counters.lookup(&self.key.network, c), meaning(c)))
+            .collect::<Vec<_>>();
+        self.expected.extend(tags);
+    }
+
+    /// The watched address that `to` is.
+    fn own(&self, to: &orchard::Address) -> Option<AddressIndex> {
+        let mut all = std::iter::once(&self.change_address).chain(&self.external);
+        all.find(|own| own.ironwood == *to).map(|own| own.at)
     }
 
     /// What the whole tag of an output means, if the account watches for it and it belongs to the
@@ -376,14 +413,29 @@ impl Tracker {
     fn follow(&mut self, expect: Expect, note_key: &NoteKey) {
         match expect {
             Expect::First(index) => {
-                let opened = Counters::new(Sequence::Channel, channel_secret(note_key));
-                self.channels.push((index, opened));
+                let secret = channel_secret(note_key);
+                if self.opened.insert(secret) {
+                    let n = self.channels.len();
+                    let opened = Counters::new(Sequence::Channel, secret);
+                    let first = opened.window().start;
+                    self.channels.push((index, opened));
+                    self.expect(|c| Expect::Channel(n, c), |t| &t.channels[n].1, first);
+                }
             }
             Expect::Channel(n, counter) => {
-                self.channels[n].1.mined.insert(counter);
+                let channel = &mut self.channels[n].1;
+                let seen = channel.lookup(&self.key.network, counter);
+                let next = channel.window().end;
+                channel.mined.insert(counter);
+                self.expected.remove(&seen);
+                self.expect(|c| Expect::Channel(n, c), |t| &t.channels[n].1, next);
             }
             Expect::Change(counter) => {
+                let seen = self.change.lookup(&self.key.network, counter);
+                let next = self.change.window().end;
                 self.change.mined.insert(counter);
+                self.expected.remove(&seen);
+                self.expect(Expect::Change, |t| &t.change, next);
             }
         }
     }

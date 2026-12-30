@@ -341,6 +341,14 @@ class Vectors(unittest.TestCase):
         self.assertEqual(plaintext[0], 3)
         self.assertEqual(plaintext[1:12], output["recipient"][:11])
 
+        # The first account sent it. Its outgoing key comes from its payment viewing key as in the
+        # protocol specification: ak, nk and then rivk.
+        key = self.all["accounts"][0]["payment_viewing_key"]
+        expanded = blake2b(64, b"Zcash_ExpandSeed", key[64:], b"\x82", key[:64])
+        self.assertEqual(expanded[32:], output["sender_ovk"])
+        first = self.all["accounts"][1]["addresses"][0]
+        self.assertEqual(first["ironwood"], output["recipient"])
+
         ock = blake2b(32, b"Zcash_IrnJSplOck", output["sender_ovk"], output["rho"], cmx, epk)
         hybrid_ock = blake2b(32, b"ZcashIwDlvHybOck", ock, payload_hash, context_hash)
         self.assertEqual(hybrid_ock, output["hybrid_ock"])

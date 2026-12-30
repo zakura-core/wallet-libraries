@@ -32,7 +32,8 @@ reference: a **tag scan** must find the same payments, except in the cases under
 
 ## Notation
 
-- `||` joins byte strings. `x[a..b]` is bytes `a` up to but not including `b`.
+- `||` joins byte strings. `x[a..b]` is bytes `a` up to but not including `b`. A range of
+  integers such as "0 to 19" includes both ends.
 - `u8(x)`, `u32(x)` and `u64(x)` are little-endian integers of that many bits.
 - `BLAKE2b-n(p, x)` is unkeyed BLAKE2b of `x`, with an output of `n` bits and the 16-byte
   personalization `p`.
@@ -60,7 +61,9 @@ A hybrid account is an existing NU9 account. It has one balance.
 account'`. The **payment viewing key** is the full viewing key of the account's addresses after a
 key switch, which commits to its Bonsai key. Its diversifier key, incoming viewing keys and
 outgoing viewing key are derived from it as for any Orchard full viewing key. This scheme does not
-use the viewing key from before the switch.
+use the viewing key from before the switch. How the payment viewing key comes from the seed is part
+of NU9 accounts and not of this scheme: `SpendingKeys::payment_viewing_key` in
+`zakura-client-backend` derives it, and the test vectors have two.
 
 ```text
 root           = BLAKE2b-256("ZakuraIwHybRoot1", sk)
@@ -113,7 +116,8 @@ A parser must refuse an address if any of these fails:
    3,329.
 
 A sender that can't pay an address in this scheme must refuse. It must never encrypt a payment to
-a hybrid address with ECDH alone.
+a hybrid address with ECDH alone. It must also refuse to pay its own internal address, which is
+only for change.
 
 ## Payload
 
@@ -133,9 +137,9 @@ coefficient (352 bytes each), then one with 5 bits (160 bytes). Coefficients are
 lowest bit first, as in `ByteEncode` of FIPS 203. Each polynomial becomes one block of 384 bytes,
 in the same order. Let `q = 3329`.
 
-**Encode** a polynomial with coefficients `y_0 .. y_255` of `d` bits:
+**Encode** a polynomial with coefficients `y_0` to `y_255` of `d` bits:
 
-1. For each `i`, choose `x_i` uniformly among the integers in `0 .. q-1` with
+1. For each `i`, choose `x_i` uniformly among the integers from 0 to `q-1` with
    `Compress_d(x_i) = y_i`.
 2. Choose `m` uniformly among the integers `m >= 0` with
    `r = x_0 + x_1 q + ... + x_255 q^255 + m q^256 < 2^3072`.
@@ -205,7 +209,9 @@ To try an output with the address `(s, j)`:
 Read an output from the full transaction. The start of `enc_ciphertext` in a compact block has no
 authentication, and a compact block has no payload. Before it trusts a full transaction, a wallet
 must check that it has the transaction ID that the compact block gives, and that its nullifiers,
-`cmx`, `epk` and the first 52 bytes of `enc_ciphertext` are those of the compact block.
+`cmx`, `epk` and the first 52 bytes of `enc_ciphertext` are those of the compact block. A compact
+block lists the nullifier that is paired with an output in `ironwoodActions`, and the others in
+`ironwoodSpendNullifiers`.
 
 ### Recovering what the wallet sent
 
@@ -271,14 +277,16 @@ address. That payment opened the channel, and the payments after it show which c
 If there is none, this is a first payment. Within a transaction, the sender gives out tags in the
 order of the outputs, so a second output to a new address already has counter 1.
 
-The chain does not show the `ek` of an address that was paid, so the sender can tell a first
-payment from a later one only when it has the address again. It must not guess: a sender that was
-restored from a height after its first payment sees only later ones, and would open a channel that
-the recipient does not know.
+The chain does not show the `ek` of an address that was paid, so the sender can tell a first payment
+from a later one only when it has the address again. It must not take the earliest payment that it
+finds for the first one: a sender that was restored from a height after its first payment sees only
+later ones. It then finds no payment with the `first_tag`, and makes a first payment again.
 
 - A counter must not appear in two transactions that could both be mined.
 - A counter must be at most the highest mined counter plus 20, since the recipient looks no further
-  ahead. If none is mined yet, the counters 1 to 20, or 0 to 19 for change, are allowed.
+  ahead. If none is mined yet, the counters 1 to 20, or 0 to 19 for change, are allowed. A sender
+  that takes one more than the highest counter for each output, also within a transaction, stays
+  far below this.
 
 A sender can rebuild this from its seed and the chain. It goes through the outputs in chain order
 and recovers each one with `ovk`. "In the window" means from the first counter up to 20 past the
@@ -291,13 +299,21 @@ highest one mined so far, or the 20 first ones if none is.
   payment uses a counter if its tag is the channel's tag for a counter in the window.
 
 A sender that keeps no record of its own must wait until its last transaction is mined, or can no
-longer be, before it builds the next one.
+longer be since the chain reached its expiry height, before it builds the next one. This holds after
+a restart too, so it must store that transaction, or at least its ID and expiry height, before it
+sends it. An account that sends from two devices at the same time breaks the first rule.
+
+A sender that was restored from a height after some of its change does not know the counters that
+it used before. It can use change counters again, which this scheme can't prevent. The rule for
+what a wallet sent to itself, under [What the recipient watches](#what-the-recipient-watches),
+makes sure that it still finds that change. It also can't know of a transaction that the seed made
+elsewhere and that is not mined yet, so whoever restores it must wait for that one.
 
 ### What the recipient watches
 
 | Tags | Which |
 | --- | --- |
-| First payments | External addresses with index `0 .. n + 19`, where `n` is one more than the highest index that has received a payment, or 0 |
+| First payments | The external addresses with index 0 to `n + 19`, where `n` is one more than the highest index that has received a hybrid payment, with any tag, or 0 if none has |
 | Each channel | The counters from 1 to the highest one seen plus 20 that it has not seen yet |
 | Change | The counters from 0 to the highest one seen plus 20 that it has not seen yet |
 
@@ -317,8 +333,25 @@ For each output:
 
 An address can have many channels, one or more for each sender.
 
+A full scan tries to open each output first, whatever its tag. Then it looks at the tag as above. If
+the whole tag is right and belongs to the address that opened the output, it opens a channel or
+marks a counter. Otherwise the payment counts, and the tag changes nothing.
+
 Tags do not find what the wallet sent. A tag scan must therefore also fetch each transaction that
-spends one of the wallet's notes, which the compact block shows, and recover its outputs.
+spends one of the wallet's notes, which the compact block shows, and recover its outputs. If an
+output that it recovers went to one of the addresses in the table, change included, the wallet has
+received it, whatever its tag is. It changes no counter that the wallet watches for unless its tag
+is right. A payment to one of the wallet's own external addresses is both sent and received.
+
+Reading a transaction again must change nothing.
+
+### When the chain rolls back
+
+A payment that is gone may have opened a channel or used a counter. If a sender goes on with that
+channel, its recipient does not find the later payments by their tags. After a rollback, both sides
+must drop what they learned from the blocks that are gone. The simple way is to read the chain
+again from the wallet's start. A sender must not build a payment before it has read the chain up to
+its last block.
 
 A scan that starts at a height sees only what comes after it. A sender that restores from a later
 height than its first payment opens a new channel. A recipient that does so misses the later
@@ -331,6 +364,14 @@ and one complete output. `scripts/tests/test_hybrid_vectors.py` checks them with
 implementation of ML-KEM, Kemeleon, the curve and the cipher, and does not call this repository's
 Rust code.
 
+- `accounts` are the first Testnet accounts of two 32-byte seeds. `payment_viewing_key` is `ak`,
+  `nk` and `rivk`. `raw_sha256` and `text_sha256` are the hashes of `raw` and of the address text,
+  and `ek_digest` is `D`.
+- `kemeleon` decodes the 1,920 bytes whose byte `i` is
+  `(i * i + 7 * i + 3) * (floor(i / 256) + scale) mod 256`, and has the hash of the ciphertext.
+- `output` is a first payment from the first account to external address 0 of the second. It was
+  made with random values, so a wallet can open it but not make it again.
+
 ## Known limits
 
 - A server can hide a payment by withholding its tag or changing it. Only a full scan finds it.
@@ -339,10 +380,13 @@ Rust code.
 - The first payments to one published address all have the same tag. Anyone with the address can
   count them.
 - A later payment that is mined before the first one needs a full scan, since its recipient did not
-  know the channel yet.
+  know the channel yet. So does one whose sender broke the rules for counters, by using one twice or
+  one too far ahead.
 - This scheme shares its viewing key with ordinary payments. If a careless sender encrypts to a
   hybrid address with ECDH alone, the wallet receives the payment and can't warn that the note
   lacks the second secret, unless it remembers which addresses it gave out as hybrid.
+- Anyone with an address can open many channels to it with small payments. Each costs the wallet 20
+  more tags to watch for, for good.
 - The Kemeleon code here takes variable time.
 
 ## Differences from the drafts

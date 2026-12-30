@@ -20,7 +20,7 @@ use super::{
     tracker::outputs,
     *,
 };
-use crate::decrypt_transaction_with_switched_keys;
+use crate::{decrypt_transaction_with_switched_keys, proto::compact_formats::CompactBlock};
 
 mod vectors;
 
@@ -248,7 +248,7 @@ fn both_scans_find_every_payment_and_restore_the_sender() {
 
     // The sender's keys and the chain give back what it needs to continue, and what it sent.
     let restored = scan(&alice, &chain).1;
-    assert_eq!(restored.sending, sender.sending);
+    assert!(restored.sending == sender.sending);
     let mut again = Tracker::new(alice.clone());
     let sent: Vec<_> = (chain.iter())
         .flat_map(|tx| again.read(tx).sent)
@@ -325,6 +325,72 @@ fn a_restored_sender_continues() {
 }
 
 /// The wallet watches 20 addresses past the last one that was paid, and may give out only those.
+/// Pays `value` to the first address of `to`, with change.
+fn payment(from: &ViewingKey, to: &ViewingKey, value: u64) -> Vec<Vec<Pay>> {
+    let change = Pay::Hybrid(from.change_address(), 10 * value);
+    vec![vec![Pay::Hybrid(to.address(0), value), change]]
+}
+
+/// A sender that was restored from a height after its last payment uses change counters again. The
+/// account still finds all of its change by tags, since it can open what it sent.
+#[test]
+fn change_with_a_counter_used_twice_is_found() {
+    let rng = &mut StdRng::seed_from_u64(31);
+    let [alice, bob] = [1, 2].map(account);
+    let mut sender = Tracker::new(alice.clone());
+    let mut chain: Vec<_> = (1..=2)
+        .map(|value| pay(&mut sender, payment(&alice, &bob, value), rng))
+        .collect();
+    let late = Tracker::new(alice.clone());
+    chain.push(pay_unmined(&late, payment(&alice, &bob, 3), rng));
+
+    let mut tagged = Tracker::new(alice.clone());
+    let found = |tx: &Transaction| notes(tx.txid(), &tagged.read_tagged(tx));
+    let found: Notes = chain.iter().flat_map(found).collect();
+    assert_eq!(found, scan(&alice, &chain).0);
+    assert_eq!(found.iter().map(|n| n.2).collect::<Vec<_>>(), [10, 20, 30]);
+    // The payment opened a channel of its own.
+    assert_eq!(scan_tags(&bob, &chain).0, scan(&bob, &chain).0);
+}
+
+/// Reading a transaction again changes neither what a sender uses next nor what a recipient
+/// expects.
+#[test]
+fn a_transaction_can_be_read_twice() {
+    let rng = &mut StdRng::seed_from_u64(33);
+    let [alice, bob] = [1, 2].map(account);
+    let mut sender = Tracker::new(alice.clone());
+    let mut chain: Vec<_> = (1..=2)
+        .map(|value| pay(&mut sender, payment(&alice, &bob, value), rng))
+        .collect();
+    sender.read(&chain[0]);
+    chain.push(pay(&mut sender, payment(&alice, &bob, 3), rng));
+    chain.insert(1, chain[0].clone());
+    let (found, _, _) = scan_tags(&bob, &chain);
+    assert_eq!(found, scan(&bob, &chain).0);
+    assert_eq!(found.iter().map(|n| n.2).collect::<Vec<_>>(), [1, 1, 2, 3]);
+}
+
+/// A tracker notices that the chain rolled back, or that a block is missing.
+#[test]
+fn blocks_must_follow_each_other() {
+    let block = |height, hash, previous| CompactBlock {
+        height,
+        hash: vec![hash; 32],
+        prev_hash: vec![previous; 32],
+        ..Default::default()
+    };
+    let mut tracker = Tracker::new(account(1));
+    assert!(tracker.end_block(&block(10, 1, 0)));
+    assert!(tracker.end_block(&block(11, 2, 1)));
+    let last = tracker.last_block();
+    assert_eq!(last.map(|(height, _)| height), Some(11.into()));
+    for wrong in [block(11, 2, 1), block(12, 4, 3), block(13, 4, 2)] {
+        assert!(!tracker.end_block(&wrong));
+    }
+    assert_eq!(tracker.last_block(), last);
+}
+
 #[test]
 fn the_address_window_moves_with_payments() {
     let mut rng = StdRng::seed_from_u64(4);
@@ -568,7 +634,7 @@ fn a_full_transaction_must_match_its_compact_form() {
     };
     assert!(is_compact_form(&compact, &tx));
     assert!(!is_compact_form(&compact, &other));
-    let changes: [fn(&mut CompactTx); 7] = [
+    let changes: [fn(&mut CompactTx); 8] = [
         |c| c.txid[0] ^= 1,
         |c| c.ironwood_actions[1].nullifier[0] ^= 1,
         |c| c.ironwood_actions[1].cmx[0] ^= 1,
@@ -576,6 +642,7 @@ fn a_full_transaction_must_match_its_compact_form() {
         |c| c.ironwood_actions[1].ciphertext[51] ^= 1,
         |c| c.ironwood_actions[1].ciphertext.truncate(51),
         |c| drop(c.ironwood_actions.pop()),
+        |c| c.ironwood_spend_nullifiers.push(vec![0; 32]),
     ];
     for change in changes {
         let mut changed = compact.clone();

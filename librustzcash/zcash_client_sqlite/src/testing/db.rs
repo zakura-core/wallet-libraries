@@ -574,6 +574,11 @@ impl WalletRead for TestDb {
         self.wallet_db.get_ironwood_nullifiers(query)
     }
 
+    #[cfg(feature = "orchard")]
+    fn get_unmined_ironwood_spends(&self) -> Result<Vec<TxId>, Self::Error> {
+        self.wallet_db.get_unmined_ironwood_spends()
+    }
+
     #[cfg(feature = "transparent-inputs")]
     fn get_transparent_receivers(
         &self,

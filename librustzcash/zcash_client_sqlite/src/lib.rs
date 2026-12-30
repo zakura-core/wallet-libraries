@@ -1920,6 +1920,11 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
         wallet::orchard::get_ironwood_nullifiers(self.conn.borrow(), query)
     }
 
+    #[cfg(feature = "orchard")]
+    fn get_unmined_ironwood_spends(&self) -> Result<Vec<TxId>, Self::Error> {
+        wallet::orchard::get_unmined_ironwood_spends(self.conn.borrow())
+    }
+
     #[cfg(feature = "transparent-inputs")]
     fn get_transparent_receivers(
         &self,

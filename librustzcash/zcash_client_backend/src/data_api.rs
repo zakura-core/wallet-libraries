@@ -2404,6 +2404,13 @@ pub trait WalletRead {
         query: NullifierQuery,
     ) -> Result<Vec<(Self::AccountId, orchard::note::Nullifier)>, Self::Error>;
 
+    /// Returns the IDs of the transactions that spend the wallet's Ironwood notes and are not
+    /// mined as far as it knows, including those that have expired.
+    #[cfg(feature = "orchard")]
+    fn get_unmined_ironwood_spends(&self) -> Result<Vec<TxId>, Self::Error> {
+        unimplemented!("WalletRead::get_unmined_ironwood_spends must be overridden to use it")
+    }
+
     /// Returns the set of non-ephemeral transparent receivers associated with the given
     /// account controlled by this wallet.
     ///

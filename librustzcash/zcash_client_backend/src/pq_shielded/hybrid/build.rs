@@ -87,15 +87,17 @@ impl Delivery for Hybrid<'_> {
 /// Proves and stores a payment as [`create`](crate::pq_shielded::create) does, with its payment
 /// and its change encrypted under both secrets.
 ///
-/// `tracker` must have read every transaction of the chain that the account sent, up to the
-/// wallet's tip. Until it reads this one it refuses to make another, see [`Tracker::pending`].
+/// `tracker` must have read the chain up to the last block that the wallet scanned, since the
+/// account learns from the chain which counters it has used. For the same reason this refuses to
+/// make a payment while an earlier one can still be mined. An account must therefore send from
+/// one wallet database only.
 pub fn create<D, A, E>(
     db: &mut D,
     params: &impl Parameters,
     keys: &SpendingKeys,
     proposal: &HybridProposal<A>,
     ironwood: &TreeState,
-    tracker: &mut Tracker,
+    tracker: &Tracker,
 ) -> Result<TxId, Error<E>>
 where
     D: RecoveryTreeRead
@@ -105,10 +107,26 @@ where
         + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    if tracker.pending.is_some() {
-        return Err(Error::Invalid("The last hybrid payment is not mined yet"));
+    let last = db.get_max_height_hash().map_err(Error::Wallet)?;
+    if last.is_none() || tracker.last_block() != last {
+        return Err(Error::Invalid(
+            "The tracker is not at the wallet's last block",
+        ));
+    }
+    for txid in db.get_unmined_ironwood_spends().map_err(Error::Wallet)? {
+        let stored = db.get_transaction(txid).map_err(Error::Wallet)?;
+        let can_be_mined = |tx: &Transaction| {
+            let expiry = u32::from(tx.expiry_height());
+            expiry == 0 || last.is_some_and(|(height, _)| expiry > u32::from(height))
+        };
+        if stored.is_some_and(|tx| can_be_mined(&tx) && tracker.sent(&tx)) {
+            return Err(Error::Invalid("The last hybrid payment is not mined yet"));
+        }
     }
     let key = tracker.viewing_key();
+    if proposal.to.ironwood == key.change_address().ironwood {
+        return Err(Error::Invalid("This is the account's change address"));
+    }
     let viewing = keys.viewing_keys().ok_or(Error::Invalid(WRONG_KEYS))?;
     if viewing.switched != key.payment || hybrid_root(&keys.orchard) != key.root {
         return Err(Error::Invalid(WRONG_KEYS));
@@ -135,7 +153,5 @@ where
         .approve(&unsigned)
         .and_then(|approval| unsigned.prove(&approval, vec![]))
         .map_err(Error::widen)?;
-    let txid = proven.store(db)?;
-    tracker.pending = Some(txid);
-    Ok(txid)
+    proven.store(db)
 }

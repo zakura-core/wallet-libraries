@@ -684,7 +684,9 @@ pub struct DeliveredNote<AccountId> {
 /// Scans blocks as [`scan_cached_blocks`] does, and adds the notes `delivered` in them.
 ///
 /// Returns `None`, and stores nothing, unless each delivered note is that of a different output
-/// in these blocks and its account has a switched key that views it. Check each full transaction
+/// in these blocks and its account has a switched key that views it. It also refuses notes in
+/// blocks at or below the highest one that the wallet scanned: it would not notice that a later
+/// block spends them. Roll the wallet back first to scan such blocks again. Check each full transaction
 /// against its compact form before reading it, see
 /// [`hybrid::is_compact_form`](crate::pq_shielded::hybrid::is_compact_form).
 ///
@@ -712,6 +714,10 @@ where
     use orchard::note::ExtractedNoteCommitment;
 
     let from_height = from_state.block_height + 1;
+    let highest = data_db.block_max_scanned().map_err(Error::Wallet)?;
+    if !delivered.is_empty() && highest.is_some_and(|block| block.block_height() >= from_height) {
+        return Ok(None);
+    }
     let mut pass = decrypt_cached_blocks(params, block_source, &*data_db, from_height, limit)?;
     let switched = (data_db.get_switched_ironwood_keys()).map_err(Error::Wallet)?;
     let mut commitments = HashMap::new();
@@ -764,6 +770,13 @@ where
     let ScanPass::Scanned(summary, blocks) = scanned else {
         return Ok(None);
     };
+    let stored: std::collections::HashSet<_> = (blocks.iter())
+        .flat_map(|block| block.transactions())
+        .flat_map(|tx| tx.ironwood_outputs().iter().map(|o| (tx.txid(), o.index())))
+        .collect();
+    if !(delivered.iter()).all(|found| stored.contains(&(found.txid, found.index))) {
+        return Ok(None);
+    }
     data_db
         .put_blocks(from_state, blocks)
         .map_err(Error::Wallet)?;

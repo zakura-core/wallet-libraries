@@ -67,6 +67,25 @@ fn store_tree(st: &mut Wallet) -> TreeState {
     }
 }
 
+/// Reads the blocks of the wallet, which have the transactions `chain`.
+fn read_chain(st: &Wallet, tracker: &mut Tracker, chain: &[Transaction]) {
+    let next = tracker.last_block().map(|(height, _)| height + 1);
+    let tip = st.wallet().chain_height().unwrap().unwrap();
+    for height in u32::from(next.unwrap_or(ACTIVATION.into()))..=tip.into() {
+        let block = compact_block(st, height);
+        let mined = |tx: &&Transaction| block.vtx.iter().any(|c| c.txid() == tx.txid());
+        for tx in chain.iter().filter(mined) {
+            tracker.read(tx);
+        }
+        assert!(tracker.end_block(&block));
+    }
+}
+
+/// Reads blocks that have no hybrid payment.
+fn read_empty(st: &Wallet, tracker: &mut Tracker) {
+    read_chain(st, tracker, &[]);
+}
+
 /// The wallet pays another one twice, the second time from the change of the first. Both read
 /// the chain with the tags alone and with a full scan.
 #[test]
@@ -77,6 +96,7 @@ fn a_wallet_spends_its_hybrid_change() {
     let spending = keys(&st);
     let view = |keys: &SpendingKeys| ViewingKey::from_spending_keys(NETWORK, keys).unwrap();
     let mut sender = Tracker::new(view(&spending));
+    read_empty(&st, &mut sender);
     let bob = view(&stranger(&st));
     let to = HybridAddress::parse(NETWORK, &bob.address(0).encode()).unwrap();
     let verifier = BonsaiJoinSplitKey::<2>::new().unwrap().into_verifier();
@@ -102,10 +122,20 @@ fn a_wallet_spends_its_hybrid_change() {
         }
         let tree = store_tree(&mut st);
         let db = st.wallet_mut().db_mut();
-        let id = create(db, &network, &spending, &proposal, &tree, &mut sender).unwrap();
-        let again = create(db, &network, &spending, &proposal, &tree, &mut sender);
+        let id = create(db, &network, &spending, &proposal, &tree, &sender).unwrap();
+        // It makes no other one before this one is mined, also after a restart.
+        let mut restarted = Tracker::new(view(&spending));
+        let behind = create(db, &network, &spending, &proposal, &tree, &restarted);
+        let why = "The tracker is not at the wallet's last block";
+        assert!(matches!(behind, Err(TransactionError::Invalid(e)) if e == why));
+        read_chain(&st, &mut restarted, &chain);
+        let db = st.wallet_mut().db_mut();
+        let again = create(db, &network, &spending, &proposal, &tree, &restarted);
         let why = "The last hybrid payment is not mined yet";
-        assert!(matches!(again, Err(TransactionError::Invalid(e)) if e == why));
+        assert!(
+            matches!(again, Err(TransactionError::Invalid(e)) if e == why),
+            "{again:?}"
+        );
         let tx = st.wallet().db().get_transaction(id).unwrap().unwrap();
         let two = Some(&verifier);
         assert!(tx.verify_pq_shielded(Verifier::IronwoodPayment { two, five: None }));
@@ -115,7 +145,7 @@ fn a_wallet_spends_its_hybrid_change() {
         let compact = block.vtx.iter().find(|c| c.txid() == id).unwrap();
         assert!(is_compact_form(compact, &tx));
         let found: Found = sender.read(&tx);
-        assert_eq!(sender.pending(), None);
+        assert!(sender.end_block(&block));
         assert_eq!((found.received.len(), found.sent.len()), (1, 1));
         let change = &found.received[0];
         let delivered = DeliveredNote {
@@ -136,10 +166,14 @@ fn a_wallet_spends_its_hybrid_change() {
         for wrong in [vec![other_output], vec![other_scope], vec![not_ours], twice] {
             assert!(st.scan_delivered_blocks(height, 1, &wrong).is_none());
         }
+        let late = delivered.clone();
         assert!(st.scan_delivered_blocks(height, 1, &[delivered]).is_some());
+        // A later block can have spent a note of a block that was scanned already.
+        assert!(st.scan_delivered_blocks(height, 1, &[late]).is_none());
         let db = st.wallet_mut().db_mut();
         store_memos(db, account, height, &tx, &found).unwrap();
         st.generate_and_scan_empty_blocks(3);
+        read_empty(&st, &mut sender);
 
         held -= amount + proposal.terms().fee();
         assert_eq!(balance(&st), held);
