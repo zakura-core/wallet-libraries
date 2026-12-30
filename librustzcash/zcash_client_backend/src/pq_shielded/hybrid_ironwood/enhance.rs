@@ -60,7 +60,12 @@ pub async fn enhance_public<D: EnhancementStore, T>(
             &keys,
             &switched,
         );
-        if context.compact.is_some() {
+        let mut recovered_sends = vec![];
+        if context.compact.is_some()
+            && height.is_some_and(|h| {
+                params.is_nu_active(zcash_protocol::consensus::NetworkUpgrade::Nu9, h)
+            })
+        {
             let counts = db.hybrid_address_counts().map_err(Wallet)?;
             let mut outputs = vec![];
             for (account, fvk) in switched {
@@ -68,10 +73,24 @@ pub async fn enhance_public<D: EnhancementStore, T>(
                 tracker.watch_addresses(counts.get(&account).copied().unwrap_or_default());
                 let found = tracker.read(&tx);
                 outputs.extend(memo_outputs(account, &found));
+                // An outgoing viewing key recovers the note, but not the full hybrid address.
+                recovered_sends.extend(found.sent.into_iter().map(|sent| {
+                    DecryptedOutput::new(
+                        sent.index,
+                        sent.note,
+                        ShieldedPool::Ironwood,
+                        account,
+                        MemoBytes::from_bytes(&sent.memo).expect("a memo has 512 bytes"),
+                        TransferType::Outgoing,
+                    )
+                }));
             }
             decrypted.extend_ironwood_outputs(outputs);
         }
-        if db.apply_public(&context, decrypted).map_err(Wallet)? {
+        if db
+            .apply_public(&context, decrypted, &recovered_sends)
+            .map_err(Wallet)?
+        {
             applied += 1;
         }
     }

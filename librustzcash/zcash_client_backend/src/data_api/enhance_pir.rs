@@ -392,6 +392,8 @@ pub struct EnhancementContext {
 pub trait EnhancementStore: EnhancePirRead {
     /// Only return a context while public retrieval is permitted and still pending.
     fn public_context(&self, id: TxId) -> Result<Option<EnhancementContext>, Self::Error>;
+    /// Store the transaction and recovered Ironwood sends in one write. These sends
+    /// lack a complete destination, so preserve any address saved at creation.
     /// Return false without writing if the context or route has changed.
     fn apply_public(
         &mut self,
@@ -401,5 +403,6 @@ pub trait EnhancementStore: EnhancePirRead {
             zcash_primitives::transaction::Transaction,
             Self::AccountId,
         >,
+        recovered_sends: &[crate::DecryptedOutput<orchard::Note, Self::AccountId>],
     ) -> Result<bool, Self::Error>;
 }

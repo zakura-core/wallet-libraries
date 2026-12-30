@@ -2814,12 +2814,24 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
         &mut self,
         expected: &EnhancementContext,
         tx: DecryptedTransaction<'_, Transaction, AccountUuid>,
+        recovered_sends: &[zcash_client_backend::DecryptedOutput<orchard::Note, AccountUuid>],
     ) -> Result<bool, Self::Error> {
         self.transactionally(|db| {
             if public_context(db, tx.tx().txid())?.as_ref() != Some(expected) {
                 return Ok(false);
             }
+            let id = tx.tx().txid();
             db.store_decrypted_tx(tx)?;
+            if !recovered_sends.is_empty() {
+                let tx_ref = db.conn.0.query_row(
+                    "SELECT id_tx FROM transactions WHERE txid = ?1",
+                    [id.as_ref()],
+                    |row| row.get(0).map(TxRef),
+                )?;
+                for sent in recovered_sends {
+                    wallet::put_recovered_ironwood_send(db.conn.0, tx_ref, sent)?;
+                }
+            }
             Ok(true)
         })
     }

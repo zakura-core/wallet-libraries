@@ -1413,14 +1413,6 @@ where
 {
     for output in outputs {
         let sent_output = match output.transfer_type() {
-            TransferType::Outgoing if output.incomplete_address() => {
-                let note = output.to_wallet_note();
-                Some((
-                    output.account_id(),
-                    Recipient::UnknownShielded { pool: note.pool() },
-                    note.value(),
-                ))
-            }
             TransferType::Outgoing => {
                 let note = output.to_wallet_note();
 

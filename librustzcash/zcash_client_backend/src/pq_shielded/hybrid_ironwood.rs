@@ -191,14 +191,11 @@ fn memo_outputs<A: Copy>(
         output.incomplete_address = true;
         output
     };
-    let received = found.received.iter().map(move |r| {
+    found.received.iter().map(move |r| {
         let kind = match r.at.0 {
             Scope::External => TransferType::Incoming,
             Scope::Internal => TransferType::AccountInternal,
         };
         output(r.index, r.note, &r.memo, kind)
-    });
-    let sent =
-        (found.sent.iter()).map(move |s| output(s.index, s.note, &s.memo, TransferType::Outgoing));
-    received.chain(sent)
+    })
 }

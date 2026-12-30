@@ -131,9 +131,6 @@ pub enum Recipient<AccountId> {
         recipient_address: ZcashAddress,
         output_pool: PoolType,
     },
-    /// The recovered note lacks part of the original destination. Keep any saved
-    /// address, and otherwise leave the destination unknown.
-    UnknownShielded { pool: ShieldedPool },
     /// A transparent output sent to an ephemeral address of a wallet account
     /// (e.g. the middle hop of a ZIP 320 / TEX flow). The `outpoint` is
     /// recorded so the wallet can later detect when this output is spent
