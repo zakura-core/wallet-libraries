@@ -1138,6 +1138,7 @@ where
 
             #[cfg(feature = "hybrid-kem")]
             if block.ironwood_opaque_payloads_included {
+                scanned_block.payloads_covered = true;
                 let relevant: std::collections::HashSet<_> = scanned_block
                     .transactions
                     .iter()

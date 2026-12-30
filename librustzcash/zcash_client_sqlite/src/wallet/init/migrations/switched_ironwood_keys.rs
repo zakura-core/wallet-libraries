@@ -31,7 +31,11 @@ impl RusqliteMigration for Migration {
 
     fn up(&self, tx: &rusqlite::Transaction) -> Result<(), Self::Error> {
         tx.execute_batch(
-            "CREATE TABLE hybrid_compact_transactions (
+            "CREATE TABLE hybrid_scanned_blocks (
+                height INTEGER PRIMARY KEY REFERENCES blocks(height) ON DELETE CASCADE,
+                block_hash BLOB NOT NULL
+            );
+            CREATE TABLE hybrid_compact_transactions (
                 txid BLOB PRIMARY KEY NOT NULL,
                 height INTEGER NOT NULL REFERENCES blocks(height) ON DELETE CASCADE,
                 block_hash BLOB NOT NULL,
