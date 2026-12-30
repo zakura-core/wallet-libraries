@@ -1134,7 +1134,7 @@ fn normal_sync_requires_both_capabilities_before_any_request() {
                 wire.extend([0xa8, 0x01, 1]); // pqShieldedSupport (21)
             }
             if payloads {
-                wire.extend([0xb0, 0x01, 1]); // ironwoodOpaquePayloadSupport (22)
+                wire.extend([0xb0, 0x01, 1]); // ironwoodJoinSplitPayloadSupport (22)
             }
             let info = LightdInfo::decode(wire.as_slice()).unwrap();
             let request = compact_request(&info, 1.into(), 2.into());
