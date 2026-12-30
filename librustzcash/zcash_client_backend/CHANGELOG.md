@@ -19,6 +19,7 @@ and this library adheres to Rust's notion of
   and memos together with `WalletScanner::plan_block` and `BlockScanPlan::scan_and_store`.
   Database backends implement `AtomicBlockWrite` and `HybridAddressStore` for scanning,
   and `PendingIronwoodSpends` for sending. Back up the range saved by `issue_address`.
+  Custom delivery requires the test-only `hybrid-interop-tests` feature.
   `Recipient::UnknownShielded` preserves history when the full address cannot be recovered.
 - Scans and `decrypt_and_store_transaction` find the Ironwood notes at an
   account's addresses that commit to a Bonsai public key.

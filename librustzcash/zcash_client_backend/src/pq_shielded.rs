@@ -17,6 +17,15 @@
 //! [`WalletRead::get_transaction`]. A submission timeout does not require another proof.
 #[cfg(feature = "hybrid-kem")]
 #[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
+#[cfg_attr(
+    not(feature = "hybrid-interop-tests"),
+    doc = r"
+The wallet owns encryption. Applications enabling `hybrid-kem` cannot replace it.
+```compile_fail
+use zcash_client_backend::pq_shielded::prepare_with;
+```
+"
+)]
 pub mod hybrid_ironwood;
 mod keystone;
 mod prove;
@@ -46,9 +55,12 @@ use orchard::{
     keys::{FullViewingKey, SpendingKey},
 };
 pub use pczt::v3::{Funding, IronwoodPayment};
+#[cfg(not(feature = "hybrid-interop-tests"))]
 use prove::NoteDelivery;
 pub use prove::{Approval, Proven, Unsigned};
 use prove::{Built, Record};
+#[cfg(feature = "hybrid-interop-tests")]
+pub use prove::{NoteDelivery, NoteDeliveryContext, OutputRole};
 use sapling::zip32::ExtendedSpendingKey;
 use std::{cmp::Reverse, collections::BTreeSet, convert::Infallible, fmt, sync::Arc};
 use transparent::address::Script;
@@ -1117,6 +1129,29 @@ where
     prepare_inner(db, params, keys, proposal, ironwood, frozen, None)
 }
 
+/// Interoperability tests only. The test encryptor sees plaintext and is trusted
+/// to implement hybrid delivery. The note commitment cannot establish this.
+#[cfg(feature = "hybrid-interop-tests")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-interop-tests")))]
+pub fn prepare_with<D, A, E>(
+    db: &D,
+    params: &impl Parameters,
+    keys: &ViewingKeys,
+    proposal: &Proposal<A>,
+    ironwood: &TreeState,
+    frozen: Option<&TreeState>,
+    delivery: &mut dyn NoteDelivery,
+) -> Result<Unsigned<A>, Error<E>>
+where
+    D: RecoveryTreeRead
+        + RecoveryHeadRead
+        + WalletRead<AccountId = A, Error = E>
+        + InputSource<AccountId = A, Error = E>,
+    A: Copy,
+{
+    prepare_inner(db, params, keys, proposal, ironwood, frozen, Some(delivery))
+}
+
 fn prepare_inner<D, A, E>(
     db: &D,
     params: &impl Parameters,
@@ -1367,6 +1402,7 @@ fn ironwood_outputs<A>(proposal: &Proposal<A>, key: &FullViewingKey) -> Option<V
     let padding = throwaway_address();
     let output = |(index, &value): (usize, &u64)| {
         let to = |to, sender, role| prove::Output {
+            index,
             role,
             to,
             value,
