@@ -31,9 +31,16 @@ impl RusqliteMigration for Migration {
 
     fn up(&self, tx: &rusqlite::Transaction) -> Result<(), Self::Error> {
         tx.execute_batch(
-            "CREATE TABLE switched_ironwood_keys (
+            "CREATE TABLE hybrid_compact_transactions (
+                txid BLOB PRIMARY KEY NOT NULL,
+                height INTEGER NOT NULL REFERENCES blocks(height) ON DELETE CASCADE,
+                block_hash BLOB NOT NULL,
+                compact BLOB NOT NULL
+            );
+            CREATE TABLE switched_ironwood_keys (
                 account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-                fvk BLOB NOT NULL CHECK (length(fvk) = 96)
+                fvk BLOB NOT NULL CHECK (length(fvk) = 96),
+                hybrid_address_count INTEGER NOT NULL DEFAULT 0 CHECK (hybrid_address_count BETWEEN 0 AND 4294967295)
             );
             ALTER TABLE ironwood_received_notes ADD COLUMN switched_recipient BLOB
                 CHECK (length(switched_recipient) = 43);",

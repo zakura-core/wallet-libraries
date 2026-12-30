@@ -33,8 +33,25 @@ use zcash_primitives::transaction::{
 const PAYMENT_NOTES: usize = 6;
 
 /// A wallet with a switched key that [`fund`] has funded.
-fn funded(pool: Pool, amount: u64, closed: usize, ironwood: usize, pays: bool) -> Wallet {
-    let mut st = wallet();
+pub(super) fn funded(
+    pool: Pool,
+    amount: u64,
+    closed: usize,
+    ironwood: usize,
+    pays: bool,
+) -> Wallet {
+    fund_wallet(wallet(), pool, amount, closed, ironwood, pays)
+}
+
+/// Store a switched key in this wallet, then [`fund`] it.
+pub(super) fn fund_wallet(
+    mut st: Wallet,
+    pool: Pool,
+    amount: u64,
+    closed: usize,
+    ironwood: usize,
+    pays: bool,
+) -> Wallet {
     store_switched_key(&mut st);
     fund(st, pool, amount, closed, ironwood, pays)
 }

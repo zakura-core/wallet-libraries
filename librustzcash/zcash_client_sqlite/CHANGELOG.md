@@ -7,7 +7,13 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Fixed
+
+- When hybrid address discovery advances, rescan later blocks checked with the smaller address range.
+
 ### Added
+
+- Save compact Ironwood data and hybrid address progress with the scanned range.
 
 - `WalletDb::set_switched_ironwood_key` records the viewing key of an account's
   Ironwood addresses that commit to a Bonsai public key. The account's balance

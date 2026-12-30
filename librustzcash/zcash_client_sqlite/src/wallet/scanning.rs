@@ -94,6 +94,22 @@ pub(crate) fn suggest_scan_ranges(
         .collect()
 }
 
+/// Reopen only completed ranges beyond the batch that expanded the hybrid address window.
+#[cfg(feature = "orchard")]
+pub(crate) fn rescan_after_address_discovery(
+    conn: &rusqlite::Transaction<'_>,
+    last: BlockHeight,
+) -> Result<(), SqliteClientError> {
+    for range in suggest_scan_ranges(conn, Scanned)? {
+        if range.priority() == Scanned
+            && let Some(later) = range.truncate_start(last + 1)
+        {
+            super::one_time_ivk::queue_rescan(conn, later.block_range().clone())?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn insert_queue_entries<'a>(
     conn: &rusqlite::Connection,
     entries: impl Iterator<Item = &'a ScanRange>,

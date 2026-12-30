@@ -133,7 +133,7 @@ fn joinsplit<const N: usize, const M: usize>(
         };
         (to, NoteValue::from_raw(output.value))
     });
-    let witness = JoinSplitWitness::new(fvk.clone(), anchor, inputs, notes, &mut *rng)
+    let witness = JoinSplitWitness::new(fvk.clone(), None, anchor, inputs, notes, &mut *rng)
         .map_err(Error::Proof)?;
     let ovks = outputs
         .each_ref()
