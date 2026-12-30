@@ -6,6 +6,7 @@
 //!   the number of notes.
 //! - `recovery_note_paths` shares one row per note. A section number marks a complete
 //!   section path. Without it, siblings cover only a PIR group and the leaf is optional.
+//!   For frozen pools the same row can also hold the verified path to the final root.
 //! - `recovery_tail_blocks` holds the leaf hashes of the blocks after those sections, and of
 //!   sections that a rollback can still reach.
 //!
@@ -55,7 +56,18 @@ impl<C: Borrow<Connection>, P: consensus::Parameters, CL, R> RecoveryTreeRead
         trusted: &TreeState,
     ) -> Result<bool, Self::Error> {
         in_one_read(self.conn.borrow(), |conn| {
-            Ok(anchor_tree(conn, level, pool, trusted)?.is_some())
+            Ok(matches_anchor(conn, pool, trusted)?
+                && anchor_tree(conn, level, pool, trusted)?.is_some())
+        })
+    }
+
+    fn frozen_recovery_paths_ready(
+        &self,
+        pool: Pool,
+        trusted: &TreeState,
+    ) -> Result<bool, Self::Error> {
+        in_one_read(self.conn.borrow(), |conn| {
+            frozen::ready(conn, pool, trusted)
         })
     }
 
@@ -79,6 +91,23 @@ impl<C: Borrow<Connection>, P: consensus::Parameters, CL, R> RecoveryTreeRead
 impl<C: BorrowMut<Connection>, P: consensus::Parameters, CL: Clock, R: Rng> RecoveryTreeWrite
     for WalletDb<C, P, CL, R>
 {
+    fn cache_frozen_recovery_paths(
+        &mut self,
+        pool: Pool,
+        trusted: &TreeState,
+        tree: &AnchorTree,
+    ) -> Result<(), Self::Error> {
+        // Reserve the write before checking the anchor and ownership. A concurrent
+        // scan could otherwise invalidate the read snapshot before the first save.
+        let tx = self
+            .conn
+            .borrow_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        frozen::store(&tx, pool, trusted, tree)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn replace_recovery_sections(
         &mut self,
         pool: Pool,
@@ -317,6 +346,12 @@ pub(crate) fn paths(
     positions: &[u32],
     trusted: &TreeState,
 ) -> Result<Vec<Option<RecoveryPath>>, SqliteClientError> {
+    if !matches_anchor(conn, pool, trusted)? {
+        return Ok(vec![None; positions.len()]);
+    }
+    if let Some(paths) = frozen::load(conn, pool, positions, trusted)? {
+        return Ok(paths.into_iter().map(Some).collect());
+    }
     let Some(tree) = anchor_tree(conn, level, pool, trusted)? else {
         return Ok(vec![None; positions.len()]);
     };
@@ -326,15 +361,13 @@ pub(crate) fn paths(
         .collect()
 }
 
-/// The stored tree after the block of `trusted`, if it is the same.
-fn anchor_tree(
+/// Check both the downloaded block and any matching scan record in this read snapshot.
+fn matches_anchor(
     conn: &Connection,
-    level: SectionLevel,
     pool: Pool,
     trusted: &TreeState,
-) -> Result<Option<AnchorTree>, SqliteClientError> {
-    // Check both the downloaded block and any matching scan record in this read snapshot.
-    let matches_block = conn.query_row(
+) -> Result<bool, SqliteClientError> {
+    Ok(conn.query_row(
         &format!(
             "SELECT EXISTS (
                 SELECT 1 FROM recovery_tail_blocks t LEFT JOIN blocks b ON b.height = t.height
@@ -350,11 +383,17 @@ fn anchor_tree(
             trusted.block_hash,
             trusted.notes
         ],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if !matches_block {
-        return Ok(None);
-    }
+        |row| row.get(0),
+    )?)
+}
+
+/// Rebuild and check the tree after the caller has matched the block in this snapshot.
+fn anchor_tree(
+    conn: &Connection,
+    level: SectionLevel,
+    pool: Pool,
+    trusted: &TreeState,
+) -> Result<Option<AnchorTree>, SqliteClientError> {
     let sections = sections(conn, pool)?;
     // A vector length always fits in 64 bits, and only full sections are stored.
     let notes = (sections.len() as u64).saturating_mul(level.notes());
@@ -750,6 +789,7 @@ pub(crate) fn forget_tail(
     remove_dependents(conn)
 }
 
+mod frozen;
 #[cfg(feature = "orchard")]
 mod head;
 #[cfg(all(test, feature = "orchard"))]
