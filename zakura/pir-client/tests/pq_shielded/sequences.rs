@@ -2,7 +2,12 @@
 //! them. A ledger kept without calling wallet code says what the wallet must show.
 //!
 //! A failure prints the seed and the steps that cause it. All randomness comes from that seed, so
-//! the same steps fail again. `PROPTEST_CASES` sets how many cases run.
+//! the same steps fail again. The same few cases run each time, unless `PROPTEST_CASES` asks for a
+//! number of new ones.
+//!
+//! Two limits: Sapling, Orchard and ordinary transparent coins are received but never spent, and
+//! balances aren't checked from a rewind until the end of the case, since the wallet waits for
+//! payments that left the chain to come back.
 use super::{
     hybrid::{
         Blocks, Delivery, NETWORK, Output, blocks, joinsplit, mixed_payment_funding,
@@ -11,7 +16,7 @@ use super::{
     *,
 };
 use orchard::{keys::FullViewingKey, note::Nullifier, tree::MerkleHashOrchard};
-use proptest::prelude::*;
+use proptest::{prelude::*, test_runner::TestRunner};
 use rand::{Rng, RngCore};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use transparent::{
@@ -36,6 +41,7 @@ use zcash_client_backend::{
 };
 use zcash_client_sqlite::{
     AccountUuid, WalletDb,
+    error::SqliteClientError,
     util::testing::FixedClock,
     wallet::{
         history::TransactionSummary,
@@ -91,6 +97,17 @@ struct To {
     damage: bool,
 }
 
+impl To {
+    fn new(account: usize, address: u8, hybrid: bool) -> Self {
+        Self {
+            account,
+            address,
+            hybrid,
+            damage: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Order {
     OldestFirst,
@@ -101,24 +118,22 @@ enum Order {
 /// Payments go in the block of the payment before them if `together`.
 #[derive(Clone, Debug)]
 enum Step {
-    PaySapling {
+    /// To Sapling or Orchard, before NU9.
+    PayOlderPool {
         account: usize,
+        kind: Kind,
     },
-    PayOrchard {
-        account: usize,
-    },
+    /// To Orchard and the old Ironwood key in one transaction, before NU9.
     PayMixed,
+    /// To an ordinary or PQ transparent address.
     PayTransparent {
         account: usize,
+        kind: Kind,
         together: bool,
     },
     PayIronwood {
         to: [To; 2],
         pq_transparent: Option<usize>,
-        together: bool,
-    },
-    PayPqTransparent {
-        account: usize,
         together: bool,
     },
     Spend {
@@ -176,27 +191,28 @@ fn cases() -> impl Strategy<Value = Case> {
             })
     };
     let legacy = prop_oneof![
-        1 => (0..2usize).prop_map(|account| Step::PaySapling { account }),
-        1 => (0..2usize).prop_map(|account| Step::PayOrchard { account }),
-        2 => Just(Step::PayMixed),
+        (
+            0..2usize,
+            prop_oneof![Just(Kind::Sapling), Just(Kind::Orchard)]
+        )
+            .prop_map(|(account, kind)| Step::PayOlderPool { account, kind }),
+        Just(Step::PayMixed),
     ];
     let (account, flag) = (|| 0..2usize, any::<bool>);
+    let transparent = prop_oneof![Just(Kind::Transparent), Just(Kind::PqTransparent)];
     let order = prop_oneof![
         Just(Order::OldestFirst),
         Just(Order::NewestFirst),
         Just(Order::Random)
     ];
     let step = prop_oneof![
-        2 => (account(), flag()).prop_map(|(account, together)| {
-            Step::PayTransparent { account, together }
+        4 => (account(), transparent, flag()).prop_map(|(account, kind, together)| {
+            Step::PayTransparent { account, kind, together }
         }),
         12 => ([to(), to()], prop::option::weighted(0.2, account()), flag())
             .prop_map(|(to, pq_transparent, together)| {
                 Step::PayIronwood { to, pq_transparent, together }
             }),
-        2 => (account(), flag()).prop_map(|(account, together)| {
-            Step::PayPqTransparent { account, together }
-        }),
         8 => (account(), flag(), flag(), prop::option::of(flag()), flag())
             .prop_map(|(account, to_own, hybrid, change, together)| {
                 Step::Spend { account, to_own, hybrid, change, together }
@@ -232,7 +248,7 @@ struct Coin {
     kind: Kind,
     output: u32,
     value: u64,
-    nullifier: Option<Nullifier>,
+    nullifier: Option<[u8; 32]>,
     /// The index of its hybrid address, unless the note was sent to an ordinary or change address.
     address: Option<u32>,
     hybrid: bool,
@@ -424,18 +440,13 @@ struct Seen {
     account: usize,
     value: u64,
     position: Option<u64>,
-    nullifier: Option<Vec<u8>>,
+    nullifier: Option<[u8; 32]>,
     spent_by: Option<TxId>,
 }
 
-/// What a wallet shows once it is up to date. Transactions are named by where they are mined, since
-/// changing the encryption of a payment changes its ID.
-#[derive(Debug, PartialEq)]
-struct Shown {
-    notes: Vec<(String, Seen, Option<Memo>)>,
-    balances: Vec<Vec<u64>>,
-    history: Vec<Vec<TransactionSummary>>,
-}
+/// The history of both accounts. Transactions are named by where they are mined, since changing the
+/// encryption of a payment changes its ID.
+type History = [Vec<TransactionSummary>; 2];
 
 /// A wallet with two accounts, and what the test has given it so far.
 struct App {
@@ -486,13 +497,22 @@ impl App {
         *self.st.wallet_mut().db_mut() = db;
     }
 
-    fn rewind(&mut self, to: &ChainState) {
-        let height = u32::from(to.block_height());
-        self.st
-            .wallet_mut()
-            .truncate_to_chain_state(to.clone())
-            .unwrap();
-        self.scanned.split_off(&(height + 1));
+    /// Goes back to `to`, or as sync does, to a block at or before it that the wallet picks.
+    fn rewind(&mut self, to: &ChainState, rng: &mut TestRng) {
+        let target = to.block_height();
+        let db = self.st.wallet_mut();
+        let picked = rng.gen_bool(0.5).then(|| db.truncate_to_height(target));
+        let height = match picked {
+            Some(Ok(height)) => height,
+            // It has no block to pick, so it needs the state of the chain.
+            None | Some(Err(SqliteClientError::RequestedRewindInvalid { .. })) => {
+                db.truncate_to_chain_state(to.clone()).unwrap();
+                target
+            }
+            Some(Err(e)) => panic!("{e:?}"),
+        };
+        assert!(height <= target);
+        self.scanned.split_off(&(u32::from(height) + 1));
         self.has_records = false;
     }
 
@@ -774,13 +794,7 @@ impl App {
                 "{id:?}"
             );
             assert_eq!(seen.position, expected.position, "{id:?}");
-            if let Some(nullifier) = coin.nullifier {
-                assert_eq!(
-                    seen.nullifier.as_deref(),
-                    Some(&nullifier.to_bytes()[..]),
-                    "{id:?}"
-                );
-            }
+            assert_eq!(seen.nullifier, coin.nullifier, "{id:?}");
             assert!(
                 seen.spent_by.is_none() || seen.spent_by == expected.spent_by,
                 "{id:?}"
@@ -883,56 +897,54 @@ impl App {
         }
     }
 
-    fn shown(&self, chain: &Chain) -> Shown {
+    /// The mined history, once its amounts match the ledger. It leaves out PQ transparent coins,
+    /// which the wallet only shows in their own balance.
+    fn history(&self, chain: &Chain) -> History {
+        let ledger = chain.ledger();
+        let mut amounts = [BTreeMap::new(), BTreeMap::new()];
+        for (id, entry) in &ledger {
+            let coin = &entry.coin;
+            if coin.kind != Kind::PqTransparent {
+                let of = &mut amounts[coin.account];
+                of.entry(id.0).or_insert((0, 0)).0 += coin.value;
+                if let Some(spender) = entry.spent_by {
+                    of.entry(spender).or_insert((0, 0)).1 += coin.value;
+                }
+            }
+        }
         let places: HashMap<_, _> = (chain.blocks.iter())
             .flat_map(|block| {
                 let height = block.compact.height();
                 (block.txs.iter().enumerate()).map(move |(i, tx)| (tx.id, (height, i as u32 + 1)))
             })
             .collect();
-        let name = |id: TxId| {
-            let (height, index) = places[&id];
-            let mut bytes = [0; 32];
-            bytes[..4].copy_from_slice(&u32::from(height).to_be_bytes());
-            bytes[4..8].copy_from_slice(&index.to_be_bytes());
-            TxId::from_bytes(bytes)
-        };
-        let mut notes: Vec<_> = (self.notes().into_iter())
-            .map(|(id, mut seen)| {
-                let memo = self.memo(&id);
-                seen.spent_by = seen.spent_by.map(name);
-                (
-                    format!("{:?} {:?} {}", places[&id.0], id.1, id.2),
-                    seen,
-                    memo,
-                )
-            })
-            .collect();
-        notes.sort_by(|a, b| a.0.cmp(&b.0));
-        let history = self.accounts.map(|account| {
-            let rows = self
-                .st
-                .wallet()
-                .db()
-                .transaction_history_summaries(account)
-                .unwrap();
-            let mut rows: Vec<_> = (rows.into_iter())
-                .filter(|row| row.mined_height.is_some())
-                .map(|mut row| {
-                    // SQLite row IDs are local.
-                    row.transaction_id = 0;
-                    row.txid = name(row.txid);
-                    row
+        [0, 1].map(|index| {
+            let db = self.st.wallet().db();
+            let account = self.accounts[index];
+            let mut rows = db.transaction_history_summaries(account).unwrap();
+            rows.retain(|row| row.mined_height.is_some());
+            let shown: BTreeMap<_, _> = (rows.iter())
+                .map(|row| {
+                    let (received, spent) = (row.total_received, row.total_spent);
+                    let change = received as i64 - spent as i64;
+                    assert_eq!(row.account_balance_delta, change, "{row:?}");
+                    (row.txid, (received, spent))
                 })
                 .collect();
+            assert_eq!(shown.len(), rows.len(), "a transaction is listed twice");
+            assert_eq!(shown, amounts[index], "history of account {index}");
+            for row in &mut rows {
+                let (height, place) = places[&row.txid];
+                let mut name = [0; 32];
+                name[..4].copy_from_slice(&u32::from(height).to_be_bytes());
+                name[4..8].copy_from_slice(&place.to_be_bytes());
+                row.txid = TxId::from_bytes(name);
+                // SQLite row IDs are local.
+                row.transaction_id = 0;
+            }
             rows.sort_by_key(|row| *row.txid.as_ref());
             rows
-        });
-        Shown {
-            notes,
-            balances: self.accounts.map(|account| self.balances(account)).to_vec(),
-            history: history.to_vec(),
-        }
+        })
     }
 }
 
@@ -1054,51 +1066,47 @@ impl World {
             .collect()
     }
 
-    /// Makes a payment to `kind`, which only the wallet's records or compact blocks have.
-    fn pay_without_body(&mut self, account: usize, kind: Kind, compact: Option<CompactTx>) {
-        let id = self.random();
-        let compact = compact.map(|tx| CompactTx {
-            txid: id.to_vec(),
-            ..tx
-        });
+    /// Makes a payment to `kind` without a full transaction.
+    fn pay_without_body(&mut self, account: usize, kind: Kind) -> &mut Tx {
+        let id = TxId::from_bytes(self.random());
         let value = 50_000 + self.rng.gen_range(0..50_000);
         let coins = vec![self.coin(account, kind, value)];
-        let id = TxId::from_bytes(id);
         self.waiting.push(Tx {
             id,
-            compact,
+            compact: None,
             body: None,
             coins,
             spends: vec![],
         });
+        self.waiting.last_mut().unwrap()
     }
 
-    /// Makes a compact payment to the older pool that `key` receives in.
-    fn pay_older_pool<K: TestFvk>(&mut self, account: usize, kind: Kind, key: &K) {
-        let mut compact = CompactTx::default();
+    /// Makes a payment to Sapling or Orchard that only compact blocks have.
+    fn pay_older_pool(&mut self, account: usize, kind: Kind) {
         let network = *self.app.st.network();
-        self.pay_without_body(account, kind, None);
-        let mut tx = self.waiting.pop().unwrap();
-        compact.txid = tx.id.as_ref().to_vec();
-        let (value, height) = (tx.coins[0].value, self.chain.height() + 1);
+        let height = (self.chain.height() + 1).into();
         let sapling = self.chain.tip.final_sapling_tree().tree_size() as u32;
-        let (to, value) = (
-            AddressType::DefaultExternal,
-            Zatoshis::const_from_u64(value),
-        );
-        let rng = &mut self.rng;
-        key.add_output(
-            &mut compact,
-            &network,
-            height.into(),
-            None,
-            to,
-            value,
-            sapling,
-            rng,
-        );
+        let keys = self.app.ufvk(account);
+        let mut rng = TestRng::seed_from_u64(self.rng.next_u64());
+        let tx = self.pay_without_body(account, kind);
+        let mut compact = CompactTx {
+            txid: tx.id.as_ref().to_vec(),
+            ..Default::default()
+        };
+        let to = AddressType::DefaultExternal;
+        let value = Zatoshis::const_from_u64(tx.coins[0].value);
+        let (tx_out, rng) = (&mut compact, &mut rng);
+        let nullifier = if kind == Kind::Sapling {
+            let key = keys.sapling().unwrap();
+            key.add_output(tx_out, &network, height, None, to, value, sapling, rng)
+                .0
+        } else {
+            let key = keys.orchard().unwrap();
+            key.add_output(tx_out, &network, height, None, to, value, sapling, rng)
+                .to_bytes()
+        };
+        tx.coins[0].nullifier = Some(nullifier);
         tx.compact = Some(compact);
-        self.waiting.push(tx);
     }
 
     /// Makes an Ironwood payment that spends `spends`, at most two.
@@ -1119,7 +1127,7 @@ impl World {
             Nullifier::from_bytes(&bytes).unwrap()
         });
         for (nullifier, (_, coin)) in nullifiers.iter_mut().zip(&spends) {
-            *nullifier = coin.nullifier.unwrap();
+            *nullifier = Nullifier::from_bytes(&coin.nullifier.unwrap()).unwrap();
         }
         let txs = self.chain.txs().map(|(_, tx)| tx).chain(&self.waiting);
         let (_, paid) = beyond_the_window(txs);
@@ -1174,7 +1182,7 @@ impl World {
         let (tx, notes) = joinsplit(nullifiers, outputs, &ovk, expiry, &mut rng);
         for (coin, note) in coins.iter_mut().zip(notes) {
             let key = self.views[coin.account].payment_viewing_key();
-            coin.nullifier = Some(note.nullifier(key));
+            coin.nullifier = Some(note.nullifier(key).to_bytes());
         }
         coins.retain(|coin| coin.account < 2);
         let spends = spends.into_iter().map(|(id, _)| id).collect();
@@ -1194,21 +1202,28 @@ impl World {
         self.mixed += 1;
         let (tx, orchard, ironwood) = ordinary_mixed_payment(&self.app.st, input, &mut self.rng);
         let key: &FullViewingKey = self.app.st.test_account_orchard().unwrap();
+        // The Orchard note is change, since NU8 allows no Orchard payments to others.
+        let bundle = tx.orchard_bundle().unwrap();
+        let ivk = key.to_ivk(Scope::Internal);
+        let (orchard_note, _, _) = bundle
+            .decrypt_output_with_key(orchard.into(), &ivk)
+            .unwrap();
         let bundle = tx.ironwood_bundle().unwrap();
         let ivk = key.to_ivk(Scope::External);
-        let (note, _, _) = bundle
+        let (ironwood_note, _, _) = bundle
             .decrypt_output_with_key(ironwood.into(), &ivk)
             .unwrap();
         let coins = vec![
             Coin {
                 output: orchard.into(),
                 memo: Some("Orchard".into()),
+                nullifier: Some(orchard_note.nullifier(key).to_bytes()),
                 ..self.coin(0, Kind::Orchard, 50_000)
             },
             Coin {
                 output: ironwood.into(),
                 memo: Some("Ironwood".into()),
-                nullifier: Some(note.nullifier(key)),
+                nullifier: Some(ironwood_note.nullifier(key).to_bytes()),
                 ..self.coin(0, Kind::OldIronwood, 50_000)
             },
         ];
@@ -1232,14 +1247,15 @@ impl World {
         if count == 0 {
             return;
         }
-        // A wallet that has read only later blocks doesn't survive the rewind, see
-        // `a_rewind_below_all_blocks_read_forgets_their_notes`, so it reads one more first.
+        // A wallet that has read only later blocks doesn't survive the rewind, nor does one that has
+        // read none since the last rewind. It reads one more first, see
+        // `a_rewind_below_all_blocks_read_forgets_their_notes`.
         let next = old_tip - count as u32 + 1;
-        if (self.app.scanned.first_key_value()).is_some_and(|(first, _)| *first > next) {
+        if (self.app.scanned.first_key_value()).is_none_or(|(first, _)| *first > next) {
             self.app.scan_blocks(&self.chain, next..next + 1, true);
         }
         let dropped = self.chain.rewind(next - 1);
-        self.app.rewind(&self.chain.tip);
+        self.app.rewind(&self.chain.tip, &mut self.scan_rng);
         let known: HashSet<_> = self
             .chain
             .txs()
@@ -1270,8 +1286,8 @@ impl World {
     /// itself, so an app has to rewind.
     fn rewind_to_missing_payloads(&mut self) {
         if let Some(height) = self.app.first_without_payloads() {
-            self.app
-                .rewind(&self.chain.blocks[(height - ACTIVATION) as usize].before);
+            let before = &self.chain.blocks[(height - ACTIVATION) as usize].before;
+            self.app.rewind(before, &mut self.scan_rng);
             let tip = self.chain.height().into();
             self.app.st.wallet_mut().update_chain_tip(tip).unwrap();
         }
@@ -1282,30 +1298,17 @@ impl World {
         let together = match step {
             Step::PayTransparent { together, .. }
             | Step::PayIronwood { together, .. }
-            | Step::PayPqTransparent { together, .. }
             | Step::Spend { together, .. } => *together,
             _ => false,
         };
         if !together {
             self.mine_waiting();
         }
-        let before_nu9 = self.chain.height() + 1 < NU9;
         match step {
-            Step::PaySapling { account } if before_nu9 => {
-                let key = self.app.ufvk(*account).sapling().unwrap().clone();
-                self.pay_older_pool(*account, Kind::Sapling, &key);
-            }
-            Step::PayOrchard { account } if before_nu9 => {
-                let key = self.app.ufvk(*account).orchard().unwrap().clone();
-                self.pay_older_pool(*account, Kind::Orchard, &key);
-            }
-            Step::PayMixed if before_nu9 => self.pay_mixed(),
-            Step::PaySapling { .. } | Step::PayOrchard { .. } | Step::PayMixed => {}
-            Step::PayTransparent { account, .. } => {
-                self.pay_without_body(*account, Kind::Transparent, None);
-            }
-            Step::PayPqTransparent { account, .. } => {
-                self.pay_without_body(*account, Kind::PqTransparent, None);
+            Step::PayOlderPool { account, kind } => self.pay_older_pool(*account, *kind),
+            Step::PayMixed => self.pay_mixed(),
+            Step::PayTransparent { account, kind, .. } => {
+                self.pay_without_body(*account, *kind);
             }
             Step::PayIronwood {
                 to, pq_transparent, ..
@@ -1328,12 +1331,7 @@ impl World {
                 spends.truncate(2);
                 let total: u64 = spends.iter().map(|(_, coin)| coin.value).sum();
                 if total >= 40_000 {
-                    let to = |account, hybrid| To {
-                        account,
-                        address: 200,
-                        hybrid,
-                        damage: false,
-                    };
+                    let to = |account, hybrid| To::new(account, 200, hybrid);
                     let payee = to(if *to_own { 1 - account } else { 2 }, *hybrid);
                     // Without change, all of the rest goes to someone else.
                     let rest = match change {
@@ -1352,12 +1350,7 @@ impl World {
                 spends.truncate(2);
                 let total: u64 = spends.iter().map(|(_, coin)| coin.value).sum();
                 if total > 0 {
-                    let to = |account| To {
-                        account,
-                        address: 0,
-                        hybrid: *hybrid,
-                        damage: false,
-                    };
+                    let to = |account| To::new(account, 0, *hybrid);
                     let to = [
                         (to(0), Scope::Internal, total - 800),
                         (to(2), Scope::External, 0),
@@ -1411,8 +1404,8 @@ impl World {
         self.app.check(&self.chain, self.forgotten_at);
     }
 
-    /// Runs all steps, then lets the wallet catch up. Returns what it shows.
-    async fn run_all(&mut self, steps: &[Step]) -> Shown {
+    /// Runs all steps, then lets the wallet catch up. Returns its history.
+    async fn run_all(&mut self, steps: &[Step]) -> History {
         for step in steps {
             self.run(step).await;
         }
@@ -1423,13 +1416,13 @@ impl World {
         self.app
             .catch_up(world, Order::Random, &mut self.scan_rng)
             .await;
-        self.app.shown(&self.chain)
+        self.app.history(&self.chain)
     }
 }
 
 async fn check_case(case: &Case) {
     let mut world = World::new(case.seed, false);
-    let shown = world.run_all(&case.steps).await;
+    let history = world.run_all(&case.steps).await;
     let chain = &world.chain;
 
     // The seed and the saved number of addresses restore everything, in any order.
@@ -1450,8 +1443,8 @@ async fn check_case(case: &Case) {
         .catch_up((chain, &world.bodies), Order::Random, rng)
         .await;
     assert_eq!(
-        restored.shown(chain),
-        shown,
+        restored.history(chain),
+        history,
         "a restored wallet shows something else"
     );
 
@@ -1475,40 +1468,40 @@ async fn check_case(case: &Case) {
     let mut regular = World::new(case.seed, true);
     assert_eq!(
         regular.run_all(&case.steps).await,
-        shown,
+        history,
         "delivery changes what is shown"
     );
 }
 
-/// `PROPTEST_CASES` cases, or few enough for every pull request.
-fn config() -> ProptestConfig {
-    let mut config = ProptestConfig::default();
-    if std::env::var_os("PROPTEST_CASES").is_none() {
+#[test]
+fn a_wallet_shows_what_the_chain_pays_it() {
+    let mut config = ProptestConfig {
+        source_file: Some(file!()),
+        ..ProptestConfig::default()
+    };
+    let mut runner = if std::env::var_os("PROPTEST_CASES").is_some() {
+        TestRunner::new(config)
+    } else {
+        // The same cases each time, so that a pull request fails only for what it changes.
         config.cases = 12;
-    }
-    config
-}
-
-proptest! {
-    #![proptest_config(config())]
-
-    #[test]
-    fn a_wallet_shows_what_the_chain_pays_it(case in cases()) {
+        let rng = proptest::test_runner::TestRng::deterministic_rng(config.rng_algorithm);
+        TestRunner::new_with_rng(config, rng)
+    };
+    let result = runner.run(&cases(), |case| {
         futures::executor::block_on(check_case(&case));
+        Ok(())
+    });
+    if let Err(e) = result {
+        panic!("{e}\n{runner}");
     }
 }
 
 /// Pays the hybrid address of the first account at `index`, in a block of its own.
 fn pay_address(world: &mut World, index: u32) -> CoinId {
-    let to = |account| To {
-        account,
-        address: 0,
-        hybrid: true,
-        damage: false,
-    };
     let known = world.issued[0].max(WINDOW);
     let address = (index * 256).div_ceil(known) as u8;
-    let to = [To { address, ..to(0) }, to(2)].map(|to| (to, Scope::External, 50_000));
+    let to = [To::new(0, address, true), To::new(2, 0, true)];
+    let to = to.map(|to| (to, Scope::External, 50_000));
     world.pay_ironwood(vec![], 2, to);
     let (id, coin) = world.waiting[0].ids().next().unwrap();
     assert_eq!(coin.address, Some(index));
@@ -1550,15 +1543,8 @@ fn a_payment_far_past_the_paid_addresses_needs_the_saved_address_count() {
 fn a_hybrid_note_found_after_its_transaction_was_downloaded_has_its_memo() {
     let mut world = World::new(0, false);
     world.issued[0] = 16;
-    let to = |account, address, hybrid| {
-        let to = To {
-            account,
-            address,
-            hybrid,
-            damage: false,
-        };
-        (to, Scope::External, 50_000)
-    };
+    let to =
+        |account, address, hybrid| (To::new(account, address, hybrid), Scope::External, 50_000);
     // Addresses 5 and 12 of the 16 that the first account gave out.
     world.pay_ironwood(vec![], 2, [to(0, 80, true), to(2, 0, true)]);
     world.mine();
@@ -1590,15 +1576,16 @@ fn a_hybrid_note_found_after_its_transaction_was_downloaded_has_its_memo() {
 fn a_rewind_below_all_blocks_read_forgets_their_notes() {
     let mut world = World::new(0, false);
     let start = world.chain.height();
-    let key = world.app.ufvk(0).sapling().unwrap().clone();
     for _ in 0..2 {
-        world.pay_older_pool(0, Kind::Sapling, &key);
+        world.pay_older_pool(0, Kind::Sapling);
         world.mine();
     }
     let tip = world.chain.height();
     world.app.scan_blocks(&world.chain, tip..tip + 1, false);
     world.chain.rewind(start);
-    world.app.rewind(&world.chain.tip);
+    let db = world.app.st.wallet_mut();
+    db.truncate_to_chain_state(world.chain.tip.clone()).unwrap();
+    world.app.scanned.clear();
     world.mine_through(tip);
     let rng = &mut world.scan_rng;
     (world.app).scan(&world.chain, Order::OldestFirst, false, 1_000, rng);
