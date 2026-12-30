@@ -1663,6 +1663,31 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
 }
 
 #[cfg(feature = "orchard")]
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api::IronwoodSpendLookup
+    for WalletDb<C, P, CL, R>
+{
+    fn matching_ironwood_nullifiers<'a>(
+        &self,
+        candidates: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<HashSet<[u8; 32]>, Self::Error> {
+        use rusqlite::types::Value;
+        use std::rc::Rc;
+
+        let values: Vec<_> = candidates.map(|nf| Value::Blob(nf.to_vec())).collect();
+        if values.is_empty() {
+            return Ok(HashSet::new());
+        }
+        // The unique index on nf covers the entire lookup, including spent notes.
+        let mut stmt = self
+            .conn
+            .borrow()
+            .prepare_cached("SELECT nf FROM ironwood_received_notes WHERE nf IN rarray(?1)")?;
+        let rows = stmt.query_map([Rc::new(values)], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+#[cfg(feature = "orchard")]
 impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api::HybridAddressStore
     for WalletDb<C, P, CL, R>
 {
@@ -3218,15 +3243,19 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
 {
     fn put_block_with_transactions(
         &mut self,
+        expected_tip: Option<(BlockHeight, BlockHash)>,
         prior: &ChainState,
         block: ScannedBlock<AccountUuid>,
         transactions: Vec<DecryptedTransaction<'_, Transaction, AccountUuid>>,
     ) -> Result<(), SqliteClientError> {
         self.transactionally(|db| {
-            if u32::from(prior.block_height()).checked_add(1) != Some(u32::from(block.height()))
-                || db
-                    .block_max_scanned()?
-                    .is_some_and(|last| last.block_height() >= block.height())
+            let tip = db.get_max_height_hash()?;
+            if tip != expected_tip
+                || u32::from(prior.block_height()).checked_add(1) != Some(u32::from(block.height()))
+                || tip.is_some_and(|(height, hash)| {
+                    height > prior.block_height()
+                        || (height == prior.block_height() && hash != prior.block_hash())
+                })
             {
                 return Err(SqliteClientError::CorruptedData(
                     "Block no longer follows the wallet scan".into(),
