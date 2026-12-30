@@ -277,10 +277,10 @@ To try an output with the address `(s, j)`:
 5. The note's recipient must be the address `(s, j)` itself. Otherwise ignore the output: someone
    mixed the keys of two addresses, perhaps to learn whether one wallet has both.
 
-Read an output from the full transaction. The start of `enc_ciphertext` in a compact block has no
-authentication, and a compact block has no payload. Before it trusts a full transaction, a wallet
-must check that it has the transaction ID that the compact block gives, and that its nullifiers,
-`cmx`, `epk` and the first 52 bytes of `enc_ciphertext` are those of the compact block. A compact
+An opted-in compact block carries the complete payload and the first 52 bytes of
+`enc_ciphertext`. This prefix is unauthenticated. Check the transaction ID, payloads,
+nullifiers, `cmx`, `epk` and encrypted prefixes against the full transaction, then
+authenticate the complete note before crediting it. A compact
 block lists the nullifier that is paired with an output in `ironwoodActions`, and the others in
 `ironwoodSpendNullifiers`.
 

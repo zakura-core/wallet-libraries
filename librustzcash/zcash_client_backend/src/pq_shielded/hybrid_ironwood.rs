@@ -42,7 +42,10 @@ mod tests;
 mod tracker;
 
 pub use build::create;
-pub use scan::{AccountDiscovery, BlockScanPlan, ScanMode, WalletScanner, validate_compact_range};
+pub use scan::{
+    AccountDiscovery, BlockScanPlan, ScanMode, WalletScanner, compact_request,
+    validate_compact_range,
+};
 pub use tags::{TAG_LEN, Tag, tag};
 pub use tracker::{AccountTracker, DiscoveredOutputs, IncomingTracker, ReceivedOutput, SentOutput};
 
