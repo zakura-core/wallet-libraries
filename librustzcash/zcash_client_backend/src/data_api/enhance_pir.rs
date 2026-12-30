@@ -376,3 +376,30 @@ pub trait EnhancePirWrite: EnhancePirRead {
 /// Contracts for storage implementers. Applications should use [`EnhancePirWrite`].
 #[cfg(feature = "orchard")]
 pub mod storage;
+
+/// The local chain evidence for a pending transaction, captured before a download.
+#[cfg(feature = "orchard")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnhancementContext {
+    /// Locally known location, if mined.
+    pub mined: Option<(BlockHeight, BlockHash)>,
+    /// JoinSplit data used to credit this transaction during compact scanning.
+    pub compact: Option<CompactTx>,
+}
+
+/// Compare a response against the scanned chain and retrieval policy in the same write.
+#[cfg(feature = "orchard")]
+pub trait EnhancementStore: EnhancePirRead {
+    /// Only return a context while public retrieval is permitted and still pending.
+    fn public_context(&self, id: TxId) -> Result<Option<EnhancementContext>, Self::Error>;
+    /// Return false without writing if the context or route has changed.
+    fn apply_public(
+        &mut self,
+        expected: &EnhancementContext,
+        tx: super::DecryptedTransaction<
+            '_,
+            zcash_primitives::transaction::Transaction,
+            Self::AccountId,
+        >,
+    ) -> Result<bool, Self::Error>;
+}

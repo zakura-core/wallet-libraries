@@ -747,6 +747,43 @@ impl<CaErr, DbErr, TrErr> From<tonic::Status> for Error<CaErr, DbErr, TrErr> {
     }
 }
 
+/// Fetch only public enhancement work with GetTransaction, separately from range scanning.
+/// Call this only on a connection authorized to see the public transaction IDs.
+#[cfg(all(feature = "sync", feature = "hybrid-kem"))]
+pub async fn enhance_public<P: Parameters, ChT, D: crate::data_api::enhance_pir::EnhancementStore>(
+    client: &mut CompactTxStreamerClient<ChT>,
+    params: &P,
+    network: crate::pq_shielded::hybrid_ironwood::Network,
+    db: &mut D,
+) -> Result<usize, crate::pq_shielded::hybrid_ironwood::EnhancementError<D::Error, tonic::Status>>
+where
+    ChT: GrpcService<TonicBody>,
+    ChT::Error: Into<StdError>,
+    ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    use zcash_protocol::consensus::BranchId;
+    crate::pq_shielded::hybrid_ironwood::enhance_public(params, network, db, async |id, height| {
+        let reply = client
+            .get_transaction(service::TxFilter {
+                hash: id.as_ref().to_vec(),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        if height.is_some_and(|h| u64::from(h) != reply.height) {
+            return Err(tonic::Status::data_loss("Unexpected mined height"));
+        }
+        let bytes = reply.data.as_slice();
+        let branch = height
+            .map(|h| BranchId::for_height(params, h))
+            .unwrap_or(BranchId::Nu9);
+        crate::data_api::read_history_transaction(bytes, branch)
+            .map_err(|_| tonic::Status::data_loss("Invalid transaction"))
+    })
+    .await
+}
+
 #[cfg(all(test, feature = "sync", feature = "orchard"))]
 mod tests {
     use std::{

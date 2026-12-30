@@ -739,6 +739,10 @@ pub trait ReceivedShieldedOutput {
     /// Returns a [`TransferType`] value that is determined based upon what type of key was used to
     /// decrypt the transaction.
     fn transfer_type(&self) -> TransferType;
+    /// Whether the receiver alone omits information required to pay this address.
+    fn incomplete_address(&self) -> bool {
+        false
+    }
     /// Returns whether or not the received output is counted as wallet-internal change, for the
     /// purpose of display.
     fn is_change(&self) -> bool;
@@ -952,6 +956,9 @@ impl<AccountId: Copy> ReceivedShieldedOutput
     }
     fn is_change(&self) -> bool {
         self.transfer_type() == TransferType::AccountInternal
+    }
+    fn incomplete_address(&self) -> bool {
+        self.incomplete_address
     }
     fn nullifier(&self) -> Option<&::orchard::note::Nullifier> {
         None

@@ -284,3 +284,85 @@ fn hybrid_scan_rejects_a_key_registered_during_the_first_read() {
     st.scan_cached_blocks(height, 1);
     assert_eq!(receipt_count(&st, &tx), 2);
 }
+
+use zcash_client_backend::{
+    data_api::{
+        enhance_pir::{EnhancePirRead, EnhancementMode, TransactionEnhancementWork},
+        transparent_ledger::TransparentLedgerMode,
+    },
+    pq_shielded::hybrid_ironwood::{Network, enhance_public},
+    wallet::NoteId,
+};
+use zcash_protocol::ShieldedPool;
+
+const NETWORK: Network = Network::regtest([5; 32]);
+
+fn ready_wallet() -> Wallet {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(5);
+    st
+}
+
+#[tokio::test]
+async fn mixed_receipt_uses_one_public_download_and_keeps_both_notes() {
+    let mut st = ready_wallet();
+    let params = *st.network();
+    let (tx, _) = payment_pair(&st, 9);
+    let id = tx.txid();
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    let mut body = Some(tx);
+    let mut calls = 0;
+    let result = enhance_public(&params, NETWORK, db, async |req, at| {
+        if req != id {
+            return Err("unexpected funding request");
+        }
+        assert_eq!(at, Some(height));
+        calls += 1;
+        Ok(body.take().unwrap())
+    })
+    .await;
+    assert_eq!(result.unwrap(), 1);
+    assert_eq!(calls, 1);
+    for (index, text) in [(0, "hybrid"), (1, "ordinary")] {
+        let note = NoteId::new(id, ShieldedPool::Ironwood, index);
+        assert_eq!(
+            db.get_memo(note).unwrap(),
+            Some(text.parse::<Memo>().unwrap())
+        );
+    }
+    let count:u32=st.wallet().conn().query_row("SELECT COUNT(*) FROM ironwood_received_notes n JOIN transactions t ON n.transaction_id=t.id_tx WHERE t.txid=?1",
+        [id.as_ref()],|row|row.get(0)).unwrap();
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
+async fn private_enhancement_never_falls_back_to_public_transport() {
+    let mut st = ready_wallet();
+    let params = *st.network();
+    let (tx, _) = payment_pair(&st, 9);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::PrivateIronwood);
+    let before = db.transaction_enhancement_work().unwrap();
+    assert!(
+        before
+            .iter()
+            .any(|work| matches!(work, TransactionEnhancementWork::Private(_)))
+    );
+    let applied = enhance_public(&params, NETWORK, db, async |_, _| -> Result<_, ()> {
+        panic!("private lookup")
+    })
+    .await
+    .unwrap();
+    assert_eq!(applied, 0);
+    assert_eq!(before, db.transaction_enhancement_work().unwrap());
+}
