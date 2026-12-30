@@ -74,13 +74,20 @@ struct Payment {
     note_key: NoteKey,
 }
 
+/// Keep chain order for channel recovery and index commitments for replay.
+#[derive(Clone, Default, PartialEq)]
+struct PaymentHistory {
+    ordered: Vec<Payment>,
+    seen: HashSet<[u8; 32]>,
+}
+
 /// What a sender keeps to tag its outputs.
 #[derive(Clone, PartialEq)]
 pub(super) struct OutgoingTracker {
     network: Network,
     /// The payments to each Ironwood address, in order. Which of them opened a channel depends
     /// on the ML-KEM key of the address too, and that is not on the chain.
-    payments: HashMap<[u8; 43], Arc<Vec<Payment>>>,
+    payments: HashMap<[u8; 43], Arc<PaymentHistory>>,
     change: Counters,
 }
 
@@ -92,21 +99,34 @@ impl OutgoingTracker {
         if to == key.payment_viewing_key().address_at(0u32, Scope::Internal) {
             self.change.follow(&self.network, &tag, &cmx);
         } else {
-            let payments = self.payments.entry(to.to_raw_address_bytes()).or_default();
-            // Reading a transaction again must not change which counters follow which payment.
-            if payments.iter().all(|payment| payment.cmx != cmx) {
-                Arc::make_mut(payments).push(Payment {
+            self.record(
+                &to,
+                Payment {
                     tag,
                     cmx,
                     note_key: *note_key,
-                });
-            }
+                },
+            );
         }
+    }
+
+    fn record(&mut self, to: &orchard::Address, payment: Payment) {
+        let history = self.payments.entry(to.to_raw_address_bytes()).or_default();
+        // A repeated read must neither reorder payments nor copy shared history.
+        if history.seen.contains(&payment.cmx) {
+            return;
+        }
+        let history = Arc::make_mut(history);
+        history.seen.insert(payment.cmx);
+        history.ordered.push(payment);
     }
 
     /// The channel that the last first payment to `to` opened, with its counters so far.
     fn channel(&self, to: &Address) -> Option<Counters> {
-        let payments = self.payments.get(&to.ironwood().to_raw_address_bytes())?;
+        let payments = &self
+            .payments
+            .get(&to.ironwood().to_raw_address_bytes())?
+            .ordered;
         let first = first_tag(&self.network.genesis, to);
         let opened = payments.iter().rposition(|payment| payment.tag == first)?;
         let secret = channel_secret(&payments[opened].note_key);
@@ -174,7 +194,7 @@ fn commitment(note: &orchard::Note) -> [u8; 32] {
 }
 
 /// A payment that the account received, or its change.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ReceivedOutput {
     /// The position among the Ironwood outputs of the transaction.
     pub index: usize,
@@ -186,8 +206,16 @@ pub struct ReceivedOutput {
     pub memo: [u8; 512],
 }
 
+impl fmt::Debug for ReceivedOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReceivedOutput")
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A payment that the account sent to an address other than that of its change.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SentOutput {
     /// The position among the Ironwood outputs of the transaction.
     pub index: usize,
@@ -195,6 +223,14 @@ pub struct SentOutput {
     pub note: orchard::Note,
     /// Its memo.
     pub memo: [u8; 512],
+}
+
+impl fmt::Debug for SentOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SentOutput")
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What an account received and sent with one transaction.
@@ -302,7 +338,11 @@ impl AccountTracker {
         self.incoming.address(index)
     }
 
-    /// Whether a tagged scan should fetch this transaction.
+    /// Whether this tag might identify a receipt or change for this account.
+    ///
+    /// Also fetch every transaction whose nullifiers spend a note of this account.
+    /// A payment without change can have no matching tag. Pass transactions selected
+    /// by either rule to [`Self::read_tagged`] in chain order.
     pub fn watches(&self, tag: &Tag) -> bool {
         self.incoming.watches(tag) || self.change.expected.contains_key(&lookup(tag))
     }
@@ -331,7 +371,8 @@ impl AccountTracker {
 
     /// Reads only those outputs of a transaction whose tags the account watches for, and what it
     /// sent.
-    /// This finds the same as [`Self::read`] if it began before the account's first payment,
+    /// Fetch both tag matches and spends as described in [`Self::watches`].
+    /// This finds the same as [`Self::read`] if scanning began before the account's first payment,
     /// every sender follows the scheme and no payment is mined before the first one of its channel.
     pub fn read_tagged(&mut self, transaction: &Transaction) -> DiscoveredOutputs {
         self.read_transaction(transaction, true)
@@ -634,31 +675,37 @@ mod tests {
         let to = key.receiver_at(0u32, Scope::External);
         let mut sender = AccountTracker::new(Network::TESTNET, key).sending;
         let sequence = Counters::new(Sequence::Channel, channel_secret(&[3; 32]));
-        let mut history = vec![Payment {
+        let first = Payment {
             tag: first_tag(&Network::TESTNET.genesis, &to),
             cmx: [0; 32],
             note_key: [3; 32],
-        }];
+        };
+        sender.record(to.ironwood(), first.clone());
+        let mut n = 1u64;
         for count in [100, 1000, 10000] {
-            while history.len() < count {
-                let n = history.len() as u64;
+            while n < count {
                 let mut cmx = [0; 32];
                 cmx[..8].copy_from_slice(&n.to_le_bytes());
                 let tag = sequence.tag(&Network::TESTNET, sequence.next + n - 1, &cmx);
-                history.push(Payment {
-                    tag,
-                    cmx,
-                    note_key: [4; 32],
-                });
+                sender.record(
+                    to.ironwood(),
+                    Payment {
+                        tag,
+                        cmx,
+                        note_key: [4; 32],
+                    },
+                );
+                n += 1;
             }
-            sender.payments.insert(
-                to.ironwood().to_raw_address_bytes(),
-                Arc::new(history.clone()),
-            );
-            assert_eq!(
-                sender.channel(&to).unwrap().next,
-                sequence.next + count as u64 - 1
-            );
+            let prior = sender.clone();
+            sender.record(to.ironwood(), first.clone());
+            let address = to.ironwood().to_raw_address_bytes();
+            assert!(Arc::ptr_eq(
+                &sender.payments[&address],
+                &prior.payments[&address]
+            ));
+            assert_eq!(sender.payments[&address].ordered.len() as u64, count);
+            assert_eq!(sender.channel(&to).unwrap().next, sequence.next + count - 1);
         }
     }
 
