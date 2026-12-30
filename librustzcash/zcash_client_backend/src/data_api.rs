@@ -2126,12 +2126,14 @@ pub trait IronwoodSpendLookup: WalletRead {
 /// On error, neither scan progress nor any transaction may remain written.
 #[cfg(feature = "orchard")]
 pub trait AtomicBlockWrite: WalletRead {
-    /// Commit only if the wallet still has the height and hash observed at planning
-    /// and the block follows the supplied prior state. Check both inside the write.
+    /// Inside the write, verify that the scanned tip and the entire set of switched
+    /// accounts and keys still match the plan, and the block follows the supplied
+    /// prior state. An account registered during download may have missed a payment.
     /// An initial scan may start from a prior state outside the stored range.
     fn put_block_with_transactions(
         &mut self,
         expected_tip: Option<(BlockHeight, BlockHash)>,
+        expected_keys: &HashMap<Self::AccountId, orchard::keys::FullViewingKey>,
         prior: &chain::ChainState,
         block: ScannedBlock<Self::AccountId>,
         transactions: Vec<DecryptedTransaction<'_, Transaction, Self::AccountId>>,

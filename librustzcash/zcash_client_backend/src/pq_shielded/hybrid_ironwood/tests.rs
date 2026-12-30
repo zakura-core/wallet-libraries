@@ -791,7 +791,7 @@ fn a_note_needs_both_secrets_and_all_of_the_payload() {
             .is_none()
     );
 
-    for position in [0, 383, 384, 1919, 1920, OPAQUE_PAYLOAD_LEN - 1] {
+    for position in [0, 1497, 1498, 1657, 1658, OPAQUE_PAYLOAD_LEN - 1] {
         let mut changed = item.payload.as_bytes().to_vec();
         changed[position] ^= 1;
         let payload = &OpaquePayload::from_bytes(changed).unwrap();
@@ -1001,4 +1001,87 @@ fn a_full_transaction_must_match_its_compact_form() {
         change(&mut changed);
         assert!(!is_compact_form(&changed, &tx));
     }
+}
+
+#[test]
+fn compact_trials_discover_unexpected_tags_and_expand_the_window() {
+    let mut rng = StdRng::seed_from_u64(22);
+    let bob = account(2);
+    let sender = AccountTracker::new(NETWORK, account(1));
+    let recipient = AccountTracker::new(NETWORK, bob.clone());
+    let unrelated = AccountTracker::new(NETWORK, account(3));
+    let mut windows = [recipient.trial_window()];
+    for index in [9u32, 18] {
+        let address = bob.receiver_at(index, Scope::External);
+        let tx = pay_unmined(
+            &sender,
+            vec![vec![
+                Pay::Tagged(address.clone(), 1, [99; 32]),
+                Pay::Today(*address.ironwood(), 1),
+            ]],
+            &mut rng,
+        );
+        let compact = CompactTx {
+            txid: tx.txid().as_ref().to_vec(),
+            ironwood_bundle_variant: 1,
+            ironwood_opaque_payloads: outputs(&tx)
+                .map(|(_, item)| item.payload.as_bytes().to_vec())
+                .collect(),
+            ironwood_actions: outputs(&tx)
+                .map(|(_, item)| CompactOrchardAction {
+                    nullifier: item.rho.to_bytes().to_vec(),
+                    cmx: item.output.cmx().to_bytes().to_vec(),
+                    ephemeral_key: item.output.ephemeral_key().0.to_vec(),
+                    ciphertext: item.output.enc_ciphertext()[..52].to_vec(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(scan::trial_transaction(&mut windows, &compact).unwrap());
+        assert!(!scan::trial_transaction(&mut [unrelated.trial_window()], &compact).unwrap());
+        let block = CompactBlock {
+            height: 1,
+            hash: vec![1; 32],
+            prev_hash: vec![0; 32],
+            ironwood_opaque_payloads_included: true,
+            vtx: vec![compact],
+            ..Default::default()
+        };
+        let valid = |b| validate_compact_range(std::slice::from_ref(b), 1.into(), 1.into()).is_ok();
+        assert!(valid(&block));
+        for change in [
+            |tx: &mut CompactTx| tx.ironwood_bundle_variant = 2,
+            |tx: &mut CompactTx| drop(tx.ironwood_opaque_payloads.pop()),
+            |tx: &mut CompactTx| tx.ironwood_opaque_payloads[0].truncate(1689),
+            |tx: &mut CompactTx| tx.ironwood_opaque_payloads[0].resize(1952, 0),
+        ] {
+            let mut bad = block.clone();
+            change(&mut bad.vtx[0]);
+            assert!(!valid(&bad));
+        }
+    }
+    assert!(recipient.address(18u32).is_none());
+}
+
+#[test]
+fn require_complete_linked_ranges_even_without_payments() {
+    let block = |n: u8| CompactBlock {
+        height: n.into(),
+        hash: vec![n; 32],
+        prev_hash: vec![n - 1; 32],
+        ironwood_opaque_payloads_included: true,
+        ..Default::default()
+    };
+    let valid =
+        |blocks: &[CompactBlock]| validate_compact_range(blocks, 1.into(), 3.into()).is_ok();
+    assert!(!valid(&[]));
+    assert!(!valid(&[block(1), block(2)]));
+    assert!(!valid(&[block(1), block(3)]));
+    let mut missing = block(2);
+    missing.ironwood_opaque_payloads_included = false;
+    assert!(!valid(&[block(1), missing, block(3)]));
+    let mut fork = block(2);
+    fork.prev_hash[0] ^= 1;
+    assert!(!valid(&[block(1), fork, block(3)]));
+    assert!(valid(&[block(1), block(2), block(3)]));
 }

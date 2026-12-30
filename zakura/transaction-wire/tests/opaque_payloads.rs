@@ -30,13 +30,13 @@ fn independent_digest_vectors() {
     let entry = [1; OPAQUE_PAYLOAD_LEN];
     assert_eq!(
         hex::encode(ironwood_opaque_payload_hash(&entry)),
-        "5881fa5847ce110794c6d8e06640426dbdee96b37e7a0b01e657326380f9af5e"
+        "ef17bf1353ed2753b6ea9ab984488570f6549d08629d98dfa4cd9a43e9248ee9"
     );
     assert_eq!(
         hex::encode(ironwood_opaque_payloads_digest([
             entry.as_slice(),
             &[2; OPAQUE_PAYLOAD_LEN]
         ])),
-        "a7eadb78bcaeb1d4aafda01fb93a9655d5c2eeb728c2e62d0836ffe542f6dbb9"
+        "09fae0b3a41b1c87c6a9224097692417812e63d80d6dfd74afa32ed5a4bd6d61"
     );
 }

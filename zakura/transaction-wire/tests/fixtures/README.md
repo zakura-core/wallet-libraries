@@ -36,7 +36,7 @@ two switches and mixed payment come from [Zakura’s NU9 fixtures](https://githu
 Each proof is replaced with one byte and its lengths adjusted. The original
 effects and anchors are unchanged. These fixtures exercise parsing only.
 
-The `retired-1600-*.bin` files preserve the last JoinSplit examples with
-1,600 bytes per output. The replacement examples use 1,952 bytes per output
-and the effects and anchors of the matching NU9 transactions in Zakura.
-Their one-byte proof placeholders are for parsing only.
+The `retired-1600-*.bin` and `retired-1952-*.bin` files preserve the previous
+JoinSplit widths as rejection cases. Current examples use 1,690 bytes per
+output and retain the effects and anchors of the signed Zakura examples.
+The one-byte proof placeholders exercise parsing only.
