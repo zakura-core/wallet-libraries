@@ -20,11 +20,11 @@ tonic = { version = "0.14", default-features = false, features = ["channel", "tl
 ureq = { version = "3", features = ["json"] }
 zip32 = "0.2"
 
-orchard = { package = "zakura-orchard", git = "https://github.com/zakura-core/common.git", rev = "352d8a687aa320fdcb1f11c662520e5a9ef28dc5", features = ["zip32-addresses"] }
-transparent = { package = "zakura-transparent", git = "https://github.com/zakura-core/common.git", rev = "352d8a687aa320fdcb1f11c662520e5a9ef28dc5" }
-zcash_keys = { package = "zakura-keys", git = "https://github.com/zakura-core/common.git", rev = "352d8a687aa320fdcb1f11c662520e5a9ef28dc5" }
-zcash_primitives = { package = "zakura-primitives", git = "https://github.com/zakura-core/common.git", rev = "352d8a687aa320fdcb1f11c662520e5a9ef28dc5" }
-zcash_protocol = { package = "zakura-protocol", git = "https://github.com/zakura-core/common.git", rev = "352d8a687aa320fdcb1f11c662520e5a9ef28dc5", features = ["local-consensus"] }
+orchard = { package = "zakura-orchard", git = "https://github.com/zakura-core/common.git", rev = "4629529dfe6a5418cdefb731553e55224bfc2b32", features = ["zip32-addresses"] }
+transparent = { package = "zakura-transparent", git = "https://github.com/zakura-core/common.git", rev = "4629529dfe6a5418cdefb731553e55224bfc2b32" }
+zcash_keys = { package = "zakura-keys", git = "https://github.com/zakura-core/common.git", rev = "4629529dfe6a5418cdefb731553e55224bfc2b32" }
+zcash_primitives = { package = "zakura-primitives", git = "https://github.com/zakura-core/common.git", rev = "4629529dfe6a5418cdefb731553e55224bfc2b32" }
+zcash_protocol = { package = "zakura-protocol", git = "https://github.com/zakura-core/common.git", rev = "4629529dfe6a5418cdefb731553e55224bfc2b32", features = ["local-consensus"] }
 
 hybrid-mini-wallet = { path = "../hybrid-mini-wallet" }
 zakura-pq-keys = { path = "../pq-keys" }
