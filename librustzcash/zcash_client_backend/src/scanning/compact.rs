@@ -29,6 +29,9 @@ use {
     },
 };
 
+#[cfg(feature = "hybrid-kem")]
+use {crate::scan::DecryptedOutput, std::collections::HashMap, zcash_protocol::TxId};
+
 #[cfg(not(feature = "orchard"))]
 use std::marker::PhantomData;
 
@@ -105,6 +108,10 @@ pub(crate) struct BatchRunners<
     TO: OrchardTasks<IvkTag>,
     TI: IronwoodTasks<IvkTag>,
 > {
+    /// Ironwood notes that were read from full transactions, by transaction and output.
+    #[cfg(feature = "hybrid-kem")]
+    pub(crate) delivered:
+        HashMap<TxId, HashMap<usize, DecryptedOutput<IvkTag, IronwoodDomain, ()>>>,
     sapling: TaggedSaplingBatchRunner<IvkTag, TS>,
     #[cfg(feature = "orchard")]
     orchard: TaggedOrchardBatchRunner<IvkTag, TO>,
@@ -126,6 +133,8 @@ where
         scanning_keys: &ScanningKeys<AccountId, IvkTag>,
     ) -> Self {
         BatchRunners {
+            #[cfg(feature = "hybrid-kem")]
+            delivered: HashMap::new(),
             sapling: BatchRunner::new(
                 batch_size_threshold,
                 scanning_keys
@@ -152,6 +161,26 @@ where
             #[cfg(not(feature = "orchard"))]
             orchard: PhantomData,
         }
+    }
+
+    /// Check delivered notes before this block consumes them. Notes for later
+    /// transactions stay queued until their block is scanned.
+    #[cfg(feature = "hybrid-kem")]
+    pub(crate) fn delivered_notes_match(&self, block: &CompactBlock) -> bool {
+        use orchard::note::ExtractedNoteCommitment;
+
+        self.delivered.is_empty()
+            || block.vtx.iter().all(|tx| {
+                let Some(notes) = self.delivered.get(&tx.txid()) else {
+                    return true;
+                };
+                notes.iter().all(|(index, found)| {
+                    tx.ironwood_actions.get(*index).is_some_and(|action| {
+                        let cmx = ExtractedNoteCommitment::from(found.note.commitment());
+                        action.cmx == cmx.to_bytes()
+                    })
+                })
+            })
     }
 
     pub(crate) fn flush(&mut self) {
@@ -510,9 +539,15 @@ where
                     Ok((IronwoodDomain::for_compact_action(&action), action))
                 })
                 .collect::<Result<Vec<_>, _>>()?,
-            batch_runners
-                .as_mut()
-                .map(|runners| |txid| runners.ironwood.collect_results(cur_hash, txid)),
+            batch_runners.as_mut().map(|runners| {
+                |txid| {
+                    #[allow(unused_mut)]
+                    let mut notes = runners.ironwood.collect_results(cur_hash, txid);
+                    #[cfg(feature = "hybrid-kem")]
+                    notes.extend(runners.delivered.remove(&txid).unwrap_or_default());
+                    notes
+                }
+            }),
             |ivks, outputs| {
                 batch::try_compact_note_decryption(ivks, outputs)
                     .into_iter()

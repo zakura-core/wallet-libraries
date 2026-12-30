@@ -2096,6 +2096,50 @@ pub trait InputSource {
     }
 }
 
+/// The number of sequential hybrid receive addresses to watch even after a rollback.
+#[cfg(feature = "orchard")]
+pub trait HybridAddressStore: WalletRead {
+    /// Read the saved count for a switched account.
+    fn hybrid_address_count(&self, account: Self::AccountId) -> Result<u32, Self::Error>;
+
+    /// Persist at least this many addresses before handing one out, or restore
+    /// a trusted backup before replay. A smaller count must never shrink the range.
+    fn retain_hybrid_addresses(
+        &mut self,
+        account: Self::AccountId,
+        count: u32,
+    ) -> Result<(), Self::Error>;
+}
+
+/// Look up wallet spends in a compact block without loading the wallet's note history.
+#[cfg(feature = "orchard")]
+pub trait IronwoodSpendLookup: WalletRead {
+    /// Return the candidate nullifiers that belong to this wallet, including notes
+    /// already marked spent. Replaying an older block must find the same spends.
+    fn matching_ironwood_nullifiers<'a>(
+        &self,
+        candidates: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<HashSet<[u8; 32]>, Self::Error>;
+}
+
+/// A wallet that can commit one scanned block and all its full transactions atomically.
+/// On error, neither scan progress nor any transaction may remain written.
+#[cfg(feature = "orchard")]
+pub trait AtomicBlockWrite: WalletRead {
+    /// Inside the write, verify that the scanned tip and the entire set of switched
+    /// accounts and keys still match the plan, and the block follows the supplied
+    /// prior state. An account registered during download may have missed a payment.
+    /// An initial scan may start from a prior state outside the stored range.
+    fn put_block_with_transactions(
+        &mut self,
+        expected_tip: Option<(BlockHeight, BlockHash)>,
+        expected_keys: &HashMap<Self::AccountId, orchard::keys::FullViewingKey>,
+        prior: &chain::ChainState,
+        block: ScannedBlock<Self::AccountId>,
+        transactions: Vec<DecryptedTransaction<'_, Transaction, Self::AccountId>>,
+    ) -> Result<(), Self::Error>;
+}
+
 /// Read-only operations required for light wallet functions.
 ///
 /// This trait defines the read-only portion of the storage interface atop which
@@ -3089,6 +3133,11 @@ impl<'a, Tx: DecryptableTransaction<AccountId>, AccountId> DecryptedTransaction<
             #[cfg(feature = "orchard")]
             ironwood_outputs,
         }
+    }
+
+    #[cfg(feature = "hybrid-kem")]
+    pub(crate) fn extend_ironwood_outputs(&mut self, outputs: Vec<Tx::DecryptedOrchardOutput>) {
+        self.ironwood_outputs.extend(outputs);
     }
 
     /// Returns the height at which the transaction was mined, if known.

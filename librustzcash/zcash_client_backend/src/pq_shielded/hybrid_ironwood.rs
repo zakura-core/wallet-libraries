@@ -3,8 +3,15 @@
 //! The `hybrid-kem` feature enables this experimental scheme on all networks.
 //! See `docs/hybrid-delivery.md` for the provisional address format.
 //!
-//! Use [`AccountTracker`] for both directions or [`IncomingTracker`] for external receipts.
-//! Restore the issued range before replaying transactions in chain order.
+//! A [`ViewingKey`] derives an [`Address`] for each index.
+//! [`WalletScanner::plan_block`] selects the transactions to download for all accounts.
+//! Fetch [`BlockScanPlan::required_txids`], then use [`BlockScanPlan::scan_and_store`] for sync
+//! or [`BlockScanPlan::replay`] for stored history. Retry the same block after a failed
+//! write. Start a new scanner after a rollback or a change of account keys.
+//!
+//! Issue addresses through [`WalletScanner::issue_address`]. Back up the issued count.
+//! Restore it with [`crate::data_api::HybridAddressStore::retain_hybrid_addresses`]
+//! before replay. Even a full scan tries only watched addresses.
 use libcrux_ml_kem::mlkem1024::MlKem1024KeyPair;
 use orchard::keys::{OutgoingViewingKey, PreparedIncomingViewingKey, Scope};
 #[cfg(test)]
@@ -13,16 +20,23 @@ use zcash_keys::hybrid::delivery::{self, tags};
 pub use zcash_keys::hybrid::{
     AddressIndex, HybridViewingKey as ViewingKey, PQHybridIronwood as Address,
 };
-#[cfg(test)]
-use zcash_primitives::transaction::Transaction;
-use zcash_protocol::consensus::NetworkType;
+use zcash_note_encryption::COMPACT_NOTE_SIZE;
+use zcash_primitives::transaction::{Transaction, v7::ironwood_joinsplit::OutputRef};
+use zcash_protocol::{consensus::NetworkType, memo::MemoBytes};
 use zip32::DiversifierIndex;
 
 use super::*;
+use crate::{
+    DecryptedOutput, TransferType,
+    proto::compact_formats::{CompactOrchardAction, CompactTx},
+};
+
+mod scan;
 #[cfg(test)]
 mod tests;
 mod tracker;
 
+pub use scan::{AccountDiscovery, BlockScanPlan, ScanMode, WalletScanner, validate_compact_range};
 pub use tags::{TAG_LEN, Tag, tag};
 pub use tracker::{AccountTracker, DiscoveredOutputs, IncomingTracker, ReceivedOutput, SentOutput};
 
@@ -68,4 +82,69 @@ impl Network {
 /// The first internal receiver is reserved for change.
 fn change_index() -> AddressIndex {
     (Scope::Internal, DiversifierIndex::new())
+}
+
+/// Whether `transaction` is the one that `compact` summarizes, with the same Ironwood outputs and
+/// spends. The ID of a transaction covers all that this scheme reads.
+fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
+    let outputs = || {
+        let bundle = transaction.ironwood_joinsplits().into_iter();
+        bundle.flat_map(|bundle| bundle.outputs())
+    };
+    let same = |(item, action): (OutputRef<'_>, &CompactOrchardAction)| {
+        let output = item.output;
+        action.nullifier == item.rho.to_bytes()
+            && action.cmx == output.cmx().to_bytes()
+            && action.ephemeral_key == output.ephemeral_key().0
+            && output.enc_ciphertext().starts_with(&action.ciphertext)
+            && action.ciphertext.len() == COMPACT_NOTE_SIZE
+    };
+    // The nullifiers that no output is paired with.
+    let spends = || {
+        let bundle = transaction.ironwood_joinsplits().into_iter();
+        let joinsplits = bundle.flat_map(|bundle| bundle.joinsplits());
+        joinsplits.flat_map(|j| j.nullifiers.iter().skip(j.outputs.len()))
+    };
+    let listed = compact.ironwood_spend_nullifiers.iter();
+    let mut actions = compact.ironwood_actions.iter();
+    compact.txid == transaction.txid().as_ref()
+        && transaction
+            .ironwood_bundle()
+            .into_iter()
+            .flat_map(|bundle| bundle.actions())
+            .all(|action| actions.next() == Some(&CompactOrchardAction::from(action)))
+        && spends()
+            .map(|nf| nf.to_bytes().to_vec())
+            .eq(listed.cloned())
+        && outputs().count() == actions.len()
+        && outputs().zip(actions).all(same)
+}
+
+fn memo_outputs<A: Copy>(
+    account: A,
+    found: &DiscoveredOutputs,
+) -> impl Iterator<Item = DecryptedOutput<(orchard::Note, orchard::ValuePool), A>> {
+    let output = move |index, note, memo: &[u8; 512], kind| {
+        let mut output = DecryptedOutput::new(
+            index,
+            (note, orchard::ValuePool::Ironwood),
+            ShieldedPool::Ironwood,
+            account,
+            MemoBytes::from_bytes(memo).expect("its length is right"),
+            kind,
+        );
+        // Recovery yields the Ironwood receiver but lacks the encapsulation key.
+        output.incomplete_address = true;
+        output
+    };
+    let received = found.received.iter().map(move |r| {
+        let kind = match r.at.0 {
+            Scope::External => TransferType::Incoming,
+            Scope::Internal => TransferType::AccountInternal,
+        };
+        output(r.index, r.note, &r.memo, kind)
+    });
+    let sent =
+        (found.sent.iter()).map(move |s| output(s.index, s.note, &s.memo, TransferType::Outgoing));
+    received.chain(sent)
 }

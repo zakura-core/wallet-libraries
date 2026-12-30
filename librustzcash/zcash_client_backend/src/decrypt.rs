@@ -56,6 +56,8 @@ pub struct DecryptedOutput<Note, AccountId> {
     account: AccountId,
     memo: MemoBytes,
     transfer_type: TransferType,
+    #[cfg(feature = "orchard")]
+    pub(crate) incomplete_address: bool,
 }
 
 impl<Note, AccountId> DecryptedOutput<Note, AccountId> {
@@ -74,6 +76,8 @@ impl<Note, AccountId> DecryptedOutput<Note, AccountId> {
             account,
             memo,
             transfer_type,
+            #[cfg(feature = "orchard")]
+            incomplete_address: false,
         }
     }
 

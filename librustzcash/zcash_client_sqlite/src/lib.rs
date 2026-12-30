@@ -1662,6 +1662,63 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
     }
 }
 
+#[cfg(feature = "orchard")]
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api::IronwoodSpendLookup
+    for WalletDb<C, P, CL, R>
+{
+    fn matching_ironwood_nullifiers<'a>(
+        &self,
+        candidates: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<HashSet<[u8; 32]>, Self::Error> {
+        use rusqlite::types::Value;
+        use std::rc::Rc;
+
+        let values: Vec<_> = candidates.map(|nf| Value::Blob(nf.to_vec())).collect();
+        if values.is_empty() {
+            return Ok(HashSet::new());
+        }
+        // The unique index on nf covers the entire lookup, including spent notes.
+        let mut stmt = self
+            .conn
+            .borrow()
+            .prepare_cached("SELECT nf FROM ironwood_received_notes WHERE nf IN rarray(?1)")?;
+        let rows = stmt.query_map([Rc::new(values)], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+#[cfg(feature = "orchard")]
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api::HybridAddressStore
+    for WalletDb<C, P, CL, R>
+{
+    fn hybrid_address_count(&self, account: AccountUuid) -> Result<u32, Self::Error> {
+        Ok(self.conn.borrow().query_row(
+            "SELECT hybrid_address_count FROM switched_ironwood_keys
+             WHERE account_id = (SELECT id FROM accounts WHERE uuid = ?1)",
+            [account.0],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn retain_hybrid_addresses(
+        &mut self,
+        account: AccountUuid,
+        count: u32,
+    ) -> Result<(), Self::Error> {
+        let changed = self.conn.borrow().execute(
+            "UPDATE switched_ironwood_keys SET hybrid_address_count = MAX(hybrid_address_count, ?2)
+             WHERE account_id = (SELECT id FROM accounts WHERE uuid = ?1)",
+            rusqlite::params![account.0, count],
+        )?;
+        if changed != 1 {
+            return Err(SqliteClientError::CorruptedData(
+                "Missing switched account".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRead
     for WalletDb<C, P, CL, R>
 {
@@ -3165,6 +3222,51 @@ where
 
     fn get_locked_outputs(&self, account: Self::AccountId) -> Result<Vec<OutputRef>, Self::Error> {
         wallet::locking::get_locked_outputs(self.conn.borrow(), &self.params, account)
+    }
+}
+
+#[cfg(feature = "orchard")]
+impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R: Rng>
+    data_api::AtomicBlockWrite for WalletDb<C, P, CL, R>
+{
+    fn put_block_with_transactions(
+        &mut self,
+        expected_tip: Option<(BlockHeight, BlockHash)>,
+        expected_keys: &HashMap<Self::AccountId, orchard::keys::FullViewingKey>,
+        prior: &ChainState,
+        block: ScannedBlock<AccountUuid>,
+        transactions: Vec<DecryptedTransaction<'_, Transaction, AccountUuid>>,
+    ) -> Result<(), SqliteClientError> {
+        self.transactionally(|db| {
+            // Adding a key queues a rescan only through the tip at registration.
+            // That tip can be unchanged even though the plan missed an account.
+            if &db.get_switched_ironwood_keys()? != expected_keys {
+                return Err(SqliteClientError::BadAccountData(
+                    "Wallet accounts changed during the scan. Rebuild the scanner and retry."
+                        .into(),
+                ));
+            }
+            let tip = db.get_max_height_hash()?;
+            if tip != expected_tip
+                || u32::from(prior.block_height()).checked_add(1) != Some(u32::from(block.height()))
+                || tip.is_some_and(|(height, hash)| {
+                    height > prior.block_height()
+                        || (height == prior.block_height() && hash != prior.block_hash())
+                })
+            {
+                return Err(SqliteClientError::CorruptedData(
+                    "Block no longer follows the wallet scan".into(),
+                ));
+            }
+            if db.chain_height()?.is_none_or(|tip| tip < block.height()) {
+                db.update_chain_tip(block.height())?;
+            }
+            db.put_blocks(prior, vec![block])?;
+            for transaction in transactions {
+                db.store_decrypted_tx(transaction)?;
+            }
+            Ok(())
+        })
     }
 }
 

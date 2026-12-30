@@ -9,7 +9,7 @@ and this library adheres to Rust's notion of
 
 ### Added
 
-- Hybrid trackers recover payments in chain order. Tagged scans must fetch spends of
+- Hybrid trackers recover payments in chain order. Compact scans must fetch spends of
   wallet notes even when no tag matches. Each channel and the change sequence retain up to
   20 skipped counters. A full scan finds late payments after their counters drop out.
   Debug output omits decrypted notes and memos.
@@ -18,6 +18,16 @@ and this library adheres to Rust's notion of
   Reissue experimental receiving addresses. Both receiving and change keys now use 11-byte ZIP 32 indices.
 - Hybrid receivers use provisional typecode 0x05 with the hybrid-kem feature in shielded-only Revision 2 Unified
   Addresses on Mainnet, Testnet and Regtest. Earlier prototype addresses must be reissued.
+- Experimental hybrid wallets can plan downloads and commit all accounts' notes
+  and memos together with `WalletScanner::plan_block` and `BlockScanPlan::scan_and_store`.
+  Scans reject duplicate or out-of-order transactions and check every downloaded
+  transaction's Ironwood data against the compact block. Backends implement
+  `IronwoodSpendLookup`, `AtomicBlockWrite` and `HybridAddressStore` for scanning.
+  Delivered notes are checked against the compact outputs used to build the tree.
+  Malformed Sapling commitment lengths return a decoding error.
+  `AtomicBlockWrite` checks the planned switched keys as well as the scanned tip.
+  Back up the range saved by `issue_address` and replay history before resuming compact scans.
+  `Recipient::UnknownShielded` preserves history when the full address cannot be recovered.
 - Scans and `decrypt_and_store_transaction` find the Ironwood notes at an
   account's addresses that commit to a Bonsai public key.
   `WalletRead::get_switched_ironwood_keys` returns the viewing key of these

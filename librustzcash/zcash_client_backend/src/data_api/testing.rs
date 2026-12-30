@@ -1165,6 +1165,30 @@ where
         )
     }
 
+    /// Invokes [`scan_delivered_blocks`] with the given arguments, expecting it to read the blocks.
+    ///
+    /// [`scan_delivered_blocks`]: super::chain::scan_delivered_blocks
+    #[cfg(feature = "hybrid-kem")]
+    pub fn scan_delivered_blocks(
+        &mut self,
+        from_height: BlockHeight,
+        limit: usize,
+        delivered: &[super::chain::DeliveredNote<<DbT as WalletRead>::AccountId>],
+    ) -> Option<ScanSummary> {
+        let prior = self.latest_cached_block_below_height(from_height);
+        let prior = prior.unwrap().clone();
+        let result = super::chain::scan_delivered_blocks(
+            &self.network,
+            self.cache.block_source(),
+            &mut self.wallet_data,
+            &prior.chain_state,
+            limit,
+            delivered,
+        );
+        assert_matches!(result, Ok(_));
+        result.unwrap()
+    }
+
     /// Invokes [`decrypt_cached_blocks`] with the given arguments, expecting success.
     ///
     /// [`decrypt_cached_blocks`]: super::chain::decrypt_cached_blocks
@@ -3041,6 +3065,11 @@ fn fake_compact_block_from_tx(
 
     #[cfg(feature = "orchard")]
     if let Some(bundle) = tx.ironwood_joinsplits() {
+        ctx.ironwood_bundle_variant = 1;
+        ctx.ironwood_opaque_payloads = bundle
+            .outputs()
+            .map(|item| item.payload.as_bytes().to_vec())
+            .collect();
         for joinsplit in bundle.joinsplits() {
             let (rhos, others) = joinsplit.nullifiers.split_at(joinsplit.outputs.len());
             for (nullifier, output) in rhos.iter().zip(&joinsplit.outputs) {

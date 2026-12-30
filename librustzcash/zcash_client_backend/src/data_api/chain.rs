@@ -663,6 +663,139 @@ where
     Ok(scan_summary)
 }
 
+/// An Ironwood note that an account's switched key received, which the caller read from the full
+/// transaction because the compact block does not have what decrypts it.
+#[cfg(feature = "hybrid-kem")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
+#[derive(Clone, Debug)]
+pub struct DeliveredNote<AccountId> {
+    /// The account that received it.
+    pub account: AccountId,
+    /// The transaction.
+    pub txid: zcash_protocol::TxId,
+    /// The position among the Ironwood outputs of the transaction.
+    pub index: usize,
+    /// The scope of the address that it was sent to.
+    pub scope: zip32::Scope,
+    /// The note.
+    pub note: orchard::Note,
+}
+
+/// Scans blocks as [`scan_cached_blocks`] does, and adds the notes `delivered` in them.
+///
+/// Returns `None`, and stores nothing, unless each delivered note is that of a different output
+/// in these blocks and its account has a switched key that views it. It also refuses notes in
+/// blocks at or below the highest one that the wallet scanned: it would not notice that a later
+/// block spends them. Roll the wallet back first to scan such blocks again. Independent
+/// implementations must check full transactions against their compact forms before
+/// supplying notes. Hybrid wallets can use [`BlockScanPlan::scan_and_store`] to do this
+/// and commit every account's notes and memos together.
+///
+/// [`BlockScanPlan::scan_and_store`]: crate::pq_shielded::hybrid_ironwood::BlockScanPlan::scan_and_store
+///
+/// ## Panics
+///
+/// As for [`scan_cached_blocks`].
+#[cfg(feature = "hybrid-kem")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
+#[allow(clippy::type_complexity)]
+pub fn scan_delivered_blocks<ParamsT, DbT, BlockSourceT>(
+    params: &ParamsT,
+    block_source: &BlockSourceT,
+    data_db: &mut DbT,
+    from_state: &ChainState,
+    limit: usize,
+    delivered: &[DeliveredNote<<DbT as WalletRead>::AccountId>],
+) -> Result<Option<ScanSummary>, Error<<DbT as WalletRead>::Error, BlockSourceT::Error>>
+where
+    ParamsT: consensus::Parameters + Send + 'static,
+    BlockSourceT: BlockSource,
+    DbT: WalletWrite,
+    <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
+{
+    let Some((summary, blocks)) =
+        stage_delivered_blocks(params, block_source, data_db, from_state, limit, delivered)?
+    else {
+        return Ok(None);
+    };
+    data_db
+        .put_blocks(from_state, blocks)
+        .map_err(Error::Wallet)?;
+    Ok(Some(summary))
+}
+
+#[cfg(feature = "hybrid-kem")]
+#[allow(clippy::type_complexity)]
+pub(crate) fn stage_delivered_blocks<ParamsT, DbT, BlockSourceT>(
+    params: &ParamsT,
+    block_source: &BlockSourceT,
+    data_db: &DbT,
+    from_state: &ChainState,
+    limit: usize,
+    delivered: &[DeliveredNote<<DbT as WalletRead>::AccountId>],
+) -> Result<
+    Option<(ScanSummary, Vec<ScannedBlock<DbT::AccountId>>)>,
+    Error<<DbT as WalletRead>::Error, BlockSourceT::Error>,
+>
+where
+    ParamsT: consensus::Parameters + Send + 'static,
+    BlockSourceT: BlockSource,
+    DbT: WalletRead,
+    <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
+{
+    use crate::scan::DecryptedOutput;
+
+    let from_height = from_state.block_height + 1;
+    let highest = data_db.block_max_scanned().map_err(Error::Wallet)?;
+    if !delivered.is_empty() && highest.is_some_and(|block| block.block_height() >= from_height) {
+        return Ok(None);
+    }
+    let mut pass = decrypt_cached_blocks(params, block_source, data_db, from_height, limit)?;
+    let switched = (data_db.get_switched_ironwood_keys()).map_err(Error::Wallet)?;
+    for found in delivered {
+        let tag = (found.account, found.scope, true);
+        let to = found.note.recipient();
+        let ours = pass.scanning_keys.ironwood().contains_key(&tag)
+            && (switched.get(&found.account))
+                .is_some_and(|key| key.scope_for_address(&to) == Some(found.scope));
+        let notes = pass.runners.delivered.entry(found.txid).or_default();
+        if !ours || notes.contains_key(&found.index) {
+            return Ok(None);
+        }
+        notes.insert(
+            found.index,
+            DecryptedOutput {
+                ivk_tag: tag,
+                recipient: found.note.recipient(),
+                note: found.note,
+                memo: (),
+            },
+        );
+    }
+    let scanned = scan_with_runners(
+        params,
+        block_source,
+        data_db,
+        from_height,
+        limit,
+        &pass.scanning_keys,
+        Some(pass.runners),
+        Some(&pass.blocks),
+    )?;
+    // The blocks changed since they were read, so the notes may not be in them any more.
+    let ScanPass::Scanned(summary, blocks) = scanned else {
+        return Ok(None);
+    };
+    let stored: std::collections::HashSet<_> = (blocks.iter())
+        .flat_map(|block| block.transactions())
+        .flat_map(|tx| tx.ironwood_outputs().iter().map(|o| (tx.txid(), o.index())))
+        .collect();
+    if !(delivered.iter()).all(|found| stored.contains(&(found.txid, found.index))) {
+        return Ok(None);
+    }
+    Ok(Some((summary, blocks)))
+}
+
 /// Trial decryption of a range of cached blocks, started by [`decrypt_cached_blocks`]
 /// before the range is scanned with [`scan_decrypted_blocks`].
 ///
@@ -948,7 +1081,7 @@ where
         Some(from_height),
         Some(limit),
         |block| {
-            decrypted_blocks.push(DecryptedBlock::new(params, &block));
+            decrypted_blocks.push(DecryptedBlock::new(params, block));
             runners.add_block(params, block).map_err(|e| e.into())
         },
     )?;
@@ -1048,6 +1181,16 @@ where
             if decrypted_blocks.is_some_and(|decrypted| {
                 decrypted.get(scanned_blocks.len()) != Some(&DecryptedBlock::new(params, block))
             }) {
+                return Err(Error::Wallet(StaleDecryption));
+            }
+
+            // Check the exact outputs used to build the tree. A block source can
+            // return different compact data on another read of the same header.
+            #[cfg(feature = "hybrid-kem")]
+            if runners
+                .as_ref()
+                .is_some_and(|r| !r.delivered_notes_match(block))
+            {
                 return Err(Error::Wallet(StaleDecryption));
             }
 

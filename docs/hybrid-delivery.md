@@ -23,12 +23,9 @@ the notes. Each Ironwood output has 1,690 bytes that consensus stores but does n
 sender puts an ML-KEM ciphertext there. The key of the note's ciphertext then comes from both the
 ECDH secret and the ML-KEM secret, so an attacker must break both.
 
-The last 32 bytes of the payload are a tag. A recipient knows which tags to expect, so it can
-compare tags instead of trying to decrypt every output.
-
-A wallet can always ignore tags and try every output. That is the **full scan**, and it is the
-reference: a **tag scan** must find the same payments, except in the cases under
-[Known limits](#known-limits).
+The last 32 bytes are a discovery tag for private information retrieval (PIR). Normal sync
+tries the encrypted prefix with the complete payload locally. A possible match needs full
+transaction authentication. Explicit recovery can read every Ironwood transaction.
 
 ## Notation
 
@@ -385,15 +382,10 @@ rollback can make an older transaction wait again. This holds after a restart to
 each transaction, or at least its ID and expiry height, before it sends it. An account that sends
 from two devices at the same time breaks the first rule.
 
-A wallet that starts at a height after some of its payments must do a full scan from there before it
-sends. A tag scan can miss what it sent since then: it knows neither the older notes, so it does not
-see that they were spent, nor how far its change counters went. It could then use a counter of a
-channel again, and the recipient would find only one of the two payments by its tag. Even after a
-full scan it does not know the change counters that it used before that height, and can use them
-again. The rule for what a wallet sent to itself, under [What the recipient
-watches](#what-the-recipient-watches), makes sure that a scan which sees the spend still finds that
-change. It also can't know of a transaction that the seed made elsewhere and that is not mined yet,
-so whoever restores it must wait for that one.
+A wallet starting after an earlier receipt may miss the spend of that note, particularly a
+payment without change. Restore the issued address range and start before the first receipt.
+Use explicit full replay from a safe height if compact history cannot establish the sender's
+counters. Wait for outstanding payments from any other device to settle or expire.
 
 ### What the recipient watches
 
@@ -428,7 +420,7 @@ A full scan tries to open each output first, whatever its tag. Then it looks at 
 the whole tag is right and belongs to the address that opened the output, it opens a channel or
 marks a counter. Otherwise the payment counts, and the tag changes nothing.
 
-Tags do not find what the wallet sent. A tag scan must therefore also fetch each transaction that
+Tags do not find what the wallet sent. Compact scanning must therefore also fetch each transaction that
 spends one of the wallet's notes, which the compact block shows. It must try to recover all outputs
 of every transaction that it fetches, for whatever reason it did. If an output that it recovers went
 to one of the addresses in the table, change included, the wallet has received it, whatever its tag
@@ -445,10 +437,17 @@ must drop what they learned from the blocks that are gone. The simple way is to 
 again from the wallet's start. A sender must not build a payment before it has read the chain up to
 its last block.
 
-A scan that starts at a height sees only what comes after it. A sender that restores from a later
-height than its first payment opens a new channel. A recipient that does so misses the later
-payments of channels that it did not see open, and change with a counter above 19 whose spend it
-does not recognize. A full scan finds both.
+For normal sync, check JoinSplit payload and unpaired spend support before requesting the
+range. Request Ironwood actions and complete payloads, wait for successful stream completion,
+then validate coverage and parent hashes before writing. Try each encrypted prefix with the
+full payload against the wallet's receiving and change keys, regardless of discovery tag.
+Fetch each possible match and known spend once. These lookups reveal transaction IDs to
+the service. Authenticate full notes before saving them. Discovery tags remain useful for PIR.
+
+On restart, restore the issued address count before creating the scanner. Replay stored
+blocks from a trusted start to rebuild sending history. If earlier receipts are missing,
+explicitly rescan from before those receipts in full mode. A server missing compact
+support must report an error during normal sync.
 
 ## Test vectors
 
@@ -474,16 +473,13 @@ Rust code.
 
 ## Known limits
 
-- A server can hide a payment by withholding its tag or changing it. Only a full scan finds it.
-- A wallet that fetches only the blocks with a matching tag tells the server which blocks hold its
-  payments.
+- A malicious server can omit or substitute data. A complete, well-formed response alone
+  cannot prove that a server reported every payment.
+- Ordinary full transaction requests tell the server which IDs matched.
 - The first payments to one published address all have the same tag. Anyone with the address can
   count them.
-- A later payment that is mined before the first one needs a full scan, since its recipient did not
-  know the channel yet. A full scan also finds late payments whose skipped counters were dropped,
-  and payments that used a counter twice or too far ahead.
-- A tag scan that starts at a height can miss payments in older channels and change with a high
-  counter. A wallet needs a full scan from there.
+- A PIR lookup using tags can miss out-of-order payments and dropped counters. Local
+  compact decryption does not filter by those counters.
 - This scheme shares its viewing key with ordinary payments. If a careless sender encrypts to a
   hybrid address with ECDH alone, the wallet receives the payment and can't warn that the note
   lacks the second secret, unless it remembers which addresses it gave out as hybrid.
@@ -510,7 +506,7 @@ Still open, and to be settled with the author of the drafts:
 
 1. **The channel secret.** A sender restored from its seed can recover the note key but not the
    ML-KEM secret, so with the draft's rule it could not continue its channels.
-2. **Tags bound to outputs.** Without this a copied tag can hide a payment from a tag scan.
+2. **Tags bound to outputs.** Without this a copied tag can hide a payment from a PIR lookup.
 3. **One ML-KEM key per address.** It keeps addresses unlinkable but costs the full scan one
    decapsulation for each address.
 4. **A shared account.** It keeps one balance but loses the drafts' property that a wallet restored

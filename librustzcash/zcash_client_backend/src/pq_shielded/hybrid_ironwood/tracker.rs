@@ -363,7 +363,49 @@ pub struct AccountTracker {
     pub(super) sending: OutgoingTracker,
 }
 
+/// The external address window may expand while selecting a block. Keep the
+/// real tracker untouched until the full transaction has authenticated.
+pub(super) struct TrialWindow<'a> {
+    incoming: IncomingTracker,
+    change: &'a ChangeTracker,
+}
+
+impl TrialWindow<'_> {
+    pub(super) fn matches(
+        &mut self,
+        candidate: &delivery::CompactCandidate<'_>,
+        prefix: &[u8; COMPACT_NOTE_SIZE],
+    ) -> bool {
+        let receiver = &self.change.receiver;
+        if candidate.matches(
+            prefix,
+            &self.change.ivk,
+            &receiver.kem,
+            receiver.address.ironwood(),
+        ) {
+            return true;
+        }
+        let at = self
+            .incoming
+            .external
+            .iter()
+            .find(|r| candidate.matches(prefix, &self.incoming.ivk, &r.kem, r.address.ironwood()))
+            .map(|r| r.at);
+        if let Some(at) = at {
+            self.incoming.move_window(at);
+        }
+        at.is_some()
+    }
+}
+
 impl AccountTracker {
+    pub(super) fn trial_window(&self) -> TrialWindow<'_> {
+        TrialWindow {
+            incoming: self.incoming.clone(),
+            change: &self.change,
+        }
+    }
+
     /// A tracker for the account of `key` that has read nothing.
     pub fn new(network: Network, key: ViewingKey) -> Self {
         let change = Counters::new(Sequence::Change, key.change_key());
@@ -395,7 +437,7 @@ impl AccountTracker {
         self.incoming.watch_addresses(count as usize);
     }
 
-    #[cfg(test)]
+    // WalletScanner persists the range before handing this address to a caller.
     pub(super) fn address(&self, index: impl Into<DiversifierIndex>) -> Option<Address> {
         self.incoming.address(index)
     }
