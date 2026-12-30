@@ -8,6 +8,7 @@ use orchard::{
     value::NoteValue,
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
+use zcash_keys::keys::UnifiedAddressRequest;
 use zcash_note_encryption::try_note_decryption;
 use zcash_primitives::transaction::v7::ironwood_joinsplit::{
     Authorization, Effects, EncryptedJoinSplit, JoinSplit, JoinSplitKind,
@@ -66,6 +67,36 @@ fn random_note(to: orchard::Address, value: u64, rng: &mut StdRng) -> Note {
         }
     };
     Note::from_parts(to, NoteValue::from_raw(value), rho, rseed, NoteVersion::V3).unwrap()
+}
+
+#[test]
+fn rejected_notes_do_not_open_a_discovery_channel() {
+    let mut rng = StdRng::seed_from_u64(71);
+    let sender = AccountTracker::new(NETWORK, account(1));
+    let key = sender.viewing_key();
+    let to = account(2).receiver_at(0u32, Scope::External);
+    let mut pending = sender.sending.tags_for(key, &to);
+    let note = random_note(*to.ironwood(), 7, &mut rng);
+    let old = Note::from_parts(
+        note.recipient(),
+        note.value(),
+        note.rho(),
+        *note.rseed(),
+        NoteVersion::V2,
+    )
+    .unwrap();
+    let memo = [0; 512];
+    assert!(matches!(
+        pending.encrypt(key, &old, &memo, &to, &mut rng),
+        Err(delivery::EncryptionError::UnsupportedNoteVersion)
+    ));
+    let other = key.receiver_at(1u32, Scope::External);
+    assert!(matches!(
+        pending.encrypt(key, &note, &memo, &other, &mut rng),
+        Err(delivery::EncryptionError::RecipientMismatch)
+    ));
+    let (_, payload) = pending.encrypt(key, &note, &memo, &to, &mut rng).unwrap();
+    assert_eq!(split(&payload).1, first_tag(&NETWORK.genesis, &to));
 }
 
 /// A payment by `sender` with one JoinSplit for each of `records`. Its inputs do not exist and
@@ -259,14 +290,21 @@ fn both_scans_find_every_payment_and_restore_the_sender() {
     // Alice's outgoing payments and internal change are invisible to her watcher.
     for (key, expected) in [(&bob, &bobs[..]), (&alice, &[][..])] {
         let params = zcash_protocol::consensus::TEST_NETWORK;
-        let exported = key.to_uivk().encode(&params).unwrap();
+        let uivk = key.to_uivk();
+        let exported = uivk.encode(&params).unwrap();
         assert!(IncomingTracker::from_uivk(&MAIN_NETWORK, Network::MAINNET, &exported).is_none());
         let mut full = IncomingTracker::from_uivk(&params, NETWORK, &exported).unwrap();
         let mut tagged = full.clone();
-        assert_eq!(
-            full.address(0u32),
-            Some(key.receiver_at(0u32, Scope::External))
-        );
+        let req = uivk
+            .receiver_requirements(UnifiedAddressRequest::AllAvailableKeys)
+            .unwrap();
+        for request in [
+            UnifiedAddressRequest::Custom(req),
+            UnifiedAddressRequest::PQ_HYBRID_IRONWOOD,
+        ] {
+            let address = uivk.address(DiversifierIndex::new(), request).unwrap();
+            assert_eq!(full.address(0u32).as_ref(), address.pq_hybrid_ironwood());
+        }
         assert_eq!(full.address(10u32), None);
         let mut actual = vec![];
         for tx in &chain {

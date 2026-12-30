@@ -5,10 +5,11 @@ use std::collections::{HashMap, HashSet};
 use orchard::bundle::opaque_payloads::OpaquePayload;
 use rand::CryptoRng;
 use zcash_keys::hybrid::HybridIncomingViewingKey;
+use zcash_keys::keys::{UnifiedAddressRequest, UnifiedIncomingViewingKey};
 use zcash_primitives::transaction::{Transaction, v7::ironwood_joinsplit::OutputRef};
 
 use super::{
-    delivery::{Candidate, Memo, NoteKey, encrypt},
+    delivery::{Candidate, EncryptionError, Memo, NoteKey, encrypt},
     tags::{Lookup, Sequence, Tag, channel_secret, first_tag, lookup},
     *,
 };
@@ -145,7 +146,7 @@ impl OutputTags {
         memo: &Memo,
         to: &Address,
         rng: &mut impl CryptoRng,
-    ) -> Option<(JoinSplitOutput, OpaquePayload)> {
+    ) -> Result<(JoinSplitOutput, OpaquePayload), EncryptionError> {
         let tag = match &self.counters {
             Some(counters) => counters.tag(&self.network, counters.next, &commitment(note)),
             None => first_tag(&self.network.genesis, to),
@@ -164,7 +165,7 @@ impl OutputTags {
                 self.counters = Some(Counters::new(Sequence::Channel, channel_secret(&note_key)))
             }
         }
-        Some((output, payload))
+        Ok((output, payload))
     }
 }
 
@@ -441,7 +442,9 @@ impl IncomingTracker {
         if params.network_type() != network.kind {
             return None;
         }
-        let key = zcash_keys::keys::UnifiedIncomingViewingKey::decode(params, encoded).ok()?;
+        let key = UnifiedIncomingViewingKey::decode(params, encoded).ok()?;
+        key.receiver_requirements(UnifiedAddressRequest::PQ_HYBRID_IRONWOOD)
+            .ok()?;
         Some(Self::new(network, key.pq_hybrid_ironwood()?.clone()))
     }
 

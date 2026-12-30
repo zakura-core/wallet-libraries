@@ -25,13 +25,9 @@ impl NoteDelivery for HybridDelivery<'_> {
             OutputRole::Payment => (self.to, &mut self.payment_tags),
             OutputRole::Change => (&self.change, &mut self.change_tags),
         };
-        if note.recipient() != *to.ironwood() {
-            return Err(Error::Invalid("An output has no hybrid address"));
-        }
-        let mut rng = rand::rng();
-        let made = tags.encrypt(self.key, note, memo, to, &mut rng);
-        made.map(Some)
-            .ok_or(Error::Invalid("Hybrid encryption failed"))
+        tags.encrypt(self.key, note, memo, to, &mut rand::rng())
+            .map(Some)
+            .map_err(Error::HybridEncryption)
     }
 }
 

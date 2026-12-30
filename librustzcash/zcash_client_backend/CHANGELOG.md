@@ -9,6 +9,8 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- Hybrid watchers request a standalone receiver when importing an incoming key. The wallet
+  reports hybrid encryption errors without advancing discovery state.
 - Hybrid wallets use Common's shared note delivery and delegated external viewing key derivation.
   Reissue experimental receiving addresses. Both receiving and change keys now use 11-byte ZIP 32 indices.
 - Hybrid receivers use provisional typecode 0x05 with the hybrid-kem feature in shielded-only Revision 2 Unified

@@ -94,6 +94,9 @@ pub enum Error<E = Infallible> {
     Wallet(E),
     /// The request, wallet state or proof inputs do not permit this transfer.
     Invalid(&'static str),
+    /// The note could not be encrypted for its hybrid Ironwood recipient.
+    #[cfg(feature = "hybrid-kem")]
+    HybridEncryption(zcash_keys::hybrid::delivery::EncryptionError),
     /// The wallet has yet to scan a block up to its current tip, which could spend the notes. Every
     /// new block causes this for a moment, so scan it and call the same function again. Only
     /// [`Proven::store`] keeps the approval and the proofs for that.
@@ -115,6 +118,8 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
         match self {
             Self::Wallet(e) => write!(f, "Wallet error: {e:?}"),
             Self::Invalid(reason) => f.write_str(reason),
+            #[cfg(feature = "hybrid-kem")]
+            Self::HybridEncryption(error) => fmt::Display::fmt(error, f),
             Self::NotScanned => f.write_str("Finish scanning the wallet first"),
             Self::NothingToMove => f.write_str("No old notes are worth moving"),
             Self::NotesWaiting => f.write_str("Old notes need more confirmations or are locked"),
@@ -131,6 +136,8 @@ impl Error {
         match self {
             Self::Wallet(never) => match never {},
             Self::Invalid(reason) => Error::Invalid(reason),
+            #[cfg(feature = "hybrid-kem")]
+            Self::HybridEncryption(error) => Error::HybridEncryption(error),
             Self::NotScanned => Error::NotScanned,
             Self::NothingToMove => Error::NothingToMove,
             Self::NotesWaiting => Error::NotesWaiting,

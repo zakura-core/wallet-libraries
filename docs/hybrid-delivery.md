@@ -225,7 +225,9 @@ An output has the note commitment `cmx`, the ephemeral key `epk` (its 32-byte en
 ciphertexts `enc_ciphertext` (580 bytes) and `out_ciphertext` (80 bytes), and a payload. `rho` is
 the nullifier at the same position in the JoinSplit. The note is an Ironwood note: its plaintext
 has the lead byte `0x03`, and `esk`, `epk`, `rcm` and `psi` come from `rseed` and `rho` as for any
-Ironwood note. Notes, commitments, nullifiers and proofs do not change.
+Ironwood note. Reject a non-V3 note or a different Ironwood recipient before encapsulation.
+Neither rejection opens a channel or advances a discovery counter.
+Notes, commitments, nullifiers and proofs do not change.
 
 ```text
 native_key   = BLAKE2b-256("Zcash_OrchardKDF", shared_secret || epk)
