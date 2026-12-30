@@ -101,6 +101,8 @@ python3 scripts/dev.py test --config hybrid-kem -p zakura-client-backend \
 
 A failure prints the smallest history that still fails and a `cc` line. Proptest
 saves that line under `proptest-regressions/` and replays it first on the next run.
+`dev.py` then also reports that the source changed during the run; the failure above it
+is the result that counts.
 Turn a real bug into a short named test and don't commit the saved file.
 
 ## Feature documentation

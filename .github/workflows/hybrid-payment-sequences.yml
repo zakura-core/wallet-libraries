@@ -27,6 +27,8 @@ jobs:
       WALLET_LIB_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
       CASES: ${{ inputs.cases || '3000' }}
+      # Milliseconds. A failing case is only printed once it has been made smaller.
+      PROPTEST_MAX_SHRINK_TIME: "1200000"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup show

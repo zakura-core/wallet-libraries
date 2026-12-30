@@ -42,7 +42,7 @@ enum Step {
     Rewind(usize),
 }
 
-/// Mostly one wallet that pays another at one address, so that channels get long.
+/// Mostly one wallet that pays another at one address, so that channels continue.
 fn payee() -> impl Strategy<Value = Payee> {
     let to = prop_oneof![1 => Just(0), 4 => Just(1), 1 => Just(2)];
     let address = prop_oneof![6 => Just(0), 1 => 1..3u32, 1 => 0..60u32];
@@ -338,7 +338,21 @@ fn check_wallet(world: &World, who: usize) {
     assert_eq!(sent, expected(&chain, outgoing));
 
     let mut tagged = AccountTracker::new(NETWORK, key.clone());
-    assert_eq!(by_tags(&mut tagged, who, &chain), hybrid);
+    let (mut found, mut change) = (vec![], None);
+    for mined in &chain {
+        // The wallet fetches what it sent anyway, so check that it also knows the tag of its
+        // change. A counter that an incomplete restore used again is no longer watched.
+        for (index, item) in outputs(&mined.tx) {
+            let entry = &mined.entries[index];
+            let own = entry.to == Some(who) && entry.at.0 == Scope::Internal;
+            if own && entry.counter > change {
+                assert!(tagged.watches(&tag(item.payload)));
+                change = entry.counter;
+            }
+        }
+        found.extend(by_tags(&mut tagged, who, &[mined]));
+    }
+    assert_eq!(found, hybrid);
     assert!(tagged.sending == full.sending);
 
     // A key that only watches external addresses sees no change and nothing that was sent.
@@ -377,16 +391,26 @@ fn check_reordered(world: &World, who: usize, chain: &[&Mined]) {
 
     let found_by_tags = by_tags(&mut tagged, who, chain);
     assert!(found_by_tags.iter().all(|note| found.contains(note)));
-    let mut open = BTreeSet::new();
+    // The highest counter so far of each open channel.
+    let mut open = HashMap::new();
     for (index, mined) in chain.iter().enumerate() {
-        for entry in mined.entries.iter().filter(|e| e.counter.is_none()) {
-            open.insert(entry.secret);
+        for entry in &mined.entries {
+            match entry.counter {
+                None => {
+                    open.insert(entry.secret, 0);
+                }
+                Some(n) => {
+                    open.entry(entry.secret)
+                        .and_modify(|last| *last = n.max(*last));
+                }
+            }
         }
-        // A wallet looks 20 counters ahead and keeps 20 skipped ones.
+        // A wallet looks 20 counters ahead and keeps the last 20 that it skipped. Up to counter
+        // 21 it can't have skipped more.
         let reachable = expected(&chain[index..=index], |e| {
             let follows = e
                 .counter
-                .is_none_or(|n| n <= 20 && open.contains(&e.secret));
+                .is_none_or(|n| n <= 20 && open.get(&e.secret).is_some_and(|last| *last <= 21));
             e.hybrid && e.to == Some(who) && (e.from == who || follows)
         });
         assert!(reachable.iter().all(|note| found_by_tags.contains(note)));
@@ -397,7 +421,7 @@ proptest! {
     #![proptest_config(config(24))]
 
     /// Wallets that switch between hybrid and ordinary payments find every one of them once, also
-    /// after a restore or a rewind, and never tag two payments alike.
+    /// after a restore or a rewind, and tag each with the counter that the ledger expects.
     #[test]
     fn wallets_find_every_payment_of_a_random_history(
         seed: u64,
@@ -414,6 +438,9 @@ proptest! {
         for who in 0..3 {
             check_wallet(&world, who);
             check_reordered(&world, who, &reordered);
+            // A wallet restored from a later block, with its saved address count.
+            let later: Vec<_> = world.chain[world.since[who]..].iter().collect();
+            check_reordered(&world, who, &later);
         }
     }
 
