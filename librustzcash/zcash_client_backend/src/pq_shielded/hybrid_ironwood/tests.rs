@@ -1124,13 +1124,19 @@ fn compact_payment(tx: &Transaction) -> CompactTx {
 #[test]
 fn normal_sync_requires_both_capabilities_before_any_request() {
     use crate::proto::service::{LightdInfo, PoolType};
+    use prost::Message;
+
     for spends in [false, true] {
         for payloads in [false, true] {
-            let info = LightdInfo {
-                pq_shielded_support: spends,
-                ironwood_join_split_payload_support: payloads,
-                ..Default::default()
-            };
+            // Decode the server's wire fields directly so a renumbered flag fails this test.
+            let mut wire = Vec::new();
+            if spends {
+                wire.extend([0xa8, 0x01, 1]); // pqShieldedSupport (21)
+            }
+            if payloads {
+                wire.extend([0xb0, 0x01, 1]); // ironwoodOpaquePayloadSupport (22)
+            }
+            let info = LightdInfo::decode(wire.as_slice()).unwrap();
             let request = compact_request(&info, 1.into(), 2.into());
             assert_eq!(request.is_ok(), spends && payloads);
             if let Ok(range) = request {
