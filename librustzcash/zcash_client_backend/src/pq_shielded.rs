@@ -686,10 +686,10 @@ fn in_proof_order<R>(mut notes: Vec<InputNote<R>>) -> Vec<InputNote<R>> {
         by_key.entry(note.one_time_key_id()).or_default().push(note);
     }
     let mut proofs = vec![];
-    for mut notes in by_key.into_values() {
-        while !notes.is_empty() {
-            let rest = notes.split_off(notes.len().min(KEY_SWITCH_INPUTS));
-            proofs.push(std::mem::replace(&mut notes, rest));
+    for notes in by_key.into_values() {
+        let mut notes = notes.into_iter().peekable();
+        while notes.peek().is_some() {
+            proofs.push(notes.by_ref().take(KEY_SWITCH_INPUTS).collect::<Vec<_>>());
         }
     }
     proofs.sort_by_key(|notes| {
@@ -1593,6 +1593,7 @@ fn coin_outputs<A, E>(
 mod tests {
     use super::*;
     use orchard::{
+        hardware_wallet::one_time_viewing_key,
         note::{NoteVersion, RandomSeed, Rho},
         value::NoteValue,
     };
@@ -1632,6 +1633,18 @@ mod tests {
         let note = Note::Orchard { note, pool };
         ReceivedNote::from_parts((), txid, 0, note, scope, position.into(), None, None)
             .with_one_time_key_id(one_time.map(|index| KeyId::new(Purpose::Receive, index)))
+    }
+
+    /// The circuit's one-time keys are those whose addresses the wallet hands out.
+    #[test]
+    fn the_circuit_derives_the_same_one_time_keys() {
+        let key = orchard::keys::SpendingKey::from_bytes([7; 32]).unwrap();
+        let fvk = FullViewingKey::from(&key);
+        for purpose in [Purpose::Refund, Purpose::Receive] {
+            let id = KeyId::new(purpose, 3);
+            let key = one_time_viewing_key(&fvk, one_time_key(id).unwrap());
+            assert_eq!(key, Some(id.derive(&fvk).unwrap()));
+        }
     }
 
     /// The proofs that take in the most come first, and one key's notes fill as few as they can.
