@@ -2356,6 +2356,7 @@ pub(super) const TABLE_RECOVERY_NOTE_PATHS: &str = "CREATE TABLE recovery_note_p
     leaf BLOB CHECK(length(leaf) IN (64, 116, 148)),
     section INTEGER,
     siblings BLOB CHECK(length(siblings) % 32 = 0),
+    frozen_path BLOB,
     PRIMARY KEY(pool, position),
     CHECK(leaf IS NOT NULL OR siblings IS NOT NULL),
     CHECK((section IS NULL AND (siblings IS NULL OR length(siblings) = 256))
