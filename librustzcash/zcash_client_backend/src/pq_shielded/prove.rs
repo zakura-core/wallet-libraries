@@ -74,8 +74,10 @@ pub enum OutputRole {
 }
 
 /// A single output as reviewed, before custom encryption.
-#[cfg_attr(not(feature = "hybrid-kem"), allow(dead_code))]
+#[cfg_attr(not(feature = "hybrid-interop-tests"), allow(dead_code))]
 pub struct NoteDeliveryContext<'a> {
+    /// Zero-based position across all Ironwood JoinSplits.
+    pub index: usize,
     /// The purpose of this output.
     pub role: OutputRole,
     /// The note whose commitment must be preserved.
@@ -86,6 +88,7 @@ pub struct NoteDeliveryContext<'a> {
 
 /// An Ironwood note to make.
 pub(super) struct Output {
+    pub(super) index: usize,
     pub(super) role: OutputRole,
     pub(super) to: orchard::Address,
     pub(super) value: u64,
@@ -148,6 +151,7 @@ fn redeliver<const N: usize, const M: usize>(
         witness.output_notes().iter().zip(outputs).zip(made)
     {
         if let Some(delivered) = delivery.deliver(NoteDeliveryContext {
+            index: output.index,
             role: output.role,
             note,
             memo: output.memo.as_array(),

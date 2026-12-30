@@ -268,6 +268,9 @@ recovery-trees = ["dep:zakura-recovery-tree", "lightwalletd-tonic"]
 ## Propose and prove Sapling withdrawals, key switches and Ironwood payments.
 pq-shielded-transactions = ["recovery-trees", "orchard", "dep:bonsai-reference", "zcash_primitives/pq-shielded-transaction"]
 
+## Expose a trusted alternate encryptor only for the standalone interoperability wallet.
+hybrid-interop-tests = ["hybrid-kem"]
+
 ## Experimental: pay with notes encrypted under both ECDH and ML-KEM-1024. See
 ## `docs/hybrid-delivery.md`. The receiver typecode is provisional.
 hybrid-kem = [
