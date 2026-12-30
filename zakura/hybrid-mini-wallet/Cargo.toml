@@ -1,0 +1,44 @@
+[package]
+name = "hybrid-mini-wallet"
+version = "0.0.0"
+edition = "2024"
+description = "A second, independent wallet for the experimental hybrid note delivery scheme"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Not a member of the repository's workspace.
+[workspace]
+
+[dependencies]
+blake2b_simd = { version = "1", default-features = false }
+base64 = "0.22"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+incrementalmerkletree = "0.8.2"
+ml-kem = "0.3.8"
+num-bigint = "0.4"
+rand = { version = "0.10", features = ["thread_rng"] }
+rusqlite = { version = "0.37", features = ["bundled", "array"] }
+secrecy = "0.8"
+sha2 = "0.10"
+zip32 = "0.2"
+orchard = { version = "8.0.0-alpha.10", package = "zakura-orchard", git = "https://github.com/zakura-core/common.git", rev = "b0631d3bf4192176595a420bff1d8daa218bc4c7", features = ["zip32-addresses"] }
+sapling = { version = "8.0.0-alpha.10", package = "zakura-sapling-crypto", git = "https://github.com/zakura-core/common.git", rev = "b0631d3bf4192176595a420bff1d8daa218bc4c7" }
+zakura-recovery-tree = { path = "../recovery-tree" }
+zcash_client_backend = { path = "../../librustzcash/zcash_client_backend", package = "zakura-client-backend", features = ["hybrid-delivery", "orchard", "transparent-inputs"] }
+zcash_client_sqlite = { path = "../../librustzcash/zcash_client_sqlite", package = "zakura-client-sqlite", features = ["orchard", "recovery-trees", "transparent-inputs"] }
+zcash_keys = { version = "8.0.0-alpha.10", package = "zakura-keys", git = "https://github.com/zakura-core/common.git", rev = "b0631d3bf4192176595a420bff1d8daa218bc4c7", features = ["orchard"] }
+zcash_note_encryption = { version = "8.0.0-alpha.10", package = "zakura-note-encryption", git = "https://github.com/zakura-core/common.git", rev = "b0631d3bf4192176595a420bff1d8daa218bc4c7" }
+zcash_primitives = { version = "8.0.0-alpha.10", package = "zakura-primitives", git = "https://github.com/zakura-core/common.git", rev = "b0631d3bf4192176595a420bff1d8daa218bc4c7" }
+zcash_protocol = { version = "8.0.0-alpha.10", package = "zakura-protocol", git = "https://github.com/zakura-core/common.git", rev = "b0631d3bf4192176595a420bff1d8daa218bc4c7" }
+
+[dev-dependencies]
+hex = "0.4"
+serde_json = "1"
+zcash_protocol = { version = "8.0.0-alpha.10", package = "zakura-protocol", git = "https://github.com/zakura-core/common.git", rev = "b0631d3bf4192176595a420bff1d8daa218bc4c7", features = ["local-consensus"] }
+
+# The proofs of the tests take far too long without optimization.
+[profile.test]
+opt-level = 3
+
+[profile.dev]
+opt-level = 2
