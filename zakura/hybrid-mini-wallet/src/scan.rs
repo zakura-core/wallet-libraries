@@ -61,12 +61,10 @@ impl Account {
         &self.ovk
     }
 
-    /// Reads the next output. `spends` tells if its transaction spends a note of the account. A tag
-    /// scan looks for what the account sent only in those.
-    pub fn read(&mut self, output: &Output, how: Scan, spends: bool) -> Vec<Found> {
-        let sent = (how == Scan::Full || spends)
-            .then(|| recover(&self.ovk, output))
-            .flatten();
+    /// Reads the next output of a transaction that was fetched. Both scans look for what the
+    /// account sent.
+    pub fn read(&mut self, output: &Output, how: Scan) -> Vec<Found> {
+        let sent = recover(&self.ovk, output);
         let expected = self.watch.find(&output.tag(), &output.cmx());
         let mut received = match how {
             Scan::Tags => expected.and_then(|(_, address)| {

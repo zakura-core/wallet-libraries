@@ -247,7 +247,7 @@ impl<P: Parameters + Clone + Send + Sync + 'static> MiniWallet<P> {
                     rho: output.rho,
                     payload: output.payload.as_bytes().try_into().expect("its length"),
                 };
-                for found in account.read(&output, how, spends) {
+                for found in account.read(&output, how) {
                     let note = found.opened.note;
                     let scope = match found.kind {
                         Kind::Received { .. } => Some(Scope::External),

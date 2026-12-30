@@ -41,8 +41,8 @@ impl Wallet {
         (Made::hybrid(&self.keys, &to, &note, &tag), usage)
     }
 
-    fn read(&mut self, made: &Made, how: Scan, spends: bool) -> Vec<Found> {
-        self.account.read(&made.output(), how, spends)
+    fn read(&mut self, made: &Made, how: Scan) -> Vec<Found> {
+        self.account.read(&made.output(), how)
     }
 }
 
@@ -52,10 +52,10 @@ fn summary(found: &[Found]) -> Vec<(Kind, TagUse, u64)> {
     found.iter().map(summary).collect()
 }
 
-/// Mines `made` by the wallet at `sender` in front of all wallets.
-fn mine(wallets: &mut [Wallet], sender: usize, made: &Made) {
-    for (index, wallet) in wallets.iter_mut().enumerate() {
-        wallet.read(made, Scan::Tags, index == sender);
+/// Mines `made` in front of all wallets.
+fn mine(wallets: &mut [Wallet], made: &Made) {
+    for wallet in wallets {
+        wallet.read(made, Scan::Tags);
     }
 }
 
@@ -72,12 +72,12 @@ fn a_tag_scan_finds_what_a_full_scan_finds_and_a_restored_sender_goes_on() {
             for to in [&near, &far, &near, &own] {
                 let (made, usage) = wallets[sender].pay(to, 100 + round);
                 used.push((sender, to.to_raw(), usage));
-                mine(&mut wallets, sender, &made);
+                mine(&mut wallets, &made);
                 chain.push((sender, made));
             }
             let (made, usage) = wallets[sender].change(7);
             assert_eq!(usage, TagUse::Change(round));
-            mine(&mut wallets, sender, &made);
+            mine(&mut wallets, &made);
             chain.push((sender, made));
             chain.push((
                 sender,
@@ -100,7 +100,7 @@ fn a_tag_scan_finds_what_a_full_scan_finds_and_a_restored_sender_goes_on() {
     for (index, byte) in [(0, 1), (1, 2), (2, 3)] {
         let scan = |how| {
             let mut wallet = Wallet::new(byte);
-            let read = |(sender, made): &(usize, Made)| wallet.read(made, how, *sender == index);
+            let read = |(_, made): &(usize, Made)| wallet.read(made, how);
             let found: Vec<_> = chain.iter().flat_map(read).collect();
             (wallet, summary(&found))
         };
@@ -136,19 +136,19 @@ fn a_copied_tag_changes_nothing() {
         let mut wallets = [Wallet::new(1), Wallet::new(2)];
         let to = wallets[1].address(0);
         let (first, _) = wallets[0].pay(&to, 1);
-        mine(&mut wallets, 0, &first);
+        mine(&mut wallets, &first);
         let (second, usage) = wallets[0].pay(&to, 2);
         assert_eq!(usage, TagUse::Channel(1));
         // Eve sees it before it is mined, and pays the same address with its tag.
         let (eve, note) = (account(3), note(to.ironwood(), 3));
         let copy = Made::hybrid(&eve, &to, &note, &second.output().tag());
-        let found = wallets[1].read(&copy, how, false);
+        let found = wallets[1].read(&copy, how);
         let expected = match how {
             Scan::Tags => vec![],
             Scan::Full => vec![(Kind::Received { address: 0 }, TagUse::Unknown, 3)],
         };
         assert_eq!(summary(&found), expected);
-        let found = wallets[1].read(&second, how, false);
+        let found = wallets[1].read(&second, how);
         let paid = (Kind::Received { address: 0 }, TagUse::Channel(1), 2);
         assert_eq!(summary(&found), [paid]);
 
@@ -156,7 +156,7 @@ fn a_copied_tag_changes_nothing() {
         let other = wallets[1].address(1);
         let note = common::note(other.ironwood(), 4);
         let swapped = Made::hybrid(&eve, &other, &note, &to.first_tag(&GENESIS));
-        assert_eq!(wallets[1].read(&swapped, Scan::Tags, false).len(), 0);
+        assert_eq!(wallets[1].read(&swapped, Scan::Tags).len(), 0);
     }
 }
 
@@ -171,10 +171,10 @@ fn the_windows_end_where_the_document_says() {
     };
     let opening = note(to.ironwood(), 1);
     let made = Made::hybrid(&alice, &to, &opening, &to.first_tag(&GENESIS));
-    let found = wallet.read(&made, Scan::Tags, false);
+    let found = wallet.read(&made, Scan::Tags);
     let channel = Series::channel(&GENESIS, &found[0].opened.note_key);
     let mut finds = |counter| {
-        let found = wallet.read(&pay(&channel, counter), Scan::Tags, false);
+        let found = wallet.read(&pay(&channel, counter), Scan::Tags);
         assert!(found.iter().all(|f| f.tag == TagUse::Channel(counter)));
         !found.is_empty()
     };
@@ -190,9 +190,10 @@ fn the_windows_end_where_the_document_says() {
     let mut finds = |counter| {
         let note = note(to.ironwood(), 1);
         let made = Made::hybrid(&alice, &to, &note, &series.tag(counter, &cmx(&note)));
-        let found = wallet.read(&made, Scan::Tags, false);
-        assert!(found.iter().all(|f| f.tag == TagUse::Change(counter)));
-        !found.is_empty()
+        let found = wallet.read(&made, Scan::Tags);
+        // It sent this itself, so it finds it whatever the counter is.
+        assert_eq!(found.len(), 1);
+        found[0].tag == TagUse::Change(counter)
     };
     assert!(!finds(20) && finds(0) && !finds(0) && finds(20) && finds(40) && !finds(61));
 
@@ -206,11 +207,11 @@ fn the_windows_end_where_the_document_says() {
     };
     let late = pay(&to);
     for how in [Scan::Tags, Scan::Full] {
-        assert_eq!(wallet.read(&late, how, false).len(), 0);
+        assert_eq!(wallet.read(&late, how).len(), 0);
     }
     let last = pay(&wallet.address(19));
-    assert_eq!(wallet.read(&last, Scan::Tags, false).len(), 1);
-    assert_eq!(wallet.read(&late, Scan::Tags, false).len(), 1);
+    assert_eq!(wallet.read(&last, Scan::Tags).len(), 1);
+    assert_eq!(wallet.read(&late, Scan::Tags).len(), 1);
     assert_eq!(wallet.account.watch.external().len(), 41);
 }
 
@@ -223,23 +224,38 @@ fn a_sender_that_missed_its_first_payment_opens_a_new_channel() {
     let mut chain = vec![];
     for _ in 0..3 {
         let (made, _) = wallets[0].pay(&to, 1);
-        mine(&mut wallets, 0, &made);
+        mine(&mut wallets, &made);
         chain.push(made);
     }
     let old = wallets[0].account.ledger.next_payment(&to).unwrap();
     wallets[0] = Wallet::new(1);
     for made in &chain[1..] {
-        wallets[0].read(made, Scan::Tags, true);
+        wallets[0].read(made, Scan::Tags);
     }
     for expected in [TagUse::First, TagUse::Channel(1)] {
         let (made, usage) = wallets[0].pay(&to, 1);
         assert_eq!(usage, expected);
-        wallets[0].read(&made, Scan::Tags, true);
-        let found = wallets[1].read(&made, Scan::Tags, false);
+        wallets[0].read(&made, Scan::Tags);
+        let found = wallets[1].read(&made, Scan::Tags);
         assert_eq!(found[0].tag, expected);
     }
     let note = note(to.ironwood(), 1);
     let made = Made::hybrid(&account(1), &to, &note, &old.0.tag(old.1, &cmx(&note)));
-    let found = wallets[1].read(&made, Scan::Tags, false);
+    let found = wallets[1].read(&made, Scan::Tags);
     assert_eq!(found[0].tag, TagUse::Channel(3));
+}
+
+/// A transaction that was fetched for its change tag also shows what the wallet paid with it, even if
+/// the wallet does not know the note that it spends.
+#[test]
+fn a_transaction_fetched_for_its_tag_shows_what_was_sent() {
+    let mut wallet = Wallet::new(1);
+    let to = Wallet::new(2).address(0);
+    let (paid, _) = wallet.pay(&to, 1);
+    let (change, _) = wallet.change(9);
+    assert_eq!(wallet.read(&paid, Scan::Tags).len(), 1);
+    let found = summary(&wallet.read(&change, Scan::Tags));
+    assert_eq!(found, [(Kind::Change, TagUse::Change(0), 9)]);
+    assert_eq!(wallet.pay(&to, 2).1, TagUse::Channel(1));
+    assert_eq!(wallet.change(9).1, TagUse::Change(1));
 }
