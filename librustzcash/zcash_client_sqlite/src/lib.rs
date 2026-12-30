@@ -1694,6 +1694,18 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
     }
 }
 
+#[cfg(feature = "orchard")]
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R>
+    zcash_client_backend::data_api::PendingIronwoodSpends for WalletDb<C, P, CL, R>
+{
+    fn get_unmined_ironwood_spends(
+        &self,
+        account: Self::AccountId,
+    ) -> Result<Vec<TxId>, Self::Error> {
+        wallet::orchard::get_unmined_ironwood_spends(self.conn.borrow(), account)
+    }
+}
+
 impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRead
     for WalletDb<C, P, CL, R>
 {

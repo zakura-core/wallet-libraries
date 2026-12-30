@@ -2,18 +2,14 @@
 //! next outputs of both sides.
 use std::collections::{HashMap, HashSet};
 
-#[cfg(test)]
 use orchard::bundle::opaque_payloads::OpaquePayload;
-#[cfg(test)]
 use rand::CryptoRng;
 use zcash_keys::hybrid::HybridIncomingViewingKey;
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedIncomingViewingKey};
 use zcash_primitives::transaction::{Transaction, v7::ironwood_joinsplit::OutputRef};
 
-#[cfg(test)]
-use super::delivery::{EncryptionError, Memo, encrypt};
 use super::{
-    delivery::{Candidate, NoteKey},
+    delivery::{Candidate, EncryptionError, Memo, NoteKey, encrypt},
     tags::{Lookup, Sequence, Tag, channel_secret, first_tag, lookup},
     *,
 };
@@ -109,7 +105,6 @@ impl OutgoingTracker {
     }
 
     /// The channel that the last first payment to `to` opened, with its counters so far.
-    #[cfg(test)]
     fn channel(&self, to: &Address) -> Option<Counters> {
         let payments = self.payments.get(&to.ironwood().to_raw_address_bytes())?;
         let first = first_tag(&self.network.genesis, to);
@@ -123,7 +118,6 @@ impl OutgoingTracker {
     }
 
     /// Resolve history once for all outputs going to this address in a proposal.
-    #[cfg(test)]
     pub(super) fn tags_for(&self, key: &ViewingKey, to: &Address) -> OutputTags {
         let counters =
             if *to.ironwood() == key.payment_viewing_key().address_at(0u32, Scope::Internal) {
@@ -139,13 +133,11 @@ impl OutgoingTracker {
 }
 
 /// Temporary counters for one destination. Only a mined transaction updates history.
-#[cfg(test)]
 pub(super) struct OutputTags {
     network: Network,
     counters: Option<Counters>,
 }
 
-#[cfg(test)]
 impl OutputTags {
     pub(super) fn encrypt(
         &mut self,
@@ -320,6 +312,15 @@ impl AccountTracker {
             .chain(&self.incoming.external)
             .find(|own| own.address.ironwood() == to)
             .map(|own| own.at)
+    }
+
+    /// Whether the account sent an output of `transaction` in this scheme.
+    pub(super) fn sent(&self, transaction: &Transaction) -> bool {
+        outputs(transaction).any(|(_, item)| {
+            Candidate::new(item.output, item.rho, item.payload)
+                .recover(&self.ovk)
+                .is_some()
+        })
     }
 
     /// Reads a transaction in full: tries each of its outputs with every address that the account

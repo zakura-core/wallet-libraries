@@ -3,7 +3,8 @@
 //! The `hybrid-kem` feature enables this experimental scheme on all networks.
 //! See `docs/hybrid-delivery.md` for the provisional address format.
 //!
-//! A [`ViewingKey`] derives an [`Address`] for each index.
+//! A [`ViewingKey`] derives an [`Address`] for each index. To pay one, use
+//! [`propose`](crate::pq_shielded::propose) and [`create`].
 //! [`WalletScanner::plan_block`] selects the transactions to download for all accounts.
 //! Fetch [`BlockScanPlan::required_txids`], then use [`BlockScanPlan::scan_and_store`] for sync
 //! or [`BlockScanPlan::replay`] for stored history. Retry the same block after a failed
@@ -12,10 +13,13 @@
 //! Issue addresses through [`WalletScanner::issue_address`]. Back up the issued count.
 //! Restore it with [`crate::data_api::HybridAddressStore::retain_hybrid_addresses`]
 //! before replay. Even a full scan tries only watched addresses.
+//! When restoring from a height after NU9 activation, use [`ScanMode::Full`] for
+//! every block before sending. A tagged scan relies on complete tag data.
 use libcrux_ml_kem::mlkem1024::MlKem1024KeyPair;
-use orchard::keys::{OutgoingViewingKey, PreparedIncomingViewingKey, Scope};
-#[cfg(test)]
-use orchard::note_encryption::JoinSplitOutput;
+use orchard::{
+    keys::{OutgoingViewingKey, PreparedIncomingViewingKey, Scope},
+    note_encryption::JoinSplitOutput,
+};
 use zcash_keys::hybrid::delivery::{self, tags};
 pub use zcash_keys::hybrid::{
     AddressIndex, HybridViewingKey as ViewingKey, PQHybridIronwood as Address,
@@ -31,11 +35,13 @@ use crate::{
     proto::compact_formats::{CompactOrchardAction, CompactTx},
 };
 
+mod build;
 mod scan;
 #[cfg(test)]
 mod tests;
 mod tracker;
 
+pub use build::create;
 pub use scan::{AccountDiscovery, BlockScanPlan, ScanMode, WalletScanner};
 pub use tags::{TAG_LEN, Tag, tag};
 pub use tracker::{AccountTracker, DiscoveredOutputs, IncomingTracker, ReceivedOutput, SentOutput};

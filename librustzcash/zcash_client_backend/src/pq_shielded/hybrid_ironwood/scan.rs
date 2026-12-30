@@ -25,7 +25,9 @@ pub enum ScanMode<'a> {
 /// rollback or a change to the set of switched account keys.
 pub struct WalletScanner<A> {
     accounts: Vec<(A, AccountTracker)>,
+    first: Option<BlockHeight>,
     last: Option<(BlockHeight, BlockHash)>,
+    tagged: bool,
 }
 
 impl<A: Copy + Eq> WalletScanner<A> {
@@ -43,7 +45,9 @@ impl<A: Copy + Eq> WalletScanner<A> {
         }
         Ok(Self {
             accounts,
+            first: None,
             last: None,
+            tagged: false,
         })
     }
 
@@ -91,6 +95,15 @@ impl<A: Copy + Eq> WalletScanner<A> {
     /// The most recent successfully committed or replayed block.
     pub fn last_block(&self) -> Option<(BlockHeight, BlockHash)> {
         self.last
+    }
+
+    pub(super) fn can_send(&self, params: &impl Parameters) -> bool {
+        self.last.is_some()
+            && (!self.tagged
+                || self
+                    .first
+                    .zip(params.activation_height(NetworkUpgrade::Nu9))
+                    .is_some_and(|(first, activation)| first <= activation))
     }
 
     /// Select transactions in chain order. Keep the plan while fetching the IDs.
@@ -370,7 +383,9 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
         if let Some(accounts) = staged {
             self.scanner.accounts = accounts;
         }
+        self.scanner.first.get_or_insert(self.block.height());
         self.scanner.last = Some((self.block.height(), self.block.hash()));
+        self.scanner.tagged |= matches!(self.mode, ScanMode::Tagged(_));
         Ok(results)
     }
 }
