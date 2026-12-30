@@ -509,15 +509,24 @@ fn largest_amount(values: &[u64]) -> Option<u64> {
 }
 
 /// Whether notes with these `values`, largest first, cover `amount` only in several payments. One
-/// can send up to `largest` of its notes, and several send the most with one of these `sizes` each.
+/// can send up to `largest` of its notes, and each of several takes the next notes, as many as
+/// one of these `sizes`.
 fn needs_several_payments(
     values: &[u64],
     amount: u64,
     sizes: &[usize],
     largest: fn(&[u64]) -> Option<u64>,
 ) -> bool {
-    let all = |size: &usize| values.chunks(*size).filter_map(largest).sum::<u64>();
-    largest(values).unwrap_or(0) < amount && sizes.iter().any(|size| amount <= all(size))
+    // The most that payments send from the notes after each position.
+    let mut most = vec![0u64; values.len() + 1];
+    for from in (0..values.len()).rev() {
+        let sent = |size: &usize| {
+            let to = values.len().min(from + size);
+            largest(&values[from..to]).unwrap_or(0) + most[to]
+        };
+        most[from] = sizes.iter().map(sent).max().unwrap_or(0);
+    }
+    largest(values).unwrap_or(0) < amount && amount <= most[0]
 }
 
 /// The fee and the outputs of a payment of `amount` that spends notes with these `values`. The
@@ -1610,6 +1619,12 @@ mod tests {
         ] {
             assert_eq!(several(&[ZEC; 25], amount), needed);
         }
+        // Twenty large notes go in one payment, and the small ones in two of ten: the first ten
+        // of them can't pay the fee of two JoinSplits.
+        let mixed = [vec![500_000; 20], vec![19_000; 20]].concat();
+        let most = 20 * 500_000 - 192_000 + 2 * (190_000 - 120_000);
+        assert!(several(&mixed, most));
+        assert!(!several(&mixed, most + 1));
         // One fee of two JoinSplits leaves the first too little to pay, so each ten go alone.
         let small = [[19_700; 10], [19_000; 10]].concat();
         assert_eq!(largest_switched_amount(&small), Some(77_000));
