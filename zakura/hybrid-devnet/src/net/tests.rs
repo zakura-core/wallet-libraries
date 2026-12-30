@@ -29,7 +29,7 @@ const MIXED: &[u8] =
     include_bytes!("../../../transaction-wire/tests/fixtures/v7/mixed-payment.bin");
 
 // Real encrypted payment and change with arbitrary tags. As in MIXED, the proof is a placeholder.
-fn payment() -> Vec<u8> {
+fn payment(ordinary_change: bool) -> Vec<u8> {
     use orchard::{
         Note, Proof,
         keys::Scope,
@@ -72,6 +72,15 @@ fn payment() -> Vec<u8> {
             )
             .unwrap();
             nullifiers.push(Nullifier::from_bytes(&rho.to_bytes()).unwrap());
+            if ordinary_change && i == 1 {
+                return orchard::note_encryption::JoinSplitOutput::encrypt(
+                    Some(&sender.to_ovk(Scope::External)),
+                    note,
+                    [0; 512],
+                    &mut rand::rng(),
+                )
+                .unwrap();
+            }
             let made = encrypt(
                 &note,
                 &[0; 512],
@@ -154,7 +163,7 @@ impl Fixture {
     }
 
     fn new() -> Self {
-        let payment = Arc::new(payment());
+        let payment = Arc::new(payment(false));
         let vtx = vec![Self::compact(MIXED, 1), Self::compact(&payment, 2)];
         let block = CompactBlock {
             height: ACTIVATION.into(),
@@ -389,7 +398,9 @@ async fn unsupported_or_incomplete_ranges_never_start_replay() -> Result<()> {
 
 #[tokio::test]
 async fn two_accounts_share_one_enhancement_after_compact_discovery() -> Result<()> {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    fixture.payment = Arc::new(payment(true));
+    fixture.block.vtx[1] = Fixture::compact(&fixture.payment, 2);
     let mut net = fixture.connect().await?;
     let blocks = net.blocks(ACTIVATION, ACTIVATION, None).await?;
     let prior = &blocks[0].prior;
@@ -407,6 +418,16 @@ async fn two_accounts_share_one_enhancement_after_compact_discovery() -> Result<
         *fixture.calls.lock().unwrap(),
         vec![blocks[0].compact.vtx[1].txid.clone()]
     );
-    assert!(wallets.iter().all(|w| !w.history().is_empty()));
+    let id = blocks[0].compact.vtx[1].txid();
+    for wallet in &mut wallets {
+        assert!(wallet.db().get_transaction(id)?.is_some());
+    }
+    assert!(
+        wallets[0]
+            .history()
+            .iter()
+            .any(|e| e.kind.starts_with("received"))
+    );
+    assert!(wallets[1].history().iter().any(|e| e.kind == "sent"));
     Ok(())
 }
