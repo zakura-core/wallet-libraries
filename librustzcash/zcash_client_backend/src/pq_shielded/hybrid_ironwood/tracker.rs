@@ -721,6 +721,8 @@ pub(super) fn outputs(transaction: &Transaction) -> impl Iterator<Item = (usize,
 
 #[cfg(test)]
 mod tests {
+    use orchard::keys::{FullViewingKey, SpendingKey};
+
     use super::*;
 
     #[test]

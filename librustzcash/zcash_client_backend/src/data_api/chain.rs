@@ -836,7 +836,7 @@ struct AccountKeys<AccountId> {
 /// A key registered during decryption must invalidate the write, even on a cache retry.
 struct RangeKeys<A> {
     active: ScanningKeys<A, AccountKeyTag<A>>,
-    #[cfg(feature = "hybrid-kem")]
+    #[cfg(feature = "orchard")]
     registered: HashMap<A, orchard::keys::FullViewingKey>,
 }
 
@@ -863,7 +863,7 @@ impl<AccountId: Copy + Eq + std::hash::Hash + Send + Sync + 'static> AccountKeys
 
     /// The keys to try on each output of the blocks.
     fn into_scanning_keys(self) -> RangeKeys<AccountId> {
-        #[cfg(feature = "hybrid-kem")]
+        #[cfg(feature = "orchard")]
         let registered = self.switched.clone();
         #[cfg(feature = "orchard")]
         let switched = {
@@ -876,7 +876,7 @@ impl<AccountId: Copy + Eq + std::hash::Hash + Send + Sync + 'static> AccountKeys
                 #[cfg(feature = "orchard")]
                 switched,
             ),
-            #[cfg(feature = "hybrid-kem")]
+            #[cfg(feature = "orchard")]
             registered,
         }
     }
@@ -918,7 +918,7 @@ fn account_keys_for_range<ParamsT: consensus::Parameters, DbT: WalletRead>(
 #[derive(Clone, PartialEq, Eq)]
 struct DecryptedBlock {
     // A replacement with the same header can still change the outputs.
-    #[cfg(feature = "hybrid-kem")]
+    #[cfg(feature = "orchard")]
     payload_block: Option<Vec<u8>>,
     /// The block's hash, by which its decryption results are looked up.
     hash: BlockHash,
@@ -930,7 +930,7 @@ struct DecryptedBlock {
 impl DecryptedBlock {
     fn new<ParamsT: consensus::Parameters>(params: &ParamsT, block: &CompactBlock) -> Self {
         DecryptedBlock {
-            #[cfg(feature = "hybrid-kem")]
+            #[cfg(feature = "orchard")]
             payload_block: block
                 .ironwood_opaque_payloads_included
                 .then(|| prost::Message::encode_to_vec(block)),
@@ -1049,7 +1049,7 @@ where
     DbT: WalletRead,
     <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
 {
-    #[cfg(feature = "hybrid-kem")]
+    #[cfg(feature = "orchard")]
     let mut hybrid = super::HybridScan {
         tip: data_db.get_max_height_hash().map_err(Error::Wallet)?,
         keys: scanning_keys.registered.clone(),
@@ -1058,7 +1058,7 @@ where
     };
     // A late spend link removes the note from the unspent set. Recover its
     // transaction by ID on the repeat scan without loading all spent notes.
-    #[cfg(feature = "hybrid-kem")]
+    #[cfg(feature = "orchard")]
     let mut known_spends = match hybrid.tip {
         Some((tip, _)) if tip >= from_height && !hybrid.keys.is_empty() => {
             let last = u32::from(from_height)
@@ -1069,7 +1069,7 @@ where
         }
         _ => HashMap::new(),
     };
-    #[cfg(feature = "hybrid-kem")]
+    #[cfg(feature = "orchard")]
     let mut windows = None;
     let mut prior_block_metadata = if from_height > BlockHeight::from(0) {
         data_db
@@ -1095,9 +1095,9 @@ where
             }
 
             scan_summary.scanned_range.end = block.height() + 1;
-            #[cfg(feature = "hybrid-kem")]
+            #[cfg(feature = "orchard")]
             let mut single;
-            #[cfg(feature = "hybrid-kem")]
+            #[cfg(feature = "orchard")]
             let active = if block.ironwood_opaque_payloads_included {
                 let batch = if let Some(batch) = runners.as_mut() {
                     batch
@@ -1136,7 +1136,7 @@ where
             } else {
                 runners.as_mut()
             };
-            #[cfg(not(feature = "hybrid-kem"))]
+            #[cfg(not(feature = "orchard"))]
             let active = runners.as_mut();
             #[allow(unused_mut)]
             let mut scanned_block = scan_block_with_runners::<_, _, _, (), (), ()>(
@@ -1149,7 +1149,7 @@ where
             )
             .map_err(Error::Scan)?;
 
-            #[cfg(feature = "hybrid-kem")]
+            #[cfg(feature = "orchard")]
             if block.ironwood_opaque_payloads_included {
                 let mut known = known_spends.remove(&block.height()).unwrap_or_default();
                 let relevant: std::collections::HashSet<_> = scanned_block
@@ -1195,7 +1195,7 @@ where
         return Ok(ScanPass::Stale);
     }
 
-    #[cfg(feature = "hybrid-kem")]
+    #[cfg(feature = "orchard")]
     if windows.is_some()
         && let Some(first) = scanned_blocks.first_mut()
     {

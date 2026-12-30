@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use orchard::{
     Note, Proof,
     bundle::opaque_payloads::{OPAQUE_PAYLOAD_LEN, OpaquePayload},
+    keys::{FullViewingKey, SpendingKey},
     note::{NoteVersion, Nullifier, RandomSeed, Rho},
     note_encryption::IronwoodDomain,
     value::NoteValue,
@@ -10,10 +11,14 @@ use orchard::{
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use zcash_keys::keys::UnifiedAddressRequest;
 use zcash_note_encryption::try_note_decryption;
-use zcash_primitives::transaction::v7::ironwood_joinsplit::{
-    Authorization, Effects, EncryptedJoinSplit, JoinSplit, JoinSplitKind,
+use zcash_primitives::transaction::v7::{
+    Header,
+    ironwood_joinsplit::{Authorization, Effects, EncryptedJoinSplit, JoinSplit, JoinSplitKind},
 };
-use zcash_protocol::consensus::MAIN_NETWORK;
+use zcash_protocol::{
+    consensus::{BranchId, MAIN_NETWORK},
+    value::Zatoshis,
+};
 
 use super::{
     delivery::{Candidate, encrypt},
@@ -24,6 +29,7 @@ use super::{
 use crate::decrypt_transaction_with_switched_keys;
 
 use zcash_address::unified::hybrid as ua;
+#[cfg(feature = "pq-shielded-transactions")]
 mod vectors;
 
 const FEE: Zatoshis = Zatoshis::const_from_u64(800);

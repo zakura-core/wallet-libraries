@@ -67,17 +67,31 @@ impl<T: WalletWrite> SyncWallet for T {}
 #[cfg(feature = "sync")]
 mod payloads;
 
-/// Options for one wallet's compact sync. Defaults retain the standard shielded request.
+/// Options for one wallet's compact sync.
 #[cfg(feature = "sync")]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct SyncOptions {
-    /// Include Ironwood JoinSplit payloads when built with `hybrid-kem`.
-    /// Builds without that feature always use the standard request.
+    /// Download the Ironwood JoinSplit payloads, without which a scan can't find hybrid payments.
+    /// On by default, since any payer may send one to a hybrid address. From NU9 it adds 1,690
+    /// bytes for each JoinSplit output and needs a server that serves payloads.
+    ///
+    /// A wallet that turns this off misses hybrid payments. Turning it on again rescans the
+    /// blocks that were read without payloads. Builds without `orchard` never download them.
     pub ironwood_payloads: bool,
 }
 
-/// Scans the chain until the wallet is up-to-date.
-/// Ranges reaching NU9 require a server that includes unpaired shielded spends.
+#[cfg(feature = "sync")]
+impl Default for SyncOptions {
+    fn default() -> Self {
+        Self {
+            ironwood_payloads: true,
+        }
+    }
+}
+
+/// Scans the chain until the wallet is up-to-date, with the default [`SyncOptions`].
+/// Ranges reaching NU9 require a server that includes unpaired shielded spends and, in builds
+/// with `orchard`, Ironwood JoinSplit payloads.
 #[cfg(feature = "sync")]
 pub async fn run<P, ChT, CaT, DbT>(
     client: &mut CompactTxStreamerClient<ChT>,
@@ -754,10 +768,7 @@ impl<CaErr, DbErr, TrErr> From<tonic::Status> for Error<CaErr, DbErr, TrErr> {
     }
 }
 
-#[cfg(all(
-    feature = "sync",
-    any(feature = "hybrid-kem", all(test, feature = "orchard"))
-))]
+#[cfg(all(feature = "sync", feature = "orchard"))]
 fn read_enhancement_transaction(
     params: &impl Parameters,
     bytes: &[u8],
@@ -788,7 +799,7 @@ fn read_enhancement_transaction(
 
 /// Fetch only public enhancement work with GetTransaction, separately from range scanning.
 /// Call this only on a connection authorized to see the public transaction IDs.
-#[cfg(all(feature = "sync", feature = "hybrid-kem"))]
+#[cfg(all(feature = "sync", feature = "orchard"))]
 pub async fn enhance_public<P: Parameters, ChT, D: crate::data_api::enhance_pir::EnhancementStore>(
     client: &mut CompactTxStreamerClient<ChT>,
     params: &P,

@@ -9,6 +9,8 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- Rescan NU9 blocks that were read without hybrid payloads once sync downloads payloads.
+
 - Require fresh hybrid payloads for blocks reopened after adding a switched viewing key or discovering more addresses.
 
 - When a newer block was scanned first, rescan it if a later spend link reveals a missing hybrid payment.
