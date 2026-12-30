@@ -12,14 +12,14 @@ It starts from the drafts
 and
 [payment discovery](https://github.com/zcashlabs/ironwood-pki-pir/blob/main/docs/zips/draft-ford-ironwood-mlkem-payment-discovery-pir.md),
 which were written for Actions with payloads of 1,600 bytes. NU9 has JoinSplits with payloads of
-1,952 bytes. [Differences from the drafts](#differences-from-the-drafts) lists what changed.
+1,690 bytes. [Differences from the drafts](#differences-from-the-drafts) lists what changed.
 
 "Must" marks what the other wallet, or the safety of funds, depends on.
 
 ## The idea
 
 An attacker who records the chain today and has a quantum computer later can break ECDH and read
-the notes. Each Ironwood output has 1,952 bytes that consensus stores but does not interpret. The
+the notes. Each Ironwood output has 1,690 bytes that consensus stores but does not interpret. The
 sender puts an ML-KEM ciphertext there. The key of the note's ciphertext then comes from both the
 ECDH secret and the ML-KEM secret, so an attacker must break both.
 
@@ -46,8 +46,8 @@ reference: a **tag scan** must find the same payments, except in the cases under
 
 | Length | Bytes |
 | --- | ---: |
-| Payload | 1,952 |
-| Encoded ML-KEM ciphertext | 1,920 |
+| Payload | 1,690 |
+| Encoded ML-KEM ciphertext | 1,658 |
 | Tag | 32 |
 | ML-KEM-1024 public key `ek` | 1,568 |
 | ML-KEM-1024 ciphertext | 1,568 |
@@ -203,32 +203,23 @@ in applications.
 ## Payload
 
 ```text
-payload = Kemeleon(kem_ciphertext) (1,920) || tag (32)
+payload = Kemeleon(kem_ciphertext) (1,658) || tag (32)
 ```
 
-A raw ML-KEM ciphertext does not look random, because compression makes some coefficients more
-likely than others. Wallets fill the payloads of other outputs with random bytes, so a raw
-ciphertext would show which outputs are hybrid. Kemeleon removes that difference. This follows
-sections 4.1 and 4.3 of
-[draft-irtf-cfrg-kemeleon-02](https://datatracker.ietf.org/doc/draft-irtf-cfrg-kemeleon/02/), with
-the byte order below, which that section leaves open.
+Use the compact format in section 5.1 of
+[draft-irtf-cfrg-kemeleon-02](https://datatracker.ietf.org/doc/draft-irtf-cfrg-kemeleon/02/).
+The first 1,498 bytes encode the first four polynomials together. The remaining
+160 bytes carry the last polynomial unchanged. No padding precedes the tag.
 
-An ML-KEM-1024 ciphertext is five polynomials of 256 coefficients: four with 11 bits per
-coefficient (352 bytes each), then one with 5 bits (160 bytes). Coefficients are packed with the
-lowest bit first, as in `ByteEncode` of FIPS 203. Each polynomial becomes one block of 384 bytes,
-in the same order. Let `q = 3329`.
+For each encoding attempt, use a fresh ML-KEM encapsulation. If compact encoding
+rejects, discard the ciphertext and shared secret together. Stop with an error
+after 64 unsuccessful attempts. A failed send must leave discovery state unchanged.
 
-**Encode** a polynomial with coefficients `y_0` to `y_255` of `d` bits:
-
-1. For each `i`, choose `x_i` uniformly among the integers from 0 to `q-1` with
-   `Compress_d(x_i) = y_i`.
-2. Choose `m` uniformly among the integers `m >= 0` with
-   `r = x_0 + x_1 q + ... + x_255 q^255 + m q^256 < 2^3072`.
-3. The block is `r` as a **big-endian** integer of 384 bytes.
-
-**Decode** a block: read `r`, let `x_i` be digit `i` of `r mod q^256` in base `q`, lowest first, and
-return `Compress_d(x_i)`. Every string of 1,920 bytes decodes to a ciphertext, so decoding never
-fails and does not tell whether an output is hybrid.
+To decode, read the first 1,498 bytes as a big-endian integer and ignore the
+three highest bits. Take its first 1,024 base-3329 digits, least significant first.
+Apply ML-KEM compression to 11 bits to each digit, then pack the coefficients in
+ML-KEM order. Append the last 160 bytes. Every input of the prescribed width
+decodes, so successful decoding alone cannot confirm a payment.
 
 One ciphertext has many encodings. The hashes below cover the bytes of the payload itself, so an
 attacker can't replace one encoding with another.
@@ -281,7 +272,7 @@ hybrid: it is an ordinary output to an address that nobody can view, with a rand
 
 To try an output with the address `(s, j)`:
 
-1. `ss = ML-KEM.Decaps(dk, Decode(payload[0..1920]))`.
+1. `ss = ML-KEM.Decaps(dk, Decode(payload[0..1658]))`.
 2. `native_key` from the incoming viewing key of scope `s` and `epk`.
 3. Derive `note_key` and decrypt `enc_ciphertext`. Stop if its authentication fails.
 4. Parse the note plaintext with `rho`. Recompute `cmx` and `epk` from the note, and compare them
@@ -476,7 +467,7 @@ Rust code.
   the identifier with `scheme` and retain the first `data_len` key bytes.
   Both cases must round-trip with the given hashes and fail payment selection.
   These example bytes do not assign any new scheme.
-- `kemeleon` decodes the 1,920 bytes whose byte `i` is
+- `kemeleon` decodes the 1,658 bytes whose byte `i` is
   `(i * i + 7 * i + 3) * (floor(i / 256) + scale) mod 256`, and has the hash of the ciphertext.
 - `output` is a first payment from the first account to external address 0 of the second. It was
   made with random values, so a wallet can open it but not make it again.
@@ -504,7 +495,7 @@ Rust code.
 
 | Topic | Drafts | Here |
 | --- | --- | --- |
-| Payload | 1,600 bytes with a raw ML-KEM ciphertext | 1,952 bytes with a Kemeleon encoding |
+| Payload | 1,600 bytes with a raw ML-KEM ciphertext | 1,690 bytes with a Kemeleon encoding |
 | Account | A separate hybrid account | The account's NU9 payment key, with one balance |
 | ML-KEM keys | One per account, or optionally one per address | One per address |
 | Root of the hybrid keys | A registered ZIP 32 key | A hash of the payment viewing key |

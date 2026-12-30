@@ -774,7 +774,7 @@ fn a_note_needs_both_secrets_and_all_of_the_payload() {
             .is_none()
     );
 
-    for position in [0, 383, 384, 1919, 1920, OPAQUE_PAYLOAD_LEN - 1] {
+    for position in [0, 1497, 1498, 1657, 1658, OPAQUE_PAYLOAD_LEN - 1] {
         let mut changed = item.payload.as_bytes().to_vec();
         changed[position] ^= 1;
         let payload = &OpaquePayload::from_bytes(changed).unwrap();
