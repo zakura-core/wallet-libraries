@@ -92,6 +92,10 @@ fn store_switched_key(st: &mut Wallet) {
 }
 
 fn wallet() -> Wallet {
+    wallet_with_factory(TestDbFactory::default())
+}
+
+fn wallet_with_factory(factory: TestDbFactory) -> Wallet {
     let activation = Some(BlockHeight::from_u32(ACTIVATION));
     TestBuilder::new()
         .with_network(LocalNetwork {
@@ -100,7 +104,7 @@ fn wallet() -> Wallet {
             nu9: Some((ACTIVATION + 3).into()),
             ..TestBuilder::<(), ()>::DEFAULT_NETWORK
         })
-        .with_data_store_factory(TestDbFactory::default())
+        .with_data_store_factory(factory)
         .with_block_cache(BlockCache::new())
         .with_account_from_sapling_activation(BlockHash([0; 32]))
         .build()

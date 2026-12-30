@@ -314,6 +314,16 @@ pub trait RecoveryTreeRead: WalletRead {
         Ok(paths.into_iter().flatten().next())
     }
 
+    /// Whether every mined, unspent note has a complete path verified against
+    /// this independently authenticated final tree. A miss uses normal recovery.
+    fn frozen_recovery_paths_ready(
+        &self,
+        _pool: Pool,
+        _trusted: &TreeState,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
     /// The stored section roots, in order from section 0. All of them are full sections.
     fn recovery_sections(&self, pool: Pool) -> Result<Vec<SectionRoot>, Self::Error>;
 
@@ -340,6 +350,17 @@ pub trait RecoveryTreeRead: WalletRead {
 /// is stored. Writes of note data must check in the same transaction that the wallet still
 /// owns each position, since an account can be deleted during a download.
 pub trait RecoveryTreeWrite: RecoveryTreeRead {
+    /// Save complete paths for owned notes while the final tree is in memory.
+    /// Implementations without persistent path caching can use the default.
+    fn cache_frozen_recovery_paths(
+        &mut self,
+        _pool: Pool,
+        _trusted: &TreeState,
+        _tree: &AnchorTree,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Removes everything stored for the pool without reading it, so that this also replaces
     /// damaged data, and stores `sections`. The caller vouches for their roots.
     fn replace_recovery_sections(
@@ -977,7 +998,23 @@ impl<'a, P: Parameters, DbT: RecoveryTreeWrite> PoolUpdate<'a, P, DbT> {
         if result.is_ok() || matches!(result, Err(UpdateError::TailLimit)) {
             self.forget_old_sections()?;
         }
-        result
+        result?;
+        // Only the final anchor is stable. Keep the tail for a later restore,
+        // a newly discovered note, or a reorganization across the freeze.
+        if let Some(height) = self
+            .roots
+            .frozen_height
+            .filter(|_| self.pool() != Pool::Ironwood)
+            && let Some(trusted) = self.roots.trusted.iter().find(|t| t.height == height)
+            && let Ok(tree) = AnchorTree::as_of(&self.sections, &self.tail, height)
+            && tree.notes() == trusted.notes
+            && tree.root() == Some(trusted.root)
+        {
+            self.db
+                .cache_frozen_recovery_paths(self.pool(), trusted, &tree)
+                .map_err(UpdateError::Wallet)?;
+        }
+        Ok(())
     }
 
     fn pool(&self) -> Pool {

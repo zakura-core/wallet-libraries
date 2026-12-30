@@ -39,6 +39,11 @@ fn full_sections_and_a_tail_give_the_paths_of_the_whole_tree() {
                     let lower = stored.get(position as usize);
                     let path = tree.path(position, lower).unwrap();
                     assert_eq!(path.siblings(), naive.siblings(position));
+                    let hashes: Vec<_> = path.siblings().iter().flatten().copied().collect();
+                    assert_eq!(
+                        crate::MerklePath::from_stored(pool, position, tree.notes(), &hashes),
+                        Ok(path.clone())
+                    );
                     assert_eq!(path.root(&leaf(pool, position)).ok(), naive.root());
 
                     let section = position / 4;

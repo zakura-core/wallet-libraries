@@ -332,7 +332,10 @@ impl TryFromAddress for ReceiverFlags {
                 Receiver::P2pkh(_) => result |= ReceiverFlags::P2PKH,
                 Receiver::P2sh(_) => result |= ReceiverFlags::P2SH,
                 Receiver::PqTransparent(_) => result |= ReceiverFlags::PQ_TRANSPARENT,
-                Receiver::Unknown { .. } => {}
+                // Cargo can enable additional receivers through another crate.
+                // Leave receivers without a database flag (including hybrid
+                // Ironwood) unclassified, as From<&UnifiedAddress> does.
+                _ => {}
             }
         }
 

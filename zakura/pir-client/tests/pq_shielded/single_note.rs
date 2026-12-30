@@ -1,4 +1,7 @@
 //! A single funded note uses padding without changing the reviewed amount.
+#[path = "frozen.rs"]
+mod frozen;
+
 use super::*;
 use orchard::{
     PreQuantumSpendLimit,
@@ -174,6 +177,10 @@ fn requested(mut request: &[u8]) -> Vec<([u8; 32], &str)> {
 // Rebuild the tree directly from the one scanned compact block that has its notes. Only the
 // Ironwood tree goes on to the tip.
 fn store_path(st: &mut Wallet, pool: Pool) -> TreeState {
+    store_path_with_frontier(st, pool).0
+}
+
+fn store_path_with_frontier(st: &mut Wallet, pool: Pool) -> (TreeState, RecoveryFrontier) {
     let first = ACTIVATION + if pool == Pool::Ironwood { 3 } else { 2 };
     let mut leaves = vec![];
     st.cache()
@@ -232,12 +239,13 @@ fn store_path(st: &mut Wallet, pool: Pool) -> TreeState {
     }));
     db.put_recovery_tail_blocks(pool, (height, block_hash), &[], None, &blocks, &leaves)
         .unwrap();
-    TreeState {
+    let state = TreeState {
         height,
         block_hash,
         notes: leaves.len() as u64,
         root: tree.root().unwrap(),
-    }
+    };
+    (state, tree)
 }
 
 /// Stores the Ironwood tree at the tip as a private update does, which downloads no blocks. Every
