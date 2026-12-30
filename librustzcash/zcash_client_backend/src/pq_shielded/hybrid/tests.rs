@@ -461,12 +461,17 @@ fn blocks_must_follow_each_other() {
         ..Default::default()
     };
     let mut tracker = Tracker::new(account(1));
-    assert!(tracker.end_block(&block(10, 1, 0)));
-    assert!(tracker.end_block(&block(11, 2, 1)));
+    let advance = |tracker: &mut Tracker, block: CompactBlock| {
+        tracker
+            .scan_block(&block, [], ScanMode::Full, |_| Ok::<_, ()>(()))
+            .is_ok()
+    };
+    assert!(advance(&mut tracker, block(10, 1, 0)));
+    assert!(advance(&mut tracker, block(11, 2, 1)));
     let last = tracker.last_block();
     assert_eq!(last.map(|(height, _)| height), Some(11.into()));
     for wrong in [block(11, 2, 1), block(12, 4, 3), block(13, 4, 2)] {
-        assert!(!tracker.end_block(&wrong));
+        assert!(!advance(&mut tracker, wrong));
     }
     assert_eq!(tracker.last_block(), last);
 }
@@ -715,6 +720,44 @@ fn a_full_transaction_must_match_its_compact_form() {
     };
     assert!(is_compact_form(&compact, &tx));
     assert!(!is_compact_form(&compact, &other));
+    let block = CompactBlock {
+        height: u64::from(u32::MAX),
+        hash: vec![1; 32],
+        vtx: vec![compact.clone()],
+        ..Default::default()
+    };
+    let mut tracker = Tracker::new(account(2));
+    let commit = |_: &BlockScan<'_>| Ok::<_, ()>(());
+    assert!(
+        tracker
+            .scan_block(&block, [], ScanMode::Full, commit)
+            .is_err()
+    );
+    assert!(
+        tracker
+            .scan_block(&block, [&other], ScanMode::Full, commit)
+            .is_err()
+    );
+    assert!(
+        tracker
+            .scan_block(&block, [&tx], ScanMode::Tagged, |_| Err(()))
+            .is_err()
+    );
+    assert_eq!(tracker.last_block(), None);
+    let mut full = tracker.clone();
+    let found = tracker
+        .scan_block(&block, [&tx], ScanMode::Tagged, commit)
+        .unwrap();
+    assert_eq!(found[0].1.received.len(), 1);
+    assert!(!tracker.can_send(&MAIN_NETWORK));
+    assert_eq!(
+        full.scan_block(&block, [&tx], ScanMode::Full, commit)
+            .unwrap(),
+        found
+    );
+    assert!(full.can_send(&MAIN_NETWORK));
+    full.read(&tx);
+    assert!(!full.can_send(&MAIN_NETWORK));
     let changes: [fn(&mut CompactTx); 8] = [
         |c| c.txid[0] ^= 1,
         |c| c.ironwood_actions[1].nullifier[0] ^= 1,

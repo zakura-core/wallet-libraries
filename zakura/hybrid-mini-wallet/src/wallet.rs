@@ -7,7 +7,7 @@ use crate::{
     tags::Tag,
 };
 use orchard::{
-    Note, bundle::opaque_payloads::OpaquePayload, keys::Scope, note::ExtractedNoteCommitment,
+    bundle::opaque_payloads::OpaquePayload, keys::Scope, note::ExtractedNoteCommitment,
     note_encryption::JoinSplitOutput, tree::MerkleHashOrchard,
 };
 use rusqlite::Connection;
@@ -378,7 +378,6 @@ impl<P: Parameters + Clone + Send + Sync + 'static> MiniWallet<P> {
         let mut sealer = Sealer {
             account: self.account.clone(),
             to,
-            index: 0,
             tags: vec![],
         };
         let unsigned = prepare_with(
@@ -415,32 +414,34 @@ impl<P: Parameters + Clone + Send + Sync + 'static> MiniWallet<P> {
 struct Sealer {
     account: Account,
     to: HybridAddress,
-    index: usize,
     tags: Vec<(usize, TagUse)>,
 }
 
 impl Delivery for Sealer {
     fn deliver(
         &mut self,
-        note: &Note,
-        memo: &[u8; 512],
+        output: pq_shielded::DeliveryContext<'_>,
     ) -> std::result::Result<Option<(JoinSplitOutput, OpaquePayload)>, pq_shielded::Error> {
-        let index = self.index;
-        self.index += 1;
-        // An output without value pays nobody. Its payload is random.
-        if note.value().inner() == 0 {
+        use pq_shielded::OutputRole;
+        let pq_shielded::DeliveryContext {
+            index,
+            role,
+            note,
+            memo,
+        } = output;
+        if role == OutputRole::Padding {
             return Ok(None);
         }
         let ledger = &mut self.account.ledger;
         let cmx = ExtractedNoteCommitment::from(note.commitment()).to_bytes();
         let recipient = note.recipient();
         let change = &self.account.watch.internal().address;
-        let pays = &recipient == self.to.ironwood();
-        let (to, (tag, usage)) = if pays {
+        let pays = role == OutputRole::Payment;
+        let (to, (tag, usage)) = if pays && &recipient == self.to.ironwood() {
             // A payment has at most three outputs to its recipient, and all before it are mined, so
             // the counter stays within what the recipient watches.
             (&self.to, ledger.payment_tag(&self.to, &cmx))
-        } else if &recipient == change.ironwood() {
+        } else if !pays && &recipient == change.ironwood() {
             (change, ledger.change_tag(&cmx))
         } else {
             return Err(pq_shielded::Error::Invalid(

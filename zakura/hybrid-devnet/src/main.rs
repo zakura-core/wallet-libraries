@@ -233,7 +233,8 @@ impl Run {
             if round == Round::Restored {
                 let mut restored = self.fresh(USED, &self.blocks[0].prior)?;
                 for (new, old) in restored.iter_mut().zip(&mut self.wallets) {
-                    new.scan(&self.blocks, Scan::Tags)?;
+                    // The run starts after activation, so replay in full before sending.
+                    new.scan(&self.blocks, Scan::Full)?;
                     ensure!(
                         found(new.as_mut())? == found(old.as_mut())?,
                         "A restored wallet found something else than it knew before"

@@ -5,10 +5,8 @@
 //!
 //! A [`ViewingKey`] derives the account's [`HybridAddress`]es. [`propose`] and [`create`] pay
 //! one. A [`Tracker`] reads transactions in chain order, finds what the account received and
-//! keeps what it needs to tag its next outputs. Pass what it found to
-//! [`scan_delivered_blocks`] to add the notes to the wallet.
-//!
-//! [`scan_delivered_blocks`]: crate::data_api::chain::scan_delivered_blocks
+//! keeps what it needs to tag its next outputs. Use [`Tracker::scan_block`] with
+//! [`BlockScan::store`] to commit a block and its memos together.
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use blake2b_simd::Params;
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
@@ -31,14 +29,16 @@ use crate::{
 mod build;
 mod encryption;
 mod kemeleon;
+mod scan;
 mod tags;
 #[cfg(test)]
 mod tests;
 mod tracker;
 
 pub use build::{HybridProposal, create, propose};
+pub use scan::BlockScan;
 pub use tags::{TAG_LEN, Tag, tag};
-pub use tracker::{Found, Received, Sent, Tracker};
+pub use tracker::{Found, Received, ScanMode, Sent, Tracker};
 
 /// The length of an ML-KEM-1024 public key.
 const EK_LEN: usize = 1568;

@@ -702,18 +702,23 @@ pub(crate) fn get_ironwood_nullifiers(
     })
 }
 
-/// See [`WalletRead::get_unmined_ironwood_spends`].
+/// See [`PendingIronwoodSpends::get_unmined_ironwood_spends`].
 ///
-/// [`WalletRead::get_unmined_ironwood_spends`]: zcash_client_backend::data_api::WalletRead::get_unmined_ironwood_spends
+/// [`PendingIronwoodSpends::get_unmined_ironwood_spends`]: zcash_client_backend::data_api::PendingIronwoodSpends::get_unmined_ironwood_spends
 pub(crate) fn get_unmined_ironwood_spends(
     conn: &Connection,
+    account: AccountUuid,
 ) -> Result<Vec<zcash_protocol::TxId>, SqliteClientError> {
     let mut stmt = conn.prepare_cached(
         "SELECT DISTINCT t.txid FROM ironwood_received_note_spends s
          JOIN transactions t ON t.id_tx = s.transaction_id
-         WHERE t.mined_height IS NULL",
+         JOIN ironwood_received_notes n ON n.id = s.ironwood_received_note_id
+         JOIN accounts a ON a.id = n.account_id
+         WHERE a.uuid = ?1 AND t.mined_height IS NULL",
     )?;
-    let ids = stmt.query_map([], |row| Ok(zcash_protocol::TxId::from_bytes(row.get(0)?)))?;
+    let ids = stmt.query_map([account.0], |row| {
+        Ok(zcash_protocol::TxId::from_bytes(row.get(0)?))
+    })?;
     Ok(ids.collect::<Result<_, _>>()?)
 }
 

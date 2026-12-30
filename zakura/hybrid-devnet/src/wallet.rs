@@ -11,9 +11,7 @@ use zakura_recovery_tree::TreeState;
 use zcash_client_backend::{
     data_api::{
         Account, AccountBirthday, InputSource, NullifierQuery, WalletRead, WalletWrite,
-        chain::{
-            self, BlockSource, ChainState, DeliveredNote, scan_cached_blocks, scan_delivered_blocks,
-        },
+        chain::{self, BlockSource, ChainState, scan_cached_blocks},
         wallet::{ConfirmationsPolicy, input_selection::LockFilter},
     },
     pq_shielded::{
@@ -192,28 +190,26 @@ impl Wallet for Library {
     fn scan(&mut self, blocks: &[Block], how: Scan) -> Result<()> {
         for block in blocks {
             let height = BlockHeight::from_u32(block.compact.height.try_into()?);
-            self.db.update_chain_tip(height)?;
-            let (mut delivered, mut memos) = (vec![], vec![]);
-            for compact in &block.compact.vtx {
-                let id = compact.txid();
-                let full = block.transactions.iter().find(|tx| tx.txid() == id);
-                // Transactions of other kinds have no hybrid outputs.
-                let Some(tx) = full.filter(|tx| tx.ironwood_joinsplits().is_some()) else {
-                    continue;
-                };
-                ensure!(
-                    hybrid::is_compact_form(compact, tx),
-                    "{id} is not in its block"
-                );
-                let found = match how {
-                    Scan::Full => self.tracker.read(tx),
-                    Scan::Tags => {
-                        if !self.needs(compact, block.tails.get(&id).map_or(&[], |t| t))? {
-                            continue;
-                        }
-                        self.tracker.read_tagged(tx)
-                    }
-                };
+            let mode = match how {
+                Scan::Full => hybrid::ScanMode::Full,
+                Scan::Tags => hybrid::ScanMode::Tagged,
+            };
+            let results = self
+                .tracker
+                .scan_block(
+                    &block.compact,
+                    block.transactions.iter().map(AsRef::as_ref),
+                    mode,
+                    |scan| {
+                        self.db.transactionally(|db| -> Result<()> {
+                            db.update_chain_tip(height)?;
+                            scan.store(&Fork, db, self.account, &block.prior)
+                                .map_err(failed)
+                        })
+                    },
+                )
+                .map_err(failed)?;
+            for (id, found) in results {
                 let entry = |index, kind: String, note: &orchard::Note, memo: &[u8; 512]| Entry {
                     txid: id.to_string(),
                     index,
@@ -227,31 +223,12 @@ impl Wallet for Library {
                         (Scope::Internal, _) => "change".into(),
                     };
                     self.history.insert(entry(r.index, kind, &r.note, &r.memo));
-                    delivered.push(DeliveredNote {
-                        account: self.account,
-                        txid: id,
-                        index: r.index,
-                        scope: r.at.0,
-                        note: r.note,
-                    });
                 }
                 for s in &found.sent {
                     let sent = entry(s.index, "sent".into(), &s.note, &s.memo);
                     self.history.insert(sent);
                 }
-                memos.push((tx, found));
             }
-            let source = OneBlock(&block.compact);
-            let scanned =
-                scan_delivered_blocks(&Fork, &source, &mut self.db, &block.prior, 1, &delivered);
-            ensure!(
-                scanned.map_err(failed)?.is_some(),
-                "A note does not belong here"
-            );
-            for (tx, found) in memos {
-                hybrid::store_memos(&mut self.db, self.account, height, tx, &found)?;
-            }
-            ensure!(self.tracker.end_block(&block.compact), "A block is missing");
         }
         Ok(())
     }

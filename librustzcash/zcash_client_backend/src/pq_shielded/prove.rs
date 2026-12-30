@@ -62,8 +62,34 @@ fn orchard_path(path: &CheckedPath) -> Option<OrchardRecoveryPath> {
     OrchardRecoveryPath::new(path.path().position(), &action, siblings(path)?)
 }
 
+/// The purpose assigned by the transaction builder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputRole {
+    /// Funds sent to the requested recipient.
+    Payment,
+    /// Funds returned to the wallet's internal address.
+    Change,
+    /// A dummy output with no value.
+    Padding,
+}
+
+/// A single output as reviewed, before custom encryption.
+#[cfg_attr(not(feature = "hybrid-delivery"), allow(dead_code))]
+pub struct DeliveryContext<'a> {
+    /// Zero-based position across all Ironwood JoinSplits.
+    pub index: usize,
+    /// The purpose of this output.
+    pub role: OutputRole,
+    /// The note whose commitment must be preserved.
+    pub note: &'a orchard::Note,
+    /// The memo to encrypt with the note.
+    pub memo: &'a [u8; 512],
+}
+
 /// An Ironwood note to make.
 pub(super) struct Output {
+    pub(super) index: usize,
+    pub(super) role: OutputRole,
     pub(super) to: orchard::Address,
     pub(super) value: u64,
     pub(super) memo: MemoBytes,
@@ -107,22 +133,8 @@ pub trait Delivery {
     /// the order of the outputs.
     fn deliver(
         &mut self,
-        note: &orchard::Note,
-        memo: &[u8; 512],
+        output: DeliveryContext<'_>,
     ) -> Result<Option<(JoinSplitOutput, OpaquePayload)>, Error>;
-}
-
-/// The encryption that NU9 wallets have.
-pub(super) struct Ordinary;
-
-impl Delivery for Ordinary {
-    fn deliver(
-        &mut self,
-        _: &orchard::Note,
-        _: &[u8; 512],
-    ) -> Result<Option<(JoinSplitOutput, OpaquePayload)>, Error> {
-        Ok(None)
-    }
 }
 
 /// Puts what `delivery` makes of the notes of `witness` in the place of their ciphertexts.
@@ -138,7 +150,12 @@ fn redeliver<const N: usize, const M: usize>(
     for ((note, output), (ciphertexts, payload)) in
         witness.output_notes().iter().zip(outputs).zip(made)
     {
-        if let Some(delivered) = delivery.deliver(note, output.memo.as_array())? {
+        if let Some(delivered) = delivery.deliver(DeliveryContext {
+            index: output.index,
+            role: output.role,
+            note,
+            memo: output.memo.as_array(),
+        })? {
             if delivered.0.cmx() != ciphertexts.cmx() {
                 return Err(Error::Invalid("The delivery is of another note"));
             }
@@ -156,7 +173,7 @@ fn joinsplit<const N: usize, const M: usize>(
     anchor: RecoveryAnchor,
     inputs: &mut impl Iterator<Item = (orchard::Note, RecoveryPath)>,
     outputs: &[Output],
-    delivery: &mut dyn Delivery,
+    delivery: &mut Option<&mut dyn Delivery>,
 ) -> Result<(EncryptedJoinSplit, OpenJoinSplit, EncryptedWitness<N, M>), Error> {
     let mut rng = rand::rng();
     let outputs: &[Output; M] = outputs
@@ -178,7 +195,10 @@ fn joinsplit<const N: usize, const M: usize>(
         .map(|output| output.sender.map(|scope| keys.switched.to_ovk(scope)));
     let sealed = std::array::from_fn(|i| (ovks[i].as_ref(), *outputs[i].memo.as_array()));
     let (js, witness) = JoinSplit::encrypt(witness, sealed, &mut rng).map_err(failed)?;
-    let js = redeliver(js, &witness, outputs, delivery)?;
+    let js = match delivery {
+        Some(custom) => redeliver(js, &witness, outputs, *custom)?,
+        None => js,
+    };
     let memos = outputs.iter().map(|output| output.memo.clone());
     let open = OpenJoinSplit {
         effects: js.joinsplit().clone(),
@@ -287,7 +307,7 @@ impl Built {
         terms: &ReviewedTerms,
         inputs: &Inputs<R>,
         outputs: &[Output],
-        delivery: &mut dyn Delivery,
+        mut delivery: Option<&mut dyn Delivery>,
     ) -> Result<Self, Error> {
         let header = header(params, inputs.target);
         let fee = Zatoshis::const_from_u64(terms.fee);
@@ -319,13 +339,13 @@ impl Built {
                 let fvk = &keys.switched;
                 if outputs.len() == JOINSPLIT_NOTES {
                     let (js, notes, witness) =
-                        joinsplit(keys, fvk, anchor, &mut spent, outputs, delivery)?;
+                        joinsplit(keys, fvk, anchor, &mut spent, outputs, &mut delivery)?;
                     joinsplits.push(js);
                     open.push(notes);
                     fives.push(witness);
                 } else {
                     let (js, notes, witness) =
-                        joinsplit(keys, fvk, anchor, &mut spent, outputs, delivery)?;
+                        joinsplit(keys, fvk, anchor, &mut spent, outputs, &mut delivery)?;
                     joinsplits.push(js);
                     open.push(notes);
                     two = Some(Box::new(witness));
@@ -346,7 +366,7 @@ impl Built {
             for outputs in outputs.chunks(KEY_SWITCH_OUTPUTS) {
                 let fvk = &keys.legacy;
                 let (js, notes, witness) =
-                    joinsplit(keys, fvk, anchor, &mut spent, outputs, delivery)?;
+                    joinsplit(keys, fvk, anchor, &mut spent, outputs, &mut delivery)?;
                 joinsplits.push(js);
                 open.push(notes);
                 ironwood.push(witness);
@@ -773,15 +793,7 @@ mod tests {
         let unsigned = Unsigned {
             record: Record::new(&proposal, &inputs, vec![]),
             coins: terms.coins.clone(),
-            built: Built::new(
-                &MAIN_NETWORK,
-                &viewing,
-                terms,
-                &inputs,
-                &made,
-                &mut Ordinary,
-            )
-            .unwrap(),
+            built: Built::new(&MAIN_NETWORK, &viewing, terms, &inputs, &made, None).unwrap(),
         };
         let digest = unsigned.effects().signature_hashes().unwrap();
         let digest = digest.pq_signature_hash(0).unwrap();

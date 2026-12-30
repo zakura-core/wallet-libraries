@@ -67,16 +67,19 @@ struct Hybrid<'a> {
 impl Delivery for Hybrid<'_> {
     fn deliver(
         &mut self,
-        note: &orchard::Note,
-        memo: &[u8; 512],
+        output: DeliveryContext<'_>,
     ) -> Result<Option<(JoinSplitOutput, OpaquePayload)>, Error> {
-        let to = match note.recipient() {
-            // Nobody has the keys of an output without value.
-            _ if note.value().inner() == 0 => return Ok(None),
-            to if to == self.to.ironwood => self.to,
-            to if to == self.change.ironwood => &self.change,
-            _ => return Err(Error::Invalid("An output has no hybrid address")),
+        let DeliveryContext {
+            note, memo, role, ..
+        } = output;
+        let to = match role {
+            OutputRole::Padding => return Ok(None),
+            OutputRole::Payment => self.to,
+            OutputRole::Change => &self.change,
         };
+        if note.recipient() != to.ironwood {
+            return Err(Error::Invalid("An output has no hybrid address"));
+        }
         let mut rng = rand::rng();
         let made = self.sending.encrypt(self.key, note, memo, to, &mut rng);
         made.map(Some)
@@ -90,9 +93,9 @@ impl Delivery for Hybrid<'_> {
 /// `tracker` must have read the chain up to the last block that the wallet scanned, since the
 /// account learns from the chain which counters it has used. For the same reason this refuses to
 /// make a payment while an earlier one can still be mined, or while an unmined transaction of the
-/// account is not stored: see [`store_memos`], which stores those that a scan found. An account
-/// must therefore send from one wallet database only. See [`Tracker`] for one that was restored
-/// from a height after its first payment.
+/// account is not stored. [`BlockScan::store`] stores transactions found during sync. An account
+/// must therefore send from one wallet database only. A scan starting after NU9 activation
+/// must replay full blocks. Standalone transaction reads do not establish a sendable history.
 pub fn create<D, A, E>(
     db: &mut D,
     params: &impl Parameters,
@@ -105,6 +108,7 @@ where
     D: RecoveryTreeRead
         + RecoveryHeadRead
         + WalletWrite
+        + crate::data_api::PendingIronwoodSpends
         + WalletRead<AccountId = A, Error = E>
         + InputSource<AccountId = A, Error = E>,
     A: Copy,
@@ -115,7 +119,13 @@ where
             "The tracker is not at the wallet's last block",
         ));
     }
-    for txid in db.get_unmined_ironwood_spends().map_err(Error::Wallet)? {
+    if !tracker.can_send(params) {
+        return Err(Error::Invalid("Restore with a full scan before sending"));
+    }
+    for txid in db
+        .get_unmined_ironwood_spends(proposal.proposal.account)
+        .map_err(Error::Wallet)?
+    {
         let stored = db.get_transaction(txid).map_err(Error::Wallet)?;
         let can_be_mined = |tx: &Transaction| {
             let expiry = u32::from(tx.expiry_height());

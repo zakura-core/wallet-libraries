@@ -45,7 +45,17 @@ pub(super) fn funded(
     ironwood: usize,
     pays: bool,
 ) -> Wallet {
-    let mut st = wallet();
+    fund_wallet(wallet(), pool, amount, closed, ironwood, pays)
+}
+
+pub(super) fn fund_wallet(
+    mut st: Wallet,
+    pool: Pool,
+    amount: u64,
+    closed: usize,
+    ironwood: usize,
+    pays: bool,
+) -> Wallet {
     store_switched_key(&mut st);
     let value = Zatoshis::from_u64(amount).unwrap();
     let orchard = st.test_account_orchard().unwrap().clone();

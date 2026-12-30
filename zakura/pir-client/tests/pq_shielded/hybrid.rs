@@ -1,12 +1,15 @@
 //! A wallet that pays and gets change with notes encrypted under ECDH and ML-KEM-1024.
-use super::{single_note::funded, *};
+use super::{single_note::fund_wallet, *};
 use orchard::circuit::ironwood_joinsplit::BonsaiJoinSplitKey;
 use zakura_recovery_tree::{RecoveryFrontier, TailBlock};
 use zcash_client_backend::{
-    data_api::chain::{BlockSource as _, DeliveredNote},
+    data_api::{
+        PendingIronwoodSpends,
+        chain::{BlockSource as _, DeliveredNote},
+    },
     pq_shielded::hybrid::{
-        Found, HybridAddress, HybridProposal, Network, Tracker, ViewingKey, create,
-        is_compact_form, propose, store_memos,
+        Found, HybridAddress, HybridProposal, Network, ScanMode, Tracker, ViewingKey, create,
+        is_compact_form, propose,
     },
     proto::compact_formats::CompactBlock,
     recovery::{RecoveryTreeRead as _, RecoveryTreeWrite as _},
@@ -74,10 +77,11 @@ fn read_chain(st: &Wallet, tracker: &mut Tracker, chain: &[Transaction]) {
     for height in u32::from(next.unwrap_or(ACTIVATION.into()))..=tip.into() {
         let block = compact_block(st, height);
         let mined = |tx: &&Transaction| block.vtx.iter().any(|c| c.txid() == tx.txid());
-        for tx in chain.iter().filter(mined) {
-            tracker.read(tx);
-        }
-        assert!(tracker.end_block(&block));
+        tracker
+            .scan_block(&block, chain.iter().filter(mined), ScanMode::Tagged, |_| {
+                Ok::<_, ()>(())
+            })
+            .unwrap();
     }
 }
 
@@ -90,7 +94,9 @@ fn read_empty(st: &Wallet, tracker: &mut Tracker) {
 /// the chain with the tags alone and with a full scan.
 #[test]
 fn a_wallet_spends_its_hybrid_change() {
-    let mut st = funded(Pool::Ironwood, 500_000, 0, 2, true);
+    let mut st = wallet();
+    let (other, _) = st.create_account_from_test_seed("Other");
+    let mut st = fund_wallet(st, Pool::Ironwood, 500_000, 0, 2, true);
     let network = *st.network();
     let account = st.test_account().unwrap().id();
     let spending = keys(&st);
@@ -121,8 +127,26 @@ fn a_wallet_spends_its_hybrid_change() {
             assert!(inputs.iter().any(|(note, _)| *note.txid() == first.txid()));
         }
         let tree = store_tree(&mut st);
+        let mut late = Tracker::new(view(&spending));
+        let tip = st.wallet().chain_height().unwrap().unwrap();
+        late.scan_block(
+            &compact_block(&st, tip.into()),
+            [],
+            ScanMode::Tagged,
+            |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
         let db = st.wallet_mut().db_mut();
+        let refused = create(db, &network, &spending, &proposal, &tree, &late);
+        assert!(matches!(
+            refused,
+            Err(TransactionError::Invalid(
+                "Restore with a full scan before sending"
+            ))
+        ));
         let id = create(db, &network, &spending, &proposal, &tree, &sender).unwrap();
+        assert_eq!(db.get_unmined_ironwood_spends(account).unwrap(), [id]);
+        assert!(db.get_unmined_ironwood_spends(other).unwrap().is_empty());
         // It makes no other one before this one is mined, also after a restart.
         let mut restarted = Tracker::new(view(&spending));
         let behind = create(db, &network, &spending, &proposal, &tree, &restarted);
@@ -140,12 +164,13 @@ fn a_wallet_spends_its_hybrid_change() {
         let two = Some(&verifier);
         assert!(tx.verify_pq_shielded(Verifier::IronwoodPayment { two, five: None }));
 
+        let prior = st.latest_cached_block().unwrap().chain_state().clone();
         let (height, _) = st.generate_next_block_from_tx(1, &tx);
         let block = compact_block(&st, height.into());
         let compact = block.vtx.iter().find(|c| c.txid() == id).unwrap();
         assert!(is_compact_form(compact, &tx));
-        let found: Found = sender.read(&tx);
-        assert!(sender.end_block(&block));
+        let mut preview = sender.clone();
+        let found = preview.read(&tx);
         assert_eq!((found.received.len(), found.sent.len()), (1, 1));
         let change = &found.received[0];
         let delivered = DeliveredNote {
@@ -166,12 +191,29 @@ fn a_wallet_spends_its_hybrid_change() {
         for wrong in [vec![other_output], vec![other_scope], vec![not_ours], twice] {
             assert!(st.scan_delivered_blocks(height, 1, &wrong).is_none());
         }
-        let late = delivered.clone();
-        assert!(st.scan_delivered_blocks(height, 1, &[delivered]).is_some());
+        let late = delivered;
+        // A failure even after the memo writes rolls back the whole block. Retrying
+        // must find the same change and leave exactly one committed transaction.
+        let before = sender.last_block();
+        let mut apply = |tracker: &mut Tracker, fail: bool| {
+            use zcash_client_sqlite::error::SqliteClientError;
+            tracker.scan_block(&block, [&tx], ScanMode::Full, |scan| {
+                st.wallet_mut().db_mut().transactionally(|db| {
+                    scan.store(&network, db, account, &prior).unwrap();
+                    if fail {
+                        return Err(SqliteClientError::CorruptedData(
+                            "Injected write failure".into(),
+                        ));
+                    }
+                    Ok(())
+                })
+            })
+        };
+        assert!(apply(&mut sender, true).is_err());
+        assert_eq!(sender.last_block(), before);
+        assert_eq!(apply(&mut sender, false).unwrap(), [(id, found)]);
         // A later block can have spent a note of a block that was scanned already.
         assert!(st.scan_delivered_blocks(height, 1, &[late]).is_none());
-        let db = st.wallet_mut().db_mut();
-        store_memos(db, account, height, &tx, &found).unwrap();
         st.generate_and_scan_empty_blocks(3);
         read_empty(&st, &mut sender);
 

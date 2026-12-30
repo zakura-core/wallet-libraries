@@ -46,12 +46,12 @@ use orchard::{
     keys::{FullViewingKey, SpendingKey},
 };
 pub use pczt::v3::{Funding, IronwoodPayment};
-#[cfg(feature = "hybrid-delivery")]
-pub use prove::Delivery;
 #[cfg(not(feature = "hybrid-delivery"))]
 use prove::Delivery;
 pub use prove::{Approval, Proven, Unsigned};
-use prove::{Built, Ordinary, Record};
+use prove::{Built, Record};
+#[cfg(feature = "hybrid-delivery")]
+pub use prove::{Delivery, DeliveryContext, OutputRole};
 use sapling::zip32::ExtendedSpendingKey;
 use std::{cmp::Reverse, collections::BTreeSet, convert::Infallible, fmt, sync::Arc};
 use transparent::address::Script;
@@ -1059,7 +1059,7 @@ where
         + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    prepare_inner(db, params, keys, proposal, ironwood, frozen, &mut Ordinary)
+    prepare_inner(db, params, keys, proposal, ironwood, frozen, None)
 }
 
 /// Builds a transaction as [`prepare`] does, with its notes encrypted by `delivery`.
@@ -1081,7 +1081,7 @@ where
         + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    prepare_inner(db, params, keys, proposal, ironwood, frozen, delivery)
+    prepare_inner(db, params, keys, proposal, ironwood, frozen, Some(delivery))
 }
 
 fn prepare_inner<D, A, E>(
@@ -1091,7 +1091,7 @@ fn prepare_inner<D, A, E>(
     proposal: &Proposal<A>,
     ironwood: &TreeState,
     frozen: Option<&TreeState>,
-    delivery: &mut dyn Delivery,
+    delivery: Option<&mut dyn Delivery>,
 ) -> Result<Unsigned<A>, Error<E>>
 where
     D: RecoveryTreeRead
@@ -1323,7 +1323,9 @@ fn ironwood_outputs(
     let change = key.address_at(0u32, zip32::Scope::Internal);
     let padding = throwaway_address();
     let output = |(index, &value): (usize, &u64)| {
-        let to = |to, sender| prove::Output {
+        let to = |to, sender, role| prove::Output {
+            index,
+            role,
             to,
             value,
             memo: MemoBytes::empty(),
@@ -1331,22 +1333,31 @@ fn ironwood_outputs(
         };
         Some(match &terms.request {
             Request::SaplingWithdrawal(_) => return None,
-            Request::MixedPayment(receiver) => to(receiver.address(), None),
-            _ if value == 0 => to(padding, Some(zip32::Scope::External)),
+            Request::MixedPayment(receiver) => {
+                to(receiver.address(), None, prove::OutputRole::Payment)
+            }
+            _ if value == 0 => to(
+                padding,
+                Some(zip32::Scope::External),
+                prove::OutputRole::Padding,
+            ),
             // Every JoinSplit but the last makes this many notes, in the order that `pay` lists.
             Request::IronwoodPayment(payment) if index % JOINSPLIT_NOTES == 0 => {
                 let mut paid = to(
                     receiver(params, payment).ok()?,
                     Some(zip32::Scope::External),
+                    prove::OutputRole::Payment,
                 );
                 if let Some(memo) = payment.memo().filter(|_| index == 0) {
                     paid.memo = memo.clone();
                 }
                 paid
             }
-            Request::KeySwitch | Request::IronwoodPayment(_) => {
-                to(change, Some(zip32::Scope::Internal))
-            }
+            Request::KeySwitch | Request::IronwoodPayment(_) => to(
+                change,
+                Some(zip32::Scope::Internal),
+                prove::OutputRole::Change,
+            ),
         })
     };
     terms.outputs.iter().enumerate().map(output).collect()

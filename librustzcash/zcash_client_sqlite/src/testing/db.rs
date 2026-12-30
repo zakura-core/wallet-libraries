@@ -405,6 +405,16 @@ impl InputSource for TestDb {
     }
 }
 
+#[cfg(feature = "orchard")]
+impl zcash_client_backend::data_api::PendingIronwoodSpends for TestDb {
+    fn get_unmined_ironwood_spends(
+        &self,
+        account: Self::AccountId,
+    ) -> Result<Vec<TxId>, Self::Error> {
+        self.wallet_db.get_unmined_ironwood_spends(account)
+    }
+}
+
 impl WalletRead for TestDb {
     type Error = <InnerDb as WalletRead>::Error;
     type AccountId = <InnerDb as WalletRead>::AccountId;
@@ -572,11 +582,6 @@ impl WalletRead for TestDb {
         query: NullifierQuery,
     ) -> Result<Vec<(Self::AccountId, orchard::note::Nullifier)>, Self::Error> {
         self.wallet_db.get_ironwood_nullifiers(query)
-    }
-
-    #[cfg(feature = "orchard")]
-    fn get_unmined_ironwood_spends(&self) -> Result<Vec<TxId>, Self::Error> {
-        self.wallet_db.get_unmined_ironwood_spends()
     }
 
     #[cfg(feature = "transparent-inputs")]
