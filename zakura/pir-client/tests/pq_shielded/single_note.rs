@@ -342,6 +342,37 @@ fn a_payment_needs_the_keys_behind_the_switched_key_that_the_account_stores() {
     ));
 }
 
+/// A paying key switch that leaves no change still commits to the keys in the Keystone's answer,
+/// since each of its notes is encrypted for the sender with them.
+#[test]
+fn an_answer_with_other_keys_is_refused_without_change() {
+    // One JoinSplit, and two.
+    for (notes, amount, outputs) in [
+        (1, 380_000, vec![380_000, 0]),
+        (12, 5_808_000, vec![4_808_000, 0, 1_000_000, 0]),
+    ] {
+        let mut st = fund(wallet(), Pool::Ironwood, 500_000, 0, notes, false);
+        let network = *st.network();
+        let account = st.test_account().unwrap().id();
+        let request = Request::KeySwitchPayment(paid(&st, amount));
+        let proposal = propose(st.wallet().db(), &network, account, request, MIN).unwrap();
+        assert_eq!(proposal.terms().outputs(), outputs);
+        let tree = store_head(&mut st);
+        let draft = draft(st.wallet().db(), &network, None, &proposal, &tree, None).unwrap();
+        let reply = keys(&st).keystone_approval_reply(&draft).unwrap();
+        // The public key, the secret and both, which follow the six bytes that start a reply.
+        let other = stranger(&st).keystone_shares();
+        for swapped in [0..36, 36..68, 0..68] {
+            let mut changed = reply.clone();
+            changed[6..][swapped.clone()].copy_from_slice(&other[swapped]);
+            let refused = draft.read_keystone_approval(&changed).map(|_| ());
+            let why = "The Keystone built another transaction";
+            assert!(matches!(refused, Err(TransactionError::Invalid(e)) if e == why));
+        }
+        assert!(draft.read_keystone_approval(&reply).is_ok());
+    }
+}
+
 /// Storing a key switch records the keys that built it, so they have to be the signer's own.
 #[test]
 fn a_signer_approves_only_what_its_own_keys_built() {
