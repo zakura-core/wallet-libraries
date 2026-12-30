@@ -247,8 +247,17 @@ fn compact_trials_credit_receipts_in_order_without_messages() {
     alice.scan(&chain.from(0), Scan::Compact).unwrap();
     assert!(alice.payments().is_empty());
     assert!(alice.address(19u32).is_ok());
-    assert_eq!(alice.balance(), Ok(20_000));
     assert_eq!(alice.chain().block_height(), START.into());
+    let notes = alice
+        .db_mut()
+        .get_ironwood_nullifiers(NullifierQuery::All)
+        .unwrap();
+    assert_eq!(notes.len(), 2);
+    // Spendability follows the same confirmation policy as an ordinary receipt.
+    chain.mine(vec![], &[]);
+    alice.scan(&chain.from(1), Scan::Compact).unwrap();
+    assert_eq!(alice.balance(), Ok(20_000));
+    assert!(alice.payments().is_empty());
 }
 
 #[test]
