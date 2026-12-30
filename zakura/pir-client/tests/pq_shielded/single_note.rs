@@ -1,6 +1,8 @@
 //! A single funded note uses padding without changing the reviewed amount.
 #[path = "frozen.rs"]
 mod frozen;
+#[path = "one_time.rs"]
+mod one_time;
 
 use super::*;
 use orchard::{
