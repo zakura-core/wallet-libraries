@@ -6,13 +6,20 @@ fn payment_pair(
     st: &Wallet,
     index: u8,
 ) -> (zcash_primitives::transaction::Transaction, orchard::Note) {
-    mixed_payment(st, index, false)
+    mixed_payment(st, index, Payment::Incoming, false)
+}
+
+enum Payment {
+    Incoming,
+    SentWithReceipt,
+    SentWithoutChange(orchard::note::Nullifier),
 }
 
 fn mixed_payment(
     st: &Wallet,
     index: u8,
-    sent_by_wallet: bool,
+    payment: Payment,
+    damage: bool,
 ) -> (zcash_primitives::transaction::Transaction, orchard::Note) {
     use orchard::{
         Note, Proof,
@@ -29,6 +36,7 @@ fn mixed_payment(
     let view = ViewingKey::new(keys(st).payment_viewing_key().unwrap());
     let to = view.receiver_at(u32::from(index), zip32::Scope::External);
     let other = ViewingKey::new(stranger(st).payment_viewing_key().unwrap());
+    let sent_by_wallet = !matches!(payment, Payment::Incoming);
     let hybrid_to = if sent_by_wallet {
         other.receiver_at(0u32, zip32::Scope::External)
     } else {
@@ -42,8 +50,17 @@ fn mixed_payment(
     .payment_viewing_key()
     .unwrap()
     .to_ovk(zip32::Scope::External);
-    let note = |byte, receiver: &Address| {
-        let rho = Rho::from_bytes(&[byte; 32]).unwrap();
+    let mut nullifiers =
+        [2 * index + 1, 2 * index + 2].map(|b| Nullifier::from_bytes(&[b; 32]).unwrap());
+    let ordinary_to = if let Payment::SentWithoutChange(nf) = payment {
+        nullifiers[0] = nf;
+        &hybrid_to
+    } else {
+        &to
+    };
+    let note = |i: usize, receiver: &Address| {
+        let byte = 2 * index + 1 + i as u8;
+        let rho = Rho::from_bytes(&nullifiers[i].to_bytes()).unwrap();
         let seed = RandomSeed::from_bytes([byte; 32], &rho).unwrap();
         Note::from_parts(
             *receiver.ironwood(),
@@ -69,21 +86,30 @@ fn mixed_payment(
         .unwrap();
         (output, payload)
     };
-    let pair = [2 * index + 1, 2 * index + 2];
-    let first = note(pair[0], &hybrid_to);
+    let first = note(0, &hybrid_to);
     let (hybrid, payload) = encrypt(&first, "hybrid", &hybrid_to);
+    let hybrid = if damage {
+        let mut bytes = *hybrid.enc_ciphertext();
+        bytes[100] ^= 1;
+        JoinSplitOutput::from_parts(
+            *hybrid.cmx(),
+            hybrid.ephemeral_key(),
+            bytes,
+            *hybrid.out_ciphertext(),
+        )
+    } else {
+        hybrid
+    };
     let (other, other_payload) = JoinSplitOutput::encrypt(
         Some(&ovk),
-        note(pair[1], &to),
+        note(1, ordinary_to),
         *memo("ordinary").as_array(),
         rng,
     )
     .unwrap();
     let fee = Zatoshis::const_from_u64(800);
     let record = JoinSplit {
-        nullifiers: pair
-            .map(|b| Nullifier::from_bytes(&[b; 32]).unwrap())
-            .to_vec(),
+        nullifiers: nullifiers.to_vec(),
         value_balance: fee.into(),
         outputs: vec![hybrid, other],
     };
@@ -389,7 +415,7 @@ async fn private_enhancement_never_falls_back_to_public_transport() {
 async fn a_recovered_send_does_not_invent_a_payment_address() {
     let mut st = ready_wallet();
     let params = *st.network();
-    let (tx, _) = mixed_payment(&st, 9, true);
+    let (tx, _) = mixed_payment(&st, 9, Payment::SentWithReceipt, false);
     let id = tx.txid();
     let (height, _) = st.generate_next_block_from_tx(1, &tx);
     st.wallet_mut().update_chain_tip(height).unwrap();
@@ -547,4 +573,152 @@ async fn pre_nu9_public_enhancement_matches_ordinary_wallet_history() {
             .unwrap();
         assert_eq!(history, (1, 100_000, u32::from(height)));
     }
+}
+
+use zcash_client_backend::{
+    data_api::{HybridAddressStore, enhance_pir::EnhancementStore},
+    pq_shielded::hybrid_ironwood::{WalletHistory, replay_block},
+};
+
+#[tokio::test]
+async fn damaged_suffix_preserves_compact_and_replayed_notes() {
+    let mut st = ready_wallet();
+    let network = *st.network();
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (tx, _) = mixed_payment(&st, 9, Payment::Incoming, true);
+    let id = tx.txid();
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    let mut stripped = blocks(&st, height, 1).0.remove(0);
+    stripped.ironwood_opaque_payloads_included = false;
+    stripped.vtx[0].ironwood_opaque_payloads.clear();
+    assert!(replay_block(&stripped, []).is_err());
+    let full = replay_block(&stripped, [&tx]).unwrap();
+    let notes = |st: &Wallet| {
+        st.wallet().conn().prepare("SELECT value,nf,commitment_tree_position FROM ironwood_received_notes ORDER BY action_index").unwrap()
+            .query_map([],|r|Ok((r.get::<_,u64>(0)?,r.get::<_,[u8;32]>(1)?,r.get::<_,u64>(2)?))).unwrap()
+            .collect::<Result<Vec<_>,_>>().unwrap()
+    };
+    st.scan_cached_blocks(height, 1);
+    let compact = notes(&st);
+    assert_eq!(compact.len(), 2);
+    st.truncate_to_height(prior.block_height());
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    chain::scan_cached_blocks(
+        &network,
+        &Blocks(vec![full], || {}),
+        st.wallet_mut().db_mut(),
+        height,
+        &prior,
+        1,
+    )
+    .unwrap();
+    assert_eq!(notes(&st), compact);
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    let mut body = Some(tx);
+    enhance_public(&network, NETWORK, db, async |_, _| {
+        Ok::<_, ()>(body.take().unwrap())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        db.get_memo(NoteId::new(id, ShieldedPool::Ironwood, 0))
+            .unwrap(),
+        None
+    );
+    assert_eq!(notes(&st), compact);
+}
+
+#[test]
+fn restoring_issued_addresses_survives_a_rewind_and_discards_late_work() {
+    let mut st = ready_wallet();
+    let account = st.test_account().unwrap().id();
+    let db = st.wallet_mut().db_mut();
+    let birthday = db.get_account_birthday(account).unwrap();
+    assert!(WalletHistory::restore(db, NETWORK, birthday + 1).is_err());
+    db.retain_hybrid_addresses(account, 14).unwrap();
+    let original = WalletHistory::restore(db, NETWORK, birthday)
+        .unwrap()
+        .issue_address(db, account, 13)
+        .unwrap();
+    let (tx, _) = payment_pair(&st, 9);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    let old = db.public_context(tx.txid()).unwrap().unwrap();
+    st.truncate_to_height(height - 1);
+    let db = st.wallet_mut().db_mut();
+    assert_ne!(db.public_context(tx.txid()).unwrap().as_ref(), Some(&old));
+    let restored = WalletHistory::restore(db, NETWORK, birthday).unwrap();
+    assert_eq!(restored.issue_address(db, account, 13).unwrap(), original);
+    assert_eq!(db.hybrid_address_count(account).unwrap(), 14);
+}
+
+#[test]
+fn tip_first_spend_without_change_needs_replay_before_sending() {
+    use zcash_client_backend::data_api::{HybridHistory, wallet::decrypt_and_store_transaction};
+
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let account = st.test_account().unwrap().id();
+    // The receipt is already in the issued range, so no address discovery forces a rescan.
+    st.wallet_mut()
+        .db_mut()
+        .retain_hybrid_addresses(account, 1)
+        .unwrap();
+    let (receipt, note) = payment_pair(&st, 0);
+    let nf = note.nullifier(&keys(&st).payment_viewing_key().unwrap());
+    let (spend, _) = mixed_payment(&st, 1, Payment::SentWithoutChange(nf), false);
+    let (first, _) = st.generate_next_block_from_tx(1, &receipt);
+    let (tip, _) = st.generate_next_block_from_tx(1, &spend);
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    st.scan_cached_blocks(tip, 1);
+    st.scan_cached_blocks(first, 1);
+
+    let db = st.wallet_mut().db_mut();
+    let birthday = db.get_account_birthday(account).unwrap();
+    assert_eq!(db.get_tx_height(spend.txid()).unwrap(), Some(tip));
+    assert!(
+        !WalletHistory::restore(db, NETWORK, birthday)
+            .unwrap()
+            .sender_ready(account)
+    );
+    assert!(
+        db.suggest_scan_ranges()
+            .unwrap()
+            .iter()
+            .any(|r| r.block_range().contains(&tip))
+    );
+
+    st.scan_cached_blocks(tip, 1);
+    let params = *st.network();
+    let db = st.wallet_mut().db_mut();
+    assert!(db.hybrid_coverage(account).unwrap());
+    let history = db.hybrid_transactions(account).unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|(tx, funded)| (tx.txid(), *funded))
+            .collect::<Vec<_>>(),
+        [(receipt.txid(), false), (spend.txid(), true)]
+    );
+    assert!(
+        !WalletHistory::restore(db, NETWORK, birthday)
+            .unwrap()
+            .sender_ready(account)
+    );
+
+    // The incoming body can stay missing. Only the outgoing body is needed for sending.
+    decrypt_and_store_transaction(&params, db, &spend, Some(tip)).unwrap();
+    assert!(
+        WalletHistory::restore(db, NETWORK, birthday)
+            .unwrap()
+            .sender_ready(account)
+    );
 }

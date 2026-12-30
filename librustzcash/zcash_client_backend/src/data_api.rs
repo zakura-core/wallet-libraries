@@ -2096,6 +2096,33 @@ pub trait InputSource {
     }
 }
 
+/// The number of sequential hybrid receive addresses to watch even after a rollback.
+#[cfg(feature = "orchard")]
+pub trait HybridAddressStore: WalletRead {
+    /// Read the saved count for a switched account.
+    fn hybrid_address_count(&self, account: Self::AccountId) -> Result<u32, Self::Error>;
+
+    /// Persist at least this many addresses before handing one out, or restore
+    /// a trusted backup before replay. A smaller count must never shrink the range.
+    fn retain_hybrid_addresses(
+        &mut self,
+        account: Self::AccountId,
+        count: u32,
+    ) -> Result<(), Self::Error>;
+}
+
+/// Surviving JoinSplit history in block and transaction order.
+#[cfg(feature = "orchard")]
+pub trait HybridHistory: HybridAddressStore {
+    /// Whether the hybrid scan covers the account from activation or birthday through the tip.
+    fn hybrid_coverage(&self, account: Self::AccountId) -> Result<bool, Self::Error>;
+    /// Each relevant compact transaction and whether it spent a note from this account.
+    fn hybrid_transactions(
+        &self,
+        account: Self::AccountId,
+    ) -> Result<Vec<(crate::proto::compact_formats::CompactTx, bool)>, Self::Error>;
+}
+
 /// Read-only operations required for light wallet functions.
 ///
 /// This trait defines the read-only portion of the storage interface atop which
@@ -2359,6 +2386,17 @@ pub trait WalletRead {
     /// The high water mark of issued or observed hybrid addresses, by account.
     #[cfg(feature = "orchard")]
     fn hybrid_address_counts(&self) -> Result<HashMap<Self::AccountId, u32>, Self::Error> {
+        Ok(HashMap::new())
+    }
+
+    /// Previously linked Ironwood spends to recognize when rescanning a block.
+    /// A wallet that tracks spends out of order must include those linked after
+    /// the original scan, even though their notes are no longer unspent.
+    #[cfg(feature = "orchard")]
+    fn known_ironwood_spends(
+        &self,
+        _range: core::ops::RangeInclusive<BlockHeight>,
+    ) -> Result<HashMap<BlockHeight, HashSet<TxId>>, Self::Error> {
         Ok(HashMap::new())
     }
 
@@ -2938,6 +2976,8 @@ pub struct ScannedBlock<AccountId> {
     #[cfg(feature = "orchard")]
     pub(crate) hybrid_scan: Option<HybridScan<AccountId>>,
     #[cfg(feature = "orchard")]
+    pub(crate) payloads_covered: bool,
+    #[cfg(feature = "orchard")]
     pub(crate) compact_ironwood: Vec<crate::proto::compact_formats::CompactTx>,
     block_height: BlockHeight,
     block_hash: BlockHash,
@@ -2953,6 +2993,12 @@ pub struct ScannedBlock<AccountId> {
 }
 
 impl<AccountId> ScannedBlock<AccountId> {
+    /// This block was scanned with complete JoinSplit payloads, even if empty.
+    #[cfg(feature = "orchard")]
+    pub fn payloads_covered(&self) -> bool {
+        self.payloads_covered
+    }
+
     /// On the first block, the state that must still match when committing the range.
     #[cfg(feature = "orchard")]
     pub fn hybrid_scan(&self) -> Option<&HybridScan<AccountId>> {
@@ -2988,6 +3034,8 @@ impl<AccountId> ScannedBlock<AccountId> {
             block_time,
             #[cfg(feature = "orchard")]
             hybrid_scan: None,
+            #[cfg(feature = "orchard")]
+            payloads_covered: false,
             #[cfg(feature = "orchard")]
             compact_ironwood: vec![],
             transactions,

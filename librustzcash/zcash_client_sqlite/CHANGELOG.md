@@ -9,6 +9,8 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- When a newer block was scanned first, rescan it if a later spend link reveals a missing hybrid payment.
+
 - When hybrid address discovery advances, rescan later blocks checked with the smaller address range.
 
 ### Added
