@@ -255,6 +255,7 @@ mod tests {
             "transparent_outpoint_reservations",
             "pq_transparent_receipts",
             "pq_transparent_transactions",
+            "hybrid_compact_transactions",
             "ironwood_journal_coverage",
             "ironwood_nullifier_scan_blocks",
             "ironwood_one_time_disputed_receipts",

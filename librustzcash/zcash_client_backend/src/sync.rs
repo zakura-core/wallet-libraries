@@ -306,7 +306,13 @@ where
     for deletion in block_deletions {
         deletion.await.map_err(Error::Cache)?;
     }
-    Ok(false)
+    // Discovering another hybrid address can reopen a range we already visited
+    // at the same or a lower priority. Drain that work before reporting completion.
+    Ok(options.fetch_payloads()
+        && !db_data
+            .suggest_scan_ranges()
+            .map_err(Error::Wallet)?
+            .is_empty())
 }
 
 #[cfg(feature = "sync")]

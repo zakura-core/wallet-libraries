@@ -543,6 +543,11 @@ impl WalletRead for TestDb {
         self.wallet_db.get_switched_ironwood_keys()
     }
 
+    #[cfg(feature = "orchard")]
+    fn hybrid_address_counts(&self) -> Result<HashMap<AccountUuid, u32>, Self::Error> {
+        self.wallet_db.hybrid_address_counts()
+    }
+
     fn get_memo(&self, note_id: NoteId) -> Result<Option<Memo>, Self::Error> {
         self.wallet_db.get_memo(note_id)
     }

@@ -1883,6 +1883,14 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
         wallet::switched_key::get_keys(self.conn.borrow())
     }
 
+    #[cfg(feature = "orchard")]
+    fn hybrid_address_counts(&self) -> Result<HashMap<AccountUuid, u32>, Self::Error> {
+        let mut stmt = self.conn.borrow().prepare_cached(
+        "SELECT a.uuid, s.hybrid_address_count FROM switched_ironwood_keys s JOIN accounts a ON a.id = s.account_id")?;
+        let rows = stmt.query_map([], |row| Ok((AccountUuid(row.get(0)?), row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     fn get_memo(&self, note_id: NoteId) -> Result<Option<Memo>, Self::Error> {
         let sent_memo = wallet::get_sent_memo(self.conn.borrow(), note_id)?;
         if sent_memo.is_some() {
@@ -3629,6 +3637,52 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             .transpose()?
             .flatten();
 
+        #[cfg(feature = "orchard")]
+        if let Some(scan) = blocks.first().and_then(|block| block.hybrid_scan()) {
+            if self.get_max_height_hash()? != scan.tip
+                || self.get_switched_ironwood_keys()? != scan.keys
+                || self.hybrid_address_counts()? != scan.issued
+                || self
+                    .get_block_hash(from_state.block_height())?
+                    .is_some_and(|hash| hash != from_state.block_hash())
+            {
+                return Err(SqliteClientError::BadAccountData(
+                    "Chain, keys or issued addresses changed during scanning. Retry the range."
+                        .into(),
+                ));
+            }
+            let mut expanded = false;
+            for (id, count) in &scan.discovered {
+                if *count <= scan.issued.get(id).copied().unwrap_or_default() {
+                    continue;
+                }
+                expanded = true;
+                self.conn.0.execute("UPDATE switched_ironwood_keys SET hybrid_address_count = MAX(hybrid_address_count, ?2)
+                    WHERE account_id = (SELECT id FROM accounts WHERE uuid = ?1)",rusqlite::params![id.0,count])?;
+            }
+            // A tip-first restore may have missed receipts beyond the old address window.
+            // This batch already tried the expanded window in output order.
+            if expanded
+                && let Some(last) = blocks.last()
+                && scan.tip.is_some_and(|(tip, _)| tip > last.height())
+            {
+                wallet::scanning::rescan_after_address_discovery(self.conn.0, last.height())?;
+            }
+        }
+        #[cfg(feature = "orchard")]
+        let compact: Vec<_> = blocks
+            .iter()
+            .flat_map(|block| {
+                block.compact_ironwood().iter().map(move |tx| {
+                    (
+                        tx.txid(),
+                        block.height(),
+                        block.block_hash(),
+                        prost::Message::encode_to_vec(tx),
+                    )
+                })
+            })
+            .collect();
         let scanned_block_identities: Vec<_> = blocks
             .iter()
             .map(|block| (block.height(), block.block_hash()))
@@ -3652,6 +3706,13 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             anchor_retention.as_ref(),
         )
         .map_err(SqliteClientError::from)?;
+
+        #[cfg(feature = "orchard")]
+        for (txid, height, hash, bytes) in compact {
+            self.conn.0.execute("INSERT INTO hybrid_compact_transactions (txid, height, block_hash, compact)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(txid) DO UPDATE SET height=excluded.height, block_hash=excluded.block_hash, compact=excluded.compact",
+                 rusqlite::params![txid.as_ref(), u32::from(height), hash.0, bytes])?;
+        }
 
         wallet::transaction_reconfirmation::reconcile_scanned_blocks(
             self.conn.0,

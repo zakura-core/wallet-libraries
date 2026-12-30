@@ -2356,6 +2356,12 @@ pub trait WalletRead {
         Ok(HashMap::new())
     }
 
+    /// The high water mark of issued or observed hybrid addresses, by account.
+    #[cfg(feature = "orchard")]
+    fn hybrid_address_counts(&self) -> Result<HashMap<Self::AccountId, u32>, Self::Error> {
+        Ok(HashMap::new())
+    }
+
     /// Returns the memo for a note.
     ///
     /// Returns `Ok(None)` if the note is known to the wallet but memo data has not yet been
@@ -2911,11 +2917,28 @@ pub struct ScannedBlockCommitments {
     pub ironwood: Vec<(orchard::tree::MerkleHashOrchard, Retention<BlockHeight>)>,
 }
 
+/// Inputs to recheck and address progress to commit with a compact scan.
+#[cfg(feature = "orchard")]
+pub struct HybridScan<A> {
+    /// Wallet state before reading the range.
+    pub tip: Option<(BlockHeight, BlockHash)>,
+    /// All registered switched keys, including accounts outside this range.
+    pub keys: HashMap<A, orchard::keys::FullViewingKey>,
+    /// Address counts before scanning.
+    pub issued: HashMap<A, u32>,
+    /// Minimum address counts after scanning.
+    pub discovered: HashMap<A, u32>,
+}
+
 /// The subset of information that is relevant to this wallet that has been
 /// decrypted and extracted from a [`CompactBlock`].
 ///
 /// [`CompactBlock`]: crate::proto::compact_formats::CompactBlock
 pub struct ScannedBlock<AccountId> {
+    #[cfg(feature = "orchard")]
+    pub(crate) hybrid_scan: Option<HybridScan<AccountId>>,
+    #[cfg(feature = "orchard")]
+    pub(crate) compact_ironwood: Vec<crate::proto::compact_formats::CompactTx>,
     block_height: BlockHeight,
     block_hash: BlockHash,
     block_time: u32,
@@ -2930,6 +2953,18 @@ pub struct ScannedBlock<AccountId> {
 }
 
 impl<AccountId> ScannedBlock<AccountId> {
+    /// On the first block, the state that must still match when committing the range.
+    #[cfg(feature = "orchard")]
+    pub fn hybrid_scan(&self) -> Option<&HybridScan<AccountId>> {
+        self.hybrid_scan.as_ref()
+    }
+
+    /// Wallet transactions to match against later message downloads.
+    #[cfg(feature = "orchard")]
+    pub fn compact_ironwood(&self) -> &[crate::proto::compact_formats::CompactTx] {
+        &self.compact_ironwood
+    }
+
     /// Constructs a new `ScannedBlock`
     pub(crate) fn from_parts(
         block_height: BlockHeight,
@@ -2951,6 +2986,10 @@ impl<AccountId> ScannedBlock<AccountId> {
             block_height,
             block_hash,
             block_time,
+            #[cfg(feature = "orchard")]
+            hybrid_scan: None,
+            #[cfg(feature = "orchard")]
+            compact_ironwood: vec![],
             transactions,
             sapling,
             #[cfg(feature = "orchard")]

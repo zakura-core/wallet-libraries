@@ -3041,6 +3041,11 @@ fn fake_compact_block_from_tx(
 
     #[cfg(feature = "orchard")]
     if let Some(bundle) = tx.ironwood_joinsplits() {
+        ctx.ironwood_bundle_variant = 1;
+        ctx.ironwood_opaque_payloads = bundle
+            .outputs()
+            .map(|item| item.payload.as_bytes().to_vec())
+            .collect();
         for joinsplit in bundle.joinsplits() {
             let (rhos, others) = joinsplit.nullifiers.split_at(joinsplit.outputs.len());
             for (nullifier, output) in rhos.iter().zip(&joinsplit.outputs) {
@@ -3191,6 +3196,7 @@ fn fake_compact_block_from_compact_tx(
         ..Default::default()
     };
     cb.prev_hash.extend_from_slice(&prev_hash.0);
+    cb.ironwood_opaque_payloads_included = !ctx.ironwood_opaque_payloads.is_empty();
     cb.vtx.push(ctx);
     cb.chain_metadata = Some(compact_formats::ChainMetadata {
         sapling_commitment_tree_size: initial_sapling_tree_size

@@ -41,8 +41,24 @@ const PAYMENT_NOTES: usize = 6;
 // Mine `closed` notes of `amount` in an older `pool`, in the last block before NU9, and
 // `ironwood` old Ironwood notes in the first NU9 block. If the wallet `pays`, those are the inputs
 // of a payment from the switched key instead, one larger than the others.
-fn funded(pool: Pool, amount: u64, closed: usize, ironwood: usize, pays: bool) -> Wallet {
-    let mut st = wallet();
+pub(super) fn funded(
+    pool: Pool,
+    amount: u64,
+    closed: usize,
+    ironwood: usize,
+    pays: bool,
+) -> Wallet {
+    fund_wallet(wallet(), pool, amount, closed, ironwood, pays)
+}
+
+pub(super) fn fund_wallet(
+    mut st: Wallet,
+    pool: Pool,
+    amount: u64,
+    closed: usize,
+    ironwood: usize,
+    pays: bool,
+) -> Wallet {
     store_switched_key(&mut st);
     let value = Zatoshis::from_u64(amount).unwrap();
     let orchard = st.test_account_orchard().unwrap().clone();

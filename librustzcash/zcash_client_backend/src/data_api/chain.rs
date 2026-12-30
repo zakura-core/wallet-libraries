@@ -679,7 +679,7 @@ pub struct BlockDecryption<AccountId: Copy + Eq + std::hash::Hash + Send + Sync 
     /// The encoded viewing keys the decryption used, so that a scan after an account
     /// change decrypts again.
     encoded_keys: Option<EncodedKeys<AccountId>>,
-    scanning_keys: ScanningKeys<AccountId, AccountKeyTag<AccountId>>,
+    scanning_keys: RangeKeys<AccountId>,
     runners: BatchRunners<AccountKeyTag<AccountId>, (), (), ()>,
 }
 
@@ -716,7 +716,7 @@ where
         account_keys_for_range(params, data_db, from_height, limit).map_err(Error::Wallet)?;
     let encoded_keys = account_keys.encode(params);
     let scanning_keys = account_keys.into_scanning_keys();
-    let mut runners = BatchRunners::<_, (), (), ()>::for_keys(100, &scanning_keys);
+    let mut runners = BatchRunners::<_, (), (), ()>::for_keys(100, &scanning_keys.active);
     let mut blocks = vec![];
     block_source.with_blocks::<_, <DbT as WalletRead>::Error>(
         Some(from_height),
@@ -832,6 +832,14 @@ struct AccountKeys<AccountId> {
     switched: HashMap<AccountId, orchard::keys::FullViewingKey>,
 }
 
+/// Keep the registered keys used to select the active keys through both scan passes.
+/// A key registered during decryption must invalidate the write, even on a cache retry.
+struct RangeKeys<A> {
+    active: ScanningKeys<A, AccountKeyTag<A>>,
+    #[cfg(feature = "hybrid-kem")]
+    registered: HashMap<A, orchard::keys::FullViewingKey>,
+}
+
 /// The encoding of each account's unified and switched viewing keys, to compare.
 type EncodedKeys<AccountId> = HashMap<AccountId, (String, Option<[u8; 96]>)>;
 
@@ -854,11 +862,23 @@ impl<AccountId: Copy + Eq + std::hash::Hash + Send + Sync + 'static> AccountKeys
     }
 
     /// The keys to try on each output of the blocks.
-    fn into_scanning_keys(self) -> ScanningKeys<AccountId, AccountKeyTag<AccountId>> {
-        ScanningKeys::from_account_ufvks(self.ufvks).with_switched_ironwood_keys(
-            #[cfg(feature = "orchard")]
-            self.switched,
-        )
+    fn into_scanning_keys(self) -> RangeKeys<AccountId> {
+        #[cfg(feature = "hybrid-kem")]
+        let registered = self.switched.clone();
+        #[cfg(feature = "orchard")]
+        let switched = {
+            let mut switched = self.switched;
+            switched.retain(|account, _| self.ufvks.contains_key(account));
+            switched
+        };
+        RangeKeys {
+            active: ScanningKeys::from_account_ufvks(self.ufvks).with_switched_ironwood_keys(
+                #[cfg(feature = "orchard")]
+                switched,
+            ),
+            #[cfg(feature = "hybrid-kem")]
+            registered,
+        }
     }
 }
 
@@ -876,21 +896,17 @@ fn account_keys_for_range<ParamsT: consensus::Parameters, DbT: WalletRead>(
     limit: usize,
 ) -> Result<AccountKeys<<DbT as WalletRead>::AccountId>, DbT::Error> {
     let end = u64::from(from_height).saturating_add(u64::try_from(limit).unwrap_or(u64::MAX));
+    #[cfg(feature = "orchard")]
+    let switched = match _params.activation_height(NetworkUpgrade::Nu9) {
+        Some(activation) if u64::from(activation) < end => data_db.get_switched_ironwood_keys()?,
+        _ => HashMap::new(),
+    };
     let mut ufvks = HashMap::new();
     for (account, ufvk) in data_db.get_unified_full_viewing_keys()? {
         if u64::from(data_db.get_account_birthday(account)?) < end {
             ufvks.insert(account, ufvk);
         }
     }
-    #[cfg(feature = "orchard")]
-    let switched = match _params.activation_height(NetworkUpgrade::Nu9) {
-        Some(activation) if u64::from(activation) < end => {
-            let mut switched = data_db.get_switched_ironwood_keys()?;
-            switched.retain(|account, _| ufvks.contains_key(account));
-            switched
-        }
-        _ => HashMap::new(),
-    };
     Ok(AccountKeys {
         ufvks,
         #[cfg(feature = "orchard")]
@@ -899,8 +915,11 @@ fn account_keys_for_range<ParamsT: consensus::Parameters, DbT: WalletRead>(
 }
 
 /// What the trial decryption of a block depends on besides the viewing keys.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct DecryptedBlock {
+    // A replacement with the same header can still change the outputs.
+    #[cfg(feature = "hybrid-kem")]
+    payload_block: Option<Vec<u8>>,
     /// The block's hash, by which its decryption results are looked up.
     hash: BlockHash,
     /// The ZIP 212 enforcement under which its Sapling outputs are decrypted, which the
@@ -911,6 +930,10 @@ struct DecryptedBlock {
 impl DecryptedBlock {
     fn new<ParamsT: consensus::Parameters>(params: &ParamsT, block: &CompactBlock) -> Self {
         DecryptedBlock {
+            #[cfg(feature = "hybrid-kem")]
+            payload_block: block
+                .ironwood_opaque_payloads_included
+                .then(|| prost::Message::encode_to_vec(block)),
             hash: block.hash(),
             zip212_enforcement: zip212_enforcement(params, block.height()),
         }
@@ -920,13 +943,13 @@ impl DecryptedBlock {
 /// Scans at most `limit` blocks from `from_height` with `scanning_keys`, for
 /// [`scan_cached_blocks`], returning the blocks to store.
 #[allow(clippy::type_complexity)]
-fn scan_blocks<ParamsT, DbT, BlockSourceT, IvkTag>(
+fn scan_blocks<ParamsT, DbT, BlockSourceT>(
     params: &ParamsT,
     block_source: &BlockSourceT,
     data_db: &DbT,
     from_height: BlockHeight,
     limit: usize,
-    scanning_keys: &ScanningKeys<<DbT as WalletRead>::AccountId, IvkTag>,
+    scanning_keys: &RangeKeys<DbT::AccountId>,
 ) -> Result<
     (
         ScanSummary,
@@ -939,16 +962,15 @@ where
     BlockSourceT: BlockSource,
     DbT: WalletRead,
     <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
-    IvkTag: Copy + std::hash::Hash + Eq + Send + 'static,
 {
-    let mut runners = BatchRunners::<_, (), (), ()>::for_keys(100, scanning_keys);
+    let mut runners = BatchRunners::<_, (), (), ()>::for_keys(100, &scanning_keys.active);
     let mut decrypted_blocks = Vec::new();
 
     block_source.with_blocks::<_, <DbT as WalletRead>::Error>(
         Some(from_height),
         Some(limit),
         |block| {
-            decrypted_blocks.push(DecryptedBlock::new(params, &block));
+            decrypted_blocks.push(DecryptedBlock::new(params, block));
             runners.add_block(params, block).map_err(|e| e.into())
         },
     )?;
@@ -1008,14 +1030,14 @@ struct StaleDecryption;
 /// returns [`ScanPass::Stale`] at the first block that differs, or at the end if it read
 /// fewer blocks.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-fn scan_with_runners<ParamsT, DbT, BlockSourceT, IvkTag>(
+fn scan_with_runners<ParamsT, DbT, BlockSourceT>(
     params: &ParamsT,
     block_source: &BlockSourceT,
     data_db: &DbT,
     from_height: BlockHeight,
     limit: usize,
-    scanning_keys: &ScanningKeys<<DbT as WalletRead>::AccountId, IvkTag>,
-    mut runners: Option<BatchRunners<IvkTag, (), (), ()>>,
+    scanning_keys: &RangeKeys<DbT::AccountId>,
+    mut runners: Option<BatchRunners<AccountKeyTag<DbT::AccountId>, (), (), ()>>,
     decrypted_blocks: Option<&[DecryptedBlock]>,
 ) -> Result<
     ScanPass<<DbT as WalletRead>::AccountId>,
@@ -1026,8 +1048,16 @@ where
     BlockSourceT: BlockSource,
     DbT: WalletRead,
     <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
-    IvkTag: Copy + std::hash::Hash + Eq + Send + 'static,
 {
+    #[cfg(feature = "hybrid-kem")]
+    let mut hybrid = super::HybridScan {
+        tip: data_db.get_max_height_hash().map_err(Error::Wallet)?,
+        keys: scanning_keys.registered.clone(),
+        issued: data_db.hybrid_address_counts().map_err(Error::Wallet)?,
+        discovered: HashMap::new(),
+    };
+    #[cfg(feature = "hybrid-kem")]
+    let mut windows = None;
     let mut prior_block_metadata = if from_height > BlockHeight::from(0) {
         data_db
             .block_metadata(from_height - 1)
@@ -1052,16 +1082,74 @@ where
             }
 
             scan_summary.scanned_range.end = block.height() + 1;
-            let scanned_block = scan_block_with_runners::<_, _, _, (), (), ()>(
+            #[cfg(feature = "hybrid-kem")]
+            let mut single;
+            #[cfg(feature = "hybrid-kem")]
+            let active = if block.ironwood_opaque_payloads_included {
+                let batch = if let Some(batch) = runners.as_mut() {
+                    batch
+                } else {
+                    single = BatchRunners::<_, (), (), ()>::for_keys(100, &scanning_keys.active);
+                    single.add_block(params, block).map_err(Error::Scan)?;
+                    single.flush();
+                    &mut single
+                };
+                let windows = windows.get_or_insert_with(|| {
+                    hybrid
+                        .keys
+                        .iter()
+                        .filter(|(id, _)| {
+                            scanning_keys.active.ironwood().contains_key(&(
+                                **id,
+                                zip32::Scope::External,
+                                true,
+                            ))
+                        })
+                        .map(|(id, key)| {
+                            (
+                                *id,
+                                crate::pq_shielded::hybrid_ironwood::Trials::new(
+                                    key.clone(),
+                                    hybrid.issued.get(id).copied().unwrap_or_default(),
+                                ),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                });
+                batch
+                    .trial_payloads(block, windows, &mut hybrid.discovered)
+                    .map_err(Error::Scan)?;
+                Some(batch)
+            } else {
+                runners.as_mut()
+            };
+            #[cfg(not(feature = "hybrid-kem"))]
+            let active = runners.as_mut();
+            #[allow(unused_mut)]
+            let mut scanned_block = scan_block_with_runners::<_, _, _, (), (), ()>(
                 params,
                 block,
-                scanning_keys,
+                &scanning_keys.active,
                 &nullifiers,
                 prior_block_metadata.as_ref(),
-                runners.as_mut(),
+                active,
             )
             .map_err(Error::Scan)?;
 
+            #[cfg(feature = "hybrid-kem")]
+            if block.ironwood_opaque_payloads_included {
+                let relevant: std::collections::HashSet<_> = scanned_block
+                    .transactions
+                    .iter()
+                    .map(|tx| tx.txid())
+                    .collect();
+                scanned_block.compact_ironwood = block
+                    .vtx
+                    .iter()
+                    .filter(|tx| tx.ironwood_bundle_variant == 1 && relevant.contains(&tx.txid()))
+                    .cloned()
+                    .collect();
+            }
             for wtx in &scanned_block.transactions {
                 scan_summary.spent_sapling_note_count += wtx.sapling_spends().len();
                 scan_summary.received_sapling_note_count += wtx.sapling_outputs().len();
@@ -1089,6 +1177,12 @@ where
         return Ok(ScanPass::Stale);
     }
 
+    #[cfg(feature = "hybrid-kem")]
+    if windows.is_some()
+        && let Some(first) = scanned_blocks.first_mut()
+    {
+        first.hybrid_scan = Some(hybrid);
+    }
     Ok(ScanPass::Scanned(scan_summary, scanned_blocks))
 }
 
@@ -1132,10 +1226,8 @@ mod tests {
 
     use super::{BlockSource, error::Error, scan_blocks};
     use crate::{
-        data_api::testing::MockWalletDb,
-        keys::UnifiedFullViewingKey,
-        proto::compact_formats::CompactBlock,
-        scanning::{ScanningKeys, testing::fake_compact_block},
+        data_api::testing::MockWalletDb, keys::UnifiedFullViewingKey,
+        proto::compact_formats::CompactBlock, scanning::testing::fake_compact_block,
     };
     use zcash_primitives::block::BlockHash;
 
@@ -1226,7 +1318,12 @@ mod tests {
         let params = Network::TestNetwork;
         let height = params.activation_height(NetworkUpgrade::Sapling).unwrap() + 10;
         let (dfvk, ufvk) = test_sapling_ufvk();
-        let keys = ScanningKeys::from_account_ufvks([(0u32, ufvk.clone())]);
+        let keys = super::AccountKeys {
+            ufvks: [(0u32, ufvk.clone())].into(),
+            #[cfg(feature = "orchard")]
+            switched: Default::default(),
+        }
+        .into_scanning_keys();
         let wallet = MockWalletDb::from_account_ufvks(params, [(0u32, ufvk)]);
 
         let pass1_empty = empty_compact_block(height, BlockHash([0u8; 32]), 0xaa);
@@ -1261,7 +1358,12 @@ mod tests {
         let h1 = params.activation_height(NetworkUpgrade::Sapling).unwrap() + 20;
         let h2 = h1 + 1;
         let (dfvk, ufvk) = test_sapling_ufvk();
-        let keys = ScanningKeys::from_account_ufvks([(0u32, ufvk.clone())]);
+        let keys = super::AccountKeys {
+            ufvks: [(0u32, ufvk.clone())].into(),
+            #[cfg(feature = "orchard")]
+            switched: Default::default(),
+        }
+        .into_scanning_keys();
         let wallet = MockWalletDb::from_account_ufvks(params, [(0u32, ufvk)]);
 
         let b1 = empty_compact_block(h1, BlockHash([0u8; 32]), 0x11);

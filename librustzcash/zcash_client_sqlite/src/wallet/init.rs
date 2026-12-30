@@ -1008,6 +1008,7 @@ mod tests {
             db::TABLE_ACCOUNTS,
             db::TABLE_ADDRESSES,
             db::TABLE_BLOCKS,
+            db::TABLE_HYBRID_COMPACT,
             db::TABLE_IRONWOOD_ENHANCE_DISCOVERY_QUEUE,
             db::TABLE_IRONWOOD_ENHANCE_METADATA_QUEUE,
             db::TABLE_IRONWOOD_ENHANCE_OUTGOING_ACCOUNTS,
