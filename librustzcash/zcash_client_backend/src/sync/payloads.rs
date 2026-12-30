@@ -1,4 +1,4 @@
-//! Validate an opted-in range before handing any part of it to the block cache.
+//! Check NU9 spend coverage and validate optional Ironwood payloads before caching.
 use super::SyncOptions;
 use crate::proto::{
     compact_formats::{CompactBlock, CompactTx},
@@ -15,10 +15,24 @@ impl SyncOptions {
     }
 }
 
-pub(super) fn pools(info: &LightdInfo) -> Result<Vec<i32>, Status> {
-    if !info.pq_shielded_support || !info.ironwood_join_split_payload_support {
+// Scan ranges are half-open. A batch ending at activation excludes the activation block.
+pub(super) fn includes_nu9(heights: &Range<BlockHeight>, activation: Option<BlockHeight>) -> bool {
+    !heights.is_empty() && activation.is_some_and(|height| heights.end > height)
+}
+
+pub(super) fn pools(info: &LightdInfo, payloads: bool) -> Result<Vec<i32>, Status> {
+    if !info.pq_shielded_support {
         return Err(Status::failed_precondition(
-            "Ironwood sync needs JoinSplit payloads and unpaired spends",
+            "NU9 sync requires unpaired Orchard and Ironwood spends",
+        ));
+    }
+    if !payloads {
+        // An empty selector requests all ordinary shielded pools.
+        return Ok(vec![]);
+    }
+    if !info.ironwood_join_split_payload_support {
+        return Err(Status::failed_precondition(
+            "Hybrid sync requires Ironwood JoinSplit payloads",
         ));
     }
     Ok(vec![
@@ -125,21 +139,39 @@ mod tests {
     }
 
     #[test]
-    fn require_both_capabilities_and_keep_all_shielded_pools() {
+    fn check_any_batch_including_or_crossing_activation() {
+        let range = |start: u32, end: u32| BlockHeight::from(start)..BlockHeight::from(end);
+        let activation = Some(BlockHeight::from(10));
+        assert!(!includes_nu9(&range(8, 10), activation));
+        assert!(!includes_nu9(&range(10, 20), None));
+        assert!(!includes_nu9(&range(11, 11), activation));
+        assert!(includes_nu9(&range(9, 11), activation));
+        assert!(includes_nu9(&range(10, 11), activation));
+        assert!(includes_nu9(&range(11, 12), activation));
+    }
+
+    #[test]
+    fn ordinary_nu9_requires_spends_and_only_hybrid_requires_payloads() {
         // Wire fields 21 and 22 advertise unpaired spends and JoinSplit payloads.
         let flags = [0xa8, 1, 1, 0xb0, 1, 1];
-        for bytes in [&flags[..0], &flags[..3], &flags[3..]] {
-            assert_eq!(
-                pools(&LightdInfo::decode(bytes).unwrap())
-                    .unwrap_err()
-                    .code(),
-                Code::FailedPrecondition
-            );
+        for bytes in [&flags[..0], &flags[3..]] {
+            let info = LightdInfo::decode(bytes).unwrap();
+            for payloads in [false, true] {
+                assert_eq!(
+                    pools(&info, payloads).unwrap_err().code(),
+                    Code::FailedPrecondition
+                );
+            }
         }
+        let spends = LightdInfo::decode(&flags[..3]).unwrap();
+        assert!(pools(&spends, false).unwrap().is_empty());
         assert_eq!(
-            pools(&LightdInfo::decode(&flags[..]).unwrap()).unwrap(),
-            [2, 3, 4, 6]
+            pools(&spends, true).unwrap_err().code(),
+            Code::FailedPrecondition
         );
+        let both = LightdInfo::decode(&flags[..]).unwrap();
+        assert!(pools(&both, false).unwrap().is_empty());
+        assert_eq!(pools(&both, true).unwrap(), [2, 3, 4, 6]);
     }
 
     fn block(h: u8) -> CompactBlock {

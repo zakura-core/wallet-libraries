@@ -77,6 +77,7 @@ pub struct SyncOptions {
 }
 
 /// Scans the chain until the wallet is up-to-date.
+/// Ranges reaching NU9 require a server that includes unpaired shielded spends.
 #[cfg(feature = "sync")]
 pub async fn run<P, ChT, CaT, DbT>(
     client: &mut CompactTxStreamerClient<ChT>,
@@ -224,7 +225,7 @@ where
             Some(scan_range) if scan_range.priority() == ScanPriority::Verify => {
                 // Download the blocks in `scan_range` into the block source,
                 // overwriting any existing blocks in this range.
-                download_blocks(client, db_cache, scan_range, options).await?;
+                download_blocks(client, params, db_cache, scan_range, options).await?;
 
                 let chain_state =
                     download_chain_state(client, scan_range.block_range().start - 1).await?;
@@ -279,7 +280,7 @@ where
         })
     }) {
         // Download the blocks in `scan_range` into the block source.
-        download_blocks(client, db_cache, &scan_range, options).await?;
+        download_blocks(client, params, db_cache, &scan_range, options).await?;
 
         let chain_state = download_chain_state(client, scan_range.block_range().start - 1).await?;
 
@@ -413,6 +414,7 @@ where
 #[cfg(feature = "sync")]
 async fn download_blocks<ChT, CaT, DbErr, TrErr>(
     client: &mut CompactTxStreamerClient<ChT>,
+    params: &impl Parameters,
     db_cache: &CaT,
     scan_range: &ScanRange,
     options: SyncOptions,
@@ -427,13 +429,15 @@ where
 {
     info!("Fetching {}", scan_range);
     let heights = scan_range.block_range();
-    let payloads = options.fetch_payloads();
-    let pools = if payloads {
+    let nu9 = params.activation_height(zcash_protocol::consensus::NetworkUpgrade::Nu9);
+    let requires_spends = payloads::includes_nu9(heights, nu9);
+    let payloads = requires_spends && options.fetch_payloads();
+    let pools = if requires_spends {
         let info = client
             .get_lightd_info(service::Empty {})
             .await?
             .into_inner();
-        payloads::pools(&info)?
+        payloads::pools(&info, payloads)?
     } else {
         vec![]
     };

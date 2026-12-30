@@ -11,6 +11,7 @@ and this library adheres to Rust's notion of
 
 - `sync::run_with_options` can request complete Ironwood JoinSplit payloads
   with `hybrid-kem`. Ordinary sync keeps the default shielded request.
+  All ranges reaching NU9 require server support for unpaired shielded spends.
 
 - Hybrid trackers recover payments in chain order. Tagged scans must fetch spends of
   wallet notes even when no tag matches. Each channel and the change sequence retain up to
