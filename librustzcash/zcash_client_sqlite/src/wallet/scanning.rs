@@ -94,6 +94,20 @@ pub(crate) fn suggest_scan_ranges(
         .collect()
 }
 
+/// The previous scan used fewer keys or addresses. An ordinary rescan can
+/// finish the scan queue without checking the newly discoverable payments.
+#[cfg(feature = "orchard")]
+pub(super) fn queue_hybrid_rescan(
+    conn: &rusqlite::Transaction<'_>,
+    range: Range<BlockHeight>,
+) -> Result<(), SqliteClientError> {
+    conn.execute(
+        "DELETE FROM hybrid_scanned_blocks WHERE height >= ?1 AND height < ?2",
+        [u32::from(range.start), u32::from(range.end)],
+    )?;
+    super::one_time_ivk::queue_rescan(conn, range)
+}
+
 /// Reopen only completed ranges beyond the batch that expanded the hybrid address window.
 #[cfg(feature = "orchard")]
 pub(crate) fn rescan_after_address_discovery(
@@ -104,7 +118,7 @@ pub(crate) fn rescan_after_address_discovery(
         if range.priority() == Scanned
             && let Some(later) = range.truncate_start(last + 1)
         {
-            super::one_time_ivk::queue_rescan(conn, later.block_range().clone())?;
+            queue_hybrid_rescan(conn, later.block_range().clone())?;
         }
     }
     Ok(())

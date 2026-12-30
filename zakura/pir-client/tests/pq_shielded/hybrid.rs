@@ -273,18 +273,31 @@ fn hybrid_recovery_finds_the_same_notes_when_the_tip_is_scanned_first() {
                 .iter()
                 .any(|range| range.block_range().contains(&tip))
         };
+        let tip_covered = |st: &Wallet| {
+            st.wallet()
+                .conn()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM hybrid_scanned_blocks WHERE height = ?1)",
+                    [u32::from(tip)],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        };
         if newest_first {
             st.scan_cached_blocks(tip, 1);
             // Only the ordinary output is visible until address 9 is found.
             assert_eq!(receipt_count(&st, &later), 1);
             assert!(!tip_pending(&st));
+            assert!(tip_covered(&st));
         }
         st.scan_cached_blocks(start, 1);
         assert!(
             tip_pending(&st),
             "address discovery must cover the later block"
         );
+        assert!(!tip_covered(&st));
         st.scan_cached_blocks(tip, 1);
+        assert!(tip_covered(&st));
         assert_eq!(receipt_count(&st, &older), 2);
         assert_eq!(receipt_count(&st, &later), 2);
         assert!(!tip_pending(&st));
@@ -722,6 +735,56 @@ fn tip_first_spend_without_change_needs_replay_before_sending() {
     decrypt_and_store_transaction(&params, db, &spend, Some(tip)).unwrap();
     assert!(
         WalletHistory::restore(db, NETWORK, birthday)
+            .unwrap()
+            .sender_ready(account)
+    );
+}
+
+#[test]
+fn a_new_switched_key_needs_a_fresh_scan_with_payloads() {
+    let mut st = wallet();
+    st.generate_and_scan_empty_blocks(3);
+    let params = *st.network();
+    let account = st.test_account().unwrap().id();
+    let birthday = st.wallet().get_account_birthday(account).unwrap();
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (tx, _) = payment_pair(&st, 0);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    assert_eq!(receipt_count(&st, &tx), 0);
+
+    store_switched_key(&mut st);
+    let mut ordinary = blocks(&st, height, 1);
+    ordinary.0[0].ironwood_opaque_payloads_included = false;
+    ordinary.0[0].vtx[0].ironwood_opaque_payloads.clear();
+    chain::scan_cached_blocks(
+        &params,
+        &ordinary,
+        st.wallet_mut().db_mut(),
+        height,
+        &prior,
+        1,
+    )
+    .unwrap();
+    assert_eq!(receipt_count(&st, &tx), 1);
+    let db = st.wallet_mut().db_mut();
+    assert_eq!(
+        db.block_fully_scanned().unwrap().unwrap().block_height(),
+        height
+    );
+    assert!(
+        !WalletHistory::restore(db, NETWORK, birthday)
+            .unwrap()
+            .sender_ready(account)
+    );
+
+    st.scan_cached_blocks(height, 1);
+    assert_eq!(receipt_count(&st, &tx), 2);
+    // Registering the same key again must leave the completed scan intact.
+    store_switched_key(&mut st);
+    assert!(
+        WalletHistory::restore(st.wallet_mut().db_mut(), NETWORK, birthday)
             .unwrap()
             .sender_ready(account)
     );
