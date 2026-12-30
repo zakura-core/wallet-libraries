@@ -10,7 +10,9 @@
 //! or [`BlockScanPlan::replay`] for stored history. Retry the same block after a failed
 //! write. Start a new scanner after a rollback or a change of account keys.
 //!
-//! Issue receive addresses through [`WalletScanner::tracker`] and [`AccountTracker::address`].
+//! Issue addresses through [`WalletScanner::issue_address`]. Back up the issued count.
+//! Restore it with [`crate::data_api::HybridAddressStore::retain_hybrid_addresses`]
+//! before replay. Even a full scan tries only watched addresses.
 //! When restoring from a height after NU9 activation, use [`ScanMode::Full`] for
 //! every block before sending. A tagged scan relies on complete tag data.
 use libcrux_ml_kem::mlkem1024::MlKem1024KeyPair;
@@ -30,7 +32,6 @@ use zip32::DiversifierIndex;
 use super::*;
 use crate::{
     DecryptedOutput, TransferType,
-    data_api::DecryptedTransaction,
     proto::compact_formats::{CompactOrchardAction, CompactTx},
 };
 
@@ -124,14 +125,17 @@ fn memo_outputs<A: Copy>(
     found: &DiscoveredOutputs,
 ) -> impl Iterator<Item = DecryptedOutput<(orchard::Note, orchard::ValuePool), A>> {
     let output = move |index, note, memo: &[u8; 512], kind| {
-        DecryptedOutput::new(
+        let mut output = DecryptedOutput::new(
             index,
             (note, orchard::ValuePool::Ironwood),
             ShieldedPool::Ironwood,
             account,
             MemoBytes::from_bytes(memo).expect("its length is right"),
             kind,
-        )
+        );
+        // Recovery yields the Ironwood receiver but lacks the encapsulation key.
+        output.incomplete_address = true;
+        output
     };
     let received = found.received.iter().map(move |r| {
         let kind = match r.at.0 {

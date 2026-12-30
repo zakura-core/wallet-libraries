@@ -6,7 +6,8 @@
 //!
 //! [`MiniWallet`] is the wallet. To drive it:
 //!
-//! 1. Restore it with [`MiniWallet::new`], and hand its [`MiniWallet::address`] to a payer.
+//! 1. Create the wallet with [`MiniWallet::new`]. Save the issued count before sharing an
+//!    address and call [`MiniWallet::restore_addresses`] with that count before replay.
 //! 2. For each new block, fetch the full transactions that it needs and call [`MiniWallet::scan`].
 //!    A full scan needs every transaction with Ironwood outputs. A tag scan needs those with a tag
 //!    that it [`wants`](MiniWallet::wants) or a nullifier that it [`owns`](MiniWallet::owns).

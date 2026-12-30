@@ -254,7 +254,11 @@ impl Watch {
 
     /// Watches the external addresses up to 9 past `next`, one more than the highest paid index.
     fn watch_addresses(&mut self, next: usize) {
-        for index in self.external.len()..next + ADDRESS_WINDOW {
+        self.restore_addresses(next + ADDRESS_WINDOW);
+    }
+
+    pub(crate) fn restore_addresses(&mut self, count: usize) {
+        for index in self.external.len()..count {
             let address = Arc::new(self.keys.address(Scope::External, index));
             self.external.push(address);
             let lookup = half(self.first_tag(index));

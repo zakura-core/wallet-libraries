@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     data_api::{
-        AtomicBlockWrite, NullifierQuery,
+        AtomicBlockWrite, HybridAddressStore, NullifierQuery,
         chain::{self, BlockSource, ChainState, DeliveredNote},
     },
     proto::compact_formats::CompactBlock,
@@ -32,18 +32,56 @@ pub struct WalletScanner<A> {
 
 impl<A: Copy + Eq> WalletScanner<A> {
     /// Start a replay for every switched account in the wallet.
-    pub fn new<D: WalletRead<AccountId = A>>(db: &D, network: Network) -> Result<Self, D::Error> {
+    pub fn new<D: HybridAddressStore<AccountId = A>>(
+        db: &D,
+        network: Network,
+    ) -> Result<Self, D::Error> {
         let keys = db.get_switched_ironwood_keys()?;
-        let accounts = keys
-            .into_iter()
-            .map(|(id, key)| (id, AccountTracker::new(network, ViewingKey::new(key))))
-            .collect();
+        let mut accounts = Vec::with_capacity(keys.len());
+        for (id, key) in keys {
+            let mut tracker = AccountTracker::new(network, ViewingKey::new(key));
+            tracker.watch_addresses(db.hybrid_address_count(id)?);
+            accounts.push((id, tracker));
+        }
         Ok(Self {
             accounts,
             first: None,
             last: None,
             tagged: false,
         })
+    }
+
+    /// Save the issued range before returning a receive address. Rollbacks can
+    /// remove the payment that originally opened this part of the window.
+    pub fn issue_address<D: HybridAddressStore<AccountId = A>>(
+        &self,
+        db: &mut D,
+        account: A,
+        index: u32,
+    ) -> Result<Address, Error<D::Error>>
+    where
+        A: std::hash::Hash,
+    {
+        let tracker = self
+            .tracker(account)
+            .ok_or(Error::Invalid("Missing account"))?;
+        if db
+            .get_switched_ironwood_keys()
+            .map_err(Error::Wallet)?
+            .get(&account)
+            != Some(tracker.viewing_key().payment_viewing_key())
+        {
+            return Err(Error::Invalid("The wallet account changed"));
+        }
+        let address = tracker
+            .address(index)
+            .ok_or(Error::Invalid("Outside the watched address range"))?;
+        let count = index
+            .checked_add(1)
+            .ok_or(Error::Invalid("Address index too large"))?;
+        db.retain_hybrid_addresses(account, count)
+            .map_err(Error::Wallet)?;
+        Ok(address)
     }
 
     /// Inspect one account without changing wallet scan progress.
@@ -79,6 +117,7 @@ impl<A: Copy + Eq> WalletScanner<A> {
     where
         A: std::hash::Hash,
     {
+        validate_block(block).map_err(Error::Invalid)?;
         if self
             .last
             .is_some_and(|(height, hash)| !follows(block, height, hash))
@@ -132,6 +171,24 @@ impl<A: Copy + Eq> WalletScanner<A> {
             required,
         })
     }
+}
+
+// The compact accessors assume well-formed wire data, including in replay.
+fn validate_block(block: &CompactBlock) -> Result<(), &'static str> {
+    let hashes_valid = if block.header.is_empty() {
+        block.hash.len() == 32 && block.prev_hash.len() == 32
+    } else {
+        block.header().is_some()
+    };
+    if block.height >= u64::from(u32::MAX) || !hashes_valid {
+        return Err("Invalid compact block height or header");
+    }
+    if block.vtx.iter().any(|tx| {
+        tx.txid.len() != 32 || zcash_protocol::consensus::TxIndex::try_from(tx.index).is_err()
+    }) {
+        return Err("Invalid compact transaction ID or index");
+    }
+    Ok(())
 }
 
 pub(super) fn follows(block: &CompactBlock, height: BlockHeight, hash: BlockHash) -> bool {
@@ -227,20 +284,27 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
                     .or_insert_with(Vec::new)
                     .extend(memo_outputs(*account, found));
             }
-            let txs = block
-                .vtx
-                .iter()
-                .filter_map(|c| {
-                    let id = c.txid();
-                    Some(DecryptedTransaction::new(
-                        Some(block.height()),
-                        *full.get(&id)?,
-                        vec![],
-                        vec![],
-                        memos.remove(&id)?,
-                    ))
-                })
-                .collect();
+            // Storing a full transaction clears enhancement work for every output.
+            let mut txs = Vec::with_capacity(memos.len());
+            if !memos.is_empty() {
+                let keys = db.get_unified_full_viewing_keys().map_err(Error::Wallet)?;
+                let switched = db.get_switched_ironwood_keys().map_err(Error::Wallet)?;
+                for compact in &block.vtx {
+                    let id = compact.txid();
+                    if let Some(outputs) = memos.remove(&id) {
+                        let mut decrypted = crate::decrypt_transaction_with_switched_keys(
+                            params,
+                            Some(block.height()),
+                            None,
+                            full[&id],
+                            &keys,
+                            &switched,
+                        );
+                        decrypted.extend_ironwood_outputs(outputs);
+                        txs.push(decrypted);
+                    }
+                }
+            }
             let staged =
                 chain::stage_delivered_blocks(params, &OneBlock(block), db, prior, 1, &delivered)
                     .map_err(|e| match e {

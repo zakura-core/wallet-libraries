@@ -1413,6 +1413,14 @@ where
 {
     for output in outputs {
         let sent_output = match output.transfer_type() {
+            TransferType::Outgoing if output.incomplete_address() => {
+                let note = output.to_wallet_note();
+                Some((
+                    output.account_id(),
+                    Recipient::UnknownShielded { pool: note.pool() },
+                    note.value(),
+                ))
+            }
             TransferType::Outgoing => {
                 let note = output.to_wallet_note();
 
@@ -1455,14 +1463,18 @@ where
                     // Even if the recipient address is external, record the send as internal.
                     let recipient = Recipient::InternalShielded {
                         receiving_account: output.account_id(),
-                        external_address: Some(external_address(
-                            wallet_db,
-                            params.expect(
-                                "present when funding_account is known (store_decrypted_tx)",
-                            ),
-                            output.account_id(),
-                            note.receiver(),
-                        )?),
+                        external_address: if output.incomplete_address() {
+                            None
+                        } else {
+                            Some(external_address(
+                                wallet_db,
+                                params.expect(
+                                    "present when funding_account is known (store_decrypted_tx)",
+                                ),
+                                output.account_id(),
+                                note.receiver(),
+                            )?)
+                        },
                         note: Box::new(note),
                     };
 

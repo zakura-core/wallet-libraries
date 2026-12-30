@@ -596,6 +596,21 @@ fn the_address_window_moves_with_payments() {
         pay(&mut sender, vec![record], rng)
     };
     let chain = [to(10), to(9), to(19), to(30)];
+
+    // Issue 10 after receiving at 9. The replacement chain only pays 10.
+    let mut original = AccountTracker::new(NETWORK, bob.clone());
+    original.read(&chain[1]);
+    assert!(original.address(10u32).is_some());
+    for tagged in [false, true] {
+        let mut restored = AccountTracker::new(NETWORK, bob.clone());
+        restored.watch_addresses(11);
+        let found = if tagged {
+            restored.read_tagged(&chain[0])
+        } else {
+            restored.read(&chain[0])
+        };
+        assert_eq!(found.received[0].at, (Scope::External, 10u32.into()));
+    }
     let (found, tracker) = scan(&bob, &chain);
     assert_eq!(scan_tags(&bob, &chain).0, found);
     let ids: Vec<_> = found.iter().map(|note| note.0).collect();

@@ -1663,6 +1663,38 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
 }
 
 #[cfg(feature = "orchard")]
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api::HybridAddressStore
+    for WalletDb<C, P, CL, R>
+{
+    fn hybrid_address_count(&self, account: AccountUuid) -> Result<u32, Self::Error> {
+        Ok(self.conn.borrow().query_row(
+            "SELECT hybrid_address_count FROM switched_ironwood_keys
+             WHERE account_id = (SELECT id FROM accounts WHERE uuid = ?1)",
+            [account.0],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn retain_hybrid_addresses(
+        &mut self,
+        account: AccountUuid,
+        count: u32,
+    ) -> Result<(), Self::Error> {
+        let changed = self.conn.borrow().execute(
+            "UPDATE switched_ironwood_keys SET hybrid_address_count = MAX(hybrid_address_count, ?2)
+             WHERE account_id = (SELECT id FROM accounts WHERE uuid = ?1)",
+            rusqlite::params![account.0, count],
+        )?;
+        if changed != 1 {
+            return Err(SqliteClientError::CorruptedData(
+                "Missing switched account".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "orchard")]
 impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R>
     zcash_client_backend::data_api::PendingIronwoodSpends for WalletDb<C, P, CL, R>
 {

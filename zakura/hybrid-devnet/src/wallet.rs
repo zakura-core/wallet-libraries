@@ -70,7 +70,7 @@ pub type Coin = (String, usize, u64);
 
 /// A wallet that pays with this scheme. Everything it knows comes from its seed and the blocks.
 pub trait Wallet {
-    fn address(&self, index: u32) -> Result<String>;
+    fn address(&mut self, index: u32) -> Result<String>;
     /// Filter the block down to the full transactions requested by this wallet.
     fn selected(&mut self, block: &Block) -> Result<Block>;
     fn scan(&mut self, blocks: &[Block], how: Scan) -> Result<()>;
@@ -162,14 +162,10 @@ impl Library {
 }
 
 impl Wallet for Library {
-    fn address(&self, index: u32) -> Result<String> {
-        let tracker = self
+    fn address(&mut self, index: u32) -> Result<String> {
+        Ok(self
             .scanner
-            .tracker(self.account)
-            .context("Missing account")?;
-        Ok(tracker
-            .address(index)
-            .context("Too many unused addresses")?
+            .issue_address(&mut self.db, self.account, index)?
             .encode(NetworkType::Test))
     }
 
@@ -287,7 +283,7 @@ impl Mini {
 }
 
 impl Wallet for Mini {
-    fn address(&self, index: u32) -> Result<String> {
+    fn address(&mut self, index: u32) -> Result<String> {
         Ok(self.0.address(index)?)
     }
 

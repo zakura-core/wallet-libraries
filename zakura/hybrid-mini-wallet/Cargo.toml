@@ -22,7 +22,7 @@ zip32 = "0.2"
 orchard = { version = "8.0.0-alpha.10", package = "zakura-orchard", git = "https://github.com/zakura-core/common.git", rev = "16f64db73702f00374295027fb7bba3c02c1e599", features = ["zip32-addresses"] }
 sapling = { version = "8.0.0-alpha.10", package = "zakura-sapling-crypto", git = "https://github.com/zakura-core/common.git", rev = "16f64db73702f00374295027fb7bba3c02c1e599" }
 zakura-recovery-tree = { path = "../recovery-tree" }
-zcash_client_backend = { path = "../../librustzcash/zcash_client_backend", package = "zakura-client-backend", features = ["hybrid-kem", "orchard", "transparent-inputs"] }
+zcash_client_backend = { path = "../../librustzcash/zcash_client_backend", package = "zakura-client-backend", features = ["hybrid-interop-tests", "orchard", "transparent-inputs"] }
 zcash_client_sqlite = { path = "../../librustzcash/zcash_client_sqlite", package = "zakura-client-sqlite", features = ["orchard", "recovery-trees", "transparent-inputs"] }
 zcash_address = { features = ["hybrid-kem"], version = "8.0.0-alpha.10", default-features = false, package = "zakura-address", git = "https://github.com/zakura-core/common.git", rev = "16f64db73702f00374295027fb7bba3c02c1e599" }
 zcash_keys = { version = "8.0.0-alpha.10", package = "zakura-keys", git = "https://github.com/zakura-core/common.git", rev = "16f64db73702f00374295027fb7bba3c02c1e599", features = ["orchard"] }

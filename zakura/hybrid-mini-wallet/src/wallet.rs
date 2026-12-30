@@ -149,8 +149,13 @@ impl<P: Parameters + Clone + Send + Sync + 'static> MiniWallet<P> {
         })
     }
 
-    /// The text of the hybrid address with this index. Refuses an index that a wallet restored from
-    /// the seed would not watch. The wallet watches ten unused addresses ahead.
+    /// Restore the caller's trusted issued count before replaying the chain.
+    pub fn restore_addresses(&mut self, count: u32) {
+        self.account.watch.restore_addresses(count as usize);
+    }
+
+    /// The text of a watched hybrid address. This in-memory wallet requires
+    /// the caller to back up the highest issued index plus one before use.
     pub fn address(&self, index: impl Into<zip32::DiversifierIndex>) -> Result<String> {
         let external = self.account.watch.external();
         let watched = external
@@ -357,9 +362,6 @@ impl<P: Parameters + Clone + Send + Sync + 'static> MiniWallet<P> {
         let network = self.params.network_type();
         let unified = UnifiedAddress::decode(&self.params, to).map_err(failed)?;
         let to = HybridAddress::from_text(network, to)?;
-        if to.ironwood() == self.account.watch.internal().address.ironwood() {
-            return Err(Error::Invalid("This is the wallet's change address"));
-        }
         let value = Zatoshis::from_u64(value)
             .ok()
             .filter(|value| *value != Zatoshis::ZERO)

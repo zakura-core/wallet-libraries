@@ -2096,6 +2096,21 @@ pub trait InputSource {
     }
 }
 
+/// The number of sequential hybrid receive addresses to watch even after a rollback.
+#[cfg(feature = "orchard")]
+pub trait HybridAddressStore: WalletRead {
+    /// Read the saved count for a switched account.
+    fn hybrid_address_count(&self, account: Self::AccountId) -> Result<u32, Self::Error>;
+
+    /// Persist at least this many addresses before handing one out, or restore
+    /// a trusted backup before replay. A smaller count must never shrink the range.
+    fn retain_hybrid_addresses(
+        &mut self,
+        account: Self::AccountId,
+        count: u32,
+    ) -> Result<(), Self::Error>;
+}
+
 /// A wallet that can commit one scanned block and all its full transactions atomically.
 /// On error, neither scan progress nor any transaction may remain written.
 #[cfg(feature = "orchard")]
@@ -3113,6 +3128,11 @@ impl<'a, Tx: DecryptableTransaction<AccountId>, AccountId> DecryptedTransaction<
             #[cfg(feature = "orchard")]
             ironwood_outputs,
         }
+    }
+
+    #[cfg(feature = "hybrid-kem")]
+    pub(crate) fn extend_ironwood_outputs(&mut self, outputs: Vec<Tx::DecryptedOrchardOutput>) {
+        self.ironwood_outputs.extend(outputs);
     }
 
     /// Returns the height at which the transaction was mined, if known.

@@ -122,7 +122,7 @@ spendable balance. Payments back to an external address remain visible as receip
 A watcher derives external addresses with the same indices and discovery window
 as the full wallet. Coordinate address issuance with the owner to avoid gaps.
 Scan only external first-payment and channel tags, never change or sent history.
-Rebuild the watcher by replaying the canonical chain after a rollback.
+After a rollback, restore the issued address range before replaying the canonical chain.
 The 11-byte index changes the experimental ML-KEM keys in both scopes, even at
 index zero. Reissue previous addresses. Discovery tags also change with the switch
 to BLAKE2b-256. The UFVK and UIVK encodings stay the same.
@@ -140,6 +140,15 @@ sequential window of 10 unused addresses. Each additional address needs its own
 ML-KEM key pair. Arbitrary sparse indices outside that window
 are not automatically discovered. Watch-list positions are local to a wallet and never
 enter the key schedule. Channel and change counters remain 64-bit integers.
+
+Use `WalletScanner::issue_address` to save the highest issued index plus one in the
+wallet before sharing the address. A payment at index 9 opens index 10, but a
+rollback can erase that payment. The saved count survives and the scanner loads
+it on restart. Back it up separately from the seed. On a fresh database, call
+`retain_hybrid_addresses` with that count or a trusted larger bound before
+replay. Standalone trackers use `watch_addresses` and the in-memory test wallet
+uses `restore_addresses`. Full scans try every output against watched addresses
+only. The seed alone cannot recover gaps beyond the discovery window.
 
 The address at `(s, j)` is the Ironwood address of the payment viewing key at diversifier index
 `j` in scope `s`, with the ML-KEM key of `(s, j)`:
@@ -183,8 +192,13 @@ and companion receivers, including an ordinary Orchard receiver. The scheme iden
 discovery and note encryption rules described here.
 
 A sender that can't pay an address in this scheme must refuse. It must never encrypt a payment to
-a hybrid address with ECDH alone. It must also refuse to pay its own internal address, which is
-only for change.
+a hybrid address with ECDH alone. It must also refuse every internal address of its own account,
+regardless of index. Only internal index zero is used for change.
+
+The wallet encrypts payments and change itself. The standalone test wallet enables
+`hybrid-interop-tests` to supply its independent implementation. This feature
+trusts the caller with plaintext and the choice of encryption. Leave it disabled
+in applications.
 
 ## Payload
 
@@ -286,7 +300,9 @@ block lists the nullifier that is paired with an output in `ironwoodActions`, an
 
 The sender derives `hybrid_ock`, opens `out_ciphertext` to `pk_d || note_key`, opens
 `enc_ciphertext` with `note_key`, and checks `pk_d`, `cmx` and `epk`. It needs no ML-KEM secret.
-This is why a sender can be restored from its seed: `ss` itself is lost.
+This restores sent amounts and memos. The encapsulation key is absent, so the
+wallet keeps a locally saved destination or leaves the address unknown. The
+recovered Ironwood receiver alone cannot reproduce the hybrid address.
 
 ## Tags
 
@@ -390,7 +406,7 @@ so whoever restores it must wait for that one.
 
 | Tags | Which |
 | --- | --- |
-| First payments | The external addresses with index 0 to `n + 9`, where `n` is one more than the highest index that has received a hybrid payment, with any tag, or 0 if none has |
+| First payments | All issued external addresses and those with index 0 to `n + 9`, where `n` is one more than the highest index that has received a hybrid payment, with any tag, or 0 if none has |
 | Each channel | The counters from 1 to the highest one seen plus 20 that it has not seen yet |
 | Change | The counters from 0 to the highest one seen plus 20 that it has not seen yet |
 

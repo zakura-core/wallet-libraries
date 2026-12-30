@@ -17,6 +17,15 @@
 //! [`WalletRead::get_transaction`]. A submission timeout does not require another proof.
 #[cfg(feature = "hybrid-kem")]
 #[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
+#[cfg_attr(
+    not(feature = "hybrid-interop-tests"),
+    doc = r"
+The wallet owns encryption. Applications enabling `hybrid-kem` cannot replace it.
+```compile_fail
+use zcash_client_backend::pq_shielded::prepare_with;
+```
+"
+)]
 pub mod hybrid_ironwood;
 mod keystone;
 mod prove;
@@ -46,11 +55,11 @@ use orchard::{
     keys::{FullViewingKey, SpendingKey},
 };
 pub use pczt::v3::{Funding, IronwoodPayment};
-#[cfg(not(feature = "hybrid-kem"))]
+#[cfg(not(feature = "hybrid-interop-tests"))]
 use prove::NoteDelivery;
 pub use prove::{Approval, Proven, Unsigned};
 use prove::{Built, Record};
-#[cfg(feature = "hybrid-kem")]
+#[cfg(feature = "hybrid-interop-tests")]
 pub use prove::{NoteDelivery, NoteDeliveryContext, OutputRole};
 use sapling::zip32::ExtendedSpendingKey;
 use std::{cmp::Reverse, collections::BTreeSet, convert::Infallible, fmt, sync::Arc};
@@ -957,8 +966,15 @@ where
     };
     // Without it the account would lose sight of what a key switch makes.
     let withdraws = matches!(request, Request::SaplingWithdrawal(_));
-    if !withdraws && switched_key(db, account)?.is_none() {
-        return Err(Error::Invalid("Store the account's switched key first"));
+    if !withdraws {
+        let _key = switched_key(db, account)?
+            .ok_or(Error::Invalid("Store the account's switched key first"))?;
+        #[cfg(feature = "hybrid-kem")]
+        if let Some(IronwoodRecipient::Hybrid(to)) = &recipient
+            && _key.scope_for_address(to.ironwood()) == Some(zip32::Scope::Internal)
+        {
+            return Err(Error::Invalid("Internal addresses are reserved for change"));
+        }
     }
     let notes = select(db, account, &request, coins.as_deref(), tip, confirmations)?;
     Ok(Proposal {
@@ -1113,9 +1129,10 @@ where
     prepare_inner(db, params, keys, proposal, ironwood, frozen, None)
 }
 
-/// Builds a transaction as [`prepare`] does, with its notes encrypted by `delivery`.
-#[cfg(feature = "hybrid-kem")]
-#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
+/// Interoperability tests only. The test encryptor sees plaintext and is trusted
+/// to implement hybrid delivery. The note commitment cannot establish this.
+#[cfg(feature = "hybrid-interop-tests")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-interop-tests")))]
 pub fn prepare_with<D, A, E>(
     db: &D,
     params: &impl Parameters,
@@ -1156,8 +1173,10 @@ where
         return Err(Error::Invalid("The proposal is for another network"));
     }
     #[cfg(feature = "hybrid-kem")]
-    if let Some(to) = proposal.recipient.as_ref()
-        && matches!(to, IronwoodRecipient::Hybrid(_)) != delivery.is_some()
+    if matches!(
+        proposal.recipient.as_ref(),
+        Some(IronwoodRecipient::Hybrid(_))
+    ) != delivery.is_some()
     {
         return Err(Error::Invalid(
             "Delivery must match the reviewed Ironwood receiver",

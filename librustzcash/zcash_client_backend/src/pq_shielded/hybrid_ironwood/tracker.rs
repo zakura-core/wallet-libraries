@@ -292,8 +292,13 @@ impl AccountTracker {
         &self.key
     }
 
-    /// Returns a receive address only inside the window a restored wallet watches.
-    pub fn address(&self, index: impl Into<DiversifierIndex>) -> Option<Address> {
+    /// Restore the external range from trusted local state before reading any blocks.
+    pub fn watch_addresses(&mut self, count: u32) {
+        self.incoming.watch_addresses(count as usize);
+    }
+
+    // WalletScanner persists the range before handing this address to a caller.
+    pub(super) fn address(&self, index: impl Into<DiversifierIndex>) -> Option<Address> {
         self.incoming.address(index)
     }
 
@@ -538,7 +543,9 @@ impl IncomingTracker {
         }
     }
 
-    fn watch_addresses(&mut self, count: usize) {
+    /// Restore a trusted external address count before replay. Back up the
+    /// highest issued index plus one separately from the chain and seed.
+    pub fn watch_addresses(&mut self, count: usize) {
         for slot in self.external.len()..count {
             let index = DiversifierIndex::from(slot);
             let receiver = WatchedReceiver::new(

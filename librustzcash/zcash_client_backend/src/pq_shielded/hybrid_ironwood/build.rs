@@ -1,6 +1,6 @@
 //! Payments to hybrid addresses.
 use super::{tracker::OutputTags, *};
-use crate::pq_shielded::prove::NoteDelivery;
+use crate::pq_shielded::prove::{NoteDelivery, NoteDeliveryContext, OutputRole};
 use orchard::bundle::opaque_payloads::OpaquePayload;
 
 /// Encrypts the payment and the change of one transaction.
@@ -91,9 +91,6 @@ where
         return Err(Error::Invalid("The scanner is for another network"));
     }
     let change = key.receiver_at(0u32, Scope::Internal);
-    if to.ironwood() == change.ironwood() {
-        return Err(Error::Invalid("This is the account's change address"));
-    }
     let viewing = keys.viewing_keys().ok_or(Error::Invalid(WRONG_KEYS))?;
     if &viewing.switched != key.payment_viewing_key() {
         return Err(Error::Invalid(WRONG_KEYS));
@@ -105,14 +102,14 @@ where
         change_tags: tracker.sending.tags_for(key, &change),
         change,
     };
-    let unsigned = prepare_with(
+    let unsigned = prepare_inner(
         db,
         params,
         &viewing,
         proposal,
         ironwood,
         None,
-        &mut delivery,
+        Some(&mut delivery),
     )?;
     let proven = keys
         .approve(&unsigned)

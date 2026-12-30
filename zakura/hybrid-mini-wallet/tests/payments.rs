@@ -189,6 +189,16 @@ fn summary(payments: &[Payment]) -> Vec<(Kind, TagUse, u64, String)> {
 }
 
 #[test]
+fn restoring_the_issued_range_is_independent_of_the_chain() {
+    let mut bob = wallet(2);
+    assert!(bob.address(10u32).is_err());
+    bob.restore_addresses(11);
+    bob.restore_addresses(1);
+    assert!(bob.address(10u32).is_ok());
+    assert!(bob.address(11u32).is_err());
+}
+
+#[test]
 fn two_wallets_pay_each_other() {
     let mut chain = Chain::default();
     let (mut alice, mut bob) = (wallet(1), wallet(2));
