@@ -216,7 +216,7 @@ impl Service<http::Request<Body>> for Fixture {
                                 chain_name: "test".into(),
                                 consensus_branch_id: BRANCH.into(),
                                 pq_shielded_support: true,
-                                ironwood_opaque_payload_support: fixture.supported,
+                                ironwood_join_split_payload_support: fixture.supported,
                                 ..Default::default()
                             }),
                             req,

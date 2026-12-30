@@ -161,7 +161,7 @@ impl Net {
             "The server is not on the devnet"
         );
         ensure!(
-            info.pq_shielded_support && info.ironwood_opaque_payload_support,
+            info.pq_shielded_support && info.ironwood_join_split_payload_support,
             "The server cannot provide complete variant 1 Ironwood JoinSplit payloads and spends"
         );
         Ok(Self {
