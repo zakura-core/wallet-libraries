@@ -32,7 +32,7 @@ fn bytes<const N: usize>(value: &Value, key: &str) -> [u8; N] {
 /// The keys of an account of the vectors.
 fn account(vector: &Value) -> AccountKeys {
     let payment = FullViewingKey::from_bytes(&bytes(vector, "payment_viewing_key")).unwrap();
-    AccountKeys::new(&bytes(vector, "sk"), payment)
+    AccountKeys::new(payment)
 }
 
 #[test]

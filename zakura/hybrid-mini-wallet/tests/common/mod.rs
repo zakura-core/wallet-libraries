@@ -19,7 +19,7 @@ pub const GENESIS: [u8; 32] = [9; 32];
 /// The keys of an account without a key switch, which makes no difference to the scheme.
 pub fn account(byte: u8) -> AccountKeys {
     let spending = SpendingKey::from_bytes([byte; 32]).unwrap();
-    AccountKeys::new(&[byte; 32], FullViewingKey::from(&spending))
+    AccountKeys::new(FullViewingKey::from(&spending))
 }
 
 /// A new note with random `rho` and randomness.

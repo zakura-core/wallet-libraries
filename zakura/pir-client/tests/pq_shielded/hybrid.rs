@@ -94,7 +94,7 @@ fn a_wallet_spends_its_hybrid_change() {
     let network = *st.network();
     let account = st.test_account().unwrap().id();
     let spending = keys(&st);
-    let view = |keys: &SpendingKeys| ViewingKey::from_spending_keys(NETWORK, keys).unwrap();
+    let view = |keys: &SpendingKeys| ViewingKey::new(NETWORK, keys.payment_viewing_key().unwrap());
     let mut sender = Tracker::new(view(&spending));
     read_empty(&st, &mut sender);
     let bob = view(&stranger(&st));

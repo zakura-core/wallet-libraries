@@ -57,16 +57,18 @@ reference: a **tag scan** must find the same payments, except in the cases under
 
 A hybrid account is an existing NU9 account. It has one balance.
 
-`sk` is the account's 32-byte Orchard spending key at the ZIP 32 path `m / 32' / coin_type' /
-account'`. The **payment viewing key** is the full viewing key of the account's addresses after a
-key switch, which commits to its Bonsai key. Its diversifier key, incoming viewing keys and
-outgoing viewing key are derived from it as for any Orchard full viewing key. This scheme does not
-use the viewing key from before the switch. How the payment viewing key comes from the seed is part
-of NU9 accounts and not of this scheme: `SpendingKeys::payment_viewing_key` in
-`zakura-client-backend` derives it, and the test vectors have two.
+Every key of this scheme comes from one key of the account, its **payment viewing key**. This is
+the full viewing key of the account's addresses after a key switch, which commits to its Bonsai
+key. Its diversifier key, incoming viewing keys and outgoing viewing key are derived from it as for
+any Orchard full viewing key. This scheme does not use the viewing key from before the switch. How
+the payment viewing key comes from the seed is part of NU9 accounts and not of this scheme:
+`SpendingKeys::payment_viewing_key` in `zakura-client-backend` derives it, and the test vectors
+have two.
+
+`fvk` is the 96-byte encoding of the payment viewing key: `ak`, `nk`, then `rivk`.
 
 ```text
-root           = BLAKE2b-256("ZakuraIwHybRoot1", sk)
+root           = BLAKE2b-256("ZakuraIwHybRoot1", fvk)
 kem_seed(s, j) = BLAKE2b-512("ZakuraIwDivKemSd", root || u8(s) || u32(j))
 change_key     = BLAKE2b-256("ZakuraIwChgTagKy", root)
 ```
@@ -81,8 +83,11 @@ change_key     = BLAKE2b-256("ZakuraIwChgTagKy", root)
 Two addresses of an account have unrelated ML-KEM keys, so whoever has both can't tell from the
 keys that they belong to one account.
 
-The payment viewing key and `root` together view every hybrid payment that the account receives
-and sends. Neither can spend. Keep `root` as private as a viewing key.
+So the payment viewing key alone gives out the account's hybrid addresses and views every hybrid
+payment that the account receives and sends, as it does for ordinary payments. It can't spend.
+`root` takes all of `fvk` because a quantum attacker can work out the incoming viewing key from any
+address, but not the rest. Whoever learns the payment viewing key reads all hybrid payments too:
+ML-KEM does not protect against that.
 
 ## Addresses
 
@@ -405,7 +410,7 @@ Rust code.
 | Payload | 1,600 bytes with a raw ML-KEM ciphertext | 1,952 bytes with a Kemeleon encoding |
 | Account | A separate hybrid account | The account's NU9 payment key, with one balance |
 | ML-KEM keys | One per account, or optionally one per address | One per address |
-| Root of the hybrid keys | A registered ZIP 32 key | A hash of the account's spending key |
+| Root of the hybrid keys | A registered ZIP 32 key | A hash of the payment viewing key |
 | Context string | `ironwood-hybrid-mlkem1024-v1` | A new one for this format |
 | Outgoing cipher key | From the value commitment | From `rho`, since a JoinSplit has no value commitment |
 | Outgoing viewing key | Derived from the hybrid key | That of the payment viewing key |
@@ -422,3 +427,5 @@ Still open, and to be settled with the author of the drafts:
    decapsulation for each address.
 4. **A shared account.** It keeps one balance but loses the drafts' property that a wallet restored
    from its seed can tell when a payment was encrypted with ECDH alone.
+5. **Keys from the full viewing key.** A watching wallet or an auditor needs nothing new, but
+   ML-KEM does not protect payments from someone who learns the full viewing key.

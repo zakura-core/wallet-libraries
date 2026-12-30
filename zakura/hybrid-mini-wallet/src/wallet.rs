@@ -7,12 +7,8 @@ use crate::{
     tags::Tag,
 };
 use orchard::{
-    Note,
-    bundle::opaque_payloads::OpaquePayload,
-    keys::{Scope, SpendingKey},
-    note::ExtractedNoteCommitment,
-    note_encryption::JoinSplitOutput,
-    tree::MerkleHashOrchard,
+    Note, bundle::opaque_payloads::OpaquePayload, keys::Scope, note::ExtractedNoteCommitment,
+    note_encryption::JoinSplitOutput, tree::MerkleHashOrchard,
 };
 use rusqlite::Connection;
 use secrecy::{ExposeSecret as _, SecretVec};
@@ -38,7 +34,7 @@ use zcash_keys::address::UnifiedAddress;
 use zcash_primitives::transaction::{Transaction, v7::ironwood_joinsplit::IronwoodJoinSplits};
 use zcash_protocol::{
     TxId,
-    consensus::{BlockHeight, NetworkConstants as _, NetworkType, Parameters},
+    consensus::{BlockHeight, NetworkType, Parameters},
     memo::Memo,
     value::Zatoshis,
 };
@@ -130,8 +126,7 @@ impl<P: Parameters + Clone + Send + Sync + 'static> MiniWallet<P> {
         let fvk = spending
             .payment_viewing_key()
             .ok_or(Error::Invalid("Invalid seed"))?;
-        let sk = SpendingKey::from_zip32_seed(bytes, params.coin_type(), index).map_err(failed)?;
-        let keys = AccountKeys::new(sk.to_bytes(), fvk.clone());
+        let keys = AccountKeys::new(fvk.clone());
 
         let conn = Connection::open_in_memory().map_err(failed)?;
         rusqlite::vtab::array::load_module(&conn).map_err(failed)?;

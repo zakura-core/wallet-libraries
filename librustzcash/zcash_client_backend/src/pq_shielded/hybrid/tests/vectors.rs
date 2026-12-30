@@ -16,20 +16,18 @@ fn text(bytes: impl AsRef<[u8]>) -> Value {
     hex::encode(bytes).into()
 }
 
-/// The first account of a seed on Testnet, with its spending key and the key that views its
-/// payments.
-fn derived(byte: u8) -> (SpendingKey, ViewingKey) {
+/// The key that views the payments of the first account of a seed on Testnet.
+fn derived(byte: u8) -> ViewingKey {
     let (seed, first) = ([byte; 32], zip32::AccountId::ZERO);
     let keys = SpendingKeys::from_seed(&TEST_NETWORK, &seed, first).unwrap();
-    let view = ViewingKey::from_spending_keys(NETWORK, &keys).unwrap();
-    (keys.orchard, view)
+    ViewingKey::new(NETWORK, keys.payment_viewing_key().unwrap())
 }
 
 fn vectors() -> Value {
     let mut rng = StdRng::seed_from_u64(0);
     let rng = &mut rng;
     let accounts = [1, 2].map(|byte| {
-        let (sk, key) = derived(byte);
+        let key = derived(byte);
         let at = [(Scope::External, 0), (Scope::External, 300), CHANGE];
         let addresses = at.map(|at| {
             let address = key.address_at(at);
@@ -46,9 +44,8 @@ fn vectors() -> Value {
         });
         json!({
             "seed": text([byte; 32]),
-            "sk": text(sk.to_bytes()),
             "payment_viewing_key": text(key.payment.to_bytes()),
-            "root": text(key.root),
+            "root": text(key.root()),
             "change_key": text(key.change_key()),
             "addresses": addresses,
         })
@@ -70,7 +67,7 @@ fn vectors() -> Value {
         })
     };
 
-    let [alice, bob] = [1, 2].map(|byte| derived(byte).1);
+    let [alice, bob] = [1, 2].map(derived);
     let (at, to) = ((Scope::External, 0), bob.address(0));
     let note = random_note(to.ironwood, 123_456, rng);
     let tag = first_tag(&to);

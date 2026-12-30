@@ -131,7 +131,7 @@ where
         return Err(Error::Invalid("This is the account's change address"));
     }
     let viewing = keys.viewing_keys().ok_or(Error::Invalid(WRONG_KEYS))?;
-    if viewing.switched != key.payment || hybrid_root(&keys.orchard) != key.root {
+    if viewing.switched != key.payment {
         return Err(Error::Invalid(WRONG_KEYS));
     }
     if key.network != proposal.to.network {

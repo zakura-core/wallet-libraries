@@ -184,23 +184,19 @@ fn checksum(prefix: &str, raw: &[u8]) -> [u8; CHECKSUM_LEN] {
     blake2b(b"ZakuraIwHybAddr1", &[prefix.as_bytes(), raw])
 }
 
-/// Views every hybrid payment that an account receives and sends, and can spend none. Keep it as
-/// private as any viewing key.
+/// Views every hybrid payment that an account receives and sends, and can spend none. All of it
+/// comes from the account's full viewing key, so whoever has that has this too.
 #[derive(Clone)]
 pub struct ViewingKey {
     network: Network,
     payment: FullViewingKey,
-    root: [u8; 32],
 }
 
 impl ViewingKey {
-    /// The key of the account that `keys` spend from, or `None` if it has no payment key.
-    pub fn from_spending_keys(network: Network, keys: &SpendingKeys) -> Option<Self> {
-        Some(Self {
-            network,
-            payment: keys.payment_viewing_key()?,
-            root: hybrid_root(&keys.orchard),
-        })
+    /// The key of the account whose payments after a key switch `payment` views, see
+    /// [`SpendingKeys::payment_viewing_key`].
+    pub fn new(network: Network, payment: FullViewingKey) -> Self {
+        Self { network, payment }
     }
 
     /// The network of its addresses.
@@ -232,6 +228,12 @@ impl ViewingKey {
         }
     }
 
+    /// The root of the hybrid keys. It takes the whole viewing key, because an address tells a
+    /// quantum attacker the incoming viewing key, but not the rest.
+    fn root(&self) -> [u8; 32] {
+        blake2b(b"ZakuraIwHybRoot1", &[&self.payment.to_bytes()])
+    }
+
     /// The ML-KEM keys of an address have nothing in common with those of another.
     fn kem(&self, at: AddressIndex) -> MlKem1024KeyPair {
         mlkem1024::generate_key_pair(self.kem_seed(at))
@@ -241,7 +243,7 @@ impl ViewingKey {
         let scope = [u8::from(scope == Scope::Internal)];
         blake2b(
             b"ZakuraIwDivKemSd",
-            &[&self.root, &scope, &index.to_le_bytes()],
+            &[&self.root(), &scope, &index.to_le_bytes()],
         )
     }
 
@@ -256,7 +258,7 @@ impl ViewingKey {
 
     /// The secret of the counter that tags the account's change.
     fn change_key(&self) -> [u8; 32] {
-        blake2b(b"ZakuraIwChgTagKy", &[&self.root])
+        blake2b(b"ZakuraIwChgTagKy", &[&self.root()])
     }
 }
 
@@ -328,8 +330,4 @@ pub fn store_memos<D: WalletWrite>(
         vec![],
         outputs,
     ))
-}
-
-fn hybrid_root(sk: &SpendingKey) -> [u8; 32] {
-    blake2b(b"ZakuraIwHybRoot1", &[sk.to_bytes()])
 }

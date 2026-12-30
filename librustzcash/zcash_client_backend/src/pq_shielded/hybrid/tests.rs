@@ -34,11 +34,7 @@ fn account(byte: u8) -> ViewingKey {
 }
 
 fn account_of(sk: SpendingKey) -> ViewingKey {
-    ViewingKey {
-        network: NETWORK,
-        payment: FullViewingKey::from(&sk),
-        root: hybrid_root(&sk),
-    }
+    ViewingKey::new(NETWORK, FullViewingKey::from(&sk))
 }
 
 fn stranger(rng: &mut StdRng) -> HybridAddress {
@@ -324,11 +320,45 @@ fn a_restored_sender_continues() {
     }
 }
 
-/// The wallet watches 20 addresses past the last one that was paid, and may give out only those.
 /// Pays `value` to the first address of `to`, with change.
 fn payment(from: &ViewingKey, to: &ViewingKey, value: u64) -> Vec<Vec<Pay>> {
     let change = Pay::Hybrid(from.change_address(), 10 * value);
     vec![vec![Pay::Hybrid(to.address(0), value), change]]
+}
+
+/// The full viewing key alone gives out the same addresses, finds what the account received and
+/// sent, and rebuilds the record behind its tags.
+#[test]
+fn a_full_viewing_key_sees_both_directions() {
+    let mut rng = StdRng::seed_from_u64(12);
+    let rng = &mut rng;
+    let [alice, bob] = [1, 2].map(account);
+    let bytes = alice.payment_viewing_key().to_bytes();
+    let watching = ViewingKey::new(NETWORK, FullViewingKey::from_bytes(&bytes).unwrap());
+    assert_eq!(watching.address(7).encode(), alice.address(7).encode());
+    let mut senders = [&alice, &bob].map(|key| Tracker::new(key.clone()));
+    let chain = [
+        pay(&mut senders[1], payment(&bob, &alice, 3), rng),
+        pay(&mut senders[0], payment(&alice, &bob, 5), rng),
+        pay(&mut senders[0], payment(&alice, &bob, 7), rng),
+    ];
+    let (found, tracker) = scan(&watching, &chain);
+    let values: Vec<_> = found.iter().map(|note| note.2).collect();
+    assert_eq!(values, [3, 50, 70]);
+    assert_eq!(scan_tags(&watching, &chain).0, found);
+    let mut reader = Tracker::new(watching);
+    // Change counts as received only.
+    let sent = chain.iter().flat_map(|tx| reader.read(tx).sent);
+    let sent: Vec<_> = sent.map(|sent| sent.note.value().inner()).collect();
+    assert_eq!(sent, [5, 7]);
+    // The next payment that either record makes gets the same tags.
+    let next = [&tracker, &senders[0]].map(|tracker| {
+        let mut rng = StdRng::seed_from_u64(13);
+        let tx = pay_unmined(tracker, payment(&alice, &bob, 9), &mut rng);
+        let tags: Vec<_> = outputs(&tx).map(|(_, item)| tag(item.payload)).collect();
+        tags
+    });
+    assert_eq!(next[0], next[1]);
 }
 
 /// A sender that was restored from a height after its last payment uses change counters again. The
@@ -441,6 +471,7 @@ fn blocks_must_follow_each_other() {
     assert_eq!(tracker.last_block(), last);
 }
 
+/// The wallet watches 20 addresses past the last one that was paid, and may give out only those.
 #[test]
 fn the_address_window_moves_with_payments() {
     let mut rng = StdRng::seed_from_u64(4);

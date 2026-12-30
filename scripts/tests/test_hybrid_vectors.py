@@ -282,7 +282,7 @@ class Vectors(unittest.TestCase):
 
     def test_key_schedule_and_addresses(self):
         for account in self.all["accounts"]:
-            root = blake2b(32, b"ZakuraIwHybRoot1", account["sk"])
+            root = blake2b(32, b"ZakuraIwHybRoot1", account["payment_viewing_key"])
             self.assertEqual(root, account["root"])
             self.assertEqual(blake2b(32, b"ZakuraIwChgTagKy", root), account["change_key"])
             for address in account["addresses"]:

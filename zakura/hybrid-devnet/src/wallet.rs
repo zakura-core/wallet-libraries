@@ -152,12 +152,13 @@ impl Library {
     pub fn restore(seed: &Seed, start: &ChainState) -> Result<Self> {
         let (db, account) = open(seed, start)?;
         let keys = keys(seed)?;
-        let view = ViewingKey::from_spending_keys(hybrid::Network::TESTNET, &keys);
+        let payment = keys.payment_viewing_key().context("No payment key")?;
+        let view = ViewingKey::new(hybrid::Network::TESTNET, payment);
         Ok(Self {
             db,
             account,
             keys,
-            tracker: Tracker::new(view.context("No payment key")?),
+            tracker: Tracker::new(view),
             history: BTreeSet::new(),
         })
     }

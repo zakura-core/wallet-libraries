@@ -24,11 +24,11 @@ pub struct AccountKeys {
 }
 
 impl AccountKeys {
-    /// The keys of the account with this Orchard spending key and payment viewing key.
-    pub fn new(sk: &[u8; 32], payment_viewing_key: FullViewingKey) -> Self {
+    /// The keys of the account with this payment viewing key.
+    pub fn new(payment_viewing_key: FullViewingKey) -> Self {
         Self {
+            root: blake2b(b"ZakuraIwHybRoot1", &[&payment_viewing_key.to_bytes()]),
             fvk: payment_viewing_key,
-            root: blake2b(b"ZakuraIwHybRoot1", &[sk]),
         }
     }
 
