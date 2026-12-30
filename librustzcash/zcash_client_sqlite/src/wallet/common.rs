@@ -348,7 +348,8 @@ pub(crate) fn scanned_from(
 ///
 /// "Potentially spendable" means:
 /// - The transaction in which the note was created has been observed as mined.
-/// - No transaction in which the note's nullifier appears has been observed as mined.
+/// - For Ironwood, the scanner has not recorded the nullifier in a block on this chain.
+///   For other pools, no spending transaction has been reported mined or has zero expiry.
 ///
 /// This may over-select nullifiers and return those that have been spent in un-mined transactions
 /// that have not yet expired, or for which the expiry height is unknown. This is fine because
@@ -364,6 +365,19 @@ pub(crate) fn get_nullifiers<N, F: Fn(&[u8]) -> Result<N, SqliteClientError>>(
 
     // Get the nullifiers for the notes we are tracking
     let mut stmt_fetch_nullifiers = match query {
+        // A status report or a late spend link can precede the scan that records
+        // the outgoing payment. Without change, its input is our only match.
+        #[cfg(feature = "orchard")]
+        NullifierQuery::Unspent if protocol == ShieldedPool::Ironwood => conn.prepare(
+            "SELECT a.uuid, rn.nf
+             FROM ironwood_received_notes rn
+             JOIN accounts a ON a.id = rn.account_id
+             JOIN transactions tx ON tx.id_tx = rn.transaction_id
+             WHERE rn.nf IS NOT NULL AND tx.mined_height IS NOT NULL
+             AND NOT EXISTS (
+                 SELECT 1 FROM ironwood_spend_journal_nullifiers j WHERE j.nf = rn.nf
+             )",
+        ),
         NullifierQuery::Unspent => conn.prepare(&format!(
             // See the method documentation for why this does not use `spent_notes_clause`.
             // We prefer to be more restrictive in determining whether a note is spent here.

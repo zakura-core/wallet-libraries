@@ -7,7 +7,6 @@
 //! Restore the issued range before replaying transactions in chain order.
 use libcrux_ml_kem::mlkem1024::MlKem1024KeyPair;
 use orchard::keys::{OutgoingViewingKey, PreparedIncomingViewingKey, Scope};
-#[cfg(test)]
 use orchard::note_encryption::JoinSplitOutput;
 use zcash_keys::hybrid::delivery::{self, tags};
 pub use zcash_keys::hybrid::{
@@ -127,6 +126,10 @@ impl Trials {
 
 mod history;
 pub use history::{WalletHistory, replay_block};
+mod build;
+pub use build::create;
+#[cfg(feature = "test-dependencies")]
+pub use build::create_with_before_store;
 mod enhance;
 use crate::{
     DecryptedOutput, TransferType,

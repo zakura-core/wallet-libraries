@@ -2123,6 +2123,48 @@ pub trait HybridHistory: HybridAddressStore {
     ) -> Result<Vec<(crate::proto::compact_formats::CompactTx, bool)>, Self::Error>;
 }
 
+/// Storage required to check for a pending payment before a hybrid send.
+#[cfg(feature = "orchard")]
+pub trait PendingIronwoodSpends: WalletRead {
+    /// Returns transactions spending this account's Ironwood notes for which the
+    /// scanner has seen neither the transaction nor a conflicting spend on the
+    /// current chain. A reported mining height alone does not settle a payment.
+    /// Include expired transactions and reconsider conflicts after a rollback.
+    fn get_unmined_ironwood_spends(
+        &self,
+        account: Self::AccountId,
+    ) -> Result<Vec<TxId>, Self::Error>;
+}
+
+/// A proven payment whose sender history and inputs still need final validation.
+#[cfg(feature = "orchard")]
+pub trait HybridPayment<A, E> {
+    /// Validation or storage failure.
+    type Error;
+
+    /// Wrap a failure to start or commit the write transaction.
+    fn wallet_error(error: E) -> Self::Error;
+
+    /// Recheck the sender and inputs, then save the payment in the same transaction.
+    fn store<D>(self, db: &mut D) -> Result<TxId, Self::Error>
+    where
+        D: PendingIronwoodSpends
+            + WalletWrite
+            + WalletRead<AccountId = A, Error = E>
+            + InputSource<AccountId = A, Error = E>;
+}
+
+/// Serialize the final sender history and input checks with saving a hybrid payment.
+#[cfg(feature = "orchard")]
+pub trait HybridPaymentStore: PendingIronwoodSpends {
+    /// Exclude other writers before calling [`HybridPayment::store`] and until
+    /// commit. Roll back on failure and return the transaction ID only on success.
+    fn store_hybrid_payment<P: HybridPayment<Self::AccountId, Self::Error>>(
+        &mut self,
+        payment: P,
+    ) -> Result<TxId, P::Error>;
+}
+
 /// Read-only operations required for light wallet functions.
 ///
 /// This trait defines the read-only portion of the storage interface atop which
@@ -2436,6 +2478,8 @@ pub trait WalletRead {
 
     /// Returns the nullifiers for Ironwood notes that the wallet is tracking, along with their
     /// associated account IDs, that are either unspent or have not yet been confirmed as spent.
+    /// For an unspent query, keep tracking a note until the scanner sees its spend.
+    /// A mining report alone can otherwise hide a payment that returns no change.
     /// Ironwood nullifiers are Orchard-shaped but are tracked as a separate pool.
     ///
     /// This is a required method (like [`WalletRead::get_sapling_nullifiers`]) rather than

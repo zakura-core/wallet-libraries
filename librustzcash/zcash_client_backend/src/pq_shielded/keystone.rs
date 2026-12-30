@@ -75,7 +75,7 @@ impl<A: Copy> Draft<A> {
         }
         let (built, sighash) = match &self.keys {
             Some(keys) => {
-                let built = self.built(keys)?;
+                let built = self.built(keys, None)?;
                 let sighash = built.effects.sighash();
                 (built, Some(sighash))
             }
@@ -84,7 +84,10 @@ impl<A: Copy> Draft<A> {
                 let secret = TrapdoorSecret::from_bytes([0; 32]);
                 let legacy = self.inputs.legacy.clone();
                 let keys = ViewingKeys::new(legacy, secret, [0; PUBLIC_KEY_BYTES]);
-                (self.built(&keys.ok_or(Error::Invalid(WRONG_KEYS))?)?, None)
+                (
+                    self.built(&keys.ok_or(Error::Invalid(WRONG_KEYS))?, None)?,
+                    None,
+                )
             }
         };
         let orchard = match &built.witnesses {
@@ -117,7 +120,7 @@ impl<A: Copy> Draft<A> {
         let reply = KeySwitchReply::read(body(reply, KEY_SWITCH_REPLY)?).ok_or(BAD_REPLY)?;
         let secret = TrapdoorSecret::from_bytes(reply.secret);
         let keys = ViewingKeys::new(self.inputs.legacy.clone(), secret, reply.public_key);
-        let unsigned = self.build(&keys.ok_or(BAD_REPLY)?)?;
+        let unsigned = self.build(&keys.ok_or(BAD_REPLY)?, None)?;
         let sighash = unsigned.built.effects.sighash();
         if reply.sighash != sighash {
             return Err(Error::Invalid("The Keystone built another transaction"));
@@ -139,7 +142,7 @@ impl<A: Copy> Draft<A> {
     /// The payment, and its approval in the `body` of the device's reply.
     fn read_signature(&self, body: &[u8]) -> Result<(Unsigned<A>, Approval), Error> {
         let keys = self.keys.as_ref().ok_or(Error::Invalid(WRONG_KEYS))?;
-        let unsigned = self.build(keys)?;
+        let unsigned = self.build(keys, None)?;
         let sighash = unsigned.built.effects.sighash();
         let Witnesses::Payment { fives, two } = &unsigned.built.witnesses else {
             return Err(BAD_REPLY);
@@ -201,7 +204,7 @@ impl SpendingKeys {
     /// Its reply to the [`Draft::keystone_request`] of `draft`.
     pub fn keystone_approval_reply<A: Copy>(&self, draft: &Draft<A>) -> Result<Vec<u8>, Error> {
         let keys = self.viewing_keys().ok_or(Error::Invalid(WRONG_KEYS))?;
-        let approval = self.approve(&draft.build(&keys)?)?;
+        let approval = self.approve(&draft.build(&keys, None)?)?;
         Ok(match approval.kind {
             ApprovalKind::Payment(payment) => {
                 let mut reply = start(PAYMENT_REPLY);
