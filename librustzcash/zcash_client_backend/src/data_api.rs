@@ -2389,6 +2389,17 @@ pub trait WalletRead {
         Ok(HashMap::new())
     }
 
+    /// Previously linked Ironwood spends to recognize when rescanning a block.
+    /// A wallet that tracks spends out of order must include those linked after
+    /// the original scan, even though their notes are no longer unspent.
+    #[cfg(feature = "orchard")]
+    fn known_ironwood_spends(
+        &self,
+        _range: core::ops::RangeInclusive<BlockHeight>,
+    ) -> Result<HashMap<BlockHeight, HashSet<TxId>>, Self::Error> {
+        Ok(HashMap::new())
+    }
+
     /// Returns the memo for a note.
     ///
     /// Returns `Ok(None)` if the note is known to the wallet but memo data has not yet been

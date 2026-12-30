@@ -548,6 +548,14 @@ impl WalletRead for TestDb {
         self.wallet_db.hybrid_address_counts()
     }
 
+    #[cfg(feature = "orchard")]
+    fn known_ironwood_spends(
+        &self,
+        range: core::ops::RangeInclusive<BlockHeight>,
+    ) -> Result<HashMap<BlockHeight, HashSet<TxId>>, Self::Error> {
+        self.wallet_db.known_ironwood_spends(range)
+    }
+
     fn get_memo(&self, note_id: NoteId) -> Result<Option<Memo>, Self::Error> {
         self.wallet_db.get_memo(note_id)
     }

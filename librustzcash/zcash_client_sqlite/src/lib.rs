@@ -1985,6 +1985,28 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    #[cfg(feature = "orchard")]
+    fn known_ironwood_spends(
+        &self,
+        range: core::ops::RangeInclusive<BlockHeight>,
+    ) -> Result<HashMap<BlockHeight, HashSet<TxId>>, Self::Error> {
+        let mut stmt = self.conn.borrow().prepare_cached(
+            "SELECT t.block, t.txid FROM transactions t
+             WHERE t.block BETWEEN ?1 AND ?2
+             AND EXISTS (SELECT 1 FROM ironwood_received_note_spends s
+                         WHERE s.transaction_id = t.id_tx)",
+        )?;
+        let mut spends = HashMap::new();
+        let mut rows = stmt.query([u32::from(*range.start()), u32::from(*range.end())])?;
+        while let Some(row) = rows.next()? {
+            spends
+                .entry(BlockHeight::from_u32(row.get(0)?))
+                .or_insert_with(HashSet::new)
+                .insert(TxId::from_bytes(row.get(1)?));
+        }
+        Ok(spends)
+    }
+
     fn get_memo(&self, note_id: NoteId) -> Result<Option<Memo>, Self::Error> {
         let sent_memo = wallet::get_sent_memo(self.conn.borrow(), note_id)?;
         if sent_memo.is_some() {
