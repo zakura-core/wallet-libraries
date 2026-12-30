@@ -16,7 +16,9 @@ use orchard::{
     note_encryption::CompactAction,
     value::NoteValue,
 };
+use rand::{SeedableRng, rngs::StdRng};
 use std::ops::Range;
+use zcash_address::ZcashAddress;
 use zcash_note_encryption::EphemeralKeyBytes;
 use zcash_primitives::transaction::v7::{
     ironwood_joinsplit::{
@@ -59,23 +61,32 @@ fn orchard_path(path: &CheckedPath) -> Option<OrchardRecoveryPath> {
     OrchardRecoveryPath::new(path.path().position(), &action, siblings(path)?)
 }
 
+/// Who gets an Ironwood note.
+pub(super) enum To {
+    /// The account, at the change address of its switched key.
+    Change,
+    /// Whoever has this address, which has this receiver.
+    Address(orchard::Address, ZcashAddress),
+    /// Nobody, see [`throwaway_address`].
+    Padding(orchard::Address),
+}
+
 /// An Ironwood note to make.
 pub(super) struct Output {
-    pub(super) to: orchard::Address,
+    pub(super) to: To,
     pub(super) value: u64,
     pub(super) memo: MemoBytes,
     /// Which of the account's outgoing viewing keys recovers the note, if any.
     pub(super) sender: Option<zip32::Scope>,
 }
 
-/// A JoinSplit with the notes behind it, for a hardware wallet to check.
+/// The notes behind a JoinSplit, for a hardware wallet to build it from.
 pub(super) struct OpenJoinSplit {
-    pub(super) effects: JoinSplit,
-    /// The hash of each output's opaque payload.
-    pub(super) payloads: Vec<OpaquePayloadHash>,
     /// The notes that it spends, zero-value ones included.
     pub(super) inputs: Vec<orchard::Note>,
-    pub(super) outputs: Vec<(orchard::Note, MemoBytes)>,
+    pub(super) outputs: Vec<orchard::Note>,
+    /// The hash of each output's opaque payload.
+    pub(super) payloads: Vec<OpaquePayloadHash>,
 }
 
 /// What proves the spends of these old Orchard `notes` of `fvk` from the tree with this `root`.
@@ -83,11 +94,12 @@ fn orchard_witness(
     fvk: &FullViewingKey,
     root: [u8; 32],
     notes: &[(orchard::Note, OrchardRecoveryPath)],
+    rng: &mut StdRng,
 ) -> Result<KeySwitchOrchardWitness, Error> {
     let (notes, paths): (Vec<_>, Vec<_>) = notes.iter().cloned().unzip();
     let root = RecoveryAnchor::from_bytes(root);
-    let witness = KeySwitchOrchardWitness::new(fvk.clone(), root, &paths, rand::rng())
-        .map_err(Error::Proof)?;
+    let witness =
+        KeySwitchOrchardWitness::new(fvk.clone(), root, &paths, rng).map_err(Error::Proof)?;
     if witness.notes()[..notes.len()] != notes {
         return Err(MISMATCH);
     }
@@ -102,35 +114,38 @@ fn joinsplit<const N: usize, const M: usize>(
     anchor: RecoveryAnchor,
     inputs: &mut impl Iterator<Item = (orchard::Note, RecoveryPath)>,
     outputs: &[Output],
+    rng: &mut StdRng,
 ) -> Result<(EncryptedJoinSplit, OpenJoinSplit, EncryptedWitness<N, M>), Error> {
-    let mut rng = rand::rng();
     let outputs: &[Output; M] = outputs
         .try_into()
         .map_err(|_| Error::Invalid("Wrong number of outputs"))?;
     let inputs: [_; N] = std::array::from_fn(|_| {
         inputs
             .next()
-            .unwrap_or_else(|| JoinSplitWitness::<N, M>::dummy_input(fvk, &mut rng))
+            .unwrap_or_else(|| JoinSplitWitness::<N, M>::dummy_input(fvk, rng))
     });
     let spent = inputs.iter().map(|(note, _)| *note).collect();
-    let notes = outputs
-        .each_ref()
-        .map(|output| (output.to, NoteValue::from_raw(output.value)));
-    let witness = JoinSplitWitness::new(fvk.clone(), None, anchor, inputs, notes, &mut rng)
+    let notes = outputs.each_ref().map(|output| {
+        let to = match output.to {
+            // An internal address, so that the wallet trusts the note like any other change.
+            To::Change => keys.switched.address_at(0u32, zip32::Scope::Internal),
+            To::Address(receiver, _) | To::Padding(receiver) => receiver,
+        };
+        (to, NoteValue::from_raw(output.value))
+    });
+    let witness = JoinSplitWitness::new(fvk.clone(), None, anchor, inputs, notes, &mut *rng)
         .map_err(Error::Proof)?;
     let ovks = outputs
         .each_ref()
         .map(|output| output.sender.map(|scope| keys.switched.to_ovk(scope)));
     let sealed = std::array::from_fn(|i| (ovks[i].as_ref(), *outputs[i].memo.as_array()));
-    let (js, witness) = JoinSplit::encrypt(witness, sealed, &mut rng).map_err(failed)?;
-    let memos = outputs.iter().map(|output| output.memo.clone());
+    let (js, witness) = JoinSplit::encrypt(witness, sealed, rng).map_err(failed)?;
     let open = OpenJoinSplit {
-        effects: js.joinsplit().clone(),
+        inputs: spent,
+        outputs: witness.output_notes().to_vec(),
         payloads: (js.payloads().iter())
             .map(hash_ironwood_opaque_payload)
             .collect(),
-        inputs: spent,
-        outputs: witness.output_notes().iter().copied().zip(memos).collect(),
     };
     Ok((js, open, witness))
 }
@@ -151,20 +166,19 @@ fn header(params: &impl Parameters, target: BlockHeight) -> Header {
 }
 
 /// Withdraws the Sapling notes of `inputs` to `receiver`.
-pub(super) fn withdrawal<R>(
+pub(super) fn withdrawal(
     params: &impl Parameters,
     keys: &SpendingKeys,
     terms: &ReviewedTerms,
     receiver: &PqTransparentReceiver,
-    inputs: &Inputs<R>,
+    inputs: &Inputs,
 ) -> Result<Transaction, Error> {
     let input = |i: usize| {
-        let n = &inputs.notes[i];
-        let Note::Sapling(note) = n.note() else {
+        let (Note::Sapling(note), scope) = &inputs.notes[i] else {
             return Err(MISMATCH);
         };
         let path = sapling_path(&inputs.paths[i]).ok_or(MISMATCH)?;
-        Ok((note.clone(), n.spending_key_scope(), path))
+        Ok((note.clone(), *scope, path))
     };
     let (parent, index) = (&keys.parent, keys.index);
     let root = inputs.frozen.ok_or(MISMATCH)?;
@@ -190,15 +204,98 @@ pub(super) fn withdrawal<R>(
     effects.authorize(proof).map_err(|_| MISMATCH)
 }
 
+/// A key switch or payment for a Keystone to approve, see [`draft`]. Dropping it cancels it.
+///
+/// The device can be the first to tell the wallet the account's new keys, with its approval. The
+/// wallet then has to build the transaction again that the device approved, so every build takes
+/// the same randomness.
+pub struct Draft<A> {
+    pub(super) proposal: Proposal<A>,
+    pub(super) header: Header,
+    pub(super) inputs: Inputs,
+    pub(super) outputs: Vec<Output>,
+    /// The keys of the account, unless the wallet doesn't have them yet.
+    pub(super) keys: Option<ViewingKeys>,
+    seed: [u8; 32],
+}
+
+impl<A: Copy> Draft<A> {
+    /// Spends `inputs` into `outputs`, for `proposal`.
+    pub(super) fn new(
+        params: &impl Parameters,
+        proposal: &Proposal<A>,
+        inputs: Inputs,
+        outputs: Vec<Output>,
+        keys: Option<ViewingKeys>,
+    ) -> Self {
+        Self {
+            proposal: proposal.clone(),
+            header: header(params, inputs.target),
+            inputs,
+            outputs,
+            keys,
+            seed: rand::random(),
+        }
+    }
+
+    /// The transaction with these `keys`. Its randomness, and so all of its notes but the change
+    /// and all of its payloads, are the same with any other keys.
+    pub(super) fn built(&self, keys: &ViewingKeys) -> Result<Built, Error> {
+        let (inputs, terms) = (&self.inputs, &self.proposal.terms);
+        let mut rng = StdRng::from_seed(self.seed);
+        Built::new(keys, self.header, terms, inputs, &self.outputs, &mut rng)
+    }
+
+    /// Builds the transaction with the `keys` of its account.
+    pub(super) fn build(&self, keys: &ViewingKeys) -> Result<Unsigned<A>, Error> {
+        if !self.inputs.belong_to(keys) {
+            return Err(Error::Invalid(WRONG_KEYS));
+        }
+        let built = self.built(keys)?;
+        let notes = self.outputs.iter().zip(built.notes()).enumerate();
+        let outputs = notes
+            .filter(|(_, (output, _))| output.value != 0)
+            .filter_map(|(index, (output, note))| {
+                let recipient = match &output.to {
+                    // The account holds its own change from now on instead of having sent it.
+                    To::Change => Recipient::InternalShielded {
+                        receiving_account: self.proposal.account,
+                        external_address: None,
+                        note: Box::new(ironwood_note(note)),
+                    },
+                    To::Address(_, address) => Recipient::External {
+                        recipient_address: address.clone(),
+                        output_pool: PoolType::Shielded(ShieldedPool::Ironwood),
+                    },
+                    To::Padding(_) => return None,
+                };
+                Some(SentTransactionOutput::from_parts_in_tree(
+                    Some(NoteCommitmentTree::Ironwood),
+                    index,
+                    recipient,
+                    Zatoshis::const_from_u64(output.value),
+                    Some(output.memo.clone()),
+                ))
+            })
+            .collect();
+        Ok(Unsigned {
+            record: Record {
+                switched: Some(keys.switched.clone()),
+                ..Record::new(&self.proposal, &self.inputs, outputs)
+            },
+            coins: self.proposal.terms.coins.clone(),
+            built,
+        })
+    }
+}
+
 /// A key switch or payment without its approval and proofs.
 pub(super) struct Built {
-    pub(super) header: Header,
     pub(super) effects: Effects,
     pub(super) joinsplits: Vec<OpenJoinSplit>,
     /// The root of the Ironwood tree.
-    pub(super) anchor: RecoveryAnchor,
-    /// The Bonsai public key of the account.
-    pub(super) public_key: [u8; PUBLIC_KEY_BYTES],
+    anchor: RecoveryAnchor,
+    pub(super) keys: ViewingKeys,
     pub(super) witnesses: Witnesses,
 }
 
@@ -225,22 +322,22 @@ pub(super) struct KeySwitch {
 
 impl Built {
     /// Spends `inputs` into `outputs` with the keys of their account.
-    pub(super) fn new<R>(
-        params: &impl Parameters,
+    fn new(
         keys: &ViewingKeys,
+        header: Header,
         terms: &ReviewedTerms,
-        inputs: &Inputs<R>,
+        inputs: &Inputs,
         outputs: &[Output],
+        rng: &mut StdRng,
     ) -> Result<Self, Error> {
-        let header = header(params, inputs.target);
         let fee = Zatoshis::const_from_u64(terms.fee);
         let anchor = RecoveryAnchor::from_bytes(inputs.ironwood.ok_or(MISMATCH)?);
         let (mut spent, mut old) = (vec![], vec![]);
-        for (input, path) in inputs.notes.iter().zip(&inputs.paths) {
-            let Note::Orchard { note, .. } = input.note() else {
+        for ((input, _), path) in inputs.notes.iter().zip(&inputs.paths) {
+            let Note::Orchard { note, .. } = input else {
                 return Err(MISMATCH);
             };
-            if is_ironwood(input.note()) {
+            if is_ironwood(input) {
                 let siblings = siblings(path).ok_or(MISMATCH)?;
                 let path =
                     RecoveryPath::new(path.path().position(), LegacyLeaf::from(note), siblings);
@@ -261,12 +358,14 @@ impl Built {
             for outputs in outputs.chunks(JOINSPLIT_NOTES) {
                 let fvk = &keys.switched;
                 if outputs.len() == JOINSPLIT_NOTES {
-                    let (js, notes, witness) = joinsplit(keys, fvk, anchor, &mut spent, outputs)?;
+                    let made = joinsplit(keys, fvk, anchor, &mut spent, outputs, rng)?;
+                    let (js, notes, witness) = made;
                     joinsplits.push(js);
                     open.push(notes);
                     fives.push(witness);
                 } else {
-                    let (js, notes, witness) = joinsplit(keys, fvk, anchor, &mut spent, outputs)?;
+                    let made = joinsplit(keys, fvk, anchor, &mut spent, outputs, rng)?;
+                    let (js, notes, witness) = made;
                     joinsplits.push(js);
                     open.push(notes);
                     two = Some(Box::new(witness));
@@ -286,7 +385,8 @@ impl Built {
             let (mut joinsplits, mut ironwood) = (vec![], vec![]);
             for outputs in outputs.chunks(KEY_SWITCH_OUTPUTS) {
                 let fvk = &keys.legacy;
-                let (js, notes, witness) = joinsplit(keys, fvk, anchor, &mut spent, outputs)?;
+                let made = joinsplit(keys, fvk, anchor, &mut spent, outputs, rng)?;
+                let (js, notes, witness) = made;
                 joinsplits.push(js);
                 open.push(notes);
                 ironwood.push(witness);
@@ -297,7 +397,7 @@ impl Built {
                 let proofs = old.len().div_ceil(KEY_SWITCH_ORCHARD_INPUTS);
                 let witnesses = old
                     .chunks(old.len().div_ceil(proofs))
-                    .map(|notes| orchard_witness(&keys.legacy, root, notes));
+                    .map(|notes| orchard_witness(&keys.legacy, root, notes, rng));
                 Ok::<_, Error>((root, witnesses.collect::<Result<Vec<_>, _>>()?))
             });
             let orchard = orchard.transpose()?;
@@ -320,19 +420,17 @@ impl Built {
             (Effects::new(header, fee, kind, joinsplits), witnesses)
         };
         Ok(Self {
-            header,
             effects: effects.map_err(failed)?,
             joinsplits: open,
             anchor,
-            public_key: keys.public_key,
+            keys: keys.clone(),
             witnesses,
         })
     }
 
     /// The Ironwood notes that it makes, in order.
-    pub(super) fn notes(&self) -> impl Iterator<Item = orchard::Note> {
-        let outputs = self.joinsplits.iter().flat_map(|js| &js.outputs);
-        outputs.map(|(note, _)| *note)
+    fn notes(&self) -> impl Iterator<Item = orchard::Note> {
+        (self.joinsplits.iter()).flat_map(|js| js.outputs.iter().copied())
     }
 }
 
@@ -371,9 +469,12 @@ pub(super) fn payment_inputs(fives: usize, two: bool) -> Range<u16> {
 impl SpendingKeys {
     /// Approves `unsigned`, which spends the inputs and pays the outputs that were reviewed.
     pub fn approve<A>(&self, unsigned: &Unsigned<A>) -> Result<Approval, Error> {
-        let built = &unsigned.built;
-        let signer = self.signer();
-        if signer.public_key() != built.public_key {
+        let (built, signer) = (&unsigned.built, self.signer());
+        // A key switch proves the old key, and storing it records the new one, made from both.
+        let keys = &built.keys;
+        if signer.public_key() != keys.public_key
+            || FullViewingKey::from(&self.orchard) != keys.legacy
+        {
             return Err(Error::Invalid(WRONG_KEYS));
         }
         let sighash = built.effects.sighash();
@@ -383,7 +484,7 @@ impl SpendingKeys {
                 let message = payment_message(&sighash, &inputs);
                 let signature = signer.sign(&message, BONSAI_V2.context);
                 ApprovalKind::Payment(Box::new(BonsaiAuthorization {
-                    public_key: built.public_key,
+                    public_key: built.keys.public_key,
                     signature: signature.map_err(|_| Error::Invalid("Payment signing failed"))?,
                     inputs,
                 }))
@@ -399,6 +500,12 @@ impl SpendingKeys {
 }
 
 impl<A> Unsigned<A> {
+    /// The keys of its account. Keep those that a Keystone sent with its approval, since the
+    /// account's later payments need them.
+    pub fn viewing_keys(&self) -> &ViewingKeys {
+        &self.built.keys
+    }
+
     /// What the transaction does, for the signer of its transparent coins. See
     /// [`create_with_signer`].
     pub fn effects(&self) -> &Effects {
@@ -496,20 +603,23 @@ pub(super) struct Record<A> {
     target: BlockHeight,
     /// The latest tree that the transaction refers to.
     anchor: TreeState,
-    outputs: Vec<SentTransactionOutput<A>>,
+    /// The key that the account gets its change with, for all but a withdrawal.
+    switched: Option<FullViewingKey>,
+    pub(super) outputs: Vec<SentTransactionOutput<A>>,
 }
 
 impl<A: Copy> Record<A> {
     /// What to store of the transaction of `proposal` that spends `inputs`.
-    pub(super) fn new<R>(
+    pub(super) fn new(
         proposal: &Proposal<A>,
-        inputs: &Inputs<R>,
+        inputs: &Inputs,
         outputs: Vec<SentTransactionOutput<A>>,
     ) -> Self {
         Self {
             proposal: proposal.clone(),
             target: inputs.target,
             anchor: inputs.anchor,
+            switched: None,
             outputs,
         }
     }
@@ -522,7 +632,8 @@ pub struct Proven<A> {
 }
 
 impl<A: Copy> Proven<A> {
-    /// Stores the transaction, and marks the notes that it spends. Broadcast it after that.
+    /// Stores the transaction, and marks the notes that it spends. Broadcast it after that. An
+    /// account without a switched key gets that of the transaction at the same time.
     ///
     /// It refuses a transaction that can't be mined any more, because the account has spent one
     /// of its notes since [`prepare`], the chain it was built on was replaced, or it expired.
@@ -574,6 +685,10 @@ impl<A: Copy> Proven<A> {
             #[cfg(feature = "transparent-inputs")]
             &spent,
         );
+        let sent = match &record.switched {
+            Some(key) => sent.with_switched_key(key),
+            None => sent,
+        };
         db.store_transactions_to_be_sent(&[sent])
             .map_err(Error::Wallet)?;
         Ok(tx.txid())
@@ -634,7 +749,15 @@ mod tests {
         assert_eq!(fee, 65_200);
         assert_eq!(values, vec![42_400, 42_400]);
         assert!(terms(&request, Some(&coins), &[150_000 + fee - 1], &[]).is_none());
-        assert!(terms(&Request::KeySwitch, Some(&coins), &[300_000], &[]).is_none());
+        assert!(
+            terms(
+                &Request::KeySwitch(OldPool::Ironwood),
+                Some(&coins),
+                &[300_000],
+                &[]
+            )
+            .is_none()
+        );
         let outputs = coin_outputs::<(), ()>(&MAIN_NETWORK, &coins).unwrap();
         assert_eq!(outputs[0].output_index(), 0);
         assert_eq!(outputs[1].output_index(), 1);
@@ -696,8 +819,10 @@ mod tests {
         };
         let terms = proposal.terms();
         let viewing = keys.viewing_keys().unwrap();
-        let made = ironwood_outputs(&MAIN_NETWORK, terms, &viewing.switched).unwrap();
-        let inputs = Inputs::<()> {
+        let made = ironwood_outputs(&MAIN_NETWORK, terms).unwrap();
+        let inputs = Inputs {
+            legacy: viewing.legacy.clone(),
+            switched: Some(viewing.switched.clone()),
             target: 1.into(),
             anchor: TreeState {
                 height: 0,
@@ -710,16 +835,11 @@ mod tests {
             frozen: None,
             ironwood: Some([0; 32]),
         };
-        let unsigned = Unsigned {
-            record: Record::new(&proposal, &inputs, vec![]),
-            coins: terms.coins.clone(),
-            built: Built::new(&MAIN_NETWORK, &viewing, terms, &inputs, &made).unwrap(),
-        };
+        let draft = Draft::new(&MAIN_NETWORK, &proposal, inputs, made, None);
+        let unsigned = draft.build(&viewing).unwrap();
         let digest = unsigned.effects().signature_hashes().unwrap();
         let digest = digest.pq_signature_hash(0).unwrap();
         let signature = key.sign(digest.as_ref(), SIGNING_CONTEXT).unwrap();
-        let why = "A Keystone can't approve transparent coins";
-        assert!(matches!(unsigned.keystone_request(), Err(Error::Invalid(e)) if e == why));
         let approval = keys.approve(&unsigned).unwrap();
         let coins = terms.coins().unwrap();
         assert!(coins.check_scripts(unsigned.effects(), &[]).is_err());

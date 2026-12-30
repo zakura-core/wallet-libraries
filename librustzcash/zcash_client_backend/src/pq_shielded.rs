@@ -8,10 +8,14 @@
 //! first and the last use its storage:
 //!
 //! 1. [`prepare`] builds an [`Unsigned`] transaction with the account's [`ViewingKeys`].
-//! 2. [`SpendingKeys::approve`] approves it. A Keystone does with its answer to
-//!    [`Unsigned::keystone_request`], which [`Unsigned::read_keystone_approval`] checks.
+//! 2. [`SpendingKeys::approve`] approves it.
 //! 3. [`Unsigned::prove`] makes the transaction.
 //! 4. [`Proven::store`] stores it.
+//!
+//! For a Keystone, [`draft`] takes the place of the first step, since the wallet may not have the
+//! new keys of its account before a key switch. The device builds the transaction itself from
+//! [`Draft::keystone_request`], and [`Draft::read_keystone_approval`] gets the unsigned
+//! transaction and its approval from the answer.
 //!
 //! As with ordinary sends, broadcast the stored transaction returned by
 //! [`WalletRead::get_transaction`]. A submission timeout does not require another proof.
@@ -36,7 +40,6 @@ use crate::{
     wallet::{LockOwner, Note, NoteId, ReceivedNote, Recipient},
 };
 use bonsai_reference::{KeyMode, PUBLIC_KEY_BYTES, SigningKey};
-pub use keystone::keystone_keys_request;
 use orchard::hardware_wallet::{
     DeviceSecrets, KEY_SWITCH_INPUTS, KEY_SWITCH_ORCHARD_INPUTS, KEY_SWITCH_OUTPUTS,
     TrapdoorSecret, bonsai_viewing_key,
@@ -46,8 +49,8 @@ use orchard::{
     keys::{FullViewingKey, SpendingKey},
 };
 pub use pczt::v3::{Funding, IronwoodPayment};
-pub use prove::{Approval, Proven, Unsigned};
-use prove::{Built, Record};
+pub use prove::{Approval, Draft, Proven, Unsigned};
+use prove::{Output, Record, To};
 use sapling::zip32::ExtendedSpendingKey;
 use std::{cmp::Reverse, collections::BTreeSet, convert::Infallible, fmt, sync::Arc};
 use transparent::address::Script;
@@ -63,7 +66,7 @@ use zcash_protocol::{
     PoolType, ShieldedPool, TxId,
     consensus::{BlockHeight, BranchId, NetworkConstants, NetworkUpgrade, Parameters},
     memo::MemoBytes,
-    value::{ZatBalance, Zatoshis},
+    value::Zatoshis,
 };
 pub use zip321::Payment;
 
@@ -77,10 +80,13 @@ const PAYMENT_NOTES: usize = 3 * JOINSPLIT_NOTES;
 /// The most JoinSplits that one key switch has, each for [`KEY_SWITCH_INPUTS`] old Ironwood notes.
 const KEY_SWITCH_JOINSPLITS: usize = 2;
 
-/// The most proofs that one key switch has beside the approval: one for each JoinSplit, and one
-/// for each [`KEY_SWITCH_ORCHARD_INPUTS`] old Orchard notes. A fourth makes the transaction larger
-/// than the 320,000 bytes that nodes relay.
-const KEY_SWITCH_PROOFS: usize = 3;
+/// The most old Ironwood notes that one key switch spends.
+const KEY_SWITCH_NOTES: usize = KEY_SWITCH_JOINSPLITS * KEY_SWITCH_INPUTS;
+
+/// The most Orchard proofs that one key switch has beside its JoinSplit, each for
+/// [`KEY_SWITCH_ORCHARD_INPUTS`] old Orchard notes. A third makes the transaction larger than the
+/// 320,000 bytes that nodes relay.
+const KEY_SWITCH_ORCHARD_PROOFS: usize = 2;
 
 /// Failure before a signed transaction has been committed to wallet storage. The steps that don't
 /// use the storage have no `E`.
@@ -99,8 +105,9 @@ pub enum Error<E = Infallible> {
     NothingToMove,
     /// Old notes that are worth moving need more confirmations or are locked. Ask again later.
     NotesWaiting,
-    /// The account can send this amount only in several payments, since one spends up to 15 notes.
-    /// Each can send up to [`largest_payment`].
+    /// The account can send this amount only in several payments, since one spends up to 15 notes,
+    /// or 20 old ones. Each can send up to [`largest_payment`], or
+    /// [`largest_key_switch_payment`].
     TooManyNotes,
     /// Common could not construct a proof.
     Proof(String),
@@ -183,7 +190,8 @@ impl SpendingKeys {
     }
 
     /// Viewing key for the account's post-switch addresses. Store it as the account's switched
-    /// key before a key switch, see [`WalletRead::get_switched_ironwood_keys`].
+    /// key, so that the wallet finds what another one with the same keys has switched. See
+    /// [`WalletRead::get_switched_ironwood_keys`].
     pub fn payment_viewing_key(&self) -> Option<FullViewingKey> {
         Some(self.viewing_keys()?.switched)
     }
@@ -270,16 +278,30 @@ impl IronwoodReceiver {
     }
 }
 
+/// The pool of the old notes that one key switch moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OldPool {
+    /// The transaction shows the total of the notes, see [`ReviewedTerms::released`].
+    Orchard,
+    /// Nothing shows what the notes hold.
+    Ironwood,
+}
+
 /// The operation and destination reviewed before proving. A Sapling withdrawal
 /// exposes the amount and receiver commitment on chain.
 #[derive(Clone)]
 pub enum Request {
     /// Withdraw to one PQ transparent receiver.
     SaplingWithdrawal(PqTransparentReceiver),
-    /// Move the notes at the account's old Orchard and Ironwood addresses to its switched key. One
+    /// Move the notes that the account's old addresses hold in one pool to its switched key. One
     /// transaction takes as many as fit, so repeat it until [`Error::NothingToMove`], and again if
     /// one of them expires.
-    KeySwitch,
+    KeySwitch(OldPool),
+    /// Pay such an address from the notes at the account's old Ironwood addresses instead. The
+    /// change goes to its switched key, so this moves the notes there too. It takes as many as
+    /// fit into the JoinSplits that the payment needs, and no Orchard notes, since it would make
+    /// their value public.
+    KeySwitchPayment(Payment),
     /// Pay an address that has an Ironwood receiver from notes already held under the account's
     /// switched key, which gets the change.
     IronwoodPayment(Payment),
@@ -346,9 +368,9 @@ impl ReviewedTerms {
         self.fee
     }
     /// Shielded output values in order (including zero padding), or the
-    /// withdrawal value. Each JoinSplit of an Ironwood payment lists what it pays and then its
-    /// change, and each of a key switch its only note. See [Self::coins] for mixed transparent
-    /// destinations.
+    /// withdrawal value. Each JoinSplit of a payment lists what it pays and then its change, also
+    /// in a key switch that pays. One that only moves notes lists its only note. See
+    /// [Self::coins] for mixed transparent destinations.
     pub fn outputs(&self) -> &[u64] {
         &self.outputs
     }
@@ -399,34 +421,67 @@ fn key_switch(ironwood: &[u64], orchard: &[u64]) -> Option<(u64, Vec<u64>)> {
     Some((fee, outputs))
 }
 
-/// How many of the largest old notes of each pool one key switch spends to move the most value
-/// after its fee, if it can move any, and for the lower fee if two sizes move the same. The values
-/// of each pool are in descending order.
-fn next_key_switch(ironwood: &[u64], orchard: &[u64]) -> Option<(usize, usize)> {
-    let moved = |joinsplits: usize, spends: usize| {
-        let count = (
-            ironwood.len().min(joinsplits * KEY_SWITCH_INPUTS),
-            orchard.len().min(spends * KEY_SWITCH_ORCHARD_INPUTS),
-        );
-        let (fee, outputs) = key_switch(&ironwood[..count.0], &orchard[..count.1])?;
+/// How many of the largest old notes in `pool` one key switch spends to move the most value after
+/// its fee, if it can move any, and for the lower fee if two sizes move the same. The `values` are
+/// in descending order.
+fn next_key_switch(pool: OldPool, values: &[u64]) -> Option<usize> {
+    let (proofs, size) = match pool {
+        OldPool::Orchard => (KEY_SWITCH_ORCHARD_PROOFS, KEY_SWITCH_ORCHARD_INPUTS),
+        OldPool::Ironwood => (KEY_SWITCH_JOINSPLITS, KEY_SWITCH_INPUTS),
+    };
+    let moved = |proofs: usize| {
+        let count = values.len().min(proofs * size);
+        let spent = &values[..count];
+        let (fee, outputs) = match pool {
+            OldPool::Orchard => key_switch(&[], spent)?,
+            OldPool::Ironwood => key_switch(spent, &[])?,
+        };
         Some((outputs.iter().sum::<u64>(), Reverse(fee), count))
     };
-    (1..=KEY_SWITCH_JOINSPLITS)
-        .flat_map(|joinsplits| {
-            (0..=KEY_SWITCH_PROOFS - joinsplits).filter_map(move |spends| moved(joinsplits, spends))
-        })
+    (1..=proofs)
+        .filter_map(moved)
         .max()
         .map(|(_, _, count)| count)
 }
 
-/// What each JoinSplit of a payment that spends this many `notes` has to pay more than. Ordinary
-/// wallets ignore a note this small, so only a whole payment may be one.
-fn least_part(notes: usize) -> u64 {
-    if notes > JOINSPLIT_NOTES {
-        MARGINAL_FEE.into()
-    } else {
-        0
+/// The fee and the outputs of a key switch that pays `amount` and spends old Ironwood notes with
+/// these `values`. The recipient gets a note from each JoinSplit, and each makes its own change.
+fn switch_and_pay(values: &[u64], amount: u64) -> Option<(u64, Vec<u64>)> {
+    let (fee, mut outputs) = key_switch(values, &[])?;
+    let least = least_part(values.len(), KEY_SWITCH_INPUTS);
+    let mut unpaid = amount;
+    for joinsplit in outputs.chunks_exact_mut(KEY_SWITCH_OUTPUTS) {
+        let (held, paid) = (joinsplit[0], joinsplit[0].min(unpaid));
+        if paid <= least {
+            return None;
+        }
+        joinsplit[..2].copy_from_slice(&[paid, held - paid]);
+        unpaid -= paid;
     }
+    (unpaid == 0).then_some((fee, outputs))
+}
+
+/// How many of the largest old Ironwood notes a key switch can spend, for each number of
+/// JoinSplits. A JoinSplit costs the same however many of its inputs are zero-value notes.
+fn key_switch_sizes(notes: usize) -> impl Iterator<Item = usize> {
+    (1..=KEY_SWITCH_JOINSPLITS).map(move |joinsplits| notes.min(joinsplits * KEY_SWITCH_INPUTS))
+}
+
+/// The most that one key switch can pay from old Ironwood notes with these `values`, largest
+/// first.
+fn largest_switched_amount(values: &[u64]) -> Option<u64> {
+    let amount = |count| {
+        let values = &values[..count];
+        let amount = key_switch(values, &[])?.1.iter().sum();
+        switch_and_pay(values, amount).map(|_| amount)
+    };
+    key_switch_sizes(values.len()).filter_map(amount).max()
+}
+
+/// What each JoinSplit of a payment that spends this many `notes`, up to `size` in each, has to
+/// pay more than. Ordinary wallets ignore a note this small, so only a whole payment may be one.
+fn least_part(notes: usize, size: usize) -> u64 {
+    if notes > size { MARGINAL_FEE.into() } else { 0 }
 }
 
 /// The size of each JoinSplit of a payment that spends notes with these `values`, its fee, and
@@ -441,7 +496,7 @@ fn joinsplits(values: &[u64]) -> Option<Vec<(usize, u64, u64)>> {
         };
         let fee = u64::from(inputs.minimum_fee()?);
         let left = notes.iter().sum::<u64>().checked_sub(fee)?;
-        (left > least_part(values.len())).then_some((size, fee, left))
+        (left > least_part(values.len(), JOINSPLIT_NOTES)).then_some((size, fee, left))
     };
     values.rchunks(JOINSPLIT_NOTES).map(joinsplit).collect()
 }
@@ -453,11 +508,25 @@ fn largest_amount(values: &[u64]) -> Option<u64> {
     counts.filter_map(amount).max()
 }
 
-/// Whether notes with these `values`, largest first, cover `amount` only in several payments.
-fn needs_several_payments(values: &[u64], amount: u64) -> bool {
-    // Payments of one JoinSplit each send the most, since they have no least part.
-    let all: u64 = (values.chunks(JOINSPLIT_NOTES).filter_map(largest_amount)).sum();
-    largest_amount(values).unwrap_or(0) < amount && amount <= all
+/// Whether notes with these `values`, largest first, cover `amount` only in several payments. One
+/// can send up to `largest` of its notes, and each of several takes the next notes, as many as
+/// one of these `sizes`.
+fn needs_several_payments(
+    values: &[u64],
+    amount: u64,
+    sizes: &[usize],
+    largest: fn(&[u64]) -> Option<u64>,
+) -> bool {
+    // The most that payments send from the notes after each position.
+    let mut most = vec![0u64; values.len() + 1];
+    for from in (0..values.len()).rev() {
+        let sent = |size: &usize| {
+            let to = values.len().min(from + size);
+            largest(&values[from..to]).unwrap_or(0) + most[to]
+        };
+        most[from] = sizes.iter().map(sent).max().unwrap_or(0);
+    }
+    largest(values).unwrap_or(0) < amount && amount <= most[0]
 }
 
 /// The fee and the outputs of a payment of `amount` that spends notes with these `values`. The
@@ -472,7 +541,7 @@ fn pay(values: &[u64], amount: u64) -> Option<(u64, Vec<u64>)> {
     for (index, (size, fee, left)) in joinsplits.into_iter().enumerate() {
         let change = if index == most { change } else { 0 };
         let paid = left.checked_sub(change)?;
-        if paid <= least_part(values.len()) {
+        if paid <= least_part(values.len(), JOINSPLIT_NOTES) {
             return None;
         }
         outputs.extend([paid, change]);
@@ -498,7 +567,10 @@ fn terms(
             let net = notes.checked_sub(fee).filter(|&net| net > 0)?;
             return Some((fee, vec![net]));
         }
-        (Request::KeySwitch, None) => return key_switch(values, released),
+        (Request::KeySwitch(_), None) => return key_switch(values, released),
+        (Request::KeySwitchPayment(payment), None) => {
+            return switch_and_pay(values, payment.amount()?.into());
+        }
         (Request::IronwoodPayment(payment), None) => {
             return pay(values, payment.amount()?.into());
         }
@@ -584,23 +656,38 @@ fn eligible<D: InputSource>(
     ) {
         return payment_notes(db, account, tip, confirmations, locks);
     }
+    spendable_old_notes(db, account, old_pools(request), tip, confirmations, locks)
+}
+
+/// The notes in `pools` that the own keys of `account` can spend.
+fn spendable_old_notes<D: InputSource>(
+    db: &D,
+    account: D::AccountId,
+    pools: &[ShieldedPool],
+    tip: BlockHeight,
+    confirmations: ConfirmationsPolicy,
+    locks: &LockedInputPolicy,
+) -> Result<Vec<InputNote<D::NoteRef>>, Error<D::Error>> {
     let notes = db.select_spendable_notes(
         account,
         TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
-        old_pools(request),
+        pools,
         (tip + 1).into(),
         confirmations,
         &[],
         LockFilter::Policy(locks),
     );
-    Ok(old_notes(notes.map_err(Error::Wallet)?))
+    let mut notes = old_notes(notes.map_err(Error::Wallet)?);
+    largest_first(&mut notes);
+    Ok(notes)
 }
 
 /// The pools of the old notes that `request` moves.
 fn old_pools(request: &Request) -> &'static [ShieldedPool] {
     match request {
         Request::SaplingWithdrawal(_) => &[ShieldedPool::Sapling],
-        _ => &[ShieldedPool::Ironwood, ShieldedPool::Orchard],
+        Request::KeySwitch(OldPool::Orchard) => &[ShieldedPool::Orchard],
+        _ => &[ShieldedPool::Ironwood],
     }
 }
 
@@ -633,18 +720,27 @@ fn select<D: InputSource>(
     if let Some(notes) = choose(request, coins, eligible) {
         return Ok(notes);
     }
+    let several = match request {
+        // Payments of one JoinSplit each send the most, since they have no least part.
+        Request::IronwoodPayment(payment) => payment.amount().is_some_and(|amount| {
+            needs_several_payments(&held, amount.into(), &[JOINSPLIT_NOTES], largest_amount)
+        }),
+        // Here full ones do, since a second JoinSplit costs less than another transaction. Ones
+        // of one JoinSplit do if the fee leaves the first of two too little to pay its part.
+        Request::KeySwitchPayment(payment) => payment.amount().is_some_and(|amount| {
+            let sizes = [KEY_SWITCH_NOTES, KEY_SWITCH_INPUTS];
+            needs_several_payments(&held, amount.into(), &sizes, largest_switched_amount)
+        }),
+        _ => false,
+    };
     Err(match request {
-        Request::SaplingWithdrawal(_) | Request::KeySwitch => {
+        Request::SaplingWithdrawal(_) | Request::KeySwitch(_) => {
             why_nothing_moves(db, account, request, tip)
         }
         _ if held.is_empty() => {
             Error::Invalid("Transaction requires an unlocked note with enough confirmations")
         }
-        Request::IronwoodPayment(payment)
-            if (payment.amount()).is_some_and(|a| needs_several_payments(&held, a.into())) =>
-        {
-            Error::TooManyNotes
-        }
+        _ if several => Error::TooManyNotes,
         _ => Error::Invalid(INSUFFICIENT),
     })
 }
@@ -685,13 +781,18 @@ fn choose<R>(
         eligible.truncate(count);
         return Some(eligible);
     }
-    if matches!(request, Request::KeySwitch) {
-        let (mut ironwood, mut orchard) = by_pool(eligible);
-        let count = next_key_switch(&values(&ironwood), &values(&orchard))?;
-        ironwood.truncate(count.0);
-        orchard.truncate(count.1);
-        ironwood.append(&mut orchard);
-        return Some(ironwood);
+    if matches!(request, Request::KeySwitchPayment(_)) {
+        let values = values(&eligible);
+        let count = key_switch_sizes(values.len())
+            .find(|&count| terms(request, coins, &values[..count], &[]).is_some())?;
+        eligible.truncate(count);
+        return Some(eligible);
+    }
+    if let Request::KeySwitch(pool) = request {
+        largest_first(&mut eligible);
+        let count = next_key_switch(*pool, &values(&eligible))?;
+        eligible.truncate(count);
+        return Some(eligible);
     }
     let covers = |pair: &[u64]| match request {
         Request::SaplingWithdrawal(_) => terms(request, coins, &[], pair).is_some(),
@@ -718,12 +819,6 @@ fn choose<R>(
     let second = eligible.swap_remove(second.unwrap_or(0));
     let pair = vec![first, second];
     covers(&values(&pair)).then_some(pair)
-}
-
-/// Those of the old `notes` in the Ironwood pool and those in the Orchard pool, largest first.
-fn by_pool<R>(mut notes: Vec<InputNote<R>>) -> (Vec<InputNote<R>>, Vec<InputNote<R>>) {
-    largest_first(&mut notes);
-    notes.into_iter().partition(|n| is_ironwood(n.note()))
 }
 
 /// Whether `note` is in the Ironwood pool.
@@ -777,8 +872,9 @@ fn nu9_tip<D: WalletRead>(
 }
 
 /// Review a transaction that spends notes with the confirmations that `confirmations` requires.
-/// A payment spends as few notes as cover it, largest first. A key switch moves as much value as
-/// one can, and leaves notes behind that aren't worth their fee. The others spend up to two.
+/// A payment spends as few notes as cover it, largest first, but one that switches keys as many as
+/// that costs nothing more for. A key switch moves as much value as one can, and leaves notes
+/// behind that aren't worth their fee. The others spend up to two.
 /// If a key switch or a withdrawal finds nothing now, the error tells if notes are still waiting.
 /// The wallet must have scanned every block through its current tip.
 /// No spending keys are required for review.
@@ -796,13 +892,14 @@ where
     propose_inner(db, params, account, request, None, confirmations)
 }
 
-/// The key switches that repeated calls of [`propose`] make of the old notes that `account` can
-/// spend now, in order. Notes that need more confirmations or are locked are left out. This fails
-/// where [`propose`] does, except that the account needs no switched key for it yet.
+/// The key switches that repeated calls of [`propose`] make of the old notes in `pool` that
+/// `account` can spend now, in order. Notes that need more confirmations or are locked are left
+/// out. This fails where [`propose`] does.
 pub fn plan_key_switches<D, A, E>(
     db: &D,
     params: &impl Parameters,
     account: A,
+    pool: OldPool,
     confirmations: ConfirmationsPolicy,
 ) -> Result<Vec<ReviewedTerms>, Error<E>>
 where
@@ -810,16 +907,13 @@ where
     A: Copy,
 {
     let tip = nu9_tip(db, params)?;
-    let (request, unlocked) = (Request::KeySwitch, LockedInputPolicy::Exclude);
-    let notes = eligible(db, account, &request, tip, confirmations, &unlocked)?;
-    let (ironwood, orchard) = by_pool(notes);
-    let held = (values(&ironwood), values(&orchard));
-    let (mut plan, mut moved) = (vec![], (0, 0));
-    while let Some(count) = next_key_switch(&held.0[moved.0..], &held.1[moved.1..]) {
-        let next = (moved.0 + count.0, moved.1 + count.1);
-        let spent = [&ironwood[moved.0..next.0], &orchard[moved.1..next.1]].concat();
-        plan.push(review(request.clone(), None, &spent)?);
-        moved = next;
+    let (request, unlocked) = (Request::KeySwitch(pool), LockedInputPolicy::Exclude);
+    let mut notes = &eligible(db, account, &request, tip, confirmations, &unlocked)?[..];
+    let mut plan = vec![];
+    while let Some(count) = next_key_switch(pool, &values(notes)) {
+        let (spent, rest) = notes.split_at(count);
+        plan.push(review(request.clone(), None, spent)?);
+        notes = rest;
     }
     if plan.is_empty() {
         return Err(why_nothing_moves(db, account, &request, tip));
@@ -841,6 +935,24 @@ where
     let unlocked = LockedInputPolicy::Exclude;
     let values = values(&payment_notes(db, account, tip, confirmations, &unlocked)?);
     Ok(largest_amount(&values).and_then(|amount| Zatoshis::from_u64(amount).ok()))
+}
+
+/// The largest amount that a [`Request::KeySwitchPayment`] can pay now, or `None` if the
+/// account's old Ironwood notes don't cover a fee. It fails before NU9, as [`propose`] does.
+pub fn largest_key_switch_payment<D, A, E>(
+    db: &D,
+    params: &impl Parameters,
+    account: A,
+    confirmations: ConfirmationsPolicy,
+) -> Result<Option<Zatoshis>, Error<E>>
+where
+    D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
+{
+    let tip = nu9_tip(db, params)?;
+    let (pools, unlocked) = (&[ShieldedPool::Ironwood], LockedInputPolicy::Exclude);
+    let notes = spendable_old_notes(db, account, pools, tip, confirmations, &unlocked)?;
+    let amount = largest_switched_amount(&values(&notes));
+    Ok(amount.and_then(|amount| Zatoshis::from_u64(amount).ok()))
 }
 
 /// Review one mixed Ironwood payment. Supply the independently approved receiver
@@ -899,13 +1011,8 @@ where
             "Invalid PQ transparent receiver for this network",
         ));
     }
-    if let Request::IronwoodPayment(payment) = &request {
+    if let Request::IronwoodPayment(payment) | Request::KeySwitchPayment(payment) = &request {
         receiver(params, payment).map_err(Error::Invalid)?;
-    }
-    // Without it the account would lose sight of what a key switch makes.
-    let withdraws = matches!(request, Request::SaplingWithdrawal(_));
-    if !withdraws && switched_key(db, account)?.is_none() {
-        return Err(Error::Invalid("Store the account's switched key first"));
     }
     let notes = select(db, account, &request, coins.as_deref(), tip, confirmations)?;
     Ok(Proposal {
@@ -998,8 +1105,10 @@ where
     let terms = proposal.terms();
     let proven = match (&terms.request, ironwood) {
         (Request::SaplingWithdrawal(receiver), None) => {
-            let legacy = FullViewingKey::from(&keys.orchard);
-            let inputs = read_inputs(db, params, &legacy, None, proposal, None, frozen)?;
+            let inputs = read_inputs(db, params, proposal, None, frozen)?;
+            if inputs.legacy != FullViewingKey::from(&keys.orchard) {
+                return Err(Error::Invalid(WRONG_KEYS));
+            }
             let address = UnifiedAddress::from_pq_transparent_receiver(
                 receiver.scheme(),
                 *receiver.commitment(),
@@ -1055,71 +1164,96 @@ where
         + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    let terms = proposal.terms();
-    let (legacy, switched) = (&keys.legacy, Some(&keys.switched));
-    let ironwood = Some(ironwood);
-    let inputs = read_inputs(db, params, legacy, switched, proposal, ironwood, frozen)?;
-    let bad_recipient = || Error::Invalid("Invalid Ironwood recipient");
-    let made = ironwood_outputs(params, terms, &keys.switched).ok_or_else(bad_recipient)?;
-    let built = Built::new(params, keys, terms, &inputs, &made).map_err(Error::widen)?;
-
-    let address = match &terms.request {
-        Request::IronwoodPayment(payment) => payment.recipient_address().clone(),
-        _ => UnifiedAddress::from_receivers(Some(made[0].to), None, None, None, None)
-            .ok_or_else(bad_recipient)?
-            .to_zcash_address(params.network_type()),
-    };
-    let notes = made.into_iter().zip(built.notes()).enumerate();
-    let mut outputs: Vec<_> = notes
-        .filter(|(_, (output, _))| output.value != 0)
-        .map(|(index, (output, note))| {
-            // The account holds its own change from now on instead of having sent it.
-            let recipient = if output.sender == Some(zip32::Scope::Internal) {
-                Recipient::InternalShielded {
-                    receiving_account: proposal.account,
-                    external_address: None,
-                    note: Box::new(ironwood_note(note)),
-                }
-            } else {
-                Recipient::External {
-                    recipient_address: address.clone(),
-                    output_pool: PoolType::Shielded(ShieldedPool::Ironwood),
-                }
-            };
-            SentTransactionOutput::from_parts_in_tree(
-                Some(NoteCommitmentTree::Ironwood),
-                index,
-                recipient,
-                Zatoshis::const_from_u64(output.value),
-                Some(output.memo),
-            )
-        })
-        .collect();
-    if let Some(coins) = terms.coins() {
-        outputs.extend(coin_outputs(params, coins)?);
+    let draft = draft_inner(db, params, Some(keys), proposal, ironwood, frozen)?;
+    let mut unsigned = draft.build(keys).map_err(Error::widen)?;
+    if let Some(coins) = proposal.terms().coins() {
+        unsigned.record.outputs.extend(coin_outputs(params, coins)?);
     }
-    Ok(Unsigned {
-        record: Record::new(proposal, &inputs, outputs),
-        coins: terms.coins.clone(),
-        built,
-    })
+    Ok(unsigned)
+}
+
+/// Like [`prepare`], for an account whose keys are on a Keystone. It takes no transparent coins. A
+/// key switch needs no `keys`, but give them if the wallet has them. The device then refuses at
+/// once if it builds another transaction, instead of after its proof.
+pub fn draft<D, A, E>(
+    db: &D,
+    params: &impl Parameters,
+    keys: Option<&ViewingKeys>,
+    proposal: &Proposal<A>,
+    ironwood: &TreeState,
+    frozen: Option<&TreeState>,
+) -> Result<Draft<A>, Error<E>>
+where
+    D: RecoveryTreeRead
+        + RecoveryHeadRead
+        + WalletRead<AccountId = A, Error = E>
+        + InputSource<AccountId = A, Error = E>,
+    A: Copy,
+{
+    match proposal.terms().request {
+        Request::KeySwitch(_) | Request::KeySwitchPayment(_) => (),
+        Request::IronwoodPayment(_) if keys.is_some() => (),
+        Request::IronwoodPayment(_) => {
+            return Err(Error::Invalid("A payment needs the keys of its account"));
+        }
+        _ => return Err(Error::Invalid("A Keystone can't approve transparent coins")),
+    }
+    draft_inner(db, params, keys, proposal, ironwood, frozen)
+}
+
+/// [`draft`] for any transaction but a withdrawal from Sapling.
+fn draft_inner<D, A, E>(
+    db: &D,
+    params: &impl Parameters,
+    keys: Option<&ViewingKeys>,
+    proposal: &Proposal<A>,
+    ironwood: &TreeState,
+    frozen: Option<&TreeState>,
+) -> Result<Draft<A>, Error<E>>
+where
+    D: RecoveryTreeRead
+        + RecoveryHeadRead
+        + WalletRead<AccountId = A, Error = E>
+        + InputSource<AccountId = A, Error = E>,
+    A: Copy,
+{
+    let inputs = read_inputs(db, params, proposal, Some(ironwood), frozen)?;
+    if keys.is_some_and(|keys| !inputs.belong_to(keys)) {
+        return Err(Error::Invalid(WRONG_KEYS));
+    }
+    let outputs = ironwood_outputs(params, proposal.terms());
+    let outputs = outputs.ok_or(Error::Invalid("Invalid Ironwood recipient"))?;
+    Ok(Draft::new(params, proposal, inputs, outputs, keys.cloned()))
 }
 
 const WRONG_KEYS: &str = "The keys do not match the selected account";
 
 /// What a transaction takes from the wallet.
-struct Inputs<R> {
+struct Inputs {
+    /// The account's own viewing key.
+    legacy: FullViewingKey,
+    /// Its switched key, if the wallet stores it.
+    switched: Option<FullViewingKey>,
     /// The height of the block that the transaction is for.
     target: BlockHeight,
     /// The latest tree that the transaction refers to.
     anchor: TreeState,
-    notes: Vec<InputNote<R>>,
+    /// Each note, and the scope of the key that spends it.
+    notes: Vec<(Note, zip32::Scope)>,
     /// The path of each note to the root of its pool's tree.
     paths: Vec<RecoveryPath>,
     /// The root of the frozen tree, if any of the notes are in an older pool.
     frozen: Option<[u8; 32]>,
     /// The root of the Ironwood tree, for all but a withdrawal.
     ironwood: Option<[u8; 32]>,
+}
+
+impl Inputs {
+    /// Whether `keys` are those of the account, as far as the wallet knows them.
+    fn belong_to(&self, keys: &ViewingKeys) -> bool {
+        let stored = self.switched.as_ref();
+        keys.legacy == self.legacy && stored.is_none_or(|stored| *stored == keys.switched)
+    }
 }
 
 /// The notes that the user reviewed, if `proposal` can still spend each of them after `tip`.
@@ -1148,17 +1282,14 @@ where
     notes.ok_or(Error::Invalid("Transaction inputs changed. Review again"))
 }
 
-/// Rechecks the inputs that the user reviewed, and reads what proves them. The `legacy` and
-/// `switched` keys must be those of the account.
+/// Rechecks the inputs that the user reviewed, and reads what proves them.
 fn read_inputs<D, A, E>(
     db: &D,
     params: &impl Parameters,
-    legacy: &FullViewingKey,
-    switched: Option<&FullViewingKey>,
     proposal: &Proposal<A>,
     ironwood: Option<&TreeState>,
     frozen: Option<&TreeState>,
-) -> Result<Inputs<D::NoteRef>, Error<E>>
+) -> Result<Inputs, Error<E>>
 where
     D: RecoveryTreeRead
         + RecoveryHeadRead
@@ -1204,11 +1335,8 @@ where
         .get_account(proposal.account)
         .map_err(Error::Wallet)?
         .ok_or(Error::Invalid("Unknown account"))?;
-    if account.ufvk().and_then(|k| k.orchard()) != Some(legacy)
-        || (switched.is_some() && switched_key(db, proposal.account)?.as_ref() != switched)
-    {
-        return Err(Error::Invalid(WRONG_KEYS));
-    }
+    let legacy = account.ufvk().and_then(|k| k.orchard());
+    let legacy = legacy.ok_or(Error::Invalid(WRONG_KEYS))?.clone();
 
     let notes = reviewed_notes(db, proposal, tip)?;
     let positions: Vec<_> = terms.inputs().iter().map(|&(_, pos)| pos).collect();
@@ -1256,52 +1384,59 @@ where
         paths.extend(found);
     }
     Ok(Inputs {
+        legacy,
+        switched: switched_key(db, proposal.account)?,
         target: tip + 1,
         // The frozen trees are no later than any Ironwood tree that a transaction can use.
         anchor,
-        notes,
+        notes: (notes.iter())
+            .map(|n| (n.note().clone(), n.spending_key_scope()))
+            .collect(),
         paths,
         frozen: frozen.map(|tree| tree.root),
         ironwood: ironwood.map(|tree| tree.root),
     })
 }
 
-/// The Ironwood notes that a transaction with these `terms` makes, one for each of its outputs.
-/// `key` is the account's switched key. A hardware wallet rebuilds each of them, so change and
-/// padding have a key that recovers them as payments do.
-fn ironwood_outputs(
-    params: &impl Parameters,
-    terms: &ReviewedTerms,
-    key: &FullViewingKey,
-) -> Option<Vec<prove::Output>> {
-    // An internal address, so that the wallet trusts the notes like any other change.
-    let change = key.address_at(0u32, zip32::Scope::Internal);
+/// The Ironwood notes that a transaction with these `terms` makes, one for each of its outputs. A
+/// hardware wallet builds each of them again, so change and padding have a key that recovers them
+/// as payments do. That also ties every transaction to the account's switched key.
+fn ironwood_outputs(params: &impl Parameters, terms: &ReviewedTerms) -> Option<Vec<Output>> {
     let padding = throwaway_address();
     let output = |(index, &value): (usize, &u64)| {
-        let to = |to, sender| prove::Output {
+        let to = |to, sender| Output {
             to,
             value,
             memo: MemoBytes::empty(),
             sender,
         };
-        Some(match &terms.request {
+        // How many notes a JoinSplit makes. `switch_and_pay` and `pay` list what each pays first,
+        // and only the last one of a payment can make fewer.
+        let (payment, size) = match &terms.request {
             Request::SaplingWithdrawal(_) => return None,
-            Request::MixedPayment(receiver) => to(receiver.address(), None),
-            _ if value == 0 => to(padding, Some(zip32::Scope::External)),
-            // Every JoinSplit but the last makes this many notes, in the order that `pay` lists.
-            Request::IronwoodPayment(payment) if index % JOINSPLIT_NOTES == 0 => {
-                let mut paid = to(
-                    receiver(params, payment).ok()?,
-                    Some(zip32::Scope::External),
-                );
+            Request::MixedPayment(receiver) => {
+                let receiver = receiver.address();
+                let address =
+                    UnifiedAddress::from_receivers(Some(receiver), None, None, None, None)?
+                        .to_zcash_address(params.network_type());
+                return Some(to(To::Address(receiver, address), None));
+            }
+            Request::KeySwitch(_) => (None, KEY_SWITCH_OUTPUTS),
+            Request::KeySwitchPayment(payment) => (Some(payment), KEY_SWITCH_OUTPUTS),
+            Request::IronwoodPayment(payment) => (Some(payment), JOINSPLIT_NOTES),
+        };
+        Some(match payment {
+            _ if value == 0 => to(To::Padding(padding), Some(zip32::Scope::External)),
+            Some(payment) if index % size == 0 => {
+                let address = payment.recipient_address().clone();
+                let recipient = To::Address(receiver(params, payment).ok()?, address);
+                let mut paid = to(recipient, Some(zip32::Scope::External));
                 if let Some(memo) = payment.memo().filter(|_| index == 0) {
                     paid.memo = memo.clone();
                 }
                 paid
             }
-            Request::KeySwitch | Request::IronwoodPayment(_) => {
-                to(change, Some(zip32::Scope::Internal))
-            }
+            _ => to(To::Change, Some(zip32::Scope::Internal)),
         })
     };
     terms.outputs.iter().enumerate().map(output).collect()
@@ -1370,39 +1505,40 @@ mod tests {
 
     const ZEC: u64 = 100_000_000;
 
-    /// How many notes of each pool every key switch of an account with these notes spends.
-    fn key_switches(mut ironwood: &[u64], mut orchard: &[u64]) -> Vec<(usize, usize)> {
+    /// How many notes each key switch of an account with these in `pool` spends.
+    fn key_switches(pool: OldPool, mut values: &[u64]) -> Vec<usize> {
         let mut counts = vec![];
-        while let Some(count) = next_key_switch(ironwood, orchard) {
-            (ironwood, orchard) = (&ironwood[count.0..], &orchard[count.1..]);
+        while let Some(count) = next_key_switch(pool, values) {
+            values = &values[count..];
             counts.push(count);
         }
         counts
     }
 
-    /// One transaction takes notes from both pools, and what doesn't fit takes another.
+    /// What doesn't fit into one transaction takes another.
     #[test]
     fn a_key_switch_takes_as_many_notes_as_fit() {
-        assert_eq!(key_switches(&[ZEC], &[ZEC]), [(1, 1)]);
-        assert_eq!(key_switches(&[ZEC; 25], &[]), [(20, 0), (5, 0)]);
-        assert_eq!(key_switches(&[], &[ZEC; 25]), [(0, 20), (0, 5)]);
-        assert_eq!(key_switches(&[ZEC; 25], &[ZEC; 12]), [(20, 10), (5, 2)]);
+        for pool in [OldPool::Orchard, OldPool::Ironwood] {
+            assert_eq!(key_switches(pool, &[ZEC]), [1]);
+            assert_eq!(key_switches(pool, &[ZEC; 25]), [20, 5]);
+        }
     }
 
     /// Notes that cost more to move than they are worth stay behind.
     #[test]
     fn a_key_switch_leaves_notes_that_do_not_cover_their_fee() {
-        assert_eq!(key_switches(&[1_000; 10], &[1_000; 10]), []);
-        let notes = [vec![ZEC; 10], vec![1_000]].concat();
-        assert_eq!(key_switches(&notes, &[1_000]), [(10, 0)]);
-        // Moving either of these would cost all of its value.
-        let notes = [vec![ZEC; 10], vec![72_000]].concat();
-        assert_eq!(key_switches(&notes, &[]), [(10, 0)]);
-        assert_eq!(key_switches(&[ZEC; 10], &[68_000]), [(10, 0)]);
+        // Moving the eleventh note of a pool would cost all of its value.
+        for (pool, proof_fee) in [(OldPool::Orchard, 68_000), (OldPool::Ironwood, 72_000)] {
+            assert!(key_switches(pool, &[1_000; 10]).is_empty());
+            let notes = [vec![ZEC; 10], vec![proof_fee]].concat();
+            assert_eq!(key_switches(pool, &notes), [10]);
+            let notes = [vec![ZEC; 10], vec![proof_fee + 1]].concat();
+            assert_eq!(key_switches(pool, &notes), [11]);
+        }
         // These cover what another JoinSplit adds to a fee, but not a whole fee.
         let small = [vec![ZEC; 10], vec![7_201; 10]].concat();
-        assert_eq!(key_switches(&small, &[]), [(20, 0)]);
-        assert_eq!(key_switches(&small[10..], &[]), []);
+        assert_eq!(key_switches(OldPool::Ironwood, &small), [20]);
+        assert!(key_switches(OldPool::Ironwood, &small[10..]).is_empty());
     }
 
     /// The small notes pay for two payments of their own, although a larger one leaves them out.
@@ -1411,9 +1547,88 @@ mod tests {
         let notes = [[100_000; 15].as_slice(), &[17_000; 10]].concat();
         assert_eq!(largest_amount(&notes), Some(1_260_000));
         for (amount, several) in [(1_260_000, false), (1_270_000, true), (1_270_001, false)] {
-            assert_eq!(needs_several_payments(&notes, amount), several);
+            let sizes = &[JOINSPLIT_NOTES];
+            let needed = needs_several_payments(&notes, amount, sizes, largest_amount);
+            assert_eq!(needed, several);
         }
-        assert!(!needs_several_payments(&[], 1));
+        assert!(!needs_several_payments(
+            &[],
+            1,
+            &[JOINSPLIT_NOTES],
+            largest_amount
+        ));
+    }
+
+    /// The recipient gets the exact amount, the rest is change, and only the first JoinSplit pays
+    /// a fee, as in any other key switch.
+    #[test]
+    fn a_key_switch_can_pay() {
+        let ten = 10 * ZEC;
+        for (values, amount, fee, outputs) in [
+            (vec![ZEC], 1, 120_000, vec![1, ZEC - 120_001]),
+            (vec![ZEC], ZEC - 120_000, 120_000, vec![ZEC - 120_000, 0]),
+            (
+                vec![ZEC; 12],
+                ten,
+                192_000,
+                vec![ten - 192_000, 0, 192_000, 2 * ZEC - 192_000],
+            ),
+            (
+                vec![ZEC; 12],
+                12 * ZEC - 192_000,
+                192_000,
+                vec![ten - 192_000, 0, 2 * ZEC, 0],
+            ),
+        ] {
+            assert_eq!(switch_and_pay(&values, amount), Some((fee, outputs)));
+        }
+        assert_eq!(switch_and_pay(&[ZEC], 0), None);
+        assert_eq!(switch_and_pay(&[ZEC], ZEC - 119_999), None);
+        // The recipient's wallet would ignore the first of the two notes.
+        let small = [vec![19_700; 10], vec![19_000; 10]].concat();
+        assert_eq!(switch_and_pay(&small, 190_000), None);
+    }
+
+    /// The largest payment is what one can also send, and more takes another payment.
+    #[test]
+    fn the_largest_key_switch_payment_leaves_no_change() {
+        for (notes, largest) in [
+            (vec![], None),
+            (vec![120_000], None),
+            (vec![ZEC; 3], Some(3 * ZEC - 120_000)),
+            (vec![ZEC; 25], Some(20 * ZEC - 192_000)),
+            // The eleventh note costs more than it is worth.
+            (
+                [vec![ZEC; 10], vec![72_000]].concat(),
+                Some(10 * ZEC - 120_000),
+            ),
+        ] {
+            assert_eq!(largest_switched_amount(&notes), largest);
+        }
+        let sizes = [KEY_SWITCH_NOTES, KEY_SWITCH_INPUTS];
+        let several = |notes: &[u64], amount| {
+            needs_several_payments(notes, amount, &sizes, largest_switched_amount)
+        };
+        // One of 20 notes and one of five send the most: two of ten cost another 48,000.
+        let most = 25 * ZEC - 192_000 - 120_000;
+        for (amount, needed) in [
+            (20 * ZEC, true),
+            (most, true),
+            (most + 1, false),
+            (ZEC, false),
+        ] {
+            assert_eq!(several(&[ZEC; 25], amount), needed);
+        }
+        // Twenty large notes go in one payment, and the small ones in two of ten: the first ten
+        // of them can't pay the fee of two JoinSplits.
+        let mixed = [vec![500_000; 20], vec![19_000; 20]].concat();
+        let most = 20 * 500_000 - 192_000 + 2 * (190_000 - 120_000);
+        assert!(several(&mixed, most));
+        assert!(!several(&mixed, most + 1));
+        // One fee of two JoinSplits leaves the first too little to pay, so each ten go alone.
+        let small = [[19_700; 10], [19_000; 10]].concat();
+        assert_eq!(largest_switched_amount(&small), Some(77_000));
+        assert!(several(&small, 147_000) && !several(&small, 147_001));
     }
 
     /// The first JoinSplit takes in the Orchard notes and pays the whole fee.

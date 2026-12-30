@@ -14,8 +14,9 @@ use zcash_client_backend::{
         wallet::{ConfirmationTier, ConfirmationsPolicy},
     },
     pq_shielded::{
-        Error as TransactionError, Funding, IronwoodPayment, IronwoodReceiver, Payment, Proposal,
-        Request, ReviewedTerms, SpendingKeys, largest_payment, propose, propose_mixed,
+        Error as TransactionError, Funding, IronwoodPayment, IronwoodReceiver, OldPool, Payment,
+        Proposal, Request, ReviewedTerms, SpendingKeys, largest_key_switch_payment,
+        largest_payment, propose, propose_mixed,
     },
     pq_transparent::PqTransparentReceiver,
 };
@@ -49,17 +50,20 @@ fn stranger(st: &Wallet) -> SpendingKeys {
     SpendingKeys::from_seed(st.network(), &[42; 32], zip32::AccountId::ZERO).unwrap()
 }
 
+/// The request for [`paid`] from new notes.
+fn payment(st: &Wallet, amount: u64) -> Request {
+    Request::IronwoodPayment(paid(st, amount))
+}
+
 /// A payment of `amount` with a memo to a new address of another wallet, which can also receive
 /// transparent coins.
-fn payment(st: &Wallet, amount: u64) -> Request {
+fn paid(st: &Wallet, amount: u64) -> Payment {
     let to = IronwoodReceiver::from_keys(&stranger(st), 0).unwrap();
     let coins = Some(TransparentAddress::PublicKeyHash([5; 20]));
     let to = UnifiedAddress::from_receivers(Some(to.address()), None, coins, None, None).unwrap();
     let to = to.to_zcash_address(st.network().network_type());
     let (amount, memo) = (Zatoshis::from_u64(amount).unwrap(), memo("Lunch"));
-    Request::IronwoodPayment(
-        Payment::new(to, Some(amount), Some(memo), None, None, vec![]).unwrap(),
-    )
+    Payment::new(to, Some(amount), Some(memo), None, None, vec![]).unwrap()
 }
 
 /// The memo that says `text`.
@@ -76,7 +80,8 @@ fn request(st: &Wallet, pool: Pool) -> Request {
             PqScheme::Bonsai,
             [3; 32],
         )),
-        Pool::Orchard | Pool::Ironwood => Request::KeySwitch,
+        Pool::Orchard => Request::KeySwitch(OldPool::Orchard),
+        Pool::Ironwood => Request::KeySwitch(OldPool::Ironwood),
     }
 }
 
@@ -322,7 +327,7 @@ fn a_key_switch_waits_for_a_new_shielding_transaction() {
     assert_eq!(linked.unwrap(), 1);
 
     let review = |st: &Wallet, policy| {
-        let (db, request) = (st.wallet().db(), Request::KeySwitch);
+        let (db, request) = (st.wallet().db(), Request::KeySwitch(OldPool::Ironwood));
         propose(db, st.network(), account.id(), request, policy).is_ok()
     };
     st.generate_and_scan_empty_blocks(1);
@@ -352,7 +357,7 @@ fn a_key_switch_waits_as_long_as_the_amount_requires() {
             .unwrap()
     };
     let review = |st: &Wallet, policy| {
-        let (db, request) = (st.wallet().db(), Request::KeySwitch);
+        let (db, request) = (st.wallet().db(), Request::KeySwitch(OldPool::Ironwood));
         propose(db, st.network(), account.id(), request, policy).is_ok()
     };
     st.generate_and_scan_empty_blocks(1);

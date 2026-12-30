@@ -4079,6 +4079,12 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
                     )?;
                 }
             }
+            // Before the outputs, since the account's change may be at an address of this key.
+            #[cfg(feature = "orchard")]
+            if let Some(key) = sent_tx.switched_key() {
+                let account = *sent_tx.funding_account();
+                wallet::switched_key::set_key(self.conn.0, &self.params, account, key)?;
+            }
             wallet::store_transaction_to_be_sent(
                 self.conn.0,
                 #[cfg(feature = "orchard")]

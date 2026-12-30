@@ -41,33 +41,36 @@ and this library adheres to Rust's notion of
   every note it spends as spent.
 - With `pq-shielded-transactions`, use `pq_shielded::propose` and
   `pq_shielded::create` for Sapling withdrawals to PQ transparent, key switches
-  and Ironwood payments. Store `SpendingKeys::payment_viewing_key` as the
-  account's switched key first. A key switch pays that key, and a payment spends
-  the notes it received. One key switch takes old notes from both the Orchard and
-  Ironwood pools, up to 30 in three proofs, and leaves those that cost more to
-  move than they are worth. `ReviewedTerms::released` is the amount that it makes
-  public, in one part for each Orchard proof, and is set if it needs the frozen
-  tree of an older pool. Repeat a key switch or a withdrawal until
-  `pq_shielded::Error::NothingToMove`. `NotesWaiting` means that notes worth
-  moving need more confirmations or are locked, and `NotScanned` that the wallet
-  has to scan a new block first. `pq_shielded::plan_key_switches` lists all the
-  key switches that the account can make now. A payment sends an exact amount
-  and a memo from up to 15 notes and returns the change.
-  `pq_shielded::largest_payment` is the most that one can send, and
-  `TooManyNotes` means that the account can send an amount only in several
-  payments. The paths of Ironwood notes can come from downloaded blocks or a
-  private update.
+  and Ironwood payments. A key switch pays the account's switched key, which is
+  `SpendingKeys::payment_viewing_key`, and saving the transaction stores that key
+  with it. A payment spends the notes that the key received. One key switch takes
+  up to 20 old notes of the pool that `Request::KeySwitch` names, Orchard or
+  Ironwood, and leaves those that cost more to move than they are worth.
+  `ReviewedTerms::released` is the amount that it makes public, in one part for
+  each Orchard proof, and is set if it needs the frozen tree of an older pool.
+  Repeat a key switch or a withdrawal until `pq_shielded::Error::NothingToMove`.
+  `NotesWaiting` means that notes worth moving need more confirmations or are
+  locked, and `NotScanned` that the wallet has to scan a new block first.
+  `pq_shielded::plan_key_switches` lists all the key switches that the account
+  can make now for one pool. A payment sends an exact amount and a memo from up
+  to 15 notes and returns the change. `pq_shielded::largest_payment` is the
+  most that one can send, and `TooManyNotes` means that the account can send an
+  amount only in several payments. `Request::KeySwitchPayment` sends the amount
+  from up to 20 old Ironwood notes instead, and
+  `pq_shielded::largest_key_switch_payment` is the most that it can send. The
+  paths of Ironwood notes can come from downloaded blocks or a private update.
 - `pq_shielded::create` in steps, for a wallet that approves a transaction apart
   from its other keys: `prepare` builds one from the account's `ViewingKeys`,
   `SpendingKeys::approve` signs it, `Unsigned::prove` adds the proofs and
   `Proven::store` saves it. `Proposal::locked_by` keeps the inputs for whoever
   locked them. A proposal now outlives new blocks.
 - Keystone approval of the key switches and payments in `pq_shielded`, by QR
-  code. `keystone_keys_request` and `ViewingKeys::from_keystone` get the
-  device's keys, and `Unsigned::keystone_request` and
-  `Unsigned::read_keystone_approval` its approval of a transaction. The device
-  shows the recipient's address as the `Payment` has it. Transparent coins and
-  Sapling withdrawals still need the software keys.
+  code. `pq_shielded::draft` builds the transaction, and
+  `Draft::keystone_request` and `Draft::read_keystone_approval` get the device's
+  approval. A key switch doesn't need the device's new keys, since the reply has
+  them. `ViewingKeys::from_keystone` reads the ones that the device shares when a
+  wallet connects. The device shows the recipient's address as the `Payment` has
+  it. Transparent coins and Sapling withdrawals still need the software keys.
 
 - Client bindings for Ztreamer recovery queries under `recovery-trees`.
   `RecoveryRoots::freeze_at` stops block downloads at a closed pool’s final tree.
