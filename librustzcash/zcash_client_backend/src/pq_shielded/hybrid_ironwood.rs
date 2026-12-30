@@ -69,3 +69,58 @@ impl Network {
 fn change_index() -> AddressIndex {
     (Scope::Internal, DiversifierIndex::new())
 }
+
+/// Address trials for a single scan range. Tags are irrelevant for compact discovery.
+pub(crate) struct Trials {
+    key: ViewingKey,
+    external: PreparedIncomingViewingKey,
+    internal: PreparedIncomingViewingKey,
+    change: (Address, MlKem1024KeyPair),
+    receivers: Vec<(Address, MlKem1024KeyPair)>,
+}
+
+impl Trials {
+    pub(crate) fn new(fvk: orchard::keys::FullViewingKey, issued: u32) -> Self {
+        let key = ViewingKey::new(fvk);
+        let mut trials = Self {
+            external: key.prepare(Scope::External),
+            internal: key.prepare(Scope::Internal),
+            change: key.derive(change_index()),
+            key,
+            receivers: vec![],
+        };
+        trials.extend(issued);
+        trials
+    }
+
+    fn extend(&mut self, count: u32) {
+        let end = (count as usize).saturating_add(tracker::ADDRESS_WINDOW);
+        for slot in self.receivers.len()..end {
+            self.receivers
+                .push(self.key.derive((Scope::External, slot.into())));
+        }
+    }
+
+    pub(crate) fn receive(
+        &mut self,
+        candidate: &delivery::CompactCandidate<'_>,
+        prefix: &[u8; zcash_note_encryption::COMPACT_NOTE_SIZE],
+    ) -> Option<(orchard::Note, Scope, u32)> {
+        let (address, kem) = &self.change;
+        if let Some(note) = candidate.trial_decrypt(prefix, &self.internal, kem, address.ironwood())
+        {
+            return Some((note, Scope::Internal, 0));
+        }
+        let (count, note) =
+            self.receivers
+                .iter()
+                .enumerate()
+                .find_map(|(index, (address, kem))| {
+                    let note =
+                        candidate.trial_decrypt(prefix, &self.external, kem, address.ironwood())?;
+                    Some((u32::try_from(index + 1).ok()?, note))
+                })?;
+        self.extend(count);
+        Some((note, Scope::External, count))
+    }
+}

@@ -9,6 +9,8 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- Compact scans with hybrid support track validated receipts and change alongside other Ironwood notes.
+
 - `sync::run_with_options` can request complete Ironwood JoinSplit payloads
   with `hybrid-kem`. Ordinary sync keeps the default shielded request.
   All ranges reaching NU9 require server support for unpaired shielded spends.

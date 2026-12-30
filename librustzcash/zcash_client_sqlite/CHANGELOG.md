@@ -9,6 +9,8 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- Save compact Ironwood data and hybrid address progress with the scanned range.
+
 - `WalletDb::set_switched_ironwood_key` records the viewing key of an account's
   Ironwood addresses that commit to a Bonsai public key. The account's balance
   and history include the notes they received. Ordinary input selection leaves

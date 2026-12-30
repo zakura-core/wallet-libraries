@@ -1,4 +1,6 @@
 //! Exercise NU9 proposals on scanned SQLite wallets without a node.
+#[path = "hybrid.rs"]
+mod hybrid;
 #[path = "single_note.rs"]
 mod single_note;
 use secrecy::ExposeSecret;

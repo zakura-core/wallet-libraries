@@ -29,6 +29,79 @@ use {
     },
 };
 
+#[cfg(feature = "hybrid-kem")]
+use {crate::scan::DecryptedOutput, std::collections::HashMap, zcash_protocol::TxId};
+
+#[cfg(feature = "hybrid-kem")]
+impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>, (), (), ()> {
+    /// Advance each address window in output order before the usual spend and position pass.
+    pub(crate) fn trial_payloads(
+        &mut self,
+        block: &CompactBlock,
+        windows: &mut [(A, crate::pq_shielded::hybrid_ironwood::Trials)],
+        discovered: &mut HashMap<A, u32>,
+    ) -> Result<(), ScanError> {
+        use orchard::{bundle::opaque_payloads::OpaquePayload, note::Rho};
+        use zcash_keys::hybrid::delivery::CompactCandidate;
+        for tx in &block.vtx {
+            if tx.ironwood_bundle_variant == 0 && tx.ironwood_opaque_payloads.is_empty() {
+                continue;
+            }
+            let txid = tx.txid();
+            let invalid = |index| ScanError::EncodingInvalid {
+                at_height: block.height(),
+                txid,
+                pool_type: ShieldedPool::Ironwood,
+                index,
+            };
+            if tx.ironwood_bundle_variant != 1
+                || tx.ironwood_actions.len() != tx.ironwood_opaque_payloads.len()
+            {
+                return Err(invalid(0));
+            }
+            for (index, (action, bytes)) in tx
+                .ironwood_actions
+                .iter()
+                .zip(&tx.ironwood_opaque_payloads)
+                .enumerate()
+            {
+                let payload =
+                    OpaquePayload::from_bytes(bytes.clone()).map_err(|_| invalid(index))?;
+                let candidate = CompactCandidate::new(
+                    action.cmx().map_err(|_| invalid(index))?,
+                    &action.ephemeral_key().map_err(|_| invalid(index))?,
+                    Rho::from_nf_old(action.nf().map_err(|_| invalid(index))?),
+                    &payload,
+                );
+                let prefix = action
+                    .ciphertext
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| invalid(index))?;
+                for (account, window) in &mut *windows {
+                    if let Some((note, scope, count)) = window.receive(&candidate, prefix) {
+                        if count > 0 {
+                            let high = discovered.entry(*account).or_default();
+                            *high = (*high).max(count);
+                        }
+                        self.delivered.entry(txid).or_default().insert(
+                            index,
+                            DecryptedOutput {
+                                ivk_tag: (*account, scope, true),
+                                recipient: note.recipient(),
+                                note,
+                                memo: (),
+                            },
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(not(feature = "orchard"))]
 use std::marker::PhantomData;
 
@@ -105,6 +178,10 @@ pub(crate) struct BatchRunners<
     TO: OrchardTasks<IvkTag>,
     TI: IronwoodTasks<IvkTag>,
 > {
+    /// Ironwood notes from the current compact payloads, by transaction and output.
+    #[cfg(feature = "hybrid-kem")]
+    pub(crate) delivered:
+        HashMap<TxId, HashMap<usize, DecryptedOutput<IvkTag, IronwoodDomain, ()>>>,
     sapling: TaggedSaplingBatchRunner<IvkTag, TS>,
     #[cfg(feature = "orchard")]
     orchard: TaggedOrchardBatchRunner<IvkTag, TO>,
@@ -126,6 +203,8 @@ where
         scanning_keys: &ScanningKeys<AccountId, IvkTag>,
     ) -> Self {
         BatchRunners {
+            #[cfg(feature = "hybrid-kem")]
+            delivered: HashMap::new(),
             sapling: BatchRunner::new(
                 batch_size_threshold,
                 scanning_keys
@@ -510,9 +589,15 @@ where
                     Ok((IronwoodDomain::for_compact_action(&action), action))
                 })
                 .collect::<Result<Vec<_>, _>>()?,
-            batch_runners
-                .as_mut()
-                .map(|runners| |txid| runners.ironwood.collect_results(cur_hash, txid)),
+            batch_runners.as_mut().map(|runners| {
+                |txid| {
+                    #[allow(unused_mut)]
+                    let mut notes = runners.ironwood.collect_results(cur_hash, txid);
+                    #[cfg(feature = "hybrid-kem")]
+                    notes.extend(runners.delivered.remove(&txid).unwrap_or_default());
+                    notes
+                }
+            }),
             |ivks, outputs| {
                 batch::try_compact_note_decryption(ivks, outputs)
                     .into_iter()

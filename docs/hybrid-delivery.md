@@ -280,12 +280,19 @@ To try an output with the address `(s, j)`:
 5. The note's recipient must be the address `(s, j)` itself. Otherwise ignore the output: someone
    mixed the keys of two addresses, perhaps to learn whether one wallet has both.
 
-Read an output from the full transaction. The start of `enc_ciphertext` in a compact block has no
-authentication, and a compact block has no payload. Before it trusts a full transaction, a wallet
-must check that it has the transaction ID that the compact block gives, and that its nullifiers,
-`cmx`, `epk` and the first 52 bytes of `enc_ciphertext` are those of the compact block. A compact
-block lists the nullifier that is paired with an output in `ironwoodActions`, and the others in
-`ironwoodSpendNullifiers`.
+Use the first 52 bytes of `enc_ciphertext` and the full 1,690-byte payload from
+the compact block. Try every watched address and the change receiver regardless
+of tag. After the note, recipient, commitment and ephemeral key checks, record
+the note and track its nullifier immediately. Ordinary Ironwood confirmation,
+witness and spend rules apply while the message is unavailable. Apply the same
+checks to this prefix when replaying full transactions.
+
+Keep the compact record with its block. Before accepting a message, match the
+full transaction ID, paired and unpaired nullifiers, commitments, ephemeral keys,
+ciphertext prefixes and opaque payloads against that record. A mismatch needs
+a chain consistency check. When the record matches, authenticate the complete
+ciphertext before using the memo or changing channel state. Failure leaves the
+validated note and any later spend intact.
 
 ### Recovering what the wallet sent
 
