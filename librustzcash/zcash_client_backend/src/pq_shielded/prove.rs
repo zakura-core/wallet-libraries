@@ -74,7 +74,7 @@ pub enum OutputRole {
 }
 
 /// A single output as reviewed, before custom encryption.
-#[cfg_attr(not(feature = "hybrid-delivery"), allow(dead_code))]
+#[cfg_attr(not(feature = "hybrid-kem"), allow(dead_code))]
 pub struct DeliveryContext<'a> {
     /// Zero-based position across all Ironwood JoinSplits.
     pub index: usize,

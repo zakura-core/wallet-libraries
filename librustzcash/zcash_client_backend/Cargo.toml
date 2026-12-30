@@ -53,7 +53,6 @@ nonempty.workspace = true
 rand_core.workspace = true
 
 # - Hybrid note encryption
-base64 = { workspace = true, optional = true }
 blake2b_simd = { workspace = true, optional = true }
 chacha20poly1305 = { version = "0.11", default-features = false, optional = true }
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"], optional = true }
@@ -271,11 +270,11 @@ recovery-trees = ["dep:zakura-recovery-tree", "lightwalletd-tonic"]
 ## Propose and prove Sapling withdrawals, key switches and Ironwood payments.
 pq-shielded-transactions = ["recovery-trees", "orchard", "dep:bonsai-reference", "zcash_primitives/pq-shielded-transaction"]
 
-## An experiment for test networks: pay with notes encrypted under both ECDH and ML-KEM-1024. See
-## `docs/hybrid-delivery.md`. Not stable, and not for Mainnet.
-hybrid-delivery = [
+## Experimental: pay with notes encrypted under both ECDH and ML-KEM-1024. See
+## `docs/hybrid-delivery.md`. The receiver typecode is provisional.
+hybrid-kem = [
+    "zcash_address/hybrid-kem",
     "pq-shielded-transactions",
-    "dep:base64",
     "dep:blake2b_simd",
     "dep:chacha20poly1305",
     "dep:libcrux-ml-kem",

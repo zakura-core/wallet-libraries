@@ -1168,7 +1168,7 @@ where
     /// Invokes [`scan_delivered_blocks`] with the given arguments, expecting it to read the blocks.
     ///
     /// [`scan_delivered_blocks`]: super::chain::scan_delivered_blocks
-    #[cfg(feature = "hybrid-delivery")]
+    #[cfg(feature = "hybrid-kem")]
     pub fn scan_delivered_blocks(
         &mut self,
         from_height: BlockHeight,

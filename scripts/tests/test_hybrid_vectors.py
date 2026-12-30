@@ -4,7 +4,6 @@ This implements ML-KEM-1024, Kemeleon, the Pallas curve and ChaCha20-Poly1305 fr
 specifications, and shares no code with the Rust implementation that made the vectors. It takes
 variable time and is for tests only.
 """
-import base64
 import hashlib
 import json
 from pathlib import Path
@@ -25,6 +24,41 @@ def blake2b(size, personal, *parts):
 
 def sha256(*parts):
     return hashlib.sha256(b"".join(parts)).digest()
+
+
+def unified_address(receiver):
+    """Encode the single Testnet item independently of the wallets' shared ZIP 316 codec."""
+    prefix = b"zutest"
+    item = b"\x05\xfd" + struct.pack("<H", len(receiver)) + receiver
+    padded = item + prefix.ljust(16, b"\0")
+
+    # F4Jumble for a message with a 64-byte left side.
+    left, right = padded[:64], padded[64:]
+    for turn in range(2):
+        mask = bytearray()
+        for block in range((len(right) + 63) // 64):
+            domain = b"UA_F4Jumble_G" + struct.pack("<BH", turn, block)
+            mask.extend(blake2b(64, domain, left))
+        right = bytes(a ^ b for a, b in zip(right, mask))
+        mask = blake2b(64, b"UA_F4Jumble_H" + bytes([turn]), right)
+        left = bytes(a ^ b for a, b in zip(left, mask))
+
+    # Bech32m, with the final group padded with zero bits.
+    bits = "".join(f"{byte:08b}" for byte in left + right)
+    data = [int(bits[i:i+5].ljust(5, "0"), 2) for i in range(0, len(bits), 5)]
+    expanded = [c >> 5 for c in prefix] + [0] + [c & 31 for c in prefix]
+    generators = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+    check = 1
+    for value in expanded + data + [0] * 6:
+        top = check >> 25
+        check = ((check & 0x1FFFFFF) << 5) ^ value
+        for bit, generator in enumerate(generators):
+            if top & (1 << bit):
+                check ^= generator
+    check ^= 0x2BC830A3
+    data.extend((check >> shift) & 31 for shift in range(25, -1, -5))
+    alphabet = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    return prefix + b"1" + bytes(alphabet[value] for value in data)
 
 
 # ML-KEM-1024, FIPS 203.
@@ -275,7 +309,7 @@ class Vectors(unittest.TestCase):
                 return {key: decode(item) for key, item in value.items()}
             if isinstance(value, list):
                 return [decode(item) for item in value]
-            is_text = isinstance(value, str) and not value.startswith("zhybrid")
+            is_text = isinstance(value, str)
             return bytes.fromhex(value) if is_text else value
 
         cls.all = decode(json.loads(VECTORS.read_text()))
@@ -291,11 +325,9 @@ class Vectors(unittest.TestCase):
                     seed = blake2b(64, b"ZakuraIwDivKemSd", root, at)
                     self.assertEqual(seed, address["kem_seed"])
                     ek, _ = kem_keys(seed)
-                    raw = b"\1" + address["ironwood"] + ek
+                    raw = address["ironwood"] + ek
                     self.assertEqual(sha256(raw), address["raw_sha256"])
-                    prefix = b"zhybridtest1"
-                    data = raw + blake2b(8, b"ZakuraIwHybAddr1", prefix, raw)
-                    text = prefix + base64.urlsafe_b64encode(data).rstrip(b"=")
+                    text = unified_address(raw)
                     self.assertEqual(sha256(text), address["text_sha256"])
                     genesis = self.all["genesis_hash"]
                     digest = sha256(b"zcash/ironwood/registry/v1/ek\0", genesis, ek)

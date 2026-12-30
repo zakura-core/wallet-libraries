@@ -15,8 +15,8 @@
 //!
 //! As with ordinary sends, broadcast the stored transaction returned by
 //! [`WalletRead::get_transaction`]. A submission timeout does not require another proof.
-#[cfg(feature = "hybrid-delivery")]
-#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-delivery")))]
+#[cfg(feature = "hybrid-kem")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
 pub mod hybrid;
 mod keystone;
 mod prove;
@@ -46,11 +46,11 @@ use orchard::{
     keys::{FullViewingKey, SpendingKey},
 };
 pub use pczt::v3::{Funding, IronwoodPayment};
-#[cfg(not(feature = "hybrid-delivery"))]
+#[cfg(not(feature = "hybrid-kem"))]
 use prove::Delivery;
 pub use prove::{Approval, Proven, Unsigned};
 use prove::{Built, Record};
-#[cfg(feature = "hybrid-delivery")]
+#[cfg(feature = "hybrid-kem")]
 pub use prove::{Delivery, DeliveryContext, OutputRole};
 use sapling::zip32::ExtendedSpendingKey;
 use std::{cmp::Reverse, collections::BTreeSet, convert::Infallible, fmt, sync::Arc};
@@ -1063,8 +1063,8 @@ where
 }
 
 /// Builds a transaction as [`prepare`] does, with its notes encrypted by `delivery`.
-#[cfg(feature = "hybrid-delivery")]
-#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-delivery")))]
+#[cfg(feature = "hybrid-kem")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
 pub fn prepare_with<D, A, E>(
     db: &D,
     params: &impl Parameters,

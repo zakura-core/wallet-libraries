@@ -34,7 +34,7 @@ use zcash_keys::address::UnifiedAddress;
 use zcash_primitives::transaction::{Transaction, v7::ironwood_joinsplit::IronwoodJoinSplits};
 use zcash_protocol::{
     TxId,
-    consensus::{BlockHeight, NetworkType, Parameters},
+    consensus::{BlockHeight, Parameters},
     memo::Memo,
     value::Zatoshis,
 };
@@ -115,9 +115,6 @@ impl<P: Parameters + Clone + Send + Sync + 'static> MiniWallet<P> {
         account: u32,
         start: ChainState,
     ) -> Result<Self> {
-        if params.network_type() == NetworkType::Main {
-            return Err(Error::Invalid("The scheme is not for Mainnet"));
-        }
         let index = zip32::AccountId::try_from(account)
             .map_err(|_| Error::Invalid("Invalid account number"))?;
         let bytes = seed.expose_secret();
@@ -159,7 +156,7 @@ impl<P: Parameters + Clone + Send + Sync + 'static> MiniWallet<P> {
         let watched = watched.ok_or(Error::Invalid(
             "A restored wallet would not watch this address",
         ))?;
-        watched.address.to_text(self.params.network_type())
+        Ok(watched.address.to_text(self.params.network_type()))
     }
 
     /// Whether an output with this tag may be a payment to the wallet. Only its first half counts

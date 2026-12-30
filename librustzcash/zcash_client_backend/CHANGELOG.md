@@ -9,6 +9,8 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- Hybrid receivers use provisional typecode 0x05 with the hybrid-kem feature in shielded-only Revision 2 Unified
+  Addresses on Mainnet, Testnet and Regtest. Earlier prototype addresses must be reissued.
 - Experimental hybrid wallets can plan downloads and commit all accounts' notes
   and memos together with `Scanner::plan_block` and `BlockPlan::scan_and_store`.
   Database backends implement `AtomicBlockWrite` for scanning and `PendingIronwoodSpends`

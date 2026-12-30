@@ -1,26 +1,17 @@
 //! What the parser and the decryption refuse.
 mod common;
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use common::{Made, account, note};
 use hybrid_mini_wallet::{
     Error,
     delivery::{Attempt, recover},
-    hash::blake2b,
     keys::{AccountKeys, HybridAddress, OwnAddress},
 };
 use orchard::{keys::Scope, note_encryption::JoinSplitOutput};
+use zcash_address::unified::hybrid as ua;
 use zcash_protocol::consensus::NetworkType;
-
-const PREFIX: &str = "zhybridtest1";
 
 fn parse(text: &str) -> Result<HybridAddress, Error> {
     HybridAddress::from_text(NetworkType::Test, text)
-}
-
-/// The text of these raw bytes with the right checksum.
-fn text(prefix: &str, raw: &[u8]) -> String {
-    let sum: [u8; 8] = blake2b(b"ZakuraIwHybAddr1", &[prefix.as_bytes(), raw]);
-    format!("{prefix}{}", URL_SAFE_NO_PAD.encode([raw, &sum].concat()))
 }
 
 fn refused(text: &str, why: &'static str) {
@@ -30,64 +21,44 @@ fn refused(text: &str, why: &'static str) {
 #[test]
 fn the_parser_refuses_each_kind_of_bad_address() {
     let address = account(1).address(Scope::External, 0).address;
-    let good = address.to_text(NetworkType::Test).unwrap();
+    let good = address.to_text(NetworkType::Test);
     let raw = address.to_raw();
-    assert_eq!(good, text(PREFIX, &raw));
+    assert!(good.starts_with("zutest1"));
     assert_eq!(parse(&good).unwrap(), address);
-
-    // 1. The prefix and the length.
-    let network = "The address is not for this network";
-    refused(&address.to_text(NetworkType::Regtest).unwrap(), network);
-    refused(&good.to_uppercase(), network);
-    refused("", network);
-    assert!(address.to_text(NetworkType::Main).is_err());
+    assert_eq!(parse(&good.to_uppercase()).unwrap(), address);
+    let main = address.to_text(NetworkType::Main);
+    assert!(main.starts_with("zu1"));
+    assert_eq!(
+        HybridAddress::from_text(NetworkType::Main, &main).unwrap(),
+        address
+    );
     assert!(HybridAddress::from_text(NetworkType::Main, &good).is_err());
-    let length = "The address has the wrong length";
-    refused(&text(PREFIX, &raw[..raw.len() - 3]), length);
-    refused(&text(PREFIX, &[&raw[..], &[0; 3]].concat()), length);
-    refused(PREFIX, length);
-
-    // 2. The encoding. The bytes fill the last character, so there are no unused bits.
-    let encoding = "The address is not canonical base64url";
-    for bad in [format!("{good}="), format!("{good}\n"), format!(" {good}")] {
-        assert!(parse(&bad).is_err());
+    let regtest = address.to_text(NetworkType::Regtest);
+    for invalid in [
+        "",
+        &regtest,
+        &good[..good.len() - 1],
+        &good.replace("zutest1", "Zutest1"),
+        &regtest.replace("zuregtest1", "zutest1"),
+    ] {
+        refused(invalid, "Invalid hybrid Unified Address");
     }
-    refused(&format!("{good}===="), encoding);
-    for bad in ["+", "/", "=", " ", "é"] {
-        let mut chars: Vec<String> = good.chars().map(String::from).collect();
-        chars[100] = bad.into();
-        refused(&chars.concat(), encoding);
-    }
-    refused(&good[..good.len() - 3], encoding);
-
-    // 3. The checksum, also of another network's address with this prefix.
-    let checksum = "The address has the wrong checksum";
-    let regtest = text("zhybridregtest1", &raw).replace("zhybridregtest1", PREFIX);
-    refused(&regtest, checksum);
-    let mut chars = good.clone().into_bytes();
-    chars[1_000] = if chars[1_000] == b'A' { b'B' } else { b'A' };
-    refused(&String::from_utf8(chars).unwrap(), checksum);
-
-    // 4. to 6. The parts.
     let with = |at: usize, bytes: &[u8]| {
         let mut raw = raw;
         raw[at..at + bytes.len()].copy_from_slice(bytes);
-        text(PREFIX, &raw)
+        ua::encode(NetworkType::Test, &raw)
     };
-    for version in [0, 2] {
-        refused(&with(0, &[version]), "The address has an unknown version");
-    }
     // Neither the identity nor a number above the field's order is a transmission key.
     for pk_d in [[0; 32], [0xff; 32]] {
         refused(
-            &with(12, &pk_d),
+            &with(11, &pk_d),
             "The address has no valid Ironwood address",
         );
     }
     // The first and the last coefficient may be 3,328 (0xd00) but not 3,329 (0xd01).
-    let first = |c: u16| with(44, &[c as u8, (raw[45] & 0xf0) | (c >> 8) as u8]);
+    let first = |c: u16| with(43, &[c as u8, (raw[44] & 0xf0) | (c >> 8) as u8]);
     let last = |c: u16| {
-        let at = 44 + 1_536 - 2;
+        let at = 43 + 1_536 - 2;
         with(at, &[(raw[at] & 0x0f) | (c << 4) as u8, (c >> 4) as u8])
     };
     assert!(parse(&first(3_328)).is_ok() && parse(&last(3_328)).is_ok());
@@ -95,7 +66,7 @@ fn the_parser_refuses_each_kind_of_bad_address() {
         refused(&bad, "The address has no valid ML-KEM key");
     }
     // The last 32 bytes are a seed, which can be anything.
-    assert!(parse(&with(44 + 1_536, &[0xff; 32])).is_ok());
+    assert!(parse(&with(43 + 1_536, &[0xff; 32])).is_ok());
 }
 
 /// Tries `made` with one address of the account.
@@ -155,8 +126,8 @@ fn an_address_with_the_keys_of_two_is_not_paid() {
     let (alice, bob) = (account(1), account(2));
     let [first, second] = [0, 1].map(|index| bob.address(Scope::External, index));
     let mut raw = first.address.to_raw();
-    raw[44..].copy_from_slice(second.address.ek());
-    let mixed = parse(&text(PREFIX, &raw)).unwrap();
+    raw[43..].copy_from_slice(second.address.ek());
+    let mixed = parse(&ua::encode(NetworkType::Test, &raw)).unwrap();
     let note = note(mixed.ironwood(), 1_000);
     let made = Made::hybrid(&alice, &mixed, &note, &[5; 32]);
     assert!(!open(&bob, &first, &made));

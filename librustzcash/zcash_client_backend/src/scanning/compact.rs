@@ -29,7 +29,7 @@ use {
     },
 };
 
-#[cfg(feature = "hybrid-delivery")]
+#[cfg(feature = "hybrid-kem")]
 use {crate::scan::DecryptedOutput, std::collections::HashMap, zcash_protocol::TxId};
 
 #[cfg(not(feature = "orchard"))]
@@ -109,7 +109,7 @@ pub(crate) struct BatchRunners<
     TI: IronwoodTasks<IvkTag>,
 > {
     /// Ironwood notes that were read from full transactions, by transaction and output.
-    #[cfg(feature = "hybrid-delivery")]
+    #[cfg(feature = "hybrid-kem")]
     pub(crate) delivered:
         HashMap<TxId, HashMap<usize, DecryptedOutput<IvkTag, IronwoodDomain, ()>>>,
     sapling: TaggedSaplingBatchRunner<IvkTag, TS>,
@@ -133,7 +133,7 @@ where
         scanning_keys: &ScanningKeys<AccountId, IvkTag>,
     ) -> Self {
         BatchRunners {
-            #[cfg(feature = "hybrid-delivery")]
+            #[cfg(feature = "hybrid-kem")]
             delivered: HashMap::new(),
             sapling: BatchRunner::new(
                 batch_size_threshold,
@@ -523,7 +523,7 @@ where
                 |txid| {
                     #[allow(unused_mut)]
                     let mut notes = runners.ironwood.collect_results(cur_hash, txid);
-                    #[cfg(feature = "hybrid-delivery")]
+                    #[cfg(feature = "hybrid-kem")]
                     notes.extend(runners.delivered.remove(&txid).unwrap_or_default());
                     notes
                 }

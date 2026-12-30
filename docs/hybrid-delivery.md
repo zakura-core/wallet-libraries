@@ -4,8 +4,8 @@ This document says how two wallets pay each other on NU9 with notes that are enc
 ECDH and ML-KEM-1024. It exists to test that separately written wallets can do so, and that this
 needs no change to consensus.
 
-**Status: experimental, for test networks only.** No wallet scheme has been chosen. Any part may
-change without a migration. Software must not offer it on Mainnet.
+**Experimental.** Enable `hybrid-kem` to opt in on Mainnet, Testnet or Regtest.
+The typecode is provisional and addresses may change without a migration.
 
 It starts from the drafts
 [hybrid note encryption](https://github.com/zcashlabs/ironwood-pki-pir/blob/main/docs/zips/draft-ford-ironwood-hybrid-mlkem1024.md)
@@ -95,30 +95,22 @@ The address at `(s, j)` is the Ironwood address of the payment viewing key at di
 `j` in scope `s`, with the ML-KEM key of `(s, j)`:
 
 ```text
-raw = 0x01 || diversifier (11) || pk_d (32) || ek (1,568)        1,612 bytes
+raw = diversifier (11) || pk_d (32) || ek (1,568)        1,611 bytes
 ```
 
 Payers get addresses of the external scope. Change goes to the internal address at index 0.
 
-For tests, an address is written as text:
+Use a shielded-only Revision 2 [Unified Address](https://zips.z.cash/zip-0316) with
+one receiver and no metadata. Both wallets must opt into the `hybrid-kem` feature
+(provisional receiver typecode 0x05). This assignment is temporary. The receiver data is exactly the raw bytes
+above. The typecode and length use CompactSize, so the item starts with
+05 FD 4B 06. Use ZIP 316 padding, F4Jumble and Bech32m with the network's
+shielded-only prefix (`zu`, `zutest` or `zuregtest`).
 
-```text
-prefix || base64url(raw || checksum)        without padding
-checksum = BLAKE2b-64("ZakuraIwHybAddr1", prefix || raw)
-```
-
-The prefix is `zhybridtest1` on Testnet and its forks and `zhybridregtest1` on Regtest. There is
-none for Mainnet.
-
-A parser must refuse an address if any of these fails:
-
-1. It has the prefix of the wallet's network, and the exact length.
-2. The base64url is canonical: no padding, no other characters, unused bits zero.
-3. The checksum is right.
-4. The first raw byte is `0x01`.
-5. `diversifier || pk_d` is a valid Ironwood address.
-6. `ek` passes the check of FIPS 203, section 7.2: each of its first 1,024 12-bit integers is below
-   3,329.
+Reject a different network, prefix family, revision, typecode or length. Reject
+companion receivers, including an ordinary Orchard receiver, to prevent fallback.
+Check that the first 43 bytes encode a valid Ironwood address and that the ML-KEM
+key passes FIPS 203 section 7.2 (all 1,024 coefficients are below 3,329).
 
 A sender that can't pay an address in this scheme must refuse. It must never encrypt a payment to
 a hybrid address with ECDH alone. It must also refuse to pay its own internal address, which is

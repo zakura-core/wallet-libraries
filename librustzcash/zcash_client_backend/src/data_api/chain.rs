@@ -665,8 +665,8 @@ where
 
 /// An Ironwood note that an account's switched key received, which the caller read from the full
 /// transaction because the compact block does not have what decrypts it.
-#[cfg(feature = "hybrid-delivery")]
-#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-delivery")))]
+#[cfg(feature = "hybrid-kem")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
 #[derive(Clone, Debug)]
 pub struct DeliveredNote<AccountId> {
     /// The account that received it.
@@ -696,8 +696,8 @@ pub struct DeliveredNote<AccountId> {
 /// ## Panics
 ///
 /// As for [`scan_cached_blocks`].
-#[cfg(feature = "hybrid-delivery")]
-#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-delivery")))]
+#[cfg(feature = "hybrid-kem")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
 #[allow(clippy::type_complexity)]
 pub fn scan_delivered_blocks<ParamsT, DbT, BlockSourceT>(
     params: &ParamsT,
@@ -724,7 +724,7 @@ where
     Ok(Some(summary))
 }
 
-#[cfg(feature = "hybrid-delivery")]
+#[cfg(feature = "hybrid-kem")]
 #[allow(clippy::type_complexity)]
 pub(crate) fn stage_delivered_blocks<ParamsT, DbT, BlockSourceT>(
     params: &ParamsT,

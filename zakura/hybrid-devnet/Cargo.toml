@@ -21,17 +21,17 @@ tonic-prost = "0.14"
 ureq = { version = "3", features = ["json"] }
 zip32 = "0.2"
 
-orchard = { package = "zakura-orchard", git = "https://github.com/zakura-core/common.git", rev = "b0631d3bf4192176595a420bff1d8daa218bc4c7", features = ["zip32-addresses"] }
-transparent = { package = "zakura-transparent", git = "https://github.com/zakura-core/common.git", rev = "b0631d3bf4192176595a420bff1d8daa218bc4c7" }
-zcash_keys = { package = "zakura-keys", git = "https://github.com/zakura-core/common.git", rev = "b0631d3bf4192176595a420bff1d8daa218bc4c7" }
-zcash_primitives = { package = "zakura-primitives", git = "https://github.com/zakura-core/common.git", rev = "b0631d3bf4192176595a420bff1d8daa218bc4c7" }
-zcash_protocol = { package = "zakura-protocol", git = "https://github.com/zakura-core/common.git", rev = "b0631d3bf4192176595a420bff1d8daa218bc4c7", features = ["local-consensus"] }
+orchard = { package = "zakura-orchard", git = "https://github.com/zakura-core/common.git", rev = "b325245a539eb66001ce712f4e7f7767109da63c", features = ["zip32-addresses"] }
+transparent = { package = "zakura-transparent", git = "https://github.com/zakura-core/common.git", rev = "b325245a539eb66001ce712f4e7f7767109da63c" }
+zcash_keys = { package = "zakura-keys", git = "https://github.com/zakura-core/common.git", rev = "b325245a539eb66001ce712f4e7f7767109da63c" }
+zcash_primitives = { package = "zakura-primitives", git = "https://github.com/zakura-core/common.git", rev = "b325245a539eb66001ce712f4e7f7767109da63c" }
+zcash_protocol = { package = "zakura-protocol", git = "https://github.com/zakura-core/common.git", rev = "b325245a539eb66001ce712f4e7f7767109da63c", features = ["local-consensus"] }
 
 hybrid-mini-wallet = { path = "../hybrid-mini-wallet" }
 zakura-pq-keys = { path = "../pq-keys" }
 zakura-recovery-tree = { path = "../recovery-tree" }
 zakura-pir-client = { path = "../pir-client", default-features = false, features = ["recovery-witness-wallet", "sqlite", "lightwalletd"] }
-zcash_client_backend = { package = "zakura-client-backend", path = "../../librustzcash/zcash_client_backend", features = ["orchard", "hybrid-delivery"] }
+zcash_client_backend = { package = "zakura-client-backend", path = "../../librustzcash/zcash_client_backend", features = ["orchard", "hybrid-kem"] }
 zcash_client_sqlite = { package = "zakura-client-sqlite", path = "../../librustzcash/zcash_client_sqlite", features = ["orchard", "transparent-inputs", "unstable", "recovery-trees"] }
 
 [workspace]

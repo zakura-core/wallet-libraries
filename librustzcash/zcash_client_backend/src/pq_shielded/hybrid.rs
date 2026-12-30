@@ -1,7 +1,7 @@
 //! Payments whose notes are encrypted under both an ECDH and an ML-KEM-1024 secret.
 //!
-//! This is an experiment for test networks, which `docs/hybrid-delivery.md` specifies. No wallet
-//! scheme has been chosen, so this one must not be used on Mainnet, and nothing here is stable.
+//! The `hybrid-kem` feature enables this experimental scheme on all networks.
+//! See `docs/hybrid-delivery.md` for the provisional address format.
 //!
 //! A [`ViewingKey`] derives the account's [`HybridAddress`]es. [`propose`] and [`create`] pay
 //! one. [`Scanner::plan_block`] selects the transactions to download for all accounts.
@@ -12,7 +12,6 @@
 //! Issue receive addresses through [`Scanner::tracker`] and [`Tracker::address`].
 //! When restoring from a height after NU9 activation, use [`ScanMode::Full`] for
 //! every block before sending. A tagged scan relies on complete tag data.
-use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use blake2b_simd::Params;
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
 use orchard::{
@@ -20,6 +19,7 @@ use orchard::{
     note_encryption::JoinSplitOutput,
 };
 use sha2::{Digest, Sha256};
+use zcash_address::unified::hybrid as ua;
 use zcash_note_encryption::COMPACT_NOTE_SIZE;
 use zcash_primitives::transaction::{Transaction, v7::ironwood_joinsplit::OutputRef};
 use zcash_protocol::{consensus::NetworkType, memo::MemoBytes};
@@ -48,9 +48,7 @@ pub use tracker::{Found, Received, Sent, Tracker};
 /// The length of an ML-KEM-1024 public key.
 const EK_LEN: usize = 1568;
 /// The length of a [`HybridAddress`] in bytes.
-pub const ADDRESS_LEN: usize = 1 + 43 + EK_LEN;
-const ADDRESS_KIND: u8 = 1;
-const CHECKSUM_LEN: usize = 8;
+pub const ADDRESS_LEN: usize = ua::RECEIVER_LEN;
 
 /// The hash of Testnet's genesis block, in the byte order of block headers. Its forks have it too.
 const TESTNET_GENESIS: [u8; 32] = [
@@ -75,7 +73,7 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     state.finalize().into()
 }
 
-/// A test network that this scheme runs on. There is none for Mainnet.
+/// The network and genesis hash used to derive discovery tags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Network {
     kind: NetworkType,
@@ -83,6 +81,16 @@ pub struct Network {
 }
 
 impl Network {
+    /// Mainnet. The genesis hash is in block header byte order.
+    pub const MAINNET: Self = Self {
+        kind: NetworkType::Main,
+        genesis: [
+            0x08, 0xce, 0x3d, 0x97, 0x31, 0xb0, 0x00, 0xc0, 0x83, 0x38, 0x45, 0x5c, 0x8a, 0x4a,
+            0x6b, 0xd0, 0x5d, 0xa1, 0x6e, 0x26, 0xb1, 0x1d, 0xaa, 0x1b, 0x91, 0x71, 0x84, 0xec,
+            0xe8, 0x0f, 0x04, 0x00,
+        ],
+    };
+
     /// Testnet, or a fork of it.
     pub const TESTNET: Self = Self {
         kind: NetworkType::Test,
@@ -94,13 +102,6 @@ impl Network {
         Self {
             kind: NetworkType::Regtest,
             genesis,
-        }
-    }
-
-    fn prefix(&self) -> &'static str {
-        match self.kind {
-            NetworkType::Regtest => "zhybridregtest1",
-            _ => "zhybridtest1",
         }
     }
 }
@@ -121,7 +122,7 @@ pub struct HybridAddress {
 
 impl fmt::Debug for HybridAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "HybridAddress({}..)", self.network.prefix())
+        write!(f, "HybridAddress({:?}..)", self.network.kind)
     }
 }
 
@@ -139,54 +140,38 @@ impl HybridAddress {
 
     /// Its bytes, without the network.
     pub fn to_bytes(&self) -> [u8; ADDRESS_LEN] {
-        let mut raw = [ADDRESS_KIND; ADDRESS_LEN];
-        raw[1..44].copy_from_slice(&self.ironwood.to_raw_address_bytes());
-        raw[44..].copy_from_slice(&self.ek);
+        let mut raw = [0; ADDRESS_LEN];
+        raw[..43].copy_from_slice(&self.ironwood.to_raw_address_bytes());
+        raw[43..].copy_from_slice(&self.ek);
         raw
     }
 
     /// Reads what [`Self::to_bytes`] makes, or returns `None` if it is not an address that can be
     /// paid.
     pub fn from_bytes(network: Network, raw: &[u8; ADDRESS_LEN]) -> Option<Self> {
-        let (kind, rest) = raw.split_first()?;
-        let (ironwood, ek) = rest.split_first_chunk()?;
+        let (ironwood, ek) = raw.split_first_chunk()?;
         let ek: [u8; EK_LEN] = ek.try_into().ok()?;
         let ironwood = orchard::Address::from_raw_address_bytes(ironwood).into_option()?;
-        (*kind == ADDRESS_KIND && mlkem1024::validate_public_key(&ek.into())).then_some(Self {
+        mlkem1024::validate_public_key(&ek.into()).then_some(Self {
             network,
             ironwood,
             ek,
         })
     }
 
-    /// Its text, for tests.
+    /// A shielded-only Revision 2 Unified Address for this experiment.
     pub fn encode(&self) -> String {
-        let (prefix, raw) = (self.network.prefix(), self.to_bytes());
-        let data = [&raw[..], &checksum(prefix, &raw)].concat();
-        format!("{prefix}{}", BASE64_URL_SAFE_NO_PAD.encode(data))
+        ua::encode(self.network.kind, &self.to_bytes())
     }
 
-    /// Reads what [`Self::encode`] makes, or returns `None` if it is damaged, or for another
-    /// network.
+    /// Require the hybrid receiver alone and validate both keys before paying.
     pub fn parse(network: Network, text: &str) -> Option<Self> {
-        let prefix = network.prefix();
-        let data = text.strip_prefix(prefix)?;
-        if data.len() != ((ADDRESS_LEN + CHECKSUM_LEN) * 8).div_ceil(6) {
-            return None;
-        }
-        let data = BASE64_URL_SAFE_NO_PAD.decode(data).ok()?;
-        let (raw, check) = data.split_first_chunk()?;
-        (checksum(prefix, raw) == check).then_some(())?;
-        Self::from_bytes(network, raw)
+        Self::from_bytes(network, &ua::decode(network.kind, text)?)
     }
 
     fn kem(&self) -> MlKem1024PublicKey {
         self.ek.into()
     }
-}
-
-fn checksum(prefix: &str, raw: &[u8]) -> [u8; CHECKSUM_LEN] {
-    blake2b(b"ZakuraIwHybAddr1", &[prefix.as_bytes(), raw])
 }
 
 /// Views every hybrid payment that an account receives and sends, and can spend none. All of it

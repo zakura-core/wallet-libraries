@@ -5,9 +5,9 @@ This program shows that two wallets can pay each other on the shared
 ML-KEM-1024, as [the specification](../../docs/hybrid-delivery.md) says, against the node as it
 is. The coins are worthless.
 
-The two wallets share no code of this scheme. Alice uses the one in `zakura-client-backend`. Bob
+The two wallets share the Unified Address codec. Alice uses the one in `zakura-client-backend`. Bob
 uses [`hybrid-mini-wallet`](../hybrid-mini-wallet), whose author had only the specification, and
-which has another ML-KEM library and its own encodings, encryption, tags and scanning. Both use the
+which has another ML-KEM library and its own key derivation, encryption, tags and scanning. Both use the
 same code for ordinary wallet work: storage, note selection, proofs and transactions.
 
 ```sh

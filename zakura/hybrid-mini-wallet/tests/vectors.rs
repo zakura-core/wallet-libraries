@@ -59,7 +59,7 @@ fn accounts_and_addresses() {
             assert_eq!(sha256(&[&address.to_raw()]), bytes(vector, "raw_sha256"));
             assert_eq!(address.ek_digest(&genesis), bytes(vector, "ek_digest"));
             assert_eq!(address.first_tag(&genesis), bytes(vector, "first_tag"));
-            let text = address.to_text(NetworkType::Test).unwrap();
+            let text = address.to_text(NetworkType::Test);
             assert_eq!(sha256(&[text.as_bytes()]), bytes(vector, "text_sha256"));
             let read = HybridAddress::from_text(NetworkType::Test, &text);
             assert_eq!(read.unwrap(), address);

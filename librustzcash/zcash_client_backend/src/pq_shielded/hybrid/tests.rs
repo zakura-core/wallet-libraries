@@ -600,19 +600,31 @@ fn an_address_survives_only_its_own_encoding() {
     let regtest = Network::regtest([0; 32]);
     assert_eq!(HybridAddress::parse(regtest, &text), None);
 
+    let main = HybridAddress {
+        network: Network::MAINNET,
+        ..address.clone()
+    };
+    assert!(main.encode().starts_with("zu1"));
+    assert_eq!(
+        HybridAddress::parse(Network::MAINNET, &main.encode()),
+        Some(main.clone())
+    );
+    assert_eq!(HybridAddress::parse(NETWORK, &main.encode()), None);
+    assert_ne!(first_tag(&address), first_tag(&main));
     let raw = address.to_bytes();
     let with = |raw: [u8; ADDRESS_LEN]| HybridAddress::from_bytes(NETWORK, &raw);
     assert!(with(raw).is_some());
-    for position in [0, 1 + 11] {
-        let mut wrong = raw;
-        // Another kind, and a key that is no point.
-        wrong[position..][..32.min(ADDRESS_LEN - position)].fill(0xff);
-        assert!(with(wrong).is_none());
-    }
+    let mut wrong = raw;
+    wrong[11..43].fill(0xff);
+    assert!(with(wrong).is_none());
+    assert_eq!(
+        HybridAddress::parse(NETWORK, &text.to_uppercase()),
+        Some(address)
+    );
     // The first coefficient of the ML-KEM key becomes 3329.
     let mut large = raw;
-    large[44] = 0x01;
-    large[45] = large[45] & 0xf0 | 0x0d;
+    large[43] = 0x01;
+    large[44] = large[44] & 0xf0 | 0x0d;
     assert!(with(large).is_none());
 
     let changed = |at: usize, by: char| {
@@ -629,7 +641,6 @@ fn an_address_survives_only_its_own_encoding() {
         text[..end - 1].to_owned(),
         format!("{text}="),
         format!("{text}A"),
-        text.to_uppercase(),
     ];
     for text in bad {
         assert_eq!(HybridAddress::parse(NETWORK, &text), None);

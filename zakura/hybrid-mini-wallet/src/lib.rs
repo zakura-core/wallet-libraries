@@ -1,9 +1,8 @@
 //! A second wallet for the experimental hybrid note delivery of `docs/hybrid-delivery.md`, written
-//! from that document alone. It shares no hybrid code with any other wallet: its ML-KEM comes from
-//! the RustCrypto `ml-kem` crate, and it has its own Kemeleon, keys, addresses, encryption, tags
-//! and scanning. Building, proving and storing transactions is ordinary wallet code.
+//! from that document alone. It shares the Unified Address codec and ordinary wallet infrastructure.
+//! It uses RustCrypto ML-KEM and its own Kemeleon, key derivation, encryption, tags and scanning.
 //!
-//! **For test networks only.** It keeps everything in memory and does not handle a reorganization.
+//! **Experimental.** It keeps everything in memory and does not handle a reorganization.
 //!
 //! [`MiniWallet`] is the wallet. To drive it:
 //!

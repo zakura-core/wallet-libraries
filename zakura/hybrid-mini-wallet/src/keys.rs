@@ -4,17 +4,12 @@ use crate::{
     hash::{blake2b, sha256},
     kem::{EK_BYTES, KeyPair, is_valid_ek},
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use orchard::{
     Address,
     keys::{FullViewingKey, OutgoingViewingKey, PreparedIncomingViewingKey, Scope},
 };
+use zcash_address::unified::hybrid as ua;
 use zcash_protocol::consensus::NetworkType;
-
-/// The version byte, the Ironwood address and the ML-KEM key.
-const RAW_BYTES: usize = 1 + 43 + EK_BYTES;
-const VERSION: u8 = 1;
-const CHECKSUM_BYTES: usize = 8;
 
 /// What views every hybrid payment that an account receives and sends. It can't spend.
 #[derive(Clone)]
@@ -94,19 +89,6 @@ pub struct HybridAddress {
     ek: [u8; EK_BYTES],
 }
 
-/// The start of an address, which names its network. Mainnet has none.
-fn prefix(network: NetworkType) -> Result<&'static str, Error> {
-    match network {
-        NetworkType::Test => Ok("zhybridtest1"),
-        NetworkType::Regtest => Ok("zhybridregtest1"),
-        NetworkType::Main => Err(Error::Invalid("Hybrid addresses are not for Mainnet")),
-    }
-}
-
-fn checksum(prefix: &str, raw: &[u8]) -> [u8; CHECKSUM_BYTES] {
-    blake2b(b"ZakuraIwHybAddr1", &[prefix.as_bytes(), raw])
-}
-
 impl HybridAddress {
     /// The note's recipient.
     pub fn ironwood(&self) -> &Address {
@@ -118,47 +100,27 @@ impl HybridAddress {
         &self.ek
     }
 
-    /// The bytes of the address.
-    pub fn to_raw(&self) -> [u8; RAW_BYTES] {
-        let parts = [
-            &[VERSION][..],
-            &self.ironwood.to_raw_address_bytes(),
-            &self.ek,
-        ];
-        parts.concat().try_into().expect("its length is fixed")
+    /// The receiver data inside the Unified Address.
+    pub fn to_raw(&self) -> [u8; ua::RECEIVER_LEN] {
+        let mut raw = [0; ua::RECEIVER_LEN];
+        raw[..43].copy_from_slice(&self.ironwood.to_raw_address_bytes());
+        raw[43..].copy_from_slice(&self.ek);
+        raw
     }
 
-    /// The text of the address.
-    pub fn to_text(&self, network: NetworkType) -> Result<String, Error> {
-        let (prefix, raw) = (prefix(network)?, self.to_raw());
-        let bytes = [&raw[..], &checksum(prefix, &raw)].concat();
-        Ok(format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes)))
+    /// The experimental shielded-only Unified Address.
+    pub fn to_text(&self, network: NetworkType) -> String {
+        ua::encode(network, &self.to_raw())
     }
 
-    /// Reads the text of an address of this network, and refuses all other text.
+    /// Check the network and receiver before validating the keys.
     pub fn from_text(network: NetworkType, text: &str) -> Result<Self, Error> {
-        let prefix = prefix(network)?;
-        let encoded = text
-            .strip_prefix(prefix)
-            .ok_or(Error::Invalid("The address is not for this network"))?;
-        // This engine refuses padding, other characters and unused bits that are not zero.
-        let bytes = URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_err(|_| Error::Invalid("The address is not canonical base64url"))?;
-        if bytes.len() != RAW_BYTES + CHECKSUM_BYTES {
-            return Err(Error::Invalid("The address has the wrong length"));
-        }
-        let (raw, sum) = bytes.split_at(RAW_BYTES);
-        if checksum(prefix, raw) != sum {
-            return Err(Error::Invalid("The address has the wrong checksum"));
-        }
-        if raw[0] != VERSION {
-            return Err(Error::Invalid("The address has an unknown version"));
-        }
-        let ironwood = raw[1..44].try_into().expect("43 bytes");
+        let raw =
+            ua::decode(network, text).ok_or(Error::Invalid("Invalid hybrid Unified Address"))?;
+        let ironwood = raw[..43].try_into().expect("43 bytes");
         let ironwood = Option::from(Address::from_raw_address_bytes(ironwood))
             .ok_or(Error::Invalid("The address has no valid Ironwood address"))?;
-        let ek = raw[44..].try_into().expect("the rest is the key");
+        let ek = raw[43..].try_into().expect("the rest is the key");
         if !is_valid_ek(&ek) {
             return Err(Error::Invalid("The address has no valid ML-KEM key"));
         }
