@@ -28,20 +28,104 @@ use zcash_client_backend::proto::{
 const MIXED: &[u8] =
     include_bytes!("../../../transaction-wire/tests/fixtures/v7/mixed-payment.bin");
 
+// Real encrypted payment and change with arbitrary tags. As in MIXED, the proof is a placeholder.
+fn payment() -> Vec<u8> {
+    use orchard::{
+        Note, Proof,
+        keys::Scope,
+        note::{NoteVersion, Nullifier, RandomSeed, Rho},
+        value::NoteValue,
+    };
+    use zcash_keys::hybrid::{HybridViewingKey, delivery::encrypt};
+    use zcash_primitives::transaction::v7::{
+        Header,
+        ironwood_joinsplit::{
+            Authorization, Effects, EncryptedJoinSplit, JoinSplit, JoinSplitKind,
+        },
+    };
+    use zcash_protocol::value::Zatoshis;
+
+    let viewing = |byte| {
+        crate::wallet::keys(&SecretVec::new(vec![byte; 32]))
+            .unwrap()
+            .payment_viewing_key()
+            .unwrap()
+    };
+    let sender = viewing(15);
+    let destinations = [
+        HybridViewingKey::new(viewing(14)).receiver_at(0u32, Scope::External),
+        HybridViewingKey::new(sender.clone()).receiver_at(0u32, Scope::Internal),
+    ];
+    let mut nullifiers = vec![];
+    let (outputs, payloads) = destinations
+        .iter()
+        .enumerate()
+        .map(|(i, to)| {
+            let rho = Rho::from_bytes(&[4 + i as u8; 32]).unwrap();
+            let seed = RandomSeed::from_bytes([8 + i as u8; 32], &rho).unwrap();
+            let note = Note::from_parts(
+                *to.ironwood(),
+                NoteValue::from_raw(10000),
+                rho,
+                seed,
+                NoteVersion::V3,
+            )
+            .unwrap();
+            nullifiers.push(Nullifier::from_bytes(&rho.to_bytes()).unwrap());
+            let made = encrypt(
+                &note,
+                &[0; 512],
+                to,
+                &sender.to_ovk(Scope::External),
+                [0x55 + i as u8; 32],
+                &mut rand::rng(),
+            )
+            .unwrap();
+            (made.0, made.1)
+        })
+        .unzip();
+    let fee = Zatoshis::const_from_u64(800);
+    let record = EncryptedJoinSplit::new(
+        JoinSplit {
+            nullifiers,
+            value_balance: fee.into(),
+            outputs,
+        },
+        payloads,
+    )
+    .unwrap();
+    let header = Header {
+        consensus_branch_id: BranchId::Nu9.into(),
+        expiry_height: ACTIVATION + 100,
+    };
+    let tx = Effects::new(header, fee, JoinSplitKind::Payment, vec![record])
+        .unwrap()
+        .authorize(Authorization {
+            anchor: [7; 32],
+            proofs: vec![Proof::new(vec![1])],
+            key_switch: None,
+        })
+        .unwrap();
+    let mut raw = vec![];
+    tx.write(&mut raw).unwrap();
+    raw
+}
+
 #[derive(Clone)]
 struct Fixture {
     block: CompactBlock,
+    payment: Arc<Vec<u8>>,
     supported: bool,
     interrupted: bool,
     calls: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl Fixture {
-    fn new() -> Self {
-        let tx = decode(MIXED).unwrap();
+    fn compact(raw: &[u8], index: u64) -> CompactTx {
+        let tx = decode(raw).unwrap();
         let bundle = tx.ironwood_joinsplits().unwrap();
         let mut compact = CompactTx {
-            index: 1,
+            index,
             txid: tx.txid().as_ref().to_vec(),
             ironwood_bundle_variant: 1,
             ..Default::default()
@@ -66,20 +150,30 @@ impl Fixture {
                     .map(|nf| nf.to_bytes().to_vec()),
             );
         }
+        compact
+    }
+
+    fn new() -> Self {
+        let payment = Arc::new(payment());
+        let vtx = vec![Self::compact(MIXED, 1), Self::compact(&payment, 2)];
         let block = CompactBlock {
             height: ACTIVATION.into(),
             hash: vec![2; 32],
             prev_hash: vec![1; 32],
             chain_metadata: Some(ChainMetadata {
-                ironwood_commitment_tree_size: compact.ironwood_actions.len() as u32,
+                ironwood_commitment_tree_size: vtx
+                    .iter()
+                    .map(|tx| tx.ironwood_actions.len() as u32)
+                    .sum(),
                 ..Default::default()
             }),
-            vtx: vec![compact],
+            vtx,
             ironwood_opaque_payloads_included: true,
             ..Default::default()
         };
         Self {
             block,
+            payment,
             supported: true,
             interrupted: false,
             calls: Default::default(),
@@ -145,9 +239,14 @@ impl Service<http::Request<Body>> for Fixture {
                     Grpc::new(ProstCodec::default())
                         .unary(
                             Unary(move |filter: TxFilter| {
+                                let related = filter.hash == fixture.block.vtx[1].txid;
                                 fixture.calls.lock().unwrap().push(filter.hash);
                                 RawTransaction {
-                                    data: MIXED.to_vec(),
+                                    data: if related {
+                                        fixture.payment.as_ref().clone()
+                                    } else {
+                                        MIXED.to_vec()
+                                    },
                                     height: ACTIVATION.into(),
                                 }
                             }),
@@ -199,29 +298,37 @@ async fn selective_sync_skips_an_unrelated_transaction_before_full_replay() -> R
     let mut net = fixture.connect().await?;
     let blocks = net.blocks(ACTIVATION, ACTIVATION, None).await?;
     let block = &blocks[0];
-    let seed = SecretVec::new(vec![14; 32]);
-    let mut selective = Download::default();
     let mut recovered = vec![];
-    for kind in KINDS {
-        let mut wallet = restore(kind, &seed, &block.prior)?;
-        crate::compact_scan(&net, wallet.as_mut(), &blocks, &mut selective).await?;
-        recovered.push(crate::found(wallet.as_mut())?);
+    let related = &block.compact.vtx[1].txid;
+    for byte in [14, 15] {
+        let seed = SecretVec::new(vec![byte; 32]);
+        for kind in KINDS {
+            let mut wallet = restore(kind, &seed, &block.prior)?;
+            let mut selective = Download::default();
+            crate::compact_scan(&net, wallet.as_mut(), &blocks, &mut selective).await?;
+            assert_eq!(selective.requests, 1);
+            assert_eq!(selective.transaction_bytes, fixture.payment.len());
+            assert!(!wallet.history().is_empty());
+            recovered.push((byte, kind, crate::found(wallet.as_mut())?));
+        }
     }
-    assert!(fixture.calls.lock().unwrap().is_empty());
-    assert_eq!(selective.requests, 0);
-
+    assert_eq!(*fixture.calls.lock().unwrap(), vec![related.clone(); 4]);
     let mut replay = Download::default();
     let full = net.fetch(block, block.all_ironwood(), &mut replay).await?;
-    for (kind, expected) in KINDS.into_iter().zip(recovered) {
+    for (byte, kind, expected) in recovered {
+        let seed = SecretVec::new(vec![byte; 32]);
         let mut restored = restore(kind, &seed, &block.prior)?;
         restored.scan(std::slice::from_ref(&full), Scan::Full)?;
         assert_eq!(crate::found(restored.as_mut())?, expected);
     }
-    assert_eq!(replay.requests, 1);
-    assert_eq!(replay.transaction_bytes, MIXED.len());
+    assert_eq!(replay.requests, 2);
     assert_eq!(
-        *fixture.calls.lock().unwrap(),
-        [block.compact.vtx[0].txid.clone()]
+        replay.transaction_bytes,
+        MIXED.len() + fixture.payment.len()
+    );
+    assert_eq!(
+        fixture.calls.lock().unwrap()[4..],
+        [block.compact.vtx[0].txid.clone(), related.clone()]
     );
     Ok(())
 }
@@ -251,6 +358,7 @@ async fn unsupported_or_incomplete_ranges_never_start_replay() -> Result<()> {
         let mut wallet = restore(kind, &seed, &blocks[0].prior)?;
         let before = wallet.db().get_max_height_hash()?;
         let mut download = Download::default();
+        let calls = fixture.calls.lock().unwrap().len();
         let failed = async {
             let partial = interrupted.blocks(ACTIVATION, ACTIVATION, None).await?;
             crate::compact_scan(&interrupted, wallet.as_mut(), &partial, &mut download).await
@@ -261,6 +369,7 @@ async fn unsupported_or_incomplete_ranges_never_start_replay() -> Result<()> {
         assert_eq!(wallet.db().get_max_height_hash()?, before);
         assert!(wallet.history().is_empty());
         assert_eq!(download.requests, 0);
+        assert_eq!(fixture.calls.lock().unwrap().len(), calls);
         let retry = complete.blocks(ACTIVATION, ACTIVATION, None).await?;
         crate::compact_scan(&complete, wallet.as_mut(), &retry, &mut download).await?;
         let mut clean = restore(kind, &seed, &blocks[0].prior)?;
@@ -274,6 +383,6 @@ async fn unsupported_or_incomplete_ranges_never_start_replay() -> Result<()> {
             crate::found(clean.as_mut())?
         );
     }
-    assert!(fixture.calls.lock().unwrap().is_empty());
+    assert_eq!(fixture.calls.lock().unwrap().len(), 4);
     Ok(())
 }
