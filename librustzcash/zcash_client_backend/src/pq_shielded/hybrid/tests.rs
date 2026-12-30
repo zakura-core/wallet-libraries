@@ -353,6 +353,56 @@ fn change_with_a_counter_used_twice_is_found() {
     assert_eq!(scan_tags(&bob, &chain).0, scan(&bob, &chain).0);
 }
 
+/// A payment to its own address in a channel that opened before the scan began has no tag that the
+/// account knows. It still moves the window of the addresses that it watches.
+#[test]
+fn a_payment_to_itself_moves_the_address_window() {
+    let rng = &mut StdRng::seed_from_u64(41);
+    let [alice, carol] = [1, 3].map(account);
+    let own = |value| {
+        let change = Pay::Hybrid(alice.change_address(), 10 * value);
+        vec![vec![Pay::Hybrid(alice.address(15), value), change]]
+    };
+    let mut sender = Tracker::new(alice.clone());
+    pay(&mut sender, own(1), rng);
+    let mut chain = vec![pay(&mut sender, own(2), rng)];
+    assert!(sender.may_give_out(30));
+    let change = Pay::Hybrid(carol.change_address(), 1);
+    let to_30 = vec![vec![Pay::Hybrid(alice.address(30), 7), change]];
+    chain.push(pay(&mut Tracker::new(carol), to_30, rng));
+
+    let mut tagged = Tracker::new(alice.clone());
+    let found = |tx: &Transaction| notes(tx.txid(), &tagged.read_tagged(tx));
+    let found: Notes = chain.iter().flat_map(found).collect();
+    assert_eq!(found.iter().map(|n| n.2).collect::<Vec<_>>(), [2, 20, 7]);
+    assert_eq!(found, scan(&alice, &chain).0);
+}
+
+/// A sender that was restored from a height goes on with its channel after a full scan, although
+/// it knows neither the notes that it spent nor its change counters.
+#[test]
+fn a_sender_restored_from_a_height_needs_a_full_scan() {
+    let rng = &mut StdRng::seed_from_u64(44);
+    let [alice, bob, carol] = [1, 2, 3].map(account);
+    let mut sender = Tracker::new(alice.clone());
+    for value in 0..20 {
+        pay(&mut sender, payment(&alice, &carol, value + 1), rng);
+    }
+    let mut chain: Vec<_> = (1..=2)
+        .map(|value| pay(&mut sender, payment(&alice, &bob, value), rng))
+        .collect();
+    let mut restored = Tracker::new(alice.clone());
+    // No tag shows the second payment to a scan from here.
+    let watched = outputs(&chain[1]).any(|(_, item)| restored.watches(&tag(item.payload)));
+    assert!(!watched);
+    for tx in &chain {
+        restored.read(tx);
+    }
+    chain.push(pay_unmined(&restored, payment(&alice, &bob, 3), rng));
+    let (found, _, _) = scan_tags(&bob, &chain);
+    assert_eq!(found.iter().map(|n| n.2).collect::<Vec<_>>(), [1, 2, 3]);
+}
+
 /// Reading a transaction again changes neither what a sender uses next nor what a recipient
 /// expects.
 #[test]

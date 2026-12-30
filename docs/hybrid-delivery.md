@@ -298,16 +298,21 @@ highest one mined so far, or the 20 first ones if none is.
 - If it went to another address, the sender keeps its tag, `cmx` and note key. In a channel, a
   payment uses a counter if its tag is the channel's tag for a counter in the window.
 
-A sender that keeps no record of its own must wait until its last transaction is mined, or can no
-longer be since the chain reached its expiry height, before it builds the next one. This holds after
-a restart too, so it must store that transaction, or at least its ID and expiry height, before it
-sends it. An account that sends from two devices at the same time breaks the first rule.
+A sender that keeps no record of its own must wait until every transaction that it sent is mined, or
+can no longer be since the chain reached its expiry height, before it builds the next one. A
+rollback can make an older transaction wait again. This holds after a restart too, so it must store
+each transaction, or at least its ID and expiry height, before it sends it. An account that sends
+from two devices at the same time breaks the first rule.
 
-A sender that was restored from a height after some of its change does not know the counters that
-it used before. It can use change counters again, which this scheme can't prevent. The rule for
-what a wallet sent to itself, under [What the recipient watches](#what-the-recipient-watches),
-makes sure that it still finds that change. It also can't know of a transaction that the seed made
-elsewhere and that is not mined yet, so whoever restores it must wait for that one.
+A wallet that starts at a height after some of its payments must do a full scan from there before it
+sends. A tag scan can miss what it sent since then: it knows neither the older notes, so it does not
+see that they were spent, nor how far its change counters went. It could then use a counter of a
+channel again, and the recipient would find only one of the two payments by its tag. Even after a
+full scan it does not know the change counters that it used before that height, and can use them
+again. The rule for what a wallet sent to itself, under [What the recipient
+watches](#what-the-recipient-watches), makes sure that a scan which sees the spend still finds that
+change. It also can't know of a transaction that the seed made elsewhere and that is not mined yet,
+so whoever restores it must wait for that one.
 
 ### What the recipient watches
 
@@ -338,10 +343,11 @@ the whole tag is right and belongs to the address that opened the output, it ope
 marks a counter. Otherwise the payment counts, and the tag changes nothing.
 
 Tags do not find what the wallet sent. A tag scan must therefore also fetch each transaction that
-spends one of the wallet's notes, which the compact block shows, and recover its outputs. If an
-output that it recovers went to one of the addresses in the table, change included, the wallet has
-received it, whatever its tag is. It changes no counter that the wallet watches for unless its tag
-is right. A payment to one of the wallet's own external addresses is both sent and received.
+spends one of the wallet's notes, which the compact block shows. It must try to recover all outputs
+of every transaction that it fetches, for whatever reason it did. If an output that it recovers went
+to one of the addresses in the table, change included, the wallet has received it, whatever its tag
+is. It changes no counter that the wallet watches for unless its tag is right. A payment to one of
+the wallet's own external addresses is both sent and received.
 
 Reading a transaction again must change nothing.
 
@@ -355,7 +361,8 @@ its last block.
 
 A scan that starts at a height sees only what comes after it. A sender that restores from a later
 height than its first payment opens a new channel. A recipient that does so misses the later
-payments of channels that it did not see open, unless it runs a full scan.
+payments of channels that it did not see open, and change with a counter above 19 whose spend it
+does not recognize. A full scan finds both.
 
 ## Test vectors
 
@@ -382,6 +389,8 @@ Rust code.
 - A later payment that is mined before the first one needs a full scan, since its recipient did not
   know the channel yet. So does one whose sender broke the rules for counters, by using one twice or
   one too far ahead.
+- A tag scan that starts at a height can miss payments in older channels and change with a high
+  counter. A wallet needs a full scan from there.
 - This scheme shares its viewing key with ordinary payments. If a careless sender encrypts to a
   hybrid address with ECDH alone, the wallet receives the payment and can't warn that the note
   lacks the second secret, unless it remembers which addresses it gave out as hybrid.

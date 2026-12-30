@@ -210,6 +210,12 @@ enum Expect {
 /// and the chain do not give again.
 ///
 /// Read the transactions of a block, then call [`Self::end_block`], also for a block without any.
+/// If the wallet then refuses the block, start again with a new tracker: this one has moved on.
+///
+/// A tracker that starts after some of the account's payments must use [`Self::read`] for every
+/// transaction since then, not [`Self::read_tagged`], before the account sends again. By tags it
+/// can miss what the account sent, and would use a counter twice.
+///
 /// When the chain rolls back, drop the tracker and read the chain again with a new one: payments
 /// that are gone may have opened channels that their recipients no longer know.
 pub struct Tracker {
@@ -309,8 +315,8 @@ impl Tracker {
     }
 
     /// Reads only those outputs of a transaction whose tags the account watches for, and what it
-    /// sent. This finds the same as [`Self::read`] if every sender follows the scheme and no
-    /// payment is mined before the first one of its channel.
+    /// sent. This finds the same as [`Self::read`] if it began before the account's first payment,
+    /// every sender follows the scheme and no payment is mined before the first one of its channel.
     pub fn read_tagged(&mut self, transaction: &Transaction) -> Found {
         self.read_with(transaction, |tracker, candidate| {
             let expect = tracker.meaning(candidate)?;
@@ -330,10 +336,7 @@ impl Tracker {
             let candidate = Candidate::new(item);
             if let Some(mut received) = receive(self, &candidate) {
                 received.index = index;
-                if received.at.0 == Scope::External {
-                    let used = received.at.1.saturating_add(1);
-                    self.watch_addresses(used.saturating_add(WINDOW));
-                }
+                self.move_window(received.at);
                 found.received.push(received);
             }
             if let Some((note, memo, note_key)) = candidate.recover(&self.ovk) {
@@ -342,6 +345,7 @@ impl Tracker {
                 // from a later height can have used a counter again.
                 let known = found.received.last().is_some_and(|r| r.index == index);
                 if let Some(at) = self.own(&note.recipient()).filter(|_| !known) {
+                    self.move_window(at);
                     found.received.push(Received {
                         index,
                         at,
@@ -355,6 +359,13 @@ impl Tracker {
             }
         }
         found
+    }
+
+    /// Watches for more addresses once the one at `at` was paid.
+    fn move_window(&mut self, at: AddressIndex) {
+        if at.0 == Scope::External {
+            self.watch_addresses(at.1.saturating_add(1).saturating_add(WINDOW));
+        }
     }
 
     fn watch_addresses(&mut self, count: u32) {

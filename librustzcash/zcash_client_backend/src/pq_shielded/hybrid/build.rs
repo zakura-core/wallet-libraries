@@ -89,8 +89,10 @@ impl Delivery for Hybrid<'_> {
 ///
 /// `tracker` must have read the chain up to the last block that the wallet scanned, since the
 /// account learns from the chain which counters it has used. For the same reason this refuses to
-/// make a payment while an earlier one can still be mined. An account must therefore send from
-/// one wallet database only.
+/// make a payment while an earlier one can still be mined, or while an unmined transaction of the
+/// account is not stored: see [`store_memos`], which stores those that a scan found. An account
+/// must therefore send from one wallet database only. See [`Tracker`] for one that was restored
+/// from a height after its first payment.
 pub fn create<D, A, E>(
     db: &mut D,
     params: &impl Parameters,
@@ -119,7 +121,8 @@ where
             let expiry = u32::from(tx.expiry_height());
             expiry == 0 || last.is_some_and(|(height, _)| expiry > u32::from(height))
         };
-        if stored.is_some_and(|tx| can_be_mined(&tx) && tracker.sent(&tx)) {
+        // Nothing tells when a transaction that is not stored expires, or whether it is hybrid.
+        if stored.is_none_or(|tx| can_be_mined(&tx) && tracker.sent(&tx)) {
             return Err(Error::Invalid("The last hybrid payment is not mined yet"));
         }
     }
